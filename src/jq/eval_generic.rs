@@ -86,21 +86,22 @@ use super::eval::{
     settles_both, shared_arg_depth_refusal, slice_component_value, slice_object_as_yq_children,
     slice_owned_value_read_computed, sort_by_owned_key_jq, stop_with_downstream, stop_with_error,
     stop_with_escape, streams_escaped_generator_prefix, streams_unbounded,
-    substitute_bound_var_from, substitute_bound_var_from_with_yq_slot, substitute_deferred_var,
-    substitute_vars, suppresses, tonumber_from_str, tostring_owned, tostring_owned_styled,
-    tostring_text, try_compare_op, try_handler_root, vec_with_capacity,
-    yq_absent_key_read_is_empty, yq_assign_rhs_document, yq_construction_key, yq_dedup_key,
-    yq_empty_context_reemit, yq_empty_input_reemit, yq_empty_left_skips_right,
-    yq_empty_operand_output, yq_empty_reemit, yq_field_index_on_scalar_is_empty,
-    yq_first_of_each_key, yq_index_key_is_numeric, yq_literal_index_text, yq_mapping_index_text,
-    yq_negative_index_check, yq_negative_index_error, yq_non_numeric_mapping_key_text,
-    yq_numeric_index_on_object_is_null, yq_pipe_may_reemit, yq_read_only_context, yq_scalar_text,
-    yq_sort_by, yq_stage_can_reemit, yq_stage_can_reemit_in, yq_stage_keeps_doc_for_bind_slot,
-    yq_together_rhs, yq_update_self_delete_is_armed, BinaryFanoutRules, ComputedSliceBound,
-    Control, Demand, EmptyOperandOp, EvalError, EvalSemantics, EvalTag, Flow, JqSemantics, LimitN,
-    PathTrail, QueryResult, RangeEnd, RangeNum, Reentry, RestPipe, RestTail, RootWitness,
-    SliceTargetKind, StashedEscape, StashedVerdict, YqSemantics, DEFERRED_BIND_UNRESOLVED,
-    MAX_RANGE_TOTAL,
+    substitute_bound_var_from, substitute_bound_var_from_with_yq_slot,
+    substitute_bound_var_from_with_yq_slot_and_doc, substitute_deferred_var,
+    substitute_var_expr_with_doc, substitute_var_expr_yq, substitute_vars, substitute_vars_for,
+    suppresses, tonumber_from_str, tostring_owned, tostring_owned_styled, tostring_text,
+    try_compare_op, try_handler_root, vec_with_capacity, yq_absent_key_read_is_empty,
+    yq_assign_rhs_document, yq_construction_key, yq_dedup_key, yq_empty_context_reemit,
+    yq_empty_input_reemit, yq_empty_left_skips_right, yq_empty_operand_output, yq_empty_reemit,
+    yq_field_index_on_scalar_is_empty, yq_first_of_each_key, yq_index_key_is_numeric,
+    yq_literal_index_text, yq_mapping_index_text, yq_negative_index_check, yq_negative_index_error,
+    yq_non_numeric_mapping_key_text, yq_numeric_index_on_object_is_null, yq_pipe_may_reemit,
+    yq_read_only_context, yq_scalar_text, yq_sort_by, yq_stage_can_reemit, yq_stage_can_reemit_in,
+    yq_stage_keeps_doc_for_bind_slot, yq_together_rhs, yq_update_self_delete_is_armed,
+    BinaryFanoutRules, ComputedSliceBound, Control, Demand, EmptyOperandOp, EvalError,
+    EvalSemantics, EvalTag, Flow, JqSemantics, LimitN, PathTrail, QueryResult, RangeEnd, RangeNum,
+    Reentry, RestPipe, RestTail, RootWitness, SliceTargetKind, StashedEscape, StashedVerdict,
+    YqSemantics, DEFERRED_BIND_UNRESOLVED, MAX_RANGE_TOTAL,
 };
 use super::eval::{
     collect_tostream_events, share_path_component, yq_yaml_unwrapped_text, LoopAbort,
@@ -121,7 +122,8 @@ use super::expr::YqOutputEncoder;
 use super::expr::{
     ArithOp, ArithSettleMemo, AssignOp, BindOrigin, BoundBody, Builtin, CompareOp, Expr,
     FormatType, FuncDefData, Literal, MetaSlot, NumberKey, ObjectEntry, ObjectKey, Origin, Pattern,
-    PipeStages, PureArgRoute, SharedArg, StringPart, Tracked, YqBindSlot, YqBindStep,
+    PipeStages, PureArgRoute, SharedArg, StringPart, Tracked, YqAsWithOuter, YqBindSlot,
+    YqBindStep, YqOuterDoc,
 };
 use super::path_mode::{DocNodes, DocVal, NodeKind, Route};
 use super::slice::{
@@ -13709,6 +13711,11 @@ fn alias_nodes_stay_as_read(program: &Expr) -> bool {
                 navigation(expr, calls, bodies_navigate, commas)
                     && navigation(body, calls, bodies_navigate, commas)
             }
+            Expr::YqAsWithOuter(b) => {
+                navigation(&b.expr, calls, bodies_navigate, commas)
+                    && navigation(&b.body, calls, bodies_navigate, commas)
+                    && navigation(&b.outer, calls, bodies_navigate, commas)
+            }
             Expr::Builtin(Builtin::WithEntries(body)) => {
                 *calls += 1;
                 // A body may hold anything where it is the program's only reader, but where a
@@ -25754,7 +25761,9 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         {
             collect_string_interpolation_generic::<S, V>(parts, &value, optional, cursor)
         }
-        Expr::As { .. } => collect_each_generic::<S, V>(expr, value, optional, cursor),
+        Expr::As { .. } | Expr::YqAsWithOuter(_) => {
+            collect_each_generic::<S, V>(expr, value, optional, cursor)
+        }
 
         // #2416 phase 3: destructuring `as` natively via
         // `each_as_pattern_generic` -- same cursor-threading as `Expr::As`
@@ -26433,7 +26442,18 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             expr: bind,
             var,
             body,
-        } => each_as_generic::<S, V>(expr, bind, var, body, value, optional, cursor, sink),
+        } => each_as_generic::<S, V>(expr, bind, var, body, None, value, optional, cursor, sink),
+        Expr::YqAsWithOuter(b) => each_as_generic::<S, V>(
+            expr,
+            &b.expr,
+            &b.var,
+            &b.body,
+            Some(&b.outer),
+            value,
+            optional,
+            cursor,
+            sink,
+        ),
         Expr::AsPattern {
             expr: bind,
             patterns,
@@ -29877,6 +29897,7 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
     var: &str,
     body: &Expr,
+    outer: Option<&Expr>,
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
@@ -29884,7 +29905,7 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
 ) -> Flow {
     // #8210 (yq union/with_dtf) and #8611 Decision D2-b (jq position extensions): one shared
     // out-of-line branch keeps `each_as_generic`'s debug stack frame at or below ADR-0025's floor.
-    if (S::TAG == EvalTag::Yq && cursor.is_some())
+    if (S::TAG == EvalTag::Yq && cursor.is_some() && outer.is_none())
         || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(body))
     {
         if let Some(flow) =
@@ -29908,7 +29929,7 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
     //   in hand. In yq mode a detached-origin binding (`#8495`) stays eager so
     //   its `TrackedVar` keeps `detached_origin`.
     // #7471: whether the body reads `$var` at all, answered for a whole chain of binds at once.
-    let reads_var = super::eval::as_body_reads_var(body, var);
+    let reads_var = super::eval::as_body_reads_var_for::<S>(body, var);
     let reads = core::cell::OnceCell::new();
     let body_reads = || {
         *reads.get_or_init(|| {
@@ -30063,7 +30084,7 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
     // has no output (#4139); see `eval::yq_runs_as_body_without_source`.
     if super::eval::yq_runs_as_body_without_source::<S>(bound_any.get(), &flow) {
         return each_as_empty_source_generic::<S, V>(
-            expr, var, body, value, optional, cursor, sink,
+            expr, var, body, outer, value, optional, cursor, sink,
         );
     }
     flow
@@ -30147,7 +30168,7 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
     let outer_origin = node_origin::current();
     let outer_at_root = crate::jq::eval::yq_owned_at_doc_root::active();
     let alias_scope = super::eval::alias_identity::Scope::<S>::enter();
-    let reads_var = super::eval::as_body_reads_var(body, var);
+    let reads_var = super::eval::as_body_reads_var_for::<S>(body, var);
     let mut bind = |bound: OwnedValue,
                     origin: Option<BindOrigin>,
                     bound_origin: Option<NodeOrigin>,
@@ -30269,10 +30290,12 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
 /// is built from literals and constructors, so it yields owned values and never
 /// defers a bind.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn each_as_empty_source_generic<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
     var: &str,
     body: &Expr,
+    outer: Option<&Expr>,
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
@@ -30319,7 +30342,13 @@ fn each_as_empty_source_generic<S: EvalSemantics, V: DocumentValue>(
     });
     match retried {
         Some(flow) if bound_any.get() || !matches!(flow, Flow::Exhausted) => flow,
-        _ => eval_each_generic::<S, V>(body, value, optional, cursor, sink),
+        _ => match outer {
+            Some(outer_expr) => {
+                let resolved = substitute_var_expr_yq(body, var, outer_expr);
+                eval_each_generic::<S, V>(&resolved, value, optional, cursor, sink)
+            }
+            None => eval_each_generic::<S, V>(body, value, optional, cursor, sink),
+        },
     }
 }
 
@@ -35477,10 +35506,13 @@ fn yq_list_stage_over(
         // #8497: synthetic `%key context` binds read the first node across the whole list; user
         // `as` binds under `EvaluateTogether` evaluate their source over the whole list.
         if several
-            && matches!(
-                unwrap_paren(stage),
-                Expr::As { var, .. } if together || crate::jq::parser::is_yq_key_context_var(var)
-            )
+            && match unwrap_paren(stage) {
+                Expr::As { var, .. } => together || crate::jq::parser::is_yq_key_context_var(var),
+                Expr::YqAsWithOuter(b) => {
+                    together || crate::jq::parser::is_yq_key_context_var(&b.var)
+                }
+                _ => false,
+            }
         {
             found = Some((i, YqListStage::AsTogether));
             break;
@@ -36364,13 +36396,22 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             }
         }
         YqListStage::AsTogether => {
-            let Expr::As {
-                expr: bind_expr,
-                var,
-                body,
-            } = unwrap_paren(&stages[at])
-            else {
-                unreachable!("yq_list_stage_over selects only Expr::As as AsTogether")
+            let (bind_expr, var, body, outer, outer_doc) = match unwrap_paren(&stages[at]) {
+                Expr::As {
+                    expr: bind_expr,
+                    var,
+                    body,
+                } => (bind_expr.as_ref(), var.as_str(), body.as_ref(), None, None),
+                Expr::YqAsWithOuter(b) => (
+                    &b.expr,
+                    b.var.as_str(),
+                    &b.body,
+                    Some(&b.outer),
+                    b.outer_doc,
+                ),
+                _ => unreachable!(
+                    "yq_list_stage_over selects only Expr::As or Expr::YqAsWithOuter as AsTogether"
+                ),
             };
             if crate::jq::parser::is_yq_key_context_var(var) {
                 drop(declined);
@@ -36382,7 +36423,9 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                     sink,
                 );
             }
-            match as_together::<S, V>(bind_expr, var, body, &context, optional, cur) {
+            match as_together::<S, V>(
+                bind_expr, var, body, outer, outer_doc, &context, optional, cur,
+            ) {
                 Ok(items) => items,
                 Err(flow) => return flow,
             }
@@ -36422,13 +36465,14 @@ fn eval_yq_key_context_bind<S: EvalSemantics, V: DocumentValue>(
     cur: &YqContextCursor<'_, V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    let Expr::As {
-        expr: bind_expr,
-        var,
-        body,
-    } = unwrap_paren(&stages_from_at[0])
-    else {
-        unreachable!("eval_yq_key_context_bind receives only Expr::As")
+    let (bind_expr, var, body, outer) = match unwrap_paren(&stages_from_at[0]) {
+        Expr::As {
+            expr: bind_expr,
+            var,
+            body,
+        } => (bind_expr.as_ref(), var.as_str(), body.as_ref(), None),
+        Expr::YqAsWithOuter(b) => (&b.expr, b.var.as_str(), &b.body, Some(&b.outer)),
+        _ => unreachable!("eval_yq_key_context_bind receives only Expr::As or Expr::YqAsWithOuter"),
     };
     let rest = &stages_from_at[1..];
     let substituted = match eval_yq_first_key_context::<S, V>(bind_expr, context, cur) {
@@ -36439,7 +36483,10 @@ fn eval_yq_key_context_bind<S: EvalSemantics, V: DocumentValue>(
             &first_val,
             Some(unplaced_bind_origin()),
         )),
-        Ok(None) => Cow::Borrowed(&**body),
+        Ok(None) => match outer {
+            Some(outer_expr) => Cow::Owned(substitute_var_expr_yq(body, var, outer_expr)),
+            None => Cow::Borrowed(body),
+        },
         Err(flow) => return flow,
     };
     let mut new_stages: Vec<Expr> = Vec::new();
@@ -37224,15 +37271,78 @@ fn resolve_yq_list_stage_keys<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+/// Run `stages` over `context`, scoping every top-level `del(...)` stage carrying a live yq bind
+/// slot to `bound_doc` so non-matching `--eval-all` documents see a detached slot and stay
+/// unchanged (#8454, #8963).
+fn collect_yq_context_doc_scoped_dels<S: EvalSemantics, V: DocumentValue>(
+    mut stages: &[Expr],
+    context: &[YqContextItem<V>],
+    bound_doc: YqOuterDoc,
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Result<Vec<YqContextItem<V>>, Flow> {
+    let doc_id = |o: NodeOrigin| YqOuterDoc {
+        file: o.file,
+        document: o.document.or(o.document_fallback),
+    };
+    let is_live_del = |stage: &Expr| {
+        matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Del(_)))
+            && has_live_yq_bind_slot(stage)
+    };
+    let mut cur_ctx = Cow::Borrowed(context);
+    while let Some(first_del) = stages.iter().position(is_live_del) {
+        if first_del > 0 {
+            let next = collect_yq_context::<S, V>(&stages[..first_del], &cur_ctx, optional, cur)
+                .map_err(Flow::Escaped)?;
+            cur_ctx = Cow::Owned(next);
+            stages = &stages[first_del..];
+        }
+        let del_end = stages
+            .iter()
+            .take_while(|stage| matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Del(_))))
+            .count();
+        let del_stages = &stages[..del_end];
+        let det_stages: Vec<Expr> = del_stages
+            .iter()
+            .map(|stage| rebase_yq_bind_slots_unplaced(stage).into_owned())
+            .collect();
+        let mut next: Vec<YqContextItem<V>> = Vec::new();
+        for ctx_item in cur_ctx.iter() {
+            let run_stages = if ctx_item.tag.origin.map(doc_id) == Some(bound_doc) {
+                del_stages
+            } else {
+                det_stages.as_slice()
+            };
+            let items = collect_yq_context::<S, V>(
+                run_stages,
+                core::slice::from_ref(ctx_item),
+                optional,
+                cur,
+            )
+            .map_err(Flow::Escaped)?;
+            next.extend(items);
+        }
+        cur_ctx = Cow::Owned(next);
+        stages = &stages[del_end..];
+    }
+    if stages.is_empty() {
+        return Ok(cur_ctx.into_owned());
+    }
+    collect_yq_context::<S, V>(stages, &cur_ctx, optional, cur).map_err(Flow::Escaped)
+}
+
 /// Evaluate a user `E as $var | B` stage over a multi-entry context list whose entries carry
 /// `EvaluateTogether` (#8497): `E` runs once read-only over the whole list, and `B` runs once per
 /// bound value against the whole list (or directly over the single bound node when `B` starts with
 /// `$var`, preserving cursor and document origin).
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn as_together<S: EvalSemantics, V: DocumentValue>(
     bind_expr: &Expr,
     var: &str,
     body: &Expr,
+    outer: Option<&Expr>,
+    outer_doc: Option<YqOuterDoc>,
     context: &[YqContextItem<V>],
     optional: bool,
     cur: &YqContextCursor<'_, V::Cursor>,
@@ -37246,16 +37356,39 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
         });
         (res.map_err(Flow::Escaped)?, saw)
     };
+    let doc_id = |o: NodeOrigin| YqOuterDoc {
+        file: o.file,
+        document: o.document.or(o.document_fallback),
+    };
     let mut body_flat: Vec<Expr> = Vec::new();
     yq_flatten_pipe_stages(core::slice::from_ref(body), &mut body_flat);
     if bound_items.is_empty() {
+        if let Some(outer_expr) = outer {
+            let resolved = substitute_var_expr_with_doc(body, var, outer_expr, outer_doc);
+            let mut resolved_flat: Vec<Expr> = Vec::new();
+            yq_flatten_pipe_stages(core::slice::from_ref(&resolved), &mut resolved_flat);
+            if context.len() > 1 {
+                if let Some(bound_doc) = outer_doc {
+                    if has_live_yq_bind_slot(&resolved) {
+                        return collect_yq_context_doc_scoped_dels::<S, V>(
+                            &resolved_flat,
+                            context,
+                            bound_doc,
+                            optional,
+                            cur,
+                        );
+                    }
+                }
+            }
+            return collect_yq_context::<S, V>(&resolved_flat, context, optional, cur)
+                .map_err(Flow::Escaped);
+        }
         return collect_yq_context::<S, V>(&body_flat, context, optional, cur)
             .map_err(Flow::Escaped);
     }
     let head_is_var =
         matches!(body_flat.first().map(unwrap_paren), Some(Expr::Var(name)) if name == var);
     let single_bound = bound_items.len() == 1;
-    let doc_id = |o: NodeOrigin| (o.file, o.document.or(o.document_fallback));
     let mut out: Vec<YqContextItem<V>> = Vec::new();
     let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
     for bound_item in bound_items {
@@ -37284,7 +37417,10 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
             _ => bound_item.tag.at_doc_root,
         };
         let substitute_with_bound_origin =
-            |target_body: &Expr, bound_val: &OwnedValue, yq_bind_slot: Option<YqBindSlot>| {
+            |target_body: &Expr,
+             bound_val: &OwnedValue,
+             yq_bind_slot: Option<YqBindSlot>,
+             outer_doc: Option<YqOuterDoc>| {
                 crate::jq::eval::yq_owned_at_doc_root::with(bound_at_doc_root, || match bound_item
                     .tag
                     .origin
@@ -37295,24 +37431,26 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
                             ..origin
                         },
                         || {
-                            substitute_bound_var_from_with_yq_slot::<S>(
+                            substitute_bound_var_from_with_yq_slot_and_doc::<S>(
                                 bind_expr,
                                 target_body,
                                 var,
                                 bound_val,
                                 bound_origin.clone(),
                                 yq_bind_slot,
+                                outer_doc,
                             )
                         },
                     ),
                     None => with_origin_detached(bound_item.tag.detached, || {
-                        substitute_bound_var_from_with_yq_slot::<S>(
+                        substitute_bound_var_from_with_yq_slot_and_doc::<S>(
                             bind_expr,
                             target_body,
                             var,
                             bound_val,
                             bound_origin.clone(),
                             yq_bind_slot,
+                            outer_doc,
                         )
                     }),
                 })
@@ -37346,7 +37484,7 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
                         None
                     };
                 let substituted =
-                    substitute_with_bound_origin(&tail_expr, &bound_val, yq_bind_slot);
+                    substitute_with_bound_origin(&tail_expr, &bound_val, yq_bind_slot, None);
                 let mut sub_flat: Vec<Expr> = Vec::new();
                 yq_flatten_pipe_stages(core::slice::from_ref(&substituted), &mut sub_flat);
                 collect_yq_context::<S, V>(&sub_flat, core::slice::from_ref(&alone), optional, cur)
@@ -37368,44 +37506,25 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
             None
         };
         let has_live_slot = matches!(yq_bind_slot, Some(YqBindSlot::Live(_)));
-        let substituted = substitute_with_bound_origin(body, &bound_val, yq_bind_slot);
+        let bound_outer_doc = if single_bound && has_live_slot && context.len() > 1 {
+            bound_item.tag.origin.map(doc_id)
+        } else {
+            None
+        };
+        let substituted =
+            substitute_with_bound_origin(body, &bound_val, yq_bind_slot, bound_outer_doc);
         // When a single bound item belongs to a specific `--eval-all` document (e.g.
         // `(.a | select(di == 0)) as $v | del($v)`), only that document sees the live delete
         // slot; other documents in `context` see the detached slot and stay unchanged (#8454).
-        if single_bound && has_live_slot && context.len() > 1 {
-            if let Some(bound_doc) = bound_item.tag.origin.map(doc_id) {
-                let mut sub_flat: Vec<Expr> = Vec::new();
-                yq_flatten_pipe_stages(core::slice::from_ref(&substituted), &mut sub_flat);
-                if sub_flat
-                    .iter()
-                    .all(|stage| matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Del(_))))
-                {
-                    let detached = rebase_yq_bind_slots_unplaced(&substituted);
-                    let mut det_flat: Vec<Expr> = Vec::new();
-                    yq_flatten_pipe_stages(core::slice::from_ref(detached.as_ref()), &mut det_flat);
-                    for ctx_item in context {
-                        let stages = if ctx_item.tag.origin.map(doc_id) == Some(bound_doc) {
-                            &sub_flat
-                        } else {
-                            &det_flat
-                        };
-                        let items = collect_yq_context::<S, V>(
-                            stages,
-                            core::slice::from_ref(ctx_item),
-                            optional,
-                            cur,
-                        )
-                        .map_err(Flow::Escaped)?;
-                        out.extend(items);
-                    }
-                    continue;
-                }
-            }
-        }
         let mut sub_flat: Vec<Expr> = Vec::new();
         yq_flatten_pipe_stages(core::slice::from_ref(&substituted), &mut sub_flat);
-        let items =
-            collect_yq_context::<S, V>(&sub_flat, context, optional, cur).map_err(Flow::Escaped)?;
+        let items = if let Some(bound_doc) = bound_outer_doc {
+            collect_yq_context_doc_scoped_dels::<S, V>(
+                &sub_flat, context, bound_doc, optional, cur,
+            )?
+        } else {
+            collect_yq_context::<S, V>(&sub_flat, context, optional, cur).map_err(Flow::Escaped)?
+        };
         out.extend(items);
     }
     Ok(out)
@@ -56811,6 +56930,11 @@ fn path_context_single_native(expr: &Expr) -> bool {
         Expr::As { expr, body, .. } => {
             path_context_single_native(expr) && path_context_single_native(body)
         }
+        Expr::YqAsWithOuter(b) => {
+            path_context_single_native(&b.expr)
+                && path_context_single_native(&b.body)
+                && path_context_single_native(&b.outer)
+        }
         // Native since #2416 phase 3 (`each_as_pattern_generic`): same
         // reasoning as `Expr::As` above, for every `?//`-chained alternative.
         Expr::AsPattern { expr, body, .. } => {
@@ -57468,6 +57592,7 @@ fn path_context_resolvable(expr: &Expr, admits: ResolveAdmits) -> bool {
         }
         Expr::Label { body, .. } => sub(body),
         Expr::As { expr, body, .. } => sub(expr) && sub(body),
+        Expr::YqAsWithOuter(b) => sub(&b.expr) && sub(&b.body) && sub(&b.outer),
         Expr::AsPattern {
             expr,
             patterns,
@@ -57586,6 +57711,7 @@ fn path_context_absent_keeps_position(expr: &Expr) -> bool {
         Expr::Label { body, .. } | Expr::As { body, .. } | Expr::AsPattern { body, .. } => {
             path_context_absent_keeps_position(body)
         }
+        Expr::YqAsWithOuter(b) => path_context_absent_keeps_position(&b.body),
         Expr::Optional(inner) => path_context_absent_keeps_position(inner),
         _ => false,
     }
@@ -58756,6 +58882,15 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         {
             prefetched_literal(at.prefetch.expect("checked")(expr)?)
         }
+        Expr::YqAsWithOuter(b)
+            if S::TAG == EvalTag::Yq
+                && at.jq_meta.is_some()
+                && at.prefetch.is_some()
+                && expr_reads_any_node_metadata(&b.body)
+                && owned_identity_pipe_supported(core::slice::from_ref(expr)) =>
+        {
+            prefetched_literal(at.prefetch.expect("checked")(expr)?)
+        }
         // #8491: when a synthetic `%key context` binding's body contains a moving pipe or other
         // construct that requires `prefetch` (e.g. `.l | map(.a[.i] | key)`), prefetch the whole
         // binding so `eval_owned_identity_as` binds `var` before evaluating `body`.
@@ -58771,6 +58906,13 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             var: var.clone(),
             body: boxed(body)?,
         },
+        Expr::YqAsWithOuter(b) => Expr::YqAsWithOuter(Box::new(YqAsWithOuter {
+            expr: path_context_resolve_constants::<S>(&b.expr, at)?,
+            var: b.var.clone(),
+            body: path_context_resolve_constants::<S>(&b.body, at)?,
+            outer: path_context_resolve_constants::<S>(&b.outer, at)?,
+            outer_doc: b.outer_doc,
+        })),
         Expr::AsPattern {
             expr,
             patterns,
@@ -65026,6 +65168,11 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                     return false;
                 }
             }
+            Expr::YqAsWithOuter(b) => {
+                if !owned_identity_bind_supported(&b.expr) || !body(&b.body) {
+                    return false;
+                }
+            }
             // spine 2416 (identity pass): the transparent constructs. Each
             // one's output *is* an output of a body evaluated at this same
             // position, so the body is run through this pipe as stages
@@ -67332,6 +67479,8 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
     bind: &Expr,
     var: &str,
     body: &Expr,
+    outer: Option<&Expr>,
+    outer_doc: Option<YqOuterDoc>,
     rest: &[Expr],
     value: &OwnedValue,
     id: &OwnedIdentity<V>,
@@ -67361,16 +67510,23 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
         }
     }
     drop(source_scope);
-    // yq's `as` runs its body once, with the variable unset, when the source
-    // has no output (#4139); see `eval::yq_runs_as_body_without_source`.
+    // yq's `as` runs its body once, with the variable unset (or restored to the
+    // enclosing binding, #8963), when the source has no output (#4139); see
+    // `eval::yq_runs_as_body_without_source`.
     if S::TAG == EvalTag::Yq && bound_values.is_empty() && control.is_none() {
+        let body: Cow<'_, Expr> = match outer {
+            Some(outer_expr) => Cow::Owned(substitute_var_expr_with_doc(
+                body, var, outer_expr, outer_doc,
+            )),
+            None => Cow::Borrowed(body),
+        };
         if let Some(flow) =
-            owned_identity_as_body_reemit::<S, V>(body, rest, value, id, optional, tail.reborrow())
+            owned_identity_as_body_reemit::<S, V>(&body, rest, value, id, optional, tail.reborrow())
         {
             return flow;
         }
         return eval_owned_identity_spliced::<S, V>(
-            body,
+            &body,
             rest,
             Cow::Borrowed(value),
             id.clone(),
@@ -69520,9 +69676,21 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         }
         // spine 2416 (#2563): the binding keeps this stage's identity for
         // its body -- see [`eval_owned_identity_as`].
-        Expr::As { expr, var, body } => {
-            eval_owned_identity_as::<S, V>(expr, var, body, rest, &value, &id, optional, tail)
-        }
+        Expr::As { expr, var, body } => eval_owned_identity_as::<S, V>(
+            expr, var, body, None, None, rest, &value, &id, optional, tail,
+        ),
+        Expr::YqAsWithOuter(b) => eval_owned_identity_as::<S, V>(
+            &b.expr,
+            &b.var,
+            &b.body,
+            Some(&b.outer),
+            b.outer_doc,
+            rest,
+            &value,
+            &id,
+            optional,
+            tail,
+        ),
         // spine 2416 (identity pass): the transparent constructs. Each
         // output *is* an output of a body evaluated at this same position,
         // so the body's stages are run through this pipe and `rest`
@@ -69805,7 +69973,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                                 |_, _| {},
                             )
                         } else {
-                            substitute_vars(
+                            substitute_vars_for::<S, _>(
                                 body,
                                 as_var_refs(bindings).chain(
                                     names

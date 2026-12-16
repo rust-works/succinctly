@@ -202,6 +202,9 @@ pub use eval_generic::{eval_each_with_cursor_and_origins, ResultOrigin};
 // #8059: the CLI driver names the program's tail write once the program is complete.
 #[doc(hidden)]
 pub use eval::{enter_yq_tail_write_scope, YqTailWriteScope};
+// #8963: CLI routes that peel outer yq `as` bindings stamp inner empty-LHS fallbacks lexically.
+#[doc(hidden)]
+pub use eval::{substitute_var_expr_yq, substitute_vars_yq};
 // #7859: the CLI driver decides once per program whether any node can have an effect.
 #[doc(hidden)]
 pub use eval::enter_program_effects_scope;
@@ -286,7 +289,7 @@ pub use expr::{
     FuncDefBound, FuncDefData, Import, Include, Libm1, Libm2, Libm3, Literal, LoadKind, LuaOptions,
     MergeFlags, MetaObject, MetaSlot, MetaValue, ModuleMeta, NumberKey, ObjectEntry, ObjectKey,
     Param, Pattern, PatternEntry, PipeStages, Program, SharedArg, SliceBoundKey, StringPart,
-    TextCodec, TomlCommentSource, XmlOptions, YqOutputEncoder,
+    TextCodec, TomlCommentSource, XmlOptions, YqAsWithOuter, YqOuterDoc, YqOutputEncoder,
 };
 pub use lazy::JqValue;
 // #5497: jq's parse-depth limit, applied by the CLI's document routes.

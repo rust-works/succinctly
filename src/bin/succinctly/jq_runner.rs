@@ -3476,6 +3476,22 @@ fn rewrite_namespaced_calls(expr: Expr) -> Expr {
             var,
             body: Box::new(rewrite_namespaced_calls(*body)),
         },
+        Expr::YqAsWithOuter(b) => {
+            let jq::YqAsWithOuter {
+                expr,
+                var,
+                body,
+                outer,
+                outer_doc,
+            } = *b;
+            Expr::YqAsWithOuter(Box::new(jq::YqAsWithOuter {
+                expr: rewrite_namespaced_calls(expr),
+                var,
+                body: rewrite_namespaced_calls(body),
+                outer: rewrite_namespaced_calls(outer),
+                outer_doc,
+            }))
+        }
         Expr::Reduce {
             input,
             patterns,

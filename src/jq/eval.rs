@@ -539,7 +539,8 @@ use super::expr::{
     Expr, FormatType, FuncDefBound, FuncDefData, Libm1, Libm2, Libm3, Literal, LoadKind,
     LuaOptions, MergeFlags, MetaSlot, NumberKey, ObjectEntry, ObjectKey, Origin, Param, Pattern,
     PatternEntry, PipeStages, PureArgRoute, SharedArg, SliceBoundKey, StageClass, StringPart,
-    TailPlan, TextCodec, Tracked, XmlOptions, YqBindSlot, YqBindStep, YqOutputEncoder,
+    TailPlan, TextCodec, Tracked, XmlOptions, YqAsWithOuter, YqBindSlot, YqBindStep, YqOuterDoc,
+    YqOutputEncoder,
 };
 use super::value::FieldMap;
 use super::value::{
@@ -5338,6 +5339,7 @@ pub mod int_mapping_keys {
             Expr::Optional(inner) => stage_keeps_root(inner),
             Expr::Pipe(stages) => stages.iter().all(stage_keeps_root),
             Expr::As { body, .. } | Expr::AsPattern { body, .. } => stage_keeps_root(body),
+            Expr::YqAsWithOuter(b) => stage_keeps_root(&b.body),
             Expr::Try { expr, catch } => {
                 stage_keeps_root(expr) && catch.as_deref().map_or(true, stage_keeps_root)
             }
@@ -6626,6 +6628,7 @@ fn contains_assign_scoped<'e>(expr: &'e Expr, scope: &mut DefScope<'e>) -> bool 
             .any(|stage| contains_assign_scoped(stage, scope)),
         // Only the body reaches the output; the bound expression never does.
         Expr::As { body, .. } => contains_assign_scoped(body, scope),
+        Expr::YqAsWithOuter(b) => contains_assign_scoped(&b.body, scope),
         // #3203: neither does a destructuring pattern's computed key, but a
         // metadata write (`line_comment =`, `style =`, `anchor =`) buried in
         // one is still a write the CLI's metadata pass must see, to refuse it
@@ -6727,6 +6730,7 @@ pub fn is_alias_sensitive_assign(expr: &Expr) -> bool {
             Expr::As { body, .. } | Expr::AsPattern { body, .. } => {
                 is_shape_preserving(body, scope)
             }
+            Expr::YqAsWithOuter(b) => is_shape_preserving(&b.body, scope),
             Expr::FuncDef {
                 name,
                 params,
@@ -8352,6 +8356,7 @@ fn path_context_reads(expr: &Expr, in_errors: bool) -> bool {
         // This is the single most common trigger for this whole bug class:
         // `.a.b | . as $x | parent(1)` previously silently stubbed to `{}`.
         Expr::As { expr, body, .. } => reads(expr) || reads(body),
+        Expr::YqAsWithOuter(b) => reads(&b.expr) || reads(&b.body) || reads(&b.outer),
         // `. as PATTERN | body` (#1765): same reasoning as `Expr::As` above,
         // for destructuring `as` -- but gated to the single-pattern case,
         // matching the dedicated evaluation arm below exactly (code review:
@@ -8687,7 +8692,9 @@ pub(crate) fn pipe_holds_bind(stages: &PipeStages) -> bool {
     stages.holds_bind_or_init(|stages| {
         stages.iter().any(|stage| match kept_run_of(stage) {
             Some(run) => kept_run_answers(run, pipe_holds_bind),
-            None => any_subexpr(stage, &mut |e| matches!(e, Expr::As { .. })),
+            None => any_subexpr(stage, &mut |e| {
+                matches!(e, Expr::As { .. } | Expr::YqAsWithOuter(_))
+            }),
         })
     })
 }
@@ -9176,10 +9183,26 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // is `inputs as $v | join($v)`) reaches here.
         Expr::As { expr, var, body } if generator_runs_depth_first::<S>(expr) => {
             collect_depth_first::<W, S>(|sink| {
-                each_as::<W, S>(expr, var, body, value, optional, sink)
+                each_as::<W, S>(expr, var, body, None, value, optional, sink)
             })
         }
-        Expr::As { expr, var, body } => eval_as::<W, S>(expr, var, body, value, optional),
+        Expr::As { expr, var, body } => eval_as::<W, S>(expr, var, body, None, value, optional),
+        Expr::YqAsWithOuter(b) if generator_runs_depth_first::<S>(&b.expr) => {
+            collect_depth_first::<W, S>(|sink| {
+                each_as::<W, S>(
+                    &b.expr,
+                    &b.var,
+                    &b.body,
+                    Some(&b.outer),
+                    value,
+                    optional,
+                    sink,
+                )
+            })
+        }
+        Expr::YqAsWithOuter(b) => {
+            eval_as::<W, S>(&b.expr, &b.var, &b.body, Some(&b.outer), value, optional)
+        }
         Expr::Var(name) => {
             if S::TAG == EvalTag::Jq {
                 if let Some(val) = fold_env_lookup(name) {
@@ -9581,79 +9604,9 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
             expr: source,
             var,
             body,
-        } => {
-            // #8075: neither the source nor the body is a stage of the pipe that holds the binding.
-            let scope = scope.nest();
-            let Some(source) = yq_empty_context_reemit_in(source, scope) else {
-                return yq_empty_context_reemit_in(body, scope);
-            };
-            let mut inner: Vec<&str> = scope.bound.to_vec();
-            inner.push(var);
-            let inner_scope = ReemitScope {
-                bound: &inner,
-                ..scope
-            };
-            if reemit_always_answers(&source) {
-                return Some(Expr::As {
-                    expr: Box::new(source),
-                    var: var.clone(),
-                    body: Box::new(yq_empty_context_reemit_in(body, inner_scope)?),
-                });
-            }
-            // A source that may answer nothing leaves the body to run once with nothing bound then:
-            // `select(false) | ((1 | select(false)) as $y | 3)` is `3`. The source runs once, into a
-            // list. A body whose rewrite never reads the variable is written once, bound to `null`
-            // for an empty list, so a nest of such bindings stays linear; one that reads it is
-            // written twice, bound and not, within the rewrite's budget for copies.
-            let collected = Expr::Var(REEMIT_SOURCE_VAR.into());
-            let no_outputs = Expr::Compare {
-                op: CompareOp::Eq,
-                left: Box::new(Expr::pipe(vec![
-                    collected.clone(),
-                    Expr::Builtin(Builtin::Length),
-                ])),
-                right: Box::new(Expr::Literal(Literal::Int(0))),
-            };
-            let each = Expr::pipe(vec![collected, Expr::Iterate]);
-            let reads = |rewrite: &Expr| {
-                super::walk::any_subexpr(
-                    rewrite,
-                    &mut |e| matches!(e, Expr::Var(name) if name == var),
-                )
-            };
-            let bound_body = yq_empty_context_reemit_in(body, inner_scope)?;
-            // A rewrite that does not read the variable is what the body rewrites to unbound too.
-            let over_list = if !reads(&bound_body) {
-                Expr::As {
-                    expr: Box::new(Expr::If {
-                        cond: Box::new(no_outputs),
-                        then_branch: Box::new(Expr::Literal(Literal::Null)),
-                        else_branch: Box::new(each),
-                    }),
-                    var: var.clone(),
-                    body: Box::new(bound_body),
-                }
-            } else {
-                let unbound = yq_empty_context_reemit_in(body, scope);
-                // The second copy of the body is what a nest of such bindings multiplies.
-                if !scope.charge(unbound.as_ref().map_or(0, reemit_nodes)) {
-                    return None;
-                }
-                Expr::If {
-                    cond: Box::new(no_outputs),
-                    then_branch: Box::new(unbound.unwrap_or(Expr::Builtin(Builtin::Empty))),
-                    else_branch: Box::new(Expr::As {
-                        expr: Box::new(each),
-                        var: var.clone(),
-                        body: Box::new(bound_body),
-                    }),
-                }
-            };
-            Some(Expr::As {
-                expr: Box::new(Expr::Array(Box::new(source))),
-                var: REEMIT_SOURCE_VAR.into(),
-                body: Box::new(over_list),
-            })
+        } => yq_empty_context_reemit_as(source, var, body, None, None, scope),
+        Expr::YqAsWithOuter(b) => {
+            yq_empty_context_reemit_as(&b.expr, &b.var, &b.body, Some(&b.outer), b.outer_doc, scope)
         }
         // #8044: yq's `reduceOperator` (`operator_reduce.go`) evaluates the source and INIT over
         // the context and folds UPDATE over INIT's list for each source output, so over an empty
@@ -9924,6 +9877,101 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
     }
 }
 
+/// Shared empty-context reemit handler for [`Expr::As`] and [`Expr::YqAsWithOuter`] (#8044, #8963).
+fn yq_empty_context_reemit_as(
+    source: &Expr,
+    var: &str,
+    body: &Expr,
+    outer: Option<&Expr>,
+    outer_doc: Option<YqOuterDoc>,
+    scope: ReemitScope<'_>,
+) -> Option<Expr> {
+    // #8075: neither the source nor the body is a stage of the pipe that holds the binding.
+    let scope = scope.nest();
+    let Some(source) = yq_empty_context_reemit_in(source, scope) else {
+        return match outer {
+            Some(outer_expr) => {
+                let resolved = substitute_var_expr_with_doc(body, var, outer_expr, outer_doc);
+                yq_empty_context_reemit_in(&resolved, scope)
+            }
+            None => yq_empty_context_reemit_in(body, scope),
+        };
+    };
+    let mut inner: Vec<&str> = scope.bound.to_vec();
+    inner.push(var);
+    let inner_scope = ReemitScope {
+        bound: &inner,
+        ..scope
+    };
+    if reemit_always_answers(&source) {
+        return Some(Expr::As {
+            expr: Box::new(source),
+            var: var.to_string(),
+            body: Box::new(yq_empty_context_reemit_in(body, inner_scope)?),
+        });
+    }
+    // A source that may answer nothing leaves the body to run once with nothing bound (or with
+    // `outer` substituted when stamped, #8963): `select(false) | ((1 | select(false)) as $y | 3)`
+    // is `3`. The source runs once, into a list. A body whose rewrite never reads the variable is
+    // written once, bound to `null` for an empty list, so a nest of such bindings stays linear;
+    // one that reads it is written twice, bound and not, within the rewrite's budget for copies.
+    let collected = Expr::Var(REEMIT_SOURCE_VAR.into());
+    let no_outputs = Expr::Compare {
+        op: CompareOp::Eq,
+        left: Box::new(Expr::pipe(vec![
+            collected.clone(),
+            Expr::Builtin(Builtin::Length),
+        ])),
+        right: Box::new(Expr::Literal(Literal::Int(0))),
+    };
+    let each = Expr::pipe(vec![collected, Expr::Iterate]);
+    let reads = |rewrite: &Expr| {
+        super::walk::any_subexpr(
+            rewrite,
+            &mut |e| matches!(e, Expr::Var(name) if name == var),
+        )
+    };
+    let bound_body = yq_empty_context_reemit_in(body, inner_scope)?;
+    // A rewrite that does not read the variable is what the body rewrites to unbound too.
+    let over_list = if !reads(&bound_body) && outer.is_none() {
+        Expr::As {
+            expr: Box::new(Expr::If {
+                cond: Box::new(no_outputs),
+                then_branch: Box::new(Expr::Literal(Literal::Null)),
+                else_branch: Box::new(each),
+            }),
+            var: var.to_string(),
+            body: Box::new(bound_body),
+        }
+    } else {
+        let unbound = match outer {
+            Some(outer_expr) => {
+                let resolved = substitute_var_expr_with_doc(body, var, outer_expr, outer_doc);
+                yq_empty_context_reemit_in(&resolved, scope)
+            }
+            None => yq_empty_context_reemit_in(body, scope),
+        };
+        // The second copy of the body is what a nest of such bindings multiplies.
+        if !scope.charge(unbound.as_ref().map_or(0, reemit_nodes)) {
+            return None;
+        }
+        Expr::If {
+            cond: Box::new(no_outputs),
+            then_branch: Box::new(unbound.unwrap_or(Expr::Builtin(Builtin::Empty))),
+            else_branch: Box::new(Expr::As {
+                expr: Box::new(each),
+                var: var.to_string(),
+                body: Box::new(bound_body),
+            }),
+        }
+    };
+    Some(Expr::As {
+        expr: Box::new(Expr::Array(Box::new(source))),
+        var: REEMIT_SOURCE_VAR.into(),
+        body: Box::new(over_list),
+    })
+}
+
 /// Whether [`yq_empty_context_reemit`] *may* answer `Some` for `expr`: the cheap, allocation-free
 /// test the pipe entry asks before it builds anything (#6943), which runs on every yq-mode pipe.
 ///
@@ -9988,6 +10036,12 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
         // may (`"x" as $y | .a` does not).
         Expr::Var(_) => vars,
         Expr::As { expr, body, .. } => stage_can_reemit_in(body, arrays, vars || inner(expr), true),
+        Expr::YqAsWithOuter(b) => stage_can_reemit_in(
+            &b.body,
+            arrays,
+            vars || inner(&b.expr) || inner(&b.outer),
+            true,
+        ),
         Expr::Reduce { input, init, .. } => inner(input) || inner(init),
         Expr::Builtin(Builtin::ArrayToMap) => true,
         Expr::Builtin(Builtin::WithDtf(layout, body)) => {
@@ -10029,6 +10083,7 @@ fn key_can_reemit(key: &Expr, arrays: bool, vars: bool) -> bool {
             .iter()
             .any(|branch| key_can_reemit(branch, arrays, vars)),
         Expr::As { body, .. } => key_can_reemit(body, arrays, vars),
+        Expr::YqAsWithOuter(b) => key_can_reemit(&b.body, arrays, vars),
         Expr::Reduce { init, .. } => key_can_reemit(init, arrays, vars),
         _ => false,
     }
@@ -10303,6 +10358,7 @@ fn yq_dotless_splat_is_empty(head: &Expr, after: &[Expr]) -> bool {
             Expr::Comma(branches) => branches.iter().all(holds_nothing),
             // A binding's rewrite answers what its body does (`(1 as $x | [$x])[0]`).
             Expr::As { body, .. } => holds_nothing(body),
+            Expr::YqAsWithOuter(b) => holds_nothing(&b.body),
             _ => false,
         }
     }
@@ -10468,6 +10524,7 @@ fn reemit_always_answers(expr: &Expr) -> bool {
         outer @ (Expr::TrackedVar(_) | Expr::DeferredVar(_)) if reemit_outer_value(outer) => true,
         Expr::Error(message) => message.as_deref().map_or(true, reemit_always_answers),
         Expr::As { expr, body, .. } => reemit_always_answers(expr) && reemit_always_answers(body),
+        Expr::YqAsWithOuter(b) => reemit_always_answers(&b.expr) && reemit_always_answers(&b.body),
         Expr::Object(entries) => entries
             .iter()
             .all(|entry| reemit_always_answers(&entry.value)),
@@ -14264,7 +14321,18 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // destructured (`[$a,$b]`, `{a:$x}`, `?//`) — confirmed live: the
         // divergence table's own `first(1 as $x | (1,("B"|stderr)))` repro
         // parses to `Expr::As`, not `Expr::AsPattern`, so both need an arm.
-        Expr::As { expr, var, body } => each_as::<W, S>(expr, var, body, value, optional, sink),
+        Expr::As { expr, var, body } => {
+            each_as::<W, S>(expr, var, body, None, value, optional, sink)
+        }
+        Expr::YqAsWithOuter(b) => each_as::<W, S>(
+            &b.expr,
+            &b.var,
+            &b.body,
+            Some(&b.outer),
+            value,
+            optional,
+            sink,
+        ),
         Expr::AsPattern {
             expr,
             patterns,
@@ -15080,10 +15148,12 @@ fn each_label<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// gate (`owned_identity_rule`/`eval_owned_identity_as`), reached *before*
 /// this function is ever called, so it is untouched by this change (verified
 /// live: `test_as_binding_keeps_the_input_identity_2563` still passes).
+#[allow(clippy::too_many_arguments)] // STYLE-0004: mirrors `each_as` plus optional yq outer fallback
 fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     var: &str,
     body: &Expr,
+    outer: Option<&Expr>,
     value: StandardJson<'a, W>,
     optional: bool,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
@@ -15092,8 +15162,8 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let alias_scope = alias_identity::Scope::<S>::enter();
     let previous = super::eval_generic::node_origin::capture_as_scope::<S>();
     let source_scope = yq_as_source_scope::<S>();
-    // #7471: a body that does not read `$var` is evaluated as it is.
-    let reads_var = as_body_reads_var(body, var);
+    // #7471, #8963: a body that does not read `$var` is evaluated as it is.
+    let reads_var = as_body_reads_var_for::<S>(body, var);
     let flow = fanout_arg_each_with_origin::<W, S, _>(
         expr,
         value.clone(),
@@ -15157,10 +15227,10 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     drop(source_scope);
     drop(alias_scope);
     drop(previous);
-    // yq's `as` runs its body once, with the variable unbound, when the source
-    // has no output (#4139).
+    // yq's `as` runs its body once, keeping any enclosing `$var` fallback (#8963) or leaving the
+    // variable unbound (#4139), when the source has no output.
     if yq_runs_as_body_without_source::<S>(bound_any, &flow) {
-        return each_as_empty_source::<W, S>(expr, var, body, value, optional, sink);
+        return each_as_empty_source::<W, S>(expr, var, body, outer, value, optional, sink);
     }
     flow
 }
@@ -15210,10 +15280,12 @@ fn eval_as_body_in_env<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// only from that branch, for the reason `eval_generic::each_as_empty_source_generic`
 /// is: the recursing frame stays as it was.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)] // STYLE-0004: mirrors `each_as` plus optional yq outer fallback
 fn each_as_empty_source<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     var: &str,
     body: &Expr,
+    outer: Option<&Expr>,
     value: StandardJson<'a, W>,
     optional: bool,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
@@ -15242,7 +15314,13 @@ fn each_as_empty_source<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     });
     match retried {
         Some(flow) if bound_any || !matches!(flow, Flow::Exhausted) => flow,
-        _ => eval_each::<W, S>(body, value, optional, sink),
+        _ => match outer {
+            Some(outer_expr) => {
+                let resolved = substitute_var_expr_yq(body, var, outer_expr);
+                eval_each::<W, S>(&resolved, value, optional, sink)
+            }
+            None => eval_each::<W, S>(body, value, optional, sink),
+        },
     }
 }
 
@@ -17786,6 +17864,7 @@ fn yq_stage_keeps_alias_target(stage: &Expr) -> bool {
         Expr::Builtin(Builtin::Del(path)) => !is_root_path(path) && !path_starts_with_slice(path),
         Expr::Pipe(stages) => stages.iter().all(yq_stage_keeps_alias_target),
         Expr::As { body, .. } | Expr::AsPattern { body, .. } => yq_stage_keeps_alias_target(body),
+        Expr::YqAsWithOuter(b) => yq_stage_keeps_alias_target(&b.body),
         _ => false,
     }
 }
@@ -25075,6 +25154,9 @@ pub(crate) fn reads_no_input(expr: &Expr) -> bool {
         // The handler's input is the error, not `.`.
         Expr::Try { expr, .. } => reads_no_input(expr),
         Expr::As { expr, body, .. } => reads_no_input(expr) && reads_no_input(body),
+        Expr::YqAsWithOuter(b) => {
+            reads_no_input(&b.expr) && reads_no_input(&b.body) && reads_no_input(&b.outer)
+        }
         // One pattern only: a `?//` chain runs its body again for a later alternative when a
         // consumer's stop reaches it (#2180), so what it yields depends on who reads it.
         Expr::AsPattern {
@@ -25738,10 +25820,16 @@ fn owned_assign_step<S: EvalSemantics>(
                     return None;
                 }
                 let marker = LazyMarker::new(&bound, Origin::Untracked, None).fold_shared();
-                let body = substitute_var_impl(body, var, &bound, Some(&marker));
+                let body = substitute_var_core(
+                    body,
+                    var,
+                    VarReplacement::Value(&bound, Some(&marker)),
+                    false,
+                    yq_fallback_for::<S>(None),
+                );
                 return owned_assign_step::<S>(&body, state);
             }
-            return owned_assign_step::<S>(&substitute_var(body, var, &bound), state);
+            return owned_assign_step::<S>(&substitute_var_for::<S>(body, var, &bound), state);
         }
         Expr::Assign { path, value } => (
             path,
@@ -52999,6 +53087,7 @@ fn yq_assign_path_is_tracked(path_expr: &Expr) -> bool {
         Expr::Comma(branches) => branches.iter().all(yq_assign_path_is_tracked),
         Expr::Optional(inner) | Expr::Paren(inner) => yq_assign_path_is_tracked(inner),
         Expr::As { body, .. } => yq_assign_path_is_tracked(body),
+        Expr::YqAsWithOuter(b) => yq_assign_path_is_tracked(&b.body),
         // `E[K]` / `E[S:T]` with a computed bound: the postfix chain is the path.
         Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => {
             yq_assign_path_is_tracked(target)
@@ -53022,6 +53111,7 @@ fn yq_assign_path_survives_empty(path_expr: &Expr) -> bool {
             Expr::Comma(branches) => branches.iter().any(has_select),
             Expr::Optional(inner) | Expr::Paren(inner) => has_select(inner),
             Expr::As { body, .. } => has_select(body),
+            Expr::YqAsWithOuter(b) => has_select(&b.body),
             Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => has_select(target),
             _ => false,
         }
@@ -54693,6 +54783,7 @@ fn may_be_a_with_body(filter_expr: &Expr) -> bool {
         Expr::Pipe(stages) => stages.first().is_some_and(may_be_a_with_body),
         Expr::If { then_branch, .. } => may_be_a_with_body(then_branch),
         Expr::As { body, .. } => may_be_a_with_body(body),
+        Expr::YqAsWithOuter(b) => may_be_a_with_body(&b.body),
         _ => false,
     }
 }
@@ -61067,6 +61158,7 @@ fn assigns_to_its_own_target(body: &Expr) -> bool {
         Expr::Paren(inner) | Expr::Optional(inner) => assigns_to_its_own_target(inner),
         Expr::Pipe(stages) => stages.iter().any(assigns_to_its_own_target),
         Expr::As { body, .. } | Expr::AsPattern { body, .. } => assigns_to_its_own_target(body),
+        Expr::YqAsWithOuter(b) => assigns_to_its_own_target(&b.body),
         Expr::If {
             then_branch,
             else_branch,
@@ -66896,6 +66988,7 @@ pub(crate) fn yq_stage_keeps_doc_for_bind_slot(stage: &Expr) -> bool {
         Expr::As { body, .. } | Expr::AsPattern { body, .. } => {
             yq_stage_keeps_doc_for_bind_slot(body)
         }
+        Expr::YqAsWithOuter(b) => yq_stage_keeps_doc_for_bind_slot(&b.body),
         Expr::FuncDef { then, .. } => yq_stage_keeps_doc_for_bind_slot(then),
         Expr::Comma(branches) => {
             !branches.is_empty() && branches.iter().all(yq_stage_keeps_doc_for_bind_slot)
@@ -72326,13 +72419,25 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
         Expr::As { expr, var, body } => match comma_leaves::<S>(expr) {
             Some(leaves) => resolve_each_leaf(leaves, |leaf| {
                 resolve_as_source_sink::<S>(
-                    leaf, var, body, value, trackable, snapshot, frame, keep, sink,
+                    leaf, var, body, None, value, trackable, snapshot, frame, keep, sink,
                 )
             }),
             None => resolve_as_source_sink::<S>(
-                expr, var, body, value, trackable, snapshot, frame, keep, sink,
+                expr, var, body, None, value, trackable, snapshot, frame, keep, sink,
             ),
         },
+        Expr::YqAsWithOuter(b) => resolve_as_source_sink::<S>(
+            &b.expr,
+            &b.var,
+            &b.body,
+            Some(&b.outer),
+            value,
+            trackable,
+            snapshot,
+            frame,
+            keep,
+            sink,
+        ),
         // #2649: `SRC as PATTERN | body`, jq's destructuring bind. Like `As`
         // above, jq evaluates SRC with tracking suspended, so the source
         // itself never moves the register -- but the *pattern* is compiled
@@ -87826,6 +87931,7 @@ fn resolve_as_source_sink<'a, S: EvalSemantics>(
     source: &Expr,
     var: &str,
     body: &Expr,
+    outer: Option<&Expr>,
     value: &'a OwnedValue,
     trackable: bool,
     snapshot: &Snapshot,
@@ -87917,6 +88023,7 @@ fn resolve_as_source_sink<'a, S: EvalSemantics>(
             keep_container_identity,
             None,
             yq_bind_slot,
+            yq_fallback_for::<S>(None),
         );
         resolve_node_sink::<S>(&substituted, value, trackable, snapshot, frame, keep, sink)
     };
@@ -87931,11 +88038,17 @@ fn resolve_as_source_sink<'a, S: EvalSemantics>(
             flow = retried;
         }
     }
-    // yq's `as` runs its body once, with the variable unset, when the source
-    // has no output, so a write or `del` through it reaches the body's paths
-    // (#4139); see `yq_runs_as_body_without_source`.
+    // yq's `as` runs its body once, keeping any enclosing `$var` fallback (#8963) or leaving the
+    // variable unset (#4139), when the source has no output, so a write or `del` through it
+    // reaches the body's paths; see `yq_runs_as_body_without_source`.
     if S::TAG == EvalTag::Yq && !bound_any.get() && matches!(flow, ResolveFlow::Exhausted) {
-        return resolve_node_sink::<S>(body, value, trackable, snapshot, frame, keep, sink);
+        return match outer {
+            Some(outer_expr) => {
+                let resolved = substitute_var_expr_yq(body, var, outer_expr);
+                resolve_node_sink::<S>(&resolved, value, trackable, snapshot, frame, keep, sink)
+            }
+            None => resolve_node_sink::<S>(body, value, trackable, snapshot, frame, keep, sink),
+        };
     }
     flow
 }
@@ -88694,7 +88807,7 @@ fn resolve_as_pattern<'a, S: EvalSemantics>(
                         return Demand::Stop;
                     }
                     outcome = None;
-                    let substituted = bind_pattern_body(
+                    let substituted = bind_pattern_body::<S>(
                         source,
                         body,
                         pattern,
@@ -89124,7 +89237,7 @@ fn body_can_swallow_an_error(body: &Expr) -> bool {
 /// (`each_pattern_alternatives`). `bindings` arrive already deduplicated
 /// ([`each_pattern_walk_probed`]).
 #[allow(clippy::too_many_arguments)] // STYLE-0004: one splice per alternative, the walk's own inputs
-fn bind_pattern_body(
+fn bind_pattern_body<S: EvalSemantics>(
     source: &Expr,
     body: &Expr,
     pattern: &Pattern,
@@ -89156,17 +89269,18 @@ fn bind_pattern_body(
                 false,
                 None,
                 None,
+                yq_fallback_for::<S>(None),
             )
         }
         Pattern::Object(_) | Pattern::Array(_) => {
             bound_names.extend(bindings.iter().map(|b| b.name.clone()));
-            apply_pattern_bindings(body, bindings)
+            apply_pattern_bindings::<S>(body, bindings)
         }
     };
     let null_value = OwnedValue::Null;
     for name in all_names {
         if !bound_names.iter().any(|n| n == name) {
-            substituted = substitute_var(&substituted, name, &null_value);
+            substituted = substitute_var_for::<S>(&substituted, name, &null_value);
         }
     }
     substituted
@@ -89178,15 +89292,20 @@ fn bind_pattern_body(
 /// [`resolve_foreach`]'s own destructuring case (#2676) shares it rather
 /// than re-deriving the same `LazyMarker`/`substitute_var_impl` splice a
 /// second time.
-fn apply_pattern_bindings(expr: &Expr, bindings: &[PatternBinding]) -> Expr {
+fn apply_pattern_bindings<S: EvalSemantics>(expr: &Expr, bindings: &[PatternBinding]) -> Expr {
     let mut substituted = expr.clone();
     for binding in bindings {
         substituted = match &binding.origin {
             Some(origin) => {
                 let marker = LazyMarker::new(&binding.value, origin.clone(), None);
-                substitute_var_impl(&substituted, &binding.name, &binding.value, Some(&marker))
+                substitute_var_impl_for::<S>(
+                    &substituted,
+                    &binding.name,
+                    &binding.value,
+                    Some(&marker),
+                )
             }
-            None => substitute_var(&substituted, &binding.name, &binding.value),
+            None => substitute_var_for::<S>(&substituted, &binding.name, &binding.value),
         };
     }
     substituted
@@ -89917,12 +90036,12 @@ struct FoldBind<'b> {
 impl FoldBind<'_> {
     /// `expr` with this branch's names substituted, then every chain name
     /// it does not bind filled with `null`.
-    fn apply(&self, expr: &Expr, origins: WalkOrigins) -> Expr {
+    fn apply<S: EvalSemantics>(&self, expr: &Expr, origins: WalkOrigins) -> Expr {
         let mut bound = match &self.binding {
             FoldBinding::Pattern(bindings) => match origins {
-                WalkOrigins::Keep => apply_pattern_bindings(expr, bindings),
+                WalkOrigins::Keep => apply_pattern_bindings::<S>(expr, bindings),
                 WalkOrigins::Drop => bindings.iter().fold(expr.clone(), |bound, b| {
-                    substitute_var(&bound, &b.name, &b.value)
+                    substitute_var_for::<S>(&bound, &b.name, &b.value)
                 }),
             },
             FoldBinding::Var {
@@ -89935,7 +90054,7 @@ impl FoldBind<'_> {
                 // `Snapshot` below; it keeps its own origin on both folds.
                 _ if matches!(origin, Origin::Unproven) => {
                     let marker = LazyMarker::new(value, Origin::Unproven, None);
-                    substitute_var_impl(expr, name, value, Some(&marker))
+                    substitute_var_impl_for::<S>(expr, name, value, Some(&marker))
                 }
                 // `reduce` re-seeds no per-step register, so a position would
                 // admit nothing: it keeps the position-less marker it always
@@ -89943,11 +90062,14 @@ impl FoldBind<'_> {
                 // `fresh` element gets no marker at all (#3930): that marker would
                 // certify a string slice by value against a register jq's
                 // `jv_identical` never finds it at.
-                WalkOrigins::Drop if *fresh => substitute_var(expr, name, value),
-                WalkOrigins::Drop => substitute_var_tracked(expr, name, value),
+                WalkOrigins::Drop if *fresh => substitute_var_for::<S>(expr, name, value),
+                WalkOrigins::Drop => {
+                    let marker = LazyMarker::new(value, Origin::Snapshot, None);
+                    substitute_var_impl_for::<S>(expr, name, value, Some(&marker))
+                }
                 WalkOrigins::Keep => {
                     let marker = LazyMarker::new(value, origin.clone(), None);
-                    substitute_var_impl(expr, name, value, Some(&marker))
+                    substitute_var_impl_for::<S>(expr, name, value, Some(&marker))
                 }
             },
             FoldBinding::Var {
@@ -89955,12 +90077,12 @@ impl FoldBind<'_> {
                 value,
                 origin: None,
                 ..
-            } => substitute_var(expr, name, value),
+            } => substitute_var_for::<S>(expr, name, value),
         };
         let null = OwnedValue::Null;
         for name in self.alternatives.unwrap_or_default() {
             if !self.binds(name) {
-                bound = substitute_var(&bound, name, &null);
+                bound = substitute_var_for::<S>(&bound, name, &null);
             }
         }
         bound
@@ -90752,7 +90874,7 @@ fn later_alternative_may_yield<S: EvalSemantics>(
                     origin: None,
                 })
                 .collect();
-            let substituted = bind_pattern_body(
+            let substituted = bind_pattern_body::<S>(
                 source,
                 body,
                 pattern,
@@ -92347,7 +92469,7 @@ fn resolve_reduce<'a, S: EvalSemantics>(
                     source_may_alias,
                     &refused_step_could_succeed,
                     &mut |walked, bind| {
-                        let substituted = bind.apply(update, WalkOrigins::Drop);
+                        let substituted = bind.apply::<S>(update, WalkOrigins::Drop);
                         // **#2632**: mirrors `resolve_foreach`'s own `None`-arm widening
                         // (#2161) — `acc_at_register` alone is the previous step's
                         // `branch_provenance`, a path comparison, which is `false` from
@@ -93527,8 +93649,9 @@ fn resolve_foreach<'a, S: EvalSemantics>(
                     source_may_alias,
                     &refused_step_could_succeed,
                     &mut |walked, bind| {
-                        let bound_update = bind.apply(update, WalkOrigins::Keep);
-                        let bound_extract = extract.map(|ext| bind.apply(ext, WalkOrigins::Keep));
+                        let bound_update = bind.apply::<S>(update, WalkOrigins::Keep);
+                        let bound_extract =
+                            extract.map(|ext| bind.apply::<S>(ext, WalkOrigins::Keep));
                         // #2031: this step's own register -- see [`foreach_step_register`].
                         let (active_reg, active_at_register) = foreach_step_register::<S>(
                             walked.as_ref(),
@@ -101444,6 +101567,11 @@ fn yq_stage_may_reemit_over_empty(expr: &Expr) -> bool {
         | Expr::As {
             expr: a, body: b, ..
         } => yq_stage_may_reemit_over_empty(a) || yq_stage_may_reemit_over_empty(b),
+        Expr::YqAsWithOuter(b) => {
+            yq_stage_may_reemit_over_empty(&b.expr)
+                || yq_stage_may_reemit_over_empty(&b.body)
+                || yq_stage_may_reemit_over_empty(&b.outer)
+        }
         _ => false,
     }
 }
@@ -101601,6 +101729,11 @@ fn yq_del_target_ends_once(target: &Expr) -> bool {
                 tail(body, empty_input, false)
                     || (matches!(unwrap_paren(body), Expr::Var(name) if name == var)
                         && operand(expr, empty_input))
+            }
+            Expr::YqAsWithOuter(b) => {
+                tail(&b.body, empty_input, false)
+                    || (matches!(unwrap_paren(&b.body), Expr::Var(name) if *name == b.var)
+                        && (operand(&b.expr, empty_input) || operand(&b.outer, empty_input)))
             }
             other => operand(other, empty_input),
         }
@@ -102314,6 +102447,7 @@ fn del_target_is_bound_variable_only(target: &Expr) -> bool {
         Expr::Var(_) | Expr::TrackedVar(_) | Expr::DeferredVar(_) => true,
         Expr::Paren(inner) => del_target_is_bound_variable_only(inner),
         Expr::As { body, .. } => del_target_is_bound_variable_only(body),
+        Expr::YqAsWithOuter(b) => del_target_is_bound_variable_only(&b.body),
         Expr::Comma(branches) => {
             !branches.is_empty() && branches.iter().all(del_target_is_bound_variable_only)
         }
@@ -102557,6 +102691,7 @@ fn is_yq_built_collection_head_member(expr: &Expr) -> bool {
             Expr::Comma(items) => items.iter().any(has_var_stage),
             Expr::Alternative(left, right) => has_var_stage(left) || has_var_stage(right),
             Expr::Optional(inner) | Expr::As { body: inner, .. } => has_var_stage(inner),
+            Expr::YqAsWithOuter(b) => has_var_stage(&b.body),
             Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => {
                 has_var_stage(target)
             }
@@ -102625,6 +102760,7 @@ fn is_yq_var_write_subexpr(expr: &Expr) -> bool {
             | Expr::Optional(_)
             | Expr::Comma(_)
             | Expr::As { .. }
+            | Expr::YqAsWithOuter(_)
             | Expr::Array(_)
             | Expr::Object(_)
             | Expr::Arithmetic { .. }
@@ -103070,21 +103206,52 @@ fn eval_yq_dont_auto_create(expr: &Expr, input: &OwnedValue, out: &mut Vec<Owned
         } => {
             let mut bound_vals = Vec::new();
             eval_yq_dont_auto_create(rhs, input, &mut bound_vals);
-            for bv in &bound_vals {
-                let sub = substitute_bound_var_at(
-                    rhs,
-                    body,
-                    var,
-                    bv,
-                    None,
-                    Some(Origin::Untracked),
-                    None,
-                    false,
-                    false,
-                    None,
-                    Some(YqBindSlot::PlainAssignInner),
-                );
-                eval_yq_dont_auto_create(&sub, input, out);
+            if bound_vals.is_empty() {
+                eval_yq_dont_auto_create(body, input, out);
+            } else {
+                for bv in &bound_vals {
+                    let sub = substitute_bound_var_at(
+                        rhs,
+                        body,
+                        var,
+                        bv,
+                        None,
+                        Some(Origin::Untracked),
+                        None,
+                        false,
+                        false,
+                        None,
+                        Some(YqBindSlot::PlainAssignInner),
+                        YqOuterFallback::On(None),
+                    );
+                    eval_yq_dont_auto_create(&sub, input, out);
+                }
+            }
+        }
+        Expr::YqAsWithOuter(b) => {
+            let mut bound_vals = Vec::new();
+            eval_yq_dont_auto_create(&b.expr, input, &mut bound_vals);
+            if bound_vals.is_empty() {
+                let resolved = substitute_var_expr_with_doc(&b.body, &b.var, &b.outer, b.outer_doc);
+                eval_yq_dont_auto_create(&resolved, input, out);
+            } else {
+                for bv in &bound_vals {
+                    let sub = substitute_bound_var_at(
+                        &b.expr,
+                        &b.body,
+                        &b.var,
+                        bv,
+                        None,
+                        Some(Origin::Untracked),
+                        None,
+                        false,
+                        false,
+                        None,
+                        Some(YqBindSlot::PlainAssignInner),
+                        YqOuterFallback::On(None),
+                    );
+                    eval_yq_dont_auto_create(&sub, input, out);
+                }
             }
         }
         _ => {
@@ -103508,7 +103675,10 @@ fn try_reemit_yq_var_write_after_empty_prefix<'a>(
 /// (#2643).
 fn yq_may_have_var_write_target(expr: &Expr) -> bool {
     any_subexpr(expr, &mut |e| {
-        matches!(e, Expr::TrackedVar(_) | Expr::As { .. })
+        matches!(
+            e,
+            Expr::TrackedVar(_) | Expr::As { .. } | Expr::YqAsWithOuter(_)
+        )
     })
 }
 
@@ -104279,6 +104449,38 @@ where
     I: IntoIterator<Item = (&'a str, &'a OwnedValue)>,
 {
     substitute_vars_shared_or_literal(expr, vars, false)
+}
+
+/// [`substitute_vars`] in yq mode: stamps inner same-name `as` bindings with a potentially-empty
+/// source into [`Expr::YqAsWithOuter`] so absent-LHS inner `as` keeps the outer value (#8963).
+pub fn substitute_vars_yq<'a, I>(expr: &Expr, vars: I) -> Expr
+where
+    I: IntoIterator<Item = (&'a str, &'a OwnedValue)>,
+{
+    let mut result: Option<Expr> = None;
+    for (name, value) in vars {
+        let current = result.as_ref().unwrap_or(expr);
+        result = Some(substitute_var_core(
+            current,
+            name,
+            VarReplacement::Value(value, None),
+            false,
+            YqOuterFallback::On(None),
+        ));
+    }
+    result.unwrap_or_else(|| expr.clone())
+}
+
+/// [`substitute_vars`] parameterized by evaluation semantics (`YqSemantics` stamps outer fallbacks).
+pub(crate) fn substitute_vars_for<'a, S: EvalSemantics, I>(expr: &Expr, vars: I) -> Expr
+where
+    I: IntoIterator<Item = (&'a str, &'a OwnedValue)>,
+{
+    if S::TAG == EvalTag::Yq {
+        substitute_vars_yq(expr, vars)
+    } else {
+        substitute_vars(expr, vars)
+    }
 }
 
 /// [`substitute_vars`] for a program's named arguments, sharing a container value (#5690).
@@ -105168,6 +105370,30 @@ pub(crate) fn substitute_bound_var_from_with_yq_slot<S: EvalSemantics>(
     node: Option<BindOrigin>,
     yq_bind_slot: Option<YqBindSlot>,
 ) -> Expr {
+    substitute_bound_var_from_with_yq_slot_and_doc::<S>(
+        bind_expr,
+        body,
+        var_name,
+        bound,
+        node,
+        yq_bind_slot,
+        None,
+    )
+}
+
+/// [`substitute_bound_var_from_with_yq_slot`] also carrying an optional `--eval-all` document
+/// identity (`outer_doc`, #8454/#8963) for single-document live delete slots stamped onto inner
+/// [`Expr::YqAsWithOuter`] bindings.
+#[inline(never)]
+pub(crate) fn substitute_bound_var_from_with_yq_slot_and_doc<S: EvalSemantics>(
+    bind_expr: &Expr,
+    body: &Expr,
+    var_name: &str,
+    bound: &OwnedValue,
+    node: Option<BindOrigin>,
+    yq_bind_slot: Option<YqBindSlot>,
+    outer_doc: Option<YqOuterDoc>,
+) -> Expr {
     #[cfg(test)]
     BOUND_BODY_COPIES.with(|n| n.set(n.get() + 1));
     // #8112: in yq mode a container bound from no node is kept as the value it is, standing at no
@@ -105193,6 +105419,7 @@ pub(crate) fn substitute_bound_var_from_with_yq_slot<S: EvalSemantics>(
         S::EQUALITY_SHORT_CIRCUITS_ON_IDENTITY,
         yq_origin,
         yq_bind_slot,
+        yq_fallback_for::<S>(outer_doc),
     )
 }
 
@@ -105223,49 +105450,86 @@ std::thread_local! {
 /// cost `n^2` memory (470 MB at 2,000 links). A body that does read the variable is copied by the
 /// substitution anyway, so nothing is kept for it, and the first link of the copy asks again.
 pub(crate) fn as_body_reads_var(body: &Expr, var: &str) -> AsBodyReads {
+    as_body_reads_var_with(body, var, true)
+}
+
+/// Semantics-aware [`as_body_reads_var`]: in yq mode an inner `as $var` whose source may yield
+/// nothing keeps the enclosing `$var` (#8963), so only an inner same-name link whose source is
+/// guaranteed non-empty stops outer `$var` from being read (#8743).
+pub(crate) fn as_body_reads_var_for<S: EvalSemantics>(body: &Expr, var: &str) -> AsBodyReads {
+    as_body_reads_var_with(body, var, S::TAG != EvalTag::Yq)
+}
+
+fn as_body_reads_var_with(body: &Expr, var: &str, shadow_stops: bool) -> AsBodyReads {
     #[cfg(feature = "std")]
-    if let Some(reads) = as_chain_reads::lookup(body, var) {
+    if let Some(reads) = as_chain_reads::lookup(body, var, shadow_stops) {
         return AsBodyReads {
             reads,
             #[cfg(feature = "std")]
             _kept: None,
         };
     }
-    let reads = chain_reads_var(body, var);
+    let reads = chain_reads_var(body, var, shadow_stops);
     AsBodyReads {
         reads,
         #[cfg(feature = "std")]
         _kept: (!reads && matches!(body, Expr::As { .. }))
-            .then(|| as_chain_reads::keep(chain_link_reads(body))),
+            .then(|| as_chain_reads::keep(chain_link_reads(body, shadow_stops), shadow_stops)),
     }
 }
 
+/// Whether `expr` is statically guaranteed to yield at least one value as a yq `as` source (even
+/// after an empty context such as `select(false)`), so an inner `expr as $v` unconditionally
+/// shadows any enclosing `$v` (#8963, #8743).
+pub(crate) fn yq_as_source_guaranteed_nonempty(mut expr: &Expr) -> bool {
+    while let Expr::Paren(inner) = expr {
+        expr = inner;
+    }
+    matches!(expr, Expr::Literal(_))
+}
+
 /// [`as_body_reads_var`]'s answer, walked: along the chain of links `body` starts, until one names
-/// `var` in its source (read) or binds it again (not read), then in the last body.
-fn chain_reads_var(body: &Expr, var: &str) -> bool {
+/// `var` in its source (read) or binds it again unconditionally (not read), then in the last body.
+fn chain_reads_var(body: &Expr, var: &str, shadow_stops: bool) -> bool {
     let mut at = body;
-    while let Expr::As {
-        expr,
-        var: link,
-        body,
-    } = at
-    {
-        if super::deferred_bind::mentions_var(expr, var) {
-            return true;
+    loop {
+        match at {
+            Expr::As {
+                expr,
+                var: link,
+                body,
+            } => {
+                if super::deferred_bind::mentions_var(expr, var) {
+                    return true;
+                }
+                if link == var && (shadow_stops || yq_as_source_guaranteed_nonempty(expr)) {
+                    return false;
+                }
+                at = body;
+            }
+            Expr::YqAsWithOuter(b) => {
+                if super::deferred_bind::mentions_var(&b.expr, var)
+                    || super::deferred_bind::mentions_var(&b.outer, var)
+                {
+                    return true;
+                }
+                if b.var == var {
+                    return false;
+                }
+                at = &b.body;
+            }
+            _ => break,
         }
-        if link == var {
-            return false;
-        }
-        at = body;
     }
     super::deferred_bind::mentions_var(at, var)
 }
 
 /// For each link of the chain `body` starts, its body, its variable and whether that body reads
 /// it, from one walk up the chain from its last body: the variables free in a link's body are
-/// those its source names, and those free in the next link's body but its variable.
+/// those its source names, and those free in the next link's body (minus its variable when
+/// `shadow_stops` or its source is guaranteed non-empty).
 #[cfg(feature = "std")]
-fn chain_link_reads(body: &Expr) -> Vec<(&Expr, &str, bool)> {
+fn chain_link_reads(body: &Expr, shadow_stops: bool) -> Vec<(&Expr, &str, bool)> {
     let mut links = Vec::new();
     let mut at = body;
     while let Expr::As { expr, var, body } = at {
@@ -105277,7 +105541,9 @@ fn chain_link_reads(body: &Expr) -> Vec<(&Expr, &str, bool)> {
     let mut answers = vec_with_capacity(links.len());
     for &(source, link_var, link_body) in links.iter().rev() {
         answers.push((link_body, link_var, free.contains(link_var)));
-        free.remove(link_var);
+        if shadow_stops || yq_as_source_guaranteed_nonempty(source) {
+            free.remove(link_var);
+        }
         collect_var_names(source, &mut free);
     }
     answers
@@ -105316,20 +105582,24 @@ mod as_chain_reads {
     use std::collections::HashMap;
 
     thread_local! {
-        static READS: RefCell<HashMap<usize, (usize, bool)>> = RefCell::new(HashMap::new());
+        static READS: RefCell<HashMap<usize, (usize, bool, bool)>> = RefCell::new(HashMap::new());
     }
 
     /// The answer kept for the link whose body is `body` and whose variable is `var`, if one is.
-    pub(super) fn lookup(body: &Expr, var: &str) -> Option<bool> {
+    pub(super) fn lookup(body: &Expr, var: &str, shadow_stops: bool) -> Option<bool> {
         READS.with(|reads| match reads.borrow().get(&key(body)) {
-            Some(&(name, read)) if name == var.as_ptr() as usize => Some(read),
+            Some(&(name, read, cached_shadow))
+                if name == var.as_ptr() as usize && cached_shadow == shadow_stops =>
+            {
+                Some(read)
+            }
             _ => None,
         })
     }
 
     /// Keeps `answers` until the returned guard drops. A body already answered (the same chain
     /// re-entered through a recursive `def`) keeps its answer and its owner.
-    pub(super) fn keep(answers: Vec<(&Expr, &str, bool)>) -> Kept {
+    pub(super) fn keep(answers: Vec<(&Expr, &str, bool)>, shadow_stops: bool) -> Kept {
         READS.with(|reads| {
             let mut reads = reads.borrow_mut();
             let keys = answers
@@ -105338,7 +105608,7 @@ mod as_chain_reads {
                     let key = key(body);
                     match reads.entry(key) {
                         std::collections::hash_map::Entry::Vacant(slot) => {
-                            slot.insert((var.as_ptr() as usize, read));
+                            slot.insert((var.as_ptr() as usize, read, shadow_stops));
                             Some(key)
                         }
                         std::collections::hash_map::Entry::Occupied(_) => None,
@@ -105533,6 +105803,76 @@ fn identity_bind_position<S: EvalSemantics>(
 /// reads the one bound storage. `Untracked` certifies nothing in `path()`
 /// but jq's own storage-identity rule, which a literal could never meet, so
 /// no path answer moves: a constructed value is no node of `.`.
+/// Whether [`substitute_var_core`] stamps an enclosing `$var` replacement onto shadowing yq `as`
+/// nodes whose source may yield nothing (#8963). Always `Off` in jq mode.
+#[derive(Clone, Copy)]
+enum YqOuterFallback {
+    Off,
+    On(Option<YqOuterDoc>),
+}
+
+#[inline]
+fn yq_fallback_for<S: EvalSemantics>(outer_doc: Option<YqOuterDoc>) -> YqOuterFallback {
+    if S::TAG == EvalTag::Yq {
+        YqOuterFallback::On(outer_doc)
+    } else {
+        YqOuterFallback::Off
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VarReplacement<'a> {
+    Value(&'a OwnedValue, Option<&'a LazyMarker<'a>>),
+    Expr(&'a Expr),
+}
+
+impl VarReplacement<'_> {
+    fn into_expr(self) -> Expr {
+        match self {
+            VarReplacement::Value(_, Some(marker)) => marker.expr(),
+            VarReplacement::Value(value, None) => owned_to_expr(value),
+            VarReplacement::Expr(expr) => expr.clone(),
+        }
+    }
+}
+
+/// Substitute `$var_name` in `expr` with a pre-built replacement `Expr` in yq mode, stamping any
+/// nested shadowing `as $var_name` whose source may yield nothing (#8963).
+pub fn substitute_var_expr_yq(expr: &Expr, var_name: &str, replacement: &Expr) -> Expr {
+    substitute_var_expr_with_doc(expr, var_name, replacement, None)
+}
+
+/// [`substitute_var_expr_yq`] also propagating an optional `--eval-all` owner document identity
+/// for single-document live `del($var)` slots (#8454, #8963).
+pub(crate) fn substitute_var_expr_with_doc(
+    expr: &Expr,
+    var_name: &str,
+    replacement: &Expr,
+    outer_doc: Option<YqOuterDoc>,
+) -> Expr {
+    substitute_var_core(
+        expr,
+        var_name,
+        VarReplacement::Expr(replacement),
+        false,
+        YqOuterFallback::On(outer_doc),
+    )
+}
+
+fn substitute_var_for<S: EvalSemantics>(
+    expr: &Expr,
+    var_name: &str,
+    replacement: &OwnedValue,
+) -> Expr {
+    substitute_var_core(
+        expr,
+        var_name,
+        VarReplacement::Value(replacement, None),
+        false,
+        yq_fallback_for::<S>(None),
+    )
+}
+
 #[allow(clippy::too_many_arguments)] // STYLE-0004: the bind's source, body, value and witnesses, plus the grammar width and the identity mode
 fn substitute_bound_var_at(
     bind_expr: &Expr,
@@ -105548,6 +105888,7 @@ fn substitute_bound_var_at(
     keep_container_identity: bool,
     yq_origin: Option<YqVarOrigin>,
     yq_bind_slot: Option<YqBindSlot>,
+    yq_fallback: YqOuterFallback,
 ) -> Expr {
     let origin = if wide && matches!(origin, Some(Origin::Unproven)) {
         // #4118: the caller found the bound value may be the register by pointer and could
@@ -105573,12 +105914,39 @@ fn substitute_bound_var_at(
     {
         Origin::Untracked
     } else {
-        return substitute_var(body, var_name, bound);
+        return substitute_var_core(
+            body,
+            var_name,
+            VarReplacement::Value(bound, None),
+            false,
+            yq_fallback,
+        );
     };
     let marker = LazyMarker::new(bound, origin, node)
         .with_yq_origin(yq_origin)
         .with_yq_bind_slot(yq_bind_slot);
-    substitute_var_impl(body, var_name, bound, Some(&marker))
+    substitute_var_core(
+        body,
+        var_name,
+        VarReplacement::Value(bound, Some(&marker)),
+        false,
+        yq_fallback,
+    )
+}
+
+fn substitute_var_impl_for<S: EvalSemantics>(
+    expr: &Expr,
+    var_name: &str,
+    replacement: &OwnedValue,
+    mark: Option<&LazyMarker<'_>>,
+) -> Expr {
+    substitute_var_core(
+        expr,
+        var_name,
+        VarReplacement::Value(replacement, mark),
+        false,
+        yq_fallback_for::<S>(None),
+    )
 }
 
 /// [`substitute_var_with`] that splices nothing: every caller but a fold's loop-variable
@@ -105606,6 +105974,22 @@ fn substitute_var_with(
     mark: Option<&LazyMarker<'_>>,
     splice: bool,
 ) -> Expr {
+    substitute_var_core(
+        expr,
+        var_name,
+        VarReplacement::Value(replacement, mark),
+        splice,
+        YqOuterFallback::Off,
+    )
+}
+
+fn substitute_var_core(
+    expr: &Expr,
+    var_name: &str,
+    replacement: VarReplacement<'_>,
+    splice: bool,
+    yq_fallback: YqOuterFallback,
+) -> Expr {
     match expr {
         // #1371: opaque, in both directions. A `Shared` holds an argument the
         // caller had already fully substituted before the call ran, so there
@@ -105615,10 +105999,7 @@ fn substitute_var_with(
         // would also re-walk every argument from every level below on each
         // binding, which is the O(depth^2) traversal this design removes.
         Expr::Shared(inner) => Expr::Shared(Rc::clone(inner)),
-        Expr::Var(name) if name == var_name => match mark {
-            Some(marker) => marker.expr(),
-            None => owned_to_expr(replacement),
-        },
+        Expr::Var(name) if name == var_name => replacement.into_expr(),
         // #2727: `Expr::Error` used to stop here with `msg.clone()`,
         // unconditionally opaque, so a bound variable referenced inside
         // `error(...)`'s message was never substituted (#2095's own review
@@ -105630,22 +106011,43 @@ fn substitute_var_with(
             b,
             var_name,
             replacement,
-            mark,
             splice,
+            yq_fallback,
         )),
         // Phase 8 expressions
-        // Don't substitute if this `as` binds the same variable (shadowing)
-        Expr::As { expr, var, body } if var == var_name => Expr::As {
-            expr: Box::new(substitute_var_with(
-                expr,
-                var_name,
-                replacement,
-                mark,
-                splice,
-            )),
-            var: var.clone(),
-            body: body.clone(), // Don't substitute in body - shadowed
-        },
+        // Don't substitute into `body` if this `as` binds the same variable (shadowing); in yq
+        // mode stamp `outer` onto the node when its source may yield nothing so an empty source
+        // falls back lexically to the enclosing binding (#8963).
+        Expr::As { expr, var, body } if var == var_name => {
+            let new_expr = substitute_var_core(expr, var_name, replacement, splice, yq_fallback);
+            if let YqOuterFallback::On(outer_doc) = yq_fallback {
+                if !yq_as_source_guaranteed_nonempty(&new_expr)
+                    && super::deferred_bind::mentions_var(body, var)
+                {
+                    return Expr::YqAsWithOuter(Box::new(YqAsWithOuter {
+                        expr: new_expr,
+                        var: var.clone(),
+                        body: (**body).clone(),
+                        outer: replacement.into_expr(),
+                        outer_doc,
+                    }));
+                }
+            }
+            Expr::As {
+                expr: Box::new(new_expr),
+                var: var.clone(),
+                body: body.clone(),
+            }
+        }
+        Expr::YqAsWithOuter(b) if b.var == var_name => {
+            Expr::YqAsWithOuter(Box::new(YqAsWithOuter {
+                expr: substitute_var_core(&b.expr, var_name, replacement, splice, yq_fallback),
+                var: b.var.clone(),
+                body: b.body.clone(),
+                outer: substitute_var_core(&b.outer, var_name, replacement, splice, yq_fallback),
+                outer_doc: b.outer_doc,
+            }))
+        }
         // Shadowed if *any* alternative pattern binds var_name (#1201,
         // #1365; mirrors `Expr::AsPattern`'s own `pattern_binds_var`
         // shadow check just above, since a bare `$var` binding is just
@@ -105657,12 +106059,12 @@ fn substitute_var_with(
             init,
             update,
         } if patterns.iter().any(|p| pattern_binds_var(p, var_name)) => Expr::Reduce {
-            input: Box::new(substitute_var_with(
+            input: Box::new(substitute_var_core(
                 input,
                 var_name,
                 replacement,
-                mark,
                 splice,
+                yq_fallback,
             )),
             // #2873 review: the pattern's *own* binding shadows `var_name`
             // for `update`, which stays unsubstituted below -- but a
@@ -105677,16 +106079,16 @@ fn substitute_var_with(
                 .iter()
                 .map(|p| {
                     map_pattern_subexprs(p, &mut |e| {
-                        substitute_var_with(e, var_name, replacement, mark, splice)
+                        substitute_var_core(e, var_name, replacement, splice, yq_fallback)
                     })
                 })
                 .collect(),
-            init: Box::new(substitute_var_with(
+            init: Box::new(substitute_var_core(
                 init,
                 var_name,
                 replacement,
-                mark,
                 splice,
+                yq_fallback,
             )),
             update: update.clone(), // shadowed
         },
@@ -105697,12 +106099,12 @@ fn substitute_var_with(
             update,
             extract,
         } if patterns.iter().any(|p| pattern_binds_var(p, var_name)) => Expr::Foreach {
-            input: Box::new(substitute_var_with(
+            input: Box::new(substitute_var_core(
                 input,
                 var_name,
                 replacement,
-                mark,
                 splice,
+                yq_fallback,
             )),
             // #2873 review: see the identical `Expr::Reduce` arm's comment
             // just above.
@@ -105710,16 +106112,16 @@ fn substitute_var_with(
                 .iter()
                 .map(|p| {
                     map_pattern_subexprs(p, &mut |e| {
-                        substitute_var_with(e, var_name, replacement, mark, splice)
+                        substitute_var_core(e, var_name, replacement, splice, yq_fallback)
                     })
                 })
                 .collect(),
-            init: Box::new(substitute_var_with(
+            init: Box::new(substitute_var_core(
                 init,
                 var_name,
                 replacement,
-                mark,
                 splice,
+                yq_fallback,
             )),
             update: update.clone(),
             extract: extract.clone(),
@@ -105733,19 +106135,19 @@ fn substitute_var_with(
             patterns,
             body,
         } if patterns.iter().any(|p| pattern_binds_var(p, var_name)) => Expr::AsPattern {
-            expr: Box::new(substitute_var_with(
+            expr: Box::new(substitute_var_core(
                 expr,
                 var_name,
                 replacement,
-                mark,
                 splice,
+                yq_fallback,
             )),
             // #2873 review: see `Expr::Reduce`'s identical comment above.
             patterns: patterns
                 .iter()
                 .map(|p| {
                     map_pattern_subexprs(p, &mut |e| {
-                        substitute_var_with(e, var_name, replacement, mark, splice)
+                        substitute_var_core(e, var_name, replacement, splice, yq_fallback)
                     })
                 })
                 .collect(),
@@ -105793,20 +106195,20 @@ fn substitute_var_with(
                 body: if shadowed {
                     body.clone()
                 } else {
-                    Box::new(substitute_var_with(
+                    Box::new(substitute_var_core(
                         body,
                         var_name,
                         replacement,
-                        mark,
                         splice,
+                        yq_fallback,
                     ))
                 },
-                then: Box::new(substitute_var_with(
+                then: Box::new(substitute_var_core(
                     then,
                     var_name,
                     replacement,
-                    mark,
                     splice,
+                    yq_fallback,
                 )),
                 // Rebuilt above (`body`/`then` may have changed), so any
                 // cache computed against the old node is stale (#2094).
@@ -105829,7 +106231,9 @@ fn substitute_var_with(
                 && stages.len() == 2
                 && matches!(&stages[0], Expr::Var(name) if name == var_name) =>
         {
-            if let (Expr::Field(field), OwnedValue::Object(object)) = (&stages[1], replacement) {
+            if let (Expr::Field(field), VarReplacement::Value(OwnedValue::Object(object), mark)) =
+                (&stages[1], replacement)
+            {
                 if !object.has_shadows() {
                     if let Some(value) = object.get(field.as_str()) {
                         if mark.is_none()
@@ -105843,7 +106247,7 @@ fn substitute_var_with(
             Expr::Pipe(
                 stages
                     .iter()
-                    .map(|sub| substitute_var_with(sub, var_name, replacement, mark, splice))
+                    .map(|sub| substitute_var_core(sub, var_name, replacement, splice, yq_fallback))
                     .collect(),
             )
         }
@@ -105853,7 +106257,7 @@ fn substitute_var_with(
         Expr::Pipe(stages) => {
             let mut rebuilt: PipeStages = stages
                 .iter()
-                .map(|sub| substitute_var_with(sub, var_name, replacement, mark, splice))
+                .map(|sub| substitute_var_core(sub, var_name, replacement, splice, yq_fallback))
                 .collect();
             if (3..=crate::jq::expr::MAX_KEPT_TAIL_STAGES).contains(&stages.len()) {
                 // #5436: a pipe that reads a variable somewhere keeps the tails
@@ -105887,7 +106291,7 @@ fn substitute_var_with(
         // recurses into `body` unconditionally and leaves `name` (a plain
         // `String`, not an `Expr`) untouched, which is exactly right here.
         _ => map_subexprs(expr, &mut |sub| {
-            substitute_var_with(sub, var_name, replacement, mark, splice)
+            substitute_var_core(sub, var_name, replacement, splice, yq_fallback)
         }),
     }
 }
@@ -105907,12 +106311,12 @@ fn pattern_binds_var(pattern: &Pattern, var_name: &str) -> bool {
 fn substitute_var_in_builtin(
     builtin: &Builtin,
     var_name: &str,
-    replacement: &OwnedValue,
-    mark: Option<&LazyMarker<'_>>,
+    replacement: VarReplacement<'_>,
     splice: bool,
+    yq_fallback: YqOuterFallback,
 ) -> Builtin {
     map_builtin_subexprs(builtin, &mut |e| {
-        substitute_var_with(e, var_name, replacement, mark, splice)
+        substitute_var_core(e, var_name, replacement, splice, yq_fallback)
     })
 }
 
@@ -106052,6 +106456,7 @@ fn eval_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     var: &str,
     body: &Expr,
+    outer: Option<&Expr>,
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
@@ -106113,15 +106518,21 @@ fn eval_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // competing signal" ordering #1832 already established elsewhere.
     let mut all_results: Vec<OwnedValue> = Vec::new();
 
-    // yq's `as` runs its body once, with the variable unbound, when the source
-    // has no output (#4139); see `yq_runs_as_body_without_source`.
+    // yq's `as` runs its body once, keeping any enclosing `$var` fallback (#8963) or leaving the
+    // variable unbound (#4139), when the source has no output; see `yq_runs_as_body_without_source`.
     if S::TAG == EvalTag::Yq && bound_values.is_empty() && bound_control.is_none() {
         drop(alias_scope);
-        return eval_single::<W, S>(body, value, optional);
+        return match outer {
+            Some(outer_expr) => {
+                let resolved = substitute_var_expr_yq(body, var, outer_expr);
+                eval_single::<W, S>(&resolved, value, optional)
+            }
+            None => eval_single::<W, S>(body, value, optional),
+        };
     }
 
-    // #7471: a body that does not read `$var` is evaluated as it is.
-    let reads_var = as_body_reads_var(body, var);
+    // #7471, #8963: a body that does not read `$var` is evaluated as it is.
+    let reads_var = as_body_reads_var_for::<S>(body, var);
     for (i, mut bound_val) in bound_values.into_iter().enumerate() {
         let _body_alias = alias_scope.enter_body();
         let origin = bound_origins.get(i).cloned().flatten();
@@ -106683,6 +107094,7 @@ fn try_reduce_step_alternatives<S: EvalSemantics>(
                         all_var_names,
                         mark_loop_vars,
                         S::TAG == EvalTag::Jq,
+                        S::TAG == EvalTag::Yq,
                     );
                     &rebuilt
                 };
@@ -113014,6 +113426,7 @@ fn try_foreach_step_alternatives<S: EvalSemantics>(
                         all_var_names,
                         mark_loop_vars,
                         S::TAG == EvalTag::Jq,
+                        S::TAG == EvalTag::Yq,
                     );
                     &update_rebuilt
                 };
@@ -113031,6 +113444,7 @@ fn try_foreach_step_alternatives<S: EvalSemantics>(
                             all_var_names,
                             mark_loop_vars,
                             false,
+                            S::TAG == EvalTag::Yq,
                         );
                         Some(&extract_rebuilt)
                     }
@@ -113149,6 +113563,7 @@ fn try_foreach_step_alternatives<S: EvalSemantics>(
                                             all_var_names,
                                             mark_loop_vars,
                                             false,
+                                            S::TAG == EvalTag::Yq,
                                         );
                                         (&witnessed, Reentry::REBUILT, false)
                                     }
@@ -113606,6 +114021,7 @@ pub(crate) fn substitute_fold_step(
     all_var_names: &[String],
     marked: LoopVarSplice,
     splice: bool,
+    yq_fallback: bool,
 ) -> Expr {
     #[cfg(test)]
     FOLD_STEP_REBUILDS.with(|count| count.set(count.get() + 1));
@@ -113616,16 +114032,31 @@ pub(crate) fn substitute_fold_step(
             .filter(|name| !bindings.iter().any(|(n, _)| n == *name))
             .map(|name| (name.as_str(), &null_value)),
     );
+    let fallback = if yq_fallback {
+        YqOuterFallback::On(None)
+    } else {
+        YqOuterFallback::Off
+    };
     if marked == LoopVarSplice::Literal {
         if !splice {
-            return substitute_vars(expr, vars);
+            return if yq_fallback {
+                substitute_vars_yq(expr, vars)
+            } else {
+                substitute_vars(expr, vars)
+            };
         }
         // #5499: a field the loop variable's object holds is spliced alone (see
         // `substitute_var_with`).
         let mut result: Option<Expr> = None;
         for (name, value) in vars {
             let current = result.as_ref().unwrap_or(expr);
-            result = Some(substitute_var_with(current, name, value, None, true));
+            result = Some(substitute_var_core(
+                current,
+                name,
+                VarReplacement::Value(value, None),
+                true,
+                fallback,
+            ));
         }
         return result.unwrap_or_else(|| expr.clone());
     }
@@ -113646,9 +114077,21 @@ pub(crate) fn substitute_fold_step(
                 } else {
                     marker
                 };
-                substitute_var_with(current, name, value, Some(&marker), fields_alone)
+                substitute_var_core(
+                    current,
+                    name,
+                    VarReplacement::Value(value, Some(&marker)),
+                    fields_alone,
+                    fallback,
+                )
             } else {
-                substitute_var(current, name, value)
+                substitute_var_core(
+                    current,
+                    name,
+                    VarReplacement::Value(value, None),
+                    false,
+                    fallback,
+                )
             },
         );
     }
@@ -113917,6 +114360,7 @@ fn fold_operand_can_use_env(expr: &Expr) -> bool {
                     | Expr::NamespacedCall { .. }
                     | Expr::Shared(_)
                     | Expr::As { .. }
+                    | Expr::YqAsWithOuter(_)
                     | Expr::AsPattern { .. }
                     | Expr::Builtin(Builtin::Path(_) | Builtin::Del(_) | Builtin::Pick(_))
             )
@@ -115361,6 +115805,7 @@ fn bind_yq_update<'e>(
             all_var_names,
             LoopVarSplice::Literal,
             false,
+            true,
         ))
     }
 }
@@ -126432,6 +126877,7 @@ fn yq_del_subexpr_preserves_parent(expr: &Expr) -> bool {
             yq_del_subexpr_preserves_parent(target)
         }
         Expr::As { body, .. } => yq_del_subexpr_preserves_parent(body),
+        Expr::YqAsWithOuter(b) => yq_del_subexpr_preserves_parent(&b.body),
         _ => super::eval_generic::yq_stage_keeps_parent(expr).is_some(),
     }
 }
@@ -126568,6 +127014,11 @@ fn yq_del_subexpr_admitted_in(expr: &Expr, parent_intact: bool) -> bool {
         Expr::As {
             expr: rhs, body, ..
         } => yq_del_subexpr_admitted_in(rhs, true) && yq_del_subexpr_admitted_in(body, true),
+        Expr::YqAsWithOuter(b) => {
+            yq_del_subexpr_admitted_in(&b.expr, true)
+                && yq_del_subexpr_admitted_in(&b.body, true)
+                && yq_del_subexpr_admitted_in(&b.outer, true)
+        }
         _ => false,
     }
 }
@@ -126584,6 +127035,7 @@ fn yq_del_arg_needs_walker(expr: &Expr) -> bool {
         | Expr::SliceExpr { .. }
         | Expr::Iterate
         | Expr::As { .. }
+        | Expr::YqAsWithOuter(_)
         | Expr::Assign { .. }
         | Expr::Update { .. }
         | Expr::CompoundAssign { .. }
@@ -126853,6 +127305,14 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
             next_bound.push(var.as_str());
             yq_del_walk_admitted_in(body, &next_bound, in_subexpr)
         }
+        Expr::YqAsWithOuter(b) => {
+            if !yq_del_subexpr_admitted(&b.expr) || !yq_del_subexpr_admitted(&b.outer) {
+                return false;
+            }
+            let mut next_bound = bound_vars.to_vec();
+            next_bound.push(b.var.as_str());
+            yq_del_walk_admitted_in(&b.body, &next_bound, in_subexpr)
+        }
         _ => false,
     }
 }
@@ -127095,6 +127555,42 @@ fn yq_bind_slot_from_del_node(node: &YqDelNode) -> Option<YqBindSlot> {
 }
 
 #[inline(never)]
+fn yq_del_walk_empty_context_as(
+    rhs: &Expr,
+    var: &str,
+    body: &Expr,
+    outer: Option<&Expr>,
+    doc: &mut OwnedValue,
+    optional: bool,
+    mode: YqDelWalkMode,
+) -> Result<Vec<YqDelNode>, EvalEscape> {
+    let rhs_mode = YqDelWalkMode::Subexpr {
+        absent_field_is_null: false,
+    };
+    let bound_nodes = match yq_del_walk_empty_context(rhs, doc, false, rhs_mode) {
+        Ok(ns) => ns,
+        Err(EvalEscape::Error(e)) if suppresses(&e, optional) => return Ok(Vec::new()),
+        Err(other) => return Err(other),
+    };
+    if bound_nodes.is_empty() {
+        let resolved: Cow<'_, Expr> = match outer {
+            Some(outer_expr) => Cow::Owned(substitute_var_expr_yq(body, var, outer_expr)),
+            None => Cow::Borrowed(body),
+        };
+        return yq_del_walk_empty_context(&resolved, doc, optional, mode);
+    }
+    let mut out = Vec::new();
+    for bn in bound_nodes {
+        let slot = yq_bind_slot_from_del_node(&bn);
+        let v = bn.value(doc).clone();
+        let bound =
+            substitute_bound_var_from_with_yq_slot::<YqSemantics>(rhs, body, var, &v, None, slot);
+        out.extend(yq_del_walk_empty_context(&bound, doc, optional, mode)?);
+    }
+    Ok(out)
+}
+
+#[inline(never)]
 fn yq_del_walk_empty_context(
     expr: &Expr,
     doc: &mut OwnedValue,
@@ -127122,27 +127618,18 @@ fn yq_del_walk_empty_context(
             var,
             body,
         } => {
-            let rhs_mode = YqDelWalkMode::Subexpr {
-                absent_field_is_null: false,
-            };
-            let bound_nodes = match yq_del_walk_empty_context(rhs, doc, false, rhs_mode) {
-                Ok(ns) => ns,
-                Err(EvalEscape::Error(e)) if suppresses(&e, optional) => return Ok(Vec::new()),
-                Err(other) => return Err(other),
-            };
-            if bound_nodes.is_empty() {
-                return yq_del_walk_empty_context(body, doc, optional, mode);
-            }
-            let mut out = Vec::new();
-            for bn in bound_nodes {
-                let slot = yq_bind_slot_from_del_node(&bn);
-                let v = bn.value(doc).clone();
-                let bound = substitute_bound_var_from_with_yq_slot::<YqSemantics>(
-                    rhs, body, var, &v, None, slot,
-                );
-                out.extend(yq_del_walk_empty_context(&bound, doc, optional, mode)?);
-            }
-            return Ok(out);
+            return yq_del_walk_empty_context_as(rhs, var, body, None, doc, optional, mode);
+        }
+        Expr::YqAsWithOuter(b) => {
+            return yq_del_walk_empty_context_as(
+                &b.expr,
+                &b.var,
+                &b.body,
+                Some(&b.outer),
+                doc,
+                optional,
+                mode,
+            );
         }
         Expr::Alternative(left, right) => {
             let left_nodes = yq_del_walk_empty_context(left, doc, optional, mode)?;
@@ -127864,6 +128351,7 @@ fn yq_del_subexpr_needs_walker(expr: &Expr) -> bool {
         | Expr::Object(_)
         | Expr::StringInterpolation(_)
         | Expr::As { .. }
+        | Expr::YqAsWithOuter(_)
         | Expr::Builtin(
             Builtin::Parent | Builtin::ParentN(_) | Builtin::Map(_) | Builtin::Filter(_),
         ) => true,
@@ -129357,68 +129845,17 @@ fn yq_del_walk_expr_inner(
             expr: rhs,
             var,
             body,
-        } => {
-            let mut out = Vec::new();
-            let rhs_mode = YqDelWalkMode::Subexpr {
-                absent_field_is_null: false,
-            };
-            for node in nodes {
-                let mut bound_nodes =
-                    match yq_del_walk_expr_inner(rhs, vec![node.clone()], doc, false, rhs_mode) {
-                        Ok(ns) => ns,
-                        Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
-                        Err(other) => return Err(other),
-                    };
-                // #5278: a source that bound nothing still runs its context-free stages against
-                // the empty context before the body runs unbound.
-                if bound_nodes.is_empty() {
-                    if let Some(reemitted) = yq_empty_context_reemit(rhs) {
-                        bound_nodes = match yq_del_walk_expr_inner(
-                            &reemitted,
-                            vec![node.clone()],
-                            doc,
-                            false,
-                            rhs_mode,
-                        ) {
-                            Ok(ns) => ns,
-                            Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
-                            Err(other) => return Err(other),
-                        };
-                    }
-                }
-                if bound_nodes.is_empty() {
-                    // #4139: yq runs the `as` body once with the variable unset when the source
-                    // produced no outputs.
-                    out.extend(yq_del_walk_expr_inner(
-                        body,
-                        vec![node.clone()],
-                        doc,
-                        optional,
-                        mode,
-                    )?);
-                } else {
-                    for bn in bound_nodes {
-                        let slot = yq_bind_slot_from_del_node(&bn);
-                        let v = bn.value(doc).clone();
-                        let bound = if slot.is_some() {
-                            substitute_bound_var_from_with_yq_slot::<YqSemantics>(
-                                rhs, body, var, &v, None, slot,
-                            )
-                        } else {
-                            substitute_var(body, var, &v)
-                        };
-                        out.extend(yq_del_walk_expr_inner(
-                            &bound,
-                            vec![node.clone()],
-                            doc,
-                            optional,
-                            mode,
-                        )?);
-                    }
-                }
-            }
-            Ok(out)
-        }
+        } => yq_del_walk_as(rhs, var, body, None, nodes, doc, optional, mode),
+        Expr::YqAsWithOuter(b) => yq_del_walk_as(
+            &b.expr,
+            &b.var,
+            &b.body,
+            Some(&b.outer),
+            nodes,
+            doc,
+            optional,
+            mode,
+        ),
         Expr::Compare { op, left, right } => yq_del_eval_binary_subexpr(
             (left, right),
             nodes,
@@ -129509,6 +129946,83 @@ fn yq_del_walk_expr_inner(
             Ok(Vec::new())
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)] // STYLE-0004: mirrors `yq_del_walk_expr_inner` plus binding args
+fn yq_del_walk_as(
+    rhs: &Expr,
+    var: &str,
+    body: &Expr,
+    outer: Option<&Expr>,
+    nodes: Vec<YqDelNode>,
+    doc: &mut OwnedValue,
+    optional: bool,
+    mode: YqDelWalkMode,
+) -> Result<Vec<YqDelNode>, EvalEscape> {
+    let mut out = Vec::new();
+    let rhs_mode = YqDelWalkMode::Subexpr {
+        absent_field_is_null: false,
+    };
+    for node in nodes {
+        let mut bound_nodes =
+            match yq_del_walk_expr_inner(rhs, vec![node.clone()], doc, false, rhs_mode) {
+                Ok(ns) => ns,
+                Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
+                Err(other) => return Err(other),
+            };
+        // #5278: a source that bound nothing still runs its context-free stages against the empty
+        // context before the body runs unbound (or with outer fallback, #8963).
+        if bound_nodes.is_empty() {
+            if let Some(reemitted) = yq_empty_context_reemit(rhs) {
+                bound_nodes = match yq_del_walk_expr_inner(
+                    &reemitted,
+                    vec![node.clone()],
+                    doc,
+                    false,
+                    rhs_mode,
+                ) {
+                    Ok(ns) => ns,
+                    Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
+                    Err(other) => return Err(other),
+                };
+            }
+        }
+        if bound_nodes.is_empty() {
+            // #4139, #8963: yq runs the `as` body once, keeping any lexically-stamped outer `$var`
+            // fallback or leaving `$var` unset when the source produced no outputs.
+            let resolved = match outer {
+                Some(outer_expr) => Cow::Owned(substitute_var_expr_yq(body, var, outer_expr)),
+                None => Cow::Borrowed(body),
+            };
+            out.extend(yq_del_walk_expr_inner(
+                &resolved,
+                vec![node.clone()],
+                doc,
+                optional,
+                mode,
+            )?);
+        } else {
+            for bn in bound_nodes {
+                let slot = yq_bind_slot_from_del_node(&bn);
+                let v = bn.value(doc).clone();
+                let bound = if slot.is_some() {
+                    substitute_bound_var_from_with_yq_slot::<YqSemantics>(
+                        rhs, body, var, &v, None, slot,
+                    )
+                } else {
+                    substitute_var_for::<YqSemantics>(body, var, &v)
+                };
+                out.extend(yq_del_walk_expr_inner(
+                    &bound,
+                    vec![node.clone()],
+                    doc,
+                    optional,
+                    mode,
+                )?);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Evaluates a yq-mode `del(path_expr)` by walking each stage in sequence over `&mut result`
@@ -141745,9 +142259,10 @@ pub(crate) fn substitute_destructured_bindings<S: EvalSemantics>(
                     true,
                     None,
                     None,
+                    yq_fallback_for::<S>(None),
                 )
             }
-            None => substitute_var(source, name, value),
+            None => substitute_var_for::<S>(source, name, value),
             Some((node, document)) => {
                 let origin = BindOrigin::Node {
                     node: *node,
@@ -141768,6 +142283,7 @@ pub(crate) fn substitute_destructured_bindings<S: EvalSemantics>(
                     S::EQUALITY_SHORT_CIRCUITS_ON_IDENTITY,
                     yq_origin,
                     None,
+                    yq_fallback_for::<S>(None),
                 )
             }
         });
@@ -141776,7 +142292,7 @@ pub(crate) fn substitute_destructured_bindings<S: EvalSemantics>(
     for name in all_var_names {
         if !bindings.iter().any(|(n, _, _)| n == name) {
             let source = current.as_ref().unwrap_or(body);
-            current = Some(substitute_var(source, name, &null_value));
+            current = Some(substitute_var_for::<S>(source, name, &null_value));
         }
     }
     current.unwrap_or_else(|| body.clone())
@@ -144246,7 +144762,7 @@ pub(crate) fn bind_def_call_body(
         let shared = share_def_call_args(args);
         let wrappers = def.params.iter().filter(|p| p.is_dollar()).count() as u32;
         let installed = install_def_calls(&def.body, def, frames + 1 + wrappers, true);
-        bind_dollar_params(installed, &def.params, &shared)
+        bind_dollar_params(installed, &def.body, &def.params, &shared)
     } else {
         let body = bind_def_call_params(&def.body, &def.params, args);
         // `true`: this is `def`'s own body, the scope that repeats once per
@@ -144373,13 +144889,39 @@ fn binds_by_as_only(def: &FuncDefData, args: &[Expr]) -> bool {
 /// earlier literal one of the same name is shadowed and simply dropped.
 fn bind_def_call_params(body: &Expr, params: &[Param], args: &[Expr]) -> Expr {
     let shared = share_def_call_args(args);
-    bind_dollar_params(substitute_params(body, params, &shared), params, &shared)
+    let substituted = substitute_params(body, params, &shared);
+    bind_dollar_params(substituted, body, params, &shared)
+}
+
+/// Whether `body` contains a potentially-empty inner `as $name` binding whose body still mentions
+/// `$name` (#8963): in yq mode such an inner `as` must keep the enclosing `$name` parameter when
+/// its source yields nothing, so the static-dollar substitution fast path (#3260) declines and
+/// leaves the parameter as an `Expr::As` wrapper.
+fn body_may_empty_shadow(body: &Expr, name: &str) -> bool {
+    use crate::jq::walk::{search_subexpr, Visit};
+    search_subexpr(body, &mut |e| match e {
+        Expr::Shared(_) => Visit::Skip,
+        Expr::As {
+            expr,
+            var,
+            body: inner_body,
+        } if var == name
+            && !yq_as_source_guaranteed_nonempty(expr)
+            && super::deferred_bind::mentions_var(inner_body, var) =>
+        {
+            Visit::Found
+        }
+        _ => Visit::Descend,
+    })
 }
 
 /// Whether `$`-style parameter `params[i]` is bound statically rather than by
-/// an `as` (#3260): its argument is a literal. See [`bind_def_call_params`].
-fn is_static_dollar(params: &[Param], shared: &[Rc<SharedArg>], i: usize) -> bool {
-    params[i].is_dollar() && matches!(shared[i].expr(), Expr::Literal(_))
+/// an `as` (#3260): its argument is a literal and `body` does not shadow it with
+/// a potentially-empty inner `as` (#8963). See [`bind_def_call_params`].
+fn is_static_dollar(body: &Expr, params: &[Param], shared: &[Rc<SharedArg>], i: usize) -> bool {
+    params[i].is_dollar()
+        && matches!(shared[i].expr(), Expr::Literal(_))
+        && !body_may_empty_shadow(body, params[i].name())
 }
 
 /// What a statically bound `$` parameter's `$name` is replaced with (#3260): the literal its
@@ -144444,7 +144986,7 @@ fn substitute_params(body: &Expr, params: &[Param], shared: &[Rc<SharedArg>]) ->
                 scope: BARE_NAMESPACE_ONLY,
             });
         }
-        if is_static_dollar(params, shared, i) && is_last_dollar(params, i) {
+        if is_static_dollar(body, params, shared, i) && is_last_dollar(params, i) {
             subs.push(ParamSubst {
                 name: param.name(),
                 arg: static_dollar_arg(arg),
@@ -144467,13 +145009,20 @@ fn shadowed_by_later_param(params: &[Param], i: usize, param: &Param) -> bool {
 /// Wrap `body` in one `Shared(arg) as $name | ...` per `$`-style parameter,
 /// the first parameter outermost -- jq's own desugaring (#3149). See
 /// [`bind_def_call_params`].
-fn bind_dollar_params(body: Expr, params: &[Param], shared: &[Rc<SharedArg>]) -> Expr {
+fn bind_dollar_params(
+    body: Expr,
+    orig_body: &Expr,
+    params: &[Param],
+    shared: &[Rc<SharedArg>],
+) -> Expr {
     params
         .iter()
         .zip(shared)
         .enumerate()
         .rev()
-        .filter(|(i, (param, _))| param.is_dollar() && !is_static_dollar(params, shared, *i))
+        .filter(|(i, (param, _))| {
+            param.is_dollar() && !is_static_dollar(orig_body, params, shared, *i)
+        })
         .map(|(_, pair)| pair)
         .fold(body, |body, (param, arg)| Expr::As {
             expr: Box::new(Expr::Shared(Rc::clone(arg))),
@@ -144512,7 +145061,7 @@ fn sequential_substitution(body: &Expr, params: &[Param], shared: &[Rc<SharedArg
                 &Expr::Shared(Rc::clone(arg)),
             ));
         }
-        if is_static_dollar(params, shared, i) && is_last_dollar(params, i) {
+        if is_static_dollar(body, params, shared, i) && is_last_dollar(params, i) {
             result = Some(substitute_func_param_impl(
                 result.as_ref().unwrap_or(body),
                 param.name(),
@@ -145744,6 +146293,17 @@ fn substitute_func_params_impl(expr: &Expr, subs: &[ParamSubst<'_>], scope: Scop
                 scope.without_dollar_where(subs, |name| var == name),
             )),
         },
+        Expr::YqAsWithOuter(b) => Expr::YqAsWithOuter(Box::new(YqAsWithOuter {
+            expr: substitute_func_params_impl(&b.expr, subs, scope),
+            var: b.var.clone(),
+            body: substitute_func_params_impl(
+                &b.body,
+                subs,
+                scope.without_dollar_where(subs, |name| b.var == name),
+            ),
+            outer: substitute_func_params_impl(&b.outer, subs, scope),
+            outer_doc: b.outer_doc,
+        })),
         Expr::Reduce {
             input,
             patterns,
@@ -149409,8 +149969,8 @@ mod tests {
         #[cfg(feature = "std")]
         assert_eq!(
             (
-                as_chain_reads::lookup(b_body, b_var),
-                as_chain_reads::lookup(a_body, a_var)
+                as_chain_reads::lookup(b_body, b_var, true),
+                as_chain_reads::lookup(a_body, a_var, true)
             ),
             (Some(false), Some(true)),
             "kept: `$b` is not read, the inner `$a` is"
@@ -149420,18 +149980,32 @@ mod tests {
         assert!(!as_body_reads_var(b_body, b_var).reads);
         assert!(as_body_reads_var(a_body, a_var).reads);
         #[cfg(feature = "std")]
-        assert_eq!(as_chain_reads::lookup(b_body, "b"), None);
+        assert_eq!(as_chain_reads::lookup(b_body, "b", true), None);
         assert!(!as_body_reads_var(b_body, "b").reads);
         drop(reads);
         #[cfg(feature = "std")]
         assert_eq!(
             (
-                as_chain_reads::lookup(b_body, b_var),
-                as_chain_reads::lookup(a_body, a_var)
+                as_chain_reads::lookup(b_body, b_var, true),
+                as_chain_reads::lookup(a_body, a_var, true)
             ),
             (None, None),
             "dropped with the answer"
         );
+        // #8963, #8743: in yq mode a literal inner `1 as $a` unconditionally shadows outer `$a`,
+        // while a potentially empty source (`.nope as $a`) may fall through to outer `$a`.
+        assert!(!as_body_reads_var_for::<YqSemantics>(&body, "a").reads);
+        let maybe_empty_body = bind(
+            one(),
+            "b",
+            bind(
+                Expr::Field("nope".to_string()),
+                "a",
+                Expr::Array(Box::new(Expr::Comma(vec![var("a"), var("c")]))),
+            ),
+        );
+        assert!(as_body_reads_var_for::<YqSemantics>(&maybe_empty_body, "a").reads);
+        assert!(!as_body_reads_var(&maybe_empty_body, "a").reads);
         // A source that names the variable reads it, and a free variable of the last body
         // that no link binds (`$c`) is read wherever it is asked.
         let reading_source = bind(var("a"), "b", bind(one(), "x", one()));
@@ -149440,6 +150014,86 @@ mod tests {
         // One bind, not a chain: the body is searched as it is.
         assert!(as_body_reads_var(&var("a"), "a").reads);
         assert!(!as_body_reads_var(&one(), "a").reads);
+    }
+
+    /// #8963: lexical `Expr::YqAsWithOuter` stamping works without `std` (`--no-default-features`),
+    /// preserving outer `$v` across empty inner `as $v`, nested empty `as $v`, `ireduce`,
+    /// `foreach`, `def` closures, `$v` params, and destructuring.
+    #[test]
+    fn yq_absent_as_preserves_outer_no_std_8963() {
+        let json = br#"{"q":7,"c":2,"arr":[10,20]}"#;
+        let index = crate::json::JsonIndex::build(json);
+        let run = |filter: &str, expected: &str| {
+            let mut expr =
+                parse_with_mode_and_extensions(filter, ParserMode::Yq, true).expect("parse");
+            crate::jq::resolve::resolve_func_calls_yq(&mut expr).expect("resolve");
+            let res = eval_full::<Vec<u64>, YqSemantics>(&expr, index.root(json));
+            let (vals, ctrl) = stream_outputs::<_, YqSemantics>(res);
+            assert!(ctrl.is_none(), "{filter}: unexpected control {ctrl:?}");
+            let got: Vec<String> = vals.iter().map(OwnedValue::to_json).collect();
+            assert_eq!(got, vec![expected.to_string()], "{filter}");
+        };
+        // Unconditional `no_std` coverage: `select(false)` yields 0 outputs without depending on
+        // `yq_read_only_context`'s `thread_local!`, proving `Expr::YqAsWithOuter` works under
+        // `--no-default-features`.
+        for (filter, expected) in [
+            (".q as $v | select(false) as $v | $v", "7"),
+            (
+                ".q as $v | select(false) as $v | select(false) as $v | $v",
+                "7",
+            ),
+            (
+                ".q as $v | select(false) as $v | .c = $v",
+                r#"{"q":7,"c":7,"arr":[10,20]}"#,
+            ),
+            (
+                ".arr[] as $v ireduce (0; select(false) as $v | . + $v)",
+                "30",
+            ),
+            (".q as $v | def f: select(false) as $v | $v; f", "7"),
+            (
+                ".q as $v | def h(x): 99 as $v | x; h(select(false) as $v | $v)",
+                "7",
+            ),
+            ("def f($v): select(false) as $v | $v; f(7)", "7"),
+            (
+                "[foreach .arr[] as $v (0; . + (select(false) as $v | $v))]",
+                "[10,30]",
+            ),
+            (
+                "[10, 20] as [$v, $w] | select(false) as $v | [$v, $w]",
+                "[10,20]",
+            ),
+            (". as {$q} | select(false) as $q | $q", "7"),
+        ] {
+            run(filter, expected);
+        }
+        // `yq_read_only_context` uses a `thread_local!` under `std` and stubs to `false` under
+        // `no_std`, so the absent-key `.nope as $v` rows are `std`-only.
+        #[cfg(feature = "std")]
+        for (filter, expected) in [
+            (".q as $v | .nope as $v | $v", "7"),
+            (".q as $v | .nope as $v | .nope2 as $v | $v", "7"),
+            (
+                ".q as $v | .nope as $v | .c = $v",
+                r#"{"q":7,"c":7,"arr":[10,20]}"#,
+            ),
+            (".arr[] as $v ireduce (0; .nope as $v | . + $v)", "30"),
+            (".q as $v | def f: .nope as $v | $v; f", "7"),
+            (
+                ".q as $v | def h(x): 99 as $v | x; h(.nope as $v | $v)",
+                "7",
+            ),
+            ("def f($v): .nope as $v | $v; f(7)", "7"),
+            (
+                "[foreach .arr[] as $v (0; . + (.nope as $v | $v))]",
+                "[10,30]",
+            ),
+            ("[10, 20] as [$v, $w] | .nope as $v | [$v, $w]", "[10,20]"),
+            (". as {$q} | .nope as $q | $q", "7"),
+        ] {
+            run(filter, expected);
+        }
     }
 
     /// #2402 review finding: `wrap_shadowable_call` (`parser.rs`) isn't
@@ -166800,6 +167454,7 @@ mod tests {
                 &[],
                 LoopVarSplice::Shared,
                 true,
+                false,
             )
         };
         assert_eq!(shared("$u.score"), Expr::Literal(Literal::Int(7)));
@@ -166815,6 +167470,7 @@ mod tests {
                 &[],
                 mode,
                 splice,
+                false,
             ) else {
                 panic!("{mode:?}/{splice}: not spliced");
             };

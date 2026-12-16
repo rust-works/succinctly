@@ -219,6 +219,14 @@ fn fresh_regardless(stage: &Expr, cx: Cx<'_>) -> bool {
             };
             fresh_regardless(body, cx.with(&bound))
         }
+        Expr::YqAsWithOuter(b) => {
+            let bound = Scope {
+                name: &b.var,
+                node: None,
+                outer: cx.scope,
+            };
+            fresh_regardless(&b.body, cx.with(&bound))
+        }
         Expr::Var(name) => matches!(lookup(cx.scope, name), Some(node) if !node.document),
         _ => false,
     }
@@ -322,6 +330,14 @@ fn result_node(expr: &Expr, input: Node, cx: Cx<'_>) -> Option<Node> {
                 outer: cx.scope,
             };
             result_node(body, input, cx.with(&bound))
+        }
+        Expr::YqAsWithOuter(b) => {
+            let bound = Scope {
+                name: &b.var,
+                node: None,
+                outer: cx.scope,
+            };
+            result_node(&b.body, input, cx.with(&bound))
         }
         Expr::Var(name) => lookup(cx.scope, name),
         Expr::Format(

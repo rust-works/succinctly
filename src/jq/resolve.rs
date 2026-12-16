@@ -1221,6 +1221,12 @@ fn build_call_graph(
             build_call_graph(inner, scope, enclosing, graph, roots);
         }
 
+        Expr::YqAsWithOuter(b) => {
+            build_call_graph(&b.expr, scope, enclosing, graph, roots);
+            build_call_graph(&b.body, scope, enclosing, graph, roots);
+            build_call_graph(&b.outer, scope, enclosing, graph, roots);
+        }
+
         Expr::Error(inner) => {
             if let Some(e) = inner.as_deref() {
                 build_call_graph(e, scope, enclosing, graph, roots);
@@ -2717,6 +2723,13 @@ fn check(expr: &mut Expr, cx: &mut CheckCtx, reachable: &BTreeSet<usize>) {
         // #2734: binds `var` in `body` only, not `expr` -- `.foo as $x | ...`
         // evaluates `.foo` before `$x` exists.
         Expr::As { .. } => check_as_binding(expr, cx, reachable),
+        Expr::YqAsWithOuter(b) => {
+            check(&mut b.expr, cx, reachable);
+            check(&mut b.outer, cx, reachable);
+            cx.var_scope.push(b.var.clone());
+            check(&mut b.body, cx, reachable);
+            cx.var_scope.pop();
+        }
 
         // #2734: `patterns` is every `?//`-alternative (usually just one);
         // jq requires each alternative bind the same variable set, so the

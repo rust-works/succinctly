@@ -758,8 +758,15 @@ fn alias_write_remainder_errors_and_empty_abort_cleanly_8717() -> Result<()> {
     let (out, _, code) = run_yq_stdin_with_stderr(".x.bad, .y[0] = 9", SEQ, &["-o=json", "-I=0"])?;
     assert_ne!(code, 0, ".x.bad, .y[0] = 9 should fail");
     assert_eq!(out, "", ".x.bad, .y[0] = 9 should print nothing on error");
-    for filter in [
+    // #4139, #8963: in yq v4.53.3 an empty `as` source (`select(false) as $v`) runs the body once
+    // rather than aborting; the alias write still propagates to `.x`.
+    let (out, code) = run_yq_stdin(
         "select(false) as $v | .y[0] = 9 | .x",
+        SEQ,
+        &["-o=json", "-I=0"],
+    )?;
+    assert_eq!((out.as_str(), code), ("[9,2,3]\n", 0));
+    for filter in [
         r#"{"v": (.y[0] = 9 | select(false))}"#,
         r#"{"v": (.y[0] = 9 | .x), "w": select(false)}"#,
         r#"{"v": (.y[0] = 9 | select(false)), "w": select(false)}"#,
@@ -770,12 +777,17 @@ fn alias_write_remainder_errors_and_empty_abort_cleanly_8717() -> Result<()> {
     }
     let (out, code) = run_yq_stdin(r#"{"a": (.y[0] = 9 | .x), "a": select(false)}"#, SEQ, &[])?;
     assert_eq!((out.as_str(), code), ("", 0));
-    for filter in [
+    let (out, code) = run_yq_stdin(
         "empty as $v | .y[0] = 9 | .x",
+        SEQ,
+        &["--jq-extensions", "-o=json", "-I=0"],
+    )?;
+    assert_eq!((out.as_str(), code), ("[9,2,3]\n", 0));
+    let (out, code) = run_yq_stdin(
         r#"{"v": (.y[0] = 9 | empty)}"#,
-    ] {
-        let (out, code) = run_yq_stdin(filter, SEQ, &["--jq-extensions", "-o=json", "-I=0"])?;
-        assert_eq!((out.as_str(), code), ("", 0), "{filter}");
-    }
+        SEQ,
+        &["--jq-extensions", "-o=json", "-I=0"],
+    )?;
+    assert_eq!((out.as_str(), code), ("", 0));
     Ok(())
 }

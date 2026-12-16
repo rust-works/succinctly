@@ -146,6 +146,30 @@ pub struct Tracked {
     pub(crate) yq_bind_slot: Option<YqBindSlot>,
 }
 
+/// `--eval-all` document identity `(file, document)` carried when a yq `as` outer fallback holds
+/// a single-document live delete slot (#8454, #8963).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YqOuterDoc {
+    pub file: usize,
+    pub document: Option<usize>,
+}
+
+/// Boxed payload for [`Expr::YqAsWithOuter`]: a yq-mode `expr as $var | body` carrying the
+/// enclosing `$var` replacement stamped lexically at substitution time (#8963).
+#[derive(Debug, Clone, PartialEq)]
+pub struct YqAsWithOuter {
+    /// Expression to evaluate and bind.
+    pub expr: Expr,
+    /// Variable name (without the `$`).
+    pub var: String,
+    /// Body expression where the variable is in scope.
+    pub body: Expr,
+    /// Enclosing `$var` replacement substituted into `body` only when `expr` yields zero outputs.
+    pub outer: Expr,
+    /// Optional `--eval-all` owner document identity when `outer` carries a live `del($var)` slot.
+    pub outer_doc: Option<YqOuterDoc>,
+}
+
 /// How an [`Expr::TrackedVar`] snapshot may be recognised in path position
 /// (#2042).
 ///
@@ -639,6 +663,13 @@ pub enum Expr {
         /// Body expression where the variable is in scope
         body: Box<Self>,
     },
+
+    /// Yq-mode `as` binding carrying a lexically-stamped outer fallback for `$var` (#8963).
+    ///
+    /// Synthesized only during yq-mode variable substitution when an inner `as $var` shadows an
+    /// outer `$var` with a potentially-empty source; never produced by the parser or in jq mode.
+    /// Boxed so `size_of::<Expr>()` stays 96 bytes (#1401).
+    YqAsWithOuter(Box<YqAsWithOuter>),
 
     /// Variable reference: `$x`
     Var(String),

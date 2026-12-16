@@ -5581,6 +5581,7 @@ fn collect_write_targets_with_aliases_and_int_keys(
             // `1 as $v | del(.arr[0])` is real yq syntax and printed
             // `- 2 # one` where yq prints `- 2 # two`.
             Expr::As { body, .. } | Expr::AsPattern { body, .. } => walk(body, scope, out),
+            Expr::YqAsWithOuter(b) => walk(&b.body, scope, out),
             Expr::FuncDef {
                 name,
                 params,
@@ -7996,6 +7997,7 @@ fn assign_reads_tree_by_shape(expr: &Expr) -> bool {
             Expr::Paren(inner) | Expr::Optional(inner) | Expr::As { body: inner, .. } => {
                 walk(inner, reads)
             }
+            Expr::YqAsWithOuter(b) => walk(&b.body, reads),
             Expr::Pipe(stages) => stages.iter().all(|stage| walk(stage, reads)),
             _ => false,
         }
@@ -8529,7 +8531,7 @@ fn write_split_result(
         first_in_doc,
     } = at;
     let index_val = OwnedValue::Int(output_index);
-    let per_result_expr = jq::substitute_vars(split_expr, [("index", &index_val)]);
+    let per_result_expr = jq::substitute_vars_yq(split_expr, [("index", &index_val)]);
 
     // Snapshotted before evaluating the split-filename expression, so the
     // check below can tell "this call's own expression halted" from "the
@@ -13263,7 +13265,7 @@ fn resolve_computed_assign_value(
 /// pipe, or inside parentheses/optionals).
 fn has_top_level_as(expr: &Expr) -> bool {
     match expr {
-        Expr::As { .. } => true,
+        Expr::As { .. } | Expr::YqAsWithOuter(_) => true,
         Expr::Paren(inner) | Expr::Optional(inner) => has_top_level_as(inner),
         Expr::Pipe(stages) => stages.iter().any(has_top_level_as),
         _ => false,
@@ -13287,6 +13289,7 @@ fn has_unbindable_shape(expr: &Expr) -> bool {
         Expr::Paren(inner) | Expr::Optional(inner) | Expr::As { body: inner, .. } => {
             has_unbindable_shape(inner)
         }
+        Expr::YqAsWithOuter(b) => has_unbindable_shape(&b.body),
         Expr::Pipe(stages) => stages.iter().all(has_unbindable_shape),
         _ => false,
     }
@@ -13568,7 +13571,7 @@ impl<'e> UnbindState<'_, 'e> {
         if subs.is_empty() {
             expr.clone()
         } else {
-            jq::substitute_vars(expr, subs)
+            jq::substitute_vars_yq(expr, subs)
         }
     }
 
@@ -13659,6 +13662,10 @@ impl<'e> UnbindState<'_, 'e> {
         let stripped = strip_parens(bound_expr);
         if let Expr::Var(src_name) = stripped {
             let src = self.lookup(src_name)?;
+            // #8963: binding an absent/empty source to `$var` keeps any enclosing `$var`.
+            if src.absent_read && self.lookup(var).is_some() {
+                return Some(());
+            }
             let cloned = BoundVar {
                 var,
                 node_path: src.node_path.clone(),
@@ -13690,13 +13697,16 @@ impl<'e> UnbindState<'_, 'e> {
                     });
                 }
                 VarNav::Absent => {
-                    self.bindings.push(BoundVar {
-                        var,
-                        node_path: None,
-                        bound_at: self.mutated_paths.len(),
-                        absent_read: true,
-                        value: OwnedValue::Null,
-                    });
+                    // #8963: an absent source keeps any enclosing `$var` binding.
+                    if self.lookup(var).is_none() {
+                        self.bindings.push(BoundVar {
+                            var,
+                            node_path: None,
+                            bound_at: self.mutated_paths.len(),
+                            absent_read: true,
+                            value: OwnedValue::Null,
+                        });
+                    }
                 }
             }
             return Some(());
@@ -13707,10 +13717,11 @@ impl<'e> UnbindState<'_, 'e> {
         let eval_expr = self.substitute_visible(bound_expr);
         // Single probe: `[[]]` means the source produced no candidate while running the body once;
         // `[[v]]` means one bound value `v`; any other outer length means the body ran != 1 time.
+        const PROBE_VAR: &str = "\u{1}unbind-probe";
         let probe = Expr::As {
             expr: Box::new(eval_expr.clone()),
-            var: var.to_string(),
-            body: Box::new(Expr::Array(Box::new(Expr::Var(var.to_string())))),
+            var: PROBE_VAR.to_string(),
+            body: Box::new(Expr::Array(Box::new(Expr::Var(PROBE_VAR.to_string())))),
         };
         let probed = evaluate_input_quiet(&self.cur_doc, &probe)?;
         let [OwnedValue::Array(bound_vals)] = <[OwnedValue; 1]>::try_from(probed).ok()? else {
@@ -13718,13 +13729,16 @@ impl<'e> UnbindState<'_, 'e> {
         };
         let val = match &*bound_vals {
             [] => {
-                self.bindings.push(BoundVar {
-                    var,
-                    node_path: None,
-                    bound_at: self.mutated_paths.len(),
-                    absent_read: true,
-                    value: OwnedValue::Null,
-                });
+                // #8963: an absent/empty source keeps any enclosing `$var` binding.
+                if self.lookup(var).is_none() {
+                    self.bindings.push(BoundVar {
+                        var,
+                        node_path: None,
+                        bound_at: self.mutated_paths.len(),
+                        absent_read: true,
+                        value: OwnedValue::Null,
+                    });
+                }
                 return Some(());
             }
             [only] => only.clone(),
@@ -14096,9 +14110,23 @@ impl<'e> UnbindState<'_, 'e> {
                 Some(())
             }
             Expr::As { expr, var, body } => {
+                let saved_len = self.bindings.len();
                 self.bind_var(expr, var)?;
                 let res = self.walk(body);
-                self.bindings.pop();
+                self.bindings.truncate(saved_len);
+                res
+            }
+            Expr::YqAsWithOuter(b) => {
+                let saved_len = self.bindings.len();
+                self.bind_var(&b.expr, &b.var)?;
+                if self.bindings.len() > saved_len
+                    && self.bindings.last().is_some_and(|bv| bv.absent_read)
+                {
+                    self.bindings.truncate(saved_len);
+                    return None;
+                }
+                let res = self.walk(&b.body);
+                self.bindings.truncate(saved_len);
                 res
             }
             Expr::Assign { path, value } => self.walk_assign(None, path, value),
@@ -15631,6 +15659,7 @@ fn drop_replaced_tagged_text_walk(expr: &Expr, tree: &mut CommentTree) {
             }
         }
         Expr::As { body, .. } => drop_replaced_tagged_text_walk(body, tree),
+        Expr::YqAsWithOuter(b) => drop_replaced_tagged_text_walk(&b.body, tree),
         Expr::Assign { path, value } if strip_parens(path) == strip_parens(value) => {}
         Expr::Update { filter, .. } if matches!(strip_parens(filter), Expr::Identity) => {}
         Expr::Assign { path, .. } | Expr::Update { path, .. } => match static_nav_steps(path) {
@@ -17347,6 +17376,13 @@ fn pipeline_asks_which_document(stages: &[&Expr]) -> bool {
             flatten_pipe_stages(body, &mut inner);
             asks_which_document(expr) || pipeline_asks_which_document(&inner)
         }
+        Expr::YqAsWithOuter(b) if reachable_meta_assigns(&[*stage]) > 0 => {
+            let mut inner = Vec::new();
+            flatten_pipe_stages(&b.body, &mut inner);
+            asks_which_document(&b.expr)
+                || asks_which_document(&b.outer)
+                || pipeline_asks_which_document(&inner)
+        }
         _ => asks_which_document(stage),
     })
 }
@@ -17363,9 +17399,67 @@ fn reachable_meta_assigns(stages: &[&Expr]) -> usize {
                 flatten_pipe_stages(body, &mut inner);
                 reachable_meta_assigns(&inner)
             }
+            Expr::YqAsWithOuter(b) => {
+                let mut inner = Vec::new();
+                flatten_pipe_stages(&b.body, &mut inner);
+                reachable_meta_assigns(&inner)
+            }
             _ => 0,
         })
         .sum()
+}
+
+/// Resolve metadata writes inside an `Expr::As` or `Expr::YqAsWithOuter` stage (#8963): returns
+/// `None` when the source failed so the caller breaks out and leaves reporting to the real run.
+#[allow(clippy::too_many_arguments)]
+fn resolve_as_meta_writes(
+    expr: &Expr,
+    var: &str,
+    body: &Expr,
+    outer: Option<&Expr>,
+    current: &OwnedValue,
+    exact: bool,
+    shares_nodes: bool,
+    sink: &mut ErrorSink,
+    out: &mut Vec<ResolvedMetaWrite>,
+) -> Option<bool> {
+    // Evaluate `expr` under yq's read-only `as` source scope (#2650, #8963): absent keys yield
+    // empty rather than `null`, matching runtime evaluation.
+    const PROBE_VAR: &str = "\u{1}meta-as-probe";
+    let probe = Expr::As {
+        expr: Box::new(expr.clone()),
+        var: PROBE_VAR.to_string(),
+        body: Box::new(Expr::Var(PROBE_VAR.to_string())),
+    };
+    let bound = evaluate_input_quiet(current, &probe)?;
+    if bound.is_empty() {
+        let body: std::borrow::Cow<'_, Expr> = match outer {
+            Some(outer_expr) => {
+                std::borrow::Cow::Owned(jq::substitute_var_expr_yq(body, var, outer_expr))
+            }
+            None => std::borrow::Cow::Borrowed(body),
+        };
+        let mut inner = Vec::new();
+        flatten_pipe_stages(&body, &mut inner);
+        return Some(resolve_pipeline_writes(
+            &inner,
+            current,
+            exact,
+            false,
+            shares_nodes,
+            sink,
+            out,
+        ));
+    }
+    for value in &bound {
+        let body = jq::substitute_vars_yq(body, [(var, value)]);
+        let mut inner = Vec::new();
+        flatten_pipe_stages(&body, &mut inner);
+        if !resolve_pipeline_writes(&inner, current, exact, false, shares_nodes, sink, out) {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// Resolve the metadata writes of one flattened pipeline into `out`, `current` being the
@@ -17407,25 +17501,37 @@ fn resolve_pipeline_writes(
                 }
             }
             Expr::As { expr, var, body } if reachable_meta_assigns(&[*stage]) > 0 => {
-                // A source whose evaluation fails is the real evaluation's to report.
-                let Some(bound) = evaluate_input_quiet(&current, expr) else {
-                    break;
-                };
-                for value in &bound {
-                    let body = jq::substitute_vars(body, [(var.as_str(), value)]);
-                    let mut inner = Vec::new();
-                    flatten_pipe_stages(&body, &mut inner);
-                    if !resolve_pipeline_writes(
-                        &inner,
-                        &current,
-                        exact,
-                        false,
-                        shares_nodes,
-                        sink,
-                        out,
-                    ) {
-                        return false;
-                    }
+                match resolve_as_meta_writes(
+                    expr,
+                    var,
+                    body,
+                    None,
+                    &current,
+                    exact,
+                    shares_nodes,
+                    sink,
+                    out,
+                ) {
+                    Some(true) => {}
+                    Some(false) => return false,
+                    None => break,
+                }
+            }
+            Expr::YqAsWithOuter(b) if reachable_meta_assigns(&[*stage]) > 0 => {
+                match resolve_as_meta_writes(
+                    &b.expr,
+                    &b.var,
+                    &b.body,
+                    Some(&b.outer),
+                    &current,
+                    exact,
+                    shares_nodes,
+                    sink,
+                    out,
+                ) {
+                    Some(true) => {}
+                    Some(false) => return false,
+                    None => break,
                 }
             }
             _ => {}
@@ -19369,6 +19475,7 @@ fn prefix_write_and_del_targets(expr: &Expr) -> Option<SafeAliasWriteTargets> {
             Expr::As { body, .. } | Expr::AsPattern { body, .. } => {
                 walk(body, scope, targets, dels)
             }
+            Expr::YqAsWithOuter(b) => walk(&b.body, scope, targets, dels),
             Expr::FuncDef {
                 name,
                 params,
@@ -19602,6 +19709,9 @@ fn has_alias_write_remainder_shape(
     let (defs, inner) = peel_and_expand(expr);
     if let Expr::As { body, .. } = &*inner {
         return has_alias_write_remainder_shape(&wrap_func_defs(&defs, (**body).clone()), groups);
+    }
+    if let Expr::YqAsWithOuter(b) = &*inner {
+        return has_alias_write_remainder_shape(&wrap_func_defs(&defs, b.body.clone()), groups);
     }
     if let Some(raw_branches) = top_level_comma_branches(&inner) {
         return any_safe_comma_write(&raw_branches, &defs, groups);
@@ -20292,13 +20402,16 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     // 1. `EXPR as $var | BODY`: evaluate `EXPR` against the pre-write document, substitute `$var`
     //    into `BODY` (before re-wrapping outer `def`s so `$var` cannot leak into outer definitions),
     //    and re-enter the document route so `BODY` gets the full alias-write handling.
-    if let Expr::As {
-        expr: source,
-        var,
-        body,
-    } = &*inner
-    {
-        let wrapped_body = wrap_func_defs(&defs, (**body).clone());
+    if let Some((source, var, body, outer)) = match &*inner {
+        Expr::As {
+            expr: source,
+            var,
+            body,
+        } => Some((source.as_ref(), var.as_str(), body.as_ref(), None)),
+        Expr::YqAsWithOuter(b) => Some((&b.expr, b.var.as_str(), &b.body, Some(&b.outer))),
+        _ => None,
+    } {
+        let wrapped_body = wrap_func_defs(&defs, body.clone());
         let uses_var = jq::walk::any_subexpr(body, &mut |e| matches!(e, Expr::Var(v) if v == var));
         let var_in_path_arg = uses_var
             && !holds_write(source)
@@ -20312,7 +20425,17 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
         if !has_alias_write_remainder_shape(&wrapped_body, &groups) && !var_in_path_arg {
             return Ok(None);
         }
-        let wrapped_source = wrap_func_defs(&defs, (**source).clone());
+        let probed_source = if holds_write(source) {
+            source.clone()
+        } else {
+            const PROBE_VAR: &str = "\u{1}alias-as-probe";
+            Expr::As {
+                expr: Box::new(source.clone()),
+                var: PROBE_VAR.to_string(),
+                body: Box::new(Expr::Var(PROBE_VAR.to_string())),
+            }
+        };
+        let wrapped_source = wrap_func_defs(&defs, probed_source);
         let reports_start = sink.report_count();
         let bound_vals =
             evaluate_yaml_cursor_in_document(cursor, &wrapped_source, sink, false, false, false)?;
@@ -20320,11 +20443,31 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
             return Ok(Some(Vec::new()));
         }
         let mut out = Vec::new();
+        if bound_vals.is_empty() {
+            let sub_body = match outer {
+                Some(outer_expr) => jq::substitute_var_expr_yq(body, var, outer_expr),
+                None => body.clone(),
+            };
+            let iter_body = wrap_func_defs(&defs, sub_body);
+            let res = evaluate_yaml_cursor_in_document(
+                cursor,
+                &iter_body,
+                sink,
+                flags.need_comments,
+                flags.strip_style,
+                flags.sort_keys,
+            )?;
+            if sink.report_count() != reports_start {
+                return Ok(Some(Vec::new()));
+            }
+            out.extend(res);
+            return Ok(Some(out));
+        }
         for (val, _) in bound_vals {
             let sub_body = if uses_var {
-                jq::substitute_vars(body, [(var.as_str(), &val)])
+                jq::substitute_vars_yq(body, [(var, &val)])
             } else {
-                (**body).clone()
+                body.clone()
             };
             let iter_body = wrap_func_defs(&defs, sub_body);
             let res = evaluate_yaml_cursor_in_document(
@@ -20458,6 +20601,9 @@ fn only_reads(expr: &Expr) -> bool {
             only_reads(left) && only_reads(right)
         }
         Expr::As { expr, body, .. } => only_reads(expr) && only_reads(body),
+        Expr::YqAsWithOuter(b) => {
+            only_reads(&b.expr) && only_reads(&b.body) && only_reads(&b.outer)
+        }
         Expr::Builtin(builtin) => match builtin {
             Builtin::Length
             | Builtin::Keys
@@ -20575,17 +20721,25 @@ fn eval_pure_as_binds<'a, W: AsRef<[u64]> + Clone>(
 ) -> Option<Vec<(&'a str, OwnedValue)>> {
     let mut values: Vec<(&'a str, OwnedValue)> = Vec::with_capacity(binds.len());
     for &(var, source) in binds {
+        // #8963: duplicate variable names in peeled binds can shadow an outer binding with an
+        // absent/empty source; bail out to the general evaluator.
+        if values.iter().any(|(k, _)| *k == var) {
+            return None;
+        }
         let source = if values.is_empty() {
-            std::borrow::Cow::Borrowed(source)
+            source.clone()
         } else {
-            std::borrow::Cow::Owned(jq::substitute_vars(
-                source,
-                values.iter().map(|(k, v)| (*k, v)),
-            ))
+            jq::substitute_vars_yq(source, values.iter().map(|(k, v)| (*k, v)))
+        };
+        const PROBE_VAR: &str = "\u{1}pure-as-probe";
+        let probe = Expr::As {
+            expr: Box::new(source),
+            var: PROBE_VAR.to_string(),
+            body: Box::new(Expr::Var(PROBE_VAR.to_string())),
         };
         let mut bound: Option<OwnedValue> = None;
         let mut ok = true;
-        let control = eval_each_with_cursor_using::<YqSemantics, _>(&source, cursor, &mut |res| {
+        let control = eval_each_with_cursor_using::<YqSemantics, _>(&probe, cursor, &mut |res| {
             if bound.is_some() {
                 ok = false;
                 return false;
@@ -20627,7 +20781,7 @@ fn eval_yq_key_context_binds<W: AsRef<[u64]> + Clone>(
         return Some(rest.clone());
     }
     let values = eval_pure_as_binds(binds, cursor)?;
-    Some(jq::substitute_vars(
+    Some(jq::substitute_vars_yq(
         rest,
         values.iter().map(|(k, v)| (*k, v)),
     ))
@@ -21318,7 +21472,7 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
         let Some(bound) = eval_pure_as_binds(&split.binds, cursor) else {
             return Ok(None);
         };
-        let sub = |e: &Expr| jq::substitute_vars(e, bound.iter().map(|(k, v)| (*k, v)));
+        let sub = |e: &Expr| jq::substitute_vars_yq(e, bound.iter().map(|(k, v)| (*k, v)));
         (
             sub(&split.prefix),
             sub(&split.write_tail),
@@ -21955,7 +22109,7 @@ fn evaluate_leading_seq_then_reshape<W: AsRef<[u64]> + Clone>(
         let Some(bound) = eval_pure_as_binds(&split.binds, cursor) else {
             return Ok(None);
         };
-        let sub = |e: &Expr| jq::substitute_vars(e, bound.iter().map(|(k, v)| (*k, v)));
+        let sub = |e: &Expr| jq::substitute_vars_yq(e, bound.iter().map(|(k, v)| (*k, v)));
         (
             sub(&split.prefix),
             split.reshape_stages.iter().map(sub).collect(),
@@ -28367,7 +28521,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     if args.jq_extensions {
         all_vars.push(("ARGS", &args_value));
     }
-    program.expr = jq::substitute_vars(&program.expr, all_vars.iter().copied());
+    program.expr = jq::substitute_vars_yq(&program.expr, all_vars.iter().copied());
 
     // #1473: same compile-time function resolution the jq runner does, before
     // any document is read.
@@ -28520,7 +28674,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 jq::ParserMode::Yq,
                 args.jq_extensions,
             )
-            .map(|p| jq::substitute_vars(&p.expr, all_vars.iter().copied()))
+            .map(|p| jq::substitute_vars_yq(&p.expr, all_vars.iter().copied()))
             .map_err(|e| anyhow::anyhow!("parse error in --split-exp expression: {e}"))?;
             // #1473: the filename expression is a second, independently parsed
             // program, so it needs its own resolution pass -- the main
