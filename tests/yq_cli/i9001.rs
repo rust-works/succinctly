@@ -150,6 +150,52 @@ fn a_write_through_the_other_source_reaches_its_new_holder_9001() -> Result<()> 
 }
 
 #[test]
+fn an_edit_of_the_mapping_holding_the_node_keeps_the_sharing_9001() -> Result<()> {
+    check(
+        MERGED,
+        &[
+            (
+                r#".w = {} | .b += {"q": 1} | .b.n = 3"#,
+                r#"{"w":{},"b":{"n":3,"q":1},"c":{"n":3,"m":2}}"#,
+            ),
+            (
+                r#".w = {} | .b = .b * {"q": 1} | .c.n = 3"#,
+                r#"{"w":{},"b":{"n":3,"q":1},"c":{"n":3,"m":2}}"#,
+            ),
+            (
+                r#".w = {} | .b |= . * {"q": 1} | .b.n = 3"#,
+                r#"{"w":{},"b":{"n":3,"q":1},"c":{"n":3,"m":2}}"#,
+            ),
+            (
+                r#".w = {} | . = . | .b.n = 3"#,
+                r#"{"w":{},"b":{"n":3},"c":{"n":3,"m":2}}"#,
+            ),
+        ],
+    )
+}
+
+#[test]
+fn a_mapping_rebound_earlier_does_not_hold_the_node_9001() -> Result<()> {
+    check(
+        MERGED,
+        &[
+            (
+                r#".b = {"n": 9} | .w = {}"#,
+                r#"{"w":{},"b":{"n":9},"c":{"n":1,"m":2}}"#,
+            ),
+            (
+                r#".b = {"z": 1} | .w = {}"#,
+                r#"{"w":{},"b":{"z":1},"c":{"n":1,"m":2}}"#,
+            ),
+            (
+                r#".b = {"z": 1} | .w = {} | .c.n = 3"#,
+                r#"{"w":{},"b":{"z":1},"c":{"n":3,"m":2}}"#,
+            ),
+        ],
+    )
+}
+
+#[test]
 fn a_write_at_or_below_the_source_still_reaches_the_merged_members_9001() -> Result<()> {
     check(
         MERGED,

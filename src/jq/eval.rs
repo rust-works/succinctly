@@ -3454,14 +3454,25 @@ pub mod alias_identity {
             )
         };
         let is_replaced = |node: &[OwnedValue]| written(node, false) && changed(node);
-        // The same for the mapping a merged member's value or write home stands in, which for a
-        // lent one is also replaced by a write at it: it only holds the node for the others.
+        // The same for the mapping a merged member's value or write home stands in. A lent one only
+        // holds the node for the others, so a write at it or above takes the node only when it
+        // changes it: `.b += {..}` keeps the sharing, `.b = {..}` does not.
         let lent: HashSet<Vec<u8>> = table.lent.iter().filter_map(|m| position_key(m)).collect();
         let home_replaced = |home: &[OwnedValue]| {
             home.split_last().is_some_and(|(_, source)| {
-                let is_lent = position_key(source).is_some_and(|key| lent.contains(&key));
-                written(source, is_lent) && changed(source)
+                if position_key(source).is_some_and(|key| lent.contains(&key)) {
+                    written(source, true) && changed(home)
+                } else {
+                    is_replaced(source)
+                }
             })
+        };
+        // A member an earlier write rebound no longer holds the node it was merged from.
+        let still_merged = |m: &MergedMember| {
+            matches!(
+                (get_value_at_path(pre, &m.member), get_value_at_path(pre, &m.render_home)),
+                (Some(member), Some(home)) if member.identical(&home)
+            )
         };
         let replaced: Vec<bool> = table
             .groups
@@ -3503,7 +3514,10 @@ pub mod alias_identity {
         let mut now_lent = table.lent.clone();
         let mut lent_keys = lent.clone();
         for member in &table.merged {
-            if !home_replaced(&member.render_home) || written(&member.member, true) {
+            if !home_replaced(&member.render_home)
+                || written(&member.member, true)
+                || !still_merged(member)
+            {
                 continue;
             }
             let Some(node) = position_key(&member.render_home) else {
@@ -3529,7 +3543,7 @@ pub mod alias_identity {
         let mut merged = vec_with_capacity(table.merged.len());
         for member in &table.merged {
             let moved = home_replaced(&member.render_home);
-            if moved && written(&member.member, true) {
+            if moved && (written(&member.member, true) || !still_merged(member)) {
                 continue;
             }
             let Some(render_home) = rehome(&member.render_home) else {
