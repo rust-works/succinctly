@@ -14843,7 +14843,7 @@ fn propagate_assign_copied_presentation(
                                     .find(|lines| !lines.is_empty())
                                 {
                                     // A mapping value takes the lines above a deferred scalar or
-                                    // flow value it copies (a block one's ride its first entry).
+                                    // flow value it copies.
                                     *copy.meta_mut() =
                                         copy.meta().with_value_head(value_head.to_vec());
                                 }
@@ -15029,9 +15029,9 @@ fn scalar_arithmetic_node(
 }
 
 /// The node a copy reads at `steps` (#9041). A mapping value's head and foot comments are its
-/// key's, which a copy does not take, but the lines between the key and a value deferred below it
-/// are the value's own (#8783): they go above a scalar or flow value, where a mapping value keeps
-/// them as its own deferred head, and above the first entry of a block one.
+/// key's, which a copy does not take, but the lines between the key and a scalar or flow value
+/// deferred below it are the value's own (#8783): a copied item takes them as its head, and a
+/// mapping value as its own deferred head. A block value's lines are its first entry's already.
 fn copy_source(node: &CommentTree, steps: &[TreeStep<'_>]) -> CommentTree {
     let mut node = node.clone();
     let meta = node.meta();
@@ -15042,23 +15042,8 @@ fn copy_source(node: &CommentTree, steps: &[TreeStep<'_>]) -> CommentTree {
     {
         return node;
     }
-    let mut head = node.meta().value_head().to_vec();
-    if node.meta().style != "flow" {
-        let first = match &mut node {
-            CommentTree::Array(_, items) => items.first_mut(),
-            CommentTree::Object(_, fields, _) => fields.first_mut().map(|(_, field)| field),
-            CommentTree::Leaf(_) | CommentTree::Silent(_) => None,
-        };
-        if let Some(first) = first.filter(|first| first.meta().head_comment().is_empty()) {
-            let foot = first.meta().foot_comment().to_vec();
-            *first.meta_mut() = first.meta().with_head_foot(std::mem::take(&mut head), foot);
-        }
-    }
-    let value_head = head.clone();
-    *node.meta_mut() = node
-        .meta()
-        .with_head_foot(head, Vec::new())
-        .with_value_head(value_head);
+    let value_head = meta.value_head().to_vec();
+    *node.meta_mut() = meta.with_head_foot(value_head.clone(), Vec::new());
     node
 }
 
