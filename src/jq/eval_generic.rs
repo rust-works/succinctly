@@ -40546,14 +40546,14 @@ fn eval_each_yq_pipe<S: EvalSemantics, V: DocumentValue>(
 /// yq runs one pipe stage over all of its inputs before the next one starts, so the earliest stage
 /// that raises for any of them wins. The routes above run each input through the whole pipe, which
 /// prints the same outputs but can meet a later stage's error first. So once a pipe has raised, its
-/// stages but the last are run again one at a time, and the first error met that way is the answer.
-/// A pipe that raises nothing costs nothing.
+/// stages before the last are run again one at a time, and the first error met that way is the
+/// answer. A pipe that raises nothing costs nothing.
 ///
-/// `raised` stands where a second run is not safe or not known to agree: a stage before the last
-/// that may not end or reads input, writes, prints (`debug`, `stderr`), calls a user function or
-/// reads a function argument, holds more nested pipes than [`YQ_REPLAYED_PIPES_MAX`], or reads
-/// where its input sits (`key`, `parent`, `path`). A pipe with a union is already run stage by
-/// stage.
+/// The second run stops, and `raised` stands, at the first stage where it is not safe or not known
+/// to agree: one that may not end or reads input, writes, prints (`debug`, `stderr`), calls a user
+/// function or reads a function argument, takes the nested pipes past [`YQ_REPLAYED_PIPES_MAX`],
+/// or reads where its input sits (`key`, `parent`, `path`). A pipe with a union is already run
+/// stage by stage.
 #[cold]
 #[inline(never)]
 fn yq_pipe_error<S: EvalSemantics, V: DocumentValue>(
@@ -40569,14 +40569,16 @@ fn yq_pipe_error<S: EvalSemantics, V: DocumentValue>(
         return raised;
     };
     let mut pipes = 0;
-    if earlier_stages.is_empty()
-        || earlier_stages
-            .iter()
-            .any(|stage| yq_stage_runs_once(stage, &mut pipes))
-        || yq_pipe_has_union(exprs)
-        || yq_reads_node_position(earlier_stages)
-        || earlier_stages.iter().any(yq_pipe_generates_unbounded)
-    {
+    let replayable = earlier_stages
+        .iter()
+        .take_while(|&stage| {
+            !yq_stage_runs_once(stage, &mut pipes)
+                && !yq_pipe_generates_unbounded(stage)
+                && !yq_reads_node_position(core::slice::from_ref(stage))
+        })
+        .count();
+    let replayed = &earlier_stages[..replayable];
+    if replayed.is_empty() || yq_pipe_has_union(exprs) {
         return raised;
     }
     let root_tag = YqContextTag {
@@ -40598,7 +40600,7 @@ fn yq_pipe_error<S: EvalSemantics, V: DocumentValue>(
         },
         root_tag,
     )];
-    for stage in earlier_stages.chunks(1) {
+    for stage in replayed.chunks(1) {
         list = match collect_yq_context::<S, V>(stage, &list, optional, &cur) {
             Ok(next) => next,
             Err(Control::Error(earlier)) => return earlier,

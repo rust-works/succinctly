@@ -56,6 +56,22 @@ fn a_later_stages_error_stands_where_no_earlier_stage_raises() -> Result<()> {
     Ok(())
 }
 
+/// The stages before one that is not run again (`key`, a write) are still asked.
+#[test]
+fn the_stages_before_one_that_is_not_run_again_are_still_asked() -> Result<()> {
+    for filter in [
+        ".a[] | (. * 2) | (.x = 1) | error(\"late\")",
+        ".a[] | (. * 2) | key | error(\"late\")",
+    ] {
+        assert_eq!(
+            error(filter, "a: [1, {}]\n")?,
+            "Error: cannot multiply !!map with !!int",
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
 /// A user function as the last stage is not run again, so it does not stop the earlier stages
 /// from being asked. `def` is a `--jq-extensions` extension, so yq has no answer of its own here.
 #[test]
