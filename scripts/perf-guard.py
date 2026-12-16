@@ -746,6 +746,10 @@ QUERY_THRESHOLDS = {
     "users_del_bound_select": 12.0,
     "users_assign_scores": 15.0,
     "esc_inputs_id": 12.0,
+    # #8972 (PR #8979): `yq_assign_lhs_may_need_reread` skips Pass 2 and document clone-and-compare
+    # on disjoint selective `=` writes (-10.5% x86_64, 242.4M -> 217.0M; -11.9% ARM64-Linux,
+    # 228.8M -> 201.7M). One-off until main includes #8979.
+    "doc_yq_assign_select": 15.0,
 }
 
 # #7913: nine one-off entries above stayed for up to four weeks after `main` had their changes,
@@ -769,6 +773,7 @@ ONE_OFF_UNTIL = {
     "users_del_bound_select": 8917,
     "users_assign_scores": 8917,
     "esc_inputs_id": 8917,
+    "doc_yq_assign_select": 8979,
 }
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
 ONE_OFF_GRACE_MERGES = 50
