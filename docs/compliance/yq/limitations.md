@@ -7436,7 +7436,7 @@ Residual divergences remain, all in cases yq itself reaches through its node mod
   yq's key is a null node and this one a string, so everywhere else the key stays `null`: `{(~): 1} | keys` is `["null"]` (yq `[null]`), `.x = {(~): 1}` writes a `null` key, and so does any filter holding a write, a builtin or an operator.
   A null that does not stand in the key as written keys `null` still, where yq keeps its spelling: `~ as $y | {($y): 1}`, `{((.m, ~)): 1}` and `[{"key": ~, "value": 1}] | from_entries`.
   A document's `~`, `Null` or empty value keys its own text since ADR-0028 P2 (`{(.a): 1}` over `a: ~` is `~: 1`, [#2802](https://github.com/rust-works/succinctly/issues/2802)).
-  An object that also has a key read at run time keeps `null` for its `~` too: `{(~): 1, (.a): 2}` over `a: ~` is `{"null": 2}` (yq `{"~": 2}`).
+  An object that also has a key read at run time keeps `null` for its `~` too, apart from the `~` the run-time key reads: `{(~): 1, (.a): 2}` over `a: ~` is `{"null": 1, "~": 2}` (yq `{"~": 2}`).
   A `"~"` string key written after it takes the value but not the quotes (`{(~): 1, "~": 2}` is `~: 2`, yq `"~": 2`), and `-p json -o yaml` quotes the key (`"~": 1`, yq `~: 1`).
 - **A `Null` or `NULL` key** ([#8182](https://github.com/rust-works/succinctly/issues/8182)). yq's lexer reads the null literal in any case, so `Null`, `NULL` and `nULL` are `null` too, where they raised `Null/0 is not defined`.
   As a key each follows the `~` key's rule above, keyed by its own text: `{(Null): 1}` is `{"Null": 1}` and `{(Null): 1, (null): 2}` has two entries, as in yq.

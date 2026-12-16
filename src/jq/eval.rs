@@ -29156,7 +29156,7 @@ fn exact_number(value: &OwnedValue) -> bool {
 /// float, bare or a literal, which the bridge hands back as itself (#2902, #6528).
 fn owned_scalar_spelled_the_same(value: &OwnedValue) -> bool {
     match value {
-        owned_null!() | OwnedValue::Bool(_) | OwnedValue::Int(_) | OwnedValue::String(_) => true,
+        owned_null!(OwnedValue::Bool(_) | OwnedValue::Int(_) | OwnedValue::String(_)) => true,
         OwnedValue::NumberLiteral(NumberRepr::Int(n), text) => is_canonical_int_text(*n, text),
         OwnedValue::Float(f) | OwnedValue::NumberLiteral(NumberRepr::Float(f), _) => f.is_finite(),
         _ => false,
@@ -37458,7 +37458,7 @@ fn yq_join_element_part(elem: OwnedValue) -> String {
         // container (#1791; the text `{}` is only yq's spelling of an
         // expression's own `{}` literal, which this route cannot tell from
         // a document one).
-        owned_null!() | OwnedValue::Array(_) | OwnedValue::Object(_) => String::new(),
+        owned_null!(OwnedValue::Array(_) | OwnedValue::Object(_)) => String::new(),
         // Bool is unaffected either way (`to_json_yq()` and
         // `numeric_display_string` agree on `"true"`/`"false"`); kept on
         // `to_json_yq()` since it's not itself numeric-formatting-related.
@@ -46877,7 +46877,7 @@ fn resolve_regex_args<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         if let Some(f) = &raw_flags {
             let flags_str = match f {
                 OwnedValue::String(_)
-                | owned_null!()
+                | OwnedValue::Null
                 | OwnedValue::Bool(_)
                 | OwnedValue::SpelledScalar(..)
                 | OwnedValue::Int(_)
@@ -47879,7 +47879,7 @@ fn yq_non_string_replacement_text<S: EvalSemantics>(replacement: &OwnedValue) ->
         OwnedValue::Array(_) => Cow::Borrowed(""),
         OwnedValue::Object(map) if map.is_empty() => Cow::Borrowed("{}"),
         OwnedValue::Object(_) => Cow::Borrowed(""),
-        owned_null!()
+        OwnedValue::Null
         | OwnedValue::Bool(_)
         | OwnedValue::SpelledScalar(..)
         | OwnedValue::Int(_)
@@ -48759,7 +48759,7 @@ fn resolve_concat_flags<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // `raw_flags` up front rather than trusting whatever `arith_add`
     // happens to accept -- restoring the original (String, String) / (Null,
     // String) invariant regardless of `+`'s own evolving semantics.
-    if !matches!(raw_flags, OwnedValue::String(_) | owned_null!()) {
+    if !matches!(raw_flags, owned_null!(OwnedValue::String(_))) {
         let g = OwnedValue::String("g".into());
         let (a, b) = match concat {
             FlagsConcat::Append => (&raw_flags, &g),
@@ -51531,7 +51531,7 @@ pub(crate) fn index_one_owned_read<S: EvalSemantics>(
     if yq_field_index_on_scalar_is_empty::<S>()
         && !matches!(
             target,
-            OwnedValue::Null | OwnedValue::Array(_) | OwnedValue::Object(_)
+            owned_null!(OwnedValue::Array(_) | OwnedValue::Object(_))
         )
     {
         return Ok(None);
@@ -53181,7 +53181,7 @@ fn yq_computed_float_not_plain_integer(f: f64) -> bool {
 fn yq_slice_bound_not_integral(v: &OwnedValue) -> bool {
     match v {
         OwnedValue::Float(f) => yq_computed_float_not_plain_integer(*f),
-        OwnedValue::NumberLiteral(NumberRepr::Float(_), _) | owned_null!() => true,
+        owned_null!(OwnedValue::NumberLiteral(NumberRepr::Float(_), _)) => true,
         _ => false,
     }
 }
@@ -55973,10 +55973,7 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
                     push_child(&mut next, Slot::Dead, ancestors, slot);
                 }
                 (Expr::Field(_) | Expr::Index { key: None, .. }, Slot::Found(v))
-                    if !matches!(
-                        v,
-                        OwnedValue::Null | OwnedValue::Array(_) | OwnedValue::Object(_)
-                    ) =>
+                    if !matches!(v, owned_null!(OwnedValue::Array(_) | OwnedValue::Object(_))) =>
                 {
                     push_child(&mut next, Slot::Dead, ancestors, slot);
                 }
@@ -68592,7 +68589,7 @@ fn key_to_path_component<S: EvalSemantics>(
             }
             // Null belongs with array: a write builds the array the index names,
             // so `null | .[nan] = 5` is the NaN complaint in jq too.
-            if !matches!(container, OwnedValue::Array(_) | owned_null!()) {
+            if !matches!(container, owned_null!(OwnedValue::Array(_))) {
                 return Err(EvalError::cannot_index(owned_type_name(container), key));
             }
             match numeric_key_to_index(key) {
@@ -69663,7 +69660,7 @@ fn marker_needs_demotion(marker: &Tracked, root: &RootWitness) -> bool {
     if !matches!(marker.origin, Origin::Snapshot | Origin::SnapshotAt { .. }) {
         return false;
     }
-    if matches!(marker.value, owned_null!() | OwnedValue::Bool(_)) {
+    if matches!(marker.value, owned_null!(OwnedValue::Bool(_))) {
         return false;
     }
     match (&marker.node, root) {
@@ -83198,7 +83195,7 @@ fn null_bool_identical(a: &OwnedValue, b: &OwnedValue) -> bool {
 /// Whether `value` is `null`, `true` or `false`: the kinds jq's `jv_identical` treats as
 /// the same node whenever they are equal ([`null_bool_identical`]).
 fn is_null_or_bool(value: &OwnedValue) -> bool {
-    matches!(value, owned_null!() | OwnedValue::Bool(_))
+    matches!(value, owned_null!(OwnedValue::Bool(_)))
 }
 
 /// Whether `value` is an array jq's slice hands back as *the same node*: a
@@ -85385,7 +85382,7 @@ fn negated_falsy_marker(cond: &Expr) -> bool {
     match cond {
         Expr::Pipe(stages) => match stages.as_slice() {
             [head, Expr::Not] => matches!(unwrap_paren(head), Expr::TrackedVar(m)
-                if matches!(m.value, owned_null!() | OwnedValue::Bool(false))),
+                if matches!(m.value, owned_null!(OwnedValue::Bool(false)))),
             _ => false,
         },
         _ => false,
@@ -85409,10 +85406,10 @@ fn pattern_step_type_errors(pattern: &Pattern, value: &OwnedValue) -> bool {
     match pattern {
         Pattern::Var(_) => false,
         Pattern::Object(entries) => {
-            !entries.is_empty() && !matches!(value, OwnedValue::Object(_) | owned_null!())
+            !entries.is_empty() && !matches!(value, owned_null!(OwnedValue::Object(_)))
         }
         Pattern::Array(items) => {
-            !items.is_empty() && !matches!(value, OwnedValue::Array(_) | owned_null!())
+            !items.is_empty() && !matches!(value, owned_null!(OwnedValue::Array(_)))
         }
     }
 }
@@ -85872,7 +85869,7 @@ fn foreign_register_markers_with<S: EvalSemantics>(
     }
     any_subexpr(source, &mut |e| {
         if let Expr::TrackedVar(marker) = e {
-            if selects && matches!(marker.value, owned_null!() | OwnedValue::Bool(false)) {
+            if selects && matches!(marker.value, owned_null!(OwnedValue::Bool(false))) {
                 return false;
             }
             // #4790: a source that moved the register without naming the element's position (`..`, a
@@ -85923,7 +85920,7 @@ fn foreign_register_markers_with<S: EvalSemantics>(
                     && !null_bool_identical(&marker.value, ambient.value)
             };
             if elsewhere && provably_other {
-                let truthy = !matches!(marker.value, owned_null!() | OwnedValue::Bool(false));
+                let truthy = !matches!(marker.value, owned_null!(OwnedValue::Bool(false)));
                 markers.push((Rc::as_ptr(marker), truthy));
             }
         }
@@ -88323,7 +88320,7 @@ fn may_skip_or_branch(e: &Expr) -> bool {
         Expr::Builtin(Builtin::Empty) | Expr::If { .. } => true,
         Expr::Builtin(Builtin::Select(cond)) => matches!(
             unwrap_paren(cond),
-            Expr::Literal(lit) if matches!(literal_to_owned(lit), owned_null!() | OwnedValue::Bool(false))
+            Expr::Literal(lit) if matches!(literal_to_owned(lit), owned_null!(OwnedValue::Bool(false)))
         ),
         Expr::Limit { n, .. } => limit_literal_count(n).is_some_and(|n| n <= 0.0),
         _ => false,
@@ -89069,8 +89066,7 @@ fn drop_caught_handlers(source: &Expr) -> Expr {
 /// truthy `$x`) is not one the source performs. The analyses of [`drive_fold_source_with`] read the
 /// text, which cannot tell, so they read the branch that runs.
 fn marker_condition_truth(cond: &Expr) -> Option<bool> {
-    let truthy =
-        |marker: &Tracked| !matches!(marker.value, owned_null!() | OwnedValue::Bool(false));
+    let truthy = |marker: &Tracked| !matches!(marker.value, owned_null!(OwnedValue::Bool(false)));
     match unwrap_paren(cond) {
         Expr::TrackedVar(marker) => Some(truthy(marker)),
         Expr::Pipe(stages) => match stages.as_slice() {
@@ -89729,7 +89725,7 @@ fn drive_fold_source_with<S: EvalSemantics>(
     if refusal_eligible && has_select_stage(source) {
         any_subexpr(source, &mut |e| {
             if let Expr::TrackedVar(marker) = e {
-                if !matches!(marker.value, owned_null!() | OwnedValue::Bool(false))
+                if !matches!(marker.value, owned_null!(OwnedValue::Bool(false)))
                     && !truthy_markers.contains(&Rc::as_ptr(marker))
                 {
                     truthy_markers.push(Rc::as_ptr(marker));
@@ -90108,7 +90104,7 @@ fn drive_fold_source_with<S: EvalSemantics>(
                 // untrackable ambient says nothing about.
                 fold_body::depth() == 0
                     && !ambient.trackable
-                    && !matches!(ambient.value, owned_null!() | OwnedValue::Bool(_)),
+                    && !matches!(ambient.value, owned_null!(OwnedValue::Bool(_))),
                 not_register,
             ))
         // #3795: a source that can hand the register back by pointer through
@@ -93278,7 +93274,7 @@ fn fold_walk_refusal_is_guess<S: EvalSemantics>(
         MovedRegister::Lost => (false, &reg.value),
     };
     !trackable
-        || (!matches!(elem.value, owned_null!() | OwnedValue::Bool(_)) && elem.value == *register)
+        || (!matches!(elem.value, owned_null!(OwnedValue::Bool(_))) && elem.value == *register)
 }
 
 /// Whether destructuring `value` with the literal-keyed `pattern` raises a value
@@ -93347,11 +93343,11 @@ impl NavKind {
     /// fails it too, and a `try` catching it is what jq does.
     fn would_succeed_on(self, value: &OwnedValue) -> bool {
         match self {
-            Self::Field => matches!(value, OwnedValue::Object(_) | owned_null!()),
-            Self::Index => matches!(value, OwnedValue::Array(_) | owned_null!()),
+            Self::Field => matches!(value, owned_null!(OwnedValue::Object(_))),
+            Self::Index => matches!(value, owned_null!(OwnedValue::Array(_))),
             Self::Slice => matches!(
                 value,
-                OwnedValue::Array(_) | OwnedValue::String(_) | OwnedValue::Null
+                owned_null!(OwnedValue::Array(_) | OwnedValue::String(_))
             ),
             Self::Iterate => matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)),
         }
@@ -93533,7 +93529,7 @@ fn source_may_alias_register<S: EvalSemantics>(
     let names_register = trackable
         || frame
             .register()
-            .is_some_and(|register| !matches!(register, owned_null!() | OwnedValue::Bool(_)));
+            .is_some_and(|register| !matches!(register, owned_null!(OwnedValue::Bool(_))));
     S::TAG == EvalTag::Jq
         && !(identity_passthrough(source, true)
             && (trackable || !passthrough_mixes_dot_and_marker(source)))
@@ -127439,7 +127435,7 @@ fn yq_del_front_counted_paths<S: EvalSemantics>(
         let mut container: Vec<YqDelSeg> = Vec::new();
         for (i, step) in steps.iter().enumerate() {
             let (idx, respelled) = match (&step.component, at) {
-                (Expr::Index { idx, key: None }, OwnedValue::Array(_) | owned_null!()) => {
+                (Expr::Index { idx, key: None }, owned_null!(OwnedValue::Array(_))) => {
                     (*idx, *idx < 0)
                 }
                 (Expr::Field(name), OwnedValue::Array(_)) => {

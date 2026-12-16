@@ -700,7 +700,7 @@ pub(crate) fn eval_owned_number_map<S: EvalSemantics>(
 /// finite plain numbers, and arrays and objects of those ([`eval_owned_number_map`]).
 fn is_plain_answer(value: &OwnedValue) -> bool {
     match value {
-        owned_null!() | OwnedValue::Bool(_) | OwnedValue::String(_) => true,
+        owned_null!(OwnedValue::Bool(_) | OwnedValue::String(_)) => true,
         OwnedValue::Array(items) => items.iter().all(is_plain_answer),
         OwnedValue::Object(map) => map.values().all(is_plain_answer),
         other => crate::jq::eval::is_plain_finite_number(other),
@@ -5799,7 +5799,7 @@ fn source_spelling<C: DocumentCursor>(
     // spelled the canonical way, and most of them are decided by one comparison.
     if !matches!(
         value,
-        owned_null!()
+        OwnedValue::Null
             | OwnedValue::Bool(_)
             | OwnedValue::SpelledScalar(..)
             | OwnedValue::Int(_)
@@ -7800,7 +7800,7 @@ fn respell_by_tree(value: &mut OwnedValue, tree: &CommentTree, depth: usize) {
         return;
     }
     match value {
-        owned_null!() | OwnedValue::Bool(_) => {
+        owned_null!(OwnedValue::Bool(_)) => {
             if let Some(spelling) = tree
                 .meta()
                 .spelling()
@@ -7829,7 +7829,7 @@ fn respell_by_tree(value: &mut OwnedValue, tree: &CommentTree, depth: usize) {
 fn respell_by_cursor<C: DocumentCursor>(value: &mut OwnedValue, cursor: &C, depth: usize) {
     super::value::assert_value_tree_depth(depth);
     match value {
-        owned_null!() | OwnedValue::Bool(_) => {
+        owned_null!(OwnedValue::Bool(_)) => {
             // An alias is spelled as its anchor's node is.
             let target = cursor.alias_target_cursor();
             let cursor = target.as_ref().unwrap_or(cursor);
@@ -19648,7 +19648,7 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         // What promoting it would read, decoded as promoting it decodes, without remembering it:
         // a jump keeps nothing of what it tests.
         let value = to_owned_cursor_unremembered::<S, _>(&c)?;
-        Ok(!matches!(value, owned_null!() | OwnedValue::Bool(false)))
+        Ok(!matches!(value, owned_null!(OwnedValue::Bool(false))))
     }
 
     fn single(&self, expr: &Expr, node: usize) -> Option<Result<DocVal, EvalError>> {
@@ -55249,7 +55249,7 @@ fn path_context_step_bool_null_key<S: EvalSemantics, V: DocumentValue>(
     tpos: &PathContextPos<V>,
     out: &mut Vec<PathContextPos<V>>,
 ) -> Option<Result<(), Control>> {
-    if S::TAG != EvalTag::Yq || !matches!(component, OwnedValue::Bool(_) | owned_null!()) {
+    if S::TAG != EvalTag::Yq || !matches!(component, owned_null!(OwnedValue::Bool(_))) {
         return None;
     }
     let text = crate::jq::eval::yq_mapping_index_text::<S>(component)?;
@@ -55340,7 +55340,7 @@ fn path_context_step_bool_null_key<S: EvalSemantics, V: DocumentValue>(
 fn yq_format_path_components<S: EvalSemantics>(mut path: Vec<OwnedValue>) -> Vec<OwnedValue> {
     if S::TAG == EvalTag::Yq {
         for comp in &mut path {
-            if matches!(comp, owned_null!() | OwnedValue::Bool(_)) {
+            if matches!(comp, owned_null!(OwnedValue::Bool(_))) {
                 if let Some(text) = crate::jq::eval::yq_mapping_index_text::<S>(comp) {
                     *comp = OwnedValue::String(text.into());
                 }
@@ -55372,7 +55372,7 @@ fn path_component_step_expr(component: &OwnedValue) -> Option<Expr> {
             idx: *f as i64,
             key: Some(NumberKey::Literal(*f, text.to_string().into_boxed_str())),
         },
-        owned_null!()
+        OwnedValue::Null
         | OwnedValue::Bool(_)
         | OwnedValue::SpelledScalar(..)
         | OwnedValue::Array(_)
@@ -70345,7 +70345,7 @@ fn owned_index_component<S: EvalSemantics, V: DocumentValue>(
         // `{false: 42}`) stay typed while quoted keys (`{"null": 42}`) and detached
         // constructed objects report the string key; a miss keeps the typed `Null`/`Bool`
         // component. Collection keys (`Array`/`Object`, #8490) always report `""`.
-        if matches!(key, OwnedValue::Bool(_) | owned_null!()) {
+        if matches!(key, owned_null!(OwnedValue::Bool(_))) {
             if let OwnedValue::Object(map) = target {
                 if map.contains_key(text) {
                     if let Some(base) = target_id.base {

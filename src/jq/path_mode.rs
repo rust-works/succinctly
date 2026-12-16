@@ -5052,10 +5052,9 @@ impl<'e> Interp<'e> {
                 let container = match (container, key) {
                     (
                         OwnedValue::Array(_),
-                        OwnedValue::String(_)
-                        | OwnedValue::Bool(_)
-                        | owned_null!()
-                        | OwnedValue::Object(_),
+                        owned_null!(
+                            OwnedValue::String(_) | OwnedValue::Bool(_) | OwnedValue::Object(_)
+                        ),
                     ) if self.mode == EvalTag::Jq => {
                         stand_in = OwnedValue::array_from(Vec::new());
                         &stand_in
@@ -7613,7 +7612,7 @@ fn sub_inserts_ok(inserts: &OwnedValue) -> bool {
     match inserts {
         OwnedValue::Array(items) => items
             .iter()
-            .all(|v| matches!(v, OwnedValue::String(_) | owned_null!())),
+            .all(|v| matches!(v, owned_null!(OwnedValue::String(_)))),
         _ => false,
     }
 }
