@@ -440,6 +440,11 @@ QUERIES = [
     # 39.6M for the commit before #7743). A `--jsonargs` word takes the same route and cannot be a
     # row here: a word comes after the program, where a row has only its files.
     ("argjson_objects", "none", "-", "jq", "$v | length"),
+    # #5429 (ADR-0030 P2 decision 4): a slice keeps its elements' presentation handles, behind one
+    # null check in `ArrayOf::slice` that every jq-mode slice pays. A loop that peels one element
+    # per step is that check at its most frequent: 20,000 slices, each an O(1) window.
+    ("slice_while_loop", "none", "-", "jq",
+     "[range(20000)] | [while(length > 0; .[1:])] | map(.[0]) | add"),
     # #8972: selective yq `=` creating a new field on a subset of records. No row above runs a
     # yq-mode plain assignment (`=`), so #8466's Pass-2 LHS re-read (which gated on
     # `needs_path_prepass`, cloning and re-evaluating the whole LHS even when `select(.active)` is
@@ -497,6 +502,7 @@ QUERY_FLAGS = {
     "fold_def_update": ["-n"],
     "fold_foreach": ["-n"],
     "fold_bound_getpath": ["-n"],
+    "slice_while_loop": ["-n"],
     # #7881: the value under test is the flag's own argument.
     "argjson_objects": ["-n", "--argjson", "v", ARGJSON_OBJECTS_TEXT],
     # #8972: compact JSON output so formatting does not dilute the selective `=` write cost.
