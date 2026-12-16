@@ -2790,6 +2790,47 @@ pub mod alias_identity {
             self
         }
 
+        /// This table without the alias positions in `cut`, which a write rebound (#9004): from
+        /// then on they are plain copies, neither redirected onto their anchor nor mirrored from
+        /// it. A group left with no alias is dropped. An external-anchor group keeps its place
+        /// with fewer members, because [`Self::external_written`] names groups by index.
+        fn without_aliases(&self, cut: &[Vec<OwnedValue>]) -> Self {
+            let mut groups = Vec::new();
+            let mut orig_defs = Vec::new();
+            for (orig_def, (def, aliases)) in self.orig_defs.iter().zip(&self.groups) {
+                let kept: Vec<Vec<OwnedValue>> = aliases
+                    .iter()
+                    .filter(|alias| !cut.contains(alias))
+                    .cloned()
+                    .collect();
+                if !kept.is_empty() {
+                    groups.push((def.clone(), kept));
+                    orig_defs.push(orig_def.clone());
+                }
+            }
+            let external = self
+                .external_groups
+                .iter()
+                .map(|members| {
+                    members
+                        .iter()
+                        .filter(|member| !cut.contains(member))
+                        .cloned()
+                        .collect()
+                })
+                .collect();
+            let fresh = Self::from_groups(groups).with_external_groups(external);
+            let mut next = self.clone();
+            next.groups = fresh.groups;
+            next.orig_defs = orig_defs;
+            next.alias_group = fresh.alias_group;
+            next.alias_prefixes = fresh.alias_prefixes;
+            next.alias_count = fresh.alias_count;
+            next.external_groups = fresh.external_groups;
+            next.external_by_member = fresh.external_by_member;
+            next
+        }
+
         /// Whether this table's merge layouts were collected under
         /// `--yaml-fix-merge-anchor-to-spec` (#8482).
         fn spec_mode(&self) -> bool {
@@ -5503,6 +5544,110 @@ pub mod alias_identity {
         }
     }
 
+    /// What a write puts at the positions it ends at, for [`sever_rebound`] (#9004).
+    #[derive(Clone, Copy)]
+    pub(crate) enum Rebind<'e> {
+        /// `path = value`, with `value` read from the document the write starts from.
+        Assign(&'e Expr),
+        /// `path |= filter`, for a filter that is not itself a shape-preserving write (that one
+        /// is redirected onto the anchor, `Redirect::through_terminal`).
+        Update(&'e Expr),
+    }
+
+    /// Detach every alias position among `paths` (resolved and redirected over `doc`) that this
+    /// write rebinds, so later writes of the filter neither go through it onto the anchor nor
+    /// mirror the anchor into it (#9004). Called before the write's [`mirror_after_write`].
+    ///
+    /// The table tells shared nodes apart by value, and a write of an equal value leaves nothing
+    /// to tell: `.c = {"d": 1, "e": 2}` over `b: &b {d: 1, e: 2}` / `c: *b` left `.c.d = 9`
+    /// writing `b`. yq (v4.53.3) decides by the node written. A new node (a literal, a
+    /// construction, `.b`'s copied content) replaces the alias, while the alias node itself
+    /// (`.c = .c`, `.c |= .`, `.c |= . + {}`, which yq discards) keeps it. Only those two clear
+    /// cases are told apart: a value read through a variable or a function is left as before.
+    pub(crate) fn sever_rebound(paths: &[Expr], doc: &OwnedValue, rebind: Rebind<'_>) {
+        let Some(Some(next)) = with_table(|table| {
+            let mut cut: Vec<Vec<OwnedValue>> = Vec::new();
+            for path in paths {
+                let Some(steps) = concrete_steps(path, doc) else {
+                    continue;
+                };
+                let Some(key) = position_key(&steps) else {
+                    continue; // patchcov: coverage tolerate-line reason="unreachable: concrete_steps yields only the string and integer steps position_key spells (#9004)"
+                };
+                let group = table.alias_group.get(&key).copied();
+                let external = table.external_by_member.get(&key).copied();
+                if (group.is_some() || external.is_some())
+                    && rebind_replaces_alias(table, doc, rebind, group, external)
+                    && !cut.contains(&steps)
+                {
+                    cut.push(steps);
+                }
+            }
+            (!cut.is_empty()).then(|| table.without_aliases(&cut))
+        }) else {
+            return;
+        };
+        TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(next)));
+    }
+
+    /// Whether `rebind` writes a node other than the alias at a position of `group` (or of the
+    /// external group `external`): see [`sever_rebound`].
+    fn rebind_replaces_alias(
+        table: &AliasTable,
+        doc: &OwnedValue,
+        rebind: Rebind<'_>,
+        group: Option<usize>,
+        external: Option<usize>,
+    ) -> bool {
+        match rebind {
+            Rebind::Update(filter) => builds_node(filter),
+            Rebind::Assign(value) => {
+                if builds_node(value) {
+                    return true;
+                }
+                // A path read: another alias of the same anchor is the same alias node in yq
+                // (`.c = .c`, `.c = .c2`); anything else is a copy of a different node.
+                let Some(source) = concrete_steps(value, doc) else {
+                    return false;
+                };
+                let Some(key) = position_key(&source) else {
+                    return false; // patchcov: coverage tolerate-line reason="unreachable: concrete_steps yields only the string and integer steps position_key spells (#9004)"
+                };
+                let same_group = group.is_some() && table.alias_group.get(&key).copied() == group;
+                let same_external =
+                    external.is_some() && table.external_by_member.get(&key).copied() == external;
+                !same_group && !same_external
+            }
+        }
+    }
+
+    /// Whether `expr`'s output is a node it builds, never one it reads from its input: a literal,
+    /// a construction, a comparison, a format, or an arithmetic result whose left operand is one
+    /// (yq's `+` copies its left node, so `. + {}` hands back the node it was given).
+    fn builds_node(expr: &Expr) -> bool {
+        match expr {
+            Expr::Paren(inner) => builds_node(inner),
+            Expr::Pipe(stages) => stages
+                .iter()
+                .rev()
+                .find(|stage| !matches!(stage, Expr::Identity))
+                .is_some_and(builds_node),
+            Expr::As { body, .. } => builds_node(body),
+            Expr::Arithmetic { left, .. } => builds_node(left),
+            Expr::Literal(_)
+            | Expr::Object(_)
+            | Expr::Array(_)
+            | Expr::StringInterpolation(_)
+            | Expr::Format(_)
+            | Expr::Negate(_)
+            | Expr::Compare { .. }
+            | Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Not => true,
+            _ => false,
+        }
+    }
+
     /// Apply a simultaneous batch of pre-delete [`RemovalOp`]s to `path` (#8762).
     /// Returns `None` if `path` or any of its ancestors was removed; otherwise returns the
     /// post-delete path with every affected array index shifted down.
@@ -6599,6 +6744,15 @@ pub mod alias_identity {
     }
 
     pub(crate) fn mirror_after_write(_pre: &OwnedValue, _post: &mut OwnedValue) {}
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Rebind<'e> {
+        Assign(&'e Expr),
+        Update(&'e Expr),
+    }
+
+    /// No alias is tracked without a table, so none is detached.
+    pub(crate) fn sever_rebound(_paths: &[Expr], _doc: &OwnedValue, _rebind: Rebind<'_>) {}
 
     pub(crate) fn mirror_and_rebase_after_del(
         _pre: &OwnedValue,
@@ -55563,6 +55717,14 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // container no-op flags are simply `S::TAG == EvalTag::Yq` here, unlike
     // `eval_update`'s operator-gated `scalar_noop`).
     let yq_noop = S::TAG == EvalTag::Yq;
+    // #9004: a target that ends at an alias is rebound by a new node, which detaches it.
+    if S::TAG == EvalTag::Yq {
+        alias_identity::sever_rebound(
+            &paths,
+            &pristine,
+            alias_identity::Rebind::Assign(value_expr),
+        );
+    }
     let assign_int_plan = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
         .then(|| int_mapping_keys::prepare_subtree_assign(&pristine, &paths, value_expr))
         .flatten();
@@ -56153,6 +56315,10 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         });
     }
     let (mut paths, target_was_alias): (Vec<Expr>, Vec<bool>) = targeted.into_iter().unzip();
+    // #9004: `.c |= {..}` rebinds an alias target with a new node, which detaches it.
+    if S::TAG == EvalTag::Yq && target_was_alias.contains(&true) {
+        alias_identity::sever_rebound(&paths, &result, alias_identity::Rebind::Update(filter_expr));
+    }
 
     // yq's slice-assignment no-op (#1101, generalized to any chain depth by
     // #1116) — `update_path` itself now no-ops the *write* whenever it
