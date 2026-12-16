@@ -72,6 +72,18 @@ fn the_stages_before_one_that_is_not_run_again_are_still_asked() -> Result<()> {
     Ok(())
 }
 
+/// A builtin with an effect is not run again, so the stage behind it prints nothing more.
+#[test]
+fn a_stage_that_prints_is_not_run_again() -> Result<()> {
+    for halt in ["halt_error", "halt_error(3)", "stderr"] {
+        let filter = format!(".a[] | (select(. == 1) // {halt}) | error(\"x\")");
+        let (_, stderr, _) =
+            run_yq_stdin_with_stderr(&filter, "a: [1, 2]\n", &["--jq-extensions"])?;
+        assert_eq!(stderr.trim_end(), "Error: x", "{filter}");
+    }
+    Ok(())
+}
+
 /// A user function as the last stage is not run again, so it does not stop the earlier stages
 /// from being asked. `def` is a `--jq-extensions` extension, so yq has no answer of its own here.
 #[test]
