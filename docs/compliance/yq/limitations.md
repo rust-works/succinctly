@@ -1448,26 +1448,16 @@ What still differs:
 - A `load()`ed document detaches its origin (`load("f2.yaml") | document_index` is `0` as in yq), but does not stamp the loaded file's name on its nodes (`yq -n '[load("f1.yaml") | filename]'` is `f1.yaml`, and `yq '[load("f2.yaml") | filename]' f1.yaml` is `f2.yaml`, where succinctly answers `""`).
 - A metadata assignment (`.x line_comment = filename`) is still refused with the `document_index/file_index/filename` error rather than resolved once against the first document, so a multi-file run never stamps every file with the first one's name — yq answers each file's own name there.
 
-### `. as $x | [$x]` under `--eval-all` collects one copy per document, not one per binding (#2427)
+### `as` bindings under `--eval-all` cross the document list ([#2427](https://github.com/rust-works/succinctly/issues/2427), [#8497](https://github.com/rust-works/succinctly/issues/8497), [#8452](https://github.com/rust-works/succinctly/issues/8452))
 
-`--eval-all` follows real yq's `EvaluateTogether` rules for `[E]` and for binary operators
-(see [the context-list section](#yqs-context-list-evaluation-model-in-a-single-document-2451)), but not for
-variable binding. `operator_variables.go` consults the same flag, and the observable effect
-is that the *body* of an `as` binding keeps seeing the whole document list even though the
-binding itself is per document — so a `[...]` in the body collects one entry per document
-in context rather than one per binding. Live against v4.53.3, `f1.yaml`/`f2.yaml` as above:
+Since [#8497](https://github.com/rust-works/succinctly/issues/8497) (`YqListStage::AsTogether` / `as_together`), `--eval-all` follows real yq's `EvaluateTogether` rule for variable bindings (`operator_variables.go`) as well as for `[E]`, binary operators, `ireduce`, and `{}`: the binding source runs once read-only over the whole document list, and the body runs once per bound value against the whole document list (or against the single bound node when the body starts with the bare `$var`).
+Live against v4.53.3 over `f1.yaml`/`f2.yaml` as above, `ea -o=json -I0 '. as $x | [$x]'` now prints `[{"a":1,"name":"first"},{"a":1,"name":"first"}]` and `[{"b":2,"name":"second"},{"b":2,"name":"second"}]`, matching yq; `.k as $i | [$i]`, `.k as $i | .a | .[$i]`, `.k as $i | .k`, `.k as $i | .k + $i`, `.k as $i | select(file_index == 0) | .a[$i]`, `select(fi == 0) as $first | select(fi == 1) | . * $first`, `(.a // 5) as $x | $x`, and `.missing as $i | .a[$i]` all match yq v4.53.3 as well (pinned in `tests/yq_cli/i8452.rs`).
 
-```bash
-$ yq ea -o=json -I0 '. as $x | [$x]' f1.yaml f2.yaml
-[{"a":1,"name":"first"},{"a":1,"name":"first"}]
-[{"b":2,"name":"second"},{"b":2,"name":"second"}]
-$ succinctly yq --eval-all -o=json -I0 '. as $x | [$x]' f1.yaml f2.yaml
-[{"a":1,"name":"first"}]
-[{"b":2,"name":"second"}]
-```
+Two differences remain inside an `as` body under multi-document `--eval-all` ([#8452](https://github.com/rust-works/succinctly/issues/8452)), neither specific to `as`:
 
-`. as $d | $d` (no collect in the body) agrees, as does every other row of #2427's own
-capture table.
+- **Static or no-input index keys (`traverseArrayOperator` / `collectTogether`)**: in yq v4.53.3, indexing a field directly on the `EvaluateTogether` document list evaluates a static or no-input key (`0`, bare `$i`, `env(X)`) once per document in context, multiplying every result by the document count — even without `as`, `yq ea '.a[0]'` over two documents prints `1 1 4 4` where `succinctly yq` prints `1 4`.
+  Inside an `as` body the same rule applies: over `k: 0, a: [1, 2, 3]` / `k: 1, a: [4, 5, 6]`, `ea '.k as $i | .a[$i]'` crosses `$i` over both documents (`1 4 2 5` here, matching `ea '.k as $i | .a | .[$i]'` in both tools), whereas yq v4.53.3 also repeats each element once per document (`1 1 4 4 2 2 5 5`, and 27 outputs over three documents); `ea '.k as $i | .a[0]'`, `ea '0 as $i | .a[$i]'`, and `ea '(.a | .k) as $i | .b[$i]'` differ by the same factor (`1 4 1 4` vs `1 1 4 4 1 1 4 4`, `10 30 20 40` vs `10 10 30 30 20 20 40 40`).
+- **In-place writes across `as` iterations**: yq's `as` body mutates the same live document nodes in place on every iteration, so `ea '.k as $i | .x = $i'` over the two documents above prints four documents all carrying `x: 1` (and `.k as $i | .a[$i] = 99` sets both indices in all four), whereas `succinctly yq` returns independent copies (`x: 0`, `x: 0`, `x: 1`, `x: 1`), the same shared-node mutation limit recorded for `.k = [.]` and `(.a.c = 1), (.b.c = 2)`.
 
 ### `and` and `or` read both operands over the whole document list under `--eval-all` ([#7184](https://github.com/rust-works/succinctly/issues/7184))
 
@@ -1485,7 +1475,7 @@ yq's `alternativeOperator` is a `crossFunctionWithPrefs` operator, so under `Eva
 The right side is evaluated when the first falsy output needs it, so an error in it raises only then.
 `succinctly yq` ran `//` once per document.
 26 rows over `a: 1` / `c: 3` / `e: 5` are pinned against yq v4.53.3 in `tests/yq_cli/i7173.rs`.
-Still differing, and not specific to `//`: an `as $x` binding or `. as $d | ...` over a list of several nodes (`(.a // 5) as $x | $x` is `1` in yq).
+Since [#8497](https://github.com/rust-works/succinctly/issues/8497) (`as_together`), `(.a // 5) as $x | $x` (`1`), `(.a // 5) as $x | [$x]` (`[1,1,1]`), and `. as $d | $d.a // 5` (`1`, then six `5`s) also match yq v4.53.3 (`tests/yq_cli/i8452.rs`).
 
 ### `=` and `+=` read their right side once over the whole document list under `--eval-all` ([#7137](https://github.com/rust-works/succinctly/issues/7137))
 
@@ -6026,9 +6016,10 @@ Three related divergences are **not** covered and stay open (a fourth is now res
   what makes `[...]` collect once across documents and binary operators go cartesian under
   `--eval-all`. It is a flag on the document nodes the all-at-once multi-file reader
   builds, never set inside a single document, so it changes nothing here. Implemented for
-  `[...]` and for binary operators by #2427; `as` still consults it in real yq and does not
-  here, which is the one row of that issue's capture table still open (see
-  [that section](#-as-x--x-under---eval-all-collects-one-copy-per-document-not-one-per-binding-2427)).
+  `[...]` and for binary operators by #2427, and for `as` bindings by #8497 (see
+  [that section](#as-bindings-under---eval-all-cross-the-document-list-2427-8497-8452);
+  static/no-input index-key multiplication and in-place writes across `as` iterations still
+  differ, #8452).
   `ireduce` and an empty `{}` follow it too since #2427 ([that section](#src-as-x-ireduce-init-update-and--under---eval-all-read-the-whole-document-list-2427)).
 - **A union of two assignments.** yq's pointer guard also fires for two operands that both
   hand back the *same, mutated* context, which is the case its own source comment names:
@@ -8034,6 +8025,7 @@ Also still diverging: a slice bound with no output is an error in yq (`.[$nope:]
 number, got 0 instead`) and nothing here (#4197); and `1 as $y | select(false) as $y | $y` is `1` in yq
 and nothing here, because the outer `$y` is not substituted into a body that rebinds the name.
 Under `--eval-all` yq reads a constant or static index operand once over the whole document list, so each key comes once per document: `yq ea '.a[0]'` over three files holding one array each prints each file's first element three times, where `succinctly yq` reads a static/no-input key per document and prints it once.
+The same static/no-input index-key rule applies to a bound variable inside an `as` body ([#8452](https://github.com/rust-works/succinctly/issues/8452)): `ea '.k as $i | .a[$i]'` crosses `$i` over every document (`1, 4, 2, 5` over two documents, matching `ea '.k as $i | .a | .[$i]'` in both tools), whereas yq also repeats each indexed result once per document (`1, 1, 4, 4, 2, 2, 5, 5`; pinned in `tests/yq_cli/i8452.rs`).
 Since [#8497](https://github.com/rust-works/succinctly/issues/8497), a computed index key that reads its input under multi-document `--eval-all` follows yq v4.53.3's per-construct context model (pinned by `tests/yq_cli/i8497.rs`).
 At the top level — including reads, `=`, `|=`, compound writes (`+=`, `-=`, `*=`), `del`, metadata writes, `as` sources, binary ops, `//`, `and`/`or`, and `ireduce` — a direct computed key (`.a[.k]`, `.a[.zz]`, `.zz[.zz] = 1`, `.zz[length] = 1`, `.zz[keys[-1]] = 1`) reads once across the whole document list (read-only, with `EvaluateTogether` cleared inside the key), while a key after a field step or fan-out (`.x.a[.i]`, `.l[].a[.i]`, `.l[] | .a[.i]`) reads the first node across all documents.
 Inside per-document or per-candidate constructs (`[...]`, `{...}`, `select`, `with`, `|=` update bodies, `map`, and `. as $d | $d...`), the computed key reads each document's own sub-context (`ea '[.l[].a[.i]]'` and `ea '[.l[].a[.i]] as $v | $v'` are `[2,4,5,7]`, `ea 'with(.l; .[].a[.i] = 9)'` and `ea '.[] |= (.[].a[.i] = 9)'` write `[1,9],[3,9]` and `[9,6],[9,8]`).
