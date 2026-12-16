@@ -217,10 +217,17 @@ fn overlapping_and_dynamic_selective_assign_keeps_reread_8972() -> Result<()> {
         )],
     )?;
     check(
-        "items: [{active: true}]\n",
+        "items: [{a: 1}, {sub: {y: 2}}]\n",
         &[(
-            "(.items[] | select(parent | length == 1)).y = 1",
-            "{\"items\":[{\"active\":true,\"y\":1}]}\n",
+            "(.items[] | select(.sub.y == null)).sub.y = 1",
+            "{\"items\":[{\"a\":1,\"sub\":{\"y\":1}},{\"sub\":{\"y\":2}}]}\n",
+        )],
+    )?;
+    check(
+        "items: [{a: 1}, {y: 1}, {a: 2}]\n",
+        &[(
+            "(.items[] | select((.a // .y) == 1)).y = 9",
+            "{\"items\":[{\"a\":1,\"y\":9},{\"y\":9},{\"a\":2}]}\n",
         )],
     )?;
     check(
