@@ -1307,6 +1307,23 @@ fn refuse_yaml_complex_keys_for_inplace(
     })
 }
 
+/// Whether `raw`, the text of a transcoded input, holds what may be a comment in its format. A
+/// comment marker inside a string counts too.
+fn may_hold_comment(input: TranscodedInput, raw: &[u8]) -> bool {
+    let holds = |markers: &[u8]| raw.iter().any(|b| markers.contains(b));
+    match input {
+        TranscodedInput::Xml => raw.windows(4).any(|w| w == b"<!--"),
+        TranscodedInput::Toml => holds(b"#"),
+        TranscodedInput::Props => holds(b"#!"),
+        // yq drops an INI file's comments itself.
+        TranscodedInput::Ini
+        | TranscodedInput::Base64
+        | TranscodedInput::Uri
+        | TranscodedInput::Csv
+        | TranscodedInput::Tsv => false,
+    }
+}
+
 /// Marker for [`refuse_yaml_complex_keys_for_inplace`]'s own error, so it can
 /// tell its refusal from a parse or nesting-depth error the walk also raises.
 #[derive(Debug)]
@@ -31179,7 +31196,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 && sink.report_count() == reports_before_eval_all
                 && !found_no_match(args.exit_status, any_truthy)
             {
-                if resolve_run_input_format(args.input_format, &input_files) != InputFormat::Json {
+                let format = resolve_run_input_format(args.input_format, &input_files);
+                if format != InputFormat::Json {
                     let mut original = std::fs::read(first)
                         .with_context(|| format!("failed to read file: {first}"))?;
                     let bom_len = front_matter::leading_bom_len(&original);
@@ -31192,7 +31210,24 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                             original = glued;
                         }
                     }
-                    refuse_yaml_complex_keys_for_inplace(&original, first, after_bom)?;
+                    // #8177: two first files the walk would refuse, where yq writes the run's
+                    // results into them: an empty YAML one, and a transcoded one (TOML, XML, ...,
+                    // which reads as `Yaml` here too), whose text is not YAML and holds no complex
+                    // key. A transcoded file that is empty or has no document, or that may hold a
+                    // comment `--eval-all` would drop (#4380), keeps the walk.
+                    let skip_walk = match transcoded_input() {
+                        Some(input) => {
+                            !original.is_empty()
+                                && !may_hold_comment(input, &original)
+                                && input_sources
+                                    .first()
+                                    .is_some_and(|source| source.4 == 0 && !source.0.is_empty())
+                        }
+                        None => original.is_empty() && format == InputFormat::Yaml,
+                    };
+                    if !skip_walk {
+                        refuse_yaml_complex_keys_for_inplace(&original, first, after_bom)?;
+                    }
                 }
                 // #8172: a first file holding no document `--doc` selects keeps its bytes.
                 let first_holds_selected_doc = args.document.is_none()
