@@ -63,3 +63,20 @@ fn test_9037_scalar_arithmetic_writes_keep_the_computed_node() -> Result<()> {
     }
     Ok(())
 }
+
+/// A construction entry carried on by `. OP literal` keeps the other entries' nodes, and one that
+/// computes from no node (`null + 1`) or adds a container is left to the routes it had before.
+#[test]
+fn test_9037_arithmetic_tail_beside_other_entries() -> Result<()> {
+    let doc = "arr:\n  - 1 # one\n  - 2\nc: 3 # cc\nd:\n  e: 1 # e\nk: !!int 5 # k\nf: 1.5\n";
+    for (filter, want) in [
+        ("[.c, (.k + .f | . + 1)]", "- 3 # cc\n- !!float 7.5 # k\n"),
+        ("[.c, .x + .y | . + 1]", "- 3 # cc\n"),
+        ("[.c, ([.d | keys] + [.c] | .[0])]", "- 3 # cc\n- - e\n"),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!(code, 0, "{filter}");
+        assert_eq!(out, want, "{filter}");
+    }
+    Ok(())
+}
