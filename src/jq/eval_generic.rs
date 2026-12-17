@@ -14761,6 +14761,9 @@ pub fn yq_bind_origin_doc_token(origin: &Option<BindOrigin>) -> Option<usize> {
             .map(|(_, d)| d)
             .or_else(|| meta_node.map(|(_, d)| d))
             .or_else(|| slice_members.as_deref().and_then(slice_doc)),
+        // Only `omit(...)` reads these node identities (#8266), and it reads them from
+        // the live document, so they call for no pre-write resolver.
+        BindOrigin::Constructed(_) => None,
     }
 }
 
@@ -25951,11 +25954,13 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                     }
                     if pre_write_origin::is_active() {
                         match &var.node {
-                            Some(BindOrigin::Node { node, document })
-                            | Some(BindOrigin::Owned {
-                                meta_node: Some((node, document)),
-                                ..
-                            }) if pre_write_origin::owns_document(*document) => {
+                            Some(
+                                BindOrigin::Node { node, document }
+                                | BindOrigin::Owned {
+                                    meta_node: Some((node, document)),
+                                    ..
+                                },
+                            ) if pre_write_origin::owns_document(*document) => {
                                 pre_write_origin::note_emitted(*document, *node);
                             }
                             _ => {}
