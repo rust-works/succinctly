@@ -1308,6 +1308,64 @@ pub(crate) mod yq_read_only_context {
     }
 }
 
+#[cfg(feature = "std")]
+std::thread_local! {
+    static YQ_SETPATH_UNCOUNTED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// While held, yq's `setpath` path count (#9086) is not asked.
+///
+/// It is held while a counted pipe runs, and for a whole program whose `setpath` path names a
+/// variable ([`enter_yq_setpath_uncounted_scope`]). Without `std` there is no thread-local to say
+/// so, and the count is never asked.
+#[must_use]
+pub struct YqSetpathUncounted {
+    #[cfg(feature = "std")]
+    previous: bool,
+}
+
+impl YqSetpathUncounted {
+    pub(crate) fn enter() -> Self {
+        Self {
+            #[cfg(feature = "std")]
+            previous: YQ_SETPATH_UNCOUNTED.with(|c| c.replace(true)),
+        }
+    }
+
+    pub(crate) fn active() -> bool {
+        #[cfg(feature = "std")]
+        return YQ_SETPATH_UNCOUNTED.with(core::cell::Cell::get);
+        #[cfg(not(feature = "std"))]
+        true
+    }
+}
+
+#[cfg(feature = "std")]
+impl Drop for YqSetpathUncounted {
+    fn drop(&mut self) {
+        YQ_SETPATH_UNCOUNTED.with(|c| c.set(self.previous));
+    }
+}
+
+/// The scope the CLI holds over a whole yq program whose `setpath` path names a variable (#9086).
+///
+/// yq reads a variable once however many nodes reach the stage, and some routes splice the bound
+/// value in as a literal before the pipe runs, which leaves the count nothing to tell it from one
+/// written in the filter.
+#[must_use]
+pub fn enter_yq_setpath_uncounted_scope(program: &Expr) -> Option<YqSetpathUncounted> {
+    let names_variable = |path: &Expr| {
+        super::walk::any_subexpr(path, &mut |e| {
+            matches!(e, Expr::Var(_) | Expr::TrackedVar(_))
+        })
+    };
+    super::walk::any_subexpr(
+        program,
+        &mut |e| matches!(e, Expr::Builtin(Builtin::SetPath(path, _)) if names_variable(path)),
+    )
+    .then(YqSetpathUncounted::enter)
+}
+
 /// Set while a write's right side is evaluated: an assignment's (`=`, `+=` and the other compound
 /// operators, `//=`) and an update's filter (`|=`), in every mode (#8096). There an `error` after a
 /// stage that matched nothing, whose message answers nothing, declines as it did before #8096
@@ -70190,7 +70248,7 @@ pub(crate) fn owned_type_name(value: &OwnedValue) -> &'static str {
 /// explains -- an `OwnedValue` has no field for an explicit tag at all
 /// (#1416), so this is the untagged/implicit answer only. `eval_owned_pure`'s
 /// own `Builtin::Type` arm is the one caller.
-fn owned_yaml_type_tag(value: &OwnedValue) -> &'static str {
+pub(crate) fn owned_yaml_type_tag(value: &OwnedValue) -> &'static str {
     match value {
         owned_null!() => "!!null",
         OwnedValue::Bool(_) => "!!bool",

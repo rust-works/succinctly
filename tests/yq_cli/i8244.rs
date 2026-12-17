@@ -302,15 +302,11 @@ fn one_document_of_several_takes_the_route_8244() -> Result<()> {
 }
 
 /// succinctly's own surface (`--jq-extensions`, no yq oracle) keeps the whole-document route for
-/// `setpath`/`delpaths` and for a write onto `(.)?`, the node itself: the output is main's.
+/// `delpaths` and for a write onto `(.)?`, the node itself: the output is main's. `setpath` was
+/// listed here too, but yq has it and refuses one after a `.[]` (#9086, `i9086.rs`).
 #[test]
 fn jq_extension_writes_keep_the_whole_document_route_8244() -> Result<()> {
     for (filter, input, want) in [
-        (
-            ".[] | setpath([\"x\"]; 1)",
-            "a: {b: 1}\nc: {d: [2]}\n",
-            "b: 1\nx: 1\nd:\n  - 2\nx: 1\n",
-        ),
         (
             ".[] | delpaths([[\"b\"]])",
             "a: {b: 1}\nc: {d: [2]}\n",
