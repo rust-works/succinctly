@@ -40755,18 +40755,47 @@ fn eval_each_yq_pipe<S: EvalSemantics, V: DocumentValue>(
 /// a union is already run stage by stage.
 #[cold]
 #[inline(never)]
-fn yq_pipe_error<S: EvalSemantics, V: DocumentValue>(
+pub(super) fn yq_pipe_error<S: EvalSemantics, V: DocumentValue>(
     exprs: &[Expr],
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
     raised: EvalError,
 ) -> EvalError {
+    let root_tag = YqContextTag {
+        together: false,
+        origin: None,
+        detached: ambient_origin_detached(),
+        at_doc_root: is_yq_root_or_owned_root::<S, _>(cursor),
+    };
+    let anchor = cursor.map(|c| (c, root_tag.origin));
+    let anchors = match &anchor {
+        Some(a) => core::slice::from_ref(a),
+        None => &[],
+    };
+    let cur = YqContextCursor::new(root_tag, anchors, false);
+    let root = YqContextItem::new(
+        match cursor {
+            Some(c) => YqContextNode::Cursor(c),
+            None => YqContextNode::Value(value),
+        },
+        root_tag,
+    );
+    yq_earlier_stage_error::<S, V>(exprs, core::slice::from_ref(&root), optional, &cur, raised)
+}
+
+/// [`yq_pipe_error`] over the list the pipe started from: one entry for a document, every document
+/// under `--eval-all` (#9048).
+fn yq_earlier_stage_error<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    roots: &[YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+    raised: EvalError,
+) -> EvalError {
     let mut flat: Vec<Expr> = Vec::new();
     yq_flatten_pipe_stages(exprs, &mut flat);
-    let Some((_, earlier_stages)) = flat.split_last() else {
-        return raised;
-    };
+    let earlier_stages = flat.split_last().map_or(&[][..], |(_, earlier)| earlier);
     let mut pipes = 0;
     let replayable = earlier_stages
         .iter()
@@ -40780,27 +40809,10 @@ fn yq_pipe_error<S: EvalSemantics, V: DocumentValue>(
     if replayed.is_empty() || yq_pipe_has_union(exprs) {
         return raised;
     }
-    let root_tag = YqContextTag {
-        together: false,
-        origin: None,
-        detached: ambient_origin_detached(),
-        at_doc_root: is_yq_root_or_owned_root::<S, _>(cursor),
-    };
-    let anchor = cursor.map(|c| (c, root_tag.origin));
-    let anchors = match &anchor {
-        Some(a) => core::slice::from_ref(a),
-        None => &[],
-    };
-    let cur = YqContextCursor::new(root_tag, anchors, false);
-    let mut list = vec![YqContextItem::new(
-        match cursor {
-            Some(c) => YqContextNode::Cursor(c),
-            None => YqContextNode::Value(value),
-        },
-        root_tag,
-    )];
-    for stage in replayed.chunks(1) {
-        list = match collect_yq_context::<S, V>(stage, &list, optional, &cur) {
+    let mut list = Vec::new();
+    for (at, stage) in replayed.chunks(1).enumerate() {
+        let inputs = if at == 0 { roots } else { &list };
+        list = match collect_yq_context::<S, V>(stage, inputs, optional, cur) {
             Ok(next) => next,
             Err(Control::Error(earlier)) => return earlier,
             Err(_) => return raised,
@@ -41005,6 +41017,17 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
             pending: Some(control),
         }
         | Flow::Escaped(control) => control,
+    };
+    // #9048: yq runs one stage over every document before the next stage starts.
+    let control = match control {
+        Control::Error(raised) => Control::Error(yq_earlier_stage_error::<S, C::Value>(
+            core::slice::from_ref(expr),
+            &inputs,
+            false,
+            &cur,
+            raised,
+        )),
+        other => other,
     };
     let mut owned = vec_with_capacity(items.len());
     for item in items {
