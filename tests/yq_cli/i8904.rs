@@ -47,3 +47,29 @@ fn an_override_in_a_flow_mapping_and_a_list_folds_8904() {
         "l:\n  - !!merge <<: [*b, *a]\n    k: 5\n    e: 9\n",
     );
 }
+
+#[test]
+fn a_fold_that_would_read_back_in_another_order_is_still_expanded_8904() {
+    // A local key written twice is emitted at its first place.
+    let (out, code) = run_yq_stdin(
+        ".z = 1",
+        "x: &x {p: 1}\ny:\n  b: 1\n  <<: *x\n  a: 2\n  b: 8\n",
+        &[],
+    )
+    .expect("yq runs");
+    assert_eq!(
+        (out.as_str(), code),
+        ("x: &x {p: 1}\ny:\n  p: 1\n  a: 2\n  b: 8\nz: 1\n", 0)
+    );
+    // An override the write appends lands after the local keys.
+    let (out, code) = run_yq_stdin(
+        ".y |= . + {\"b\": 5}",
+        "a: &a {b: 1}\nd: &d {e: 1}\ny:\n  <<: [*a, *d]\n  k: 3\n  e: 9\n",
+        &[],
+    )
+    .expect("yq runs");
+    assert_eq!(
+        (out.as_str(), code),
+        ("a: &a {b: 1}\nd: &d {e: 1}\ny:\n  e: 9\n  b: 5\n  k: 3\n", 0)
+    );
+}
