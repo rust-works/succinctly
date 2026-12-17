@@ -216,6 +216,18 @@ fn test_a_null_left_operand_lends_the_node_yq_copies_5429() -> Result<()> {
             (".k as $v | [$v * null]", "- ~ # k\n"),
             (".k as $v | [$v + .zz]", "- ~ # k\n"),
         ],
+    )?;
+    // A `~` left operand is a null too: `+` and `-` copy the right node, `*` the left one.
+    check(
+        "z: ~ # z\nn: 5 # n\nk: ~ # k\nw: null # w\n",
+        &[
+            (".z as $v | [$v + .n]", "- 5 # n\n"),
+            (".z as $v | [$v - .n]", "- 5 # n\n"),
+            (".z as $v | [$v + .k]", "- ~ # k\n"),
+            (".z as $v | [$v + .w]", "- null # w\n"),
+            (".z as $v | [$v * .w]", "- ~ # z\n"),
+            (".z as $v | [$v + null]", "- null\n"),
+        ],
     )
 }
 

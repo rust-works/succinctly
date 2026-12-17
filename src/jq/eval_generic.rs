@@ -41952,7 +41952,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
             let right_node = if S::TAG == EvalTag::Yq
                 && rules.keeps_left_node
                 && !rules.null_left_keeps_node
-                && matches!(outer_val, OwnedValue::Null)
+                && outer_val.is_null()
             {
                 Some(scalar_node_of(&inner_item))
             } else {
