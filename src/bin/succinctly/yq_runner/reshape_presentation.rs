@@ -1649,7 +1649,7 @@ fn entry_pair_opt<C: DocumentCursor>(
                 Expr::tracked_value(r.0.clone()),
             );
             let result = evaluated(&sum, &OwnedValue::Null)?;
-            let null_left = matches!(op, ArithOp::Add | ArithOp::Mul(_)) && l.0 == OwnedValue::Null;
+            let null_left = matches!(op, ArithOp::Add | ArithOp::Mul(_)) && l.0.is_null();
             let mut tree = if null_left {
                 // `null + x` is `x`, node and all.
                 r.1.clone()
@@ -2192,7 +2192,7 @@ fn eval_all_pair(expr: &Expr, docs: &[EaDocument], depth: usize) -> Option<Resul
             let null = (OwnedValue::Null, CommentTree::empty());
             for doc in docs {
                 let pair = match doc.pair.0 {
-                    OwnedValue::Null => &null,
+                    owned_null!() => &null,
                     _ => &doc.pair,
                 };
                 acc = merge_pair(op, acc, pair)?;
@@ -2730,7 +2730,7 @@ fn trace_at_depth(
                     // #6674: an item that passes is kept as it is, with its own tree; one that
                     // fails is dropped. A test with no single answer is the plain route's.
                     let keep = evaluated(cond, item)?;
-                    if matches!(keep, OwnedValue::Null | OwnedValue::Bool(false)) {
+                    if !keep.is_truthy() {
                         first_dropped |= i == 0;
                         continue;
                     }
@@ -2834,7 +2834,7 @@ fn trace_at_depth(
                 loaded
             };
             let targets = collect_write_targets(expr, Some(value))?;
-            let base = if matches!(value, OwnedValue::Null) {
+            let base = if value.is_null() {
                 // A null input has no mapping to write into: the write makes one.
                 empty_object()
             } else {
@@ -3488,10 +3488,7 @@ fn merge_tree(
     // #7070: a null right operand (`.a + null`, `.a + .absent`, `.a * null`) leaves the left node as it
     // is, and yq answers that node itself, so it keeps its flow style and comments (`['dog']`, not a
     // block sequence). A scalar has no collection style to lose, and is the plain case below.
-    if matches!(rv, OwnedValue::Null)
-        && matches!(lv, OwnedValue::Array(_) | OwnedValue::Object(_))
-        && result == lv
-    {
+    if rv.is_null() && matches!(lv, OwnedValue::Array(_) | OwnedValue::Object(_)) && result == lv {
         return Some(lt.clone());
     }
     if let (OwnedValue::Array(l), OwnedValue::Array(r)) = (lv, rv) {

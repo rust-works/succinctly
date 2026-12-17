@@ -652,7 +652,7 @@ pub(crate) fn yq_empty_operand_output(
     // `None` (the other operand was empty too) counts as null here for
     // `==`/`!=` and is what flips `<=`/`>=` to `true` -- the two rows the
     // single-empty rule cannot derive (inconsistency 3 above).
-    let other_is_null = matches!(other, None | Some(OwnedValue::Null));
+    let other_is_null = other.map_or(true, OwnedValue::is_null);
     // The operators that answer nothing are named once, by the predicate that also skips their
     // right operand (#6982).
     if yq_empty_left_skips_right(op) {
@@ -851,8 +851,8 @@ pub(crate) fn yq_null_ordering_is_false<S: EvalSemantics>(
         return None;
     }
     match (left, right) {
-        (OwnedValue::Null, OwnedValue::Null) => None,
-        (OwnedValue::Null, _) | (_, OwnedValue::Null) => Some(false),
+        (owned_null!(), owned_null!()) => None,
+        (owned_null!(), _) | (_, owned_null!()) => Some(false),
         _ => None,
     }
 }
@@ -950,12 +950,8 @@ pub(crate) fn yq_scalar_text<S: EvalSemantics>(value: &OwnedValue) -> Option<Cow
         OwnedValue::Null => Cow::Borrowed("null"),
         OwnedValue::Bool(true) => Cow::Borrowed("true"),
         OwnedValue::Bool(false) => Cow::Borrowed("false"),
-        // ADR-0028 P1: nothing builds one yet; it reads as what it resolved to.
-        OwnedValue::SpelledScalar(kind, _) => Cow::Borrowed(match kind {
-            ScalarKind::Null => "null",
-            ScalarKind::True => "true",
-            ScalarKind::False => "false",
-        }),
+        // ADR-0028: the node's own text, which is what yq reads off it.
+        OwnedValue::SpelledScalar(_, text) => Cow::Borrowed(text),
         OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
             Cow::Owned(numeric_display_string::<S>(value))
         }
@@ -1006,7 +1002,8 @@ fn yq_recursive_node_equal<S: EvalSemantics>(a: &OwnedValue, b: &OwnedValue, dep
                         .is_some_and(|bv| yq_recursive_node_equal::<S>(v, bv, depth + 1))
                 })
         }
-        (OwnedValue::Null, OwnedValue::Null) => true,
+        // A null is a null however it was spelled (#2802).
+        (a, b) if a.is_null() && b.is_null() => true,
         (OwnedValue::Bool(x), OwnedValue::Bool(y)) => x == y,
         (OwnedValue::String(x), OwnedValue::String(y)) => x == y,
         // Two numbers are one tag (int or float) and one spelling. The spelling is
@@ -6054,7 +6051,14 @@ pub mod alias_identity {
                             push(Expr::Index { idx, key: None }, Some(item.clone()));
                         }
                     }
-                    (Expr::Iterate, None | Some(OwnedValue::Null)) => return None,
+                    (
+                        Expr::Iterate,
+                        None
+                        | Some(
+                            OwnedValue::Null
+                            | OwnedValue::SpelledScalar(crate::jq::ScalarKind::Null, _),
+                        ),
+                    ) => return None,
                     // Nothing to iterate on a scalar.
                     (Expr::Iterate, Some(_)) => {}
                     (_, node) => {
@@ -10031,6 +10035,56 @@ pub(crate) fn yq_dedup_key<S: EvalSemantics>(value: Option<&OwnedValue>, groupin
             }
         }
     }
+}
+
+/// yq mode only (ADR-0028, #2802): the builtins that hand a spelled null back -- `from_yaml`,
+/// `from_json` and `omit` of one, and `unique`, `group_by(.)`, `min` and `max` of an owned array
+/// holding one -- answered from the values. The reindex bridge writes a null as `null`, which
+/// would drop the text these keep. `None` for every other input, which takes the bridge.
+pub(crate) fn yq_spelled_elements_builtin<S: EvalSemantics>(
+    expr: &Expr,
+    input: &OwnedValue,
+) -> Option<Result<OwnedValue, EvalError>> {
+    let Expr::Builtin(builtin) = expr else {
+        return None;
+    };
+    // `from_yaml`, `from_json` and `omit` hand a null node back as it is.
+    if let OwnedValue::SpelledScalar(ScalarKind::Null, text) = input {
+        return (S::TAG == EvalTag::Yq
+            && !text.is_empty()
+            // `from_json` parses as `FromYaml`; jq's `fromjson` refuses a null as it does `null`.
+            && matches!(builtin, Builtin::FromYaml | Builtin::Omit(_)))
+        .then(|| Ok(input.clone()));
+    }
+    let OwnedValue::Array(items) = input else {
+        return None;
+    };
+    if S::TAG != EvalTag::Yq
+        || !(matches!(builtin, Builtin::Unique | Builtin::Min | Builtin::Max)
+            || matches!(builtin, Builtin::GroupBy(key) if matches!(**key, Expr::Identity)))
+        || !items
+            .iter()
+            .any(|item| matches!(item, OwnedValue::SpelledScalar(..)))
+    {
+        return None;
+    }
+    let mut items: Vec<OwnedValue> = items.iter().cloned().collect();
+    if matches!(builtin, Builtin::GroupBy(_)) {
+        let keyed = items
+            .into_iter()
+            .map(|item| (yq_dedup_key::<S>(Some(&item), true), item));
+        let groups = yq_group_in_order(keyed).into_iter();
+        return Some(Ok(OwnedValue::array_from(
+            groups.map(OwnedValue::array_from).collect(),
+        )));
+    }
+    if matches!(builtin, Builtin::Unique) {
+        let keyed = items
+            .into_iter()
+            .map(|item| (yq_dedup_key::<S>(Some(&item), false), item));
+        return Some(Ok(OwnedValue::array_from(yq_first_of_each_key(keyed))));
+    }
+    Some(yq_extremum_index(&items, matches!(builtin, Builtin::Max)).map(|at| items.swap_remove(at)))
 }
 
 /// yq mode only (#2799): keep the first element of each distinct key, in input order -- yq's
@@ -16143,7 +16197,7 @@ fn owned_scalar_lookup_swallowed<S: EvalSemantics>(
 /// gate above and the document walks' owned arm (`swallowed_path_leaf`), so the two
 /// cannot disagree about it (#4227).
 pub(crate) fn is_owned_lookup_scalar(value: &OwnedValue) -> bool {
-    is_owned_scalar(value) && !matches!(value, OwnedValue::Null)
+    is_owned_scalar(value) && !value.is_null()
 }
 
 /// Whether an owned `value` has no members to list, so a swallowed `.[]` over it
@@ -18659,6 +18713,7 @@ pub(crate) fn classify_limit_n<S: EvalSemantics>(n_value: OwnedValue) -> LimitN 
         OwnedValue::Int(_)
         | OwnedValue::NumberLiteral(NumberRepr::Int(_), _)
         | OwnedValue::Null
+        | OwnedValue::SpelledScalar(ScalarKind::Null, _)
         | OwnedValue::Bool(_) => LimitN::Unlimited,
         // `$n == 0.0` (including `-0.0`, which compares equal to `0.0`
         // under IEEE 754) takes the `$n == 0` branch; NaN satisfies neither
@@ -18742,7 +18797,7 @@ pub(crate) fn classify_nth_n<S: EvalSemantics>(n_owned: OwnedValue) -> Result<us
         // number, so they take that branch; a string, array or object sorts above, so the guard
         // passes and `limit($n + 1; g)` raises on the addition (#5309), as `classify_limit_n`'s
         // `-1` does for `limit`.
-        OwnedValue::Null | OwnedValue::Bool(_) => {
+        OwnedValue::Null | OwnedValue::Bool(_) | OwnedValue::SpelledScalar(..) => {
             Err(EvalError::new("nth doesn't support negative indices"))
         }
         other => Err(EvalError::binary_op(
@@ -21870,7 +21925,9 @@ pub(crate) fn eval_owned_map_projection<S: EvalSemantics>(
         let mut at = item;
         for step in steps {
             at = match (step, at) {
-                (_, OwnedValue::Null) => NULL_VALUE,
+                (_, OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _)) => {
+                    NULL_VALUE
+                }
                 (StepKey::Field(name), OwnedValue::Object(map)) => {
                     map.get(name.as_ref()).unwrap_or(NULL_VALUE)
                 }
@@ -22051,7 +22108,7 @@ fn owned_static_read<'v>(path: &[&Expr], input: &'v OwnedValue) -> Option<&'v Ow
     let mut at = input;
     for stage in path {
         at = match (static_step(stage)?, at) {
-            (_, OwnedValue::Null) => NULL_VALUE,
+            (_, OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _)) => NULL_VALUE,
             (StepKey::Field(name), OwnedValue::Object(map)) => {
                 map.get(name.as_ref()).unwrap_or(NULL_VALUE)
             }
@@ -23741,7 +23798,7 @@ fn fixed_path_del_shape(expr: &Expr, input: &OwnedValue) -> Option<FixedPathDel>
         // and no path remains.
         Expr::Optional(inner)
             if matches!(unwrap_paren(inner), Expr::Field(_))
-                && !matches!(input, OwnedValue::Null | OwnedValue::Object(_)) =>
+                && !(input.is_null() || matches!(input, OwnedValue::Object(_))) =>
         {
             Some(FixedPathDel::Input)
         }
@@ -25809,7 +25866,7 @@ fn add_owned<S: EvalSemantics>(input: &OwnedValue) -> Result<OwnedValue, EvalErr
 /// overflow past 2^53, active embed tables for containers, or shadowed objects so the general
 /// `try_fold` path handles them with exact error/identity semantics.
 fn add_owned_array_homogeneous_jq(items: &[OwnedValue]) -> Option<OwnedValue> {
-    let first_idx = items.iter().position(|v| !matches!(v, OwnedValue::Null))?;
+    let first_idx = items.iter().position(|v| !matches!(v, owned_null!()))?;
     match &items[first_idx] {
         OwnedValue::Int(first_i) => {
             if first_i.unsigned_abs() >= (1u64 << 53) {
@@ -25829,7 +25886,7 @@ fn add_owned_array_homogeneous_jq(items: &[OwnedValue]) -> Option<OwnedValue> {
                         }
                         non_null += 1;
                     }
-                    OwnedValue::Null => {}
+                    owned_null!() => {}
                     _ => return None,
                 }
             }
@@ -25844,7 +25901,7 @@ fn add_owned_array_homogeneous_jq(items: &[OwnedValue]) -> Option<OwnedValue> {
                         sum += *f;
                         non_null += 1;
                     }
-                    OwnedValue::Null => {}
+                    owned_null!() => {}
                     _ => return None,
                 }
             }
@@ -25859,7 +25916,7 @@ fn add_owned_array_homogeneous_jq(items: &[OwnedValue]) -> Option<OwnedValue> {
                         total_len = total_len.checked_add(s.len())?;
                         non_null += 1;
                     }
-                    OwnedValue::Null => {}
+                    owned_null!() => {}
                     _ => return None,
                 }
             }
@@ -25886,7 +25943,7 @@ fn add_owned_array_homogeneous_jq(items: &[OwnedValue]) -> Option<OwnedValue> {
                         total_len = total_len.checked_add(a.len())?;
                         non_null += 1;
                     }
-                    OwnedValue::Null => {}
+                    owned_null!() => {}
                     _ => return None,
                 }
             }
@@ -25913,7 +25970,7 @@ fn add_owned_array_homogeneous_jq(items: &[OwnedValue]) -> Option<OwnedValue> {
                         total_keys = total_keys.saturating_add(m.len());
                         non_null += 1;
                     }
-                    OwnedValue::Null => {}
+                    owned_null!() => {}
                     _ => return None,
                 }
             }
@@ -28972,7 +29029,7 @@ fn owned_assign_step<S: EvalSemantics>(
             // `x` too, so the state takes the operand's own handle. A fold that adds or defaults
             // its loop element onto a `null` start thereby keeps the element (`add` is
             // `reduce .[] as $x (null; . + $x)`), where the evaluator route rebuilds it.
-            OwnedAssignRhs::Combine(ArithOp::Add, right) if matches!(state, OwnedValue::Null) => {
+            OwnedAssignRhs::Combine(ArithOp::Add, right) if state.is_null() => {
                 *state = right;
                 Some(Ok(()))
             }
@@ -29701,7 +29758,9 @@ fn owned_state_length_direct<S: EvalSemantics>(
         _ => return None,
     };
     let count = |value: &OwnedValue| match value {
-        OwnedValue::Null => Some(OwnedValue::Int(0)),
+        OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _) => {
+            Some(OwnedValue::Int(0))
+        }
         other => eval_owned_count_door::<S>(length, other),
     };
     let borrowed = reads.iter().try_fold(state, |at, read| {
@@ -29744,7 +29803,7 @@ fn exact_number(value: &OwnedValue) -> bool {
 /// float, bare or a literal, which the bridge hands back as itself (#2902, #6528).
 fn owned_scalar_spelled_the_same(value: &OwnedValue) -> bool {
     match value {
-        OwnedValue::Null | OwnedValue::Bool(_) | OwnedValue::Int(_) | OwnedValue::String(_) => true,
+        owned_null!(OwnedValue::Bool(_) | OwnedValue::Int(_) | OwnedValue::String(_)) => true,
         OwnedValue::NumberLiteral(NumberRepr::Int(n), text) => is_canonical_int_text(*n, text),
         OwnedValue::Float(f) | OwnedValue::NumberLiteral(NumberRepr::Float(f), _) => f.is_finite(),
         _ => false,
@@ -29819,7 +29878,10 @@ fn owned_assign_step_child<'v>(
         (StepKey::Field(name), OwnedValue::Object(map)) => {
             Some(map.get(name.as_ref()).unwrap_or(&OwnedValue::Null))
         }
-        (StepKey::Field(_) | StepKey::Index(0), OwnedValue::Null) => Some(&OwnedValue::Null),
+        (
+            StepKey::Field(_) | StepKey::Index(0),
+            OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _),
+        ) => Some(&OwnedValue::Null),
         (StepKey::Index(idx), OwnedValue::Array(items)) => {
             let idx = usize::try_from(*idx).ok()?;
             (idx <= items.len()).then(|| items.get(idx).unwrap_or(&OwnedValue::Null))
@@ -31050,6 +31112,21 @@ fn eval_binary_fanout<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     )
 }
 
+/// The two operands as an operator computes with them: a spelled scalar is what it resolved to
+/// (ADR-0028). Only yq mode builds one, so jq mode moves neither operand -- moving both through
+/// [`OwnedValue::into_canonical`] read +4% instructions on a pipe of `+` and `*`.
+#[inline(always)]
+fn computed_operands<S: EvalSemantics>(
+    left: OwnedValue,
+    right: OwnedValue,
+) -> (OwnedValue, OwnedValue) {
+    if S::TAG == EvalTag::Yq {
+        (left.into_canonical(), right.into_canonical())
+    } else {
+        (left, right)
+    }
+}
+
 /// Apply an arithmetic operator to two already-evaluated values.
 ///
 /// **The one definition of this dispatch.** Every site that supplies
@@ -31072,6 +31149,7 @@ pub(crate) fn arith_combine<S: EvalSemantics>(
     left: OwnedValue,
     right: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
+    let (left, right) = computed_operands::<S>(left, right);
     if S::TAG == EvalTag::Yq {
         if let Some(error) = yq_non_finite_operand_error(&left, &right) {
             return Err(error);
@@ -31190,7 +31268,7 @@ fn yq_is_timestamp(value: &OwnedValue) -> bool {
 /// one (#5930), as for `+` and `-`.
 fn yq_operand_tag(value: &OwnedValue) -> &'static str {
     match value {
-        OwnedValue::Null => "!!null",
+        owned_null!() => "!!null",
         OwnedValue::Bool(_) => "!!bool",
         OwnedValue::SpelledScalar(kind, _) => yq_operand_tag(&kind.canonical()),
         OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _) => "!!int",
@@ -31519,6 +31597,7 @@ pub(crate) fn arith_add<S: EvalSemantics>(
     left: OwnedValue,
     right: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
+    let (left, right) = computed_operands::<S>(left, right);
     match (left, right) {
         // String concatenation
         (OwnedValue::String(mut a), OwnedValue::String(b)) => {
@@ -31577,7 +31656,7 @@ pub(crate) fn arith_add<S: EvalSemantics>(
         // unchanged, not computed, so a `NumberLiteral` operand must keep
         // its own source spelling here (#1143: this arm must run before
         // the numeric arm below collapses it).
-        (OwnedValue::Null, other) => Ok(other),
+        (owned_null!(), other) => Ok(other),
         // x + null = x -- real jq accepts this unconditionally for every
         // type (`ADD_RIGHT_NULL_REQUIRES_CONCAT_TYPE = false`), but real
         // yq only extends it to `other` being a `String`/`Array` (#1197,
@@ -31680,6 +31759,7 @@ fn arith_sub<S: EvalSemantics>(
     left: OwnedValue,
     right: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
+    let (left, right) = computed_operands::<S>(left, right);
     match (left, right) {
         // null - x = x -- yq only (#1198, live-verified against yq v4.53.3
         // for every type: `null - 7`/`null - "a"`/`null - []`/`null - {}`
@@ -31700,7 +31780,7 @@ fn arith_sub<S: EvalSemantics>(
         // function's own `.into_plain_number()` call, previously eager at
         // the top since every prior arm here actually computed a value, is
         // now deferred into the numeric sub-match instead.
-        (OwnedValue::Null, other) if S::SUB_LEFT_NULL_IS_IDENTITY => Ok(other),
+        (owned_null!(), other) if S::SUB_LEFT_NULL_IS_IDENTITY => Ok(other),
         // Array subtraction (remove elements). `owned_value_eq::<S>`, not
         // `Vec::contains` (plain `PartialEq`): yq's stricter Int/Float
         // equality must apply here too, or `[2.0] - [2]` would (wrongly)
@@ -31899,6 +31979,7 @@ pub(super) fn arith_mul<S: EvalSemantics>(
     right: OwnedValue,
     flags: MergeFlags,
 ) -> Result<OwnedValue, EvalError> {
+    let (left, right) = computed_operands::<S>(left, right);
     match (left, right) {
         // Object recursive merge (yq's `*`/`*=` merge operator; also jq's
         // plain object multiply, which has always done the same thing).
@@ -31933,11 +32014,13 @@ pub(super) fn arith_mul<S: EvalSemantics>(
         // spelling there (#1167, mirroring #1143's identical fix for
         // `arith_add`'s `null`-passthrough arm) -- this arm must run
         // before the numeric arm further down collapses it.
-        (left, OwnedValue::Null) if S::NULL_MERGES_AS_EMPTY => Ok(left),
-        (OwnedValue::Null, b @ OwnedValue::Object(_)) if S::NULL_MERGES_AS_EMPTY => Ok(
-            merge_values(OwnedValue::Object(IndexMap::new().into()), b, flags),
-        ),
-        (OwnedValue::Null, b @ OwnedValue::Array(_)) if S::NULL_MERGES_AS_EMPTY => {
+        (left, owned_null!()) if S::NULL_MERGES_AS_EMPTY => Ok(left),
+        (owned_null!(), b @ OwnedValue::Object(_)) if S::NULL_MERGES_AS_EMPTY => Ok(merge_values(
+            OwnedValue::Object(IndexMap::new().into()),
+            b,
+            flags,
+        )),
+        (owned_null!(), b @ OwnedValue::Array(_)) if S::NULL_MERGES_AS_EMPTY => {
             Ok(merge_values(OwnedValue::array(), b, flags))
         }
         // Every other `Null`-involving pairing falls through to the
@@ -32227,7 +32310,7 @@ fn merge_existing_at_depth(
             // `n`: only write if the existing value is already null. `?`
             // never blocks here — it only blocks brand-new positions, and
             // `existing` is already known to be present.
-            if flags.only_new && !matches!(existing, OwnedValue::Null) {
+            if flags.only_new && !existing.is_null() {
                 existing
             } else if flags.only_existing {
                 merge_leaf(existing, only_existing_shell(incoming, flags, depth), flags)
@@ -32320,7 +32403,7 @@ fn merge_object_fields(
                 left.has_copied_merge() && right.has_copied_merge()
             }
             (Some(existing), Some(incoming)) => {
-                if flags.only_new && !matches!(existing, OwnedValue::Null) {
+                if flags.only_new && !existing.is_null() {
                     left.has_copied_merge()
                 } else if flags.only_existing
                     && (matches!(incoming, OwnedValue::Object(_))
@@ -32402,6 +32485,7 @@ fn arith_div<S: EvalSemantics>(
     left: OwnedValue,
     right: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
+    let (left, right) = computed_operands::<S>(left, right);
     // `number_repr()` (#1199) peeks the computable value through a
     // reference, leaving `left`/`right` themselves owned and un-collapsed
     // for the rest of the function -- both `divisor_is_zero` (reached from
@@ -32466,6 +32550,7 @@ fn arith_mod<S: EvalSemantics>(
     left: OwnedValue,
     right: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
+    let (left, right) = computed_operands::<S>(left, right);
     // Same `number_repr()` peek as `arith_div` (#1199): `left`/`right`
     // stay owned and un-collapsed for both `divisor_is_zero`/`mod_floats`
     // (reached from inside an otherwise-successful numeric arm) and the
@@ -32598,6 +32683,15 @@ pub(crate) fn apply_compare_op<S: EvalSemantics>(
     left: &OwnedValue,
     right: &OwnedValue,
 ) -> bool {
+    // ADR-0028: a spelled null orders as a null. Equality keeps the text: yq tests a null left
+    // operand by kind and any other by the right operand's text (`yq_scalar_text_eq`).
+    let ordering = !matches!(op, CompareOp::Eq | CompareOp::Ne);
+    let (left, right) = if ordering {
+        (left.canonical(), right.canonical())
+    } else {
+        (Cow::Borrowed(left), Cow::Borrowed(right))
+    };
+    let (left, right): (&OwnedValue, &OwnedValue) = (&left, &right);
     // #2483: yq mode only -- see `yq_null_ordering_is_false`.
     if let Some(result) = yq_null_ordering_is_false::<S>(op, left, right) {
         return result;
@@ -32719,6 +32813,9 @@ pub(crate) fn yq_ordering_refusal<S: EvalSemantics>(
     {
         return None;
     }
+    // ADR-0028: yq compares a spelled null as a null.
+    let (left, right) = (left.canonical(), right.canonical());
+    let (left, right): (&OwnedValue, &OwnedValue) = (&left, &right);
     let is_container = |v: &OwnedValue| matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_));
     match left {
         OwnedValue::Array(_) => {
@@ -32748,7 +32845,7 @@ pub(crate) fn yq_ordering_refusal<S: EvalSemantics>(
         )
     };
     match (left, right) {
-        (OwnedValue::Null, _) | (_, OwnedValue::Null) => None,
+        (owned_null!(), _) | (_, owned_null!()) => None,
         (OwnedValue::String(_), OwnedValue::String(_)) => None,
         (l, r) if is_number(l) && is_number(r) => {
             yq_non_finite_operand_error(l, r).or_else(|| yq_float_parse_refusal::<S>(l, r))
@@ -33179,7 +33276,7 @@ enum JqScalarHashKey<'a> {
 #[inline]
 fn jq_scalar_hash_key(v: &OwnedValue) -> Option<JqScalarHashKey<'_>> {
     match v {
-        OwnedValue::Null => Some(JqScalarHashKey::Null),
+        owned_null!() => Some(JqScalarHashKey::Null),
         OwnedValue::Bool(b) => Some(JqScalarHashKey::Bool(*b)),
         OwnedValue::String(s) => Some(JqScalarHashKey::Str(s.as_str())),
         OwnedValue::Int(n) | OwnedValue::NumberLiteral(NumberRepr::Int(n), _) => {
@@ -33455,7 +33552,8 @@ pub(crate) fn jq_max_by<T>(
 /// (`sortableNodeArray.compare`, `pkg/yqlib/operator_sort.go`, v4.53.3), in place of jq's
 /// type ordering. In order, the first rule that applies decides:
 ///
-/// 1. `null` sorts before everything (two nulls tie);
+/// 1. `null` sorts before everything, and two nulls compare their texts (`~`, `Null`, an empty
+///    value, ADR-0028), so `[~, null]` sorts to `[null, ~]`;
 /// 2. a bool sorts before every non-bool, and `false` before `true`;
 /// 3. two integers compare numerically (`int(lhs - rhs)`, so a wrapped difference keeps its
 ///    sign);
@@ -33481,7 +33579,7 @@ pub(crate) fn yq_compare_values(
 ) -> core::cmp::Ordering {
     use core::cmp::Ordering;
     match (left.is_null(), right.is_null()) {
-        (true, true) => return Ordering::Equal,
+        (true, true) => return yq_sort_text(left).cmp(&yq_sort_text(right)),
         (true, false) => return Ordering::Less,
         (false, true) => return Ordering::Greater,
         (false, false) => {}
@@ -33548,7 +33646,7 @@ const YQ_TIMESTAMP: u8 = 128;
 
 fn yq_sort_flag(value: &OwnedValue) -> u8 {
     match value {
-        OwnedValue::Null => YQ_NULL,
+        owned_null!() => YQ_NULL,
         OwnedValue::Bool(_) => YQ_BOOL,
         OwnedValue::SpelledScalar(kind, _) => yq_sort_flag(&kind.canonical()),
         OwnedValue::Int(n) | OwnedValue::NumberLiteral(NumberRepr::Int(n), _) => {
@@ -33777,7 +33875,7 @@ fn compare_values_at_depth<S: EvalSemantics>(
     }
 
     match (left, right) {
-        (OwnedValue::Null, OwnedValue::Null) => Ordering::Equal,
+        (owned_null!(), owned_null!()) => Ordering::Equal,
         (OwnedValue::Bool(a), OwnedValue::Bool(b)) => a.cmp(b),
         // Same-variant pairs order the same way under every number model,
         // and are the hot case for a sort of computed values.
@@ -35761,7 +35859,7 @@ fn in_verdict<S: EvalSemantics>(
         // type -- matches `builtin_has`'s own `(StandardJson::Null, _)`
         // short-circuit (#908 review; confirmed against jq 1.7.1:
         // `"a" | in(null)` is `false`, not an error).
-        (_, OwnedValue::Null) => Some(false),
+        (_, OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _)) => Some(false),
         // Real yq never raises a type-mismatch error here either --
         // see `builtin_has`'s matching arm (#917) for the
         // real-yq-verified rationale. jq keeps erroring.
@@ -37119,7 +37217,7 @@ fn builtin_all_cond<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// yq's tag for a value, as its errors spell it.
 fn yq_extremum_tag(value: &OwnedValue) -> &'static str {
     match value {
-        OwnedValue::Null => "!!null",
+        owned_null!() => "!!null",
         OwnedValue::Bool(_) => "!!bool",
         OwnedValue::SpelledScalar(kind, _) => yq_extremum_tag(&kind.canonical()),
         OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(..), _) => "!!int",
@@ -37151,6 +37249,9 @@ pub(crate) fn yq_extremum_index<T: core::borrow::Borrow<OwnedValue>>(
     let mut best = 0;
     for (at, element) in items.iter().enumerate().skip(1) {
         let (pick, element) = (items[best].borrow(), element.borrow());
+        // ADR-0028: a spelled null takes part as a null; the winner keeps its spelling.
+        let (pick, element) = (pick.canonical(), element.canonical());
+        let (pick, element): (&OwnedValue, &OwnedValue) = (&pick, &element);
         match (pick, element) {
             (_, OwnedValue::Array(_)) => {
                 return Err(EvalError::new("arrays not yet supported for comparison"))
@@ -37166,13 +37267,13 @@ pub(crate) fn yq_extremum_index<T: core::borrow::Borrow<OwnedValue>>(
                 )))
             }
             // #7058: a `null` pick against a timestamp is read as a time and refused.
-            (OwnedValue::Null, OwnedValue::String(b)) if super::yq_datetime::is_timestamp(b) => {
+            (owned_null!(), OwnedValue::String(b)) if super::yq_datetime::is_timestamp(b) => {
                 return Err(EvalError::new(
                     super::go_time::yq_datetime_error("null").unwrap_or_default(),
                 ));
             }
             // A `null` on either side takes no part: the pick stays.
-            (OwnedValue::Null, _) | (_, OwnedValue::Null) => continue,
+            (owned_null!(), _) | (_, owned_null!()) => continue,
             _ => {}
         }
         let ordering = match (pick, element) {
@@ -38020,7 +38121,7 @@ fn yq_join_element_part(elem: OwnedValue) -> String {
         // container (#1791; the text `{}` is only yq's spelling of an
         // expression's own `{}` literal, which this route cannot tell from
         // a document one).
-        OwnedValue::Null | OwnedValue::Array(_) | OwnedValue::Object(_) => String::new(),
+        owned_null!(OwnedValue::Array(_) | OwnedValue::Object(_)) => String::new(),
         // Bool is unaffected either way (`to_json_yq()` and
         // `numeric_display_string` agree on `"true"`/`"false"`); kept on
         // `to_json_yq()` since it's not itself numeric-formatting-related.
@@ -38069,7 +38170,7 @@ fn yq_join_separator(sep: OwnedValue) -> String {
 /// -- see `builtin_join`'s doc comment for the full algorithm.
 fn join_element_part(elem: OwnedValue) -> OwnedValue {
     match elem {
-        OwnedValue::Null => OwnedValue::String(String::new().into()),
+        owned_null!() => OwnedValue::String(String::new().into()),
         // `to_json()`, not `owned_to_string()`: jq's `tostring` renders
         // NaN as `null` (confirmed live, jq 1.7.1: `nan | tostring` ->
         // `"null"`), and `to_json()` already matches that -- `owned_to_string`
@@ -39785,7 +39886,7 @@ const ENTRY_KEY_ALIASES: [&str; 4] = ["key", "Key", "name", "Name"];
 fn entry_key_and_value(entry: &OwnedValue) -> Result<(OwnedValue, OwnedValue), EvalError> {
     let obj = match entry {
         OwnedValue::Object(obj) => obj,
-        OwnedValue::Null => return Ok((OwnedValue::Null, OwnedValue::Null)),
+        owned_null!() => return Ok((OwnedValue::Null, OwnedValue::Null)),
         other => return Err(EvalError::cannot_index_with_field(other.type_name(), "key")),
     };
 
@@ -40529,7 +40630,8 @@ pub(crate) fn owned_to_string<S: EvalSemantics>(value: &OwnedValue) -> String {
         OwnedValue::Null => "null".to_string(),
         OwnedValue::Bool(true) => "true".to_string(),
         OwnedValue::Bool(false) => "false".to_string(),
-        OwnedValue::SpelledScalar(kind, _) => owned_to_string::<S>(&kind.canonical()),
+        // ADR-0028: built by yq mode alone, which prints the document's own text.
+        OwnedValue::SpelledScalar(_, text) => text.to_string(),
         OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
             numeric_display_string::<S>(value)
         }
@@ -40833,7 +40935,7 @@ fn stringify_for_format<S: EvalSemantics>(value: &OwnedValue) -> Option<String> 
             }
         }
         OwnedValue::Null => "null".to_string(),
-        OwnedValue::SpelledScalar(kind, _) => return stringify_for_format::<S>(&kind.canonical()),
+        OwnedValue::SpelledScalar(_, text) => text.to_string(),
         OwnedValue::Array(_) | OwnedValue::Object(_) if S::TAG != EvalTag::Yq => {
             owned_value_to_json::<S>(value)
         }
@@ -40923,6 +41025,7 @@ fn yq_stringify_scalar_or_empty<S: EvalSemantics>(value: &OwnedValue) -> String 
             }
         }
         OwnedValue::Null => "null".to_string(),
+        OwnedValue::SpelledScalar(_, text) => text.to_string(),
         // String is handled by the caller before reaching here; Array/Object
         // stringify to "" (#1109).
         _ => String::new(),
@@ -41142,7 +41245,7 @@ fn push_csv_row_element<S: EvalSemantics>(
             push_string(out, s);
             Ok(())
         }
-        OwnedValue::Null => Ok(()),
+        owned_null!() => Ok(()),
         // #3070: in jq mode, a NaN element renders as an empty field, not
         // the word "null" every other format (`@sh`/`@html`/`@text`/
         // `@json`/`tostring`) gives it -- confirmed live against jq 1.7.1.
@@ -41174,7 +41277,7 @@ fn yq_csv_tag(v: &OwnedValue) -> &'static str {
         OwnedValue::Array(_) => "!!seq",
         OwnedValue::String(_) => "!!str",
         OwnedValue::Bool(_) => "!!bool",
-        OwnedValue::Null => "!!null",
+        owned_null!() => "!!null",
         OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _) => "!!int",
         _ => "!!float",
     }
@@ -42430,7 +42533,7 @@ pub fn yq_result_no_match(
     match meta.tag() {
         Some(tag) => crate::yaml::yq_tagged_no_match(text, tag).unwrap_or(false),
         None => match value {
-            OwnedValue::Null => true,
+            owned_null!() => true,
             OwnedValue::Bool(false) => text == "false",
             _ => false,
         },
@@ -42548,7 +42651,7 @@ pub(crate) fn is_yq_null_slice(value: &OwnedValue) -> bool {
 /// Whether yq's `-e` reads a result held as a value alone as no match: `null`, `false`, or the
 /// slice of a `!!null` node (#8219).
 pub fn yq_owned_no_match(value: &OwnedValue) -> bool {
-    matches!(value, OwnedValue::Null | OwnedValue::Bool(false)) || is_yq_null_slice(value)
+    !value.is_truthy() || is_yq_null_slice(value)
 }
 
 /// Record that an encoder encoded `value` (#6923), read from the node [`set_output_encoder_node`]
@@ -42714,7 +42817,7 @@ fn format_lua_commented(
         }
         fn scalar(&mut self, value: &OwnedValue) {
             match value {
-                OwnedValue::Null => self.out.push_str("nil"),
+                v if v.is_null() => self.out.push_str("nil"),
                 OwnedValue::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
                 OwnedValue::String(s) => self.string(s),
                 // A computed number is its own text (`+Inf`, `-Inf`, `NaN`); only a document's `.inf` and
@@ -42961,7 +43064,7 @@ fn format_toml_commented(
     fn scalar(value: &OwnedValue) -> String {
         match value {
             OwnedValue::String(s) => go_quote(s),
-            OwnedValue::Null => "\"\"".to_string(),
+            other if other.is_null() => "\"\"".to_string(),
             other => props_value_to_string(other, false),
         }
     }
@@ -42987,7 +43090,7 @@ fn format_toml_commented(
         assert_value_tree_depth(depth);
         let parts: Vec<String> = entries
             .iter()
-            .filter(|(_, value)| !matches!(value, OwnedValue::Null))
+            .filter(|(_, value)| !value.is_null())
             .map(|(name, value)| format!("{} = {}", key(name), inline(value, depth + 1)))
             .collect();
         format!("{{ {} }}", parts.join(", "))
@@ -43027,7 +43130,7 @@ fn format_toml_commented(
             }
         }
         fn attribute(&mut self, name: &str, value: &OwnedValue, comments: &EncoderComments) {
-            if matches!(value, OwnedValue::Null) {
+            if value.is_null() {
                 return;
             }
             self.wrote_root_attr = true;
@@ -43132,8 +43235,9 @@ fn format_toml_commented(
             // Not `is_attribute`: yq's `encodeSeparateMapping` does not count a `null` as an attribute, while
             // its `isTomlAttribute` (the root's partition) does -- two predicates in yq, ported as they are.
             let has_attrs = entries.values().any(|value| match value {
-                OwnedValue::Null | OwnedValue::Object(_) => false,
+                OwnedValue::Object(_) => false,
                 OwnedValue::Array(items) => !is_tables(items),
+                other if other.is_null() => false,
                 _ => true,
             });
             if has_attrs || entries.is_empty() {
@@ -43317,7 +43421,7 @@ fn format_kyaml_commented(
     fn scalar(value: &OwnedValue) -> String {
         match value {
             OwnedValue::String(s) => quote(s),
-            OwnedValue::Null => "null".to_string(),
+            owned_null!() => "null".to_string(),
             other => props_value_to_string(other, false),
         }
     }
@@ -43669,7 +43773,7 @@ fn props_escape(text: &str, is_key: bool) -> String {
 /// string (a keyed value does, a top-level scalar does not).
 pub(super) fn props_value_to_string(value: &OwnedValue, escape: bool) -> String {
     match value {
-        OwnedValue::SpelledScalar(kind, _) => props_value_to_string(&kind.canonical(), escape),
+        OwnedValue::SpelledScalar(_, text) => text.to_string(),
         OwnedValue::Null => "null".to_string(),
         OwnedValue::Bool(true) => "true".to_string(),
         OwnedValue::Bool(false) => "false".to_string(),
@@ -45393,7 +45497,7 @@ fn validate_regex_flags(raw_flags: Option<OwnedValue>) -> Result<Option<String>,
     match raw_flags {
         None => Ok(None),
         Some(OwnedValue::String(s)) => Ok(Some(s.into_string())),
-        Some(OwnedValue::Null) => Ok(Some(String::new())),
+        Some(owned_null!()) => Ok(Some(String::new())),
         Some(v) => Err(EvalError::is_not_a_string(&v)),
     }
 }
@@ -46231,7 +46335,7 @@ pub(crate) fn getpath_walk_owned_segments<'a, W: Clone + AsRef<[u64]>, S: EvalSe
         match (current.as_ref(), segment) {
             // jq: null | getpath(["a"]) => null -- and so is every deeper
             // segment, except a null, boolean or array one (#2429).
-            (OwnedValue::Null, _) => {
+            (owned_null!(), _) => {
                 return match getpath_null_refused_key::<S>(&path[i..]) {
                     None => QueryResult::Owned(OwnedValue::Null),
                     Some(_) if optional => QueryResult::None,
@@ -49386,7 +49490,7 @@ fn resolve_concat_flags<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // `raw_flags` up front rather than trusting whatever `arith_add`
     // happens to accept -- restoring the original (String, String) / (Null,
     // String) invariant regardless of `+`'s own evolving semantics.
-    if !matches!(raw_flags, OwnedValue::String(_) | OwnedValue::Null) {
+    if !matches!(raw_flags, owned_null!(OwnedValue::String(_))) {
         let g = OwnedValue::String("g".into());
         let (a, b) = match concat {
             FlagsConcat::Append => (&raw_flags, &g),
@@ -51556,6 +51660,14 @@ pub(crate) fn yq_non_numeric_mapping_key_text<S: EvalSemantics>(
         OwnedValue::Bool(true) => Some("true"),
         OwnedValue::Bool(false) => Some("false"),
         OwnedValue::Null => Some("null"),
+        // ADR-0028: a spelled null keys a mapping by its own text (`~: 1`, `'': 1`).
+        OwnedValue::SpelledScalar(ScalarKind::Null, text) => Some(match &**text {
+            "~" => "~",
+            "Null" => "Null",
+            "NULL" => "NULL",
+            "" => "",
+            _ => "null",
+        }),
         OwnedValue::Array(_) | OwnedValue::Object(_) => Some(""),
         _ => None,
     }
@@ -51577,6 +51689,10 @@ pub(crate) fn yq_index_key_is_numeric(key: &OwnedValue) -> bool {
 /// lookup), and for a NaN, which has no spelling. A miss still reads as
 /// [`yq_numeric_index_on_object_is_null`] says: the callers fall back to it.
 pub(crate) fn yq_mapping_index_text<S: EvalSemantics>(key: &OwnedValue) -> Option<String> {
+    // ADR-0028: a spelled null names a mapping's member by its own text.
+    if let (EvalTag::Yq, OwnedValue::SpelledScalar(_, text)) = (S::TAG, key) {
+        return Some(text.to_string());
+    }
     if let Some(text) = yq_non_numeric_mapping_key_text::<S>(key) {
         return Some(String::from(text));
     }
@@ -51658,6 +51774,9 @@ fn index_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             return index_one::<W, S>(target, &index, optional);
         }
     }
+    // ADR-0028: past the mapping lookup a spelled null indexes as a null.
+    let key = key.canonical();
+    let key: &OwnedValue = &key;
     // #4749: yq refuses a fractional number key against an array.
     if matches!(target, StandardJson::Array(_)) && yq_array_number_key_refused::<S>(key) {
         return if optional {
@@ -51831,7 +51950,7 @@ pub(crate) fn yq_negative_index_error<S: EvalSemantics>(
     // #4275: yq reads `null` as an empty array for a negative index.
     let len = match target {
         OwnedValue::Array(items) => items.len(),
-        OwnedValue::Null => 0,
+        owned_null!() => 0,
         _ => return None,
     };
     yq_negative_index_error_for_len(S::TAG == EvalTag::Yq, key, len)
@@ -51860,6 +51979,11 @@ pub(crate) fn index_one_owned<S: EvalSemantics>(
             map.get(text.as_str()).cloned().unwrap_or(OwnedValue::Null),
         ));
     }
+    // ADR-0028: past the mapping lookup a spelled null indexes as a null.
+    let key = key.canonical();
+    let key: &OwnedValue = &key;
+    let target = target.canonical();
+    let target: &OwnedValue = &target;
     // #4749: yq refuses a fractional number key against an array.
     if matches!(target, OwnedValue::Array(_)) && yq_array_number_key_refused::<S>(key) {
         return if optional {
@@ -51877,7 +52001,7 @@ pub(crate) fn index_one_owned<S: EvalSemantics>(
         (OwnedValue::Array(needle), OwnedValue::Array(items)) if S::TAG != EvalTag::Yq => {
             Ok(Some(subarray_indices::<S>(items, needle)))
         }
-        (OwnedValue::String(_), OwnedValue::Null) => Ok(Some(OwnedValue::Null)),
+        (OwnedValue::String(_), owned_null!()) => Ok(Some(OwnedValue::Null)),
         (
             OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..),
             OwnedValue::Array(items),
@@ -51907,9 +52031,9 @@ pub(crate) fn index_one_owned<S: EvalSemantics>(
         // `null | .[{}]` and `null | .[{"start":1}]` are `null`, while
         // `.[true]`/`.[[1]]` on `null` still raise "Cannot index null with
         // boolean/array". Confirmed live against jq 1.7.1 (#2872 review).
-        (OwnedValue::Object(_), OwnedValue::Null) => Ok(Some(OwnedValue::Null)),
+        (OwnedValue::Object(_), owned_null!()) => Ok(Some(OwnedValue::Null)),
         // #4087/#8490: yq reads a boolean, `null`, array, or object key on `null` as `null` too.
-        (_, OwnedValue::Null) if yq_non_numeric_mapping_key_text::<S>(key).is_some() => {
+        (_, owned_null!()) if yq_non_numeric_mapping_key_text::<S>(key).is_some() => {
             Ok(Some(OwnedValue::Null))
         }
         _ if optional => Ok(None),
@@ -52146,7 +52270,7 @@ pub(crate) fn index_one_owned_read<S: EvalSemantics>(
     if yq_field_index_on_scalar_is_empty::<S>()
         && !matches!(
             target,
-            OwnedValue::Null | OwnedValue::Array(_) | OwnedValue::Object(_)
+            owned_null!(OwnedValue::Array(_) | OwnedValue::Object(_))
         )
     {
         return Ok(None);
@@ -52158,7 +52282,7 @@ pub(crate) fn index_one_owned_read<S: EvalSemantics>(
             OwnedValue::Object(map) if yq_owned_object_key_absent::<S>(map, key) => {
                 return Ok(None);
             }
-            OwnedValue::Null
+            owned_null!()
                 if matches!(key, OwnedValue::String(_))
                     || yq_non_numeric_mapping_key_text::<S>(key).is_some() =>
             {
@@ -53796,7 +53920,7 @@ fn yq_computed_float_not_plain_integer(f: f64) -> bool {
 fn yq_slice_bound_not_integral(v: &OwnedValue) -> bool {
     match v {
         OwnedValue::Float(f) => yq_computed_float_not_plain_integer(*f),
-        OwnedValue::NumberLiteral(NumberRepr::Float(_), _) | OwnedValue::Null => true,
+        owned_null!(OwnedValue::NumberLiteral(NumberRepr::Float(_), _)) => true,
         _ => false,
     }
 }
@@ -54055,7 +54179,7 @@ pub(crate) fn is_yq_slice_empty_container_scalar(target: &OwnedValue) -> bool {
 /// `cannot index array with 'a'`) -- out of this predicate's scope, #1181
 /// left that undecided pending its own follow-up.
 fn is_yq_field_index_noop_scalar(target: &OwnedValue) -> bool {
-    !is_owned_container(target) && !matches!(target, OwnedValue::Null)
+    !is_owned_container(target) && !target.is_null()
 }
 
 /// The outcome of walking a resolved static path against `set_path`'s own
@@ -54259,7 +54383,7 @@ fn classify_yq_assign_prefix(
             // neither).
             let child = match current {
                 OwnedValue::Object(map) => Some(map.get(name).unwrap_or(NULL_VALUE)),
-                OwnedValue::Null => Some(current),
+                owned_null!() => Some(current),
                 _ => None,
             };
             match child {
@@ -54305,7 +54429,7 @@ fn classify_yq_assign_prefix(
                     }
                     outcome => outcome,
                 },
-                OwnedValue::Null if steps_into_null => {
+                owned_null!() if steps_into_null => {
                     classify_yq_assign_prefix(NULL_VALUE, rest, terminal)
                 }
                 _ if is_yq_field_index_noop_scalar(current) => PathAssignOutcome::TotalNoop,
@@ -54321,7 +54445,7 @@ fn classify_yq_assign_prefix(
             // but the RHS is never read either way -- see this function's
             // own doc comment for why that's `RhsUnusedButChanges`, not
             // `TotalNoop`.
-            OwnedValue::Null => PathAssignOutcome::RhsUnusedButChanges,
+            owned_null!() => PathAssignOutcome::RhsUnusedButChanges,
             _ if is_yq_field_index_noop_scalar(current) => PathAssignOutcome::TotalNoop,
             _ => PathAssignOutcome::NeedsRhs,
         },
@@ -54383,7 +54507,7 @@ fn classify_yq_assign_terminal(current: &OwnedValue, terminal: &Expr) -> PathAss
             OwnedValue::Array(arr) if arr.is_empty() => PathAssignOutcome::TotalNoop,
             OwnedValue::Object(map) if map.is_empty() => PathAssignOutcome::TotalNoop,
             OwnedValue::Array(_) | OwnedValue::Object(_) => PathAssignOutcome::NeedsRhs,
-            OwnedValue::Null => PathAssignOutcome::RhsUnusedButChanges,
+            owned_null!() => PathAssignOutcome::RhsUnusedButChanges,
             _ => PathAssignOutcome::TotalNoop,
         };
     }
@@ -54736,7 +54860,7 @@ fn yq_del_walk_pads(root: &OwnedValue, steps: &[DeleteStep]) -> bool {
                     None => return *idx >= 0,
                 }
             }
-            (Expr::Index { idx, .. }, OwnedValue::Null) => return *idx >= 0,
+            (Expr::Index { idx, .. }, owned_null!()) => return *idx >= 0,
             _ => return false,
         };
     }
@@ -54862,10 +54986,8 @@ fn yq_del_walk_error_at(
                 }
                 None => yq_del_walk_error_at(doc, &OwnedValue::Null, rest, None),
             },
-            OwnedValue::Null if *idx < 0 => {
-                Some(EvalError::yq_negative_index_out_of_range(*idx, 0))
-            }
-            OwnedValue::Null => yq_del_walk_error_at(doc, &OwnedValue::Null, rest, None),
+            owned_null!() if *idx < 0 => Some(EvalError::yq_negative_index_out_of_range(*idx, 0)),
+            owned_null!() => yq_del_walk_error_at(doc, &OwnedValue::Null, rest, None),
             _ => None,
         },
         Expr::Iterate => match current {
@@ -55015,7 +55137,7 @@ pub(crate) fn slice_owned_value(
             let range = literal_array_slice_range(items.len(), start, end);
             Ok(Some(OwnedValue::Array(items.slice(range))))
         }
-        OwnedValue::Null => Ok(Some(OwnedValue::Null)),
+        owned_null!() => Ok(Some(OwnedValue::Null)),
         OwnedValue::String(s) => {
             let len = s.chars().count();
             let range = SliceBounds::from_literals(start, end).resolve_walk(len);
@@ -55441,7 +55563,7 @@ pub fn eval_owned_scalar_fast<S: EvalSemantics>(
     input: &OwnedValue,
 ) -> Option<QueryResult<'static, Vec<u64>>> {
     if matches!(input, OwnedValue::Array(_) | OwnedValue::Object(_))
-        || (S::TAG == EvalTag::Yq && matches!(input, OwnedValue::Null) && yq_slice_marks_null())
+        || (S::TAG == EvalTag::Yq && matches!(input, owned_null!()) && yq_slice_marks_null())
     {
         return None;
     }
@@ -55884,7 +56006,7 @@ pub fn eval_lenient<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// text to borrow; `None` for every other value.
 fn lenient_owned<'v, V: Clone + AsRef<[u64]>>(v: &OwnedValue) -> Option<StandardJson<'v, V>> {
     match v {
-        OwnedValue::Null => Some(StandardJson::Null),
+        owned_null!() => Some(StandardJson::Null),
         OwnedValue::Bool(b) => Some(StandardJson::Bool(*b)),
         _ => None,
     }
@@ -56582,7 +56704,7 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
                     };
                     push_child(&mut next, child, ancestors, slot);
                 }
-                (Expr::Field(_) | Expr::Index { key: None, .. }, Slot::Found(OwnedValue::Null)) => {
+                (Expr::Field(_) | Expr::Index { key: None, .. }, Slot::Found(owned_null!())) => {
                     push_child(&mut next, Slot::Missing, ancestors, slot);
                 }
                 // A scalar of any kind (a number keeps its source text in a `NumberLiteral`).
@@ -56590,10 +56712,7 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
                     push_child(&mut next, Slot::Dead, ancestors, slot);
                 }
                 (Expr::Field(_) | Expr::Index { key: None, .. }, Slot::Found(v))
-                    if !matches!(
-                        v,
-                        OwnedValue::Null | OwnedValue::Array(_) | OwnedValue::Object(_)
-                    ) =>
+                    if !matches!(v, owned_null!(OwnedValue::Array(_) | OwnedValue::Object(_))) =>
                 {
                     push_child(&mut next, Slot::Dead, ancestors, slot);
                 }
@@ -56612,7 +56731,7 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
                 }
                 // #6902: yq turns the missing or `null` step an iteration reaches into `[]`
                 // and iterates nothing; the write below creates it the same way.
-                (Expr::Iterate, Slot::Missing | Slot::Found(OwnedValue::Null)) => {
+                (Expr::Iterate, Slot::Missing | Slot::Found(owned_null!())) => {
                     creates = true;
                 }
                 // #8934: climbing via `parent` / `parent(n)` creates nothing new; a dead scalar
@@ -57145,7 +57264,7 @@ fn without_vivified_fields(doc: &OwnedValue, path: &Expr) -> Option<Expr> {
         };
         at = match (unwrap_path_component(step).0, value) {
             (Expr::Field(name), OwnedValue::Object(map)) => Some(map.get(name.as_str())?),
-            (Expr::Field(_), OwnedValue::Null) => return None,
+            (Expr::Field(_), owned_null!()) => return None,
             (Expr::Index { idx, .. }, OwnedValue::Array(items)) => {
                 array_slot(items.len(), *idx).and_then(|at| items.get(at))
             }
@@ -57182,7 +57301,7 @@ fn concrete_update_paths<S: EvalSemantics>(
 /// A slice bound that no earlier collapse can shift: `null`, or a non-negative number.
 fn front_bound(bound: Option<&OwnedValue>) -> bool {
     match bound {
-        Some(OwnedValue::Null) => true,
+        Some(owned_null!()) => true,
         Some(OwnedValue::Int(n) | OwnedValue::NumberLiteral(NumberRepr::Int(n), _)) => *n >= 0,
         Some(OwnedValue::Float(f) | OwnedValue::NumberLiteral(NumberRepr::Float(f), _)) => {
             *f >= 0.0
@@ -63753,7 +63872,7 @@ fn split_rename_parents_exist(prefix: &Expr, doc: &OwnedValue) -> bool {
         let mut node = doc;
         for step in path {
             node = match (step, node) {
-                (_, OwnedValue::Null) => return false,
+                (_, owned_null!()) => return false,
                 (Expr::Field(name), OwnedValue::Object(map)) => match map.get(name.as_str()) {
                     Some(next) => next,
                     None => return false,
@@ -63769,7 +63888,7 @@ fn split_rename_parents_exist(prefix: &Expr, doc: &OwnedValue) -> bool {
                 _ => return true,
             };
         }
-        !matches!(node, OwnedValue::Null)
+        !matches!(node, owned_null!())
     })
 }
 
@@ -64131,7 +64250,7 @@ fn yq_metadata_builtin_as_assign_path_error(path_expr: &Expr) -> Option<EvalErro
 /// left alone, so indexing it still refuses exactly as before: `null` is the
 /// only value auto-vivified, matching `set_value_at_path`'s own rule.
 fn autovivify_object(root: &mut OwnedValue) {
-    if matches!(root, OwnedValue::Null) {
+    if matches!(root, owned_null!()) {
         *root = OwnedValue::Object(IndexMap::new().into());
     }
 }
@@ -64250,7 +64369,7 @@ fn set_index(
 
 /// Sibling of [`autovivify_object`] for an `Index` step.
 fn autovivify_array(root: &mut OwnedValue) {
-    if matches!(root, OwnedValue::Null) {
+    if matches!(root, owned_null!()) {
         *root = OwnedValue::array();
     }
 }
@@ -64828,11 +64947,7 @@ fn slot_was_stranded<T, E>(
     result: &Result<T, E>,
     current: &OwnedValue,
 ) -> bool {
-    created
-        && undo_enabled
-        && nothing_written
-        && result.is_ok()
-        && matches!(current, OwnedValue::Null)
+    created && undo_enabled && nothing_written && result.is_ok() && matches!(current, owned_null!())
 }
 
 /// Length of the shortest suffix of `steps` that still contains an `Iterate`,
@@ -64894,7 +65009,7 @@ fn set_path_past_absent_negative_index<S: EvalSemantics>(
         iterate_suffix,
     )?;
     match absent {
-        OwnedValue::Null => Ok(()),
+        owned_null!() => Ok(()),
         // patchcov: coverage tolerate-line reason="unreachable: rest holds an .[] (the caller's frame exists only then), and an .[] over the detached null writes nothing; kept so a path that does reach a write keeps jq's refusal (#7559)"
         _ => Err(EvalError::out_of_bounds_negative_index()),
     }
@@ -65116,7 +65231,7 @@ fn set_path_steps<S: EvalSemantics>(
             iterate_suffix,
         ),
         Expr::Field(name) => {
-            let root_was_null = matches!(root, OwnedValue::Null);
+            let root_was_null = matches!(root, owned_null!());
             autovivify_object(root);
             if let OwnedValue::Object(map) = root {
                 if S::TAG == EvalTag::Yq && name == "<<" && rest_is_identity_only(rest) {
@@ -65159,7 +65274,7 @@ fn set_path_steps<S: EvalSemantics>(
             }
         }
         Expr::Index { idx, .. } => {
-            let root_was_null = matches!(root, OwnedValue::Null);
+            let root_was_null = matches!(root, owned_null!());
             autovivify_array(root);
             if let OwnedValue::Array(arr) = root {
                 let original_len = arr.len();
@@ -65817,7 +65932,7 @@ fn through_slice<E: From<EvalError>>(
             // and a trailing field/index/iterate step on it autovivifies and lands on the
             // detached node. Only a plain terminal write observes the `[]` itself (`length`
             // is 0, `tojson` is `[]`), and a non-null scalar keeps it as before.
-            let mut throwaway = if matches!(root, OwnedValue::Null)
+            let mut throwaway = if matches!(root, owned_null!())
                 && scalar_noop != ScalarNoop::OnEmptySeq
                 && !(terminal_write && scalar_noop == ScalarNoop::On)
             {
@@ -65921,13 +66036,13 @@ fn through_slice<E: From<EvalError>>(
         // below: that one infers "nothing written" from what a *tail*
         // left behind, which can't tell an explicit `null` apart from an
         // empty filter at the point the slice itself is the write.
-        OwnedValue::Null if !container_noop => {
+        owned_null!() if !container_noop => {
             let mut sub = OwnedValue::Null;
             let wrote = edit(&mut sub)?;
             if terminal_write && !wrote {
                 return Ok(false);
             }
-            if !terminal_write && matches!(sub, OwnedValue::Null) {
+            if !terminal_write && matches!(sub, owned_null!()) {
                 return Ok(false);
             }
             let OwnedValue::Array(mut items) = sub else {
@@ -67064,7 +67179,7 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
             )
         }
         Expr::Field(name) => {
-            let root_was_null = matches!(root, OwnedValue::Null);
+            let root_was_null = matches!(root, owned_null!());
             autovivify_object(root);
             if let OwnedValue::Object(map) = root {
                 let child = pos.map(|pos| pos.child(OwnedValue::String(name.clone().into())));
@@ -67152,7 +67267,7 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
             }
         }
         Expr::Index { idx, key } => {
-            let root_was_null = matches!(root, OwnedValue::Null);
+            let root_was_null = matches!(root, owned_null!());
             autovivify_array(root);
             if let OwnedValue::Array(arr) = root {
                 if S::TAG == EvalTag::Yq {
@@ -67763,7 +67878,7 @@ fn update_path_steps_impl<S: EvalSemantics>(
 
         match component {
             Expr::Field(name) => {
-                let root_was_null = matches!(root, OwnedValue::Null);
+                let root_was_null = matches!(root, owned_null!());
                 autovivify_object(root);
                 // Narrow, single-use `map` borrows throughout this arm
                 // (rather than one borrow spanning the whole arm) so the
@@ -67931,7 +68046,7 @@ fn update_path_steps_impl<S: EvalSemantics>(
                 return Ok(step);
             }
             Expr::Index { idx, .. } => {
-                let root_was_null = matches!(root, OwnedValue::Null);
+                let root_was_null = matches!(root, owned_null!());
                 autovivify_array(root);
                 // Same resolution `write_index` itself performs before
                 // padding -- read-only here so the "already exists" case
@@ -68517,7 +68632,7 @@ pub(crate) fn owned_type_name(value: &OwnedValue) -> &'static str {
 /// own `Builtin::Type` arm is the one caller.
 fn owned_yaml_type_tag(value: &OwnedValue) -> &'static str {
     match value {
-        OwnedValue::Null => "!!null",
+        owned_null!() => "!!null",
         OwnedValue::Bool(_) => "!!bool",
         OwnedValue::SpelledScalar(kind, _) => owned_yaml_type_tag(&kind.canonical()),
         OwnedValue::Int(_) => "!!int",
@@ -70919,7 +71034,7 @@ fn key_to_path_component<S: EvalSemantics>(
         if scalar_noop {
             return Ok(Expr::Index { idx: 0, key: None });
         }
-        if matches!(container, OwnedValue::Null) {
+        if matches!(container, owned_null!()) {
             return Ok(Expr::Field(String::from(text)));
         }
     }
@@ -70945,7 +71060,7 @@ fn key_to_path_component<S: EvalSemantics>(
             }
             // Null belongs with array: a write builds the array the index names,
             // so `null | .[nan] = 5` is the NaN complaint in jq too.
-            if !matches!(container, OwnedValue::Array(_) | OwnedValue::Null) {
+            if !matches!(container, owned_null!(OwnedValue::Array(_))) {
                 return Err(EvalError::cannot_index(owned_type_name(container), key));
             }
             match numeric_key_to_index(key) {
@@ -72016,7 +72131,7 @@ fn marker_needs_demotion(marker: &Tracked, root: &RootWitness) -> bool {
     if !matches!(marker.origin, Origin::Snapshot | Origin::SnapshotAt { .. }) {
         return false;
     }
-    if matches!(marker.value, OwnedValue::Null | OwnedValue::Bool(_)) {
+    if matches!(marker.value, owned_null!(OwnedValue::Bool(_))) {
         return false;
     }
     match (&marker.node, root) {
@@ -75503,7 +75618,7 @@ fn source_destructure_passes_on_register(item: &Expr, register: &OwnedValue) -> 
 /// (`{a:{b:$b}}` on `{"a":[1]}`). A `null` is every `null` child by kind, so no pattern raises on it.
 fn pattern_raises_on_register(pattern: &Pattern, value: &OwnedValue) -> bool {
     match (pattern, value) {
-        (Pattern::Var(_), _) | (_, OwnedValue::Null) => false,
+        (Pattern::Var(_), _) | (_, owned_null!()) => false,
         (Pattern::Object(entries), OwnedValue::Object(fields)) => match entries.as_slice() {
             [entry] => match &entry.key {
                 ObjectKey::Literal(key) => pattern_raises_on_register(
@@ -75554,7 +75669,7 @@ fn never_identical(a: &OwnedValue, b: &OwnedValue) -> bool {
             )
         };
         match (a, b) {
-            (OwnedValue::Null, OwnedValue::Null) => false,
+            (owned_null!(), owned_null!()) => false,
             (OwnedValue::Bool(x), OwnedValue::Bool(y)) => x != y,
             (OwnedValue::String(x), OwnedValue::String(y)) => x != y,
             (OwnedValue::Array(x), OwnedValue::Array(y)) => {
@@ -75643,7 +75758,7 @@ fn nested_landing<'a>(pattern: &Pattern, value: Option<&'a OwnedValue>) -> Neste
     match (pattern, value) {
         (Pattern::Var(_), Some(landing)) => NestedLanding::Node(landing),
         (Pattern::Var(_), None) => NestedLanding::Absent,
-        (_, None | Some(OwnedValue::Null)) => {
+        (_, None | Some(owned_null!())) => {
             let mut inner = pattern;
             loop {
                 match inner {
@@ -76545,19 +76660,17 @@ fn resolve_iterate_sink<'a, S: EvalSemantics>(
         // .[4][])` on `[1,2]` gave `[1]` where yq gives `[1, null, null, []]` -- so a stored
         // `null` (`del(.a[][], .c)` over `a: [null, [1]]`, yq `[[], []]`) raises as well, a
         // recorded gap (`docs/compliance/yq/limitations.md`).
-        other if S::TAG == EvalTag::Yq && !matches!(other, OwnedValue::Null) => {
-            ResolveFlow::Exhausted
-        }
+        other if S::TAG == EvalTag::Yq && !matches!(other, owned_null!()) => ResolveFlow::Exhausted,
         // #6892: a `null` too, for the only target of a `del()`: `del(.zz[] | select(.n == 1))`
         // over a document without `zz` leaves it as it is, as yq does (and, #6902, for a write
         // `resolve_write_target` retries).
-        OwnedValue::Null if S::TAG == EvalTag::Yq && yq_single_target::active() => {
+        owned_null!() if S::TAG == EvalTag::Yq && yq_single_target::active() => {
             ResolveFlow::Exhausted
         }
         // #8935 / #8953: inside the left operand of a yq `//` write target
         // (`(.missing[] // .c.b) = 5`, `(.a as $y | (.missing[] // $y.b)) = 5`), iterating an
         // absent (`null`) path vivifies `missing: []` with zero elements rather than raising.
-        OwnedValue::Null
+        owned_null!()
             if S::TAG == EvalTag::Yq
                 && frame.yq_write_target.is_write()
                 && frame.yq_in_alt_left =>
@@ -83213,7 +83326,7 @@ fn null_leaves_of(
         }),
         Expr::Identity => input_null,
         Expr::Literal(Literal::Null) => true,
-        Expr::TrackedVar(marker) => matches!(marker.value, OwnedValue::Null) && marker_ok(marker),
+        Expr::TrackedVar(marker) => matches!(marker.value, owned_null!()) && marker_ok(marker),
         // #4784: `A // B` emits B's outputs only when A has no truthy one, and A's own falsy outputs
         // never reach the pipe, so its `null` outputs are B's, and only when A is falsy throughout.
         Expr::Alternative(left, right) => {
@@ -85553,7 +85666,7 @@ fn null_bool_identical(a: &OwnedValue, b: &OwnedValue) -> bool {
 /// Whether `value` is `null`, `true` or `false`: the kinds jq's `jv_identical` treats as
 /// the same node whenever they are equal ([`null_bool_identical`]).
 fn is_null_or_bool(value: &OwnedValue) -> bool {
-    matches!(value, OwnedValue::Null | OwnedValue::Bool(_))
+    matches!(value, owned_null!(OwnedValue::Bool(_)))
 }
 
 /// Whether `value` is an array jq's slice hands back as *the same node*: a
@@ -85855,15 +85968,15 @@ impl FoldRegister {
     /// that is tracked. Not an untracked register's placeholder value.
     fn register_is_null(&self) -> bool {
         match self.live_register() {
-            Some(live) => matches!(live, OwnedValue::Null),
-            None => self.trackable && matches!(self.value, OwnedValue::Null),
+            Some(live) => matches!(live, owned_null!()),
+            None => self.trackable && matches!(self.value, owned_null!()),
         }
     }
 
     /// Whether this register is a tracked `null` INIT navigated to below the root (#4707): jq's register
     /// holds that `null`, which the fold's input (the document) is not.
     fn is_tracked_null_below_root(&self) -> bool {
-        self.trackable && self.path.depth() > 0 && matches!(self.value, OwnedValue::Null)
+        self.trackable && self.path.depth() > 0 && matches!(self.value, owned_null!())
     }
 
     /// #4131: this untracked register as a *trackable* one at the fold's root, when the stage
@@ -86213,7 +86326,7 @@ impl FoldRegister {
         let live_non_null = S::TAG == EvalTag::Jq
             && self
                 .live_register()
-                .is_some_and(|live| !matches!(live, OwnedValue::Null));
+                .is_some_and(|live| !matches!(live, owned_null!()));
         let positioned = S::TAG == EvalTag::Jq
             && !self.trackable
             && self.positioned
@@ -86929,7 +87042,7 @@ fn node_below(root: &OwnedValue, components: &[&Expr]) -> Option<OwnedValue> {
     let mut node = root.clone();
     for component in components {
         node = match (&node, strip_optional(component)) {
-            (OwnedValue::Null, Expr::Field(_) | Expr::Index { .. } | Expr::Slice { .. }) => {
+            (owned_null!(), Expr::Field(_) | Expr::Index { .. } | Expr::Slice { .. }) => {
                 return Some(OwnedValue::Null)
             }
             (OwnedValue::Object(map), Expr::Field(key)) => match map.get(key.as_str()) {
@@ -87601,7 +87714,7 @@ fn fold_source_register_markers<S: EvalSemantics>(
             || register_value.is_some()
             || fold_body::depth() == 0
             || fold_body::acc_is_register_here()
-            || matches!(ambient.value, OwnedValue::Null))
+            || matches!(ambient.value, owned_null!()))
     {
         return markers;
     }
@@ -87609,7 +87722,7 @@ fn fold_source_register_markers<S: EvalSemantics>(
     // marker's value with the register's, which is O(document) when their storage is not shared.
     // #4756: and, on a `null` ambient, a `?//` chain with a bare alternative, which destructures the
     // register there ([`RegisterSpine::null_register`]).
-    let null_ambient = matches!(ambient.value, OwnedValue::Null) || ambient.register_null;
+    let null_ambient = matches!(ambient.value, owned_null!()) || ambient.register_null;
     if !any_subexpr(source, &mut |e| {
         matches!(e, Expr::AsPattern { patterns, .. }
             if routes_destructuring(patterns)
@@ -87626,7 +87739,7 @@ fn fold_source_register_markers<S: EvalSemantics>(
             // body `acc_is_register` marked, only a marker that is the register is, since a
             // `$it` of the enclosing fold is another node jq answers for.
             if null_by_kind_only {
-                if matches!(marker.value, OwnedValue::Null) {
+                if matches!(marker.value, owned_null!()) {
                     markers.push(Rc::as_ptr(marker));
                 }
             } else if fold_body::depth() == 0
@@ -87740,7 +87853,7 @@ fn negated_falsy_marker(cond: &Expr) -> bool {
     match cond {
         Expr::Pipe(stages) => match stages.as_slice() {
             [head, Expr::Not] => matches!(unwrap_paren(head), Expr::TrackedVar(m)
-                if matches!(m.value, OwnedValue::Null | OwnedValue::Bool(false))),
+                if matches!(m.value, owned_null!(OwnedValue::Bool(false)))),
             _ => false,
         },
         _ => false,
@@ -87764,10 +87877,10 @@ fn pattern_step_type_errors(pattern: &Pattern, value: &OwnedValue) -> bool {
     match pattern {
         Pattern::Var(_) => false,
         Pattern::Object(entries) => {
-            !entries.is_empty() && !matches!(value, OwnedValue::Object(_) | OwnedValue::Null)
+            !entries.is_empty() && !matches!(value, owned_null!(OwnedValue::Object(_)))
         }
         Pattern::Array(items) => {
-            !items.is_empty() && !matches!(value, OwnedValue::Array(_) | OwnedValue::Null)
+            !items.is_empty() && !matches!(value, owned_null!(OwnedValue::Array(_)))
         }
     }
 }
@@ -88227,14 +88340,14 @@ fn foreign_register_markers_with<S: EvalSemantics>(
     }
     any_subexpr(source, &mut |e| {
         if let Expr::TrackedVar(marker) = e {
-            if selects && matches!(marker.value, OwnedValue::Null | OwnedValue::Bool(false)) {
+            if selects && matches!(marker.value, owned_null!(OwnedValue::Bool(false))) {
                 return false;
             }
             // #4790: a source that moved the register without naming the element's position (`..`, a
             // comma) leaves it on a node known not to be `null`: a `null` marker is not that node,
             // wherever it was bound, and nothing else is read.
             if moved_unplaced {
-                if matches!(&marker.value, OwnedValue::Null) {
+                if matches!(&marker.value, owned_null!()) {
                     markers.push((Rc::as_ptr(marker), false));
                 }
                 return false;
@@ -88265,20 +88378,20 @@ fn foreign_register_markers_with<S: EvalSemantics>(
                     || (off_body
                         && moved_at.is_none()
                         && ambient.register_non_null
-                        && matches!(&marker.value, OwnedValue::Null))
+                        && matches!(&marker.value, owned_null!()))
                     // #4790: a `null` is `jv_identical` to the register by kind, so it is the register
                     // on a step whose element is `null`, and only there: onto a node known not to be
                     // `null` its destructure's step raises (a `null` `$x` is the one scalar that
                     // destructures without a type error to catch).
                     || (moved_at.is_some()
-                        && matches!(&marker.value, OwnedValue::Null)
+                        && matches!(&marker.value, owned_null!())
                         && fold_body::source_moved_onto_non_null_here())
             } else {
                 !marker_identical::<S>(marker, ambient.value, &ambient.frame)
                     && !null_bool_identical(&marker.value, ambient.value)
             };
             if elsewhere && provably_other {
-                let truthy = !matches!(marker.value, OwnedValue::Null | OwnedValue::Bool(false));
+                let truthy = !matches!(marker.value, owned_null!(OwnedValue::Bool(false)));
                 markers.push((Rc::as_ptr(marker), truthy));
             }
         }
@@ -88329,8 +88442,8 @@ fn with_foreach_register_ambient<T>(
         trackable: true,
         snapshot: ambient.snapshot.clone(),
         frame: ambient.frame.clone(),
-        register_non_null: !matches!(register, OwnedValue::Null),
-        register_null: matches!(register, OwnedValue::Null),
+        register_non_null: !matches!(register, owned_null!()),
+        register_null: matches!(register, owned_null!()),
         register_null_off_root: false,
         frame_names_register: false,
         value_is_register: true,
@@ -89870,7 +89983,7 @@ impl<'e> RegisterSpine<'e> {
                 if !self.fresh_only
                     && self.markers.contains(&Rc::as_ptr(marker))
                     && (self.null_register
-                        || (self.null_by_kind && matches!(marker.value, OwnedValue::Null))
+                        || (self.null_by_kind && matches!(marker.value, owned_null!()))
                         || (!self.null_by_kind && !self.through_reduce)) =>
             {
                 Reach::HandsOn
@@ -89977,7 +90090,7 @@ impl<'e> RegisterSpine<'e> {
                 // #4756: and a `null` marker bound directly, which is the register by kind.
                 let null_here = self.null_register
                     || (self.null_by_kind
-                        && bare_marker(expr).is_some_and(|m| matches!(m.value, OwnedValue::Null)));
+                        && bare_marker(expr).is_some_and(|m| matches!(m.value, owned_null!())));
                 if !self.fresh_only
                     && (routes_destructuring(patterns)
                         || patterns_all_destructuring_chain(patterns)
@@ -90678,7 +90791,7 @@ fn may_skip_or_branch(e: &Expr) -> bool {
         Expr::Builtin(Builtin::Empty) | Expr::If { .. } => true,
         Expr::Builtin(Builtin::Select(cond)) => matches!(
             unwrap_paren(cond),
-            Expr::Literal(lit) if matches!(literal_to_owned(lit), OwnedValue::Null | OwnedValue::Bool(false))
+            Expr::Literal(lit) if matches!(literal_to_owned(lit), owned_null!(OwnedValue::Bool(false)))
         ),
         Expr::Limit { n, .. } => limit_literal_count(n).is_some_and(|n| n <= 0.0),
         _ => false,
@@ -90834,10 +90947,10 @@ impl NotRegister {
             };
         }
         Self {
-            null: !matches!(ambient.value, OwnedValue::Null),
+            null: !matches!(ambient.value, owned_null!()),
             true_: !matches!(ambient.value, OwnedValue::Bool(true)),
             false_: !matches!(ambient.value, OwnedValue::Bool(false)),
-            at_null: matches!(ambient.value, OwnedValue::Null),
+            at_null: matches!(ambient.value, owned_null!()),
         }
     }
 }
@@ -91424,8 +91537,7 @@ fn drop_caught_handlers(source: &Expr) -> Expr {
 /// truthy `$x`) is not one the source performs. The analyses of [`drive_fold_source_with`] read the
 /// text, which cannot tell, so they read the branch that runs.
 fn marker_condition_truth(cond: &Expr) -> Option<bool> {
-    let truthy =
-        |marker: &Tracked| !matches!(marker.value, OwnedValue::Null | OwnedValue::Bool(false));
+    let truthy = |marker: &Tracked| !matches!(marker.value, owned_null!(OwnedValue::Bool(false)));
     match unwrap_paren(cond) {
         Expr::TrackedVar(marker) => Some(truthy(marker)),
         Expr::Pipe(stages) => match stages.as_slice() {
@@ -91938,7 +92050,7 @@ fn drive_fold_source_with<S: EvalSemantics>(
     let raise_reaches_fold = foreach_source || (in_moved_body && try_free());
     // The refusals below fire only for a trackable, non-`null` accumulator in an unplaced body.
     let refusal_eligible =
-        unplaced_body && ambient.trackable && !matches!(ambient.value, OwnedValue::Null);
+        unplaced_body && ambient.trackable && !matches!(ambient.value, owned_null!());
     // #4578: a `?//` chain whose body destructures a variable only a later bare alternative binds
     // ends on that alternative's type check, which raises on the value in hand.
     if S::TAG == EvalTag::Jq
@@ -91986,7 +92098,7 @@ fn drive_fold_source_with<S: EvalSemantics>(
     // element, `$x` bound at the root). A `null` or boolean `$x` is by kind the register and is not read here.
     let null_foreign = S::TAG == EvalTag::Jq
         && ambient.trackable
-        && matches!(ambient.value, OwnedValue::Null)
+        && matches!(ambient.value, owned_null!())
         && fold_body::depth() != 0
         && ambient.frame.at.is_some()
         && try_free();
@@ -92019,7 +92131,7 @@ fn drive_fold_source_with<S: EvalSemantics>(
         moved_foreign_pairs
     } else if S::TAG == EvalTag::Jq
         && ambient.trackable
-        && !matches!(ambient.value, OwnedValue::Null)
+        && !matches!(ambient.value, owned_null!())
         && fold_body::depth() != 0
         && try_free()
     {
@@ -92084,7 +92196,7 @@ fn drive_fold_source_with<S: EvalSemantics>(
     if refusal_eligible && has_select_stage(source) {
         any_subexpr(source, &mut |e| {
             if let Expr::TrackedVar(marker) = e {
-                if !matches!(marker.value, OwnedValue::Null | OwnedValue::Bool(false))
+                if !matches!(marker.value, owned_null!(OwnedValue::Bool(false)))
                     && !truthy_markers.contains(&Rc::as_ptr(marker))
                 {
                     truthy_markers.push(Rc::as_ptr(marker));
@@ -92175,7 +92287,7 @@ fn drive_fold_source_with<S: EvalSemantics>(
     let foreign_select_passes = select_passes
         || (S::TAG == EvalTag::Jq
             && ambient.trackable
-            && !matches!(ambient.value, OwnedValue::Null)
+            && !matches!(ambient.value, owned_null!())
             && select_stage_passes());
     let foreign_verdict = !foreign_markers.is_empty() && {
         let handlers_dropped;
@@ -92233,7 +92345,7 @@ fn drive_fold_source_with<S: EvalSemantics>(
         && fold_body::depth() != 0
         && (with_register_ambient(ambient, |ambient| {
             ambient.trackable
-                && !matches!(ambient.value, OwnedValue::Null)
+                && !matches!(ambient.value, owned_null!())
                 && !(update_needs_truthy && matches!(ambient.value, OwnedValue::Bool(false)))
                 && caught_foreign_destructure::<S>(source, ambient, false)
         })
@@ -92362,11 +92474,11 @@ fn drive_fold_source_with<S: EvalSemantics>(
     let certain_fresh = S::TAG == EvalTag::Jq
         && !foreach_source
         && ambient.trackable
-        && !matches!(ambient.value, OwnedValue::Null)
+        && !matches!(ambient.value, owned_null!())
         && fold_body::depth() != 0
         && certain_fresh_destructure(source);
     let _fresh_mark = certain_fresh.then(fold_body::fresh_source);
-    let null_register_at_fold = ambient.trackable && matches!(ambient.value, OwnedValue::Null);
+    let null_register_at_fold = ambient.trackable && matches!(ambient.value, owned_null!());
     // #4756: jq's register is a known `null` (also on an untracked entry that holds it live).
     // Inside another fold's body only where that fold reads the statement this one makes (the UPDATE
     // of a `foreach`, [`fold_body::foreach_body_stating_here`]): elsewhere the routed source refuses
@@ -92453,7 +92565,7 @@ fn drive_fold_source_with<S: EvalSemantics>(
                 source,
                 // #4581: where INIT moved the register off the document, the register's own value.
                 if ambient.trackable {
-                    !matches!(ambient.value, OwnedValue::Null)
+                    !matches!(ambient.value, owned_null!())
                 } else {
                     ambient.register_non_null
                 },
@@ -92463,7 +92575,7 @@ fn drive_fold_source_with<S: EvalSemantics>(
                 // untrackable ambient says nothing about.
                 fold_body::depth() == 0
                     && !ambient.trackable
-                    && !matches!(ambient.value, OwnedValue::Null | OwnedValue::Bool(_)),
+                    && !matches!(ambient.value, owned_null!(OwnedValue::Bool(_))),
                 not_register,
             ))
         // #3795: a source that can hand the register back by pointer through
@@ -92520,7 +92632,7 @@ fn drive_fold_source_with<S: EvalSemantics>(
     if (destructures_unplaced_register || marker_destructures_unplaced_register)
         && !certain_fresh
         && ambient.trackable
-        && !matches!(ambient.value, OwnedValue::Null)
+        && !matches!(ambient.value, owned_null!())
         && fold_body::depth() != 0
         && !raises_on_known_register
     {
@@ -94475,7 +94587,7 @@ fn first_step_can_succeed(pattern: &Pattern, bound: &OwnedValue) -> bool {
         Pattern::Object(entries) => {
             let fields = match bound {
                 OwnedValue::Object(fields) => Some(fields),
-                OwnedValue::Null => None,
+                owned_null!() => None,
                 _ => return false,
             };
             entries.iter().all(|entry| match &entry.key {
@@ -94489,7 +94601,7 @@ fn first_step_can_succeed(pattern: &Pattern, bound: &OwnedValue) -> bool {
         Pattern::Array(subs) => {
             let items = match bound {
                 OwnedValue::Array(items) => Some(items),
-                OwnedValue::Null => None,
+                owned_null!() => None,
                 _ => return false,
             };
             subs.iter().enumerate().all(|(i, sub)| {
@@ -95633,8 +95745,7 @@ fn fold_walk_refusal_is_guess<S: EvalSemantics>(
         MovedRegister::Lost => (false, &reg.value),
     };
     !trackable
-        || (!matches!(elem.value, OwnedValue::Null | OwnedValue::Bool(_))
-            && elem.value == *register)
+        || (!matches!(elem.value, owned_null!(OwnedValue::Bool(_))) && elem.value == *register)
 }
 
 /// Whether destructuring `value` with the literal-keyed `pattern` raises a value
@@ -95703,11 +95814,11 @@ impl NavKind {
     /// fails it too, and a `try` catching it is what jq does.
     fn would_succeed_on(self, value: &OwnedValue) -> bool {
         match self {
-            Self::Field => matches!(value, OwnedValue::Object(_) | OwnedValue::Null),
-            Self::Index => matches!(value, OwnedValue::Array(_) | OwnedValue::Null),
+            Self::Field => matches!(value, owned_null!(OwnedValue::Object(_))),
+            Self::Index => matches!(value, owned_null!(OwnedValue::Array(_))),
             Self::Slice => matches!(
                 value,
-                OwnedValue::Array(_) | OwnedValue::String(_) | OwnedValue::Null
+                owned_null!(OwnedValue::Array(_) | OwnedValue::String(_))
             ),
             Self::Iterate => matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)),
         }
@@ -95889,7 +96000,7 @@ fn source_may_alias_register<S: EvalSemantics>(
     let names_register = trackable
         || frame
             .register()
-            .is_some_and(|register| !matches!(register, OwnedValue::Null | OwnedValue::Bool(_)));
+            .is_some_and(|register| !matches!(register, owned_null!(OwnedValue::Bool(_))));
     S::TAG == EvalTag::Jq
         && !(identity_passthrough(source, true)
             && (trackable || !passthrough_mixes_dot_and_marker(source)))
@@ -96051,7 +96162,7 @@ fn guess_refusal_of(
 /// storage identity, so the test only ever errs toward calling a refusal a
 /// guess -- the loud direction.
 fn could_be_lost_register(register_loss: &RegisterLoss, frozen: bool, value: &OwnedValue) -> bool {
-    let candidate = frozen || matches!(value, OwnedValue::Null);
+    let candidate = frozen || matches!(value, owned_null!());
     match register_loss {
         RegisterLoss::Kept => false,
         RegisterLoss::LostSomewhere | RegisterLoss::LostOffRoot => candidate,
@@ -97933,10 +98044,10 @@ fn resolve_reduce<'a, S: EvalSemantics>(
                             (source_moves_register && !elem_is_accumulator).then(|| {
                                 fold_body::source_moved(
                                     if source_is_plain_navigation {
-                                        Some(matches!(elem.value, OwnedValue::Null))
+                                        Some(matches!(elem.value, owned_null!()))
                                     } else if source_is_last_of_navigation && trackable {
                                         // The entry node is the register.
-                                        Some(matches!(value, OwnedValue::Null))
+                                        Some(matches!(value, owned_null!()))
                                     } else {
                                         None
                                     },
@@ -98415,7 +98526,7 @@ fn resolve_foreach<'a, S: EvalSemantics>(
                 .chain(extract)
                 .collect::<Vec<_>>();
             let null_markers_beside_null_register = !trackable
-                && matches!(frame.register(), Some(OwnedValue::Null))
+                && matches!(frame.register(), Some(owned_null!()))
                 && !frame.register_loss.is_lost()
                 && fold_markers_are_all_null(patterns, &fold_parts);
             fold_mentions_frozen_var(patterns, &fold_parts) && !null_markers_beside_null_register
@@ -98674,7 +98785,7 @@ fn resolve_foreach<'a, S: EvalSemantics>(
         // #4615: an UPDATE that is itself a `foreach` whose source moves the register only by a bind
         // leaves it at the entry on the emissions that foreach states so, which the stage reads per
         // emission (a `foreach` inside another fold's body).
-        let null_register_here = !trackable && matches!(frame.register(), Some(OwnedValue::Null));
+        let null_register_here = !trackable && matches!(frame.register(), Some(owned_null!()));
         let update_states_it = states_untracked
             && match unwrap_paren(update) {
                 Expr::Foreach { .. } => {
@@ -101672,7 +101783,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             snapshot: node_snapshot,
             register: _,
         } = node;
-        let is_null_current = matches!(current.as_ref(), OwnedValue::Null);
+        let is_null_current = matches!(current.as_ref(), owned_null!());
         let node_frame = if node_trackable {
             if node_absolute_path {
                 self.frame.with_at(Rc::clone(&prefix))
@@ -101875,7 +101986,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             register: _,
         } = node;
 
-        let is_null_current = matches!(current.as_ref(), OwnedValue::Null);
+        let is_null_current = matches!(current.as_ref(), owned_null!());
 
         // An `f` error aborts the whole traversal — see the doc comment
         // above (#636) — but only after whatever candidate children
@@ -102054,8 +102165,8 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
 /// from the matcher without a test noticing.
 fn type_filter_keeps(builtin: &Builtin, value: &OwnedValue) -> Option<bool> {
     Some(match builtin {
-        Builtin::Values => !matches!(value, OwnedValue::Null),
-        Builtin::Nulls => matches!(value, OwnedValue::Null),
+        Builtin::Values => !value.is_null(),
+        Builtin::Nulls => value.is_null(),
         Builtin::Booleans => matches!(value, OwnedValue::Bool(_)),
         Builtin::Numbers => matches!(
             value,
@@ -102233,7 +102344,7 @@ fn yq_pathless_step<S: EvalSemantics>(
             .as_str()
             .and_then(|k| map.get(k))
             .map_or(Walked::Absent, |v| Walked::Value(v.clone(), true))),
-        OwnedValue::Null if negative && !reached => {
+        owned_null!() if negative && !reached => {
             match yq_negative_index_error::<S>(container, key) {
                 Some(e) => Err(Pathless::Raises(e)),
                 None => Ok(Walked::Absent),
@@ -102392,12 +102503,12 @@ fn names_document_node(root: &OwnedValue, path: &PathPrefix) -> bool {
                 Some(next) => next,
                 None => return false,
             },
-            (Expr::Index { .. }, OwnedValue::Object(_)) | (Expr::Field(_), OwnedValue::Null) => {
+            (Expr::Index { .. }, OwnedValue::Object(_)) | (Expr::Field(_), owned_null!()) => {
                 return false
             }
             // #8444: an index into a `null` is a node, the `null` a write would create there, and
             // the walk goes on from it: `.a[2][0].b` over `a: [1]` is no node, as `.a[3].b` is not.
-            (Expr::Index { .. }, OwnedValue::Null) => &padding,
+            (Expr::Index { .. }, owned_null!()) => &padding,
             (Expr::Index { idx, .. }, OwnedValue::Array(items)) => {
                 let len = i64::try_from(items.len()).unwrap_or(i64::MAX);
                 if *idx < -len {
@@ -103111,7 +103222,7 @@ fn resolve_yq_empty_index_sink<'a, S: EvalSemantics>(
                     }
                     Demand::Continue
                 }
-                OwnedValue::Null => sink(
+                owned_null!() => sink(
                     PathBranch::vivify_empty(PathPrefix::extend(&path, Expr::Iterate))
                         .with_absolute_path(absolute_path),
                 ),
@@ -104024,7 +104135,7 @@ fn classify_static_component<'e, S: EvalSemantics>(
     match component {
         Expr::Field(name) => match current {
             OwnedValue::Object(_) => Ok(StaticAccess::Field(name.as_str())),
-            OwnedValue::Null => Ok(StaticAccess::Null),
+            owned_null!() => Ok(StaticAccess::Null),
             // #4404 (yq): a name an array reads as the integer it spells is that element.
             OwnedValue::Array(items) => match yq_field_name_as_index::<S>(name) {
                 Some(idx) => Ok(
@@ -104046,7 +104157,7 @@ fn classify_static_component<'e, S: EvalSemantics>(
                     .filter(|&i| i < items.len())
                     .map_or(StaticAccess::Null, StaticAccess::Index))
             }
-            OwnedValue::Null => Ok(StaticAccess::Null),
+            owned_null!() => Ok(StaticAccess::Null),
             other => {
                 Err(EvalError::cannot_index_with_type(owned_type_name(other), "number").into())
             }
@@ -106682,7 +106793,7 @@ fn yq_del_target_iterates_missing_key(target: &Expr, input: &OwnedValue) -> bool
         match (stage, at) {
             (Expr::Identity, _) => {}
             (Expr::Field(name), Some(OwnedValue::Object(map))) => at = map.get(name),
-            (Expr::Field(_), Some(OwnedValue::Null) | None) => at = None,
+            (Expr::Field(_), Some(owned_null!()) | None) => at = None,
             (Expr::Iterate, None) => return true,
             _ => return false,
         }
@@ -106741,7 +106852,7 @@ fn yq_missing_key_tail_cannot_raise(target: &Expr) -> bool {
 fn yq_del_target_may_vivify(target: &Expr, input: &OwnedValue) -> bool {
     fn holds_null(value: &OwnedValue) -> bool {
         match value {
-            OwnedValue::Null => true,
+            owned_null!() => true,
             OwnedValue::Array(items) => items.iter().any(holds_null),
             OwnedValue::Object(map) => map.values().any(holds_null),
             _ => false,
@@ -107834,7 +107945,7 @@ fn marker_navigation_outputs(head: &Expr, start: Option<&OwnedValue>) -> Option<
                 .get(name.as_str())
                 .cloned()
                 .unwrap_or(OwnedValue::Null)]),
-            (Expr::Field(_) | Expr::Index { .. }, OwnedValue::Null) => Some(vec![OwnedValue::Null]),
+            (Expr::Field(_) | Expr::Index { .. }, owned_null!()) => Some(vec![OwnedValue::Null]),
             (Expr::Index { idx, .. }, OwnedValue::Array(items)) => {
                 let at = if *idx < 0 {
                     items.len().checked_sub(idx.unsigned_abs() as usize)
@@ -108180,7 +108291,7 @@ fn yq_dont_auto_create_index_step(target: &OwnedValue, key: &OwnedValue) -> Opti
             index_one_owned::<YqSemantics>(target, index_key.as_ref().unwrap_or(key), true)
                 .unwrap_or_default()
         }
-        OwnedValue::Null => match &*key.canonical() {
+        owned_null!() => match &*key.canonical() {
             OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
                 Some(OwnedValue::Null)
             }
@@ -108616,7 +108727,7 @@ fn yq_parent_walk_step<S: EvalSemantics>(current: &OwnedValue, step: &Expr) -> O
             OwnedValue::Object(map) => {
                 Some(map.get(name.as_str()).cloned().unwrap_or(OwnedValue::Null))
             }
-            OwnedValue::Null => Some(OwnedValue::Null),
+            owned_null!() => Some(OwnedValue::Null),
             OwnedValue::Array(items) => {
                 let idx = yq_field_name_as_index::<S>(name)?;
                 let elem = array_slot(items.len(), idx)
@@ -108642,7 +108753,7 @@ fn yq_parent_walk_step<S: EvalSemantics>(current: &OwnedValue, step: &Expr) -> O
                         .unwrap_or(OwnedValue::Null),
                 )
             }
-            OwnedValue::Null => Some(OwnedValue::Null),
+            owned_null!() => Some(OwnedValue::Null),
             _ => None,
         },
         Expr::Slice { start, end, .. } => slice_owned_value_read::<S>(current, *start, *end, false)
@@ -108666,7 +108777,7 @@ fn yq_vivify_parent_tail<S: EvalSemantics>(
         Expr::Identity => yq_vivify_parent_tail::<S>(val, rest),
         Expr::Slice { .. } => Ok(()),
         Expr::Field(name) => {
-            if matches!(val, OwnedValue::Null) {
+            if matches!(val, owned_null!()) {
                 *val = OwnedValue::object();
             }
             match val {
@@ -108685,7 +108796,7 @@ fn yq_vivify_parent_tail<S: EvalSemantics>(
             }
         }
         Expr::Index { idx, key } => {
-            if matches!(val, OwnedValue::Null) {
+            if matches!(val, owned_null!()) {
                 *val = OwnedValue::array();
             }
             match val {
@@ -109321,7 +109432,7 @@ fn iterate_of_nothing_target(expr: &Expr, input: &OwnedValue) -> Option<Vec<Expr
     let mut current = Some(input);
     for stage in &stages[..at] {
         current = match (unwrap_paren(stage), current) {
-            (_, None | Some(OwnedValue::Null)) => None,
+            (_, None | Some(owned_null!())) => None,
             (Expr::Field(name), Some(OwnedValue::Object(map))) => map.get(name),
             (Expr::Index { idx, .. }, Some(OwnedValue::Array(items))) => {
                 resolve_read_index(&OwnedValue::Int(*idx), items.len()).map(|i| &items[i])
@@ -109330,7 +109441,7 @@ fn iterate_of_nothing_target(expr: &Expr, input: &OwnedValue) -> Option<Vec<Expr
         };
     }
     match current {
-        None | Some(OwnedValue::Null) => Some(vec![Expr::Pipe(
+        None | Some(owned_null!()) => Some(vec![Expr::Pipe(
             stages[..=at].iter().map(|stage| (*stage).clone()).collect(),
         )]),
         Some(OwnedValue::Array(_) | OwnedValue::Object(_)) => None,
@@ -110409,7 +110520,7 @@ fn chain_may_retry_on_a_key(source: &Expr) -> bool {
 fn mentions_non_null_marker(expr: &Expr) -> bool {
     crate::jq::walk::any_subexpr(
         expr,
-        &mut |e| matches!(e, Expr::TrackedVar(m) if !matches!(m.value, OwnedValue::Null)),
+        &mut |e| matches!(e, Expr::TrackedVar(m) if !matches!(m.value, owned_null!())),
     )
 }
 
@@ -110426,8 +110537,7 @@ fn fold_mentions_frozen_var(patterns: &[Pattern], parts: &[&Expr]) -> bool {
 
 /// Whether every variable marker [`fold_mentions_frozen_var`] looks at holds `null` (#4756).
 fn fold_markers_are_all_null(patterns: &[Pattern], parts: &[&Expr]) -> bool {
-    let non_null =
-        |e: &Expr| matches!(e, Expr::TrackedVar(m) if !matches!(m.value, OwnedValue::Null));
+    let non_null = |e: &Expr| matches!(e, Expr::TrackedVar(m) if !matches!(m.value, owned_null!()));
     !parts
         .iter()
         .any(|part| crate::jq::walk::any_subexpr(part, &mut |e| non_null(e)))
@@ -111760,7 +111870,7 @@ fn assert_operand_tree_depth(value: &OwnedValue, depth: usize) {
 fn owned_to_expr_at_depth(value: &OwnedValue, depth: usize) -> Expr {
     assert_value_tree_depth(depth);
     match value {
-        OwnedValue::Null => Expr::Literal(Literal::Null),
+        owned_null!() => Expr::Literal(Literal::Null),
         OwnedValue::Bool(b) => Expr::Literal(Literal::Bool(*b)),
         OwnedValue::SpelledScalar(kind, _) => owned_to_expr_at_depth(&kind.canonical(), depth),
         OwnedValue::Int(i) => Expr::Literal(Literal::Int(*i)),
@@ -113299,7 +113409,7 @@ fn owned_append_step<S: EvalSemantics>(
         let mut take = |operand: OwnedValue| {
             let adds = matches!(
                 (&state, &operand),
-                (_, OwnedValue::Null)
+                (_, owned_null!())
                     | (OwnedValue::Array(_), OwnedValue::Array(_))
                     | (OwnedValue::Object(_), OwnedValue::Object(_))
                     | (OwnedValue::String(_), OwnedValue::String(_))
@@ -114020,8 +114130,8 @@ fn free_slots_disjoint<'m, 'e: 'm>(
 /// `a + b` for two settled operands a fold step's `+` chain folds together (#6549): only where it
 /// cannot fail ([`plus_cannot_fail`], or either side `null`, which `+` returns the other for).
 fn free_plus<S: EvalSemantics>(left: OwnedValue, right: OwnedValue) -> Option<OwnedValue> {
-    let cannot_fail = matches!(left, OwnedValue::Null)
-        || matches!(right, OwnedValue::Null)
+    let cannot_fail = matches!(left, owned_null!())
+        || matches!(right, owned_null!())
         || plus_cannot_fail(&left, &right);
     if !cannot_fail {
         return None;
@@ -114082,7 +114192,7 @@ fn settle_free_slot<'e, S: EvalSemantics>(
                 Some(default) if !old.is_truthy() => default,
                 _ => old,
             };
-            (matches!(left, OwnedValue::Null) || plus_cannot_fail(left, &right)).then_some(
+            (matches!(left, owned_null!()) || plus_cannot_fail(left, &right)).then_some(
                 FreeMember::Grow {
                     path,
                     default,
@@ -114478,8 +114588,8 @@ fn eval_owned_navigation<S: EvalSemantics>(
                 None if yq_absent_key_read_is_empty::<S>() => None,
                 None => Some(OwnedValue::Null),
             }),
-            OwnedValue::Null if yq_absent_key_read_is_empty::<S>() => Ok(None),
-            OwnedValue::Null => Ok(Some(OwnedValue::Null)),
+            owned_null!() if yq_absent_key_read_is_empty::<S>() => Ok(None),
+            owned_null!() => Ok(Some(OwnedValue::Null)),
             // #2482 (yq mode): a scalar has no fields at all in real yq's
             // model, and that's an empty result, not jq's structural error
             // -- same rule, same predicate as `index_object_by_name`'s own
@@ -114528,7 +114638,7 @@ fn eval_owned_navigation<S: EvalSemantics>(
                 Ok(Some(element))
             }
             // #4275 (yq): `null` is an empty array for a negative index.
-            OwnedValue::Null => match yq_negative_index_error::<S>(input, &OwnedValue::Int(*idx)) {
+            owned_null!() => match yq_negative_index_error::<S>(input, &OwnedValue::Int(*idx)) {
                 Some(e) => Err(e),
                 None => Ok(Some(OwnedValue::Null)),
             },
@@ -125527,7 +125637,9 @@ fn fromstream_generic_event<S: EvalSemantics>(
         let ended = jq_length_of::<S>(&first)? == 0.0;
         let path: Vec<OwnedValue> = match &first {
             OwnedValue::Array(items) => items.iter().cloned().collect(),
-            OwnedValue::Null => Vec::new(),
+            OwnedValue::Null | OwnedValue::SpelledScalar(super::value::ScalarKind::Null, _) => {
+                Vec::new()
+            }
             other => {
                 return Err(EvalError::binary_op(
                     &OwnedValue::array_from(vec![OwnedValue::String("x".into())]),
@@ -125711,7 +125823,7 @@ fn each_truncate_stream<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // `if (.[0]|length) > $n then setpath([0]; .[0][$n:]) else empty end` (#4971).
         let first = match &event {
             OwnedValue::Array(items) => items.first().unwrap_or(&null),
-            OwnedValue::Null => &null,
+            owned_null!() => &null,
             other => {
                 return stop_with_escape(
                     &mut raised,
@@ -126363,7 +126475,7 @@ fn set_value_at_path_impl<S: EvalSemantics, const YQ_SETPATH: bool>(
                 }
                 Ok(OwnedValue::Object(entries))
             }
-            OwnedValue::Null => {
+            owned_null!() => {
                 let mut entries = FieldMap::new();
                 entries.insert_shared(
                     name.clone(),
@@ -126386,7 +126498,7 @@ fn set_value_at_path_impl<S: EvalSemantics, const YQ_SETPATH: bool>(
         OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
             let mut arr = match value {
                 OwnedValue::Array(arr) => arr,
-                OwnedValue::Null => Vec::new().into(),
+                owned_null!() => Vec::new().into(),
                 // #1380: an index through a scalar is a no-op in yq mode.
                 other if YQ_SETPATH => return Ok(other),
                 other => return Err(EvalError::cannot_index(other.type_name(), key)),
@@ -126429,7 +126541,7 @@ fn set_value_at_path_impl<S: EvalSemantics, const YQ_SETPATH: bool>(
                 // it: the rest's own refusal wins (`null | setpath([{},null]; 9)` is
                 // `Cannot index null with null`, #8310). An array or a string has its descriptor
                 // checked by `jv_get`, before the rest is reached.
-                OwnedValue::Null => {
+                owned_null!() => {
                     let written =
                         set_value_at_path_impl::<S, YQ_SETPATH>(OwnedValue::Null, rest, new_val)?;
                     SliceBounds::from_descriptor(desc)?;
@@ -128057,7 +128169,7 @@ fn delete_paths_sorted<S: EvalSemantics>(
             }
         } else if start == 0
             && !yq_mode
-            && matches!(value, OwnedValue::Null)
+            && matches!(value, owned_null!())
             && matches!(
                 key,
                 OwnedValue::Null | OwnedValue::Bool(_) | OwnedValue::Array(_)
@@ -128214,7 +128326,7 @@ fn delete_paths_under<S: EvalSemantics>(
         // scalar is `Cannot index <type> with <key>`.
         // (A `null` *root* meeting a `null`, boolean or array key is `delete_paths_sorted`'s: jq
         // skips a `null` child before it descends, so only the root can be indexed here, #6012.)
-        OwnedValue::Null => Ok(OwnedValue::Null),
+        owned_null!() => Ok(OwnedValue::Null),
         // #6012: `jv_get` on a string takes an object key as a slice descriptor, before the rest
         // of the path is reached: one that is not a descriptor (a bound that is not a number or
         // `null`, or a key that is not `start`/`end` at all) is `Array/string slice indices must
@@ -128608,7 +128720,7 @@ fn delete_keys_recording(
         }
         // `null` has no fields to begin with, so deleting one is a no-op —
         // jq agrees. Every other scalar is `Cannot delete fields from <type>`.
-        OwnedValue::Null => Ok(OwnedValue::Null),
+        owned_null!() => Ok(OwnedValue::Null),
         // #2106 (delpaths half): real yq no-ops a delpaths() terminal
         // deletion against a genuine scalar root too (reached for a
         // single-component path, e.g. `2.5 | delpaths([["k0"]])`), the same
@@ -129807,7 +129919,7 @@ fn yq_del_front_counted_paths<S: EvalSemantics>(
         let mut container: Vec<YqDelSeg> = Vec::new();
         for (i, step) in steps.iter().enumerate() {
             let (idx, respelled) = match (&step.component, at) {
-                (Expr::Index { idx, key: None }, OwnedValue::Array(_) | OwnedValue::Null) => {
+                (Expr::Index { idx, key: None }, owned_null!(OwnedValue::Array(_))) => {
                     (*idx, *idx < 0)
                 }
                 (Expr::Field(name), OwnedValue::Array(_)) => {
@@ -130000,7 +130112,7 @@ fn delete_trie_through_absent(trie: &DeleteTrie, id: u32) -> Result<(), EvalErro
     // fires for a genuine scalar, never `Null`.
     let deleted = delete_trie_apply(OwnedValue::Null, trie, id, false)?;
     debug_assert!(
-        matches!(deleted, OwnedValue::Null),
+        matches!(deleted, owned_null!()),
         "deleting through a synthetic null produced a value to write back"
     );
     Ok(())
@@ -130018,7 +130130,7 @@ fn delete_trie_object(
     // `null` tolerates any field key unconditionally — `null | del(.a)` is
     // `null` (#476) — but the exemption is per *step*, so the tails are still
     // walked (#527).
-    if matches!(value, OwnedValue::Null) {
+    if matches!(value, owned_null!()) {
         for &slot in &node.field_groups {
             let (_, &child) = node
                 .fields
@@ -130231,10 +130343,10 @@ fn delete_trie_array(
     let terminal_index_count = node.indices.len() - node.index_groups.len();
     if yq_mode
         && (terminal_index_count <= 1 || sequence.is_some())
-        && matches!(value, OwnedValue::Null)
+        && matches!(value, owned_null!())
     {
         value = OwnedValue::array();
-    } else if matches!(value, OwnedValue::Null) {
+    } else if matches!(value, owned_null!()) {
         // Same per-step `null` exemption as `delete_trie_object` — applies
         // to a bare index and a slice component alike (#476), and likewise
         // covers only this step (#527).
@@ -130761,7 +130873,7 @@ fn del_leaf_only_deletes(leaf: &Expr, root: &OwnedValue) -> bool {
         current = match (&step.component, current) {
             // A key on `null` stops the walk without creating anything; an index or an `.[]`
             // turns the `null` into an array (`{"m":null} | del(.m[0], .[2:3])` is `{"m":[null]}`).
-            (Expr::Field(_), OwnedValue::Null) => return true,
+            (Expr::Field(_), owned_null!()) => return true,
             (Expr::Field(name), OwnedValue::Object(map)) => match map.get(name) {
                 Some(next) => next,
                 None => return true,
@@ -130873,7 +130985,7 @@ fn peek_static_prefix<'a>(
     for component in prefix {
         current = match (component, current) {
             (Expr::Field(name), OwnedValue::Object(map)) => map.get(name).unwrap_or(NULL_VALUE),
-            (Expr::Field(_), OwnedValue::Null) => NULL_VALUE, // patchcov: coverage tolerate-line reason="pre-existing zero-hit line; #2999 changed only which null constant it names"
+            (Expr::Field(_), owned_null!()) => NULL_VALUE, // patchcov: coverage tolerate-line reason="pre-existing zero-hit line; #2999 changed only which null constant it names"
             (Expr::Index { idx, .. }, OwnedValue::Array(items)) => {
                 let resolved = if *idx < 0 {
                     items.len() as i64 + idx
@@ -130885,7 +130997,7 @@ fn peek_static_prefix<'a>(
                     .filter(|&i| i < items.len())
                     .map_or(NULL_VALUE, |i| &items[i])
             }
-            (Expr::Index { .. }, OwnedValue::Null) => NULL_VALUE,
+            (Expr::Index { .. }, owned_null!()) => NULL_VALUE,
             // Anything else (a `Field`/`Index` against a scalar) is a
             // genuine type mismatch -- the caller's own prefix filter
             // (`trailing_bare_iterate_prefix`) only ever hands this
@@ -131315,7 +131427,7 @@ fn vivify_keys(key: &Expr, context: &OwnedValue) -> Vec<VivifyKey> {
             OwnedValue::Int(i) | OwnedValue::NumberLiteral(NumberRepr::Int(i), _) => {
                 VivifyKey::Int(i)
             }
-            OwnedValue::Null => VivifyKey::Null,
+            owned_null!() => VivifyKey::Null,
             _ => VivifyKey::Other,
         })
         .collect()
@@ -131360,7 +131472,7 @@ fn vivify_more(rest: &[VivifyStep<'_>], then: Option<&VivifyCont<'_, '_>>) -> bo
 /// to it first. The padding is kept only if something later vivifies (the caller commits a scratch
 /// copy on `changed`); a negative position never pads.
 fn vivify_position(node: &mut OwnedValue, idx: i64) -> Option<&mut OwnedValue> {
-    if matches!(node, OwnedValue::Null) && (0..=BRACKET_PAD_LIMIT).contains(&idx) {
+    if matches!(node, owned_null!()) && (0..=BRACKET_PAD_LIMIT).contains(&idx) {
         *node = OwnedValue::array_from(vec![OwnedValue::Null; idx as usize + 1]);
     }
     let OwnedValue::Array(items) = node else {
@@ -131432,7 +131544,7 @@ fn vivify_apply(
                 return;
             }
             match node {
-                OwnedValue::Null => {
+                owned_null!() => {
                     if state.recursing == 0 {
                         *node = OwnedValue::array();
                         state.changed = true;
@@ -131473,7 +131585,7 @@ fn vivify_apply(
             let Some(first) = keys.first() else {
                 return;
             };
-            if matches!(node, OwnedValue::Null) {
+            if matches!(node, owned_null!()) {
                 if state.recursing > 0 && matches!(first, VivifyKey::Int(_) | VivifyKey::Null) {
                     return;
                 }
@@ -132063,7 +132175,7 @@ fn yq_del_pad_doc_array(
     slot: usize,
 ) -> Result<(), EvalError> {
     yq_del_mutate_doc(doc, path, |target| {
-        if matches!(target, OwnedValue::Null) {
+        if matches!(target, owned_null!()) {
             *target = OwnedValue::array();
         }
         if let OwnedValue::Array(arr) = target {
@@ -132077,7 +132189,7 @@ fn yq_del_pad_doc_array(
 
 fn yq_del_vivify_doc_null_to_array(doc: &mut OwnedValue, path: &[YqDelPathStep]) {
     let _ = yq_del_mutate_doc(doc, path, |target| {
-        if matches!(target, OwnedValue::Null) {
+        if matches!(target, owned_null!()) {
             *target = OwnedValue::array();
         }
         Ok(())
@@ -132086,7 +132198,7 @@ fn yq_del_vivify_doc_null_to_array(doc: &mut OwnedValue, path: &[YqDelPathStep])
 
 fn yq_del_vivify_doc_null_to_object(doc: &mut OwnedValue, path: &[YqDelPathStep]) {
     let _ = yq_del_mutate_doc(doc, path, |target| {
-        if matches!(target, OwnedValue::Null) {
+        if matches!(target, owned_null!()) {
             *target = OwnedValue::object();
         }
         Ok(())
@@ -133388,7 +133500,7 @@ fn yq_del_step_index(
         } => {
             let kind = match yq_del_lookup_doc(doc, &path) {
                 Some(OwnedValue::Array(arr)) => Some((true, arr.len())),
-                Some(OwnedValue::Null) => Some((false, 0)),
+                Some(owned_null!()) => Some((false, 0)),
                 Some(OwnedValue::Object(map)) => {
                     let text = idx.to_string();
                     if map.contains_key(text.as_str()) {
@@ -133542,7 +133654,7 @@ fn yq_del_step_index(
                     }
                     Ok(Some(YqDelNode::detached(elem, parent_node)))
                 }
-                OwnedValue::Null => {
+                owned_null!() => {
                     if idx < 0 {
                         Err(EvalError::yq_negative_index_out_of_range(idx, 0).into())
                     } else {
@@ -133619,7 +133731,7 @@ fn yq_del_step_field(
             Some(present)
         }
         OwnedValue::Array(_) => None,
-        OwnedValue::Null if absent_field_is_null => {
+        owned_null!() if absent_field_is_null => {
             return Ok(Some(YqDelNode::parentless(OwnedValue::Null)));
         }
         _ => return Ok(None),
@@ -134279,7 +134391,7 @@ fn yq_del_walk_map(
 ) -> Result<Vec<YqDelNode>, EvalEscape> {
     let mut out = Vec::new();
     for node in nodes {
-        let is_null = matches!(node.value(doc), OwnedValue::Null);
+        let is_null = matches!(node.value(doc), owned_null!());
         if is_null {
             if let YqDelNode::Live {
                 path,
@@ -134343,7 +134455,7 @@ fn yq_del_walk_filter(
     let mut out = Vec::new();
     let select_expr = Expr::Builtin(Builtin::Select(Box::new(cond.clone())));
     for node in nodes {
-        let is_null = matches!(node.value(doc), OwnedValue::Null);
+        let is_null = matches!(node.value(doc), owned_null!());
         if is_null {
             if let YqDelNode::Live {
                 path,
@@ -134590,7 +134702,7 @@ fn yq_del_walk_expr_inner(
                             Some(OwnedValue::Object(map)) => {
                                 IterKind::Object(map.keys().map(str::to_owned).collect())
                             }
-                            Some(OwnedValue::Null) => IterKind::Null,
+                            Some(owned_null!()) => IterKind::Null,
                             _ => IterKind::Other,
                         };
                         match kind {
@@ -134804,7 +134916,7 @@ fn yq_del_walk_expr_inner(
                                         }
                                         return Err(err.into());
                                     }
-                                    if matches!(tnode.value(doc), OwnedValue::Null)
+                                    if matches!(tnode.value(doc), owned_null!())
                                         && yq_array_number_key_refused::<YqSemantics>(k)
                                     {
                                         if let YqDelNode::Live {
@@ -134853,7 +134965,7 @@ fn yq_del_walk_expr_inner(
                                     }
                                     return Err(err.into());
                                 }
-                                OwnedValue::Null => {
+                                owned_null!() => {
                                     if let YqDelNode::Live {
                                         path,
                                         value_override: None,
@@ -136379,7 +136491,7 @@ fn delete_at_path_tracked(
             // jq indexes `null` with any key and gets `null` back, so
             // deleting through one is always a no-op — `null | del(.a)` is
             // `null` (#476).
-            OwnedValue::Null => Ok(()),
+            owned_null!() => Ok(()),
             _ if optional => Ok(()),
             // #2106: real yq no-ops a field key against a genuine scalar
             // root (`2.5 | del(.k0)` stays `2.5`) — an array root still
@@ -136406,7 +136518,7 @@ fn delete_at_path_tracked(
             // logic applies unchanged -- an empty array is just another
             // array to resolve the index against. Gated on `real_slot` too
             // -- see this function's own doc comment.
-            if yq_mode && real_slot && matches!(root, OwnedValue::Null) {
+            if yq_mode && real_slot && matches!(root, owned_null!()) {
                 *root = OwnedValue::array();
             }
             match root {
@@ -136458,7 +136570,7 @@ fn delete_at_path_tracked(
                 // Only reachable in jq mode now (yq mode vivified above) —
                 // `null` has no elements at any index, so this is a no-op —
                 // `null | del(.[0])` is `null` (#476).
-                OwnedValue::Null => Ok(()),
+                owned_null!() => Ok(()),
                 // #2353, #8726: in yq mode, a numeric index looks up the mapping key by its text
                 // and deletes it unless the document key is int-keyed (`tag != !!str` and
                 // parseable as `i64`). Checked before `_ if optional` so `del(.m[0]?)` still
@@ -136492,7 +136604,7 @@ fn delete_at_path_tracked(
             // yq, not an error, so vivifying first and falling into the
             // `Array` arm below (clearing an already-empty array is itself
             // a no-op) produces exactly that. Gated on `real_slot` too.
-            if yq_mode && real_slot && matches!(root, OwnedValue::Null) {
+            if yq_mode && real_slot && matches!(root, owned_null!()) {
                 *root = OwnedValue::array();
             }
             match root {
@@ -136525,7 +136637,7 @@ fn delete_at_path_tracked(
                 // null" in real jq regardless of how the null was reached
                 // (#527), so this arm must stay yq-only rather than becoming
                 // unconditional the way `Index`'s is.
-                OwnedValue::Null if yq_mode => Ok(()),
+                owned_null!() if yq_mode => Ok(()),
                 // #2346: real yq's `.[]` over any *other* non-container is
                 // also a silent no-op, `del()` included -- confirmed live,
                 // `del(.[])` on `5` stays `5` against yq v4.53.3. jq has no
@@ -136554,7 +136666,7 @@ fn delete_at_path_tracked(
                 Ok(())
             }
             // `null` has no elements to drop, so jq leaves it alone.
-            OwnedValue::Null => Ok(()),
+            owned_null!() => Ok(()),
             // Checked *before* the `optional` catch-all below, mirroring
             // `through_slice`'s own ordering (#1312): a string slice target
             // is a write-time application refusal jq's inline `?` does not
@@ -136840,7 +136952,7 @@ fn delete_path_steps_inner(
                 // next is no longer vivify-eligible (confirmed live,
                 // `[1,2] | del(.[5].missing[2])` does not vivify `.missing`
                 // even though `.[5]` itself was a real #2314-padded slot).
-                OwnedValue::Null => {
+                owned_null!() => {
                     steps = rest;
                     real_slot = false;
                     continue;
@@ -136968,7 +137080,7 @@ fn delete_path_steps_inner(
                 // `null` rather than finding a real key on one -- does not
                 // vivify here even though `real_slot` was true one step
                 // earlier for `.[5]` itself.
-                OwnedValue::Null if yq_mode && real_slot => {
+                owned_null!() if yq_mode && real_slot => {
                     *root = OwnedValue::array();
                     continue;
                 }
@@ -136976,7 +137088,7 @@ fn delete_path_steps_inner(
                 // `null | del(.[0].a)` is a no-op (#476) -- loops in place
                 // for the same reason. Also reached in yq mode whenever
                 // `real_slot` is false (the vivify arm above didn't fire).
-                OwnedValue::Null => {
+                owned_null!() => {
                     steps = rest;
                     real_slot = false;
                     continue;
@@ -137010,7 +137122,7 @@ fn delete_path_steps_inner(
                 // ahead of the per-element re-classification below rather
                 // than through it. Gated on `real_slot` too -- see this
                 // function's own doc comment.
-                if yq_mode && real_slot && matches!(root, OwnedValue::Null) {
+                if yq_mode && real_slot && matches!(root, owned_null!()) {
                     *root = OwnedValue::array();
                 }
                 // `rest` is turned into an `Expr::Pipe` at most once here
@@ -137163,7 +137275,7 @@ fn delete_path_steps_inner(
                     // raises "Cannot iterate over null" in real jq, #527),
                     // so this stays gated on `yq_mode` rather than becoming
                     // the unconditional `here`-only exemption below.
-                    OwnedValue::Null if yq_mode => Ok(()),
+                    owned_null!() if yq_mode => Ok(()),
                     // #2346: same yq-mode scalar no-op as `delete_at_path`'s
                     // own terminal `Expr::Iterate` arm, for any *other*
                     // non-container -- confirmed live, `del(.a[])` and
@@ -137198,7 +137310,7 @@ fn delete_path_steps_inner(
             // `=`/`|=` assignment, where a slice write auto-vivifies `null`
             // instead of no-op'ing (a separate, documented divergence — see
             // docs/compliance/jq/limitations.md).
-            Expr::Slice { .. } if matches!(root, OwnedValue::Null) => {
+            Expr::Slice { .. } if matches!(root, owned_null!()) => {
                 // Loops in place rather than recursing -- same reasoning as
                 // the `Field`/`Index` arms' own `Null` case above: `root`
                 // already points at a live `null` slot that can never become
@@ -141791,7 +141903,7 @@ fn builtin_load<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             return partial(Vec::new(), control);
         }
         let filename = match names.into_iter().next() {
-            None | Some(OwnedValue::Null) => {
+            None | Some(owned_null!()) => {
                 return QueryResult::Error(EvalError::new("filename expression returned nil"))
             }
             Some(OwnedValue::String(s)) => s.to_string(),
@@ -141845,7 +141957,7 @@ fn builtin_system<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let command = match first_output(command_expr) {
         Err(control) => return partial(Vec::new(), control),
         // An absent key reads as `null` here, and yields nothing in yq.
-        Ok(None | Some(OwnedValue::Null)) => {
+        Ok(None | Some(owned_null!())) => {
             return QueryResult::Error(EvalError::new(
                 "system operator: command expression returned no results",
             ))
@@ -141867,7 +141979,7 @@ fn builtin_system<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         let (kind, tag) = match node {
             OwnedValue::Array(_) => (1, "!!seq"),
             OwnedValue::Object(_) => (2, "!!map"),
-            OwnedValue::Null => (4, "!!null"),
+            owned_null!() => (4, "!!null"),
             OwnedValue::Bool(_) => (4, "!!bool"),
             OwnedValue::String(_) => (4, "!!str"),
             OwnedValue::Int(_) => (4, "!!int"),
@@ -141883,7 +141995,7 @@ fn builtin_system<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if let Some(args_expr) = args_expr {
         match first_output(args_expr) {
             Err(control) => return partial(Vec::new(), control),
-            Ok(None | Some(OwnedValue::Null)) => {}
+            Ok(None | Some(owned_null!())) => {}
             Ok(Some(OwnedValue::Array(items))) => {
                 for item in &items {
                     if matches!(
@@ -142272,7 +142384,7 @@ fn jq_length_of<S: EvalSemantics>(value: &OwnedValue) -> Result<f64, EvalError> 
 fn jq_first_element(value: &OwnedValue) -> Result<OwnedValue, EvalError> {
     match value {
         OwnedValue::Array(items) => Ok(items.first().cloned().unwrap_or(OwnedValue::Null)),
-        OwnedValue::Null => Ok(OwnedValue::Null),
+        owned_null!() => Ok(OwnedValue::Null),
         other => Err(EvalError::cannot_index_with_type(
             other.type_name(),
             "number",
@@ -142286,7 +142398,7 @@ fn jq_first_element(value: &OwnedValue) -> Result<OwnedValue, EvalError> {
 /// `Array/string slice indices must be integers`.
 fn jq_slice_from(value: &OwnedValue, depth: &OwnedValue) -> Result<OwnedValue, EvalError> {
     let len = match value {
-        OwnedValue::Null => return Ok(OwnedValue::Null),
+        owned_null!() => return Ok(OwnedValue::Null),
         OwnedValue::Array(items) => items.len(),
         OwnedValue::String(s) => s.chars().count(),
         other => {
@@ -142297,7 +142409,7 @@ fn jq_slice_from(value: &OwnedValue, depth: &OwnedValue) -> Result<OwnedValue, E
         }
     };
     let start = match depth {
-        OwnedValue::Null => 0.0,
+        owned_null!() => 0.0,
         other => match (other.type_name(), other.as_f64()) {
             ("number", Some(d)) => d,
             _ => {
@@ -143098,7 +143210,7 @@ fn builtin_isempty<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// weight to chase.
 fn delpaths_component_type_tag(value: &OwnedValue) -> &'static str {
     match value {
-        OwnedValue::Null => "!!null",
+        owned_null!() => "!!null",
         OwnedValue::Bool(_) => "!!bool",
         OwnedValue::SpelledScalar(kind, _) => delpaths_component_type_tag(&kind.canonical()),
         OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _) => "!!int",
@@ -144787,7 +144899,7 @@ fn builtin_halt_error<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err(e) => return suppress_or_raise(e, optional),
     };
     match &owned {
-        OwnedValue::Null => {}
+        owned_null!() => {}
         OwnedValue::String(s) => write_stderr(s),
         other => write_stderr(&format!("{}\n", owned_value_to_json::<S>(other))),
     }
@@ -145229,7 +145341,7 @@ fn validate_transpose_rows(rows: &[&OwnedValue]) -> Result<usize, EvalError> {
                 width = width.max(cells.len());
                 held = held.saturating_add(cells.len());
             }
-            OwnedValue::Null => {}
+            owned_null!() => {}
             other => {
                 return Err(EvalError::cannot_index(
                     other.type_name(),
@@ -145411,7 +145523,7 @@ fn validate_transpose_array_rows<S: EvalSemantics>(
                 width = width.max(cells.len());
                 held = held.saturating_add(cells.len());
             }
-            OwnedValue::Null => {}
+            OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _) => {}
             other => {
                 return Err(EvalError::cannot_index(
                     other.type_name(),
@@ -145486,7 +145598,7 @@ pub(crate) fn transpose_into_owned<S: EvalSemantics>(
                     col.push(OwnedValue::Null);
                 }
             }
-            OwnedValue::Null => {
+            other if other.is_null() => {
                 for col in &mut extra_cols {
                     col.push(OwnedValue::Null);
                 }
@@ -146046,8 +146158,8 @@ impl<'a> YqScalarNode<'a> {
                 "!!float",
                 Cow::Owned(numeric_display_string::<YqSemantics>(value)),
             ),
-            // A document's spelled `null`/bool (ADR-0028): nothing builds one yet, and a value
-            // that lost its spelling is no node to compare.
+            // A document's spelled `null` (ADR-0028) is the node with that text.
+            OwnedValue::SpelledScalar(ScalarKind::Null, text) => ("!!null", Cow::Borrowed(&**text)),
             OwnedValue::SpelledScalar(..) | OwnedValue::Array(_) | OwnedValue::Object(_) => {
                 return None
             }
@@ -147001,7 +147113,7 @@ impl PatternKey<'_> {
             (Self::Field(key), OwnedValue::Object(obj)) => {
                 Ok(obj.get(*key).cloned().unwrap_or(OwnedValue::Null))
             }
-            (Self::Field(_) | Self::Position(_), OwnedValue::Null) => Ok(OwnedValue::Null),
+            (Self::Field(_) | Self::Position(_), owned_null!()) => Ok(OwnedValue::Null),
             (Self::Field(key), _) => Err(EvalError::cannot_index_with_field(
                 owned_type_name(input),
                 key,

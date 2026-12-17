@@ -99,8 +99,8 @@ pub(crate) fn binop_keeps<'v>(
     r: &'v OwnedValue,
 ) -> Option<&'v OwnedValue> {
     match (op, l, r) {
-        (ArithOp::Add, OwnedValue::Null, _) => Some(r),
-        (ArithOp::Add, _, OwnedValue::Null) => Some(l),
+        (ArithOp::Add, owned_null!(), _) => Some(r),
+        (ArithOp::Add, _, owned_null!()) => Some(l),
         (ArithOp::Add, OwnedValue::Array(_), OwnedValue::Array(items)) if items.is_empty() => {
             Some(l)
         }
@@ -145,11 +145,11 @@ pub(crate) fn delpaths_keeps(input: &OwnedValue, paths: &OwnedValue) -> bool {
     };
     paths.iter().all(|path| match path {
         OwnedValue::Array(keys) if keys.len() >= 2 => match (input, &keys[0]) {
-            (OwnedValue::Null, k) => {
+            (owned_null!(), k) => {
                 k.is_number() || matches!(k, OwnedValue::String(_) | OwnedValue::Object(_))
             }
             (OwnedValue::Object(map), OwnedValue::String(k)) => {
-                matches!(map.get(k.as_str()), None | Some(OwnedValue::Null))
+                matches!(map.get(k.as_str()), None | Some(owned_null!()))
             }
             (OwnedValue::Array(items), k) if k.is_number() => matches!(
                 array_index(items.len(), k).and_then(|i| items.get(i)),
