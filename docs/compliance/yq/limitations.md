@@ -130,21 +130,20 @@ Whether the redirect applies is one answer per update, so a body that writes bel
 - `.b |= (del(.p) | . = {"p": 3})`, where yq empties the shared node (`a: &x {}`) and here it keeps `p: 1`.
 
 
-A write *above* an anchor, with a right side or update filter that writes nothing (`.items = [{"n": 5}] + .items`, `.items |= reverse`, `.w *= {..}`), puts a new node at the anchor's position, so nothing is copied from there into the aliases; the aliases outside the replaced container still name one node ([#9000](https://github.com/rust-works/succinctly/issues/9000)).
-Four shapes still differ, each because succinctly follows a node by its position:
+A write *above* an anchor or merge source, with a right side or update filter that writes nothing (`.items = [{"n": 5}] + .items`, `.items |= reverse`, `.w *= {..}`, `.l[] = [..]`), puts a new node at that position, so nothing is copied from there into the aliases or merged mappings; the surviving aliases or merged members outside the replaced container still name one node ([#9000](https://github.com/rust-works/succinctly/issues/9000), [#9014](https://github.com/rust-works/succinctly/issues/9014)).
+In a multi-target replacing write that both replaces a container above an anchor or merge source and writes through an alias or merged key of it (`.[][] = {"k": {"n": 5}}`, `(.l[0], .q.n) = 5`, `(.q.n, .l[0]) = 5`, `.[][] += 1`, `with(.[][]; . = 5)`), each target detaches replaced containers and re-homes remaining targets onto the surviving node in turn, so later targets reach the aliases without writing into the newly replaced container ([#9014](https://github.com/rust-works/succinctly/issues/9014)).
+Three shapes still differ, each because succinctly follows a node by its position:
 
-- an alias that the write itself moved inside the replaced container does not follow a later write (`.items = [{"n": 5}] + .items | .q.n = 3` over `items: [&p {n: 1}, *p]` and `q: *p` leaves the moved `*p` at `n: 1`, yq writes 3; position tracking is [#2501](https://github.com/rust-works/succinctly/issues/2501));
-- an append above an anchor leaves the anchor's value alone, so it stays one node with its aliases (`.items += [..] | .q.n = 4` writes the first item too, yq writes only the alias and `q`);
-- a new node equal to the one it replaces is not told apart from it (`.s = {"a": {"n": 1}} | .q.n = 3` over `s: {a: &p {n: 1}, b: *p}` writes the new `.s.a` too, yq writes only `q`);
+- an alias inside the replaced container (whether moved or left at its index, such as `items[1]` under `.items = [{"n": 5}] + .items | .q.n = 3` or `.items += [..] | .q.n = 4` over `items: [&p {n: 1}, *p]` and `q: *p`) does not follow a later write (position tracking is [#2501](https://github.com/rust-works/succinctly/issues/2501));
+- a new container value identical to the one it replaces is not told apart from it (`.s = {"a": {"n": 1}, "b": {"n": 1}} | .q.n = 3` over `s: {a: &p {n: 1}, b: *p}` writes the new `.s.a` too, yq writes only `q`);
 - a right side that holds any write keeps the older rule, which copies what stands at the anchor's position (`.items = [{"n": 5}] + (.items | .[0].n = 9)`).
 
 A `<<` merge source replaced the same way leaves the members it merged as they were, and the mappings that merged it still share its node ([#9001](https://github.com/rust-works/succinctly/issues/9001)).
-Four shapes still differ:
+Three shapes still differ:
 
 - after that, deleting the first mapping that merged the source (`.w = {} | del(.l[0]) | .l[1].n = 3` over `w: {k: &x {n: 1}}` and `l: [{<<: *x}, {<<: *x}, {<<: *x}]`) ends the sharing between the rest: yq writes 3 into both, succinctly into `.l[1]` only;
 - with two sources of a key merged in opposite orders (`b: {<<: [*a, *z]}`, `c: {<<: [*z, *a]}`), a write through the member whose replaced source the other mapping displays can also reach the surviving source;
-- a merging mapping rebound to an equal value before the source is replaced is taken for one still merging it (`.b = {"n": 1} | .w = {} | .c.n = 3` writes `.b.n` too, yq writes only `.c.n`);
-- an alias of the source stops sharing with the mappings that merged it (`.w = {} | .b.n = 3` over `w: {k: &x {n: 1}}`, `b: {<<: *x}` and `d: *x` leaves `d.n` at 1, yq writes 3).
+- a merging mapping rebound to an equal value before the source is replaced is taken for one still merging it (`.b = {"n": 1} | .w = {} | .c.n = 3` writes `.b.n` too, yq writes only `.c.n`).
 
 The redirect is gated on structural identity: it applies only while the alias position
 still holds the anchor's value, so a position rebound earlier in the pipe (`.b = 5 | .b.p =
@@ -2933,8 +2932,9 @@ Every other `=` and `op=` writes its paths in turn, as before, and differs from 
 - a nested path through `.[]`, `select` or a descent, a negative index, or an index past the end (`(.m, .m[]) = .o` and `(.m, .m[5]) = .o` over `m: [p, q]` write `m: {"1": {"1": 5}}` and `m: {"1": 5, "5": {"1": 5}}`, where yq writes `m: {"1": 5}`);
 - an outer path the input lacks (`(.zz, .zz.k) += {"c": 1}` over `a: 1` writes `zz: {k: {c: 1}, c: 1}`, where yq writes `zz: {k: null, c: 1}`);
 - two levels of nesting (`(.d, .d.b, .d.b.x) = [1]` over `d: {b: {x: 1}}` raises, where yq writes `d: [1]`);
-- a target named twice (`(.m, ., .m) = {"m": 1}` over `m: 1` writes `m: {m: 1}`, where yq writes `m: 1`);
-- a document with an alias into the replaced node (`(.m, .m.a.v) = 5` over `m: {a: &x {v: 1}}` / `r: *x` leaves `r: {v: 1}`, where yq writes `r: {v: 5}`).
+- a target named twice (`(.m, ., .m) = {"m": 1}` over `m: 1` writes `m: {m: 1}`, where yq writes `m: 1`).
+
+A document with an alias into the replaced node (`(.m, .m.a.v) = 5` over `m: {a: &x {v: 1}}` / `r: *x`) now matches yq (`{"m":5,"r":{"v":5}}`) via [#9014](https://github.com/rust-works/succinctly/issues/9014)'s per-step detach and re-homing.
 
 Within the shape, still different:
 - a write that leaves the node's value equal to what it was is not taken to replace it, so what stands under it is still written, where yq replaces the node even for an equal value read from elsewhere (`(.a, .a.b) = .c` over `a: {b: 0}` / `c: {b: 0}` is `a: {b: 0}` in yq and `a: {b: {b: 0}}` here, as before);

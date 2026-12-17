@@ -92,8 +92,6 @@ fn nestings_outside_the_route_keep_mains_answer_gap_8142() -> Result<()> {
         ("(.d.b, .d, .d.b.x) = {\"x\": 2}", MIX, mix(M, "{\"x\":2,\"b\":{\"x\":{\"x\":2}}}", "null", S)),
         // yq: {"a":1,"zz":{"k":null,"c":1}}.
         ("(.zz, .zz.k) += {\"c\": 1}", "a: 1\n", "{\"a\":1,\"zz\":{\"k\":{\"c\":1},\"c\":1}}\n".to_string()),
-        // yq: {"m":5,"r":{"v":5}}.
-        ("(.m, .m.a.v) = 5", "m: {a: &x {v: 1}}\nr: *x\n", "{\"m\":5,\"r\":{\"v\":1}}\n".to_string()),
     ] {
         assert_json(filter, input, &[], &expected)?;
     }
@@ -105,6 +103,13 @@ fn nestings_outside_the_route_keep_mains_answer_gap_8142() -> Result<()> {
         let (_, _, code) = run_yq_stdin_with_stderr(filter, input, &["-o", "json", "-I0"])?;
         assert_eq!(code, 1, "{filter}");
     }
+    // #9014 closed the #8142 gap for an alias into the replaced node (live-verified yq v4.53.3).
+    assert_json(
+        "(.m, .m.a.v) = 5",
+        "m: {a: &x {v: 1}}\nr: *x\n",
+        &[],
+        "{\"m\":5,\"r\":{\"v\":5}}\n",
+    )?;
     Ok(())
 }
 

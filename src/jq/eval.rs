@@ -2612,34 +2612,24 @@ pub mod alias_identity {
             self
         }
 
-        /// This table with its alias groups and merge tables replaced and everything else kept
-        /// (#9000, #9001).
-        fn with_replaced(
-            &self,
-            groups: Vec<AliasGroup>,
-            orig_defs: Vec<Vec<OwnedValue>>,
-            external_groups: Vec<Vec<Vec<OwnedValue>>>,
-            merged: Vec<MergedMember>,
-            merged_mappings: Vec<MergedMapping>,
-            lent: Vec<Vec<OwnedValue>>,
-        ) -> Self {
-            let table = Self::from_groups(groups)
-                .with_external_groups(external_groups)
-                .with_merged(merged)
-                .with_merged_mappings(merged_mappings);
+        /// Replacement alias and merge tables installed after a write replaces
+        /// a container above tracked positions (#9000, #9001, #9014).
+        fn with_detached(&self, next: DetachedTableState) -> Self {
+            let table = Self::from_groups(next.groups)
+                .with_external_groups(next.external_groups)
+                .with_merged(next.merged)
+                .with_merged_mappings(next.merged_mappings);
             Self {
-                orig_defs,
+                orig_defs: next.orig_defs,
                 pristine: self.pristine.clone(),
                 wrote: self.wrote.clone(),
                 rebased: self.rebased,
                 detached: true,
                 cleared_merges: self.cleared_merges.clone(),
-                lent,
+                lent: next.lent,
                 rebuilt_paths: self.rebuilt_paths.clone(),
                 rebuilt_keys: self.rebuilt_keys.clone(),
-                // Recorded by this write's redirect, and still naming the groups it named: new
-                // groups are appended.
-                external_written: RefCell::new(self.external_written.borrow().clone()),
+                external_written: RefCell::new(next.external_written),
                 ..table
             }
         }
@@ -3062,6 +3052,11 @@ pub mod alias_identity {
             next.alias_count = fresh.alias_count;
             next.external_groups = fresh.external_groups;
             next.external_by_member = fresh.external_by_member;
+            if !cut.is_empty() {
+                next.external_written.borrow_mut().retain(|(_, canon)| {
+                    !position_key(canon).is_some_and(|key| cut.contains(&key))
+                });
+            }
             next
         }
 
@@ -3498,8 +3493,36 @@ pub mod alias_identity {
         })
     }
 
+    /// Replacement table fields built by [`detach_replaced_core`] (#9001, #9014).
+    struct DetachedTableState {
+        groups: Vec<AliasGroup>,
+        orig_defs: Vec<Vec<OwnedValue>>,
+        external_groups: Vec<Vec<Vec<OwnedValue>>>,
+        merged: Vec<MergedMember>,
+        merged_mappings: Vec<MergedMapping>,
+        lent: Vec<Vec<OwnedValue>>,
+        external_written: Vec<(usize, Vec<OwnedValue>)>,
+    }
+
     /// One anchor's definition path and the paths of its aliases.
     pub type AliasGroup = (Vec<OwnedValue>, Vec<Vec<OwnedValue>>);
+
+    /// Saved `AliasTable` snapshot for resetting between forked RHS outputs (#9014).
+    #[derive(Clone)]
+    pub(crate) struct TableCheckpoint(Option<Rc<AliasTable>>);
+
+    /// Captures the currently installed `AliasTable`, if any (#9014).
+    pub(crate) fn checkpoint() -> TableCheckpoint {
+        TableCheckpoint(snapshot())
+    }
+
+    /// Restores a table captured by [`checkpoint`] (#9014).
+    pub(crate) fn restore_checkpoint(cp: &TableCheckpoint) {
+        if let Some(table) = &cp.0 {
+            TABLE.with(|t| *t.borrow_mut() = Some(Rc::clone(table)));
+            HAS_TABLE.with(|a| a.set(true));
+        }
+    }
 
     /// What is left of a document's alias groups and merged members once a write has replaced a
     /// container above an anchor or a merge source (#9000, #9001).
@@ -3529,67 +3552,518 @@ pub mod alias_identity {
         })
     }
 
-    /// Called for a write that edits no node it reads (`.a = [1] + .a`, `.a |= reverse`), before
-    /// it is mirrored (#9000). Where such a write replaced a container *above* an anchor, what now
-    /// stands at the anchor's position is a different node: the anchored one is as it was, so
-    /// nothing is copied from that position into the aliases, in this write or a later one. The
-    /// aliases outside the replaced container still name one node between them.
-    ///
-    /// `targets` are the paths the write named, already redirected. A write *at* the anchor or
-    /// below it edits the node, and is mirrored as ever. A target that is not a chain of keys,
-    /// indices and iterations (a slice) is left alone.
-    pub(crate) fn detach_replaced(pre: &OwnedValue, post: &OwnedValue, targets: &[Expr]) {
-        // With no anchor or merge source left to replace, the targets are not spelled out.
-        let tracks = |table: &AliasTable| !table.groups.is_empty() || !table.merged.is_empty();
-        if with_table(tracks) == Some(true) {
-            let targets = targets
+    /// One replaced anchor or merge-member home tracked across steps of a write (#9014).
+    #[derive(Clone)]
+    struct RehomeEntry {
+        old_prefix: Vec<OwnedValue>,
+        candidates: Vec<Vec<OwnedValue>>,
+        node_val: OwnedValue,
+        is_anchor: bool,
+        strict_below_only: bool,
+    }
+
+    /// Re-homed anchor and merge targets accumulated across one multi-target write (#9014).
+    #[derive(Default)]
+    pub(crate) struct RehomeMap {
+        entries: Vec<RehomeEntry>,
+    }
+
+    /// Resolution of one target path against a [`RehomeMap`] (#9014).
+    pub(crate) enum RehomeOutcome<'a> {
+        /// No earlier target replaced an anchor or merge home above this path.
+        Unchanged,
+        /// Re-homed onto a surviving live position in the document.
+        Live {
+            paths: Vec<Expr>,
+            old_prefix: Vec<OwnedValue>,
+            candidate: Vec<OwnedValue>,
+            at_anchor: bool,
+        },
+        /// Every reference was replaced or rebound; write into this detached copy.
+        Orphaned {
+            copy: &'a mut OwnedValue,
+            rest: Expr,
+        },
+    }
+
+    fn path_starts_with(path: &[OwnedValue], prefix: &[OwnedValue]) -> bool {
+        path.len() >= prefix.len() && path.iter().zip(prefix).all(|(step, p)| step.identical(p))
+    }
+
+    impl RehomeMap {
+        fn record(&mut self, entry: RehomeEntry) {
+            if let Some(existing) = self.entries.iter_mut().find(|e| {
+                e.strict_below_only == entry.strict_below_only
+                    && e.old_prefix.len() == entry.old_prefix.len()
+                    && path_starts_with(&e.old_prefix, &entry.old_prefix)
+            }) {
+                *existing = entry;
+                return;
+            }
+            let pos = self.entries.partition_point(|e| {
+                e.old_prefix.len() > entry.old_prefix.len()
+                    || (e.old_prefix.len() == entry.old_prefix.len()
+                        && e.strict_below_only
+                        && !entry.strict_below_only)
+            });
+            self.entries.insert(pos, entry);
+        }
+
+        /// Rewrites `path` if an earlier target replaced an anchor or merge home along it.
+        pub(crate) fn resolve(
+            &mut self,
+            path: &Expr,
+            initial_pre: &OwnedValue,
+            doc: &OwnedValue,
+            opts: Redirect,
+        ) -> RehomeOutcome<'_> {
+            if self.entries.is_empty() {
+                return RehomeOutcome::Unchanged;
+            }
+            let mut components = Vec::new();
+            push_path_components(&mut components, path);
+            let mut resolved: Vec<OwnedValue> = vec_with_capacity(components.len());
+            let mut cur: Option<&OwnedValue> = Some(initial_pre);
+            for comp in &components {
+                let Some(step) = resolve_step_for_container(comp, cur, false) else {
+                    break;
+                };
+                cur = child(cur, &step);
+                resolved.push(step);
+            }
+            let Some(entry_idx) = self.entries.iter().position(|e| {
+                let len = e.old_prefix.len();
+                let suffix_ok = if e.strict_below_only {
+                    components.len() > len
+                } else {
+                    components.len() >= len
+                };
+                resolved.len() >= len
+                    && suffix_ok
+                    && path_starts_with(&resolved[..len], &e.old_prefix)
+            }) else {
+                return RehomeOutcome::Unchanged;
+            };
+            let prefix_len = self.entries[entry_idx].old_prefix.len();
+            let suffix = &components[prefix_len..];
+            let live_candidate = self.entries[entry_idx]
+                .candidates
                 .iter()
-                .flat_map(|target| written_positions(pre, target))
-                .collect();
-            detach_replaced_at(pre, post, targets);
+                .find(|cand| {
+                    get_value_at_path(doc, cand)
+                        .is_some_and(|v| v.identical(&self.entries[entry_idx].node_val))
+                })
+                .cloned();
+            if let Some(candidate) = live_candidate {
+                let mut rewritten: Vec<Expr> = candidate.iter().filter_map(step_to_expr).collect();
+                rewritten.extend(suffix.iter().cloned());
+                let mut paths = vec![rebuild(rewritten)];
+                let at_anchor = suffix.is_empty() && self.entries[entry_idx].is_anchor;
+                let mut r_opts = opts;
+                if at_anchor {
+                    r_opts.through_terminal = true;
+                }
+                redirect_paths_preserving_external(&mut paths, doc, r_opts);
+                return RehomeOutcome::Live {
+                    paths,
+                    old_prefix: self.entries[entry_idx].old_prefix.clone(),
+                    candidate,
+                    at_anchor,
+                };
+            }
+            let rest = rebuild(suffix.to_vec());
+            RehomeOutcome::Orphaned {
+                copy: &mut self.entries[entry_idx].node_val,
+                rest,
+            }
+        }
+
+        /// Updates tracked node snapshots after a live re-homed write completes.
+        pub(crate) fn finish_live(
+            &mut self,
+            old_prefix: &[OwnedValue],
+            candidate: &[OwnedValue],
+            at_anchor: bool,
+            step_pre: &OwnedValue,
+            doc: &OwnedValue,
+        ) {
+            let entry_idx = self.entries.iter().position(|e| {
+                !e.strict_below_only
+                    && e.old_prefix.len() == old_prefix.len()
+                    && path_starts_with(&e.old_prefix, old_prefix)
+            });
+            let new_val = get_value_at_path(doc, candidate);
+            if at_anchor {
+                let old_val = get_value_at_path(step_pre, candidate);
+                if let (Some(idx), Some(val)) = (entry_idx, new_val.as_ref()) {
+                    self.entries[idx].node_val.clone_from(val);
+                }
+                if let Some(old_val) = old_val {
+                    if !new_val.as_ref().is_some_and(|v| v.identical(&old_val)) {
+                        self.record(RehomeEntry {
+                            old_prefix: old_prefix.to_vec(),
+                            candidates: Vec::new(),
+                            node_val: old_val,
+                            is_anchor: false,
+                            strict_below_only: true,
+                        });
+                    }
+                }
+                return;
+            }
+            if let (Some(idx), Some(val)) = (entry_idx, new_val) {
+                self.entries[idx].node_val = val;
+            }
+            for (other_idx, entry) in self.entries.iter_mut().enumerate() {
+                if Some(other_idx) == entry_idx {
+                    continue;
+                }
+                let updated = entry.candidates.iter().find_map(|cand| {
+                    if !(path_starts_with(cand, candidate) || path_starts_with(candidate, cand)) {
+                        return None;
+                    }
+                    if !get_value_at_path(step_pre, cand)
+                        .is_some_and(|v| v.identical(&entry.node_val))
+                    {
+                        return None;
+                    }
+                    get_value_at_path(doc, cand)
+                });
+                if let Some(val) = updated {
+                    entry.node_val = val;
+                }
+            }
         }
     }
 
-    /// The positions `target` names in `pre`, an iteration spelled out; none for a target holding
-    /// any other step.
-    fn written_positions(pre: &OwnedValue, target: &Expr) -> Vec<Vec<OwnedValue>> {
-        let mut steps = Vec::new();
-        super::push_path_components(&mut steps, target);
-        let mut positions = vec![Vec::new()];
-        for mut step in &steps {
-            while let Expr::Paren(inner) | Expr::Optional(inner) = step {
-                step = inner;
-            }
-            if matches!(step, Expr::Iterate) {
-                positions = positions
-                    .into_iter()
-                    .flat_map(|at: Vec<OwnedValue>| {
-                        let children: Vec<OwnedValue> = match get_value_at_path(pre, &at).as_ref() {
-                            Some(OwnedValue::Array(items)) => {
-                                (0..items.len() as i64).map(OwnedValue::Int).collect()
-                            }
-                            Some(OwnedValue::Object(entries)) => entries
-                                .keys()
-                                .map(|key| OwnedValue::String(key.into()))
-                                .collect(),
-                            _ => Vec::new(),
-                        };
-                        children.into_iter().map(move |child| {
-                            let mut position = at.clone();
-                            position.push(child);
-                            position
-                        })
-                    })
-                    .collect();
-            } else if let Some(component) = super::update_delete_component(step) {
-                for position in &mut positions {
-                    position.push(component.clone());
+    fn iter_target_matches(comps: &[Expr], prefix: &[OwnedValue], pre: &OwnedValue) -> bool {
+        let mut cur: Option<&OwnedValue> = Some(pre);
+        for (comp, step) in comps.iter().zip(prefix.iter()) {
+            match unwrap_path_component(comp).0 {
+                Expr::Iterate => {
+                    let valid = match (cur, step) {
+                        (Some(OwnedValue::Object(map)), OwnedValue::String(name)) => {
+                            map.contains_key(name.as_str())
+                        }
+                        (Some(OwnedValue::Array(items)), OwnedValue::Int(idx)) => {
+                            matches!(usize::try_from(*idx), Ok(at) if at < items.len())
+                        }
+                        _ => false,
+                    };
+                    if !valid {
+                        return false;
+                    }
                 }
-            } else {
-                return Vec::new();
+                Expr::Field(_) | Expr::Index { .. } => {
+                    let Some(resolved) = resolve_step_for_container(comp, cur, false) else {
+                        return false;
+                    };
+                    if !resolved.identical(step) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            cur = child(cur, step);
+        }
+        true
+    }
+
+    /// Returns the prefix of `position` matched by a target that changed between `pre` and `post`.
+    fn replaced_prefix<'p>(
+        position: &'p [OwnedValue],
+        itself: bool,
+        pre: &OwnedValue,
+        post: &OwnedValue,
+        static_keys: &std::collections::HashSet<Vec<u8>>,
+        iter_targets: &[Vec<Expr>],
+    ) -> Option<&'p [OwnedValue]> {
+        let end = if itself {
+            position.len() + 1
+        } else {
+            position.len()
+        };
+        let mut key = Vec::new();
+        for k in 0..end {
+            if k > 0 && push_step_key(&mut key, &position[k - 1]).is_none() {
+                break;
+            }
+            if static_keys.contains(&key) {
+                let prefix = &position[..k];
+                if !matches!(
+                    (get_value_at_path(pre, prefix), get_value_at_path(post, prefix)),
+                    (Some(before), Some(after)) if before.identical(&after)
+                ) {
+                    return Some(prefix);
+                }
             }
         }
-        positions
+        for comps in iter_targets {
+            let k = comps.len();
+            if k > position.len() || (!itself && k == position.len()) {
+                continue;
+            }
+            if iter_target_matches(comps, &position[..k], pre) {
+                let prefix = &position[..k];
+                if !matches!(
+                    (get_value_at_path(pre, prefix), get_value_at_path(post, prefix)),
+                    (Some(before), Some(after)) if before.identical(&after)
+                ) {
+                    return Some(prefix);
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether a multi-target replacing write needs per-step detach/re-homing (#9014): a target
+    /// stands at or above a tracked anchor, external group, or merge position, and another target
+    /// can reach what it replaces, because it is named twice, lies under another target, passes
+    /// through an alias, or reaches a merged member.
+    ///
+    /// Linear in the table entries and targets (`O(|table|*d + |paths|*d)`). The per-step route
+    /// costs a step per target over the whole document, so a write whose targets only replace
+    /// anchors side by side (`.l[] = 1` over many anchors) keeps the one-pass route
+    /// (`i6869`, `i6883`, #9014's review).
+    #[inline(never)]
+    pub(crate) fn any_target_may_detach(paths: &[Expr], doc: &OwnedValue) -> bool {
+        if !active() || paths.len() <= 1 {
+            return false;
+        }
+        with_table(|table| {
+            let mut prefixes: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+            let mut insert_prefixes = |pos: &[OwnedValue]| {
+                let mut key = Vec::new();
+                if !prefixes.contains(&key) {
+                    prefixes.insert(key.clone());
+                }
+                for step in pos {
+                    if push_step_key(&mut key, step).is_none() {
+                        break;
+                    }
+                    if !prefixes.contains(&key) {
+                        prefixes.insert(key.clone());
+                    }
+                }
+            };
+            for (def, _) in &table.groups {
+                insert_prefixes(def);
+            }
+            for members in &table.external_groups {
+                for member in members {
+                    insert_prefixes(member);
+                }
+            }
+            for m in &table.merged {
+                insert_prefixes(&m.member);
+                if let Some((_, src)) = m.write_home.split_last() {
+                    insert_prefixes(src);
+                }
+                if let Some((_, src)) = m.render_home.split_last() {
+                    insert_prefixes(src);
+                }
+                for fb in &m.fallbacks {
+                    if let Some((_, src)) = fb.split_last() {
+                        insert_prefixes(src);
+                    }
+                }
+            }
+            for mm in &table.merged_mappings {
+                insert_prefixes(&mm.mapping);
+                for slot in &mm.slots {
+                    if let MergedSlot::Merge(srcs) = slot {
+                        for src in srcs {
+                            if let Some(p) = src.path.as_deref() {
+                                insert_prefixes(p);
+                            }
+                        }
+                    }
+                }
+            }
+            if prefixes.is_empty() {
+                return false;
+            }
+            // A write that passes through an alias, or reaches a merged member, is redirected; one
+            // that ends at an alias rebinds it, which another target cannot reach.
+            let mut through: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+            let mut redirected: std::collections::HashSet<Vec<u8>> =
+                std::collections::HashSet::new();
+            let mut merged_parents: std::collections::HashSet<Vec<u8>> =
+                std::collections::HashSet::new();
+            for (_, aliases) in &table.groups {
+                through.extend(aliases.iter().filter_map(|alias| position_key(alias)));
+            }
+            for members in &table.external_groups {
+                through.extend(members.iter().filter_map(|member| position_key(member)));
+            }
+            for m in &table.merged {
+                redirected.extend(position_key(&m.member));
+                if let Some((_, parent)) = m.member.split_last() {
+                    merged_parents.extend(position_key(parent));
+                }
+            }
+            // Each target's key, where each of its steps ends in it, and whether it writes every
+            // child of that position (a trailing `.[]`).
+            let mut targets: Vec<(Vec<u8>, Vec<usize>, bool)> = Vec::new();
+            let mut comps = Vec::new();
+            for path in paths {
+                comps.clear();
+                push_path_components(&mut comps, path);
+                let mut fan = None;
+                let mut supported = true;
+                for (at, comp) in comps.iter().enumerate() {
+                    match unwrap_path_component(comp).0 {
+                        Expr::Field(_) | Expr::Index { .. } => {}
+                        Expr::Iterate => {
+                            fan = Some(at);
+                            break;
+                        }
+                        _ => {
+                            supported = false;
+                            break;
+                        }
+                    }
+                }
+                // A step after an iteration fans out below every child: decided per step.
+                if fan.is_some_and(|at| at + 1 < comps.len()) {
+                    return true;
+                }
+                if !supported {
+                    continue;
+                }
+                let mut key = Vec::new();
+                let mut ends = Vec::new();
+                let mut cur: Option<&OwnedValue> = Some(doc);
+                let mut ok = true;
+                for comp in &comps[..fan.unwrap_or(comps.len())] {
+                    let Some(step) = resolve_step_for_container(comp, cur, false) else {
+                        ok = false;
+                        break;
+                    };
+                    if push_step_key(&mut key, &step).is_none() {
+                        ok = false;
+                        break;
+                    }
+                    ends.push(key.len());
+                    cur = child(cur, &step);
+                }
+                if ok {
+                    targets.push((key, ends, fan.is_some()));
+                }
+            }
+            if !targets.iter().any(|(key, _, _)| prefixes.contains(key)) {
+                return false;
+            }
+            let mut named: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+            let mut fanned: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+            for (key, _, fan) in &targets {
+                if !(if *fan { &mut fanned } else { &mut named }).insert(key.as_slice()) {
+                    return true;
+                }
+            }
+            targets.iter().any(|(key, ends, fan)| {
+                let mut proper = core::iter::once(0)
+                    .chain(ends.iter().copied())
+                    .filter(|&e| e < key.len());
+                // Under another target, or under or at a child another target writes.
+                proper
+                    .clone()
+                    .any(|e| named.contains(&key[..e]) || fanned.contains(&key[..e]))
+                    || proper.any(|e| through.contains(&key[..e]))
+                    || ends.iter().any(|&e| redirected.contains(&key[..e]))
+                    || (*fan
+                        && (named.contains(key.as_slice())
+                            || through.contains(key)
+                            || merged_parents.contains(key)))
+            })
+        })
+        .unwrap_or(false)
+    }
+
+    /// Detaches anchors and merge sources replaced by a write that edits no node it reads (#9000).
+    ///
+    /// Where such a write replaced a container *above* an anchor or merge source, what now stands
+    /// at that position is a different node: nothing is copied from it into surviving aliases or
+    /// merged mappings, while surviving aliases outside the replaced container stay linked.
+    pub(crate) fn detach_replaced(pre: &OwnedValue, post: &OwnedValue, targets: &[Expr]) {
+        if has_detachable_entries() {
+            detach_replaced_exprs(pre, post, targets, None, false);
+        }
+    }
+
+    /// [`detach_replaced`] for one step of a multi-target write, recording re-homed targets (#9014).
+    pub(crate) fn detach_replaced_recording(
+        pre: &OwnedValue,
+        post: &OwnedValue,
+        targets: &[Expr],
+        rehome: &mut RehomeMap,
+        at_anchor: bool,
+    ) {
+        if has_detachable_entries() {
+            detach_replaced_exprs(pre, post, targets, Some(rehome), at_anchor);
+        }
+    }
+
+    #[inline(never)]
+    fn detach_replaced_exprs(
+        pre: &OwnedValue,
+        post: &OwnedValue,
+        targets: &[Expr],
+        rehome: Option<&mut RehomeMap>,
+        at_anchor: bool,
+    ) {
+        let mut static_keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        let mut iter_targets: Vec<Vec<Expr>> = Vec::new();
+        for target in targets {
+            let mut comps = Vec::new();
+            push_path_components(&mut comps, target);
+            let mut has_iterate = false;
+            let mut supported = true;
+            for comp in &comps {
+                match unwrap_path_component(comp).0 {
+                    Expr::Field(_) | Expr::Index { .. } => {}
+                    Expr::Iterate => has_iterate = true,
+                    _ => {
+                        supported = false;
+                        break;
+                    }
+                }
+            }
+            if !supported {
+                continue;
+            }
+            if has_iterate {
+                iter_targets.push(comps);
+                continue;
+            }
+            let mut steps: Vec<OwnedValue> = vec_with_capacity(comps.len());
+            let mut cur: Option<&OwnedValue> = Some(pre);
+            let mut ok = true;
+            for comp in &comps {
+                let Some(step) = resolve_step_for_container(comp, cur, false) else {
+                    ok = false;
+                    break;
+                };
+                cur = child(cur, &step);
+                steps.push(step);
+            }
+            if ok {
+                if let Some(key) = position_key(&steps) {
+                    static_keys.insert(key);
+                }
+            }
+        }
+        detach_replaced_core(pre, post, &static_keys, &iter_targets, rehome, at_anchor);
+    }
+
+    /// Whether the active table holds any anchor, external group, or merge left to detach (#9012).
+    fn has_detachable_entries() -> bool {
+        with_table(|table| {
+            !table.groups.is_empty()
+                || !table.external_groups.is_empty()
+                || !table.merged.is_empty()
+                || !table.merged_mappings.is_empty()
+        }) == Some(true)
     }
 
     /// [`detach_replaced`] for targets already spelled as path steps (`setpath`).
@@ -3598,12 +4072,9 @@ pub mod alias_identity {
         post: &OwnedValue,
         mut targets: Vec<Vec<OwnedValue>>,
     ) {
-        if !active() {
+        if !has_detachable_entries() {
             return;
         }
-        let Some(table) = TABLE.with(|t| t.borrow().clone()) else {
-            return;
-        };
         // As a group's path spells them: `setpath`'s steps may be number literals, and `.a[-1]`
         // names a position that path counts from the front.
         for target in &mut targets {
@@ -3621,94 +4092,333 @@ pub mod alias_identity {
                 };
             }
         }
-        // As keys, so that a wide write over many anchors asks each path once per step.
-        let targets: std::collections::HashSet<Vec<u8>> = targets
+        let static_keys: std::collections::HashSet<Vec<u8>> = targets
             .iter()
             .filter_map(|target| position_key(target))
             .collect();
-        // Whether the write named a position above `position`, or `position` itself too.
-        let written = |position: &[OwnedValue], itself: bool| {
-            let mut key = Vec::new();
-            for step in position {
-                if targets.contains(&key) {
-                    return true;
-                }
-                if push_step_key(&mut key, step).is_none() {
-                    return false;
-                }
-            }
-            itself && targets.contains(&key)
+        detach_replaced_core(pre, post, &static_keys, &[], None, false);
+    }
+
+    #[inline(never)]
+    fn detach_replaced_core(
+        pre: &OwnedValue,
+        post: &OwnedValue,
+        static_keys: &std::collections::HashSet<Vec<u8>>,
+        iter_targets: &[Vec<Expr>],
+        mut rehome: Option<&mut RehomeMap>,
+        at_anchor: bool,
+    ) {
+        if !active() || (static_keys.is_empty() && iter_targets.is_empty()) {
+            return;
+        }
+        let Some(table) = TABLE.with(|t| t.borrow().clone()) else {
+            return;
         };
-        // A write at an anchor edits its node; only one above it can replace it.
+        let is_replaced_above = |pos: &[OwnedValue]| {
+            replaced_prefix(pos, false, pre, post, static_keys, iter_targets).is_some()
+        };
+        let is_replaced_at_or_above = |pos: &[OwnedValue]| {
+            replaced_prefix(pos, true, pre, post, static_keys, iter_targets).is_some()
+        };
         let changed = |node: &[OwnedValue]| {
             !matches!(
                 (get_value_at_path(pre, node), get_value_at_path(post, node)),
                 (Some(before), Some(after)) if before.identical(&after)
             )
         };
-        let is_replaced = |node: &[OwnedValue]| written(node, false) && changed(node);
-        // The same for the mapping a merged member's value or write home stands in. A lent one only
-        // holds the node for the others, so a write at it or above takes the node only when it
-        // changes it: `.b += {..}` keeps the sharing, `.b = {..}` does not.
-        let lent: HashSet<Vec<u8>> = table.lent.iter().filter_map(|m| position_key(m)).collect();
+        let ext_member_replaced = |pos: &[OwnedValue]| {
+            if at_anchor {
+                is_replaced_above(pos)
+            } else {
+                is_replaced_at_or_above(pos)
+            }
+        };
+        // A lent mapping only holds the node for the others (#9001, #9014), so a write at or above
+        // it takes the node only when it changes the member (`.b += {..}` keeps sharing, `.b = {..}`
+        // does not); an at-anchor write (`at_anchor`) edits the shared node in place.
+        let lent_keys_init: HashSet<Vec<u8>> =
+            table.lent.iter().filter_map(|m| position_key(m)).collect();
         let home_replaced = |home: &[OwnedValue]| {
-            home.split_last().is_some_and(|(_, source)| {
-                if position_key(source).is_some_and(|key| lent.contains(&key)) {
-                    written(source, true) && changed(home)
+            home.split_last().is_some_and(|(_, src)| {
+                if !at_anchor && position_key(src).is_some_and(|k| lent_keys_init.contains(&k)) {
+                    is_replaced_at_or_above(src) && changed(home)
                 } else {
-                    is_replaced(source)
+                    is_replaced_above(src)
                 }
             })
         };
-        // A member an earlier write rebound no longer holds the node it was merged from.
+        let src_path_replaced = |src: &[OwnedValue]| {
+            if !at_anchor && position_key(src).is_some_and(|k| lent_keys_init.contains(&k)) {
+                is_replaced_at_or_above(src)
+            } else {
+                is_replaced_above(src)
+            }
+        };
         let still_merged = |m: &MergedMember| {
             matches!(
-                (get_value_at_path(pre, &m.member), get_value_at_path(pre, &m.render_home)),
+                (
+                    get_value_at_path(pre, &m.member),
+                    get_value_at_path(pre, &m.render_home)
+                ),
                 (Some(member), Some(home)) if member.identical(&home)
             )
         };
-        let replaced: Vec<bool> = table
+
+        // A write directly *at* an anchor edits that anchor in place (keeping its group intact),
+        // while replacing its children so later targets strictly below it write the detached node.
+        if let Some(rehome_map) = rehome.as_deref_mut() {
+            for (def, _) in &table.groups {
+                if !is_replaced_above(def) && is_replaced_at_or_above(def) {
+                    if let Some(val) = get_value_at_path(pre, def) {
+                        rehome_map.record(RehomeEntry {
+                            old_prefix: def.clone(),
+                            candidates: Vec::new(),
+                            node_val: val,
+                            is_anchor: false,
+                            strict_below_only: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        let group_replaced: Vec<bool> = table
             .groups
             .iter()
-            .map(|(def, _)| is_replaced(def))
+            .map(|(def, _)| is_replaced_above(def))
             .collect();
-        let merge_replaced = table.merged.iter().any(|m| {
-            home_replaced(&m.render_home)
+        let ext_affected: Vec<bool> = table
+            .external_groups
+            .iter()
+            .map(|members| members.iter().any(|m| ext_member_replaced(m)))
+            .collect();
+        let any_merged_affected = table.merged.iter().any(|m| {
+            (is_replaced_at_or_above(&m.member) && changed(&m.member))
                 || home_replaced(&m.write_home)
-                || m.fallbacks.iter().any(|home| home_replaced(home))
+                || home_replaced(&m.render_home)
+                || m.fallbacks.iter().any(|fb| home_replaced(fb))
+        }) || table.merged_mappings.iter().any(|mm| {
+            mm.slots.iter().any(|slot| {
+                matches!(
+                    slot,
+                    MergedSlot::Merge(srcs)
+                        if srcs
+                            .iter()
+                            .any(|s| s.path.as_deref().is_some_and(src_path_replaced))
+                )
+            })
         });
-        if !replaced.contains(&true) && !merge_replaced {
+        if !group_replaced.contains(&true) && !ext_affected.contains(&true) && !any_merged_affected
+        {
             return;
         }
-        let mut groups = vec_with_capacity(table.groups.len());
-        let mut orig_defs = vec_with_capacity(table.groups.len());
-        let mut external_groups = table.external_groups.clone();
-        for (at, (def, aliases)) in table.groups.iter().enumerate() {
-            if !replaced[at] {
-                groups.push((def.clone(), aliases.clone()));
-                orig_defs.push(table.orig_defs[at].clone());
+
+        // Process existing external groups first so nested anchors defined inside a replaced
+        // external-group member can re-home onto its surviving sibling(s) (#9014).
+        let mut final_external_groups: Vec<Vec<Vec<OwnedValue>>> =
+            vec_with_capacity(table.external_groups.len());
+        let mut ext_remap: Vec<Option<usize>> = vec![None; table.external_groups.len()];
+        let mut ext_rehomed: Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)> = Vec::new();
+        for (old_idx, members) in table.external_groups.iter().enumerate() {
+            if !ext_affected[old_idx] {
+                ext_remap[old_idx] = Some(final_external_groups.len());
+                final_external_groups.push(members.clone());
                 continue;
             }
-            // With the anchored node gone, the aliases the write left alone are equals (#8281).
-            let kept: Vec<Vec<OwnedValue>> = aliases
+            let kept: Vec<Vec<OwnedValue>> = members
                 .iter()
-                .filter(|alias| !written(alias, true))
+                .filter(|m| !ext_member_replaced(m))
                 .cloned()
                 .collect();
-            if kept.len() >= 2 {
-                external_groups.push(kept);
+            if !kept.is_empty() {
+                ext_remap[old_idx] = Some(final_external_groups.len());
+                final_external_groups.push(kept.clone());
+            }
+            for m in members {
+                if ext_member_replaced(m) {
+                    if !kept.is_empty() {
+                        ext_rehomed.push((m.clone(), kept.clone()));
+                    }
+                    if let Some(rehome_map) = rehome.as_deref_mut() {
+                        rehome_map.record(RehomeEntry {
+                            old_prefix: m.clone(),
+                            candidates: kept.clone(),
+                            node_val: get_value_at_path(pre, m).unwrap_or(OwnedValue::Null),
+                            is_anchor: false,
+                            strict_below_only: !is_replaced_above(m),
+                        });
+                    }
+                }
             }
         }
-        // A member merged from a replaced mapping keeps the value of the node that left. The
-        // mappings that merged it still share that node, so the first of them left alone becomes
-        // its home, which every member that read or wrote the old place now names (#9001).
+
+        let kept_aliases: Vec<Vec<Vec<OwnedValue>>> = table
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(at, (_, aliases))| {
+                if group_replaced[at] {
+                    aliases
+                        .iter()
+                        .filter(|alias| !is_replaced_at_or_above(alias))
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let mut replaced_order: Vec<usize> = (0..table.groups.len())
+            .filter(|&at| group_replaced[at])
+            .collect();
+        replaced_order.sort_by_key(|&at| table.groups[at].0.len());
+
+        let mut rehomed_def: Vec<Option<Vec<OwnedValue>>> = vec![None; table.groups.len()];
+        let mut rehomed_all_homes: Vec<Vec<Vec<OwnedValue>>> = vec![Vec::new(); table.groups.len()];
+        let mut new_groups: Vec<AliasGroup> = vec_with_capacity(table.groups.len());
+        let mut new_orig_defs: Vec<Vec<OwnedValue>> = vec_with_capacity(table.groups.len());
+        let mut added_external_groups: Vec<Vec<Vec<OwnedValue>>> = Vec::new();
+
+        for (at, (def, aliases)) in table.groups.iter().enumerate() {
+            if !group_replaced[at] {
+                new_groups.push((def.clone(), aliases.clone()));
+                new_orig_defs.push(table.orig_defs[at].clone());
+            }
+        }
+        for &at in &replaced_order {
+            let def = &table.groups[at].0;
+            let outer_group = replaced_order.iter().rev().copied().find(|&o| {
+                let o_def = &table.groups[o].0;
+                o_def.len() < def.len() && path_starts_with(def, o_def) && rehomed_def[o].is_some()
+            });
+            let outer_ext = ext_rehomed
+                .iter()
+                .filter(|(old_m, kept)| {
+                    old_m.len() < def.len() && path_starts_with(def, old_m) && !kept.is_empty()
+                })
+                .max_by_key(|(old_m, _)| old_m.len());
+            let outer_bases: Option<(usize, &[Vec<OwnedValue>])> = match (outer_group, outer_ext) {
+                (Some(o), Some((old_m, kept))) if old_m.len() > table.groups[o].0.len() => {
+                    Some((old_m.len(), kept.as_slice()))
+                }
+                (Some(o), _) => Some((table.groups[o].0.len(), rehomed_all_homes[o].as_slice())),
+                (None, Some((old_m, kept))) => Some((old_m.len(), kept.as_slice())),
+                (None, None) => None,
+            };
+            if let Some((outer_len, outer_homes)) = outer_bases {
+                let suffix = &def[outer_len..];
+                let mut homes: Vec<Vec<OwnedValue>> = vec_with_capacity(outer_homes.len());
+                for outer_home in outer_homes {
+                    let mut h = vec_with_capacity(outer_home.len() + suffix.len());
+                    h.extend_from_slice(outer_home);
+                    h.extend_from_slice(suffix);
+                    homes.push(h);
+                }
+                let primary = homes[0].clone();
+                rehomed_def[at] = Some(primary.clone());
+                if !kept_aliases[at].is_empty() {
+                    new_groups.push((primary, kept_aliases[at].clone()));
+                    new_orig_defs.push(table.orig_defs[at].clone());
+                }
+                let mut candidates = homes;
+                candidates.extend(kept_aliases[at].iter().cloned());
+                rehomed_all_homes[at].clone_from(&candidates);
+                if let Some(rehome_map) = rehome.as_deref_mut() {
+                    rehome_map.record(RehomeEntry {
+                        old_prefix: def.clone(),
+                        candidates,
+                        node_val: get_value_at_path(pre, def).unwrap_or(OwnedValue::Null),
+                        is_anchor: true,
+                        strict_below_only: false,
+                    });
+                }
+            } else {
+                let kept = &kept_aliases[at];
+                if !kept.is_empty() {
+                    added_external_groups.push(kept.clone());
+                }
+                rehomed_def[at] = kept.first().cloned();
+                rehomed_all_homes[at].clone_from(kept);
+                if let Some(rehome_map) = rehome.as_deref_mut() {
+                    rehome_map.record(RehomeEntry {
+                        old_prefix: def.clone(),
+                        candidates: kept.clone(),
+                        node_val: get_value_at_path(pre, def).unwrap_or(OwnedValue::Null),
+                        is_anchor: true,
+                        strict_below_only: false,
+                    });
+                }
+            }
+        }
+        final_external_groups.extend(added_external_groups);
+
+        let mut new_external_written = Vec::new();
+        for (old_idx, canon) in table.external_written.borrow().iter() {
+            if let Some(new_idx) = ext_remap.get(*old_idx).copied().flatten() {
+                if final_external_groups[new_idx].iter().any(|m| m == canon) {
+                    new_external_written.push((new_idx, canon.clone()));
+                }
+            }
+        }
+
+        let rehome_source = |src: &[OwnedValue]| -> Option<Vec<OwnedValue>> {
+            for &at in replaced_order.iter().rev() {
+                let def = &table.groups[at].0;
+                if path_starts_with(src, def) {
+                    if let Some(new_base) = &rehomed_def[at] {
+                        let suffix = &src[def.len()..];
+                        let mut out = vec_with_capacity(new_base.len() + suffix.len());
+                        out.extend_from_slice(new_base);
+                        out.extend_from_slice(suffix);
+                        return Some(out);
+                    }
+                }
+            }
+            for (old_m, kept) in &ext_rehomed {
+                if path_starts_with(src, old_m) {
+                    if let Some(new_m) = kept.first() {
+                        let suffix = &src[old_m.len()..];
+                        let mut out = vec_with_capacity(new_m.len() + suffix.len());
+                        out.extend_from_slice(new_m);
+                        out.extend_from_slice(suffix);
+                        return Some(out);
+                    }
+                }
+            }
+            None
+        };
+        let rehome_member_home = |home: &[OwnedValue]| -> Option<Vec<OwnedValue>> {
+            let (key, src) = home.split_last()?;
+            let mut new_home = rehome_source(src)?;
+            new_home.push(key.clone());
+            Some(new_home)
+        };
+
+        // A member merged from a replaced mapping keeps the value of the node that left. If a
+        // surviving alias holds the source node (`rehome_member_home`), keep sharing with it
+        // (#9014); otherwise the first surviving mapping that still renders it becomes its home,
+        // lent to the rest (#9001).
         let mut homes: std::collections::HashMap<Vec<u8>, Vec<OwnedValue>> =
             std::collections::HashMap::new();
+        let mut surviving_by_home: std::collections::HashMap<Vec<u8>, Vec<Vec<OwnedValue>>> =
+            std::collections::HashMap::new();
+        let mut seen_replaced_homes: std::collections::HashSet<Vec<u8>> =
+            std::collections::HashSet::new();
+        let mut replaced_homes_order: Vec<(Vec<u8>, Vec<OwnedValue>)> = Vec::new();
         let mut now_lent = table.lent.clone();
-        let mut lent_keys = lent.clone();
+        let mut lent_keys = lent_keys_init.clone();
         for member in &table.merged {
+            for old_home in [&member.render_home, &member.write_home] {
+                if home_replaced(old_home) {
+                    if let Some(key) = position_key(old_home) {
+                        if seen_replaced_homes.insert(key.clone()) {
+                            replaced_homes_order.push((key.clone(), old_home.clone()));
+                        }
+                    }
+                }
+            }
             if !home_replaced(&member.render_home)
-                || written(&member.member, true)
+                || is_replaced_at_or_above(&member.member)
                 || !still_merged(member)
             {
                 continue;
@@ -3716,68 +4426,121 @@ pub mod alias_identity {
             let Some(node) = position_key(&member.render_home) else {
                 continue;
             };
-            if let std::collections::hash_map::Entry::Vacant(first) = homes.entry(node) {
-                first.insert(member.member.clone());
-                if let Some((_, mapping)) = member.member.split_last() {
-                    if position_key(mapping).is_some_and(|key| lent_keys.insert(key)) {
-                        now_lent.push(mapping.to_vec());
+            surviving_by_home
+                .entry(node.clone())
+                .or_default()
+                .push(member.member.clone());
+            if rehome_member_home(&member.render_home).is_none() {
+                if let std::collections::hash_map::Entry::Vacant(first) = homes.entry(node) {
+                    first.insert(member.member.clone());
+                    if let Some((_, mapping)) = member.member.split_last() {
+                        if position_key(mapping).is_some_and(|key| lent_keys.insert(key)) {
+                            now_lent.push(mapping.to_vec());
+                        }
                     }
                 }
             }
         }
-        // Where a home is now; `None` when no mapping is left that holds its node.
-        let rehome = |home: &Vec<OwnedValue>| {
+        if let Some(rehome_map) = rehome {
+            for (key, old_home) in &replaced_homes_order {
+                let surviving = surviving_by_home.get(key).cloned().unwrap_or_default();
+                let candidates = if let Some(alias_home) = rehome_member_home(old_home) {
+                    let mut cands = vec_with_capacity(1 + surviving.len());
+                    cands.push(alias_home);
+                    cands.extend(surviving);
+                    cands
+                } else {
+                    surviving
+                };
+                rehome_map.record(RehomeEntry {
+                    old_prefix: old_home.clone(),
+                    candidates,
+                    node_val: get_value_at_path(pre, old_home).unwrap_or(OwnedValue::Null),
+                    is_anchor: false,
+                    strict_below_only: false,
+                });
+            }
+        }
+        // Where a home is now; `None` when neither an alias nor a mapping still holds its node.
+        let mut rehome_home = |home: &Vec<OwnedValue>| -> Option<Vec<OwnedValue>> {
             if home_replaced(home) {
-                homes.get(&position_key(home)?).cloned()
+                let next = rehome_member_home(home)
+                    .or_else(|| homes.get(&position_key(home)?).cloned())?;
+                if let Some((_, mapping)) = next.split_last() {
+                    if position_key(mapping).is_some_and(|key| lent_keys.insert(key)) {
+                        now_lent.push(mapping.to_vec());
+                    }
+                }
+                Some(next)
             } else {
                 Some(home.clone())
             }
         };
-        let mut merged = vec_with_capacity(table.merged.len());
+        let mut new_merged: Vec<MergedMember> = vec_with_capacity(table.merged.len());
         for member in &table.merged {
             let moved = home_replaced(&member.render_home);
-            if moved && (written(&member.member, true) || !still_merged(member)) {
+            if moved && (is_replaced_at_or_above(&member.member) || !still_merged(member)) {
                 continue;
             }
-            let Some(render_home) = rehome(&member.render_home) else {
+            if !moved && is_replaced_at_or_above(&member.member) && changed(&member.member) {
+                continue;
+            }
+            let Some(render_home) = rehome_home(&member.render_home) else {
                 continue;
             };
-            let write_home = rehome(&member.write_home).unwrap_or_else(|| member.member.clone());
+            let write_home =
+                rehome_home(&member.write_home).unwrap_or_else(|| member.member.clone());
             // The home itself, with nowhere else to write, is an ordinary member from here on.
             if moved && render_home == member.member && write_home == member.member {
                 continue;
             }
-            merged.push(MergedMember {
+            let fallbacks: Vec<Vec<OwnedValue>> = member
+                .fallbacks
+                .iter()
+                .filter_map(&mut rehome_home)
+                .collect();
+            new_merged.push(MergedMember {
                 member: member.member.clone(),
                 write_home,
                 render_home,
-                fallbacks: member.fallbacks.iter().filter_map(&rehome).collect(),
+                fallbacks,
             });
         }
-        // A replaced source orders and adds no more keys, as one a `del` removed (#8482).
-        let mut merged_mappings = table.merged_mappings.clone();
-        for slot in merged_mappings.iter_mut().flat_map(|mm| &mut mm.slots) {
+
+        // A replaced source orders and adds no more keys, as one a `del` removed (#8482, #9001).
+        let mut new_merged_mappings = table.merged_mappings.clone();
+        for slot in new_merged_mappings.iter_mut().flat_map(|mm| &mut mm.slots) {
             let MergedSlot::Merge(sources) = slot else {
                 continue;
             };
             for source in sources {
-                let Some(path) = source.path.as_deref().filter(|path| is_replaced(path)) else {
+                let Some(path) = source.path.as_deref().filter(|p| src_path_replaced(p)) else {
                     continue;
                 };
-                if let Some(OwnedValue::Object(entries)) = get_value_at_path(pre, path).as_ref() {
-                    source.keys = entries.keys().map(str::to_owned).collect();
+                if let Some(new_path) = rehome_source(path) {
+                    if position_key(&new_path).is_some_and(|key| lent_keys.insert(key)) {
+                        now_lent.push(new_path.clone());
+                    }
+                    source.path = Some(new_path);
+                } else {
+                    if let Some(OwnedValue::Object(entries)) = get_value_at_path(pre, path).as_ref()
+                    {
+                        source.keys = entries.keys().map(str::to_owned).collect();
+                    }
+                    source.path = None;
                 }
-                source.path = None;
             }
         }
-        let next = table.with_replaced(
-            groups,
-            orig_defs,
-            external_groups,
-            merged,
-            merged_mappings,
-            now_lent,
-        );
+
+        let next = table.with_detached(DetachedTableState {
+            groups: new_groups,
+            orig_defs: new_orig_defs,
+            external_groups: final_external_groups,
+            merged: new_merged,
+            merged_mappings: new_merged_mappings,
+            lent: now_lent,
+            external_written: new_external_written,
+        });
         TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(next)));
     }
 
@@ -5281,6 +6044,27 @@ pub mod alias_identity {
             .collect();
     }
 
+    /// Like [`redirect_paths`], keeping already-recorded `external_written` entries intact (#9014).
+    fn redirect_paths_preserving_external(paths: &mut Vec<Expr>, doc: &OwnedValue, opts: Redirect) {
+        if !active() {
+            return;
+        }
+        let input = core::mem::take(paths);
+        let Some(redirected) = with_table(|table| {
+            let mut out = vec_with_capacity(input.len());
+            for path in &input {
+                let mut components = Vec::new();
+                push_path_components(&mut components, path);
+                redirect_components(components, doc, table, opts, 0, false, &mut out);
+            }
+            out
+        }) else {
+            *paths = input;
+            return;
+        };
+        *paths = redirected.into_iter().map(|(path, _)| path).collect();
+    }
+
     /// Like [`redirect_paths`], also recording for each resulting path whether its terminal
     /// position before any `through_terminal` redirect was an active alias node (#8462).
     pub(crate) fn redirect_paths_marked(
@@ -6239,6 +7023,15 @@ pub mod alias_identity {
         Linked(AliasLink),
     }
 
+    /// Context for one step of [`sever_rebound_recording`] (#9004, #9009, #9014).
+    pub(crate) struct SeverStep<'a> {
+        pub(crate) all_paths: &'a [Expr],
+        pub(crate) target_doc: &'a OwnedValue,
+        pub(crate) source_doc: &'a OwnedValue,
+        pub(crate) rebind: Rebind<'a>,
+        pub(crate) first: (bool, u32),
+    }
+
     /// Bring the alias table in line with the nodes this write puts at `paths` (resolved and
     /// redirected over `doc`), before the write's [`mirror_after_write`] (#9004).
     ///
@@ -6266,14 +7059,42 @@ pub mod alias_identity {
         paths: &[Expr],
         doc: &OwnedValue,
         rebind: Rebind<'_>,
-        (first, writes): (bool, u32),
+        first: (bool, u32),
     ) {
+        sever_rebound_impl(
+            paths,
+            SeverStep {
+                all_paths: paths,
+                target_doc: doc,
+                source_doc: doc,
+                rebind,
+                first,
+            },
+            None,
+        );
+    }
+
+    /// [`sever_rebound`] for one step of a multi-target write, recording re-homed targets (#9014).
+    pub(crate) fn sever_rebound_recording(
+        paths: &[Expr],
+        step: SeverStep<'_>,
+        rehome: &mut RehomeMap,
+    ) {
+        sever_rebound_impl(paths, step, Some(rehome));
+    }
+
+    fn sever_rebound_impl(paths: &[Expr], step: SeverStep<'_>, rehome: Option<&mut RehomeMap>) {
+        let (first, writes) = step.first;
         let Some(Some(next)) = with_table(|table| {
-            let fresh = table.fresh_over(first, doc) || table.fresh_but_for(first, doc, paths);
+            let fresh = table.fresh_over(first, step.source_doc)
+                || table.fresh_but_for(first, step.source_doc, step.all_paths);
             // A variable bound since the last write reads its slot too, while the slot still
             // holds the value it bound (#9039).
             let slots = |steps: &[YqBindStep], stamp: &BindStamp, bound: &OwnedValue| {
-                if fresh || (stamp.writes == writes && bind_slot_value(doc, steps) == Some(bound)) {
+                if fresh
+                    || (stamp.writes == writes
+                        && bind_slot_value(step.source_doc, steps) == Some(bound))
+                {
                     return ValueSource::Read(steps.iter().map(bind_step_value).collect());
                 }
                 // Otherwise the node's link as the binding saw it, which no later write changes:
@@ -6285,7 +7106,8 @@ pub mod alias_identity {
                         .iter()
                         .position(|at| position_key(at).as_ref() == Some(def))
                         .filter(|&idx| {
-                            get_value_at_path(doc, &table.groups[idx].0).as_ref() == Some(bound)
+                            get_value_at_path(step.source_doc, &table.groups[idx].0).as_ref()
+                                == Some(bound)
                         })
                         .map_or(ValueSource::Read(None), |idx| {
                             ValueSource::Linked(AliasLink::Group(idx))
@@ -6294,11 +7116,14 @@ pub mod alias_identity {
             };
             // `None`: the write leaves the table alone. `Some(None)`: it cuts each alias target.
             // `Some(Some(to))`: it links each target into the group `to`.
-            let effect = match rebind {
+            let effect = match step.rebind {
                 // A variable is a node of the document wherever the filter runs, which `|=` then
                 // writes as `=` does (`.c |= $x`); any other read is relative to the target.
                 Rebind::Update(filter) => {
-                    match (unwrap_paren(filter), value_source(filter, doc, &slots)) {
+                    match (
+                        unwrap_paren(filter),
+                        value_source(filter, step.source_doc, &slots),
+                    ) {
                         (_, ValueSource::Built) => Some(None),
                         (Expr::TrackedVar(_), ValueSource::Read(at)) => at
                             .and_then(|steps| position_key(&steps))
@@ -6307,7 +7132,7 @@ pub mod alias_identity {
                         (_, ValueSource::Read(_) | ValueSource::Linked(_)) => None,
                     }
                 }
-                Rebind::Assign(value) => match value_source(value, doc, &slots) {
+                Rebind::Assign(value) => match value_source(value, step.source_doc, &slots) {
                     ValueSource::Built => Some(None),
                     ValueSource::Read(at) => at
                         .and_then(|steps| position_key(&steps))
@@ -6319,7 +7144,7 @@ pub mod alias_identity {
             let mut link = Vec::new();
             let mut linked = HashSet::new();
             for path in paths {
-                let Some(steps) = concrete_steps(path, doc) else {
+                let Some(steps) = concrete_steps(path, step.target_doc) else {
                     continue;
                 };
                 let Some(key) = position_key(&steps) else {
@@ -6340,6 +7165,32 @@ pub mod alias_identity {
                 }
                 if current.is_some() {
                     cut.insert(key);
+                }
+            }
+            if let Some(rehome_map) = rehome.filter(|_| !cut.is_empty()) {
+                for members in &table.external_groups {
+                    let mut cut_members = Vec::new();
+                    let mut kept_members = Vec::new();
+                    for member in members {
+                        if position_key(member).is_some_and(|key| cut.contains(&key)) {
+                            cut_members.push(member);
+                        } else {
+                            kept_members.push(member.clone());
+                        }
+                    }
+                    if cut_members.is_empty() {
+                        continue;
+                    }
+                    for member in cut_members {
+                        rehome_map.record(RehomeEntry {
+                            old_prefix: member.clone(),
+                            candidates: kept_members.clone(),
+                            node_val: get_value_at_path(step.target_doc, member)
+                                .unwrap_or(OwnedValue::Null),
+                            is_anchor: false,
+                            strict_below_only: true,
+                        });
+                    }
                 }
             }
             (!cut.is_empty() || !link.is_empty()).then(|| table.relinked(&cut, &link))
@@ -7719,6 +8570,16 @@ pub mod alias_identity {
     /// One anchor's definition path and the paths of its aliases (`no_std` stand-in).
     pub type AliasGroup = (Vec<OwnedValue>, Vec<Vec<OwnedValue>>);
 
+    /// Saved table checkpoint (`no_std` stand-in, #9014).
+    #[derive(Clone, Copy)]
+    pub(crate) struct TableCheckpoint;
+
+    pub(crate) fn checkpoint() -> TableCheckpoint {
+        TableCheckpoint
+    }
+
+    pub(crate) fn restore_checkpoint(_cp: &TableCheckpoint) {}
+
     /// What is left of a document's tables (`no_std` stand-in).
     pub struct DetachedTables {
         /// The alias groups.
@@ -7732,7 +8593,62 @@ pub mod alias_identity {
         None
     }
 
+    /// Re-homed target tracker (`no_std` stand-in, #9014).
+    #[derive(Default)]
+    pub(crate) struct RehomeMap;
+
+    /// Target re-homing outcome (`no_std` stand-in, #9014).
+    #[allow(dead_code)]
+    pub(crate) enum RehomeOutcome<'a> {
+        Unchanged,
+        Live {
+            paths: Vec<Expr>,
+            old_prefix: Vec<OwnedValue>,
+            candidate: Vec<OwnedValue>,
+            at_anchor: bool,
+        },
+        Orphaned {
+            copy: &'a mut OwnedValue,
+            rest: Expr,
+        },
+    }
+
+    impl RehomeMap {
+        pub(crate) fn resolve(
+            &mut self,
+            _path: &Expr,
+            _initial_pre: &OwnedValue,
+            _doc: &OwnedValue,
+            _opts: Redirect,
+        ) -> RehomeOutcome<'_> {
+            RehomeOutcome::Unchanged
+        }
+
+        pub(crate) fn finish_live(
+            &mut self,
+            _old_prefix: &[OwnedValue],
+            _candidate: &[OwnedValue],
+            _at_anchor: bool,
+            _step_pre: &OwnedValue,
+            _doc: &OwnedValue,
+        ) {
+        }
+    }
+
+    pub(crate) fn any_target_may_detach(_paths: &[Expr], _doc: &OwnedValue) -> bool {
+        false
+    }
+
     pub(crate) fn detach_replaced(_pre: &OwnedValue, _post: &OwnedValue, _targets: &[Expr]) {}
+
+    pub(crate) fn detach_replaced_recording(
+        _pre: &OwnedValue,
+        _post: &OwnedValue,
+        _targets: &[Expr],
+        _rehome: &mut RehomeMap,
+        _at_anchor: bool,
+    ) {
+    }
 
     pub(crate) fn detach_replaced_at(
         _pre: &OwnedValue,
@@ -7802,12 +8718,29 @@ pub mod alias_identity {
         Update(&'e Expr),
     }
 
+    /// Context for one step of [`sever_rebound_recording`] (`no_std` stand-in).
+    #[allow(dead_code)]
+    pub(crate) struct SeverStep<'a> {
+        pub(crate) all_paths: &'a [Expr],
+        pub(crate) target_doc: &'a OwnedValue,
+        pub(crate) source_doc: &'a OwnedValue,
+        pub(crate) rebind: Rebind<'a>,
+        pub(crate) first: (bool, u32),
+    }
+
     /// No alias is tracked without a table, so none is detached.
     pub(crate) fn sever_rebound(
         _paths: &[Expr],
         _doc: &OwnedValue,
         _rebind: Rebind<'_>,
         _first_and_writes: (bool, u32),
+    ) {
+    }
+
+    pub(crate) fn sever_rebound_recording(
+        _paths: &[Expr],
+        _step: SeverStep<'_>,
+        _rehome: &mut RehomeMap,
     ) {
     }
 
@@ -57171,15 +58104,6 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // container no-op flags are simply `S::TAG == EvalTag::Yq` here, unlike
     // `eval_update`'s operator-gated `scalar_noop`).
     let yq_noop = S::TAG == EvalTag::Yq;
-    // #9004: a target that ends at an alias is rebound by a new node, which detaches it, and
-    // one that is written an alias node read from the document becomes an alias of its anchor.
-    // jq mode returned above, and never installs a table.
-    alias_identity::sever_rebound(
-        &paths,
-        &pristine,
-        alias_identity::Rebind::Assign(value_expr),
-        first_write,
-    );
     let assign_int_plan = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
         .then(|| int_mapping_keys::prepare_subtree_assign(&pristine, &paths, value_expr))
         .flatten();
@@ -57194,6 +58118,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         yq_assign_detach(value_expr, &reread),
         edits_no_node(value_expr),
         RebuiltPaths::Track,
+        Some((alias_identity::Rebind::Assign(value_expr), first_write)),
         |value| value,
         |result, path, value, is_last_path| {
             let value = if is_last_path {
@@ -57744,16 +58669,13 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // *terminal* alias position is also redirected, and only when the filter
     // is itself a shape-preserving write (`.b |= (.p = 9)` mutates the shared
     // node in yq; `.b |= 5` rebinds the position) -- see `alias_identity`.
-    let mut targeted = alias_identity::redirect_paths_marked(
-        paths,
-        &result,
-        alias_identity::Redirect {
-            through_terminal: is_alias_sensitive_assign(filter_expr)
-                && !assigns_to_its_own_target(filter_expr),
-            fan_out_iterate: true,
-            collapse_slices: true,
-        },
-    );
+    let update_redirect = alias_identity::Redirect {
+        through_terminal: is_alias_sensitive_assign(filter_expr)
+            && !assigns_to_its_own_target(filter_expr),
+        fan_out_iterate: true,
+        collapse_slices: true,
+    };
+    let mut targeted = alias_identity::redirect_paths_marked(paths, &result, update_redirect);
     let mut pre = alias_identity::active().then(|| result.clone());
     // #6087: yq updates the *nodes* a descent selects, so an outer node's update cannot move an inner
     // one out of reach: `(.. | select(tag == "!!map")) |= with_entries(.key |= "K_" + .)` renames every
@@ -57781,15 +58703,6 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         });
     }
     let (mut paths, target_was_alias): (Vec<Expr>, Vec<bool>) = targeted.into_iter().unzip();
-    // #9004: `.c |= {..}` rebinds an alias target with a new node, which detaches it.
-    if S::TAG == EvalTag::Yq {
-        alias_identity::sever_rebound(
-            &paths,
-            &result,
-            alias_identity::Rebind::Update(filter_expr),
-            first_write,
-        );
-    }
 
     // yq's slice-assignment no-op (#1101, generalized to any chain depth by
     // #1116) — `update_path` itself now no-ops the *write* whenever it
@@ -57950,6 +58863,32 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     .then(DeleteRemovals::default);
     let mut untouched = true;
     let mut last_rebased_idx = 0usize;
+    if S::TAG == EvalTag::Yq
+        && paths.len() > 1
+        && update_replaces_nodes(filter_expr)
+        && alias_identity::any_target_may_detach(&paths, &result)
+    {
+        if let Some(initial_pre) = pre.take() {
+            return eval_update_with_alias_detach::<W, S>(
+                result,
+                initial_pre,
+                paths,
+                &target_was_alias,
+                AliasDetachUpdateCfg {
+                    filter_expr,
+                    optional,
+                    scalar_noop,
+                    positioned,
+                    base: &base,
+                    pre_update: pre_update.as_ref(),
+                    shares_pre,
+                    redirect: update_redirect,
+                    first_write,
+                },
+                self_del_log,
+            );
+        }
+    }
     for idx in 0..paths.len() {
         let pos = positioned.then(|| UpdatePos {
             path: base.clone(),
@@ -58034,6 +58973,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 idx,
                 &mut last_rebased_idx,
                 &mut slice_handled,
+                first_write,
             )
         };
         match outcome {
@@ -58086,6 +59026,10 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                                 filter_expr,
                                 flushed,
                                 &step_ops,
+                                (S::TAG == EvalTag::Yq).then_some((
+                                    alias_identity::Rebind::Update(filter_expr),
+                                    first_write,
+                                )),
                             );
                             *prev = result.clone();
                             last_rebased_idx = idx + 1;
@@ -58141,6 +59085,8 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             filter_expr,
             &paths[last_rebased_idx..],
             &[],
+            (S::TAG == EvalTag::Yq)
+                .then_some((alias_identity::Rebind::Update(filter_expr), first_write)),
         );
     }
 
@@ -58153,6 +59099,327 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 
     QueryResult::Owned(result)
+}
+
+/// Borrowed configuration for [`eval_update_with_alias_detach`] (#9014).
+struct AliasDetachUpdateCfg<'a> {
+    filter_expr: &'a Expr,
+    optional: bool,
+    scalar_noop: ScalarNoop,
+    positioned: bool,
+    base: &'a [OwnedValue],
+    pre_update: Option<&'a Rc<OwnedValue>>,
+    shares_pre: bool,
+    redirect: alias_identity::Redirect,
+    first_write: (bool, u32),
+}
+
+/// Multi-target replacing yq `|=` loop that detaches and re-homes anchors per target (#9014).
+///
+/// Kept `#[inline(never)]` so its locals do not enlarge `eval_update_impl`'s stack frame
+/// (ADR-0025).
+#[inline(never)]
+fn eval_update_with_alias_detach<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    result: OwnedValue,
+    initial_pre: OwnedValue,
+    paths: Vec<Expr>,
+    target_was_alias: &[bool],
+    cfg: AliasDetachUpdateCfg<'_>,
+    self_del_log: Option<DeleteRemovals>,
+) -> QueryResult<'a, W> {
+    let saved_table = alias_identity::checkpoint();
+    match eval_update_with_alias_detach_inner::<S>(
+        result,
+        initial_pre,
+        paths,
+        target_was_alias,
+        &cfg,
+        self_del_log,
+    ) {
+        Ok(result) => QueryResult::Owned(result),
+        Err(escape) => {
+            alias_identity::restore_checkpoint(&saved_table);
+            match escape {
+                EvalEscape::Error(_) if cfg.optional => QueryResult::None,
+                other => other.into(),
+            }
+        }
+    }
+}
+
+fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
+    mut result: OwnedValue,
+    initial_pre: OwnedValue,
+    mut paths: Vec<Expr>,
+    target_was_alias: &[bool],
+    cfg: &AliasDetachUpdateCfg<'_>,
+    mut self_del_log: Option<DeleteRemovals>,
+) -> Result<OwnedValue, EvalEscape> {
+    let mut untouched = true;
+    let mut rehome = alias_identity::RehomeMap::default();
+    for idx in 0..paths.len() {
+        let pos = cfg.positioned.then(|| UpdatePos {
+            path: cfg.base.to_vec(),
+            base_len: cfg.base.len(),
+            pre: cfg.pre_update,
+            shares_pre: cfg.shares_pre,
+        });
+        let step_pre = result.clone();
+        match rehome.resolve(&paths[idx], &initial_pre, &result, cfg.redirect) {
+            alias_identity::RehomeOutcome::Orphaned { copy, rest } => {
+                let _body = alias_identity::enter_update_body();
+                let _suspend_log = yq_self_delete_log::suspend();
+                let _not_root = yq_owned_at_doc_root::enter(false);
+                let _target_alias = yq_update_target_is_alias::enter(false);
+                match update_path_with_deletes_step::<S>(
+                    copy,
+                    &rest,
+                    cfg.filter_expr,
+                    false,
+                    cfg.scalar_noop,
+                    pos.as_ref(),
+                    None,
+                ) {
+                    Ok(_) => {}
+                    Err(EvalEscape::Error(e)) if e.is_update_collapse() => {
+                        *copy = OwnedValue::Null;
+                    }
+                    Err(escape) => return Err(escape),
+                }
+            }
+            alias_identity::RehomeOutcome::Live {
+                paths: live_paths,
+                old_prefix,
+                candidate,
+                at_anchor,
+            } => {
+                for live_path in &live_paths {
+                    let mut int_sub = int_mapping_keys::has_scope()
+                        .then(|| int_mapping_keys::enter_subpath_expr(live_path, &result));
+                    let outcome = {
+                        let _body = alias_identity::enter_update_body();
+                        let _suspend_log = yq_self_delete_log::suspend();
+                        let _not_root = yq_owned_at_doc_root::enter(false);
+                        let _target_alias = yq_update_target_is_alias::enter(false);
+                        let rebased_filter = rebase_yq_update_filter(cfg.filter_expr, live_path);
+                        update_path_with_deletes_step::<S>(
+                            &mut result,
+                            live_path,
+                            &rebased_filter,
+                            false,
+                            cfg.scalar_noop,
+                            pos.as_ref(),
+                            self_del_log.as_mut().map(UpdateDeletes::Yq),
+                        )
+                    };
+                    match outcome {
+                        Ok(step) => {
+                            if step == UpdateStep::SelfDeleted && yq_update_self_delete::is_armed()
+                            {
+                                yq_update_self_delete::mark_deleted();
+                            }
+                            if step == UpdateStep::Wrote {
+                                if let Some(sub) = int_sub.take() {
+                                    sub.commit(cfg.filter_expr, None, &step_pre);
+                                }
+                            } else {
+                                drop(int_sub.take());
+                            }
+                            if step.wrote() {
+                                untouched = false;
+                            }
+                        }
+                        Err(EvalEscape::Error(e)) if e.is_update_collapse() => {
+                            result = OwnedValue::Null;
+                            untouched = false;
+                        }
+                        Err(escape) => return Err(escape),
+                    }
+                }
+                let step_ops = self_del_log
+                    .as_mut()
+                    .map(|log| core::mem::take(&mut log.ops))
+                    .unwrap_or_default();
+                if !step_ops.is_empty() {
+                    if yq_self_delete_log::is_recording() {
+                        yq_self_delete_log::record(step_ops.clone());
+                    }
+                    if idx + 1 < paths.len() {
+                        rebase_remaining_update_paths(&mut paths[idx + 1..], &step_ops);
+                    }
+                    if int_mapping_keys::has_entries() {
+                        int_mapping_keys::rebase(&step_ops);
+                    }
+                    alias_identity::mirror_and_rebase_after_del(&step_pre, &mut result, &step_ops);
+                } else {
+                    alias_identity::detach_replaced_recording(
+                        &step_pre,
+                        &result,
+                        &live_paths,
+                        &mut rehome,
+                        at_anchor,
+                    );
+                    if !at_anchor {
+                        alias_identity::sever_rebound_recording(
+                            &live_paths,
+                            alias_identity::SeverStep {
+                                all_paths: &paths,
+                                target_doc: &step_pre,
+                                source_doc: &initial_pre,
+                                rebind: alias_identity::Rebind::Update(cfg.filter_expr),
+                                first: cfg.first_write,
+                            },
+                            &mut rehome,
+                        );
+                    }
+                    alias_identity::mirror_after_write(&step_pre, &mut result);
+                    rehome.finish_live(&old_prefix, &candidate, at_anchor, &step_pre, &result);
+                }
+            }
+            alias_identity::RehomeOutcome::Unchanged => {
+                let path = &paths[idx];
+                let root_path = is_root_path(path);
+                let alias_slice = yq_alias_slice_split::<S>(&result, path);
+                let target_is_alias = !root_path && target_was_alias[idx];
+                let pre_root_for_int = (root_path
+                    && alias_slice.is_none()
+                    && int_mapping_keys::has_scope()
+                    && !int_mapping_keys::stage_keeps_root(cfg.filter_expr))
+                .then(|| result.clone());
+                let mut int_sub =
+                    (!root_path && alias_slice.is_none() && int_mapping_keys::has_scope())
+                        .then(|| int_mapping_keys::enter_subpath_expr(path, &result));
+                let outcome = if let Some((prefix, tail)) = alias_slice {
+                    let _body = alias_identity::enter_update_body();
+                    let _suspend_log = (!prefix.is_empty()).then(yq_self_delete_log::suspend);
+                    let _not_root =
+                        (!prefix.is_empty()).then(|| yq_owned_at_doc_root::enter(false));
+                    let _not_alias = yq_update_target_is_alias::enter(false);
+                    let mut throwaway = OwnedValue::array();
+                    match update_path_steps_impl::<S>(
+                        &mut throwaway,
+                        &tail,
+                        cfg.filter_expr,
+                        false,
+                        cfg.scalar_noop,
+                        None,
+                        None,
+                    ) {
+                        Ok(UpdateStep::SelfDeleted) if !prefix.is_empty() => {
+                            let prefix_expr = Expr::pipe(prefix);
+                            if let Some(log) = self_del_log.as_mut() {
+                                collect_single_del_removals(&result, &prefix_expr, &mut log.ops);
+                            }
+                            delete_at_path(&mut result, &prefix_expr, false, true, true)
+                                .map(|()| UpdateStep::RemovedChild)
+                                .map_err(EvalEscape::from)
+                        }
+                        Ok(UpdateStep::SelfDeleted) => Ok(UpdateStep::SelfDeleted),
+                        Ok(step) => Ok(step),
+                        Err(e) => Err(e),
+                    }
+                } else if untouched && root_path {
+                    let armed = yq_update_self_delete::is_armed();
+                    update_root_with_filter_step::<S>(
+                        &mut result,
+                        cfg.filter_expr,
+                        pos.as_ref(),
+                        Reentry::Proven,
+                        None,
+                        armed,
+                    )
+                } else {
+                    let _body = (!root_path).then(alias_identity::enter_update_body);
+                    let _suspend_log = (!root_path).then(yq_self_delete_log::suspend);
+                    let _not_root = (!root_path).then(|| yq_owned_at_doc_root::enter(false));
+                    let _target_alias =
+                        (!root_path).then(|| yq_update_target_is_alias::enter(target_is_alias));
+                    let rebased_filter = if !root_path {
+                        rebase_yq_update_filter(cfg.filter_expr, path)
+                    } else {
+                        Cow::Borrowed(cfg.filter_expr)
+                    };
+                    update_path_with_deletes_step::<S>(
+                        &mut result,
+                        path,
+                        &rebased_filter,
+                        false,
+                        cfg.scalar_noop,
+                        pos.as_ref(),
+                        self_del_log.as_mut().map(UpdateDeletes::Yq),
+                    )
+                };
+                match outcome {
+                    Ok(step) => {
+                        if step == UpdateStep::SelfDeleted && yq_update_self_delete::is_armed() {
+                            yq_update_self_delete::mark_deleted();
+                        }
+                        if step == UpdateStep::Wrote {
+                            if let Some(sub) = int_sub.take() {
+                                sub.commit(cfg.filter_expr, None, &step_pre);
+                            } else if let Some(pre_root) = pre_root_for_int {
+                                int_mapping_keys::commit_root_update(cfg.filter_expr, &pre_root);
+                            }
+                        } else {
+                            drop(int_sub.take());
+                        }
+                        if step.wrote() {
+                            untouched = false;
+                        }
+                        let step_ops = self_del_log
+                            .as_mut()
+                            .map(|log| core::mem::take(&mut log.ops))
+                            .unwrap_or_default();
+                        if !step_ops.is_empty() {
+                            if yq_self_delete_log::is_recording() {
+                                yq_self_delete_log::record(step_ops.clone());
+                            }
+                            if idx + 1 < paths.len() {
+                                rebase_remaining_update_paths(&mut paths[idx + 1..], &step_ops);
+                            }
+                            if int_mapping_keys::has_entries() {
+                                int_mapping_keys::rebase(&step_ops);
+                            }
+                            alias_identity::mirror_and_rebase_after_del(
+                                &step_pre,
+                                &mut result,
+                                &step_ops,
+                            );
+                        } else {
+                            alias_identity::detach_replaced_recording(
+                                &step_pre,
+                                &result,
+                                core::slice::from_ref(&paths[idx]),
+                                &mut rehome,
+                                false,
+                            );
+                            alias_identity::sever_rebound_recording(
+                                core::slice::from_ref(&paths[idx]),
+                                alias_identity::SeverStep {
+                                    all_paths: &paths,
+                                    target_doc: &step_pre,
+                                    source_doc: &initial_pre,
+                                    rebind: alias_identity::Rebind::Update(cfg.filter_expr),
+                                    first: cfg.first_write,
+                                },
+                                &mut rehome,
+                            );
+                            alias_identity::mirror_after_write(&step_pre, &mut result);
+                        }
+                    }
+                    Err(EvalEscape::Error(e)) if e.is_update_collapse() => {
+                        result = OwnedValue::Null;
+                        untouched = false;
+                    }
+                    Err(escape) => return Err(escape),
+                }
+            }
+        }
+    }
+    // #8139: as `flush_alias_update_range` marks the targets the one-pass loop wrote.
+    let below = writes_only_below_target(cfg.filter_expr);
+    mark_rebuilt_update_targets(&paths, cfg.filter_expr, below, &initial_pre);
+    Ok(result)
 }
 
 /// Runs the default (non-`alias_slice`, non-untouched-root) update step out-of-line so
@@ -58175,6 +59442,7 @@ fn eval_update_default_step<S: EvalSemantics>(
     idx: usize,
     last_rebased_idx: &mut usize,
     slice_handled: &mut bool,
+    first_write: (bool, u32),
 ) -> Result<UpdateStep, EvalEscape> {
     if S::TAG == EvalTag::Yq
         && pre.is_some()
@@ -58191,6 +59459,7 @@ fn eval_update_default_step<S: EvalSemantics>(
                     filter_expr,
                     &paths[*last_rebased_idx..idx],
                     &[],
+                    Some((alias_identity::Rebind::Update(filter_expr), first_write)),
                 );
                 *prev = result.clone();
                 *last_rebased_idx = idx;
@@ -58242,6 +59511,8 @@ fn flush_alias_update_range(
     filter_expr: &Expr,
     targets: &[Expr],
     extra_removals: &[RemovalOp],
+    // #9004: the update's own target rebinding, after any detach and before mirroring (#9014).
+    rebind: Option<(alias_identity::Rebind<'_>, (bool, u32))>,
 ) {
     let below = writes_only_below_target(filter_expr);
     // #6827: a body that writes below the target (`|= (.x = 7)`) wrote a merged member's copy.
@@ -58272,10 +59543,15 @@ fn flush_alias_update_range(
     }
     mark_rebuilt_update_targets(targets, filter_expr, below, pre);
     body_removals.extend_from_slice(extra_removals);
+    if body_removals.is_empty() && !targets.is_empty() && update_replaces_nodes(filter_expr) {
+        alias_identity::detach_replaced(pre, post, targets);
+    }
+    // Every flushed range severs, the mid-loop ones (a slice target, a self-delete) and one with
+    // removals included: the targets flushed there leave the final range (#9014).
+    if let Some((rebind, first)) = rebind {
+        alias_identity::sever_rebound(targets, pre, rebind, first);
+    }
     if body_removals.is_empty() {
-        if !targets.is_empty() && update_replaces_nodes(filter_expr) {
-            alias_identity::detach_replaced(pre, post, targets);
-        }
         alias_identity::mirror_after_write(pre, post);
     } else {
         alias_identity::mirror_and_rebase_after_del(pre, post, &body_removals);
@@ -62918,6 +64194,117 @@ fn yq_assign_detach<'r>(
     }
 }
 
+/// Per-path write callback used by [`fork_write_paths_with_alias_detach`] (#9014).
+type ForkPathWriter<'a, State> =
+    dyn FnMut(&mut OwnedValue, &Expr, &mut State, bool) -> Result<(), EvalEscape> + 'a;
+
+/// Multi-target replacing write loop that detaches and re-homes anchors per target (#9014).
+///
+/// Kept `#[inline(never)]` so its locals do not enlarge `fork_rhs_over_paths`'s stack frame
+/// (ADR-0025).
+#[inline(never)]
+fn fork_write_paths_with_alias_detach<State>(
+    result: &mut OwnedValue,
+    initial_pre: &OwnedValue,
+    paths: &[Expr],
+    rebind: Option<(alias_identity::Rebind<'_>, (bool, u32))>,
+    state: &mut State,
+    write_one: &mut ForkPathWriter<'_, State>,
+) -> Result<(), EvalEscape> {
+    let saved_table = alias_identity::checkpoint();
+    let run = fork_write_paths_with_alias_detach_inner(
+        result,
+        initial_pre,
+        paths,
+        rebind,
+        state,
+        write_one,
+    );
+    if run.is_err() {
+        alias_identity::restore_checkpoint(&saved_table);
+    }
+    run
+}
+
+fn fork_write_paths_with_alias_detach_inner<State>(
+    result: &mut OwnedValue,
+    initial_pre: &OwnedValue,
+    paths: &[Expr],
+    rebind: Option<(alias_identity::Rebind<'_>, (bool, u32))>,
+    state: &mut State,
+    write_one: &mut ForkPathWriter<'_, State>,
+) -> Result<(), EvalEscape> {
+    let last_path = paths.len().saturating_sub(1);
+    let mut rehome = alias_identity::RehomeMap::default();
+    for (i, path) in paths.iter().enumerate() {
+        let is_last = i == last_path;
+        let step_pre = result.clone();
+        match rehome.resolve(path, initial_pre, result, alias_identity::Redirect::THROUGH) {
+            alias_identity::RehomeOutcome::Unchanged => {
+                write_one(result, path, state, is_last)?;
+                alias_identity::detach_replaced_recording(
+                    &step_pre,
+                    result,
+                    core::slice::from_ref(path),
+                    &mut rehome,
+                    false,
+                );
+                if let Some((rebind, first)) = rebind {
+                    alias_identity::sever_rebound_recording(
+                        core::slice::from_ref(path),
+                        alias_identity::SeverStep {
+                            all_paths: paths,
+                            target_doc: &step_pre,
+                            source_doc: initial_pre,
+                            rebind,
+                            first,
+                        },
+                        &mut rehome,
+                    );
+                }
+                alias_identity::mirror_after_write(&step_pre, result);
+            }
+            alias_identity::RehomeOutcome::Live {
+                paths: live_paths,
+                old_prefix,
+                candidate,
+                at_anchor,
+            } => {
+                let last_live = live_paths.len().saturating_sub(1);
+                for (k, live_path) in live_paths.iter().enumerate() {
+                    write_one(result, live_path, state, is_last && k == last_live)?;
+                }
+                alias_identity::detach_replaced_recording(
+                    &step_pre,
+                    result,
+                    &live_paths,
+                    &mut rehome,
+                    at_anchor,
+                );
+                if let Some((rebind, first)) = rebind.filter(|_| !at_anchor) {
+                    alias_identity::sever_rebound_recording(
+                        &live_paths,
+                        alias_identity::SeverStep {
+                            all_paths: paths,
+                            target_doc: &step_pre,
+                            source_doc: initial_pre,
+                            rebind,
+                            first,
+                        },
+                        &mut rehome,
+                    );
+                }
+                alias_identity::mirror_after_write(&step_pre, result);
+                rehome.finish_live(&old_prefix, &candidate, at_anchor, &step_pre, result);
+            }
+            alias_identity::RehomeOutcome::Orphaned { copy, rest } => {
+                write_one(copy, &rest, state, is_last)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether [`fork_rhs_over_paths`] marks its target paths as rebuilt in `alias_identity` (#8139).
 #[derive(Clone, Copy)]
 enum RebuiltPaths {
@@ -62956,6 +64343,8 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
     // Whether the right side edits no node it reads ([`edits_no_node`], #9000).
     replaces: bool,
     rebuilt: RebuiltPaths,
+    // #9004, #9009: target rebinding (`=` only) to apply after detach and before mirroring.
+    rebind: Option<(alias_identity::Rebind<'_>, (bool, u32))>,
     mut prepare: impl FnMut(OwnedValue) -> State,
     mut write_one: impl FnMut(&mut OwnedValue, &Expr, &mut State, bool) -> Result<(), EvalEscape>,
 ) -> QueryResult<'a, W> {
@@ -62966,6 +64355,11 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
     // installed, so each forked result can re-copy a written anchor into the
     // alias slots that were still untouched copies of it.
     let pre = alias_identity::active().then(|| pristine.clone());
+    let saved_table = (rhs_values.len() > 1 && pre.is_some()).then(alias_identity::checkpoint);
+    let per_step_detach = pre.is_some()
+        && replaces
+        && paths.len() > 1
+        && alias_identity::any_target_may_detach(paths, &pristine);
     // #8142: yq resolved every target before writing any; a path under one an earlier write
     // replaced writes the detached copy instead of the document.
     // The plan is spelled over the input, before any target was created (`original`).
@@ -62973,12 +64367,37 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
         .filter(|_| !matches!(detach, Detach::Off))
         .and_then(|original| detached_targets::DetachedTargets::new(paths, original));
     for (j, rhs_value) in rhs_values.into_iter().enumerate() {
+        if j > 0 {
+            if let Some(cp) = &saved_table {
+                alias_identity::restore_checkpoint(cp);
+            }
+        }
         let mut result = if j == rhs_last {
             core::mem::replace(&mut pristine, OwnedValue::Null)
         } else {
             pristine.clone()
         };
         let mut state = prepare(rhs_value);
+        if let Some(initial_pre) = pre.as_ref().filter(|_| per_step_detach) {
+            if let Err(escape) = fork_write_paths_with_alias_detach(
+                &mut result,
+                initial_pre,
+                paths,
+                rebind,
+                &mut state,
+                &mut write_one,
+            ) {
+                return match escape {
+                    EvalEscape::Error(_) if optional => owned_vec_to_result(docs),
+                    other => partial(docs, other.into()),
+                };
+            }
+            if matches!(rebuilt, RebuiltPaths::Track) {
+                alias_identity::mark_rebuilt_paths(paths, initial_pre);
+            }
+            docs.push(result);
+            continue;
+        }
         if let Some(plan) = detached.as_mut() {
             plan.reset();
         }
@@ -63038,6 +64457,9 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
             }
             if replaces {
                 alias_identity::detach_replaced(pre, &result, paths);
+            }
+            if let Some((rebind, first)) = rebind {
+                alias_identity::sever_rebound(paths, pre, rebind, first);
             }
             alias_identity::mirror_after_write(pre, &mut result);
         }
@@ -63128,6 +64550,7 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         detach,
         replaces,
         RebuiltPaths::Track,
+        None,
         // The right side is kept beside its filter only for that merge.
         |rhs_value| {
             let kept = only_existing_merge.map(|_| rhs_value.clone());
@@ -64167,6 +65590,7 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Detach::Off,
         false,
         RebuiltPaths::Skip,
+        None,
         |value| (value, Vec::<(Expr, String)>::new()),
         |result, path, (value, pending), is_last_path| {
             let (text, _) = rename_key_text::<S>(value)?;
