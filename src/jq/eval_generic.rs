@@ -40982,7 +40982,9 @@ fn eval_each_yq_pipe<S: EvalSemantics, V: DocumentValue>(
 /// answer. A pipe that raises nothing costs nothing.
 ///
 /// The second run stops, and `raised` stands, at the first stage where it is not safe or not known
-/// to agree: one that may not end, writes, calls a user function or reads a function argument,
+/// to agree: one that may not end, writes when the document has aliases or writes metadata (a
+/// value write and `del` run again over a document without aliases, #9053), calls a user function
+/// or reads a function argument,
 /// uses a builtin [`yq_builtin_replays`] does not list, takes the nested pipes past
 /// [`YQ_REPLAYED_PIPES_MAX`], or reads where its input sits (`key`, `parent`, `path`).
 #[cold]
@@ -41028,11 +41030,14 @@ fn yq_earlier_stage_error<S: EvalSemantics, V: DocumentValue>(
     let mut flat: Vec<Expr> = Vec::new();
     yq_flatten_pipe_stages(exprs, &mut flat);
     let earlier_stages = flat.split_last().map_or(&[][..], |(_, earlier)| earlier);
+    // #9053: a value write keeps nothing outside the value it answers unless the alias table is
+    // active, where the first run's writes have already relinked it, so only then is it left out.
+    let writes_replay = !crate::jq::eval::alias_identity::active();
     let mut pipes = 0;
     let replayable = earlier_stages
         .iter()
         .take_while(|&stage| {
-            !yq_stage_runs_once(stage, &mut pipes)
+            !yq_stage_runs_once(stage, &mut pipes, writes_replay)
                 && !yq_pipe_generates_unbounded(stage)
                 && !yq_reads_node_position(core::slice::from_ref(stage))
         })
@@ -41041,6 +41046,10 @@ fn yq_earlier_stage_error<S: EvalSemantics, V: DocumentValue>(
     if replayed.is_empty() {
         return raised;
     }
+    // The second run leaves the integer-key and alias scopes as the pipe left them, and records no
+    // removal a replayed `del` makes: the first run's batch is already in the log.
+    let _isolated = crate::jq::eval::alias_identity::isolate_subexpr::<S>();
+    let _suspend_log = crate::jq::eval::yq_self_delete_log::suspend();
     let mut list = Vec::new();
     for (at, stage) in replayed.chunks(1).enumerate() {
         let inputs = if at == 0 { roots } else { &list };
@@ -41059,8 +41068,9 @@ const YQ_REPLAYED_PIPES_MAX: u32 = 4;
 
 /// Whether [`yq_pipe_error`] must not run `stage` a second time. `pipes` counts the nested pipes
 /// of the stages seen so far. A call or a `def` argument ([`Expr::Shared`]) can recurse, where
-/// running a stage again at every level takes exponential time.
-fn yq_stage_runs_once(stage: &Expr, pipes: &mut u32) -> bool {
+/// running a stage again at every level takes exponential time. A value write or `del` runs again
+/// only when `writes_replay` says so (#9053); a metadata write never does.
+fn yq_stage_runs_once(stage: &Expr, pipes: &mut u32, writes_replay: bool) -> bool {
     any_subexpr(stage, &mut |e| {
         if matches!(e, Expr::Pipe(_)) {
             *pipes += 1;
@@ -41070,7 +41080,8 @@ fn yq_stage_runs_once(stage: &Expr, pipes: &mut u32) -> bool {
             | Expr::Update { .. }
             | Expr::CompoundAssign { .. }
             | Expr::AlternativeAssign { .. }
-            | Expr::MetaAssign { .. }
+            | Expr::Builtin(Builtin::Del(_)) => !writes_replay,
+            Expr::MetaAssign { .. }
             | Expr::FuncDef { .. }
             | Expr::FuncCall { .. }
             | Expr::NamespacedCall { .. }
