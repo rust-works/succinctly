@@ -3228,6 +3228,10 @@ pub mod alias_identity {
         /// Cached `TABLE.is_some()` so [`active`] is a single TLS byte load without a `RefCell`
         /// borrow (#8762).
         static HAS_TABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Every write's [`mirror_after_write`] or [`mirror_and_rebase_after_del`], in any table
+        /// (a navigated scope's too), so a variable bound since the last write can trust its
+        /// slot (#9039). It only ever grows: what counts is whether it moved.
+        static WRITES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         /// Active alias-table isolation scopes (pushed only when `S::TAG == EvalTag::Yq &&
         /// active()`, keeping hot evaluator frames small and zero-cost for `JqSemantics`, #8762).
         static SCOPES: RefCell<Vec<ScopeFrame>> = const { RefCell::new(Vec::new()) };
@@ -5904,6 +5908,7 @@ pub mod alias_identity {
     /// pristine input of the whole pipe -- which is what makes the "was a copy
     /// before this write" test exact mid-pipe.
     pub(crate) fn mirror_after_write(pre: &OwnedValue, post: &mut OwnedValue) {
+        count_write();
         // Merged members first: a mapping that is itself aliased copies the member's new value
         // (and any updated merge key order or newly added source keys, #8482, #8721) on to its
         // alias slots in the pass after (#6785).
@@ -5987,18 +5992,30 @@ pub mod alias_identity {
     ///
     /// A variable is read at the slot it was bound from (#9009) in the filter's first write
     /// (`first`: nothing was written before this write resolved its targets) over the document
-    /// as read, where nothing can have moved that slot since the binding; `select` passes its
-    /// node on. A value whose position the filter does not name leaves the table as it was.
-    pub(crate) fn sever_rebound(paths: &[Expr], doc: &OwnedValue, rebind: Rebind<'_>, first: bool) {
+    /// as read, where nothing can have moved that slot since the binding, and in a later write
+    /// when no write ran since the binding and the slot still holds the value bound (#9039);
+    /// `select` passes its node on. A value whose position the filter does not name leaves the
+    /// table as it was.
+    pub(crate) fn sever_rebound(
+        paths: &[Expr],
+        doc: &OwnedValue,
+        rebind: Rebind<'_>,
+        (first, writes): (bool, u32),
+    ) {
         let Some(Some(next)) = with_table(|table| {
-            let slots = table.fresh_over(first, doc) || table.fresh_but_for(first, doc, paths);
+            let fresh = table.fresh_over(first, doc) || table.fresh_but_for(first, doc, paths);
+            // A variable bound since the last write reads its slot too, while the slot still
+            // holds the value it bound (#9039).
+            let slots = |steps: &[YqBindStep], at: u32, bound: &OwnedValue| {
+                fresh || (at == writes && bind_slot_value(doc, steps) == Some(bound))
+            };
             // `None`: the write leaves the table alone. `Some(None)`: it cuts each alias target.
             // `Some(Some(to))`: it links each target into the group `to`.
             let effect = match rebind {
                 // A variable is a node of the document wherever the filter runs, which `|=` then
                 // writes as `=` does (`.c |= $x`); any other read is relative to the target.
                 Rebind::Update(filter) => {
-                    match (unwrap_paren(filter), value_source(filter, doc, slots)) {
+                    match (unwrap_paren(filter), value_source(filter, doc, &slots)) {
                         (_, ValueSource::Built) => Some(None),
                         (Expr::TrackedVar(_), ValueSource::Read(at)) => at
                             .and_then(|steps| position_key(&steps))
@@ -6006,7 +6023,7 @@ pub mod alias_identity {
                         (_, ValueSource::Read(_)) => None,
                     }
                 }
-                Rebind::Assign(value) => match value_source(value, doc, slots) {
+                Rebind::Assign(value) => match value_source(value, doc, &slots) {
                     ValueSource::Built => Some(None),
                     ValueSource::Read(at) => at
                         .and_then(|steps| position_key(&steps))
@@ -6047,10 +6064,23 @@ pub mod alias_identity {
         TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(next)));
     }
 
+    /// The value at a variable's bound slot in `doc`, if the slot is there.
+    fn bind_slot_value<'d>(doc: &'d OwnedValue, steps: &[YqBindStep]) -> Option<&'d OwnedValue> {
+        steps.iter().try_fold(doc, |at, step| match (step, at) {
+            (YqBindStep::Field(name), OwnedValue::Object(entries)) => entries.get(name.as_str()),
+            (YqBindStep::Index(idx), OwnedValue::Array(items)) => items.get(*idx),
+            _ => None, // patchcov: coverage tolerate-line reason="unreachable in practice: the slot is read only when no write ran since the binding, which leaves it in place (#9039)"
+        })
+    }
+
     /// Where `expr`'s output node comes from, over `doc`: see [`ValueSource`]. yq's `+`, `*` and
     /// `//` hand on their left node (`. + {}` is the node it was given), and of several outputs a
     /// built one decides (`(.c, {..})` replaces the alias, as yq does).
-    fn value_source(expr: &Expr, doc: &OwnedValue, slots: bool) -> ValueSource {
+    fn value_source(
+        expr: &Expr,
+        doc: &OwnedValue,
+        slots: &dyn Fn(&[YqBindStep], u32, &OwnedValue) -> bool,
+    ) -> ValueSource {
         match expr {
             Expr::Paren(inner) => value_source(inner, doc, slots),
             Expr::As { body, .. } => value_source(body, doc, slots),
@@ -6066,7 +6096,7 @@ pub mod alias_identity {
             }
             // A variable reads the node at the slot it was bound from (#9009).
             Expr::TrackedVar(marker) => ValueSource::Read(match &marker.yq_bind_slot {
-                Some(YqBindSlot::Live(steps)) if slots => steps
+                Some(YqBindSlot::Live(steps, at)) if slots(steps, *at, &marker.value) => steps
                     .iter()
                     .map(|step| match step {
                         YqBindStep::Field(name) => Some(OwnedValue::String(name.as_str().into())),
@@ -6145,7 +6175,11 @@ pub mod alias_identity {
         }
     }
 
-    fn builds(expr: &Expr, doc: &OwnedValue, slots: bool) -> bool {
+    fn builds(
+        expr: &Expr,
+        doc: &OwnedValue,
+        slots: &dyn Fn(&[YqBindStep], u32, &OwnedValue) -> bool,
+    ) -> bool {
         matches!(value_source(expr, doc, slots), ValueSource::Built)
     }
 
@@ -6219,6 +6253,7 @@ pub mod alias_identity {
             mirror_after_write(pre, post);
             return;
         }
+        count_write();
         if in_update_body() {
             return;
         }
@@ -6712,6 +6747,19 @@ pub mod alias_identity {
     /// table was read from, even where the values are the same (`.m.a = .x | .m *=? {...}`).
     pub(crate) fn nothing_written() -> bool {
         with_table(|table| !table.wrote.get()).unwrap_or(false)
+    }
+
+    /// How many writes of the filter have run, stamped on a variable's slot when it is bound
+    /// (#9039).
+    pub(crate) fn write_count() -> u32 {
+        WRITES.with(core::cell::Cell::get)
+    }
+
+    /// A slot stamp no [`write_count`] matches: a binding whose stamp is lost (#9039).
+    pub(crate) const UNKNOWN_WRITES: u32 = u32::MAX;
+
+    fn count_write() {
+        WRITES.with(|writes| writes.set(writes.get().wrapping_add(1) % UNKNOWN_WRITES));
     }
 
     /// The right side a `*` merge with `?` (`flags.only_existing`) merges into the document at
@@ -7298,7 +7346,7 @@ pub mod alias_identity {
         _paths: &[Expr],
         _doc: &OwnedValue,
         _rebind: Rebind<'_>,
-        _first: bool,
+        _first_and_writes: (bool, u32),
     ) {
     }
 
@@ -7365,6 +7413,14 @@ pub mod alias_identity {
     pub(crate) fn nothing_written() -> bool {
         false
     }
+
+    /// No write is counted without a table.
+    pub(crate) fn write_count() -> u32 {
+        0
+    }
+
+    /// A slot stamp no [`write_count`] matches.
+    pub(crate) const UNKNOWN_WRITES: u32 = u32::MAX;
 
     /// Nothing is an alias without a table.
     pub(crate) fn only_existing_merge(
@@ -56172,7 +56228,10 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
     // #9009: whether this is the filter's first write, asked before resolving its targets marks
     // the table written.
-    let first_write = alias_identity::nothing_written();
+    let first_write = (
+        alias_identity::nothing_written(),
+        alias_identity::write_count(),
+    );
     // #2481: create the target path(s) on a working copy before the right
     // side runs, so it reads yq's already-mutated document.
     let noop = yq_pathless_noop::enter(true);
@@ -56546,7 +56605,14 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     skip_absent_paths: bool,
 ) -> QueryResult<'a, W> {
     // #9009: as in `eval_assign`, asked before this write's own targets mark the table.
-    let first_write = S::TAG == EvalTag::Yq && alias_identity::nothing_written();
+    let first_write = if S::TAG == EvalTag::Yq {
+        (
+            alias_identity::nothing_written(),
+            alias_identity::write_count(),
+        )
+    } else {
+        (false, 0)
+    };
     if S::TAG == EvalTag::Yq {
         if let Some(e) = yq_metadata_builtin_as_assign_path_error(path_expr) {
             return QueryResult::Error(e);
@@ -69820,7 +69886,7 @@ pub(crate) fn has_live_yq_bind_slot(expr: &Expr) -> bool {
     any_subexpr(expr, &mut |e| {
         matches!(
             e,
-            Expr::TrackedVar(marker) if matches!(marker.yq_bind_slot, Some(YqBindSlot::Live(_)))
+            Expr::TrackedVar(marker) if matches!(marker.yq_bind_slot, Some(YqBindSlot::Live(..)))
         )
     })
 }
@@ -69901,9 +69967,9 @@ pub(crate) fn rebase_yq_bind_slots<'e>(expr: &'e Expr, prefix: &[YqBindStep]) ->
         return Cow::Borrowed(expr);
     }
     rewrite_yq_bind_slots(expr, &|slot| match slot {
-        YqBindSlot::Live(steps) => {
+        YqBindSlot::Live(steps, at) => {
             if steps.len() > prefix.len() && steps.starts_with(prefix) {
-                Some(YqBindSlot::Live(steps[prefix.len()..].to_vec()))
+                Some(YqBindSlot::Live(steps[prefix.len()..].to_vec(), *at))
             } else {
                 Some(YqBindSlot::Detached)
             }
@@ -69928,9 +69994,9 @@ fn rebase_yq_update_filter<'e>(filter_expr: &'e Expr, path: &Expr) -> Cow<'e, Ex
         return Cow::Borrowed(filter_expr);
     }
     rewrite_yq_bind_slots(filter_expr, &|slot| match slot {
-        YqBindSlot::Live(steps) => {
+        YqBindSlot::Live(steps, at) => {
             if steps.len() >= prefix.len() && steps.starts_with(&prefix) {
-                Some(YqBindSlot::Live(steps[prefix.len()..].to_vec()))
+                Some(YqBindSlot::Live(steps[prefix.len()..].to_vec(), *at))
             } else {
                 Some(YqBindSlot::Detached)
             }
@@ -69944,7 +70010,7 @@ fn rebase_yq_update_filter<'e>(filter_expr: &'e Expr, path: &Expr) -> Cow<'e, Ex
 #[inline(never)]
 pub(crate) fn rebase_yq_bind_slots_unplaced(expr: &Expr) -> Cow<'_, Expr> {
     rewrite_yq_bind_slots(expr, &|slot| match slot {
-        YqBindSlot::Live(_) => Some(YqBindSlot::Detached),
+        YqBindSlot::Live(..) => Some(YqBindSlot::Detached),
         YqBindSlot::Detached | YqBindSlot::PlainAssignInner | YqBindSlot::Built => None,
     })
 }
@@ -130409,7 +130475,9 @@ fn yq_del_var_slot_reader_tail_split(stages: &[Expr], bound_vars: &[&str]) -> Op
 #[inline(never)]
 fn yq_del_node_from_tracked(tv: &Tracked) -> YqDelNode {
     match &tv.yq_bind_slot {
-        Some(YqBindSlot::Live(steps)) if !steps.is_empty() || yq_update_self_delete::is_armed() => {
+        Some(YqBindSlot::Live(steps, _))
+            if !steps.is_empty() || yq_update_self_delete::is_armed() =>
+        {
             YqDelNode::Live {
                 path: steps
                     .iter()
@@ -130449,7 +130517,10 @@ fn yq_bind_slot_from_del_node(node: &YqDelNode) -> Option<YqBindSlot> {
                     YqDelPathStep::ObjectIntKey(_) => None,
                 })
                 .collect();
-            Some(steps.map_or(YqBindSlot::Detached, YqBindSlot::Live))
+            Some(steps.map_or(YqBindSlot::Detached, |steps| {
+                // The del walk does not carry the variable's own stamp (#9039).
+                YqBindSlot::Live(steps, alias_identity::UNKNOWN_WRITES)
+            }))
         }
         YqDelNode::Detached { .. } => Some(YqBindSlot::Detached),
         YqDelNode::Parentless { .. } => None,

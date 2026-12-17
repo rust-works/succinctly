@@ -38815,7 +38815,7 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
         } else {
             None
         };
-        let has_live_slot = matches!(yq_bind_slot, Some(YqBindSlot::Live(_)));
+        let has_live_slot = matches!(yq_bind_slot, Some(YqBindSlot::Live(..)));
         let bound_outer_doc = if single_bound && has_live_slot && context.len() > 1 {
             bound_item.tag.origin.map(doc_id)
         } else {
@@ -57640,13 +57640,12 @@ fn cursor_parent_and_slot<C: DocumentCursor>(
 }
 
 /// Whether `expr` contains a `del(...)` builtin anywhere (#8454), or a `=` or `|=` reading a
-/// variable while an alias table is installed and nothing has been written yet, whose `$v` right
-/// side is told an alias node or a copy by its slot (#9009): a fast precheck so yq bind-slot
+/// variable while an alias table is installed, whose `$v` right side is told an alias node or a
+/// copy by its slot (#9009), after an earlier write too (#9039): a fast precheck so yq bind-slot
 /// tracking and rebasing pay nothing on other queries.
 #[inline(never)]
 pub(crate) fn may_need_var_slot(expr: &Expr) -> bool {
-    let assigns =
-        super::eval::alias_identity::active() && super::eval::alias_identity::nothing_written();
+    let assigns = super::eval::alias_identity::active();
     any_subexpr(expr, &mut |e| {
         matches!(e, Expr::Builtin(Builtin::Del(_)))
             || (assigns
@@ -57914,7 +57913,10 @@ fn live_yq_bind_slot(steps: Vec<YqBindStep>) -> Option<YqBindSlot> {
     if steps.is_empty() && !yq_update_self_delete_is_armed() {
         None
     } else {
-        Some(YqBindSlot::Live(steps))
+        Some(YqBindSlot::Live(
+            steps,
+            crate::jq::eval::alias_identity::write_count(),
+        ))
     }
 }
 

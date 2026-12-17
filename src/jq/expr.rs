@@ -85,8 +85,9 @@ pub(crate) enum YqBindStep {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum YqBindSlot {
     /// Bound to a live node at this concrete path from the current root (empty = document root,
-    /// which has no parent in yq and acts as parentless in `del`).
-    Live(Vec<YqBindStep>),
+    /// which has no parent in yq and acts as parentless in `del`), with the number of writes the
+    /// filter had made when it was bound (`alias_identity::write_count`, #9039).
+    Live(Vec<YqBindStep>, u32),
     /// Bound to a live node outside the current subtree (e.g. `.a.b as $v | .c | del($v)`):
     /// has a parent in yq, so it deletes nothing in this subtree and does not stop earlier
     /// deletions in a comma.

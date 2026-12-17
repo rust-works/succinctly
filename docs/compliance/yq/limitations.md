@@ -153,10 +153,12 @@ A rebind to a value *equal* to the anchor's, which the gate cannot see, detaches
 Writing an alias node (`.b = .b`, `.b |= .`, `.b |= . + {}`) keeps the link, and writing one at another position makes that position an alias of the same anchor (`.x = .b | .x.p = 9` writes `a`), as in yq.
 A variable is read at the slot it was bound from, and `select` and `[x][0]` hand on `x`'s node, so `.a as $v | .b = $v`, `.b = (.a | select(true))` and `.b = [.a][0]` detach `b` as in yq, and the same shapes over an alias node keep or make the link ([#9009](https://github.com/rust-works/succinctly/issues/9009)).
 A variable bound to a construction is that new node whatever was written before, so `{"p": 1, "q": 2} as $v | .b = $v` detaches `b` ([#9022](https://github.com/rust-works/succinctly/issues/9022)).
-A variable bound to a document node is told apart only in the filter's first write, where no write can have moved or rebound its slot since the binding (`.c = 5 | .c2 as $v | .c = $v` leaves `c` detached where yq links it).
+A variable bound to a document node is told apart in the filter's first write, and in a later one when no write ran since the binding and its slot still holds the bound value (`.c = 5 | .c2 as $v | .c = $v` links `c`, [#9039](https://github.com/rust-works/succinctly/issues/9039)).
+A binding made before another write is not told apart, since that write may have moved or rebound its slot (`.c2 as $v | .c = 5 | .c = $v` leaves `c` detached where yq links it).
 A variable bound to any other value at no document position (the result of a function) is not told apart at all.
 Either leaves the table as it was, so a later write through `b` reaches `a` where yq leaves it.
 In the YAML output, an `as` chain that rebinds an alias and then writes the anchor or another alias (`.a as $v | .b = $v | .a.p = 9`) keeps the right values but leaves the rebound position's own comment as a foot comment, and a position linked through a variable (`.b as $v | .x = $v`) prints its value where yq prints an alias.
+So does a position a variable relinks after a write when the relink is a `|=` or a later write goes through the anchor or another alias (`.c = 5 | .c2 as $v | .c = $v | .c2.d = 9`).
 The written value is never affected, only which other positions follow it. Two further
 consequences are recorded divergences/limitations rather than matches:
 
