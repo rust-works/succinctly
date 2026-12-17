@@ -9,15 +9,19 @@ use anyhow::Result;
 #[test]
 fn join_with_the_wrong_arity_is_a_parse_error() -> Result<()> {
     for (filter, expected) in [
-        ("JOIN(.)", "expected ';'"),
-        ("JOIN(.;.;.;.;.)", "expected ')'"),
+        ("JOIN(.)", "position 6: expected ';', found ')'"),
+        ("JOIN(.;.;.;.;.)", "position 12: expected ')', found ';'"),
     ] {
-        for args in [&["--jq-extensions"][..], &[]] {
-            let (out, err, code) = run_yq_stdin_with_stderr(filter, "a: 1\n", args)?;
-            assert_eq!((out.as_str(), code), ("", 1), "{filter} {args:?}: {err}");
-            assert!(err.contains(expected), "{filter} {args:?}: {err}");
-            assert!(!err.contains("panicked"), "{filter} {args:?}: {err}");
-        }
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, "a: 1\n", &["--jq-extensions"])?;
+        assert_eq!((out.as_str(), code), ("", 1), "{filter}: {err}");
+        assert!(err.contains(expected), "{filter}: {err}");
+        // Without the flag the gate refuses the name before the arity is read.
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, "a: 1\n", &[])?;
+        assert_eq!((out.as_str(), code), ("", 1), "{filter}: {err}");
+        assert!(
+            err.contains("\"JOIN\" is not part of yq's syntax"),
+            "{filter}: {err}"
+        );
     }
     Ok(())
 }
