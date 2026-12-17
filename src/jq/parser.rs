@@ -10123,7 +10123,13 @@ impl<'a> Parser<'a> {
                 Some(')') if self.mode == ParserMode::Jq => {
                     return self.wrong_arity_call_from_parsed(start_pos, args);
                 }
-                _ => return self.wrong_arity_or_expect(start_pos, ')', args),
+                // `wrong_arity_or_expect` needs a character that is not
+                // next: a `)` after one argument (`JOIN(.)`) wants a `;`,
+                // and a `;` after four wants the `)` (#9049).
+                _ => {
+                    let expected = if args.len() < 2 { ';' } else { ')' };
+                    return self.wrong_arity_or_expect(start_pos, expected, args);
+                }
             }
         }
     }
