@@ -3703,7 +3703,7 @@ fn is_unclamped_json_number(word: &[u8]) -> bool {
     let unsigned = word.strip_prefix('-').unwrap_or(word);
     // The leading digit keeps out `inf`, `nan`, `+1` and `.5`, which `f64` would take.
     unsigned.starts_with(|c: char| c.is_ascii_digit())
-        && word.parse::<f64>().is_ok()
+        && word.parse::<f64>().is_ok_and(f64::is_finite)
         && (word.contains(['.', 'e', 'E']) || word.parse::<i64>().is_ok())
 }
 
