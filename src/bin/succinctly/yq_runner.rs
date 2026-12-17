@@ -19668,17 +19668,88 @@ fn clear_head_foot(node: &mut CommentTree, head: bool, foot: bool) {
     *node.meta_mut() = written;
 }
 
-/// `NAV | WRITE... | REST`, where `REST` reads `parent`, as the write over the whole document,
-/// `(NAV) |= (WRITE | ...)`, and the reads to run over what it leaves, `NAV | REST` (#9102). yq
-/// writes in place, so `parent` of any written node shows every write; here the node's ancestors are
-/// the ones from before the write.
-///
-/// `NAV` is fields, indexes and `.[]` only, which select the same positions after the write. A
-/// write that asks its node where it stands (`.x = key`) is left alone, as is a `del` that could
-/// remove the node itself (`del(.)`, `del(select(..))`). So is a
+/// `NAV | WRITE... | REST`, where `REST` reads `parent` (#9102). yq writes in place, so `parent` of
+/// any written node shows every write; here the node's ancestors are the ones from before the
+/// write. So the writes go into the whole document first, `(NAV) |= (WRITE | ...)`, and
+/// `NAV | REST` reads what they leave.
+struct WriteThenParent<'e> {
+    /// Fields, indexes and `.[]`, which select the same positions after the write, and `select`,
+    /// which may not: it is resolved to the positions it picks before the write (#9110).
+    nav: Vec<&'e Expr>,
+    writes: Vec<&'e Expr>,
+    rest: Vec<&'e Expr>,
+}
+
+impl WriteThenParent<'_> {
+    /// The navigation to the written nodes, or `None` to leave the filter as it is: a `select`
+    /// picked nothing, or a node at a key that no navigation spells.
+    fn target<W: AsRef<[u64]> + Clone>(
+        &self,
+        cursor: YamlCursor<'_, W>,
+        sink: &mut ErrorSink,
+    ) -> Result<Option<Expr>> {
+        if !self.nav.iter().any(|stage| is_select_stage(stage)) {
+            return Ok(Some(pipe_of(&self.nav)));
+        }
+        let path = Expr::Builtin(Builtin::PathNoArg);
+        let listed: Vec<&Expr> = self.nav.iter().copied().chain([&path]).collect();
+        let paths = eval_write_on_state(&None, cursor, &pipe_of(&listed), sink)?;
+        let Some(mut targets) = paths
+            .iter()
+            .map(|(path, _)| path_as_navigation(path))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        Ok(match targets.len() {
+            0 => None,
+            1 => targets.pop(),
+            _ => Some(Expr::Comma(targets)),
+        })
+    }
+
+    /// The write over the whole document, and the reads to run over what it leaves.
+    fn around(&self, target: Expr) -> (Expr, Expr) {
+        let tail: Vec<&Expr> = core::iter::once(&target)
+            .chain(self.rest.iter().copied())
+            .collect();
+        let tail = pipe_of(&tail);
+        let write = Expr::Update {
+            path: Box::new(target),
+            filter: Box::new(pipe_of(&self.writes)),
+        };
+        (write, tail)
+    }
+}
+
+/// The navigation that `path`, a `path` result, spells: `.a[0]` for `["a", 0]`.
+fn path_as_navigation(path: &OwnedValue) -> Option<Expr> {
+    let OwnedValue::Array(components) = path else {
+        return None;
+    };
+    let steps = components
+        .iter()
+        .map(|component| match component {
+            OwnedValue::String(key) => Some(Expr::Field(key.to_string())),
+            other => Some(Expr::Index {
+                idx: other.as_i64()?,
+                key: None,
+            }),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let steps: Vec<&Expr> = steps.iter().collect();
+    (!steps.is_empty()).then(|| pipe_of(&steps))
+}
+
+fn is_select_stage(stage: &Expr) -> bool {
+    matches!(strip_parens(stage), Expr::Builtin(Builtin::Select(_)))
+}
+
+/// `expr` as a [`WriteThenParent`]. A write that asks its node where it stands (`.x = key`) is left
+/// alone, as is a `del` that could remove the node itself (`del(.)`, `del(select(..))`). So is a
 /// filter that reads where in the source a node is (`line`, `filename`): the written document is
 /// read back from its own text, where those differ.
-fn split_write_then_parent(expr: &Expr) -> Option<(Expr, Expr)> {
+fn split_write_then_parent(expr: &Expr) -> Option<WriteThenParent<'_>> {
     let reads_source_position = jq::walk::contains_builtin(expr, |b| {
         matches!(
             b,
@@ -19720,7 +19791,10 @@ fn split_write_then_parent(expr: &Expr) -> Option<(Expr, Expr)> {
         };
         written && !reads_node_context(stage)
     };
-    let nav = stages.iter().take_while(|stage| navigates(stage)).count();
+    let nav = stages
+        .iter()
+        .take_while(|stage| navigates(stage) || is_select_stage(stage))
+        .count();
     let end = nav
         + stages[nav..]
             .iter()
@@ -19731,19 +19805,14 @@ fn split_write_then_parent(expr: &Expr) -> Option<(Expr, Expr)> {
             matches!(b, Builtin::Parent | Builtin::ParentN(_))
         })
     });
-    if nav == 0 || end == nav || !reads_parent {
+    if !stages[..nav].iter().any(|stage| navigates(stage)) || end == nav || !reads_parent {
         return None;
     }
-    let write = Expr::Update {
-        path: Box::new(pipe_of(&stages[..nav])),
-        filter: Box::new(pipe_of(&stages[nav..end])),
-    };
-    let tail: Vec<&Expr> = stages[..nav]
-        .iter()
-        .chain(&stages[end..])
-        .copied()
-        .collect();
-    Some((write, pipe_of(&tail)))
+    Some(WriteThenParent {
+        nav: stages[..nav].to_vec(),
+        writes: stages[nav..end].to_vec(),
+        rest: stages[end..].to_vec(),
+    })
 }
 
 /// The top-level pipe stages of `expr`, looking through parenthesised pipes only.
@@ -23584,21 +23653,28 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         }
     }
     // #9102: `parent` after a write behind a navigation reads the document with every write in it.
-    if let Some((write, tail)) = (!cursor.index().has_aliases())
+    if let Some(split) = (!cursor.index().has_aliases())
         .then(|| split_write_then_parent(expr))
         .flatten()
     {
-        let flags = AliasEvalFlags {
-            need_comments,
-            strip_style,
-            sort_keys,
-        };
         let reports_start = sink.report_count();
-        let docs = eval_write_on_state(&None, cursor, &write, sink)?;
+        let target = split.target(cursor, sink)?;
         if sink.report_count() != reports_start || sink.halted().is_some() {
             return Ok(Vec::new());
         }
-        return eval_tail_over_docs(docs, &tail, sink, flags, reports_start);
+        if let Some(target) = target {
+            let (write, tail) = split.around(target);
+            let flags = AliasEvalFlags {
+                need_comments,
+                strip_style,
+                sort_keys,
+            };
+            let docs = eval_write_on_state(&None, cursor, &write, sink)?;
+            if sink.report_count() != reports_start || sink.halted().is_some() {
+                return Ok(Vec::new());
+            }
+            return eval_tail_over_docs(docs, &tail, sink, flags, reports_start);
+        }
     }
     // Also for output with no comments on a document with aliases or default-mode `<<` keys: the
     // write runs on its own, so it goes through the aliases / default `explode` expansion and the
