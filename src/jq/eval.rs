@@ -21678,18 +21678,23 @@ fn eval_each_yq_ordered_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// interpolation lost the stage (`.q = (.yy // (.zz | 5))` wrote `null` where yq writes `5`).
 /// Allocation-free, and the scope is read only for a pipe with a stage that may re-emit.
 ///
+/// An update's filter (#9116) answers the rule too, outside the read-only context: `|=` keeps yq's
+/// auto-create, but a lookup on a scalar yields nothing there as anywhere
+/// (`.a.x |= (.yy // (.zz | 5))` writes `5` over `x: 1`, where this left `1`).
+///
 /// Not without `std`, where neither that scope nor a nested pipe's decline can be kept.
 fn yq_read_only_pipe_may_reemit<S: EvalSemantics>(exprs: &[Expr]) -> bool {
     S::TAG == EvalTag::Yq
         && cfg!(feature = "std")
         && exprs.len() > 1
         && exprs.iter().any(yq_stage_can_reemit)
-        && yq_read_only_context::active()
-        && yq_rhs_reemit::active()
+        && yq_rhs_reemit::active(yq_read_only_context::active)
 }
 
 /// Where [`yq_read_only_pipe_may_reemit`] may answer (#9089): the right side of `=` and of the
-/// compound assignments, as [`collect_rhs_outputs`] evaluates it, scoped by [`enable_for`].
+/// compound assignments, as [`collect_rhs_outputs`] evaluates it, scoped by [`enable_for`], while
+/// it reads in yq's read-only context; and an update's filter ([`update_root_with_filter_step`],
+/// [`enable_for_update`], #9116) in any context.
 ///
 /// Not a right side that holds a loop (`recurse(f)`, `recurse(f; cond)`, `repeat`, `while`,
 /// `until`) or a user `def` or call, all `--jq-extensions` in yq: a body that re-emits after its own
@@ -21701,14 +21706,22 @@ fn yq_read_only_pipe_may_reemit<S: EvalSemantics>(exprs: &[Expr]) -> bool {
 /// (`with(.a; . = (.yy // (select(false) | key)))` leaves `a` alone in yq).
 ///
 /// [`enable_for`]: yq_rhs_reemit::enable_for
+/// [`enable_for_update`]: yq_rhs_reemit::enable_for_update
 /// [`disable`]: yq_rhs_reemit::disable
 mod yq_rhs_reemit {
     use super::{Builtin, EvalSemantics, Expr};
 
+    /// The scope is off.
+    const OFF: u8 = 0;
+    /// A right side enabled the scope, while it reads in yq's read-only context.
+    const READ_ONLY: u8 = 1;
+    /// An update's filter enabled the scope, in any context.
+    const ANY: u8 = 2;
+
     #[cfg(feature = "std")]
     std::thread_local! {
-        /// Whether the right side being evaluated enabled the scope.
-        static ENABLED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        /// Which of [`OFF`], [`READ_ONLY`] or [`ANY`] the innermost right side or filter set.
+        static ENABLED: core::cell::Cell<u8> = const { core::cell::Cell::new(OFF) };
         /// How many positioned filters are running: any one disables the scope, also for a right
         /// side evaluated inside it.
         static POSITIONED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
@@ -21718,16 +21731,29 @@ mod yq_rhs_reemit {
     #[must_use]
     pub(super) struct Guard {
         #[cfg(feature = "std")]
-        was: bool,
+        was: u8,
     }
 
     /// Enables the scope for the right side `rhs` in yq mode, unless it may loop.
     pub(super) fn enable_for<S: EvalSemantics>(rhs: &Expr) -> Guard {
-        let on = S::TAG == super::EvalTag::Yq && !may_loop(rhs);
-        let _ = on;
+        enable::<S>(rhs, READ_ONLY)
+    }
+
+    /// Enables the scope for the update filter `filter` in yq mode, unless it may loop (#9116).
+    pub(super) fn enable_for_update<S: EvalSemantics>(filter: &Expr) -> Guard {
+        enable::<S>(filter, ANY)
+    }
+
+    fn enable<S: EvalSemantics>(expr: &Expr, mode: u8) -> Guard {
+        let mode = if S::TAG == super::EvalTag::Yq && !may_loop(expr) {
+            mode
+        } else {
+            OFF
+        };
+        let _ = mode;
         Guard {
             #[cfg(feature = "std")]
-            was: ENABLED.with(|enabled| enabled.replace(on)),
+            was: ENABLED.with(|enabled| enabled.replace(mode)),
         }
     }
 
@@ -21756,14 +21782,20 @@ mod yq_rhs_reemit {
         }
     }
 
-    /// Whether the scope is enabled; never without `std`.
-    pub(super) fn active() -> bool {
+    /// Whether the scope is enabled, asking `read_only` whether yq's read-only context is open
+    /// only for a right side's scope; never without `std`.
+    pub(super) fn active(read_only: impl FnOnce() -> bool) -> bool {
         #[cfg(feature = "std")]
         {
-            ENABLED.with(core::cell::Cell::get) && POSITIONED.with(|count| count.get() == 0)
+            POSITIONED.with(|count| count.get() == 0)
+                && match ENABLED.with(core::cell::Cell::get) {
+                    READ_ONLY => read_only(),
+                    mode => mode == ANY,
+                }
         }
         #[cfg(not(feature = "std"))]
         {
+            let _ = read_only;
             false
         }
     }
@@ -68557,6 +68589,8 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     // #9089: a positioned filter's `key` reads are literals here, which would re-emit after an
     // empty stage where the read as written yields nothing; its pipes keep main's reading.
     let _positioned_scope = positioned.as_ref().map(|_| yq_rhs_reemit::disable());
+    // #9116: a pipe nested in the filter answers yq's empty-stage rule, as a right side's does.
+    let _nested_reemit = yq_rhs_reemit::enable_for_update::<S>(filter_expr);
     let as_written = positioned.is_some().then_some(filter_expr);
     // #8059: the program's tail write inside the filter decides its empty-stage re-emit as written
     // too.
