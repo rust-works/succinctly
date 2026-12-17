@@ -64,13 +64,16 @@ fn flow_sequence_plain_scalar_question_blank_is_refused_7174() -> Result<()> {
         "{k: [a? b]}\n",
         "k: [where? what?]\n",
         "[a? b]: 1\n",
-        "a: 1\n---\n[where? what?]\n",
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(".", input, JSON)?;
         assert_ne!(code, 0, "{input:?} must fail");
         assert_eq!(out, "", "{input:?} must print nothing");
         assert!(err.contains(SEQ_ERR), "{input:?}: {err}");
     }
+    // In a later document, the earlier one is printed first (#8907).
+    let (out, err, code) = run_yq_stdin_with_stderr(".", "a: 1\n---\n[where? what?]\n", JSON)?;
+    assert_ne!(code, 0, "{err}");
+    assert_eq!(out, "{\"a\":1}\n", "{err}");
     Ok(())
 }
 

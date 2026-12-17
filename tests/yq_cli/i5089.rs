@@ -24,10 +24,12 @@ const AFTERS: &[&str] = &[
 #[test]
 fn test_content_after_a_document_end_marker_without_a_start_is_rejected_5089() -> Result<()> {
     for first in FIRSTS {
+        // yq has printed the first document when it fails (#8907).
+        let (alone, _) = run_yq_stdin(".", &format!("{first}\n"), &[])?;
         for after in AFTERS {
             let doc = format!("{first}\n...\n{after}\n");
             let (stdout, stderr, code) = run_yq_stdin_with_stderr(".", &doc, &[])?;
-            assert_eq!((stdout.as_str(), code), ("", 1), "{doc:?}");
+            assert_eq!((stdout.as_str(), code), (alone.as_str(), 1), "{doc:?}");
             assert!(
                 stderr.contains("did not find expected <document start>"),
                 "{doc:?}: {stderr}"
@@ -46,7 +48,7 @@ const REJECTED_OTHER: &[&str] = &["a\n... b\n", "a\r\n...\r\nb\r\n", "a\n...\n%Y
 fn test_other_spellings_of_content_after_an_end_marker_are_rejected_5089() -> Result<()> {
     for doc in REJECTED_OTHER {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(".", doc, &[])?;
-        assert_eq!((stdout.as_str(), code), ("", 1), "{doc:?}");
+        assert_eq!((stdout.as_str(), code), ("a\n", 1), "{doc:?}");
         assert!(
             stderr.contains("did not find expected <document start>"),
             "{doc:?}: {stderr}"

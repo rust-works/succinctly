@@ -3161,6 +3161,13 @@ Under `--inplace`, `stop` also evaluates no file after the first one that failed
 The exit code stays 1 in every mode, as yq's does for an error and for `-e`'s falsy result alike, so a script cannot tell them apart.
 `--eval-all` and `--slurp` evaluate everything together, so they have no later document to stop before.
 
+A later document that does not parse ends the run the same way since [#8907](https://github.com/rust-works/succinctly/issues/8907): the documents before it are evaluated and printed, then the parse error is reported, and no later file is read.
+`--inplace`, `--eval-all` and `--slurp` print and write nothing, as yq's `-i` and `ea` do.
+yq's YAML library reads two tokens past a `---` or `...` before it finishes the document above, so where its scanner fails on one of them that document is never printed (`a: 1` / `---` / `"x` prints nothing, `a: 1` / `---` / `- "x` prints `a: 1`), and succinctly follows.
+Its place in the input is told from the error, so a few inputs still differ: content straight after `...` with no `---` whose first token does not scan prints one document more than yq, and so can an input succinctly refuses with another error than yq's, or does not refuse ([#9115](https://github.com/rust-works/succinctly/issues/9115)).
+Where the text that fails follows a document's root with no marker between (`"x" y`, `{a: 1}}`), yq prints that root and succinctly does not.
+A control character or a byte that is not UTF-8 prints nothing, where yq, which reads in chunks, prints the documents of the chunks before the bad one.
+
 The `error` operator itself still differs: yq raises it for a document that `select` already dropped (`printf 'a: 1\n' | yq 'select(false) | error("x")'` is `Error: x`), where succinctly does not evaluate it.
 That is the gap of a pipe whose left side is empty, recorded under #5261 in the `as`-binding notes below, not a property of the run.
 

@@ -2586,16 +2586,22 @@ fn join_json_values(bytes: &[u8], pieces: &[(usize, usize)]) -> Vec<u8> {
 }
 
 thread_local! {
-    /// The error that ended a `-p json` stream after at least one good value (#2839): real yq
-    /// prints the values it decoded before the bad one and then fails, so the good prefix is
-    /// evaluated normally and [`run_yq`] reports this once it is done.
-    static JSON_STREAM_TAIL_ERROR: std::cell::RefCell<Option<String>> =
+    /// The error that ended an input after at least one good document: a bad value in a `-p json`
+    /// stream (#2839), or a later YAML document that does not parse (#8907). Real yq prints what
+    /// it decoded before the bad one and then fails, so the good prefix is evaluated normally and
+    /// [`run_yq`] reports this once it is done.
+    static STREAM_TAIL_ERROR: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Whether an earlier file's stream ended in a bad value, which stops yq from reading any further.
-fn json_stream_tail_error_pending() -> bool {
-    JSON_STREAM_TAIL_ERROR.with(|e| e.borrow().is_some())
+/// Forgets a pending bad input: the run ended before reading that far.
+fn drop_stream_tail_error() {
+    STREAM_TAIL_ERROR.with(|e| *e.borrow_mut() = None);
+}
+
+/// Whether an earlier file ended in a bad value or document, which stops yq from reading further.
+fn stream_tail_error_pending() -> bool {
+    STREAM_TAIL_ERROR.with(|e| e.borrow().is_some())
 }
 
 /// A `-p json` input whose stream is good up to a bad value: the index over the good prefix, the
@@ -2651,19 +2657,286 @@ fn salvage_json_value_prefix(
     Some((index, prefix, message))
 }
 
+/// `bytes` from its first byte that is not ASCII whitespace.
+fn without_leading_space(bytes: &[u8]) -> &[u8] {
+    let space = bytes.iter().take_while(|b| b.is_ascii_whitespace()).count();
+    &bytes[space..]
+}
+
+/// Splits a line that starts with a `---` or `...` marker from the text after the marker.
+fn split_marker_line(line: &[u8]) -> (bool, &[u8]) {
+    match line.get(..3) {
+        Some(b"---" | b"...") if line.get(3).map_or(true, u8::is_ascii_whitespace) => {
+            (true, &line[3..])
+        }
+        _ => (false, line),
+    }
+}
+
+/// The lengths a YAML input can be cut to between documents: the start of each `---` or `...` line
+/// that has some document's text before it. A `---` straight after a `...` is the same boundary.
+fn document_cuts(bytes: &[u8]) -> Vec<usize> {
+    let mut cuts = Vec::new();
+    let mut has_content = false;
+    let mut after_document_end = false;
+    let mut start = 0;
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let (marker, rest) = split_marker_line(line);
+        if marker && has_content && !(after_document_end && line.starts_with(b"---")) {
+            cuts.push(start);
+        }
+        let text = without_leading_space(rest);
+        let blank =
+            text.is_empty() || text.starts_with(b"#") || (!marker && line.starts_with(b"%"));
+        if marker {
+            after_document_end = line.starts_with(b"...");
+        } else if !blank {
+            after_document_end = false;
+        }
+        has_content |= !blank;
+        start += line.len();
+    }
+    cuts
+}
+
+/// How far yq's scanner reads `bytes` before failing on `error`, when it is the scanner that
+/// fails: an error its parser or composer raises, on tokens already scanned, has no such place.
+fn scanner_error_offset(bytes: &[u8], error: &succinctly::yaml::YamlError) -> Option<usize> {
+    use succinctly::yaml::YamlError;
+    match *error {
+        YamlError::TabIndentation { offset, .. }
+        | YamlError::CollectionOnMarkerLine { offset, .. }
+        | YamlError::InvalidAnchorName { offset, .. }
+        | YamlError::KeyWithoutValue { offset, .. } => Some(offset),
+        // An undeclared handle is a whole token: the parser refuses it.
+        YamlError::InvalidTag { offset, reason } => {
+            (!reason.contains("undefined tag handle")).then_some(offset)
+        }
+        YamlError::UnclosedQuote { start_offset, .. } => Some(start_offset),
+        // A second value on a key's line is a token yq scans before it fails.
+        YamlError::UnexpectedCharacter {
+            offset,
+            char,
+            context: "mapping values are not allowed in this context",
+        } if !matches!(char, ':' | '@' | '`') => {
+            let rest = bytes.get(offset..)?;
+            let line = rest.iter().position(|&b| b == b'\n');
+            Some(offset + line.map_or(rest.len(), |end| end + 1))
+        }
+        YamlError::UnexpectedCharacter {
+            offset, context, ..
+        } => {
+            let from_the_parser = [
+                "node content",
+                "<document start>",
+                "expected key",
+                "expected value",
+                "'-' indicator",
+                "expected ','",
+                "expected ':'",
+                "closing delimiter",
+            ]
+            .iter()
+            .any(|text| context.contains(text));
+            (!from_the_parser).then_some(offset)
+        }
+        _ => None,
+    }
+}
+
+/// Whether two tokens scan in `text`, which runs from just after a document marker to where the
+/// scanner fails. yq's YAML library reads two tokens past the marker before it ends the document
+/// above it (#8907), so with fewer that document is never printed. `text` scans, so this only
+/// has to find where its tokens end.
+fn two_tokens_scan(text: &[u8]) -> bool {
+    let blank = |i: usize| text.get(i).map_or(true, u8::is_ascii_whitespace);
+    let line_end = |i: usize| {
+        text[i..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|n| i + n + 1)
+    };
+    let marker_at = |i: usize| {
+        (i == 0 || text[i - 1] == b'\n')
+            && (text[i..].starts_with(b"---") || text[i..].starts_with(b"..."))
+            && blank(i + 3)
+    };
+    let (mut tokens, mut flow, mut i) = (0, 0usize, 0);
+    while i < text.len() && tokens < 2 {
+        match text[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'#' => i = line_end(i).unwrap_or(text.len()),
+            _ if marker_at(i) => {
+                tokens += 1;
+                i += 3;
+            }
+            b'[' | b'{' => {
+                tokens += 1;
+                flow += 1;
+                i += 1;
+            }
+            b']' | b'}' | b',' => {
+                tokens += 1;
+                flow = flow.saturating_sub(usize::from(text[i] != b','));
+                i += 1;
+            }
+            // A block entry or a key also opens a block collection, and a `:` has a key.
+            b'-' | b'?' | b':' if blank(i + 1) => {
+                tokens += 2;
+                i += 1;
+            }
+            b'&' | b'*' | b'!' => {
+                i += text[i..]
+                    .iter()
+                    .position(|&b| b.is_ascii_whitespace() || (flow > 0 && b"[]{},".contains(&b)))
+                    .unwrap_or(text.len() - i);
+                tokens += usize::from(i < text.len());
+            }
+            quote @ (b'"' | b'\'') => {
+                let mut end = i + 1;
+                while end < text.len() {
+                    if quote == b'"' && text[end] == b'\\' {
+                        end += 2;
+                    } else if text[end] != quote {
+                        end += 1;
+                    } else if quote == b'\'' && text.get(end + 1) == Some(&quote) {
+                        end += 2;
+                    } else {
+                        break;
+                    }
+                }
+                if end >= text.len() {
+                    break;
+                }
+                tokens += 1;
+                i = end + 1;
+            }
+            b'|' | b'>' if flow == 0 => {
+                let Some(mut end) = line_end(i) else { break };
+                while matches!(text.get(end), Some(b' ' | b'\n' | b'\r')) {
+                    end = line_end(end).unwrap_or(text.len());
+                }
+                tokens += 1;
+                i = end;
+            }
+            b'%' => {
+                let Some(end) = line_end(i) else { break };
+                tokens += 1;
+                i = end;
+            }
+            // A plain scalar, which goes on over the lines that follow it.
+            _ => {
+                i += 1;
+                while i < text.len() {
+                    let ends = match text[i] {
+                        b':' => blank(i + 1),
+                        b'#' => text[i - 1].is_ascii_whitespace(),
+                        b'[' | b']' | b'{' | b'}' | b',' => flow > 0,
+                        _ => marker_at(i),
+                    };
+                    if ends {
+                        break;
+                    }
+                    i += 1;
+                }
+                tokens += 1;
+            }
+        }
+    }
+    tokens >= 2
+}
+
+/// How much of a YAML input whose parse failed with `error` yq still evaluates (#8907): the
+/// documents before the failing one, or `None` when it prints nothing.
+fn documents_before_error(
+    bytes: &[u8],
+    error: &succinctly::yaml::YamlError,
+    parses: impl Fn(&[u8]) -> bool,
+) -> Option<usize> {
+    use succinctly::yaml::YamlError;
+    // yq's reader refuses these ahead of its parser.
+    if matches!(
+        error,
+        YamlError::ControlCharacter { .. } | YamlError::InvalidUtf8 { .. }
+    ) {
+        return None;
+    }
+    let mut cuts = document_cuts(bytes);
+    if let YamlError::UnexpectedCharacter {
+        offset, context, ..
+    } = *error
+    {
+        // A marker the error is at, or that comes after it, finishes no document.
+        cuts.retain(|&cut| cut < offset);
+        // Past a `...`, yq reads an indented `---` as a scalar, and fails on a `:` the line
+        // after it brings into that scalar.
+        let mut lines = bytes
+            .get(offset..)
+            .unwrap_or_default()
+            .split(|&b| b == b'\n');
+        if context.contains("<document start>")
+            && lines.next().is_some_and(|line| {
+                line.starts_with(b" ") && without_leading_space(line).starts_with(b"---")
+            })
+            && lines.next().is_some_and(|line| line.contains(&b':'))
+        {
+            return None;
+        }
+    }
+    // A prefix parses only if every document in it does, so this is a binary search.
+    let mut last = cuts
+        .partition_point(|&cut| parses(&bytes[..cut]))
+        .checked_sub(1)?;
+    if let Some(offset) = scanner_error_offset(bytes, error) {
+        while !two_tokens_scan(bytes.get(cuts[last] + 3..offset).unwrap_or_default()) {
+            last = last.checked_sub(1)?;
+        }
+    }
+    Some(cuts[last])
+}
+
+/// [`build_yq_source_with_controls`] for a run that prints each document as it reads it: when a
+/// later document does not parse, the index is over the documents before it, whose length is
+/// returned with it, and the error waits in [`STREAM_TAIL_ERROR`] to be reported after them
+/// (#8907), as yq does. `file` names the input in that report.
+fn build_yq_documents(
+    bytes: &[u8],
+    had_bom: bool,
+    controls_no_head: bool,
+    file: Option<&str>,
+) -> Result<(YamlIndex<Vec<u64>>, usize), succinctly::yaml::YamlError> {
+    let build = |bytes: &[u8]| build_yq_source_with_controls(bytes, had_bom, controls_no_head);
+    let error = match build(bytes) {
+        Ok(index) => return Ok((index, bytes.len())),
+        Err(error) => error,
+    };
+    // A transcoded input is one document.
+    if transcoded_input().is_some() {
+        return Err(error);
+    }
+    let Some(len) = documents_before_error(bytes, &error, |prefix| build(prefix).is_ok()) else {
+        return Err(error);
+    };
+    let index = build(&bytes[..len])?;
+    let place = file.map_or_else(String::new, |file| format!(" in {file}"));
+    STREAM_TAIL_ERROR.with(|e| *e.borrow_mut() = Some(format!("YAML parse error{place}: {error}")));
+    Ok((index, len))
+}
+
 /// [`YamlIndex::build_json_sourced`], reading several top-level values as several documents
 /// (#2839). When the input was rewritten, the second element is the stream the index addresses;
 /// the caller must evaluate against it instead of `bytes`.
 ///
 /// A stream that turns bad after a good value is cut there, and the error is left for
 /// [`run_yq`] to report after the good values have been evaluated -- see
-/// [`JSON_STREAM_TAIL_ERROR`].
+/// [`STREAM_TAIL_ERROR`].
 fn build_json_sourced_streaming(
     bytes: &[u8],
 ) -> Result<(YamlIndex, Option<Vec<u8>>), succinctly::yaml::YamlError> {
     let salvage = |split: &JsonValueSplit, plain_error: Option<&str>| {
         salvage_json_value_prefix(bytes, split, plain_error).map(|(index, prefix, message)| {
-            JSON_STREAM_TAIL_ERROR.with(|e| *e.borrow_mut() = Some(message));
+            STREAM_TAIL_ERROR
+                .with(|e| *e.borrow_mut() = Some(format!("YAML parse error: {message}")));
             (index, Some(prefix))
         })
     };
@@ -3725,6 +3998,10 @@ struct DirectEvalOptions {
     after_bom: bool,
     /// Check disallowed control characters from byte 0 even when `after_bom` is `false` (#8804).
     controls_no_head: bool,
+    /// Evaluate the documents before one that does not parse, leaving the error in
+    /// [`STREAM_TAIL_ERROR`] (#8907). Off for `--inplace` and `--eval-all`, which yq writes
+    /// nothing for.
+    print_to_bad_document: bool,
 }
 
 /// Evaluate YAML *or JSON* input directly using the generic evaluator with
@@ -3763,6 +4040,7 @@ fn evaluate_yaml_direct_filtered(
         stop_at_error,
         after_bom,
         controls_no_head,
+        print_to_bad_document,
     } = opts;
     // #2279: build_json_sourced parses with JSON's flow-sequence delimiter
     // rules *and* marks the index; the two cannot be applied separately,
@@ -3770,10 +4048,16 @@ fn evaluate_yaml_direct_filtered(
     // #2839: several top-level values are several documents; the index then addresses the
     // rewritten stream, which is only built once the single-value parse has failed.
     let mut streamed: Option<Vec<u8>> = None;
+    let mut len = source.len();
     let mut index = if mark_json_sourced {
         let (index, stream) = build_json_sourced_streaming(source)
             .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?;
         streamed = stream;
+        index
+    } else if print_to_bad_document {
+        let (index, good) = build_yq_documents(source, after_bom, controls_no_head, None)
+            .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?;
+        len = good;
         index
     } else {
         build_yq_source_with_controls(source, after_bom, controls_no_head)
@@ -3781,7 +4065,7 @@ fn evaluate_yaml_direct_filtered(
     };
     index.render_merges_through_aliases_only(); // #4987, see the stdin site
     note_synthesized_empty(&mut index); // #5008
-    let bytes: &[u8] = streamed.as_deref().unwrap_or(source);
+    let bytes: &[u8] = streamed.as_deref().unwrap_or(&source[..len]);
     let root = index.root(bytes);
 
     // YAML documents are wrapped in a sequence at the root
@@ -4233,6 +4517,7 @@ fn stream_yaml_sort_keys_alias_fallback<W: Write>(
             stop_at_error: true,
             after_bom,
             controls_no_head: false,
+            print_to_bad_document: false,
         },
     );
     let (doc_results, num_docs) = eval_result?; // patchcov: coverage tolerate-line reason="unreachable: bytes already parsed successfully by every caller (#1350)"
@@ -29127,19 +29412,15 @@ pub fn run_yq(args: YqCommand) -> Result<i32> {
     // mask included (#7732, #7857).
     super::sigpipe::restore_default_on_this_thread();
     super::jq_runner::silence_depth_guard_panic_line();
-    JSON_STREAM_TAIL_ERROR.with(|e| *e.borrow_mut() = None);
-    // `-e` exits 1 for "no match" too, which says nothing about the stream's bad value.
-    let exit_status = args.exit_status;
+    STREAM_TAIL_ERROR.with(|e| *e.borrow_mut() = None);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         jq::with_value_depth_on_stack_floor(|| run_yq_inner(args))
     }));
     match outcome {
-        // #2839: the good values of a `-p json` stream are out; now the bad one.
-        Ok(Ok(code))
-            if code == exit_codes::SUCCESS || (exit_status && code == exit_codes::YQ_FAILURE) =>
-        {
-            if let Some(message) = JSON_STREAM_TAIL_ERROR.with(|e| e.borrow_mut().take()) {
-                eprintln!("Error: YAML parse error: {message}");
+        // #2839, #8907: what was good before the bad value or document is out; now the error.
+        Ok(Ok(code)) if code == exit_codes::SUCCESS || code == exit_codes::YQ_FAILURE => {
+            if let Some(message) = STREAM_TAIL_ERROR.with(|e| e.borrow_mut().take()) {
+                eprintln!("Error: {message}");
                 return Ok(exit_codes::YQ_FAILURE);
             }
             Ok(code)
@@ -30917,8 +31198,10 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 }
                 index
             } else {
-                build_yq_source(&yaml_bytes, had_bom)
-                    .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?
+                let (index, len) = build_yq_documents(&yaml_bytes, had_bom, false, None)
+                    .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?;
+                yaml_bytes.truncate(len);
+                index
             };
             // #4987: yq's rendering of a mapping expands only an alias `<<` source.
             index.render_merges_through_aliases_only();
@@ -31075,7 +31358,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             let run_input_format = resolve_run_input_format(args.input_format, &input_files);
             'm2_files: for (file_index, file_path) in input_files.iter().enumerate() {
                 // #2839: yq stops reading at a stream's bad value, so later files are never read.
-                if json_stream_tail_error_pending() {
+                if stream_tail_error_pending() {
                     break;
                 }
                 // #2427: `file_index` is a per-file constant on this path -- each
@@ -31145,10 +31428,12 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         index
                     })
                 } else {
-                    build_yq_source_with_controls(
-                        &yaml_bytes,
-                        had_bom,
-                        !glue_leading_marker_for(args.eval_all, file_index),
+                    let controls_no_head = !glue_leading_marker_for(args.eval_all, file_index);
+                    build_yq_documents(&yaml_bytes, had_bom, controls_no_head, Some(file_path)).map(
+                        |(index, len)| {
+                            yaml_bytes.truncate(len);
+                            index
+                        },
                     )
                 };
                 let mut index = match built {
@@ -31621,7 +31906,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             'files: for (bytes, format, _, after_bom, file_index) in &input_sources {
                 enter_gathered_front_matter(*file_index);
                 // #2839: see the `'m2_files` loop.
-                if json_stream_tail_error_pending() {
+                if stream_tail_error_pending() {
                     break;
                 }
                 // #2427: `file_index` is a per-file constant on this path -- each
@@ -31668,6 +31953,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         stop_at_error: true,
                         after_bom: *after_bom,
                         controls_no_head: !glue_leading_marker_for(args.eval_all, *file_index),
+                        print_to_bad_document: !args.eval_all,
                     },
                 )?;
                 global_doc_index += num_docs;
@@ -32444,6 +32730,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                             stop_at_error: false,
                             after_bom: had_bom,
                             controls_no_head: !glue_leading_marker_for(args.eval_all, file_index),
+                            print_to_bad_document: false,
                         },
                     )?;
                     global_doc_index += num_docs;
@@ -32537,6 +32824,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                     args.eval_all,
                                     file_index,
                                 ),
+                                print_to_bad_document: false,
                             },
                         )?;
                         if re_sink.hit() {
@@ -32682,6 +32970,10 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         let mut global_doc_index: usize = 0;
         'collect: for (bytes, format, _, after_bom, file_index) in &input_sources {
             enter_gathered_front_matter(*file_index);
+            // #2839: see the `'m2_files` loop.
+            if stream_tail_error_pending() {
+                break;
+            }
             // #2427: `file_index` is a per-file constant on this path -- each
             // file is evaluated independently, so there is no combined
             // array whose top-level index could stand in for it. Real yq
@@ -32718,6 +33010,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     stop_at_error: true,
                     after_bom: *after_bom,
                     controls_no_head: !glue_leading_marker_for(args.eval_all, *file_index),
+                    print_to_bad_document: !args.eval_all,
                 },
             )?;
             global_doc_index += num_docs;
@@ -32934,6 +33227,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // stops evaluating further input as soon as it's requested, but still
     // finishes writing whatever output it already had buffered/collected.
     if let Some(code) = sink.halted() {
+        drop_stream_tail_error();
         return Ok(code);
     }
 
@@ -32956,13 +33250,18 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
 /// to 1, but the diagnostic already went to stderr, so reporting "no matches found" on top of it
 /// would be misleading.
 fn run_exit_code(sink: &ErrorSink, exit_status: bool, any_truthy: bool) -> i32 {
+    // yq stops at an error the program raises, so it never reads as far as the bad input (#8907).
+    if sink.ends_run_since(0) {
+        drop_stream_tail_error();
+    }
     if sink.hit() {
         return DiagStyle::Yq.error_exit_code();
     }
 
     // yq compat: empty output and all-falsy output are the same failure,
     // reported on stderr with a fixed message and exit 1.
-    if found_no_match(exit_status, any_truthy) {
+    // A pending bad input is the run's one complaint, and [`run_yq`] makes it.
+    if !stream_tail_error_pending() && found_no_match(exit_status, any_truthy) {
         eprintln!("Error: no matches found");
         return exit_codes::FALSE_OR_NULL;
     }
@@ -33269,6 +33568,48 @@ fn write_in_place(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::super::m2_gate::can_use_m2_streaming;
     use super::*;
+
+    /// Where an input is cut, and whether two tokens scan in the text after a marker (#8907).
+    #[test]
+    fn document_cuts_and_the_two_token_lookahead_8907() {
+        assert_eq!(document_cuts(b"a\n---\nb\n"), [2]);
+        assert_eq!(document_cuts(b"a\n...\n# c\n--- b\n"), [2]);
+        assert_eq!(document_cuts(b"---\na\n---\n---\n"), [6, 10]);
+        assert_eq!(document_cuts(b"--- a\n---x\n--- b\n"), [11]);
+        assert_eq!(document_cuts(b"%YAML 1.2\n# c\n---\nb\n"), [] as [usize; 0]);
+        for text in [
+            "'a' 'b' ",
+            "&a !t ",
+            "[&a,",
+            "}]",
+            "- ",
+            "? ",
+            "k: ",
+            "|\n  t\n- ",
+            "%YAML 1.2\n---\n",
+            "---\n&q ",
+            "[a, ",
+        ] {
+            assert!(two_tokens_scan(format!("\n{text}").as_bytes()), "{text:?}");
+        }
+        for text in [
+            "",
+            "# c\n\n",
+            "\"x\\\"y\" ",
+            "\"x\\",
+            "'it''s' ",
+            "&a ",
+            "&a",
+            "[",
+            "|\n  t\n",
+            ">",
+            "%TAG",
+            "foo\nbar",
+            "a # c\n",
+        ] {
+            assert!(!two_tokens_scan(format!("\n{text}").as_bytes()), "{text:?}");
+        }
+    }
 
     /// #7028: yq's test for "the name already has an extension" is `\.[a-zA-Z0-9]+$`, not
     /// `Path::extension`; the rows are the shapes that tell the two apart, captured from yq v4.53.3.
@@ -34738,6 +35079,7 @@ mod tests {
                 stop_at_error: false,
                 after_bom: false,
                 controls_no_head: false,
+                print_to_bad_document: false,
             },
         )
         .unwrap();
@@ -34761,6 +35103,7 @@ mod tests {
                 stop_at_error: false,
                 after_bom: false,
                 controls_no_head: false,
+                print_to_bad_document: false,
             },
         )
         .unwrap();
@@ -37421,6 +37764,7 @@ mod tests {
                     stop_at_error: false,
                     after_bom: false,
                     controls_no_head: false,
+                    print_to_bad_document: false,
                 },
             )
             .unwrap();
@@ -37443,6 +37787,7 @@ mod tests {
                 stop_at_error: false,
                 after_bom: false,
                 controls_no_head: false,
+                print_to_bad_document: false,
             },
         )
         .unwrap();
@@ -37542,6 +37887,7 @@ mod tests {
                     stop_at_error: false,
                     after_bom: false,
                     controls_no_head: false,
+                    print_to_bad_document: false,
                 },
             )
             .unwrap();
@@ -37629,6 +37975,7 @@ mod tests {
                     stop_at_error: false,
                     after_bom: false,
                     controls_no_head: false,
+                    print_to_bad_document: false,
                 },
             )
             .unwrap();
@@ -37735,6 +38082,7 @@ mod tests {
                     stop_at_error: false,
                     after_bom: false,
                     controls_no_head: false,
+                    print_to_bad_document: false,
                 },
             )
             .unwrap();
