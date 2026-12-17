@@ -2813,28 +2813,28 @@ pub mod alias_identity {
                                 let (new_path, keys) = match src.path.as_deref() {
                                     Some(p) => match rebase_path(p, ops) {
                                         Some(rebased_p) => {
-                                            let keys = get_value_at_path(post, &rebased_p)
-                                                .and_then(|v| match v {
-                                                    OwnedValue::Object(obj) => Some(
-                                                        obj.keys().map(str::to_owned).collect(),
-                                                    ),
-                                                    _ => None,
-                                                })
-                                                .unwrap_or_else(|| src.keys.clone());
+                                            let keys = super::source_field_names(
+                                                &self.merged_mappings,
+                                                p,
+                                                post,
+                                                Some(ops),
+                                                0,
+                                            )
+                                            .unwrap_or_else(|| src.keys.clone());
                                             (Some(rebased_p), keys)
                                         }
                                         None => {
                                             // Whole source mapping was removed; snapshot its
                                             // pre-delete key order so the detached node still
                                             // orders the mapping's surviving keys (#8482).
-                                            let keys = get_value_at_path(pre, p)
-                                                .and_then(|v| match v {
-                                                    OwnedValue::Object(obj) => Some(
-                                                        obj.keys().map(str::to_owned).collect(),
-                                                    ),
-                                                    _ => None,
-                                                })
-                                                .unwrap_or_else(|| src.keys.clone());
+                                            let keys = super::source_field_names(
+                                                &self.merged_mappings,
+                                                p,
+                                                pre,
+                                                None,
+                                                0,
+                                            )
+                                            .unwrap_or_else(|| src.keys.clone());
                                             (None, keys)
                                         }
                                     },
@@ -7881,15 +7881,11 @@ pub mod alias_identity {
                 };
                 let mut slot_keys = vec_with_capacity(sources.len());
                 for src in sources {
-                    let keys: Vec<String> = src
+                    let keys = src
                         .path
                         .as_deref()
-                        .and_then(|p| get_value_at_path(doc, p))
-                        .and_then(|v| match v {
-                            OwnedValue::Object(src_obj) => {
-                                Some(src_obj.keys().map(str::to_owned).collect())
-                            }
-                            _ => None,
+                        .and_then(|p| {
+                            super::source_field_names(&table.merged_mappings, p, doc, None, 0)
                         })
                         .unwrap_or_else(|| src.keys.clone());
                     all_merged_keys.extend(keys.iter().cloned());
@@ -128733,42 +128729,16 @@ fn reorder_merged_mappings(
                 let mut slot_pre = vec_with_capacity(sources.len());
                 let mut slot_post = vec_with_capacity(sources.len());
                 for src in sources {
-                    let keys_pre: Vec<String> = src
+                    let keys_pre = src
                         .path
                         .as_deref()
-                        .and_then(|p| get_value_at_path(pre, p))
-                        .and_then(|v| match v {
-                            OwnedValue::Object(obj) => {
-                                Some(obj.keys().map(str::to_owned).collect())
-                            }
-                            _ => None,
-                        })
+                        .and_then(|p| source_field_names(mappings, p, pre, None, 0))
                         .unwrap_or_else(|| src.keys.clone());
-                    let keys_post: Vec<String> = src
+                    let keys_post = src
                         .path
                         .as_deref()
-                        .and_then(|p| {
-                            let p_post: alloc::borrow::Cow<'_, [OwnedValue]> = match ops {
-                                #[cfg(feature = "std")]
-                                Some(ops) => {
-                                    alloc::borrow::Cow::Owned(alias_identity::rebase_path(p, ops)?)
-                                }
-                                #[cfg(not(feature = "std"))]
-                                Some(_) => return None,
-                                None => {
-                                    if holds_a_moved_item(pre, post, p) {
-                                        return None;
-                                    }
-                                    alloc::borrow::Cow::Borrowed(p)
-                                }
-                            };
-                            match get_value_at_path(post, &p_post)? {
-                                OwnedValue::Object(obj) => {
-                                    Some(obj.keys().map(str::to_owned).collect())
-                                }
-                                _ => None,
-                            }
-                        })
+                        .filter(|p| ops.is_some() || !holds_a_moved_item(pre, post, p))
+                        .and_then(|p| source_field_names(mappings, p, post, ops, 0))
                         .unwrap_or_else(|| keys_pre.clone());
                     if keys_pre != keys_post {
                         any_source_changed = true;
@@ -128871,9 +128841,12 @@ fn reorder_merged_mappings(
                 if post_winners.contains_key(k.as_str()) || own_post_names.contains(k.as_str()) {
                     continue;
                 }
-                let (Some(src_path), Some(pre_val)) =
-                    (pre_w.src_path.as_ref(), pre_w.value.as_ref())
-                else {
+                // A source's `<<` entry has no node of its own to read (#8903).
+                let pre_val = match pre_w.value.as_ref() {
+                    None if k == "<<" => m_pre.get("<<"),
+                    value => value,
+                };
+                let (Some(src_path), Some(pre_val)) = (pre_w.src_path.as_ref(), pre_val) else {
                     continue;
                 };
                 if !m_post
@@ -128972,16 +128945,12 @@ fn added_own_key_updates(
                 continue;
             };
             for src in sources {
-                if let Some(OwnedValue::Object(obj)) = src
+                let names = src
                     .path
                     .as_deref()
                     .filter(|p| !holds_a_moved_item(pre, post, p))
-                    .and_then(|p| get_value_at_path(post, p))
-                {
-                    post_source_keys.extend(obj.keys().map(str::to_owned));
-                } else {
-                    post_source_keys.extend(src.keys.iter().cloned());
-                }
+                    .and_then(|p| source_field_names(mappings, p, post, None, 0));
+                post_source_keys.extend(names.unwrap_or_else(|| src.keys.clone()));
             }
         }
         let last_merge_idx = mm
@@ -129013,13 +128982,7 @@ fn added_own_key_updates(
                         .map(|src| {
                             src.path
                                 .as_deref()
-                                .and_then(|p| get_value_at_path(pre, p))
-                                .and_then(|v| match v {
-                                    OwnedValue::Object(obj) => {
-                                        Some(obj.keys().map(str::to_owned).collect())
-                                    }
-                                    _ => None,
-                                })
+                                .and_then(|p| source_field_names(mappings, p, pre, None, 0))
                                 .unwrap_or_else(|| src.keys.clone())
                         })
                         .collect(),
@@ -129040,6 +129003,86 @@ fn added_own_key_updates(
         }
     }
     updated
+}
+
+/// The keys a mapping merging the source at `path` takes from it in `doc`, or `None` when no
+/// mapping is there. yq's default merge copies a source's fields as written, so a source that
+/// itself merges gives its `<<` entry and its own keys, not what that `<<` brought in (#8903).
+/// `path` is in the coordinates of `mappings`; `ops` moves it to `doc`'s after a deletion.
+fn source_field_names(
+    mappings: &[MergedMapping],
+    path: &[OwnedValue],
+    doc: &OwnedValue,
+    ops: Option<&[RemovalOp]>,
+    depth: usize,
+) -> Option<Vec<String>> {
+    let at: Cow<'_, [OwnedValue]> = match ops {
+        #[cfg(feature = "std")]
+        Some(ops) => Cow::Owned(alias_identity::rebase_path(path, ops)?),
+        #[cfg(not(feature = "std"))]
+        Some(_) => return None,
+        None => Cow::Borrowed(path),
+    };
+    let OwnedValue::Object(obj) = get_value_at_path(doc, &at)? else {
+        return None;
+    };
+    let cleared = ops.is_some_and(|ops| {
+        ops.iter()
+            .any(|op| matches!(op, RemovalOp::MergeCleared(c) if c[..] == *path))
+    });
+    let inner = mappings
+        .iter()
+        .find(|mm| !mm.spec_mode && mm.mapping == path)
+        // A source cannot merge itself; the bound keeps a cycle from recursing.
+        .filter(|_| !cleared && depth < 64);
+    if let Some(inner) = inner {
+        let source_keys: Vec<Vec<Vec<String>>> = inner
+            .slots
+            .iter()
+            .filter_map(|slot| match slot {
+                MergedSlot::Merge(sources) => Some(
+                    sources
+                        .iter()
+                        .map(|src| {
+                            src.path
+                                .as_deref()
+                                .and_then(|p| source_field_names(mappings, p, doc, ops, depth + 1))
+                                .unwrap_or_else(|| src.keys.clone())
+                        })
+                        .collect(),
+                ),
+                MergedSlot::Own(_) => None,
+            })
+            .collect();
+        let merged: BTreeSet<&str> = source_keys
+            .iter()
+            .flatten()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let winners = compute_merged_winners(inner, &inner.slots, &source_keys, doc, ops);
+        // A mapping replaced since holds none of this, and is read as it stands.
+        if merged.iter().all(|k| obj.contains_key(*k)) && winners_match_object(&winners, &obj) {
+            let mut names: Vec<String> = Vec::new();
+            for slot in &inner.slots {
+                let name = match slot {
+                    MergedSlot::Own(k) if obj.contains_key(k.as_str()) => k.as_str(),
+                    MergedSlot::Own(_) => continue,
+                    MergedSlot::Merge(_) => "<<",
+                };
+                if !names.iter().any(|n| n == name) {
+                    names.push(name.to_string());
+                }
+            }
+            for k in obj.keys() {
+                if !merged.contains(k) && !names.iter().any(|n| n == k) {
+                    names.push(k.to_owned());
+                }
+            }
+            return Some(names);
+        }
+    }
+    Some(obj.keys().map(str::to_owned).collect())
 }
 
 /// Computes the key order yq renders for `mm` given `slots` and each `Merge` slot's current source
@@ -129283,14 +129326,10 @@ fn refresh_merged_members(
             };
             let mut slot_keys = vec_with_capacity(sources.len());
             for src in sources {
-                let keys: Vec<String> = src
+                let keys = src
                     .path
                     .as_deref()
-                    .and_then(|p| get_value_at_path(post, p))
-                    .and_then(|v| match v {
-                        OwnedValue::Object(obj) => Some(obj.keys().map(str::to_owned).collect()),
-                        _ => None,
-                    })
+                    .and_then(|p| source_field_names(mappings, p, post, None, 0))
                     .unwrap_or_else(|| src.keys.clone());
                 slot_keys.push(keys);
             }
