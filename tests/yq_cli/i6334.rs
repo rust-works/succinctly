@@ -581,7 +581,19 @@ fn test_p_holds_the_comment_of_a_flow_element_that_is_a_collection_6334() -> Res
 /// the next value read or to the collection that closes first. Every output captured from yq v4.53.3.
 #[test]
 fn test_flow_comment_after_a_single_pair_or_an_empty_value_6334() -> Result<()> {
-    let rows: [(&str, &str, &[&str], &str); 29] = [
+    let rows: [(&str, &str, &[&str], &str); 33] = [
+        // An anchor with no value is an empty one.
+        (
+            "v: [a: &z , # c\n  b]\n",
+            ".",
+            &[],
+            "v: [{a: &z ''}, b, # c\n]\n",
+        ),
+        ("v: [a: &z , b]\n", ".", &[], "v: [{a: &z ''}, b]\n"),
+        // Not yq's `# c` / blank / `# e`: a comment after the closing bracket is the collection's,
+        // and the deferred one is dropped.
+        ("v: {a: , # c\n  } # e\n", ".", &[], "v: {a: ''} # e\n"),
+        ("v: [a: , # c\n  ] # e\n", ".", &[], "v: [{a: ''}] # e\n"),
         // Own-line comments after a single pair's trailing comma stay, though the one on the
         // comma's line is dropped.
         (

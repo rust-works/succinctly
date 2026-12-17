@@ -8371,6 +8371,7 @@ documents x 8 filters, and #7230's random fuzz of 3,483 documents and writes. St
   A comment on a line of its own between a flow mapping key's colon and its value is held like any other (the next entry's head, or the value's first element's), and one on the colon's line is dropped, as in yq for a collection value; for a scalar value yq keeps it as the value's line comment.
   A comment after a single pair in a flow sequence (`[a: 1, # c`) is its value's line comment.
   One after an empty value (`{a: , # c`, or `{a: # c`) goes to the next value read, or to the collection that closes first, and is dropped when a nested collection opens first (yq writes `b:, # c` / `[1]`, which it cannot read back).
+  One deferred to a collection is dropped when another comment follows its closing bracket (`{a: , # c` / `} # e`), where yq keeps both.
   yq holds it on the next *key* in a mapping, so `key | line_comment` reports it there, where here it is the value's,
   and `-P` can print it where yq drops it (`{a: , # c` / `b: *z}`).
   Still different around these: of two such comments in a row (`{a: # c1` / `, # c2`) only the later is kept, where yq keeps both;

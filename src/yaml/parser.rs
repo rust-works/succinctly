@@ -8515,9 +8515,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// a comment after the pair is.
     fn parse_flow_pair_value(&mut self) -> Result<FlowOwner, YamlError> {
         let carried = self.flow_deferred_comment.take();
-        if !self.json_strict {
-            self.flow_deferred_comment = self.scan_trailing_comment();
-        }
+        // JSON input is refused before its first pair, so this is YAML.
+        self.flow_deferred_comment = self.scan_trailing_comment();
         self.skip_flow_whitespace();
         // `[k: ? v]`, `[? k : ? v]`: refused by yq (#6379).
         self.reject_explicit_key_after_implicit_key()?;
