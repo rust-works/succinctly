@@ -1924,7 +1924,7 @@ fn adds_in_place(base: &OwnedValue) -> bool {
 fn adds(base: &OwnedValue, operand: &OwnedValue) -> bool {
     matches!(
         (base, operand),
-        (_, OwnedValue::Null)
+        (_, owned_null!())
             | (OwnedValue::Array(_), OwnedValue::Array(_))
             | (OwnedValue::Object(_), OwnedValue::Object(_))
             | (OwnedValue::String(_), OwnedValue::String(_))
@@ -2182,7 +2182,7 @@ impl ChainWalk {
             (OwnedValue::Array(items), OwnedValue::Int(_)) => Ok(Some(
                 array_index(items.len(), key).map_or(&NULL, |i| &items[i]),
             )),
-            (OwnedValue::Null, OwnedValue::String(_) | OwnedValue::Int(_)) => Ok(Some(&NULL)),
+            (owned_null!(), OwnedValue::String(_) | OwnedValue::Int(_)) => Ok(Some(&NULL)),
             _ if optional => Ok(None),
             _ => match it.jv_get(cur, key) {
                 Err(raise) => Err(raise),
@@ -2625,7 +2625,7 @@ fn fast_answer(
 ) -> FastAnswer {
     match fast {
         compile::FastLeaf::Length => match &input {
-            OwnedValue::Null => FastAnswer::Hit(Ok(OwnedValue::Int(0))),
+            owned_null!() => FastAnswer::Hit(Ok(OwnedValue::Int(0))),
             OwnedValue::String(s) => FastAnswer::Hit(Ok(OwnedValue::Int(s.chars().count() as i64))),
             OwnedValue::Array(items) => FastAnswer::Hit(Ok(OwnedValue::Int(items.len() as i64))),
             OwnedValue::Object(map) => FastAnswer::Hit(Ok(OwnedValue::Int(map.len() as i64))),
@@ -4723,13 +4723,13 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             v.drop_fast();
             return Ok(());
         }
-        if matches!(&self.slots[acc_at], Slot::Val(a) if matches!(a.as_owned(), Some(OwnedValue::Null)))
+        if matches!(&self.slots[acc_at], Slot::Val(a) if matches!(a.as_owned(), Some(owned_null!())))
         {
             set_slot_val(&mut self.slots[acc_at], v);
             return self.check_memory();
         }
         let right = self.promote(v)?;
-        if matches!(right, OwnedValue::Null) {
+        if matches!(right, owned_null!()) {
             return Ok(());
         }
         let Slot::Val(acc) = core::mem::replace(&mut self.slots[acc_at], Slot::Val(V::null()))
@@ -4738,7 +4738,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             return Ok(());
         };
         let left = self.promote(acc)?;
-        if matches!(left, OwnedValue::Null) {
+        if matches!(left, owned_null!()) {
             set_slot_val(&mut self.slots[acc_at], V::owned(right));
             return self.check_memory();
         }

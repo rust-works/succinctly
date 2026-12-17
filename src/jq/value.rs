@@ -2718,10 +2718,12 @@ pub struct NodeSource {
     /// The source node the container itself is a copy of, when it is one
     /// (`None` for origin-only metadata).
     pub node: Option<SrcRef>,
-    /// A built array's per-element handles (ADR-0030 P2, #5429): element `i`
+    /// A built array's per-element handles, or a built mapping's per-entry
+    /// handles in its entry order (ADR-0030 P2, #5429): element or entry `i`
     /// is a copy of node `elems[i]`, or of no node. One entry per element of
-    /// the window the handle sits beside; every mutation clears the handle with
-    /// the table, so a table never outlives the elements it describes.
+    /// the window (or entry of the mapping) the handle sits beside; every
+    /// mutation clears the handle with the table, so a table never outlives
+    /// the elements it describes.
     pub elems: Option<alloc::rc::Rc<[Option<SrcRef>]>>,
 }
 
@@ -2746,8 +2748,8 @@ impl NodeSource {
         self
     }
 
-    /// Attaches a built array's per-element handles and returns the updated
-    /// source metadata.
+    /// Attaches a built array's per-element (or a built mapping's per-entry)
+    /// handles and returns the updated source metadata.
     #[inline]
     pub fn with_elems(mut self, elems: alloc::rc::Rc<[Option<SrcRef>]>) -> Self {
         self.elems = Some(elems);
@@ -5362,8 +5364,8 @@ pub enum OwnedValue {
     /// Built only under yq semantics and only from a document, so jq mode and every canonical
     /// document build exactly what they built before. A reader that wants the text (`tostring`,
     /// `==`, interpolation, re-emit) reads it; every other reader asks
-    /// [`OwnedValue::canonical`] and sees `Null`/`Bool`. P1 only adds the variant: nothing
-    /// produces it yet.
+    /// [`OwnedValue::canonical`] and sees `Null`/`Bool`. Produced for the null spellings since
+    /// P2; the bool spellings are P3's and the tag-forced forms come after it.
     SpelledScalar(ScalarKind, SharableLiteral),
     /// JSON string (inline, or refcounted once a bind has promoted it --
     /// see [`SharableString`] for why, #3191)
@@ -5425,6 +5427,16 @@ impl OwnedValue {
         match self {
             Self::SpelledScalar(kind, _) => Cow::Owned(kind.canonical()),
             other => Cow::Borrowed(other),
+        }
+    }
+
+    /// [`canonical`](Self::canonical) by value, for an operator that computes with its operands
+    /// and so never needs the text.
+    #[inline]
+    pub(crate) fn into_canonical(self) -> Self {
+        match self {
+            Self::SpelledScalar(kind, _) => kind.canonical(),
+            other => other,
         }
     }
 
@@ -6428,7 +6440,7 @@ impl OwnedValue {
     /// - other: error (returns None)
     pub fn length(&self) -> Option<usize> {
         match self {
-            Self::Null => Some(0),
+            Self::Null | Self::SpelledScalar(ScalarKind::Null, _) => Some(0),
             Self::String(s) => Some(s.chars().count()),
             Self::Array(arr) => Some(arr.len()),
             Self::Object(obj) => Some(obj.len()),
@@ -7318,12 +7330,18 @@ impl OwnedValue {
             }
         }
         let (text, copied_merges) = self.to_json_for_reindex_with_merges::<S, false>()?;
-        ReindexedDoc::new(
+        let mut doc = ReindexedDoc::new(
             text,
             S::REINDEX_BRIDGE_KEEPS_IDENTITY.then_some(self),
             self.is_scalar_root(),
             copied_merges,
-        )
+        )?;
+        // ADR-0030 P2 (#5429): a built value crossing the bridge under the presentation gate keeps
+        // its handles for the stage on the other side (`presentation_bridge`).
+        if S::TAG == EvalTag::Yq && crate::jq::presentation_src::stamped() {
+            doc.register_presentation(self);
+        }
+        Ok(doc)
     }
 
     /// [`reindexed`](Self::reindexed) within `budget` (#7946): `Ok(None)`, and nothing indexed,
@@ -7853,6 +7871,9 @@ pub struct ReindexedDoc {
     /// Whether [`bridge_provenance`] holds this document's source, so
     /// dropping the document must unregister it.
     registered: bool,
+    /// Whether `presentation_bridge` holds this document's source (ADR-0030 P2, #5429), so
+    /// dropping the document must unregister it there too.
+    presented: bool,
     /// Whether `index` came from
     /// [`JsonIndex::build_reindex_scalar_from`](crate::json::JsonIndex::build_reindex_scalar_from),
     /// so dropping the document may hand its buffers to [`scalar_index_pool`]
@@ -7973,6 +7994,7 @@ impl ReindexedDoc {
             text,
             index,
             registered,
+            presented: false,
             scalar_root,
             root_string: None,
         })
@@ -7993,12 +8015,30 @@ impl ReindexedDoc {
     pub(crate) fn root_string(&self) -> Option<&OwnedValue> {
         self.root_string.as_ref()
     }
+
+    /// Registers `source`, the value this document was written from, with
+    /// `presentation_bridge` when it carries a presentation handle (ADR-0030 P2, #5429). Out of
+    /// line: only a yq run under the presentation gate that stamped a handle reaches it.
+    #[cold]
+    #[inline(never)]
+    fn register_presentation(&mut self, source: &OwnedValue) {
+        if !self.presented
+            && matches!(source, OwnedValue::Array(_) | OwnedValue::Object(_))
+            && crate::jq::presentation_bridge::carries_handles(source)
+        {
+            crate::jq::presentation_bridge::register(self.text.as_ptr() as usize, source.clone());
+            self.presented = true;
+        }
+    }
 }
 
 impl Drop for ReindexedDoc {
     fn drop(&mut self) {
         if self.registered {
             bridge_provenance::unregister(self.text.as_ptr() as usize);
+        }
+        if self.presented {
+            crate::jq::presentation_bridge::unregister(self.text.as_ptr() as usize);
         }
         if self.scalar_root {
             scalar_index_pool::give(self.index.take_scalar_parts());
@@ -8615,8 +8655,8 @@ pub(crate) fn owned_value_eq_at_depth_generic<S: EvalSemantics>(
     depth: usize,
 ) -> bool {
     assert_value_tree_depth(depth);
-    // ADR-0028 P1: a spelled scalar is equal as what it resolved to (the spelling-aware
-    // comparison is P2/P3's).
+    // ADR-0028: a spelled scalar is equal as what it resolved to. yq's `==`, which reads the
+    // text, is `eval::yq_scalar_text_eq`, consulted before this.
     if matches!(a, OwnedValue::SpelledScalar(..)) || matches!(b, OwnedValue::SpelledScalar(..)) {
         return owned_value_eq_at_depth_generic::<S>(&a.canonical(), &b.canonical(), depth);
     }
@@ -9324,6 +9364,10 @@ fn owned_value_identical_at_depth(a: &OwnedValue, b: &OwnedValue, depth: usize) 
     }
     match (a, b) {
         (OwnedValue::Null, OwnedValue::Null) => true,
+        // A spelled scalar renders as its text (ADR-0028), so an alias of one is still an alias.
+        (OwnedValue::SpelledScalar(ka, a), OwnedValue::SpelledScalar(kb, b)) => {
+            ka == kb && **a == **b
+        }
         (OwnedValue::Bool(a), OwnedValue::Bool(b)) => a == b,
         (OwnedValue::Int(a), OwnedValue::Int(b)) => a == b,
         (OwnedValue::Float(a), OwnedValue::Float(b)) => a.to_bits() == b.to_bits(),

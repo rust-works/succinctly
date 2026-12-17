@@ -300,7 +300,7 @@ impl Encoder<'_> {
     fn scalar_text(&self, value: &OwnedValue) -> String {
         match value {
             OwnedValue::Array(_) | OwnedValue::Object(_) => String::new(),
-            OwnedValue::Null if self.options.empty_null => String::new(),
+            owned_null!() if self.options.empty_null => String::new(),
             other => super::eval::props_value_to_string(other, false),
         }
     }

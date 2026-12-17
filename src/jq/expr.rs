@@ -81,12 +81,46 @@ pub(crate) enum YqBindStep {
     Index(usize),
 }
 
+/// What a yq `as` binding recorded of its node, for a later write of the variable (#9039, #9051).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BindStamp {
+    /// The number of writes the filter had made (`alias_identity::write_count`): while it is
+    /// unchanged, nothing can have moved the slot (#9039).
+    pub(crate) writes: u32,
+    /// The node's alias link, which stays the variable's whatever is written after (#9051).
+    pub(crate) link: BoundLink,
+}
+
+impl BindStamp {
+    /// This stamp in a navigated scope, whose table names positions from the scope: the link,
+    /// spelled from the outer table, is no longer known there.
+    pub(crate) fn in_scope(&self) -> Self {
+        Self {
+            writes: self.writes,
+            link: BoundLink::Unknown,
+        }
+    }
+}
+
+/// A bound node's alias link as the alias table saw it at the binding (#9051).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BoundLink {
+    /// Not known: no table or no anchor in it, a node the table names no alias (its positions
+    /// may be stale, so a miss proves nothing), an alias of an anchor outside the scope, an
+    /// outer scope's table, or a slot the del walk rebuilt.
+    Unknown,
+    /// An alias of the anchor first read at this position (`alias_identity::position_key` of
+    /// its pristine definition, which no rebase moves).
+    Alias(Vec<u8>),
+}
+
 /// A bound variable's slot in the document for yq `del($v)` (#8454).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum YqBindSlot {
     /// Bound to a live node at this concrete path from the current root (empty = document root,
-    /// which has no parent in yq and acts as parentless in `del`).
-    Live(Vec<YqBindStep>),
+    /// which has no parent in yq and acts as parentless in `del`), with what the binding knew of
+    /// the node when it was made.
+    Live(Vec<YqBindStep>, BindStamp),
     /// Bound to a live node outside the current subtree (e.g. `.a.b as $v | .c | del($v)`):
     /// has a parent in yq, so it deletes nothing in this subtree and does not stop earlier
     /// deletions in a comma.
@@ -95,6 +129,9 @@ pub(crate) enum YqBindSlot {
     /// Pass 2 (`DontAutoCreate: true`) re-binds `$y` fresh from the document, so stepping into a
     /// missing mapping key on `$y` yields zero results instead of `null`.
     PlainAssignInner,
+    /// Bound to a value its source expression constructed (`{"d": 1} as $x`), so it is no node of
+    /// the document: writing it over an alias replaces the alias (#9022).
+    Built,
 }
 
 /// The payload of an [`Expr::TrackedVar`] marker: the frozen value and
@@ -144,6 +181,13 @@ pub struct Tracked {
     /// In yq mode, the bound node's concrete slot for `del($v)` (#8454). `None` when parentless
     /// or in jq mode.
     pub(crate) yq_bind_slot: Option<YqBindSlot>,
+}
+
+impl Tracked {
+    /// Whether the binding stands at no slot: none was recorded, or the value was constructed.
+    pub(crate) fn has_no_yq_slot(&self) -> bool {
+        matches!(self.yq_bind_slot, None | Some(YqBindSlot::Built))
+    }
 }
 
 /// `--eval-all` document identity `(file, document)` carried when a yq `as` outer fallback holds
@@ -3926,8 +3970,8 @@ pub enum TextCodec {
     FromTsv,
     /// `from_xml`
     FromXml,
-    /// `to_xml`
-    ToXml,
+    /// `to_xml`, `to_xml(N)` and `@xml`, with the spaces per level
+    ToXml(usize),
 }
 
 /// Builtin functions supported by jq.
@@ -4935,6 +4979,13 @@ impl Expr {
     #[must_use]
     pub fn is_split_key_rename(&self) -> bool {
         matches!(self, Self::Pipe(stages) if matches!(stages.first(), Some(Self::Comma(_))))
+    }
+
+    /// Whether this key-rename target is an all-key comma rewritten by `yq_split_whole_program`
+    /// (`((P1 | key), (P2 | key)) = LITERAL`, #8139 / #8140).
+    #[must_use]
+    pub fn is_pure_key_comma_rename(&self) -> bool {
+        matches!(self, Self::Paren(inner) if inner.is_split_key_rename())
     }
 
     /// `PATH` of a metadata-write target spelled `(PATH | key)`: the mapping-key node of the member

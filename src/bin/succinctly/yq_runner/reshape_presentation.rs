@@ -5,8 +5,9 @@
 //! value against the authoritative generic result before using its tree.
 
 use super::{
-    collect_write_targets, is_closed_literal, reconcile_presentation, CommentTree, Expr, IndexMap,
-    KeyCounts, NodeMeta, NumberRepr, ObjectMap, OwnedValue, ResultWithComments,
+    collect_write_targets, copied_scalar_presentation, core_tag_of, is_closed_literal,
+    is_custom_tag, reconcile_presentation, CommentTree, Expr, IndexMap, KeyCounts, NodeMeta,
+    NumberRepr, ObjectMap, OwnedValue, ResultWithComments,
 };
 use succinctly::jq::document::{
     empty_elements_tail_gap_ok, empty_fields_tail_gap_ok, DistinctKeyCursors, DocumentCursor,
@@ -88,9 +89,12 @@ pub(super) fn supported(expr: &Expr) -> bool {
             target
                 .key_node_prefix()
                 .is_some_and(|prefix| match &prefix {
-                    Expr::Comma(keys) if target.is_split_key_rename() => keys
-                        .iter()
-                        .all(|key| rename_target(key) || sliced_path(key)),
+                    Expr::Comma(keys)
+                        if target.is_split_key_rename() || target.is_pure_key_comma_rename() =>
+                    {
+                        keys.iter()
+                            .all(|key| rename_target(key) || sliced_path(key))
+                    }
                     path => rename_target(path),
                 })
                 && supported(value)
@@ -187,6 +191,107 @@ fn plain_op(op: &ArithOp) -> bool {
     }
 }
 
+/// Whether `value` is a scalar: not a sequence or a mapping.
+fn is_scalar(value: &OwnedValue) -> bool {
+    !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+}
+
+/// The explicit tag of the scalar an arithmetic operator computes from the node `left` and the
+/// operand `right` (#9025). yq computes it on a copy of the left node, which keeps that node's
+/// tagged style, and retags the copy for the result: a string built from a left that is not one
+/// (`!!int 5 + "a"`, `!!int 5 * "a"`) takes the right operand's tag, a custom left tag (`!foo`) stays
+/// on a number, and a core one becomes the result's type, a quotient's always `!!float`
+/// (`!!int 4 / 2` is `!!float 2`). A core tag prints only where the left node was tagged, a custom
+/// one always. Keeping the left's core tag instead wrote `!!int 6.5` and `!!bool truea`, which yq
+/// cannot read back or reads as another value.
+fn arithmetic_tag(
+    op: &ArithOp,
+    left: &NodeMeta,
+    right: &NodeMeta,
+    left_value: &OwnedValue,
+    result: &OwnedValue,
+) -> Option<String> {
+    const STR: &str = "!!str";
+    let left_tag = left.tag();
+    if core_tag_of(result) == STR && core_tag_of(left_value) != STR {
+        // A repetition from a plain number takes the string node's tagged style (#9027).
+        let repeat = matches!(op, ArithOp::Mul(_)) && left.style.is_empty();
+        return match right.tag() {
+            Some(tag) if is_custom_tag(tag) => Some(tag.to_string()),
+            right_tag => {
+                (left_tag.is_some() || (repeat && right_tag.is_some())).then(|| STR.to_string())
+            }
+        };
+    }
+    match left_tag {
+        // A custom tag stays, and so does `!!timestamp`, which a duration moves
+        // (`!!timestamp 2020-01-01T00:00:00Z + "1h"` is still one). Every other core tag is the
+        // result's type: `!!binary aGk= + "x"` and `!!merge x + "y"` are `!!str`.
+        Some(tag) if is_custom_tag(tag) || tag == "!!timestamp" => Some(tag.to_string()),
+        Some(_) if *op == ArithOp::Div => Some("!!float".to_string()),
+        Some(_) => Some(core_tag_of(result).to_string()),
+        None => None,
+    }
+}
+
+/// The node a scalar `+`, `-`, `*`, `/` or `%` computes (#9027): yq computes each on a copy of the
+/// left node, which keeps its comments and style (`5 # a` plus `2 # b` is `7 # a`). A repetition
+/// (`"q" * 3`, `3 * "q"`) then takes the string node's comments, and its style where the left node
+/// has neither a style nor a tag (`UpdateAttributesFrom`, to which an explicit tag is a style).
+fn arithmetic_scalar_meta(
+    op: &ArithOp,
+    (lv, lt): &ResultWithComments,
+    (rv, rt): &ResultWithComments,
+) -> NodeMeta {
+    let string = match (op, lv, rv) {
+        (ArithOp::Mul(_), OwnedValue::String(_), _) => lt,
+        (ArithOp::Mul(_), _, OwnedValue::String(_)) => rt,
+        _ => return lt.meta().clone(),
+    };
+    let mut meta = if lt.meta().tag().is_some() {
+        assigned_comments(lt.meta(), string.meta())
+    } else {
+        assigned_scalar(lt.meta(), string.meta())
+    };
+    if matches!(rv, OwnedValue::String(_)) && !matches!(lv, OwnedValue::String(_)) {
+        // The string node's anchor replaces the number's (`&na 3 * "t"` declares none).
+        meta.anchor = rt
+            .declared_anchor()
+            .map(|name| AnchorMark::Declares(name.into()));
+    }
+    meta
+}
+
+/// `left OP right` over two scalar operands and the node yq computes it on (#9037), as
+/// `entry_pair_opt` builds it: `None` for a container, a null left operand or an operator
+/// [`plain_op`] does not replay.
+pub(super) fn scalar_arithmetic_pair(
+    op: &ArithOp,
+    l: &ResultWithComments,
+    r: &ResultWithComments,
+) -> Option<ResultWithComments> {
+    if !plain_op(op) || !is_scalar(&l.0) || !is_scalar(&r.0) || l.0 == OwnedValue::Null {
+        return None;
+    }
+    let sum = Expr::arithmetic(
+        *op,
+        Expr::tracked_value(l.0.clone()),
+        Expr::tracked_value(r.0.clone()),
+    );
+    let result = evaluated(&sum, &OwnedValue::Null).filter(is_scalar)?;
+    let tag = arithmetic_tag(op, l.1.meta(), r.1.meta(), &l.0, &result);
+    let meta = arithmetic_scalar_meta(op, l, r).with_tag(tag);
+    Some((result, CommentTree::leaf(meta)))
+}
+
+/// A closed literal's value, with no node of its own.
+pub(super) fn closed_literal_pair(expr: &Expr) -> Option<ResultWithComments> {
+    is_closed_literal(expr)
+        .then(|| evaluated(expr, &OwnedValue::Null))
+        .flatten()
+        .map(|value| (value, CommentTree::empty()))
+}
+
 /// The arithmetic a compound assignment writes back (`+=` is `+`, `*=` is `*` with its flags): the two
 /// that merge nodes, whose result keeps the presentation of the nodes they merge.
 fn compound_as_arithmetic(op: &AssignOp) -> Option<ArithOp> {
@@ -278,12 +383,13 @@ fn rename_target(expr: &Expr) -> bool {
         Expr::Identity
         | Expr::Field(_)
         | Expr::Index { .. }
+        | Expr::Slice { .. }
         | Expr::Iterate
         | Expr::Builtin(Builtin::Parent) => true,
         Expr::Builtin(Builtin::ParentN(n)) => super::is_numeric_parent_arg(n),
         Expr::IndexExpr { target, key } => literal_key(key) && rename_target(target),
         Expr::Pipe(parts) => parts.iter().all(rename_target),
-        Expr::Paren(inner) => rename_target(inner),
+        Expr::Paren(inner) | Expr::Optional(inner) => rename_target(inner),
         _ => false,
     }
 }
@@ -296,7 +402,7 @@ fn split_rename(expr: &Expr) -> bool {
             target,
             slot: MetaSlot::KeyName,
             ..
-        } => target.is_split_key_rename(),
+        } => target.is_split_key_rename() || target.is_pure_key_comma_rename(),
         Expr::Pipe(parts) => parts.iter().any(split_rename),
         Expr::Paren(inner) => split_rename(inner),
         _ => false,
@@ -469,6 +575,12 @@ fn split_staged_navigation_construction(expr: &Expr) -> Option<(Expr, &[Expr])> 
     Some((prefix, &parts[k + 1..]))
 }
 
+/// `. OP literal`: a stage that carries scalar arithmetic on (#9037).
+fn literal_arithmetic_stage(stage: &Expr) -> bool {
+    matches!(unwrap_paren_expr(stage), Expr::Arithmetic { left, right, .. }
+        if matches!(**left, Expr::Identity) && matches!(unwrap_paren_expr(right), Expr::Literal(_)))
+}
+
 /// Whether `expr` is a construction whose every entry is a static read of the document, a literal,
 /// the length of a static read, arithmetic on such entries or a construction of those (#865),
 /// optionally followed by pure supported stages (`[.c | keys] | .[0]`, #5469). Such a
@@ -485,7 +597,13 @@ pub(super) fn navigation_construction(expr: &Expr) -> bool {
                 } else if let Some((Expr::Builtin(Builtin::Length), path)) = parts.split_last() {
                     path.iter().all(static_path)
                 } else {
-                    static_path(expr) || navigation_construction(expr)
+                    // `.k + .f | . + 1` (#9037).
+                    let arithmetic_tail = matches!(
+                        parts.first().map(unwrap_paren_expr),
+                        Some(Expr::Arithmetic { .. })
+                    ) && entry(&parts[0])
+                        && parts[1..].iter().all(literal_arithmetic_stage);
+                    arithmetic_tail || static_path(expr) || navigation_construction(expr)
                 }
             }
             // `[keys]`: the keys of the node the construction reads (#5469).
@@ -1415,12 +1533,24 @@ fn key_list<F: DocumentFields>(
 pub(super) fn sequence_of_nodes<C: DocumentCursor>(
     items: Vec<LazyElem<impl DocumentValue<Cursor = C>>>,
 ) -> Result<ResultWithComments, EvalError> {
+    sequence_of_nodes_with(items, |_| None)
+}
+
+/// [`sequence_of_nodes`], with `owned_tree` giving the tree of an element the evaluator built
+/// (ADR-0030 P2, #5429: the presentation its handles resolve to), `None` for the empty tree.
+pub(super) fn sequence_of_nodes_with<C: DocumentCursor>(
+    items: Vec<LazyElem<impl DocumentValue<Cursor = C>>>,
+    owned_tree: impl Fn(&OwnedValue) -> Option<CommentTree>,
+) -> Result<ResultWithComments, EvalError> {
     let mut values = Vec::with_capacity(items.len());
     let mut trees = Vec::with_capacity(items.len());
     for item in items {
         let (value, tree) = match item {
             LazyElem::Cursor(node) => node_pair(&node)?,
-            LazyElem::Owned(value) => (value, CommentTree::empty()),
+            LazyElem::Owned(value) => {
+                let tree = owned_tree(&value).unwrap_or_else(CommentTree::empty);
+                (value, tree)
+            }
         };
         values.push(value);
         trees.push(tree);
@@ -1518,9 +1648,12 @@ fn entry_pair_opt<C: DocumentCursor>(
                 Expr::tracked_value(r.0.clone()),
             );
             let result = evaluated(&sum, &OwnedValue::Null)?;
-            let tree = if matches!(op, ArithOp::Add | ArithOp::Mul(_)) && l.0 == OwnedValue::Null {
+            let null_left = matches!(op, ArithOp::Add | ArithOp::Mul(_)) && l.0.is_null();
+            let mut tree = if null_left {
                 // `null + x` is `x`, node and all.
                 r.1.clone()
+            } else if is_scalar(&l.0) && is_scalar(&r.0) {
+                CommentTree::leaf(arithmetic_scalar_meta(op, &l, &r))
             } else if matches!(op, ArithOp::Add | ArithOp::Mul(_)) {
                 merge_tree(
                     &l,
@@ -1536,6 +1669,10 @@ fn entry_pair_opt<C: DocumentCursor>(
                 // A number computed from a node keeps the node's comment and style.
                 CommentTree::leaf(l.1.meta().clone())
             };
+            if !null_left && is_scalar(&l.0) && is_scalar(&result) {
+                let tag = arithmetic_tag(op, l.1.meta(), r.1.meta(), &l.0, &result);
+                *tree.meta_mut() = tree.meta().with_tag(tag);
+            }
             Some(((result, tree), false))
         }
         Expr::Pipe(parts) => {
@@ -1571,6 +1708,34 @@ fn entry_pair_opt<C: DocumentCursor>(
                     trace_navigation_construction_at_depth(e, root, depth + 1)?,
                     false,
                 ))
+            } else if let [first, rest @ ..] = &parts[..] {
+                // Scalar arithmetic carried on by `. OP literal` stages (`.k + .f | . + 1`, #9037).
+                let mut acc = match unwrap_paren_expr(first) {
+                    arith @ Expr::Arithmetic { .. } => entry_pair_opt(arith, root, depth + 1)?.0,
+                    _ => return None,
+                };
+                for stage in rest {
+                    let Expr::Arithmetic {
+                        op, left, right, ..
+                    } = unwrap_paren_expr(stage)
+                    else {
+                        return None;
+                    };
+                    if !matches!(**left, Expr::Identity) {
+                        return None;
+                    }
+                    let right = closed_literal_pair(right)?;
+                    acc = match scalar_arithmetic_pair(op, &acc, &right) {
+                        Some(pair) => pair,
+                        // A value computed from no node (`null + 1`) prints bare.
+                        None => {
+                            let (l, r) = (Expr::tracked_value(acc.0), Expr::tracked_value(right.0));
+                            let value = evaluated(&Expr::arithmetic(*op, l, r), &OwnedValue::Null)?;
+                            (value, CommentTree::empty())
+                        }
+                    };
+                }
+                Some((acc, false))
             } else {
                 None
             }
@@ -1621,15 +1786,7 @@ fn construct<C: DocumentCursor>(expr: &Expr, root: &C, depth: usize) -> Option<R
                     return None;
                 }
                 let (v, mut t) = entry(&e.value)?;
-                // What stood above a sequence element is printed below the entry it lands in.
-                if !t.meta().head_comment().is_empty() {
-                    let mut foot = t.meta().head_comment().to_vec();
-                    foot.extend(t.meta().foot_comment().iter().cloned());
-                    *t.meta_mut() = t.meta().with_head_foot(Vec::new(), foot);
-                }
-                if position > 0 {
-                    unflow_mappings(&v, &mut t);
-                }
+                as_mapping_entry(position, &v, &mut t);
                 values.insert(key.clone(), v);
                 trees.insert(key.clone(), t);
             }
@@ -1668,6 +1825,22 @@ fn construct<C: DocumentCursor>(expr: &Expr, root: &C, depth: usize) -> Option<R
             ))
         }
         _ => None,
+    }
+}
+
+/// The tree of a node's copy, `value`, made the value of entry `position` of a constructed
+/// mapping, as yq prints it there. What stood above a sequence element is printed below the entry
+/// it lands in, and a flow mapping that is not the first entry is printed as a block
+/// ([`unflow_mappings`]). Shared by the traced route and the handles of a built mapping (ADR-0030
+/// P2, #5429), so the two print a mapping entry alike.
+pub(super) fn as_mapping_entry(position: usize, value: &OwnedValue, tree: &mut CommentTree) {
+    if !tree.meta().head_comment().is_empty() {
+        let mut foot = tree.meta().head_comment().to_vec();
+        foot.extend(tree.meta().foot_comment().iter().cloned());
+        *tree.meta_mut() = tree.meta().with_head_foot(Vec::new(), foot);
+    }
+    if position > 0 {
+        unflow_mappings(value, tree);
     }
 }
 
@@ -2018,7 +2191,7 @@ fn eval_all_pair(expr: &Expr, docs: &[EaDocument], depth: usize) -> Option<Resul
             let null = (OwnedValue::Null, CommentTree::empty());
             for doc in docs {
                 let pair = match doc.pair.0 {
-                    OwnedValue::Null => &null,
+                    owned_null!() => &null,
                     _ => &doc.pair,
                 };
                 acc = merge_pair(op, acc, pair)?;
@@ -2093,7 +2266,17 @@ fn file_index_test(condition: &Expr) -> Option<usize> {
 }
 
 pub(super) fn trace(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
-    trace_at_depth(expr, input, &[], 0)
+    trace_with_aliases(expr, input, &[])
+}
+
+/// [`trace`] with the outer document's alias groups, so key renames and writes through aliases or
+/// slice aliases keep comments, quoting, and alias marks (#8139).
+pub(super) fn trace_with_aliases(
+    expr: &Expr,
+    input: &ResultWithComments,
+    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+) -> Option<ResultWithComments> {
+    trace_at_depth(expr, input, groups, 0)
 }
 
 /// Literal file name of a `load("f.yaml")` stage (unwrapping parentheses), for replaying writes
@@ -2230,7 +2413,13 @@ fn trace_at_depth(
                 if has_more
                     && !matches!(
                         unwrap_paren_expr(part),
-                        Expr::Identity | Expr::Assign { .. } | Expr::Update { .. }
+                        Expr::Identity
+                            | Expr::Assign { .. }
+                            | Expr::Update { .. }
+                            | Expr::MetaAssign {
+                                slot: MetaSlot::KeyName,
+                                ..
+                            }
                     )
                 {
                     loaded_groups = None;
@@ -2540,7 +2729,7 @@ fn trace_at_depth(
                     // #6674: an item that passes is kept as it is, with its own tree; one that
                     // fails is dropped. A test with no single answer is the plain route's.
                     let keep = evaluated(cond, item)?;
-                    if matches!(keep, OwnedValue::Null | OwnedValue::Bool(false)) {
+                    if !keep.is_truthy() {
                         first_dropped |= i == 0;
                         continue;
                     }
@@ -2569,7 +2758,11 @@ fn trace_at_depth(
             let l = next(left, input)?;
             let r = next(right, input)?;
             let result = evaluated(expr, value)?;
-            let meta = if matches!(op, ArithOp::Add | ArithOp::Mul(_)) {
+            let meta = if is_scalar(&l.0) && is_scalar(&r.0) && l.0 != OwnedValue::Null {
+                // #9027: a scalar is computed on a copy of the left node, as in `entry_pair_opt`.
+                let tag = arithmetic_tag(op, l.1.meta(), r.1.meta(), &l.0, &result);
+                CommentTree::leaf(arithmetic_scalar_meta(op, &l, &r).with_tag(tag))
+            } else if matches!(op, ArithOp::Add | ArithOp::Mul(_)) {
                 let merged = merge_tree(
                     &l,
                     &r,
@@ -2640,7 +2833,7 @@ fn trace_at_depth(
                 loaded
             };
             let targets = collect_write_targets(expr, Some(value))?;
-            let base = if matches!(value, OwnedValue::Null) {
+            let base = if value.is_null() {
                 // A null input has no mapping to write into: the write makes one.
                 empty_object()
             } else {
@@ -3262,6 +3455,35 @@ fn merged_root(mut tree: CommentTree, left: &NodeMeta, right: &NodeMeta) -> Comm
     tree
 }
 
+/// How many earlier entries (shadows, ADR-0027) each repeated key of `map` has; empty for a
+/// mapping that repeats none, which is nearly every mapping.
+fn repeated_key_counts(map: &ObjectMap) -> IndexMap<&str, usize> {
+    let mut counts: IndexMap<&str, usize> = IndexMap::new();
+    if map.has_shadows() {
+        for (key, _, live) in map.occurrences().flagged() {
+            if !live {
+                *counts.entry(key).or_default() += 1;
+            }
+        }
+    }
+    counts
+}
+
+/// The leaf a repeated key's first entry takes when yq's `+` writes the right node `right` over
+/// it (#5429): that node's own comment, tag and quoting, as yq prints it (`k: !!str 5 # bee`).
+/// Not its anchor or merge record: the pass that checks every printed `*alias` against an earlier
+/// `&anchor` walks the by-key tree and never an earlier entry's leaf.
+fn replaced_first_leaf(right: &CommentTree) -> CommentTree {
+    let mut meta = right.meta().clone();
+    meta.anchor = None;
+    meta.clear_merge_record();
+    if meta.is_empty() {
+        CommentTree::empty()
+    } else {
+        CommentTree::leaf(meta)
+    }
+}
+
 fn merge_tree(
     left: &ResultWithComments,
     right: &ResultWithComments,
@@ -3278,10 +3500,7 @@ fn merge_tree(
     // #7070: a null right operand (`.a + null`, `.a + .absent`, `.a * null`) leaves the left node as it
     // is, and yq answers that node itself, so it keeps its flow style and comments (`['dog']`, not a
     // block sequence). A scalar has no collection style to lose, and is the plain case below.
-    if matches!(rv, OwnedValue::Null)
-        && matches!(lv, OwnedValue::Array(_) | OwnedValue::Object(_))
-        && result == lv
-    {
+    if rv.is_null() && matches!(lv, OwnedValue::Array(_) | OwnedValue::Object(_)) && result == lv {
         return Some(lt.clone());
     }
     if let (OwnedValue::Array(l), OwnedValue::Array(r)) = (lv, rv) {
@@ -3410,9 +3629,17 @@ fn merge_tree(
     {
         let mut fields = IndexMap::new();
         let mut keys = IndexMap::new();
+        let l_repeats = repeated_key_counts(l);
         for (key, value) in out {
             let lvalue = l.get(key);
             let rvalue = r.get(key);
+            // yq's `+` writes the right node over a repeated key's *first* entry and leaves the
+            // last one, which `lt.field(key)` describes, as written (`eval.rs`'s yq object `+`,
+            // #5429). The count of the key's earlier entries, when that is what this merge did.
+            let first_replaced = l_repeats
+                .get(key)
+                .copied()
+                .filter(|_| !deep && rvalue.is_some());
             // #8766: when `+` or `*` overwrites or deep-merges a copied YAML merge `"<<"` with
             // a non-merge literal (`!out.has_copied_merge()`), drop the stale plain-merge key
             // style/tag and alias mark so YAML output quotes `"<<":` instead of splicing it.
@@ -3428,6 +3655,8 @@ fn merge_tree(
                     flags,
                     depth + 1,
                 )?,
+                // The last entry of a repeated key, which `+` did not write.
+                (Some(_), Some(_)) if first_replaced.is_some() => lt.field(key).clone(),
                 // `+` of two mappings: the right value is the entry, under the left key's comments.
                 (Some(_), Some(_)) => {
                     let mut child = rt.field(key).clone();
@@ -3481,10 +3710,23 @@ fn merge_tree(
                 key_tree.key_anchor(key).map(str::to_string),
                 key_tag,
                 key_tree.key_alias(key).map(str::to_string),
-                // #6335: the key's earlier entries are the ones the merge left where they were.
-                key_tree
-                    .key_meta(key)
-                    .map_or_else(Vec::new, |meta| meta.shadows().to_vec()),
+                // #6335: the key's earlier entries are the ones the merge left where they were,
+                // but for the first one, which `+` wrote with the right node (#5429).
+                {
+                    let mut shadows = key_tree
+                        .key_meta(key)
+                        .map_or_else(Vec::new, |meta| meta.shadows().to_vec());
+                    if let Some(count) = first_replaced {
+                        if shadows.len() != count {
+                            shadows = vec![CommentTree::empty(); count];
+                        }
+                        shadows[0] = replaced_first_leaf(rt.field(key));
+                        if shadows.iter().all(|leaf| leaf.meta().is_empty()) {
+                            shadows.clear();
+                        }
+                    }
+                    shadows
+                },
             ) {
                 keys.insert(key.to_owned(), meta);
             }
@@ -3506,6 +3748,17 @@ fn merge_tree(
     {
         Some(CommentTree::leaf(if flags.only_new {
             lt.meta().clone()
+        } else if deep && result == rv {
+            // #9025: a `*` merge that replaces a scalar sets the left node from the right one as a
+            // plain assignment's copy does (go-yaml's `Set`): a value of another type brings its own
+            // style and tag, so `!!int 1` merged with `x` is `x`, not `!!int x`, and a custom tag on
+            // the left stays.
+            copied_scalar_presentation(
+                assigned_comments(lt.meta(), rt.meta()),
+                rt,
+                rv,
+                Some((lt, lv)),
+            )
         } else {
             assigned_scalar(lt.meta(), rt.meta())
         }))

@@ -164,7 +164,8 @@ ESCAPES_BYTES = 300 * 1024
 # records), `records-array-2`/`records-array-16` (the records as one JSON array, `[` + records
 # joined by `,\n` + `]`, cut into 2 or 16 files inside a record), `escapes-ndjson` (NDJSON whose
 # strings hold a backslash every few bytes) and `none` (no input file: a `-n` row that reads
-# nothing).
+# nothing). #5429 adds `records-yaml` (the records as block YAML, `users:` and one item each, with an
+# `email`) and `records-yaml-header` (the same text behind one comment line), written as `.yaml`.
 SYNTHETIC_PATTERNS = (
     "records-ndjson",
     "records-doc",
@@ -172,7 +173,13 @@ SYNTHETIC_PATTERNS = (
     "records-array-16",
     "escapes-ndjson",
     "none",
+    "records-yaml",
+    "records-yaml-header",
 )
+# The extension a pattern's files are written with, where it is not `.json`: format detection reads it.
+SYNTHETIC_EXTENSIONS = {"records-yaml": ".yaml", "records-yaml-header": ".yaml"}
+# The one comment line `records-yaml-header` starts with.
+YAML_HEADER = "# Users, one record per item.\n"
 # How many times each of those rows is measured, where every other row takes the median of `--reps`
 # (3). One is enough: their counts were the same on every rep (3 reps of each of two builds on
 # x86_64, every row), and what a row adds to the job is mostly valgrind starting the binary, which
@@ -440,6 +447,15 @@ QUERIES = [
     # shape. Reuses the synthetic `records-doc` fixture (`4,500` records, ~290 KB, 1 rep) with
     # `-o json -I 0` so output formatting does not dilute the evaluator's write/reread work.
     ("doc_yq_assign_select", "records-doc", "290kb", "yq", "(.users[] | select(.active)).y = 1"),
+    # #5429: an object built in yq mode keeps its entries' presentation (comments, quoting, tags,
+    # flow style), so the build first asks whether the text around each value can hold any. The two
+    # rows are the cost of that question on block YAML with none (`yaml_obj_construct`), and with a
+    # single comment at the top (`yaml_header_obj_construct`), where only the first records' windows
+    # reach a mark and every later one must still be answered "plain" without reading it. The
+    # second shape cost +16-18% wall-clock (Apple M6) on #9003's first branch.
+    ("yaml_obj_construct", "records-yaml", "480kb", "yq", '[.users[] | {"n": .name, "e": .email}]'),
+    ("yaml_header_obj_construct", "records-yaml-header", "480kb", "yq",
+     '[.users[] | {"n": .name, "e": .email}]'),
 ]
 
 # Per-query extra CLI flags, inserted between the mode (`jq`/`yq`) and the
@@ -723,31 +739,17 @@ DEFAULT_THRESHOLD = 5.0
 # that noise allows; they are there for a larger cost per record: about 1,000 instructions added
 # to `path_mode::route`, which they pay once per record, moves them +10.48% / +6.16% / +2.83%.
 QUERY_THRESHOLDS = {
-    "users_path_walk": 18.0,
     "seq_name_bad_last": 3.0,
-    "seq_keys_bad_last": 10.0,
     "nd_id": 2.0,
     "nd_select_name": 2.0,
     "nd_pipe30": 2.0,
     "nd_two_defs": 2.0,
     "nd_select_and_or": 2.0,
-    "nd_obj_interp": 18.0,
-    "nd_obj_interp_def": 40.0,
+    "nd_obj_interp": 2.0,
+    "nd_obj_interp_def": 2.0,
     "doc_select_and_or": 2.0,
     "doc_and_def": 2.0,
     "wide_keys_unsorted": 10.0,
-    "fold_append": 40.0,
-    "wide_to_entries": 18.0,
-    "users_yq_del_select": 12.0,
-    "argjson_objects": 20.0,
-    "esc_reduce_inputs": 12.0,
-    "users_del_bound_select": 12.0,
-    "users_assign_scores": 15.0,
-    "esc_inputs_id": 12.0,
-    # #8972 (PR #8979): `yq_assign_lhs_may_need_reread` skips Pass 2 and document clone-and-compare
-    # on disjoint selective `=` writes (-10.5% x86_64, 242.4M -> 217.0M; -11.9% ARM64-Linux,
-    # 228.8M -> 201.7M). One-off until main includes #8979.
-    "doc_yq_assign_select": 15.0,
 }
 
 # #7913: nine one-off entries above stayed for up to four weeks after `main` had their changes,
@@ -756,21 +758,7 @@ QUERY_THRESHOLDS = {
 # change it covers, or `PERMANENT_LOOSE`. `scripts/test_perf_guard.py` fails once `main` is
 # `ONE_OFF_GRACE_MERGES` merges past that pull request's merge, which leaves the pull request's
 # own runs, the merge queue behind it and the follow-up that removes the entry room to pass.
-ONE_OFF_UNTIL = {
-    "users_path_walk": 8917,
-    "seq_keys_bad_last": 8917,
-    "nd_obj_interp": 8917,
-    "nd_obj_interp_def": 8917,
-    "fold_append": 8917,
-    "wide_to_entries": 8917,
-    "users_yq_del_select": 8917,
-    "argjson_objects": 8917,
-    "esc_reduce_inputs": 8917,
-    "users_del_bound_select": 8917,
-    "users_assign_scores": 8917,
-    "esc_inputs_id": 8917,
-    "doc_yq_assign_select": 8979,
-}
+ONE_OFF_UNTIL = {}
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
 ONE_OFF_GRACE_MERGES = 50
 
@@ -994,6 +982,22 @@ def synthetic_records():
     return records
 
 
+def records_yaml():
+    """`synthetic_records` as one block YAML document, `{"users": [...]}`, each record an item of
+    plain scalars with an `email` added after `name` (#5429)."""
+    lines = ["users:"]
+    for record in synthetic_records():
+        fields = json.loads(record)
+        fields = {"id": fields["id"], "name": fields["name"],
+                  "email": f"{fields['name']}@example.org", **fields}
+        first = True
+        for key, value in fields.items():
+            text = ("true" if value else "false") if isinstance(value, bool) else value
+            lines.append(f"  {'- ' if first else '  '}{key}: {text}")
+            first = False
+    return "\n".join(lines) + "\n"
+
+
 def cut_points(text, parts):
     """Where `split_text` cuts `text` into `parts`: at `k * len / parts`, moved forward while the cut
     would fall on or right after a newline or space, so a value spans every boundary (a record of the
@@ -1058,14 +1062,17 @@ def write_synthetic_fixtures(tmp):
         "records-array-16": split_text(array, 16),
         "escapes-ndjson": [escapes_ndjson()],
         "none": [],
+        "records-yaml": [records_yaml().encode()],
+        "records-yaml-header": [(YAML_HEADER + records_yaml()).encode()],
     }
     paths = {}
     for pattern in SYNTHETIC_PATTERNS:
         parts = texts[pattern]
         paths[pattern] = []
         for i, part in enumerate(parts):
-            # `.json`, as every fixture here: the extension is what format detection reads.
-            path = os.path.join(tmp, f"{pattern}" + (f".{i:02d}" if len(parts) > 1 else "") + ".json")
+            # The extension is what format detection reads: `.json` but for `SYNTHETIC_EXTENSIONS`.
+            extension = SYNTHETIC_EXTENSIONS.get(pattern, ".json")
+            path = os.path.join(tmp, f"{pattern}" + (f".{i:02d}" if len(parts) > 1 else "") + extension)
             with open(path, "wb") as f:
                 f.write(part)
             paths[pattern].append(path)

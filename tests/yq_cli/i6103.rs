@@ -73,24 +73,24 @@ fn test_unique_of_json_nulls_keeps_one_6103() -> Result<()> {
     Ok(())
 }
 
-/// Where the key is not a node of the document, `~` and `null` are still one key here and two in
-/// yq (the first two columns are this tool's answer, pinned so the limitations page stays true;
-/// the last is yq v4.53.3's).
+/// The spellings are kept apart where the key is not a node of the document too (#2802): the
+/// third column is this tool's answer and the last is yq v4.53.3's. The alias row is what is
+/// left, pinned so the limitations page stays true.
 const GAPS: &[(&str, &str, &str, &str)] = &[
     (
         "- a: ~\n- a: null\n",
         "unique_by(.a) | length",
-        "1\n",
+        "2\n",
         "2\n",
     ),
-    ("- ~\n- null\n", "group_by(.) | length", "1\n", "2\n"),
-    ("- ~\n- null\n", "map(.) | unique | length", "1\n", "2\n"),
-    ("- ~\n- null\n", ". + [] | unique | length", "1\n", "2\n"),
-    ("- &a ~\n- *a\n- null\n", "unique | length", "1\n", "3\n"),
+    ("- ~\n- null\n", "group_by(.) | length", "2\n", "2\n"),
+    ("- ~\n- null\n", "map(.) | unique | length", "2\n", "2\n"),
+    ("- ~\n- null\n", ". + [] | unique | length", "2\n", "2\n"),
+    ("- &a ~\n- *a\n- null\n", "unique | length", "2\n", "3\n"),
 ];
 
 #[test]
-fn test_unique_without_a_document_node_still_merges_null_spellings_6103() -> Result<()> {
+fn test_unique_without_a_document_node_keeps_null_spellings_6103() -> Result<()> {
     for &(document, filter, here, _yq) in GAPS {
         let (output, code) = run_yq_stdin(filter, document, &[])?;
         assert_eq!(code, 0, "{filter} on {document:?}");

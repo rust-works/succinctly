@@ -40,8 +40,8 @@ use super::value::{
     infinite_float_preview_text, jq_bare_float_display, NumberRepr, OwnedValue,
 };
 use crate::yaml::encode_style::{
-    go_yaml_unicode_separator_scalar, write_go_yaml_double_quoted, write_go_yaml_single_quoted,
-    write_go_yaml_string,
+    go_yaml_multiline_scalar, go_yaml_unicode_separator_scalar, write_go_yaml_double_quoted,
+    write_go_yaml_single_quoted, write_go_yaml_string,
 };
 use crate::yaml::{format_float_with_fraction, format_float_yq_yaml, format_float_yq_yaml_nested};
 
@@ -985,13 +985,26 @@ fn stream_owned_value_yaml<W: core::fmt::Write>(
 pub(crate) fn owned_value_to_yaml_format(value: &OwnedValue) -> String {
     let mut out = String::new();
     let written = match value {
-        OwnedValue::String(s) => stream_yaml_string(&mut out, s),
+        OwnedValue::String(s) => stream_yaml_root_string(&mut out, s, 2),
         _ => stream_owned_value_yaml(value, &mut out, "", 2, ' ', false),
     };
     // Writing to a `String` cannot fail.
     written.expect("writing to a String cannot fail");
     out.push('\n');
     out
+}
+
+/// A string that is the whole document: with a line break, the block scalar (or quoted text)
+/// go-yaml writes for it, its lines `width` in (#5836); otherwise as [`stream_yaml_string`].
+fn stream_yaml_root_string<W: core::fmt::Write>(
+    out: &mut W,
+    s: &str,
+    width: usize,
+) -> core::fmt::Result {
+    match go_yaml_multiline_scalar(s, &" ".repeat(width), width) {
+        Some(scalar) => out.write_str(&scalar),
+        None => stream_yaml_string(out, s),
+    }
 }
 
 /// The width yq's `to_yaml(N)` encoder reads an indent of `N` as: `0` is four spaces and `1` is two
@@ -1005,13 +1018,23 @@ pub(crate) fn yq_to_yaml_indent_width(indent: usize) -> usize {
     }
 }
 
+/// The width yq's YAML encoder writes for a requested indent `N`: [`yq_to_yaml_indent_width`] up
+/// to 9, and 2 past that. One definition for `to_yaml(N)` and for `tostring`, which reads `-I`
+/// (#9029).
+pub(crate) fn yq_encoder_indent_width(indent: usize) -> usize {
+    match yq_to_yaml_indent_width(indent) {
+        n if n > 9 => 2,
+        n => n,
+    }
+}
+
 /// [`owned_value_to_yaml_format`] with yq's `to_yaml(N)` indent (#4206). yq's encoder reads `0`
-/// as four spaces and `1` as two, then takes `N` as written.
+/// as four spaces and `1` as two, takes `N` up to 9 as written, and past that writes 2.
 pub(crate) fn owned_value_to_yaml_format_indented(value: &OwnedValue, indent: usize) -> String {
-    let width = yq_to_yaml_indent_width(indent);
+    let width = yq_encoder_indent_width(indent);
     let mut out = String::new();
     let written = match value {
-        OwnedValue::String(s) => stream_yaml_string(&mut out, s),
+        OwnedValue::String(s) => stream_yaml_root_string(&mut out, s, width),
         _ => stream_owned_value_yaml(value, &mut out, "", width, ' ', false),
     };
     // Writing to a `String` cannot fail.
@@ -1061,14 +1084,15 @@ pub(crate) fn owned_container_to_yaml_string(value: &OwnedValue, flow: bool) -> 
     let written = if flow {
         stream_owned_value_yaml(value, &mut out, "", 0, ' ', false)
     } else {
-        stream_owned_value_yaml(value, &mut out, "", 2, ' ', false)
+        let width = super::eval::yq_tostring_indent();
+        stream_owned_value_yaml(value, &mut out, "", width, ' ', false)
     };
     // Writing to a `String` cannot fail.
     written.expect("writing to a String cannot fail");
-    // yq chomps the one line break its encoder ends the text with; this writer ends none, so
-    // this only keeps that so if a node ever does (a block scalar).
+    // yq chomps the line break its encoder ends the text with; this writer ends none, except the
+    // one a `|+` block scalar keeps.
     if out.ends_with('\n') {
-        out.pop(); // patchcov: coverage tolerate-line reason="unreachable: stream_owned_value_yaml ends no container with a line break today (a multi-line string is double-quoted), so this only guards the chomp invariant if that changes (#1130)"
+        out.pop(); // A `|+` block scalar as the last entry ends with a break of its own.
     }
     out
 }
@@ -1086,15 +1110,14 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
 ) -> core::fmt::Result {
     assert_value_tree_depth(depth);
     match value {
-        OwnedValue::SpelledScalar(kind, _) => stream_owned_value_yaml_at_depth(
-            &kind.canonical(),
-            out,
-            indent,
-            indent_spaces,
-            unit,
-            sort_keys,
-            depth,
-        ),
+        // ADR-0028: the document's own spelling (`~`, `Null`, nothing at all). Nothing at all
+        // cannot be an item of a flow collection, where it would drop the item on reading back.
+        OwnedValue::SpelledScalar(_, text)
+            if text.is_empty() && indent_spaces == 0 && depth > 0 =>
+        {
+            out.write_str("null")
+        }
+        OwnedValue::SpelledScalar(_, text) => out.write_str(text),
         OwnedValue::Null => out.write_str("null"),
         OwnedValue::Bool(true) => out.write_str("true"),
         OwnedValue::Bool(false) => out.write_str("false"),
@@ -1174,6 +1197,11 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
                         out.write_char('\n')?;
                         out.write_str(indent)?;
                     }
+                    // ADR-0028: an empty value is the dash alone, with no space after it.
+                    if matches!(elem, OwnedValue::SpelledScalar(_, text) if text.is_empty()) {
+                        out.write_char('-')?;
+                        continue;
+                    }
                     out.write_str("- ")?;
                     // A non-empty container element renders in real yq's
                     // "compact" form (#785): sharing `- `'s own line with
@@ -1197,6 +1225,10 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
                             sort_keys,
                             depth + 1,
                         )?;
+                    } else if let Some(scalar) =
+                        block_scalar_at(elem, &compact_indent(indent), COMPACT_DASH_WIDTH)
+                    {
+                        out.write_str(&scalar)?;
                     } else {
                         let child_indent = deeper_indent(indent, indent_spaces, unit);
                         stream_owned_value_yaml_at_depth(
@@ -1258,9 +1290,17 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
                             sort_keys,
                             depth + 1,
                         )?;
-                    } else {
+                    } else if !matches!(val, OwnedValue::SpelledScalar(_, text) if text.is_empty())
+                    {
+                        // ADR-0028: an empty value is `k:` alone, with no space after it.
                         out.write_char(' ')?;
                         let child_indent = deeper_indent(indent, indent_spaces, unit);
+                        if let Some(scalar) =
+                            block_scalar_at(val, &child_indent, child_indent.len() - indent.len())
+                        {
+                            out.write_str(&scalar)?;
+                            continue;
+                        }
                         stream_owned_value_yaml_at_depth(
                             val,
                             out,
@@ -1275,6 +1315,17 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
                 Ok(())
             }
         }
+    }
+}
+
+/// The text of `value` as an entry of a block collection when it is a string with a line break
+/// (#5836): yq writes a `|` block scalar there, or quotes where go-yaml's emitter refuses one.
+/// `indent` is the indent of the block's lines and `digit` the indentation indicator, as for
+/// [`go_yaml_multiline_scalar`].
+fn block_scalar_at(value: &OwnedValue, indent: &str, digit: usize) -> Option<String> {
+    match value {
+        OwnedValue::String(s) => go_yaml_multiline_scalar(s, indent, digit),
+        _ => None,
     }
 }
 

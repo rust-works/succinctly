@@ -5418,7 +5418,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     fn parse_unquoted_key(&mut self) -> Result<usize, YamlError> {
         let start = self.pos;
         if self.yq_mode {
-            self.reject_unstartable_plain_at(self.pos)?;
+            self.reject_unstartable_block_plain_at(self.pos)?;
         }
 
         while let Some(b) = self.peek() {
@@ -9566,7 +9566,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     fn check_plain_scalar(&self) -> Result<(), YamlError> {
         if self.yq_mode {
             if let Some(span) = self.last_plain_scalar {
-                self.reject_unstartable_plain_at(span.start)?;
+                self.reject_unstartable_block_plain_at(span.start)?;
             }
         }
         self.check_unicode_break_tab()
@@ -9580,6 +9580,22 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     fn reject_unstartable_plain_at(&self, at: usize) -> Result<(), YamlError> {
         if matches!(self.input.get(at), Some(b'%' | b'@' | b'`')) {
             return Err(self.err_unexpected_char(at, "found character that cannot start any token"));
+        }
+        Ok(())
+    }
+
+    /// [`Self::reject_unstartable_plain_at`] for a scalar in block context, where `,`, `]` and `}`
+    /// start none either (#8905): go-yaml scans them as flow indicators at any depth, so it finds no
+    /// node there (`did not find expected node content`), as a document, a value, an item or a key.
+    /// One inside a plain scalar, or opening a line that continues it, is content and never reaches
+    /// here. Flow context must not use this: there they end an empty entry (`{a: }`).
+    fn reject_unstartable_block_plain_at(&self, at: usize) -> Result<(), YamlError> {
+        self.reject_unstartable_plain_at(at)?;
+        if matches!(self.input.get(at), Some(b',' | b']' | b'}')) {
+            return Err(YamlError::FlowIndicatorOpensNode {
+                offset: at,
+                char: char::from(self.input[at]),
+            });
         }
         Ok(())
     }
@@ -14648,6 +14664,66 @@ mod tests {
         //     "Document --- name"      # expected: "Document", then {"name": "Bob"}
         let docs = documents(b"Document\n---\nname: Bob\n");
         assert_eq!(docs, vec!["\"Document\"", "{\"name\":\"Bob\"}"]);
+    }
+
+    #[test]
+    fn yq_mode_refuses_a_block_scalar_opening_on_a_flow_indicator_8905() {
+        for c in [",", "]", "}"] {
+            // Every block position a plain scalar can start in: yq v4.53.3 refuses each.
+            for form in [
+                "@x\n",
+                "@\n",
+                "  @x\n",
+                "# c\n@x\n",
+                "---\n@x\n",
+                "--- @x\n",
+                "a: 1\n---\n@x\n",
+                "a: @x\n",
+                "a:\t@x\n",
+                "a:\n  @x\n",
+                "- @x\n",
+                "-\n  @x\n",
+                "- - @x\n",
+                "- a: @x\n",
+                "@x: 1\n",
+                "a:\n  @x: 1\n",
+                "- @x: 1\n",
+                "a: 1\n@x: 2\n",
+                "? @x\n",
+                "? a\n: @x\n",
+                "&a @x\n",
+                "!!str @x\n",
+                "a: &a @x\n",
+                "a: !!str @x\n",
+                "a: &a\n  @x\n",
+            ] {
+                let bad = form.replace('@', c);
+                assert!(build_semi_index_yq(bad.as_bytes()).is_err(), "{bad:?}");
+            }
+            // Inside a scalar, on a line that continues one, quoted or in a block scalar it is
+            // content, as in yq.
+            for form in [
+                "a: x@y\n",
+                "a: x\n  @y\n",
+                "x\n@y\n",
+                "- x\n  @y\n",
+                "\"@x\"\n",
+                "'@x': 1\n",
+                "a: |\n  @x\n",
+                "a: -@x\n",
+            ] {
+                let good = form.replace('@', c);
+                assert!(build_semi_index_yq(good.as_bytes()).is_ok(), "{good:?}");
+            }
+        }
+        // Flow context is untouched: there the three end an entry.
+        for good in [&b"{a: }\n"[..], b"{a: , b: 1}\n", b"[a, ]\n", b"{a: 1, }\n"] {
+            assert!(build_semi_index_yq(good).is_ok(), "{good:?}");
+        }
+        // The library loader keeps reading these as text.
+        for kept in [&b",x\n"[..], b"a: ]x\n", b"- }x\n"] {
+            assert!(build_semi_index(kept).is_ok(), "{kept:?}");
+        }
     }
 
     #[test]
