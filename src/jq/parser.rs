@@ -3682,6 +3682,133 @@ fn collect_sites<'a, T>(
 /// See [`Parser::shadow_retry_budget`].
 const SHADOW_RETRY_BUDGET: usize = 64;
 
+/// yq's zero-argument operators, written bare, that its parser lets nothing traverse (#9078):
+/// `length.b` and `tag[0]` are `bad expression`. `length().b`, `(length).b` and `length | .b` are
+/// read. Probed one by one against yq v4.53.3.
+const YQ_BARE_ENDS_THE_TERM: &[&str] = &[
+    "length",
+    "type",
+    "tag",
+    "kind",
+    "key",
+    "line",
+    "column",
+    "style",
+    "anchor",
+    "alias",
+    "line_comment",
+    "lineComment",
+    "linecomment",
+    "head_comment",
+    "headComment",
+    "headcomment",
+    "foot_comment",
+    "footComment",
+    "footcomment",
+    "to_string",
+    "to_number",
+    "tonumber",
+    "tostring",
+    "to_json",
+    "tojson",
+    "to_yaml",
+    "toyaml",
+    "to_props",
+    "toprops",
+    "to_csv",
+    "tocsv",
+    "to_tsv",
+    "totsv",
+    "to_xml",
+    "toxml",
+    "from_yaml",
+    "fromyaml",
+    "from_json",
+    "from_xml",
+    "fromxml",
+    "from_props",
+    "fromprops",
+    "from_csv",
+    "fromcsv",
+    "from_tsv",
+    "fromtsv",
+    "from_entries",
+    "fromentries",
+    "fromEntries",
+    "add",
+    "min",
+    "max",
+    "any",
+    "all",
+    "not",
+    "document_index",
+    "documentIndex",
+    "documentindex",
+    "di",
+    "file_index",
+    "fileIndex",
+    "fileindex",
+    "fi",
+    "filename",
+    "fileName",
+    "file_name",
+    "trim",
+    "upcase",
+    "downcase",
+    "now",
+    "root",
+    "is_key",
+    "iskey",
+    "from_unix",
+    "fromunix",
+    "to_unix",
+    "tounix",
+    "env",
+    "envsubst",
+    "array_to_map",
+    "array_tomap",
+    "arrayto_map",
+    "arraytomap",
+    "@json",
+    "@yaml",
+    "@base64",
+    "@base64d",
+    "@csv",
+    "@tsv",
+    "@props",
+    "@sh",
+    "@uri",
+    "@urid",
+    "@xml",
+    "@xmld",
+    "@yamld",
+    "@jsond",
+    "@propsd",
+    "@csvd",
+    "@tsvd",
+];
+
+/// yq's other zero-argument operators, which take a traversal as well as empty parentheses.
+const YQ_BARE_TAKES_A_TRAVERSAL: &[&str] = &[
+    "keys",
+    "sort",
+    "unique",
+    "reverse",
+    "flatten",
+    "first",
+    "explode",
+    "to_entries",
+    "toentries",
+    "toEntries",
+    "path",
+    "parent",
+    "splitDoc",
+    "split_doc",
+    "splitdoc",
+    "pivot",
+    "shuffle",
+];
+
 /// The other spellings yq's lexer accepts for an operator this parser spells with underscores
 /// (#6078): `line_?comment|lineComment` is `line_comment`, `linecomment` and `lineComment`; a
 /// rule such as `to_?entries|toEntries` adds `toentries` and `toEntries` to `to_entries`. Read
@@ -14655,6 +14782,57 @@ impl<'a> Parser<'a> {
     /// against v4.53.3 for `"abc"[0:1]`, `1[0]` and `@base64[0]`), so
     /// widening unconditionally would introduce a new divergence rather
     /// than close one.
+    /// The word the cursor is just past when it is one of `words`, and not a field or variable
+    /// of that name.
+    fn just_read_word(&self, words: &[&str]) -> Option<&'a str> {
+        let input = self.input;
+        let before = &input[..self.pos];
+        let mut start = before
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            .len();
+        if before[..start].ends_with('@') {
+            start -= 1;
+        }
+        if before[..start].ends_with(['.', '$']) {
+            return None;
+        }
+        let word = &before[start..];
+        words.contains(&word).then_some(word)
+    }
+
+    /// What yq allows straight after a zero-argument operator written bare (#9078): empty
+    /// parentheses, which this consumes, and after most of them no traversal at all.
+    fn read_after_yq_bare_operator(&mut self) -> Result<(), ParseError> {
+        if self.mode != ParserMode::Yq {
+            return Ok(());
+        }
+        let ends_the_term = self.just_read_word(YQ_BARE_ENDS_THE_TERM);
+        let Some(name) = ends_the_term.or_else(|| self.just_read_word(YQ_BARE_TAKES_A_TRAVERSAL))
+        else {
+            return Ok(());
+        };
+        let after_word = self.pos;
+        self.skip_ws();
+        if self.peek() == Some('(') {
+            self.next();
+            self.skip_ws();
+            if self.peek() == Some(')') {
+                self.next();
+                return Ok(());
+            }
+        } else if ends_the_term.is_some()
+            && !self.jq_extensions
+            && matches!(self.peek(), Some('.' | '['))
+        {
+            return Err(ParseError::new(
+                format!("bad expression, please check expression syntax: after {name}"),
+                self.pos,
+            ));
+        }
+        self.pos = after_word;
+        Ok(())
+    }
+
     fn postfix_if_jq(&mut self, expr: Expr) -> Result<Expr, ParseError> {
         if self.mode == ParserMode::Jq {
             self.parse_postfix(expr)
@@ -14726,6 +14904,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix(&mut self, mut expr: Expr) -> Result<Expr, ParseError> {
+        self.read_after_yq_bare_operator()?;
         // #8053: whether a bracket read now follows the term with nothing but brackets between, so
         // that it is marked ([`Expr::yq_dotless_bracket_of`]). Only after a term the empty-stage
         // rule can re-emit and that is one stage of a pipe: not a path, a call or a pipe in
