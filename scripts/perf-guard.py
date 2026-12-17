@@ -750,10 +750,6 @@ QUERY_THRESHOLDS = {
     "doc_select_and_or": 2.0,
     "doc_and_def": 2.0,
     "wide_keys_unsorted": 10.0,
-    # #8972 (PR #8979): `yq_assign_lhs_may_need_reread` skips Pass 2 and document clone-and-compare
-    # on disjoint selective `=` writes (-10.5% x86_64, 242.4M -> 217.0M; -11.9% ARM64-Linux,
-    # 228.8M -> 201.7M). One-off until main includes #8979.
-    "doc_yq_assign_select": 15.0,
 }
 
 # #7913: nine one-off entries above stayed for up to four weeks after `main` had their changes,
@@ -762,9 +758,7 @@ QUERY_THRESHOLDS = {
 # change it covers, or `PERMANENT_LOOSE`. `scripts/test_perf_guard.py` fails once `main` is
 # `ONE_OFF_GRACE_MERGES` merges past that pull request's merge, which leaves the pull request's
 # own runs, the merge queue behind it and the follow-up that removes the entry room to pass.
-ONE_OFF_UNTIL = {
-    "doc_yq_assign_select": 8979,
-}
+ONE_OFF_UNTIL = {}
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
 ONE_OFF_GRACE_MERGES = 50
 
