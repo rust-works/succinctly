@@ -3443,6 +3443,35 @@ fn merged_root(mut tree: CommentTree, left: &NodeMeta, right: &NodeMeta) -> Comm
     tree
 }
 
+/// How many earlier entries (shadows, ADR-0027) each repeated key of `map` has; empty for a
+/// mapping that repeats none, which is nearly every mapping.
+fn repeated_key_counts(map: &ObjectMap) -> IndexMap<&str, usize> {
+    let mut counts: IndexMap<&str, usize> = IndexMap::new();
+    if map.has_shadows() {
+        for (key, _, live) in map.occurrences().flagged() {
+            if !live {
+                *counts.entry(key).or_default() += 1;
+            }
+        }
+    }
+    counts
+}
+
+/// The leaf a repeated key's first entry takes when yq's `+` writes the right node `right` over
+/// it (#5429): that node's own comment, tag and quoting, as yq prints it (`k: !!str 5 # bee`).
+/// Not its anchor or merge record: the pass that checks every printed `*alias` against an earlier
+/// `&anchor` walks the by-key tree and never an earlier entry's leaf.
+fn replaced_first_leaf(right: &CommentTree) -> CommentTree {
+    let mut meta = right.meta().clone();
+    meta.anchor = None;
+    meta.clear_merge_record();
+    if meta.is_empty() {
+        CommentTree::empty()
+    } else {
+        CommentTree::leaf(meta)
+    }
+}
+
 fn merge_tree(
     left: &ResultWithComments,
     right: &ResultWithComments,
@@ -3591,9 +3620,17 @@ fn merge_tree(
     {
         let mut fields = IndexMap::new();
         let mut keys = IndexMap::new();
+        let l_repeats = repeated_key_counts(l);
         for (key, value) in out {
             let lvalue = l.get(key);
             let rvalue = r.get(key);
+            // yq's `+` writes the right node over a repeated key's *first* entry and leaves the
+            // last one, which `lt.field(key)` describes, as written (`eval.rs`'s yq object `+`,
+            // #5429). The count of the key's earlier entries, when that is what this merge did.
+            let first_replaced = l_repeats
+                .get(key)
+                .copied()
+                .filter(|_| !deep && rvalue.is_some());
             // #8766: when `+` or `*` overwrites or deep-merges a copied YAML merge `"<<"` with
             // a non-merge literal (`!out.has_copied_merge()`), drop the stale plain-merge key
             // style/tag and alias mark so YAML output quotes `"<<":` instead of splicing it.
@@ -3609,6 +3646,8 @@ fn merge_tree(
                     flags,
                     depth + 1,
                 )?,
+                // The last entry of a repeated key, which `+` did not write.
+                (Some(_), Some(_)) if first_replaced.is_some() => lt.field(key).clone(),
                 // `+` of two mappings: the right value is the entry, under the left key's comments.
                 (Some(_), Some(_)) => {
                     let mut child = rt.field(key).clone();
@@ -3662,10 +3701,23 @@ fn merge_tree(
                 key_tree.key_anchor(key).map(str::to_string),
                 key_tag,
                 key_tree.key_alias(key).map(str::to_string),
-                // #6335: the key's earlier entries are the ones the merge left where they were.
-                key_tree
-                    .key_meta(key)
-                    .map_or_else(Vec::new, |meta| meta.shadows().to_vec()),
+                // #6335: the key's earlier entries are the ones the merge left where they were,
+                // but for the first one, which `+` wrote with the right node (#5429).
+                {
+                    let mut shadows = key_tree
+                        .key_meta(key)
+                        .map_or_else(Vec::new, |meta| meta.shadows().to_vec());
+                    if let Some(count) = first_replaced {
+                        if shadows.len() != count {
+                            shadows = vec![CommentTree::empty(); count];
+                        }
+                        shadows[0] = replaced_first_leaf(rt.field(key));
+                        if shadows.iter().all(|leaf| leaf.meta().is_empty()) {
+                            shadows.clear();
+                        }
+                    }
+                    shadows
+                },
             ) {
                 keys.insert(key.to_owned(), meta);
             }
