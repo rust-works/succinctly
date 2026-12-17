@@ -57307,7 +57307,7 @@ pub fn eval_documents_together<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     documents: &[(OwnedValue, usize, usize, bool)],
 ) -> QueryResult<'a, W> {
-    eval_documents_together_recording::<W, S>(expr, documents, None)
+    eval_documents_together_recording::<W, S>(expr, documents, None, None)
 }
 
 /// [`eval_documents_together`] that also answers each result's document and file index, as yq's
@@ -57321,14 +57321,45 @@ pub fn eval_documents_together_with_origins<'a, W: Clone + AsRef<[u64]>, S: Eval
     documents: &[(OwnedValue, usize, usize, bool)],
 ) -> (QueryResult<'a, W>, Vec<super::eval_generic::ResultOrigin>) {
     let mut origins = Vec::new();
-    let result = eval_documents_together_recording::<W, S>(expr, documents, Some(&mut origins));
+    let result =
+        eval_documents_together_recording::<W, S>(expr, documents, Some(&mut origins), None);
     (result, origins)
+}
+
+/// [`eval_documents_together`] under an `--eval-all` presentation gate
+/// ([`presentation_src::enter_documents`](super::presentation_src::enter_documents), ADR-0030 P2,
+/// #5429): the documents it reindexed, in list order (`None` for one kept an owned value), are
+/// handed back rather than dropped, since the handles the results carry name their nodes. Each
+/// result's origin is recorded as [`eval_documents_together_with_origins`] does, when `origins`.
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+#[allow(clippy::type_complexity)] // the three parts of one evaluation, named at the one caller
+pub fn eval_documents_together_presenting<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    documents: &[(OwnedValue, usize, usize, bool)],
+    origins: bool,
+) -> (
+    QueryResult<'a, W>,
+    Option<Vec<super::eval_generic::ResultOrigin>>,
+    Vec<Option<super::value::ReindexedDoc>>,
+) {
+    let mut kept = Vec::new();
+    let mut noted = Vec::new();
+    let result = eval_documents_together_recording::<W, S>(
+        expr,
+        documents,
+        origins.then_some(&mut noted),
+        Some(&mut kept),
+    );
+    (result, origins.then_some(noted), kept)
 }
 
 fn eval_documents_together_recording<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     documents: &[(OwnedValue, usize, usize, bool)],
     origins: Option<&mut Vec<super::eval_generic::ResultOrigin>>,
+    keep: Option<&mut Vec<Option<super::value::ReindexedDoc>>>,
 ) -> QueryResult<'a, W> {
     use super::eval_generic::{reindex_bridge_is_identity, NodeOrigin, YqDocument};
     let _origin_tracking = super::eval_generic::node_origin::enter_program_tracking_if::<S>(expr);
@@ -57354,6 +57385,18 @@ fn eval_documents_together_recording<'a, W: Clone + AsRef<[u64]>, S: EvalSemanti
     };
     // #4646: a cursor into one of these throwaway documents asks the position resolver (if one
     // is installed) about the source it stands for.
+    // ADR-0030 P2 (#5429): under an `--eval-all` presentation gate each document's cursors stamp
+    // handles of its own slot.
+    if keep.is_some() {
+        for (at, doc) in docs.iter().enumerate() {
+            if let Some(doc) = doc {
+                super::presentation_src::register_document(
+                    at,
+                    super::document::DocumentCursor::document_token(&doc.root()),
+                );
+            }
+        }
+    }
     for ((_, file, document, _), doc) in documents.iter().zip(&docs) {
         if let Some(doc) = doc {
             super::eval_generic::register_source_document(
@@ -57385,6 +57428,10 @@ fn eval_documents_together_recording<'a, W: Clone + AsRef<[u64]>, S: EvalSemanti
     // The throwaway documents are dropped on return, and a later one could be allocated where
     // one stood (#4646).
     super::eval_generic::forget_source_documents();
+    drop(inputs);
+    if let Some(keep) = keep {
+        *keep = docs;
+    }
     result
 }
 

@@ -531,7 +531,7 @@ fn empty_value_line_ends_at(text: &[u8], end: usize) -> bool {
 #[cfg(feature = "std")]
 mod imp {
     use super::SrcRef;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     /// The open gate: its document slot, and the document token of the index it was opened for.
     #[derive(Clone, Copy)]
@@ -540,10 +540,22 @@ mod imp {
         token: usize,
         /// Set once a mapping construction found the whole document plain: no later one stamps.
         plain_constructions: bool,
+        /// How many documents an `--eval-all` gate ([`enter_documents`]) was opened for, whose
+        /// slots run from `slot`; `0` for the gate of one document.
+        documents: u32,
+    }
+
+    /// The documents an `--eval-all` gate stamps for: whether each may hold presentation, and the
+    /// token of each one registered, with its place in the list.
+    #[derive(Default)]
+    struct Documents {
+        wanted: Vec<bool>,
+        tokens: std::collections::HashMap<usize, u32>,
     }
 
     thread_local! {
         static OPEN: Cell<Option<Open>> = const { Cell::new(None) };
+        static DOCUMENTS: RefCell<Documents> = RefCell::new(Documents::default());
         static NEXT_SLOT: Cell<u32> = const { Cell::new(0) };
         static STAMPED: Cell<bool> = const { Cell::new(false) };
         static CONSTRUCTION_STAMPS: Cell<usize> = const { Cell::new(0) };
@@ -555,6 +567,8 @@ mod imp {
         previous: Option<Open>,
         previous_stamped: bool,
         previous_construction_stamps: usize,
+        /// The documents of the `--eval-all` gate replaced, when this guard closes one.
+        previous_documents: Option<Documents>,
     }
 
     impl Drop for Guard {
@@ -562,6 +576,9 @@ mod imp {
             OPEN.with(|open| open.set(self.previous));
             STAMPED.with(|stamped| stamped.set(self.previous_stamped));
             CONSTRUCTION_STAMPS.with(|count| count.set(self.previous_construction_stamps));
+            if let Some(documents) = self.previous_documents.take() {
+                DOCUMENTS.with(|current| *current.borrow_mut() = documents);
+            }
         }
     }
 
@@ -579,6 +596,7 @@ mod imp {
                 slot,
                 token,
                 plain_constructions: false,
+                documents: 0,
             }))
         });
         let previous_stamped = STAMPED.with(|stamped| stamped.replace(false));
@@ -587,7 +605,90 @@ mod imp {
             previous,
             previous_stamped,
             previous_construction_stamps,
+            previous_documents: None,
         }
+    }
+
+    /// Open the gate for the document list of an `--eval-all` evaluation (#5429, #4380).
+    ///
+    /// One slot goes to each document, in list order, of which those `wanted` may be stamped once
+    /// the evaluator registers their tokens ([`register_document`]). `None` where no document is
+    /// wanted, so that a list of plain documents opens no gate and pays nothing.
+    pub fn enter_documents(wanted: Vec<bool>) -> Option<Guard> {
+        if !wanted.contains(&true) {
+            return None;
+        }
+        let count = u32::try_from(wanted.len()).ok()?;
+        let slot = NEXT_SLOT.with(|next| {
+            let slot = next.get();
+            next.set(slot.wrapping_add(count));
+            slot
+        });
+        let previous = OPEN.with(|open| {
+            open.replace(Some(Open {
+                slot,
+                // No document's token: every stamp asks the registered list.
+                token: 0,
+                plain_constructions: false,
+                documents: count,
+            }))
+        });
+        let previous_stamped = STAMPED.with(|stamped| stamped.replace(false));
+        let previous_construction_stamps = CONSTRUCTION_STAMPS.with(|count| count.replace(0));
+        let previous_documents = DOCUMENTS.with(|current| {
+            current.replace(Documents {
+                wanted,
+                tokens: std::collections::HashMap::new(),
+            })
+        });
+        Some(Guard {
+            previous,
+            previous_stamped,
+            previous_construction_stamps,
+            previous_documents: Some(previous_documents),
+        })
+    }
+
+    /// Registers the cursors with `token` as those of document `index` of the open `--eval-all`
+    /// gate's list, when that document is wanted; nothing otherwise.
+    pub fn register_document(index: usize, token: usize) {
+        let Some(open) = OPEN.with(Cell::get) else {
+            return;
+        };
+        if open.documents == 0 {
+            return;
+        }
+        DOCUMENTS.with(|current| {
+            let mut current = current.borrow_mut();
+            if current.wanted.get(index).copied().unwrap_or(false) {
+                if let Ok(index) = u32::try_from(index) {
+                    current.tokens.insert(token, index);
+                }
+            }
+        });
+    }
+
+    /// Whether the open gate is an `--eval-all` one ([`enter_documents`]).
+    #[inline]
+    pub fn is_open_for_documents() -> bool {
+        OPEN.with(|open| open.get().is_some_and(|open| open.documents > 0))
+    }
+
+    /// The place in the list and the node id `src` names, when the open `--eval-all` gate made it.
+    pub fn resolve_document(src: SrcRef) -> Option<(usize, usize)> {
+        let open = OPEN.with(Cell::get)?;
+        let index = src.doc.checked_sub(open.slot)?;
+        (open.documents > 0 && index < open.documents).then(|| (index as usize, src.bp_position()))
+    }
+
+    /// [`stamp`] under an `--eval-all` gate: the slot of the registered document with `token`.
+    #[cold]
+    #[inline(never)]
+    fn stamp_document(open: Open, token: usize, node_id: usize) -> Option<SrcRef> {
+        let index = DOCUMENTS.with(|current| current.borrow().tokens.get(&token).copied())?;
+        let src = SrcRef::at(open.slot.wrapping_add(index), node_id)?;
+        STAMPED.with(|stamped| stamped.set(true));
+        Some(src)
     }
 
     /// Counts one more mapping construction this gate was asked to stamp, and answers the count:
@@ -632,6 +733,9 @@ mod imp {
     pub fn stamp(token: usize, node_id: usize) -> Option<SrcRef> {
         let open = OPEN.with(Cell::get)?;
         if open.token != token {
+            if open.documents > 0 {
+                return stamp_document(open, token, node_id);
+            }
             return None;
         }
         let src = SrcRef::at(open.slot, node_id)?;
@@ -695,11 +799,27 @@ mod imp {
     pub fn resolve(_src: SrcRef, _token: usize) -> Option<usize> {
         None
     }
+
+    pub fn enter_documents(_wanted: alloc::vec::Vec<bool>) -> Option<Guard> {
+        None
+    }
+
+    pub fn register_document(_index: usize, _token: usize) {}
+
+    #[inline]
+    pub fn is_open_for_documents() -> bool {
+        false
+    }
+
+    pub fn resolve_document(_src: SrcRef) -> Option<(usize, usize)> {
+        None
+    }
 }
 
 pub use imp::{
-    count_construction_stamp, enter, is_open, is_open_for_constructions, mark_constructions_plain,
-    resolve, stamp, stamped, Guard,
+    count_construction_stamp, enter, enter_documents, is_open, is_open_for_constructions,
+    is_open_for_documents, mark_constructions_plain, register_document, resolve, resolve_document,
+    stamp, stamped, Guard,
 };
 
 #[cfg(all(test, feature = "std"))]

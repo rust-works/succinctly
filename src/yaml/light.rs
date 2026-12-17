@@ -4688,24 +4688,28 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             return Some(document);
         }
 
-        // Find the document-level ancestor (direct child of root)
-        // Navigate up until parent is root (bp_pos=0)
-        let mut doc_ancestor = *self;
-        while let Some(parent) = doc_ancestor.parent() {
-            if parent.bp_pos == 0 {
-                // doc_ancestor is now the document-level node
-                break;
-            }
-            doc_ancestor = parent;
-        }
-
-        // The document's place among the root's children (#4871). A position that is not one
-        // (a root with no children) falls back to the first document, as the sibling walk did.
+        // A document's subtree is contiguous in BP order and follows its root, so the document
+        // holding any other node is the last whose root comes before it: a binary search of the
+        // list, not a climb of one `enclose` per level to the stream's node (#4871; ADR-0030 P2,
+        // #5429, where `--eval-all` asks it of every node whose presentation it resolves). A list
+        // with no document (a root with no children) answers `None`, as the climb did.
         let starts = self.index.document_starts();
         if starts.is_empty() {
             return None;
         }
-        Some(starts.binary_search(&doc_ancestor.bp_pos).unwrap_or(0))
+        Some(
+            starts
+                .partition_point(|&start| start <= self.bp_pos)
+                .saturating_sub(1),
+        )
+    }
+
+    /// Whether this scalar may hold presentation, read over its own line where that is enough
+    /// ([`YamlIndex::scalar_may_hold_presentation`], #5429).
+    #[must_use]
+    pub fn scalar_may_hold_presentation(&self) -> bool {
+        self.index
+            .scalar_may_hold_presentation(self.text, self.bp_pos)
     }
 
     /// Get the style of this node.
