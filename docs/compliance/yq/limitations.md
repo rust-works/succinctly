@@ -3044,7 +3044,9 @@ same expression already answered without the consumer around it.
   `setpath([.b]; 1)` without a `b` is refused, where yq replaces the whole document with `1`.
   Two further differences: a value that is or holds the whole document (`.`, `.b = 1`, `sortKeys(.b)`) is nested once here, where yq nests it repeatedly;
   and `parent` or `key` inside an argument finds nothing here where yq finds them.
-  After a `.[]` the path is read over every node, as yq reads it (#9086), except inside `with(...)` and after a parenthesised comma in an assignment's right side (`.x = [(.a, .b) | setpath(["q"]; 1)]`), where each node still reads its own.
+  After a `.[]`, `..` or comma in the same pipe the path is counted over every node, as yq counts it (#9086), and two or more paths are refused.
+  Each node still reads and writes its own path in an assignment's right side (`.x = [.a[] | setpath(["q"]; 1)]`), inside `with(...)` or `map(...)`, after `.a[0,1]`, and where a stage before `setpath` has an effect or reads a position or presentation (`key`, `line`, a comment).
+  The same holds for a pipe that runs once per node of an outer one (`.a[] | [.b[] | setpath(.p; 1)]`), and for a whole filter in which a `setpath` path names a variable (`setpath([$k]; 1)`), though yq counts `[$k]` over every node too.
 - **Two-argument escape ordering** ([#1533](https://github.com/rust-works/succinctly/issues/1533),
   now fully closed). The escape-clearing above is deliberately *not* applied to
   `fanout_two_args`: emptying one slot's values skips the body, which is where the other slot

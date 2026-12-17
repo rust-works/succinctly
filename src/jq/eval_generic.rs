@@ -60,6 +60,7 @@ use super::document::{
 use super::element_run::ElementRun;
 use super::encoder_comments::{EncoderComments, EncoderEntry, EncoderMembers, EncoderNodeComments};
 use super::error::EvalEscape;
+use super::eval::YqSetpathUncounted;
 use super::eval::{
     apply_compare_op, arith_combine, as_var_refs, binary_fanout_rules, bind_def, bind_def_call,
     boolean_fanout_bools, boolean_fanout_each, bound_shape, by_key_scope,
@@ -24476,6 +24477,11 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     if yq_context_pipe_applies::<S>(exprs) {
         return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
     }
+    let _counted = match yq_setpath_pipe_check::<S, V>(exprs, &value, optional, cursor) {
+        Ok(counted) => counted,
+        Err(Control::Error(e)) => return GenericResult::Error(e),
+        Err(_) => return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor),
+    };
     // #8489: mirror `eval_each_pipe_generic_stages`'s flattening of nested yq pipes around slices
     // (e.g. `.l[1:] | .[0][1:]`, `.l[1:] | .[][1:]`, `.a[1:] | .[1] | (.p | [path, line])`) so
     // slice fusion and path-context walks see the flat navigation chain and preserve live alias
@@ -29780,9 +29786,10 @@ fn tail_step_generic<'e, S: EvalSemantics, V: DocumentValue>(
                 if pipe_settles_before_last(stages, jq)
                     && !yq_context_pipe_applies::<S>(stages)
                     && !(S::TAG == EvalTag::Yq
-                        && stages.reads_node_metadata_or_init(|s| {
-                            s.iter().any(expr_reads_any_node_metadata)
-                        })) =>
+                        && (yq_pipe_holds_setpath(stages)
+                            || stages.reads_node_metadata_or_init(|s| {
+                                s.iter().any(expr_reads_any_node_metadata)
+                            }))) =>
             {
                 let Some((last, before)) = stages.split_last() else {
                     return Tail::Rest(expr);
@@ -33736,6 +33743,10 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     // whole context list, branch-major, by `eval_yq_context_pipe` -- ahead of
     // the path-context routing below on purpose, since the sub-pipes it drives
     // are handed a cursor each and reach that routing themselves.
+    let _counted = match yq_setpath_pipe_check::<S, V>(exprs, &value, optional, cursor) {
+        Ok(counted) => counted,
+        Err(control) => return Flow::Escaped(control),
+    };
     if let Some(flow) = try_yq_context_pipe::<S, V>(exprs, value.clone(), optional, cursor, sink) {
         return flow;
     }
@@ -34777,7 +34788,6 @@ fn yq_pipe_has_list_stage(stages: &[Expr], seen: bool) -> bool {
                 other if *seen && yq_scope_stage(other, false, false).is_some() => return true,
                 other if *seen && yq_error_reads_the_list(other) => return true,
                 other if *fanned_out && yq_omit_stage_needs_list(other) => return true,
-                Expr::Builtin(Builtin::SetPath(..)) if *fanned_out => return true,
                 Expr::Pipe(inner) => {
                     if walk(inner, seen, fanned_out) {
                         return true;
@@ -36292,12 +36302,11 @@ enum YqListStage<'a> {
     /// `.k = fi` writes the last file's index into every document (#7137). A right side that is a
     /// constant says nothing about the list and stays on the per-document route.
     Assign,
-    /// `setpath(P; V)` over a list of several nodes: several documents under `ea` (#9073), or what
-    /// a `.[]` earlier in the pipe reached (#9086). Real yq's `setPathOperator`
-    /// (`operator_path.go`, v4.53.3) evaluates `P` **once**, read-only, against the whole context,
-    /// and `V` and the write once per node, so a collect in `P` gathers one copy per document under
-    /// `ea` (`yq ea 'setpath(["q"]; 1)'` over two documents writes `q: {q: 1}` in each) and one
-    /// path per node otherwise. The path and the value.
+    /// `setpath(P; V)` over several inputs that all carry `EvaluateTogether`: real yq's
+    /// `setPathOperator` (`operator_path.go`, v4.53.3) evaluates `P` **once**, read-only, against
+    /// the whole context, and `V` and the write once per node, so a collect in `P` gathers one
+    /// copy per document (`yq ea 'setpath(["q"]; 1)'` over two documents writes `q: {q: 1}` in
+    /// each, #9073). The path and the value.
     SetPath(&'a Expr, &'a Expr),
     /// `//` over inputs that all carry `EvaluateTogether`: real yq's `alternativeOperator`
     /// (`operator_alternative.go`, v4.53.3) is a `crossFunctionWithPrefs` operator, so under the flag
@@ -36674,17 +36683,6 @@ fn yq_list_stage_over(
             found = Some((i, YqListStage::MetaEmpty));
             break;
         }
-        // #9086: yq reads `setpath`'s path over the whole list, a literal too (`setpath("q"; 1)`
-        // finds one path per node): several documents under `ea` (#9073), or the nodes a `.[]`
-        // before it in this pipe reached. An empty list is read too (`.e[] | setpath(.p; 1)` over
-        // an empty `e` finds no path): the walk asks again with the stage at the head and no
-        // entries.
-        if let Expr::Builtin(Builtin::SetPath(path, value)) = stage {
-            if entries == 0 || several || stages[..i].iter().any(yq_stage_fans_out) {
-                found = Some((i, YqListStage::SetPath(path, value)));
-                break;
-            }
-        }
         if together {
             match stage {
                 Expr::Array(_) => {
@@ -36728,6 +36726,12 @@ fn yq_list_stage_over(
                     ..
                 } if assign_reads_the_list(target, value) => {
                     found = Some((i, YqListStage::Assign));
+                    break;
+                }
+                // #9073: the path is read over the list, a literal too (`setpath("q"; 1)` finds
+                // one path per document); one document reads it as its own.
+                Expr::Builtin(Builtin::SetPath(path, value)) if several => {
+                    found = Some((i, YqListStage::SetPath(path, value)));
                     break;
                 }
                 // #8136: an update with at most one target per entry and no effect in it, whose
@@ -39668,14 +39672,94 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-/// `setpath(P; V)` over a context list: every document under `ea` (#9073), or the nodes a `.[]`
-/// reached (#9086).
+/// Whether `setpath` is a stage of the pipe, through parentheses and nested pipes.
+fn yq_pipe_holds_setpath(stages: &[Expr]) -> bool {
+    stages.iter().any(|stage| match unwrap_paren(stage) {
+        Expr::Builtin(Builtin::SetPath(..)) => true,
+        Expr::Pipe(inner) => yq_pipe_holds_setpath(inner),
+        _ => false,
+    })
+}
+
+/// The error yq raises for a `setpath` that a fan-out earlier in the pipe reaches (#9086), or
+/// `None` to evaluate the pipe as it is.
+///
+/// yq reads the path once over every node that reaches the stage and requires one result, so
+/// `.l[] | setpath(["q"]; 1)` over two elements is `found 2 results`, and over an empty `l` the
+/// path is still read (`setpath(.p; 1)` finds none, and a path that is no array is refused). This
+/// only ever refuses. A `setpath` that one node reaches, or whose path the list answers once, is
+/// left to the pipe's own route, which keeps the written node's position.
+///
+/// The stages before it are run to count the nodes, and run again by the pipe, so a prefix with an
+/// effect, an unbounded generator or a read of a node's position or presentation is not counted.
+fn yq_setpath_count_refusal<S: EvalSemantics, V: DocumentValue>(
+    stages: &[Expr],
+    roots: &[YqContextItem<V>],
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Option<Control> {
+    let mut fanned_out = false;
+    // The nodes that reach `stages[done]`, kept so that each stage is run once here.
+    let mut context = roots.to_vec();
+    let mut done = 0;
+    for (at, stage) in stages.iter().enumerate() {
+        match unwrap_paren(stage) {
+            Expr::Builtin(Builtin::SetPath(path, _)) if fanned_out => {
+                let added = &stages[done..at];
+                if added.iter().any(|stage| {
+                    update_order_is_seen(stage)
+                        || yq_pipe_generates_unbounded(stage)
+                        || needs_path_context(stage)
+                        || expr_reads_any_yq_node_getter(stage)
+                }) {
+                    return None;
+                }
+                // An error of the prefix is the pipe's to raise, in its own order.
+                context = collect_yq_context::<S, V>(added, &context, false, cur).ok()?;
+                done = at;
+                if context.len() == 1 {
+                    continue;
+                }
+                match setpath_list_path::<S, V>(path, &context, false, cur) {
+                    Err(control) => return Some(control),
+                    // Each node's own `setpath` refuses a path that is no array; an empty list
+                    // has no node to.
+                    Ok(path) if context.is_empty() && !matches!(path, OwnedValue::Array(_)) => {
+                        return Some(Control::Error(EvalError::setpath_expects_path_array(
+                            super::eval::owned_yaml_type_tag(&path),
+                        )));
+                    }
+                    Ok(_) => {}
+                }
+            }
+            other => fanned_out |= yq_stage_fans_out(other) || matches!(other, Expr::Comma(_)),
+        }
+    }
+    None
+}
+
+/// The one path `P` of a `setpath` answers over a context list, read-only, or yq's count error.
+fn setpath_list_path<S: EvalSemantics, V: DocumentValue>(
+    path: &Expr,
+    context: &[YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Result<OwnedValue, Control> {
+    let paths = {
+        let _read_only = yq_read_only_context::enter();
+        let mut flat: Vec<Expr> = Vec::new();
+        yq_flatten_pipe_stages(core::slice::from_ref(path), &mut flat);
+        collect_yq_context::<S, V>(&flat, context, optional, cur)?
+    };
+    let [path] = <[YqContextItem<V>; 1]>::try_from(paths)
+        .map_err(|paths| Control::Error(EvalError::setpath_expects_single_path(paths.len())))?;
+    generic_item_into_owned::<_, S>(path.to_generic_item())
+}
+
+/// `setpath(P; V)` over a context list whose entries all carry `EvaluateTogether` (#9073).
 ///
 /// Real yq's `setPathOperator` evaluates `P` once against a read-only clone of its whole context
 /// and requires one path, then for each node evaluates `V` against that node alone and assigns
-/// it at the path. Entries without `EvaluateTogether` each answer `P` on their own, so two of them
-/// are two paths (`.[] | setpath(["q"]; 1)` is `found 2 results`); one is written as it would be
-/// alone. Under `ea` the context is every document, so a collect in `P` holds one copy of
+/// it at the path. Under `ea` the context is every document, so a collect in `P` holds one copy of
 /// its elements per document: `setpath(["q"]; 1)` over two documents is `setpath(["q", "q"]; 1)`
 /// in each, and `setpath(["b"]; 5)` leaves a document whose `b` is a scalar as it was.
 ///
@@ -39684,9 +39768,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
 /// is `expected single path but found 0 results instead`). Each document then runs its own
 /// `setpath` with the one path standing for `P`, so `V` and its errors are each document's, in
 /// document order. The nodes come back with the
-/// flag they had, as the operator returns its context. An empty list still reads the path, so
-/// `.e[] | setpath(.p; 1)` over an empty `e` is `found 0 results` and `setpath(["q"]; 1)` there is
-/// nothing.
+/// flag they had, as the operator returns its context.
 fn setpath_together<S: EvalSemantics, V: DocumentValue>(
     path: &Expr,
     value: &Expr,
@@ -39694,25 +39776,9 @@ fn setpath_together<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
-    let paths = {
-        let _read_only = yq_read_only_context::enter();
-        let mut flat: Vec<Expr> = Vec::new();
-        yq_flatten_pipe_stages(core::slice::from_ref(path), &mut flat);
-        collect_yq_context::<S, V>(&flat, context, optional, cur).map_err(Flow::Escaped)?
-    };
-    let [path] = <[YqContextItem<V>; 1]>::try_from(paths).map_err(|paths| {
-        Flow::Escaped(Control::Error(EvalError::setpath_expects_single_path(
-            paths.len(),
-        )))
-    })?;
-    let path = generic_item_into_owned::<_, S>(path.to_generic_item()).map_err(Flow::Escaped)?;
-    // Each node's own `setpath` refuses a path that is no array; an empty list has no node to.
-    if context.is_empty() && !optional && !matches!(path, OwnedValue::Array(_)) {
-        return Err(Flow::Escaped(Control::Error(
-            EvalError::setpath_expects_path_array(super::eval::owned_yaml_type_tag(&path)),
-        )));
-    }
-    let path = resolved_key_expr(path);
+    let path = setpath_list_path::<S, V>(path, context, optional, cur)
+        .map(resolved_key_expr)
+        .map_err(Flow::Escaped)?;
     let stage = Expr::Builtin(Builtin::SetPath(Box::new(path), Box::new(value.clone())));
     let mut written: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
     for item in context {
@@ -40834,6 +40900,23 @@ fn try_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     // A dotless bracket keeps its mark for the empty-list rule (#8053).
     let mut flat: Vec<Expr> = Vec::new();
     super::eval::yq_flatten_keeping_dotless(exprs, &mut flat);
+    Some(with_yq_root_context::<S, V, _>(
+        &flat,
+        value,
+        cursor,
+        |root, cur| {
+            eval_yq_context_pipe::<S, V>(&flat, core::slice::from_ref(root), optional, cur, sink)
+        },
+    ))
+}
+
+/// The one-entry context list a yq pipe starts from, and the cursor state that walks it.
+fn with_yq_root_context<S: EvalSemantics, V: DocumentValue, T>(
+    flat: &[Expr],
+    value: V,
+    cursor: Option<V::Cursor>,
+    run: impl FnOnce(&YqContextItem<V>, &YqContextCursor<'_, V::Cursor>) -> T,
+) -> T {
     // The cursor, when there is one, so a path-context stage downstream still
     // has a position to answer from.
     let root_tag = YqContextTag {
@@ -40854,15 +40937,42 @@ fn try_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         Some(a) => core::slice::from_ref(a),
         None => &[],
     };
-    let track_pos = yq_reads_node_position(&flat);
+    let track_pos = yq_reads_node_position(flat);
     let cur = YqContextCursor::new(root_tag, anchors, track_pos);
-    Some(eval_yq_context_pipe::<S, V>(
-        &flat,
-        core::slice::from_ref(&root),
-        optional,
-        &cur,
-        sink,
-    ))
+    run(&root, &cur)
+}
+
+/// [`yq_setpath_count_refusal`] for a pipe that is about to be evaluated (#9086). Every route
+/// that runs a yq pipe's stages asks it, and the answer is only ever a refusal.
+///
+/// Only a pipe over a document's root is counted: one that runs once per node of an outer stage
+/// would count one node's share of the list. The scope returned on a pass is held while the pipe
+/// runs, so that neither the stages run to count it nor the routes that pick up the rest of it
+/// ask again.
+fn yq_setpath_pipe_check<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    value: &V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+) -> Result<Option<YqSetpathUncounted>, Control> {
+    if S::TAG != EvalTag::Yq
+        || optional
+        || YqSetpathUncounted::active()
+        || !yq_pipe_holds_setpath(exprs)
+        || !cursor.is_some_and(|c| c.document_parent().is_none())
+    {
+        return Ok(None);
+    }
+    let counted = YqSetpathUncounted::enter();
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(exprs, &mut flat);
+    let refusal = with_yq_root_context::<S, V, _>(&flat, value.clone(), cursor, |root, cur| {
+        yq_setpath_count_refusal::<S, V>(&flat, core::slice::from_ref(root), cur)
+    });
+    match refusal {
+        Some(control) => Err(control),
+        None => Ok(Some(counted)),
+    }
 }
 
 /// `eval_single`'s yq-mode pipe: [`eval_single_pipe`], raising the error yq would (#8294).
@@ -41158,6 +41268,16 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
     let cur = YqContextCursor::new(YqContextTag::default(), &anchors, track_pos);
     let mut items: Vec<GenericItem<C::Value>> = Vec::new();
     let _list = document_list::enter(inputs.as_ptr().cast());
+    // #9086: the documents are one list, so a `.[]` over them counts every document's nodes.
+    let counted = (S::TAG == EvalTag::Yq
+        && !YqSetpathUncounted::active()
+        && yq_pipe_holds_setpath(core::slice::from_ref(expr)))
+    .then(YqSetpathUncounted::enter);
+    if counted.is_some() {
+        if let Some(control) = yq_setpath_count_refusal::<S, C::Value>(&flat, &inputs, &cur) {
+            return partial_generic(Vec::new(), control);
+        }
+    }
     let flow = eval_yq_context_pipe::<S, C::Value>(&flat, &inputs, false, &cur, &mut |item| {
         if let Some(origins) = origins.as_deref_mut() {
             let cursor_document = match &item {

@@ -29664,6 +29664,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     if args.jq_extensions {
         all_vars.push(("ARGS", &args_value));
     }
+    // #9086: asked before a variable is spliced in below, for the whole run.
+    let _setpath_uncounted = jq::enter_yq_setpath_uncounted_scope(&program.expr);
     program.expr = jq::substitute_vars_yq(&program.expr, all_vars.iter().copied());
 
     // #1473: same compile-time function resolution the jq runner does, before
