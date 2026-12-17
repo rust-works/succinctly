@@ -1453,6 +1453,49 @@ pub(crate) mod yq_del_input_has_parent {
     }
 }
 
+/// Whether the `del()` walk running now is over an input that has a parent and stays (#9057,
+/// #9103). A replacement of its root (`.[0:1]`, `tostring` or a metadata reader of `.`) keeps that
+/// parent in yq, so it deletes nothing from the value passed on and stops nothing: it stays a root
+/// slot, which the walk's #9057 filter drops, where an input with no parent makes it a stop.
+#[cfg(feature = "std")]
+mod yq_del_walk_input_stays {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+
+    #[must_use]
+    pub(super) struct Guard(bool);
+
+    pub(super) fn enter(input_stays: bool) -> Guard {
+        Guard(ACTIVE.with(|c| c.replace(input_stays)))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|c| c.set(self.0));
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod yq_del_walk_input_stays {
+    pub(super) fn active() -> bool {
+        false
+    }
+
+    pub(super) struct Guard;
+
+    pub(super) fn enter(_input_stays: bool) -> Guard {
+        Guard
+    }
+}
+
 /// Whether the owned evaluator (`eval.rs`) is currently evaluating at a yq document's root
 /// (rather than inside a navigated child or a non-root `|=` target), so a slice of `.` detaches
 /// the ambient origin (#8495).
@@ -133657,12 +133700,17 @@ impl YqDelNode {
         match self {
             Self::Live {
                 path, key_state, ..
-            } if !path.is_empty() || yq_update_self_delete::is_armed() => Self::Live {
-                path,
-                value_override: Some(new_val),
-                slice_source,
-                key_state: key_state.after_replace(),
-            },
+            } if !path.is_empty()
+                || yq_update_self_delete::is_armed()
+                || yq_del_walk_input_stays::active() =>
+            {
+                Self::Live {
+                    path,
+                    value_override: Some(new_val),
+                    slice_source,
+                    key_state: key_state.after_replace(),
+                }
+            }
             Self::Live { .. } | Self::Parentless { .. } => Self::Parentless {
                 value: new_val,
                 slice_source,
@@ -137246,6 +137294,7 @@ fn yq_del_walk_on_owned<'a, W: Clone + AsRef<[u64]>>(
     }];
     let targets = {
         let _iso = alias_identity::isolate_subexpr::<YqSemantics>();
+        let _stays = yq_del_walk_input_stays::enter(input_stays);
         match yq_del_walk_expr(path_expr, seed, &mut result, false) {
             Ok(targets) => targets,
             Err(EvalEscape::Error(e)) => return suppress_or_raise(e, optional),
@@ -137400,6 +137449,17 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // resolving later targets over the document earlier targets padded.
     if S::TAG == EvalTag::Yq && yq_del_walk_admitted(path_expr) {
         return yq_del_walk_on_owned::<W>(path_expr, result, optional, input_stays);
+    }
+    // #9103: a slot reader (`key`, `line`, `tag`, ...) after a step down is that step's slot in
+    // yq, which pads and vivifies in order with the other targets: `del(.[5], (.x | key))` on
+    // `null` raises at `.x` of the array `.[5]` made. The walk declines the readers, so it takes the
+    // target as #4476's rewrite reads it, whose soundness checks (#8020) still apply.
+    if S::TAG == EvalTag::Yq && any_subexpr(path_expr, &mut is_yq_slot_reader) {
+        if let Some(slot_target) =
+            yq_slot_keeping_del_target(path_expr).filter(yq_del_walk_admitted)
+        {
+            return yq_del_walk_on_owned::<W>(&slot_target, result, optional, input_stays);
+        }
     }
 
     // #1351: pre-write snapshot for the alias mirror, only while a table is
