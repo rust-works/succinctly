@@ -7330,12 +7330,18 @@ impl OwnedValue {
             }
         }
         let (text, copied_merges) = self.to_json_for_reindex_with_merges::<S, false>()?;
-        ReindexedDoc::new(
+        let mut doc = ReindexedDoc::new(
             text,
             S::REINDEX_BRIDGE_KEEPS_IDENTITY.then_some(self),
             self.is_scalar_root(),
             copied_merges,
-        )
+        )?;
+        // ADR-0030 P2 (#5429): a built value crossing the bridge under the presentation gate keeps
+        // its handles for the stage on the other side (`presentation_bridge`).
+        if S::TAG == EvalTag::Yq && crate::jq::presentation_src::stamped() {
+            doc.register_presentation(self);
+        }
+        Ok(doc)
     }
 
     /// [`reindexed`](Self::reindexed) within `budget` (#7946): `Ok(None)`, and nothing indexed,
@@ -7865,6 +7871,9 @@ pub struct ReindexedDoc {
     /// Whether [`bridge_provenance`] holds this document's source, so
     /// dropping the document must unregister it.
     registered: bool,
+    /// Whether `presentation_bridge` holds this document's source (ADR-0030 P2, #5429), so
+    /// dropping the document must unregister it there too.
+    presented: bool,
     /// Whether `index` came from
     /// [`JsonIndex::build_reindex_scalar_from`](crate::json::JsonIndex::build_reindex_scalar_from),
     /// so dropping the document may hand its buffers to [`scalar_index_pool`]
@@ -7985,6 +7994,7 @@ impl ReindexedDoc {
             text,
             index,
             registered,
+            presented: false,
             scalar_root,
             root_string: None,
         })
@@ -8005,12 +8015,30 @@ impl ReindexedDoc {
     pub(crate) fn root_string(&self) -> Option<&OwnedValue> {
         self.root_string.as_ref()
     }
+
+    /// Registers `source`, the value this document was written from, with
+    /// `presentation_bridge` when it carries a presentation handle (ADR-0030 P2, #5429). Out of
+    /// line: only a yq run under the presentation gate that stamped a handle reaches it.
+    #[cold]
+    #[inline(never)]
+    fn register_presentation(&mut self, source: &OwnedValue) {
+        if !self.presented
+            && matches!(source, OwnedValue::Array(_) | OwnedValue::Object(_))
+            && crate::jq::presentation_bridge::carries_handles(source)
+        {
+            crate::jq::presentation_bridge::register(self.text.as_ptr() as usize, source.clone());
+            self.presented = true;
+        }
+    }
 }
 
 impl Drop for ReindexedDoc {
     fn drop(&mut self) {
         if self.registered {
             bridge_provenance::unregister(self.text.as_ptr() as usize);
+        }
+        if self.presented {
+            crate::jq::presentation_bridge::unregister(self.text.as_ptr() as usize);
         }
         if self.scalar_root {
             scalar_index_pool::give(self.index.take_scalar_parts());

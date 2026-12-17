@@ -430,10 +430,9 @@ fn a_document_with_more_outputs_than_the_machine_holds_goes_back_7977() -> Resul
 const R: &str = "def r($d): if $d > 0 then . else r($d + 1) end;";
 
 /// A pipe stage before the last that may raise after an output (#8293's reviews): yq collects a
-/// stage before the next one runs, and the shipped yq route does so on some routes and streams the
-/// stages depth-first on others, splicing calls and closure arguments in (#8294). The two order
-/// two errors differently, so the machine declines such a pipe: each program here is declined, and
-/// `=1` answers byte for byte as `=0`.
+/// stage before the next one runs, where the shipped yq route streams the stages depth-first and,
+/// once one raises, runs the earlier ones again to report the error yq would (#8294). The machine
+/// declines such a pipe: each program here is declined, and `=1` answers byte for byte as `=0`.
 const DECLINED_PIPES: &[(&str, &str, &str)] = &[
     // The first review's repros.
     (
@@ -455,42 +454,42 @@ const DECLINED_PIPES: &[(&str, &str, &str)] = &[
     (
         r#"def fail: error("late"); (.a[] | (. * 2)) | fail"#,
         "a: [1, {}]\n",
-        "Error: late\n",
+        "Error: cannot multiply !!map with !!int\n",
     ),
     (
         r#"def fail: error("late"); ((.a[] | (. * 2))) | fail"#,
         "a: [1, {}]\n",
-        "Error: late\n",
+        "Error: cannot multiply !!map with !!int\n",
     ),
     (
         r#"def fail: error("late"); (if true then .a[] | (. * 2) else error("x") end) | fail"#,
         "a: [1, {}]\n",
-        "Error: late\n",
+        "Error: cannot multiply !!map with !!int\n",
     ),
     (
         r#"def fail: error("late"); (if true then .a[] | (. * 2) else 0 end) | fail"#,
         "a: [1, {}]\n",
-        "Error: late\n",
+        "Error: cannot multiply !!map with !!int\n",
     ),
     (
         r#"def fail: error("late"); (.a[] as $x | $x * 2) | fail"#,
         "a: [1, {}]\n",
-        "Error: late\n",
+        "Error: cannot multiply !!map with !!int\n",
     ),
     (
         r#"def fail: error("late"); (.a | .[] | . * 2) | fail"#,
         "a: [1, {}]\n",
-        "Error: late\n",
+        "Error: cannot multiply !!map with !!int\n",
     ),
     (
         r#"def fail: error("late"); ((.a[] | (. * 2)) // 0) | fail"#,
         "a: [1, {}]\n",
-        "Error: late\n",
+        "Error: cannot multiply !!map with !!int\n",
     ),
     (
         r#"def fail: error("late"); (.a[] | select(true) | . * 2) | fail"#,
         "a: [1, {}]\n",
-        "Error: late\n",
+        "Error: cannot multiply !!map with !!int\n",
     ),
     (
         r#"def fail: error("late"); [limit(2; .a[] | . * 2)][] | fail"#,
@@ -500,7 +499,7 @@ const DECLINED_PIPES: &[(&str, &str, &str)] = &[
     (
         r#"def fail: error("late"); (.zz // (1, error("a"))) | fail"#,
         "",
-        "Error: late\n",
+        "Error: a\n",
     ),
     // Round 3's fuzz (seed 909): the same split inside `[...]`, in a recursive body, and through a
     // closure argument used as a stage.
@@ -560,7 +559,10 @@ fn a_pipe_stage_that_may_raise_after_an_output_is_declined_7977() -> Result<()> 
     ];
     let (answer, decisions) = yq_both(&args, "a: [1, {}]\n---\na: [2, {}]\n")?;
     assert_eq!(decisions, declined());
-    assert_eq!(answer.stderr, "Error: late\nError: late\n");
+    assert_eq!(
+        answer.stderr,
+        "Error: cannot multiply !!map with !!int\nError: cannot multiply !!map with !!int\n"
+    );
     Ok(())
 }
 

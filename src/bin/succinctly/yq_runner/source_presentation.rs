@@ -33,6 +33,11 @@ fn tree_at<C: DocumentCursor>(value: &OwnedValue, root: &C, depth: usize) -> Opt
     if depth >= MAX_VALUE_TREE_DEPTH {
         return None;
     }
+    // A container read out of a built value at a place its table named a node (`[.b] | [.[0]]`)
+    // carries that node as its own handle, and is that node's copy as a table entry is.
+    if let Some(tree) = own_node(value).and_then(|src| node_tree(src, value, root)) {
+        return Some(tree);
+    }
     let arr = match value {
         OwnedValue::Array(arr) => arr,
         // A built mapping names, beside each entry copied from a node, that node (`{"k": $x}`,
@@ -93,6 +98,15 @@ fn tree_at<C: DocumentCursor>(value: &OwnedValue, root: &C, depth: usize) -> Opt
         }
     }
     trees.map(|trees| CommentTree::array(NodeMeta::empty(), trees))
+}
+
+/// The node a container is itself a copy of, when one is named beside it.
+fn own_node(value: &OwnedValue) -> Option<SrcRef> {
+    match value {
+        OwnedValue::Array(arr) => arr.source()?.node,
+        OwnedValue::Object(map) => map.source()?.node,
+        _ => None,
+    }
 }
 
 /// The presentation tree of the node `src` names, when that node still holds `item`.

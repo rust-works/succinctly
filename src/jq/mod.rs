@@ -138,6 +138,7 @@ mod parser;
 #[doc(hidden)]
 pub mod path_mode;
 mod prepared;
+mod presentation_bridge;
 #[doc(hidden)]
 pub mod presentation_src;
 pub mod resolve;

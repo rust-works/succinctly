@@ -85,8 +85,9 @@ pub(crate) enum YqBindStep {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum YqBindSlot {
     /// Bound to a live node at this concrete path from the current root (empty = document root,
-    /// which has no parent in yq and acts as parentless in `del`).
-    Live(Vec<YqBindStep>),
+    /// which has no parent in yq and acts as parentless in `del`), with the number of writes the
+    /// filter had made when it was bound (`alias_identity::write_count`, #9039).
+    Live(Vec<YqBindStep>, u32),
     /// Bound to a live node outside the current subtree (e.g. `.a.b as $v | .c | del($v)`):
     /// has a parent in yq, so it deletes nothing in this subtree and does not stop earlier
     /// deletions in a comma.
@@ -4940,6 +4941,13 @@ impl Expr {
     #[must_use]
     pub fn is_split_key_rename(&self) -> bool {
         matches!(self, Self::Pipe(stages) if matches!(stages.first(), Some(Self::Comma(_))))
+    }
+
+    /// Whether this key-rename target is an all-key comma rewritten by `yq_split_whole_program`
+    /// (`((P1 | key), (P2 | key)) = LITERAL`, #8139 / #8140).
+    #[must_use]
+    pub fn is_pure_key_comma_rename(&self) -> bool {
+        matches!(self, Self::Paren(inner) if inner.is_split_key_rename())
     }
 
     /// `PATH` of a metadata-write target spelled `(PATH | key)`: the mapping-key node of the member

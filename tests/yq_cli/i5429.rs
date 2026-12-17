@@ -566,8 +566,8 @@ fn test_mapping_alias_without_an_earlier_anchor_prints_its_value_5429() -> Resul
 }
 
 /// What the mapping slice leaves as it was, recorded in `docs/compliance/yq/limitations.md`: a
-/// repeated key's first occurrence keeps no comment (yq: `a: 1 # first`); a stage that reads into a
-/// built mapping (yq: `n: 6 # n`, `value: 5 # n`); an entry with several values (yq:
+/// repeated key's first occurrence keeps no comment (yq: `a: 1 # first`); a stage that writes into a
+/// built mapping (yq: `n: 6 # n`); an entry with several values (yq:
 /// `k: 5 # n` / `k: !!str hi # s`); a computed key's own tag (yq: `!!str hi: 5 # n`); a key the
 /// construction repeats (yq: `k: !!str hi # s`, the last value's tag and comment with the first
 /// value's quoting, which no one node holds).
@@ -584,7 +584,6 @@ fn test_rows_the_mapping_slice_leaves_plain_5429() -> Result<()> {
         OBJ_ALIASED,
         &[
             ("{\"n\": .n} | .n += 1", "n: 6\n"),
-            ("{\"n\": .n} | to_entries", "- key: n\n  value: 5\n"),
             ("{\"k\": (.n, .s)}", "k: 5\nk: hi\n"),
             ("{(.s): .n}", "hi: 5 # n\n"),
             ("{\"k\": .n, \"k\": .s}", "k: hi\n"),
