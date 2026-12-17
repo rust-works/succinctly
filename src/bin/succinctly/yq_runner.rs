@@ -12,7 +12,7 @@ macro_rules! owned_null {
 }
 
 use anyhow::{Context, Result};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -10137,7 +10137,9 @@ fn compute_validated_folded_keys<'v, 'c>(
     // (e.g. `sort_keys(..)` reordered local keys around `<<`).
     if !sort_keys && slot_locals.len() > 1 {
         let obj_locals: Vec<&str> = obj.keys().filter(|k| slot_local_set.contains(k)).collect();
-        if obj_locals != slot_locals {
+        if obj_locals != slot_locals
+            && (record.spec_mode || !merge_reader_keeps_order(obj, record, declared))
+        {
             return MergeVerdict::Decline;
         }
     }
@@ -10380,6 +10382,57 @@ fn compute_validated_folded_keys<'v, 'c>(
     }
 
     MergeVerdict::Fold(folded_keys)
+}
+
+/// Whether a reader of the folded text would list `obj`'s keys in the order it holds them. A
+/// local key that overrides a source listed after the first sits at that source's position, so
+/// it reads as reordered among the local keys where nothing moved (#8904). Default mode only;
+/// a source that itself folds a merge is not answered for.
+#[inline(never)]
+fn merge_reader_keeps_order<'c>(
+    obj: &ObjectMap,
+    record: &MappingMergeRecord,
+    declared: &IndexMap<&'c str, DeclaredMergeAnchor<'_, 'c>>,
+) -> bool {
+    let mut order: IndexSet<&str> = IndexSet::new();
+    for (at, slot) in record.slots.iter().enumerate() {
+        let later = &record.slots[at + 1..];
+        let written_later = |key: &str| {
+            later
+                .iter()
+                .any(|slot| matches!(slot, MergeSlotRecord::Local(k) if k == key))
+        };
+        match slot {
+            MergeSlotRecord::Local(k) => {
+                if let Some((key, _)) = obj.get_key_value(k.as_str()) {
+                    if !written_later(key) {
+                        order.insert(key);
+                    }
+                }
+            }
+            MergeSlotRecord::Merge(entry) => {
+                // Sources are read from the last listed to the first, whose overridden keys
+                // move to the override.
+                for (n, anchor) in entry.anchors.iter().enumerate().rev() {
+                    let Some(DeclaredMergeAnchor {
+                        value: OwnedValue::Object(source),
+                        folded_keys: None,
+                        ..
+                    }) = declared.get(anchor.as_str())
+                    else {
+                        return false;
+                    };
+                    for key in source.keys() {
+                        if obj.contains_key(key) && !(n == 0 && written_later(key)) {
+                            order.insert(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    order.extend(obj.keys());
+    obj.keys().eq(order.iter().copied())
 }
 
 /// Non-folded local keys of `obj` in their exact folded emission order (#8721).
