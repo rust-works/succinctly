@@ -48,7 +48,7 @@ use super::expr::{
     ModuleMeta, NumberKey, ObjectEntry, ObjectKey, Param, Pattern, PatternEntry, Program,
     SliceBoundKey, StringPart, TextCodec,
 };
-use super::value::{parse_i64_or_f64_in, NumberRepr, OwnedValue};
+use super::value::{parse_i64_exact, parse_i64_or_f64_in, NumberRepr, OwnedValue};
 use super::walk::{any_subexpr, map_subexprs};
 
 /// The builtins that answer from the *node* their input is, which a fold's loop variable loses:
@@ -1298,11 +1298,14 @@ fn yq_string_interpolation() -> bool {
 const YQ_FORTY_GROUP_WEIGHT: usize = 16;
 
 /// yq's refusal of a value followed by a negative number (`1 -16`, `.a -1`; #7998): its tree
-/// builder is left two nodes, its words for which are these. `position` is the `-`'s.
+/// builder is left two nodes, its words for which are these. `position` is the `-`'s. A number
+/// its lexer cannot read is refused for that first (`1 -1e999`, #9069).
 #[cold]
 #[inline(never)]
-fn yq_adjacent_negative_number(position: usize) -> ParseError {
-    ParseError::new("bad expression, please check expression syntax", position)
+fn yq_adjacent_negative_number(input: &str, position: usize) -> ParseError {
+    yq_number_token_out_of_range(input, position).unwrap_or_else(|| {
+        ParseError::new("bad expression, please check expression syntax", position)
+    })
 }
 
 /// The operator yq's tree builder is left one argument short of by a `-` that has no left operand
@@ -1880,6 +1883,60 @@ fn number_exponent_len(rest: &[u8]) -> usize {
     } else {
         1 + sign + digits
     }
+}
+
+/// yq's refusal of a decimal number literal it cannot read (#9069), or `None` when it reads it.
+///
+/// yq's lexer reads an integer token (`-?[0-9]+`) with `strconv.ParseInt(text, 10, 64)` and any
+/// other number token with `strconv.ParseFloat(text, 64)`, and an error from either refuses the
+/// program: an integer past `i64` and a float past `f64` (`1e999`, `1.8e308`) are refused, while a
+/// float that underflows (`1e-999`) is read. `text` is the token, with its `-` when one was written
+/// right before the digits. yq takes an exponent only after one non-zero digit, so `12e999` is a
+/// lexer error at its `e` there; this reads the wider jq shape and refuses it as a float (#9084).
+/// jq reads every one of these, so jq mode never calls this.
+fn yq_number_literal_out_of_range(text: &str) -> Option<String> {
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let reader = if !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit()) {
+        if parse_i64_exact(text).is_some() {
+            return None;
+        }
+        "ParseInt"
+    } else if text.parse::<f64>().is_ok_and(f64::is_infinite) {
+        "ParseFloat"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "strconv.{reader}: parsing \"{text}\": value out of range"
+    ))
+}
+
+/// [`yq_number_literal_out_of_range`] of the number token at `at`, as a parse error there.
+///
+/// yq lexes the whole program before it builds a tree, so it refuses a literal out of range ahead of
+/// a parse error. This is read where the parser would otherwise refuse at the literal itself:
+/// `1 -1e999` and `to_json(1e999)` are refused for the literal, where `1 -1` and `to_json(1.5)` are
+/// a bad expression. An earlier parse error elsewhere in the program still comes first (#9083).
+/// The token is `-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`, `parse_number_literal`'s
+/// shape (#9084); with no digit at `at` it is `None`.
+fn yq_number_token_out_of_range(input: &str, at: usize) -> Option<ParseError> {
+    let bytes = input.as_bytes();
+    let mut end = at + usize::from(bytes.get(at) == Some(&b'-'));
+    let digits_start = end;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+    }
+    if end == digits_start {
+        return None;
+    }
+    if bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+    }
+    end += number_exponent_len(&bytes[end..]);
+    yq_number_literal_out_of_range(&input[at..end]).map(|message| ParseError::new(message, at))
 }
 
 /// `text` with the redundant leading zeros of its integer part dropped (`007.50` is `7.50`,
@@ -6417,6 +6474,12 @@ impl<'a> Parser<'a> {
         } else {
             num_str
         };
+        // #9069: yq refuses an integer past `i64` and a float past `f64` as it lexes them.
+        if self.mode == ParserMode::Yq {
+            if let Some(message) = yq_number_literal_out_of_range(num_str) {
+                return Err(ParseError::new(message, start));
+            }
+        }
         // #2936: the literal's double follows the mode. jq reads a program
         // literal through the same 17-digit decNumber rounding it applies to
         // a document number (`2.7293109604053567083 + 0` is
@@ -10143,6 +10206,11 @@ impl<'a> Parser<'a> {
                 self.next();
             }
             let digits = &self.input[digits_start..self.pos];
+            // #9069: a literal yq's lexer cannot read is refused for that first, in range of a
+            // `usize` or not (`to_json(9223372036854775808)`).
+            if let Some(error) = yq_number_token_out_of_range(self.input, digits_start) {
+                return Err(error);
+            }
             let bad = || {
                 ParseError::new(
                     "bad expression, please check expression syntax".to_string(),
@@ -15174,7 +15242,7 @@ impl<'a> Parser<'a> {
         let link = match c {
             '+' => YqArithLink::Arith(ArithOp::Add),
             '-' if peek2.as_bytes().get(1).is_some_and(u8::is_ascii_digit) => {
-                return Err(yq_adjacent_negative_number(self.pos));
+                return Err(yq_adjacent_negative_number(self.input, self.pos));
             }
             '-' => YqArithLink::Arith(ArithOp::Sub),
             '%' => YqArithLink::Arith(ArithOp::Mod),
