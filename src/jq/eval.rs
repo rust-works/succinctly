@@ -6069,7 +6069,7 @@ pub mod alias_identity {
         steps.iter().try_fold(doc, |at, step| match (step, at) {
             (YqBindStep::Field(name), OwnedValue::Object(entries)) => entries.get(name.as_str()),
             (YqBindStep::Index(idx), OwnedValue::Array(items)) => items.get(*idx),
-            _ => None,
+            _ => None, // patchcov: coverage tolerate-line reason="unreachable in practice: the slot is read only when no write ran since the binding, which leaves it in place (#9039)"
         })
     }
 

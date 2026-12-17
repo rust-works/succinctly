@@ -87,3 +87,16 @@ fn test_9039_a_write_through_a_relinked_alias_reaches_the_anchor() -> Result<()>
         ],
     )
 }
+
+/// A slot that is a sequence item (#9039).
+#[test]
+fn test_9039_a_sequence_item_bound_after_a_write_relinks_its_alias() -> Result<()> {
+    let (out, code) = run_yq_stdin(
+        ".x = 1 | .s[1] as $v | .s[2] = $v | .s[2].d = 9",
+        "b: &b\n  d: 1\ns:\n  - *b\n  - *b\n  - 3\n",
+        &[],
+    )?;
+    assert_eq!(code, 0);
+    assert_eq!(out, "b: &b\n  d: 9\ns:\n  - *b\n  - *b\n  - *b\nx: 1\n");
+    Ok(())
+}
