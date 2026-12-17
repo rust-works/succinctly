@@ -162,7 +162,7 @@ A variable bound to any other value at no document position (the result of a fun
 Either leaves the table as it was, so a later write through `b` reaches `a` where yq leaves it.
 In the YAML output, an `as` chain that rebinds an alias and then writes the anchor or another alias (`.a as $v | .b = $v | .a.p = 9`) keeps the right values but leaves the rebound position's own comment as a foot comment, and a position linked through a variable (`.b as $v | .x = $v`) prints its value where yq prints an alias.
 So does a position a variable relinks after a write when the relink is a `|=` or a later write goes through the anchor or another alias (`.c = 5 | .c2 as $v | .c = $v | .c2.d = 9`).
-A position that takes a copy of an alias through a variable after an earlier write does not take the alias's comment when a later write goes through the anchor or an alias (`.x = 5 | .c as $v | .c2 = $v | .c2.d = 9` prints `c2: *b` where yq prints `c2: *b # cc`, [#9095](https://github.com/rust-works/succinctly/issues/9095)).
+A position that takes a copy of an alias through a variable after an earlier write does not take the alias's comment when a later write goes through the anchor or an alias (`.x = 5 | .c as $v | .c2 = $v | .c2.d = 9` prints `c2: *b` where yq prints `c2: *b # cc`, [#9135](https://github.com/rust-works/succinctly/issues/9135)).
 The written value is never affected, only which other positions follow it. Two further
 consequences are recorded divergences/limitations rather than matches:
 
