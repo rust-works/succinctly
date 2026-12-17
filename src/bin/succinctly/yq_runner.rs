@@ -31530,7 +31530,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 if first_holds_selected_doc {
                     if check_inplace_yaml_readback
                         && eval_all_outcome.emitted_string
-                        && !(args.no_doc && several_documents)
                         && !output.is_empty()
                         && YamlIndex::build_yq(&output).is_err()
                     {
@@ -32183,12 +32182,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             let (
                 mut output_buffer,
                 any_real_output,
+                // Whether a top-level string result was emitted (#8520).
                 emitted_string,
-                file_is_multi_doc,
                 dom_doc_results,
             ) = if can_inplace_fast_path {
                 let mut output_buffer = Vec::new();
-                let mut docs_with_output: usize = 0;
                 // M2 streaming fast path (#478): stream cursor results
                 // directly into this file's buffer, skipping the OwnedValue
                 // DOM (and its IndexMap, which cannot represent duplicate
@@ -32224,8 +32222,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                 // file's for the `--doc` check at the write-back (#8172).
                                 global_doc_index += 1;
                                 if should_process {
-                                    let bytes_before =
-                                        buf_writer.get_ref().len() + buf_writer.buffer().len();
                                     stream_cursor!(
                                         cursor,
                                         &mut buf_writer,
@@ -32234,11 +32230,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                         false,
                                         output_config
                                     );
-                                    if buf_writer.get_ref().len() + buf_writer.buffer().len()
-                                        > bytes_before
-                                    {
-                                        docs_with_output += 1;
-                                    }
                                     // halt/halt_error (#791): matches the DOM
                                     // `--inplace` branch below — stop
                                     // streaming further documents into this
@@ -32342,7 +32333,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     output_buffer,
                     any_real_output,
                     stream_emitted_string.get(),
-                    docs_with_output > 1,
                     None,
                 )
             } else {
@@ -32472,7 +32462,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     outcome.buffer,
                     outcome.any_real_output,
                     outcome.emitted_string,
-                    is_multi_doc,
                     Some((doc_results, is_multi_doc)),
                 )
             };
@@ -32492,7 +32481,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             if check_inplace_yaml_readback
                 && emitted_string
                 && will_hold_back
-                && !(args.no_doc && file_is_multi_doc)
                 && !output_buffer.is_empty()
                 && YamlIndex::build_yq(&output_buffer).is_err()
             {
