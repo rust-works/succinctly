@@ -4156,6 +4156,162 @@ fn yq_assign_after_descent(stages: Vec<Expr>) -> Vec<Expr> {
     out
 }
 
+/// The yq-only rewrites of a whole program's body.
+fn yq_finish_expr(mut expr: Expr) -> Expr {
+    if any_subexpr(&expr, &mut |e| matches!(e, Expr::Builtin(Builtin::Del(_)))) {
+        yq_pass_on_child_self_del(&mut expr, false);
+    }
+    yq_split_whole_program(expr)
+}
+
+/// yq: `del(.)` of a node that has a parent passes the node on (#9057, #9058), and yq gives a
+/// parent to more than what was navigated to: `.b | . + 1 | del(.)` answers `3`, where an owned
+/// value here carries no parent and the `del` dropped it, which with `-i` emptied the file. So
+/// each such `del(.)` is replaced by `.` before evaluation.
+///
+/// Returns whether `expr`'s results have a parent, given whether its input does (`has_parent`).
+/// yq's rule, captured against v4.53.3: what a path reaches has one, and most operators copy
+/// their left operand's to the value they build (arithmetic, comparisons, `length`, `tostring`,
+/// `sort`, ...), while literals, `{...}`, `map`, `keys`, `env` and a string interpolation build
+/// a node with none. Anything not listed counts as having none, which leaves
+/// its `del(.)` to the evaluators.
+///
+/// Where the deletion itself shows in the output nothing is rewritten: inside `with`, in a `del`'s
+/// own targets, and on the node a `|=` updates (`.a |= del(.)` removes `.a`, while
+/// `.a |= (.x | del(.))` sets it to `.x`).
+fn yq_pass_on_child_self_del(expr: &mut Expr, has_parent: bool) -> bool {
+    let walk = yq_pass_on_child_self_del;
+    match expr {
+        Expr::Identity | Expr::Slice { .. } | Expr::SliceExpr { .. } | Expr::Not => has_parent,
+        Expr::Field(_) | Expr::Index { .. } | Expr::IndexExpr { .. } | Expr::Iterate => true,
+        Expr::Format(_) => has_parent,
+        Expr::Paren(inner) | Expr::Optional(inner) => walk(inner, has_parent),
+        Expr::Pipe(stages) => {
+            let mut rebuilt: Vec<Expr> = stages.iter().cloned().collect();
+            let out = rebuilt
+                .iter_mut()
+                .fold(has_parent, |parent, stage| walk(stage, parent));
+            *stages = rebuilt.into();
+            out
+        }
+        Expr::Comma(branches) => branches
+            .iter_mut()
+            .fold(true, |all, branch| walk(branch, has_parent) && all),
+        // yq gives the array its input's parent only when the input holds a node, which a path
+        // that reached nothing does not (`.a | [.]` over a scalar document).
+        Expr::Array(inner) => {
+            walk(inner, has_parent);
+            false
+        }
+        Expr::Object(entries) => {
+            for entry in entries {
+                walk(&mut entry.value, has_parent);
+            }
+            false
+        }
+        Expr::Arithmetic { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::And(left, right)
+        | Expr::Or(left, right) => {
+            walk(right, has_parent);
+            walk(left, has_parent)
+        }
+        // Either side can be the answer.
+        Expr::Alternative(left, right) => {
+            let left = walk(left, has_parent);
+            walk(right, has_parent) && left
+        }
+        Expr::As { body, .. } => walk(body, has_parent),
+        Expr::Assign { value, .. } => {
+            walk(value, has_parent);
+            has_parent
+        }
+        // The body's input is the node being updated, so a `del(.)` of it must delete.
+        Expr::Update { filter, .. } => {
+            walk(filter, false);
+            has_parent
+        }
+        Expr::CompoundAssign { value, .. } | Expr::AlternativeAssign { value, .. } => {
+            walk(value, false);
+            has_parent
+        }
+        Expr::MetaAssign { .. } => has_parent,
+        Expr::Builtin(Builtin::Del(target))
+            if has_parent && matches!(super::eval::unwrap_paren(target), Expr::Identity) =>
+        {
+            *expr = Expr::Identity;
+            true
+        }
+        Expr::Builtin(Builtin::Map(f)) => {
+            walk(f, true);
+            false
+        }
+        Expr::Builtin(Builtin::MapValues(f)) => {
+            walk(f, false);
+            has_parent
+        }
+        Expr::Builtin(
+            Builtin::Del(_)
+            | Builtin::Select(_)
+            | Builtin::Length
+            | Builtin::Has(_)
+            | Builtin::Contains(_)
+            | Builtin::Type
+            | Builtin::Tag
+            | Builtin::Kind
+            | Builtin::Key
+            | Builtin::PathNoArg
+            | Builtin::DocumentIndex
+            | Builtin::FileIndex
+            | Builtin::Filename
+            | Builtin::Line
+            | Builtin::Column
+            | Builtin::Style
+            | Builtin::Anchor
+            | Builtin::Alias
+            | Builtin::LineComment
+            | Builtin::HeadComment
+            | Builtin::FootComment
+            | Builtin::ToString
+            | Builtin::ToNumber
+            | Builtin::ToJson
+            | Builtin::FromJson
+            | Builtin::FromYaml
+            | Builtin::TextCodec(_)
+            | Builtin::Explode
+            | Builtin::SortKeys(_)
+            | Builtin::Sort
+            | Builtin::SortBy(_)
+            | Builtin::Reverse
+            | Builtin::Unique
+            | Builtin::UniqueBy(_)
+            | Builtin::Flatten
+            | Builtin::FlattenDepth(_)
+            | Builtin::ToEntries
+            | Builtin::GroupBy(_)
+            | Builtin::Min
+            | Builtin::Max
+            | Builtin::Any
+            | Builtin::All
+            | Builtin::AnyC(..)
+            | Builtin::AllC(..)
+            | Builtin::Join(_)
+            | Builtin::Split(_)
+            | Builtin::Upcase
+            | Builtin::Downcase
+            | Builtin::Trim
+            | Builtin::Sub(..)
+            | Builtin::Test(_)
+            | Builtin::Match(_)
+            | Builtin::Capture(_)
+            | Builtin::Pick(_)
+            | Builtin::Omit(_)
+            | Builtin::FromUnix,
+        ) => has_parent,
+        _ => false,
+    }
+}
+
 /// A yq program whose whole filter is an `=` or `|=` over a comma target that mixes value branches
 /// with key branches ([`yq_mixed_key_comma`]), as the key rename followed by the value writes:
 /// `(V1, V2, (K1 | key), ...) = LITERAL` is `((K1, ...) | key) = LITERAL | V1 = LITERAL | V2 =
@@ -16892,7 +17048,7 @@ pub fn parse_with_mode_and_extensions(
         parser.skip_ws();
         if parser.is_eof() {
             Ok(if parser.mode == ParserMode::Yq {
-                yq_split_whole_program(expr)
+                yq_finish_expr(expr)
             } else {
                 expr
             })
@@ -17058,7 +17214,7 @@ fn finish_program(mut parser: Parser<'_>) -> Result<Program, Vec<ParseError>> {
         parser.skip_ws();
         if parser.is_eof() {
             if parser.mode == ParserMode::Yq {
-                program.expr = yq_split_whole_program(program.expr);
+                program.expr = yq_finish_expr(program.expr);
             }
             Ok(program)
         } else {
