@@ -25,8 +25,8 @@ const ROWS: &[(&str, &str, &str)] = &[
     ("three", "setpath([\"q\", \"r\"]; 1)", "a: 1\nb: 2\nq:\n  r:\n    q:\n      r:\n        q:\n          r: 1\n---\nx: 9\nq:\n  r:\n    q:\n      r:\n        q:\n          r: 1\n---\nc: 3\nq:\n  r:\n    q:\n      r:\n        q:\n          r: 1\n"),
     ("three", "setpath([\"b\"]; 5)", "a: 1\nb: 2\n---\nx: 9\nb:\n  b:\n    b: 5\n---\nc: 3\nb:\n  b:\n    b: 5\n"),
     ("three", "setpath([\"a\", \"z\"]; 5)", "a: 1\nb: 2\n---\nx: 9\na:\n  z:\n    a:\n      z:\n        a:\n          z: 5\n---\nc: 3\na:\n  z:\n    a:\n      z:\n        a:\n          z: 5\n"),
-    ("mapped", "setpath([\"b\"]; 5)", "b: {k: 1, b: 5}\n---\nx: 9\nb:\n  b: 5\n"),
-    ("mapped", "setpath([\"b\", \"k\"]; 5)", "b: {k: 1}\n---\nx: 9\nb:\n  k:\n    b:\n      k: 5\n"),
+    ("mapped", "setpath([\"b\"]; 5)", "b:\n  k: 1\n  b: 5\n---\nx: 9\nb:\n  b: 5\n"),
+    ("mapped", "setpath([\"b\", \"k\"]; 5)", "b:\n  k: 1\n---\nx: 9\nb:\n  k:\n    b:\n      k: 5\n"),
     ("three", "setpath([0]; 5)", "a: 1\nb: 2\n\"0\":\n  - - 5\n---\nx: 9\n\"0\":\n  - - 5\n---\nc: 3\n\"0\":\n  - - 5\n"),
     ("pair", "setpath([\"q\"]; .a)", "a: 1\nb: 2\nq:\n  q: 1\n---\na: 1\nb: 2\nq:\n  q: 1\n"),
     ("pair", "setpath([]; 1)", "1\n---\n1\n"),
@@ -41,7 +41,8 @@ fn files(dir: &TempDir, which: &str) -> Result<Vec<std::path::PathBuf>> {
     let contents: &[&str] = match which {
         "pair" => &["a: 1\nb: 2\n", "a: 1\nb: 2\n"],
         "three" => &["a: 1\nb: 2\n", "x: 9\n", "c: 3\n"],
-        "mapped" => &["b: {k: 1}\n", "x: 9\n"],
+        // Block style: a flow mapping written into under `ea` turns block here (#4380).
+        "mapped" => &["b:\n  k: 1\n", "x: 9\n"],
         "multi" => &["a: 1\n---\nb: 2\n"],
         "single" => &["a: 1\nb: 2\n"],
         other => unreachable!("no file set {other}"),
