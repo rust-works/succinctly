@@ -1254,7 +1254,7 @@ pub enum OnError {
 pub enum OutputFormat {
     /// YAML output (default)
     #[default]
-    #[value(name = "yaml", alias = "y")]
+    #[value(name = "yaml", aliases = ["y", "yml"])]
     Yaml,
     /// JSON output
     #[value(name = "json", alias = "j")]
@@ -1263,10 +1263,10 @@ pub enum OutputFormat {
     #[value(name = "auto", alias = "a")]
     Auto,
     /// Java properties output (`a.b = c`), as `@props` writes it (#6850)
-    #[value(name = "props", alias = "p")]
+    #[value(name = "props", aliases = ["p", "properties"])]
     Props,
     /// Shell variable assignments (`a_b=c`) (#6850)
-    #[value(name = "shell", alias = "s")]
+    #[value(name = "shell", aliases = ["s", "sh"])]
     Shell,
     /// CSV of an array, as `@csv` writes it (#6850)
     #[value(name = "csv", alias = "c")]
@@ -1305,7 +1305,7 @@ pub enum InputFormat {
     #[value(name = "auto", alias = "a")]
     Auto,
     /// YAML input
-    #[value(name = "yaml", alias = "y")]
+    #[value(name = "yaml", aliases = ["y", "yml"])]
     Yaml,
     /// JSON input
     #[value(name = "json", alias = "j")]
