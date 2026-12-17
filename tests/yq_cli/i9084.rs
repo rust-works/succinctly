@@ -37,12 +37,33 @@ fn test_exponent_after_other_mantissa_is_a_lexer_error_9084() -> Result<()> {
             r#""e5 + 3 + 4 + 5 +...""#,
         ),
         ("12e5 # \u{e9}\u{2202}\u{192}\u{a9}\u{2d9}\u{2206}\u{2da}\u{ac}\u{2026}\u{e6}\u{f8}\u{3c0}", "\"e5 # \u{e9}\u{2202}\u{192}\u{a9}\u{2d9}\u{2206}\u{2da}\u{ac}\u{2026}\u{e6}\u{f8}...\""),
+        // Quoted as Go's `%q`: its short escapes, and `\u` for a character Go does not print.
+        ("12e5 ==\x0c1", r#""e5 ==\f1""#),
+        ("12e5 #\x07", r#""e5 #\a""#),
+        ("12e5 #\x08\x0b", r#""e5 #\b\v""#),
+        ("12e5 #\x01\x7f", r#""e5 #\x01\x7f""#),
+        ("12e5 # a\u{a0}b", r#""e5 # a\u00a0b""#),
+        ("12e5 | \"\u{3000}\"", r#""e5 | \"\u3000\"""#),
+        ("12e5 #\u{2028}", r#""e5 #\u2028""#),
         // An interpolation slot is lexed on its own.
         (r#""\(12e5)""#, r#""e5""#),
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, "", &["-n"])?;
         assert_eq!((out.as_str(), code), ("", 1), "{filter}: {err}");
         let want = format!("lexer: invalid input text {text}");
+        assert!(err.contains(&want), "{filter}: {err}");
+    }
+    // A mantissa out of range is refused for its range first, as yq converts the token it has
+    // taken before it lexes on.
+    for (filter, token) in [
+        ("99999999999999999999e5", "99999999999999999999"),
+        ("[-99999999999999999999e5]", "-99999999999999999999"),
+        ("1 -99999999999999999999e5", "-99999999999999999999"),
+        ("to_json(99999999999999999999e5)", "99999999999999999999"),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, "", &["-n"])?;
+        assert_eq!((out.as_str(), code), ("", 1), "{filter}: {err}");
+        let want = format!("strconv.ParseInt: parsing \"{token}\": value out of range");
         assert!(err.contains(&want), "{filter}: {err}");
     }
     Ok(())

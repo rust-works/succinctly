@@ -1902,27 +1902,14 @@ fn yq_mantissa_takes_exponent(mantissa: &str) -> bool {
 
 /// yq's `lexer: invalid input text "..."` for the program from `at`: the text a lexer rule could
 /// not take, cut to 16 characters and `...` when longer, and quoted as Go's `%q` quotes it
-/// (participle's message, yq v4.53.3: `12e5abcdefghijklmno` is `"e5abcdefghijklmn..."`).
+/// (participle's message, yq v4.53.3: `12e5abcdefghijklmno` is `"e5abcdefghijklmn..."`, and a form
+/// feed, a NBSP and U+3000 after it are `\f`, `\u00a0` and `\u3000`).
 fn yq_invalid_input_text(input: &str, at: usize) -> ParseError {
     let rest = &input[at..];
-    let mut quoted = String::from("\"");
-    for (n, c) in rest.chars().enumerate() {
-        if n == 16 {
-            quoted.push_str("...");
-            break;
-        }
-        match c {
-            '"' => quoted.push_str("\\\""),
-            '\\' => quoted.push_str("\\\\"),
-            '\n' => quoted.push_str("\\n"),
-            '\t' => quoted.push_str("\\t"),
-            '\r' => quoted.push_str("\\r"),
-            // Go's `%q` writes the other ASCII controls as `\xNN`.
-            c if c < ' ' || c == '\x7f' => quoted.push_str(&format!("\\x{:02x}", c as u32)),
-            other => quoted.push(other),
-        }
-    }
-    quoted.push('"');
+    let quoted = match rest.char_indices().nth(16) {
+        Some((cut, _)) => super::eval::go_quote_bytes(format!("{}...", &rest[..cut]).as_bytes()),
+        None => super::eval::go_quote_bytes(rest.as_bytes()),
+    };
     ParseError::new(format!("lexer: invalid input text {quoted}"), at)
 }
 
@@ -1977,7 +1964,13 @@ fn yq_number_token_out_of_range(input: &str, at: usize) -> Option<ParseError> {
     }
     let exponent_len = number_exponent_len(&bytes[end..]);
     if exponent_len > 0 && !yq_mantissa_takes_exponent(&input[at..end]) {
-        return Some(yq_invalid_input_text(input, end));
+        // yq converts the number token it has taken before it lexes on, so a mantissa out of range
+        // is refused for that first (`1 -99999999999999999999e5`).
+        let error = yq_number_literal_out_of_range(&input[at..end]).map_or_else(
+            || yq_invalid_input_text(input, end),
+            |m| ParseError::new(m, at),
+        );
+        return Some(error);
     }
     end += exponent_len;
     yq_number_literal_out_of_range(&input[at..end]).map(|message| ParseError::new(message, at))
@@ -6498,7 +6491,14 @@ impl<'a> Parser<'a> {
             && !self.jq_extensions
             && !yq_mantissa_takes_exponent(&self.input[start..self.pos])
         {
-            return Err(yq_invalid_input_text(self.input, self.pos));
+            // A mantissa out of range is refused for that first, as yq converts the token it has
+            // taken before it lexes on (`99999999999999999999e5`).
+            return Err(
+                yq_number_literal_out_of_range(&self.input[start..self.pos]).map_or_else(
+                    || yq_invalid_input_text(self.input, self.pos),
+                    |message| ParseError::new(message, start),
+                ),
+            );
         }
         for _ in 0..exponent_len {
             self.next();
