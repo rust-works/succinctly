@@ -19674,7 +19674,8 @@ fn clear_head_foot(node: &mut CommentTree, head: bool, foot: bool) {
 /// the ones from before the write.
 ///
 /// `NAV` is fields, indexes and `.[]` only, which select the same positions after the write. A
-/// write that asks its node where it stands (`.x = key`) is left alone, as is `del(.)`. So is a
+/// write that asks its node where it stands (`.x = key`) is left alone, as is a `del` that could
+/// remove the node itself (`del(.)`, `del(select(..))`). So is a
 /// filter that reads where in the source a node is (`line`, `filename`): the written document is
 /// read back from its own text, where those differ.
 fn split_write_then_parent(expr: &Expr) -> Option<(Expr, Expr)> {
@@ -19687,6 +19688,8 @@ fn split_write_then_parent(expr: &Expr) -> Option<(Expr, Expr)> {
                 | Builtin::FileIndex
                 | Builtin::Filename
                 | Builtin::InputLineNumber
+                | Builtin::AtOffset(_)
+                | Builtin::AtPosition(..)
         )
     });
     if reads_source_position {
@@ -19694,10 +19697,13 @@ fn split_write_then_parent(expr: &Expr) -> Option<(Expr, Expr)> {
     }
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
-    let navigates = |stage: &Expr| {
-        matches!(strip_parens(stage), Expr::Iterate)
-            || static_nav_steps(stage).is_some_and(|steps| !steps.is_empty())
-    };
+    fn navigates(stage: &Expr) -> bool {
+        match strip_parens(stage) {
+            Expr::Iterate | Expr::Index { .. } => true,
+            Expr::Optional(inner) => navigates(inner),
+            other => static_nav_steps(other).is_some_and(|steps| !steps.is_empty()),
+        }
+    }
     let writes = |stage: &Expr| {
         let written = match strip_parens(stage) {
             Expr::Assign { .. }
@@ -19705,7 +19711,11 @@ fn split_write_then_parent(expr: &Expr) -> Option<(Expr, Expr)> {
             | Expr::CompoundAssign { .. }
             | Expr::AlternativeAssign { .. }
             | Expr::Builtin(Builtin::SetPath(..) | Builtin::SortKeys(_)) => true,
-            Expr::Builtin(Builtin::Del(path)) => !matches!(strip_parens(path), Expr::Identity),
+            Expr::Builtin(Builtin::Del(path)) => {
+                let mut targets = Vec::new();
+                flatten_plain_pipe(path, &mut targets);
+                targets.iter().all(|target| navigates(target))
+            }
             _ => false,
         };
         written && !reads_node_context(stage)
@@ -20382,7 +20392,9 @@ fn serialize_for_reindex(value: &OwnedValue, comments: &CommentTree) -> String {
         }
         out.push_str(&trailing);
     }
-    if !out.ends_with('\n') {
+    // As the printer does: a keep-chomped block scalar (`|+`) that ends the document ends in a
+    // line break of its own, and the one after it is part of its value (#9102).
+    if trailing.is_empty() || !out.ends_with('\n') {
         out.push('\n');
     }
     out

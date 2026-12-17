@@ -63,6 +63,35 @@ fn test_9102_parent_after_a_write_shows_every_write() -> Result<()> {
 }
 
 #[test]
+fn test_9102_a_keep_chomped_block_scalar_keeps_its_blank_lines() -> Result<()> {
+    for doc in [
+        "a:\n  x: 1\nc: |+\n  k\n\n",
+        "a:\n  x: 1\nc: >+\n  k\n\n",
+        "a:\n  x: 1\nc:\n  - |+\n    k\n\n",
+    ] {
+        let (out, code) = run_yq_stdin(".a | .x = 9 | parent | .c", doc, &["-o=json", "-I0"])?;
+        assert_eq!(code, 0, "{doc:?}");
+        let (want, _) = run_yq_stdin(".c", doc, &["-o=json", "-I0"])?;
+        assert_eq!(out, want, "{doc:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_9102_optional_and_negative_steps_show_the_write() -> Result<()> {
+    check(
+        "a:\n  - x: 1\n  - x: 2\n",
+        &[
+            (
+                ".a[]? | .x = 9 | parent",
+                "- x: 9\n- x: 9\n- x: 9\n- x: 9\n",
+            ),
+            (".a.[-1] | .x = 9 | parent", "- x: 1\n- x: 9\n"),
+        ],
+    )
+}
+
+#[test]
 fn test_9102_inplace_keeps_the_write() -> Result<()> {
     let dir = TempDir::new()?;
     let path = dir.path().join("d.yaml");
