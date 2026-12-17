@@ -33456,7 +33456,7 @@ const REEMIT_DECLINE_HANDS_OFF: bool = cfg!(feature = "std");
 
 /// Whether `stages` are those of a pipe a running pipe declined the re-emit for
 /// ([`REEMIT_DECLINED`]). Asked only of a pipe that may re-emit.
-fn reemit_declined(stages: &[Expr]) -> bool {
+pub(crate) fn reemit_declined(stages: &[Expr]) -> bool {
     #[cfg(feature = "std")]
     {
         let at = (stages.as_ptr() as usize, stages.len());
@@ -33471,13 +33471,13 @@ fn reemit_declined(stages: &[Expr]) -> bool {
 
 /// Declines the re-emit of every pipe nested as a stage after the head of `stages`
 /// ([`REEMIT_DECLINED`]) for as long as it lives, and withdraws it however the run ends.
-struct ReemitDeclined {
+pub(crate) struct ReemitDeclined {
     #[cfg(feature = "std")]
     len: usize,
 }
 
 impl ReemitDeclined {
-    fn raise(on: bool, stages: &[Expr]) -> Option<Self> {
+    pub(crate) fn raise(on: bool, stages: &[Expr]) -> Option<Self> {
         #[cfg(feature = "std")]
         if on {
             fn mark(stage: &Expr, out: &mut Vec<(usize, usize)>) {
@@ -33579,7 +33579,7 @@ fn yq_reemit_stage<S: EvalSemantics>(stages: &[Expr]) -> Option<usize> {
 /// Whether `stage` is a pipe nested as a stage (through parentheses) that may re-emit as the pipe as
 /// written ([`yq_reemit_stage`]), or whose head is one (#8101): the empty-result check of
 /// [`eval_single_pipe`] would answer it again for each node a route hands it. Allocation-free.
-fn yq_nested_pipe_may_reemit<S: EvalSemantics>(stage: &Expr) -> bool {
+pub(crate) fn yq_nested_pipe_may_reemit<S: EvalSemantics>(stage: &Expr) -> bool {
     match unwrap_paren(stage) {
         Expr::Pipe(inner) => {
             yq_reemit_stage::<S>(inner).is_some()

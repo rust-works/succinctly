@@ -21557,6 +21557,8 @@ fn eval_yq_ordered_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ) -> QueryResult<'a, W> {
     let effect_before_last =
         S::PIPE_EFFECTS_RUN_DEPTH_FIRST && exprs.len() > 1 && pipe_effect_before_last(exprs);
+    let reemits = yq_read_only_pipe_may_reemit::<S>(exprs);
+    let declined = reemits.then(|| yq_read_only_pipe_decline_nested::<S>(exprs));
     let result = eval_pipe::<W, S>(
         PipeTail::whole(exprs),
         Some(pipe_needs_path_context(exprs)),
@@ -21564,6 +21566,15 @@ fn eval_yq_ordered_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         value.clone(),
         optional,
     );
+    if let Some(declined) = declined {
+        drop(declined);
+        if query_result_is_empty(&result) {
+            if let Some(reemit) = yq_read_only_pipe_reemit::<W, S>(exprs, &value, optional) {
+                let _reemit = yq_empty_reemit::enter();
+                return eval_single::<W, S>(&reemit, value, optional);
+            }
+        }
+    }
     let ordered = |e| {
         super::eval_generic::yq_pipe_error::<S, StandardJson<'a, W>>(
             exprs,
@@ -21590,13 +21601,17 @@ fn eval_each_yq_ordered_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
-    let flow = eval_each_pipe::<W, S>(
-        RestTail::whole(exprs),
-        Some(pipe_needs_path_context(exprs)),
-        value.clone(),
-        optional,
-        sink,
-    );
+    let flow = if yq_read_only_pipe_may_reemit::<S>(exprs) {
+        eval_each_yq_read_only_pipe::<W, S>(exprs, value.clone(), optional, sink)
+    } else {
+        eval_each_pipe::<W, S>(
+            RestTail::whole(exprs),
+            Some(pipe_needs_path_context(exprs)),
+            value.clone(),
+            optional,
+            sink,
+        )
+    };
     match flow {
         Flow::Escaped(Control::Error(e)) => {
             Flow::Escaped(Control::Error(super::eval_generic::yq_pipe_error::<
@@ -21607,6 +21622,192 @@ fn eval_each_yq_ordered_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             )))
         }
         other => other,
+    }
+}
+
+/// Whether the cursor evaluator's yq pipe `exprs` answers yq's empty-stage rule (#6943) itself
+/// (#9089): on the right side of `=` or a compound assignment ([`yq_rhs_reemit`]), a
+/// [read-only context](yq_read_only_context) where a key that is absent yields nothing, a stage
+/// after it may have had an empty input. An arithmetic operand outside a write answers these from
+/// the operand table already (`(.yy // (.zz | 5)) + 1` is `6`). The document route's pipe entry answers
+/// the rule everywhere; this evaluator's pipe answered it only as a whole write's right side
+/// ([`collect_rhs_outputs`]), so a pipe nested in `//`, a comma, an `as` body, a collection or an
+/// interpolation lost the stage (`.q = (.yy // (.zz | 5))` wrote `null` where yq writes `5`).
+/// Allocation-free, and the scope is read only for a pipe with a stage that may re-emit.
+///
+/// Not without `std`, where neither that scope nor a nested pipe's decline can be kept.
+fn yq_read_only_pipe_may_reemit<S: EvalSemantics>(exprs: &[Expr]) -> bool {
+    S::TAG == EvalTag::Yq
+        && cfg!(feature = "std")
+        && exprs.len() > 1
+        && exprs.iter().any(yq_stage_can_reemit)
+        && yq_read_only_context::active()
+        && yq_rhs_reemit::active()
+}
+
+/// Where [`yq_read_only_pipe_may_reemit`] may answer (#9089): the right side of `=` and of the
+/// compound assignments, as [`collect_rhs_outputs`] evaluates it, scoped by [`enable_for`].
+///
+/// Not a right side that holds a loop (`recurse(f)`, `recurse(f; cond)`, `repeat`, `while`,
+/// `until`) or a user `def` or call, all `--jq-extensions` in yq: a body that re-emits after its own
+/// `select` empties calls itself again and never stops
+/// (`.q = [recurse((.n + 1) as $m | select($m < 3) | {"n": $m}) | .n]`). Such a right side keeps
+/// the reading it had before. Nor an update filter positioned at its target
+/// ([`position_update_filter`], [`disable`]): its `key` reads are literals there, which would
+/// re-emit after an empty stage where the read as written yields nothing
+/// (`with(.a; . = (.yy // (select(false) | key)))` leaves `a` alone in yq).
+///
+/// [`enable_for`]: yq_rhs_reemit::enable_for
+/// [`disable`]: yq_rhs_reemit::disable
+mod yq_rhs_reemit {
+    use super::{Builtin, EvalSemantics, Expr};
+
+    #[cfg(feature = "std")]
+    std::thread_local! {
+        /// Whether the right side being evaluated enabled the scope.
+        static ENABLED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        /// How many positioned filters are running: any one disables the scope, also for a right
+        /// side evaluated inside it.
+        static POSITIONED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    /// Restores the right side's scope it found on drop.
+    #[must_use]
+    pub(super) struct Guard {
+        #[cfg(feature = "std")]
+        was: bool,
+    }
+
+    /// Enables the scope for the right side `rhs` in yq mode, unless it may loop.
+    pub(super) fn enable_for<S: EvalSemantics>(rhs: &Expr) -> Guard {
+        let on = S::TAG == super::EvalTag::Yq && !may_loop(rhs);
+        let _ = on;
+        Guard {
+            #[cfg(feature = "std")]
+            was: ENABLED.with(|enabled| enabled.replace(on)),
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            #[cfg(feature = "std")]
+            ENABLED.with(|enabled| enabled.set(self.was));
+        }
+    }
+
+    /// Leaves the positioned filter's scope on drop.
+    #[must_use]
+    pub(super) struct Positioned;
+
+    /// Disables the scope while a positioned update filter runs.
+    pub(super) fn disable() -> Positioned {
+        #[cfg(feature = "std")]
+        POSITIONED.with(|count| count.set(count.get() + 1));
+        Positioned
+    }
+
+    impl Drop for Positioned {
+        fn drop(&mut self) {
+            #[cfg(feature = "std")]
+            POSITIONED.with(|count| count.set(count.get() - 1));
+        }
+    }
+
+    /// Whether the scope is enabled; never without `std`.
+    pub(super) fn active() -> bool {
+        #[cfg(feature = "std")]
+        {
+            ENABLED.with(core::cell::Cell::get) && POSITIONED.with(|count| count.get() == 0)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            false
+        }
+    }
+
+    /// Whether `rhs` holds a loop or a user function, either of which can run a body again on what
+    /// it emitted.
+    fn may_loop(rhs: &Expr) -> bool {
+        super::super::walk::any_subexpr(rhs, &mut |sub| {
+            matches!(
+                sub,
+                Expr::FuncDef { .. }
+                    | Expr::FuncCall { .. }
+                    | Expr::DefCall { .. }
+                    | Expr::Repeat(_)
+                    | Expr::Until { .. }
+                    | Expr::While { .. }
+                    | Expr::Builtin(Builtin::RecurseF(_) | Builtin::RecurseCond(..))
+            )
+        })
+    }
+}
+
+/// Declines, while the pipe `exprs` runs, the re-emit of each pipe nested as a stage after its head
+/// (#9089, the document route's #8101): this evaluator runs such a pipe once per node of the stage
+/// before it, and yq answers the emptiness of the flat pipe, once over the list, which this pipe
+/// asks itself when it comes back empty ([`yq_read_only_pipe_reemit`]).
+fn yq_read_only_pipe_decline_nested<S: EvalSemantics>(
+    exprs: &[Expr],
+) -> Option<super::eval_generic::ReemitDeclined> {
+    let nested = exprs
+        .iter()
+        .skip(1)
+        .any(super::eval_generic::yq_nested_pipe_may_reemit::<S>);
+    super::eval_generic::ReemitDeclined::raise(nested, exprs)
+}
+
+/// What the pipe `exprs`, which answered nothing over `value`, emits under yq's empty-stage rule
+/// (#9089, [`yq_reemit_over_values`]): `None` where no stage re-emits, or where a pipe that runs
+/// this one per node declined it ([`yq_read_only_pipe_decline_nested`]) and asks the flat pipe
+/// itself.
+fn yq_read_only_pipe_reemit<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    exprs: &PipeStages,
+    value: &StandardJson<'_, W>,
+    optional: bool,
+) -> Option<Expr> {
+    if super::eval_generic::reemit_declined(exprs) {
+        return None;
+    }
+    yq_reemit_over_values::<W, S>(
+        &Expr::Pipe(exprs.clone()),
+        core::slice::from_ref(value),
+        optional,
+    )
+}
+
+/// [`eval_each_yq_ordered_pipe`]'s run of a pipe [`yq_read_only_pipe_may_reemit`] admits: the pipe
+/// as written, its outputs counted, and when it answered nothing and ran to its end, what yq emits
+/// for it ([`yq_read_only_pipe_reemit`]).
+fn eval_each_yq_read_only_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    exprs: &PipeStages,
+    value: StandardJson<'a, W>,
+    optional: bool,
+    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
+) -> Flow {
+    let mut produced = false;
+    let flow = {
+        let _declined = yq_read_only_pipe_decline_nested::<S>(exprs);
+        eval_each_pipe::<W, S>(
+            RestTail::whole(exprs),
+            Some(pipe_needs_path_context(exprs)),
+            value.clone(),
+            optional,
+            &mut |item| {
+                produced = true;
+                sink(item)
+            },
+        )
+    };
+    if produced || !matches!(flow, Flow::Exhausted) {
+        return flow;
+    }
+    match yq_read_only_pipe_reemit::<W, S>(exprs, &value, optional) {
+        Some(reemit) => {
+            let _reemit = yq_empty_reemit::enter();
+            eval_each::<W, S>(&reemit, value, optional, sink)
+        }
+        None => flow,
     }
 }
 
@@ -61706,6 +61907,8 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let _iso = alias_identity::isolate_subexpr::<S>();
     let _scope = S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(yq_read_only_context::enter);
     let _write_rhs = yq_write_rhs::enter();
+    // #9089: a pipe nested in this right side answers yq's empty-stage rule itself.
+    let _nested_reemit = yq_rhs_reemit::enable_for::<S>(value_expr);
     let _suspend_log = (S::TAG == EvalTag::Yq).then(yq_self_delete_log::suspend);
     // #2481: `eval_owned_input` round-trips the working copy through a
     // throwaway document, so a node's own *position* (`line`/`column`/
@@ -68308,6 +68511,9 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     let self_delete =
         (S::TAG == EvalTag::Yq && arm_self_delete).then(yq_update_self_delete::Guard::enter);
     let positioned = position_update_filter::<S>(filter_expr, pos)?;
+    // #9089: a positioned filter's `key` reads are literals here, which would re-emit after an
+    // empty stage where the read as written yields nothing; its pipes keep main's reading.
+    let _positioned_scope = positioned.as_ref().map(|_| yq_rhs_reemit::disable());
     let as_written = positioned.is_some().then_some(filter_expr);
     // #8059: the program's tail write inside the filter decides its empty-stage re-emit as written
     // too.
