@@ -29707,18 +29707,17 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     let results_have_no_document =
         crate::cli::yq_result_document::results_have_no_document(&program.expr);
     // #2427: yq separates every result of a file after the first printed result's when each is a
-    // node of its own document; a plain run over several files only (`--eval-all` reads them as
-    // one list, and `-i` writes each file on its own).
+    // node of its own document; a run over several files only (`-i` writes each file on its own).
+    // Under `--eval-all` only a run rerouted to the per-document route does (#9066), which is
+    // known once the documents are read: both flags below are settled there.
     let input_document_results =
         crate::cli::yq_result_document::results_are_input_documents(&program.expr);
-    let results_are_input_documents =
-        !args.eval_all && !args.inplace && input_files.len() > 1 && input_document_results;
+    let files_share_output = !args.inplace && input_files.len() > 1 && input_document_results;
     // ADR-0030 P3b (#2427): a filter that is neither has its results' documents and files read one
     // by one as the evaluator hands them over (`results_with_origins`), for every document but the
     // first file's first, whose results are all of document 0 and file 0.
     // Not under `--doc`, succinctly's own flag, whose document prints as if it were the only one.
-    let per_result_origin = !args.eval_all
-        && !args.inplace
+    let results_need_origins = !args.inplace
         && !args.null_input
         && args.document.is_none()
         && matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto)
@@ -30002,6 +30001,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         }
         eval_all_pregathered = Some(gathered);
     }
+    let per_document_output = !args.eval_all || eval_all_per_document;
+    let results_are_input_documents = per_document_output && files_share_output;
+    let per_result_origin = per_document_output && results_need_origins;
 
     // M2/M2.5 streaming fast path: navigation queries stream results
     // directly from the document cursor, skipping the OwnedValue DOM (and
