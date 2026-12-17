@@ -56,6 +56,7 @@ fn digits_that_are_not_a_number_leave_the_parse_error_9083() -> Result<()> {
         "1 -1 | .99999999999999999999",
         "1 -1 | env(1e999)",
         "1 -1 | strenv(a 99999999999999999999)",
+        "1 -1 | ..# 1e999",
     ] {
         refused_with(filter, "bad expression, please check expression syntax")?;
     }
@@ -81,4 +82,16 @@ fn a_jq_only_name_before_the_number_is_still_the_error_9083() -> Result<()> {
 fn an_exponent_yq_does_not_read_is_reported_ahead_too_9083() -> Result<()> {
     refused_with("1 -1 | 12e5", "lexer: invalid input text \"e5\"")?;
     refused_with(".a ] | 0.5e3", "lexer: invalid input text \"e3\"")
+}
+
+#[test]
+fn jq_extensions_keeps_its_exponents_9083() -> Result<()> {
+    let (_, stderr, code) =
+        run_yq_stdin_with_stderr("12e5 | .a ]", "a: 1\n", &["--jq-extensions"])?;
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("unexpected character ']'"), "{stderr}");
+    refused_with(
+        "1 -1 | ..1e999",
+        "strconv.ParseFloat: parsing \"1e999\": value out of range",
+    )
 }

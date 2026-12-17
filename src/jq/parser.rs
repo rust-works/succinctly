@@ -1998,7 +1998,7 @@ fn yq_hex_out_of_range(digits: &str, at: usize) -> ParseError {
 /// has already failed to parse, so it chooses among errors and never refuses a program.
 #[cold]
 #[inline(never)]
-fn yq_first_number_error(input: &str) -> Option<ParseError> {
+fn yq_first_number_error(input: &str, jq_extensions: bool) -> Option<ParseError> {
     let bytes = input.as_bytes();
     let run = |from: usize, keep: fn(u8) -> bool| {
         from + bytes[from..].iter().take_while(|&&b| keep(b)).count()
@@ -2015,6 +2015,8 @@ fn yq_first_number_error(input: &str) -> Option<ParseError> {
                 }
                 at += 1;
             }
+            // `..` and `...` are tokens of their own, with no key after them.
+            b'.' if bytes.get(at + 1) == Some(&b'.') => at = run(at, |b| b == b'.'),
             // `.a1e999`, `.5`: a key. `."..."` is left to the string arm.
             b'.' if bytes.get(at + 1) != Some(&b'"') => {
                 at += 1;
@@ -2046,10 +2048,18 @@ fn yq_first_number_error(input: &str) -> Option<ParseError> {
             }
             _ => match yq_mantissa_end(bytes, at) {
                 Some(mantissa_end) => {
-                    if let Some(error) = yq_number_token_out_of_range(input, at) {
-                        return Some(error);
+                    let end = mantissa_end + number_exponent_len(&bytes[mantissa_end..]);
+                    // `--jq-extensions` reads an exponent after any mantissa (#9084).
+                    let error = if jq_extensions {
+                        yq_number_literal_out_of_range(&input[at..end])
+                            .map(|message| ParseError::new(message, at))
+                    } else {
+                        yq_number_token_out_of_range(input, at)
+                    };
+                    if error.is_some() {
+                        return error;
                     }
-                    at = mantissa_end + number_exponent_len(&bytes[mantissa_end..]);
+                    at = end;
                 }
                 None => at += 1,
             },
@@ -2062,12 +2072,12 @@ fn yq_first_number_error(input: &str) -> Option<ParseError> {
 /// later in the program ([`yq_first_number_error`]).
 #[cold]
 #[inline(never)]
-fn yq_lexer_error_first(input: &str, stopped: ParseError) -> ParseError {
+fn yq_lexer_error_first(input: &str, stopped: ParseError, jq_extensions: bool) -> ParseError {
     // The refusal of a jq-only name is where yq's lexer stops too.
     let lexed = stopped.message.starts_with("lexer: ")
         || stopped.message.starts_with("strconv.")
         || stopped.message.contains("is not part of yq's syntax");
-    match yq_first_number_error(input) {
+    match yq_first_number_error(input, jq_extensions) {
         Some(found) if !lexed || found.position < stopped.position => found,
         _ => stopped,
     }
@@ -7700,9 +7710,11 @@ impl<'a> Parser<'a> {
     /// `write_shape_gate_is_not_exponential_in_def_nesting_2091`.
     fn finish_all<T>(&mut self, result: Result<T, ParseError>) -> Result<T, Vec<ParseError>> {
         let result = match result {
-            Err(stopped) if self.mode == ParserMode::Yq => {
-                Err(yq_lexer_error_first(self.input, stopped))
-            }
+            Err(stopped) if self.mode == ParserMode::Yq => Err(yq_lexer_error_first(
+                self.input,
+                stopped,
+                self.jq_extensions,
+            )),
             other => other,
         };
         if self.deferred_key_errors.is_empty() {
