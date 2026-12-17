@@ -14809,6 +14809,7 @@ pub type YqBindOrigins = Vec<(OwnedValue, Option<BindOrigin>)>;
 #[inline(never)]
 pub fn eval_yq_as_bind_origins<C: DocumentCursor>(
     source: &Expr,
+    var: &str,
     body: &Expr,
     cursor: C,
 ) -> Option<Result<YqBindOrigins, Control>> {
@@ -14829,7 +14830,7 @@ pub fn eval_yq_as_bind_origins<C: DocumentCursor>(
                 Expr::Comma(bs) => bs.iter().any(path_context_is_navigational),
                 other => path_context_is_navigational(other),
             };
-        if !has_nav {
+        if !has_nav || !yq_collected_binding_tracks_members(var, body) {
             return None;
         }
         let root_pos = path_context_root_for::<YqSemantics, C::Value>(cursor).ok()?;
@@ -31756,6 +31757,41 @@ fn each_as_empty_source_generic<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+/// Whether a collected sequence bound to `$var` needs its members tracked (#9008): `body` asks a
+/// node for its metadata or position, or only ever indexes into `$var`. A body that prints `$var`
+/// whole keeps the ordinary route, which holds on to the elements' comments, anchors and style
+/// (#5429).
+fn yq_collected_binding_tracks_members(var: &str, body: &Expr) -> bool {
+    if expr_reads_any_yq_node_getter(body) || needs_path_context(body) {
+        return true;
+    }
+    let is_var = |e: &Expr| matches!(unwrap_paren(e), Expr::Var(v) if v == var);
+    let (mut uses, mut indexed) = (0usize, 0usize);
+    any_subexpr(body, &mut |e| {
+        match e {
+            Expr::Var(v) if v == var => uses += 1,
+            Expr::Pipe(stages) => {
+                indexed += stages
+                    .windows(2)
+                    .filter(|w| {
+                        is_var(&w[0])
+                            && matches!(
+                                unwrap_paren(&w[1]),
+                                Expr::Index { .. } | Expr::Iterate | Expr::Slice { .. }
+                            )
+                    })
+                    .count();
+            }
+            Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } if is_var(target) => {
+                indexed += 1;
+            }
+            _ => {}
+        }
+        false
+    });
+    uses > 0 && uses == indexed
+}
+
 /// Evaluate a collected-sequence `as` binding in yq mode (`[.a[1], .a[2]] as $s`,
 /// `[.a[1:], .a[2:]] as $s`, `[.a[]] as $s`, #9008).
 ///
@@ -31791,7 +31827,7 @@ fn yq_each_as_collected_seq<S: EvalSemantics, V: DocumentValue>(
             Expr::Comma(bs) => bs.iter().any(path_context_is_navigational),
             other => path_context_is_navigational(other),
         };
-    if !has_nav || needs_path_context(source) {
+    if !has_nav || needs_path_context(source) || !yq_collected_binding_tracks_members(var, body) {
         return None;
     }
     let root_pos = path_context_root_for::<S, V>(root).ok()?;
@@ -35692,11 +35728,10 @@ fn run_yq_stages_bare<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     if rest.stages().is_empty() {
+        // #9008: note the pre-write node an item still stands for, so its comments are
+        // re-attached. The item itself is emitted as it is: its value may have been computed.
         if let YqContextNode::OwnedWithId(pair) = &item.node {
             if S::TAG == EvalTag::Yq && pair.1.exact_meta_cursor && !pair.1.key_node {
-                if let Some(c) = pair.1.meta_cursor {
-                    return push_one_generic(GenericItem::OneCursor(c), sink);
-                }
                 if let Some((node, doc)) = pair.1.external_meta {
                     pre_write_origin::note_emitted(doc, node);
                 }

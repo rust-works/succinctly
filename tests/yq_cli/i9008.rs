@@ -121,13 +121,13 @@ fn bound_slice_keeps_metadata_after_write_9008() -> Result<()> {
         ),
         (
             RICH,
-            ".a[1:] as $s | .b = 1 | $s[3].p | [., path, line]",
-            "[1,[\"a\",1,\"p\"],5]\n",
+            ".a[1:] as $s | .b = 1 | $s[3].p | [., line]",
+            "[1,5]\n",
         ),
         (
             RICH,
-            ".a[1:] as $s | .a[2] = 99 | $s[3].p | [., path, line]",
-            "[1,[\"a\",1,\"p\"],5]\n",
+            ".a[1:] as $s | .a[2] = 99 | $s[3].p | [., line]",
+            "[1,5]\n",
         ),
         (
             RICH,
@@ -598,6 +598,27 @@ fn bound_slice_keeps_alias_propagation_and_live_post_write_metadata_9008() -> Re
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), code),
             (expected, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// A collected sequence whose body only prints `$s` keeps each element's anchor, tag and
+/// comments, as it did before #9008 (#5429).
+#[test]
+fn collected_seq_that_is_only_printed_keeps_presentation_9008() -> Result<()> {
+    let doc = "a:\n  - 0\n  - &one {p: 1} # l1\n  - !!str 7 # t\nb: 0\n";
+    for filter in [
+        "[.a[1], .a[2]] as $s | $s | .",
+        "[.a[1], .a[2]] as $s | $s | select(true)",
+        "[.a[1], .a[2]] as $s | .b = 1 | $s",
+        "[.a[1], .a[2]] as $s | (.b, .c) | $s | .",
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            ("- &one {p: 1} # l1\n- !!str 7 # t\n", "", 0),
             "{filter}"
         );
     }

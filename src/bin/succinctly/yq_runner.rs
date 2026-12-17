@@ -21207,7 +21207,7 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
             && !holds_write(source)
             && !var_in_write_target_path(body, var)
         {
-            if let Some(eval_res) = jq::eval_yq_as_bind_origins(source, body, cursor) {
+            if let Some(eval_res) = jq::eval_yq_as_bind_origins(source, var, body, cursor) {
                 let bound_pairs = match eval_res {
                     Ok(pairs) => pairs,
                     Err(jq::Control::Error(e)) => {
