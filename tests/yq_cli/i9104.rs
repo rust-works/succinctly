@@ -132,10 +132,10 @@ fn test_a_positioned_setpath_argument_that_escapes_ends_the_call_9104() -> Resul
     let args = &["-o=json", "-I=0", "--jq-extensions"];
     for filter in [
         r#"label $out | .a[0] | setpath(["q"]; key | break $out)"#,
-        r#"label $out | .a[0] | setpath([key | break $out]; 1)"#,
+        "label $out | .a[0] | setpath([key | break $out]; 1)",
         r#"label $out | .a[0] | setpath(["q"]; break $out)"#,
         r#".a[0] | setpath(["q"]; key | halt)"#,
-        r#".a[0] | setpath([key | halt]; 1)"#,
+        ".a[0] | setpath([key | halt]; 1)",
     ] {
         let (stdout, code) = run_yq_stdin(filter, DOC, args)?;
         assert_eq!((stdout.as_str(), code), ("", 0), "{filter}");
