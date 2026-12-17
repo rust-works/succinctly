@@ -26,7 +26,7 @@ fn test_8905_from_yaml_and_env_read_the_first_document_before_the_refusal() -> R
         (r"a\n...\n---\n]x", "\"a\"\n"),
         (r"a\r\n---\r\n}x", "\"a\"\n"),
         (r"---\na\n---\nb: ,x", "\"a\"\n"),
-        (r"a\n---\nb: {c: 1,\n d: 2}, ,x", "\"a\"\n"),
+        (r"a\n---\nb: {c: 1,\n d: 2}\nc: ,x", "\"a\"\n"),
     ] {
         let filter = format!("\"{text}\" | from_yaml");
         let (out, code) = run_yq_stdin(&filter, "null\n", &["-o=json", "-I0"])?;
