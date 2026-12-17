@@ -132226,12 +132226,17 @@ fn delete_trie_array(
 fn rewrite_yq_del_comma_branches<S: EvalSemantics>(
     expr: &Expr,
     root: &mut OwnedValue,
+    input_stays: bool,
 ) -> Result<Option<Expr>, EvalEscape> {
     let mut leaves = Vec::new();
     collect_del_comma_leaves(expr, &mut leaves);
+    // #4749: where a slice of `.` keeps a slot (an input with a parent, #9057, or an update's own
+    // target, #8462) it stops nothing, which the walk before the stop does not model, so a group
+    // that creates there is not stopped.
+    let walk_declined = input_stays || yq_update_self_delete::is_armed();
     // The leaves the stop swallows, by address: `rewrite_yq_del_comma_leaves` meets the same nodes
     // while it rebuilds the tree, so the two traversals need not number them alike.
-    let swallowed: Vec<&Expr> = match yq_del_stop_leaf::<S>(&leaves, root) {
+    let swallowed: Vec<&Expr> = match yq_del_stop_leaf::<S>(&leaves, root, walk_declined) {
         Some(YqDelStop { stop, walked }) => {
             yq_del_pad_before_stop(walked.iter().map(|&at| leaves[at]), root)?;
             leaves[..=stop].to_vec()
@@ -132410,10 +132415,15 @@ struct YqDelStop {
 /// `{"x":[1]}` is `{"x":[1,null,null,null]}`). A leaf before the stop that may do that keeps its
 /// creation and loses its delete: the walk of #8728 creates what yq does
 /// ([`yq_del_pad_before_stop`], #4749). Every other leaf before the stop is walked too, in order,
-/// since it meets the padded document as yq's does. A group with a leaf before the stop that the
-/// walk does not admit, when one of them creates, or on a document with an alias table, is not
-/// stopped, and behaves as it did before #1325.
-fn yq_del_stop_leaf<S: EvalSemantics>(leaves: &[&Expr], root: &OwnedValue) -> Option<YqDelStop> {
+/// since it meets the padded document as yq's does. When one of them creates, a group with a leaf
+/// before the stop that the walk does not admit, one on a document with an alias table, and one
+/// the caller says the walk does not model (`walk_declined`) is not stopped, and behaves as it did
+/// before #1325.
+fn yq_del_stop_leaf<S: EvalSemantics>(
+    leaves: &[&Expr],
+    root: &OwnedValue,
+    walk_declined: bool,
+) -> Option<YqDelStop> {
     // Once per leaf: a computed bound is evaluated to decide this.
     let runs: Vec<bool> = leaves
         .iter()
@@ -132442,7 +132452,7 @@ fn yq_del_stop_leaf<S: EvalSemantics>(leaves: &[&Expr], root: &OwnedValue) -> Op
     if !creates {
         // Nothing is created, so nothing before the stop needs walking.
         walked.clear();
-    } else if !all_admitted {
+    } else if !all_admitted || walk_declined {
         // A leaf that only selects was judged so against the document before the padding, which
         // can turn it into an error (`null | del(.[3], (.a | line), .[:])`: `.a` of an array).
         return None;
@@ -137335,7 +137345,7 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // still applies to its resolved output.
     let rewritten_comma_path_expr: Expr;
     let path_expr: &Expr = if S::TAG == EvalTag::Yq {
-        match rewrite_yq_del_comma_branches::<S>(path_expr, &mut result) {
+        match rewrite_yq_del_comma_branches::<S>(path_expr, &mut result, input_stays) {
             Ok(Some(rewritten)) => {
                 rewritten_comma_path_expr = rewritten;
                 &rewritten_comma_path_expr

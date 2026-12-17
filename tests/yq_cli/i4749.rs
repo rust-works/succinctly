@@ -391,3 +391,20 @@ fn test_a_path_before_a_slice_stop_that_raises_still_raises_4749() -> Result<()>
     );
     Ok(())
 }
+
+#[test]
+fn test_a_slice_of_a_node_with_a_parent_stops_nothing_when_a_path_pads_4749() -> Result<()> {
+    // Below the root, a slice of `.` keeps its node's slot, so it is no stop: yq pads `.x` and then
+    // deletes `.x[3]` and `.c` as well. Under `|=` that slot is the update's own target, which goes.
+    let doc = r#"{"a":{"x":[1],"c":9}}"#;
+    for (filter, want) in [
+        (
+            ".a | del(.x[3], .[0:1], (.c | line))",
+            "{\"x\":[1,null,null]}\n",
+        ),
+        (".a |= del(.x[3], .[0:1], .c)", "{}\n"),
+    ] {
+        assert_eq!(del(doc, filter)?, want, "{filter}");
+    }
+    Ok(())
+}
