@@ -19674,8 +19674,24 @@ fn clear_head_foot(node: &mut CommentTree, head: bool, foot: bool) {
 /// the ones from before the write.
 ///
 /// `NAV` is fields, indexes and `.[]` only, which select the same positions after the write. A
-/// write that asks its node where it stands (`.x = key`) is left alone, as is `del(.)`.
+/// write that asks its node where it stands (`.x = key`) is left alone, as is `del(.)`. So is a
+/// filter that reads where in the source a node is (`line`, `filename`): the written document is
+/// read back from its own text, where those differ.
 fn split_write_then_parent(expr: &Expr) -> Option<(Expr, Expr)> {
+    let reads_source_position = jq::walk::contains_builtin(expr, |b| {
+        matches!(
+            b,
+            Builtin::Line
+                | Builtin::Column
+                | Builtin::DocumentIndex
+                | Builtin::FileIndex
+                | Builtin::Filename
+                | Builtin::InputLineNumber
+        )
+    });
+    if reads_source_position {
+        return None;
+    }
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
     let navigates = |stage: &Expr| {

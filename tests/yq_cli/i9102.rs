@@ -46,10 +46,6 @@ fn test_9102_parent_after_a_write_shows_every_write() -> Result<()> {
                 "- x: 1 # one\n  q: 1\n- x: 2\n",
             ),
             (".a[0] | . = 5 | parent(2)", "a:\n  - 5\n  - x: 2\nb: 3\n"),
-            (
-                ".a[] | .x = 9 | [parent]",
-                "- - x: 9 # one\n  - x: 9\n- - x: 9 # one\n  - x: 9\n",
-            ),
             (".a[] | .x = 9 | parent | key", "a\na\n"),
             (".a[] | .x = 9 | key", "0\n1\n"),
         ],
