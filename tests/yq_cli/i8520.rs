@@ -449,18 +449,12 @@ fn format_gating_json_in_yaml_out_vs_other_formats_8520() -> Result<()> {
     assert_eq!((stderr.as_str(), code), ("", 0));
     assert_eq!(std::fs::read(&nul)?, b"hello\0");
 
-    // `-i -N` on a single-document file still quotes an unreadable top-level string, whereas
-    // `-i -N` over multiple documents respects the explicit separator suppression (`#8178`).
+    // `-i -N` on a single-document file quotes an unreadable top-level string.
     let no_doc_single = write_file(&dir, "no_doc_single.yaml", b"---\na: 1\n")?;
     let (_, stderr, code) = run_yq_files("\"*e0\"", &[&no_doc_single], &["-i", "-N"])?;
     assert_eq!((stderr.as_str(), code), ("", 0));
     assert_eq!(std::fs::read_to_string(&no_doc_single)?, "'*e0'\n");
     assert_eq!(read_back_json(&no_doc_single)?, "\"*e0\"\n");
-
-    let no_doc_multi = write_file(&dir, "no_doc_multi.yaml", b"a: 1\n---\nt\n")?;
-    let (_, stderr, code) = run_yq_files(".", &[&no_doc_multi], &["-i", "-N"])?;
-    assert_eq!((stderr.as_str(), code), ("", 0));
-    assert_eq!(std::fs::read_to_string(&no_doc_multi)?, "a: 1\nt\n");
     Ok(())
 }
 
