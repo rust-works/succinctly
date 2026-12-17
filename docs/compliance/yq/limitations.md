@@ -3037,6 +3037,12 @@ same expression already answered without the consumer around it.
   than a fan-out or a silent truncation — is what #1279 preserved; matching the wording is
   unstarted. `setpath` takes yq's per-slot text (`SETPATH: expected single path but found 2
   results instead`, `...single value on RHS but found 2`) since #1380.
+- **`setpath` argument reads** ([#9077](https://github.com/rust-works/succinctly/issues/9077)).
+  Both arguments are read as yq reads them, so a key lookup that finds nothing is no result.
+  Four differences remain: a value that is or holds the whole document (`.`, `.b = 1`, `sortKeys(.b)`) is nested once here, where yq nests it repeatedly;
+  an out-of-range `.s[5]` pads the source array in yq and not here;
+  `parent` inside an argument finds nothing here where yq finds the parent;
+  and after a fan-out (`.s[] | setpath(["q"]; 1)`) yq reads the path once over all the results, as it does under `ea` (#9073).
 - **Two-argument escape ordering** ([#1533](https://github.com/rust-works/succinctly/issues/1533),
   now fully closed). The escape-clearing above is deliberately *not* applied to
   `fanout_two_args`: emptying one slot's values skips the body, which is where the other slot
