@@ -39678,6 +39678,47 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+/// `setpath(P; V)` with each argument that reads where its input sits (`key`, `parent`, `path`,
+/// `line`, ...) replaced by the literal of its outputs, read on the input's own cursor (#9104).
+///
+/// The call is answered on the input indexed as a document of its own ([`eval_on_owned_over`]),
+/// where the input has no key and no parent: `.a[0] | setpath(["q"]; key)` found no value there and
+/// raised, where yq writes `q: 0`. Reading the argument here keeps its outputs as many as they
+/// were, so the call still raises yq's count errors, and still checks the path before it reads
+/// the value. `None` (evaluate the call as it is) in jq mode, for an argument that reads no
+/// position, for an input with no parent (whose own document answers the same), and where reading
+/// an argument escapes.
+fn yq_setpath_positioned_args<S: EvalSemantics, V: DocumentValue>(
+    path: &Expr,
+    new_value: &Expr,
+    value: &V,
+    cursor: Option<V::Cursor>,
+) -> Option<Builtin> {
+    let reads_position = |arg: &Expr| needs_path_context(arg) || expr_reads_any_yq_node_getter(arg);
+    if S::TAG != EvalTag::Yq || !(reads_position(path) || reads_position(new_value)) {
+        return None;
+    }
+    cursor?.document_parent()?;
+    // yq reads the path on a read-only copy of its context, and the value there too when it is
+    // navigation alone ([`super::eval`]'s `builtin_setpath_yq`).
+    let read = |arg: &Expr, read_only: bool| -> Option<Expr> {
+        if !reads_position(arg) {
+            return Some(arg.clone());
+        }
+        let _read_only = read_only.then(yq_read_only_context::enter);
+        match eval_single::<S, V>(arg, value.clone(), false, cursor) {
+            GenericResult::Error(_)
+            | GenericResult::Break(_)
+            | GenericResult::Halt(_)
+            | GenericResult::Partial(..) => None,
+            outputs => outputs.collect_owned::<S>().ok().map(prefetched_literal),
+        }
+    };
+    let path = read(path, true)?;
+    let new_value = read(new_value, crate::jq::yq_navigates_only(new_value))?;
+    Some(Builtin::SetPath(Box::new(path), Box::new(new_value)))
+}
+
 /// Whether `setpath` is a stage of the pipe, through parentheses and nested pipes.
 fn yq_pipe_holds_setpath(stages: &[Expr]) -> bool {
     stages.iter().any(|stage| match unwrap_paren(stage) {
@@ -65322,6 +65363,16 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             if let Some(refusal) = yq_string_op_refusal::<S, V>(op, &whole, &value, cursor) {
                 return refusal;
             }
+        }
+    }
+    // #9104: a `setpath` argument that reads where its input sits is read here, on the node's own
+    // cursor, as a literal; the call itself runs below on the node indexed as a document of its own.
+    // No `whole`: it holds the arguments as written.
+    if let Builtin::SetPath(path, new_value) = builtin {
+        if let Some(positioned) =
+            yq_setpath_positioned_args::<S, V>(path, new_value, &value, cursor)
+        {
+            return eval_builtin_in::<S, V>(None, &positioned, value, optional, cursor);
         }
     }
     // #5450: yq's `map(key)` over a mapping with a member is `[.[] | key]`, whose key nodes keep
