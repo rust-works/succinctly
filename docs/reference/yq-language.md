@@ -778,6 +778,7 @@ surface (#1512):
 | `reduce`, `foreach`                                  | Fold keywords (#2065, #2447, #2605)           |
 | `. as {a: $v}`, `. as [$a]`                          | Destructuring patterns in `as` (#5433)        |
 | `env` (no name), `@text`, `@html`                    | Whole env / `@text`, `@html` (#5444)          |
+| `error` (no message), `explode` (no argument)        | jq's zero-argument forms; yq has `error(msg)` and `explode(f)` (#9061) |
 | `floor`, `ceil`, `round`, `sqrt`, `fabs`             | Basic math functions (#1714; past `i64` range now a `Float`, not saturated, #2937) |
 | `abs`, `trunc`                                       | Absolute value / truncate to integer (#1885)  |
 | `log`, `log2`, `log10`                               | Logarithms (#1714)                            |

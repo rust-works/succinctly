@@ -37152,7 +37152,11 @@ fn test_jq_urid_invalid_utf8_after_percent_decode_raises_6726() -> Result<()> {
 /// conversion), which this pins.
 #[test]
 fn test_yq_urid_overlong_percent_decode_substitutes_per_byte_1719() -> Result<()> {
-    let (out, code) = run_yq_stdin("@urid | explode", "\"%E0%80%80\"", &["-o", "json", "-I=0"])?;
+    let (out, code) = run_yq_stdin(
+        "@urid | explode",
+        "\"%E0%80%80\"",
+        &["-o", "json", "-I=0", "--jq-extensions"],
+    )?;
     assert_eq!(code, 0, "out: {out:?}");
     assert_eq!(
         out.trim().replace(char::is_whitespace, ""),
@@ -39819,7 +39823,8 @@ fn test_yq_error_value_preview_matches_tostring_number_literal_spelling_1055() -
         let (tostring_out, code) = run_yq_stdin(".a | tostring", &input, &[])?;
         assert_eq!(code, 0, "literal={literal} tostring out: {tostring_out:?}");
         let expected = tostring_out.trim();
-        let (_out, stderr, code) = run_yq_stdin_with_stderr(".a | error", &input, &[])?;
+        let (_out, stderr, code) =
+            run_yq_stdin_with_stderr(".a | error", &input, &["--jq-extensions"])?;
         assert_ne!(code, 0, "literal={literal} unexpectedly succeeded");
         assert!(
             stderr.contains(expected),
@@ -40061,7 +40066,8 @@ fn test_yq_error_value_preview_nonfinite_float_diverges_from_tostring_known_gap_
         assert_eq!(code, 0, "literal={literal} tostring out: {tostring_out:?}");
         assert_eq!(tostring_out.trim(), tostring_expected, "literal={literal}");
 
-        let (_out, stderr, code) = run_yq_stdin_with_stderr(".a | error", &input, &[])?;
+        let (_out, stderr, code) =
+            run_yq_stdin_with_stderr(".a | error", &input, &["--jq-extensions"])?;
         assert_ne!(code, 0, "literal={literal} unexpectedly succeeded");
         // Pre-existing divergence from `tostring` (see doc comment above) --
         // not `tostring_expected`, `null`.
@@ -40088,7 +40094,8 @@ fn test_yq_error_value_preview_computed_whole_float_diverges_from_tostring_known
     assert_eq!(code, 0, "tostring out: {tostring_out:?}");
     assert_eq!(tostring_out.trim(), "100");
 
-    let (_out, stderr, code) = run_yq_stdin_with_stderr("(.a * 2) | error", input, &[])?;
+    let (_out, stderr, code) =
+        run_yq_stdin_with_stderr("(.a * 2) | error", input, &["--jq-extensions"])?;
     assert_ne!(code, 0, "unexpectedly succeeded");
     // Pre-existing divergence from `tostring` (see doc comment above) -- not
     // "100", "100.0".

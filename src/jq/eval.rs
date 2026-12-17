@@ -161377,7 +161377,9 @@ mod tests {
             "{((.b, (\"j\", error(.q)))): 1}",
         ];
         for src in corpus {
-            let expr = crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+            // Extensions on: the bare `error` in the corpus needs them (#9061).
+            let expr =
+                crate::jq::parse_with_mode_and_extensions(src, ParserMode::Yq, true).unwrap();
             if yq_empty_context_reemit(&expr).is_some() || yq_empty_input_reemit(&expr).is_some() {
                 assert!(yq_stage_can_reemit(&expr), "`{src}` re-emits");
             }
