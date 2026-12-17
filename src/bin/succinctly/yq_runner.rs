@@ -2219,7 +2219,7 @@ fn yq_text_decoder(codec: jq::TextCodec, bytes: &[u8]) -> std::result::Result<Ve
         jq::TextCodec::FromCsv => TranscodedInput::Csv,
         jq::TextCodec::FromTsv => TranscodedInput::Tsv,
         jq::TextCodec::FromXml => TranscodedInput::Xml,
-        jq::TextCodec::ToXml => return Err("to_xml is an encoder".to_string()),
+        jq::TextCodec::ToXml(_) => return Err("to_xml is an encoder".to_string()),
     };
     let xml = XML_INPUT_OPTIONS
         .lock()

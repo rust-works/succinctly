@@ -42340,10 +42340,15 @@ fn builtin_text_codec<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if S::TAG != EvalTag::Yq {
         return suppress_or_raise(EvalError::new("not defined in jq mode"), optional);
     }
-    if codec == TextCodec::ToXml {
+    if let TextCodec::ToXml(indent) = codec {
         let owned = to_owned_lossy::<S, _>(&value);
-        let formatted =
-            yq_encoder_prefs::with(|prefs| super::yq_xml::format_xml(&owned, &prefs.xml));
+        let formatted = yq_encoder_prefs::with(|prefs| {
+            let options = XmlOptions {
+                indent,
+                ..prefs.xml.clone()
+            };
+            super::yq_xml::format_xml(&owned, &options)
+        });
         return match formatted {
             Ok(text) => QueryResult::Owned(OwnedValue::from(text)),
             Err(e) => suppress_or_raise(e, optional),
