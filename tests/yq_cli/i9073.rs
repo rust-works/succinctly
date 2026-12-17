@@ -90,3 +90,44 @@ fn plain_multi_file_setpath_stays_per_file_9073() -> Result<()> {
     );
     Ok(())
 }
+
+/// The path is read over the list before any value: no path, several, or one that is no array
+/// raises yq's own error, whatever the value would do. Captured from yq v4.53.3 over `three`.
+#[test]
+fn eval_all_setpath_path_errors_over_the_list_9073() -> Result<()> {
+    for (filter, expected) in [
+        (
+            "setpath(.p; 1)",
+            "SETPATH: expected single path but found 0 results instead",
+        ),
+        (
+            "setpath(.p; error(\"v\"))",
+            "SETPATH: expected single path but found 0 results instead",
+        ),
+        (
+            "setpath(\"q\"; 1)",
+            "SETPATH: expected single path but found 3 results instead",
+        ),
+        (
+            "setpath(([\"a\"], [\"b\"]); 1)",
+            "SETPATH: expected single path but found 2 results instead",
+        ),
+        (
+            "setpath(.a; 1)",
+            "SETPATH: expected path array, but got !!int instead",
+        ),
+        ("setpath(error(\"x\"); 1)", "x"),
+        ("setpath([\"q\"]; error(\"v\"))", "v"),
+    ] {
+        let dir = TempDir::new()?;
+        let paths = files(&dir, "three")?;
+        let refs: Vec<&std::path::Path> = paths.iter().map(std::path::PathBuf::as_path).collect();
+        let (stdout, stderr, status) = run_yq_files(filter, &refs, &["ea"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), status),
+            ("", format!("Error: {expected}\n").as_str(), 1),
+            "{filter}"
+        );
+    }
+    Ok(())
+}

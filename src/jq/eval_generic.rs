@@ -39669,9 +39669,11 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
 /// its elements per document: `setpath(["q"]; 1)` over two documents is `setpath(["q", "q"]; 1)`
 /// in each, and `setpath(["b"]; 5)` leaves a document whose `b` is a scalar as it was.
 ///
-/// The path is evaluated here over the list, and each document then runs its own `setpath` with
-/// that answer standing for `P`, so a list that answers no path or several raises the per-document
-/// error, and `V`'s own errors are each document's, in document order. The nodes come back with the
+/// The path is evaluated here over the list, and a list that answers no path or several raises
+/// yq's count error at once, before any value is read (`setpath(.p; 1)` over documents without `p`
+/// is `expected single path but found 0 results instead`). Each document then runs its own
+/// `setpath` with the one path standing for `P`, so `V` and its errors are each document's, in
+/// document order. The nodes come back with the
 /// flag they had, as the operator returns its context.
 fn setpath_together<S: EvalSemantics, V: DocumentValue>(
     path: &Expr,
@@ -39686,16 +39688,14 @@ fn setpath_together<S: EvalSemantics, V: DocumentValue>(
         yq_flatten_pipe_stages(core::slice::from_ref(path), &mut flat);
         collect_yq_context::<S, V>(&flat, context, optional, cur).map_err(Flow::Escaped)?
     };
-    let mut resolved = paths
-        .into_iter()
-        .map(|item| generic_item_into_owned::<_, S>(item.to_generic_item()).map(resolved_key_expr))
-        .collect::<Result<Vec<_>, _>>()
+    let [path] = <[YqContextItem<V>; 1]>::try_from(paths).map_err(|paths| {
+        Flow::Escaped(Control::Error(EvalError::setpath_expects_single_path(
+            paths.len(),
+        )))
+    })?;
+    let path = generic_item_into_owned::<_, S>(path.to_generic_item())
+        .map(resolved_key_expr)
         .map_err(Flow::Escaped)?;
-    let path = match resolved.len() {
-        1 => resolved.remove(0),
-        0 => Expr::Builtin(Builtin::Empty),
-        _ => Expr::Comma(resolved),
-    };
     let stage = Expr::Builtin(Builtin::SetPath(Box::new(path), Box::new(value.clone())));
     let mut written: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
     for item in context {
