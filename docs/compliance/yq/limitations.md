@@ -3056,7 +3056,7 @@ same expression already answered without the consumer around it.
   After a `.[]`, `..` or comma in the same pipe the path is counted over every node, as yq counts it (#9086), and two or more paths are refused.
   Each node still reads and writes its own path in an assignment's right side (`.x = [.a[] | setpath(["q"]; 1)]`), inside `with(...)` or `map(...)`, after `.a[0,1]`, and where a stage before `setpath` has an effect or reads a position or presentation (`key`, `line`, a comment).
   The same holds for a pipe that runs once per node of an outer one (`.a[] | [.b[] | setpath(.p; 1)]`), and for a whole filter in which a `setpath` path names a variable (`setpath([$k]; 1)`), though yq counts `[$k]` over every node too.
-  Since `with` keeps a `setpath` as a write ([#9105](https://github.com/rust-works/succinctly/issues/9105)), that includes `with(.a; .l[] | setpath([]; 0))`, which writes `0` to each element where yq refuses three paths (it wrote nothing before).
+  Inside `with`, a `setpath` is a write ([#9105](https://github.com/rust-works/succinctly/issues/9105)) unless a stage before it in the body can name more than one node: `with(.a; .l[] | setpath([]; 0))` writes nothing here, where yq refuses three paths, and writes `0` where only one node reaches it.
 - **Two-argument escape ordering** ([#1533](https://github.com/rust-works/succinctly/issues/1533),
   now fully closed). The escape-clearing above is deliberately *not* applied to
   `fanout_two_args`: emptying one slot's values skips the body, which is where the other slot

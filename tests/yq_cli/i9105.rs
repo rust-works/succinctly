@@ -9,7 +9,7 @@ use std::io::Write;
 use anyhow::Result;
 use tempfile::NamedTempFile;
 
-use crate::{run_yq_files, run_yq_stdin};
+use crate::{run_yq_files, run_yq_stdin, run_yq_stdin_with_stderr};
 
 const JSON: &[&str] = &["-o=json", "-I=0"];
 
@@ -198,5 +198,45 @@ fn test_with_setpath_of_several_values_still_raises_9105() -> Result<()> {
     // yq: `SETPATH: expected single value on RHS but found 2`.
     let (_, code) = run_yq_stdin("with(.a; setpath([\"q\"]; 1, 2))", MAP, JSON)?;
     assert_ne!(code, 0);
+    Ok(())
+}
+
+#[test]
+fn test_with_setpath_runs_its_targets_first_to_last_9105() -> Result<()> {
+    // yq's `with` raises the first target's error, its `|=` the last one's (#8209).
+    for (filter, want) in [
+        ("with(.a[]; setpath([\"q\"]; error(.x | tostring)))", "1"),
+        (
+            "with(.a[]; select(true) | setpath([\"q\"]; error(.x | tostring)))",
+            "1",
+        ),
+        (".a[] |= setpath([\"q\"]; error(.x | tostring))", "2"),
+    ] {
+        let (_, stderr, code) = run_yq_stdin_with_stderr(filter, SEQ, JSON)?;
+        assert_ne!(code, 0, "{filter}");
+        assert_eq!(stderr.trim_end(), format!("Error: {want}"), "{filter}");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_with_setpath_after_a_fan_out_writes_nothing_9105() -> Result<()> {
+    let doc = "a: {l: [3, 1, 2]}\n";
+    // One node reaches it: written, as in yq.
+    let (stdout, code) = run_yq_stdin("with(.a; .l | setpath([0]; 0))", doc, JSON)?;
+    assert_eq!((stdout.as_str(), code), ("{\"a\":{\"l\":[0,1,2]}}\n", 0));
+    // Several nodes reach it: yq refuses (`expected single path but found 3 results instead`);
+    // here it keeps the reading it had before #9105 and writes nothing (limitations.md).
+    for filter in [
+        "with(.a; .l[] | setpath([]; 0))",
+        "with(.a; (.l, .z) | setpath([\"k\"]; 0))",
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, doc, JSON)?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            ("{\"a\":{\"l\":[3,1,2]}}\n", 0),
+            "{filter}"
+        );
+    }
     Ok(())
 }

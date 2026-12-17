@@ -2286,24 +2286,43 @@ fn with_meta_stages(path: &Expr, body: &Expr) -> Option<Expr> {
 /// - an assignment then `rest` runs `rest` on the changed node;
 /// - anything else (a value-producing stage, whose output yq discards) is `.`.
 fn with_update_effect(update: &Expr) -> Expr {
+    with_update_effect_in(update, true)
+}
+
+/// [`with_update_effect`], where `setpath_writes` is false once a pipe of the body has fanned out
+/// (#9105): yq refuses a `setpath` that more than one node reaches (`with(.a; .l[] | setpath([];
+/// 0))` raises `expected single path but found 3 results instead`), which `nav |= ...` cannot
+/// say, so such a `setpath` keeps the discarded reading it had before and writes nothing.
+fn with_update_effect_in(update: &Expr, setpath_writes: bool) -> Expr {
     match update {
         Expr::Assign { .. }
         | Expr::Update { .. }
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. } => update.clone(),
         // #6840: a delete changes the node in place, as an assignment does (`with(.a; del(.x))`
-        // removes `x`), so it is kept and not evaluated for its discarded value. So does yq's
-        // `setpath`, which writes the node it is given (#9105: `with(.a; setpath(["q"]; 1))`).
-        Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_) | Builtin::SetPath(..)) => {
-            update.clone()
+        // removes `x`), so it is kept and not evaluated for its discarded value.
+        Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)) => update.clone(),
+        // #9105: so does yq's `setpath`, which writes the node it is given (`with(.a;
+        // setpath(["q"]; 1))` adds `q`). Behind a `.` stage, which `eval::may_be_a_with_body`
+        // reads as a `with` body, so its targets run first to last as yq's `with` runs them,
+        // where a bare `L |= setpath(..)` runs last to first as yq's `|=` does (#8209).
+        Expr::Builtin(Builtin::SetPath(..)) if setpath_writes => {
+            Expr::pipe(vec![Expr::Identity, update.clone()])
         }
-        Expr::Paren(inner) => with_update_effect(inner),
-        Expr::Comma(items) => Expr::pipe(items.iter().map(with_update_effect).collect()),
-        Expr::Pipe(stages) => with_update_pipe_effect(stages),
+        Expr::Paren(inner) => with_update_effect_in(inner, setpath_writes),
+        Expr::Comma(items) => Expr::pipe(
+            items
+                .iter()
+                .map(|item| with_update_effect_in(item, setpath_writes))
+                .collect(),
+        ),
+        Expr::Pipe(stages) => with_update_pipe_effect(stages, setpath_writes),
         // `SRC as $v | rest`: the binding is kept, and `rest` contributes its changes (`.b as $v |
         // .z = $v` writes `z`), once for each value of SRC (#7094); SRC itself is evaluated, so
         // its errors still count.
-        Expr::As { expr, var, body } => with_binding_effect(expr, var, with_update_effect(body)),
+        Expr::As { expr, var, body } => {
+            with_binding_effect(expr, var, with_update_effect_in(body, setpath_writes))
+        }
         discarded => with_discarded_stage(discarded),
     }
 }
@@ -2477,32 +2496,36 @@ fn with_discarded_stage(stage: &Expr) -> Expr {
     }
 }
 
-/// [`with_update_effect`] for the stages of a pipe: the first decides what the rest runs on.
-fn with_update_pipe_effect(stages: &[Expr]) -> Expr {
+/// [`with_update_effect_in`] for the stages of a pipe: the first decides what the rest runs on.
+fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
     let Some((head, rest)) = stages.split_first() else {
         return Expr::Identity; // patchcov: coverage tolerate-line reason="unreachable: a parsed Pipe always has at least two stages (#4206)"
     };
     if rest.is_empty() {
-        return with_update_effect(head);
+        return with_update_effect_in(head, setpath_writes);
     }
     match head {
         Expr::Builtin(Builtin::Select(condition)) => Expr::If {
             cond: condition.clone(),
-            then_branch: Box::new(with_update_pipe_effect(rest)),
+            then_branch: Box::new(with_update_pipe_effect(rest, setpath_writes)),
             else_branch: Box::new(Expr::Identity),
         },
         Expr::Paren(inner) if !matches!(**inner, Expr::Comma(_)) => {
             let mut stages = vec![(**inner).clone()];
             stages.extend_from_slice(rest);
-            with_update_pipe_effect(&stages)
+            with_update_pipe_effect(&stages, setpath_writes)
         }
-        head if is_with_write_expr(head) => Expr::pipe(vec![
-            with_update_effect(head),
-            with_update_pipe_effect(rest),
+        head if is_with_write_expr_in(head, setpath_writes) => Expr::pipe(vec![
+            with_update_effect_in(head, setpath_writes),
+            with_update_pipe_effect(rest, setpath_writes),
         ]),
+        // A head that can name more than one node fans the rest out (#9105).
         head if is_navigation_expr(head) => Expr::Update {
             path: Box::new(head.clone()),
-            filter: Box::new(with_update_pipe_effect(rest)),
+            filter: Box::new(with_update_pipe_effect(
+                rest,
+                setpath_writes && is_single_static_path(head),
+            )),
         },
         // A value-producing head: yq discards its value and still evaluates it; the stages
         // after it run on its (discarded) output, so they are not evaluated here.
@@ -2625,11 +2648,17 @@ fn is_navigation_expr(expr: &Expr) -> bool {
 
 /// Whether `expr` is an in-place write of a `with` update: an assignment (`=`, `|=`, `op=`, `//=`),
 /// a delete (`del`, `delpaths`, #6840) or a `setpath` (#9105), alone or comma'd or piped with
-/// others, or behind a binding (#7068). It reads every branch of a comma, where [`answers_the_node`] reads the first.
-/// Not
-/// `eval::is_assignment_expr`, whose answer serves the evaluator's own analyses and so has to
-/// stay what they need.
+/// others, or behind a binding (#7068). It reads every branch of a comma, where
+/// [`answers_the_node`] reads the first. Not `eval::is_assignment_expr`, whose answer serves the
+/// evaluator's own analyses and so has to stay what they need.
 fn is_with_write_expr(expr: &Expr) -> bool {
+    is_with_write_expr_in(expr, true)
+}
+
+/// [`is_with_write_expr`], with a `setpath` counted as a write only where `setpath_writes`
+/// ([`with_update_effect_in`], #9105).
+fn is_with_write_expr_in(expr: &Expr, setpath_writes: bool) -> bool {
+    let is_write = |expr: &Expr| is_with_write_expr_in(expr, setpath_writes);
     match expr {
         Expr::Assign { .. }
         | Expr::Update { .. }
@@ -2637,13 +2666,14 @@ fn is_with_write_expr(expr: &Expr) -> bool {
         | Expr::AlternativeAssign { .. } => true,
         // #6840: `del` and `delpaths` write in place like an assignment (see `with_update_effect`),
         // and so does `setpath` (#9105).
-        Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_) | Builtin::SetPath(..)) => true,
-        Expr::Paren(inner) => is_with_write_expr(inner),
+        Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)) => true,
+        Expr::Builtin(Builtin::SetPath(..)) => setpath_writes,
+        Expr::Paren(inner) => is_write(inner),
         // A binding around writes writes in place (`(.x as $v | .y = $v) | .z = 2` writes `y`
         // and `z`, as yq does; #7068's rewritten `//` updates are such bindings).
-        Expr::As { body, .. } => is_with_write_expr(body),
-        Expr::Comma(items) => !items.is_empty() && items.iter().all(is_with_write_expr),
-        Expr::Pipe(stages) => !stages.is_empty() && stages.iter().all(is_with_write_expr),
+        Expr::As { body, .. } => is_write(body),
+        Expr::Comma(items) => !items.is_empty() && items.iter().all(is_write),
+        Expr::Pipe(stages) => !stages.is_empty() && stages.iter().all(is_write),
         _ => false,
     }
 }
