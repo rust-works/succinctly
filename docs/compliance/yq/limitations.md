@@ -3037,6 +3037,14 @@ same expression already answered without the consumer around it.
   than a fan-out or a silent truncation — is what #1279 preserved; matching the wording is
   unstarted. `setpath` takes yq's per-slot text (`SETPATH: expected single path but found 2
   results instead`, `...single value on RHS but found 2`) since #1380.
+- **`setpath` argument reads** ([#9077](https://github.com/rust-works/succinctly/issues/9077), [#9086](https://github.com/rust-works/succinctly/issues/9086)).
+  A value that is navigation alone (keys, indexes, slices, `.[]`, `..`, through pipes, commas, `?` and parentheses) is read as yq reads it, so a key lookup that finds nothing is no result and `setpath` refuses it.
+  Any other value, and every path, is read as jq reads it, so a missing key is `null` there:
+  `setpath(["q"]; .b | length)` writes `0` and `setpath(["q"]; [.b])` writes `[null]`, where yq finds no value and writes `[]`;
+  `setpath([.b]; 1)` without a `b` is refused, where yq replaces the whole document with `1`.
+  Three further differences: a value that is or holds the whole document (`.`, `.b = 1`, `sortKeys(.b)`) is nested once here, where yq nests it repeatedly;
+  `parent` inside an argument finds nothing here where yq finds the parent;
+  and after a fan-out (`.s[] | setpath(["q"]; 1)`) yq reads the path once over all the results, as it does under `ea` (#9073).
 - **Two-argument escape ordering** ([#1533](https://github.com/rust-works/succinctly/issues/1533),
   now fully closed). The escape-clearing above is deliberately *not* applied to
   `fanout_two_args`: emptying one slot's values skips the body, which is where the other slot

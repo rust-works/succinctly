@@ -129565,6 +129565,11 @@ fn builtin_setpath_yq<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     let (mut values, trailing) = {
         let _iso = alias_identity::isolate_subexpr::<S>();
+        // yq reads the value on a read-only child context, where a key lookup that finds nothing
+        // is no result at all rather than a `null` (#9077). Only a value that is navigation alone
+        // is read that way: the read-only context here also drops what follows such a lookup
+        // without reading it (`.b // (.c | 5)` is `5` in yq), so any other shape stays as it was.
+        let _read_only = crate::jq::yq_navigates_only(val_expr).then(yq_read_only_context::enter);
         stream_outputs::<_, S>(eval_single::<W, S>(val_expr, value.clone(), optional))
     };
     let found = values.len();
@@ -129581,7 +129586,7 @@ fn builtin_setpath_yq<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Some(new_val) => {
             setpath_write::<W, S, true>(&value, path, new_val, edits_no_node(val_expr), optional)
         }
-        None => QueryResult::None,
+        None => suppress_or_raise(EvalError::setpath_expects_single_value(0), optional),
     }
 }
 
