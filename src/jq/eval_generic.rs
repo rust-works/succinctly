@@ -41336,9 +41336,20 @@ pub(crate) fn eval_yq_walked_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
             },
         },
     );
-    match stray {
-        Some(control) => Flow::Escaped(control), // patchcov: coverage tolerate-line reason="untestable: set only by the decode failure above, which cannot happen over a re-indexed copy"
-        None => flow,
+    match (stray, flow) {
+        (Some(control), _) => Flow::Escaped(control), // patchcov: coverage tolerate-line reason="untestable: set only by the decode failure above, which cannot happen over a re-indexed copy"
+        // #9088: the walk runs the stages after a union per entry, so it can meet a later stage's
+        // error first; yq reports the earliest stage's, as the document route does (#8294).
+        (None, Flow::Escaped(Control::Error(raised))) => {
+            Flow::Escaped(Control::Error(yq_earlier_stage_error::<S, _>(
+                stages,
+                core::slice::from_ref(&root),
+                optional,
+                &cur,
+                raised,
+            )))
+        }
+        (None, flow) => flow,
     }
 }
 
