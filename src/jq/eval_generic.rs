@@ -36717,11 +36717,9 @@ fn yq_list_stage_over(
                     found = Some((i, YqListStage::Assign));
                     break;
                 }
-                // #9073: a path that is no literal is read over the list; one document reads it as
-                // its own.
-                Expr::Builtin(Builtin::SetPath(path, value))
-                    if several && !assign_rhs_ignores_the_list(path) =>
-                {
+                // #9073: the path is read over the list, a literal too (`setpath("q"; 1)` finds
+                // one path per document); one document reads it as its own.
+                Expr::Builtin(Builtin::SetPath(path, value)) if several => {
                     found = Some((i, YqListStage::SetPath(path, value)));
                     break;
                 }
