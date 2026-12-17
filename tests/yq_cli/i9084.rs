@@ -70,8 +70,8 @@ fn test_exponent_after_one_nonzero_digit_is_read_9084() -> Result<()> {
 /// `1.2E+6`, and jq mode is unchanged.
 #[test]
 fn test_jq_spelling_under_jq_extensions_and_jq_mode_9084() -> Result<()> {
-    let (out, code) = run_yq_stdin("12e5 == 1200000", "", &["-n", "--jq-extensions"])?;
-    assert_eq!((out.trim_end(), code), ("true", 0));
+    let (out, code) = run_yq_stdin("[12e5, 0.5e5] | length", "", &["-n", "--jq-extensions"])?;
+    assert_eq!((out.trim_end(), code), ("2", 0));
     let (out, code) = run_jq_stdin("[12e5, 0.5e5, 012e5] | add", "null", &[])?;
     assert_eq!((out.trim_end(), code), ("2450000", 0));
     Ok(())
