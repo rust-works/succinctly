@@ -853,12 +853,12 @@ The front matter is then read as yq reads any input, so the line break after an 
 
 Still different:
 - a scalar read of a front matter that has an opening `---` (`--front-matter process '.a'` over `---` / `a: 1` / `---` / `body`): yq prints `1` / `---` / `body`, with no `---` before the `1`, and this prints one;
-- a filter that fails: yq prints nothing, and the closing line and the body are still written here;
 - a write over an empty input (`.a = "N"` over nothing): a blank line before `a: N`;
 - a front matter that is not one YAML document (`---` / `a: 1` / `...` / `body`): yq prints the first document and then fails, this fails at once.
 - an opening line with text after the marker, printed as YAML (`--- x` / `yyy` / `---` / `body`): yq prints the `---` it set aside before the document (`---` / `xyyy`), and this prints none.
-- a filter that fails over a front matter whose short last line is the body (`-` / ` ` and `.x = 1` under `process`): the body is still written here before the error, and yq prints nothing, as for any failing filter above.
 - an empty front matter in a run of several inputs (each input `a` alone, or only a line break, which the three-byte peek makes the body): yq prints no document for it, as for an empty file among several, so two such inputs under `process` print `a` / `a` there, and this prints the empty document's blank line before each body (`\n` / `a` / `\n` / `a`).
+- `-i --front-matter=process` with a filter that selects nothing (`select(false)`, `del(.)`): yq empties the whole file, body included, and `succinctly yq` keeps the closing line and the body ([#8908](https://github.com/rust-works/succinctly/issues/8908); matching would destroy text the filter never saw). Without `-i`, over one input both print nothing, and a filter that fails prints nothing in both.
+- several inputs under `process`: yq reads only the first as front matter and writes its body after the first results printed, whichever input they are from; `succinctly yq` reads each input's front matter and writes each body after that input's own results, so an input that selects nothing has no body.
 - an opening line whose header the line join runs into the next line (`--- |9` / a tab line / `  x` / `foo` is `--- |9⇥` / `  x` / `foo`): yq refuses it, and this reads `""` and `"x foo"`, where before #8253 it was refused for the tab.
 
 ### YAML 1.1 legacy numeric forms
