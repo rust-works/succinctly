@@ -132319,17 +132319,49 @@ fn delete_trie_array(
 /// already documents. See #1223's follow-up discussion.
 fn rewrite_yq_del_comma_branches<S: EvalSemantics>(
     expr: &Expr,
-    root: &OwnedValue,
-) -> Result<Option<Expr>, EvalError> {
+    root: &mut OwnedValue,
+    input_stays: bool,
+) -> Result<Option<Expr>, EvalEscape> {
     let mut leaves = Vec::new();
     collect_del_comma_leaves(expr, &mut leaves);
+    // #4749: where a slice of `.` keeps a slot (an input with a parent, #9057, or an update's own
+    // target, #8462) it stops nothing, which the walk before the stop does not model, so a group
+    // that creates there is not stopped.
+    let walk_declined = input_stays || yq_update_self_delete::is_armed();
     // The leaves the stop swallows, by address: `rewrite_yq_del_comma_leaves` meets the same nodes
     // while it rebuilds the tree, so the two traversals need not number them alike.
-    let swallowed: Vec<&Expr> = match yq_del_stop_leaf::<S>(&leaves, root) {
-        Some(stop) => leaves[..=stop].to_vec(),
+    let swallowed: Vec<&Expr> = match yq_del_stop_leaf::<S>(&leaves, root, walk_declined) {
+        Some(YqDelStop { stop, walked }) => {
+            yq_del_pad_before_stop(walked.iter().map(|&at| leaves[at]), root)?;
+            leaves[..=stop].to_vec()
+        }
         None => Vec::new(),
     };
-    rewrite_yq_del_comma_leaves(expr, root, &swallowed)
+    Ok(rewrite_yq_del_comma_leaves(expr, root, &swallowed)?)
+}
+
+/// Keeps what the leaves before a `del()` stop create while yq resolves them, and deletes none
+/// of them (#4749): `del(.x[3], .[0:1], (.c | line))` over `{"x":[1],"c":9}` pads `.x` to four
+/// elements, stops at the root slice, and deletes only `.c`.
+///
+/// Each leaf is walked in place by [`yq_del_walk_expr`], as the whole target is when the walk
+/// admits it (#8728), and its targets are dropped. They go left to right, as yq resolves them, so
+/// each sees what the ones before it padded, and raises where that makes it raise in yq.
+fn yq_del_pad_before_stop<'e>(
+    walked: impl Iterator<Item = &'e Expr>,
+    root: &mut OwnedValue,
+) -> Result<(), EvalEscape> {
+    for leaf in walked {
+        let seed = vec![YqDelNode::Live {
+            path: Vec::new(),
+            value_override: None,
+            slice_source: None,
+            key_state: YqDelKeyState::Normal,
+        }];
+        let _iso = alias_identity::isolate_subexpr::<YqSemantics>();
+        yq_del_walk_expr(leaf, seed, root, false)?;
+    }
+    Ok(())
 }
 
 /// Whether a `del()` comma branch is a bare run of slices on the root (`.[2:3]`, `.[2:3][0:1]`,
@@ -132460,26 +132492,66 @@ fn is_comma_group(expr: &Expr) -> bool {
     }
 }
 
-/// The index of the leaf that stops the delete (#1325): the last [`is_bare_root_slice_run`] one,
-/// provided nothing before it can have an effect beyond a delete.
+/// Where a `del()` comma group stops ([`yq_del_stop_leaf`]).
+struct YqDelStop {
+    /// The leaf that stops the delete.
+    stop: usize,
+    /// The leaves before it to walk in place, in order ([`yq_del_pad_before_stop`]): every one
+    /// that is not a slice run when one of them can create, none otherwise.
+    walked: Vec<usize>,
+}
+
+/// The leaf that stops the delete (#1325): the last [`is_bare_root_slice_run`] one, provided every
+/// leaf before it either only selects or can be walked in place.
 ///
 /// yq resolves every path before it deletes, and resolving creates: an index past the end of an
 /// array extends it with `null`s even when the delete then stops (`del(.x[3], .[2:3])` over
-/// `{"x":[1]}` is `{"x":[1,null,null,null]}`). A leaf before the stop that may do that would have to
-/// keep its creation and lose its delete, which this does not model, so the stop is not applied to a
-/// group holding one (the group then behaves as it did before #1325).
-fn yq_del_stop_leaf<S: EvalSemantics>(leaves: &[&Expr], root: &OwnedValue) -> Option<usize> {
+/// `{"x":[1]}` is `{"x":[1,null,null,null]}`). A leaf before the stop that may do that keeps its
+/// creation and loses its delete: the walk of #8728 creates what yq does
+/// ([`yq_del_pad_before_stop`], #4749). Every other leaf before the stop is walked too, in order,
+/// since it meets the padded document as yq's does. When one of them creates, a group with a leaf
+/// before the stop that the walk does not admit, one on a document with an alias table, and one
+/// the caller says the walk does not model (`walk_declined`) is not stopped, and behaves as it did
+/// before #1325.
+fn yq_del_stop_leaf<S: EvalSemantics>(
+    leaves: &[&Expr],
+    root: &OwnedValue,
+    walk_declined: bool,
+) -> Option<YqDelStop> {
     // Once per leaf: a computed bound is evaluated to decide this.
     let runs: Vec<bool> = leaves
         .iter()
         .map(|l| is_bare_root_slice_run::<S>(l, root))
         .collect();
     let stop = runs.iter().rposition(|&run| run)?;
-    leaves[..stop]
-        .iter()
-        .zip(&runs)
-        .all(|(leaf, &run)| run || del_leaf_only_deletes(leaf, root))
-        .then_some(stop)
+    let mut walked = Vec::new();
+    let mut creates = false;
+    let mut all_admitted = true;
+    for (at, (leaf, &run)) in leaves[..stop].iter().zip(&runs).enumerate() {
+        if run {
+            continue;
+        }
+        let admitted = yq_del_walk_admitted(leaf);
+        if !del_leaf_only_deletes(leaf, root) {
+            // With an alias table, `del_on_owned` has taken its pre-write snapshot (#1351)
+            // before this runs, so padding here would read to the mirror as a write.
+            if alias_identity::active() || !admitted {
+                return None;
+            }
+            creates = true;
+        }
+        all_admitted &= admitted;
+        walked.push(at);
+    }
+    if !creates {
+        // Nothing is created, so nothing before the stop needs walking.
+        walked.clear();
+    } else if !all_admitted || walk_declined {
+        // A leaf that only selects was judged so against the document before the padding, which
+        // can turn it into an error (`null | del(.[3], (.a | line), .[:])`: `.a` of an array).
+        return None;
+    }
+    Some(YqDelStop { stop, walked })
 }
 
 /// Whether resolving `leaf` against `root` can only select nodes, never create any: a static
@@ -137367,13 +137439,14 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // still applies to its resolved output.
     let rewritten_comma_path_expr: Expr;
     let path_expr: &Expr = if S::TAG == EvalTag::Yq {
-        match rewrite_yq_del_comma_branches::<S>(path_expr, &result) {
+        match rewrite_yq_del_comma_branches::<S>(path_expr, &mut result, input_stays) {
             Ok(Some(rewritten)) => {
                 rewritten_comma_path_expr = rewritten;
                 &rewritten_comma_path_expr
             }
             Ok(None) => path_expr,
-            Err(e) => return suppress_or_raise(e, optional),
+            Err(EvalEscape::Error(e)) => return suppress_or_raise(e, optional),
+            Err(escape) => return escape.into(),
         }
     } else {
         path_expr

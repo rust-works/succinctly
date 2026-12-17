@@ -5442,7 +5442,8 @@ A string spelling an index (`.["5"]`) names the same node as the number.
 Distinct nodes are one pass over the grown array; a repeated one is replayed in `O((elements + mentions) log elements)` over a Fenwick tree of the live elements (#8632).
 `DeleteTrieNode::terminal_order` keeps the order and the repeats that the interned trie edges lose.
 Pinned by `tests/yq_cli/i4749.rs`; a one-off differential sweep of about 2,500 random batches (indices -8 to 12 on arrays of 0 to 5 elements, with string spellings, nested under a key or at the root) against yq v4.53.3 (not kept in the repo) found no difference in any batch both tools answer.
-Still open: a slice in the batch (`del(.[5], .[0:2])` is `[10,20,30,null,null,null]` in yq, where a slice has no parent and ends the deletion, so nothing before it in the batch is deleted).
+A slice in the batch matches yq since [#8728](https://github.com/rust-works/succinctly/issues/8728)'s in-place walk: a slice keeps the slot of the array it slices, so a slice of the root has no parent and ends the deletion, while what the paths before it padded stays (`del(.[5], .[0:2])` is `[10,20,30,null,null,null]`, `del(.[5], .[0:2], .[1])` is `[10,30,null,null,null]`), and a slice further down deletes its array (`del(.b[5], .b[1:])` removes `.b`).
+A differential sweep of 400 random batches of two to four indices, slices and keys (323 with a slice) against yq v4.53.3 found no difference in value or exit status, only in the wording of an error.
 Still open: a negative index that is out of range of the array as it entered but in range once an earlier past-the-end index has grown it (`[10] | del(.[2], .[-2])` is `[10]` in yq).
 That one is the read side, not the delete: yq's `.[2], .[-2]` grows the array as it reads (#2435), and the read here does not, so the path resolves before `del()` sees it and raises `index [-2] out of range`.
 The same cause gives the size in the message of a negative index that is out of range in both (`[10,20,30] | del(.[5], .[-9])` says `array size is 6` in yq and `array size is 3` here).
@@ -5577,9 +5578,12 @@ and a tail after the run (`.[2:3][0]`, `.[2:3].x`) is inert without stopping any
 
 yq also *creates* while it resolves the paths, before the stop: an index past the end of an array
 extends it with `null`s, and an index or `.[]` on a `null` makes an array
-(`del(.x[3], .[2:3])` over `{"x":[1]}` is `{"x":[1,null,null,null]}`). A group in which a branch
-before the stop could do that keeps the behaviour it had before #1325, which deletes that branch
-and creates a little differently. "Could" is judged on the path before its first slice: a computed
+(`del(.x[3], .[2:3])` over `{"x":[1]}` is `{"x":[1,null,null,null]}`).
+Such a branch keeps what it creates and is not deleted, as in yq.
+A target the in-place walk of [#8728](https://github.com/rust-works/succinctly/issues/8728) admits gets that from the walk.
+Since [#4749](https://github.com/rust-works/succinctly/issues/4749) so does a group that takes the resolver route, as one with a metadata reader target does: once a branch before the stop could create, every branch before it is walked in place, in order, and then dropped (`del(.x[3], .[0:1], (.c | line))` is `{"x":[1,null,null,null]}`), so one that meets the padded document raises as in yq (`null | del(.[3], .a, .[0:1], (.c | line))` raises on `.a`).
+A group with a branch before the stop that the walk declines, when one of them could create, or on a document with aliases, keeps the behaviour it had before #1325, which deletes that branch and creates a little differently.
+"Could" is judged on the path before its first slice: a computed
 key, an index outside the array or below its start, a `.[]` that is not the last step, an index or
 `.[]` on `null`, a recursive descent, or a step on the wrong type. Every other group follows the
 rule above, over an object, array, string, number or `null` root alike. (A branch like
