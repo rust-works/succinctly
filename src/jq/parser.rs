@@ -5637,8 +5637,16 @@ impl<'a> Parser<'a> {
         jq_extensions: bool,
         extra: &BTreeSet<String>,
     ) -> Self {
-        let mut shadowable_defs = collect_def_names(input);
-        shadowable_defs.extend(extra.iter().cloned());
+        // Yq mode refuses `def` without extensions, so no name can be shadowed there. The scan
+        // below reads comments and strings too, and a `# def error` would otherwise send a gated
+        // form down the shadow path, which does not gate it (#9061).
+        let shadowable_defs = if mode == ParserMode::Yq && !jq_extensions {
+            BTreeSet::new()
+        } else {
+            let mut names = collect_def_names(input);
+            names.extend(extra.iter().cloned());
+            names
+        };
         let shadows_operators = mode == ParserMode::Jq
             && OPERATOR_CALL_NAMES
                 .iter()
@@ -9866,6 +9874,8 @@ impl<'a> Parser<'a> {
             self.next();
             Some(Box::new(msg_expr))
         } else {
+            // yq has `error(msg)` but no bare `error`, which it refuses at parse (#9061).
+            self.reject_unless_jq_extensions_at("bare error", start_pos)?;
             None
         };
 
@@ -13238,7 +13248,10 @@ impl<'a> Parser<'a> {
 
         // Phase 6: Additional String Functions
         if self.matches_keyword("explode") {
+            let keyword_start = self.pos;
             self.consume_keyword("explode");
+            // yq's `explode(f)` is parsed before this; it refuses jq's bare string builtin (#9061).
+            self.reject_unless_jq_extensions_at("bare explode", keyword_start)?;
             return Ok(Some(Builtin::Explode));
         }
         if self.matches_keyword("implode") {
@@ -22331,9 +22344,9 @@ mod tests {
             "walk",
             "while",
         ];
-        /// yq has the name, but not this call form (`all(f)`, `any(f)`, `path(f)`, a bare `env`); the
-        /// form is gated.
-        const GATED_BY_CALL_FORM: &[&str] = &["all", "any", "env", "path"];
+        /// yq has the name, but not this call form (`all(f)`, `any(f)`, `path(f)`, a bare `env`,
+        /// `error` or `explode`); the form is gated.
+        const GATED_BY_CALL_FORM: &[&str] = &["all", "any", "env", "error", "explode", "path"];
         /// Words that only continue a gated opener (`if` ... `then` ... `end`, `try` ... `catch`): each is
         /// listed with the opener that has to refuse first, since the word cannot start a filter of its own.
         const GATED_WITH_OPENER: &[(&str, &str, &str)] = &[
@@ -22362,9 +22375,7 @@ mod tests {
             "document_index",
             "downcase",
             "envsubst",
-            "error",
             "eval",
-            "explode",
             "false",
             "fi",
             "fileIndex",

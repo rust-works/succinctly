@@ -4625,7 +4625,8 @@ an operand of the shapes above; all checked live against v4.53.3):
   operator restarts an empty stream, not only the first), `x: 5` here. The rewrite keeps
   the tail after the first re-emitting stage verbatim, because whether a later stage's
   input is empty is only known while evaluating;
-- the bare `error`: yq raises an arity error (`'|' expects 2 args but there is 1`); the rewrite declines it, so it stays empty (#5261). `error(.q)`, whose message reads its input and is empty, raises yq's `aborted` since #8096;
+- the bare `error`, under `--jq-extensions` only (without it the program is refused at parse, as yq refuses it, #9061): the rewrite declines it, so it stays empty (#5261).
+  `error(.q)`, whose message reads its input and is empty, raises yq's `aborted` since #8096;
 - an operator with **one** re-emitting operand and one that reads its input, which yq
   answers asymmetrically: `.x = (.a.zz | 1 == .b)` (and `!=`, `<`, `>`, `<=`, `>=`) is
   `false`/`true` in yq while `.b == 2` and `1 + .b` are nothing. The operator declines
