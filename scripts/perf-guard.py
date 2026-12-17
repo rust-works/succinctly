@@ -739,27 +739,17 @@ DEFAULT_THRESHOLD = 5.0
 # that noise allows; they are there for a larger cost per record: about 1,000 instructions added
 # to `path_mode::route`, which they pay once per record, moves them +10.48% / +6.16% / +2.83%.
 QUERY_THRESHOLDS = {
-    "users_path_walk": 18.0,
     "seq_name_bad_last": 3.0,
-    "seq_keys_bad_last": 10.0,
     "nd_id": 2.0,
     "nd_select_name": 2.0,
     "nd_pipe30": 2.0,
     "nd_two_defs": 2.0,
     "nd_select_and_or": 2.0,
-    "nd_obj_interp": 18.0,
-    "nd_obj_interp_def": 40.0,
+    "nd_obj_interp": 2.0,
+    "nd_obj_interp_def": 2.0,
     "doc_select_and_or": 2.0,
     "doc_and_def": 2.0,
     "wide_keys_unsorted": 10.0,
-    "fold_append": 40.0,
-    "wide_to_entries": 18.0,
-    "users_yq_del_select": 12.0,
-    "argjson_objects": 20.0,
-    "esc_reduce_inputs": 12.0,
-    "users_del_bound_select": 12.0,
-    "users_assign_scores": 15.0,
-    "esc_inputs_id": 12.0,
     # #8972 (PR #8979): `yq_assign_lhs_may_need_reread` skips Pass 2 and document clone-and-compare
     # on disjoint selective `=` writes (-10.5% x86_64, 242.4M -> 217.0M; -11.9% ARM64-Linux,
     # 228.8M -> 201.7M). One-off until main includes #8979.
@@ -773,18 +763,6 @@ QUERY_THRESHOLDS = {
 # `ONE_OFF_GRACE_MERGES` merges past that pull request's merge, which leaves the pull request's
 # own runs, the merge queue behind it and the follow-up that removes the entry room to pass.
 ONE_OFF_UNTIL = {
-    "users_path_walk": 8917,
-    "seq_keys_bad_last": 8917,
-    "nd_obj_interp": 8917,
-    "nd_obj_interp_def": 8917,
-    "fold_append": 8917,
-    "wide_to_entries": 8917,
-    "users_yq_del_select": 8917,
-    "argjson_objects": 8917,
-    "esc_reduce_inputs": 8917,
-    "users_del_bound_select": 8917,
-    "users_assign_scores": 8917,
-    "esc_inputs_id": 8917,
     "doc_yq_assign_select": 8979,
 }
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
