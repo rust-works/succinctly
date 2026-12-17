@@ -4756,6 +4756,17 @@ pub enum ArithOp {
     Mod,
 }
 
+impl ArithOp {
+    /// Whether yq's result for a `null` left operand is a copy of the right operand's node:
+    /// `null + x` and `null - x` are (`[.z + .n]` over `z: null` / `n: 5 # n` is `- 5 # n`), and
+    /// every other operator's result is a copy of the left one (`[.z * .w]` is `- null # z`).
+    /// The one definition of the rule, which the evaluator's arithmetic fanout and the traced
+    /// presentation route of the YAML runner both ask (ADR-0030 P2, #5429).
+    pub fn yq_null_left_copies_right(&self) -> bool {
+        matches!(self, ArithOp::Add | ArithOp::Sub)
+    }
+}
+
 /// yq merge-flag suffixes on the `*`/`*=` merge operator (e.g. `*+d`, `*=nd`).
 /// Combinable and order-independent — each flag is an independent switch.
 ///

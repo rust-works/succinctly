@@ -190,10 +190,10 @@ fn test_json_input_keeps_no_presentation_through_arithmetic_5429() -> Result<()>
 }
 
 #[test]
-fn test_a_null_left_operand_lends_the_node_yq_copies_5429() -> Result<()> {
-    // yq's `null + x` and `null - x` are a copy of the right node, and its `null * x` and a `null`
-    // with an empty right operand are a copy of the left one (v4.53.3). Handing on the left node
-    // for `+` gave `[$v + null]` the left node's anchor and comment.
+fn test_a_null_left_operand_follows_yqs_operator_5429() -> Result<()> {
+    // yq's `null * x` and a `null` with an empty right operand are a copy of the left node; its
+    // `null + x` and `null - x` are a copy of the right one, at the left operand's position
+    // (v4.53.3). The traced route prints that copy; a bound operand keeps the position.
     check(
         "z: &a null # z\nw: null # w\nn: 5 # n\ns: hi # s\nk: ~ # k\n",
         &[
@@ -201,32 +201,64 @@ fn test_a_null_left_operand_lends_the_node_yq_copies_5429() -> Result<()> {
             (".z as $v | [$v - null]", "- null\n"),
             (".z as $v | [$v + {}]", "- {}\n"),
             (".w as $v | [$v + null]", "- null\n"),
-            (".z as $v | .w as $u | [$v + $u]", "- null # w\n"),
-            (".z as $v | [$v - .w]", "- null # w\n"),
-            (".z as $v | [$v + .n]", "- 5 # n\n"),
-            (".z as $v | [$v - .n]", "- 5 # n\n"),
-            (".z as $v | [$v + .s]", "- hi # s\n"),
-            (".z as $v | [$v + (.n, .s)]", "- 5 # n\n- hi # s\n"),
-            (".z as $v | [$v + .k]", "- ~ # k\n"),
-            (".n as $u | [null + $u]", "- 5 # n\n"),
             (".z as $v | [$v + .zz]", "- &a null # z\n"),
             (".z as $v | [$v * null]", "- &a null # z\n"),
             (".z as $v | [$v * .w]", "- &a null # z\n"),
             (".z as $v | [$v *+ null]", "- &a null # z\n"),
             (".k as $v | [$v * null]", "- ~ # k\n"),
             (".k as $v | [$v + .zz]", "- ~ # k\n"),
+            (".z as $v | [$v + .n | key]", "- z\n"),
+            (".z as $v | [$v + .n | path]", "- - z\n"),
+            (".z as $v | [$v - .n | key]", "- z\n"),
+            (".z as $v | [$v * .w | key]", "- z\n"),
+            ("[.z + .n]", "- 5 # n\n"),
+            ("[.z - .n]", "- 5 # n\n"),
+            ("[.z * .w]", "- &a null # z\n"),
         ],
     )?;
-    // A `~` left operand is a null too: `+` and `-` copy the right node, `*` the left one.
+    // A `~` left operand is a null too.
     check(
         "z: ~ # z\nn: 5 # n\nk: ~ # k\nw: null # w\n",
         &[
-            (".z as $v | [$v + .n]", "- 5 # n\n"),
-            (".z as $v | [$v - .n]", "- 5 # n\n"),
-            (".z as $v | [$v + .k]", "- ~ # k\n"),
-            (".z as $v | [$v + .w]", "- null # w\n"),
             (".z as $v | [$v * .w]", "- ~ # z\n"),
             (".z as $v | [$v + null]", "- null\n"),
+            (".z as $v | [$v + .n | key]", "- z\n"),
+        ],
+    )
+}
+
+/// Rows a bound operand leaves plain, recorded in `docs/compliance/yq/limitations.md`. yq's
+/// `null + x` and `null - x` copy the right node's presentation to the left operand's position,
+/// which no one cursor holds (yq: `- 5 # n`, `- null # w`, `- hi # s`, `- ~ # k`); and a `!!binary`
+/// or `!!merge` string through `+ ""` is retagged `!!str` with its comment kept (yq:
+/// `- !!str aGk= # b`).
+#[test]
+fn test_rows_the_scalars_slice_leaves_plain_5429() -> Result<()> {
+    check(
+        "z: &a null # z\nw: null # w\nn: 5 # n\ns: hi # s\nk: ~ # k\n",
+        &[
+            (".z as $v | .w as $u | [$v + $u]", "- null\n"),
+            (".z as $v | [$v - .w]", "- null\n"),
+            (".z as $v | [$v + .n]", "- 5\n"),
+            (".z as $v | [$v - .n]", "- 5\n"),
+            (".z as $v | [$v + .s]", "- hi\n"),
+            (".z as $v | [$v + (.n, .s)]", "- 5\n- hi\n"),
+            (".z as $v | [$v + .k]", "- null\n"),
+            (".n as $u | [null + $u]", "- 5\n"),
+        ],
+    )?;
+    check(
+        "z: ~ # z\nn: 5 # n\n",
+        &[
+            (".z as $v | [$v + .n]", "- 5\n"),
+            (".z as $v | [$v - .n]", "- 5\n"),
+        ],
+    )?;
+    check(
+        "b: !!binary aGk= # b\nm: !!merge x # m\n",
+        &[
+            (".b as $v | [$v + \"\"]", "- aGk=\n"),
+            (".m as $v | [$v + \"\"]", "- x\n"),
         ],
     )
 }

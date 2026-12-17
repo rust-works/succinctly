@@ -28724,7 +28724,7 @@ fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
     // is handed on as that node, so it prints with the node's presentation, as yq's does.
     if S::TAG == EvalTag::Yq {
         rules.keeps_left_node = crate::jq::presentation_src::is_open();
-        rules.null_left_keeps_node = matches!(op, ArithOp::Mul(_));
+        rules.null_left_keeps_node = !op.yq_null_left_copies_right();
     }
     binary_fanout_each_generic::<V, S>(
         |operand, operand_sink| {
@@ -41947,34 +41947,25 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
             abort.begin();
             inner_seen.set(inner_seen.get() + 1);
             // ADR-0030 P2 (#5429): yq's `null + x` and `null - x` are a copy of the right node
-            // (`.z as $v | [$v + .n]` is `- 5 # n`), so for them that node is the one a result
-            // equal to it is handed on as, and the left one is never.
-            let right_node = if S::TAG == EvalTag::Yq
+            // ([`ArithOp::yq_null_left_copies_right`]), so the left node is never lent for them.
+            // Nor is the right one: yq's copy keeps the left operand's position
+            // (`.z as $v | [$v + .n | key]` is `z`), which the right cursor would not answer,
+            // so the result prints plain (`- 5` where yq prints `- 5 # n`, in limitations.md).
+            let null_left_copies_right = S::TAG == EvalTag::Yq
                 && rules.keeps_left_node
                 && !rules.null_left_keeps_node
-                && outer_val.is_null()
-            {
-                Some(scalar_node_of(&inner_item))
-            } else {
-                None
-            };
+                && outer_val.is_null();
             let inner_val = match generic_item_into_owned::<_, S>(inner_item) {
                 Ok(v) => v,
                 Err(control) => return abort.stop_with_downstream(Flow::Escaped(control)),
             };
-            // Cloned only when there is a right node to compare the result with.
-            let right_val = right_node.flatten().map(|_| inner_val.clone());
             match combine(&outer_val, inner_val, rules.left_major) {
                 Ok(v) => {
                     let _left = left_snap.enter_with(result_detached, result_at_root);
-                    // A null left with a literal or collection right operand keeps no node: the
-                    // left one is never lent for `+`/`-` (`[$v + null]` is a plain `- null`).
-                    let item = match (right_node, right_val) {
-                        (Some(Some(node)), Some(right_val)) => {
-                            result_keeping_node(Some(node), &right_val, v)
-                        }
-                        (Some(_), _) => GenericItem::Owned(v),
-                        (None, _) => result_keeping_node(left_node, &outer_val, v),
+                    let item = if null_left_copies_right {
+                        GenericItem::Owned(v)
+                    } else {
+                        result_keeping_node(left_node, &outer_val, v)
                     };
                     sink.push(item)
                 }
@@ -42104,12 +42095,38 @@ fn node_prints_as<C: DocumentCursor>(node: &C, value: &OwnedValue) -> bool {
     ) || source_spelling(node, &node.value(), value).is_none()
 }
 
-/// An arithmetic result `value` whose operand was `node_val`, read from the scalar node `node`
-/// when there is one (the left operand's, or the right one's for yq's `null + x`): that node
-/// itself when the result is exactly its value, kind and spelling alike (`$v + 0`, `$s + ""`,
-/// `$v * 1`), and the node prints as that value ([`node_prints_as`]), as yq's result is a copy
-/// of that node; the owned value otherwise. A result the operator changed keeps no node (ADR-0030 P2 point 10), so
-/// no node lends its presentation to a value it does not hold.
+/// Whether a node tagged `tag` keeps that tag on an arithmetic result `value`, as yq's copy of
+/// it does: a custom tag and `!!timestamp` stay, and any other core tag becomes the result's own
+/// type, so a `!!binary` or `!!merge` string plus `""` is `!!str` in yq, and the node, which
+/// would print its old tag, is not handed on.
+fn tag_survives_arithmetic(tag: Option<&str>, value: &OwnedValue) -> bool {
+    let Some(tag) = tag else { return true };
+    if !tag.starts_with("!!") || tag == "!!timestamp" {
+        return true;
+    }
+    let own = match value {
+        OwnedValue::Null | OwnedValue::SpelledScalar(crate::jq::ScalarKind::Null, _) => "!!null",
+        OwnedValue::Bool(_)
+        | OwnedValue::SpelledScalar(
+            crate::jq::ScalarKind::True | crate::jq::ScalarKind::False,
+            _,
+        ) => "!!bool",
+        OwnedValue::Int(_) | OwnedValue::NumberLiteral(crate::jq::NumberRepr::Int(_), _) => "!!int",
+        OwnedValue::Float(_) | OwnedValue::NumberLiteral(crate::jq::NumberRepr::Float(_), _) => {
+            "!!float"
+        }
+        OwnedValue::String(_) => "!!str",
+        _ => return false,
+    };
+    tag == own
+}
+
+/// An arithmetic result `value` whose left operand was `node_val`, read from the scalar node
+/// `node` when there is one: that node itself when the result is exactly its value, kind and
+/// spelling alike (`$v + 0`, `$s + ""`, `$v * 1`), the node prints as that value
+/// ([`node_prints_as`]) and its tag survives ([`tag_survives_arithmetic`]), as yq's result is a
+/// copy of that node; the owned value otherwise. A result the operator changed keeps no node
+/// (ADR-0030 P2 point 10), so no node lends its presentation to a value it does not hold.
 ///
 /// Nor does a node whose own lines can hold no presentation
 /// ([`DocumentCursor::may_hold_presentation`], the test a builder's stamp makes, so such a node
@@ -42126,7 +42143,8 @@ fn result_keeping_node<V: DocumentValue>(
         Some(node)
             if crate::jq::presentation_src::same_scalar(&value, node_val)
                 && node.may_hold_presentation()
-                && node_prints_as(&node, node_val) =>
+                && node_prints_as(&node, node_val)
+                && tag_survives_arithmetic(node.explicit_tag(), &value) =>
         {
             GenericItem::OneCursor(node)
         }
