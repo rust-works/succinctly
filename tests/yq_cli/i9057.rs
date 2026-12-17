@@ -69,6 +69,21 @@ fn the_other_targets_are_removed_from_the_node_9057() -> Result<()> {
     Ok(())
 }
 
+/// A target the in-place walk does not take (a `select` reading a spelled boolean) resolves its
+/// paths first, and the targets beside the node itself are still removed there.
+#[test]
+fn a_resolved_del_removes_its_other_targets_9057() -> Result<()> {
+    for filter in [
+        ".a | del(.x, select(.x != \"q\"))",
+        ".a | del(select(.x != \"q\"), .x)",
+        ".a | del(.x, select(.x == true))",
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, "a: {x: True, y: 2}\n", &["-o=json", "-I=0"])?;
+        assert_eq!((stdout.as_str(), code), ("{\"y\":2}\n", 0), "{filter}");
+    }
+    Ok(())
+}
+
 /// A node with no parent still leaves the stream, and a `|=` or `with` target deleting itself is
 /// still deleted.
 #[test]

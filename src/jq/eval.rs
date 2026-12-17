@@ -103943,6 +103943,7 @@ enum DelPaths<'a> {
 fn resolve_del_path_branches<'a, S: EvalSemantics>(
     expr: &Expr,
     input: &'a OwnedValue,
+    input_stays: bool,
 ) -> Result<DelPaths<'a>, EvalEscape> {
     if !needs_path_prepass(expr) {
         return Ok(DelPaths::Verbatim);
@@ -103959,7 +103960,7 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
     } else {
         Untracked::Refuse
     };
-    let branches = match resolve_terminal::<S>(expr, input, false, untracked) {
+    let mut branches = match resolve_terminal::<S>(expr, input, false, untracked) {
         Ok(branches) => branches,
         // #4360: a step applied to a value that is not a path (`del((.l + [3])[0])`,
         // `del([.n][0])`) finds nothing to delete in yq, which leaves the document alone; the
@@ -104003,7 +104004,7 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
         // that raised is such a one; anything else keeps the error.
         Err((_prefix, escape)) if S::TAG == EvalTag::Yq => {
             return match yq_del_branches_with_empty_context_stops::<S>(expr, input, true) {
-                Ok(Some(branches)) => Ok(yq_del_branches_after_last_stop(branches)),
+                Ok(Some(branches)) => Ok(yq_del_branches_after_last_stop(branches, input_stays)),
                 Ok(None) => Err(escape),
                 Err(target_escape) => Err(target_escape),
             };
@@ -104020,10 +104021,13 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
     if let Some(stopped) = yq_del_branches_with_empty_context_stops::<S>(expr, input, false)? {
         // Every untracked branch is now a stop or comes from a target that is navigation or a
         // parentless value (#8267), so the back-to-front rule below applies as it stands.
-        return Ok(yq_del_branches_after_last_stop(stopped));
+        return Ok(yq_del_branches_after_last_stop(stopped, input_stays));
     }
     if !branches.iter().any(|b| !b.trackable) {
         // Nothing untracked: every branch has a path, and a root branch deletes the document.
+        if input_stays {
+            branches.retain(|b| b.path.depth() != 0);
+        }
         return Ok(if branches.iter().any(|b| b.path.depth() == 0) {
             DelPaths::Root
         } else {
@@ -104048,14 +104052,22 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
             _ => Ok(DelPaths::Branches(Vec::new())),
         };
     }
-    Ok(yq_del_branches_after_last_stop(branches))
+    Ok(yq_del_branches_after_last_stop(branches, input_stays))
 }
 
 /// yq's `deleteChildOperator` walks its targets back to front and returns at the first one with no
 /// parent, keeping whatever it already deleted (#1865): the root, a literal, a constructor and a
 /// bound value have none. So only the branches after the last parentless one are deleted, and if
 /// that one is the root itself the document goes.
-fn yq_del_branches_after_last_stop(mut branches: Vec<PathBranch<'_>>) -> DelPaths<'_> {
+fn yq_del_branches_after_last_stop(
+    mut branches: Vec<PathBranch<'_>>,
+    input_stays: bool,
+) -> DelPaths<'_> {
+    // #9057: a root target of an input that has a parent stops nothing and deletes nothing from
+    // the value passed on; its other targets are still deleted.
+    if input_stays {
+        branches.retain(|b| !(b.trackable && b.path.depth() == 0));
+    }
     match branches
         .iter()
         .rposition(|b| !b.trackable || b.path.depth() == 0)
@@ -133270,7 +133282,7 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // *before* they are flattened, and both of the flag-shaped exceptions it
     // used to ask its sibling for (#1651's document-root short-circuit,
     // #1764's no-`Untracked::Skip` rule) live there now.
-    let resolved = match resolve_del_path_branches::<S>(path_expr, &result) {
+    let resolved = match resolve_del_path_branches::<S>(path_expr, &result, input_stays) {
         Ok(resolved) => resolved,
         // `?` swallows only a genuine error; a halt always escapes — see the
         // matching comment in `eval_assign` (#791).
@@ -133293,11 +133305,6 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         && del_target_is_bound_variable_only(path_expr)
         && !yq_update_self_delete::is_armed()
     {
-        return QueryResult::Owned(result);
-    }
-
-    // #9057: `del(.)` of a node with a parent answers that node.
-    if input_stays && matches!(resolved, DelPaths::Root) {
         return QueryResult::Owned(result);
     }
 
