@@ -2001,6 +2001,20 @@ fn is_ident_continue_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
+/// The length of the `()` that `text` starts with, with nothing but blanks and comments inside.
+fn empty_parens_len(text: &str) -> Option<usize> {
+    let mut rest = text.strip_prefix('(')?;
+    loop {
+        rest = rest.trim_start_matches(is_program_whitespace);
+        match rest.strip_prefix('#') {
+            Some(comment) => rest = &comment[comment.find('\n')?..],
+            None => break,
+        }
+    }
+    let after = rest.strip_prefix(')')?;
+    Some(text.len() - after.len())
+}
+
 /// `with(PATH; UPDATE)` once its arguments are read: a metadata assignment in the update is a stage
 /// of the filter, with `PATH` ahead of it (#7069), and any other update is `PATH |= effect`
 /// ([`with_update_effect`]). Out of line, like [`Parser::finish_update`], to keep the frame of
@@ -3274,6 +3288,8 @@ struct Parser<'a> {
     /// How many `\(...)` interpolation slots enclose the cursor; yq's lexer ends a slot at its
     /// first `"` (#5452).
     interp_depth: usize,
+    /// Where the last unquoted yq field name ended: no operator was written there (#9078).
+    yq_field_name_end: usize,
     /// Current `Expr` recursion depth; see [`MAX_EXPR_DEPTH`].
     expr_depth: usize,
     /// The native stack this thread has room for when the parser starts, which a jq program's
@@ -3738,6 +3754,133 @@ fn collect_sites<'a, T>(
 
 /// See [`Parser::shadow_retry_budget`].
 const SHADOW_RETRY_BUDGET: usize = 64;
+
+/// yq's zero-argument operators, written bare, that its parser lets nothing traverse (#9078):
+/// `length.b` and `tag[0]` are `bad expression`. `length().b`, `(length).b` and `length | .b` are
+/// read. Probed one by one against yq v4.53.3.
+const YQ_BARE_ENDS_THE_TERM: &[&str] = &[
+    "length",
+    "type",
+    "tag",
+    "kind",
+    "key",
+    "line",
+    "column",
+    "style",
+    "anchor",
+    "alias",
+    "line_comment",
+    "lineComment",
+    "linecomment",
+    "head_comment",
+    "headComment",
+    "headcomment",
+    "foot_comment",
+    "footComment",
+    "footcomment",
+    "to_string",
+    "to_number",
+    "tonumber",
+    "tostring",
+    "to_json",
+    "tojson",
+    "to_yaml",
+    "toyaml",
+    "to_props",
+    "toprops",
+    "to_csv",
+    "tocsv",
+    "to_tsv",
+    "totsv",
+    "to_xml",
+    "toxml",
+    "from_yaml",
+    "fromyaml",
+    "from_json",
+    "from_xml",
+    "fromxml",
+    "from_props",
+    "fromprops",
+    "from_csv",
+    "fromcsv",
+    "from_tsv",
+    "fromtsv",
+    "from_entries",
+    "fromentries",
+    "fromEntries",
+    "add",
+    "min",
+    "max",
+    "any",
+    "all",
+    "not",
+    "document_index",
+    "documentIndex",
+    "documentindex",
+    "di",
+    "file_index",
+    "fileIndex",
+    "fileindex",
+    "fi",
+    "filename",
+    "fileName",
+    "file_name",
+    "trim",
+    "upcase",
+    "downcase",
+    "now",
+    "root",
+    "is_key",
+    "iskey",
+    "from_unix",
+    "fromunix",
+    "to_unix",
+    "tounix",
+    "env",
+    "envsubst",
+    "array_to_map",
+    "array_tomap",
+    "arrayto_map",
+    "arraytomap",
+    "@json",
+    "@yaml",
+    "@base64",
+    "@base64d",
+    "@csv",
+    "@tsv",
+    "@props",
+    "@sh",
+    "@uri",
+    "@urid",
+    "@xml",
+    "@xmld",
+    "@yamld",
+    "@jsond",
+    "@propsd",
+    "@csvd",
+    "@tsvd",
+];
+
+/// yq's other zero-argument operators, which take a traversal as well as empty parentheses.
+const YQ_BARE_TAKES_A_TRAVERSAL: &[&str] = &[
+    "keys",
+    "sort",
+    "unique",
+    "reverse",
+    "flatten",
+    "first",
+    "explode",
+    "to_entries",
+    "toentries",
+    "toEntries",
+    "path",
+    "parent",
+    "splitDoc",
+    "split_doc",
+    "splitdoc",
+    "pivot",
+    "shuffle",
+];
 
 /// The other spellings yq's lexer accepts for an operator this parser spells with underscores
 /// (#6078): `line_?comment|lineComment` is `line_comment`, `linecomment` and `lineComment`; a
@@ -5716,6 +5859,7 @@ impl<'a> Parser<'a> {
             pattern_depth: 0,
             pattern_computed_keys: 0,
             interp_depth: 0,
+            yq_field_name_end: 0,
             expr_depth: 0,
             stack_room: if mode == ParserMode::Jq {
                 super::eval::native_stack_room()
@@ -6211,6 +6355,10 @@ impl<'a> Parser<'a> {
         let after = self.pos + keyword.len();
         // Skip whitespace after keyword
         let rest = &self.input[after..];
+        // yq reads empty parentheses as none (#9078).
+        if self.mode == ParserMode::Yq && empty_parens_len(rest.trim_start()).is_some() {
+            return false;
+        }
         for c in rest.chars() {
             if is_program_whitespace(c) {
                 continue;
@@ -6338,6 +6486,7 @@ impl<'a> Parser<'a> {
             self.pos -= 1;
         }
         name.push_str(&self.input[suffix_start..self.pos]);
+        self.yq_field_name_end = self.pos;
 
         Ok(name)
     }
@@ -10197,7 +10346,18 @@ impl<'a> Parser<'a> {
     /// be a non-negative integer literal: yq's parser rejects any other argument.
     fn parse_yq_indent_argument(&mut self) -> Result<Option<usize>, ParseError> {
         // The `(` must follow the name directly: yq reads `to_json (2)` as `to_json` and a stray
-        // parenthesised `2`, and rejects it.
+        // parenthesised `2`, and rejects it. Empty parentheses are the default, `( )` too.
+        if let Some(len) = empty_parens_len(&self.input[self.pos..]) {
+            self.pos += len;
+            // As after any `length()` ([`Self::read_after_yq_bare_operator`]).
+            if !self.jq_extensions && self.input[self.pos..].trim_start().starts_with(['.', '[']) {
+                return Err(ParseError::new(
+                    "bad expression, please check expression syntax".to_string(),
+                    self.pos,
+                ));
+            }
+            return Ok(None);
+        }
         Ok(if self.peek() == Some('(') {
             self.next();
             // No whitespace inside the parentheses either: `to_json( 2 )` is `bad expression`.
@@ -12564,8 +12724,7 @@ impl<'a> Parser<'a> {
         if self.matches_keyword("any") {
             let keyword_start = self.pos;
             self.consume_keyword("any");
-            self.skip_ws();
-            if self.peek() == Some('(') {
+            if self.opens_argument() {
                 self.reject_unless_jq_extensions_at("any(f)", keyword_start)?;
                 self.next();
                 self.skip_ws();
@@ -12598,8 +12757,7 @@ impl<'a> Parser<'a> {
         if self.matches_keyword("all") {
             let keyword_start = self.pos;
             self.consume_keyword("all");
-            self.skip_ws();
-            if self.peek() == Some('(') {
+            if self.opens_argument() {
                 self.reject_unless_jq_extensions_at("all(f)", keyword_start)?;
                 self.next();
                 self.skip_ws();
@@ -13201,8 +13359,7 @@ impl<'a> Parser<'a> {
         if self.matches_keyword("flatten") {
             let keyword_start = self.pos;
             self.consume_keyword("flatten");
-            self.skip_ws();
-            if self.peek() == Some('(') {
+            if self.opens_argument() {
                 self.next();
                 self.skip_ws();
                 let depth = self.parse_expr()?;
@@ -13562,8 +13719,7 @@ impl<'a> Parser<'a> {
         if self.matches_keyword("path") {
             let keyword_start = self.pos;
             self.consume_keyword("path");
-            self.skip_ws();
-            if self.peek() == Some('(') {
+            if self.opens_argument() {
                 // path(expr) - jq style; real yq's `path` is nullary, so this
                 // form is jq-only surface in yq mode (#2430). The gate/no-gate
                 // split can only be told apart by looking past the keyword,
@@ -13590,8 +13746,7 @@ impl<'a> Parser<'a> {
         if self.matches_keyword("parent") {
             let keyword_start = self.pos;
             self.consume_keyword("parent");
-            self.skip_ws();
-            if self.peek() == Some('(') {
+            if self.opens_argument() {
                 // parent(n) - nth parent
                 self.next();
                 self.skip_ws();
@@ -14713,6 +14868,88 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Whether the cursor is at yq's empty parentheses ([`empty_parens_len`]).
+    fn at_empty_parens(&self) -> bool {
+        empty_parens_len(&self.input[self.pos..]).is_some()
+    }
+
+    /// Consume any number of empty parentheses, and the blanks after them.
+    fn skip_yq_empty_parens(&mut self) -> bool {
+        let mut read = false;
+        while let Some(len) = empty_parens_len(&self.input[self.pos..]) {
+            self.pos += len;
+            self.skip_ws();
+            read = true;
+        }
+        read
+    }
+
+    /// Whether the `(` of an operator's argument follows the name just consumed. The cursor is
+    /// left on the `(` if so, and at the name's end if not, where yq's `any()` is the bare `any`.
+    fn opens_argument(&mut self) -> bool {
+        let name_end = self.pos;
+        self.skip_ws();
+        if self.peek() == Some('(') && !(self.mode == ParserMode::Yq && self.at_empty_parens()) {
+            return true;
+        }
+        self.pos = name_end;
+        false
+    }
+
+    /// The word the cursor is just past when it is one of `words`, and not a field or variable
+    /// of that name.
+    fn just_read_word(&self, words: &[&str]) -> Option<&'a str> {
+        let input = self.input;
+        let before = &input[..self.pos];
+        // A hyphen continues a yq identifier (`$my-key`); a leading one is a minus.
+        let mut start = before
+            .trim_end_matches(|c: char| is_ident_continue_char(c) || c == '-')
+            .len();
+        start += before[start..].len() - before[start..].trim_start_matches('-').len();
+        if before[..start].ends_with('@') {
+            start -= 1;
+        }
+        if before[..start].ends_with(['.', '$']) {
+            return None;
+        }
+        let word = &before[start..];
+        words.contains(&word).then_some(word)
+    }
+
+    /// What yq allows straight after a zero-argument operator written bare (#9078): empty
+    /// parentheses, which this consumes, and after most of them no traversal at all.
+    fn read_after_yq_bare_operator(&mut self) -> Result<(), ParseError> {
+        // A field name may end in any word (`.my-key`, `.a?length`, `.a+keys`).
+        if self.mode != ParserMode::Yq || self.pos == self.yq_field_name_end {
+            return Ok(());
+        }
+        let ends_the_term = self.just_read_word(YQ_BARE_ENDS_THE_TERM);
+        let Some(name) = ends_the_term.or_else(|| self.just_read_word(YQ_BARE_TAKES_A_TRAVERSAL))
+        else {
+            return Ok(());
+        };
+        let after_word = self.pos;
+        self.skip_ws();
+        let parens = self.skip_yq_empty_parens();
+        // yq applies what follows `length()` to the input first, and `parent()[0]` likewise;
+        // neither is modelled, so both are refused like the bare spelling.
+        let refused = match self.peek() {
+            Some('[') => ends_the_term.is_some() || (parens && name == "parent"),
+            Some('.') => ends_the_term.is_some(),
+            _ => false,
+        };
+        if refused && !self.jq_extensions {
+            return Err(ParseError::new(
+                format!("bad expression, please check expression syntax: after {name}"),
+                self.pos,
+            ));
+        }
+        if !parens {
+            self.pos = after_word;
+        }
+        Ok(())
+    }
+
     /// #2741: applies `parse_postfix` in jq mode, leaves `expr` untouched in
     /// yq mode. Shared by the string, `@format`, and number-literal arms of
     /// `parse_primary_inner` -- unlike #2667's own array/object-literal
@@ -14727,6 +14964,8 @@ impl<'a> Parser<'a> {
         if self.mode == ParserMode::Jq {
             self.parse_postfix(expr)
         } else {
+            // `@json()`, `@base64().b`: the yq-mode rules for a bare operator apply here too.
+            self.read_after_yq_bare_operator()?;
             Ok(expr)
         }
     }
@@ -14794,6 +15033,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix(&mut self, mut expr: Expr) -> Result<Expr, ParseError> {
+        self.read_after_yq_bare_operator()?;
         // #8053: whether a bracket read now follows the term with nothing but brackets between, so
         // that it is marked ([`Expr::yq_dotless_bracket_of`]). Only after a term the empty-stage
         // rule can re-emit and that is one stage of a pipe: not a path, a call or a pipe in
