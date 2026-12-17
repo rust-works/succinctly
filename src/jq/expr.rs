@@ -105,11 +105,12 @@ impl BindStamp {
 /// A bound node's alias link as the alias table saw it at the binding (#9051).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BoundLink {
-    /// Not recorded: no table, an outer scope's table, or a slot the del walk rebuilt.
+    /// Not known: no table or no anchor in it, a node the table names no alias (its positions
+    /// may be stale, so a miss proves nothing), an alias of an anchor outside the scope, an
+    /// outer scope's table, or a slot the del walk rebuilt.
     Unknown,
-    /// A node that is no alias: writing it puts a copy.
-    Plain,
-    /// An alias of the anchor at this position (`alias_identity::position_key`).
+    /// An alias of the anchor first read at this position (`alias_identity::position_key` of
+    /// its pristine definition, which no rebase moves).
     Alias(Vec<u8>),
 }
 

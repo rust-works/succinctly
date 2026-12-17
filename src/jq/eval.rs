@@ -5973,9 +5973,8 @@ pub mod alias_identity {
         /// The node read from this position of the document the write starts from, or `None`
         /// where the filter does not name one position.
         Read(Option<Vec<OwnedValue>>),
-        /// A variable's node, whose alias link its binding recorded (#9051): `None` for a node
-        /// that is no alias.
-        Linked(Option<AliasLink>),
+        /// A variable's node, an alias of this group as its binding recorded (#9051).
+        Linked(AliasLink),
     }
 
     /// Bring the alias table in line with the nodes this write puts at `paths` (resolved and
@@ -6019,16 +6018,15 @@ pub mod alias_identity {
                 // an alias stays one while its anchor still holds the bound value (#9051).
                 match &stamp.link {
                     BoundLink::Unknown => ValueSource::Read(None),
-                    BoundLink::Plain => ValueSource::Linked(None),
                     BoundLink::Alias(def) => table
-                        .groups
+                        .orig_defs
                         .iter()
-                        .position(|(at, _)| position_key(at).as_ref() == Some(def))
+                        .position(|at| position_key(at).as_ref() == Some(def))
                         .filter(|&idx| {
                             get_value_at_path(doc, &table.groups[idx].0).as_ref() == Some(bound)
                         })
                         .map_or(ValueSource::Read(None), |idx| {
-                            ValueSource::Linked(Some(AliasLink::Group(idx)))
+                            ValueSource::Linked(AliasLink::Group(idx))
                         }),
                 }
             };
@@ -6043,8 +6041,8 @@ pub mod alias_identity {
                         (Expr::TrackedVar(_), ValueSource::Read(at)) => at
                             .and_then(|steps| position_key(&steps))
                             .map(|key| table.link_of(&key)),
-                        (_, ValueSource::Linked(to)) => Some(to),
-                        (_, ValueSource::Read(_)) => None,
+                        (Expr::TrackedVar(_), ValueSource::Linked(to)) => Some(Some(to)),
+                        (_, ValueSource::Read(_) | ValueSource::Linked(_)) => None,
                     }
                 }
                 Rebind::Assign(value) => match value_source(value, doc, &slots) {
@@ -6052,7 +6050,7 @@ pub mod alias_identity {
                     ValueSource::Read(at) => at
                         .and_then(|steps| position_key(&steps))
                         .map(|key| table.link_of(&key)),
-                    ValueSource::Linked(to) => Some(to),
+                    ValueSource::Linked(to) => Some(Some(to)),
                 },
             }?;
             let mut cut = HashSet::new();
@@ -6100,14 +6098,13 @@ pub mod alias_identity {
     /// The alias link of the node at a binding's slot, as the table sees it now (#9051).
     pub(crate) fn bound_link(steps: &[YqBindStep]) -> BoundLink {
         with_table(|table| {
+            if table.groups.is_empty() {
+                return None;
+            }
             let path: Option<Vec<OwnedValue>> = steps.iter().map(bind_step_value).collect();
-            let key = position_key(&path?)?;
-            match table.link_of(&key) {
-                None => Some(BoundLink::Plain),
-                Some(AliasLink::Group(idx)) => {
-                    position_key(&table.groups[idx].0).map(BoundLink::Alias)
-                }
-                Some(AliasLink::External(_)) => None,
+            match table.link_of(&position_key(&path?)?)? {
+                AliasLink::Group(idx) => position_key(&table.orig_defs[idx]).map(BoundLink::Alias),
+                AliasLink::External(_) => None,
             }
         })
         .flatten()

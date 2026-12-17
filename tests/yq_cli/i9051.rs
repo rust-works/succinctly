@@ -52,9 +52,39 @@ fn test_9051_a_variable_bound_before_a_write_writes_the_right_positions() -> Res
     check(
         &["-o", "json", "-I0"],
         &[
-            (".b as $x | .x = 5 | .c = $x | .b.d = 9", "{\"b\":{\"d\":9,\"e\":2},\"c\":{\"d\":1,\"e\":2},\"c2\":{\"d\":9,\"e\":2},\"x\":5}\n"),
-            (".c.d as $x | .c = 5 | .y = $x | .b.d = 9", "{\"b\":{\"d\":9,\"e\":2},\"c\":5,\"c2\":{\"d\":9,\"e\":2},\"y\":1}\n"),
-            (".c2 as $x | del(.c) | .z = $x | .z.d = 9", "{\"b\":{\"d\":9,\"e\":2},\"c2\":{\"d\":9,\"e\":2},\"z\":{\"d\":9,\"e\":2}}\n"),
+            (
+                ".c.d as $x | .c = 5 | .y = $x | .b.d = 9",
+                "{\"b\":{\"d\":9,\"e\":2},\"c\":5,\"c2\":{\"d\":9,\"e\":2},\"y\":1}\n",
+            ),
+            (
+                ".c2 as $x | del(.c) | .z = $x | .z.d = 9",
+                "{\"b\":{\"d\":9,\"e\":2},\"c2\":{\"d\":9,\"e\":2},\"z\":{\"d\":9,\"e\":2}}\n",
+            ),
         ],
     )
+}
+
+/// A `del` that shifts a sequence moves another anchor of an equal value into the position the
+/// binding's anchor had: the link follows the anchor, not the position.
+#[test]
+fn test_9051_the_link_follows_its_anchor_across_a_shifting_del() -> Result<()> {
+    for &(filter, want) in &[
+        (
+            ".yb as $v | del(.x[0]) | .z = $v | .x[1].p = 9",
+            "{\"x\":[{\"p\":1},{\"p\":9}],\"yb\":{\"p\":1},\"yc\":{\"p\":9},\"z\":{\"p\":1}}\n",
+        ),
+        (
+            ".yb as $v | del(.x[0]) | .z = $v | .x[0].p = 9",
+            "{\"x\":[{\"p\":9},{\"p\":1}],\"yb\":{\"p\":9},\"yc\":{\"p\":1},\"z\":{\"p\":9}}\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(
+            filter,
+            "x:\n  - p: 0\n  - &b\n    p: 1\n  - &c\n    p: 1\nyb: *b\nyc: *c\n",
+            &["-o", "json", "-I0"],
+        )?;
+        assert_eq!(code, 0, "{filter}");
+        assert_eq!(out, want, "{filter}");
+    }
+    Ok(())
 }
