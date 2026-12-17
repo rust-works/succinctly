@@ -1509,6 +1509,14 @@ pub trait DocumentValue: Sized + Clone {
     /// Check if this value is null.
     fn is_null(&self) -> bool;
 
+    /// The text of a document null written other than `null` -- `~`, `Null`, `NULL`, or `""`
+    /// for an empty value -- which yq mode keeps as an `OwnedValue::SpelledScalar` (ADR-0028,
+    /// #2802). `None` for `null` itself, for anything that is not a null, and for formats with
+    /// one spelling (JSON).
+    fn null_spelling(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Try to get as a boolean.
     fn as_bool(&self) -> Option<bool>;
 

@@ -1110,15 +1110,14 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
 ) -> core::fmt::Result {
     assert_value_tree_depth(depth);
     match value {
-        OwnedValue::SpelledScalar(kind, _) => stream_owned_value_yaml_at_depth(
-            &kind.canonical(),
-            out,
-            indent,
-            indent_spaces,
-            unit,
-            sort_keys,
-            depth,
-        ),
+        // ADR-0028: the document's own spelling (`~`, `Null`, nothing at all). Nothing at all
+        // cannot be an item of a flow collection, where it would drop the item on reading back.
+        OwnedValue::SpelledScalar(_, text)
+            if text.is_empty() && indent_spaces == 0 && depth > 0 =>
+        {
+            out.write_str("null")
+        }
+        OwnedValue::SpelledScalar(_, text) => out.write_str(text),
         OwnedValue::Null => out.write_str("null"),
         OwnedValue::Bool(true) => out.write_str("true"),
         OwnedValue::Bool(false) => out.write_str("false"),
@@ -1197,6 +1196,11 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
                     if i > 0 {
                         out.write_char('\n')?;
                         out.write_str(indent)?;
+                    }
+                    // ADR-0028: an empty value is the dash alone, with no space after it.
+                    if matches!(elem, OwnedValue::SpelledScalar(_, text) if text.is_empty()) {
+                        out.write_char('-')?;
+                        continue;
                     }
                     out.write_str("- ")?;
                     // A non-empty container element renders in real yq's
@@ -1286,7 +1290,9 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
                             sort_keys,
                             depth + 1,
                         )?;
-                    } else {
+                    } else if !matches!(val, OwnedValue::SpelledScalar(_, text) if text.is_empty())
+                    {
+                        // ADR-0028: an empty value is `k:` alone, with no space after it.
                         out.write_char(' ')?;
                         let child_indent = deeper_indent(indent, indent_spaces, unit);
                         if let Some(scalar) =

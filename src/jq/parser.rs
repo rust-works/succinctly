@@ -4156,6 +4156,185 @@ fn yq_assign_after_descent(stages: Vec<Expr>) -> Vec<Expr> {
     out
 }
 
+/// The yq-only rewrites of a whole program's body.
+fn yq_finish_expr(mut expr: Expr) -> Expr {
+    if any_subexpr(&expr, &mut |e| matches!(e, Expr::Builtin(Builtin::Del(_)))) {
+        yq_pass_on_child_self_del(&mut expr, false);
+    }
+    yq_split_whole_program(expr)
+}
+
+/// Whether `expr` answers for every input it is given: `.` and what is computed from it, but no
+/// path or `select`, which can reach nothing.
+fn yq_always_answers(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity | Expr::Not => true,
+        Expr::Paren(inner) => yq_always_answers(inner),
+        Expr::Pipe(stages) => stages.iter().all(yq_always_answers),
+        Expr::Arithmetic { left, .. }
+        | Expr::Compare { left, .. }
+        | Expr::And(left, _)
+        | Expr::Or(left, _) => yq_always_answers(left),
+        Expr::Builtin(Builtin::Length | Builtin::Type | Builtin::Tag | Builtin::ToString) => true,
+        _ => false,
+    }
+}
+
+/// yq: `del(.)` of a node that has a parent passes the node on (#9057, #9058), and yq gives a
+/// parent to more than what was navigated to: `.b | . + 1 | del(.)` answers `3`, where an owned
+/// value here carries no parent and the `del` dropped it, which with `-i` emptied the file. So
+/// each such `del(.)` is replaced by `.` before evaluation.
+///
+/// Returns whether `expr`'s results have a parent, given whether its input does (`has_parent`).
+/// yq's rule, captured against v4.53.3: what a path reaches has one, and most operators copy
+/// their left operand's to the value they build (arithmetic, comparisons, `length`, `tostring`,
+/// `sort`, ...), while literals, `{...}`, `map`, `keys`, `env` and a string interpolation build
+/// a node with none. Anything not listed counts as having none, which leaves
+/// its `del(.)` to the evaluators.
+///
+/// Where the deletion itself shows in the output nothing is rewritten: inside `with`, in a `del`'s
+/// own targets, and on the node a `|=` updates (`.a |= del(.)` removes `.a`, while
+/// `.a |= (.x | del(.))` sets it to `.x`).
+fn yq_pass_on_child_self_del(expr: &mut Expr, has_parent: bool) -> bool {
+    let walk = yq_pass_on_child_self_del;
+    match expr {
+        Expr::Identity | Expr::Slice { .. } | Expr::SliceExpr { .. } | Expr::Not => has_parent,
+        Expr::Field(_) | Expr::Index { .. } | Expr::IndexExpr { .. } | Expr::Iterate => true,
+        Expr::Format(_) => has_parent,
+        Expr::Paren(inner) | Expr::Optional(inner) => walk(inner, has_parent),
+        Expr::Pipe(stages) => {
+            let mut rebuilt: Vec<Expr> = stages.iter().cloned().collect();
+            let out = rebuilt
+                .iter_mut()
+                .fold(has_parent, |parent, stage| walk(stage, parent));
+            *stages = rebuilt.into();
+            out
+        }
+        Expr::Comma(branches) => {
+            let mut all = true;
+            // Every branch is rewritten, so this must not stop at the first parentless one.
+            for branch in branches {
+                all &= walk(branch, has_parent);
+            }
+            all
+        }
+        // yq gives the array its input's parent only when the input holds a node, which a path
+        // that reached nothing does not (`.a | [.]` over a scalar document).
+        Expr::Array(inner) => {
+            walk(inner, has_parent);
+            false
+        }
+        Expr::Object(entries) => {
+            for entry in entries {
+                walk(&mut entry.value, has_parent);
+            }
+            false
+        }
+        // A left side that reaches nothing leaves the right side's value, which has no parent
+        // (`.count + 1` with no `count`), so the left one must be sure to answer.
+        Expr::Arithmetic { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::And(left, right)
+        | Expr::Or(left, right) => {
+            walk(right, has_parent);
+            walk(left, has_parent) && yq_always_answers(left)
+        }
+        // Either side can be the answer.
+        Expr::Alternative(left, right) => {
+            let left = walk(left, has_parent);
+            walk(right, has_parent) && left
+        }
+        Expr::As { body, .. } => walk(body, has_parent),
+        Expr::Assign { value, .. } => {
+            walk(value, has_parent);
+            has_parent
+        }
+        // The body's input is the node being updated, so a `del(.)` of it must delete.
+        Expr::Update { filter, .. } => {
+            walk(filter, false);
+            has_parent
+        }
+        Expr::CompoundAssign { value, .. } | Expr::AlternativeAssign { value, .. } => {
+            walk(value, false);
+            has_parent
+        }
+        Expr::MetaAssign { .. } => has_parent,
+        Expr::Builtin(Builtin::Del(target))
+            if has_parent && matches!(super::eval::unwrap_paren(target), Expr::Identity) =>
+        {
+            *expr = Expr::Identity;
+            true
+        }
+        Expr::Builtin(Builtin::Map(f)) => {
+            walk(f, true);
+            false
+        }
+        Expr::Builtin(Builtin::MapValues(f)) => {
+            walk(f, false);
+            has_parent
+        }
+        Expr::Builtin(
+            Builtin::Del(_)
+            | Builtin::Select(_)
+            | Builtin::Length
+            | Builtin::Has(_)
+            | Builtin::Contains(_)
+            | Builtin::Type
+            | Builtin::Tag
+            | Builtin::Kind
+            | Builtin::Key
+            | Builtin::PathNoArg
+            | Builtin::DocumentIndex
+            | Builtin::FileIndex
+            | Builtin::Filename
+            | Builtin::Line
+            | Builtin::Column
+            | Builtin::Style
+            | Builtin::Anchor
+            | Builtin::Alias
+            | Builtin::LineComment
+            | Builtin::HeadComment
+            | Builtin::FootComment
+            | Builtin::ToString
+            | Builtin::ToNumber
+            | Builtin::ToJson
+            | Builtin::FromJson
+            | Builtin::FromYaml
+            | Builtin::TextCodec(_)
+            | Builtin::Explode
+            | Builtin::SortKeys(_)
+            | Builtin::Sort
+            | Builtin::SortBy(_)
+            | Builtin::Reverse
+            | Builtin::Unique
+            | Builtin::UniqueBy(_)
+            | Builtin::Flatten
+            | Builtin::FlattenDepth(_)
+            | Builtin::ToEntries
+            | Builtin::GroupBy(_)
+            | Builtin::Min
+            | Builtin::Max
+            | Builtin::Any
+            | Builtin::All
+            | Builtin::AnyC(..)
+            | Builtin::AllC(..)
+            | Builtin::Join(_)
+            | Builtin::Split(_)
+            | Builtin::Upcase
+            | Builtin::Downcase
+            | Builtin::Trim
+            | Builtin::Sub(..)
+            | Builtin::Test(_)
+            | Builtin::Match(_)
+            | Builtin::Capture(_)
+            | Builtin::Pick(_)
+            | Builtin::Omit(_)
+            | Builtin::FromUnix,
+        ) => has_parent,
+        _ => false,
+    }
+}
+
 /// A yq program whose whole filter is an `=` or `|=` over a comma target that mixes value branches
 /// with key branches ([`yq_mixed_key_comma`]), as the key rename followed by the value writes:
 /// `(V1, V2, (K1 | key), ...) = LITERAL` is `((K1, ...) | key) = LITERAL | V1 = LITERAL | V2 =
@@ -5458,8 +5637,16 @@ impl<'a> Parser<'a> {
         jq_extensions: bool,
         extra: &BTreeSet<String>,
     ) -> Self {
-        let mut shadowable_defs = collect_def_names(input);
-        shadowable_defs.extend(extra.iter().cloned());
+        // Yq mode refuses `def` without extensions, so no name can be shadowed there. The scan
+        // below reads comments and strings too, and a `# def error` would otherwise send a gated
+        // form down the shadow path, which does not gate it (#9061).
+        let shadowable_defs = if mode == ParserMode::Yq && !jq_extensions {
+            BTreeSet::new()
+        } else {
+            let mut names = collect_def_names(input);
+            names.extend(extra.iter().cloned());
+            names
+        };
         let shadows_operators = mode == ParserMode::Jq
             && OPERATOR_CALL_NAMES
                 .iter()
@@ -9687,6 +9874,8 @@ impl<'a> Parser<'a> {
             self.next();
             Some(Box::new(msg_expr))
         } else {
+            // yq has `error(msg)` but no bare `error`, which it refuses at parse (#9061).
+            self.reject_unless_jq_extensions_at("bare error", start_pos)?;
             None
         };
 
@@ -13059,7 +13248,10 @@ impl<'a> Parser<'a> {
 
         // Phase 6: Additional String Functions
         if self.matches_keyword("explode") {
+            let keyword_start = self.pos;
             self.consume_keyword("explode");
+            // yq's `explode(f)` is parsed before this; it refuses jq's bare string builtin (#9061).
+            self.reject_unless_jq_extensions_at("bare explode", keyword_start)?;
             return Ok(Some(Builtin::Explode));
         }
         if self.matches_keyword("implode") {
@@ -16898,7 +17090,7 @@ pub fn parse_with_mode_and_extensions(
         parser.skip_ws();
         if parser.is_eof() {
             Ok(if parser.mode == ParserMode::Yq {
-                yq_split_whole_program(expr)
+                yq_finish_expr(expr)
             } else {
                 expr
             })
@@ -17064,7 +17256,7 @@ fn finish_program(mut parser: Parser<'_>) -> Result<Program, Vec<ParseError>> {
         parser.skip_ws();
         if parser.is_eof() {
             if parser.mode == ParserMode::Yq {
-                program.expr = yq_split_whole_program(program.expr);
+                program.expr = yq_finish_expr(program.expr);
             }
             Ok(program)
         } else {
@@ -22152,9 +22344,9 @@ mod tests {
             "walk",
             "while",
         ];
-        /// yq has the name, but not this call form (`all(f)`, `any(f)`, `path(f)`, a bare `env`); the
-        /// form is gated.
-        const GATED_BY_CALL_FORM: &[&str] = &["all", "any", "env", "path"];
+        /// yq has the name, but not this call form (`all(f)`, `any(f)`, `path(f)`, a bare `env`,
+        /// `error` or `explode`); the form is gated.
+        const GATED_BY_CALL_FORM: &[&str] = &["all", "any", "env", "error", "explode", "path"];
         /// Words that only continue a gated opener (`if` ... `then` ... `end`, `try` ... `catch`): each is
         /// listed with the opener that has to refuse first, since the word cannot start a filter of its own.
         const GATED_WITH_OPENER: &[(&str, &str, &str)] = &[
@@ -22183,9 +22375,7 @@ mod tests {
             "document_index",
             "downcase",
             "envsubst",
-            "error",
             "eval",
-            "explode",
             "false",
             "fi",
             "fileIndex",

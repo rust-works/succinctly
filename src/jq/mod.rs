@@ -70,6 +70,18 @@
 //! }
 //! ```
 
+/// The pattern that tests an [`OwnedValue`] for null, however it was spelled (ADR-0028, #2802): a plain
+/// `OwnedValue::Null` pattern misses the `~`, `Null`, `NULL` and empty nulls yq mode keeps.
+/// `owned_null!(A | B)` is null, `A` or `B` in one flat pattern (an `owned_null!() | A` would nest
+/// an or-pattern inside another). Declared before the modules, so all of them can use it.
+macro_rules! owned_null {
+    ($($also:pat_param)|*) => {
+        $crate::jq::OwnedValue::Null
+            | $crate::jq::OwnedValue::SpelledScalar($crate::jq::ScalarKind::Null, _)
+            $(| $also)*
+    };
+}
+
 mod array_index;
 mod c_builtin_identity;
 mod collect_object;

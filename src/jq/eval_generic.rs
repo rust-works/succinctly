@@ -700,7 +700,7 @@ pub(crate) fn eval_owned_number_map<S: EvalSemantics>(
 /// finite plain numbers, and arrays and objects of those ([`eval_owned_number_map`]).
 fn is_plain_answer(value: &OwnedValue) -> bool {
     match value {
-        OwnedValue::Null | OwnedValue::Bool(_) | OwnedValue::String(_) => true,
+        owned_null!(OwnedValue::Bool(_) | OwnedValue::String(_)) => true,
         OwnedValue::Array(items) => items.iter().all(is_plain_answer),
         OwnedValue::Object(map) => map.values().all(is_plain_answer),
         other => crate::jq::eval::is_plain_finite_number(other),
@@ -872,7 +872,7 @@ fn to_owned_checked_at_depth<S: EvalSemantics, V: DocumentValue>(
         child_tail_gap_ok(last_elem.as_ref(), b']')?;
         Ok(OwnedValue::array_from(items))
     } else if value.is_null() {
-        Ok(OwnedValue::Null)
+        Ok(document_null_to_owned::<S, V>(value))
     } else if let Some(b) = value.as_bool() {
         Ok(OwnedValue::Bool(b))
     } else if let Some(i) = value.bridge_computed_int() {
@@ -1185,7 +1185,11 @@ fn scalar_to_owned<S: EvalSemantics, V: DocumentValue>(
 ) -> Result<OwnedValue, EvalError> {
     // Check scalars in order of specificity.
     if value.is_null() {
-        Ok(OwnedValue::Null)
+        Ok(if keep {
+            document_null_to_owned::<S, V>(value)
+        } else {
+            OwnedValue::Null
+        })
     } else if let Some(b) = value.as_bool() {
         Ok(OwnedValue::Bool(b))
     } else if let Some(i) = value.bridge_computed_int() {
@@ -1257,6 +1261,17 @@ fn scalar_to_owned<S: EvalSemantics, V: DocumentValue>(
         // A genuinely unknown type: no format implements one today, so this
         // is exhaustiveness rather than a live path.
         Ok(OwnedValue::Null)
+    }
+}
+
+/// A document null as an owned value: yq mode keeps a spelling other than `null` (ADR-0028,
+/// #2802), jq mode and every other format read a plain `Null`.
+fn document_null_to_owned<S: EvalSemantics, V: DocumentValue>(value: &V) -> OwnedValue {
+    match value.null_spelling() {
+        Some(spelling) if S::TAG == EvalTag::Yq => {
+            OwnedValue::SpelledScalar(super::value::ScalarKind::Null, spelling.into())
+        }
+        _ => OwnedValue::Null,
     }
 }
 
@@ -1790,7 +1805,7 @@ fn yaml_scalar_in_one_resolve<S: EvalSemantics, W: AsRef<[u64]> + Clone>(
         return None;
     }
     match value {
-        YamlValue::Null => Some(OwnedValue::Null),
+        YamlValue::Null => Some(document_null_to_owned::<S, _>(value)),
         YamlValue::String(s) => {
             let text = s.as_str().ok()?;
             // #2621: `value` is a `String`, so `cursor` is not an `Alias` and
@@ -1803,10 +1818,11 @@ fn yaml_scalar_in_one_resolve<S: EvalSemantics, W: AsRef<[u64]> + Clone>(
             if !s.is_unquoted() {
                 return Some(OwnedValue::String(text.into()));
             }
-            Some(resolved_scalar_to_owned::<S>(
-                s.resolve_plain_scalar(&text),
-                text,
-            ))
+            Some(match s.resolve_plain_scalar(&text) {
+                // ADR-0028: as the accessor chain does, keeping the spelling.
+                crate::yaml::ResolvedScalar::Null => document_null_to_owned::<S, _>(value),
+                resolved => resolved_scalar_to_owned::<S>(resolved, text),
+            })
         }
         _ => None,
     }
@@ -5785,6 +5801,7 @@ fn source_spelling<C: DocumentCursor>(
         value,
         OwnedValue::Null
             | OwnedValue::Bool(_)
+            | OwnedValue::SpelledScalar(..)
             | OwnedValue::Int(_)
             | OwnedValue::NumberLiteral(..)
             | OwnedValue::Float(_)
@@ -5800,6 +5817,8 @@ fn source_spelling<C: DocumentCursor>(
     };
     let canonical = match value {
         OwnedValue::Null => source == "null",
+        // Built only for a spelling that is not the canonical one.
+        OwnedValue::SpelledScalar(..) => false,
         OwnedValue::Bool(b) => source == if *b { "true" } else { "false" },
         OwnedValue::Int(n) => {
             // A plain decimal with no sign or leading zero reads back as itself.
@@ -5993,7 +6012,7 @@ fn materialize_lazy_keys<V: DocumentValue, S: EvalSemantics>(
 /// byte-for-byte; otherwise it falls back to the display string, same as an
 /// explicitly tagged or complex key. `1`, `true`, `null`, `1.5` and `-3`
 /// retype; `01`, `~`, `True`, `NULL` and `+4` stay strings until #2802 can
-/// carry their own text -- matching yq's own resolved *type* either way
+/// carry their own text through the reindex bridge -- matching yq's own resolved *type* either way
 /// (both become the same node), only differing in this reader's
 /// materialization for the spellings `OwnedValue` cannot distinguish.
 ///
@@ -6029,7 +6048,10 @@ pub(crate) fn key_owned_value<V: DocumentValue, C: DocumentCursor, S: EvalSemant
 /// fallback exists only so a future caller passing something else fails
 /// closed (stays a string) instead of panicking.
 fn key_owned_value_spells_canonically(owned: &OwnedValue, display: &str) -> bool {
-    yq_scalar_text::<YqSemantics>(owned).is_some_and(|text| text == display)
+    // A spelled null stays a string key: the reindex bridge behind a pipe (`to_entries | .[] |
+    // .key`) reads it back as `null`, where the string keeps its text (#2802).
+    !matches!(owned, OwnedValue::SpelledScalar(..))
+        && yq_scalar_text::<YqSemantics>(owned).is_some_and(|text| text == display)
 }
 
 /// [`effective_keys`](super::document::effective_keys) with each key
@@ -7762,7 +7784,7 @@ fn spelling_names_leaf(spelling: &str, value: &OwnedValue) -> bool {
     match value {
         OwnedValue::Bool(b) => spelling.eq_ignore_ascii_case(if *b { "true" } else { "false" }),
         other => {
-            matches!(other, OwnedValue::Null)
+            matches!(other, owned_null!())
                 && matches!(spelling, "" | "~" | "null" | "Null" | "NULL")
         }
     }
@@ -7778,7 +7800,7 @@ fn respell_by_tree(value: &mut OwnedValue, tree: &CommentTree, depth: usize) {
         return;
     }
     match value {
-        OwnedValue::Null | OwnedValue::Bool(_) => {
+        owned_null!(OwnedValue::Bool(_)) => {
             if let Some(spelling) = tree
                 .meta()
                 .spelling()
@@ -7807,7 +7829,7 @@ fn respell_by_tree(value: &mut OwnedValue, tree: &CommentTree, depth: usize) {
 fn respell_by_cursor<C: DocumentCursor>(value: &mut OwnedValue, cursor: &C, depth: usize) {
     super::value::assert_value_tree_depth(depth);
     match value {
-        OwnedValue::Null | OwnedValue::Bool(_) => {
+        owned_null!(OwnedValue::Bool(_)) => {
             // An alias is spelled as its anchor's node is.
             let target = cursor.alias_target_cursor();
             let cursor = target.as_ref().unwrap_or(cursor);
@@ -8294,6 +8316,17 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     // through the bridge too, and this arm is speed-only.
     if let Expr::Builtin(Builtin::ToString) = expr {
         return GenericResult::Owned(tostring_owned::<S>(owned));
+    }
+
+    // ADR-0028: the round trip below drops a spelled null's text, which these keep.
+    if let Some(answer) =
+        crate::jq::eval::yq_spelled_elements_builtin::<S>(strip_parens(expr), &owned)
+    {
+        return match answer {
+            Ok(value) => GenericResult::Owned(value),
+            Err(_) if optional => GenericResult::None,
+            Err(error) => GenericResult::Error(error),
+        };
     }
 
     // `tojson` in jq mode formats any owned value directly without serializing
@@ -19653,7 +19686,7 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         // What promoting it would read, decoded as promoting it decodes, without remembering it:
         // a jump keeps nothing of what it tests.
         let value = to_owned_cursor_unremembered::<S, _>(&c)?;
-        Ok(!matches!(value, OwnedValue::Null | OwnedValue::Bool(false)))
+        Ok(!matches!(value, owned_null!(OwnedValue::Bool(false))))
     }
 
     fn single(&self, expr: &Expr, node: usize) -> Option<Result<DocVal, EvalError>> {
@@ -28606,7 +28639,7 @@ fn resolve_direct_arith_operand_jq<S: EvalSemantics, V: DocumentValue>(
             // `x + null` / `null + x` returns `x` untouched, preserving any `NumberLiteral`
             // spelling (e.g. `1e2 + null == 1e2`); defer to the general route.
             if matches!(op, ArithOp::Add)
-                && (matches!(l, OwnedValue::Null) || matches!(r, OwnedValue::Null))
+                && (matches!(l, owned_null!()) || matches!(r, owned_null!()))
             {
                 return None;
             }
@@ -28734,9 +28767,7 @@ fn direct_arith_eval_jq<S: EvalSemantics, V: DocumentValue>(
 ) -> Option<Result<OwnedValue, EvalError>> {
     let r = resolve_direct_arith_operand_jq::<S, V>(right, cursor)?;
     let l = resolve_direct_arith_operand_jq::<S, V>(left, cursor)?;
-    if matches!(op, ArithOp::Add)
-        && (matches!(l, OwnedValue::Null) || matches!(r, OwnedValue::Null))
-    {
+    if matches!(op, ArithOp::Add) && (matches!(l, owned_null!()) || matches!(r, owned_null!())) {
         return None;
     }
     Some(arith_combine::<S>(op, l, r))
@@ -38139,7 +38170,7 @@ fn yq_index_stage_has_tracked_var_target(stage: &Expr) -> bool {
 /// `true` (#8497).
 fn resolved_key_expr(value: OwnedValue) -> Expr {
     match value {
-        OwnedValue::Null => Expr::Literal(Literal::Null),
+        owned_null!() => Expr::Literal(Literal::Null),
         OwnedValue::Bool(b) => Expr::Literal(Literal::Bool(b)),
         OwnedValue::Int(n) => Expr::Literal(Literal::Int(n)),
         OwnedValue::Float(f) => Expr::Literal(Literal::Float(f)),
@@ -38181,12 +38212,12 @@ fn yq_item_with_created_field<S: EvalSemantics, V: DocumentValue>(
     let owned = match &item.node {
         YqContextNode::Owned(v) => match v {
             OwnedValue::Object(map) if map.get(name).is_none() => Some(v.clone()),
-            OwnedValue::Null => Some(OwnedValue::object_from([])),
+            v if v.is_null() => Some(OwnedValue::object_from([])),
             _ => None,
         },
         YqContextNode::OwnedWithId(pair) => match &pair.0 {
             OwnedValue::Object(map) if map.get(name).is_none() => Some(pair.0.clone()),
-            OwnedValue::Null => Some(OwnedValue::object_from([])),
+            v if v.is_null() => Some(OwnedValue::object_from([])),
             _ => None,
         },
         YqContextNode::Cursor(c) => owned_if_missing(&c.value()),
@@ -43282,7 +43313,7 @@ fn eval_first_or_last_generic<S: EvalSemantics, V: DocumentValue>(
             GenericResult::Owned(OwnedValue::Array(boxed)) if boxed.len() == 1 => {
                 GenericResult::Owned(boxed[0].clone())
             }
-            GenericResult::Owned(OwnedValue::Null) => GenericResult::None,
+            GenericResult::Owned(owned_null!()) => GenericResult::None,
             other => match fold_pipe_stages::<S, V>(other, &[crate::jq::last_unbox()], optional) {
                 GenericResult::ManyOwned(vs) => owned_vec_to_generic_result(vs),
                 other => other,
@@ -44220,6 +44251,9 @@ fn index_one_generic<S: EvalSemantics, V: DocumentValue>(
             Err(err) => return GenericResult::Error(err),
         }
     }
+    // ADR-0028: past the mapping lookup a spelled null indexes as a null.
+    let key = key.canonical();
+    let key: &OwnedValue = &key;
     // #4749: yq refuses a fractional number key against an array.
     if target.as_array().is_some() && crate::jq::eval::yq_array_number_key_refused::<S>(key) {
         return if optional {
@@ -47390,7 +47424,7 @@ fn apply_field_steps(
                     OwnedValue::Object(map) => {
                         map.get(name.as_str()).cloned().unwrap_or(OwnedValue::Null)
                     }
-                    OwnedValue::Null => OwnedValue::Null,
+                    owned_null!() => OwnedValue::Null,
                     _ => return None,
                 };
                 *last = Some(name);
@@ -48372,7 +48406,7 @@ fn yq_unique_key<S: EvalSemantics, V: DocumentValue>(
         SortKey::ByMany(parts) => parts.first(),
     };
     match element {
-        Some(OwnedValue::Null) => {
+        Some(owned_null!()) => {
             let value = cursor.value();
             cursor
                 .plain_scalar_source(&value)
@@ -55021,7 +55055,9 @@ pub(crate) fn yq_owned_key_read<S: EvalSemantics>(
                 None => yq_key_read_created(value.clone(), name),
             }
         }
-        OwnedValue::Null => yq_key_read_created(OwnedValue::Object(IndexMap::new().into()), name),
+        other if other.is_null() => {
+            yq_key_read_created(OwnedValue::Object(IndexMap::new().into()), name)
+        }
         _ => YqKeyRead::AsIs,
     }
 }
@@ -55509,7 +55545,7 @@ fn path_context_step_bool_null_key<S: EvalSemantics, V: DocumentValue>(
     tpos: &PathContextPos<V>,
     out: &mut Vec<PathContextPos<V>>,
 ) -> Option<Result<(), Control>> {
-    if S::TAG != EvalTag::Yq || !matches!(component, OwnedValue::Bool(_) | OwnedValue::Null) {
+    if S::TAG != EvalTag::Yq || !matches!(component, owned_null!(OwnedValue::Bool(_))) {
         return None;
     }
     let text = crate::jq::eval::yq_mapping_index_text::<S>(component)?;
@@ -55563,7 +55599,7 @@ fn path_context_step_bool_null_key<S: EvalSemantics, V: DocumentValue>(
         }
         PathNode::Absent => Some(push_absent(out)),
         PathNode::Owned(v, _) => match &**v {
-            OwnedValue::Null => Some(push_absent(out)),
+            v if v.is_null() => Some(push_absent(out)),
             OwnedValue::Object(map) => {
                 if let Some(child) = map.get(text.as_str()) {
                     out.push(PathContextPos {
@@ -55600,7 +55636,7 @@ fn path_context_step_bool_null_key<S: EvalSemantics, V: DocumentValue>(
 fn yq_format_path_components<S: EvalSemantics>(mut path: Vec<OwnedValue>) -> Vec<OwnedValue> {
     if S::TAG == EvalTag::Yq {
         for comp in &mut path {
-            if matches!(comp, OwnedValue::Null | OwnedValue::Bool(_)) {
+            if matches!(comp, owned_null!(OwnedValue::Bool(_))) {
                 if let Some(text) = crate::jq::eval::yq_mapping_index_text::<S>(comp) {
                     *comp = OwnedValue::String(text.into());
                 }
@@ -57981,9 +58017,13 @@ fn live_yq_bind_slot(steps: Vec<YqBindStep>) -> Option<YqBindSlot> {
     if steps.is_empty() && !yq_update_self_delete_is_armed() {
         None
     } else {
+        let link = crate::jq::eval::alias_identity::bound_link(&steps);
         Some(YqBindSlot::Live(
             steps,
-            crate::jq::eval::alias_identity::write_count(),
+            super::expr::BindStamp {
+                writes: crate::jq::eval::alias_identity::write_count(),
+                link,
+            },
         ))
     }
 }
@@ -60619,7 +60659,7 @@ fn yq_eval_node_meta_at<S: EvalSemantics, V: DocumentValue>(
                 || id.exact
                 || id.exact_meta_cursor
                 || node.alias().is_some()
-                || matches!(value, OwnedValue::Null)
+                || matches!(value, owned_null!())
         })
     };
     if let Some(c) = owned_identity_live_key_node(id).or_else(kept_node) {
@@ -70608,7 +70648,7 @@ fn owned_index_component<S: EvalSemantics, V: DocumentValue>(
         // `{false: 42}`) stay typed while quoted keys (`{"null": 42}`) and detached
         // constructed objects report the string key; a miss keeps the typed `Null`/`Bool`
         // component. Collection keys (`Array`/`Object`, #8490) always report `""`.
-        if matches!(key, OwnedValue::Bool(_) | OwnedValue::Null) {
+        if matches!(key, owned_null!(OwnedValue::Bool(_))) {
             if let OwnedValue::Object(map) = target {
                 if map.contains_key(text) {
                     if let Some(base) = target_id.base {
@@ -73800,7 +73840,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                         || id.exact
                         || id.exact_meta_cursor
                         || node.alias().is_some()
-                        || matches!(&*value, OwnedValue::Null)
+                        || matches!(&*value, owned_null!())
                 })
         };
         if let Some(c) = owned_identity_live_key_node(&id).or_else(kept_node) {
@@ -92428,6 +92468,28 @@ mod tests {
             let checked = validate_cursor::<YqSemantics, _>(&cursor).map_err(|e| e.message);
             assert_eq!(checked, built, "validate_cursor disagrees on {doc:?}");
         }
+    }
+
+    /// ADR-0028 (#2802): jq mode never builds a `SpelledScalar`, on either conversion a
+    /// document goes through; yq mode builds one for each null written other than `null`, and
+    /// both conversions agree on which.
+    #[test]
+    fn only_yq_mode_builds_a_spelled_null_2802() {
+        let doc = b"a: ~\nb: Null\nc: NULL\nd:\ne: [~, null]\nf: &x ~\ng: *x\n";
+        let index = crate::yaml::YamlIndex::build(doc).unwrap();
+        let cursor = index
+            .root(doc)
+            .first_child()
+            .expect("a document with content");
+        let spelled = |owned: Result<OwnedValue, EvalError>| {
+            format!("{:?}", owned.unwrap())
+                .matches("SpelledScalar")
+                .count()
+        };
+        assert_eq!(spelled(to_owned_cursor::<JqSemantics, _>(&cursor)), 0);
+        assert_eq!(spelled(to_owned_yaml_cursor::<JqSemantics, _>(&cursor)), 0);
+        assert_eq!(spelled(to_owned_cursor::<YqSemantics, _>(&cursor)), 7);
+        assert_eq!(spelled(to_owned_yaml_cursor::<YqSemantics, _>(&cursor)), 7);
     }
 
     /// #2664: the YAML scalar override ([`yaml_scalar_in_one_resolve`]) is a

@@ -3,6 +3,14 @@
 //! This module implements a yq-compatible CLI interface using the succinctly
 //! YAML semi-indexing and jq expression evaluator.
 
+/// The library's `owned_null!`: a null [`OwnedValue`] however it was spelled (#2802).
+macro_rules! owned_null {
+    () => {
+        succinctly::jq::OwnedValue::Null
+            | succinctly::jq::OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _)
+    };
+}
+
 use anyhow::{Context, Result};
 use indexmap::IndexMap;
 use std::cell::Cell;
@@ -7201,7 +7209,7 @@ fn with_deleted_trailing_empty_foot(
                 path.push(MetaPathStep::Index(items.len() - 1));
                 (node, at) = (value, at.at_index(items.len() - 1));
             }
-            OwnedValue::Null
+            owned_null!()
                 if !path.is_empty()
                     && at.meta().spelling() == Some("")
                     && at.meta().anchor.is_none()
@@ -7917,7 +7925,7 @@ fn set_owned_at(node: &mut OwnedValue, path: &[PathStep], new: OwnedValue) -> Op
     };
     match step {
         PathStep::Key(k) => {
-            if matches!(node, OwnedValue::Null) {
+            if node.is_null() {
                 *node = OwnedValue::Object(IndexMap::new().into());
             }
             let OwnedValue::Object(fields) = node else {
@@ -7929,7 +7937,7 @@ fn set_owned_at(node: &mut OwnedValue, path: &[PathStep], new: OwnedValue) -> Op
             set_owned_at(fields.get_mut(k.as_str())?, rest, new)
         }
         PathStep::Index(i) => {
-            if matches!(node, OwnedValue::Null) {
+            if node.is_null() {
                 *node = OwnedValue::Array(Vec::new().into());
             }
             let OwnedValue::Array(items) = node else {
@@ -7953,7 +7961,9 @@ fn set_owned_at(node: &mut OwnedValue, path: &[PathStep], new: OwnedValue) -> Op
 fn del_owned_at(node: &mut OwnedValue, path: &[PathStep]) -> Option<()> {
     let (step, rest) = path.split_first()?;
     match (node, step) {
-        (OwnedValue::Null, _) => Some(()),
+        (OwnedValue::Null | OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _), _) => {
+            Some(())
+        }
         (OwnedValue::Object(fields), PathStep::Key(k)) if rest.is_empty() => {
             fields.shift_remove(k.as_str());
             Some(())
@@ -8134,7 +8144,7 @@ fn reconcile_presentation_at_depth(
                     let carried = pristine_keys
                         .get(k)
                         .filter(|_| !fresh_write && !recreated)
-                        .and_then(|meta| meta.carried_over(matches!(r_v, OwnedValue::Null), true));
+                        .and_then(|meta| meta.carried_over(r_v.is_null(), true));
                     if let Some(meta) = carried {
                         key_comments.insert(k.to_owned(), meta);
                     }
@@ -8423,6 +8433,11 @@ fn same_scalar(a: &OwnedValue, b: &OwnedValue) -> bool {
     core_tag_of(a) == core_tag_of(b)
         && match (a, b) {
             (OwnedValue::Null, OwnedValue::Null) => true,
+            // ADR-0028: a plain null is what a route that rebuilds a spelled one answers, so
+            // the node is unchanged; two spellings are the same only when their text is.
+            (OwnedValue::Null, OwnedValue::SpelledScalar(..))
+            | (OwnedValue::SpelledScalar(..), OwnedValue::Null) => true,
+            (OwnedValue::SpelledScalar(_, x), OwnedValue::SpelledScalar(_, y)) => x == y,
             (OwnedValue::Bool(x), OwnedValue::Bool(y)) => x == y,
             (OwnedValue::String(x), OwnedValue::String(y)) => x == y,
             (
@@ -8440,7 +8455,7 @@ fn same_scalar(a: &OwnedValue, b: &OwnedValue) -> bool {
 /// The core tag YAML's type resolution gives a value.
 fn core_tag_of(value: &OwnedValue) -> &'static str {
     match value {
-        OwnedValue::Null => "!!null",
+        owned_null!() => "!!null",
         OwnedValue::Bool(_) => "!!bool",
         OwnedValue::SpelledScalar(kind, _) => core_tag_of(&kind.canonical()),
         OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _) => "!!int",
@@ -14537,7 +14552,10 @@ fn path_through_slices(
                 }
             };
             let bound = |name: &str| match bounds.get(name) {
-                Some(OwnedValue::Null) => Some(None),
+                Some(
+                    OwnedValue::Null
+                    | OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _),
+                ) => Some(None),
                 Some(v) => int(v).map(Some),
                 None => None,
             };
@@ -16374,7 +16392,7 @@ fn anchor_or_alias_name(s: &str, kind: &str) -> Result<Option<String>, EvalError
 /// a quoted style (`a: !!int "5"`, #747) keeps rendering as it does today.
 fn plain_scalar_text(value: &OwnedValue) -> Option<String> {
     match value {
-        OwnedValue::SpelledScalar(kind, _) => plain_scalar_text(&kind.canonical()),
+        OwnedValue::SpelledScalar(_, text) => Some(text.to_string()),
         OwnedValue::Null => Some("null".to_string()),
         OwnedValue::Bool(b) => Some(b.to_string()),
         OwnedValue::Int(n) => Some(n.to_string()),
@@ -22363,7 +22381,7 @@ fn replay_seq_reshape_stage(stage: &Expr, val: OwnedValue, tree: CommentTree) ->
             let [cond_val] = cond_vals.as_slice() else {
                 return SeqReshapeStep::Decline;
             };
-            if matches!(cond_val, OwnedValue::Null | OwnedValue::Bool(false)) {
+            if !cond_val.is_truthy() {
                 SeqReshapeStep::FilteredOut
             } else {
                 SeqReshapeStep::Next((val, tree))
@@ -22449,7 +22467,9 @@ fn step_seq_reshape_nav(stage: &Expr, val: OwnedValue, tree: CommentTree) -> Seq
                 }
                 None => SeqReshapeStep::Next((OwnedValue::Null, CommentTree::empty())),
             },
-            OwnedValue::Null => SeqReshapeStep::Next((OwnedValue::Null, CommentTree::empty())),
+            OwnedValue::Null | OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _) => {
+                SeqReshapeStep::Next((OwnedValue::Null, CommentTree::empty()))
+            }
             _ => SeqReshapeStep::Decline,
         }
     }
@@ -22469,7 +22489,9 @@ fn step_seq_reshape_nav(stage: &Expr, val: OwnedValue, tree: CommentTree) -> Seq
                     None => SeqReshapeStep::Next((OwnedValue::Null, CommentTree::empty())),
                 }
             }
-            OwnedValue::Null => SeqReshapeStep::Next((OwnedValue::Null, CommentTree::empty())),
+            OwnedValue::Null | OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _) => {
+                SeqReshapeStep::Next((OwnedValue::Null, CommentTree::empty()))
+            }
             _ => SeqReshapeStep::Decline,
         }
     }
@@ -22487,7 +22509,7 @@ fn step_seq_reshape_nav(stage: &Expr, val: OwnedValue, tree: CommentTree) -> Seq
             let [cond_val] = cond_vals.as_slice() else {
                 return SeqReshapeStep::Decline;
             };
-            if matches!(cond_val, OwnedValue::Null | OwnedValue::Bool(false)) {
+            if !cond_val.is_truthy() {
                 SeqReshapeStep::FilteredOut
             } else {
                 SeqReshapeStep::Next((val, tree))
@@ -25884,8 +25906,7 @@ fn write_result<W: Write>(
         // so the header's own line break already ends it. Guard both arms on empty `body` and
         // `trailing` so `-i --unwrapScalar=false` over `# h\n!!null\n# c` / `# h\n&a\n# c` keeps
         // its final line break.
-        let empty_unwrapped_scalar = ((matches!(value, OwnedValue::Null)
-            && comments.meta().spelling() == Some(""))
+        let empty_unwrapped_scalar = ((value.is_null() && comments.meta().spelling() == Some(""))
             || matches!(value, OwnedValue::String(s) if s.is_empty()))
             && body.is_empty()
             && trailing.is_empty();
@@ -26446,15 +26467,10 @@ fn emit_yaml_value_at_depth(
         }
     }
     match value {
-        OwnedValue::SpelledScalar(kind, _) => emit_yaml_value_at_depth(
-            &kind.canonical(),
-            comments,
-            config,
-            indent,
-            in_flow,
-            depth,
-            owner_indent,
-        ),
+        // ADR-0028: the document's own spelling (`~`, `Null`, nothing at all). Nothing at all
+        // cannot be an item of a flow collection, where it would drop the item on reading back.
+        OwnedValue::SpelledScalar(_, text) if text.is_empty() && in_flow => "null".to_string(),
+        OwnedValue::SpelledScalar(_, text) => text.to_string(),
         OwnedValue::Null => "null".to_string(),
         OwnedValue::Bool(b) => b.to_string(),
         OwnedValue::Int(n) => n.to_string(),
@@ -27590,6 +27606,9 @@ fn emit_tagged_scalar(
 fn spelling_names_value(spelling: &str, value: &OwnedValue) -> bool {
     match (resolve_plain_sourced(spelling, false), value) {
         (ResolvedScalar::Null, OwnedValue::Null) => true,
+        // ADR-0028: a spelled null names the spelling only while it is its own; another one
+        // (`.b = .a`) prints the value's text.
+        (ResolvedScalar::Null, OwnedValue::SpelledScalar(_, text)) => spelling == &**text,
         (ResolvedScalar::Bool(a), OwnedValue::Bool(b)) => a == *b,
         // A spelled integer is a literal (#2802); a bare `Int` is a computed one, which yq
         // prints canonically wherever it lands (`.a = (.f + 0)` over `a: 0x1f` is `a: 31`).
@@ -29707,18 +29726,17 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     let results_have_no_document =
         crate::cli::yq_result_document::results_have_no_document(&program.expr);
     // #2427: yq separates every result of a file after the first printed result's when each is a
-    // node of its own document; a plain run over several files only (`--eval-all` reads them as
-    // one list, and `-i` writes each file on its own).
+    // node of its own document; a run over several files only (`-i` writes each file on its own).
+    // Under `--eval-all` only a run rerouted to the per-document route does (#9066), which is
+    // known once the documents are read: both flags below are settled there.
     let input_document_results =
         crate::cli::yq_result_document::results_are_input_documents(&program.expr);
-    let results_are_input_documents =
-        !args.eval_all && !args.inplace && input_files.len() > 1 && input_document_results;
+    let files_share_output = !args.inplace && input_files.len() > 1 && input_document_results;
     // ADR-0030 P3b (#2427): a filter that is neither has its results' documents and files read one
     // by one as the evaluator hands them over (`results_with_origins`), for every document but the
     // first file's first, whose results are all of document 0 and file 0.
     // Not under `--doc`, succinctly's own flag, whose document prints as if it were the only one.
-    let per_result_origin = !args.eval_all
-        && !args.inplace
+    let results_need_origins = !args.inplace
         && !args.null_input
         && args.document.is_none()
         && matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto)
@@ -29976,7 +29994,14 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // `null`. The list is not evaluated first, as it is for the shapes above: the filter
             // would run twice, and a `system` or `debug` in it act twice, for an answer the plain
             // route gives in any case, an error included.
-            if matches!(all_docs.as_slice(), [(OwnedValue::Null, ..)]) {
+            if matches!(
+                all_docs.as_slice(),
+                [(
+                    OwnedValue::Null
+                        | OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _),
+                    ..
+                )]
+            ) {
                 eval_all_per_document = true;
             } else {
                 let reported = sink.report_count();
@@ -30002,6 +30027,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         }
         eval_all_pregathered = Some(gathered);
     }
+    let per_document_output = !args.eval_all || eval_all_per_document;
+    let results_are_input_documents = per_document_output && files_share_output;
+    let per_result_origin = per_document_output && results_need_origins;
 
     // M2/M2.5 streaming fast path: navigation queries stream results
     // directly from the document cursor, skipping the OwnedValue DOM (and

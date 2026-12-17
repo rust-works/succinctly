@@ -153,7 +153,9 @@ Writing an alias node (`.b = .b`, `.b |= .`, `.b |= . + {}`) keeps the link, and
 A variable is read at the slot it was bound from, and `select` and `[x][0]` hand on `x`'s node, so `.a as $v | .b = $v`, `.b = (.a | select(true))` and `.b = [.a][0]` detach `b` as in yq, and the same shapes over an alias node keep or make the link ([#9009](https://github.com/rust-works/succinctly/issues/9009)).
 A variable bound to a construction is that new node whatever was written before, so `{"p": 1, "q": 2} as $v | .b = $v` detaches `b` ([#9022](https://github.com/rust-works/succinctly/issues/9022)).
 A variable bound to a document node is told apart in the filter's first write, and in a later one when no write ran since the binding and its slot still holds the bound value (`.c = 5 | .c2 as $v | .c = $v` links `c`, [#9039](https://github.com/rust-works/succinctly/issues/9039)).
-A binding made before another write is not told apart, since that write may have moved or rebound its slot (`.c2 as $v | .c = 5 | .c = $v` leaves `c` detached where yq links it).
+A binding made before another write, which may have moved or rebound its slot, keeps the link its node had at the binding, as yq's variable holds the node itself (`.c2 as $v | .c = 5 | .c = $v` links `c`, [#9051](https://github.com/rust-works/succinctly/issues/9051)).
+It does so only while the anchor still has an alias and holds the bound value: once a write has replaced every alias of the anchor (`.c = 5 | .c2 as $v | .c2 = 8 | .c = $v`) or rewritten it (`.c2 as $v | .b.e = 7 | .c = 5 | .c = $v`), and for a binding made in an outer scope, `c` is left detached where yq links it.
+A variable bound to a node that is no alias leaves the table as it was after such a write, since the table's positions may no longer name that node (`.b as $v | .x = 5 | .c = $v` keeps `c` an alias where yq makes it a copy).
 A variable bound to any other value at no document position (the result of a function) is not told apart at all.
 Either leaves the table as it was, so a later write through `b` reaches `a` where yq leaves it.
 In the YAML output, an `as` chain that rebinds an alias and then writes the anchor or another alias (`.a as $v | .b = $v | .a.p = 9`) keeps the right values but leaves the rebound position's own comment as a foot comment, and a position linked through a variable (`.b as $v | .x = $v`) prints its value where yq prints an alias.
@@ -211,8 +213,9 @@ file failing `--validate`, and an erroring document that leaves stdout empty are
 only a run that succeeds is printed by the plain route. JSON-sourced input stays on the old route.
 Under `-i` the reroute covers a run over one file with a filter that only navigates, writes a literal or deletes by node metadata ([#8748](https://github.com/rust-works/succinctly/issues/8748)); over several files yq writes every result into the first one, and that run stays on the old route.
 The gate claims no worse than the owned-value route, not a byte-for-byte match: real `ea`
-doubles every result of `.[0]` over a stream of arrays and separates the results of `.[]`
-across files its own way, neither of which either route reproduces. The plain route also
+repeats the results of an index step (`.[0]`, `.a[0]`, `.["a"]`) over several documents, which neither route reproduces.
+A rerouted run writes `---` as yq's printer does, between the results of a later file too ([#9066](https://github.com/rust-works/succinctly/issues/9066)).
+The plain route also
 keeps a written-into empty `{}`/`[]` in flow style where yq switches to block
 (`{}` | `.a = 5` is `{a: 5}`, yq `a: 5`), so a rerouted `ea` inherits that.
 A test of where a document came from, in front of the same stages, takes that route too: `select(fi == 1) | .b`, `select(di == 0)`, `select(fi == 0 or fi == 1) | .a = 5` and `select(fi != 0) | del(.a)` keep each kept document's comments, anchors and style (`fi`, `di` and `filename` against a literal, with `and`, `or`; `tests/yq_cli/i4380_origin_select.rs`).
@@ -3447,7 +3450,11 @@ Since [#8454](https://github.com/rust-works/succinctly/issues/8454) and [#2643](
 
 `del(.)` of a node that has a parent answers that node ([#9057](https://github.com/rust-works/succinctly/issues/9057)): `.a | del(.)` prints `.a`, and `.a | del(.x, .)` prints it without `x`, as yq does.
 yq also removes the node from the document, which `succinctly yq` does not: after `.a | del(.)`, `parent` and `(.a | del(.)) as $v | .` still see `.a`, where yq's answers lack it.
-A value computed from a node still prints nothing where yq prints it (`.b + 1 | del(.)`, `tostring`, `length`, `. + {}`, `sort`, a missing key's `null`, and a node a write has rebuilt, as in `.a | del(.x) | del(.)`).
+A value computed from a node has that node's parent in yq, so `del(.)` passes it on too ([#9058](https://github.com/rust-works/succinctly/issues/9058)): `.b | . + 1 | del(.)` prints `3`, as do `tostring`, `length`, `sort`, comparisons, a missing key's `null` and a write's result (`.a | del(.x) | del(.)`), and `.a |= (.x | del(.))` sets `.a` to `.x`.
+The filter decides this before it runs, so it reads only paths, `,`, binary operators, assignments, `map` and the builtins yq is known to keep a parent through.
+A binary operator passes it on only where its left side cannot come up empty (`.` and what is computed from it), so `.a | .x + .y | del(.)` still prints nothing where yq prints `3`.
+A `del(.)` still yields nothing on a `[...]` (`.a | [.x] | del(.)` prints `[1]` in yq) and on a value taken from a variable and computed on (`.a.x as $v | $v + 1 | del(.)`).
+Where the removal itself would show, nothing changes: `.k = (.a.x | del(.))` sets `k` but leaves `a.x`, which yq removes, and so do `(.a.x | del(.)), .`, `.a.x | del(.) | parent` and `with(.a; .x | . + 1 | del(.))`.
 yq's `,` yields one result for two operands that both hand their input on, and a `del` does, so `.a | (del(.), .)` prints `.a` once in yq and twice in `succinctly yq`.
 
 A `null`/`true`/`false` literal identical to the input that sits in a `del()` the order rule
@@ -4621,7 +4628,8 @@ an operand of the shapes above; all checked live against v4.53.3):
   operator restarts an empty stream, not only the first), `x: 5` here. The rewrite keeps
   the tail after the first re-emitting stage verbatim, because whether a later stage's
   input is empty is only known while evaluating;
-- the bare `error`: yq raises an arity error (`'|' expects 2 args but there is 1`); the rewrite declines it, so it stays empty (#5261). `error(.q)`, whose message reads its input and is empty, raises yq's `aborted` since #8096;
+- the bare `error`, under `--jq-extensions` only (without it the program is refused at parse, as yq refuses it, #9061): the rewrite declines it, so it stays empty (#5261).
+  `error(.q)`, whose message reads its input and is empty, raises yq's `aborted` since #8096;
 - an operator with **one** re-emitting operand and one that reads its input, which yq
   answers asymmetrically: `.x = (.a.zz | 1 == .b)` (and `!=`, `<`, `>`, `<=`, `>=`) is
   `false`/`true` in yq while `.b == 2` and `1 + .b` are nothing. The operator declines
@@ -4923,7 +4931,7 @@ Two integers compare as integers, and a decimal spelling (`007`, `+5`, `1e3`) pa
   Under `with_dtf(layout; f)` both sides are read under `layout`, and a string that reads under it is a time too, as in yq (#5863, see the datetime operators section).
   `OwnedValue` has no timestamp kind, so the reading goes by the text, and what yq decides from the `!!timestamp` tag is still different:
   an unquoted document value whose text no layout reads (`2001-01-01 10:00:00`) is a time for yq, which raises on it, and a plain string is `!!str not yet supported for comparison` against a `!!timestamp` on its right, where this answers by string order;
-  the error for a right operand names its text as written in yq and as the value reads here, so an empty value (`key:`) is `parsing time ""` there and `"null"` here, a `~` is `"~"` and `"null"`, `True` is `"True"` and `"true"`, and a literal `007` in the filter is `"007"` and `"7"`;
+  the error for a right operand names its text as written in yq and as the value reads here, so `True` is `"True"` there and `"true"` here, and a literal `007` in the filter is `"007"` and `"7"` (a document `~` or empty value reads as written in both since ADR-0028 P2);
   a number past int64 (`100000000000000000000`) raises `strconv.ParseInt: ... value out of range` in yq and a time error here;
   and the type tag in a container error reads `!!str` here for a document date, which `tag` reports as `!!timestamp` (#5836).
 - A signed prefixed integer (`-0x10`), `1_000` and `0b101` read as strings here, so they raise the kind error instead of comparing or raising `ParseFloat`.
@@ -6464,7 +6472,7 @@ ruled out), even though real yq supports every one of them:
   remain for `tagged`: `1_000` is a string here where yq types it `!!int`;
   `2024-01-01` is `!!str` where yq has `!!timestamp` (no timestamp type); an explicit source
   tag is not kept (`a: !!float 1` prints `!!int 1`, [#1416](https://github.com/rust-works/succinctly/issues/1416));
-  `~` prints `null`; and a style is applied to the node's *final* value (the known
+  a style is applied to the node's *final* value (the known
   no-read-after-write gap), so `.a style = "tagged" | .a = 3.5` prints `!!float 3.5` where yq
   drops the tag when the new value's type differs.
 - **Explicit tags survive a write** ([#4078](https://github.com/rust-works/succinctly/issues/4078)).
@@ -6691,8 +6699,14 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
     Other routes — `with(...)` updates (`with(.c; . |= .)`), non-bare sequence reorders (`.d |= (. | reverse)`, `.d |= sort`, `sort_by`, `unique`, `unique_by`), copy-then-overwrite chains (`.e = .c | .c = false`), and compound assignments (`+=`, `*=`, `-=`, `//=`) — still drop the mis-tagged text conservatively to avoid misattributing text onto the wrong element and wait on [ADR-0028](../../adrs/adr-0028.md) Alternative A (`OwnedValue::SpelledScalar`, [#8770](https://github.com/rust-works/succinctly/issues/8770)).
 - **Spellings `OwnedValue` cannot keep** ([#2802](https://github.com/rust-works/succinctly/issues/2802)):
   `True == "true"` and `!!bool "yes" == true` are `true` here (yq `false`, its text is
-  `True`/`yes`), and `"~" == null` is `true` here (yq `false`).
-  Every one of these already shows in `tostring`.
+  `True`/`yes`).
+  Both already show in `tostring`.
+  A document `null` written `~`, `Null`, `NULL` or as an empty value keeps that text since ADR-0028 P2 (`tostring`, interpolation, `@csv`, `@props`, an object key built from it, `unique`, `group_by(.)`, `min`, `max`, `to_entries` and YAML output agree with yq).
+  It is still lost by `eval`, by `from_yaml`/`from_json` of an empty value, by a `tostring` or other text read of an element a write put back (`.l | .[0] |= . | .[0] | tostring`), and wherever else a filter rebuilds the value through JSON text; those print `null` where yq prints the node's text.
+  A mapping key written `~`, `Null` or as nothing is still a key string: `to_entries | .[0] | .key | tag` is `!!str` and `keys | join(",")` writes `~`, where yq reads a `null`.
+  `--eval-all` and `--slurp` lose a value's spelling once a filter builds from it (`ea '[.a]'` over `a: ~` is `- null`, yq `- ~`).
+  `sort` and `sort_by` order two nulls by their text, as yq does, but an update that sorts in place keeps their input order: `.l |= sort` over `l: [~, null, Null]` leaves `~`, `null`, `Null`, where yq writes `Null`, `null`, `~`.
+  A write whose new value is a `null` from elsewhere keeps the node's old spelling, because a `null` is also what a route that rebuilds the value through JSON text answers for an unchanged node: `.a |= .b` and `(.a, .b) = null` over `a: ~` and `b: null` leave `a: ~`, where yq writes `a: null` (`.a = .b` and `.a = null` write `null`, as in yq).
   An integer of a *document* written `0x1f`, `0o17`, `01`, `+5` or `007` keeps its spelling since the integer slice of #2802, so `==`, `tostring`, `join`, `sort`, `unique` and `split` by such a separator (#4263) read its text as yq does (`.a == 31` on `a: 0x1f` is `false`).
   A decimal filter literal with leading zeros (`01`, `007`, `-01`) keeps its spelling since #7999, as a document's does: `1 == 01` is `false` and `01 | tostring` is `"01"`, as in yq.
   A float literal does not: `01.5 | tostring` is `"1.5"` here and `"01.5"` in yq.
@@ -6764,9 +6778,9 @@ untouched. The key is `tostring`'s text, so `==` and `unique` agree about a numb
 - **A `null`'s spelling** ([#6103](https://github.com/rust-works/succinctly/issues/6103)): yq keys a node on its text, so `~`, `null`, `Null` and an empty value are four keys, and `[~]` and `[null]` are two.
   `unique` and `unique_by(.)` over the elements of a document keep them apart, as yq does: `printf -- '- ~\n- null\n- ~\n- 1\n- null\n' | yq unique` is `~`, `null`, `1`, and a container is keyed by the spellings of the nulls in it as well as its encoding.
   A string with the same text is the same key, as in yq: `"~"` and `~` are one element.
-  Where the key is not a node of the document, no spelling is left to read, and `~` and `null` are one key:
-  a key computed from the element (`unique_by(.a)` on `a: ~` and `a: null` has 1 element here and 2 in yq), `group_by` (`group_by(.) | length` over `~` and `null` is 1 here and 2 in yq), an array the filter builds or copies (`map(.) | unique | length` and `. + [] | unique | length` are 1 here and 2 in yq), and `--eval-all`, whose elements are no longer document nodes.
-  An anchored or aliased element has no plain spelling to read either (`- &a ~`, `- *a`, `- null` has 1 element here and 3 in yq).
+  An array the filter builds or copies keeps them apart too since ADR-0028 P2 (`map(.) | unique | length`, `. + [] | unique | length`, `group_by(.) | length` and `unique_by(.a) | length` over `~` and `null` are 2, as in yq).
+  A route that rebuilds the value through JSON text still makes `~` and `null` one key.
+  An alias of an anchored `null` is still merged with its anchor (`- &a ~`, `- *a`, `- null` has 2 elements here and 3 in yq).
 - **`pivot`'s padding** ([#6102](https://github.com/rust-works/succinctly/issues/6102)): yq pads a row that is too short with an empty node, which prints as nothing (`-` with no value, `key:` bare) and as `null` in JSON.
   `succinctly yq 'pivot'` as the whole filter does the same, and moves every other cell with its comment, quoting, anchor, alias and tag, with the keys of a mapping new strings that stay quoted when they read as another type.
   Where the `pivot` is part of a larger filter, the padding is a `null` that prints as `null`: `[pivot]` and `.x |= pivot` print `null` where yq prints nothing, and `pivot | .[1][1]` prints `null` where yq prints an empty line.
@@ -7433,8 +7447,9 @@ Residual divergences remain, all in cases yq itself reaches through its node mod
   It is all of an object's `~` keys or none: one whose key also holds a `null` written `null`, as in `{(~, null): .a, ~: .b}`, leaves every key of that object `null`.
   "Goes to the output" means the filter's answer, also through parentheses, a union, a collection, an object value, a binding's body or a later pipe stage.
   yq's key is a null node and this one a string, so everywhere else the key stays `null`: `{(~): 1} | keys` is `["null"]` (yq `[null]`), `.x = {(~): 1}` writes a `null` key, and so does any filter holding a write, a builtin or an operator.
-  A null that does not stand in the key as written keys `null` still, where yq keeps its spelling: `~ as $y | {($y): 1}`, `{((.m, ~)): 1}`, `[{"key": ~, "value": 1}] | from_entries`, and a document's `~`, `Null` or empty value (`{(.a): 1}` over `a: ~`, [#2802](https://github.com/rust-works/succinctly/issues/2802)).
-  An object that also has a key read at run time keeps `null` for its `~` too: `{(~): 1, (.a): 2}` over `a: ~` is `{"null": 2}` (yq `{"~": 2}`).
+  A null that does not stand in the key as written keys `null` still, where yq keeps its spelling: `~ as $y | {($y): 1}`, `{((.m, ~)): 1}` and `[{"key": ~, "value": 1}] | from_entries`.
+  A document's `~`, `Null` or empty value keys its own text since ADR-0028 P2 (`{(.a): 1}` over `a: ~` is `~: 1`, [#2802](https://github.com/rust-works/succinctly/issues/2802)).
+  An object that also has a key read at run time keeps `null` for its `~` too, apart from the `~` the run-time key reads: `{(~): 1, (.a): 2}` over `a: ~` is `{"null": 1, "~": 2}` (yq `{"~": 2}`).
   A `"~"` string key written after it takes the value but not the quotes (`{(~): 1, "~": 2}` is `~: 2`, yq `"~": 2`), and `-p json -o yaml` quotes the key (`"~": 1`, yq `~: 1`).
 - **A `Null` or `NULL` key** ([#8182](https://github.com/rust-works/succinctly/issues/8182)). yq's lexer reads the null literal in any case, so `Null`, `NULL` and `nULL` are `null` too, where they raised `Null/0 is not defined`.
   As a key each follows the `~` key's rule above, keyed by its own text: `{(Null): 1}` is `{"Null": 1}` and `{(Null): 1, (null): 2}` has two entries, as in yq.
@@ -8106,7 +8121,7 @@ empty document (`printf '' | yq '.a'` is `null`, `.a = 1` is `a: 1`; `yq '.a' em
 `1`; `yq '.a' e1.yaml e2.yaml`, both empty, prints `null` once with `file_index` 0). `succinctly yq` reads that
 document as an input of one line break, so it answers like yq wherever a line-break document
 does, and differs where one does not: `. as $x | [$x]` prints `- null` where yq prints a bare `-`, and `@yaml`, `to_yaml`,
-`tostring`, `. + .` and the `-o=props|toml|ini|csv|tsv|shell|kyaml` encoders print `null` (kyaml: a blank line, then `null`) where yq prints nothing.
+`. + .` prints `null` where yq prints nothing, and `-o=kyaml` prints a blank line ahead of the `null` yq prints.
 `line` and `column` are `0`, as in yq (#7052).
 `filename` is empty over it, as in yq ([#5721](https://github.com/rust-works/succinctly/issues/5721)).
 `-n` is this document too (#7052): `yq -n .` prints a blank line, and every row above differs under `-n` as it does for an empty input.
@@ -8560,12 +8575,11 @@ A `$i | READ` stays a value read in an update that binds `$i` again anywhere (th
 Every read the update names is taken for every element, whether or not the step reaches it.
 `parent` copies the parent once per element, so it costs the parent's size per step.
 
-## `@csv` and `@tsv` spell a `null` as `null` ([#6131](https://github.com/rust-works/succinctly/issues/6131))
+## `@csv` and `@tsv` keep a `null`'s spelling ([#6131](https://github.com/rust-works/succinctly/issues/6131))
 
 yq's `@csv` and `@tsv` are Go's `encoding/csv` over the node, and a field is the node's text.
 `succinctly yq` encodes the same way (minimal quoting, arrays of arrays and of flat objects, a scalar input as its text, yq's error lines), pinned by `tests/yq_cli/i6131.rs`.
-The one difference is a `null` element: yq writes the spelling the document used (`~` for `[~, a]`, `null` for `[null, a]`), and a value does not hold it, so `succinctly yq` writes `null` for both.
-A number keeps its source text (`1.50`, `0x1f`, `1_0`) in both.
+A document's `null` element is written as it was spelled (`~` for `[~, a]`) since ADR-0028 P2, and a number keeps its source text (`1.50`, `0x1f`, `1_0`).
 
 ## `eval(expr)` ([#6081](https://github.com/rust-works/succinctly/issues/6081))
 
@@ -8930,13 +8944,12 @@ These rows differ:
   Reading the `null` there would write files yq does not write: a comment-only file's comment is lost (yq writes `# c` above `a: 1` for `.a = 1`), `-o=xml` writes nothing for it where yq writes `null`, and `--split-exp '.a // "n"'` writes an empty line where yq writes `a: null`.
 - **The `null` of an empty, blank or comment-only file** ([#8162](https://github.com/rust-works/succinctly/issues/8162)) is not yq's node everywhere.
   A comment-only file's comment is lost (`.a = 1` prints `a: 1`, where yq prints `# c` above it, and `head_comment` is empty where yq's is `c`).
-  `-o toml`, `-o csv` and `-o tsv` print it as `null` where yq prints an empty line, as over any empty input.
-  Under `--eval-all`, a filter beyond a bare navigation (`ea 'select(. == null)'`), and `-o props`, `-o ini` and `-o shell`, print it as `null` too, and `line` and `column` answer `1` or `2` over it, where yq answers `0`.
+  Under `--eval-all`, `-o props`, `-o ini` and `-o shell` print it as `null` where yq prints an empty line, and `line` and `column` answer `1` or `2` over it, where yq answers `0`.
 - **Some filters in a run that only prints answer further from yq than they did before that `null` was read** ([#8162](https://github.com/rust-works/succinctly/issues/8162)).
   In the rows below `a.xml` is `<a>1</a>`, `b.xml` is `<b><c>2</c></b>`, and `e.xml` and `e2.xml` are empty.
   A filter that parses the `null` now fails: `from_xml e.xml a.xml` exits 1 with `invalid XML: Encountered chardata [null] outside of XML node`, where yq prints nothing.
   `ea 'del(.a | parent) | del(.)' a.xml b.xml` prints `<a>1</a>`, where yq prints nothing: `ea 'del(.a | parent)'` removes no document here, where yq removes `a.xml`'s, and deleting every document at the next `del(.)` hid that.
-  A value made from the `null` prints as `null`, or once for each document: `to_string e.xml a.xml` prints `null` ahead of the text of `a.xml`, `alias e.xml a.xml` prints `null`, `-o=yaml first e.xml e2.xml` prints two, `del(.) // "d"` over `e.xml e2.xml` prints `dd`, `@csv` over them prints `nullnull`, and `ea -o=yaml 'null | del((.))' e.xml a.xml` prints two where yq prints one.
+  A value made from the `null` is taken once for each document: `del(.) // "d"` over `e.xml e2.xml` prints `dd`.
   For the same reason `from_json` prints `null` ahead of the `EOF` error yq raises with no output and `ea -o=yaml 'split_doc | [del(.)]' a.xml e.xml` prints `[]` twice.
   A write form that is refused here is refused over the `null` too: `-o=csv '. head_comment="h"' e.xml e2.xml` exits 1, and so does `. tag="!!str", .,.` over them.
 - `--front-matter` with an explicit `-p xml` is refused (`--front-matter and --input-format xml are incompatible`), where yq decodes the front matter as XML.

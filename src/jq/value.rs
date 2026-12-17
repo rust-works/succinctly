@@ -5364,8 +5364,8 @@ pub enum OwnedValue {
     /// Built only under yq semantics and only from a document, so jq mode and every canonical
     /// document build exactly what they built before. A reader that wants the text (`tostring`,
     /// `==`, interpolation, re-emit) reads it; every other reader asks
-    /// [`OwnedValue::canonical`] and sees `Null`/`Bool`. P1 only adds the variant: nothing
-    /// produces it yet.
+    /// [`OwnedValue::canonical`] and sees `Null`/`Bool`. Produced for the null spellings since
+    /// P2; the bool spellings are P3's and the tag-forced forms come after it.
     SpelledScalar(ScalarKind, SharableLiteral),
     /// JSON string (inline, or refcounted once a bind has promoted it --
     /// see [`SharableString`] for why, #3191)
@@ -5427,6 +5427,16 @@ impl OwnedValue {
         match self {
             Self::SpelledScalar(kind, _) => Cow::Owned(kind.canonical()),
             other => Cow::Borrowed(other),
+        }
+    }
+
+    /// [`canonical`](Self::canonical) by value, for an operator that computes with its operands
+    /// and so never needs the text.
+    #[inline]
+    pub(crate) fn into_canonical(self) -> Self {
+        match self {
+            Self::SpelledScalar(kind, _) => kind.canonical(),
+            other => other,
         }
     }
 
@@ -6430,7 +6440,7 @@ impl OwnedValue {
     /// - other: error (returns None)
     pub fn length(&self) -> Option<usize> {
         match self {
-            Self::Null => Some(0),
+            Self::Null | Self::SpelledScalar(ScalarKind::Null, _) => Some(0),
             Self::String(s) => Some(s.chars().count()),
             Self::Array(arr) => Some(arr.len()),
             Self::Object(obj) => Some(obj.len()),
@@ -8645,8 +8655,8 @@ pub(crate) fn owned_value_eq_at_depth_generic<S: EvalSemantics>(
     depth: usize,
 ) -> bool {
     assert_value_tree_depth(depth);
-    // ADR-0028 P1: a spelled scalar is equal as what it resolved to (the spelling-aware
-    // comparison is P2/P3's).
+    // ADR-0028: a spelled scalar is equal as what it resolved to. yq's `==`, which reads the
+    // text, is `eval::yq_scalar_text_eq`, consulted before this.
     if matches!(a, OwnedValue::SpelledScalar(..)) || matches!(b, OwnedValue::SpelledScalar(..)) {
         return owned_value_eq_at_depth_generic::<S>(&a.canonical(), &b.canonical(), depth);
     }
@@ -9354,6 +9364,10 @@ fn owned_value_identical_at_depth(a: &OwnedValue, b: &OwnedValue, depth: usize) 
     }
     match (a, b) {
         (OwnedValue::Null, OwnedValue::Null) => true,
+        // A spelled scalar renders as its text (ADR-0028), so an alias of one is still an alias.
+        (OwnedValue::SpelledScalar(ka, a), OwnedValue::SpelledScalar(kb, b)) => {
+            ka == kb && **a == **b
+        }
         (OwnedValue::Bool(a), OwnedValue::Bool(b)) => a == b,
         (OwnedValue::Int(a), OwnedValue::Int(b)) => a == b,
         (OwnedValue::Float(a), OwnedValue::Float(b)) => a.to_bits() == b.to_bits(),
