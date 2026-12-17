@@ -1885,15 +1885,54 @@ fn number_exponent_len(rest: &[u8]) -> usize {
     }
 }
 
+/// Whether yq's lexer reads an exponent after `mantissa` (#9084): its float token is
+/// `-?[1-9](\.[0-9]+)?[Ee][-+]?[0-9]+`, so only one non-zero digit, with or without a fraction,
+/// takes one. `12e5`, `0e5`, `0.5e5` and `012e5` are a number and then the text `e5`, which no
+/// token takes: `lexer: invalid input text "e5"`.
+fn yq_mantissa_takes_exponent(mantissa: &str) -> bool {
+    let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa).as_bytes();
+    match unsigned {
+        [b'1'..=b'9'] => true,
+        [b'1'..=b'9', b'.', fraction @ ..] => {
+            !fraction.is_empty() && fraction.iter().all(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
+}
+
+/// yq's `lexer: invalid input text "..."` for the program from `at`: the text a lexer rule could
+/// not take, cut to 16 characters and `...` when longer, and quoted as Go's `%q` quotes it
+/// (participle's message, yq v4.53.3: `12e5abcdefghijklmno` is `"e5abcdefghijklmn..."`).
+fn yq_invalid_input_text(input: &str, at: usize) -> ParseError {
+    let rest = &input[at..];
+    let mut quoted = String::from("\"");
+    for (n, c) in rest.chars().enumerate() {
+        if n == 16 {
+            quoted.push_str("...");
+            break;
+        }
+        match c {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\n' => quoted.push_str("\\n"),
+            '\t' => quoted.push_str("\\t"),
+            '\r' => quoted.push_str("\\r"),
+            // Go's `%q` writes the other ASCII controls as `\xNN`.
+            c if c < ' ' || c == '\x7f' => quoted.push_str(&format!("\\x{:02x}", c as u32)),
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    ParseError::new(format!("lexer: invalid input text {quoted}"), at)
+}
+
 /// yq's refusal of a decimal number literal it cannot read (#9069), or `None` when it reads it.
 ///
 /// yq's lexer reads an integer token (`-?[0-9]+`) with `strconv.ParseInt(text, 10, 64)` and any
 /// other number token with `strconv.ParseFloat(text, 64)`, and an error from either refuses the
 /// program: an integer past `i64` and a float past `f64` (`1e999`, `1.8e308`) are refused, while a
 /// float that underflows (`1e-999`) is read. `text` is the token, with its `-` when one was written
-/// right before the digits. yq takes an exponent only after one non-zero digit, so `12e999` is a
-/// lexer error at its `e` there; this reads the wider jq shape and refuses it as a float (#9084).
-/// jq reads every one of these, so jq mode never calls this.
+/// right before the digits. jq reads every one of these, so jq mode never calls this.
 fn yq_number_literal_out_of_range(text: &str) -> Option<String> {
     let unsigned = text.strip_prefix('-').unwrap_or(text);
     let reader = if !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit()) {
@@ -1917,8 +1956,9 @@ fn yq_number_literal_out_of_range(text: &str) -> Option<String> {
 /// a parse error. This is read where the parser would otherwise refuse at the literal itself:
 /// `1 -1e999` and `to_json(1e999)` are refused for the literal, where `1 -1` and `to_json(1.5)` are
 /// a bad expression. An earlier parse error elsewhere in the program still comes first (#9083).
-/// The token is `-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`, `parse_number_literal`'s
-/// shape (#9084); with no digit at `at` it is `None`.
+/// The token is yq's (`-?[0-9]+(\.[0-9]+)?`, with an exponent only after one non-zero digit), and
+/// an exponent after any other mantissa is yq's lexer error at its `e` (`1 -12e5`, #9084); with no
+/// digit at `at` it is `None`.
 fn yq_number_token_out_of_range(input: &str, at: usize) -> Option<ParseError> {
     let bytes = input.as_bytes();
     let mut end = at + usize::from(bytes.get(at) == Some(&b'-'));
@@ -1935,7 +1975,11 @@ fn yq_number_token_out_of_range(input: &str, at: usize) -> Option<ParseError> {
             end += 1;
         }
     }
-    end += number_exponent_len(&bytes[end..]);
+    let exponent_len = number_exponent_len(&bytes[end..]);
+    if exponent_len > 0 && !yq_mantissa_takes_exponent(&input[at..end]) {
+        return Some(yq_invalid_input_text(input, end));
+    }
+    end += exponent_len;
     yq_number_literal_out_of_range(&input[at..end]).map(|message| ParseError::new(message, at))
 }
 
@@ -6447,6 +6491,15 @@ impl<'a> Parser<'a> {
         // #7496: jq's lexer takes `[eE][+-]?[0-9]+` or nothing (longest match), so `2else` is
         // the number `2` and the keyword `else`; an `e` with no digit after it is not consumed.
         let exponent_len = number_exponent_len(&self.input.as_bytes()[self.pos..]);
+        // #9084: yq's lexer takes an exponent only after one non-zero digit (`1e5`, `1.5e5`), so
+        // `12e5` is the number `12` and then the text `e5`, which no rule takes.
+        if self.mode == ParserMode::Yq
+            && exponent_len > 0
+            && !self.jq_extensions
+            && !yq_mantissa_takes_exponent(&self.input[start..self.pos])
+        {
+            return Err(yq_invalid_input_text(self.input, self.pos));
+        }
         for _ in 0..exponent_len {
             self.next();
         }
@@ -6926,28 +6979,15 @@ impl<'a> Parser<'a> {
     }
 
     /// yq's `lexer: invalid input text "..."` for what follows the spaces at the cursor (the one
-    /// space just read, and any more): the rest of the program, quoted as Go's `%q` quotes it.
+    /// space just read, and any more), cut and quoted as [`yq_invalid_input_text`] does.
     fn invalid_input_text_after_spaces(&mut self) -> ParseError {
         let at = self.pos;
         while self.peek() == Some(' ') {
             self.next();
         }
-        let rest = &self.input[self.pos..];
-        let mut quoted = String::from("\"");
-        for c in rest.chars() {
-            match c {
-                '"' => quoted.push_str("\\\""),
-                '\\' => quoted.push_str("\\\\"),
-                '\n' => quoted.push_str("\\n"),
-                '\t' => quoted.push_str("\\t"),
-                '\r' => quoted.push_str("\\r"),
-                // Go's `%q` writes the other ASCII controls as `\xNN`.
-                c if c < ' ' || c == '\x7f' => quoted.push_str(&format!("\\x{:02x}", c as u32)),
-                other => quoted.push(other),
-            }
-        }
-        quoted.push('"');
-        ParseError::new(format!("lexer: invalid input text {quoted}"), at)
+        let mut error = yq_invalid_input_text(self.input, self.pos);
+        error.position = at;
+        error
     }
 
     /// Where the run of escapes that starts at `start` ends: jq's lexer reads a string literal's
@@ -19432,7 +19472,12 @@ mod tests {
                 "`{src}`"
             );
         }
-        for src in ["-0", "-0.0", "-0e5"] {
+        // #9084: yq's lexer takes no exponent after `0` (`-0e5` is `-0` and then the text `e5`).
+        assert_eq!(
+            parse_with_mode("-0e5", ParserMode::Yq).unwrap_err().message,
+            "lexer: invalid input text \"e5\""
+        );
+        for src in ["-0", "-0.0", "-1e5"] {
             assert_eq!(
                 parse_with_mode(src, ParserMode::Yq).unwrap(),
                 Expr::Literal(Literal::number_literal(src.to_string())),
