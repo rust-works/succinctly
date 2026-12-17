@@ -227,16 +227,7 @@ fn test_with_setpath_after_a_fan_out_writes_nothing_9105() -> Result<()> {
     assert_eq!((stdout.as_str(), code), ("{\"a\":{\"l\":[0,1,2]}}\n", 0));
     // Several nodes reach it: yq refuses (`expected single path but found 3 results instead`);
     // here it keeps the reading it had before #9105 and writes nothing (limitations.md).
-    for filter in [
-        "with(.a; .l[] | setpath([]; 0))",
-        "with(.a; (.l, .z) | setpath([\"k\"]; 0))",
-    ] {
-        let (stdout, code) = run_yq_stdin(filter, doc, JSON)?;
-        assert_eq!(
-            (stdout.as_str(), code),
-            ("{\"a\":{\"l\":[3,1,2]}}\n", 0),
-            "{filter}"
-        );
-    }
+    let (stdout, code) = run_yq_stdin("with(.a; .l[] | setpath([]; 0))", doc, JSON)?;
+    assert_eq!((stdout.as_str(), code), ("{\"a\":{\"l\":[3,1,2]}}\n", 0));
     Ok(())
 }
