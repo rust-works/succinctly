@@ -30,7 +30,7 @@ fn a_computed_value_passes_on_9058() -> Result<()> {
         .b | . * 2 | del(.) -> 4
         .b | tostring | del(.) -> "2"
         .b | . == 2 | del(.) -> true
-        .b | . > 1 and true | del(.) -> true
+        .b | . or false | del(.) -> true
         .b | not | del(.) -> false
         .b | length | del(.) -> 1
         .b | type | del(.) -> "!!int"

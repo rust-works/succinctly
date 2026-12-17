@@ -4194,9 +4194,14 @@ fn yq_pass_on_child_self_del(expr: &mut Expr, has_parent: bool) -> bool {
             *stages = rebuilt.into();
             out
         }
-        Expr::Comma(branches) => branches
-            .iter_mut()
-            .fold(true, |all, branch| walk(branch, has_parent) && all),
+        Expr::Comma(branches) => {
+            let mut all = true;
+            // Every branch is rewritten, so this must not stop at the first parentless one.
+            for branch in branches {
+                all &= walk(branch, has_parent);
+            }
+            all
+        }
         // yq gives the array its input's parent only when the input holds a node, which a path
         // that reached nothing does not (`.a | [.]` over a scalar document).
         Expr::Array(inner) => {
