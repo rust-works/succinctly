@@ -55,6 +55,10 @@ fn test_a_setpath_argument_reads_its_input_position_9104() -> Result<()> {
         (r#".a[0] | setpath(["q"]; line)"#, r#"{"x":1,"q":1}"#),
         (r#".a[0] | setpath(["q"]; key) | .q"#, "0"),
         (r#".a[0] | setpath(["q"]; parent | length) | .q + 1"#, "3"),
+        (
+            r#".a[0] | setpath(["q"]; parent | .[1].x)"#,
+            r#"{"x":1,"q":2}"#,
+        ),
     ])
 }
 
@@ -77,6 +81,36 @@ fn test_a_positioned_setpath_argument_keeps_yqs_checks_9104() -> Result<()> {
         (r#".a[0] | setpath([key]; error("v"))"#, "v"),
         (
             r#".a[0] | setpath(["q"]; select(false) | key)"#,
+            "SETPATH: expected single value on RHS but found 0",
+        ),
+        // An argument that raises from where it sits raises that, after the path is checked.
+        (
+            r#".a[0] | setpath(["q"]; (key | select(. == 0) | error("z")), 1)"#,
+            "z",
+        ),
+        (
+            r#".a[0] | setpath(["q"]; error("k" + (key | tostring)))"#,
+            "k0",
+        ),
+        (
+            r#".a[0] | setpath(["q"]; (1, error("e" + (key | tostring))))"#,
+            "e0",
+        ),
+        (
+            r#".a[0] | setpath([error("p" + (key | tostring))]; 1)"#,
+            "p0",
+        ),
+        (
+            r#".a[0] | setpath(key; error("k" + (key | tostring)))"#,
+            "SETPATH: expected path array, but got !!int instead",
+        ),
+        // A lookup after `parent` that finds nothing is no value, as in yq's read-only context.
+        (
+            r#".a[0] | setpath(["q"]; parent | parent | .nope)"#,
+            "SETPATH: expected single value on RHS but found 0",
+        ),
+        (
+            r#".a[0] | setpath(["q"]; parent | .[1].nope)"#,
             "SETPATH: expected single value on RHS but found 0",
         ),
         (

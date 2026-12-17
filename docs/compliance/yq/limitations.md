@@ -3056,6 +3056,7 @@ same expression already answered without the consumer around it.
   Two further differences: a value that is or holds the whole document (`.`, `.b = 1`, `sortKeys(.b)`) is nested once here, where yq nests it repeatedly;
   and `parent` or `key` inside an argument of an update's filter finds nothing here where yq finds them (`with(.a[0]; setpath(["q"]; key))`, `.a[] |= setpath(["q"]; key)`).
   Elsewhere an argument that reads its input's position (`key`, `parent`, `path`, `line`) reads it as yq does ([#9104](https://github.com/rust-works/succinctly/issues/9104)): `.a[0] | setpath(["q" + (key | tostring)]; 1)` writes `q0`.
+  A member of a slice is the exception: it reads its index in the sequence it was sliced from, so `.a[1:] | .[] | setpath(["q"]; key)` writes `q: 1`, where yq writes `q: 0`.
   After a `.[]`, `..` or comma in the same pipe the path is counted over every node, as yq counts it (#9086), and two or more paths are refused.
   Each node still reads and writes its own path in an assignment's right side (`.x = [.a[] | setpath(["q"]; 1)]`), inside `with(...)` or `map(...)`, after `.a[0,1]`, and where a stage before `setpath` has an effect or reads a position or presentation (`key`, `line`, a comment).
   The same holds for a pipe that runs once per node of an outer one (`.a[] | [.b[] | setpath(.p; 1)]`), and for a whole filter in which a `setpath` path names a variable (`setpath([$k]; 1)`), though yq counts `[$k]` over every node too.
