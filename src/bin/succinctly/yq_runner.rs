@@ -32967,6 +32967,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         let mut all_results: Vec<Vec<Vec<ResultWithComments>>> = Vec::new();
         // #2427: each file's documents' result origins, where they are read.
         let mut all_origins: Vec<FileOrigins> = Vec::new();
+        // #8908: the files whose `--front-matter=process` body is not written, having failed.
+        let mut failed_files: Vec<bool> = Vec::new();
         let mut global_doc_index: usize = 0;
         'collect: for (bytes, format, _, after_bom, file_index) in &input_sources {
             enter_gathered_front_matter(*file_index);
@@ -32991,6 +32993,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // duplicate-key handling format-independent, unlike the old
             // `parse_input`/`evaluate_input` eager-`OwnedValue` path).
             let doc_filter = args.document.map(|target| (target, global_doc_index));
+            let reports_before = sink.report_count();
             // JSON output never reads `CommentTree` (see
             // `output_value`'s JSON branch), so don't build one (#710) --
             // resolved per-source, not the invocation-wide default (#1493:
@@ -33015,6 +33018,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             )?;
             global_doc_index += num_docs;
             all_results.push(doc_results);
+            failed_files.push(sink.report_count() > reports_before);
             all_origins.push(
                 dom_origins
                     .as_ref()
@@ -33082,6 +33086,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 .map(std::mem::take)
                 .unwrap_or_default();
             let mut file_origins_iter = file_origins.iter();
+            // #8908: yq writes the body after a filter's results, so not when the filter
+            // failed (an `-o` encoder that refuses the front matter included) or selected
+            // nothing.
+            let body_follows = !failed_files.get(file_idx).copied().unwrap_or(false)
+                && doc_results.iter().any(|results| !results.is_empty());
             for results in doc_results {
                 // #2427: each result is separated by its own document and file, as yq's printer
                 // separates it, where the route read them.
@@ -33204,7 +33213,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     first_result_in_doc = false;
                 }
             }
-            if let Some(body) = front_matter_body.filter(|body| !body.is_empty()) {
+            if let Some(body) = front_matter_body.filter(|body| body_follows && !body.is_empty()) {
                 let line_ending = front_matter::body_line_ending(body);
                 // The body starts with the closing line, written as the input had it (#6910).
                 writer.write_all(body)?;

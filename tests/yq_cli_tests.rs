@@ -24446,8 +24446,8 @@ fn test_nul_output_front_matter_process_does_not_corrupt_1701() -> Result<()> {
     Ok(())
 }
 
-/// When the document loop produces zero real output (e.g. `empty`), the
-/// closing front-matter fence must NOT gain a spurious leading blank line.
+/// When the document loop produces zero real output (e.g. `empty`), nothing is written, with no
+/// spurious blank line either.
 #[test]
 fn test_front_matter_process_empty_filter_no_spurious_blank_line_1701() -> Result<()> {
     let input = "---\na: 1\n---\nbody one\n";
@@ -24457,10 +24457,9 @@ fn test_front_matter_process_empty_filter_no_spurious_blank_line_1701() -> Resul
         &["--jq-extensions", "--front-matter", "process", "-0"],
     )?;
     assert_eq!(code, 0);
-    // No document is written, so no opening `---` is echoed either: yq writes the front matter's own
-    // opening line as the header of the document it prints (#6910); `empty` is not a yq builtin, so
-    // this row is the header rule applied, not a capture.
-    assert_eq!(output, "---\nbody one\n");
+    // Nothing is written at all (#8908): yq writes the body after a filter's results, and prints
+    // nothing for `select(false)`; `empty` itself is not a yq builtin.
+    assert_eq!(output, "");
     Ok(())
 }
 

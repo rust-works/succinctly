@@ -853,12 +853,12 @@ The front matter is then read as yq reads any input, so the line break after an 
 
 Still different:
 - a scalar read of a front matter that has an opening `---` (`--front-matter process '.a'` over `---` / `a: 1` / `---` / `body`): yq prints `1` / `---` / `body`, with no `---` before the `1`, and this prints one;
-- a filter that fails: yq prints nothing, and the closing line and the body are still written here;
 - a write over an empty input (`.a = "N"` over nothing): a blank line before `a: N`;
 - a front matter that is not one YAML document (`---` / `a: 1` / `...` / `body`): yq prints the first document and then fails, this fails at once.
 - an opening line with text after the marker, printed as YAML (`--- x` / `yyy` / `---` / `body`): yq prints the `---` it set aside before the document (`---` / `xyyy`), and this prints none.
-- a filter that fails over a front matter whose short last line is the body (`-` / ` ` and `.x = 1` under `process`): the body is still written here before the error, and yq prints nothing, as for any failing filter above.
 - an empty front matter in a run of several inputs (each input `a` alone, or only a line break, which the three-byte peek makes the body): yq prints no document for it, as for an empty file among several, so two such inputs under `process` print `a` / `a` there, and this prints the empty document's blank line before each body (`\n` / `a` / `\n` / `a`).
+- `-i --front-matter=process` with a filter that selects nothing (`select(false)`, `del(.)`): yq empties the whole file, body included, and `succinctly yq` keeps the closing line and the body ([#8908](https://github.com/rust-works/succinctly/issues/8908); matching would destroy text the filter never saw). Without `-i`, over one input both print nothing, and a filter that fails prints nothing in both.
+- several inputs under `process`: yq reads only the first as front matter and writes its body after the first results printed, whichever input they are from; `succinctly yq` reads each input's front matter and writes each body after that input's own results, so an input that selects nothing has no body.
 - an opening line whose header the line join runs into the next line (`--- |9` / a tab line / `  x` / `foo` is `--- |9⇥` / `  x` / `foo`): yq refuses it, and this reads `""` and `"x foo"`, where before #8253 it was refused for the tab.
 
 ### YAML 1.1 legacy numeric forms
@@ -3056,6 +3056,7 @@ same expression already answered without the consumer around it.
   After a `.[]`, `..` or comma in the same pipe the path is counted over every node, as yq counts it (#9086), and two or more paths are refused.
   Each node still reads and writes its own path in an assignment's right side (`.x = [.a[] | setpath(["q"]; 1)]`), inside `with(...)` or `map(...)`, after `.a[0,1]`, and where a stage before `setpath` has an effect or reads a position or presentation (`key`, `line`, a comment).
   The same holds for a pipe that runs once per node of an outer one (`.a[] | [.b[] | setpath(.p; 1)]`), and for a whole filter in which a `setpath` path names a variable (`setpath([$k]; 1)`), though yq counts `[$k]` over every node too.
+  Inside `with`, a `setpath` is a write ([#9105](https://github.com/rust-works/succinctly/issues/9105)) unless a stage before it in the body can name more than one node: `with(.a; .l[] | setpath([]; 0))` writes nothing here, where yq refuses three paths, and writes `0` where only one node reaches it.
 - **Two-argument escape ordering** ([#1533](https://github.com/rust-works/succinctly/issues/1533),
   now fully closed). The escape-clearing above is deliberately *not* applied to
   `fanout_two_args`: emptying one slot's values skips the body, which is where the other slot
@@ -7563,6 +7564,7 @@ values applies its body once (yq: once per value, `with(.a; .[] as $v | .[0] = $
 stage: `with(.[]; . + 1)` over a million-element array, a no-op in yq too, takes 649 ms where it took
 299 ms; an update with an assignment is unchanged.
 A `del(...)` or `delpaths(...)` in the update is applied like an assignment (#6840): `with(.a; del(.x))` removes `x`, and an assignment piped after it still runs.
+So is a `setpath(...)`, which yq applies to the node it is given ([#9105](https://github.com/rust-works/succinctly/issues/9105)): `with(.a[0]; setpath(["q"]; 1))` adds `q`, under `-i` too, and a `setpath` next to other writes in the body of `|=` is applied with them (`.a |= (setpath(["q"]; 1), .y = 1)`).
 Since [#8462](https://github.com/rust-works/succinctly/issues/8462), a self-deleting `del` inside `with` or `|=` (`with(.x; del(.[1:]))`, `.x |= del(.[1:])`, `with(.b[]; del(.))`, `with(.x[1:]; del(.))`) also deletes the target slot from its enclosing container while preserving comments (`tests/yq_cli/i8462.rs`).
 Still different: a value-producing head that yq changes in place and hands on (`with(.a; sort_keys(.) | .z = 1)` writes `z` in yq) drops the assignment after it here.
 A write wrapped in `//` (`with(.a; del(.x) // 1)`, `with(.a; (.z = 1) // 2)`) is dropped here and applied in yq.
