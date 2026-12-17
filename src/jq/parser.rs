@@ -4164,6 +4164,22 @@ fn yq_finish_expr(mut expr: Expr) -> Expr {
     yq_split_whole_program(expr)
 }
 
+/// Whether `expr` answers for every input it is given: `.` and what is computed from it, but no
+/// path or `select`, which can reach nothing.
+fn yq_always_answers(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity | Expr::Not => true,
+        Expr::Paren(inner) => yq_always_answers(inner),
+        Expr::Pipe(stages) => stages.iter().all(yq_always_answers),
+        Expr::Arithmetic { left, .. }
+        | Expr::Compare { left, .. }
+        | Expr::And(left, _)
+        | Expr::Or(left, _) => yq_always_answers(left),
+        Expr::Builtin(Builtin::Length | Builtin::Type | Builtin::Tag | Builtin::ToString) => true,
+        _ => false,
+    }
+}
+
 /// yq: `del(.)` of a node that has a parent passes the node on (#9057, #9058), and yq gives a
 /// parent to more than what was navigated to: `.b | . + 1 | del(.)` answers `3`, where an owned
 /// value here carries no parent and the `del` dropped it, which with `-i` emptied the file. So
@@ -4214,12 +4230,14 @@ fn yq_pass_on_child_self_del(expr: &mut Expr, has_parent: bool) -> bool {
             }
             false
         }
+        // A left side that reaches nothing leaves the right side's value, which has no parent
+        // (`.count + 1` with no `count`), so the left one must be sure to answer.
         Expr::Arithmetic { left, right, .. }
         | Expr::Compare { left, right, .. }
         | Expr::And(left, right)
         | Expr::Or(left, right) => {
             walk(right, has_parent);
-            walk(left, has_parent)
+            walk(left, has_parent) && yq_always_answers(left)
         }
         // Either side can be the answer.
         Expr::Alternative(left, right) => {

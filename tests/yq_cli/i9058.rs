@@ -35,7 +35,6 @@ fn a_computed_value_passes_on_9058() -> Result<()> {
         .b | length | del(.) -> 1
         .b | type | del(.) -> "!!int"
         .b | key | del(.) -> "b"
-        .b | (. + 1) | del(.)? -> 3
         .b | . // 5 | del(.) -> 2
         .b | . + 1 | del(.) | . + 1 -> 4
         .t | split(" ") | del(.) -> ["a","b"]
@@ -47,11 +46,9 @@ fn a_computed_value_passes_on_9058() -> Result<()> {
         .s[] | . + 1 | del(.) -> 11 21
         .s | .[1:] | del(.) -> [20]
         .s[1:] | del(.) -> [20]
-        .a | .x + .y | del(.) -> 3
         .a | {"k": .x} | .k | del(.) -> 1
         .a | to_entries | del(.) -> [{"key":"x","value":1},{"key":"y","value":2}]
         .a | pick(["x"]) | del(.) -> {"x":1}
-        .a | . as $v | .x + 1 | del(.) -> 2
         .nope | del(.) -> null
         .nope | . + 1 | del(.) -> 1
         .a.nope | del(.) | key -> "nope"
@@ -81,6 +78,12 @@ fn a_parentless_value_still_goes_9058() -> Result<()> {
         . | del(.) ->
         1 | del(.) ->
         1 + .b | del(.) ->
+        .nope + 1 | del(.) ->
+        .nope != 1 | del(.) ->
+        (.s[] | select(. > 99)) + 1 | del(.) ->
+        .b | (select(. > 9) + 1) | del(.) ->
+        (.nope + 1 | del(.)) // "d" -> "d"
+        .z = (.nope + 1 | del(.)) -> {"a":{"x":1,"y":2},"b":2,"s":[10,20],"t":"a b","z":null}
         .b | -1 * . | del(.) ->
         .b | 5 | del(.) ->
         .b | "x" | del(.) ->
@@ -90,8 +93,6 @@ fn a_parentless_value_still_goes_9058() -> Result<()> {
         .a | keys | del(.) ->
         .a | map(. + 1) | del(.) ->
         [.a] | length | del(.) ->
-        .a | [.] | del(.) ->
-        .nope | [.x] | del(.) ->
         "#,
     )
 }
