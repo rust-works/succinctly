@@ -30465,6 +30465,21 @@ fn eval_binary_fanout<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     )
 }
 
+/// The two operands as an operator computes with them: a spelled scalar is what it resolved to
+/// (ADR-0028). Only yq mode builds one, so jq mode moves neither operand -- moving both through
+/// [`OwnedValue::into_canonical`] read +4% instructions on a pipe of `+` and `*`.
+#[inline(always)]
+fn computed_operands<S: EvalSemantics>(
+    left: OwnedValue,
+    right: OwnedValue,
+) -> (OwnedValue, OwnedValue) {
+    if S::TAG == EvalTag::Yq {
+        (left.into_canonical(), right.into_canonical())
+    } else {
+        (left, right)
+    }
+}
+
 /// Apply an arithmetic operator to two already-evaluated values.
 ///
 /// **The one definition of this dispatch.** Every site that supplies
@@ -30487,7 +30502,7 @@ pub(crate) fn arith_combine<S: EvalSemantics>(
     left: OwnedValue,
     right: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
-    let (left, right) = (left.into_canonical(), right.into_canonical());
+    let (left, right) = computed_operands::<S>(left, right);
     if S::TAG == EvalTag::Yq {
         if let Some(error) = yq_non_finite_operand_error(&left, &right) {
             return Err(error);
@@ -30935,7 +30950,7 @@ pub(crate) fn arith_add<S: EvalSemantics>(
     left: OwnedValue,
     right: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
-    let (left, right) = (left.into_canonical(), right.into_canonical());
+    let (left, right) = computed_operands::<S>(left, right);
     match (left, right) {
         // String concatenation
         (OwnedValue::String(mut a), OwnedValue::String(b)) => {
@@ -31097,7 +31112,7 @@ fn arith_sub<S: EvalSemantics>(
     left: OwnedValue,
     right: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
-    let (left, right) = (left.into_canonical(), right.into_canonical());
+    let (left, right) = computed_operands::<S>(left, right);
     match (left, right) {
         // null - x = x -- yq only (#1198, live-verified against yq v4.53.3
         // for every type: `null - 7`/`null - "a"`/`null - []`/`null - {}`
@@ -31317,7 +31332,7 @@ pub(super) fn arith_mul<S: EvalSemantics>(
     right: OwnedValue,
     flags: MergeFlags,
 ) -> Result<OwnedValue, EvalError> {
-    let (left, right) = (left.into_canonical(), right.into_canonical());
+    let (left, right) = computed_operands::<S>(left, right);
     match (left, right) {
         // Object recursive merge (yq's `*`/`*=` merge operator; also jq's
         // plain object multiply, which has always done the same thing).
@@ -31823,7 +31838,7 @@ fn arith_div<S: EvalSemantics>(
     left: OwnedValue,
     right: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
-    let (left, right) = (left.into_canonical(), right.into_canonical());
+    let (left, right) = computed_operands::<S>(left, right);
     // `number_repr()` (#1199) peeks the computable value through a
     // reference, leaving `left`/`right` themselves owned and un-collapsed
     // for the rest of the function -- both `divisor_is_zero` (reached from
@@ -31888,7 +31903,7 @@ fn arith_mod<S: EvalSemantics>(
     left: OwnedValue,
     right: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
-    let (left, right) = (left.into_canonical(), right.into_canonical());
+    let (left, right) = computed_operands::<S>(left, right);
     // Same `number_repr()` peek as `arith_div` (#1199): `left`/`right`
     // stay owned and un-collapsed for both `divisor_is_zero`/`mod_floats`
     // (reached from inside an otherwise-successful numeric arm) and the
