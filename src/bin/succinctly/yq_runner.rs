@@ -19682,13 +19682,18 @@ struct WriteThenParent<'e> {
 
 impl WriteThenParent<'_> {
     /// The navigation to the written nodes, or `None` to leave the filter as it is: a `select`
-    /// picked nothing, or a node at a key that no navigation spells.
+    /// picked nothing, a node is at a key that no navigation spells, or `setpath` would reach more
+    /// than one node, which yq refuses and the ordinary route does too (#9096).
     fn target<W: AsRef<[u64]> + Clone>(
         &self,
         cursor: YamlCursor<'_, W>,
         sink: &mut ErrorSink,
     ) -> Result<Option<Expr>> {
-        if !self.nav.iter().any(|stage| is_select_stage(stage)) {
+        let sets_path = self
+            .writes
+            .iter()
+            .any(|stage| matches!(strip_parens(stage), Expr::Builtin(Builtin::SetPath(..))));
+        if !sets_path && !self.nav.iter().any(|stage| is_select_stage(stage)) {
             return Ok(Some(pipe_of(&self.nav)));
         }
         let path = Expr::Builtin(Builtin::PathNoArg);
@@ -19704,6 +19709,7 @@ impl WriteThenParent<'_> {
         Ok(match targets.len() {
             0 => None,
             1 => targets.pop(),
+            _ if sets_path => None,
             _ => Some(Expr::Comma(targets)),
         })
     }

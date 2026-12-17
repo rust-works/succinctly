@@ -37,6 +37,14 @@ fn test_9110_parent_after_a_write_behind_select_shows_every_write() -> Result<()
         assert_eq!(code, 0, "{filter}");
         assert_eq!(out, want, "{filter}");
     }
+    // `setpath` reaches one node or is refused, as in yq (#9096).
+    let filter = ".a[] | setpath([\"q\"]; 1) | parent";
+    let (out, code) = run_yq_stdin(filter, SEQ, &[])?;
+    assert_eq!((out.as_str(), code), ("", 1), "{filter}");
+    let filter = ".a[] | select(.x == 2) | setpath([\"q\"]; 1) | parent";
+    let (out, code) = run_yq_stdin(filter, SEQ, &[])?;
+    assert_eq!(code, 0, "{filter}");
+    assert_eq!(out, "- x: 1 # one\n- x: 2\n  q: 1\n- x: 1\n", "{filter}");
     let doc = "\"p q\":\n  y: 1\n1:\n  y: 1\nz:\n  y: 2\n";
     let (out, code) = run_yq_stdin(".[] | select(.y == 1) | .y = 9 | parent", doc, &[])?;
     assert_eq!(code, 0);
