@@ -75,3 +75,10 @@ fn a_jq_only_name_before_the_number_is_still_the_error_9083() -> Result<()> {
         "strconv.ParseFloat: parsing \"1e999\": value out of range",
     )
 }
+
+/// An exponent after a mantissa yq takes none after is a lexer error too (#9084).
+#[test]
+fn an_exponent_yq_does_not_read_is_reported_ahead_too_9083() -> Result<()> {
+    refused_with("1 -1 | 12e5", "lexer: invalid input text \"e5\"")?;
+    refused_with(".a ] | 0.5e3", "lexer: invalid input text \"e3\"")
+}
