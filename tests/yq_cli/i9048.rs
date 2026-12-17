@@ -34,6 +34,20 @@ fn a_pipe_on_the_right_of_a_write_reports_the_earlier_stages_error() -> Result<(
     Ok(())
 }
 
+/// A union's branches are all asked before the next stage starts.
+#[test]
+fn a_pipe_that_starts_with_a_union_reports_the_earlier_stages_error() -> Result<()> {
+    for filter in [
+        "(.a, .c) | . * 2 | error(\"late\")",
+        ".b = ((.a, .c) | . * 2 | error(\"late\"))",
+        ".b = [(.a, .c) | . * 2 | error(\"late\")]",
+    ] {
+        let (_, stderr, code) = run_yq_stdin_with_stderr(filter, "a: 1\nc: {}\n", &[])?;
+        assert_eq!((stderr.trim_end(), code), (MULTIPLY, 1), "{filter}");
+    }
+    Ok(())
+}
+
 /// Under `eval-all` a stage runs over every document before the next one starts.
 #[test]
 fn eval_all_reports_the_earlier_stages_error_of_any_document() -> Result<()> {

@@ -40751,8 +40751,7 @@ fn eval_each_yq_pipe<S: EvalSemantics, V: DocumentValue>(
 /// The second run stops, and `raised` stands, at the first stage where it is not safe or not known
 /// to agree: one that may not end, writes, calls a user function or reads a function argument,
 /// uses a builtin [`yq_builtin_replays`] does not list, takes the nested pipes past
-/// [`YQ_REPLAYED_PIPES_MAX`], or reads where its input sits (`key`, `parent`, `path`). A pipe with
-/// a union is already run stage by stage.
+/// [`YQ_REPLAYED_PIPES_MAX`], or reads where its input sits (`key`, `parent`, `path`).
 #[cold]
 #[inline(never)]
 pub(super) fn yq_pipe_error<S: EvalSemantics, V: DocumentValue>(
@@ -40806,7 +40805,7 @@ fn yq_earlier_stage_error<S: EvalSemantics, V: DocumentValue>(
         })
         .count();
     let replayed = &earlier_stages[..replayable];
-    if replayed.is_empty() || yq_pipe_has_union(exprs) {
+    if replayed.is_empty() {
         return raised;
     }
     let mut list = Vec::new();
