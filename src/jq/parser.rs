@@ -1298,11 +1298,14 @@ fn yq_string_interpolation() -> bool {
 const YQ_FORTY_GROUP_WEIGHT: usize = 16;
 
 /// yq's refusal of a value followed by a negative number (`1 -16`, `.a -1`; #7998): its tree
-/// builder is left two nodes, its words for which are these. `position` is the `-`'s.
+/// builder is left two nodes, its words for which are these. `position` is the `-`'s. A number
+/// its lexer cannot read is refused for that first (`1 -1e999`, #9069).
 #[cold]
 #[inline(never)]
-fn yq_adjacent_negative_number(position: usize) -> ParseError {
-    ParseError::new("bad expression, please check expression syntax", position)
+fn yq_adjacent_negative_number(input: &str, position: usize) -> ParseError {
+    yq_number_token_out_of_range(input, position).unwrap_or_else(|| {
+        ParseError::new("bad expression, please check expression syntax", position)
+    })
 }
 
 /// The operator yq's tree builder is left one argument short of by a `-` that has no left operand
@@ -1887,15 +1890,11 @@ fn number_exponent_len(rest: &[u8]) -> usize {
 /// yq's lexer reads an integer token (`-?[0-9]+`) with `strconv.ParseInt(text, 10, 64)` and any
 /// other number token with `strconv.ParseFloat(text, 64)`, and an error from either refuses the
 /// program: an integer past `i64` and a float past `f64` (`1e999`, `1.8e308`) are refused, while a
-/// float that underflows (`1e-999`) is read. The token takes a `-` written right before the digits,
-/// so `1-1e999` is refused as `"-1e999"`, which `minus_before` says; `text` holds the `-` itself
-/// when the literal was parsed with it. A sign that brings an integer back into range
-/// (`1-9223372036854775808`) is not named: yq reads that token and then refuses the program for
-/// another reason. jq reads every one of these, so jq mode never calls this.
-fn yq_number_literal_out_of_range(text: &str, minus_before: bool) -> Option<String> {
+/// float that underflows (`1e-999`) is read. `text` is the token, with its `-` when one was written
+/// right before the digits. jq reads every one of these, so jq mode never calls this.
+fn yq_number_literal_out_of_range(text: &str) -> Option<String> {
     let unsigned = text.strip_prefix('-').unwrap_or(text);
-    let integer = !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit());
-    let reader = if integer {
+    let reader = if !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit()) {
         if parse_i64_exact(text).is_some() {
             return None;
         }
@@ -1905,18 +1904,35 @@ fn yq_number_literal_out_of_range(text: &str, minus_before: bool) -> Option<Stri
     } else {
         return None;
     };
-    let signed = format!("-{text}");
-    let token = if minus_before
-        && !text.starts_with('-')
-        && !(integer && parse_i64_exact(&signed).is_some())
-    {
-        signed.as_str()
-    } else {
-        text
-    };
     Some(format!(
-        "strconv.{reader}: parsing \"{token}\": value out of range"
+        "strconv.{reader}: parsing \"{text}\": value out of range"
     ))
+}
+
+/// [`yq_number_literal_out_of_range`] of the number token at `at`, as a parse error there.
+///
+/// yq lexes the whole program before it builds a tree, so a literal out of range is refused ahead
+/// of any parse error the parser meets first: `1 -1e999` and `to_json(1e999)` are refused for
+/// the literal, where `1 -1` and `to_json(1.5)` are a bad expression. The token is the one yq's
+/// lexer takes there, `-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`; with no digit at `at` it is `None`.
+fn yq_number_token_out_of_range(input: &str, at: usize) -> Option<ParseError> {
+    let bytes = input.as_bytes();
+    let mut end = at + usize::from(bytes.get(at) == Some(&b'-'));
+    let digits_start = end;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+    }
+    if end == digits_start {
+        return None;
+    }
+    if bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+    }
+    end += number_exponent_len(&bytes[end..]);
+    yq_number_literal_out_of_range(&input[at..end]).map(|message| ParseError::new(message, at))
 }
 
 /// `text` with the redundant leading zeros of its integer part dropped (`007.50` is `7.50`,
@@ -6456,8 +6472,7 @@ impl<'a> Parser<'a> {
         };
         // #9069: yq refuses an integer past `i64` and a float past `f64` as it lexes them.
         if self.mode == ParserMode::Yq {
-            let minus_before = start > 0 && self.input.as_bytes()[start - 1] == b'-';
-            if let Some(message) = yq_number_literal_out_of_range(num_str, minus_before) {
+            if let Some(message) = yq_number_literal_out_of_range(num_str) {
                 return Err(ParseError::new(message, start));
             }
         }
@@ -10190,11 +10205,15 @@ impl<'a> Parser<'a> {
                 self.next();
             }
             let digits = &self.input[digits_start..self.pos];
+            // #9069: a literal yq's lexer cannot read is refused for that first.
+            let input = self.input;
             let bad = || {
-                ParseError::new(
-                    "bad expression, please check expression syntax".to_string(),
-                    digits_start,
-                )
+                yq_number_token_out_of_range(input, digits_start).unwrap_or_else(|| {
+                    ParseError::new(
+                        "bad expression, please check expression syntax".to_string(),
+                        digits_start,
+                    )
+                })
             };
             if digits.is_empty() || self.peek() != Some(')') {
                 return Err(bad());
@@ -15188,7 +15207,7 @@ impl<'a> Parser<'a> {
         let link = match c {
             '+' => YqArithLink::Arith(ArithOp::Add),
             '-' if peek2.as_bytes().get(1).is_some_and(u8::is_ascii_digit) => {
-                return Err(yq_adjacent_negative_number(self.pos));
+                return Err(yq_adjacent_negative_number(self.input, self.pos));
             }
             '-' => YqArithLink::Arith(ArithOp::Sub),
             '%' => YqArithLink::Arith(ArithOp::Mod),

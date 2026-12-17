@@ -41,6 +41,11 @@ fn test_float_literal_past_f64_is_refused_9069() -> Result<()> {
         ("1-1e999", "-1e999"),
         ("[.a]-1e999", "-1e999"),
         ("1 - 1e999", "1e999"),
+        (".a -1e999", "-1e999"),
+        ("to_json(1e999)", "1e999"),
+        ("to_json(-1e999)", "-1e999"),
+        ("to_json(1.5e999)", "1.5e999"),
+        ("to_yaml(1e999)", "1e999"),
         ("1 as $x | $x -1e999", "-1e999"),
         (r#".a = {"b": -1e999}"#, "-1e999"),
     ] {
@@ -79,10 +84,16 @@ fn test_integer_literal_past_i64_is_refused_9069() -> Result<()> {
         let want = format!("strconv.ParseInt: parsing \"{token}\": value out of range");
         assert!(err.contains(&want), "{filter}: {err}");
     }
-    // yq reads `-9223372036854775808` as one token here and then refuses the program as a bad
-    // expression (two values side by side); succinctly refuses the unsigned literal instead.
-    let (out, _err, code) = run_yq_stdin_with_stderr("1-9223372036854775808", "", &["-n"])?;
-    assert_eq!((out.as_str(), code), ("", 1));
+    // yq lexes `-9223372036854775808` as one token, in range, and then refuses a value followed by
+    // a negative number as it refuses `1 -1` (#7998).
+    for filter in ["1-9223372036854775808", ".a -9223372036854775808"] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, "", &["-n"])?;
+        assert_eq!((out.as_str(), code), ("", 1), "{filter}: {err}");
+        assert!(
+            err.contains("bad expression, please check expression syntax"),
+            "{filter}: {err}"
+        );
+    }
     Ok(())
 }
 
