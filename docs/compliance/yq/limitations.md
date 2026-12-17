@@ -3447,7 +3447,11 @@ Since [#8454](https://github.com/rust-works/succinctly/issues/8454) and [#2643](
 
 `del(.)` of a node that has a parent answers that node ([#9057](https://github.com/rust-works/succinctly/issues/9057)): `.a | del(.)` prints `.a`, and `.a | del(.x, .)` prints it without `x`, as yq does.
 yq also removes the node from the document, which `succinctly yq` does not: after `.a | del(.)`, `parent` and `(.a | del(.)) as $v | .` still see `.a`, where yq's answers lack it.
-A value computed from a node still prints nothing where yq prints it (`.b + 1 | del(.)`, `tostring`, `length`, `. + {}`, `sort`, a missing key's `null`, and a node a write has rebuilt, as in `.a | del(.x) | del(.)`).
+A value computed from a node has that node's parent in yq, so `del(.)` passes it on too ([#9058](https://github.com/rust-works/succinctly/issues/9058)): `.b | . + 1 | del(.)` prints `3`, as do `tostring`, `length`, `sort`, comparisons, a missing key's `null` and a write's result (`.a | del(.x) | del(.)`), and `.a |= (.x | del(.))` sets `.a` to `.x`.
+The filter decides this before it runs, so it reads only paths, `,`, binary operators, assignments, `map` and the builtins yq is known to keep a parent through.
+A binary operator passes it on only where its left side cannot come up empty (`.` and what is computed from it), so `.a | .x + .y | del(.)` still prints nothing where yq prints `3`.
+A `del(.)` still yields nothing on a `[...]` (`.a | [.x] | del(.)` prints `[1]` in yq) and on a value taken from a variable and computed on (`.a.x as $v | $v + 1 | del(.)`).
+Where the removal itself would show, nothing changes: `.k = (.a.x | del(.))` sets `k` but leaves `a.x`, which yq removes, and so do `(.a.x | del(.)), .`, `.a.x | del(.) | parent` and `with(.a; .x | . + 1 | del(.))`.
 yq's `,` yields one result for two operands that both hand their input on, and a `del` does, so `.a | (del(.), .)` prints `.a` once in yq and twice in `succinctly yq`.
 
 A `null`/`true`/`false` literal identical to the input that sits in a `del()` the order rule
