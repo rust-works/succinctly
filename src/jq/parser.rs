@@ -1992,7 +1992,17 @@ fn yq_first_number_out_of_range(input: &str) -> Option<ParseError> {
                 }
                 at = end;
             }
-            b if b.is_ascii_alphabetic() || b == b'_' => at = run(at, is_name),
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let end = run(at, is_name);
+                // `env(..)` and `strenv(..)` are one token: the name runs to the `)`.
+                let names_a_variable =
+                    matches!(&input[at..end], "env" | "strenv") && bytes.get(end) == Some(&b'(');
+                at = if names_a_variable {
+                    run(end, |b| b != b')')
+                } else {
+                    end
+                };
+            }
             _ => match yq_number_token_end(bytes, at) {
                 Some(end) => {
                     if let Some(error) = yq_number_token_out_of_range(input, at) {
@@ -2012,7 +2022,10 @@ fn yq_first_number_out_of_range(input: &str) -> Option<ParseError> {
 #[cold]
 #[inline(never)]
 fn yq_lexer_error_first(input: &str, stopped: ParseError) -> ParseError {
-    let lexed = stopped.message.starts_with("lexer: ") || stopped.message.starts_with("strconv.");
+    // The refusal of a jq-only name is where yq's lexer stops too.
+    let lexed = stopped.message.starts_with("lexer: ")
+        || stopped.message.starts_with("strconv.")
+        || stopped.message.contains("is not part of yq's syntax");
     match yq_first_number_out_of_range(input) {
         Some(found) if !lexed || found.position < stopped.position => found,
         _ => stopped,

@@ -54,8 +54,24 @@ fn digits_that_are_not_a_number_leave_the_parse_error_9083() -> Result<()> {
         "1 -1 # 1e999",
         "1 -1 | $x1e999",
         "1 -1 | .99999999999999999999",
+        "1 -1 | env(1e999)",
+        "1 -1 | strenv(a 99999999999999999999)",
     ] {
         refused_with(filter, "bad expression, please check expression syntax")?;
     }
     Ok(())
+}
+
+/// A name yq's lexer does not have is where it stops, so a number after it is never reached.
+#[test]
+fn a_jq_only_name_before_the_number_is_still_the_error_9083() -> Result<()> {
+    refused_with("paths | 1e999", "is not part of yq's syntax")?;
+    refused_with(
+        "1e999 | paths",
+        "strconv.ParseFloat: parsing \"1e999\": value out of range",
+    )?;
+    refused_with(
+        ".a ] | .env(1e999)",
+        "strconv.ParseFloat: parsing \"1e999\": value out of range",
+    )
 }
