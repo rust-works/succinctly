@@ -19668,6 +19668,58 @@ fn clear_head_foot(node: &mut CommentTree, head: bool, foot: bool) {
     *node.meta_mut() = written;
 }
 
+/// `NAV | WRITE... | REST`, where `REST` reads `parent`, as the write over the whole document,
+/// `(NAV) |= (WRITE | ...)`, and the reads to run over what it leaves, `NAV | REST` (#9102). yq
+/// writes in place, so `parent` of any written node shows every write; here the node's ancestors are
+/// the ones from before the write.
+///
+/// `NAV` is fields, indexes and `.[]` only, which select the same positions after the write. A
+/// write that asks its node where it stands (`.x = key`) is left alone, as is `del(.)`.
+fn split_write_then_parent(expr: &Expr) -> Option<(Expr, Expr)> {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    let navigates = |stage: &Expr| {
+        matches!(strip_parens(stage), Expr::Iterate)
+            || static_nav_steps(stage).is_some_and(|steps| !steps.is_empty())
+    };
+    let writes = |stage: &Expr| {
+        let written = match strip_parens(stage) {
+            Expr::Assign { .. }
+            | Expr::Update { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. }
+            | Expr::Builtin(Builtin::SetPath(..) | Builtin::SortKeys(_)) => true,
+            Expr::Builtin(Builtin::Del(path)) => !matches!(strip_parens(path), Expr::Identity),
+            _ => false,
+        };
+        written && !reads_node_context(stage)
+    };
+    let nav = stages.iter().take_while(|stage| navigates(stage)).count();
+    let end = nav
+        + stages[nav..]
+            .iter()
+            .take_while(|stage| writes(stage))
+            .count();
+    let reads_parent = stages[end..].iter().any(|stage| {
+        jq::walk::contains_builtin(stage, |b| {
+            matches!(b, Builtin::Parent | Builtin::ParentN(_))
+        })
+    });
+    if nav == 0 || end == nav || !reads_parent {
+        return None;
+    }
+    let write = Expr::Update {
+        path: Box::new(pipe_of(&stages[..nav])),
+        filter: Box::new(pipe_of(&stages[nav..end])),
+    };
+    let tail: Vec<&Expr> = stages[..nav]
+        .iter()
+        .chain(&stages[end..])
+        .copied()
+        .collect();
+    Some((write, pipe_of(&tail)))
+}
+
 /// The top-level pipe stages of `expr`, looking through parenthesised pipes only.
 fn flatten_plain_pipe<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
     match expr {
@@ -23502,6 +23554,23 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         )? {
             return Ok(results);
         }
+    }
+    // #9102: `parent` after a write behind a navigation reads the document with every write in it.
+    if let Some((write, tail)) = (!cursor.index().has_aliases())
+        .then(|| split_write_then_parent(expr))
+        .flatten()
+    {
+        let flags = AliasEvalFlags {
+            need_comments,
+            strip_style,
+            sort_keys,
+        };
+        let reports_start = sink.report_count();
+        let docs = eval_write_on_state(&None, cursor, &write, sink)?;
+        if sink.report_count() != reports_start || sink.halted().is_some() {
+            return Ok(Vec::new());
+        }
+        return eval_tail_over_docs(docs, &tail, sink, flags, reports_start);
     }
     // Also for output with no comments on a document with aliases or default-mode `<<` keys: the
     // write runs on its own, so it goes through the aliases / default `explode` expansion and the
