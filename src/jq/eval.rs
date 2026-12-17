@@ -11414,6 +11414,10 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 ),
             }
         }
+        // The yq arm is a helper so that jq's `def` recursion pays no stack for it (ADR-0025).
+        Expr::Pipe(exprs) if S::TAG == EvalTag::Yq => {
+            eval_yq_ordered_pipe::<W, S>(exprs, value, optional)
+        }
         Expr::Pipe(exprs) => {
             let effect_before_last = S::PIPE_EFFECTS_RUN_DEPTH_FIRST
                 && exprs.len() > 1
@@ -16482,6 +16486,9 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         {
             eval_each_walked_pipe::<W, S>(exprs, value, optional, sink)
         }
+        Expr::Pipe(exprs) if S::TAG == EvalTag::Yq => {
+            eval_each_yq_ordered_pipe::<W, S>(exprs, value, optional, sink)
+        }
         Expr::Pipe(exprs) => eval_each_pipe::<W, S>(
             RestTail::whole(exprs),
             Some(pipe_needs_path_context(exprs)),
@@ -19953,6 +19960,69 @@ fn each_range<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Some(Flow::Escaped(control)) => Flow::Escaped(control),
         Some(Flow::Stopped { .. }) => Flow::Stopped { pending: None },
         Some(Flow::Exhausted) | None => from_flow,
+    }
+}
+
+/// `eval_single`'s yq-mode pipe, raising the error yq would (#9048, as
+/// [`super::eval_generic::yq_pipe_error`] does on the document route).
+#[inline(never)]
+fn eval_yq_ordered_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    exprs: &PipeStages,
+    value: StandardJson<'a, W>,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    let effect_before_last =
+        S::PIPE_EFFECTS_RUN_DEPTH_FIRST && exprs.len() > 1 && pipe_effect_before_last(exprs);
+    let result = eval_pipe::<W, S>(
+        PipeTail::whole(exprs),
+        Some(pipe_needs_path_context(exprs)),
+        Some(effect_before_last),
+        value.clone(),
+        optional,
+    );
+    let ordered = |e| {
+        super::eval_generic::yq_pipe_error::<S, StandardJson<'a, W>>(
+            exprs,
+            value.clone(),
+            optional,
+            None,
+            e,
+        )
+    };
+    match result {
+        QueryResult::Error(e) => QueryResult::Error(ordered(e)),
+        QueryResult::Partial(items, Control::Error(e)) => {
+            QueryResult::Partial(items, Control::Error(ordered(e)))
+        }
+        other => other,
+    }
+}
+
+/// [`eval_each`]'s yq-mode pipe, raising the error yq would (#9048).
+#[inline(never)]
+fn eval_each_yq_ordered_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    exprs: &PipeStages,
+    value: StandardJson<'a, W>,
+    optional: bool,
+    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
+) -> Flow {
+    let flow = eval_each_pipe::<W, S>(
+        RestTail::whole(exprs),
+        Some(pipe_needs_path_context(exprs)),
+        value.clone(),
+        optional,
+        sink,
+    );
+    match flow {
+        Flow::Escaped(Control::Error(e)) => {
+            Flow::Escaped(Control::Error(super::eval_generic::yq_pipe_error::<
+                S,
+                StandardJson<'a, W>,
+            >(
+                exprs, value, optional, None, e
+            )))
+        }
+        other => other,
     }
 }
 

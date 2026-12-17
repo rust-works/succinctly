@@ -40751,35 +40751,16 @@ fn eval_each_yq_pipe<S: EvalSemantics, V: DocumentValue>(
 /// The second run stops, and `raised` stands, at the first stage where it is not safe or not known
 /// to agree: one that may not end, writes, calls a user function or reads a function argument,
 /// uses a builtin [`yq_builtin_replays`] does not list, takes the nested pipes past
-/// [`YQ_REPLAYED_PIPES_MAX`], or reads where its input sits (`key`, `parent`, `path`). A pipe with
-/// a union is already run stage by stage.
+/// [`YQ_REPLAYED_PIPES_MAX`], or reads where its input sits (`key`, `parent`, `path`).
 #[cold]
 #[inline(never)]
-fn yq_pipe_error<S: EvalSemantics, V: DocumentValue>(
+pub(super) fn yq_pipe_error<S: EvalSemantics, V: DocumentValue>(
     exprs: &[Expr],
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
     raised: EvalError,
 ) -> EvalError {
-    let mut flat: Vec<Expr> = Vec::new();
-    yq_flatten_pipe_stages(exprs, &mut flat);
-    let Some((_, earlier_stages)) = flat.split_last() else {
-        return raised;
-    };
-    let mut pipes = 0;
-    let replayable = earlier_stages
-        .iter()
-        .take_while(|&stage| {
-            !yq_stage_runs_once(stage, &mut pipes)
-                && !yq_pipe_generates_unbounded(stage)
-                && !yq_reads_node_position(core::slice::from_ref(stage))
-        })
-        .count();
-    let replayed = &earlier_stages[..replayable];
-    if replayed.is_empty() || yq_pipe_has_union(exprs) {
-        return raised;
-    }
     let root_tag = YqContextTag {
         together: false,
         origin: None,
@@ -40792,15 +40773,45 @@ fn yq_pipe_error<S: EvalSemantics, V: DocumentValue>(
         None => &[],
     };
     let cur = YqContextCursor::new(root_tag, anchors, false);
-    let mut list = vec![YqContextItem::new(
+    let root = YqContextItem::new(
         match cursor {
             Some(c) => YqContextNode::Cursor(c),
             None => YqContextNode::Value(value),
         },
         root_tag,
-    )];
-    for stage in replayed.chunks(1) {
-        list = match collect_yq_context::<S, V>(stage, &list, optional, &cur) {
+    );
+    yq_earlier_stage_error::<S, V>(exprs, core::slice::from_ref(&root), optional, &cur, raised)
+}
+
+/// [`yq_pipe_error`] over the list the pipe started from: one entry for a document, every document
+/// under `--eval-all` (#9048).
+fn yq_earlier_stage_error<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    roots: &[YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+    raised: EvalError,
+) -> EvalError {
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(exprs, &mut flat);
+    let earlier_stages = flat.split_last().map_or(&[][..], |(_, earlier)| earlier);
+    let mut pipes = 0;
+    let replayable = earlier_stages
+        .iter()
+        .take_while(|&stage| {
+            !yq_stage_runs_once(stage, &mut pipes)
+                && !yq_pipe_generates_unbounded(stage)
+                && !yq_reads_node_position(core::slice::from_ref(stage))
+        })
+        .count();
+    let replayed = &earlier_stages[..replayable];
+    if replayed.is_empty() {
+        return raised;
+    }
+    let mut list = Vec::new();
+    for (at, stage) in replayed.chunks(1).enumerate() {
+        let inputs = if at == 0 { roots } else { &list };
+        list = match collect_yq_context::<S, V>(stage, inputs, optional, cur) {
             Ok(next) => next,
             Err(Control::Error(earlier)) => return earlier,
             Err(_) => return raised,
@@ -41005,6 +41016,17 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
             pending: Some(control),
         }
         | Flow::Escaped(control) => control,
+    };
+    // #9048: yq runs one stage over every document before the next stage starts.
+    let control = match control {
+        Control::Error(raised) => Control::Error(yq_earlier_stage_error::<S, C::Value>(
+            core::slice::from_ref(expr),
+            &inputs,
+            false,
+            &cur,
+            raised,
+        )),
+        other => other,
     };
     let mut owned = vec_with_capacity(items.len());
     for item in items {
