@@ -109602,6 +109602,50 @@ fn yq_reader_del_target_from_root(stages: &[Expr], split: usize) -> Option<Expr>
     }
 }
 
+/// A `del()` target that reads metadata of its input itself (`. | line`, a bare `tag`, `(key)`),
+/// rewritten to `.` for an input that has a parent (#9119). yq's reader answers a node that keeps
+/// its input's parent and key (`CreateReplacement`), so it is the input's slot in that parent: it
+/// deletes nothing from the value passed on and stops nothing, which the walk answers for `.` there
+/// (#9057). As a reader the walk declined it, and the batch took the resolver, which does not pad
+/// in order: `.a | del(.x[2], (. | line), .c)` left `x: [1]` where yq leaves `x: [1, null]`.
+/// Through parentheses, `?` and commas; `None` where no target has that shape.
+fn yq_input_reader_del_target(expr: &Expr) -> Option<Expr> {
+    let reads_input = |e: &Expr| match unwrap_paren(e) {
+        Expr::Pipe(stages) => {
+            let readers = stages
+                .iter()
+                .position(|stage| !matches!(unwrap_paren(stage), Expr::Identity))
+                .unwrap_or(stages.len());
+            readers < stages.len() && stages[readers..].iter().all(is_yq_slot_reader)
+        }
+        other => is_yq_slot_reader(other),
+    };
+    if reads_input(expr) {
+        return Some(Expr::Identity);
+    }
+    match expr {
+        Expr::Paren(inner) => yq_input_reader_del_target(inner).map(|r| Expr::Paren(Box::new(r))),
+        Expr::Optional(inner) => {
+            yq_input_reader_del_target(inner).map(|r| Expr::Optional(Box::new(r)))
+        }
+        Expr::Comma(branches) => {
+            let rewritten: Vec<Option<Expr>> =
+                branches.iter().map(yq_input_reader_del_target).collect();
+            if rewritten.iter().all(Option::is_none) {
+                return None;
+            }
+            Some(Expr::Comma(
+                branches
+                    .iter()
+                    .zip(rewritten)
+                    .map(|(original, new)| new.unwrap_or_else(|| original.clone()))
+                    .collect(),
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Whether a `del()` navigation step goes below the root (a key, an index, `.[]`, a slice), so the
 /// nodes it yields have a parent in yq. `.`, `..` and the like do not.
 fn del_target_steps_down(e: &Expr) -> bool {
@@ -137660,9 +137704,15 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // yq, which pads and vivifies in order with the other targets: `del(.[5], (.x | key))` on
     // `null` raises at `.x` of the array `.[5]` made. The walk declines the readers, so it takes the
     // target as #4476's rewrite reads it, whose soundness checks (#8020) still apply.
+    // #9119: for an input that has a parent, a reader of the input itself is `.` there.
     if S::TAG == EvalTag::Yq && any_subexpr(path_expr, &mut is_yq_slot_reader) {
-        if let Some(slot_target) =
-            yq_slot_keeping_del_target(path_expr).filter(yq_del_walk_admitted)
+        let of_input = input_stays
+            .then(|| yq_input_reader_del_target(path_expr))
+            .flatten();
+        let target = of_input.as_ref().unwrap_or(path_expr);
+        if let Some(slot_target) = yq_slot_keeping_del_target(target)
+            .or_else(|| of_input.clone())
+            .filter(yq_del_walk_admitted)
         {
             return yq_del_walk_on_owned::<W>(&slot_target, result, optional, input_stays);
         }
