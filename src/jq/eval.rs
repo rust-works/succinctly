@@ -58797,6 +58797,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 idx,
                 &mut last_rebased_idx,
                 &mut slice_handled,
+                first_write,
             )
         };
         match outcome {
@@ -58849,7 +58850,10 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                                 filter_expr,
                                 flushed,
                                 &step_ops,
-                                None,
+                                (S::TAG == EvalTag::Yq).then_some((
+                                    alias_identity::Rebind::Update(filter_expr),
+                                    first_write,
+                                )),
                             );
                             *prev = result.clone();
                             last_rebased_idx = idx + 1;
@@ -59262,6 +59266,7 @@ fn eval_update_default_step<S: EvalSemantics>(
     idx: usize,
     last_rebased_idx: &mut usize,
     slice_handled: &mut bool,
+    first_write: (bool, u32),
 ) -> Result<UpdateStep, EvalEscape> {
     if S::TAG == EvalTag::Yq
         && pre.is_some()
@@ -59278,7 +59283,7 @@ fn eval_update_default_step<S: EvalSemantics>(
                     filter_expr,
                     &paths[*last_rebased_idx..idx],
                     &[],
-                    None,
+                    Some((alias_identity::Rebind::Update(filter_expr), first_write)),
                 );
                 *prev = result.clone();
                 *last_rebased_idx = idx;
@@ -59362,13 +59367,15 @@ fn flush_alias_update_range(
     }
     mark_rebuilt_update_targets(targets, filter_expr, below, pre);
     body_removals.extend_from_slice(extra_removals);
+    if body_removals.is_empty() && !targets.is_empty() && update_replaces_nodes(filter_expr) {
+        alias_identity::detach_replaced(pre, post, targets);
+    }
+    // Every flushed range severs, the mid-loop ones (a slice target, a self-delete) and one with
+    // removals included: the targets flushed there leave the final range (#9014).
+    if let Some((rebind, first)) = rebind {
+        alias_identity::sever_rebound(targets, pre, rebind, first);
+    }
     if body_removals.is_empty() {
-        if !targets.is_empty() && update_replaces_nodes(filter_expr) {
-            alias_identity::detach_replaced(pre, post, targets);
-        }
-        if let Some((rebind, first)) = rebind {
-            alias_identity::sever_rebound(targets, pre, rebind, first);
-        }
         alias_identity::mirror_after_write(pre, post);
     } else {
         alias_identity::mirror_and_rebase_after_del(pre, post, &body_removals);

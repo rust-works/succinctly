@@ -635,6 +635,60 @@ fn rewritten_replaced_container_examples_9014() -> Result<()> {
 }
 
 /// N anchored mappings, and N aliases of them, one each (as in i6869).
+/// An alias rebound by a multi-target `|=` detaches even when an earlier range of targets is
+/// flushed mid-loop: by a slice target whose body writes, or by a target that deletes itself.
+/// The later `.b.z = 9` / `.a.z = 9` tells a detached `b` from one still linked to `a`.
+#[test]
+fn rebound_alias_detaches_across_mid_loop_flushes_9014() -> Result<()> {
+    check(
+        "a: &x {z: 1}\nb: *x\ny: &y {w: 1}\ns: [*y, 2]\n",
+        &[
+            (
+                r#"(.b, .s[0:1][]) |= (({"t": 0} | .t = 1) | {"z": 1}) | .b.z = 9"#,
+                r#"{"a":{"z":1},"b":{"z":9},"y":{"w":1},"s":[{"w":1},2]}"#,
+            ),
+            (
+                r#"(.b, .s[0:1][]) |= (({"t": 0} | .t = 1) | {"z": 1}) | .a.z = 9"#,
+                r#"{"a":{"z":9},"b":{"z":1},"y":{"w":1},"s":[{"w":1},2]}"#,
+            ),
+            (
+                "(.b, .s[0:1][]) |= (.t = 1) | .y.w = 9",
+                r#"{"a":{"z":1,"t":1},"b":{"z":1,"t":1},"y":{"w":9,"t":1},"s":[{"w":9,"t":1},2]}"#,
+            ),
+        ],
+    )?;
+    check(
+        "a: &x {z: 1}\nb: *x\ns: [*x, 2]\n",
+        &[
+            (
+                r#"(.b, .s[0:1][]) |= (({"t": 0} | .t = 1) | {"z": 1}) | .b.z = 9"#,
+                r#"{"a":{"z":1},"b":{"z":9},"s":[{"z":1},2]}"#,
+            ),
+            (
+                r#"(.b, .s[0:1][]) |= (({"t": 0} | .t = 1) | {"z": 1}) | .a.z = 9"#,
+                r#"{"a":{"z":9},"b":{"z":1},"s":[{"z":9},2]}"#,
+            ),
+        ],
+    )?;
+    check(
+        "a: &x {z: 1}\nb: *x\nc: [1, 2]\n",
+        &[
+            (
+                r#"(.b, .c[0]) |= (del(select(tag == "!!int")) | {"z": 1}) | .b.z = 9"#,
+                r#"{"a":{"z":1},"b":{"z":9},"c":[2]}"#,
+            ),
+            (
+                r#"(.b, .c[0]) |= (del(select(tag == "!!int")) | {"z": 1}) | .a.z = 9"#,
+                r#"{"a":{"z":9},"b":{"z":1},"c":[2]}"#,
+            ),
+            (
+                r#"(.c[0], .b) |= (del(select(tag == "!!int")) | {"z": 1}) | .b.z = 9"#,
+                r#"{"a":{"z":1},"b":{"z":9},"c":[2]}"#,
+            ),
+        ],
+    )
+}
+
 fn anchors(n: usize) -> String {
     let mut doc = String::from("l:\n");
     for i in 0..n {
