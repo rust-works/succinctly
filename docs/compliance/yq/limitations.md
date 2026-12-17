@@ -212,8 +212,9 @@ file failing `--validate`, and an erroring document that leaves stdout empty are
 only a run that succeeds is printed by the plain route. JSON-sourced input stays on the old route.
 Under `-i` the reroute covers a run over one file with a filter that only navigates, writes a literal or deletes by node metadata ([#8748](https://github.com/rust-works/succinctly/issues/8748)); over several files yq writes every result into the first one, and that run stays on the old route.
 The gate claims no worse than the owned-value route, not a byte-for-byte match: real `ea`
-doubles every result of `.[0]` over a stream of arrays and separates the results of `.[]`
-across files its own way, neither of which either route reproduces. The plain route also
+repeats the results of an index step (`.[0]`, `.a[0]`, `.["a"]`) over several documents, which neither route reproduces.
+A rerouted run writes `---` as yq's printer does, between the results of a later file too ([#9066](https://github.com/rust-works/succinctly/issues/9066)).
+The plain route also
 keeps a written-into empty `{}`/`[]` in flow style where yq switches to block
 (`{}` | `.a = 5` is `{a: 5}`, yq `a: 5`), so a rerouted `ea` inherits that.
 A test of where a document came from, in front of the same stages, takes that route too: `select(fi == 1) | .b`, `select(di == 0)`, `select(fi == 0 or fi == 1) | .a = 5` and `select(fi != 0) | del(.a)` keep each kept document's comments, anchors and style (`fi`, `di` and `filename` against a literal, with `and`, `or`; `tests/yq_cli/i4380_origin_select.rs`).
