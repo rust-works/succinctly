@@ -1891,7 +1891,9 @@ fn number_exponent_len(rest: &[u8]) -> usize {
 /// other number token with `strconv.ParseFloat(text, 64)`, and an error from either refuses the
 /// program: an integer past `i64` and a float past `f64` (`1e999`, `1.8e308`) are refused, while a
 /// float that underflows (`1e-999`) is read. `text` is the token, with its `-` when one was written
-/// right before the digits. jq reads every one of these, so jq mode never calls this.
+/// right before the digits. yq takes an exponent only after one non-zero digit, so `12e999` is a
+/// lexer error at its `e` there; this reads the wider jq shape and refuses it as a float (#9084).
+/// jq reads every one of these, so jq mode never calls this.
 fn yq_number_literal_out_of_range(text: &str) -> Option<String> {
     let unsigned = text.strip_prefix('-').unwrap_or(text);
     let reader = if !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit()) {
@@ -1911,10 +1913,12 @@ fn yq_number_literal_out_of_range(text: &str) -> Option<String> {
 
 /// [`yq_number_literal_out_of_range`] of the number token at `at`, as a parse error there.
 ///
-/// yq lexes the whole program before it builds a tree, so a literal out of range is refused ahead
-/// of any parse error the parser meets first: `1 -1e999` and `to_json(1e999)` are refused for
-/// the literal, where `1 -1` and `to_json(1.5)` are a bad expression. The token is the one yq's
-/// lexer takes there, `-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`; with no digit at `at` it is `None`.
+/// yq lexes the whole program before it builds a tree, so it refuses a literal out of range ahead of
+/// a parse error. This is read where the parser would otherwise refuse at the literal itself:
+/// `1 -1e999` and `to_json(1e999)` are refused for the literal, where `1 -1` and `to_json(1.5)` are
+/// a bad expression. An earlier parse error elsewhere in the program still comes first (#9083).
+/// The token is `-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`, `parse_number_literal`'s
+/// shape (#9084); with no digit at `at` it is `None`.
 fn yq_number_token_out_of_range(input: &str, at: usize) -> Option<ParseError> {
     let bytes = input.as_bytes();
     let mut end = at + usize::from(bytes.get(at) == Some(&b'-'));
@@ -10205,15 +10209,16 @@ impl<'a> Parser<'a> {
                 self.next();
             }
             let digits = &self.input[digits_start..self.pos];
-            // #9069: a literal yq's lexer cannot read is refused for that first.
-            let input = self.input;
+            // #9069: a literal yq's lexer cannot read is refused for that first, in range of a
+            // `usize` or not (`to_json(9223372036854775808)`).
+            if let Some(error) = yq_number_token_out_of_range(self.input, digits_start) {
+                return Err(error);
+            }
             let bad = || {
-                yq_number_token_out_of_range(input, digits_start).unwrap_or_else(|| {
-                    ParseError::new(
-                        "bad expression, please check expression syntax".to_string(),
-                        digits_start,
-                    )
-                })
+                ParseError::new(
+                    "bad expression, please check expression syntax".to_string(),
+                    digits_start,
+                )
             };
             if digits.is_empty() || self.peek() != Some(')') {
                 return Err(bad());

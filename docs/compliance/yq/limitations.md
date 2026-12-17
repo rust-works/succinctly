@@ -6711,6 +6711,8 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   On a mapping that lacks the key, `path` is the value as in yq (`.m[0x2] | path` is `["m",2]`), but `key` prints the value too (`2`), where yq prints the bracket as written (`0x2`).
   A decimal integer literal past `i64` (`.m[99999999999999999999]`, `9223372036854775808`) and a float literal past `f64` (`1e999`) are refused as yq refuses them, with `strconv.ParseInt` or `strconv.ParseFloat`'s `value out of range` behind the `parse error at position N:` prefix (#9069).
   `1e20`, `1.5e300` and a computed float in a bracket name the key of their own text in both.
+  An earlier parse error in the same filter is reported first here (`1 -1 | 1e999` is a bad expression), where yq lexes the whole filter first and refuses the literal ([#9083](https://github.com/rust-works/succinctly/issues/9083)).
+  An exponent after more than one mantissa digit is read here (`12e5`) or refused for its range (`12e999`), where yq's lexer refuses it at the `e` (`lexer: invalid input text "e5"`, [#9084](https://github.com/rust-works/succinctly/issues/9084)).
   An underscored integer (`1_000`) is a string here, the recorded input-spec divergence.
   A `~` bracket key names the key spelled `~` since #8107, as in yq, where it used to read as `null` and reach a `null:` or `"null":` key: `.m[~] = 5` over `"null": c` adds `~: 5`, and `del(.m[~])`, `key`, `path` and a key rename through it reach the `~:` or `"~":` key alone.
   On a mapping that lacks the key, `.m[~] | key` is the string `"~"` here (`!!str`, `"~"` under `-o json`), where yq answers the bracket's own null node (`!!null`, `null` under `-o json`); YAML output prints `~` in both.
