@@ -287,9 +287,10 @@ fn test_a_binding_whose_body_empties_answers_on_a_right_side_9089() -> Result<()
 
 #[test]
 fn test_a_loop_body_that_empties_stops_on_a_right_side_9089() -> Result<()> {
-    // yq has no `recurse`, `repeat`, `while` or `until` (`--jq-extensions`), so there is no row to
-    // capture: a body that re-emitted after its own `select` emptied would never stop, so the body
-    // reads as it did before #9089, on a right side as in an operand (#2918's test).
+    // yq has no `recurse`, `repeat`, `while`, `until` or `def` (`--jq-extensions`), so there is no
+    // row to capture: a body that re-emitted after its own `select` emptied would call itself again
+    // and never stop, so a right side holding one reads as it did before #9089, as an operand does
+    // (#2918's test).
     let doc = "n: 0\n";
     for (filter, want) in [
         (
@@ -299,6 +300,14 @@ fn test_a_loop_body_that_empties_stops_on_a_right_side_9089() -> Result<()> {
         (
             ".q = [.n | while(. < 2; (. + 1) as $m | select($m < 9) | $m)]",
             "{\"n\":0,\"q\":[0,1]}\n",
+        ),
+        (
+            r#".q = [recurse(recurse(empty) | (.n + 1) as $m | select($m < 3) | {"n": $m}) | .n]"#,
+            "{\"n\":0,\"q\":[0,1,2]}\n",
+        ),
+        (
+            r#".q = [def r: ., ((.n + 1) as $m | select($m < 3) | {"n": $m} | r); r | .n]"#,
+            "{\"n\":0,\"q\":[0,1,2]}\n",
         ),
         (
             r#"[recurse((.n + 1) as $m | select($m < 3) | {"n": $m}) | .n] + []"#,

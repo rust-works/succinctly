@@ -26748,27 +26748,12 @@ fn bounded<V: DocumentValue, F: FnMut(GenericItem<V>) -> Demand>(
 /// side. If they *filter* (a `select`), the window is "at least `n`
 /// validated" and the tail streams exactly as before.
 ///
-/// [`eval_each_pipe_generic`] and [`each_loop_body_reemit_off`] are its callers.
+/// [`eval_each_pipe_generic`] is its only caller.
 fn forward_budget<V: DocumentValue, F: FnMut(GenericItem<V>) -> Demand>(
     inner: Budget,
     f: F,
 ) -> WithBudget<F> {
     WithBudget { budget: inner, f }
-}
-
-/// Runs a loop's body (`run`) where the cursor evaluator's pipes do not re-emit on a write's right
-/// side (#9089, `yq_pipe_reemit_off`), and hands its outputs to `sink` outside that scope.
-fn each_loop_body_reemit_off<S: EvalSemantics, V: DocumentValue>(
-    sink: &mut dyn Sink<V>,
-    run: impl FnOnce(&mut dyn Sink<V>) -> Flow,
-) -> Flow {
-    let _off = super::eval::yq_pipe_reemit_off::enter::<S>();
-    let budget = sink.budget();
-    let mut consumer = forward_budget(budget, |item: GenericItem<V>| -> Demand {
-        let _on = super::eval::yq_pipe_reemit_off::suspend();
-        sink.push(item)
-    });
-    run(&mut consumer)
 }
 
 /// Every existing `&mut |item| ..` closure is a `Sink` with the default
@@ -27207,9 +27192,7 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         // (`Expr::Repeat`'s own arm in `eval_each`) -- one bridging to the
         // owned-domain `eval_each_owned` per round rather than reproducing
         // the whole pull loop against `V: DocumentValue` directly.
-        Expr::Repeat(f) => each_loop_body_reemit_off::<S, V>(sink, |sink| {
-            each_repeat_generic::<S, V>(expr, f, value, optional, cursor, sink)
-        }),
+        Expr::Repeat(f) => each_repeat_generic::<S, V>(expr, f, value, optional, cursor, sink),
 
         // #2180 WP1: the nested short-circuiting consumers, mirroring
         // `eval.rs`'s own new arm set. Route matters here and always has --
@@ -27300,12 +27283,12 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             bridge_to_full_evaluator_flow::<S, V>(expr, value, cursor, optional, sink)
             // patchcov: coverage tolerate-line reason="the CLI evaluates every program that uses input/inputs on the eager route (jq_runner's can_use_lazy_path excludes them), so this guard never fires today -- #2968's identical guards on the arms above are equally unfired; kept for the day the lazy path admits such a program (#1309)"
         }
-        Expr::Until { cond, update } => each_loop_body_reemit_off::<S, V>(sink, |sink| {
+        Expr::Until { cond, update } => {
             each_loop_generic::<S, V>(LoopKind::Until, cond, update, value, optional, cursor, sink)
-        }),
-        Expr::While { cond, update } => each_loop_body_reemit_off::<S, V>(sink, |sink| {
+        }
+        Expr::While { cond, update } => {
             each_loop_generic::<S, V>(LoopKind::While, cond, update, value, optional, cursor, sink)
-        }),
+        }
 
         // #2180 WP2a introduced this pair for `and`/`or` with a path-context
         // operand, gated exactly as `eval_single`'s own `Expr::And`/`Expr::Or`
@@ -27605,13 +27588,11 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             let f = Expr::Optional(Box::new(Expr::Iterate));
             each_recurse_generic::<S, V>(&f, None, value, cursor, sink)
         }
-        Expr::Builtin(Builtin::RecurseF(f)) => each_loop_body_reemit_off::<S, V>(sink, |sink| {
+        Expr::Builtin(Builtin::RecurseF(f)) => {
             each_recurse_generic::<S, V>(f, None, value, cursor, sink)
-        }),
+        }
         Expr::Builtin(Builtin::RecurseCond(f, cond)) => {
-            each_loop_body_reemit_off::<S, V>(sink, |sink| {
-                each_recurse_generic::<S, V>(f, Some(cond), value, cursor, sink)
-            })
+            each_recurse_generic::<S, V>(f, Some(cond), value, cursor, sink)
         }
 
         // #3567: `paths(f)` streams its paths from `eval.rs`'s `eval_each`

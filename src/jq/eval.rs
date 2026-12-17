@@ -13177,19 +13177,9 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Expr::FirstExpr(expr) => eval_first_expr::<W, S>(expr, value, optional),
         Expr::LastExpr(expr) => eval_last_expr::<W, S>(expr, value, optional),
         Expr::NthExpr { n, expr } => eval_nth_expr::<W, S>(n, expr, value, optional),
-        // #9089: a loop's body does not re-emit after an empty stage (`yq_pipe_reemit_off`).
-        Expr::Until { cond, update } => {
-            let _off = yq_pipe_reemit_off::enter::<S>();
-            eval_until::<W, S>(cond, update, value, optional)
-        }
-        Expr::While { cond, update } => {
-            let _off = yq_pipe_reemit_off::enter::<S>();
-            eval_while::<W, S>(cond, update, value, optional)
-        }
-        Expr::Repeat(expr) => {
-            let _off = yq_pipe_reemit_off::enter::<S>();
-            eval_repeat::<W, S>(expr, value, optional)
-        }
+        Expr::Until { cond, update } => eval_until::<W, S>(cond, update, value, optional),
+        Expr::While { cond, update } => eval_while::<W, S>(cond, update, value, optional),
+        Expr::Repeat(expr) => eval_repeat::<W, S>(expr, value, optional),
         Expr::Range { from, to, step } => {
             eval_range::<W, S>(from, to.as_deref(), step.as_deref(), value, optional)
         }
@@ -18125,21 +18115,9 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             };
             each_path::<W, S>(path_expr, &owned, optional, sink)
         }
-        // #9089: a loop's body does not re-emit after an empty stage, and its consumer does as
-        // before (`yq_pipe_reemit_off`).
-        Expr::Builtin(Builtin::RecurseF(f)) => {
-            let _off = yq_pipe_reemit_off::enter::<S>();
-            each_recurse::<W, S>(f, None, value, &mut |item| {
-                let _on = yq_pipe_reemit_off::suspend();
-                sink(item)
-            })
-        }
+        Expr::Builtin(Builtin::RecurseF(f)) => each_recurse::<W, S>(f, None, value, sink),
         Expr::Builtin(Builtin::RecurseCond(f, cond)) => {
-            let _off = yq_pipe_reemit_off::enter::<S>();
-            each_recurse::<W, S>(f, Some(cond), value, &mut |item| {
-                let _on = yq_pipe_reemit_off::suspend();
-                sink(item)
-            })
+            each_recurse::<W, S>(f, Some(cond), value, sink)
         }
         Expr::Builtin(Builtin::PathsFilter(f)) => {
             each_paths_filter::<W, S>(f, value, optional, sink)
@@ -18438,31 +18416,17 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // reaches its own requested count with no artificial ceiling,
         // matching jq exactly; a `repeat(f)` with no such wrapper is just
         // as genuinely unbounded here as it is in real jq.
-        Expr::Repeat(expr) => {
-            let _off = yq_pipe_reemit_off::enter::<S>();
-            each_repeat::<W, S>(expr, value, optional, &mut |item| {
-                let _on = yq_pipe_reemit_off::suspend();
-                sink(item)
-            })
-        }
+        Expr::Repeat(expr) => each_repeat::<W, S>(expr, value, optional, sink),
 
         // #5292: `until`/`while` hand each state to the consumer as it is decided.
         // The `_` fallback below evaluates them eagerly, which collects every state
         // and cannot stop: `first(0 | while(true; .+1))` ran the whole round cap
         // and held the states, where a stop at the first one is jq's answer.
         Expr::Until { cond, update } => {
-            let _off = yq_pipe_reemit_off::enter::<S>();
-            each_loop::<W, S>(false, cond, update, value, optional, &mut |item| {
-                let _on = yq_pipe_reemit_off::suspend();
-                sink(item)
-            })
+            each_loop::<W, S>(false, cond, update, value, optional, sink)
         }
         Expr::While { cond, update } => {
-            let _off = yq_pipe_reemit_off::enter::<S>();
-            each_loop::<W, S>(true, cond, update, value, optional, &mut |item| {
-                let _on = yq_pipe_reemit_off::suspend();
-                sink(item)
-            })
+            each_loop::<W, S>(true, cond, update, value, optional, sink)
         }
 
         // #2180 WP1: the *nested* short-circuiting consumers. `limit` had
@@ -21606,6 +21570,7 @@ fn eval_yq_ordered_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         drop(declined);
         if query_result_is_empty(&result) {
             if let Some(reemit) = yq_read_only_pipe_reemit::<W, S>(exprs, &value, optional) {
+                let _reemit = yq_empty_reemit::enter();
                 return eval_single::<W, S>(&reemit, value, optional);
             }
         }
@@ -21661,86 +21626,105 @@ fn eval_each_yq_ordered_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 }
 
 /// Whether the cursor evaluator's yq pipe `exprs` answers yq's empty-stage rule (#6943) itself
-/// (#9089): on a write's right side ([`yq_write_rhs`]), a [read-only context](yq_read_only_context)
-/// where a key that is absent yields nothing, a stage after it may have had an empty input. An
-/// arithmetic operand outside a write answers these from the operand table already
-/// (`(.yy // (.zz | 5)) + 1` is `6`). The document route's pipe entry answers
+/// (#9089): on the right side of `=` or a compound assignment ([`yq_rhs_reemit`]), a
+/// [read-only context](yq_read_only_context) where a key that is absent yields nothing, a stage
+/// after it may have had an empty input. An arithmetic operand outside a write answers these from
+/// the operand table already (`(.yy // (.zz | 5)) + 1` is `6`). The document route's pipe entry answers
 /// the rule everywhere; this evaluator's pipe answered it only as a whole write's right side
 /// ([`collect_rhs_outputs`]), so a pipe nested in `//`, a comma, an `as` body, a collection or an
 /// interpolation lost the stage (`.q = (.yy // (.zz | 5))` wrote `null` where yq writes `5`).
 /// Allocation-free, and the scope is read only for a pipe with a stage that may re-emit.
 ///
-/// Not inside [`yq_pipe_reemit_off`]'s scope, and not without `std`, where neither that scope nor a
-/// nested pipe's decline can be kept.
+/// Not without `std`, where neither that scope nor a nested pipe's decline can be kept.
 fn yq_read_only_pipe_may_reemit<S: EvalSemantics>(exprs: &[Expr]) -> bool {
     S::TAG == EvalTag::Yq
         && cfg!(feature = "std")
         && exprs.len() > 1
         && exprs.iter().any(yq_stage_can_reemit)
         && yq_read_only_context::active()
-        && yq_write_rhs::active()
-        && !yq_pipe_reemit_off::active()
+        && yq_rhs_reemit::active()
 }
 
-/// Where [`yq_read_only_pipe_may_reemit`] leaves a pipe to the reading it had before #9089.
+/// Where [`yq_read_only_pipe_may_reemit`] may answer (#9089): the right side of `=` and of the
+/// compound assignments, as [`collect_rhs_outputs`] evaluates it, scoped by [`enable_for`].
 ///
-/// - An update filter positioned at its target ([`position_update_filter`]): its `key` reads are
-///   literals there, which would re-emit after an empty stage where the read as written yields
-///   nothing (`with(.a; . = (.yy // (select(false) | key)))` leaves `a` alone in yq).
-/// - The body of `recurse(f)`, `recurse(f; cond)`, `repeat`, `while` and `until`, which yq does not
-///   have (`--jq-extensions`), on both routes: a body that re-emits after its own `select` empties
-///   never stops (`.q = [recurse((.n + 1) as $m | select($m < 3) | {"n": $m})]`). The consumer of
-///   the loop's outputs runs outside the scope ([`suspend`](yq_pipe_reemit_off::suspend)).
-pub(crate) mod yq_pipe_reemit_off {
-    use super::EvalSemantics;
+/// Not a right side that holds a loop (`recurse(f)`, `recurse(f; cond)`, `repeat`, `while`,
+/// `until`) or a user `def` or call, all `--jq-extensions` in yq: a body that re-emits after its own
+/// `select` empties calls itself again and never stops
+/// (`.q = [recurse((.n + 1) as $m | select($m < 3) | {"n": $m}) | .n]`). Such a right side keeps
+/// the reading it had before. Nor an update filter positioned at its target
+/// ([`position_update_filter`], [`disable`]): its `key` reads are literals there, which would
+/// re-emit after an empty stage where the read as written yields nothing
+/// (`with(.a; . = (.yy // (select(false) | key)))` leaves `a` alone in yq).
+///
+/// [`enable_for`]: yq_rhs_reemit::enable_for
+/// [`disable`]: yq_rhs_reemit::disable
+mod yq_rhs_reemit {
+    use super::{Builtin, EvalSemantics, Expr};
 
     #[cfg(feature = "std")]
     std::thread_local! {
-        static DEPTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        static ENABLED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
 
-    /// Restores the depth it found on drop.
+    /// Restores the scope it found on drop.
     #[must_use]
-    pub(crate) struct Guard {
+    pub(super) struct Guard {
         #[cfg(feature = "std")]
-        depth: usize,
+        was: bool,
     }
 
-    /// Enters the scope in yq mode; `None` in jq mode and without `std`.
-    pub(crate) fn enter<S: EvalSemantics>() -> Option<Guard> {
-        #[cfg(feature = "std")]
-        if S::TAG == super::EvalTag::Yq {
-            let depth = DEPTH.with(|d| d.replace(d.get() + 1));
-            return Some(Guard { depth });
-        }
-        None
-    }
-
-    /// Leaves the scope for a loop's consumer, until the guard drops.
-    pub(crate) fn suspend() -> Guard {
+    fn set(on: bool) -> Guard {
         Guard {
             #[cfg(feature = "std")]
-            depth: DEPTH.with(|d| d.replace(0)),
+            was: ENABLED.with(|enabled| enabled.replace(on)),
         }
+    }
+
+    /// Enables the scope for the right side `rhs` in yq mode, unless it may loop.
+    pub(super) fn enable_for<S: EvalSemantics>(rhs: &Expr) -> Guard {
+        set(S::TAG == super::EvalTag::Yq && !may_loop(rhs))
+    }
+
+    /// Disables the scope, for a positioned update filter.
+    pub(super) fn disable() -> Guard {
+        set(false)
     }
 
     impl Drop for Guard {
         fn drop(&mut self) {
             #[cfg(feature = "std")]
-            DEPTH.with(|d| d.set(self.depth));
+            ENABLED.with(|enabled| enabled.set(self.was));
         }
     }
 
-    /// Whether the scope is entered.
+    /// Whether the scope is enabled; never without `std`.
     pub(super) fn active() -> bool {
         #[cfg(feature = "std")]
         {
-            DEPTH.with(|d| d.get() > 0)
+            ENABLED.with(core::cell::Cell::get)
         }
         #[cfg(not(feature = "std"))]
         {
             false
         }
+    }
+
+    /// Whether `rhs` holds a loop or a user function, either of which can run a body again on what
+    /// it emitted.
+    fn may_loop(rhs: &Expr) -> bool {
+        super::super::walk::any_subexpr(rhs, &mut |sub| {
+            matches!(
+                sub,
+                Expr::FuncDef { .. }
+                    | Expr::FuncCall { .. }
+                    | Expr::DefCall { .. }
+                    | Expr::Repeat(_)
+                    | Expr::Until { .. }
+                    | Expr::While { .. }
+                    | Expr::Builtin(Builtin::RecurseF(_) | Builtin::RecurseCond(..))
+            )
+        })
     }
 }
 
@@ -21804,7 +21788,10 @@ fn eval_each_yq_read_only_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return flow;
     }
     match yq_read_only_pipe_reemit::<W, S>(exprs, &value, optional) {
-        Some(reemit) => eval_each::<W, S>(&reemit, value, optional, sink),
+        Some(reemit) => {
+            let _reemit = yq_empty_reemit::enter();
+            eval_each::<W, S>(&reemit, value, optional, sink)
+        }
         None => flow,
     }
 }
@@ -36316,15 +36303,8 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
         // Phase 8: Advanced Control Flow Builtins
         Builtin::Recurse => builtin_recurse::<W, S>(value, optional),
-        // #9089: a loop's body does not re-emit after an empty stage (`yq_pipe_reemit_off`).
-        Builtin::RecurseF(f) => {
-            let _off = yq_pipe_reemit_off::enter::<S>();
-            builtin_recurse_f::<W, S>(f, value, optional)
-        }
-        Builtin::RecurseCond(f, cond) => {
-            let _off = yq_pipe_reemit_off::enter::<S>();
-            builtin_recurse_cond::<W, S>(f, cond, value, optional)
-        }
+        Builtin::RecurseF(f) => builtin_recurse_f::<W, S>(f, value, optional),
+        Builtin::RecurseCond(f, cond) => builtin_recurse_cond::<W, S>(f, cond, value, optional),
         Builtin::Walk(f) => {
             let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
                 .then(|| int_mapping_keys::enter(Vec::new()));
@@ -61912,6 +61892,8 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let _iso = alias_identity::isolate_subexpr::<S>();
     let _scope = S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(yq_read_only_context::enter);
     let _write_rhs = yq_write_rhs::enter();
+    // #9089: a pipe nested in this right side answers yq's empty-stage rule itself.
+    let _nested_reemit = yq_rhs_reemit::enable_for::<S>(value_expr);
     let _suspend_log = (S::TAG == EvalTag::Yq).then(yq_self_delete_log::suspend);
     // #2481: `eval_owned_input` round-trips the working copy through a
     // throwaway document, so a node's own *position* (`line`/`column`/
@@ -68516,9 +68498,7 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     let positioned = position_update_filter::<S>(filter_expr, pos)?;
     // #9089: a positioned filter's `key` reads are literals here, which would re-emit after an
     // empty stage where the read as written yields nothing; its pipes keep main's reading.
-    let _positioned_scope = positioned
-        .as_ref()
-        .and_then(|_| yq_pipe_reemit_off::enter::<S>());
+    let _positioned_scope = positioned.as_ref().map(|_| yq_rhs_reemit::disable());
     let as_written = positioned.is_some().then_some(filter_expr);
     // #8059: the program's tail write inside the filter decides its empty-stage re-emit as written
     // too.
