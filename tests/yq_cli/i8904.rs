@@ -70,6 +70,9 @@ fn a_fold_that_would_read_back_in_another_order_is_still_expanded_8904() {
     .expect("yq runs");
     assert_eq!(
         (out.as_str(), code),
-        ("a: &a {b: 1}\nd: &d {e: 1}\ny:\n  e: 9\n  b: 5\n  k: 3\n", 0)
+        (
+            "a: &a {b: 1}\nd: &d {e: 1}\ny:\n  e: 9\n  b: 5\n  k: 3\n",
+            0
+        )
     );
 }
