@@ -7,8 +7,11 @@
 //! Part two: a negative index and a repeated index. yq evaluates the paths left to right into
 //! nodes (a past-the-end index grows the array as it is evaluated, a negative one counts from the
 //! length at that moment), then deletes them from the back, each by the key it holds then; a node
-//! already deleted keeps its old key, so naming it twice deletes what moved into its place. A
-//! batch with a slice is not pinned.
+//! already deleted keeps its old key, so naming it twice deletes what moved into its place.
+//!
+//! Part three: a slice in the batch. A slice is a copy that keeps the slot of the array it slices,
+//! so a slice of the root has no parent and stops yq's back-to-front loop, while what the paths
+//! before it padded stays padded (`del(.[5], .[0:2])` pads to six and deletes nothing).
 
 use anyhow::Result;
 
@@ -158,5 +161,233 @@ fn test_multi_key_del_negative_index_raises_on_the_entry_length_4749() -> Result
         &["-p=json", "-o=json", "-I=0"],
     )?;
     assert_ne!(code, 0);
+    Ok(())
+}
+
+#[test]
+fn test_a_slice_in_the_batch_stops_the_delete_and_keeps_the_padding_4749() -> Result<()> {
+    for (doc, filter, want) in [
+        (
+            "[10,20,30]",
+            "del(.[5], .[0:2])",
+            "[10,20,30,null,null,null]\n",
+        ),
+        (
+            "[10,20,30]",
+            "del(.[5], .[0:2], .[1])",
+            "[10,30,null,null,null]\n",
+        ),
+        ("[10,20,30]", "del(.[0:2], .[5])", "[10,20,30,null,null]\n"),
+        ("[10,20,30]", "del(.[1], .[0:2])", "[10,20,30]\n"),
+        ("[10,20,30]", "del(.[0:2], .[1])", "[10,30]\n"),
+        (
+            "[10,20,30]",
+            "del(.[-1], .[0:1], .[5])",
+            "[10,20,30,null,null]\n",
+        ),
+        (
+            "[10,20,30]",
+            "del(.[5], .[0:2], .[-1])",
+            "[10,20,30,null,null]\n",
+        ),
+        (
+            "[10,20,30]",
+            "del(.[5], .[0:2], .[7])",
+            "[10,20,30,null,null,null,null]\n",
+        ),
+        // A slice below the root keeps its array's slot, and deletes that array.
+        (
+            r#"{"a":1,"b":[10,20,30]}"#,
+            "del(.b[5], .b[1:])",
+            "{\"a\":1}\n",
+        ),
+        (
+            r#"{"a":1,"b":[10,20,30]}"#,
+            "del(.b[0:1], .a, .b[0])",
+            "{}\n",
+        ),
+        (
+            r#"{"x":[1],"c":9}"#,
+            "del(.x[3], .[0:1], .c)",
+            "{\"x\":[1,null,null,null]}\n",
+        ),
+        (
+            r#"{"m":null,"c":9}"#,
+            "del(.m[0], .[2:3], .c)",
+            "{\"m\":[null]}\n",
+        ),
+    ] {
+        assert_eq!(del(doc, filter)?, want, "{doc} | {filter}");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_a_slice_stop_keeps_the_padding_when_a_later_target_is_not_walked_in_place_4749(
+) -> Result<()> {
+    // A metadata reader (`line`, `tag`, `key`) is its input's slot as a `del()` target, and takes
+    // the route that resolves every target first, where the stop used to be given up whenever a
+    // path before it could pad: `.x[3]` was padded and then deleted.
+    let doc = r#"{"x":[1],"c":9}"#;
+    for (filter, want) in [
+        (
+            "del(.x[3], .[0:1], (.c | line))",
+            "{\"x\":[1,null,null,null]}\n",
+        ),
+        (
+            "del(.x[3], .[0:1], (.c | tag))",
+            "{\"x\":[1,null,null,null]}\n",
+        ),
+        (
+            "del(.x[3], .[0:1], (.c | key))",
+            "{\"x\":[1,null,null,null]}\n",
+        ),
+        (
+            "del(.x[3], .[0:1], .c | line)",
+            "{\"x\":[1,null,null,null]}\n",
+        ),
+        (
+            "del(.x[5], .x[3], .[0:1], (.c | line))",
+            "{\"x\":[1,null,null,null,null,null]}\n",
+        ),
+        (
+            "del(.x[3], .[0:1], (.c | line), .x[0])",
+            "{\"x\":[null,null,null]}\n",
+        ),
+        (
+            "del(.x[3], (.c | line), .[0:1])",
+            "{\"x\":[1,null,null,null],\"c\":9}\n",
+        ),
+        (
+            "del(.x[3], .[0:1], (.c | line), .[1:2])",
+            "{\"x\":[1,null,null,null],\"c\":9}\n",
+        ),
+        (
+            "del(.x[.c], .[0:1], (.c | line))",
+            "{\"x\":[1,null,null,null,null,null,null,null,null,null]}\n",
+        ),
+        (
+            "del(.x[3][0], .[0:1], (.c | line))",
+            "{\"x\":[1,null,null,[null]]}\n",
+        ),
+        (
+            "del(.x[3].k, .[0:1], (.c | line))",
+            "{\"x\":[1,null,null,null]}\n",
+        ),
+        (
+            "del(.x | .[3], .[0:1], (.c | line))",
+            "{\"x\":[1,null,null,null]}\n",
+        ),
+        (
+            "del(.x[3]?, .[0:1], (.c | line))",
+            "{\"x\":[1,null,null,null]}\n",
+        ),
+        (
+            "del((.x[3], .[0:1]), (.c | line))",
+            "{\"x\":[1,null,null,null]}\n",
+        ),
+        (
+            "del(.x[3], .[(1+1):3], (.c | line))",
+            "{\"x\":[1,null,null,null]}\n",
+        ),
+        (
+            "del(1, .x[3], .[0:1], (.c | line))",
+            "{\"x\":[1,null,null,null]}\n",
+        ),
+        ("del(.zz[3], .[0:1], (.c | line))", "{\"x\":[1]}\n"),
+        (
+            "del(.x[] | select(. == 1), .[0:1], (.c | line))",
+            "{\"x\":[1]}\n",
+        ),
+        (
+            "del(.. | select(. == 1), .[0:1], (.c | line))",
+            "{\"x\":[1]}\n",
+        ),
+    ] {
+        assert_eq!(del(doc, filter)?, want, "{filter}");
+    }
+    for (doc, filter, want) in [
+        (
+            r#"{"x":[[1]],"c":9}"#,
+            "del(.x[][3], .[0:1], (.c | line))",
+            "{\"x\":[[1,null,null,null]]}\n",
+        ),
+        (
+            r#"{"m":null,"c":9}"#,
+            "del(.m[0], .[2:3], (.c | line))",
+            "{\"m\":[null]}\n",
+        ),
+        (
+            r#"{"m":null,"c":9}"#,
+            "del(.m[], .[2:3], (.c | line))",
+            "{\"m\":[]}\n",
+        ),
+        (
+            r#"{"x":1,"c":9}"#,
+            "del(.x.y, .[0:1], (.c | line))",
+            "{\"x\":1}\n",
+        ),
+        (
+            r#"{"x":"s","c":9}"#,
+            "del(.x[0], .[0:1], (.c | line))",
+            "{\"x\":\"s\"}\n",
+        ),
+        (
+            "[10,20,30]",
+            "del(.[5], .[0:2], (.[0] | line))",
+            "[20,30,null,null,null]\n",
+        ),
+        (
+            "[10,20,30]",
+            "del(.[5], .[0:2], .[1] | tag)",
+            "[10,30,null,null,null]\n",
+        ),
+        (
+            "[10,20,30]",
+            "del(.[5], .[0:2], (.[-1] | line))",
+            "[10,20,30,null,null]\n",
+        ),
+        (
+            "[10,20,30]",
+            "del(.[-1], .[5], .[0:1], (.[0] | line))",
+            "[20,30,null,null,null]\n",
+        ),
+        ("[]", "del(.[2], .[0:1], (.[0] | line))", "[null,null]\n"),
+    ] {
+        assert_eq!(del(doc, filter)?, want, "{doc} | {filter}");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_a_path_before_a_slice_stop_that_raises_still_raises_4749() -> Result<()> {
+    // yq raises `index [-3] out of range, array size is 1` while it resolves the paths.
+    let (_, code) = run_yq_stdin(
+        "del(.x[-3], .[0:1], (.c | line))",
+        r#"{"x":[1],"c":9}"#,
+        &["-p=json", "-o=json", "-I=0"],
+    )?;
+    assert_ne!(code, 0);
+    // A path that meets what an earlier one vivified raises in yq (`cannot index array with 'a'`),
+    // before or after the stop.
+    for (doc, filter) in [
+        ("null", "del(.[3], .a, .[0:1], (.c | line))"),
+        ("null", "del(.[3], .[-1], .[0:1], (.c | line))"),
+        ("null", "del(.[3], .[1], .[0:1], (.c | line))"),
+        (
+            r#"{"m":null,"c":9}"#,
+            "del(.m[2], .m.k, .[0:1], (.c | line))",
+        ),
+    ] {
+        let (_, code) = run_yq_stdin(filter, doc, &["-p=json", "-o=json", "-I=0"])?;
+        assert_ne!(code, 0, "{doc} | {filter}");
+    }
+    assert_eq!(
+        del(
+            r#"{"m":null,"c":9}"#,
+            "del(.m[2], .m[0], .[0:1], (.c | line))"
+        )?,
+        "{\"m\":[null,null,null]}\n"
+    );
     Ok(())
 }
