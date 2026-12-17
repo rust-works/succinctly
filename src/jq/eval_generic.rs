@@ -58017,9 +58017,13 @@ fn live_yq_bind_slot(steps: Vec<YqBindStep>) -> Option<YqBindSlot> {
     if steps.is_empty() && !yq_update_self_delete_is_armed() {
         None
     } else {
+        let link = crate::jq::eval::alias_identity::bound_link(&steps);
         Some(YqBindSlot::Live(
             steps,
-            crate::jq::eval::alias_identity::write_count(),
+            super::expr::BindStamp {
+                writes: crate::jq::eval::alias_identity::write_count(),
+                link,
+            },
         ))
     }
 }

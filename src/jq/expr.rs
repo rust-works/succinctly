@@ -81,13 +81,46 @@ pub(crate) enum YqBindStep {
     Index(usize),
 }
 
+/// What a yq `as` binding recorded of its node, for a later write of the variable (#9039, #9051).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BindStamp {
+    /// The number of writes the filter had made (`alias_identity::write_count`): while it is
+    /// unchanged, nothing can have moved the slot (#9039).
+    pub(crate) writes: u32,
+    /// The node's alias link, which stays the variable's whatever is written after (#9051).
+    pub(crate) link: BoundLink,
+}
+
+impl BindStamp {
+    /// This stamp in a navigated scope, whose table names positions from the scope: the link,
+    /// spelled from the outer table, is no longer known there.
+    pub(crate) fn in_scope(&self) -> Self {
+        Self {
+            writes: self.writes,
+            link: BoundLink::Unknown,
+        }
+    }
+}
+
+/// A bound node's alias link as the alias table saw it at the binding (#9051).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BoundLink {
+    /// Not known: no table or no anchor in it, a node the table names no alias (its positions
+    /// may be stale, so a miss proves nothing), an alias of an anchor outside the scope, an
+    /// outer scope's table, or a slot the del walk rebuilt.
+    Unknown,
+    /// An alias of the anchor first read at this position (`alias_identity::position_key` of
+    /// its pristine definition, which no rebase moves).
+    Alias(Vec<u8>),
+}
+
 /// A bound variable's slot in the document for yq `del($v)` (#8454).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum YqBindSlot {
     /// Bound to a live node at this concrete path from the current root (empty = document root,
-    /// which has no parent in yq and acts as parentless in `del`), with the number of writes the
-    /// filter had made when it was bound (`alias_identity::write_count`, #9039).
-    Live(Vec<YqBindStep>, u32),
+    /// which has no parent in yq and acts as parentless in `del`), with what the binding knew of
+    /// the node when it was made.
+    Live(Vec<YqBindStep>, BindStamp),
     /// Bound to a live node outside the current subtree (e.g. `.a.b as $v | .c | del($v)`):
     /// has a parent in yq, so it deletes nothing in this subtree and does not stop earlier
     /// deletions in a comma.
