@@ -19682,8 +19682,9 @@ struct WriteThenParent<'e> {
 
 impl WriteThenParent<'_> {
     /// The navigation to the written nodes, or `None` to leave the filter as it is: a `select`
-    /// picked nothing, a node is at a key that no navigation spells, or `setpath` would reach more
-    /// than one node, which yq refuses and the ordinary route does too (#9096).
+    /// picked nothing, a node is at a key that no navigation spells or at the same path as
+    /// another, or `setpath` would reach more than one node, which yq refuses and the ordinary
+    /// route does too (#9096).
     fn target<W: AsRef<[u64]> + Clone>(
         &self,
         cursor: YamlCursor<'_, W>,
@@ -19699,9 +19700,18 @@ impl WriteThenParent<'_> {
         let path = Expr::Builtin(Builtin::PathNoArg);
         let listed: Vec<&Expr> = self.nav.iter().copied().chain([&path]).collect();
         let paths = eval_write_on_state(&None, cursor, &pipe_of(&listed), sink)?;
+        let docs = eval_write_on_state(&None, cursor, &Expr::Identity, sink)?;
+        let Some((doc, _)) = docs.first() else {
+            return Ok(None);
+        };
+        let mut seen = std::collections::BTreeSet::new();
         let Some(mut targets) = paths
             .iter()
-            .map(|(path, _)| path_as_navigation(path))
+            .map(|(path, _)| {
+                (path_spells_a_node(doc, path) && seen.insert(format!("{path:?}")))
+                    .then(|| path_as_navigation(path))
+                    .flatten()
+            })
             .collect::<Option<Vec<_>>>()
         else {
             return Ok(None);
@@ -19726,6 +19736,29 @@ impl WriteThenParent<'_> {
         };
         (write, tail)
     }
+}
+
+/// Whether `path`, a `path` result, names the same node of `doc` when spelled as a navigation: a
+/// string is a mapping's key and an integer a sequence's index. yq reports the key `0x1F` as the
+/// integer 31, which `.[31]` does not find there, and would write as a new key.
+fn path_spells_a_node(doc: &OwnedValue, path: &OwnedValue) -> bool {
+    let Some(components) = path.as_array() else {
+        return false;
+    };
+    let mut at = doc;
+    for component in components {
+        let next = if let Some(fields) = at.as_object() {
+            component.as_str().and_then(|key| fields.get(key))
+        } else {
+            at.as_array()
+                .and_then(|items| items.get(usize::try_from(component.as_i64()?).ok()?))
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        at = next;
+    }
+    true
 }
 
 /// The navigation that `path`, a `path` result, spells: `.a[0]` for `["a", 0]`.

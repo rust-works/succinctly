@@ -45,12 +45,21 @@ fn test_9110_parent_after_a_write_behind_select_shows_every_write() -> Result<()
     let (out, code) = run_yq_stdin(filter, SEQ, &[])?;
     assert_eq!(code, 0, "{filter}");
     assert_eq!(out, "- x: 1 # one\n- x: 2\n  q: 1\n- x: 1\n", "{filter}");
-    let doc = "\"p q\":\n  y: 1\n1:\n  y: 1\nz:\n  y: 2\n";
+    let doc = "\"p q\":\n  y: 1\nq:\n  y: 1\nz:\n  y: 2\n";
     let (out, code) = run_yq_stdin(".[] | select(.y == 1) | .y = 9 | parent", doc, &[])?;
     assert_eq!(code, 0);
     assert_eq!(
         out,
-        "\"p q\":\n  y: 9\n1:\n  y: 9\nz:\n  y: 2\n\"p q\":\n  y: 9\n1:\n  y: 9\nz:\n  y: 2\n"
+        "\"p q\":\n  y: 9\nq:\n  y: 9\nz:\n  y: 2\n\"p q\":\n  y: 9\nq:\n  y: 9\nz:\n  y: 2\n"
     );
+    // `path` reports the key `0x1F` as 31: a navigation by that index must not add a key `31`.
+    for doc in ["0x1F:\n  y: 1\n", "01:\n  y: 1\n"] {
+        let (out, code) = run_yq_stdin(".[] | select(.y == 1) | .y = 9 | parent", doc, &[])?;
+        assert_eq!(code, 0, "{doc:?}");
+        assert!(
+            !out.contains("31:") && !out.contains("\n1:"),
+            "{doc:?}: {out:?}"
+        );
+    }
     Ok(())
 }
