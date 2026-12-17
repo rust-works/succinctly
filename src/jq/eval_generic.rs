@@ -40969,8 +40969,10 @@ fn yq_earlier_stage_error<S: EvalSemantics, V: DocumentValue>(
     if replayed.is_empty() {
         return raised;
     }
-    // The second run leaves the integer-key and alias scopes as the pipe left them.
+    // The second run leaves the integer-key and alias scopes as the pipe left them, and records no
+    // removal a replayed `del` makes: the first run's batch is already in the log.
     let _isolated = crate::jq::eval::alias_identity::isolate_subexpr::<S>();
+    let _suspend_log = crate::jq::eval::yq_self_delete_log::suspend();
     let mut list = Vec::new();
     for (at, stage) in replayed.chunks(1).enumerate() {
         let inputs = if at == 0 { roots } else { &list };
