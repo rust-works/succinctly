@@ -57464,7 +57464,7 @@ fn test_postfix_on_string_or_number_literal_is_jq_mode_only_2741() -> Result<()>
         (r#""abc"[0:1]"#, "unexpected character '['"),
         ("1[0]", "unexpected character '['"),
         (r#""abc".x"#, "unexpected character '.'"),
-        (r#""AAAA"|@base64d[0]"#, "unexpected character '['"),
+        (r#""AAAA"|@base64d[0]"#, "after @base64d"),
     ] {
         let (_stdout, stderr, code) = run_yq_stdin_with_stderr(filter, "null\n", &[])?;
         assert_eq!(

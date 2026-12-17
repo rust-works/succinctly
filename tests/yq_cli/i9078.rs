@@ -29,6 +29,16 @@ fn empty_parentheses_on_a_zero_argument_operator_9078() -> Result<()> {
         "[{\"key\":\"b\",\"value\":{\"c\":\"x\"}}]\n",
     )?;
     answers(".a | sort()", &[], "{\"b\":{\"c\":\"x\"}}\n")?;
+    answers(".a | min() | type", &[], "\"!!map\"\n")?;
+    answers(".a | length()()", &[], "1\n")?;
+    answers(".a | parent().a | length", &[], "1\n")?;
+    answers(".a | path()", &[], "[\"a\"]\n")?;
+    answers(".a | path ()", &[], "[\"a\"]\n")?;
+    answers(".a | length( # c\n)", &[], "1\n")?;
+    answers("[true, false] | any()", &[], "true\n")?;
+    answers("[true, false] | all()", &[], "false\n")?;
+    answers("[[1], [2]] | flatten()", &[], "[1,2]\n")?;
+    answers(".a.b.c | @json() | type", &[], "\"!!str\"\n")?;
     answers(".a | to_json() | length", &[], "30\n")?;
     answers(".a | to_json( ) | length", &[], "30\n")?;
     let (stdout, code) = run_yq_stdin(".a | to_xml()", DOC, &[])?;
@@ -58,6 +68,13 @@ fn a_bare_operator_that_nothing_traverses_9078() -> Result<()> {
         ".a | @json.b",
         ".a | env.b",
         "length.b = 1",
+        ".a | length()[0]",
+        ".a | tag()[]",
+        ".a | parent()[0]",
+        ".a | to_xml()[\"b\"]",
+        ".a | to_json().b",
+        ".a | min().b",
+        ".a | max() .b",
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
         assert!(stdout.is_empty() && code != 0, "{filter}: {stderr}");
@@ -76,4 +93,20 @@ fn a_traversal_yq_reads_is_still_read_9078() -> Result<()> {
     answers(".a | {\"length\": .b} | .length.c", &[], "\"x\"\n")?;
     // With jq's syntax enabled, the jq reading stands.
     answers(".a | keys | length | tostring.b?", &["--jq-extensions"], "")
+}
+
+/// A field or variable name that ends in an operator's name is not that operator.
+#[test]
+fn a_name_ending_in_an_operator_is_still_a_name_9078() -> Result<()> {
+    let doc = "a?length: {b: 1}\na+keys: {b: 2}\nmy-key: {b: 3}\n";
+    for (filter, expected) in [
+        (".a?length.b", "1\n"),
+        (".a+keys.b", "2\n"),
+        (".my-key.b", "3\n"),
+        (".[\"my-key\"] as $my-key | $my-key.b", "3\n"),
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!((stdout.as_str(), code), (expected, 0), "{filter}");
+    }
+    Ok(())
 }
