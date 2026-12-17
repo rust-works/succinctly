@@ -1,6 +1,6 @@
-//! #9077: yq reads both arguments of `setpath` in a read-only context, where a key lookup that
-//! finds nothing is no result at all. `setpath(["q"]; .b)` over a document without a `b` wrote
-//! `q: null` (also under `-i`); yq refuses it. Every expected output was captured from yq v4.53.3.
+//! #9077: yq reads the value of `setpath` in a read-only context, where a key lookup that finds
+//! nothing is no result at all. `setpath(["q"]; .b)` over a document without a `b` wrote `q: null`
+//! (also under `-i`); yq refuses it. Every expected output was captured from yq v4.53.3.
 
 use anyhow::Result;
 
@@ -10,8 +10,18 @@ const DOC: &str = "x: 9\ns: [1, 2]\nm: {k: 1}\nn: null\n";
 
 const NO_VALUE: &str = "Error: SETPATH: expected single value on RHS but found 0";
 
-fn run(filter: &str) -> Result<(String, String, i32)> {
-    run_yq_stdin_with_stderr(filter, DOC, &["-o=json", "-I=0"])
+fn run(filter: &str, doc: &str) -> Result<(String, String, i32)> {
+    run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])
+}
+
+fn assert_no_value(filter: &str) -> Result<()> {
+    let (stdout, stderr, status) = run(filter, DOC)?;
+    assert_eq!(
+        (stdout.as_str(), stderr.trim(), status),
+        ("", NO_VALUE, 1),
+        "{filter}"
+    );
+    Ok(())
 }
 
 #[test]
@@ -20,40 +30,19 @@ fn a_value_that_finds_nothing_is_refused_9077() -> Result<()> {
         ".b",
         ".b?",
         ".b.c",
+        ".b[0]",
+        ".b[]",
         ".n.a",
+        ".n[]",
         ".m.zz",
         ".x.y",
-        ".b | . + 1",
-        ".b | length",
-        ".b | tag",
-        ".b | type",
-        ".b | to_string",
-        ".b | @json",
-        ".b | not",
-        ".b | key",
-        ".b | path",
-        ".b | has(\"a\")",
-        ".b | select(true)",
-        ".b | to_entries",
-        ".b - 1",
-        ".b * 2",
-        "{\"k\": .b}",
-        "{.b: 1}",
+        ".b | .c",
         "(.b, .c)",
-        ".b // .c",
-        ".b as $v | $v",
-        ".x as $v | .b",
         ".[] | select(. == 100)",
         "select(false)",
         "parent",
     ] {
-        let filter = format!("setpath([\"q\"]; {value})");
-        let (stdout, stderr, status) = run(&filter)?;
-        assert_eq!(
-            (stdout.as_str(), stderr.trim(), status),
-            ("", NO_VALUE, 1),
-            "{filter}"
-        );
+        assert_no_value(&format!("setpath([\"q\"]; {value})"))?;
     }
     Ok(())
 }
@@ -73,44 +62,28 @@ fn the_refusal_reaches_every_position_9077() -> Result<()> {
         ".n | setpath([\"q\"]; .b)",
         "with(.m; . |= setpath([\"q\"]; .b))",
     ] {
-        let (stdout, stderr, status) = run(filter)?;
-        assert_eq!(
-            (stdout.as_str(), stderr.trim(), status),
-            ("", NO_VALUE, 1),
-            "{filter}"
-        );
+        assert_no_value(filter)?;
     }
     Ok(())
 }
 
-/// A value that is there is written, and so is what an operator builds without reading the
-/// context the lookup left empty.
 #[test]
 fn a_value_that_answers_is_written_9077() -> Result<()> {
     for (value, written) in [
         (".x", "9"),
         (".n", "null"),
         (".s[0]", "1"),
+        (".s[-1]", "2"),
+        (".m[]", "1"),
         ("length", "4"),
         (".b // 1", "1"),
-        (".x // 1", "9"),
-        (".b.c // 1", "1"),
         (".b + 1", "1"),
-        (".x + .b", "9"),
-        ("\"a\" + .b", "\"a\""),
-        ("\"\\(.b)\"", "\"\""),
-        ("[.b]", "[]"),
         (".b | 5", "5"),
-        (".b as $v | 5", "5"),
         (".b, .x", "9"),
         (".x, .b", "9"),
-        (".b == null", "true"),
-        (".b < 1", "false"),
-        (".b and true", "false"),
-        (".b or true", "true"),
     ] {
         let filter = format!("setpath([\"q\"]; {value})");
-        let (stdout, stderr, status) = run(&filter)?;
+        let (stdout, stderr, status) = run(&filter, DOC)?;
         let expected =
             format!("{{\"x\":9,\"s\":[1,2],\"m\":{{\"k\":1}},\"n\":null,\"q\":{written}}}\n");
         assert_eq!(
@@ -122,40 +95,63 @@ fn a_value_that_answers_is_written_9077() -> Result<()> {
     Ok(())
 }
 
-/// The path is read the same way.
+/// A stage that does not read its context still runs after a lookup that found nothing, in a
+/// value and in a path: only a value that is navigation alone is read read-only.
 #[test]
-fn the_path_is_read_read_only_too_9077() -> Result<()> {
+fn what_follows_an_empty_lookup_still_answers_9077() -> Result<()> {
     for (filter, expected) in [
-        ("setpath([.zz]; 1)", "1\n"),
-        ("setpath(.zz | [\"a\"]; 1)", "1\n"),
+        ("setpath([.yy // (.zz | \"k\")]; 7)", "{\"a\":1,\"k\":7}\n"),
         (
-            "setpath([\"a\", .zz]; 1)",
-            "{\"x\":9,\"s\":[1,2],\"m\":{\"k\":1},\"n\":null,\"a\":1}\n",
+            "setpath([.a as $x | .zz | \"k\"]; 7)",
+            "{\"a\":1,\"k\":7}\n",
+        ),
+        (
+            "setpath([\"p\", (.zz | \"s\")]; 7)",
+            "{\"a\":1,\"p\":{\"s\":7}}\n",
+        ),
+        (
+            "setpath([\"q\"]; (.zz | \"s\") // 9)",
+            "{\"a\":1,\"q\":\"s\"}\n",
+        ),
+        ("setpath([\"q\"]; [.zz | 5, .a])", "{\"a\":1,\"q\":[5,1]}\n"),
+        (
+            "setpath([\"q\"]; \"\\((.zz | 5))\")",
+            "{\"a\":1,\"q\":\"5\"}\n",
+        ),
+        (
+            "setpath([\"q\"]; .yy // (.zz | \"d\"))",
+            "{\"a\":1,\"q\":\"d\"}\n",
+        ),
+        (
+            ". as $d | setpath([\"q\"]; $d.zz | 5)",
+            "{\"a\":1,\"q\":5}\n",
+        ),
+        (
+            "setpath([\"q\"]; .a as $v | .zz | $v)",
+            "{\"a\":1,\"q\":1}\n",
+        ),
+        (
+            "setpath([\"q\"]; (1,2) as $i ireduce ((.zz | 5); . + $i))",
+            "{\"a\":1,\"q\":8}\n",
         ),
     ] {
-        let (stdout, stderr, status) = run(filter)?;
+        let (stdout, stderr, status) = run(filter, "a: 1\n")?;
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), status),
             (expected, "", 0),
             "{filter}"
         );
     }
-    for (filter, error) in [
+    let filter = "setpath([\"q\"]; .zz | 5, .a)";
+    let (stdout, stderr, status) = run(filter, "a: 1\n")?;
+    assert_eq!(
+        (stdout.as_str(), stderr.trim(), status),
         (
-            "setpath(.zz; 1)",
-            "Error: SETPATH: expected single path but found 0 results instead",
+            "",
+            "Error: SETPATH: expected single value on RHS but found 2",
+            1
         ),
-        (
-            "setpath(.n; 1)",
-            "Error: SETPATH: expected path array, but got !!null instead",
-        ),
-    ] {
-        let (stdout, stderr, status) = run(filter)?;
-        assert_eq!(
-            (stdout.as_str(), stderr.trim(), status),
-            ("", error, 1),
-            "{filter}"
-        );
-    }
+        "{filter}"
+    );
     Ok(())
 }

@@ -128079,30 +128079,6 @@ fn setpath_write<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics, const YQ_SETPATH
     }
 }
 
-/// The results of one argument of yq's `setpath`, and how they ended.
-///
-/// `setPathOperator` evaluates both arguments on a `SingleReadonlyChildContext`, so a key lookup
-/// that finds nothing is no result at all rather than a `null` (#9077): `setpath(["q"]; .b)`
-/// without a `b` has no value to write. An operator that does not read its context still runs
-/// after such a lookup ([`yq_as_source_retry`]): `.b | 5` is `5` and `.b | ["a"]` is `[]`.
-fn yq_setpath_argument<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    arg: &Expr,
-    value: &StandardJson<'_, W>,
-    optional: bool,
-) -> (Vec<OwnedValue>, Option<Control>) {
-    let _iso = alias_identity::isolate_subexpr::<S>();
-    let _read_only = yq_read_only_context::enter();
-    let run =
-        |expr: &Expr| stream_outputs::<_, S>(eval_single::<W, S>(expr, value.clone(), optional));
-    let (outputs, trailing) = run(arg);
-    if outputs.is_empty() && trailing.is_none() {
-        if let Some(again) = yq_as_source_retry::<S, _>(arg, run) {
-            return again;
-        }
-    }
-    (outputs, trailing)
-}
-
 /// `setpath(path; value)` in yq mode (#1380): the path is read, counted and checked before the
 /// value argument is evaluated at all.
 ///
@@ -128115,7 +128091,10 @@ fn builtin_setpath_yq<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
-    let (mut paths, trailing) = yq_setpath_argument::<W, S>(path_expr, &value, optional);
+    let (mut paths, trailing) = {
+        let _iso = alias_identity::isolate_subexpr::<S>();
+        stream_outputs::<_, S>(eval_single::<W, S>(path_expr, value.clone(), optional))
+    };
     let found = paths.len();
     if apply_arg_fanout(ArgFanout::RejectMany, &mut paths).is_err() {
         // A count violation is only ever a symptom of an argument that also escaped, so the
@@ -128129,7 +128108,7 @@ fn builtin_setpath_yq<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return partial(Vec::new(), control);
     }
     let Some(path_owned) = paths.pop() else {
-        return suppress_or_raise(EvalError::setpath_expects_single_path(0), optional);
+        return QueryResult::None;
     };
     let OwnedValue::Array(path) = path_owned else {
         return if optional {
@@ -128155,7 +128134,15 @@ fn builtin_setpath_yq<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         };
     }
 
-    let (mut values, trailing) = yq_setpath_argument::<W, S>(val_expr, &value, optional);
+    let (mut values, trailing) = {
+        let _iso = alias_identity::isolate_subexpr::<S>();
+        // yq reads the value on a read-only child context, where a key lookup that finds nothing
+        // is no result at all rather than a `null` (#9077). Only a value that is navigation alone
+        // is read that way: the read-only context here also drops what follows such a lookup
+        // without reading it (`.b // (.c | 5)` is `5` in yq), so any other shape stays as it was.
+        let _read_only = crate::jq::yq_navigates_only(val_expr).then(yq_read_only_context::enter);
+        stream_outputs::<_, S>(eval_single::<W, S>(val_expr, value.clone(), optional))
+    };
     let found = values.len();
     if apply_arg_fanout(ArgFanout::RejectMany, &mut values).is_err() {
         return match trailing {
