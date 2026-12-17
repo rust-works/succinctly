@@ -13593,21 +13593,28 @@ impl<'e> UnbindState<'_, 'e> {
     /// What the filter's first write, a plain `=` of `value_expr` (resolved to `rhs`), puts at
     /// its targets, where the unbinder can tell it as the evaluator does (#9009): a closed
     /// literal, or a static read (`.b`, `$x` bound to a node), which `alias_identity` also reads at
-    /// that position. `None` for anything else, and after an earlier write, where the evaluator
-    /// leaves a variable's alias link as it was.
+    /// that position. `None` for anything else.
+    ///
+    /// After an earlier write, the evaluator leaves a variable's alias link as it was, so a read
+    /// is told only where there is no link to keep (#9081): its node is no alias, holds none, and
+    /// holds no anchor. Such a node, an anchor or a plain one, is copied, as yq copies it.
     fn rebound_of(&self, value_expr: &Expr, rhs: &Expr) -> Option<Rebound> {
-        if !self.mutated_paths.is_empty() {
-            return None;
-        }
         let value = strip_parens(value_expr);
+        let after_write = !self.mutated_paths.is_empty();
         if is_closed_literal(value) {
-            return Some(Rebound::Built);
+            return (!after_write).then_some(Rebound::Built);
         }
         let reads = static_nav_steps(value).is_some() || matches!(value, Expr::Var(_));
-        reads
-            .then(|| static_nav_steps(rhs))
-            .flatten()
-            .map(|steps| Rebound::Read(meta_path_of(&steps)))
+        let source = meta_path_of(&reads.then(|| static_nav_steps(rhs)).flatten()?);
+        let links = || {
+            self.alias_groups.iter().any(|(anchor, aliases)| {
+                (anchor.len() > source.len() && anchor.starts_with(&source))
+                    || aliases
+                        .iter()
+                        .any(|alias| meta_paths_overlap(alias, &source))
+            })
+        };
+        (!after_write || !links()).then_some(Rebound::Read(source))
     }
 
     /// After a plain `=` that put `rebound` at `targets`, as `alias_identity::sever_rebound` does:
