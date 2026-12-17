@@ -13647,7 +13647,16 @@ impl<'e> UnbindState<'_, 'e> {
     /// After an earlier write, the evaluator leaves a variable's alias link as it was, so a read
     /// is told only where there is no link to keep (#9081): its node is no alias, holds none, and
     /// holds no anchor. Such a node, an anchor or a plain one, is copied, as yq copies it.
-    fn rebound_of(&self, value_expr: &Expr, rhs: &Expr) -> Option<Rebound> {
+    /// A read of an alias position is told too where every target is still an alias of the same
+    /// anchor (#9095): the write leaves the group as it was. Any other target (one the document
+    /// lacks, or one an earlier write took out of the group) is linked by the evaluator alone
+    /// (#9051): to join it here would refuse a later write through it (`.x = $v | .x.d = 9`).
+    fn rebound_of(
+        &self,
+        value_expr: &Expr,
+        rhs: &Expr,
+        targets: &[Vec<MetaPathStep>],
+    ) -> Option<Rebound> {
         let value = strip_parens(value_expr);
         let after_write = !self.mutated_paths.is_empty();
         if is_closed_literal(value) {
@@ -13663,7 +13672,12 @@ impl<'e> UnbindState<'_, 'e> {
                         .any(|alias| meta_paths_overlap(alias, &source))
             })
         };
-        (!after_write || !links()).then_some(Rebound::Read(source))
+        let stays_in_group = || {
+            self.alias_groups.iter().any(|(_, aliases)| {
+                aliases.contains(&source) && targets.iter().all(|target| aliases.contains(target))
+            })
+        };
+        (!after_write || !links() || stays_in_group()).then_some(Rebound::Read(source))
     }
 
     /// After a plain `=` that put `rebound` at `targets`, as `alias_identity::sever_rebound` does:
@@ -14202,7 +14216,7 @@ impl<'e> UnbindState<'_, 'e> {
             ResolvedRhs::Expr(rhs_expr) => {
                 let rebound = compound_op
                     .is_none()
-                    .then(|| self.rebound_of(value_expr, &rhs_expr))
+                    .then(|| self.rebound_of(value_expr, &rhs_expr, &target_meta_paths))
                     .flatten();
                 self.ensure_can_write(&target_meta_paths, rebound.is_some())?;
                 let stage_expr = match compound_op {
