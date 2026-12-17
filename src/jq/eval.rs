@@ -27675,9 +27675,7 @@ fn text_stage_text<S: EvalSemantics>(stage: &Expr, input: &OwnedValue) -> Option
             Some(owned_value_to_json::<S>(input))
         }
         // (yq's encoder refuses a non-finite number, #6887: the full route raises it.)
-        Expr::Format(FormatType::Json) if yq_json_refusal::<S>(input).is_none() => {
-            Some(owned_value_to_json::<S>(input))
-        }
+        Expr::Format(FormatType::Json) => format_json::<S>(input).ok(),
         Expr::Builtin(Builtin::ToString) | Expr::Format(FormatType::Text) => {
             Some(tostring_text::<S>(input, false))
         }
@@ -40899,11 +40897,15 @@ fn format_text<S: EvalSemantics>(value: &OwnedValue) -> Result<String, EvalError
 
 /// @json - Format as JSON
 fn format_json<S: EvalSemantics>(value: &OwnedValue) -> Result<String, EvalError> {
-    // `to_json_yq` only has the text (#6887).
     if let Some(error) = yq_json_refusal::<S>(value) {
         return Err(error);
     }
-    Ok(owned_value_to_json::<S>(value))
+    // yq's `@json` is `to_json(0)`, escapes included (#9062): DEL stays raw and U+2028 is
+    // escaped, the other way round from jq.
+    if S::TAG == EvalTag::Yq {
+        return Ok(super::stream::owned_value_to_yq_json_string(value, 0));
+    }
+    Ok(value.to_json())
 }
 
 /// @uri - URI/percent encode
