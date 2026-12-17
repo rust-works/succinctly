@@ -1911,16 +1911,9 @@ fn yq_number_literal_out_of_range(text: &str) -> Option<String> {
     ))
 }
 
-/// [`yq_number_literal_out_of_range`] of the number token at `at`, as a parse error there.
-///
-/// yq lexes the whole program before it builds a tree, so it refuses a literal out of range ahead of
-/// a parse error. This is read where the parser would otherwise refuse at the literal itself:
-/// `1 -1e999` and `to_json(1e999)` are refused for the literal, where `1 -1` and `to_json(1.5)` are
-/// a bad expression. An earlier parse error elsewhere in the program still comes first (#9083).
-/// The token is `-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`, `parse_number_literal`'s
-/// shape (#9084); with no digit at `at` it is `None`.
-fn yq_number_token_out_of_range(input: &str, at: usize) -> Option<ParseError> {
-    let bytes = input.as_bytes();
+/// Where the number token at `at` ends, `-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`,
+/// `parse_number_literal`'s shape (#9084); `None` with no digit there.
+fn yq_number_token_end(bytes: &[u8], at: usize) -> Option<usize> {
     let mut end = at + usize::from(bytes.get(at) == Some(&b'-'));
     let digits_start = end;
     while bytes.get(end).is_some_and(u8::is_ascii_digit) {
@@ -1935,8 +1928,95 @@ fn yq_number_token_out_of_range(input: &str, at: usize) -> Option<ParseError> {
             end += 1;
         }
     }
-    end += number_exponent_len(&bytes[end..]);
+    Some(end + number_exponent_len(&bytes[end..]))
+}
+
+/// [`yq_number_literal_out_of_range`] of the number token at `at`, as a parse error there.
+///
+/// This is read where the parser would otherwise refuse at the literal itself: `1 -1e999` and
+/// `to_json(1e999)` are refused for the literal, where `1 -1` and `to_json(1.5)` are a bad
+/// expression. [`yq_first_number_out_of_range`] finds a literal anywhere else.
+fn yq_number_token_out_of_range(input: &str, at: usize) -> Option<ParseError> {
+    let end = yq_number_token_end(input.as_bytes(), at)?;
     yq_number_literal_out_of_range(&input[at..end]).map(|message| ParseError::new(message, at))
+}
+
+/// yq's refusal of a hexadecimal integer past `i64`, whose `digits` start at `at + 2`.
+fn yq_hex_out_of_range(digits: &str, at: usize) -> ParseError {
+    ParseError::new(
+        format!("strconv.ParseInt: parsing \"{digits}\": value out of range"),
+        at,
+    )
+}
+
+/// The first number literal yq's lexer cannot read for its size (#9083).
+///
+/// yq lexes the whole program before it builds a tree, so this is reported ahead of a parse error
+/// anywhere in it. `input` is walked by yq's token rules only as far as they decide where a number
+/// can start: not in a comment, a string, a path element or a name. It is read for a program that
+/// has already failed to parse, so it chooses among errors and never refuses a program.
+#[cold]
+#[inline(never)]
+fn yq_first_number_out_of_range(input: &str) -> Option<ParseError> {
+    let bytes = input.as_bytes();
+    let run = |from: usize, keep: fn(u8) -> bool| {
+        from + bytes[from..].iter().take_while(|&&b| keep(b)).count()
+    };
+    let is_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'#' => at = run(at, |b| b != b'\n'),
+            b'"' => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    at += 1 + usize::from(bytes[at] == b'\\');
+                }
+                at += 1;
+            }
+            // `.a1e999`, `.5`: a key. `."..."` is left to the string arm.
+            b'.' if bytes.get(at + 1) != Some(&b'"') => {
+                at += 1;
+                at += input[at..]
+                    .chars()
+                    .take_while(|&c| is_yq_path_element_char(c))
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+            }
+            b'$' => at = run(at + 1, is_name),
+            b'0' if matches!(bytes.get(at + 1), Some(b'x' | b'X')) => {
+                let end = run(at + 2, |b| b.is_ascii_hexdigit());
+                let digits = &input[at + 2..end];
+                if !digits.is_empty() && i64::from_str_radix(digits, 16).is_err() {
+                    return Some(yq_hex_out_of_range(digits, at));
+                }
+                at = end;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => at = run(at, is_name),
+            _ => match yq_number_token_end(bytes, at) {
+                Some(end) => {
+                    if let Some(error) = yq_number_token_out_of_range(input, at) {
+                        return Some(error);
+                    }
+                    at = end;
+                }
+                None => at += 1,
+            },
+        }
+    }
+    None
+}
+
+/// The error yq reports for a program that stopped at `stopped`: its lexer's, if that has one no
+/// later in the program ([`yq_first_number_out_of_range`]).
+#[cold]
+#[inline(never)]
+fn yq_lexer_error_first(input: &str, stopped: ParseError) -> ParseError {
+    let lexed = stopped.message.starts_with("lexer: ") || stopped.message.starts_with("strconv.");
+    match yq_first_number_out_of_range(input) {
+        Some(found) if !lexed || found.position < stopped.position => found,
+        _ => stopped,
+    }
 }
 
 /// `text` with the redundant leading zeros of its integer part dropped (`007.50` is `7.50`,
@@ -6362,13 +6442,7 @@ impl<'a> Parser<'a> {
         }
         let spelled = &self.input[start..start + 2 + digits];
         let Ok(n) = i64::from_str_radix(&spelled[2..], 16) else {
-            return Err(ParseError::new(
-                format!(
-                    "strconv.ParseInt: parsing \"{}\": value out of range",
-                    &spelled[2..]
-                ),
-                start,
-            ));
+            return Err(yq_hex_out_of_range(&spelled[2..], start));
         };
         let literal = Literal::NumberLiteral(NumberRepr::Int(n), spelled.to_string());
         self.pos = start + spelled.len();
@@ -7419,6 +7493,12 @@ impl<'a> Parser<'a> {
     /// growing it grew every frame and overflowed the stack in
     /// `write_shape_gate_is_not_exponential_in_def_nesting_2091`.
     fn finish_all<T>(&mut self, result: Result<T, ParseError>) -> Result<T, Vec<ParseError>> {
+        let result = match result {
+            Err(stopped) if self.mode == ParserMode::Yq => {
+                Err(yq_lexer_error_first(self.input, stopped))
+            }
+            other => other,
+        };
         if self.deferred_key_errors.is_empty() {
             return result.map_err(|error| vec![error]);
         }
