@@ -3042,9 +3042,9 @@ same expression already answered without the consumer around it.
   Any other value, and every path, is read as jq reads it, so a missing key is `null` there:
   `setpath(["q"]; .b | length)` writes `0` and `setpath(["q"]; [.b])` writes `[null]`, where yq finds no value and writes `[]`;
   `setpath([.b]; 1)` without a `b` is refused, where yq replaces the whole document with `1`.
-  Three further differences: a value that is or holds the whole document (`.`, `.b = 1`, `sortKeys(.b)`) is nested once here, where yq nests it repeatedly;
-  `parent` inside an argument finds nothing here where yq finds the parent;
-  and after a fan-out (`.s[] | setpath(["q"]; 1)`) yq reads the path once over all the results, as it does under `ea` (#9073).
+  Two further differences: a value that is or holds the whole document (`.`, `.b = 1`, `sortKeys(.b)`) is nested once here, where yq nests it repeatedly;
+  and `parent` or `key` inside an argument finds nothing here where yq finds them.
+  After a `.[]` the path is read over every node, as yq reads it (#9086), except inside `with(...)` and after a parenthesised comma in an assignment's right side (`.x = [(.a, .b) | setpath(["q"]; 1)]`), where each node still reads its own.
 - **Two-argument escape ordering** ([#1533](https://github.com/rust-works/succinctly/issues/1533),
   now fully closed). The escape-clearing above is deliberately *not* applied to
   `fanout_two_args`: emptying one slot's values skips the body, which is where the other slot

@@ -70107,7 +70107,7 @@ pub(crate) fn owned_type_name(value: &OwnedValue) -> &'static str {
 /// explains -- an `OwnedValue` has no field for an explicit tag at all
 /// (#1416), so this is the untagged/implicit answer only. `eval_owned_pure`'s
 /// own `Builtin::Type` arm is the one caller.
-fn owned_yaml_type_tag(value: &OwnedValue) -> &'static str {
+pub(crate) fn owned_yaml_type_tag(value: &OwnedValue) -> &'static str {
     match value {
         owned_null!() => "!!null",
         OwnedValue::Bool(_) => "!!bool",

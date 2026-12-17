@@ -34777,6 +34777,7 @@ fn yq_pipe_has_list_stage(stages: &[Expr], seen: bool) -> bool {
                 other if *seen && yq_scope_stage(other, false, false).is_some() => return true,
                 other if *seen && yq_error_reads_the_list(other) => return true,
                 other if *fanned_out && yq_omit_stage_needs_list(other) => return true,
+                Expr::Builtin(Builtin::SetPath(..)) if *fanned_out => return true,
                 Expr::Pipe(inner) => {
                     if walk(inner, seen, fanned_out) {
                         return true;
@@ -36291,11 +36292,12 @@ enum YqListStage<'a> {
     /// `.k = fi` writes the last file's index into every document (#7137). A right side that is a
     /// constant says nothing about the list and stays on the per-document route.
     Assign,
-    /// `setpath(P; V)` over several inputs that all carry `EvaluateTogether`: real yq's
-    /// `setPathOperator` (`operator_path.go`, v4.53.3) evaluates `P` **once**, read-only, against
-    /// the whole context, and `V` and the write once per node, so a collect in `P` gathers one
-    /// copy per document (`yq ea 'setpath(["q"]; 1)'` over two documents writes `q: {q: 1}` in
-    /// each, #9073). The path and the value.
+    /// `setpath(P; V)` over a list of several nodes: several documents under `ea` (#9073), or what
+    /// a `.[]` earlier in the pipe reached (#9086). Real yq's `setPathOperator`
+    /// (`operator_path.go`, v4.53.3) evaluates `P` **once**, read-only, against the whole context,
+    /// and `V` and the write once per node, so a collect in `P` gathers one copy per document under
+    /// `ea` (`yq ea 'setpath(["q"]; 1)'` over two documents writes `q: {q: 1}` in each) and one
+    /// path per node otherwise. The path and the value.
     SetPath(&'a Expr, &'a Expr),
     /// `//` over inputs that all carry `EvaluateTogether`: real yq's `alternativeOperator`
     /// (`operator_alternative.go`, v4.53.3) is a `crossFunctionWithPrefs` operator, so under the flag
@@ -36672,6 +36674,17 @@ fn yq_list_stage_over(
             found = Some((i, YqListStage::MetaEmpty));
             break;
         }
+        // #9086: yq reads `setpath`'s path over the whole list, a literal too (`setpath("q"; 1)`
+        // finds one path per node): several documents under `ea` (#9073), or the nodes a `.[]`
+        // before it in this pipe reached. An empty list is read too (`.e[] | setpath(.p; 1)` over
+        // an empty `e` finds no path): the walk asks again with the stage at the head and no
+        // entries.
+        if let Expr::Builtin(Builtin::SetPath(path, value)) = stage {
+            if entries == 0 || several || stages[..i].iter().any(yq_stage_fans_out) {
+                found = Some((i, YqListStage::SetPath(path, value)));
+                break;
+            }
+        }
         if together {
             match stage {
                 Expr::Array(_) => {
@@ -36715,12 +36728,6 @@ fn yq_list_stage_over(
                     ..
                 } if assign_reads_the_list(target, value) => {
                     found = Some((i, YqListStage::Assign));
-                    break;
-                }
-                // #9073: the path is read over the list, a literal too (`setpath("q"; 1)` finds
-                // one path per document); one document reads it as its own.
-                Expr::Builtin(Builtin::SetPath(path, value)) if several => {
-                    found = Some((i, YqListStage::SetPath(path, value)));
                     break;
                 }
                 // #8136: an update with at most one target per entry and no effect in it, whose
@@ -39661,11 +39668,14 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-/// `setpath(P; V)` over a context list whose entries all carry `EvaluateTogether` (#9073).
+/// `setpath(P; V)` over a context list: every document under `ea` (#9073), or the nodes a `.[]`
+/// reached (#9086).
 ///
 /// Real yq's `setPathOperator` evaluates `P` once against a read-only clone of its whole context
 /// and requires one path, then for each node evaluates `V` against that node alone and assigns
-/// it at the path. Under `ea` the context is every document, so a collect in `P` holds one copy of
+/// it at the path. Entries without `EvaluateTogether` each answer `P` on their own, so two of them
+/// are two paths (`.[] | setpath(["q"]; 1)` is `found 2 results`); one is written as it would be
+/// alone. Under `ea` the context is every document, so a collect in `P` holds one copy of
 /// its elements per document: `setpath(["q"]; 1)` over two documents is `setpath(["q", "q"]; 1)`
 /// in each, and `setpath(["b"]; 5)` leaves a document whose `b` is a scalar as it was.
 ///
@@ -39674,7 +39684,9 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
 /// is `expected single path but found 0 results instead`). Each document then runs its own
 /// `setpath` with the one path standing for `P`, so `V` and its errors are each document's, in
 /// document order. The nodes come back with the
-/// flag they had, as the operator returns its context.
+/// flag they had, as the operator returns its context. An empty list still reads the path, so
+/// `.e[] | setpath(.p; 1)` over an empty `e` is `found 0 results` and `setpath(["q"]; 1)` there is
+/// nothing.
 fn setpath_together<S: EvalSemantics, V: DocumentValue>(
     path: &Expr,
     value: &Expr,
@@ -39693,9 +39705,14 @@ fn setpath_together<S: EvalSemantics, V: DocumentValue>(
             paths.len(),
         )))
     })?;
-    let path = generic_item_into_owned::<_, S>(path.to_generic_item())
-        .map(resolved_key_expr)
-        .map_err(Flow::Escaped)?;
+    let path = generic_item_into_owned::<_, S>(path.to_generic_item()).map_err(Flow::Escaped)?;
+    // Each node's own `setpath` refuses a path that is no array; an empty list has no node to.
+    if context.is_empty() && !optional && !matches!(path, OwnedValue::Array(_)) {
+        return Err(Flow::Escaped(Control::Error(
+            EvalError::setpath_expects_path_array(super::eval::owned_yaml_type_tag(&path)),
+        )));
+    }
+    let path = resolved_key_expr(path);
     let stage = Expr::Builtin(Builtin::SetPath(Box::new(path), Box::new(value.clone())));
     let mut written: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
     for item in context {
