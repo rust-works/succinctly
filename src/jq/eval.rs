@@ -21664,31 +21664,28 @@ mod yq_rhs_reemit {
 
     #[cfg(feature = "std")]
     std::thread_local! {
+        /// Whether the right side being evaluated enabled the scope.
         static ENABLED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        /// How many positioned filters are running: any one disables the scope, also for a right
+        /// side evaluated inside it.
+        static POSITIONED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     }
 
-    /// Restores the scope it found on drop.
+    /// Restores the right side's scope it found on drop.
     #[must_use]
     pub(super) struct Guard {
         #[cfg(feature = "std")]
         was: bool,
     }
 
-    fn set(on: bool) -> Guard {
+    /// Enables the scope for the right side `rhs` in yq mode, unless it may loop.
+    pub(super) fn enable_for<S: EvalSemantics>(rhs: &Expr) -> Guard {
+        let on = S::TAG == super::EvalTag::Yq && !may_loop(rhs);
+        let _ = on;
         Guard {
             #[cfg(feature = "std")]
             was: ENABLED.with(|enabled| enabled.replace(on)),
         }
-    }
-
-    /// Enables the scope for the right side `rhs` in yq mode, unless it may loop.
-    pub(super) fn enable_for<S: EvalSemantics>(rhs: &Expr) -> Guard {
-        set(S::TAG == super::EvalTag::Yq && !may_loop(rhs))
-    }
-
-    /// Disables the scope, for a positioned update filter.
-    pub(super) fn disable() -> Guard {
-        set(false)
     }
 
     impl Drop for Guard {
@@ -21698,11 +21695,29 @@ mod yq_rhs_reemit {
         }
     }
 
+    /// Leaves the positioned filter's scope on drop.
+    #[must_use]
+    pub(super) struct Positioned;
+
+    /// Disables the scope while a positioned update filter runs.
+    pub(super) fn disable() -> Positioned {
+        #[cfg(feature = "std")]
+        POSITIONED.with(|count| count.set(count.get() + 1));
+        Positioned
+    }
+
+    impl Drop for Positioned {
+        fn drop(&mut self) {
+            #[cfg(feature = "std")]
+            POSITIONED.with(|count| count.set(count.get() - 1));
+        }
+    }
+
     /// Whether the scope is enabled; never without `std`.
     pub(super) fn active() -> bool {
         #[cfg(feature = "std")]
         {
-            ENABLED.with(core::cell::Cell::get)
+            ENABLED.with(core::cell::Cell::get) && POSITIONED.with(|count| count.get() == 0)
         }
         #[cfg(not(feature = "std"))]
         {
