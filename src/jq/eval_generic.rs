@@ -39695,7 +39695,10 @@ fn yq_setpath_positioned_args<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
 ) -> Option<Builtin> {
     let reads_position = |arg: &Expr| needs_path_context(arg) || expr_reads_any_yq_node_getter(arg);
-    if S::TAG != EvalTag::Yq || !(reads_position(path) || reads_position(new_value)) {
+    if S::TAG != EvalTag::Yq {
+        return None;
+    }
+    if !reads_position(path) && !reads_position(new_value) {
         return None;
     }
     cursor?.document_parent()?;
