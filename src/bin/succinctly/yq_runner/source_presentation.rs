@@ -49,7 +49,7 @@ fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<
     }
     // A container read out of a built value at a place its table named a node (`[.b] | [.[0]]`)
     // carries that node as its own handle, and is that node's copy as a table entry is.
-    if let Some(tree) = own_node(value).and_then(|src| node_tree(src, value, root)) {
+    if let Some(tree) = own_node(value).and_then(|src| node_tree(src, value)) {
         return Some(tree);
     }
     let arr = match value {
