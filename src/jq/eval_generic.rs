@@ -41336,19 +41336,25 @@ pub(crate) fn eval_yq_walked_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
             },
         },
     );
+    let earliest = |raised| {
+        yq_earlier_stage_error::<S, _>(stages, core::slice::from_ref(&root), optional, &cur, raised)
+    };
     match (stray, flow) {
         (Some(control), _) => Flow::Escaped(control), // patchcov: coverage tolerate-line reason="untestable: set only by the decode failure above, which cannot happen over a re-indexed copy"
         // #9088: the walk runs the stages after a union per entry, so it can meet a later stage's
-        // error first; yq reports the earliest stage's, as the document route does (#8294).
+        // error first; yq reports the earliest stage's, as the document route does (#8294), and so
+        // for a raise left pending when the walk stopped, which `eval_single`'s walked arm raises.
         (None, Flow::Escaped(Control::Error(raised))) => {
-            Flow::Escaped(Control::Error(yq_earlier_stage_error::<S, _>(
-                stages,
-                core::slice::from_ref(&root),
-                optional,
-                &cur,
-                raised,
-            )))
+            Flow::Escaped(Control::Error(earliest(raised)))
         }
+        (
+            None,
+            Flow::Stopped {
+                pending: Some(Control::Error(raised)),
+            },
+        ) => Flow::Stopped {
+            pending: Some(Control::Error(earliest(raised))),
+        },
         (None, flow) => flow,
     }
 }
