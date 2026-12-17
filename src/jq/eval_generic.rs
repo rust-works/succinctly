@@ -26748,12 +26748,27 @@ fn bounded<V: DocumentValue, F: FnMut(GenericItem<V>) -> Demand>(
 /// side. If they *filter* (a `select`), the window is "at least `n`
 /// validated" and the tail streams exactly as before.
 ///
-/// [`eval_each_pipe_generic`] is its only caller.
+/// [`eval_each_pipe_generic`] and [`each_loop_body_reemit_off`] are its callers.
 fn forward_budget<V: DocumentValue, F: FnMut(GenericItem<V>) -> Demand>(
     inner: Budget,
     f: F,
 ) -> WithBudget<F> {
     WithBudget { budget: inner, f }
+}
+
+/// Runs a loop's body (`run`) where the cursor evaluator's pipes do not re-emit on a write's right
+/// side (#9089, `yq_pipe_reemit_off`), and hands its outputs to `sink` outside that scope.
+fn each_loop_body_reemit_off<S: EvalSemantics, V: DocumentValue>(
+    sink: &mut dyn Sink<V>,
+    run: impl FnOnce(&mut dyn Sink<V>) -> Flow,
+) -> Flow {
+    let _off = super::eval::yq_pipe_reemit_off::enter::<S>();
+    let budget = sink.budget();
+    let mut consumer = forward_budget(budget, |item: GenericItem<V>| -> Demand {
+        let _on = super::eval::yq_pipe_reemit_off::suspend();
+        sink.push(item)
+    });
+    run(&mut consumer)
 }
 
 /// Every existing `&mut |item| ..` closure is a `Sink` with the default
@@ -27192,7 +27207,9 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         // (`Expr::Repeat`'s own arm in `eval_each`) -- one bridging to the
         // owned-domain `eval_each_owned` per round rather than reproducing
         // the whole pull loop against `V: DocumentValue` directly.
-        Expr::Repeat(f) => each_repeat_generic::<S, V>(expr, f, value, optional, cursor, sink),
+        Expr::Repeat(f) => each_loop_body_reemit_off::<S, V>(sink, |sink| {
+            each_repeat_generic::<S, V>(expr, f, value, optional, cursor, sink)
+        }),
 
         // #2180 WP1: the nested short-circuiting consumers, mirroring
         // `eval.rs`'s own new arm set. Route matters here and always has --
@@ -27283,12 +27300,12 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             bridge_to_full_evaluator_flow::<S, V>(expr, value, cursor, optional, sink)
             // patchcov: coverage tolerate-line reason="the CLI evaluates every program that uses input/inputs on the eager route (jq_runner's can_use_lazy_path excludes them), so this guard never fires today -- #2968's identical guards on the arms above are equally unfired; kept for the day the lazy path admits such a program (#1309)"
         }
-        Expr::Until { cond, update } => {
+        Expr::Until { cond, update } => each_loop_body_reemit_off::<S, V>(sink, |sink| {
             each_loop_generic::<S, V>(LoopKind::Until, cond, update, value, optional, cursor, sink)
-        }
-        Expr::While { cond, update } => {
+        }),
+        Expr::While { cond, update } => each_loop_body_reemit_off::<S, V>(sink, |sink| {
             each_loop_generic::<S, V>(LoopKind::While, cond, update, value, optional, cursor, sink)
-        }
+        }),
 
         // #2180 WP2a introduced this pair for `and`/`or` with a path-context
         // operand, gated exactly as `eval_single`'s own `Expr::And`/`Expr::Or`
@@ -27588,11 +27605,13 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             let f = Expr::Optional(Box::new(Expr::Iterate));
             each_recurse_generic::<S, V>(&f, None, value, cursor, sink)
         }
-        Expr::Builtin(Builtin::RecurseF(f)) => {
+        Expr::Builtin(Builtin::RecurseF(f)) => each_loop_body_reemit_off::<S, V>(sink, |sink| {
             each_recurse_generic::<S, V>(f, None, value, cursor, sink)
-        }
+        }),
         Expr::Builtin(Builtin::RecurseCond(f, cond)) => {
-            each_recurse_generic::<S, V>(f, Some(cond), value, cursor, sink)
+            each_loop_body_reemit_off::<S, V>(sink, |sink| {
+                each_recurse_generic::<S, V>(f, Some(cond), value, cursor, sink)
+            })
         }
 
         // #3567: `paths(f)` streams its paths from `eval.rs`'s `eval_each`
@@ -33456,7 +33475,7 @@ const REEMIT_DECLINE_HANDS_OFF: bool = cfg!(feature = "std");
 
 /// Whether `stages` are those of a pipe a running pipe declined the re-emit for
 /// ([`REEMIT_DECLINED`]). Asked only of a pipe that may re-emit.
-fn reemit_declined(stages: &[Expr]) -> bool {
+pub(crate) fn reemit_declined(stages: &[Expr]) -> bool {
     #[cfg(feature = "std")]
     {
         let at = (stages.as_ptr() as usize, stages.len());
@@ -33471,13 +33490,13 @@ fn reemit_declined(stages: &[Expr]) -> bool {
 
 /// Declines the re-emit of every pipe nested as a stage after the head of `stages`
 /// ([`REEMIT_DECLINED`]) for as long as it lives, and withdraws it however the run ends.
-struct ReemitDeclined {
+pub(crate) struct ReemitDeclined {
     #[cfg(feature = "std")]
     len: usize,
 }
 
 impl ReemitDeclined {
-    fn raise(on: bool, stages: &[Expr]) -> Option<Self> {
+    pub(crate) fn raise(on: bool, stages: &[Expr]) -> Option<Self> {
         #[cfg(feature = "std")]
         if on {
             fn mark(stage: &Expr, out: &mut Vec<(usize, usize)>) {
@@ -33579,7 +33598,7 @@ fn yq_reemit_stage<S: EvalSemantics>(stages: &[Expr]) -> Option<usize> {
 /// Whether `stage` is a pipe nested as a stage (through parentheses) that may re-emit as the pipe as
 /// written ([`yq_reemit_stage`]), or whose head is one (#8101): the empty-result check of
 /// [`eval_single_pipe`] would answer it again for each node a route hands it. Allocation-free.
-fn yq_nested_pipe_may_reemit<S: EvalSemantics>(stage: &Expr) -> bool {
+pub(crate) fn yq_nested_pipe_may_reemit<S: EvalSemantics>(stage: &Expr) -> bool {
     match unwrap_paren(stage) {
         Expr::Pipe(inner) => {
             yq_reemit_stage::<S>(inner).is_some()
