@@ -135,6 +135,27 @@ enum CommaLine {
     Drop,
 }
 
+/// Whose line comment a `#` on the current line of a flow collection is (#6334).
+#[derive(Clone, Copy)]
+enum FlowOwner {
+    /// No node's: the comment is read as nothing.
+    Nobody,
+    /// The node at this BP position.
+    Node(usize),
+    /// After an empty value (`a: ,`, or `a:` at the end of its line), whose token yq has none of to
+    /// hang the comment on: it goes to the next value read, or to the collection that closes first.
+    NextValue,
+}
+
+impl FlowOwner {
+    fn node(self) -> Option<usize> {
+        match self {
+            Self::Node(bp) => Some(bp),
+            Self::Nobody | Self::NextValue => None,
+        }
+    }
+}
+
 /// An open block sequence, as [`Parser::seq_frames`] tracks it (#1079).
 ///
 /// This is a second stack, parallel to (not folded into) `indent_stack`/
@@ -462,6 +483,8 @@ struct Parser<'a, const HAS_CR: bool> {
     /// that follows them (its head) or the closing bracket (the last element's foot) (#6334).
     /// Every flow level drains it before it reads a nested collection, so one list serves them all.
     flow_own_comments: Vec<(u32, u32)>,
+    /// A comment that followed an empty flow value, held for the next value ([`FlowOwner::NextValue`]).
+    flow_deferred_comment: Option<(u32, u32)>,
 
     /// A run of standalone `#` lines awaiting forward attachment as the
     /// *next* node's `head` (#798). Distinct from
@@ -889,6 +912,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             comments: BTreeMap::new(),
             pending_head_comment: None,
             flow_own_comments: Vec::new(),
+            flow_deferred_comment: None,
             pending_head_lines: Vec::new(),
             last_head_foot_bp: None,
             comment_watermark: 0,
@@ -8034,14 +8058,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     }
 
     /// [`Self::skip_flow_whitespace`] where a comment on the line the cursor starts on, after the
-    /// element at `owner_bp_pos`, is that element's own line comment (#6334): `[a, # c` / `  b]`.
+    /// element `owner` names, is that element's own line comment (#6334): `[a, # c` / `  b]`.
     /// A comment on a line of its own is held for the element that follows it, or for the
     /// collection's last element when the closing bracket does (`take_flow_head`,
     /// `give_flow_foot`). What a comment on the line of a comma that starts its own line is depends
     /// on `on_comma_line`.
     fn skip_flow_whitespace_noting_line_comment(
         &mut self,
-        owner_bp_pos: Option<usize>,
+        owner: FlowOwner,
         on_comma_line: CommaLine,
     ) {
         let mut same_line = true;
@@ -8062,11 +8086,18 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 }
                 b'#' => {
                     let start = self.pos;
-                    let owner = owner_bp_pos.filter(|_| same_line);
                     match (owner, on_comma_line) {
-                        (Some(owner), CommaLine::Own) if same_line => {
-                            self.maybe_capture_line_comment(owner);
+                        (FlowOwner::Node(bp), CommaLine::Own) if same_line => {
+                            // Replaces one deferred to this node, as yq's later comment does.
+                            if let Some(comments) = self.comments.get_mut(&bp) {
+                                comments.line.clear();
+                            }
+                            self.maybe_capture_line_comment(bp);
                             self.skip_to_eol();
+                        }
+                        (FlowOwner::NextValue, CommaLine::Own) if same_line => {
+                            self.skip_to_eol();
+                            self.flow_deferred_comment = Some((start as u32, self.pos as u32));
                         }
                         _ => {
                             self.skip_to_eol();
@@ -8099,6 +8130,57 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             CommaLine::Head
         } else {
             CommaLine::Own
+        }
+    }
+
+    /// Give a comment deferred past an empty value to the value just read at `bp`, unless that
+    /// value has a line comment of its own, which yq keeps instead (#6334).
+    fn take_flow_deferred(&mut self, bp: usize) {
+        let Some(range) = self.flow_deferred_comment.take() else {
+            return;
+        };
+        if self.comments.get(&bp).map_or(true, |c| c.line.is_empty()) {
+            self.push_line_comment(bp, range);
+        }
+    }
+
+    /// A value with content is about to be read: a comment deferred before its colon is its, unless
+    /// the colon's line had one, which is still waiting (#6334).
+    fn carry_flow_deferred(&mut self, carried: Option<(u32, u32)>) {
+        self.flow_deferred_comment = self.flow_deferred_comment.or(carried);
+    }
+
+    /// The empty value just read at `bp` takes a comment deferred before its colon; one on the
+    /// colon's own line is deferred past it (#6334).
+    fn give_flow_carried(&mut self, bp: usize, carried: Option<(u32, u32)>) {
+        let own = core::mem::replace(&mut self.flow_deferred_comment, carried);
+        self.take_flow_deferred(bp);
+        self.flow_deferred_comment = own;
+    }
+
+    /// Whose a comment after a key without a colon is: its implicit null's, at `value_bp`, unless the
+    /// key at `key_bp` has a line comment of its own. yq keeps both on the key, and block output here
+    /// would move or drop the key's were the null given another (#6334).
+    fn flow_keyless_value_owner(&mut self, key_bp: usize, value_bp: usize) -> FlowOwner {
+        if self
+            .comments
+            .get(&key_bp)
+            .is_some_and(|c| !c.line.is_empty())
+        {
+            self.flow_deferred_comment = None;
+            return FlowOwner::Nobody;
+        }
+        self.take_flow_deferred(value_bp);
+        FlowOwner::Node(value_bp)
+    }
+
+    /// A comment still deferred when the collection at `bp` closes is the collection's line comment,
+    /// unless one follows the closing bracket (#6334). Call with the cursor past the bracket.
+    fn give_flow_deferred_to_collection(&mut self, deferred: Option<(u32, u32)>, bp: usize) {
+        if let Some(range) = deferred {
+            if self.scan_trailing_comment().is_none() {
+                self.push_line_comment(bp, range);
+            }
         }
     }
 
@@ -8387,7 +8469,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
     /// Parse an explicit mapping entry in flow context: `? key : value`
     /// Creates a single-pair mapping as the sequence element.
-    fn parse_explicit_flow_mapping_entry(&mut self) -> Result<(), YamlError> {
+    ///
+    /// Returns whose a comment after the pair is.
+    fn parse_explicit_flow_mapping_entry(&mut self) -> Result<FlowOwner, YamlError> {
         // Open implicit mapping
         self.set_ib();
         self.write_bp_open();
@@ -8400,6 +8484,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
         // Parse key - can be scalar, quoted, alias, flow mapping, or flow sequence
         self.set_ib();
+        let key_bp = self.bp_pos;
         self.write_bp_open();
         self.parse_explicit_flow_key_node()?;
         self.write_bp_close();
@@ -8408,38 +8493,60 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.skip_flow_whitespace();
 
         // Check for colon (explicit value indicator)
-        if self.peek() == Some(b':') {
+        let owner = if self.peek() == Some(b':') {
             self.advance();
-            self.skip_flow_whitespace();
-            // `[? k : ? v]`: refused by yq as `[k: ? v]` is (#6379).
-            self.reject_explicit_key_after_implicit_key()?;
-
-            // Parse value (if present before , or ])
-            if !matches!(self.peek(), Some(b',' | b']' | b'}') | None) {
-                self.parse_flow_value_node()?;
-            } else {
-                // Empty value (null)
-                self.set_ib();
-                self.write_bp_open();
-                // Null has no text end
-                self.write_bp_close();
-            }
+            self.parse_flow_pair_value()?
         } else {
-            // No colon - value is null
+            // No colon - value is null, which a comment can follow
+            let value_bp = self.bp_pos;
             self.write_bp_open_at(self.input.len());
             // Null has no text end
             self.write_bp_close();
-        }
+            self.flow_keyless_value_owner(key_bp, value_bp)
+        };
 
         // Close implicit mapping
         self.write_bp_close();
 
-        Ok(())
+        Ok(owner)
+    }
+
+    /// The value of a single-pair mapping in a flow sequence, from just past its `:`. Returns whose
+    /// a comment after the pair is.
+    fn parse_flow_pair_value(&mut self) -> Result<FlowOwner, YamlError> {
+        let carried = self.flow_deferred_comment.take();
+        if !self.json_strict {
+            self.flow_deferred_comment = self.scan_trailing_comment();
+        }
+        self.skip_flow_whitespace();
+        // `[k: ? v]`, `[? k : ? v]`: refused by yq (#6379).
+        self.reject_explicit_key_after_implicit_key()?;
+
+        // Parse value (if present before , or ]); properties alone are an empty one
+        let had_property = self.parse_flow_node_properties()?;
+        let value_bp = self.bp_pos;
+        if !matches!(self.peek(), Some(b',' | b']' | b'}') | None) {
+            self.carry_flow_deferred(carried);
+            self.parse_flow_value_node()?;
+            self.take_flow_deferred(value_bp);
+            return Ok(FlowOwner::Node(value_bp));
+        }
+        if had_property {
+            self.parse_flow_value_node()?;
+        } else {
+            // Empty value (null)
+            self.set_ib();
+            self.write_bp_open();
+            // Null has no text end
+            self.write_bp_close();
+        }
+        self.give_flow_carried(value_bp, carried);
+        Ok(FlowOwner::NextValue)
     }
 
     /// Parse an implicit mapping entry in flow context: `key : value`
     /// Creates a single-pair mapping as the sequence element.
-    fn parse_implicit_flow_mapping_entry(&mut self) -> Result<(), YamlError> {
+    fn parse_implicit_flow_mapping_entry(&mut self) -> Result<FlowOwner, YamlError> {
         // Open implicit mapping
         self.set_ib();
         self.write_bp_open();
@@ -8481,24 +8588,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             );
         }
         self.advance();
-        self.skip_flow_whitespace();
-        self.reject_explicit_key_after_implicit_key()?;
-
-        // Parse value (if present before , or ])
-        if !matches!(self.peek(), Some(b',' | b']' | b'}') | None) {
-            self.parse_flow_value_node()?;
-        } else {
-            // Empty value (null)
-            self.set_ib();
-            self.write_bp_open();
-            // Null has no text end
-            self.write_bp_close();
-        }
+        let owner = self.parse_flow_pair_value()?;
 
         // Close implicit mapping
         self.write_bp_close();
 
-        Ok(())
+        Ok(owner)
     }
 
     /// Dispatches a flow collection or block scalar starting a block-context
@@ -8673,20 +8768,24 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // Skip `[`; a comment on a line of its own after it heads the first element (#6334), one
         // on its line is dropped. JSON holds none.
         self.advance();
+        // One deferred by the collection around this one does not reach into it.
+        self.flow_deferred_comment = None;
         if self.json_strict {
             self.skip_flow_whitespace();
         } else {
-            self.skip_flow_whitespace_noting_line_comment(None, CommaLine::Own);
+            self.skip_flow_whitespace_noting_line_comment(FlowOwner::Nobody, CommaLine::Own);
         }
 
         // Parse items
         let mut first = true;
-        // The element the cursor is after, which a comment on the same line belongs to (#6334).
-        let mut prev_element: Option<usize> = None;
+        // What a comment on the line the cursor is on belongs to (#6334).
+        let mut prev_element = FlowOwner::Nobody;
         // The last element read and where it ended, for a foot comment and for a comma that starts
         // a line (#6334).
         let mut last_element: Option<usize> = None;
         let mut element_end = self.pos;
+        // Whether that element is a single pair.
+        let mut after_pair = false;
         while self.peek() != Some(b']') {
             if self.peek().is_none() {
                 return Err(YamlError::UnexpectedEof {
@@ -8713,9 +8812,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     );
                 }
                 let comma_pos = self.pos;
-                let on_comma_line = self.comma_line(prev_element, element_end, comma_pos);
+                let on_comma_line = self.comma_line(prev_element.node(), element_end, comma_pos);
+                // yq keeps a later one inside a single pair's braces, which is not done here.
+                let (comma_owner, on_comma_line) = match on_comma_line {
+                    CommaLine::Head if after_pair => (FlowOwner::Nobody, CommaLine::Own),
+                    other => (prev_element, other),
+                };
                 self.advance(); // Skip `,`
-                self.skip_flow_whitespace_noting_line_comment(prev_element, on_comma_line);
+                self.skip_flow_whitespace_noting_line_comment(comma_owner, on_comma_line);
 
                 // #2279: `[1,,2]` -- a second `,` where an element belongs
                 // (#2886: in YAML input too, as in go-yaml).
@@ -8744,7 +8848,6 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 }
             }
             first = false;
-            prev_element = None;
 
             // #4558: an item that opens with a `:` and a blank (`[: x]`, `[a, : x]`) is an empty
             // key yq rejects ("did not find expected node content"); a `:` straight before
@@ -8762,6 +8865,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             let is_mapping_entry = is_explicit_key || self.looks_like_flow_mapping_entry();
             // A single pair is a mapping of its own, whose key owns the comments (#6334).
             let marked_bp = element_bp + usize::from(is_mapping_entry);
+            after_pair = is_mapping_entry;
             self.take_flow_head(marked_bp);
             last_element = Some(marked_bp);
             if self.json_strict && is_mapping_entry {
@@ -8773,31 +8877,34 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // other json_strict rejection in this loop.
                 return Err(self.err_unexpected_char(self.pos, "mapping entry inside JSON array"));
             }
-            if is_explicit_key {
-                self.parse_explicit_flow_mapping_entry()?;
+            prev_element = if is_explicit_key {
+                self.parse_explicit_flow_mapping_entry()?
             } else if is_mapping_entry {
                 // Handles all key forms, including a leading anchor or alias
                 // (`[&x k: 1, *x: 2]`, #409), { and [, quoted, and plain scalar
                 // keys. This is an implicit single-pair mapping: [ key : value ]
-                self.parse_implicit_flow_mapping_entry()?;
+                self.parse_implicit_flow_mapping_entry()?
             } else {
                 // Not a key:value pair - a property (anchor and/or tag) or an
                 // alias here prefixes a standalone value instead
                 // (`[&x a, *x]`, `[!!str a]`), so it's consumed only now that
                 // the pair check has ruled that out.
                 self.parse_flow_value_node()?;
-                prev_element = Some(element_bp);
-            }
+                self.take_flow_deferred(element_bp);
+                FlowOwner::Node(element_bp)
+            };
             element_end = self.pos;
             self.skip_flow_whitespace_noting_line_comment(prev_element, CommaLine::Own);
         }
         self.give_flow_foot(last_element);
+        let deferred = self.flow_deferred_comment.take();
 
         // Skip `]`
         if self.peek() == Some(b']') {
             self.set_ib();
             self.advance();
         }
+        self.give_flow_deferred_to_collection(deferred, container_bp_pos);
 
         // A trailing comment right after `]` belongs to this sequence as a
         // whole (#710), e.g. `a: [1, 2, 3] # comment`.
@@ -8830,10 +8937,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
         // Skip `{`; as after `[`, a comment on a line of its own heads the first entry (#6334).
         self.advance();
+        self.flow_deferred_comment = None;
         if self.json_strict {
             self.skip_flow_whitespace();
         } else {
-            self.skip_flow_whitespace_noting_line_comment(None, CommaLine::Own);
+            self.skip_flow_whitespace_noting_line_comment(FlowOwner::Nobody, CommaLine::Own);
         }
 
         // #2777: real yq's own JSON-sourced object grammar is not YAML's
@@ -8847,11 +8955,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             self.parse_yaml_flow_mapping_entries()?;
         }
 
+        let deferred = self.flow_deferred_comment.take();
+
         // Skip `}`
         if self.peek() == Some(b'}') {
             self.set_ib();
             self.advance();
         }
+        self.give_flow_deferred_to_collection(deferred, container_bp_pos);
 
         // A trailing comment right after `}` belongs to this mapping as a
         // whole (#710), e.g. `a: {b: 1} # comment`.
@@ -9048,8 +9159,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     fn parse_yaml_flow_mapping_entries(&mut self) -> Result<(), YamlError> {
         // Parse key-value pairs
         let mut first = true;
-        // The value the cursor is after, which a comment on the same line belongs to (#6334).
-        let mut prev_value: Option<usize> = None;
+        // What a comment on the line the cursor is on belongs to (#6334).
+        let mut prev_value = FlowOwner::Nobody;
         // The last entry's key and where the entry ended, as in a flow sequence (#6334).
         let mut last_key: Option<usize> = None;
         let mut entry_end = self.pos;
@@ -9074,7 +9185,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         self.err_unexpected_char(self.pos, "expected ',' or '}' in flow mapping")
                     );
                 }
-                let on_comma_line = self.comma_line(prev_value, entry_end, self.pos);
+                let on_comma_line = self.comma_line(prev_value.node(), entry_end, self.pos);
                 self.advance(); // Skip `,`
                 self.skip_flow_whitespace_noting_line_comment(prev_value, on_comma_line);
 
@@ -9093,7 +9204,6 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             }
             let first_entry = first;
             first = false;
-            prev_value = None;
 
             // `? ` is a node marker, not key text: consume it *before* the interest bit
             // is planted, or the indicator and the space after it land inside the key's
@@ -9127,7 +9237,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // The entry's comments on lines of their own are its key's head, as in a block mapping
             // (#6334).
             self.take_flow_head(self.bp_pos);
-            last_key = Some(self.bp_pos);
+            let key_bp = self.bp_pos;
+            last_key = Some(key_bp);
             self.write_bp_open();
             if explicit {
                 // Records its own end, or none at all for a nested flow container.
@@ -9157,22 +9268,36 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 }
                 self.advance(); // Skip `:`
                                 // Comments on lines of their own between the colon and the value are held like any
-                                // other: yq gives them to the next entry (or the value's first element), and drops
-                                // one on the colon's line (#6334).
-                self.skip_flow_whitespace_noting_line_comment(None, CommaLine::Own);
+                                // other: yq gives them to the next entry (or the value's first element). One on
+                                // the colon's line goes to the value when it is a scalar (#6334).
+                let carried = self.flow_deferred_comment.take();
+                self.skip_flow_whitespace_noting_line_comment(FlowOwner::NextValue, CommaLine::Own);
                 self.reject_explicit_key_after_implicit_key()?;
 
-                // A value that is absent (`{a: , b: 1}`) has no node for a comment to follow.
+                // A value that is absent (`{a: , b: 1}`, `{a: &x , b: 1}`) has no token for a
+                // comment to follow.
+                self.parse_flow_node_properties()?;
                 let has_value = !matches!(self.peek(), Some(b',' | b'}'));
                 let value_bp = self.bp_pos;
-                self.parse_flow_value_node()?;
-                prev_value = has_value.then_some(value_bp);
+                if has_value {
+                    self.carry_flow_deferred(carried);
+                    self.parse_flow_value_node()?;
+                    self.take_flow_deferred(value_bp);
+                    prev_value = FlowOwner::Node(value_bp);
+                } else {
+                    self.parse_flow_value_node()?;
+                    self.give_flow_carried(value_bp, carried);
+                    prev_value = FlowOwner::NextValue;
+                }
             } else if matches!(self.peek(), Some(b',' | b'}')) {
-                // Key without colon/value - emit empty value (implicit null)
+                // Key without colon/value - emit empty value (implicit null), which a comment can
+                // follow
+                let value_bp = self.bp_pos;
                 self.set_ib();
                 self.write_bp_open();
                 // Null has no text end
                 self.write_bp_close();
+                prev_value = self.flow_keyless_value_owner(key_bp, value_bp);
             } else {
                 return Err(self.err_unexpected_char(
                     self.pos,

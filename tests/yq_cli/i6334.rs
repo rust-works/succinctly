@@ -577,6 +577,166 @@ fn test_p_holds_the_comment_of_a_flow_element_that_is_a_collection_6334() -> Res
     Ok(())
 }
 
+/// A comment after a single pair in a flow sequence, and after an empty flow value, where yq gives it to
+/// the next value read or to the collection that closes first. Every output captured from yq v4.53.3.
+#[test]
+fn test_flow_comment_after_a_single_pair_or_an_empty_value_6334() -> Result<()> {
+    let rows: [(&str, &str, &[&str], &str); 29] = [
+        // Own-line comments after a single pair's trailing comma stay, though the one on the
+        // comma's line is dropped.
+        (
+            "v: [{}\n  , true\n  , \"q\", # c1\n  k3: \"q\" # c2\n  ,\n  # o3\n   # c4\n  ]\n",
+            ".",
+            &[],
+            "v: [{}, true, \"q\", # c1\n  {k3: \"q\", # c2\n    # o3\n    # c4\n}]\n",
+        ),
+        // Not yq's `a: # k` / blank / `# y` / `b:`: the key keeps its own comment and the later one
+        // is not given to its empty value, which would move the key's.
+        (
+            "v: {a # k\n  , # y\n  b}\n",
+            ".",
+            &["-P"],
+            "v:\n  a: # k\n  b:\n",
+        ),
+        ("v: [a: 1, # c\n  b]\n", ".", &[], "v: [{a: 1, # c\n}, b]\n"),
+        ("v: [a: 1, # c\n  ]\n", ".", &[], "v: [{a: 1, # c\n}]\n"),
+        (
+            "v: [x, a: 1, # c\n  b]\n",
+            ".",
+            &[],
+            "v: [x, {a: 1, # c\n}, b]\n",
+        ),
+        (
+            "v: [a: 1\n  , # c\n  b]\n",
+            ".",
+            &[],
+            "v: [{a: 1, # c\n}, b]\n",
+        ),
+        (
+            "v: [? a : 1, # c\n  b]\n",
+            ".",
+            &[],
+            "v: [{a: 1, # c\n}, b]\n",
+        ),
+        (
+            "v: [a: [1], # c\n  b]\n",
+            ".",
+            &[],
+            "v: [{a: [1] # c\n}, b]\n",
+        ),
+        (
+            "v: [a: {x: 1}, # c\n  b]\n",
+            ".",
+            &[],
+            "v: [{a: {x: 1} # c\n}, b]\n",
+        ),
+        (
+            "v: [a: &y 1, # c\n  b]\n",
+            ".",
+            &[],
+            "v: [{a: &y 1, # c\n}, b]\n",
+        ),
+        ("v: [a: , # c\n  b]\n", ".", &[], "v: [{a: ''}, b, # c\n]\n"),
+        ("v: [a: # c\n  , b]\n", ".", &[], "v: [{a: ''}, b, # c\n]\n"),
+        (
+            "v: {a: , # c\n  b: 2}\n",
+            ".",
+            &[],
+            "v: {a: '', b: 2, # c\n}\n",
+        ),
+        (
+            "v: {a: # c\n  , b: 2}\n",
+            ".",
+            &[],
+            "v: {a: '', b: 2, # c\n}\n",
+        ),
+        ("v: {a: , # c\n  }\n", ".", &[], "v: {a: ''} # c\n"),
+        ("v: {a: # c\n  }\n", ".", &[], "v: {a: ''} # c\n"),
+        ("v: [a: , # c\n  ]\n", ".", &[], "v: [{a: ''}] # c\n"),
+        (
+            "v: [p, q, a: , # c\n  ]\nw: 1\n",
+            ".",
+            &[],
+            "v: [p, q, {a: ''}] # c\nw: 1\n",
+        ),
+        (
+            "v: [a: , # c\n  [1], d]\n",
+            ".",
+            &[],
+            "v: [{a: ''}, [1], d]\n",
+        ),
+        (
+            "v: {a: , # c\n  b: , d: 2}\n",
+            ".",
+            &[],
+            "v: {a: '', b: '', # c\n  d: 2}\n",
+        ),
+        (
+            "v: {a: , # c\n  b: 2 # e\n  }\n",
+            ".",
+            &[],
+            "v: {a: '', b: 2, # e\n}\n",
+        ),
+        (
+            "v: {a: , # c\n  b: , # e\n  d: 2}\n",
+            ".",
+            &[],
+            "v: {a: '', b: '', # c\n  d: 2, # e\n}\n",
+        ),
+        (
+            "v: {a, # c\n  b: 2}\n",
+            ".",
+            &[],
+            "v: {a: '', # c\n  b: 2}\n",
+        ),
+        (
+            "v: {a: &z , # c\n  b: 2}\n",
+            ".",
+            &[],
+            "v: {a: &z '', b: 2, # c\n}\n",
+        ),
+        (
+            "v: [a: 1, # c\n  b]\n",
+            ".",
+            &["-P"],
+            "v:\n  - a: 1 # c\n  - b\n",
+        ),
+        (
+            "v: {a: , # c\n  b: 2}\n",
+            ".",
+            &["-P"],
+            "v:\n  a:\n  b: 2 # c\n",
+        ),
+        (
+            "v: [a: 1, # c\n  b]\n",
+            ".v[0].a = 5",
+            &[],
+            "v: [{a: 5, # c\n}, b]\n",
+        ),
+        (
+            "v: [a: 1, # c\n  b]\n",
+            ".v[0].a | line_comment",
+            &[],
+            "c\n",
+        ),
+        (
+            "v: [a: , # c\n  b, d]\n",
+            ".v[1] | line_comment",
+            &[],
+            "c\n",
+        ),
+    ];
+    for (doc, filter, flags, expected) in rows {
+        let (stdout, code) = run_yq_stdin(filter, doc, flags)?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (expected, 0),
+            "{flags:?} {filter} on {doc:?}"
+        );
+    }
+    Ok(())
+}
+
 /// What is left of #6334 for a comment on a line of its own, as `docs/compliance/yq/limitations.md` lists it:
 /// each document below prints differently from yq v4.53.3 (the difference is named per row), so a change that
 /// closes one fails here and should replace the row with yq's output.
