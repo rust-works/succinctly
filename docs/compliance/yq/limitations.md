@@ -156,11 +156,12 @@ A variable bound to a construction is that new node whatever was written before,
 A variable bound to a document node is told apart in the filter's first write, and in a later one when no write ran since the binding and its slot still holds the bound value (`.c = 5 | .c2 as $v | .c = $v` links `c`, [#9039](https://github.com/rust-works/succinctly/issues/9039)).
 A binding made before another write, which may have moved or rebound its slot, keeps the link its node had at the binding, as yq's variable holds the node itself (`.c2 as $v | .c = 5 | .c = $v` links `c`, [#9051](https://github.com/rust-works/succinctly/issues/9051)).
 It does so only while the anchor still has an alias and holds the bound value: once a write has replaced every alias of the anchor (`.c = 5 | .c2 as $v | .c2 = 8 | .c = $v`) or rewritten it (`.c2 as $v | .b.e = 7 | .c = 5 | .c = $v`), and for a binding made in an outer scope, `c` is left detached where yq links it.
-A variable bound to a node that is no alias leaves the table as it was after such a write, since the table's positions may no longer name that node (`.b as $v | .x = 5 | .c = $v` keeps `c` an alias where yq makes it a copy).
+A variable bound to a node that is no alias leaves the table as it was after such a write, since the table's positions may no longer name that node (`.b as $v | .x = 5 | .c = $v | .c.d = 9` writes `b.d` too, where yq makes `c` a copy).
 A variable bound to any other value at no document position (the result of a function) is not told apart at all.
 Either leaves the table as it was, so a later write through `b` reaches `a` where yq leaves it.
 In the YAML output, an `as` chain that rebinds an alias and then writes the anchor or another alias (`.a as $v | .b = $v | .a.p = 9`) keeps the right values but leaves the rebound position's own comment as a foot comment, and a position linked through a variable (`.b as $v | .x = $v`) prints its value where yq prints an alias.
 So does a position a variable relinks after a write when the relink is a `|=` or a later write goes through the anchor or another alias (`.c = 5 | .c2 as $v | .c = $v | .c2.d = 9`).
+A position that takes a copy of an alias through a variable after an earlier write does not take the alias's comment (`.x = 5 | .c as $v | .c2 = $v` prints `c2: *b` where yq prints `c2: *b # cc`, [#9081](https://github.com/rust-works/succinctly/issues/9081)).
 The written value is never affected, only which other positions follow it. Two further
 consequences are recorded divergences/limitations rather than matches:
 
