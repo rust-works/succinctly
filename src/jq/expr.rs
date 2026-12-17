@@ -4943,6 +4943,13 @@ impl Expr {
         matches!(self, Self::Pipe(stages) if matches!(stages.first(), Some(Self::Comma(_))))
     }
 
+    /// Whether this key-rename target is an all-key comma rewritten by `yq_split_whole_program`
+    /// (`((P1 | key), (P2 | key)) = LITERAL`, #8139 / #8140).
+    #[must_use]
+    pub fn is_pure_key_comma_rename(&self) -> bool {
+        matches!(self, Self::Paren(inner) if inner.is_split_key_rename())
+    }
+
     /// `PATH` of a metadata-write target spelled `(PATH | key)`: the mapping-key node of the member
     /// `PATH` names, which is where yq keeps the comments above and below an entry (#2796).
     /// `None` for any other target.

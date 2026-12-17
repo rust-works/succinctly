@@ -90,9 +90,12 @@ pub(super) fn supported(expr: &Expr) -> bool {
             target
                 .key_node_prefix()
                 .is_some_and(|prefix| match &prefix {
-                    Expr::Comma(keys) if target.is_split_key_rename() => keys
-                        .iter()
-                        .all(|key| rename_target(key) || sliced_path(key)),
+                    Expr::Comma(keys)
+                        if target.is_split_key_rename() || target.is_pure_key_comma_rename() =>
+                    {
+                        keys.iter()
+                            .all(|key| rename_target(key) || sliced_path(key))
+                    }
                     path => rename_target(path),
                 })
                 && supported(value)
@@ -381,12 +384,13 @@ fn rename_target(expr: &Expr) -> bool {
         Expr::Identity
         | Expr::Field(_)
         | Expr::Index { .. }
+        | Expr::Slice { .. }
         | Expr::Iterate
         | Expr::Builtin(Builtin::Parent) => true,
         Expr::Builtin(Builtin::ParentN(n)) => super::is_numeric_parent_arg(n),
         Expr::IndexExpr { target, key } => literal_key(key) && rename_target(target),
         Expr::Pipe(parts) => parts.iter().all(rename_target),
-        Expr::Paren(inner) => rename_target(inner),
+        Expr::Paren(inner) | Expr::Optional(inner) => rename_target(inner),
         _ => false,
     }
 }
@@ -399,7 +403,7 @@ fn split_rename(expr: &Expr) -> bool {
             target,
             slot: MetaSlot::KeyName,
             ..
-        } => target.is_split_key_rename(),
+        } => target.is_split_key_rename() || target.is_pure_key_comma_rename(),
         Expr::Pipe(parts) => parts.iter().any(split_rename),
         Expr::Paren(inner) => split_rename(inner),
         _ => false,
@@ -2263,7 +2267,17 @@ fn file_index_test(condition: &Expr) -> Option<usize> {
 }
 
 pub(super) fn trace(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
-    trace_at_depth(expr, input, &[], 0)
+    trace_with_aliases(expr, input, &[])
+}
+
+/// [`trace`] with the outer document's alias groups, so key renames and writes through aliases or
+/// slice aliases keep comments, quoting, and alias marks (#8139).
+pub(super) fn trace_with_aliases(
+    expr: &Expr,
+    input: &ResultWithComments,
+    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+) -> Option<ResultWithComments> {
+    trace_at_depth(expr, input, groups, 0)
 }
 
 /// Literal file name of a `load("f.yaml")` stage (unwrapping parentheses), for replaying writes
@@ -2400,7 +2414,13 @@ fn trace_at_depth(
                 if has_more
                     && !matches!(
                         unwrap_paren_expr(part),
-                        Expr::Identity | Expr::Assign { .. } | Expr::Update { .. }
+                        Expr::Identity
+                            | Expr::Assign { .. }
+                            | Expr::Update { .. }
+                            | Expr::MetaAssign {
+                                slot: MetaSlot::KeyName,
+                                ..
+                            }
                     )
                 {
                     loaded_groups = None;

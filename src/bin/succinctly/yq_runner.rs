@@ -5279,6 +5279,31 @@ fn is_self_deleting_update_filter(filter: &Expr) -> bool {
     }
 }
 
+/// Whether `lhs` is a navigation chain that steps below a literal slice (e.g. `.s[0:1][0].y.a`,
+/// not a terminal slice like `.s[0][0:]`, #8139).
+fn lhs_is_slice_write_path(lhs: &Expr) -> bool {
+    fn walk(expr: &Expr, seen_slice: &mut bool, step_after_slice: &mut bool) -> bool {
+        match expr {
+            Expr::Identity => true,
+            Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => {
+                if *seen_slice {
+                    *step_after_slice = true;
+                }
+                true
+            }
+            Expr::Slice { .. } => {
+                *seen_slice = true;
+                true
+            }
+            Expr::Paren(inner) | Expr::Optional(inner) => walk(inner, seen_slice, step_after_slice),
+            Expr::Pipe(stages) => stages.iter().all(|s| walk(s, seen_slice, step_after_slice)),
+            _ => false,
+        }
+    }
+    let (mut seen_slice, mut step_after_slice) = (false, false);
+    walk(lhs, &mut seen_slice, &mut step_after_slice) && seen_slice && step_after_slice
+}
+
 /// Resolve which paths `expr` writes to, or `None` when any write stage's
 /// left-hand side is not a static navigation chain (#870).
 ///
@@ -5384,7 +5409,12 @@ fn collect_write_targets_with_aliases_and_int_keys(
                 // gets the node a literal builds. Nothing else is read through `.[]` here.
                 let each = kind == WriteKind::Set && fresh;
                 if !static_path_steps_each(lhs, each, &mut path) {
-                    return false;
+                    // #8139: a write stepping below a slice either stays in the copy or redirects
+                    // through an alias/merge member onto its anchor, without renumbering container
+                    // slots; when an earlier static target (such as `del(.s[0])`) is already in
+                    // `out`, accept the slice write as zero static targets instead of discarding
+                    // the earlier targets, while standalone slice writes stay `None` (#870, #8461).
+                    return !out.is_empty() && lhs_is_slice_write_path(lhs);
                 }
                 out.push(WriteTarget {
                     path,
@@ -24564,9 +24594,21 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             {
                 let input =
                     to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok();
-                let reshaped = input
-                    .as_ref()
-                    .and_then(|input| reshape_presentation::trace(expr, input));
+                let _trace_alias_guard =
+                    alias_ctx
+                        .as_ref()
+                        .map(|(pristine, groups, merged, merged_mappings)| {
+                            alias_identity::enter(
+                                alias_identity::AliasTable::from_groups(groups.clone())
+                                    .with_merged(merged.clone())
+                                    .with_merged_mappings(merged_mappings.clone())
+                                    .with_pristine(pristine.clone()),
+                            )
+                        });
+                let reshaped = input.as_ref().and_then(|input| {
+                    reshape_presentation::trace_with_aliases(expr, input, alias_groups)
+                });
+                drop(_trace_alias_guard);
                 if let Some((traced, tree)) = reshaped {
                     if results[0].0 == traced {
                         // #8273, #8281: a replay can carry `*alias` marks or `<<: *anchor` merge
