@@ -110,6 +110,26 @@ fn test_an_update_filter_that_empties_without_a_reemitting_stage_leaves_its_targ
 }
 
 #[test]
+fn test_a_map_body_in_an_update_answers_once_over_its_list_9116() -> Result<()> {
+    // A body whose own pipe empties for every element answers the list once, as yq's flat pipe
+    // does; one whose pipe is nested in an operand answers per element.
+    check(
+        "a: [1, 2]\n",
+        &[
+            (".a |= map(select(. > 1) | 5)", r#"{"a":[5]}"#),
+            (".a |= map(.zz | 5)", r#"{"a":[5]}"#),
+            (".a |= map(select(false) | 5)", r#"{"a":[5]}"#),
+            (".a |= [.[] | .zz | 5]", r#"{"a":[5]}"#),
+            (".a |= map((.zz | 5) // 9)", r#"{"a":[5,5]}"#),
+            (".a |= map(.yy // (.zz | 5))", r#"{"a":[5,5]}"#),
+            (".a |= [.[] | (.yy // (.zz | 5))]", r#"{"a":[5,5]}"#),
+            (".a |= filter(.zz | 5)", r#"{"a":[1,2]}"#),
+            (".a |= (.[] as $e | ($e | .zz | 5))", r#"{"a":5}"#),
+        ],
+    )
+}
+
+#[test]
 fn test_an_update_union_branch_and_a_stage_behind_a_binding_reemit_9116() -> Result<()> {
     // Rows the limitations page recorded as not matched on an update's right side.
     check(
