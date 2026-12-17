@@ -66,6 +66,9 @@ fn a_computed_value_passes_on_9058() -> Result<()> {
         .b | (., . + 1) | del(.) -> 2 3
         .b | @json | del(.) -> "2"
         .b | . + 1 | del((.)) -> 3
+        .b | length + 1 | del(.) -> 2
+        .b | tostring + "x" | del(.) -> "2x"
+        .b | (. or false) == true | del(.) -> true
         "#,
     )
 }
