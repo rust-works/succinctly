@@ -32,10 +32,7 @@ fn test_a_setpath_argument_reads_its_input_position_9104() -> Result<()> {
             r#".a[0] | setpath(["q"]; parent | length)"#,
             r#"{"x":1,"q":2}"#,
         ),
-        (
-            r#".a[0] | setpath([key | tostring]; 5)"#,
-            r#"{"x":1,"0":5}"#,
-        ),
+        (".a[0] | setpath([key | tostring]; 5)", r#"{"x":1,"0":5}"#),
         (".b | setpath([]; key)", r#""b""#),
         (".a[0].x | setpath([]; key)", r#""x""#),
         (
