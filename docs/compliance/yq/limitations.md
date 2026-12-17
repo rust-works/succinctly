@@ -3056,6 +3056,7 @@ same expression already answered without the consumer around it.
   After a `.[]`, `..` or comma in the same pipe the path is counted over every node, as yq counts it (#9086), and two or more paths are refused.
   Each node still reads and writes its own path in an assignment's right side (`.x = [.a[] | setpath(["q"]; 1)]`), inside `with(...)` or `map(...)`, after `.a[0,1]`, and where a stage before `setpath` has an effect or reads a position or presentation (`key`, `line`, a comment).
   The same holds for a pipe that runs once per node of an outer one (`.a[] | [.b[] | setpath(.p; 1)]`), and for a whole filter in which a `setpath` path names a variable (`setpath([$k]; 1)`), though yq counts `[$k]` over every node too.
+  Since `with` keeps a `setpath` as a write ([#9105](https://github.com/rust-works/succinctly/issues/9105)), that includes `with(.a; .l[] | setpath([]; 0))`, which writes `0` to each element where yq refuses three paths (it wrote nothing before).
 - **Two-argument escape ordering** ([#1533](https://github.com/rust-works/succinctly/issues/1533),
   now fully closed). The escape-clearing above is deliberately *not* applied to
   `fanout_two_args`: emptying one slot's values skips the body, which is where the other slot
@@ -7552,6 +7553,7 @@ values applies its body once (yq: once per value, `with(.a; .[] as $v | .[0] = $
 stage: `with(.[]; . + 1)` over a million-element array, a no-op in yq too, takes 649 ms where it took
 299 ms; an update with an assignment is unchanged.
 A `del(...)` or `delpaths(...)` in the update is applied like an assignment (#6840): `with(.a; del(.x))` removes `x`, and an assignment piped after it still runs.
+So is a `setpath(...)`, which yq applies to the node it is given ([#9105](https://github.com/rust-works/succinctly/issues/9105)): `with(.a[0]; setpath(["q"]; 1))` adds `q`, under `-i` too, and a `setpath` next to other writes in the body of `|=` is applied with them (`.a |= (setpath(["q"]; 1), .y = 1)`).
 Since [#8462](https://github.com/rust-works/succinctly/issues/8462), a self-deleting `del` inside `with` or `|=` (`with(.x; del(.[1:]))`, `.x |= del(.[1:])`, `with(.b[]; del(.))`, `with(.x[1:]; del(.))`) also deletes the target slot from its enclosing container while preserving comments (`tests/yq_cli/i8462.rs`).
 Still different: a value-producing head that yq changes in place and hands on (`with(.a; sort_keys(.) | .z = 1)` writes `z` in yq) drops the assignment after it here.
 A write wrapped in `//` (`with(.a; del(.x) // 1)`, `with(.a; (.z = 1) // 2)`) is dropped here and applied in yq.

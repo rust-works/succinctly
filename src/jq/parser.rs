@@ -2277,8 +2277,8 @@ fn with_meta_stages(path: &Expr, body: &Expr) -> Option<Expr> {
 /// where the select passes. The result is an expression that takes the node and answers it
 /// changed:
 ///
-/// - an assignment is itself, and so is a `del(...)` or `delpaths(...)` (#6840), which changes the
-///   node in place;
+/// - an assignment is itself, and so is a `del(...)`, `delpaths(...)` (#6840) or `setpath(...)`
+///   (#9105), which changes the node in place;
 /// - a comma applies each part in turn;
 /// - `select(f) | rest` is `if f then <rest> else . end`, so a failing select leaves the node;
 /// - a navigation then `rest` (`.b | .c = 1`, `.[] | select(..) | ..`) is `nav |= <rest>`, which
@@ -2292,8 +2292,11 @@ fn with_update_effect(update: &Expr) -> Expr {
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. } => update.clone(),
         // #6840: a delete changes the node in place, as an assignment does (`with(.a; del(.x))`
-        // removes `x`), so it is kept and not evaluated for its discarded value.
-        Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)) => update.clone(),
+        // removes `x`), so it is kept and not evaluated for its discarded value. So does yq's
+        // `setpath`, which writes the node it is given (#9105: `with(.a; setpath(["q"]; 1))`).
+        Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_) | Builtin::SetPath(..)) => {
+            update.clone()
+        }
         Expr::Paren(inner) => with_update_effect(inner),
         Expr::Comma(items) => Expr::pipe(items.iter().map(with_update_effect).collect()),
         Expr::Pipe(stages) => with_update_pipe_effect(stages),
@@ -2445,7 +2448,7 @@ fn answers_the_node(expr: &Expr, allow_empty: bool) -> bool {
         | Expr::Update { .. }
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
-        | Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)) => true,
+        | Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_) | Builtin::SetPath(..)) => true,
         Expr::Paren(inner) => answers_the_node(inner, allow_empty),
         Expr::Pipe(stages) => stages
             .iter()
@@ -2620,9 +2623,9 @@ fn is_navigation_expr(expr: &Expr) -> bool {
     }
 }
 
-/// Whether `expr` is an in-place write of a `with` update: an assignment (`=`, `|=`, `op=`, `//=`)
-/// or a delete (`del`, `delpaths`, #6840), alone or comma'd or piped with others, or behind a
-/// binding (#7068). It reads every branch of a comma, where [`answers_the_node`] reads the first.
+/// Whether `expr` is an in-place write of a `with` update: an assignment (`=`, `|=`, `op=`, `//=`),
+/// a delete (`del`, `delpaths`, #6840) or a `setpath` (#9105), alone or comma'd or piped with
+/// others, or behind a binding (#7068). It reads every branch of a comma, where [`answers_the_node`] reads the first.
 /// Not
 /// `eval::is_assignment_expr`, whose answer serves the evaluator's own analyses and so has to
 /// stay what they need.
@@ -2632,8 +2635,9 @@ fn is_with_write_expr(expr: &Expr) -> bool {
         | Expr::Update { .. }
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. } => true,
-        // #6840: `del` and `delpaths` write in place like an assignment (see `with_update_effect`).
-        Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)) => true,
+        // #6840: `del` and `delpaths` write in place like an assignment (see `with_update_effect`),
+        // and so does `setpath` (#9105).
+        Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_) | Builtin::SetPath(..)) => true,
         Expr::Paren(inner) => is_with_write_expr(inner),
         // A binding around writes writes in place (`(.x as $v | .y = $v) | .z = 2` writes `y`
         // and `z`, as yq does; #7068's rewritten `//` updates are such bindings).
