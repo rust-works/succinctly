@@ -48,7 +48,7 @@ use super::expr::{
     ModuleMeta, NumberKey, ObjectEntry, ObjectKey, Param, Pattern, PatternEntry, Program,
     SliceBoundKey, StringPart, TextCodec,
 };
-use super::value::{parse_i64_or_f64_in, NumberRepr, OwnedValue};
+use super::value::{parse_i64_exact, parse_i64_or_f64_in, NumberRepr, OwnedValue};
 use super::walk::{any_subexpr, map_subexprs};
 
 /// The builtins that answer from the *node* their input is, which a fold's loop variable loses:
@@ -1880,6 +1880,43 @@ fn number_exponent_len(rest: &[u8]) -> usize {
     } else {
         1 + sign + digits
     }
+}
+
+/// yq's refusal of a decimal number literal it cannot read (#9069), or `None` when it reads it.
+///
+/// yq's lexer reads an integer token (`-?[0-9]+`) with `strconv.ParseInt(text, 10, 64)` and any
+/// other number token with `strconv.ParseFloat(text, 64)`, and an error from either refuses the
+/// program: an integer past `i64` and a float past `f64` (`1e999`, `1.8e308`) are refused, while a
+/// float that underflows (`1e-999`) is read. The token takes a `-` written right before the digits,
+/// so `1-1e999` is refused as `"-1e999"`, which `minus_before` says; `text` holds the `-` itself
+/// when the literal was parsed with it. A sign that brings an integer back into range
+/// (`1-9223372036854775808`) is not named: yq reads that token and then refuses the program for
+/// another reason. jq reads every one of these, so jq mode never calls this.
+fn yq_number_literal_out_of_range(text: &str, minus_before: bool) -> Option<String> {
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let integer = !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit());
+    let reader = if integer {
+        if parse_i64_exact(text).is_some() {
+            return None;
+        }
+        "ParseInt"
+    } else if text.parse::<f64>().is_ok_and(f64::is_infinite) {
+        "ParseFloat"
+    } else {
+        return None;
+    };
+    let signed = format!("-{text}");
+    let token = if minus_before
+        && !text.starts_with('-')
+        && !(integer && parse_i64_exact(&signed).is_some())
+    {
+        signed.as_str()
+    } else {
+        text
+    };
+    Some(format!(
+        "strconv.{reader}: parsing \"{token}\": value out of range"
+    ))
 }
 
 /// `text` with the redundant leading zeros of its integer part dropped (`007.50` is `7.50`,
@@ -6417,6 +6454,13 @@ impl<'a> Parser<'a> {
         } else {
             num_str
         };
+        // #9069: yq refuses an integer past `i64` and a float past `f64` as it lexes them.
+        if self.mode == ParserMode::Yq {
+            let minus_before = start > 0 && self.input.as_bytes()[start - 1] == b'-';
+            if let Some(message) = yq_number_literal_out_of_range(num_str, minus_before) {
+                return Err(ParseError::new(message, start));
+            }
+        }
         // #2936: the literal's double follows the mode. jq reads a program
         // literal through the same 17-digit decNumber rounding it applies to
         // a document number (`2.7293109604053567083 + 0` is

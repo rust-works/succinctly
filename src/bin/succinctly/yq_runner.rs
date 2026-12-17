@@ -26005,8 +26005,8 @@ fn write_result<W: Write>(
     );
 
     // #6867: the writer put `null` where yq's JSON encoder fails.
-    // A flag the walk cannot explain (a query literal like `1e400` under `--input-format json`,
-    // #1498) keeps the `null` it was written with.
+    // A flag the walk cannot explain keeps the `null` it was written with (a query literal like
+    // `1e400` under `--input-format json` was one, #1498, until the parser refused it, #9069).
     if output::take_non_finite_json_write() {
         if let Some(message) = json_value.yq_non_finite_json_error(config.sort_keys) {
             anyhow::bail!(message);
