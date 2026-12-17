@@ -33,6 +33,16 @@ pub enum YamlError {
         context: &'static str,
     },
 
+    /// A `,`, `]` or `}` where a block node would start, which yq mode refuses (#8905). Printed
+    /// as [`Self::UnexpectedCharacter`] with go-yaml's `did not find expected node content`, and
+    /// told apart from it by `from_yaml`, which reads the first document alone as yq does.
+    FlowIndicatorOpensNode {
+        /// Byte offset of the indicator in input
+        offset: usize,
+        /// The indicator
+        char: char,
+    },
+
     /// Text at column 0 below an empty block scalar on a later document's `---` line, which no
     /// `---` starts (#8239). Printed as [`Self::UnexpectedCharacter`] with go-yaml's `did not find
     /// expected <document start>`, and told apart from it by `from_yaml`, which reads the first
@@ -205,6 +215,12 @@ impl fmt::Display for YamlError {
                     "unexpected character '{char}' at offset {offset}: {context}"
                 )
             }
+            Self::FlowIndicatorOpensNode { offset, char } => {
+                write!(
+                    f,
+                    "unexpected character '{char}' at offset {offset}: did not find expected node content"
+                )
+            }
             Self::DocumentStartBelowBlockScalar { offset, char } => {
                 write!(
                     f,
@@ -354,6 +370,18 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "unexpected character 'a' at offset 6: mapping values are not allowed in this context"
+        );
+    }
+
+    #[test]
+    fn test_flow_indicator_opens_node_display_8905() {
+        let err = YamlError::FlowIndicatorOpensNode {
+            offset: 3,
+            char: ',',
+        };
+        assert_eq!(
+            err.to_string(),
+            "unexpected character ',' at offset 3: did not find expected node content"
         );
     }
 

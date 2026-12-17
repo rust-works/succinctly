@@ -45686,6 +45686,17 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
             bytes = &bytes[..offset];
             build(bytes)
         }
+        // `,`, `]` and `}` scan as tokens, so in a later document they are the parser's to refuse,
+        // after the decoder has returned the first one (`"a\n---\n,x" | from_yaml` is `"a"`, #8905).
+        Err(e @ crate::yaml::YamlError::FlowIndicatorOpensNode { offset, .. }) => {
+            match first_of_several_documents(bytes, offset) {
+                Some(first) => {
+                    bytes = first;
+                    build(bytes)
+                }
+                None => Err(e),
+            }
+        }
         // A collection on a `---` line is only reached when that line is what ends the first
         // document (#8681): `"x\n--- a: 1" | from_yaml` fails in yq, and `"x\n--- y\n--- a: 1"`
         // and `"x\n...\n--- a: 1"` are `"x"`.
@@ -45735,6 +45746,31 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
         }
         Err(e) => suppress_or_raise(e, optional),
     }
+}
+
+/// The first document of `text` alone, when a `---` or `...` line ends it at or before `offset`
+/// (#8905). Markers, comments and directives in front of the first content open that document and
+/// end none.
+fn first_of_several_documents(text: &[u8], offset: usize) -> Option<&[u8]> {
+    let mut at = 0;
+    let mut content = false;
+    for line in text.split(|&b| matches!(b, b'\n' | b'\r')) {
+        if at > offset {
+            break;
+        }
+        let marker = (line.starts_with(b"---") || line.starts_with(b"..."))
+            && line.get(3).map_or(true, |b| matches!(b, b' ' | b'\t'));
+        if marker && content {
+            return Some(&text[..at]);
+        }
+        let rest = if marker { &line[3..] } else { line };
+        content |= rest
+            .iter()
+            .find(|&&b| !matches!(b, b' ' | b'\t'))
+            .is_some_and(|&b| b != b'#' && (marker || b != b'%'));
+        at += line.len() + 1;
+    }
+    None
 }
 
 /// Whether the first document of `text` is over before `text` ends (#8681): another document

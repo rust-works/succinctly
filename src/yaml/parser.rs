@@ -9592,7 +9592,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     fn reject_unstartable_block_plain_at(&self, at: usize) -> Result<(), YamlError> {
         self.reject_unstartable_plain_at(at)?;
         if matches!(self.input.get(at), Some(b',' | b']' | b'}')) {
-            return Err(self.err_unexpected_char(at, "did not find expected node content"));
+            return Err(YamlError::FlowIndicatorOpensNode {
+                offset: at,
+                char: char::from(self.input[at]),
+            });
         }
         Ok(())
     }
