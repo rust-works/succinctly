@@ -4,6 +4,9 @@
 //! the number. Every row is a live capture from yq v4.53.3 (the YAML output and `-o=json -I0`
 //! of the same filter), over one document.
 //!
+//! The second half of this file is the null spellings (`~`, `Null`, `NULL` and an empty value,
+//! ADR-0028 P2), with its own documents and tables.
+//!
 //! Not here, still different from yq: arithmetic on a hex or octal integer keeps its base
 //! (`.a + 1` is `0x20` there) lands with #3027 in `i3027.rs`; `tonumber` of a spelled string is #1356.
 
@@ -170,5 +173,358 @@ fn test_slurp_and_eval_all_keep_the_spelling_2802() -> Result<()> {
     assert_eq!((out.as_str(), code), expected);
     let (out, code) = run_yq_stdin(filter, DOC, &["--eval-all", "-o=json", "-I0"])?;
     assert_eq!((out.as_str(), code), expected);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Null spellings (ADR-0028 P2). The rows are the ones of a generated differential sweep (every
+// builtin and operator over `~`, `Null`, `NULL` and an empty value, against yq v4.53.3) that
+// read a null's text, plus the operator and write rows the change could have broken.
+
+/// The sweep's document with `spelling` as the null under test.
+fn null_doc(spelling: &str) -> String {
+    let value = if spelling.is_empty() {
+        String::new()
+    } else {
+        format!(" {spelling}")
+    };
+    let item = if spelling.is_empty() {
+        "null"
+    } else {
+        spelling
+    };
+    format!("a:{value}\nb: 1\narr: [{item}, 1, x]\nm:\n  k:{value}\nl:\n  -{value}\n  - 2\n")
+}
+
+/// (filter, YAML output, JSON output) from yq v4.53.3, `{s}` standing for the spelling.
+const NULL_ROWS: &[(&str, &str, &str)] = &[
+    (".a | tostring", "{s}\n", "\"{s}\"\n"),
+    (".a | to_string", "{s}\n", "\"{s}\"\n"),
+    (".a | \"\\(.)\"", "{s}\n", "\"{s}\"\n"),
+    (".a | . + \"s\"", "s\n", "\"s\"\n"),
+    (".a | . + 1", "1\n", "1\n"),
+    (".a | . < 1", "false\n", "false\n"),
+    (".a | . <= null", "true\n", "true\n"),
+    (".a | from_yaml", "{s}\n", "null\n"),
+    (".a | from_json", "{s}\n", "null\n"),
+    (".a | @props", "{s}\n\n", "\"{s}\\n\"\n"),
+    (".a | @csv", "{s}\n", "\"{s}\"\n"),
+    (".a | @tsv", "{s}\n", "\"{s}\"\n"),
+    (".a | omit([0])", "{s}\n", "null\n"),
+    (".a | [.] | .[0] | tostring", "{s}\n", "\"{s}\"\n"),
+    (".a | {\"k\": .} | .k | tostring", "{s}\n", "\"{s}\"\n"),
+    (".a | . as $x | $x | tostring", "{s}\n", "\"{s}\"\n"),
+    (".a | [.] | unique", "- {s}\n", "[null]\n"),
+    (".a | [., 1] | min", "{s}\n", "null\n"),
+    (".a | [., null] | unique", "- {s}\n- null\n", "[null,null]\n"),
+    (".a | [.] | group_by(.)", "- - {s}\n", "[[null]]\n"),
+    (".a | [.] | to_entries", "- key: 0\n  value: {s}\n", "[{\"key\":0,\"value\":null}]\n"),
+    (".a | [.] | @csv", "{s}\n", "\"{s}\"\n"),
+    (".a | [.] | @tsv", "{s}\n", "\"{s}\"\n"),
+    (".a | [.] | tostring", "- {s}\n", "\"- {s}\"\n"),
+    (".a | [.] | to_yaml", "- {s}\n\n", "\"- {s}\\n\"\n"),
+    (".a | [.] | map(tostring)", "- \"{s}\"\n", "[\"{s}\"]\n"),
+    (".a | {(.): 1}", "{s}: 1\n", "{\"{s}\":1}\n"),
+    (".a | . as $x | {$x: 1}", "{s}: 1\n", "{\"{s}\":1}\n"),
+    (".a | .. | select(tag == \"!!null\") | tostring", "{s}\n", "\"{s}\"\n"),
+    (".a | [1][] as $i ireduce (.; .)", "{s}\n", "null\n"),
+    (".b = .m", "a: {s}\nb:\n  k: {s}\narr: [{s}, 1, x]\nm:\n  k: {s}\nl:\n  - {s}\n  - 2\n", "{\"a\":null,\"b\":{\"k\":null},\"arr\":[null,1,\"x\"],\"m\":{\"k\":null},\"l\":[null,2]}\n"),
+    (".c = .a", "a: {s}\nb: 1\narr: [{s}, 1, x]\nm:\n  k: {s}\nl:\n  - {s}\n  - 2\nc: {s}\n", "{\"a\":null,\"b\":1,\"arr\":[null,1,\"x\"],\"m\":{\"k\":null},\"l\":[null,2],\"c\":null}\n"),
+    ("del(.b)", "a: {s}\narr: [{s}, 1, x]\nm:\n  k: {s}\nl:\n  - {s}\n  - 2\n", "{\"a\":null,\"arr\":[null,1,\"x\"],\"m\":{\"k\":null},\"l\":[null,2]}\n"),
+    ("sort_keys(.)", "a: {s}\narr: [{s}, 1, x]\nb: 1\nl:\n  - {s}\n  - 2\nm:\n  k: {s}\n", "{\"a\":null,\"arr\":[null,1,\"x\"],\"b\":1,\"l\":[null,2],\"m\":{\"k\":null}}\n"),
+    (".[] | tostring", "{s}\n1\n[{s}, 1, x]\nk: {s}\n- {s}\n- 2\n", "\"{s}\"\n\"1\"\n\"[{s}, 1, x]\"\n\"k: {s}\"\n\"- {s}\\n- 2\"\n"),
+    ("@props", "a = {s}\nb = 1\narr.0 = {s}\narr.1 = 1\narr.2 = x\nm.k = {s}\nl.0 = {s}\nl.1 = 2\n\n", "\"a = {s}\\nb = 1\\narr.0 = {s}\\narr.1 = 1\\narr.2 = x\\nm.k = {s}\\nl.0 = {s}\\nl.1 = 2\\n\"\n"),
+    ("explode(.)", "a: {s}\nb: 1\narr: [{s}, 1, x]\nm:\n  k: {s}\nl:\n  - {s}\n  - 2\n", "{\"a\":null,\"b\":1,\"arr\":[null,1,\"x\"],\"m\":{\"k\":null},\"l\":[null,2]}\n"),
+    ("{(.a): 1}", "{s}: 1\n", "{\"{s}\":1}\n"),
+    (".l | group_by(.)", "- - {s}\n- - 2\n", "[[null],[2]]\n"),
+    (". as $d | $d.a | tostring", "{s}\n", "\"{s}\"\n"),
+    (".a == .m.k", "true\n", "true\n"),
+    (".a += 1", "a: 1\nb: 1\narr: [{s}, 1, x]\nm:\n  k: {s}\nl:\n  - {s}\n  - 2\n", "{\"a\":1,\"b\":1,\"arr\":[null,1,\"x\"],\"m\":{\"k\":null},\"l\":[null,2]}\n"),
+    (".a |= . + 1", "a: 1\nb: 1\narr: [{s}, 1, x]\nm:\n  k: {s}\nl:\n  - {s}\n  - 2\n", "{\"a\":1,\"b\":1,\"arr\":[null,1,\"x\"],\"m\":{\"k\":null},\"l\":[null,2]}\n"),
+    (".a // .b", "1\n", "1\n"),
+    ("[.a, null] | unique | length", "2\n", "2\n"),
+    (".a | omit([\"x\"])", "{s}\n", "null\n"),
+    (".arr | min", "{s}\n", "null\n"),
+    (".arr | max", "{s}\n", "null\n"),
+    (".arr | group_by(.)", "- - {s}\n- - 1\n- - x\n", "[[null],[1],[\"x\"]]\n"),
+    ("{\"k\": 1} * .m", "k: {s}\n", "{\"k\":null}\n"),
+    ("{\"k\": null} * .m", "k: {s}\n", "{\"k\":null}\n"),
+    (".m *n {\"k\": 1}", "k: 1\n", "{\"k\":1}\n"),
+    (".a as $x | [$x] | tostring", "- {s}\n", "\"- {s}\"\n"),
+];
+
+/// The same for an empty value, which yq holds as the empty text.
+const EMPTY_ROWS: &[(&str, &str, &str)] = &[
+    (".a | tostring", "\n", "\"\"\n"),
+    (".a | to_string", "\n", "\"\"\n"),
+    (".a | \"\\(.)\"", "\n", "\"\"\n"),
+    (".a | . + \"s\"", "s\n", "\"s\"\n"),
+    (".a | . + 1", "1\n", "1\n"),
+    (".a | . < 1", "false\n", "false\n"),
+    (".a | . <= null", "true\n", "true\n"),
+    (".a | @props", "\n\n", "\"\\n\"\n"),
+    (".a | @csv", "\n", "\"\"\n"),
+    (".a | @tsv", "\n", "\"\"\n"),
+    (".a | [.] | .[0] | tostring", "\n", "\"\"\n"),
+    (".a | {\"k\": .} | .k | tostring", "\n", "\"\"\n"),
+    (".a | . as $x | $x | tostring", "\n", "\"\"\n"),
+    (".a | [.] | unique", "-\n", "[null]\n"),
+    (".a | [., 1] | min", "\n", "null\n"),
+    (".a | [., null] | unique", "-\n- null\n", "[null,null]\n"),
+    (".a | [.] | group_by(.)", "- -\n", "[[null]]\n"),
+    (".a | [.] | to_entries", "- key: 0\n  value:\n", "[{\"key\":0,\"value\":null}]\n"),
+    (".a | [.] | @csv", "\n", "\"\"\n"),
+    (".a | [.] | @tsv", "\n", "\"\"\n"),
+    (".a | [.] | tostring", "-\n", "\"-\"\n"),
+    (".a | [.] | to_yaml", "-\n\n", "\"-\\n\"\n"),
+    (".a | [.] | map(tostring)", "- \"\"\n", "[\"\"]\n"),
+    (".a | {(.): 1}", "'': 1\n", "{\"\":1}\n"),
+    (".a | . as $x | {$x: 1}", "'': 1\n", "{\"\":1}\n"),
+    (".a | .. | select(tag == \"!!null\") | tostring", "\n", "\"\"\n"),
+    (".a | [1][] as $i ireduce (.; .)", "\n", "null\n"),
+    (".b = .m", "a:\nb:\n  k:\narr: [null, 1, x]\nm:\n  k:\nl:\n  -\n  - 2\n", "{\"a\":null,\"b\":{\"k\":null},\"arr\":[null,1,\"x\"],\"m\":{\"k\":null},\"l\":[null,2]}\n"),
+    (".c = .a", "a:\nb: 1\narr: [null, 1, x]\nm:\n  k:\nl:\n  -\n  - 2\nc:\n", "{\"a\":null,\"b\":1,\"arr\":[null,1,\"x\"],\"m\":{\"k\":null},\"l\":[null,2],\"c\":null}\n"),
+    ("del(.b)", "a:\narr: [null, 1, x]\nm:\n  k:\nl:\n  -\n  - 2\n", "{\"a\":null,\"arr\":[null,1,\"x\"],\"m\":{\"k\":null},\"l\":[null,2]}\n"),
+    ("sort_keys(.)", "a:\narr: [null, 1, x]\nb: 1\nl:\n  -\n  - 2\nm:\n  k:\n", "{\"a\":null,\"arr\":[null,1,\"x\"],\"b\":1,\"l\":[null,2],\"m\":{\"k\":null}}\n"),
+    (".[] | tostring", "\n1\n[null, 1, x]\nk:\n-\n- 2\n", "\"\"\n\"1\"\n\"[null, 1, x]\"\n\"k:\"\n\"-\\n- 2\"\n"),
+    ("@props", "a = \nb = 1\narr.0 = null\narr.1 = 1\narr.2 = x\nm.k = \nl.0 = \nl.1 = 2\n\n", "\"a = \\nb = 1\\narr.0 = null\\narr.1 = 1\\narr.2 = x\\nm.k = \\nl.0 = \\nl.1 = 2\\n\"\n"),
+    ("explode(.)", "a:\nb: 1\narr: [null, 1, x]\nm:\n  k:\nl:\n  -\n  - 2\n", "{\"a\":null,\"b\":1,\"arr\":[null,1,\"x\"],\"m\":{\"k\":null},\"l\":[null,2]}\n"),
+    ("{(.a): 1}", "'': 1\n", "{\"\":1}\n"),
+    (".l | group_by(.)", "- -\n- - 2\n", "[[null],[2]]\n"),
+    (". as $d | $d.a | tostring", "\n", "\"\"\n"),
+    (".a == .m.k", "true\n", "true\n"),
+    (".a += 1", "a: 1\nb: 1\narr: [null, 1, x]\nm:\n  k:\nl:\n  -\n  - 2\n", "{\"a\":1,\"b\":1,\"arr\":[null,1,\"x\"],\"m\":{\"k\":null},\"l\":[null,2]}\n"),
+    (".a |= . + 1", "a: 1\nb: 1\narr: [null, 1, x]\nm:\n  k:\nl:\n  -\n  - 2\n", "{\"a\":1,\"b\":1,\"arr\":[null,1,\"x\"],\"m\":{\"k\":null},\"l\":[null,2]}\n"),
+    (".a // .b", "1\n", "1\n"),
+    ("[.a, null] | unique | length", "2\n", "2\n"),
+    (".arr | min", "null\n", "null\n"),
+    (".arr | max", "null\n", "null\n"),
+    (".arr | group_by(.)", "- - null\n- - 1\n- - x\n", "[[null],[1],[\"x\"]]\n"),
+    ("{\"k\": 1} * .m", "k:\n", "{\"k\":null}\n"),
+    ("{\"k\": null} * .m", "k:\n", "{\"k\":null}\n"),
+    (".m *n {\"k\": 1}", "k: 1\n", "{\"k\":1}\n"),
+    (".a as $x | [$x] | tostring", "-\n", "\"-\"\n"),
+];
+
+/// Each row as written and with `.l[0]`, a sequence item, in place of `.a`.
+fn assert_null_rows(rows: &[(&str, &str, &str)], spelling: &str) -> Result<()> {
+    let doc = null_doc(spelling);
+    for (filter, yaml, json) in rows {
+        let mut filters = vec![(*filter).to_string()];
+        if let Some(rest) = filter.strip_prefix(".a | ") {
+            filters.push(format!(".l[0] | {rest}"));
+        }
+        let yaml = yaml.replace("{s}", spelling);
+        let json = json.replace("{s}", spelling);
+        for filter in &filters {
+            let (out, code) = run_yq_stdin(filter, &doc, &[])?;
+            assert_eq!(
+                (out.as_str(), code),
+                (yaml.as_str(), 0),
+                "{filter} over {spelling:?}"
+            );
+            let (out, code) = run_yq_stdin(filter, &doc, &["-o=json", "-I0"])?;
+            assert_eq!(
+                (out.as_str(), code),
+                (json.as_str(), 0),
+                "{filter} -o=json over {spelling:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_null_spellings_keep_their_text_where_yq_reads_it_2802() -> Result<()> {
+    for spelling in ["~", "Null", "NULL"] {
+        assert_null_rows(NULL_ROWS, spelling)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_an_empty_null_is_the_empty_text_2802() -> Result<()> {
+    assert_null_rows(EMPTY_ROWS, "")
+}
+
+/// The jq-only builtins yq has none of (`--jq-extensions`) read a spelled null as a null.
+#[test]
+fn test_jq_extension_builtins_read_a_spelled_null_as_null_2802() -> Result<()> {
+    for filter in [
+        ".a | [.] | transpose",
+        ".a as $x | null | .[$x]",
+        ".a | .[.]",
+        ".a as $x | {} | .[$x]",
+        ".a | [.] | .[0] | fromjson?",
+    ] {
+        let (spelled, spelled_code) = run_yq_stdin(filter, "a: ~\n", &["--jq-extensions"])?;
+        let (canonical, code) = run_yq_stdin(filter, "a: null\n", &["--jq-extensions"])?;
+        assert_eq!((spelled, spelled_code), (canonical, code), "{filter}");
+        assert_eq!(code, 0, "{filter}");
+    }
+    Ok(())
+}
+
+/// Rows code review and a wider differential found broken before this shipped: two collections
+/// as operands, `-e`, an encoder, a field read on a placed null, anchors and aliases, and a
+/// deleted empty value. Captured from yq v4.53.3.
+const REVIEW_ROWS: &[(&str, &[&str], &str, &str, i32)] = &[
+    ("l:\n  - ~\n  - 2\n", &[], ".l - [null]", "- 2\n", 0),
+    ("l: [~, 2]\n", &[], ".l - .l", "[]\n", 0),
+    ("a: ~\n", &[], "[.a] - [null]", "[]\n", 0),
+    ("a: ~\n", &[], "(.a | select(false)) == .a", "true\n", 0),
+    ("a: ~\n", &["-e"], ".a | [.] | .[0]", "~\n", 1),
+    ("a: ~\n", &[], ".a | @urid", "~\n", 0),
+    ("a: ~\n", &[], ".a | @base64d", "", 1),
+    (
+        "a: ~\nl: [Null]\n",
+        &["-o=lua"],
+        ".",
+        "return {\n\t[\"a\"] = nil;\n\t[\"l\"] = {\n\t\tnil,\n\t};\n};\n",
+        0,
+    ),
+    (
+        "a: ~\nl: [Null]\n",
+        &["-o=kyaml"],
+        ".",
+        "{\n  a: null,\n  l: [\n    null,\n  ],\n}\n",
+        0,
+    ),
+    (
+        "a: ~\nl: [Null, 1]\n",
+        &["-o=toml"],
+        ".",
+        "l = [\"\", 1]\n",
+        0,
+    ),
+    ("a: ~\n", &[], "{\"k\": .a} | .k | .x", "null\n", 0),
+    ("a: ~\n", &[], "{\"k\": .a} | .k | .[0]", "null\n", 0),
+    ("k: &anc\nb: *anc\n", &["-P"], ".", "k: &anc\nb: *anc\n", 0),
+    ("- &anc ~\n- *anc\n", &["-P"], ".", "- &anc ~\n- *anc\n", 0),
+    ("a: 1\nb:\n# h\n", &[], "del(.b)", "a: 1\n# h\n", 0),
+    ("a:\n  q:\n  # h\n", &[], "del(.a.q)", "a: {}\n# h\n", 0),
+    ("&k : 1\n", &[], "keys", "- &k\n", 0),
+    ("~: a\nk: ~\n", &[], "with_entries(.)", "~: a\nk: ~\n", 0),
+    ("~: a\nk: ~\n", &[], "to_entries | .[] | .key", "~\nk\n", 0),
+];
+
+#[test]
+fn test_rows_review_found_read_a_spelled_null_as_yq_2802() -> Result<()> {
+    for &(document, flags, filter, stdout, code) in REVIEW_ROWS {
+        let (out, got) = run_yq_stdin(filter, document, flags)?;
+        assert_eq!(
+            (out.as_str(), got),
+            (stdout, code),
+            "{flags:?} {filter} on {document:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A write keyed by a null spells the key as the document did, and an empty value in a block
+/// mapping that an encoder writes is `k:` alone. Captured from yq v4.53.3.
+#[test]
+fn test_a_null_key_write_and_an_encoded_empty_value_2802() -> Result<()> {
+    for (spelling, key) in [("~", "~"), ("Null", "Null"), ("NULL", "NULL"), ("", "''")] {
+        let document = format!("a: {spelling}\n");
+        let head = if spelling.is_empty() {
+            "a:\n".to_string()
+        } else {
+            document.clone()
+        };
+        for (filter, stdout) in [
+            (".a as $k | .x | .[$k] = 1", format!("{key}: 1\n")),
+            (".a as $k | .x.[$k] = 1", format!("{head}x:\n  {key}: 1\n")),
+            (".a as $k | .x[$k] |= 1", format!("{head}x:\n  {key}: 1\n")),
+            (
+                ".a as $k | .x[$k].y = 1",
+                format!("{head}x:\n  {key}:\n    y: 1\n"),
+            ),
+            (".a as $k | .x[$k]", "null\n".to_string()),
+        ] {
+            let (out, code) = run_yq_stdin(filter, &document, &[])?;
+            assert_eq!((out, code), (stdout, 0), "{filter} on {document:?}");
+        }
+    }
+    for (filter, stdout) in [
+        ("{\"k\": .a} | to_yaml", "k:\n\n"),
+        ("{\"k\": .a, \"j\": 1} | to_yaml", "k:\nj: 1\n\n"),
+        ("[{\"k\": .a}] | @yaml", "- k:\n\n"),
+    ] {
+        let (out, code) = run_yq_stdin(filter, "a:\n", &[])?;
+        assert_eq!((out.as_str(), code), (stdout, 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// yq sorts two nulls by their text, byte-wise (`""`, `NULL`, `Null`, `null`, `~`), where `min`,
+/// `max`, `unique` and `==` still treat every spelling as the same null. (filter, document, YAML
+/// output, JSON output), captured from yq v4.53.3. An update that sorts in place (`.l |= sort`)
+/// still keeps input order, recorded in `docs/compliance/yq/limitations.md`.
+const SORT_ROWS: &[(&str, &str, &str, &str)] = &[
+    (
+        "sort",
+        "- ~\n- null\n- Null\n-\n- NULL\n",
+        "-\n- NULL\n- Null\n- null\n- ~\n",
+        "[null,null,null,null,null]\n",
+    ),
+    (
+        "sort_by(.)",
+        "- ~\n- null\n- Null\n-\n- NULL\n",
+        "-\n- NULL\n- Null\n- null\n- ~\n",
+        "[null,null,null,null,null]\n",
+    ),
+    (
+        "[.[]] | sort",
+        "- ~\n- null\n- Null\n-\n- NULL\n",
+        "-\n- NULL\n- Null\n- null\n- ~\n",
+        "[null,null,null,null,null]\n",
+    ),
+    (
+        "sort | map(tostring)",
+        "- ~\n- null\n- Null\n-\n- NULL\n",
+        "- \"\"\n- \"NULL\"\n- \"Null\"\n- \"null\"\n- \"~\"\n",
+        "[\"\",\"NULL\",\"Null\",\"null\",\"~\"]\n",
+    ),
+    (
+        "[.[], 1, false, \"a\"] | sort",
+        "- ~\n- null\n",
+        "- null\n- ~\n- false\n- 1\n- a\n",
+        "[null,null,false,1,\"a\"]\n",
+    ),
+    (
+        "sort_by(.k)",
+        "- k: ~\n- k: null\n- k: Null\n- k:\n- k: NULL\n",
+        "- k:\n- k: NULL\n- k: Null\n- k: null\n- k: ~\n",
+        "[{\"k\":null},{\"k\":null},{\"k\":null},{\"k\":null},{\"k\":null}]\n",
+    ),
+    ("min", "- ~\n- null\n- Null\n", "~\n", "null\n"),
+    ("max", "- ~\n- null\n- Null\n", "~\n", "null\n"),
+    (
+        "unique",
+        "- ~\n- null\n- Null\n",
+        "- ~\n- null\n- Null\n",
+        "[null,null,null]\n",
+    ),
+    (
+        "sort | .[0] == .[2]",
+        "- ~\n- null\n- Null\n",
+        "true\n",
+        "true\n",
+    ),
+];
+
+#[test]
+fn test_two_nulls_sort_by_their_text_2802() -> Result<()> {
+    for (filter, doc, yaml, json) in SORT_ROWS {
+        let (out, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!((out.as_str(), code), (*yaml, 0), "{filter} over {doc:?}");
+        let (out, code) = run_yq_stdin(filter, doc, &["-o=json", "-I0"])?;
+        assert_eq!(
+            (out.as_str(), code),
+            (*json, 0),
+            "{filter} -o=json over {doc:?}"
+        );
+    }
     Ok(())
 }

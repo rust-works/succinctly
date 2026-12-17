@@ -54,7 +54,7 @@ by Michael Nygard.
 | [ADR-0025](adr-0025.md) | ✅ Accepted   | 2026-09-26 | Guard Recursion by the Native Stack It Spends (#3262)         |
 | [ADR-0026](adr-0026.md) | ✅ Accepted   | 2026-10-25 | Carry jq's Path Register, Not Infer It (#5223)                |
 | [ADR-0027](adr-0027.md) | ✅ Accepted   | 2026-10-28 | Keep a Repeated Key's Earlier Entries Beside the Map (#1344)  |
-| [ADR-0028](adr-0028.md) | 🟡 Proposed   | 2026-11-10 | Carry Null and Bool Spellings in OwnedValue (#2802)           |
+| [ADR-0028](adr-0028.md) | ✅ Accepted   | 2026-11-10 | Carry Null and Bool Spellings in OwnedValue (#2802)           |
 | [ADR-0029](adr-0029.md) | ✅ Accepted   | 2026-11-12 | An Owned Array Is a Window on Shared Storage (#6659)          |
 | [ADR-0030](adr-0030.md) | ✅ Accepted   | 2026-11-15 | Owned Values Carry a Handle to Their Source Node (#7243)      |
 | [ADR-0031](adr-0031.md) | ✅ Accepted   | 2026-11-27 | jq-Mode Regex Runs on Oniguruma at jq 1.7.1's Pin (#7965)     |

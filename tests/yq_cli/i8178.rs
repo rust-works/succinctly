@@ -235,13 +235,14 @@ fn shapes_that_keep_their_route_8178() -> Result<()> {
         &[A, "# c\n--- # d\nb: 2\n"],
         "a: 1\n# c\n# d\nb: 2\n",
     )?;
-    // yq writes `--- | t` for the second document.
-    check_inplace(
-        &["ea", "-i", "-N"],
-        ".b = 9",
-        &["# h\na: 1\n", "  ---\n|\n  t\n"],
-        "a: 1\nb: 9\nt\n\n",
-    )
+    // yq writes `--- | t` for the second document, which it cannot read back. Here the string `t`
+    // would follow a mapping, so nothing is written (#8906).
+    let contents = ["# h\na: 1\n", "  ---\n|\n  t\n"];
+    let ran = run(&["ea", "-i", "-N"], ".b = 9", &contents)?;
+    assert_eq!((ran.out.as_str(), ran.code), ("", Some(1)), "{}", ran.err);
+    assert!(ran.err.contains("--unwrapScalar=false"), "{}", ran.err);
+    assert_eq!(ran.after, contents);
+    Ok(())
 }
 
 /// Shapes the no-header reading would mangle keep the header route, which gives yq's answer: a

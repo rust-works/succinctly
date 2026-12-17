@@ -1,10 +1,13 @@
-//! #8273: the `load` replay of #5439 kept the aliases of the loaded file in its tree after a later write
-//! replaced the node one stood on, so `load("f.yaml") | .c = 2` over `b: &a 1` / `c: *a` printed `c: *a`,
-//! which reads back as `c: 1`. The anchor soundness pass (#763), which ran only for an input document with
-//! aliases of its own, now also runs over a replayed tree that holds an alias, and judges each alias by its
-//! own node: one whose node no longer holds what it read as when the file was read is dropped, so the node
-//! prints as its value. An alias whose node still holds that value is kept, as main and yq print it.
-//! The yq rows were captured from yq v4.53.3.
+//! #8273: anchor soundness for YAML documents replayed from `load(...)`.
+//!
+//! The `load` replay of #5439 kept the aliases of the loaded file in its tree after a later write
+//! replaced the node one stood on, so `load("f.yaml") | .c = 2` over `b: &a 1` / `c: *a` printed
+//! `c: *a`, which reads back as `c: 1`. The anchor soundness pass (#763), which originally ran
+//! only for an input document with aliases of its own, now runs over every replayed tree that
+//! holds an alias mark or merge record — including after arithmetic/merge operators (`+`, `*`,
+//! `*=`, `+=`, `|=` with `+`) and over documents that declare an anchor name more than once — so
+//! every alias whose value no longer matches its active preceding anchor is dropped and printed as
+//! its value. The yq rows were captured from yq v4.53.3.
 
 use anyhow::Result;
 use std::process::{Command, Stdio};
@@ -16,12 +19,14 @@ const FILES: &[(&str, &str)] = &[
     ("t.yaml", "b: &a x\nc: *a\nd: *a\n"),
     ("m.yaml", "b: &a 1\nc: *a\nd: *a\ne: &a 2\nf: *a\n"),
     ("g.yaml", "b: &x {d: 1}\nc: *x\n"),
+    ("f1.yaml", "a: &x {p: 1, q: 2}\nb: *x\n"),
     ("k.yaml", "a: &v v\n*v : 2\n"),
     ("s.yaml", "- &i 1\n- *i\n"),
     ("z.yaml", "z: &a 1\na: *a\n"),
     // An input whose `&a` the loaded file's `&a` shadows for `q`.
     ("in.yaml", "p: &a 9\nx: 0\nq: *a\n"),
     ("in2.yaml", "x: 1 # one\n"),
+    ("multi.yaml", "x: 1\n---\ny: 2\n"),
 ];
 
 /// (flags, filter, input file or `-n`, stdout here and in yq). Each reads back as its `-o json` value.
@@ -46,24 +51,33 @@ const SAME: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&[], ". * load(\"f.yaml\")", Some("in2.yaml"), "x: 1 # one\nb: &a 1\nc: *a\n"),
     (&[], ". * load(\"f.yaml\")", Some("in.yaml"), "p: &a 9\nx: 0\nq: *a\nb: &a 1\nc: *a\n"),
     (&[], ".x = load(\"f.yaml\") | .x", Some("in.yaml"), "b: &a 1\nc: *a\n"),
+    // Arithmetic/merge operators and redeclared anchor names: soundness still runs when the outer
+    // document has no aliases.
+    (&[], "load(\"f.yaml\") | .c = 2 | .z = 1 + 1", None, "b: &a 1\nc: 2\nz: 2\n"),
+    (&[], "load(\"f.yaml\") * {\"c\": 2}", None, "b: &a 1\nc: 2\n"),
+    (&[], "load(\"m.yaml\") | .c = 2", None, "b: &a 1\nc: 2\nd: *a\ne: &a 2\nf: *a\n"),
+    (&["-o", "json", "-I0"], "load(\"f.yaml\") * {\"c\": 2}", None, "{\"b\":1,\"c\":2}\n"),
+    (&["-o", "json", "-I0"], "load(\"m.yaml\") | .c = 2", None, "{\"b\":1,\"c\":2,\"d\":1,\"e\":2,\"f\":2}\n"),
+    (&[], "load(\"f.yaml\") + {\"c\": 2}", None, "b: &a 1\nc: 2\n"),
+    (&[], "load(\"f.yaml\") | . *= {\"c\": 2}", None, "b: &a 1\nc: 2\n"),
+    (&[], "load(\"f.yaml\") | . += {\"c\": 2}", None, "b: &a 1\nc: 2\n"),
+    (&[], "load(\"g.yaml\") * {\"c\": {\"d\": 2}}", None, "b: &x {d: 1}\nc:\n  d: 2\n"),
+    (&[], "load(\"m.yaml\") | .f = 9", None, "b: &a 1\nc: *a\nd: *a\ne: &a 2\nf: 9\n"),
+    (&[], "load(\"m.yaml\") | .b = 9", None, "b: &a 9\nc: *a\nd: *a\ne: &a 2\nf: *a\n"),
+    (&[], "load(\"m.yaml\") | .e = 9", None, "b: &a 1\nc: *a\nd: *a\ne: &a 9\nf: *a\n"),
+    (&[], "load(\"f.yaml\") * {\"c\": 2}", Some("in2.yaml"), "b: &a 1\nc: 2\n"),
+    (&[], "load(\"f.yaml\") | .c = 2 | .z = 1 + 1", Some("in2.yaml"), "b: &a 1\nc: 2\nz: 2\n"),
+    (&[], ". * load(\"f.yaml\") | .c = 2", Some("in2.yaml"), "x: 1 # one\nb: &a 1\nc: 2\n"),
+    (&[], ". * load(\"f.yaml\") | .c = 2", Some("in.yaml"), "p: &a 9\nx: 0\nq: *a\nb: &a 1\nc: 2\n"),
+    (&[], ". * load(\"f.yaml\") | .c = 2", Some("multi.yaml"), "x: 1\nb: &a 1\nc: 2\n---\ny: 2\nb: &a 1\nc: 2\n"),
+    (&[], ". + (load(\"f.yaml\") * {\"c\": 2})", Some("multi.yaml"), "x: 1\nb: &a 1\nc: 2\n---\ny: 2\nb: &a 1\nc: 2\n"),
 ];
 
 /// (filter over `-n`, stdout here, in main and in yq). Key aliases (`*v : 2`) do not follow writes
-/// to their anchor's value here, and yq's `+` on an alias node leaves it as it was.
+/// to their anchor's value here.
 #[rustfmt::skip]
 const ANCHOR_WRITTEN: &[(&str, &str)] = &[
     ("load(\"k.yaml\") | .a = \"w\"", "a: &v w\n*v : 2\n"),
-    ("load(\"t.yaml\") | .c |= . + 0", "b: &a x\nc: *a\nd: *a\n"),
-];
-
-/// (filter over `-n`, stdout here and in main, yq's stdout). After an operator, or where an anchor
-/// name is declared twice, the aliases of a loaded file print as main prints them: the alias of a
-/// node a write changed is kept, and reads back as its anchor's value.
-#[rustfmt::skip]
-const AS_MAIN: &[(&str, &str, &str)] = &[
-    ("load(\"f.yaml\") | .c = 2 | .z = 1 + 1", "b: &a 1\nc: *a\nz: 2\n", "b: &a 1\nc: 2\nz: 2\n"),
-    ("load(\"f.yaml\") * {\"c\": 2}", "b: &a 1\nc: *a\n", "b: &a 1\nc: 2\n"),
-    ("load(\"m.yaml\") | .c = 2", "b: &a 1\nc: *a\nd: *a\ne: &a 2\nf: *a\n", "b: &a 1\nc: 2\nd: *a\ne: &a 2\nf: *a\n"),
 ];
 
 /// A row: (flags, filter, input file or `-n`, stdout here, yq's stdout).
@@ -81,6 +95,16 @@ const DIFFERENT: &[Row] = &[
     // back as 1.
     (&[], ".x = load(\"f.yaml\")", Some("in.yaml"), "p: &a 9\nx:\n  b: &a 1\n  c: *a\nq: 9\n", "p: &a 9\nx:\n  b: &a 1\n  c: *a\nq: *a\n"),
     (&[], ".x = load(\"f.yaml\") | .x.c = 2", Some("in.yaml"), "p: &a 9\nx:\n  b: &a 1\n  c: 2\nq: 9\n", "p: &a 9\nx:\n  b: &a 1\n  c: 2\nq: *a\n"),
+    // Adding to the loaded document detaches alias identity, so `.b.q = 9` mutates only `b`; yq
+    // still prints `b: *x` (which reads back with `q: 2`, silently discarding the write), while
+    // succinctly drops the stale alias so the YAML reads back as its `-o json` value (ADR-0018).
+    (&[], "(load(\"f1.yaml\") + {\"z\": 1}) | .b.q = 9", None, "a: &x {p: 1, q: 2}\nb:\n  p: 1\n  q: 9\nz: 1\n", "a: &x {p: 1, q: 2}\nb: *x\nz: 1\n"),
+    // Redeclared anchor names with `pick`: yq emits an unanchored or mis-bound `*a` (ADR-0018).
+    (&[], "load(\"m.yaml\") | pick([\"c\"])", None, "c: 1\n", "c: *a\n"),
+    (&[], "load(\"m.yaml\") | pick([\"b\", \"f\"])", None, "b: &a 1\nf: 2\n", "b: &a 1\nf: *a\n"),
+    // yq's `+` on an alias node leaves it as `"x"`, whereas succinctly evaluates `"x" + 0` to
+    // `"x0"` and drops the stale `*a` so YAML matches `-o json` and plain file input.
+    (&[], "load(\"t.yaml\") | .c |= . + 0", None, "b: &a x\nc: x0\nd: *a\n", "b: &a x\nc: *a\nd: *a\n"),
 ];
 
 fn run(dir: &TempDir, args: &[&str], filter: &str, input: Option<&str>) -> Result<String> {
@@ -164,17 +188,29 @@ fn load_anchor_write_keeps_the_alias_as_main_does_8273() -> Result<()> {
     Ok(())
 }
 
+/// `env(NAME)` with anchors/aliases declines presentation replay (`env_document_pair`), so a write
+/// after it prints plain, sound YAML that reads back as its `-o json` value.
 #[test]
-fn load_alias_after_an_operator_prints_as_main_does_8273() -> Result<()> {
+fn env_redeclared_anchor_write_prints_sound_yaml_8273() -> Result<()> {
     let dir = files()?;
-    for (filter, want, yq) in AS_MAIN {
-        assert_ne!(want, yq, "{filter}: a row that matches yq belongs in SAME");
-        assert_eq!(run(&dir, &[], filter, None)?, *want, "{filter}");
-    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_succinctly"));
+    let output = command
+        .args(["yq", "-n", "env(V_8273) | .c = 2"])
+        .env("V_8273", "b: &a 1\nc: *a\nd: *a\ne: &a 2\nf: *a\n")
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let got = String::from_utf8(output.stdout)?;
+    assert_eq!(got, "b: 1\nc: 2\nd: 1\ne: 2\nf: 2\n");
+    assert_eq!(
+        read_back(&dir, &got)?,
+        "{\"b\":1,\"c\":2,\"d\":1,\"e\":2,\"f\":2}\n"
+    );
     Ok(())
 }
 
-/// `-i` writes the same bytes stdout shows.
+/// `-i` writes the same bytes stdout shows, for both aliased and alias-free outer files.
 #[test]
 fn load_write_in_place_prints_no_stale_alias_8273() -> Result<()> {
     let dir = files()?;
@@ -190,5 +226,15 @@ fn load_write_in_place_prints_no_stale_alias_8273() -> Result<()> {
         read_back(&dir, &written)?,
         "{\"p\":9,\"x\":{\"b\":1,\"c\":2},\"q\":9}\n"
     );
+
+    run(
+        &dir,
+        &["-i"],
+        "load(\"f.yaml\") * {\"c\": 2}",
+        Some("in2.yaml"),
+    )?;
+    let written2 = std::fs::read_to_string(dir.path().join("in2.yaml"))?;
+    assert_eq!(written2, "b: &a 1\nc: 2\n");
+    assert_eq!(read_back(&dir, &written2)?, "{\"b\":1,\"c\":2}\n");
     Ok(())
 }

@@ -70,6 +70,18 @@
 //! }
 //! ```
 
+/// The pattern that tests an [`OwnedValue`] for null, however it was spelled (ADR-0028, #2802): a plain
+/// `OwnedValue::Null` pattern misses the `~`, `Null`, `NULL` and empty nulls yq mode keeps.
+/// `owned_null!(A | B)` is null, `A` or `B` in one flat pattern (an `owned_null!() | A` would nest
+/// an or-pattern inside another). Declared before the modules, so all of them can use it.
+macro_rules! owned_null {
+    ($($also:pat_param)|*) => {
+        $crate::jq::OwnedValue::Null
+            | $crate::jq::OwnedValue::SpelledScalar($crate::jq::ScalarKind::Null, _)
+            $(| $also)*
+    };
+}
+
 mod array_index;
 mod c_builtin_identity;
 mod collect_object;
@@ -126,6 +138,7 @@ mod parser;
 #[doc(hidden)]
 pub mod path_mode;
 mod prepared;
+mod presentation_bridge;
 #[doc(hidden)]
 pub mod presentation_src;
 pub mod resolve;
@@ -194,9 +207,12 @@ pub use eval_generic::{yq_keeps_empty_list, yq_navigates_only};
 // #8174: the CLI driver decides once per program whether `with_entries` over an alias may raise.
 #[doc(hidden)]
 pub use eval::{enter_alias_refusal_scope, AliasRefusalScope};
+// #9086: the CLI driver decides once per program whether `setpath`'s path count runs.
+#[doc(hidden)]
+pub use eval::{enter_yq_setpath_uncounted_scope, YqSetpathUncounted};
 // #7154, #7180: the CLI driver decides once per program whether per-node yq origin tracking runs.
 #[doc(hidden)]
-pub use eval::eval_documents_together_with_origins;
+pub use eval::{eval_documents_together_presenting, eval_documents_together_with_origins};
 #[doc(hidden)]
 pub use eval_generic::{enter_yq_origin_tracking_scope, YqOriginTrackingScope};
 #[doc(hidden)]
@@ -235,7 +251,7 @@ pub use eval::{go_query_unescape, go_quote_bytes};
 pub use eval::yq_parse_int64;
 // #8013: which sequence index a yq `omit` key removes, shared with the CLI's comment-keeping route.
 #[doc(hidden)]
-pub use eval::yq_omit_sequence_index;
+pub use eval::{yq_lower_omit_keys_meta, yq_omit_sequence_index};
 // #8262: how yq's `omit`/`pick` match a mapping key, shared with the CLI's comment-keeping route.
 #[doc(hidden)]
 pub use eval::YqScalarNode;

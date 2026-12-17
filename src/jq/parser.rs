@@ -48,7 +48,7 @@ use super::expr::{
     ModuleMeta, NumberKey, ObjectEntry, ObjectKey, Param, Pattern, PatternEntry, Program,
     SliceBoundKey, StringPart, TextCodec,
 };
-use super::value::{parse_i64_or_f64_in, NumberRepr, OwnedValue};
+use super::value::{parse_i64_exact, parse_i64_or_f64_in, NumberRepr, OwnedValue};
 use super::walk::{any_subexpr, map_subexprs};
 
 /// The builtins that answer from the *node* their input is, which a fold's loop variable loses:
@@ -1298,11 +1298,14 @@ fn yq_string_interpolation() -> bool {
 const YQ_FORTY_GROUP_WEIGHT: usize = 16;
 
 /// yq's refusal of a value followed by a negative number (`1 -16`, `.a -1`; #7998): its tree
-/// builder is left two nodes, its words for which are these. `position` is the `-`'s.
+/// builder is left two nodes, its words for which are these. `position` is the `-`'s. A number
+/// its lexer cannot read is refused for that first (`1 -1e999`, #9069).
 #[cold]
 #[inline(never)]
-fn yq_adjacent_negative_number(position: usize) -> ParseError {
-    ParseError::new("bad expression, please check expression syntax", position)
+fn yq_adjacent_negative_number(input: &str, position: usize) -> ParseError {
+    yq_number_token_out_of_range(input, position).unwrap_or_else(|| {
+        ParseError::new("bad expression, please check expression syntax", position)
+    })
 }
 
 /// The operator yq's tree builder is left one argument short of by a `-` that has no left operand
@@ -1882,6 +1885,204 @@ fn number_exponent_len(rest: &[u8]) -> usize {
     }
 }
 
+/// Whether yq's lexer reads an exponent after `mantissa` (#9084): its float token is
+/// `-?[1-9](\.[0-9]+)?[Ee][-+]?[0-9]+`, so only one non-zero digit, with or without a fraction,
+/// takes one. `12e5`, `0e5`, `0.5e5` and `012e5` are a number and then the text `e5`, which no
+/// token takes: `lexer: invalid input text "e5"`.
+fn yq_mantissa_takes_exponent(mantissa: &str) -> bool {
+    let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa).as_bytes();
+    match unsigned {
+        [b'1'..=b'9'] => true,
+        [b'1'..=b'9', b'.', fraction @ ..] => {
+            !fraction.is_empty() && fraction.iter().all(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
+}
+
+/// yq's `lexer: invalid input text "..."` for the program from `at`: the text a lexer rule could
+/// not take, cut to 16 characters and `...` when longer, and quoted as Go's `%q` quotes it
+/// (participle's message, yq v4.53.3: `12e5abcdefghijklmno` is `"e5abcdefghijklmn..."`, and a form
+/// feed, a NBSP and U+3000 after it are `\f`, `\u00a0` and `\u3000`).
+fn yq_invalid_input_text(input: &str, at: usize) -> ParseError {
+    let rest = &input[at..];
+    let quoted = match rest.char_indices().nth(16) {
+        Some((cut, _)) => super::eval::go_quote_bytes(format!("{}...", &rest[..cut]).as_bytes()),
+        None => super::eval::go_quote_bytes(rest.as_bytes()),
+    };
+    ParseError::new(format!("lexer: invalid input text {quoted}"), at)
+}
+
+/// yq's refusal of a decimal number literal it cannot read (#9069), or `None` when it reads it.
+///
+/// yq's lexer reads an integer token (`-?[0-9]+`) with `strconv.ParseInt(text, 10, 64)` and any
+/// other number token with `strconv.ParseFloat(text, 64)`, and an error from either refuses the
+/// program: an integer past `i64` and a float past `f64` (`1e999`, `1.8e308`) are refused, while a
+/// float that underflows (`1e-999`) is read. `text` is the token, with its `-` when one was written
+/// right before the digits. jq reads every one of these, so jq mode never calls this.
+fn yq_number_literal_out_of_range(text: &str) -> Option<String> {
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let reader = if !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit()) {
+        if parse_i64_exact(text).is_some() {
+            return None;
+        }
+        "ParseInt"
+    } else if text.parse::<f64>().is_ok_and(f64::is_infinite) {
+        "ParseFloat"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "strconv.{reader}: parsing \"{text}\": value out of range"
+    ))
+}
+
+/// Where the mantissa of the number token at `at` ends, `-?[0-9]+(\.[0-9]+)?`; `None` with no
+/// digit there.
+fn yq_mantissa_end(bytes: &[u8], at: usize) -> Option<usize> {
+    let mut end = at + usize::from(bytes.get(at) == Some(&b'-'));
+    let digits_start = end;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+    }
+    if end == digits_start {
+        return None;
+    }
+    if bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+    }
+    Some(end)
+}
+
+/// [`yq_number_literal_out_of_range`] of the number token at `at`, as a parse error there.
+///
+/// This is read where the parser would otherwise refuse at the literal itself: `1 -1e999` and
+/// `to_json(1e999)` are refused for the literal, where `1 -1` and `to_json(1.5)` are a bad
+/// expression. [`yq_first_number_error`] finds a literal anywhere else.
+/// The token is yq's (`-?[0-9]+(\.[0-9]+)?`, with an exponent only after one non-zero digit), and
+/// an exponent after any other mantissa is yq's lexer error at its `e` (`1 -12e5`, #9084); with no
+/// digit at `at` it is `None`.
+fn yq_number_token_out_of_range(input: &str, at: usize) -> Option<ParseError> {
+    let bytes = input.as_bytes();
+    let mut end = yq_mantissa_end(bytes, at)?;
+    let exponent_len = number_exponent_len(&bytes[end..]);
+    if exponent_len > 0 && !yq_mantissa_takes_exponent(&input[at..end]) {
+        // yq converts the number token it has taken before it lexes on, so a mantissa out of range
+        // is refused for that first (`1 -99999999999999999999e5`).
+        let error = yq_number_literal_out_of_range(&input[at..end]).map_or_else(
+            || yq_invalid_input_text(input, end),
+            |m| ParseError::new(m, at),
+        );
+        return Some(error);
+    }
+    end += exponent_len;
+    yq_number_literal_out_of_range(&input[at..end]).map(|message| ParseError::new(message, at))
+}
+
+/// yq's refusal of a hexadecimal integer past `i64`, whose `digits` start at `at + 2`.
+fn yq_hex_out_of_range(digits: &str, at: usize) -> ParseError {
+    ParseError::new(
+        format!("strconv.ParseInt: parsing \"{digits}\": value out of range"),
+        at,
+    )
+}
+
+/// The first number literal yq's lexer cannot read (#9083).
+///
+/// yq lexes the whole program before it builds a tree, so this is reported ahead of a parse error
+/// anywhere in it. `input` is walked by yq's token rules only as far as they decide where a number
+/// can start: not in a comment, a string, a path element or a name. It is read for a program that
+/// has already failed to parse, so it chooses among errors and never refuses a program.
+#[cold]
+#[inline(never)]
+fn yq_first_number_error(input: &str, jq_extensions: bool) -> Option<ParseError> {
+    let bytes = input.as_bytes();
+    let run = |from: usize, keep: fn(u8) -> bool| {
+        from + bytes[from..].iter().take_while(|&&b| keep(b)).count()
+    };
+    let is_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'#' => at = run(at, |b| b != b'\n'),
+            b'"' => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    at += 1 + usize::from(bytes[at] == b'\\');
+                }
+                at += 1;
+            }
+            // `..` and `...` are tokens of their own, with no key after them.
+            b'.' if bytes.get(at + 1) == Some(&b'.') => at = run(at, |b| b == b'.'),
+            // `.a1e999`, `.5`: a key. `."..."` is left to the string arm.
+            b'.' if bytes.get(at + 1) != Some(&b'"') => {
+                at += 1;
+                at += input[at..]
+                    .chars()
+                    .take_while(|&c| is_yq_path_element_char(c))
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+            }
+            b'$' => at = run(at + 1, is_name),
+            b'0' if matches!(bytes.get(at + 1), Some(b'x' | b'X')) => {
+                let end = run(at + 2, |b| b.is_ascii_hexdigit());
+                let digits = &input[at + 2..end];
+                if !digits.is_empty() && i64::from_str_radix(digits, 16).is_err() {
+                    return Some(yq_hex_out_of_range(digits, at));
+                }
+                at = end;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let end = run(at, is_name);
+                // `env(..)` and `strenv(..)` are one token: the name runs to the `)`.
+                let names_a_variable =
+                    matches!(&input[at..end], "env" | "strenv") && bytes.get(end) == Some(&b'(');
+                at = if names_a_variable {
+                    run(end, |b| b != b')')
+                } else {
+                    end
+                };
+            }
+            _ => match yq_mantissa_end(bytes, at) {
+                Some(mantissa_end) => {
+                    let end = mantissa_end + number_exponent_len(&bytes[mantissa_end..]);
+                    // `--jq-extensions` reads an exponent after any mantissa (#9084).
+                    let error = if jq_extensions {
+                        yq_number_literal_out_of_range(&input[at..end])
+                            .map(|message| ParseError::new(message, at))
+                    } else {
+                        yq_number_token_out_of_range(input, at)
+                    };
+                    if error.is_some() {
+                        return error;
+                    }
+                    at = end;
+                }
+                None => at += 1,
+            },
+        }
+    }
+    None
+}
+
+/// The error yq reports for a program that stopped at `stopped`: its lexer's, if that has one no
+/// later in the program ([`yq_first_number_error`]).
+#[cold]
+#[inline(never)]
+fn yq_lexer_error_first(input: &str, stopped: ParseError, jq_extensions: bool) -> ParseError {
+    // The refusal of a jq-only name is where yq's lexer stops too.
+    let lexed = stopped.message.starts_with("lexer: ")
+        || stopped.message.starts_with("strconv.")
+        || stopped.message.contains("is not part of yq's syntax");
+    match yq_first_number_error(input, jq_extensions) {
+        Some(found) if !lexed || found.position < stopped.position => found,
+        _ => stopped,
+    }
+}
+
 /// `text` with the redundant leading zeros of its integer part dropped (`007.50` is `7.50`,
 /// `-00e1` is `-0e1`, `00` is `0`), or `None` when it has none (#5615).
 fn strip_redundant_leading_zeros(text: &str) -> Option<String> {
@@ -1942,6 +2143,20 @@ fn is_ident_start_char(c: char) -> bool {
 /// take a letter the others refuse (#7433, #106).
 fn is_ident_continue_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The length of the `()` that `text` starts with, with nothing but blanks and comments inside.
+fn empty_parens_len(text: &str) -> Option<usize> {
+    let mut rest = text.strip_prefix('(')?;
+    loop {
+        rest = rest.trim_start_matches(is_program_whitespace);
+        match rest.strip_prefix('#') {
+            Some(comment) => rest = &comment[comment.find('\n')?..],
+            None => break,
+        }
+    }
+    let after = rest.strip_prefix(')')?;
+    Some(text.len() - after.len())
 }
 
 /// `with(PATH; UPDATE)` once its arguments are read: a metadata assignment in the update is a stage
@@ -2169,8 +2384,8 @@ fn with_meta_stages(path: &Expr, body: &Expr) -> Option<Expr> {
 /// where the select passes. The result is an expression that takes the node and answers it
 /// changed:
 ///
-/// - an assignment is itself, and so is a `del(...)` or `delpaths(...)` (#6840), which changes the
-///   node in place;
+/// - an assignment is itself, and so is a `del(...)`, `delpaths(...)` (#6840) or `setpath(...)`
+///   (#9105), which changes the node in place;
 /// - a comma applies each part in turn;
 /// - `select(f) | rest` is `if f then <rest> else . end`, so a failing select leaves the node;
 /// - a navigation then `rest` (`.b | .c = 1`, `.[] | select(..) | ..`) is `nav |= <rest>`, which
@@ -2178,6 +2393,14 @@ fn with_meta_stages(path: &Expr, body: &Expr) -> Option<Expr> {
 /// - an assignment then `rest` runs `rest` on the changed node;
 /// - anything else (a value-producing stage, whose output yq discards) is `.`.
 fn with_update_effect(update: &Expr) -> Expr {
+    with_update_effect_in(update, true)
+}
+
+/// [`with_update_effect`], where `setpath_writes` is false once a pipe of the body has fanned out
+/// (#9105): yq refuses a `setpath` that more than one node reaches (`with(.a; .l[] | setpath([];
+/// 0))` raises `expected single path but found 3 results instead`), which `nav |= ...` cannot
+/// say, so such a `setpath` keeps the discarded reading it had before and writes nothing.
+fn with_update_effect_in(update: &Expr, setpath_writes: bool) -> Expr {
     match update {
         Expr::Assign { .. }
         | Expr::Update { .. }
@@ -2186,13 +2409,27 @@ fn with_update_effect(update: &Expr) -> Expr {
         // #6840: a delete changes the node in place, as an assignment does (`with(.a; del(.x))`
         // removes `x`), so it is kept and not evaluated for its discarded value.
         Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)) => update.clone(),
-        Expr::Paren(inner) => with_update_effect(inner),
-        Expr::Comma(items) => Expr::pipe(items.iter().map(with_update_effect).collect()),
-        Expr::Pipe(stages) => with_update_pipe_effect(stages),
+        // #9105: so does yq's `setpath`, which writes the node it is given (`with(.a;
+        // setpath(["q"]; 1))` adds `q`). Behind a `.` stage, which `eval::may_be_a_with_body`
+        // reads as a `with` body, so its targets run first to last as yq's `with` runs them,
+        // where a bare `L |= setpath(..)` runs last to first as yq's `|=` does (#8209).
+        Expr::Builtin(Builtin::SetPath(..)) if setpath_writes => {
+            Expr::pipe(vec![Expr::Identity, update.clone()])
+        }
+        Expr::Paren(inner) => with_update_effect_in(inner, setpath_writes),
+        Expr::Comma(items) => Expr::pipe(
+            items
+                .iter()
+                .map(|item| with_update_effect_in(item, setpath_writes))
+                .collect(),
+        ),
+        Expr::Pipe(stages) => with_update_pipe_effect(stages, setpath_writes),
         // `SRC as $v | rest`: the binding is kept, and `rest` contributes its changes (`.b as $v |
         // .z = $v` writes `z`), once for each value of SRC (#7094); SRC itself is evaluated, so
         // its errors still count.
-        Expr::As { expr, var, body } => with_binding_effect(expr, var, with_update_effect(body)),
+        Expr::As { expr, var, body } => {
+            with_binding_effect(expr, var, with_update_effect_in(body, setpath_writes))
+        }
         discarded => with_discarded_stage(discarded),
     }
 }
@@ -2337,7 +2574,7 @@ fn answers_the_node(expr: &Expr, allow_empty: bool) -> bool {
         | Expr::Update { .. }
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
-        | Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)) => true,
+        | Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_) | Builtin::SetPath(..)) => true,
         Expr::Paren(inner) => answers_the_node(inner, allow_empty),
         Expr::Pipe(stages) => stages
             .iter()
@@ -2366,32 +2603,36 @@ fn with_discarded_stage(stage: &Expr) -> Expr {
     }
 }
 
-/// [`with_update_effect`] for the stages of a pipe: the first decides what the rest runs on.
-fn with_update_pipe_effect(stages: &[Expr]) -> Expr {
+/// [`with_update_effect_in`] for the stages of a pipe: the first decides what the rest runs on.
+fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
     let Some((head, rest)) = stages.split_first() else {
         return Expr::Identity; // patchcov: coverage tolerate-line reason="unreachable: a parsed Pipe always has at least two stages (#4206)"
     };
     if rest.is_empty() {
-        return with_update_effect(head);
+        return with_update_effect_in(head, setpath_writes);
     }
     match head {
         Expr::Builtin(Builtin::Select(condition)) => Expr::If {
             cond: condition.clone(),
-            then_branch: Box::new(with_update_pipe_effect(rest)),
+            then_branch: Box::new(with_update_pipe_effect(rest, setpath_writes)),
             else_branch: Box::new(Expr::Identity),
         },
         Expr::Paren(inner) if !matches!(**inner, Expr::Comma(_)) => {
             let mut stages = vec![(**inner).clone()];
             stages.extend_from_slice(rest);
-            with_update_pipe_effect(&stages)
+            with_update_pipe_effect(&stages, setpath_writes)
         }
-        head if is_with_write_expr(head) => Expr::pipe(vec![
-            with_update_effect(head),
-            with_update_pipe_effect(rest),
+        head if is_with_write_expr_in(head, setpath_writes) => Expr::pipe(vec![
+            with_update_effect_in(head, setpath_writes),
+            with_update_pipe_effect(rest, setpath_writes),
         ]),
+        // A head that can name more than one node fans the rest out (#9105).
         head if is_navigation_expr(head) => Expr::Update {
             path: Box::new(head.clone()),
-            filter: Box::new(with_update_pipe_effect(rest)),
+            filter: Box::new(with_update_pipe_effect(
+                rest,
+                setpath_writes && is_single_static_path(head),
+            )),
         },
         // A value-producing head: yq discards its value and still evaluates it; the stages
         // after it run on its (discarded) output, so they are not evaluated here.
@@ -2512,26 +2753,34 @@ fn is_navigation_expr(expr: &Expr) -> bool {
     }
 }
 
-/// Whether `expr` is an in-place write of a `with` update: an assignment (`=`, `|=`, `op=`, `//=`)
-/// or a delete (`del`, `delpaths`, #6840), alone or comma'd or piped with others, or behind a
-/// binding (#7068). It reads every branch of a comma, where [`answers_the_node`] reads the first.
-/// Not
-/// `eval::is_assignment_expr`, whose answer serves the evaluator's own analyses and so has to
-/// stay what they need.
+/// Whether `expr` is an in-place write of a `with` update: an assignment (`=`, `|=`, `op=`, `//=`),
+/// a delete (`del`, `delpaths`, #6840) or a `setpath` (#9105), alone or comma'd or piped with
+/// others, or behind a binding (#7068). It reads every branch of a comma, where
+/// [`answers_the_node`] reads the first. Not `eval::is_assignment_expr`, whose answer serves the
+/// evaluator's own analyses and so has to stay what they need.
 fn is_with_write_expr(expr: &Expr) -> bool {
+    is_with_write_expr_in(expr, true)
+}
+
+/// [`is_with_write_expr`], with a `setpath` counted as a write only where `setpath_writes`
+/// ([`with_update_effect_in`], #9105).
+fn is_with_write_expr_in(expr: &Expr, setpath_writes: bool) -> bool {
+    let is_write = |expr: &Expr| is_with_write_expr_in(expr, setpath_writes);
     match expr {
         Expr::Assign { .. }
         | Expr::Update { .. }
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. } => true,
-        // #6840: `del` and `delpaths` write in place like an assignment (see `with_update_effect`).
+        // #6840: `del` and `delpaths` write in place like an assignment (see `with_update_effect`),
+        // and so does `setpath` (#9105).
         Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)) => true,
-        Expr::Paren(inner) => is_with_write_expr(inner),
+        Expr::Builtin(Builtin::SetPath(..)) => setpath_writes,
+        Expr::Paren(inner) => is_write(inner),
         // A binding around writes writes in place (`(.x as $v | .y = $v) | .z = 2` writes `y`
         // and `z`, as yq does; #7068's rewritten `//` updates are such bindings).
-        Expr::As { body, .. } => is_with_write_expr(body),
-        Expr::Comma(items) => !items.is_empty() && items.iter().all(is_with_write_expr),
-        Expr::Pipe(stages) => !stages.is_empty() && stages.iter().all(is_with_write_expr),
+        Expr::As { body, .. } => is_write(body),
+        Expr::Comma(items) => !items.is_empty() && items.iter().all(is_write),
+        Expr::Pipe(stages) => !stages.is_empty() && stages.iter().all(is_write),
         _ => false,
     }
 }
@@ -3217,6 +3466,8 @@ struct Parser<'a> {
     /// How many `\(...)` interpolation slots enclose the cursor; yq's lexer ends a slot at its
     /// first `"` (#5452).
     interp_depth: usize,
+    /// Where the last unquoted yq field name ended: no operator was written there (#9078).
+    yq_field_name_end: usize,
     /// Current `Expr` recursion depth; see [`MAX_EXPR_DEPTH`].
     expr_depth: usize,
     /// The native stack this thread has room for when the parser starts, which a jq program's
@@ -3681,6 +3932,133 @@ fn collect_sites<'a, T>(
 
 /// See [`Parser::shadow_retry_budget`].
 const SHADOW_RETRY_BUDGET: usize = 64;
+
+/// yq's zero-argument operators, written bare, that its parser lets nothing traverse (#9078):
+/// `length.b` and `tag[0]` are `bad expression`. `length().b`, `(length).b` and `length | .b` are
+/// read. Probed one by one against yq v4.53.3.
+const YQ_BARE_ENDS_THE_TERM: &[&str] = &[
+    "length",
+    "type",
+    "tag",
+    "kind",
+    "key",
+    "line",
+    "column",
+    "style",
+    "anchor",
+    "alias",
+    "line_comment",
+    "lineComment",
+    "linecomment",
+    "head_comment",
+    "headComment",
+    "headcomment",
+    "foot_comment",
+    "footComment",
+    "footcomment",
+    "to_string",
+    "to_number",
+    "tonumber",
+    "tostring",
+    "to_json",
+    "tojson",
+    "to_yaml",
+    "toyaml",
+    "to_props",
+    "toprops",
+    "to_csv",
+    "tocsv",
+    "to_tsv",
+    "totsv",
+    "to_xml",
+    "toxml",
+    "from_yaml",
+    "fromyaml",
+    "from_json",
+    "from_xml",
+    "fromxml",
+    "from_props",
+    "fromprops",
+    "from_csv",
+    "fromcsv",
+    "from_tsv",
+    "fromtsv",
+    "from_entries",
+    "fromentries",
+    "fromEntries",
+    "add",
+    "min",
+    "max",
+    "any",
+    "all",
+    "not",
+    "document_index",
+    "documentIndex",
+    "documentindex",
+    "di",
+    "file_index",
+    "fileIndex",
+    "fileindex",
+    "fi",
+    "filename",
+    "fileName",
+    "file_name",
+    "trim",
+    "upcase",
+    "downcase",
+    "now",
+    "root",
+    "is_key",
+    "iskey",
+    "from_unix",
+    "fromunix",
+    "to_unix",
+    "tounix",
+    "env",
+    "envsubst",
+    "array_to_map",
+    "array_tomap",
+    "arrayto_map",
+    "arraytomap",
+    "@json",
+    "@yaml",
+    "@base64",
+    "@base64d",
+    "@csv",
+    "@tsv",
+    "@props",
+    "@sh",
+    "@uri",
+    "@urid",
+    "@xml",
+    "@xmld",
+    "@yamld",
+    "@jsond",
+    "@propsd",
+    "@csvd",
+    "@tsvd",
+];
+
+/// yq's other zero-argument operators, which take a traversal as well as empty parentheses.
+const YQ_BARE_TAKES_A_TRAVERSAL: &[&str] = &[
+    "keys",
+    "sort",
+    "unique",
+    "reverse",
+    "flatten",
+    "first",
+    "explode",
+    "to_entries",
+    "toentries",
+    "toEntries",
+    "path",
+    "parent",
+    "splitDoc",
+    "split_doc",
+    "splitdoc",
+    "pivot",
+    "shuffle",
+];
 
 /// The other spellings yq's lexer accepts for an operator this parser spells with underscores
 /// (#6078): `line_?comment|lineComment` is `line_comment`, `linecomment` and `lineComment`; a
@@ -4156,6 +4534,185 @@ fn yq_assign_after_descent(stages: Vec<Expr>) -> Vec<Expr> {
     out
 }
 
+/// The yq-only rewrites of a whole program's body.
+fn yq_finish_expr(mut expr: Expr) -> Expr {
+    if any_subexpr(&expr, &mut |e| matches!(e, Expr::Builtin(Builtin::Del(_)))) {
+        yq_pass_on_child_self_del(&mut expr, false);
+    }
+    yq_split_whole_program(expr)
+}
+
+/// Whether `expr` answers for every input it is given: `.` and what is computed from it, but no
+/// path or `select`, which can reach nothing.
+fn yq_always_answers(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity | Expr::Not => true,
+        Expr::Paren(inner) => yq_always_answers(inner),
+        Expr::Pipe(stages) => stages.iter().all(yq_always_answers),
+        Expr::Arithmetic { left, .. }
+        | Expr::Compare { left, .. }
+        | Expr::And(left, _)
+        | Expr::Or(left, _) => yq_always_answers(left),
+        Expr::Builtin(Builtin::Length | Builtin::Type | Builtin::Tag | Builtin::ToString) => true,
+        _ => false,
+    }
+}
+
+/// yq: `del(.)` of a node that has a parent passes the node on (#9057, #9058), and yq gives a
+/// parent to more than what was navigated to: `.b | . + 1 | del(.)` answers `3`, where an owned
+/// value here carries no parent and the `del` dropped it, which with `-i` emptied the file. So
+/// each such `del(.)` is replaced by `.` before evaluation.
+///
+/// Returns whether `expr`'s results have a parent, given whether its input does (`has_parent`).
+/// yq's rule, captured against v4.53.3: what a path reaches has one, and most operators copy
+/// their left operand's to the value they build (arithmetic, comparisons, `length`, `tostring`,
+/// `sort`, ...), while literals, `{...}`, `map`, `keys`, `env` and a string interpolation build
+/// a node with none. Anything not listed counts as having none, which leaves
+/// its `del(.)` to the evaluators.
+///
+/// Where the deletion itself shows in the output nothing is rewritten: inside `with`, in a `del`'s
+/// own targets, and on the node a `|=` updates (`.a |= del(.)` removes `.a`, while
+/// `.a |= (.x | del(.))` sets it to `.x`).
+fn yq_pass_on_child_self_del(expr: &mut Expr, has_parent: bool) -> bool {
+    let walk = yq_pass_on_child_self_del;
+    match expr {
+        Expr::Identity | Expr::Slice { .. } | Expr::SliceExpr { .. } | Expr::Not => has_parent,
+        Expr::Field(_) | Expr::Index { .. } | Expr::IndexExpr { .. } | Expr::Iterate => true,
+        Expr::Format(_) => has_parent,
+        Expr::Paren(inner) | Expr::Optional(inner) => walk(inner, has_parent),
+        Expr::Pipe(stages) => {
+            let mut rebuilt: Vec<Expr> = stages.iter().cloned().collect();
+            let out = rebuilt
+                .iter_mut()
+                .fold(has_parent, |parent, stage| walk(stage, parent));
+            *stages = rebuilt.into();
+            out
+        }
+        Expr::Comma(branches) => {
+            let mut all = true;
+            // Every branch is rewritten, so this must not stop at the first parentless one.
+            for branch in branches {
+                all &= walk(branch, has_parent);
+            }
+            all
+        }
+        // yq gives the array its input's parent only when the input holds a node, which a path
+        // that reached nothing does not (`.a | [.]` over a scalar document).
+        Expr::Array(inner) => {
+            walk(inner, has_parent);
+            false
+        }
+        Expr::Object(entries) => {
+            for entry in entries {
+                walk(&mut entry.value, has_parent);
+            }
+            false
+        }
+        // A left side that reaches nothing leaves the right side's value, which has no parent
+        // (`.count + 1` with no `count`), so the left one must be sure to answer.
+        Expr::Arithmetic { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::And(left, right)
+        | Expr::Or(left, right) => {
+            walk(right, has_parent);
+            walk(left, has_parent) && yq_always_answers(left)
+        }
+        // Either side can be the answer.
+        Expr::Alternative(left, right) => {
+            let left = walk(left, has_parent);
+            walk(right, has_parent) && left
+        }
+        Expr::As { body, .. } => walk(body, has_parent),
+        Expr::Assign { value, .. } => {
+            walk(value, has_parent);
+            has_parent
+        }
+        // The body's input is the node being updated, so a `del(.)` of it must delete.
+        Expr::Update { filter, .. } => {
+            walk(filter, false);
+            has_parent
+        }
+        Expr::CompoundAssign { value, .. } | Expr::AlternativeAssign { value, .. } => {
+            walk(value, false);
+            has_parent
+        }
+        Expr::MetaAssign { .. } => has_parent,
+        Expr::Builtin(Builtin::Del(target))
+            if has_parent && matches!(super::eval::unwrap_paren(target), Expr::Identity) =>
+        {
+            *expr = Expr::Identity;
+            true
+        }
+        Expr::Builtin(Builtin::Map(f)) => {
+            walk(f, true);
+            false
+        }
+        Expr::Builtin(Builtin::MapValues(f)) => {
+            walk(f, false);
+            has_parent
+        }
+        Expr::Builtin(
+            Builtin::Del(_)
+            | Builtin::Select(_)
+            | Builtin::Length
+            | Builtin::Has(_)
+            | Builtin::Contains(_)
+            | Builtin::Type
+            | Builtin::Tag
+            | Builtin::Kind
+            | Builtin::Key
+            | Builtin::PathNoArg
+            | Builtin::DocumentIndex
+            | Builtin::FileIndex
+            | Builtin::Filename
+            | Builtin::Line
+            | Builtin::Column
+            | Builtin::Style
+            | Builtin::Anchor
+            | Builtin::Alias
+            | Builtin::LineComment
+            | Builtin::HeadComment
+            | Builtin::FootComment
+            | Builtin::ToString
+            | Builtin::ToNumber
+            | Builtin::ToJson
+            | Builtin::FromJson
+            | Builtin::FromYaml
+            | Builtin::TextCodec(_)
+            | Builtin::Explode
+            | Builtin::SortKeys(_)
+            | Builtin::Sort
+            | Builtin::SortBy(_)
+            | Builtin::Reverse
+            | Builtin::Unique
+            | Builtin::UniqueBy(_)
+            | Builtin::Flatten
+            | Builtin::FlattenDepth(_)
+            | Builtin::ToEntries
+            | Builtin::GroupBy(_)
+            | Builtin::Min
+            | Builtin::Max
+            | Builtin::Any
+            | Builtin::All
+            | Builtin::AnyC(..)
+            | Builtin::AllC(..)
+            | Builtin::Join(_)
+            | Builtin::Split(_)
+            | Builtin::Upcase
+            | Builtin::Downcase
+            | Builtin::Trim
+            | Builtin::Sub(..)
+            | Builtin::Test(_)
+            | Builtin::Match(_)
+            | Builtin::Capture(_)
+            | Builtin::Pick(_)
+            | Builtin::Omit(_)
+            | Builtin::FromUnix,
+        ) => has_parent,
+        _ => false,
+    }
+}
+
 /// A yq program whose whole filter is an `=` or `|=` over a comma target that mixes value branches
 /// with key branches ([`yq_mixed_key_comma`]), as the key rename followed by the value writes:
 /// `(V1, V2, (K1 | key), ...) = LITERAL` is `((K1, ...) | key) = LITERAL | V1 = LITERAL | V2 =
@@ -4184,11 +4741,17 @@ fn yq_split_whole_program(expr: Expr) -> Expr {
     let value = (**value).clone();
     // A bare comma, even of one branch, marks the rename as this split's
     // (`Expr::is_split_key_rename`): one the document does not allow leaves the document as it
-    // was, and the value writes then answer what the target answered before the split.
+    // was, and the value writes then answer what the target answered before the split. Wrapping
+    // all-key commas (`values.is_empty()`) in `Paren` marks `Expr::is_pure_key_comma_rename` so
+    // alias/slice-alias key renames still redirect while keeping collision refusal (#8139, #8140).
+    let key_pipe = Expr::Pipe(vec![Expr::Comma(keys), Expr::Builtin(Builtin::Key)].into());
+    let key_target = if values.is_empty() {
+        Expr::Paren(Box::new(key_pipe))
+    } else {
+        key_pipe
+    };
     let mut stages = vec![Expr::MetaAssign {
-        target: Box::new(Expr::Pipe(
-            vec![Expr::Comma(keys), Expr::Builtin(Builtin::Key)].into(),
-        )),
+        target: Box::new(key_target),
         slot: MetaSlot::KeyName,
         value: Box::new(value.clone()),
         is_update,
@@ -5452,8 +6015,16 @@ impl<'a> Parser<'a> {
         jq_extensions: bool,
         extra: &BTreeSet<String>,
     ) -> Self {
-        let mut shadowable_defs = collect_def_names(input);
-        shadowable_defs.extend(extra.iter().cloned());
+        // Yq mode refuses `def` without extensions, so no name can be shadowed there. The scan
+        // below reads comments and strings too, and a `# def error` would otherwise send a gated
+        // form down the shadow path, which does not gate it (#9061).
+        let shadowable_defs = if mode == ParserMode::Yq && !jq_extensions {
+            BTreeSet::new()
+        } else {
+            let mut names = collect_def_names(input);
+            names.extend(extra.iter().cloned());
+            names
+        };
         let shadows_operators = mode == ParserMode::Jq
             && OPERATOR_CALL_NAMES
                 .iter()
@@ -5466,6 +6037,7 @@ impl<'a> Parser<'a> {
             pattern_depth: 0,
             pattern_computed_keys: 0,
             interp_depth: 0,
+            yq_field_name_end: 0,
             expr_depth: 0,
             stack_room: if mode == ParserMode::Jq {
                 super::eval::native_stack_room()
@@ -5961,6 +6533,10 @@ impl<'a> Parser<'a> {
         let after = self.pos + keyword.len();
         // Skip whitespace after keyword
         let rest = &self.input[after..];
+        // yq reads empty parentheses as none (#9078).
+        if self.mode == ParserMode::Yq && empty_parens_len(rest.trim_start()).is_some() {
+            return false;
+        }
         for c in rest.chars() {
             if is_program_whitespace(c) {
                 continue;
@@ -6088,6 +6664,7 @@ impl<'a> Parser<'a> {
             self.pos -= 1;
         }
         name.push_str(&self.input[suffix_start..self.pos]);
+        self.yq_field_name_end = self.pos;
 
         Ok(name)
     }
@@ -6112,13 +6689,7 @@ impl<'a> Parser<'a> {
         }
         let spelled = &self.input[start..start + 2 + digits];
         let Ok(n) = i64::from_str_radix(&spelled[2..], 16) else {
-            return Err(ParseError::new(
-                format!(
-                    "strconv.ParseInt: parsing \"{}\": value out of range",
-                    &spelled[2..]
-                ),
-                start,
-            ));
+            return Err(yq_hex_out_of_range(&spelled[2..], start));
         };
         let literal = Literal::NumberLiteral(NumberRepr::Int(n), spelled.to_string());
         self.pos = start + spelled.len();
@@ -6197,6 +6768,22 @@ impl<'a> Parser<'a> {
         // #7496: jq's lexer takes `[eE][+-]?[0-9]+` or nothing (longest match), so `2else` is
         // the number `2` and the keyword `else`; an `e` with no digit after it is not consumed.
         let exponent_len = number_exponent_len(&self.input.as_bytes()[self.pos..]);
+        // #9084: yq's lexer takes an exponent only after one non-zero digit (`1e5`, `1.5e5`), so
+        // `12e5` is the number `12` and then the text `e5`, which no rule takes.
+        if self.mode == ParserMode::Yq
+            && exponent_len > 0
+            && !self.jq_extensions
+            && !yq_mantissa_takes_exponent(&self.input[start..self.pos])
+        {
+            // A mantissa out of range is refused for that first, as yq converts the token it has
+            // taken before it lexes on (`99999999999999999999e5`).
+            return Err(
+                yq_number_literal_out_of_range(&self.input[start..self.pos]).map_or_else(
+                    || yq_invalid_input_text(self.input, self.pos),
+                    |message| ParseError::new(message, start),
+                ),
+            );
+        }
         for _ in 0..exponent_len {
             self.next();
         }
@@ -6224,6 +6811,12 @@ impl<'a> Parser<'a> {
         } else {
             num_str
         };
+        // #9069: yq refuses an integer past `i64` and a float past `f64` as it lexes them.
+        if self.mode == ParserMode::Yq {
+            if let Some(message) = yq_number_literal_out_of_range(num_str) {
+                return Err(ParseError::new(message, start));
+            }
+        }
         // #2936: the literal's double follows the mode. jq reads a program
         // literal through the same 17-digit decNumber rounding it applies to
         // a document number (`2.7293109604053567083 + 0` is
@@ -6670,28 +7263,15 @@ impl<'a> Parser<'a> {
     }
 
     /// yq's `lexer: invalid input text "..."` for what follows the spaces at the cursor (the one
-    /// space just read, and any more): the rest of the program, quoted as Go's `%q` quotes it.
+    /// space just read, and any more), cut and quoted as [`yq_invalid_input_text`] does.
     fn invalid_input_text_after_spaces(&mut self) -> ParseError {
         let at = self.pos;
         while self.peek() == Some(' ') {
             self.next();
         }
-        let rest = &self.input[self.pos..];
-        let mut quoted = String::from("\"");
-        for c in rest.chars() {
-            match c {
-                '"' => quoted.push_str("\\\""),
-                '\\' => quoted.push_str("\\\\"),
-                '\n' => quoted.push_str("\\n"),
-                '\t' => quoted.push_str("\\t"),
-                '\r' => quoted.push_str("\\r"),
-                // Go's `%q` writes the other ASCII controls as `\xNN`.
-                c if c < ' ' || c == '\x7f' => quoted.push_str(&format!("\\x{:02x}", c as u32)),
-                other => quoted.push(other),
-            }
-        }
-        quoted.push('"');
-        ParseError::new(format!("lexer: invalid input text {quoted}"), at)
+        let mut error = yq_invalid_input_text(self.input, self.pos);
+        error.position = at;
+        error
     }
 
     /// Where the run of escapes that starts at `start` ends: jq's lexer reads a string literal's
@@ -7163,6 +7743,14 @@ impl<'a> Parser<'a> {
     /// growing it grew every frame and overflowed the stack in
     /// `write_shape_gate_is_not_exponential_in_def_nesting_2091`.
     fn finish_all<T>(&mut self, result: Result<T, ParseError>) -> Result<T, Vec<ParseError>> {
+        let result = match result {
+            Err(stopped) if self.mode == ParserMode::Yq => Err(yq_lexer_error_first(
+                self.input,
+                stopped,
+                self.jq_extensions,
+            )),
+            other => other,
+        };
         if self.deferred_key_errors.is_empty() {
             return result.map_err(|error| vec![error]);
         }
@@ -9247,6 +9835,13 @@ impl<'a> Parser<'a> {
                 } else if let Some((name, codec)) = self.yq_codec_operator() {
                     // #6998: yq's `from_props|csv|tsv|xml` and `to_xml`.
                     self.consume_keyword(name);
+                    // `to_xml(N)` takes an indent, as `to_json(N)` does (#9063).
+                    let codec = match codec {
+                        TextCodec::ToXml(indent) => {
+                            TextCodec::ToXml(self.parse_yq_indent_argument()?.unwrap_or(indent))
+                        }
+                        decoder => decoder,
+                    };
                     self.zero_arity_or_wrong_arity_call(
                         keyword_start,
                         Some(name),
@@ -9681,6 +10276,8 @@ impl<'a> Parser<'a> {
             self.next();
             Some(Box::new(msg_expr))
         } else {
+            // yq has `error(msg)` but no bare `error`, which it refuses at parse (#9061).
+            self.reject_unless_jq_extensions_at("bare error", start_pos)?;
             None
         };
 
@@ -9920,30 +10517,31 @@ impl<'a> Parser<'a> {
         } else if self.matches_keyword("from_xml") {
             ("from_xml", TextCodec::FromXml)
         } else if self.matches_keyword("to_xml") {
-            ("to_xml", TextCodec::ToXml)
+            // `to_xml` indents by two whatever `-I` says.
+            ("to_xml", TextCodec::ToXml(2))
         } else {
             return None;
         };
         (!self.shadowable_defs.contains(found.0)).then_some(found)
     }
 
-    /// yq's `to_json` / `to_json(N)` and `to_yaml` / `to_yaml(N)` (#4206). `N` must be a
-    /// non-negative integer literal: yq's parser rejects any other argument (`to_json(.a)`,
-    /// `to_json(2+2)`, `to_json(-1)`) as `bad expression`.
-    fn parse_yq_to_text_operator(&mut self) -> Result<Expr, ParseError> {
-        let json = self.matches_keyword("to_json") || self.matches_keyword("tojson");
-        self.consume_keyword(if self.matches_keyword("to_json") {
-            "to_json"
-        } else if self.matches_keyword("tojson") {
-            "tojson"
-        } else if self.matches_keyword("toyaml") {
-            "toyaml"
-        } else {
-            "to_yaml"
-        });
+    /// The `(N)` of yq's `to_json(N)`, `to_yaml(N)` and `to_xml(N)`, `None` with no `(`. `N` must
+    /// be a non-negative integer literal: yq's parser rejects any other argument.
+    fn parse_yq_indent_argument(&mut self) -> Result<Option<usize>, ParseError> {
         // The `(` must follow the name directly: yq reads `to_json (2)` as `to_json` and a stray
-        // parenthesised `2`, and rejects it.
-        let indent = if self.peek() == Some('(') {
+        // parenthesised `2`, and rejects it. Empty parentheses are the default, `( )` too.
+        if let Some(len) = empty_parens_len(&self.input[self.pos..]) {
+            self.pos += len;
+            // As after any `length()` ([`Self::read_after_yq_bare_operator`]).
+            if !self.jq_extensions && self.input[self.pos..].trim_start().starts_with(['.', '[']) {
+                return Err(ParseError::new(
+                    "bad expression, please check expression syntax".to_string(),
+                    self.pos,
+                ));
+            }
+            return Ok(None);
+        }
+        Ok(if self.peek() == Some('(') {
             self.next();
             // No whitespace inside the parentheses either: `to_json( 2 )` is `bad expression`.
             let digits_start = self.pos;
@@ -9951,6 +10549,11 @@ impl<'a> Parser<'a> {
                 self.next();
             }
             let digits = &self.input[digits_start..self.pos];
+            // #9069: a literal yq's lexer cannot read is refused for that first, in range of a
+            // `usize` or not (`to_json(9223372036854775808)`).
+            if let Some(error) = yq_number_token_out_of_range(self.input, digits_start) {
+                return Err(error);
+            }
             let bad = || {
                 ParseError::new(
                     "bad expression, please check expression syntax".to_string(),
@@ -9973,7 +10576,24 @@ impl<'a> Parser<'a> {
             Some(n)
         } else {
             None
-        };
+        })
+    }
+
+    /// yq's `to_json` / `to_json(N)` and `to_yaml` / `to_yaml(N)` (#4206). `N` must be a
+    /// non-negative integer literal: yq's parser rejects any other argument (`to_json(.a)`,
+    /// `to_json(2+2)`, `to_json(-1)`) as `bad expression`.
+    fn parse_yq_to_text_operator(&mut self) -> Result<Expr, ParseError> {
+        let json = self.matches_keyword("to_json") || self.matches_keyword("tojson");
+        self.consume_keyword(if self.matches_keyword("to_json") {
+            "to_json"
+        } else if self.matches_keyword("tojson") {
+            "tojson"
+        } else if self.matches_keyword("toyaml") {
+            "toyaml"
+        } else {
+            "to_yaml"
+        });
+        let indent = self.parse_yq_indent_argument()?;
         Ok(Expr::Format(match (json, indent) {
             (true, n) => FormatType::YqJson(n.unwrap_or(2)),
             (false, None) => FormatType::Yaml,
@@ -10123,7 +10743,13 @@ impl<'a> Parser<'a> {
                 Some(')') if self.mode == ParserMode::Jq => {
                     return self.wrong_arity_call_from_parsed(start_pos, args);
                 }
-                _ => return self.wrong_arity_or_expect(start_pos, ')', args),
+                // `wrong_arity_or_expect` needs a character that is not
+                // next: a `)` after one argument (`JOIN(.)`) wants a `;`,
+                // and a `;` after four wants the `)` (#9049).
+                _ => {
+                    let expected = if args.len() < 2 { ';' } else { ')' };
+                    return self.wrong_arity_or_expect(start_pos, expected, args);
+                }
             }
         }
     }
@@ -11143,8 +11769,10 @@ impl<'a> Parser<'a> {
         if self.mode == ParserMode::Jq {
             return self.wrong_arity_call_from_parsed(start_pos, args);
         }
-        // `expect` is guaranteed to fail: every caller checks
-        // `peek() != Some(expected)` before calling. Mapped rather than
+        // `expect` is guaranteed to fail: every caller passes a character
+        // that is not next -- most check `peek() != Some(expected)` first,
+        // and `parse_join_expr` chooses it from the arms its `match` on
+        // `peek()` has already ruled out (#9049). Mapped rather than
         // followed by an `unreachable!` statement so the never-taken arm is
         // part of this one expression, exactly as `expect_or_wrong_arity`
         // writes the identical carve-out just below.
@@ -11281,6 +11909,22 @@ impl<'a> Parser<'a> {
         // yq's, `@dsv` is wholly new syntax, and an unknown name is rejected in yq mode already.
         if matches!(format_name, "text" | "html") {
             self.reject_unless_jq_extensions_at(&format!("@{format_name}"), format_start - 1)?;
+        }
+        // yq's other `@` names are its codec operators rather than string formats (#9063):
+        // `@xml` is `to_xml(0)`, and `@NAMEd` is `from_NAME`.
+        if self.mode == ParserMode::Yq {
+            let operator = match format_name {
+                "xml" => Some(Builtin::TextCodec(TextCodec::ToXml(0))),
+                "xmld" => Some(Builtin::TextCodec(TextCodec::FromXml)),
+                "propsd" => Some(Builtin::TextCodec(TextCodec::FromProps)),
+                "csvd" => Some(Builtin::TextCodec(TextCodec::FromCsv)),
+                "tsvd" => Some(Builtin::TextCodec(TextCodec::FromTsv)),
+                "yamld" | "jsond" => Some(Builtin::FromYaml),
+                _ => None,
+            };
+            if let Some(operator) = operator {
+                return Ok(Expr::Builtin(operator));
+            }
         }
         let format_type = match format_name {
             "text" => FormatType::Text,
@@ -12263,8 +12907,7 @@ impl<'a> Parser<'a> {
         if self.matches_keyword("any") {
             let keyword_start = self.pos;
             self.consume_keyword("any");
-            self.skip_ws();
-            if self.peek() == Some('(') {
+            if self.opens_argument() {
                 self.reject_unless_jq_extensions_at("any(f)", keyword_start)?;
                 self.next();
                 self.skip_ws();
@@ -12297,8 +12940,7 @@ impl<'a> Parser<'a> {
         if self.matches_keyword("all") {
             let keyword_start = self.pos;
             self.consume_keyword("all");
-            self.skip_ws();
-            if self.peek() == Some('(') {
+            if self.opens_argument() {
                 self.reject_unless_jq_extensions_at("all(f)", keyword_start)?;
                 self.next();
                 self.skip_ws();
@@ -12900,8 +13542,7 @@ impl<'a> Parser<'a> {
         if self.matches_keyword("flatten") {
             let keyword_start = self.pos;
             self.consume_keyword("flatten");
-            self.skip_ws();
-            if self.peek() == Some('(') {
+            if self.opens_argument() {
                 self.next();
                 self.skip_ws();
                 let depth = self.parse_expr()?;
@@ -13045,7 +13686,10 @@ impl<'a> Parser<'a> {
 
         // Phase 6: Additional String Functions
         if self.matches_keyword("explode") {
+            let keyword_start = self.pos;
             self.consume_keyword("explode");
+            // yq's `explode(f)` is parsed before this; it refuses jq's bare string builtin (#9061).
+            self.reject_unless_jq_extensions_at("bare explode", keyword_start)?;
             return Ok(Some(Builtin::Explode));
         }
         if self.matches_keyword("implode") {
@@ -13258,8 +13902,7 @@ impl<'a> Parser<'a> {
         if self.matches_keyword("path") {
             let keyword_start = self.pos;
             self.consume_keyword("path");
-            self.skip_ws();
-            if self.peek() == Some('(') {
+            if self.opens_argument() {
                 // path(expr) - jq style; real yq's `path` is nullary, so this
                 // form is jq-only surface in yq mode (#2430). The gate/no-gate
                 // split can only be told apart by looking past the keyword,
@@ -13286,8 +13929,7 @@ impl<'a> Parser<'a> {
         if self.matches_keyword("parent") {
             let keyword_start = self.pos;
             self.consume_keyword("parent");
-            self.skip_ws();
-            if self.peek() == Some('(') {
+            if self.opens_argument() {
                 // parent(n) - nth parent
                 self.next();
                 self.skip_ws();
@@ -14409,6 +15051,88 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Whether the cursor is at yq's empty parentheses ([`empty_parens_len`]).
+    fn at_empty_parens(&self) -> bool {
+        empty_parens_len(&self.input[self.pos..]).is_some()
+    }
+
+    /// Consume any number of empty parentheses, and the blanks after them.
+    fn skip_yq_empty_parens(&mut self) -> bool {
+        let mut read = false;
+        while let Some(len) = empty_parens_len(&self.input[self.pos..]) {
+            self.pos += len;
+            self.skip_ws();
+            read = true;
+        }
+        read
+    }
+
+    /// Whether the `(` of an operator's argument follows the name just consumed. The cursor is
+    /// left on the `(` if so, and at the name's end if not, where yq's `any()` is the bare `any`.
+    fn opens_argument(&mut self) -> bool {
+        let name_end = self.pos;
+        self.skip_ws();
+        if self.peek() == Some('(') && !(self.mode == ParserMode::Yq && self.at_empty_parens()) {
+            return true;
+        }
+        self.pos = name_end;
+        false
+    }
+
+    /// The word the cursor is just past when it is one of `words`, and not a field or variable
+    /// of that name.
+    fn just_read_word(&self, words: &[&str]) -> Option<&'a str> {
+        let input = self.input;
+        let before = &input[..self.pos];
+        // A hyphen continues a yq identifier (`$my-key`); a leading one is a minus.
+        let mut start = before
+            .trim_end_matches(|c: char| is_ident_continue_char(c) || c == '-')
+            .len();
+        start += before[start..].len() - before[start..].trim_start_matches('-').len();
+        if before[..start].ends_with('@') {
+            start -= 1;
+        }
+        if before[..start].ends_with(['.', '$']) {
+            return None;
+        }
+        let word = &before[start..];
+        words.contains(&word).then_some(word)
+    }
+
+    /// What yq allows straight after a zero-argument operator written bare (#9078): empty
+    /// parentheses, which this consumes, and after most of them no traversal at all.
+    fn read_after_yq_bare_operator(&mut self) -> Result<(), ParseError> {
+        // A field name may end in any word (`.my-key`, `.a?length`, `.a+keys`).
+        if self.mode != ParserMode::Yq || self.pos == self.yq_field_name_end {
+            return Ok(());
+        }
+        let ends_the_term = self.just_read_word(YQ_BARE_ENDS_THE_TERM);
+        let Some(name) = ends_the_term.or_else(|| self.just_read_word(YQ_BARE_TAKES_A_TRAVERSAL))
+        else {
+            return Ok(());
+        };
+        let after_word = self.pos;
+        self.skip_ws();
+        let parens = self.skip_yq_empty_parens();
+        // yq applies what follows `length()` to the input first, and `parent()[0]` likewise;
+        // neither is modelled, so both are refused like the bare spelling.
+        let refused = match self.peek() {
+            Some('[') => ends_the_term.is_some() || (parens && name == "parent"),
+            Some('.') => ends_the_term.is_some(),
+            _ => false,
+        };
+        if refused && !self.jq_extensions {
+            return Err(ParseError::new(
+                format!("bad expression, please check expression syntax: after {name}"),
+                self.pos,
+            ));
+        }
+        if !parens {
+            self.pos = after_word;
+        }
+        Ok(())
+    }
+
     /// #2741: applies `parse_postfix` in jq mode, leaves `expr` untouched in
     /// yq mode. Shared by the string, `@format`, and number-literal arms of
     /// `parse_primary_inner` -- unlike #2667's own array/object-literal
@@ -14423,6 +15147,8 @@ impl<'a> Parser<'a> {
         if self.mode == ParserMode::Jq {
             self.parse_postfix(expr)
         } else {
+            // `@json()`, `@base64().b`: the yq-mode rules for a bare operator apply here too.
+            self.read_after_yq_bare_operator()?;
             Ok(expr)
         }
     }
@@ -14490,6 +15216,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix(&mut self, mut expr: Expr) -> Result<Expr, ParseError> {
+        self.read_after_yq_bare_operator()?;
         // #8053: whether a bracket read now follows the term with nothing but brackets between, so
         // that it is marked ([`Expr::yq_dotless_bracket_of`]). Only after a term the empty-stage
         // rule can re-emit and that is one stage of a pipe: not a path, a call or a pipe in
@@ -14938,7 +15665,7 @@ impl<'a> Parser<'a> {
         let link = match c {
             '+' => YqArithLink::Arith(ArithOp::Add),
             '-' if peek2.as_bytes().get(1).is_some_and(u8::is_ascii_digit) => {
-                return Err(yq_adjacent_negative_number(self.pos));
+                return Err(yq_adjacent_negative_number(self.input, self.pos));
             }
             '-' => YqArithLink::Arith(ArithOp::Sub),
             '%' => YqArithLink::Arith(ArithOp::Mod),
@@ -16884,7 +17611,7 @@ pub fn parse_with_mode_and_extensions(
         parser.skip_ws();
         if parser.is_eof() {
             Ok(if parser.mode == ParserMode::Yq {
-                yq_split_whole_program(expr)
+                yq_finish_expr(expr)
             } else {
                 expr
             })
@@ -17050,7 +17777,7 @@ fn finish_program(mut parser: Parser<'_>) -> Result<Program, Vec<ParseError>> {
         parser.skip_ws();
         if parser.is_eof() {
             if parser.mode == ParserMode::Yq {
-                program.expr = yq_split_whole_program(program.expr);
+                program.expr = yq_finish_expr(program.expr);
             }
             Ok(program)
         } else {
@@ -19128,7 +19855,12 @@ mod tests {
                 "`{src}`"
             );
         }
-        for src in ["-0", "-0.0", "-0e5"] {
+        // #9084: yq's lexer takes no exponent after `0` (`-0e5` is `-0` and then the text `e5`).
+        assert_eq!(
+            parse_with_mode("-0e5", ParserMode::Yq).unwrap_err().message,
+            "lexer: invalid input text \"e5\""
+        );
+        for src in ["-0", "-0.0", "-1e5"] {
             assert_eq!(
                 parse_with_mode(src, ParserMode::Yq).unwrap(),
                 Expr::Literal(Literal::number_literal(src.to_string())),
@@ -22138,9 +22870,9 @@ mod tests {
             "walk",
             "while",
         ];
-        /// yq has the name, but not this call form (`all(f)`, `any(f)`, `path(f)`, a bare `env`); the
-        /// form is gated.
-        const GATED_BY_CALL_FORM: &[&str] = &["all", "any", "env", "path"];
+        /// yq has the name, but not this call form (`all(f)`, `any(f)`, `path(f)`, a bare `env`,
+        /// `error` or `explode`); the form is gated.
+        const GATED_BY_CALL_FORM: &[&str] = &["all", "any", "env", "error", "explode", "path"];
         /// Words that only continue a gated opener (`if` ... `then` ... `end`, `try` ... `catch`): each is
         /// listed with the opener that has to refuse first, since the word cannot start a filter of its own.
         const GATED_WITH_OPENER: &[(&str, &str, &str)] = &[
@@ -22169,9 +22901,7 @@ mod tests {
             "document_index",
             "downcase",
             "envsubst",
-            "error",
             "eval",
-            "explode",
             "false",
             "fi",
             "fileIndex",

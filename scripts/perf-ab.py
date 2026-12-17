@@ -26,6 +26,10 @@ Then:
     scripts/perf-ab.py --before ./succ-before/target/release/examples/block_scalars_harness \\
         --after ./succ-after/target/release/examples/block_scalars_harness
 
+Both sides are copied afresh at the start of every run and only the copies are run
+(ab_stage.py, #7389): the age of a binary's file moves its startup time, and so the cycle
+and wall columns. `--control` runs two copies of `--before`. `TMPDIR` chooses where they go.
+
 Standard library only; no third-party dependencies.
 """
 
@@ -38,6 +42,9 @@ import subprocess
 import sys
 import tempfile
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ab_stage import stage_binaries  # noqa: E402
 
 # All seven yaml/block_scalars ids from benches/yaml_bench.rs.
 ALL_SHAPES = [
@@ -255,15 +262,9 @@ def metric_specs(tool):
 
 def main(argv=None):
     args = parse_args(argv)
-    control_copy = None
     if args.control:
         if args.after:
             sys.exit("--control replaces --after with a copy of --before; pass only one")
-        fd, control_copy = tempfile.mkstemp(prefix="perf-ab-control-")
-        os.close(fd)
-        shutil.copy2(args.before, control_copy)
-        os.chmod(control_copy, 0o755)
-        args.after = control_copy
         args.no_identity = True
     elif not args.after:
         sys.exit("--after is required (or use --control)")
@@ -280,13 +281,29 @@ def main(argv=None):
     if warnings and not args.force:
         sys.exit("machine does not look idle; fix the above or pass --force")
 
+    after_source = args.before if args.control else args.after
     print(f"before={args.before}")
-    print(f"after ={args.after}" + ("  (copy of --before: noise floor)" if args.control else ""))
+    print(f"after ={after_source}" + ("  (copy of --before: noise floor)" if args.control else ""))
     status = profile_status(args)
     if status:
         print(status)
     print(f"tool={args.tool} shapes={args.shapes} iterations={args.iterations} reps={args.reps}")
-    print()
+    with tempfile.TemporaryDirectory(prefix="perf-ab-") as work:
+        sources = (args.before, after_source)
+        args.before, args.after = stage_binaries(sources, work, ("before", "after"))
+        origins = {args.before: f"before ({sources[0]})", args.after: f"after ({sources[1]})"}
+        print(f"running fresh copies of both, made under {work}")
+        print()
+        try:
+            return gate_and_measure(args)
+        except subprocess.CalledProcessError as e:
+            # The command names a copy that is about to be removed: report the caller's file.
+            side = next((name for copy, name in origins.items() if copy in e.cmd), e.cmd[0])
+            sys.exit(f"{side} failed with exit status {e.returncode}: {e.cmd}")
+
+
+def gate_and_measure(args):
+    """The checksum identity gate, then the counter table."""
 
     if not args.no_identity:
         print("checksum identity gate:")
@@ -300,20 +317,16 @@ def main(argv=None):
     print(header)
     print("-" * len(header))
     deltas = [[] for _ in specs]
-    try:
-        for shape in args.shapes:
-            before, after = measure(args, shape)
-            row = [shape]
-            for i, (lbl, key, agg) in enumerate(specs):
-                b, a = agg(before, key), agg(after, key)
-                d = (a / b - 1) * 100 if b else float("nan")
-                deltas[i].append(d)
-                row.append(f"{b:>14,.2f} {a:>14,.2f} {d:>+6.1f}%")
-            print(f"{row[0]:<20} " + " ".join(row[1:]))
-            sys.stdout.flush()
-    finally:
-        if control_copy:
-            os.unlink(control_copy)
+    for shape in args.shapes:
+        before, after = measure(args, shape)
+        row = [shape]
+        for i, (lbl, key, agg) in enumerate(specs):
+            b, a = agg(before, key), agg(after, key)
+            d = (a / b - 1) * 100 if b else float("nan")
+            deltas[i].append(d)
+            row.append(f"{b:>14,.2f} {a:>14,.2f} {d:>+6.1f}%")
+        print(f"{row[0]:<20} " + " ".join(row[1:]))
+        sys.stdout.flush()
 
     print()
     for (lbl, _, _), ds in zip(specs, deltas):

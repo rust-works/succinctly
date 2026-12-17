@@ -87,7 +87,7 @@ impl SVal {
 
     fn from_owned(value: &OwnedValue, origin: NumOrigin) -> Self {
         match value {
-            OwnedValue::Null => Self::Null,
+            owned_null!() => Self::Null,
             OwnedValue::Bool(b) => Self::Bool(*b),
             OwnedValue::SpelledScalar(kind, _) => Self::from_owned(&kind.canonical(), origin),
             OwnedValue::NumberLiteral(..) => Self::literal(value.clone()),

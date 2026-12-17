@@ -16,6 +16,10 @@ permissions:
   contents: read
   # write: the owner-review step removes `owner-reviewed` after a new push.
   pull-requests: write
+  # read: on a push, the owner-review step compares when the label was last added
+  # (the issue events API) with when this run was created (the runs API), #8928.
+  issues: read
+  actions: read
 
 jobs:
   do-not-merge:
@@ -48,7 +52,9 @@ jobs:
       #
       # The label covers the commits it was added after. A push to a high-risk PR
       # (`synchronize`) removes it and fails, so the owner re-adds it after reviewing
-      # the new commits; a later run on any other event then sees no label. Removing
+      # the new commits; a later run on any other event then sees no label. A label
+      # last added after the push's run was created is kept: it was added for the new
+      # head, while that run sat queued (#8928). Removing
       # it with GITHUB_TOKEN triggers no further run. On a fork the token cannot
       # remove it, so there the label counts only on the run its own addition
       # triggers: any later event (a push, another label, a reopen) fails until the
@@ -91,10 +97,30 @@ jobs:
             exit 0
           fi
           for r in "${reasons[@]}"; do echo "::error::High-risk PR: $r."; done
+          # The labels are read when this run executes, which can be minutes after the
+          # push that queued it. A label added in that gap was added for the new head,
+          # so the push must not strip it (#8928). The run is created when GitHub
+          # dispatches the push's event, after the push, so a label whose latest
+          # addition is more than KEEP_MARGIN seconds later than the run's creation
+          # came after the push. The margin absorbs any skew between the two APIs'
+          # clocks: a label added inside it is removed, which costs only a re-add.
+          # Like a label added after a run that has already executed, a kept label is
+          # trusted to cover the head it was added at; the gate cannot tell which
+          # commits the owner looked at before adding it.
           if [ "$LABELLED" = "true" ] && [ "$ACTION" = "synchronize" ]; then
-            gh pr edit "$PR" --repo "$REPO" --remove-label owner-reviewed
-            echo "::error::New commits were pushed after the owner review, so 'owner-reviewed' was removed. The owner re-adds it after reviewing them."
-            exit 1
+            KEEP_MARGIN=10
+            run_created=$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')
+            labelled_at=$(gh api "repos/$REPO/issues/$PR/events" --paginate \
+              --jq '.[] | select(.event == "labeled" and .label.name == "owner-reviewed") | .created_at' \
+              | sort | tail -n 1)
+            if [ -n "$labelled_at" ] && [ -n "$run_created" ] \
+               && [ "$(date -u -d "$labelled_at" +%s)" -gt "$(( $(date -u -d "$run_created" +%s) + KEEP_MARGIN ))" ]; then
+              echo "'owner-reviewed' was added at $labelled_at, after this push's run was created at $run_created: it covers the new commits."
+            else
+              gh pr edit "$PR" --repo "$REPO" --remove-label owner-reviewed
+              echo "::error::New commits were pushed after the owner review, so 'owner-reviewed' was removed. The owner re-adds it after reviewing them."
+              exit 1
+            fi
           fi
           if [ "$LABELLED" = "true" ] && [ "$IS_FORK" = "true" ] \
              && ! { [ "$ACTION" = "labeled" ] && [ "$ADDED_LABEL" = "owner-reviewed" ]; }; then

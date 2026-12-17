@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/ab-cli.py that need no `succinctly` binary: the "binaries"
+"""Unit tests for scripts/ab-cli.py (and the copy staging it shares with rss-ab.py and
+perf-ab.py) that need no `succinctly` binary: the "binaries"
 are small Python scripts written to a temporary directory, so these check the harness's
 own gate and nothing about the tool it times. Run directly
 (`python3 scripts/test_ab_cli.py`) or via `python3 -m unittest scripts/test_ab_cli.py`;
@@ -267,6 +268,78 @@ class FreshCopyTests(unittest.TestCase):
         code, _out = self.run_harness("--before", before, "--after", str(self.dir / "nope"))
         self.assertIn("cannot copy", code)
         self.assertIn("nope", code)
+
+
+class OtherHarnessTests(unittest.TestCase):
+    """#8995: `rss-ab.py` and `perf-ab.py` time the same kind of binaries, so they run fresh
+    copies too. Both run as scripts here: `rss-ab.py` runs its `main` on import."""
+
+    setUp = GateTests.setUp
+    binary = GateTests.binary
+    recording_binary = FreshCopyTests.recording_binary
+    assert_ran_only_copies = FreshCopyTests.assert_ran_only_copies
+
+    def run_script(self, script, *args):
+        path = pathlib.Path(__file__).parent / script
+        done = subprocess.run([sys.executable, "-B", str(path), *args],
+                              capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return done.stdout
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/time"), "rss-ab.py reads RSS from /usr/bin/time")
+    def test_rss_ab_runs_only_copies(self):
+        log = self.dir / "ran"
+        base = self.recording_binary("succ-base", "old", log)
+        head = self.recording_binary("succinctly-head", "new", log)
+        (self.dir / "ints-200k.json").write_text("[1]\n")
+        out = self.run_script("rss-ab.py", "--base", base, "--head", head, "--corpus",
+                              str(self.dir), "--reps", "2", "--rows", "ints-200k .[$k]=0")
+        self.assertIn("ints-200k .[$k]=0 |", out, "the row was timed, not skipped")
+        self.assert_ran_only_copies(log, {base, head}, "succinctly")
+
+    def harness(self, directory, log):
+        """A `block_scalars_harness` stand-in that records the path it was run as."""
+        (self.dir / directory).mkdir()
+        body = (f"import sys\nopen({str(log)!r}, 'a').write(sys.argv[0] + '\\n')\n"
+                "print('checksum=1')\n")
+        return self.binary(os.path.join(directory, "harness"), body)
+
+    def test_perf_ab_runs_only_copies(self):
+        log = self.dir / "ran"
+        before = self.harness("old", log)
+        after = self.harness("new", log)
+        out = self.run_script("perf-ab.py", "--before", before, "--after", after, "--tool",
+                              "wallclock", "--shapes", "10x10lines", "--reps", "1", "--force")
+        self.assertIn(f"after ={after}", out, "the report names the caller's files")
+        self.assert_ran_only_copies(log, {before, after}, "succinctly")
+
+    def test_a_perf_ab_failure_names_the_callers_file_and_side(self):
+        before = self.harness("old", self.dir / "ran")
+        after = self.binary("broken", "import sys; sys.exit(7)")
+        done = subprocess.run(
+            [sys.executable, "-B", str(pathlib.Path(__file__).parent / "perf-ab.py"), "--before",
+             before, "--after", after, "--tool", "wallclock", "--shapes", "10x10lines", "--force"],
+            capture_output=True, text=True, check=False)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn(f"after ({after}) failed with exit status 7", done.stderr)
+
+    def test_a_copy_with_no_execute_bit_names_the_side_and_tmpdir(self):
+        base = self.harness("old", self.dir / "ran")
+        os.chmod(base, 0o644)
+        done = subprocess.run(
+            [sys.executable, "-B", str(pathlib.Path(__file__).parent / "rss-ab.py"), "--base",
+             base, "--head", base, "--corpus", str(self.dir)],
+            capture_output=True, text=True, check=False)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn(f"cannot run base ({base})", done.stderr)
+        self.assertIn("TMPDIR", done.stderr)
+
+    def test_a_perf_ab_control_run_times_two_copies(self):
+        log = self.dir / "ran"
+        before = self.harness("old", log)
+        self.run_script("perf-ab.py", "--before", before, "--control", "--tool", "wallclock",
+                        "--shapes", "10x10lines", "--reps", "1", "--force")
+        self.assert_ran_only_copies(log, {before}, "succinctly")
 
 
 class BusyProcessTests(unittest.TestCase):

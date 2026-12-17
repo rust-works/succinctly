@@ -297,8 +297,8 @@ fn printing_runs_that_answer_further_from_yq_8162() -> Result<()> {
         &[A, BC],
         "<b>\n  <c>2</c>\n</b>\n",
     )?;
-    // yq prints the text of `a` alone.
-    expect(&[], "to_string", &["", A], "nulla: &#34;1&#34;")?;
+    // As yq: the text of `a` alone, since the `null` is an empty node (#2802).
+    expect(&[], "to_string", &["", A], "a: &#34;1&#34;")?;
     // yq prints two empty lines.
     let (dir, names) = write_files("xml", &["", ""])?;
     let (out, err, code) = run(&dir, &["-o=csv"], ". head_comment=\"h\"", &names, "")?;
