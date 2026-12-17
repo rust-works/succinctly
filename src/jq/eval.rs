@@ -32905,7 +32905,8 @@ pub(crate) fn jq_max_by<T>(
 /// (`sortableNodeArray.compare`, `pkg/yqlib/operator_sort.go`, v4.53.3), in place of jq's
 /// type ordering. In order, the first rule that applies decides:
 ///
-/// 1. `null` sorts before everything (two nulls tie);
+/// 1. `null` sorts before everything, and two nulls compare their texts (`~`, `Null`, an empty
+///    value, ADR-0028), so `[~, null]` sorts to `[null, ~]`;
 /// 2. a bool sorts before every non-bool, and `false` before `true`;
 /// 3. two integers compare numerically (`int(lhs - rhs)`, so a wrapped difference keeps its
 ///    sign);
@@ -32931,7 +32932,7 @@ pub(crate) fn yq_compare_values(
 ) -> core::cmp::Ordering {
     use core::cmp::Ordering;
     match (left.is_null(), right.is_null()) {
-        (true, true) => return Ordering::Equal,
+        (true, true) => return yq_sort_text(left).cmp(&yq_sort_text(right)),
         (true, false) => return Ordering::Less,
         (false, true) => return Ordering::Greater,
         (false, false) => {}

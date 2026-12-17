@@ -5364,8 +5364,8 @@ pub enum OwnedValue {
     /// Built only under yq semantics and only from a document, so jq mode and every canonical
     /// document build exactly what they built before. A reader that wants the text (`tostring`,
     /// `==`, interpolation, re-emit) reads it; every other reader asks
-    /// [`OwnedValue::canonical`] and sees `Null`/`Bool`. P1 only adds the variant: nothing
-    /// produces it yet.
+    /// [`OwnedValue::canonical`] and sees `Null`/`Bool`. Produced for the null spellings since
+    /// P2; the bool spellings are P3's and the tag-forced forms come after it.
     SpelledScalar(ScalarKind, SharableLiteral),
     /// JSON string (inline, or refcounted once a bind has promoted it --
     /// see [`SharableString`] for why, #3191)
@@ -8627,8 +8627,8 @@ pub(crate) fn owned_value_eq_at_depth_generic<S: EvalSemantics>(
     depth: usize,
 ) -> bool {
     assert_value_tree_depth(depth);
-    // ADR-0028 P1: a spelled scalar is equal as what it resolved to (the spelling-aware
-    // comparison is P2/P3's).
+    // ADR-0028: a spelled scalar is equal as what it resolved to. yq's `==`, which reads the
+    // text, is `eval::yq_scalar_text_eq`, consulted before this.
     if matches!(a, OwnedValue::SpelledScalar(..)) || matches!(b, OwnedValue::SpelledScalar(..)) {
         return owned_value_eq_at_depth_generic::<S>(&a.canonical(), &b.canonical(), depth);
     }

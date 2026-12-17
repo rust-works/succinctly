@@ -456,3 +456,75 @@ fn test_a_null_key_write_and_an_encoded_empty_value_2802() -> Result<()> {
     }
     Ok(())
 }
+
+/// yq sorts two nulls by their text, byte-wise (`""`, `NULL`, `Null`, `null`, `~`), where `min`,
+/// `max`, `unique` and `==` still treat every spelling as the same null. (filter, document, YAML
+/// output, JSON output), captured from yq v4.53.3. An update that sorts in place (`.l |= sort`)
+/// still keeps input order, recorded in `docs/compliance/yq/limitations.md`.
+const SORT_ROWS: &[(&str, &str, &str, &str)] = &[
+    (
+        "sort",
+        "- ~\n- null\n- Null\n-\n- NULL\n",
+        "-\n- NULL\n- Null\n- null\n- ~\n",
+        "[null,null,null,null,null]\n",
+    ),
+    (
+        "sort_by(.)",
+        "- ~\n- null\n- Null\n-\n- NULL\n",
+        "-\n- NULL\n- Null\n- null\n- ~\n",
+        "[null,null,null,null,null]\n",
+    ),
+    (
+        "[.[]] | sort",
+        "- ~\n- null\n- Null\n-\n- NULL\n",
+        "-\n- NULL\n- Null\n- null\n- ~\n",
+        "[null,null,null,null,null]\n",
+    ),
+    (
+        "sort | map(tostring)",
+        "- ~\n- null\n- Null\n-\n- NULL\n",
+        "- \"\"\n- \"NULL\"\n- \"Null\"\n- \"null\"\n- \"~\"\n",
+        "[\"\",\"NULL\",\"Null\",\"null\",\"~\"]\n",
+    ),
+    (
+        "[.[], 1, false, \"a\"] | sort",
+        "- ~\n- null\n",
+        "- null\n- ~\n- false\n- 1\n- a\n",
+        "[null,null,false,1,\"a\"]\n",
+    ),
+    (
+        "sort_by(.k)",
+        "- k: ~\n- k: null\n- k: Null\n- k:\n- k: NULL\n",
+        "- k:\n- k: NULL\n- k: Null\n- k: null\n- k: ~\n",
+        "[{\"k\":null},{\"k\":null},{\"k\":null},{\"k\":null},{\"k\":null}]\n",
+    ),
+    ("min", "- ~\n- null\n- Null\n", "~\n", "null\n"),
+    ("max", "- ~\n- null\n- Null\n", "~\n", "null\n"),
+    (
+        "unique",
+        "- ~\n- null\n- Null\n",
+        "- ~\n- null\n- Null\n",
+        "[null,null,null]\n",
+    ),
+    (
+        "sort | .[0] == .[2]",
+        "- ~\n- null\n- Null\n",
+        "true\n",
+        "true\n",
+    ),
+];
+
+#[test]
+fn test_two_nulls_sort_by_their_text_2802() -> Result<()> {
+    for (filter, doc, yaml, json) in SORT_ROWS {
+        let (out, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!((out.as_str(), code), (*yaml, 0), "{filter} over {doc:?}");
+        let (out, code) = run_yq_stdin(filter, doc, &["-o=json", "-I0"])?;
+        assert_eq!(
+            (out.as_str(), code),
+            (*json, 0),
+            "{filter} -o=json over {doc:?}"
+        );
+    }
+    Ok(())
+}
