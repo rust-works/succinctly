@@ -8981,7 +8981,21 @@ fn enforce_anchor_soundness_printed(
         if copied.is_empty() {
             break;
         }
-        let mut mismatched = merges_not_reading_back(value, comments, sort_keys, &copied);
+        // #9137: found on the value itself, since reading the document back cannot show it.
+        let mut mismatched: Vec<_> = copied
+            .iter()
+            .filter(|path| {
+                copied_merge_overrides_key(
+                    owned_value_at(value, path),
+                    comment_tree_at_meta_path(comments, path),
+                    sort_keys,
+                )
+            })
+            .cloned()
+            .collect();
+        if mismatched.is_empty() {
+            mismatched = merges_not_reading_back(value, comments, sort_keys, &copied);
+        }
         if mismatched.is_empty() {
             break;
         }
@@ -8992,6 +9006,70 @@ fn enforce_anchor_soundness_printed(
         settled.extend(mismatched);
         enforce_anchor_soundness_aliases(value, comments, sort_keys, origin);
         let _ = validate_merge_records(value, comments, sort_keys);
+    }
+}
+
+/// Whether a lookup into the written mapping would answer another value for a key it holds before
+/// its copied `"<<"` entry (#9137).
+///
+/// In yq's merge order a `<<` replaces the keys written before it, the source's own `<<` included,
+/// and the last-listed source of a sequence wins. A reader's rendering of the mapping lists such a
+/// nested `<<` as data instead ([`merges_resolved`] keeps the held key), so
+/// [`merges_not_reading_back`] cannot see the override. The spec order keeps the held key.
+fn copied_merge_overrides_key(
+    value: Option<&OwnedValue>,
+    tree: &CommentTree,
+    sort_keys: bool,
+) -> bool {
+    if succinctly::yaml::merge_anchor_to_spec() {
+        return false;
+    }
+    let Some(OwnedValue::Object(map)) = value else {
+        return false;
+    };
+    let Some(merge) = map.get("<<") else {
+        return false;
+    };
+    let mut merged = IndexMap::new();
+    merged_lookups(merge, tree.field("<<"), &mut merged, 0);
+    // `--sort-keys` writes a block mapping's keys in byte order and leaves a flow mapping's as they
+    // are, so either order can put the key first.
+    let merge_position = map.keys().position(|key| key == "<<");
+    map.iter().enumerate().any(|(position, (key, held))| {
+        let written_before =
+            merge_position.is_some_and(|merge| position < merge) || (sort_keys && key < "<<");
+        written_before
+            && merged.get(key).is_some_and(|(value, value_tree)| {
+                merges_resolved(value, value_tree, 0) != merges_resolved(held, tree.field(key), 0)
+            })
+    })
+}
+
+/// Add to `out` what a yq-order lookup finds in the merge source `value` (a mapping, or a sequence
+/// of them): each member in order, a later one replacing an earlier one.
+fn merged_lookups<'v>(
+    value: &'v OwnedValue,
+    tree: &'v CommentTree,
+    out: &mut IndexMap<&'v str, (&'v OwnedValue, &'v CommentTree)>,
+    depth: usize,
+) {
+    assert_value_tree_depth(depth);
+    match value {
+        OwnedValue::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                merged_lookups(item, tree.at_index(i), out, depth + 1);
+            }
+        }
+        OwnedValue::Object(map) => {
+            for (key, member) in map {
+                if key == "<<" && is_tree_merge_key(tree) {
+                    merged_lookups(member, tree.field("<<"), out, depth + 1);
+                } else {
+                    out.insert(key, (member, tree.field(key)));
+                }
+            }
+        }
+        _ => {}
     }
 }
 
