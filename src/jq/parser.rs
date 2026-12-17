@@ -11149,8 +11149,10 @@ impl<'a> Parser<'a> {
         if self.mode == ParserMode::Jq {
             return self.wrong_arity_call_from_parsed(start_pos, args);
         }
-        // `expect` is guaranteed to fail: every caller checks
-        // `peek() != Some(expected)` before calling. Mapped rather than
+        // `expect` is guaranteed to fail: every caller passes a character
+        // that is not next -- most check `peek() != Some(expected)` first,
+        // and `parse_join_expr` chooses it from the arms its `match` on
+        // `peek()` has already ruled out (#9049). Mapped rather than
         // followed by an `unreachable!` statement so the never-taken arm is
         // part of this one expression, exactly as `expect_or_wrong_arity`
         // writes the identical carve-out just below.
