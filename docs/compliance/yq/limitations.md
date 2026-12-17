@@ -104,6 +104,8 @@ A result can be split off (`--split-exp`, `split_doc`) or piped on by itself, so
 `.a`, which holds both nodes, keeps `*b` as yq does.
 The elements `map` hands on are one result, judged by the nodes among them ([#8765](https://github.com/rust-works/succinctly/issues/8765)): `.a | map(.)` over `b: &b 1` / `a: [{x: *b}]` prints `{x: 1}` where yq prints `{x: *b}`, and so does an anchor on an element `map` leaves out, or on a part of one it does not hand on.
 Slices and collected sequences are judged the same way ([#8483](https://github.com/rust-works/succinctly/issues/8483)): `.a[0:]`, `[.a[]]`, and `[.a[0], .a[2]]` emit `&one` ahead of `*one` and keep `*one # line of alias`, whereas `.a[1:]`, `[.a[1], .a[2]]`, and single-element reads such as `.a[1:] | .[1]`, `.a[1:] | .[1] | .`, `.k as $i | .a[$i:][1]`, `[.a[1:][]] | .[1] | .`, `[.a[]] | .[2]`, `[.a[1], .a[2]] | .[1]`, and `.a[1:] | .[] | select(key == 1)` omit `&one` and expand the alias soundly while keeping `# line of alias`, where yq prints a dangling `*one # line of alias`.
+`to_yaml` of a collection is judged the same way ([#8909](https://github.com/rust-works/succinctly/issues/8909)): over `a: [&e0 x, *e0]`, `[.a[1]] | to_yaml` is `- x` and `{"k": .a[1]} | to_yaml` is `k: x`, where yq gives `- *e0` and `k: *e0`, which its own `from_yaml` refuses (`unknown anchor 'e0' referenced`).
+A bare alias (`.a[1] | to_yaml`) is `*e0` in both, as yq writes it (see #8520 below), except under `--eval-all`, where succinctly gives `x`.
 Pure metadata reads (`alias`, `anchor`, `line`, `column`, `tag`, `style`, `*_comment`, `key`, `path`, `parent`) emit no YAML alias syntax and match yq v4.53.3 across slices and collected sequences.
 
 The identical-value clause is also the backstop for alias *node identity*
