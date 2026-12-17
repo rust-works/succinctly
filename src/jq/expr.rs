@@ -3965,8 +3965,8 @@ pub enum TextCodec {
     FromTsv,
     /// `from_xml`
     FromXml,
-    /// `to_xml`
-    ToXml,
+    /// `to_xml`, `to_xml(N)` and `@xml`, with the spaces per level
+    ToXml(usize),
 }
 
 /// Builtin functions supported by jq.

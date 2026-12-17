@@ -9440,6 +9440,13 @@ impl<'a> Parser<'a> {
                 } else if let Some((name, codec)) = self.yq_codec_operator() {
                     // #6998: yq's `from_props|csv|tsv|xml` and `to_xml`.
                     self.consume_keyword(name);
+                    // `to_xml(N)` takes an indent, as `to_json(N)` does (#9063).
+                    let codec = match codec {
+                        TextCodec::ToXml(indent) => {
+                            TextCodec::ToXml(self.parse_yq_indent_argument()?.unwrap_or(indent))
+                        }
+                        decoder => decoder,
+                    };
                     self.zero_arity_or_wrong_arity_call(
                         keyword_start,
                         Some(name),
@@ -10115,30 +10122,20 @@ impl<'a> Parser<'a> {
         } else if self.matches_keyword("from_xml") {
             ("from_xml", TextCodec::FromXml)
         } else if self.matches_keyword("to_xml") {
-            ("to_xml", TextCodec::ToXml)
+            // `to_xml` indents by two whatever `-I` says.
+            ("to_xml", TextCodec::ToXml(2))
         } else {
             return None;
         };
         (!self.shadowable_defs.contains(found.0)).then_some(found)
     }
 
-    /// yq's `to_json` / `to_json(N)` and `to_yaml` / `to_yaml(N)` (#4206). `N` must be a
-    /// non-negative integer literal: yq's parser rejects any other argument (`to_json(.a)`,
-    /// `to_json(2+2)`, `to_json(-1)`) as `bad expression`.
-    fn parse_yq_to_text_operator(&mut self) -> Result<Expr, ParseError> {
-        let json = self.matches_keyword("to_json") || self.matches_keyword("tojson");
-        self.consume_keyword(if self.matches_keyword("to_json") {
-            "to_json"
-        } else if self.matches_keyword("tojson") {
-            "tojson"
-        } else if self.matches_keyword("toyaml") {
-            "toyaml"
-        } else {
-            "to_yaml"
-        });
+    /// The `(N)` of yq's `to_json(N)`, `to_yaml(N)` and `to_xml(N)`, `None` with no `(`. `N` must
+    /// be a non-negative integer literal: yq's parser rejects any other argument.
+    fn parse_yq_indent_argument(&mut self) -> Result<Option<usize>, ParseError> {
         // The `(` must follow the name directly: yq reads `to_json (2)` as `to_json` and a stray
         // parenthesised `2`, and rejects it.
-        let indent = if self.peek() == Some('(') {
+        Ok(if self.peek() == Some('(') {
             self.next();
             // No whitespace inside the parentheses either: `to_json( 2 )` is `bad expression`.
             let digits_start = self.pos;
@@ -10168,7 +10165,24 @@ impl<'a> Parser<'a> {
             Some(n)
         } else {
             None
-        };
+        })
+    }
+
+    /// yq's `to_json` / `to_json(N)` and `to_yaml` / `to_yaml(N)` (#4206). `N` must be a
+    /// non-negative integer literal: yq's parser rejects any other argument (`to_json(.a)`,
+    /// `to_json(2+2)`, `to_json(-1)`) as `bad expression`.
+    fn parse_yq_to_text_operator(&mut self) -> Result<Expr, ParseError> {
+        let json = self.matches_keyword("to_json") || self.matches_keyword("tojson");
+        self.consume_keyword(if self.matches_keyword("to_json") {
+            "to_json"
+        } else if self.matches_keyword("tojson") {
+            "tojson"
+        } else if self.matches_keyword("toyaml") {
+            "toyaml"
+        } else {
+            "to_yaml"
+        });
+        let indent = self.parse_yq_indent_argument()?;
         Ok(Expr::Format(match (json, indent) {
             (true, n) => FormatType::YqJson(n.unwrap_or(2)),
             (false, None) => FormatType::Yaml,
@@ -11484,6 +11498,22 @@ impl<'a> Parser<'a> {
         // yq's, `@dsv` is wholly new syntax, and an unknown name is rejected in yq mode already.
         if matches!(format_name, "text" | "html") {
             self.reject_unless_jq_extensions_at(&format!("@{format_name}"), format_start - 1)?;
+        }
+        // yq's other `@` names are its codec operators rather than string formats (#9063):
+        // `@xml` is `to_xml(0)`, and `@NAMEd` is `from_NAME`.
+        if self.mode == ParserMode::Yq {
+            let operator = match format_name {
+                "xml" => Some(Builtin::TextCodec(TextCodec::ToXml(0))),
+                "xmld" => Some(Builtin::TextCodec(TextCodec::FromXml)),
+                "propsd" => Some(Builtin::TextCodec(TextCodec::FromProps)),
+                "csvd" => Some(Builtin::TextCodec(TextCodec::FromCsv)),
+                "tsvd" => Some(Builtin::TextCodec(TextCodec::FromTsv)),
+                "yamld" | "jsond" => Some(Builtin::FromYaml),
+                _ => None,
+            };
+            if let Some(operator) = operator {
+                return Ok(Expr::Builtin(operator));
+            }
         }
         let format_type = match format_name {
             "text" => FormatType::Text,
