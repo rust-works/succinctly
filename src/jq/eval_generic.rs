@@ -8940,11 +8940,47 @@ fn bridge_to_full_evaluator<S: EvalSemantics, V: DocumentValue>(
                     cursor,
                 ))
             });
+            let _del = yq_del_child_input::<S, _>(expr, cursor);
             eval_on_owned_over::<S, V>(expr, owned, optional, Reentry::Against(root), rooted)
         }
         Err(e) if suppresses(&e, optional) => GenericResult::None,
         Err(e) => GenericResult::Error(e),
     }
+}
+
+/// Whether yq's `del(target)` hands on the node at `cursor` itself (#9057): `target` names only
+/// that node, which has a parent to be removed from, and is not the target of a `|=` deleting
+/// itself. See `yq_del_input_has_parent` for the other shapes of `del`.
+#[inline(never)]
+fn yq_del_passes_its_node<S: EvalSemantics, C: DocumentCursor>(
+    target: &Expr,
+    cursor: Option<C>,
+) -> bool {
+    S::TAG == EvalTag::Yq
+        && matches!(unwrap_paren(target), Expr::Identity)
+        && cursor.is_some_and(|c| c.document_parent().is_some())
+        && !crate::jq::eval::yq_update_self_delete_is_armed()
+}
+
+/// Tell a lone yq `del` stage about to cross to the owned evaluator that its input node has a
+/// parent (#9057), which only the cursor knows: see `yq_del_input_has_parent`.
+#[inline]
+fn yq_del_child_input<S: EvalSemantics, C: DocumentCursor>(
+    expr: &Expr,
+    cursor: Option<C>,
+) -> Option<crate::jq::eval::yq_del_input_has_parent::Guard> {
+    if S::TAG != EvalTag::Yq {
+        return None;
+    }
+    let mut stage = unwrap_paren(expr);
+    if let Expr::Optional(inner) = stage {
+        stage = unwrap_paren(inner);
+    }
+    matches!(stage, Expr::Builtin(Builtin::Del(_))).then(|| {
+        crate::jq::eval::yq_del_input_has_parent::enter(
+            cursor.is_some_and(|c| c.document_parent().is_some()),
+        )
+    })
 }
 
 /// [`bridge_to_full_evaluator`] for a sink-driven caller: same materialize +
@@ -8980,6 +9016,7 @@ fn bridge_to_full_evaluator_flow<S: EvalSemantics, V: DocumentValue>(
                         cursor,
                     ))
                 });
+                let _del = yq_del_child_input::<S, _>(expr, cursor);
                 eval_on_owned_over::<S, V>(expr, owned, optional, Reentry::Against(root), rooted)
             };
             drain_result_generic(result, sink)
@@ -9045,6 +9082,7 @@ fn bridge_to_each_owned_flow<S: EvalSemantics, V: DocumentValue>(
                 crate::jq::eval::OwnedStep::Declined(owned) => owned,
             };
             let _int_keys = bridge_int_mapping_keys_guard::<S, V>(expr, cursor);
+            let _del = yq_del_child_input::<S, _>(expr, cursor);
             eval_each_owned::<S>(expr, &owned, optional, Reentry::Against(root), &mut |v| {
                 sink.push(GenericItem::Owned(v))
             })
@@ -25576,6 +25614,12 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             optional,
         ),
 
+        // #9057: yq's `del(.)` of a node with a parent passes that node on, so answer the node
+        // itself, keeping its place for `key`, `path` and `parent` and its comments and style.
+        Expr::Builtin(Builtin::Del(target)) if yq_del_passes_its_node::<S, _>(target, cursor) => {
+            cursor.map_or(GenericResult::None, GenericResult::OneCursor)
+        }
+
         Expr::Builtin(builtin) => {
             eval_builtin_in::<S, _>(Some(expr), builtin, value, optional, cursor)
         }
@@ -26396,6 +26440,8 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             // did not (+57% on the M4 Pro, +66% on the 7950X at 1 MB).
             let _int_keys = bridge_int_mapping_keys_guard::<S, V>(expr, cursor);
             let rooted = reindexed_root_for::<S, _>(expr, cursor.as_ref());
+            // #9057: asked of the document's cursor, which the re-indexed one below is not.
+            let _del = yq_del_child_input::<S, _>(expr, cursor);
             let rebuilt;
             let cursor = match rooted.as_deref() {
                 Some(doc) => doc.root(),
@@ -67374,6 +67420,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 optional
             );
             let _int_keys = bridge_int_mapping_keys_guard::<S, V>(expr, cursor);
+            let _del = yq_del_child_input::<S, _>(expr, cursor);
             eval_on_owned_over::<S, _>(expr, owned, optional, Reentry::Against(root), rooted)
         }
     }

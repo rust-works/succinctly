@@ -1354,6 +1354,50 @@ pub(crate) mod yq_write_rhs {
     }
 }
 
+/// Whether the input of the `del(...)` about to run is a node with a parent (#9057). yq's
+/// `del(rhs)` removes what `rhs` names from its parents and passes its input node on, so a
+/// `del(.)` of a navigated node still answers that node; only one with no parent (the document
+/// root, a constructed value) is removed from the stream. Set by the cursor bridge for a lone
+/// `del` stage, and taken by the first delete that runs, so a `del` nested in its path sees none.
+#[cfg(feature = "std")]
+pub(crate) mod yq_del_input_has_parent {
+    use std::cell::Cell;
+
+    thread_local! {
+        static HAS_PARENT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn take() -> bool {
+        HAS_PARENT.with(|c| c.replace(false))
+    }
+
+    #[must_use]
+    pub(crate) struct Guard(bool);
+
+    pub(crate) fn enter(has_parent: bool) -> Guard {
+        Guard(HAS_PARENT.with(|c| c.replace(has_parent)))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HAS_PARENT.with(|c| c.set(self.0));
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+pub(crate) mod yq_del_input_has_parent {
+    pub(crate) fn take() -> bool {
+        false
+    }
+
+    pub(crate) struct Guard;
+
+    pub(crate) fn enter(_has_parent: bool) -> Guard {
+        Guard
+    }
+}
+
 /// Whether the owned evaluator (`eval.rs`) is currently evaluating at a yq document's root
 /// (rather than inside a navigated child or a non-root `|=` target), so a slice of `.` detaches
 /// the ambient origin (#8495).
@@ -132936,6 +132980,7 @@ fn yq_del_walk_on_owned<'a, W: Clone + AsRef<[u64]>>(
     path_expr: &Expr,
     mut result: OwnedValue,
     optional: bool,
+    input_stays: bool,
 ) -> QueryResult<'a, W> {
     let seed = vec![YqDelNode::Live {
         path: Vec::new(),
@@ -132963,6 +133008,16 @@ fn yq_del_walk_on_owned<'a, W: Clone + AsRef<[u64]>>(
         !yq_del_merged_keys_at(&result, parent)
             .iter()
             .any(|mk| mk == key_name)
+    };
+    // #9057: a root target of an input that has a parent is removed from that parent, not from
+    // the stream, so it deletes nothing from the value passed on and stops nothing.
+    let targets: Vec<YqDelNode> = if input_stays {
+        targets
+            .into_iter()
+            .filter(|n| !matches!(n, YqDelNode::Live { path, .. } if path.is_empty()))
+            .collect()
+    } else {
+        targets
     };
     // Back-to-front deletion (#1865): stop at the last parentless node or root.
     let live_paths: Vec<Vec<YqDelPathStep>> = match targets.iter().rposition(|n| {
@@ -133065,6 +133120,10 @@ fn builtin_del<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     } else {
         Cow::Borrowed(path_expr)
     };
+    // #9057: see `yq_del_input_has_parent`.
+    let _parent = (S::TAG == EvalTag::Yq
+        && standard_json_node_cursor(&value).is_some_and(|c| c.document_parent().is_some()))
+    .then(|| yq_del_input_has_parent::enter(true));
     let result = to_owned_or_suppress!(&value, optional);
     del_on_owned::<W, S>(&rebased_path, result, optional)
 }
@@ -133077,10 +133136,14 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     mut result: OwnedValue,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    // #9057: an update's own target deleting itself (`.a |= del(.)`) still deletes it.
+    let input_stays = S::TAG == EvalTag::Yq
+        && yq_del_input_has_parent::take()
+        && !yq_update_self_delete::is_armed();
     // #8728: yq pads and vivifies as it walks each stage of each `del()` target in sequence,
     // resolving later targets over the document earlier targets padded.
     if S::TAG == EvalTag::Yq && yq_del_walk_admitted(path_expr) {
-        return yq_del_walk_on_owned::<W>(path_expr, result, optional);
+        return yq_del_walk_on_owned::<W>(path_expr, result, optional, input_stays);
     }
 
     // #1351: pre-write snapshot for the alias mirror, only while a table is
@@ -133230,6 +133293,11 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         && del_target_is_bound_variable_only(path_expr)
         && !yq_update_self_delete::is_armed()
     {
+        return QueryResult::Owned(result);
+    }
+
+    // #9057: `del(.)` of a node with a parent answers that node.
+    if input_stays && matches!(resolved, DelPaths::Root) {
         return QueryResult::Owned(result);
     }
 
