@@ -30511,7 +30511,9 @@ fn test_yq_computed_float_slice_bound_in_exponent_form_is_refused_3970() -> Resu
         ".[:(1.0*1234567)]",
         ".[(-1.0*1000000):]",
         ".[(0.5*2000000):]",
-        ".[(1.0*100000000000000000000):]",
+        // `1e20`, not `100000000000000000000`: an integer literal past `i64` is refused as yq's
+        // lexer refuses it, before any slice is taken (#9069).
+        ".[(1.0*1e20):]",
         ".[(1.0*1000000):]?",
         ".[(1.0*1000000):] = [9]",
         "del(.[(1.0*1000000):])",
