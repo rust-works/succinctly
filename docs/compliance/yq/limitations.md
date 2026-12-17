@@ -3451,6 +3451,11 @@ that reaches the root variable through anything but identities still empties the
 `. as $y | del($y // .)` and `. as $y | del($y | select(true))` print nothing where yq prints it.
 Since [#8454](https://github.com/rust-works/succinctly/issues/8454) and [#2643](https://github.com/rust-works/succinctly/issues/2643), a variable bound below the root (`.a as $y | del($y)` deletes `.a`) and the mixed orders (`del(.a, $y)`, `del($y, .a)`) match yq as well (`tests/yq_cli/i2643b.rs` and `tests/yq_cli/i8454.rs`).
 
+`del(.)` of a node that has a parent answers that node ([#9057](https://github.com/rust-works/succinctly/issues/9057)): `.a | del(.)` prints `.a`, and `.a | del(.x, .)` prints it without `x`, as yq does.
+yq also removes the node from the document, which `succinctly yq` does not: after `.a | del(.)`, `parent` and `(.a | del(.)) as $v | .` still see `.a`, where yq's answers lack it.
+A value computed from a node still prints nothing where yq prints it (`.b + 1 | del(.)`, `tostring`, `length`, `. + {}`, `sort`, a missing key's `null`, and a node a write has rebuilt, as in `.a | del(.x) | del(.)`).
+yq's `,` yields one result for two operands that both hand their input on, and a `del` does, so `.a | (del(.), .)` prints `.a` once in yq and twice in `succinctly yq`.
+
 A `null`/`true`/`false` literal identical to the input that sits in a `del()` the order rule
 does not cover (a derived or bound sibling, so the group refuses) is still skipped only when
 *every* target is one ([#3207](https://github.com/rust-works/succinctly/issues/3207)). Every
