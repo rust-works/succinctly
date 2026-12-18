@@ -41942,7 +41942,12 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
             match combine(&outer_val, inner_val, rules.left_major) {
                 Ok(v) => {
                     let _left = left_snap.enter_with(result_detached, result_at_root);
-                    push_fanout_result::<V, S>(&mut *sink, &rules, left_node, &outer_val, v, false)
+                    // Built and pushed here, not by `push_empty_operand_result`: this push is on
+                    // every level of a recursion through the operator, and a helper that pushed
+                    // would add its own frame to each (ADR-0025).
+                    sink.push(fanout_result::<V, S>(
+                        &rules, left_node, &outer_val, v, false,
+                    ))
                 }
                 // Reached by `Expr::Arithmetic` (`arith_combine` fails on
                 // `"a" + 1`, `1 / 0`, and friends) and, in yq mode, by
@@ -41997,8 +42002,8 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
             if let Some(op) = rules.empty {
                 if let Some(v) = yq_empty_operand_output(op, Some(&outer_val)) {
                     let _left = left_snap.enter_with(result_detached, result_at_root);
-                    let pushed = push_fanout_result::<V, S>(
-                        &mut *sink, &rules, left_node, &outer_val, v, true,
+                    let pushed = push_empty_operand_result::<V, S>(
+                        &mut *sink, &rules, left_node, &outer_val, v,
                     );
                     if matches!(pushed, Demand::Stop) {
                         return abort.stop_with_downstream(Flow::Stopped { pending: None });
@@ -42088,25 +42093,18 @@ fn fanout_result<V: DocumentValue, S: EvalSemantics>(
     result_keeping_node(super::eval::KeptNode::node(left_node), outer_val, v)
 }
 
-/// Pushes [`fanout_result`] into `sink`: the fanout's closures call this rather than build the
-/// item themselves, so that they hold no item of their own for it (ADR-0025, see
-/// [`fanout_result`]).
+/// Pushes [`fanout_result`] for an empty right operand into `sink`, so the outer closure holds
+/// no item of its own for it (ADR-0025, see [`fanout_result`]). Only that push comes here: its
+/// own frame would sit under a recursion through the ordinary push, which builds the item itself.
 #[inline(never)]
-fn push_fanout_result<V: DocumentValue, S: EvalSemantics>(
+fn push_empty_operand_result<V: DocumentValue, S: EvalSemantics>(
     sink: &mut dyn Sink<V>,
     rules: &BinaryFanoutRules,
     left_node: S::KeptNode<V::Cursor>,
     outer_val: &OwnedValue,
     v: OwnedValue,
-    right_empty: bool,
 ) -> Demand {
-    sink.push(fanout_result::<V, S>(
-        rules,
-        left_node,
-        outer_val,
-        v,
-        right_empty,
-    ))
+    sink.push(fanout_result::<V, S>(rules, left_node, outer_val, v, true))
 }
 
 /// The left operand's scalar node for [`fanout_result`], as [`EvalSemantics::KeptNode`] keeps
