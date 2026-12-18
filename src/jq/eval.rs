@@ -30521,7 +30521,12 @@ fn owned_self_read_grow<S: EvalSemantics>(
     path: &Expr,
     value: &Expr,
 ) -> Option<OwnedAssignRhs<'static>> {
-    if S::TAG != EvalTag::Jq || super::eval_generic::embed_table_active() {
+    // #9147: yq mode answers it only inside a running fold step, and only for a sequence on the
+    // right (`.z = .z + [$v]`): a scalar right keeps the plain `=` of [`owned_assign_new_value`]
+    // below, and the grow itself is [`yq_fold_appends`]'s.
+    if super::eval_generic::embed_table_active()
+        || (S::TAG != EvalTag::Jq && !yq_fold_step_active())
+    {
         return None;
     }
     let Expr::Arithmetic {
@@ -30540,10 +30545,11 @@ fn owned_self_read_grow<S: EvalSemantics>(
         static_path_steps(e, &mut read).is_some() && read == written
     };
     if reads(unwrap_paren(left)) {
-        return Some(OwnedAssignRhs::Combine(
-            ArithOp::Add,
-            closed_expr_to_owned::<S>(right)?,
-        ));
+        let right = closed_expr_to_owned::<S>(right)?;
+        if S::TAG != EvalTag::Jq && !matches!(right, OwnedValue::Array(_)) {
+            return None;
+        }
+        return Some(OwnedAssignRhs::Combine(ArithOp::Add, right));
     }
     owned_default_combine::<S>(left, right, &reads)
 }
@@ -30692,11 +30698,13 @@ fn owned_assign_new_value<S: EvalSemantics>(
 }
 
 /// Whether a yq-mode fold step's write appends a sequence to the sequence a plain field holds
-/// (#7108): `.a += [$x]`, or `.a |= . + [$x]`. Any other pairing of the two, a `null` or a mapping
+/// (#7108): `.a += [$x]`, `.a |= . + [$x]`, or `.a = .a + [$x]` (#9147). Any other pairing of the two, a `null` or a mapping
 /// on the left among them, is the evaluator's.
 fn yq_fold_appends(expr: &Expr, old: &OwnedValue, rhs: &OwnedAssignRhs, yq_shape: YqWrite) -> bool {
-    matches!(expr, Expr::CompoundAssign { .. } | Expr::Update { .. })
-        && matches!(yq_shape, YqWrite::PlainField)
+    matches!(
+        expr,
+        Expr::CompoundAssign { .. } | Expr::Update { .. } | Expr::Assign { .. }
+    ) && matches!(yq_shape, YqWrite::PlainField)
         && yq_fold_step_active()
         && matches!(old, OwnedValue::Array(_))
         && matches!(
