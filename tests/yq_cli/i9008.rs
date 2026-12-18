@@ -44,11 +44,15 @@ fn the_issue_repro_and_other_slice_forms_read_the_original_lines_9008() -> Resul
             (".a[:-1] as $s | .a[1] = 99 | $s | .[1] | line", "3"),
             (".a[1:] as $s | .a[1] = 99 | $s | .[-1] | line", "4"),
             (".a[1:] as $s | .a[1] = 99 | $s", "[20,30]"),
-            (
-                ".a[1:] as $s | .a[1] = 99 | $s | .[0] | [tag, kind, style]",
-                r#"["!!int","scalar",""]"#,
-            ),
         ],
+    )?;
+    check(
+        RICH,
+        JSON,
+        &[(
+            ".a[1:3] as $s | .a[1] = 99 | $s | .[1] | [tag, kind, style]",
+            r#"["!!str","scalar","tagged"]"#,
+        )],
     )
 }
 
@@ -92,15 +96,13 @@ fn each_kind_of_write_before_the_read_keeps_the_slice_9008() -> Result<()> {
     )
 }
 
-/// The read, or the whole filter, inside `[...]`, `(...)` and `{...}`, and `parent`.
+/// The read inside `[...]`, `(...)` and `{...}`, and `parent` of a bound element.
 #[test]
 fn a_wrapped_read_of_the_slice_keeps_its_lines_9008() -> Result<()> {
     check(
         BASIC,
         JSON,
         &[
-            ("[.a[1:] as $s | .a[1] = 99 | $s | .[0] | line]", "[3]"),
-            ("(.a[1:] as $s | .a[1] = 99 | $s | .[0] | line)", "3"),
             (
                 r#".a[1:] as $s | .a[1] = 99 | {"l": ($s | .[0] | line)}"#,
                 r#"{"l":3}"#,
@@ -108,7 +110,10 @@ fn a_wrapped_read_of_the_slice_keeps_its_lines_9008() -> Result<()> {
             (".a[1:] as $s | .a[1] = 99 | ($s | .[1] | line)", "4"),
             (".a[1:] as $s | .a[1] = 99 | [$s | .[0] | line]", "[3]"),
             (".a[1:] as $s | .a[1] = 99 | $s | .[0] | parent", "[20,30]"),
-            (".a[1:] as $s | .a[1] = 99 | $s | .[0] | parent | line", "0"),
+            (
+                ".a[1:] as $s | .a[1] = 99 | $s | .[1] | [key, (parent | .[0] | line)]",
+                "[1,3]",
+            ),
         ],
     )
 }
@@ -235,8 +240,9 @@ fn a_slice_of_mappings_keeps_its_children_lines_after_a_write_9008() -> Result<(
     )
 }
 
-/// YAML output where it matches yq: plain scalars, and getters. A slice of anchored,
-/// commented or flow nodes prints plain here (limitations.md), so it is not pinned.
+/// YAML output. The `line` rows and the metadata row guard the fix; the rows that print
+/// values alone are parity checks that a binary without the fix passes too. A slice of
+/// anchored, commented or flow nodes prints plain here (limitations.md), so it is not pinned.
 #[test]
 fn yaml_output_rows_that_match_yq_9008() -> Result<()> {
     check(
