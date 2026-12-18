@@ -12,7 +12,7 @@ macro_rules! owned_null {
 }
 
 use anyhow::{Context, Result};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -10134,12 +10134,16 @@ fn compute_validated_folded_keys<'v, 'c>(
     }
 
     // If not sorting keys, decline when surviving local keys were reordered relative to `slots`
-    // (e.g. `sort_keys(..)` reordered local keys around `<<`).
-    if !sort_keys && slot_locals.len() > 1 {
-        let obj_locals: Vec<&str> = obj.keys().filter(|k| slot_local_set.contains(k)).collect();
-        if obj_locals != slot_locals {
-            return MergeVerdict::Decline;
-        }
+    // (e.g. `sort_keys(..)` reordered local keys around `<<`). In default mode an override can
+    // also read as moved where nothing was, which is settled once the folded keys are known.
+    let locals_moved = !sort_keys
+        && slot_locals.len() > 1
+        && !obj
+            .keys()
+            .filter(|k| slot_local_set.contains(k))
+            .eq(slot_locals.iter().copied());
+    if locals_moved && record.spec_mode {
+        return MergeVerdict::Decline;
     }
 
     // v1 pre-merge shadow check: in default mode, decline if any surviving local key written
@@ -10161,7 +10165,11 @@ fn compute_validated_folded_keys<'v, 'c>(
                                 .iter()
                                 .any(|&k| anchor_supplies_key(anchor.as_str(), k, declared))
                             {
-                                return MergeVerdict::DeclinePreMergeShadow;
+                                return if locals_moved {
+                                    MergeVerdict::Decline
+                                } else {
+                                    MergeVerdict::DeclinePreMergeShadow
+                                };
                             }
                         }
                     }
@@ -10379,7 +10387,62 @@ fn compute_validated_folded_keys<'v, 'c>(
         }
     }
 
+    if locals_moved && !merge_reader_keeps_order(obj, record, &folded_keys, declared) {
+        return MergeVerdict::Decline;
+    }
+
     MergeVerdict::Fold(folded_keys)
+}
+
+/// Whether a reader of the folded text would list `obj`'s keys in the order it holds them, so a
+/// local key that overrides a source listed after the first, and so sits at that source's
+/// position, is no reorder (#8904). Default mode only; a source that itself folds a merge is not
+/// answered for.
+#[inline(never)]
+fn merge_reader_keeps_order<'c>(
+    obj: &ObjectMap,
+    record: &MappingMergeRecord,
+    folded_keys: &[String],
+    declared: &IndexMap<&'c str, DeclaredMergeAnchor<'_, 'c>>,
+) -> bool {
+    let items = folded_emit_items(obj, record, folded_keys, false);
+    let local_at: std::collections::BTreeMap<&str, usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(at, item)| match item {
+            MappedEmitItem::Local(k, _) => Some((*k, at)),
+            MappedEmitItem::Merge(_) => None,
+        })
+        .collect();
+    let mut order: IndexSet<&str> = IndexSet::new();
+    for (at, item) in items.iter().enumerate() {
+        match item {
+            MappedEmitItem::Local(k, _) => {
+                order.insert(*k);
+            }
+            MappedEmitItem::Merge(entry) => {
+                // Sources are read from the last listed to the first, whose overridden keys
+                // move to the override.
+                for (n, anchor) in entry.anchors.iter().enumerate().rev() {
+                    let Some(DeclaredMergeAnchor {
+                        value: OwnedValue::Object(source),
+                        folded_keys: None,
+                        ..
+                    }) = declared.get(anchor.as_str())
+                    else {
+                        return false;
+                    };
+                    for key in source.keys() {
+                        let moves = n == 0 && local_at.get(key).is_some_and(|&local| local > at);
+                        if obj.contains_key(key) && !moves {
+                            order.insert(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    obj.keys().eq(order.iter().copied())
 }
 
 /// Non-folded local keys of `obj` in their exact folded emission order (#8721).
@@ -27308,7 +27371,18 @@ fn collect_folded_emit_items<'a>(
     sort_keys: bool,
 ) -> Vec<MappedEmitItem<'a>> {
     let folded_keys = record.folded_keys.as_deref().unwrap_or(&[]);
-    let is_folded = |k: &str| folded_keys.iter().any(|f| f == k);
+    folded_emit_items(obj, record, folded_keys, sort_keys)
+}
+
+/// [`collect_folded_emit_items`] for folded keys not yet stored on `record`.
+fn folded_emit_items<'a>(
+    obj: &'a ObjectMap,
+    record: &'a MappingMergeRecord,
+    folded_keys: &[String],
+    sort_keys: bool,
+) -> Vec<MappedEmitItem<'a>> {
+    let folded: std::collections::BTreeSet<&str> = folded_keys.iter().map(String::as_str).collect();
+    let is_folded = |k: &str| folded.contains(k);
     let mut items: Vec<MappedEmitItem<'a>> = Vec::with_capacity(obj.len() + 1);
     let mut emitted_locals: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
 
