@@ -332,3 +332,131 @@ fn test_a_marker_with_a_comment_after_it_never_glues_onto_the_content_7099() -> 
     }
     Ok(())
 }
+
+// `map(f)`, `map_values(f)` and `omit(keys)` over a scalar or null document answer with the document's
+// leading content, as yq does: the comments above it, an explicit `---` and its head comment come with the
+// result (a scalar kept as it is, or the `[]` a null becomes), and a line comment on the scalar does not. A
+// step into the document first (`.a | map(.)`) has none, and a mapping or a sequence is the replay's.
+// Every row is captured from yq v4.53.3 (stdout, status 0).
+
+/// `(input, filter, extra args, stdout)`.
+const SCALAR_ROWS: &[(&str, &str, &[&str], &str)] = &[
+    ("# c\n---\n5\n", "map_values(.)", &[], "# c\n---\n5\n"),
+    ("# c\n---\n5\n", "map(. + 1)", &[], "# c\n---\n5\n"),
+    ("# c\n---\n5\n", "omit([\"a\"])", &[], "# c\n---\n5\n"),
+    ("# c\n---\n5\n", "omit([0])", &[], "# c\n---\n5\n"),
+    ("# c\n---\n5\n", ". | map_values(.)", &[], "# c\n---\n5\n"),
+    ("# c\n---\nx\n", "map_values(.)", &[], "# c\n---\nx\n"),
+    ("# c\n---\nx\n", "map(. + 1)", &[], "# c\n---\nx\n"),
+    ("# c\n---\nx\n", "omit([\"a\"])", &[], "# c\n---\nx\n"),
+    ("# c\n---\nx\n", "omit([0])", &[], "# c\n---\nx\n"),
+    ("# c\n---\nx\n", ". | map_values(.)", &[], "# c\n---\nx\n"),
+    ("# c\n---\nnull\n", "map_values(.)", &[], "# c\n---\n[]\n"),
+    ("# c\n---\nnull\n", "map(. + 1)", &[], "# c\n---\n[]\n"),
+    ("# c\n---\nnull\n", "omit([\"a\"])", &[], "# c\n---\nnull\n"),
+    ("# c\n---\nnull\n", "omit([0])", &[], "# c\n---\nnull\n"),
+    (
+        "# c\n---\nnull\n",
+        ". | map_values(.)",
+        &[],
+        "# c\n---\n[]\n",
+    ),
+    ("# c\n---\ntrue\n", "map_values(.)", &[], "# c\n---\ntrue\n"),
+    ("# c\n---\ntrue\n", "map(. + 1)", &[], "# c\n---\ntrue\n"),
+    ("# c\n---\ntrue\n", "omit([\"a\"])", &[], "# c\n---\ntrue\n"),
+    ("# c\n---\ntrue\n", "omit([0])", &[], "# c\n---\ntrue\n"),
+    (
+        "# c\n---\ntrue\n",
+        ". | map_values(.)",
+        &[],
+        "# c\n---\ntrue\n",
+    ),
+    (
+        "---\n# h\n5 # line\n",
+        "map_values(.)",
+        &[],
+        "---\n# h\n5\n",
+    ),
+    ("---\n# h\n5 # line\n", "map(. + 1)", &[], "---\n# h\n5\n"),
+    (
+        "---\n# h\n5 # line\n",
+        "omit([\"a\"])",
+        &[],
+        "---\n# h\n5\n",
+    ),
+    ("---\n# h\n5 # line\n", "omit([0])", &[], "---\n# h\n5\n"),
+    (
+        "---\n# h\n5 # line\n",
+        ". | map_values(.)",
+        &[],
+        "---\n# h\n5\n",
+    ),
+    ("# c\n---\n\"q\"\n", "map_values(.)", &[], "# c\n---\nq\n"),
+    ("# c\n---\n\"q\"\n", "map(. + 1)", &[], "# c\n---\nq\n"),
+    ("# c\n---\n\"q\"\n", "omit([\"a\"])", &[], "# c\n---\nq\n"),
+    ("# c\n---\n\"q\"\n", "omit([0])", &[], "# c\n---\nq\n"),
+    (
+        "# c\n---\n\"q\"\n",
+        ". | map_values(.)",
+        &[],
+        "# c\n---\nq\n",
+    ),
+    (
+        "# c\n\n# d\n---\n7\n",
+        "map_values(.)",
+        &[],
+        "# c\n\n# d\n---\n7\n",
+    ),
+    (
+        "# c\n\n# d\n---\n7\n",
+        "map(. + 1)",
+        &[],
+        "# c\n\n# d\n---\n7\n",
+    ),
+    (
+        "# c\n\n# d\n---\n7\n",
+        "omit([\"a\"])",
+        &[],
+        "# c\n\n# d\n---\n7\n",
+    ),
+    (
+        "# c\n\n# d\n---\n7\n",
+        "omit([0])",
+        &[],
+        "# c\n\n# d\n---\n7\n",
+    ),
+    (
+        "# c\n\n# d\n---\n7\n",
+        ". | map_values(.)",
+        &[],
+        "# c\n\n# d\n---\n7\n",
+    ),
+    (
+        "# c\n---\n5\n---\n# d\n6\n",
+        "map_values(.)",
+        &["-N"],
+        "# c\n5\n6\n",
+    ),
+    ("# c\n---\na: 5\n", ".a | map(.)", &[], "5\n"),
+    ("# c\n---\na: 5\n", ".a | omit([\"x\"])", &[], "5\n"),
+    ("# c\n---\na: 5\n", "map_values(.)", &[], "# c\n---\na: 5\n"),
+    ("# c\n---\n- 5\n", "map(.)", &[], "- 5\n"),
+    ("# c\n---\n5\n", "[map(.)]", &[], "- 5\n"),
+    ("# c\n---\n5\n", "map(.)", &["-o=json"], "5\n"),
+    ("# c\n---\nnull\n", "map(.)", &["-o=json"], "[]\n"),
+];
+
+#[test]
+fn scalar_document_keeps_its_leading_content_7099() -> Result<()> {
+    let mut wrong = Vec::new();
+    for &(input, filter, args, expected) in SCALAR_ROWS {
+        let (stdout, code) = run_yq_stdin(filter, input, args)?;
+        if (stdout.as_str(), code) != (expected, 0) {
+            wrong.push(format!(
+                "yq {args:?} {filter:?} over {input:?}: {stdout:?} (status {code}), want {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}

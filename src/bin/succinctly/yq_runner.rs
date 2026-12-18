@@ -25285,14 +25285,23 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // place in an entries result is the first entry's (#7089).
     // #7240: so does a `sort`, `reverse` or `unique` of the document's own sequence, which yq reorders
     // in place (the streaming route's `stream_reordered_sequence_head`).
+    // #7099: so do `map`, `map_values` and `omit` over a scalar or null document, whose result is a
+    // scalar or the `[]` a null becomes.
+    let scalar_document_leading = reshape_presentation::carries_scalar_document_leading(expr)
+        && !matches!(
+            cursor.value(),
+            YamlValue::Mapping(_) | YamlValue::Sequence(_)
+        );
     if need_comments
         && !cursor.index().after_bom()
         && (reshape_presentation::carries_document_leading(expr)
-            || matches!(split_reorder_read(expr), Some((None, _))))
+            || matches!(split_reorder_read(expr), Some((None, _)))
+            || scalar_document_leading)
     {
         if let Ok(results) = &mut docs {
             if results.len() == 1
-                && matches!(results[0].0, OwnedValue::Array(_) | OwnedValue::Object(_))
+                && (scalar_document_leading
+                    || matches!(results[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
             {
                 let root = document_tree.take().or_else(|| {
                     to_owned_with_comments_pruned::<_, YqSemantics>(&cursor.value(), Some(&cursor))
