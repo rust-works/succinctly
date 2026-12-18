@@ -339,3 +339,32 @@ fn test_eval_all_collect_of_a_slice_keeps_presentation_5429() -> Result<()> {
     );
     Ok(())
 }
+
+/// Arms of the new routes that the rows above do not reach, each captured from yq v4.53.3: the
+/// condition's error over a sequence stops the walk, a condition that yields several results is
+/// not a copy, a document with no presentation answers from the ordinary route, and a slice that
+/// holds no presentation (or no element) still prints as yq does under an open gate.
+#[test]
+fn test_map_values_select_and_slice_edges_match_yq_5429() -> Result<()> {
+    let (stdout, code) = run_yq_stdin(
+        "map_values(select(error(\"boom\")))",
+        "- 1 # one\n- 2\n",
+        &[],
+    )?;
+    assert_eq!((stdout.as_str(), code), ("", 1), "an error over a sequence");
+    check(
+        "a:\n  - 1 # one\n  - 2\nb: 5\n",
+        &[
+            (".a | map_values(select(true, false))", "- 1 # one\n- 2\n"),
+            ("(.a[1:1]) as $s | [$s]", "- []\n"),
+        ],
+    )?;
+    check(
+        "a:\n  - 1\n  - 2\n",
+        &[(".a | map_values(select(.))", "- 1\n- 2\n")],
+    )?;
+    check(
+        "a:\n  - 1\n  - 2\nb: 5 # c\n",
+        &[("(.a[1:]) as $s | [$s]", "- - 2\n")],
+    )
+}
