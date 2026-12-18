@@ -158,37 +158,69 @@ fn among_entries(parts: &[Expr], i: usize) -> bool {
 }
 
 /// The list [`entry_selection`] `expr` leaves of `input`, each item keeping the node it had (#6674).
-/// Items are matched by value; equal ones are claimed in the order `expr` leaves them.
 fn selected_entries(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
     let (value, tree) = input;
     let OwnedValue::Array(items) = value else {
         return None;
     };
-    let result = evaluated(expr, value)?;
-    let OwnedValue::Array(kept) = &result else {
+    let positions = if matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::SortBy(_))) {
+        sorted_positions(expr, value, items)?
+    } else {
+        // `reverse`, a slice and `del` never look at an item, so over the list of positions they
+        // answer where each item they keep came from, equal items included.
+        let indexes = OwnedValue::Array(
+            (0..items.len())
+                .map(|i| OwnedValue::Int(i as i64))
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        let OwnedValue::Array(kept) = evaluated(expr, &indexes)? else {
+            return None;
+        };
+        kept.iter()
+            .map(|position| position.to_json().parse::<usize>().ok())
+            .collect::<Option<Vec<_>>>()?
+    };
+    let mut values = Vec::with_capacity(positions.len());
+    let mut trees = Vec::with_capacity(positions.len());
+    for position in positions {
+        values.push(items.get(position)?.clone());
+        trees.push(tree.at_index(position).clone());
+    }
+    Some((
+        OwnedValue::Array(values.into()),
+        CommentTree::array(NodeMeta::empty(), trees),
+    ))
+}
+
+/// Where each item of the `sort_by` `expr` of `value`, the list `items`, came from. An item is
+/// looked for among those of its own `key`, in their order: the sort is stable, so equal items
+/// stay in it.
+fn sorted_positions(expr: &Expr, value: &OwnedValue, items: &[OwnedValue]) -> Option<Vec<usize>> {
+    let OwnedValue::Array(sorted) = evaluated(expr, value)? else {
         return None;
     };
-    let reversed = matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::Reverse));
-    let mut claimed = vec![false; items.len()];
-    // Where the next search starts: items left in their order are found in one pass.
-    let mut next = 0;
-    let mut trees = Vec::with_capacity(kept.len());
-    for (position, item) in kept.iter().enumerate() {
-        let found = if reversed {
-            items.len().checked_sub(position + 1)
-        } else {
-            (next..items.len())
-                .chain(0..next)
-                .find(|&i| !claimed[i] && items.get(i) == Some(item))
-        }?;
-        if items.get(found) != Some(item) {
-            return None;
+    fn key_of(item: &OwnedValue) -> Option<&str> {
+        match item {
+            OwnedValue::Object(entry) => match entry.get("key")? {
+                OwnedValue::String(key) => Some(key.as_ref()),
+                _ => None,
+            },
+            _ => None,
         }
-        claimed[found] = true;
-        next = found + 1;
-        trees.push(tree.at_index(found).clone());
     }
-    Some((result, CommentTree::array(NodeMeta::empty(), trees)))
+    let mut unclaimed: IndexMap<&str, Vec<usize>> = IndexMap::new();
+    for (i, item) in items.iter().enumerate() {
+        unclaimed.entry(key_of(item)?).or_default().push(i);
+    }
+    sorted
+        .iter()
+        .map(|item| {
+            let held = unclaimed.get_mut(key_of(item)?)?;
+            let at = held.iter().position(|&i| items.get(i) == Some(item))?;
+            Some(held.remove(at))
+        })
+        .collect()
 }
 
 /// The condition of a `select(c)` filter whose `c` is a pure test of the item, or `None` for any

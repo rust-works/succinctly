@@ -40,3 +40,15 @@ fn the_head_comment_stays_with_an_in_place_edit_6674() {
     check(input, "del(.[0])", "# top\nb: Null\n");
     check(input, ".[1:]", "b: Null\n");
 }
+
+/// Entries equal by value keep their own nodes: the one left is the one that was not dropped.
+#[test]
+fn equal_entries_of_a_repeated_key_keep_their_own_spelling_6674() {
+    let input = "a: ~\na: null\n";
+    check(input, "del(.[0])", "a: null\n");
+    check(input, "del(.[1])", "a: ~\n");
+    check(input, "del(.[-1])", "a: ~\n");
+    check(input, ".[1:]", "a: null\n");
+    check(input, "reverse", "a: null\na: ~\n");
+    check(input, "sort_by(.key)", "a: ~\na: null\n");
+}
