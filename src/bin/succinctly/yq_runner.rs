@@ -10598,6 +10598,50 @@ fn compute_validated_folded_keys<'v, 'c>(
         }
     }
 
+    // #9151: under `--sort-keys` the written order of a merge and its local keys differs from the
+    // input's, and yq then reads the merge back without a key of a source after the first
+    // whenever a local key's scalar value is that key's name (`<<: [*a, *b]` and `t: name`, with
+    // `name` in `*b`; seen with the local key before or after `<<`, and at source indices 1 and
+    // 3), where the input's own order keeps it. Which written orders lose it is yq's, not
+    // derived here: every local value naming a key of any later source declines the fold (by its
+    // text or its source spelling, which is what yq compares), which costs nothing but the fold. Not under `--yaml-fix-merge-anchor-to-spec`. Expand the merge
+    // instead of folding it.
+    if sort_keys && !record.spec_mode {
+        let later_sources_supply = |text: &str| {
+            record.slots.iter().any(|slot| match slot {
+                MergeSlotRecord::Merge(entry) => entry
+                    .anchors
+                    .iter()
+                    .skip(1)
+                    .any(|a| anchor_supplies_key(a.as_str(), text, declared)),
+                MergeSlotRecord::Local(_) => false,
+            })
+        };
+        for (k, v) in obj {
+            if !folded_keys.iter().any(|f| f == k) {
+                // yq compares the raw spelling of the value (`0x1F`, `~`, `True`) with the key's
+                // text, so test the resolved text and the recorded source spelling both.
+                let text = match v {
+                    OwnedValue::String(t) => Some(t.to_string()),
+                    other => plain_scalar_text(other),
+                };
+                let spelled = comments
+                    .field(k)
+                    .meta()
+                    .spelling()
+                    .filter(|t| !t.is_empty());
+                if text
+                    .as_deref()
+                    .into_iter()
+                    .chain(spelled)
+                    .any(later_sources_supply)
+                {
+                    return MergeVerdict::Decline;
+                }
+            }
+        }
+    }
+
     if locals_moved && !merge_reader_keeps_order(obj, record, &folded_keys, declared) {
         return MergeVerdict::Decline;
     }
