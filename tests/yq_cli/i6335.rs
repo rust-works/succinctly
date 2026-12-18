@@ -4,8 +4,9 @@
 //! as `null`/`true`. Every row below was captured from yq v4.53.3 and runs through a route that
 //! rebuilds the mapping (`=`, `|=`, `del`, `*`, `with_entries`, `to_entries | from_entries`).
 //!
-//! The rest of a shadow's presentation (a tag, quotes, a comment, an anchor) is still lost;
-//! `docs/compliance/yq/limitations.md` records it.
+//! Since ADR-0030 P2's fifth slice (#5429) a shadow also keeps its comment, tag and quoting
+//! (`tests/yq_cli/i5429_slices.rs`); its anchor is still lost, which
+//! `docs/compliance/yq/limitations.md` records.
 
 use anyhow::Result;
 

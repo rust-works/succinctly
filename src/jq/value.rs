@@ -2725,6 +2725,15 @@ pub struct NodeSource {
     /// mutation clears the handle with the table, so a table never outlives
     /// the elements it describes.
     pub elems: Option<alloc::rc::Rc<[Option<SrcRef>]>>,
+    /// Where the window's handles start in [`elems`](Self::elems) (ADR-0030 P2 decision 4,
+    /// #5429): a slice of an array with a table shares the table and moves this, so element `i`
+    /// of the slice is `elems[elems_start + i]`. It accumulates across the copy a slice makes
+    /// past `JQ_SLICE_OFFSET_LIMIT`, a slice of a slice and a cut, which never copy the table.
+    pub elems_start: u32,
+    /// How many elements the window this source sits beside held when the table was made or
+    /// sliced: a window of another length (one a write grew without clearing the source) reads
+    /// no handle ([`elem_refs`](Self::elem_refs)).
+    pub elems_len: u32,
 }
 
 impl NodeSource {
@@ -2737,6 +2746,8 @@ impl NodeSource {
             file_index,
             node: None,
             elems: None,
+            elems_start: 0,
+            elems_len: 0,
         }
     }
 
@@ -2752,9 +2763,58 @@ impl NodeSource {
     /// handles and returns the updated source metadata.
     #[inline]
     pub fn with_elems(mut self, elems: alloc::rc::Rc<[Option<SrcRef>]>) -> Self {
+        self.elems_start = 0;
+        self.elems_len = checked_array_u32(elems.len());
         self.elems = Some(elems);
         self
     }
+
+    /// The handles of the `len` elements (or entries) of the window this source sits beside, one
+    /// for each, or `None` where it carries no table or was made for a window of another length.
+    #[inline]
+    pub fn elem_refs(&self, len: usize) -> Option<&[Option<SrcRef>]> {
+        if self.elems_len as usize != len {
+            return None;
+        }
+        let start = self.elems_start as usize;
+        self.elems.as_deref()?.get(start..start.checked_add(len)?)
+    }
+
+    /// The source of elements `from..from + len` of the window this source sits beside, a proper
+    /// sub-range of its `window` elements (ADR-0030 P2 decision 4, #5429): the same table, from a
+    /// later start. `None` where there is no table to share, or it was made for another window.
+    /// The slice is no node of any document, so it keeps neither [`node`](Self::node) nor an origin.
+    fn sliced(&self, window: usize, from: usize, len: usize) -> Option<Self> {
+        let elems = self.elems.as_ref()?;
+        if self.elems_len as usize != window || from.checked_add(len)? > window {
+            return None;
+        }
+        Some(Self {
+            doc_index: 0,
+            file_index: 0,
+            node: None,
+            elems: Some(alloc::rc::Rc::clone(elems)),
+            elems_start: u32::try_from(self.elems_start as usize + from).ok()?,
+            elems_len: u32::try_from(len).ok()?,
+        })
+    }
+}
+
+/// The source of elements `from..from + len` of a `window`-element array whose source is `src`
+/// (ADR-0030 P2 decision 4, #5429), for a proper sub-range: out of line, so that a slice of an
+/// array with no source (every jq-mode array) pays one null check.
+#[cold]
+#[inline(never)]
+fn sliced_source_cold(
+    src: &alloc::rc::Rc<NodeSource>,
+    window: usize,
+    from: usize,
+    len: usize,
+) -> Option<alloc::rc::Rc<NodeSource>> {
+    if len == 0 {
+        return None;
+    }
+    src.sliced(window, from, len).map(alloc::rc::Rc::new)
 }
 
 #[cold]
@@ -3143,7 +3203,9 @@ impl<V: Teardown + Clone> ArrayOf<V> {
     /// The elements are shared either way; only the copy's spine is new.
     /// A whole-window slice keeps any attached [`NodeSource`]; a proper
     /// sub-range drops it because the slice is no longer the same node
-    /// (ADR-0030 Q5). The whole window wins over the empty-range rule: an
+    /// (ADR-0030 Q5), except for its per-element handles, which the slice
+    /// keeps as the same table from a later start (ADR-0030 P2 decision 4).
+    /// The whole window wins over the empty-range rule: an
     /// empty slice of an *empty* array is still a fresh `[]` (jq's
     /// `jv_array()`), but it is the whole of the source node's value, so it
     /// keeps the handle; an empty slice of a non-empty array drops it.
@@ -3164,14 +3226,23 @@ impl<V: Teardown + Clone> ArrayOf<V> {
             return self.clone();
         }
         let start = self.start as usize + range.start;
+        let len = range.end - range.start;
+        // ADR-0030 P2 decision 4 (#5429): a slice of an array with per-element handles keeps
+        // its elements' handles, the same table from a later start, across the copy below too.
+        let src = match &*self.src {
+            Some(src) => sliced_source_cold(src, self.len as usize, range.start, len),
+            None => None,
+        };
         if start >= JQ_SLICE_OFFSET_LIMIT {
-            return Self::from_slice(&self[range]);
+            let mut copy = Self::from_slice(&self[range]);
+            *copy.src = src;
+            return copy;
         }
         Self {
             inner: ManuallyDrop::new(array_block::Block::clone(&self.inner)),
             start: start as u32,
-            len: (range.end - range.start) as u32,
-            src: ManuallyDrop::new(None),
+            len: len as u32,
+            src: ManuallyDrop::new(src),
         }
     }
 
@@ -3210,10 +3281,22 @@ impl<V: Teardown + Clone> ArrayOf<V> {
         if inner.start == inner.end {
             return Self::new();
         }
+        // ADR-0030 P2 decision 4 (#5429): each copy keeps its elements' handles, as `slice` does.
+        let sourced = |mut copy: Self, from: usize| {
+            if let Some(src) = &*self.src {
+                *copy.src = sliced_source_cold(src, self.len as usize, from, copy.len as usize);
+            }
+            copy
+        };
         if inner.start == 0 || inner.end <= JQ_SLICE_OFFSET_LIMIT {
-            return Self::from_slice(&self[outer.start + inner.start..outer.start + inner.end]);
+            let from = outer.start + inner.start;
+            return sourced(Self::from_slice(&self[from..outer.start + inner.end]), from);
         }
-        Self::from_slice(&self[outer.start..outer.start + inner.end]).slice(inner)
+        sourced(
+            Self::from_slice(&self[outer.start..outer.start + inner.end]),
+            outer.start,
+        )
+        .slice(inner)
     }
 
     /// Narrow this array to `range` of its window in place: the fold step's
@@ -3228,7 +3311,7 @@ impl<V: Teardown + Clone> ArrayOf<V> {
     /// [`slice`](Self::slice) instead.
     ///
     /// A whole-window cut keeps any attached [`NodeSource`] and every other
-    /// cut drops it, by [`slice`](Self::slice)'s rules (an empty cut of an
+    /// cut drops it but for its per-element handles, by [`slice`](Self::slice)'s rules (an empty cut of an
     /// empty array is the whole window). The handle is detached while
     /// elements outside the window are dropped and put back only once the
     /// window is set again, so a destructor that panics part-way leaves the
@@ -3265,11 +3348,17 @@ impl<V: Teardown + Clone> ArrayOf<V> {
         // left with no handle.
         *start = 0;
         *len = 0;
+        // ADR-0030 P2 decision 4 (#5429): a proper cut keeps its elements' handles, as `slice`
+        // does.
         let kept = if whole_window {
             src.take()
         } else {
+            let sliced = match src.as_ref() {
+                Some(old) => sliced_source_cold(old, cur_len, range.start, new_len),
+                None => None,
+            };
             clear_source_opt(src);
-            None
+            sliced
         };
         vec.truncate(new_start + new_len);
         if new_start >= JQ_SLICE_OFFSET_LIMIT {
@@ -17091,6 +17180,111 @@ mod carrier_2a_tests_7243 {
             Rc::strong_count(&src),
             1,
             "all ArrayOf drops and conversions must release Rc<NodeSource>"
+        );
+    }
+
+    /// ADR-0030 P2 decision 4 (#5429): a proper slice, a slice of a slice and a cut of an array
+    /// with per-element handles share the table from a later start; the start accumulates across
+    /// the copy past `JQ_SLICE_OFFSET_LIMIT`.
+    #[test]
+    fn slices_and_cuts_share_the_element_table_from_a_later_start_5429() {
+        let refs = |at: &[usize]| -> Vec<Option<usize>> { at.iter().map(|&i| Some(i)).collect() };
+        let handles = |arr: &ArrayVec| -> Option<Vec<Option<usize>>> {
+            arr.source()
+                .and_then(|src| src.elem_refs(arr.len()))
+                .map(|elems| {
+                    elems
+                        .iter()
+                        .map(|elem| elem.map(SrcRef::bp_position))
+                        .collect()
+                })
+        };
+        let table: Rc<[Option<SrcRef>]> = (0..6).map(|i| SrcRef::at(0, 10 + i)).collect();
+        let build = || {
+            ArrayVec::from((0..6).map(OwnedValue::Int).collect::<Vec<_>>()).with_source(Rc::new(
+                NodeSource::origin(0, 0).with_elems(Rc::clone(&table)),
+            ))
+        };
+        let a = build();
+        assert_eq!(handles(&a), Some(refs(&[10, 11, 12, 13, 14, 15])));
+        let tail = a.slice(1..6);
+        assert_eq!(handles(&tail), Some(refs(&[11, 12, 13, 14, 15])));
+        // A slice of the slice adds to its start, and shares the one table.
+        let inner = tail.slice(2..4);
+        assert_eq!(handles(&inner), Some(refs(&[13, 14])));
+        assert!(Rc::ptr_eq(
+            inner.source().unwrap().elems.as_ref().unwrap(),
+            &table
+        ));
+        assert_eq!(
+            handles(&a.slice_of_slice(1..6, 1..3)),
+            Some(refs(&[12, 13]))
+        );
+        // An empty slice has no element to name.
+        assert!(a.slice(3..3).source().is_none());
+        // A cut, unique and shared.
+        let mut cut = build();
+        cut.cut(2..5);
+        assert_eq!(handles(&cut), Some(refs(&[12, 13, 14])));
+        cut.cut(1..2);
+        assert_eq!(handles(&cut), Some(refs(&[13])));
+        let keep = build();
+        let mut shared = keep.clone();
+        shared.cut(4..6);
+        assert_eq!(handles(&shared), Some(refs(&[14, 15])));
+        // A write clears the slice's handles as it clears any array's.
+        let mut written = a.slice(1..3);
+        written[0] = OwnedValue::Int(99);
+        assert!(written.source().is_none());
+        // A source made for another window reads no handle.
+        let other =
+            ArrayVec::from(vec![OwnedValue::Null]).with_source(Rc::clone(a.source_rc().unwrap()));
+        assert_eq!(handles(&other), None);
+        // An array with no source pays nothing and gets none.
+        let plain = ArrayVec::from((0..6).map(OwnedValue::Int).collect::<Vec<_>>());
+        assert!(plain.slice(1..3).source().is_none());
+    }
+
+    /// The copy a slice makes at `JQ_SLICE_OFFSET_LIMIT` keeps the handles, offset by the whole
+    /// distance into the original table (#5429).
+    #[test]
+    fn slice_copied_past_the_offset_limit_keeps_its_handles_5429() {
+        let n = JQ_SLICE_OFFSET_LIMIT + 4;
+        let table: Rc<[Option<SrcRef>]> = (0..n).map(|i| SrcRef::at(0, i)).collect();
+        let a = ArrayVec::from(vec![OwnedValue::Null; n])
+            .with_source(Rc::new(NodeSource::origin(0, 0).with_elems(table)));
+        let far = a.slice(JQ_SLICE_OFFSET_LIMIT + 1..n);
+        let elems = far
+            .source()
+            .and_then(|src| src.elem_refs(far.len()))
+            .unwrap();
+        assert_eq!(
+            elems[0].map(SrcRef::bp_position),
+            Some(JQ_SLICE_OFFSET_LIMIT + 1)
+        );
+        let deeper = far.slice(1..3);
+        let elems = deeper
+            .source()
+            .and_then(|src| src.elem_refs(deeper.len()))
+            .unwrap();
+        assert_eq!(
+            elems
+                .iter()
+                .map(|e| e.map(SrcRef::bp_position))
+                .collect::<Vec<_>>(),
+            vec![
+                Some(JQ_SLICE_OFFSET_LIMIT + 2),
+                Some(JQ_SLICE_OFFSET_LIMIT + 3)
+            ]
+        );
+        let viewed = a.slice_of_slice(JQ_SLICE_OFFSET_LIMIT..n, 2..4);
+        let elems = viewed
+            .source()
+            .and_then(|src| src.elem_refs(viewed.len()))
+            .unwrap();
+        assert_eq!(
+            elems[0].map(SrcRef::bp_position),
+            Some(JQ_SLICE_OFFSET_LIMIT + 2)
         );
     }
 

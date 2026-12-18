@@ -4479,10 +4479,11 @@ pub struct KeyMeta {
     /// no tag of its own (#1374).
     alias: Option<String>,
     /// What the key's *earlier* entries (its shadows, ADR-0027) say about how their value was
-    /// spelled, one leaf per shadow in document order (#6335). The per-field tree is keyed by key
-    /// and so describes the live (last) entry only; a shadow's own spelling (`a:` as the empty
-    /// value, `~`, `True`) has nowhere else to live. Empty unless some shadow was spelled other
-    /// than the canonical way; each leaf holds the spelling and nothing else.
+    /// written, one leaf per shadow in document order. The per-field tree is keyed by key and so
+    /// describes the live (last) entry only; a shadow's own spelling (`a:` as the empty value,
+    /// `~`, `True`, #6335) and, since ADR-0030 P2 (#5429), its comment, tag and quoting have
+    /// nowhere else to live. Empty unless some shadow kept any of them; each leaf is
+    /// [`KeyMeta::shadow_leaf`]'s, with no anchor and nothing below it.
     shadows: Vec<CommentTree>,
 }
 
@@ -4605,25 +4606,34 @@ impl KeyMeta {
     }
 
     /// The leaf a key keeps for an earlier entry whose tree was `earlier` (the one a later entry
-    /// of the same key replaced in a by-key map): its spelling, nothing else (#6335).
+    /// of the same key replaced in a by-key map): its spelling (#6335), and since ADR-0030 P2
+    /// (#5429) the rest of the value node's own presentation, its comment, tag and style, so that
+    /// an occurrence prints with its own and never with the live entry's (decision 3's
+    /// occurrence-aligned table for repeated keys, ADR-0027).
+    ///
+    /// Not its anchor, alias or merge record, nor anything below it: the soundness pass that
+    /// checks every printed `*alias` against an earlier equal `&anchor` walks the by-key tree and
+    /// never a shadow, so a shadow that kept one could print an alias nothing declares. A member
+    /// of a repeated key's earlier container prints plain, as every shadow did before.
     pub fn shadow_leaf(earlier: &CommentTree) -> CommentTree {
-        match earlier.meta().spelling() {
-            Some(spelling) => {
-                CommentTree::leaf(NodeMeta::empty().with_spelling(Some(spelling.to_string())))
-            }
-            None => CommentTree::empty(),
+        let mut meta = earlier.meta().clone();
+        meta.anchor = None;
+        meta.clear_merge_record();
+        if meta.is_empty() {
+            return CommentTree::empty();
         }
+        CommentTree::leaf(meta)
     }
 
     /// Store `leaves` (per repeated key, one per earlier entry in document order) in `keys`,
     /// creating an entry for a key that had none, but only for a key some earlier entry of which
-    /// was spelled non-canonically: the rest print as the writer's default already (#6335).
+    /// kept presentation: the rest print as the writer's default already (#6335).
     pub fn record_shadows(
         keys: &mut IndexMap<String, Self>,
         leaves: IndexMap<String, Vec<CommentTree>>,
     ) {
         for (key, leaves) in leaves {
-            if leaves.iter().any(|leaf| leaf.meta().spelling().is_some()) {
+            if leaves.iter().any(|leaf| !leaf.meta().is_empty()) {
                 keys.entry(key).or_default().shadows = leaves;
             }
         }
@@ -4928,8 +4938,7 @@ impl CommentTree {
     }
 
     /// Whether any key of this object kept shadow leaves (see [`KeyMeta::shadows`]): when none
-    /// did, a repeated key's earlier entries print the writer's default and need no lookup
-    /// (#6335).
+    /// did, a repeated key's earlier entries print plain and need no lookup (#6335, #5429).
     pub fn has_shadow_leaves(&self) -> bool {
         match self {
             Self::Object(_, _, keys) => keys.values().any(|k| !k.shadows.is_empty()),
@@ -7084,9 +7093,9 @@ fn with_elem_sources(value: OwnedValue, refs: Vec<Option<SrcRef>>) -> OwnedValue
 /// The per-element handles of a built array (ADR-0030 P2, #5429), one for each element, `None`
 /// for an element that names no node.
 fn elem_sources(arr: &super::value::ArrayVec) -> Vec<Option<SrcRef>> {
-    match arr.source().and_then(|src| src.elems.as_deref()) {
-        Some(elems) if elems.len() == arr.len() => elems.to_vec(),
-        _ => alloc::vec![None; arr.len()],
+    match arr.source().and_then(|src| src.elem_refs(arr.len())) {
+        Some(elems) => elems.to_vec(),
+        None => alloc::vec![None; arr.len()],
     }
 }
 
@@ -40472,8 +40481,7 @@ fn collect_together<S: EvalSemantics, V: DocumentValue>(
                             if presenting {
                                 if let Some(elems) = elements
                                     .source()
-                                    .and_then(|src| src.elems.as_deref())
-                                    .filter(|elems| elems.len() == elements.len())
+                                    .and_then(|src| src.elem_refs(elements.len()))
                                 {
                                     collected_sources(
                                         &mut refs,
@@ -46523,6 +46531,16 @@ fn slice_one_generic<S: EvalSemantics, V: DocumentValue>(
                 return GenericResult::Owned(OwnedValue::Array(window));
             }
         }
+        // ADR-0030 P2 (#5429): under the presentation gate the slice's elements keep the
+        // handles of the nodes they were copied from, so a slice that is not the whole query
+        // (`(.a[$i:]) as $s | [$s]`, `[.a[1:]] | .[0]`) still prints them as written.
+        if S::TAG == EvalTag::Yq && crate::jq::presentation_src::is_open() {
+            return match stamped_document_slice::<S, V>(&elements, start, end, strict) {
+                Ok(v) => GenericResult::Owned(v),
+                Err(e) if suppresses(&e, optional) => GenericResult::None,
+                Err(e) => GenericResult::Error(e),
+            };
+        }
         return match to_owned_array_slice::<S, V>(&elements, start, end, strict) {
             Ok(v) => GenericResult::Owned(OwnedValue::array_from(v)),
             Err(e) if suppresses(&e, optional) => GenericResult::None,
@@ -46668,20 +46686,28 @@ fn array_text_bytes<C: DocumentCursor>(cursors: &[C]) -> usize {
     }
 }
 
-/// The owned elements of `elements[start:end]` (#4287), converted in order so
-/// the first malformed member in the range raises what it always raised.
+/// The cursors of `elements[start:end]` (#4287), with the range of them the slice keeps.
 ///
 /// Only the range is read -- by index once the array has proved wide (#4035),
 /// else in one walk that also counts it -- so a narrow slice of a wide array is
 /// O(range), not O(length). A delimiter that walk raises on keeps the
 /// collecting read for the computed spelling `E[S:T]`, which never ran its checks and still
 /// does not; `strict` (the literal spelling, #6231) raises it instead, as the bridge did.
-pub(crate) fn to_owned_array_slice<S: EvalSemantics, V: DocumentValue>(
+/// Through cursors because the cursor alone carries an explicit tag (#4328: `!!str 2` stays
+/// the string `"2"`); a bare value has already lost it.
+#[allow(clippy::type_complexity)]
+fn array_slice_cursors<V: DocumentValue>(
     elements: &V::Elements,
     start: Option<i64>,
     end: Option<i64>,
     strict: bool,
-) -> Result<Vec<OwnedValue>, EvalError> {
+) -> Result<
+    (
+        Vec<<V::Elements as DocumentElements>::Cursor>,
+        core::ops::Range<usize>,
+    ),
+    EvalError,
+> {
     let bounds = SliceBounds::from_literals(start, end);
     let window = match (start.unwrap_or(0), end) {
         (from, Some(to)) if from >= 0 && to >= 0 => Some(
@@ -46691,20 +46717,57 @@ pub(crate) fn to_owned_array_slice<S: EvalSemantics, V: DocumentValue>(
         _ => None,
     };
     match crate::jq::array_index::slice_cursors(elements, window, |len| bounds.resolve(len)) {
-        // #4328: through the cursor, which alone carries an explicit tag (`!!str 2` stays the
-        // string `"2"`); a bare value has already lost it.
-        Ok((cursors, range)) => cursors[range].iter().map(to_owned_cursor::<S, _>).collect(),
+        Ok(found) => Ok(found),
         // #6231: the literal spelling raises what the walk found.
         Err(e) if strict => Err(e),
-        // The collecting read, through cursors for the same reason as above.
+        // The collecting read.
         Err(_) => {
             let cursors = elements.collect_cursors();
-            cursors[bounds.resolve(cursors.len())]
-                .iter()
-                .map(to_owned_cursor::<S, _>)
-                .collect()
+            let range = bounds.resolve(cursors.len());
+            Ok((cursors, range))
         }
     }
+}
+
+/// The owned elements of `elements[start:end]` (#4287), converted in order so
+/// the first malformed member in the range raises what it always raised; the read is
+/// [`array_slice_cursors`]'s.
+pub(crate) fn to_owned_array_slice<S: EvalSemantics, V: DocumentValue>(
+    elements: &V::Elements,
+    start: Option<i64>,
+    end: Option<i64>,
+    strict: bool,
+) -> Result<Vec<OwnedValue>, EvalError> {
+    let (cursors, range) = array_slice_cursors::<V>(elements, start, end, strict)?;
+    cursors[range].iter().map(to_owned_cursor::<S, _>).collect()
+}
+
+/// [`to_owned_array_slice`] under the presentation gate (ADR-0030 P2, #5429): the same array,
+/// with the handle of each element's node beside it, as [`LazySeq::materialize_atomic`] gives a
+/// built one. Out of line, so the ungated slice is as it was.
+#[cold]
+#[inline(never)]
+fn stamped_document_slice<S: EvalSemantics, V: DocumentValue>(
+    elements: &V::Elements,
+    start: Option<i64>,
+    end: Option<i64>,
+    strict: bool,
+) -> Result<OwnedValue, EvalError> {
+    let (cursors, range) = array_slice_cursors::<V>(elements, start, end, strict)?;
+    let cursors = &cursors[range];
+    let value = OwnedValue::array_from(
+        cursors
+            .iter()
+            .map(to_owned_cursor::<S, _>)
+            .collect::<Result<Vec<_>, _>>()?,
+    );
+    if plain_document(cursors.len(), cursors.first()) {
+        return Ok(value);
+    }
+    Ok(with_elem_sources(
+        value,
+        cursors.iter().map(stamp_cursor).collect(),
+    ))
 }
 
 /// [`slice_one_generic`] for a pair of `ComputedSliceBound`s (#2546): rules
@@ -64023,6 +64086,69 @@ fn yq_map_values_of_document<S: EvalSemantics, V: DocumentValue>(
     None
 }
 
+/// yq's `map_values(select(c))` over the document node at `cursor` (ADR-0030 P2, #5429): `f`
+/// runs on each member in the order [`yq_map_values_of_document`] runs it, for its errors and
+/// effects, and the answer is the node itself, since `.[] |= select(c)` keeps every member as it
+/// was whether `select` keeps it or not. `None` for a node that is no collection, or one whose
+/// members the ordinary route would refuse, which then answers.
+#[cold]
+#[inline(never)]
+fn yq_map_values_select_of_document<S: EvalSemantics, V: DocumentValue>(
+    f: &Expr,
+    value: &V,
+    cursor: V::Cursor,
+    optional: bool,
+) -> Option<GenericResult<V>> {
+    // A node whose lines hold no presentation prints the same either way, and the ordinary
+    // route's copy prints faster than the node's walk.
+    if yq_unexploded_alias(&cursor) || !cursor.may_hold_presentation() {
+        return None;
+    }
+    // The ordinary route converts every member, which decodes each scalar and checks each gap
+    // (`[,]`, #2594): a node it would refuse is its to refuse, the same whatever the output
+    // format, so the node is walked with those checks first, before `f` runs on any member.
+    validate_cursor::<S, _>(&cursor).ok()?;
+    let run = |member: V, member_cursor: V::Cursor| -> Option<GenericResult<V>> {
+        let result = eval_single::<S, V>(f, member, false, Some(member_cursor));
+        // `select` answers its input or nothing: only an error or an escape is of interest, so
+        // the member is not copied to find out.
+        if matches!(
+            result,
+            GenericResult::None
+                | GenericResult::One(_)
+                | GenericResult::OneCursor(_)
+                | GenericResult::Owned(_)
+        ) {
+            return None;
+        }
+        match result.collect_owned_with_escape::<S>() {
+            Ok((_, None)) => None,
+            Ok((_, Some(Control::Error(e)))) | Err(e) if suppresses(&e, optional) => {
+                Some(GenericResult::None)
+            }
+            Ok((_, Some(escape))) => Some(sort_family_control(escape)),
+            Err(e) => Some(GenericResult::Error(e)),
+        }
+    };
+    if let Some(fields) = value.as_object_rendered() {
+        let walk = effective_fields_checked_iter(&fields, S::COLLAPSE_DUPLICATE_KEYS).ok()?;
+        for field in walk {
+            if let Some(stop) = run(field.value, field.value_cursor) {
+                return Some(stop);
+            }
+        }
+        return Some(GenericResult::OneCursor(cursor));
+    }
+    let mut rest = value.as_array()?;
+    while let Some((elem_cursor, next)) = rest.uncons_cursor() {
+        if let Some(stop) = run(elem_cursor.value(), elem_cursor) {
+            return Some(stop);
+        }
+        rest = next;
+    }
+    Some(GenericResult::OneCursor(cursor))
+}
+
 /// The scalar node at `cursor` as yq's `omit`/`pick` compare it (#8262), or `None` for an alias or
 /// a collection, which no scalar key matches. A plain scalar is its source text under its explicit
 /// tag or the tag the text resolves to; any other is its value, under its explicit tag if it has
@@ -65596,6 +65722,22 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             }
             Some(Err(escape)) => return escape,
             None => {}
+        }
+    }
+    // ADR-0030 P2 (#5429): yq's `map_values(select(c))` is `.[] |= select(c)`, which leaves a
+    // member `select` drops as it was, so the answer is the input node itself, presentation and
+    // all. Under the presentation gate only: elsewhere the copy prints the same.
+    if S::TAG == EvalTag::Yq {
+        if let (Builtin::MapValues(f), Some(c)) = (builtin, cursor) {
+            if matches!(strip_parens(f), Expr::Builtin(Builtin::Select(_)))
+                && crate::jq::presentation_src::is_open()
+            {
+                if let Some(answer) =
+                    yq_map_values_select_of_document::<S, V>(f, &value, c, optional)
+                {
+                    return answer;
+                }
+            }
         }
     }
     // #5450: yq's `map(key)` over a mapping with a member is `[.[] | key]`, whose key nodes keep

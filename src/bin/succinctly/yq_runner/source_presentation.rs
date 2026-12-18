@@ -60,10 +60,7 @@ fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<
         // A mapping with a repeated key is left as it was: its tree is keyed by key text, which
         // cannot tell the occurrences apart.
         OwnedValue::Object(map) if !map.has_shadows() => {
-            let entries = map
-                .source()
-                .and_then(|src| src.elems.as_deref())
-                .filter(|entries| entries.len() == map.len());
+            let entries = map.source().and_then(|src| src.elem_refs(map.len()));
             // Allocated at the first entry with a tree, so that a mapping with none (a copy, or
             // a construction over plain nodes) costs the walk only.
             let mut trees: Option<IndexMap<String, CommentTree>> = None;
@@ -92,10 +89,8 @@ fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<
         }
         _ => return None,
     };
-    let elems = arr
-        .source()
-        .and_then(|src| src.elems.as_deref())
-        .filter(|elems| elems.len() == arr.len());
+    // A slice of a built array carries its table from a later start (ADR-0030 P2 decision 4).
+    let elems = arr.source().and_then(|src| src.elem_refs(arr.len()));
     // Allocated at the first element with a tree, as for a mapping above.
     let mut trees: Option<Vec<CommentTree>> = None;
     for (at, item) in arr.iter().enumerate() {

@@ -2588,9 +2588,10 @@ fn trace_at_depth(
             // the live one's presentation. `totals` counts the entries of each key and `earlier`
             // those listed so far, so an entry before the last is a shadow, found by its position
             // among them, as the writer finds it (`KeyCounts`). Counted once, and only for a
-            // mapping whose tree kept a shadow's spelling.
+            // mapping with a repeated key.
+            // An earlier entry of a tree that kept no shadow has nothing of its own, and is
+            // printed plain rather than with the live entry's presentation (#5429).
             let has_shadows = matches!(value, OwnedValue::Object(o) if o.has_shadows())
-                && tree.has_shadow_leaves()
                 && matches!(expr, Expr::Builtin(Builtin::ToEntries));
             let mut totals = KeyCounts::default();
             if has_shadows {

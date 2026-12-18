@@ -29314,16 +29314,10 @@ fn owned_to_entries(input: &OwnedValue) -> Option<OwnedValue> {
 /// in its occurrence order (ADR-0030 P2, #5429), when it has a table that covers it.
 fn owned_elem_srcs(input: &OwnedValue) -> Option<&[Option<super::value::SrcRef>]> {
     match input {
-        OwnedValue::Array(items) => items
-            .source()?
-            .elems
-            .as_deref()
-            .filter(|elems| elems.len() == items.len()),
-        OwnedValue::Object(fields) if !fields.has_shadows() => fields
-            .source()?
-            .elems
-            .as_deref()
-            .filter(|elems| elems.len() == fields.len()),
+        OwnedValue::Array(items) => items.source()?.elem_refs(items.len()),
+        OwnedValue::Object(fields) if !fields.has_shadows() => {
+            fields.source()?.elem_refs(fields.len())
+        }
         _ => None,
     }
 }
