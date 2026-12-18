@@ -29456,6 +29456,17 @@ fn closed_operand_to_owned<S: EvalSemantics>(expr: &Expr) -> Option<OwnedValue> 
     closed_expr_to_owned::<S>(expr).or_else(|| input_free_operand_on_null::<S>(expr))
 }
 
+/// [`closed_operand_to_owned`] for the right side of a write, which yq reads through
+/// `ReadOnlyClone` (#2470): a key read off a literal that is not there is no output, not `null`,
+/// so `[$v.m]` over `{n: 4}` is `[]`. In yq mode the call runs in [`yq_read_only_context`], as
+/// [`closed_expr_to_owned`]'s doc requires of a caller evaluating an operand, and answers `None`
+/// for a stage with no output; the evaluator then answers (#9147). jq mode is
+/// [`closed_operand_to_owned`] as it is.
+fn closed_write_operand_to_owned<S: EvalSemantics>(expr: &Expr) -> Option<OwnedValue> {
+    let _scope = S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(yq_read_only_context::enter);
+    closed_operand_to_owned::<S>(expr)
+}
+
 /// [`closed_operand_to_owned`]'s fallback: `expr`'s one value on `null`, through the evaluator.
 /// Out of line, so the callers' frames do not carry the evaluator's.
 #[inline(never)]
@@ -30342,13 +30353,13 @@ fn owned_assign_step<S: EvalSemantics>(
                             op, left, right, ..
                         },
                     ) if matches!(left.as_ref(), Expr::Identity) => {
-                        match closed_operand_to_owned::<S>(right) {
+                        match closed_write_operand_to_owned::<S>(right) {
                             Some(right) => OwnedAssignRhs::Combine(*op, right),
                             None if owned_state_expr_shape(right) => OwnedAssignRhs::Filter(filter),
                             None => return None,
                         }
                     }
-                    (None, other) => match closed_operand_to_owned::<S>(other) {
+                    (None, other) => match closed_write_operand_to_owned::<S>(other) {
                         Some(value) => OwnedAssignRhs::Value(value),
                         None if owned_state_expr_shape(other) => OwnedAssignRhs::Filter(other),
                         None => return None,
@@ -30545,7 +30556,10 @@ fn owned_self_read_grow<S: EvalSemantics>(
         static_path_steps(e, &mut read).is_some() && read == written
     };
     if reads(unwrap_paren(left)) {
-        let right = closed_expr_to_owned::<S>(right)?;
+        let right = {
+            let _scope = S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(yq_read_only_context::enter);
+            closed_expr_to_owned::<S>(right)?
+        };
         if S::TAG != EvalTag::Jq && !matches!(right, OwnedValue::Array(_)) {
             return None;
         }
@@ -30948,7 +30962,7 @@ fn owned_assign_operand_off_the_tree<S: EvalSemantics>(
     expr: &Expr,
     state: &OwnedValue,
 ) -> Option<OwnedValue> {
-    if let Some(value) = closed_operand_to_owned::<S>(expr) {
+    if let Some(value) = closed_write_operand_to_owned::<S>(expr) {
         return Some(value);
     }
     if S::TAG != EvalTag::Jq

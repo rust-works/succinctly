@@ -1,9 +1,12 @@
 //! #9147: a yq-mode fold (`ireduce`) whose UPDATE is `.z = .z + [$v]` onto a sequence its state
 //! holds in a plain field appends in place on the owned tree, as `.z += [$v]` does (#7108), and no
-//! longer re-indexes the whole state every step. The rows are yq v4.53.3's answers (the ones this
-//! build already gave: nothing here changes an output); the neighbours that are not that shape (a
+//! longer re-indexes the whole state every step. The rows are yq v4.53.3's answers (all but
+//! two kinds of row are what `main` already printed; the exceptions are the missing-key reads and a
+//! source `~`, below); the neighbours that are not that shape (a
 //! scalar or mapping on the left, a read of another field, a prepend, a two-step path) stay on the
-//! evaluator and are pinned too.
+//! evaluator and are pinned too, and so are the right sides that read a key the loop variable does
+//! not have (`[$v.m]`, `$v[5]`): yq reads a write's right side read-only, so such a read is no
+//! output and the element is not appended, for `=`, `+=` and `|= . +` alike.
 
 use anyhow::Result;
 
@@ -241,6 +244,126 @@ const ROWS: &[Row] = &[
         &[],
         ".k |= (.x[] as $v ireduce (.; .w = .w + [$v] | .z = .z + [$v]))",
         "k:\n  x: [0, 1, 2]\n  z: [9, 8, 0, 1, 2]\n  w: [a, 0, 1, 2]\n",
+        "",
+        0,
+    ),
+    (
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n",
+        &[],
+        ".k |= (.x[] as $v ireduce (.; .z = .z + [$v.m]))",
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9, 1]\n",
+        "",
+        0,
+    ),
+    (
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n",
+        &["-o", "json", "-I0"],
+        ".k |= (.x[] as $v ireduce (.; .z = .z + [$v.m]))",
+        "{\"k\":{\"x\":[{\"m\":1},{\"n\":4}],\"z\":[9,1]}}\n",
+        "",
+        0,
+    ),
+    (
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n",
+        &[],
+        ".k |= (.x[] as $v ireduce (.; .z += [$v.m]))",
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9, 1]\n",
+        "",
+        0,
+    ),
+    (
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n",
+        &["-o", "json", "-I0"],
+        ".k |= (.x[] as $v ireduce (.; .z += [$v.m]))",
+        "{\"k\":{\"x\":[{\"m\":1},{\"n\":4}],\"z\":[9,1]}}\n",
+        "",
+        0,
+    ),
+    (
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n",
+        &[],
+        ".k |= (.x[] as $v ireduce (.; .z |= . + [$v.m]))",
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9, 1]\n",
+        "",
+        0,
+    ),
+    (
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n",
+        &["-o", "json", "-I0"],
+        ".k |= (.x[] as $v ireduce (.; .z |= . + [$v.m]))",
+        "{\"k\":{\"x\":[{\"m\":1},{\"n\":4}],\"z\":[9,1]}}\n",
+        "",
+        0,
+    ),
+    (
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n",
+        &[],
+        ".k |= (.x[] as $v ireduce (.; .z = .z + [$v[5]]))",
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n",
+        "",
+        0,
+    ),
+    (
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n",
+        &["-o", "json", "-I0"],
+        ".k |= (.x[] as $v ireduce (.; .z = .z + [$v[5]]))",
+        "{\"k\":{\"x\":[{\"m\":1},{\"n\":4}],\"z\":[9]}}\n",
+        "",
+        0,
+    ),
+    (
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n",
+        &[],
+        ".k |= (.x[] as $v ireduce (.; .z = .z + [[$v.nope]]))",
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9, [], []]\n",
+        "",
+        0,
+    ),
+    (
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n",
+        &["-o", "json", "-I0"],
+        ".k |= (.x[] as $v ireduce (.; .z = .z + [[$v.nope]]))",
+        "{\"k\":{\"x\":[{\"m\":1},{\"n\":4}],\"z\":[9,[],[]]}}\n",
+        "",
+        0,
+    ),
+    (
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n",
+        &[],
+        ".k |= (.x[] as $v ireduce (.; .z = .z + [{\"a\": $v.nope}]))",
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n",
+        "",
+        0,
+    ),
+    (
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n",
+        &["-o", "json", "-I0"],
+        ".k |= (.x[] as $v ireduce (.; .z = .z + [{\"a\": $v.nope}]))",
+        "{\"k\":{\"x\":[{\"m\":1},{\"n\":4}],\"z\":[9]}}\n",
+        "",
+        0,
+    ),
+    (
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n",
+        &[],
+        ".k |= (.x[] as $v ireduce (.; .y = $v.m))",
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n  y: 1\n",
+        "",
+        0,
+    ),
+    (
+        "k:\n  x: [{m: 1}, {n: 4}]\n  z: [9]\n",
+        &["-o", "json", "-I0"],
+        ".k |= (.x[] as $v ireduce (.; .y = $v.m))",
+        "{\"k\":{\"x\":[{\"m\":1},{\"n\":4}],\"z\":[9],\"y\":1}}\n",
+        "",
+        0,
+    ),
+    (
+        "k:\n  x: [~, 1]\n  z: [9]\n",
+        &[],
+        ".k |= (.x[] as $v ireduce (.; .z = .z + [$v]))",
+        "k:\n  x: [~, 1]\n  z: [9, ~, 1]\n",
         "",
         0,
     ),
