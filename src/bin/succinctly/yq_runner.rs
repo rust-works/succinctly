@@ -15466,8 +15466,8 @@ fn fit_copy_to_value(node: &mut CommentTree, value: &OwnedValue) {
 /// Gives the elements a write appends from document nodes those nodes' presentation (#8711):
 /// `.a += .c`, `.a += [.b, .c]` and their `.a = .a + ...` forms. yq appends a clone of each node, so
 /// quoting and comments come with it. A node appended by itself, not as an item of a sequence, takes
-/// the quote style of the target's first item (#7070); a number or boolean keeps its own, where yq
-/// would quote it into a string.
+/// the style of the target's first item -- a string its quoting, a mapping flow or block -- (#7070);
+/// a number or boolean keeps its own, where yq would quote it into a string.
 ///
 /// #8793: so are the items of a sequence an assignment builds (`.x = [.b, .b]`), from its first
 /// slot, and each stage's of a pipe of appends (`.a += .c | .a += .b`). The stages may share a
@@ -15731,10 +15731,16 @@ fn propagate_appended_copy_presentation(
                         }
                         copy.meta_mut().style = style;
                     }
-                    // yq writes a mapping appended by itself in block style, its comment elsewhere.
-                    (OwnedValue::Object(_), _) => {
-                        copy.meta_mut().style = "";
-                        copy.meta_mut().comment = None;
+                    // A mapping takes the collection style of the target's first item: flow after
+                    // a `{..}` or `[..]`, block after a scalar or a block collection, and then
+                    // its comment goes elsewhere. Into an empty sequence it keeps its own.
+                    (OwnedValue::Object(_), Some(style)) => {
+                        if style == "flow" {
+                            copy.meta_mut().style = "flow";
+                        } else {
+                            copy.meta_mut().style = "";
+                            copy.meta_mut().comment = None;
+                        }
                     }
                     _ => {}
                 }
