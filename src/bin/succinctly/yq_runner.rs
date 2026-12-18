@@ -3649,6 +3649,12 @@ fn or_pairing_grammar(value: &[u8], strict: Result<Vec<OwnedValue>>) -> Result<V
     if !holds_only_json_tokens(value) {
         return Err(error);
     }
+    // yq's reader stops at the last token, so blanks after it (`{"a" 1}` / `\t`) are no error.
+    let end = value
+        .iter()
+        .rposition(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        .map_or(0, |at| at + 1);
+    let value = &value[..end];
     let Ok(index) = YamlIndex::build_json_sourced(value) else {
         return Err(error);
     };
@@ -3701,8 +3707,14 @@ fn is_unclamped_json_number(word: &[u8]) -> bool {
         return false;
     };
     let unsigned = word.strip_prefix('-').unwrap_or(word);
-    // The leading digit keeps out `inf`, `nan`, `+1` and `.5`, which `f64` would take.
-    unsigned.starts_with(|c: char| c.is_ascii_digit())
+    // The leading digit keeps out `inf`, `nan`, `+1` and `.5`, which `f64` would take. yq's reader
+    // takes `-.5` but not `.5`: a `-` may be followed by a point and a digit.
+    let leads_with_digit = unsigned.starts_with(|c: char| c.is_ascii_digit())
+        || (unsigned.len() < word.len()
+            && unsigned
+                .strip_prefix('.')
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())));
+    leads_with_digit
         && word.parse::<f64>().is_ok_and(f64::is_finite)
         && (word.contains(['.', 'e', 'E']) || word.parse::<i64>().is_ok())
 }

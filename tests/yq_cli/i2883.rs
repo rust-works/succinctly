@@ -130,3 +130,23 @@ fn other_inputs_on_the_same_arm_2883() -> Result<()> {
     assert_eq!(std::fs::read(&path)?, input);
     Ok(())
 }
+
+/// Blanks after the last token are no error (`{"a" 1}` / `\t`), and a number may be written
+/// `-.5`, as yq's reader takes both; `.5` and `-.` it still refuses.
+#[test]
+fn blanks_after_a_paired_object_and_a_signed_point_number_2883() -> Result<()> {
+    for (input, expected) in [
+        ("{\"a\" 1}\n\t\n", "a: 1\nx: 1\n"),
+        (r#"{"a":-.5 "b":1}"#, "a: -0.5\nb: 1\nx: 1\n"),
+        (r#"{"a":-.5e1 "b":1}"#, "a: -5\nb: 1\nx: 1\n"),
+    ] {
+        let (code, after) = in_place(".x = 1", input)?;
+        assert_eq!((code, after.as_str()), (0, expected), "{input:?}");
+    }
+    for input in [r#"{"a":.5 "b":1}"#, r#"{"a":-. "b":1}"#] {
+        let (code, after) = in_place(".x = 1", input)?;
+        assert_ne!(code, 0, "{input:?}");
+        assert_eq!(after, input, "{input:?}");
+    }
+    Ok(())
+}
