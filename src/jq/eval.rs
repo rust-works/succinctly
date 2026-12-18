@@ -46140,9 +46140,32 @@ fn next_document_token_scans(rest: &[u8]) -> bool {
         if token.iter().all(blank) || token.first() == Some(&b'#') {
             continue;
         }
-        return first_token_scans(token) && !(marker && opens_block_collection(token));
+        return first_token_scans(token)
+            && !(marker && opens_block_collection(token))
+            && token_after_property_scans(token);
     }
     true
+}
+
+/// Whether the token after a leading property or alias on the same line scans: go-yaml reads one
+/// token past `&a`, `*a` and `!t`, so `!t - x`, `&a ? x`, `&a "q`, `` !t `x `` and `!t @x` fail
+/// where `&a : x`, `!t [`, `!t "ok"`, `!t -x`, a second property and a property alone do not (#9100).
+fn token_after_property_scans(token: &[u8]) -> bool {
+    if !matches!(token.first(), Some(b'&' | b'*' | b'!')) {
+        return true;
+    }
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    let after = token
+        .iter()
+        .position(blank)
+        .map_or(&token[token.len()..], |end| &token[end..]);
+    let next = &after[after.iter().take_while(|&b| blank(b)).count()..];
+    match next.first() {
+        Some(b'-' | b'?') => next.get(1).is_some_and(|b| !blank(b)),
+        Some(b'`' | b'@') => false,
+        Some(b'"' | b'\'') => first_token_scans(next),
+        _ => true,
+    }
 }
 
 /// Whether `token`, the content of a `---` line, opens a block collection: a `-`, `?` or `:`
