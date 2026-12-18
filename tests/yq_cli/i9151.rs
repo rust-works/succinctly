@@ -77,7 +77,11 @@ fn a_local_value_naming_a_later_source_key_expands_the_merge_9151() {
 /// A local value that names no key of a later source leaves the merge folded.
 #[test]
 fn a_local_value_naming_no_later_source_key_still_folds_9151() {
-    let out = run(".zz = 1", &NAMED.replace("type: name", "type: other"), FIRST);
+    let out = run(
+        ".zz = 1",
+        &NAMED.replace("type: name", "type: other"),
+        FIRST,
+    );
     assert!(out.contains("!!merge <<: [*base, *live]"), "{out}");
     // Naming a key of the FIRST source is read back whole by yq, so it folds too.
     let out = run(".zz = 1", &NAMED.replace("type: name", "type: host"), FIRST);
