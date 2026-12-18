@@ -2703,6 +2703,13 @@ fn build_json_sourced_streaming(
             if let Some(found) = try_stream(&split) {
                 return Ok(found);
             }
+            // #9167: one value and nothing but JSON whitespace after it (`{"a":1}` / `⇥`): the text
+            // read as YAML fails on the tab on its own line, which a JSON decoder takes as space.
+            if let (true, [(start, end)]) = (split.stopped_at.is_none(), split.pieces.as_slice()) {
+                if let Ok(index) = YamlIndex::build_json_sourced(&bytes[*start..*end]) {
+                    return Ok((index, Some(bytes[*start..*end].to_vec())));
+                }
+            }
             if !split.pieces.is_empty() {
                 if let Some(found) = salvage(&split, Some(&e.to_string())) {
                     return Ok(found);
