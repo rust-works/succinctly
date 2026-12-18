@@ -69,18 +69,15 @@ fn a_stage_that_reads_the_empty_context_stays_empty_9128() -> Result<()> {
     )
 }
 
-/// A program that holds a loop keeps the reading it had: a body that re-emits after its own
-/// `select` empties would call itself again and never stop.
+/// A program with a fan-out or a body run per node keeps the reading it had: yq answers the
+/// emptiness of the whole list once, which a pipe run once per node cannot.
 #[test]
-fn a_loop_in_the_program_still_stops_9128() -> Result<()> {
+fn a_program_with_a_per_node_body_keeps_its_reading_9128() -> Result<()> {
     let (stdout, stderr, code) = run_yq_stdin_with_stderr(
-        "{\"n\": 0} | [recurse((.n + 1) as $m | select($m < 3) | {\"n\": $m}) | .n]",
+        "[.a[] | with_dtf(\"2006\"; select(. > 5) | \"a\") | 7 | path]",
         INPUT,
-        &["-o=json", "-I=0", "--jq-extensions"],
+        JSON,
     )?;
-    assert_eq!(
-        (stdout.as_str(), stderr.as_str(), code),
-        ("[0,1,2]\n", "", 0)
-    );
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("[[]]\n", "", 0));
     Ok(())
 }
