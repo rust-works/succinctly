@@ -41931,12 +41931,8 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
         let result_detached = left_snap.is_detached() || (is_comparison && left_is_root);
         let result_at_root = result_detached || left_is_root;
         // ADR-0030 P2 (#5429): the left operand's scalar node, which a result equal to it is
-        // handed on as (see [`BinaryFanoutRules::keeps_left_node`]). Compiled out of jq mode.
-        let left_node = if S::TAG == EvalTag::Yq && rules.keeps_left_node && rules.left_major {
-            scalar_node_of(&outer_item)
-        } else {
-            None
-        };
+        // handed on as (see [`BinaryFanoutRules::keeps_left_node`]); `None` in jq mode.
+        let left_node = fanout_left_node::<V, S>(rules, &outer_item);
         let outer_val = match generic_item_into_owned::<_, S>(outer_item) {
             Ok(v) => v,
             Err(control) => return abort.stop_with_downstream(Flow::Escaped(control)),
@@ -41946,15 +41942,6 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
         let mut on_inner = |inner_item: GenericItem<V>| {
             abort.begin();
             inner_seen.set(inner_seen.get() + 1);
-            // ADR-0030 P2 (#5429): yq's `null + x` and `null - x` are a copy of the right node
-            // ([`ArithOp::yq_null_left_copies_right`]), so the left node is never lent for them.
-            // Nor is the right one: yq's copy keeps the left operand's position
-            // (`.z as $v | [$v + .n | key]` is `z`), which the right cursor would not answer,
-            // so the result prints plain (`- 5` where yq prints `- 5 # n`, in limitations.md).
-            let null_left_copies_right = S::TAG == EvalTag::Yq
-                && rules.keeps_left_node
-                && !rules.null_left_keeps_node
-                && outer_val.is_null();
             let inner_val = match generic_item_into_owned::<_, S>(inner_item) {
                 Ok(v) => v,
                 Err(control) => return abort.stop_with_downstream(Flow::Escaped(control)),
@@ -41962,12 +41949,9 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
             match combine(&outer_val, inner_val, rules.left_major) {
                 Ok(v) => {
                     let _left = left_snap.enter_with(result_detached, result_at_root);
-                    let item = if null_left_copies_right {
-                        GenericItem::Owned(v)
-                    } else {
-                        result_keeping_node(left_node, &outer_val, v)
-                    };
-                    sink.push(item)
+                    sink.push(fanout_result::<V, S>(
+                        rules, left_node, &outer_val, v, false,
+                    ))
                 }
                 // Reached by `Expr::Arithmetic` (`arith_combine` fails on
                 // `"a" + 1`, `1 / 0`, and friends) and, in yq mode, by
@@ -42022,8 +42006,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
             if let Some(op) = rules.empty {
                 if let Some(v) = yq_empty_operand_output(op, Some(&outer_val)) {
                     let _left = left_snap.enter_with(result_detached, result_at_root);
-                    // An empty right operand keeps the left node, a null one included (`$v + .zz`).
-                    let item = result_keeping_node(left_node, &outer_val, v);
+                    let item = fanout_result::<V, S>(rules, left_node, &outer_val, v, true);
                     if matches!(sink.push(item), Demand::Stop) {
                         return abort.stop_with_downstream(Flow::Stopped { pending: None });
                     }
@@ -42066,6 +42049,50 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
         return empty_outer_operand_pass_generic::<V, S>(&each_operand, inner_expr, op, sink);
     }
     abort.unwrap_or(outer)
+}
+
+/// What a binary fanout pushes for the result `v` of its left operand `outer_val`, read from the
+/// scalar node `left_node` (ADR-0030 P2, #5429): the node itself where [`result_keeping_node`]
+/// allows it, and else `v`. A right operand that answered nothing (`right_empty`, `$v + .zz`)
+/// keeps the left node, a null one included; one that answered something never does under a
+/// null left operand of yq's `+` and `-` ([`ArithOp::yq_null_left_copies_right`]), whose result
+/// is the right node's presentation at the left operand's position
+/// (`.z as $v | [$v + .n | key]` is `z`): no one cursor answers both, so it prints plain
+/// (`- 5` where yq prints `- 5 # n`, in limitations.md).
+///
+/// Out of line, and the one call the fanout's closures make for it: they sit on every level of a
+/// recursion through arithmetic (`def r($a; $b): ... r($a - 1; $b + 1)`), so a local or a
+/// temporary of this choice in them would cost every level (ADR-0025,
+/// `tests/jq_cli/i3260_depth_capacity.rs`).
+#[inline(never)]
+fn fanout_result<V: DocumentValue, S: EvalSemantics>(
+    rules: BinaryFanoutRules,
+    left_node: Option<V::Cursor>,
+    outer_val: &OwnedValue,
+    v: OwnedValue,
+    right_empty: bool,
+) -> GenericItem<V> {
+    if S::TAG != EvalTag::Yq
+        || !rules.keeps_left_node
+        || (!right_empty && !rules.null_left_keeps_node && outer_val.is_null())
+    {
+        return GenericItem::Owned(v);
+    }
+    result_keeping_node(left_node, outer_val, v)
+}
+
+/// The left operand's scalar node for [`fanout_result`]: `None` in jq mode, where nothing keeps
+/// it, and out of line for the reason that function is.
+#[inline(never)]
+fn fanout_left_node<V: DocumentValue, S: EvalSemantics>(
+    rules: BinaryFanoutRules,
+    outer_item: &GenericItem<V>,
+) -> Option<V::Cursor> {
+    if S::TAG == EvalTag::Yq && rules.keeps_left_node && rules.left_major {
+        scalar_node_of(outer_item)
+    } else {
+        None
+    }
 }
 
 /// The scalar document node `item` stands on, for [`BinaryFanoutRules::keeps_left_node`]; `None`
