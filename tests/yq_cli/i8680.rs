@@ -64,7 +64,13 @@ const READ: &[&str] = &[
 fn a_tag_handle_yq_refuses_is_refused_8680() -> Result<()> {
     for &(document, reason) in REFUSED {
         let (out, err, code) = run_yq_stdin_with_stderr(".", document, &[])?;
-        assert_eq!(out, "", "{document:?}");
+        // A document before the refused one is printed first (#8907).
+        let want = if document.contains("---\na: 1\n") {
+            "a: 1\n"
+        } else {
+            ""
+        };
+        assert_eq!(out, want, "{document:?}");
         assert_ne!(code, 0, "{document:?}");
         assert!(err.contains(reason), "{document:?}: {err}");
     }

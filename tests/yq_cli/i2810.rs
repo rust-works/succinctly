@@ -112,13 +112,13 @@ fn test_2810_runs_without_a_program_error_are_unchanged() -> Result<()> {
     assert_eq!((code, stdout.as_str()), (0, "2\n"));
 
     // #8511/#8801: invalid double-quoted YAML escapes are now rejected at parse time in yq mode,
-    // matching real yq (no document is emitted before the parse error).
+    // matching real yq, which prints the document before and then fails (#8907).
     let (stdout, stderr, code) = run_yq_stdin_with_stderr(
         ".",
         "a: 1\n---\nb: \"bad \\q escape\"\n---\nc: 3\n",
         &["--arg", "z", "y"],
     )?;
-    assert_eq!((code, stdout.as_str()), (1, ""), "{stderr}");
+    assert_eq!((code, stdout.as_str()), (1, "a: 1\n"), "{stderr}");
     assert!(
         stderr.contains("found unknown escape character"),
         "{stderr:?}"

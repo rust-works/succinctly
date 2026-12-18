@@ -48,8 +48,6 @@ fn trailing_content_after_alias_is_refused_8941() -> Result<()> {
         "- &x 1\n-\n  *x b\n",
         "- &x 1\n- k:\n    *x b\n",
         "a: &x 1\n? k\n:\n  *x b\n",
-        "a: &x 1\n---\n*x b\n",
-        "a: &x 1\n--- *x b\n",
         // Property before alias (rejected via `PropertyOnAlias` in `parse_alias`).
         "a: &x 1\nb: &y *x c\n",
         "a: &x 1\nb: !!str *x c\n",
@@ -60,6 +58,20 @@ fn trailing_content_after_alias_is_refused_8941() -> Result<()> {
         assert!(
             stderr.contains("YAML parse error"),
             "{doc:?}: expected YAML parse error, got {stderr:?}"
+        );
+    }
+    Ok(())
+}
+
+/// In a later document, the earlier one is printed first (#8907). yq prints the alias root too.
+#[test]
+fn trailing_content_after_an_alias_in_a_later_document_8941() -> Result<()> {
+    for doc in ["a: &x 1\n---\n*x b\n", "a: &x 1\n--- *x b\n"] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(".", doc, ARGS)?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            ("{\"a\":1}\n", 1),
+            "{doc:?}: {stderr:?}"
         );
     }
     Ok(())

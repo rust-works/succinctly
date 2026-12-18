@@ -51,7 +51,6 @@ const ROWS: &[(&str, Option<&str>)] = &[
     ("a: |2\n  #x\n  y\n", Some("{\"a\":\"#x\\ny\\n\"}")),
     ("a: |\r\n#x\r\n  y\r\n", None),
     ("a: |\r\n#x\r\nb: 1\r\n", Some("{\"a\":\"\",\"b\":1}")),
-    ("a: 1\n---\nb: |\n#x\n  y\n", None),
     ("a:\n  b: |\n#x\n    y\n", None),
     (
         "a:\n  b: |\n  #x\nc: 1\n",
@@ -66,6 +65,10 @@ const ROWS: &[(&str, Option<&str>)] = &[
 
 #[test]
 fn a_comment_left_of_the_parent_ends_an_empty_block_scalar_as_in_go_yaml_6843() -> Result<()> {
+    // Refused in a later document: the earlier one is printed first (#8907).
+    let later = "a: 1\n---\nb: |\n#x\n  y\n";
+    let (out, code) = run_yq_stdin(".", later, &["-o=json", "-I=0"])?;
+    assert_eq!((out.as_str(), code), ("{\"a\":1}\n", 1));
     for &(input, expected) in ROWS {
         let (out, code) = run_yq_stdin(".", input, &["-o=json", "-I=0"])?;
         match expected {

@@ -76,13 +76,16 @@ fn inline_block_sequence_on_key_line_is_refused_6355() -> Result<()> {
         "{a: 1}: - x\n",
         "--- a: - x\n",
         "---\na: - x\n",
-        "a: 1\n---\nb: - x\n",
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(".", input, JSON)?;
         assert_ne!(code, 0, "{input:?} must fail");
         assert_eq!(out, "", "{input:?} must print nothing");
         assert!(err.contains(BLOCK_SEQ_ERR), "{input:?}: {err}");
     }
+    // In a later document, the earlier one is printed first (#8907).
+    let (out, err, code) = run_yq_stdin_with_stderr(".", "a: 1\n---\nb: - x\n", JSON)?;
+    assert_ne!(code, 0, "{err}");
+    assert_eq!(out, "{\"a\":1}\n", "{err}");
     Ok(())
 }
 
