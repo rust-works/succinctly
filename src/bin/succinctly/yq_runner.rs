@@ -3584,7 +3584,7 @@ fn parse_input_m2_parity(
             if json_nested_past_depth_limit(cursor, 0, M2_PARSE_TIME_DEPTH_LIMIT) {
                 anyhow::bail!(nesting_depth_exceeded_message(M2_PARSE_TIME_DEPTH_LIMIT));
             }
-            parse_json_input_from_cursor(&cursor)
+            or_pairing_grammar(value, parse_json_input_from_cursor(&cursor))
         });
     }
     parse_input(bytes, format, after_bom)
@@ -3639,6 +3639,86 @@ fn parse_json_input_from_cursor<W: AsRef<[u64]> + Clone>(
     Ok(vec![value])
 }
 
+/// `strict`, or for a `-p json` value it refused, that value as yq's JSON reader pairs it
+/// (#2883): `{"a":1 "b":2}`, `{"a" 1}` and `{"a":1,}` are objects to yq, and to the route that
+/// streams a JSON input ([`build_json_sourced_streaming`]), so `-i` and `--eval-all` read them too.
+/// What that grammar refuses keeps `strict`'s error, and so does a value it should not be given.
+fn or_pairing_grammar(value: &[u8], strict: Result<Vec<OwnedValue>>) -> Result<Vec<OwnedValue>> {
+    let Err(error) = strict else { return strict };
+    // The grammar is YAML's too, and `-i` writes back what this returns.
+    if !holds_only_json_tokens(value) {
+        return Err(error);
+    }
+    // yq's reader stops at the last token, so blanks after it (`{"a" 1}` / `\t`) are no error.
+    let end = value
+        .iter()
+        .rposition(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        .map_or(0, |at| at + 1);
+    let value = &value[..end];
+    let Ok(index) = YamlIndex::build_json_sourced(value) else {
+        return Err(error);
+    };
+    let root = index.root(value);
+    let document = match root.value() {
+        YamlValue::Sequence(docs) => match docs.uncons_cursor() {
+            Some((document, rest)) if rest.is_empty() => document,
+            _ => return Err(error),
+        },
+        _ => root,
+    };
+    match yaml_to_owned_value(document) {
+        Ok(parsed) => Ok(vec![parsed]),
+        Err(_) => Err(error),
+    }
+}
+
+/// Whether `value` holds only JSON's own tokens: strings, `{}[],:`, blanks, `true`, `false`,
+/// `null` and numbers. Anchors, aliases, tags, comments, `---` and bare words are all YAML that
+/// yq's JSON reader refuses. An integer past `i64` is left out too: the reader would clamp it, and
+/// `-i` would write another number.
+fn holds_only_json_tokens(value: &[u8]) -> bool {
+    let ends_word = |byte: &u8| b" \t\r\n{}[],:\"".contains(byte);
+    let mut at = 0;
+    while let Some(byte) = value.get(at) {
+        if *byte == b'"' {
+            at += 1;
+            while value.get(at).is_some_and(|&byte| byte != b'"') {
+                at += if value[at] == b'\\' { 2 } else { 1 };
+            }
+            at += 1;
+        } else if ends_word(byte) {
+            at += 1;
+        } else {
+            let rest = &value[at..];
+            let len = rest.iter().position(ends_word).unwrap_or(rest.len());
+            let word = &rest[..len];
+            if !matches!(word, b"true" | b"false" | b"null") && !is_unclamped_json_number(word) {
+                return false;
+            }
+            at += len;
+        }
+    }
+    true
+}
+
+/// Whether `word` is a JSON number the reader does not clamp.
+fn is_unclamped_json_number(word: &[u8]) -> bool {
+    let Ok(word) = std::str::from_utf8(word) else {
+        return false;
+    };
+    let unsigned = word.strip_prefix('-').unwrap_or(word);
+    // The leading digit keeps out `inf`, `nan`, `+1` and `.5`, which `f64` would take. yq's reader
+    // takes `-.5` but not `.5`: a `-` may be followed by a point and a digit.
+    let leads_with_digit = unsigned.starts_with(|c: char| c.is_ascii_digit())
+        || (unsigned.len() < word.len()
+            && unsigned
+                .strip_prefix('.')
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())));
+    leads_with_digit
+        && word.parse::<f64>().is_ok_and(f64::is_finite)
+        && (word.contains(['.', 'e', 'E']) || word.parse::<i64>().is_ok())
+}
+
 /// Parse input bytes according to the specified format.
 fn parse_input(bytes: &[u8], format: InputFormat, after_bom: bool) -> Result<Vec<OwnedValue>> {
     parse_input_with_controls(bytes, format, after_bom, false)
@@ -3656,7 +3736,13 @@ fn parse_input_with_controls(
         InputFormat::Json | InputFormat::Base64 | InputFormat::Uri => {
             parse_json_values(bytes, |value| {
                 let index = JsonIndex::build(value);
-                parse_json_input_from_cursor(&index.root(value))
+                let parsed = parse_json_input_from_cursor(&index.root(value));
+                // A string format's decoded text is not a `-p json` input.
+                if format == InputFormat::Json {
+                    or_pairing_grammar(value, parsed)
+                } else {
+                    parsed
+                }
             })
         }
         InputFormat::Yaml

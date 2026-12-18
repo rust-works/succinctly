@@ -5286,34 +5286,18 @@ fn test_input_format_json_bridge_preserves_decode_failure_key_1642() -> Result<(
     Ok(())
 }
 
-/// #2307: `length` on an object never checked the #2261 trailing-comma gap
-/// in yq mode (`collapse: false`, `checked_len`) either -- the identical
-/// gap #2307's jq-mode fix (`jq_cli_tests.rs`'s
-/// `test_jq_length_object_rejects_trailing_comma_2307`) closes for
-/// `census`. `.[0]`, not bare `length`: `--slurp` wraps the input in an
-/// array, so an un-prefixed `length` would silently answer the array's own
-/// element count (always `1` here) rather than exercising the object's own
-/// field count at all.
+/// #2307 refused a trailing comma here, as jq mode still does. yq v4.53.3 reads such an object, and
+/// since #2883 `--slurp` does too. `.[0]`, not bare `length`: `--slurp` wraps the input in an
+/// array, whose own length is `1` whatever the object holds.
 #[test]
-fn test_yq_length_object_rejects_trailing_comma_2307() -> Result<()> {
-    for input in [r#"{"a":1,}"#, r#"{"a":1,"b":2,}"#] {
-        let (out, stderr, code) = run_yq_stdin_with_stderr(
-            ".[0] | length",
-            input,
-            &["--input-format", "json", "--slurp"],
-        )?;
-        assert_eq!(code, 1, "input={input}: out: {out:?}, stderr: {stderr:?}");
-        assert!(
-            out.trim().is_empty(),
-            "input={input}: unexpected output {out:?}"
-        );
-        assert!(
-            stderr.contains("Invalid JSON text"),
-            "input={input}: stderr: {stderr:?}"
-        );
-    }
-
-    for (input, expected) in [(r#"{"a":1}"#, "1"), (r#"{"a":1,"b":2}"#, "2")] {
+fn test_yq_length_object_counts_a_trailing_comma_object_2883() -> Result<()> {
+    for (input, expected) in [
+        (r#"{"a":1,}"#, "1"),
+        (r#"{"a":1,"b":2,}"#, "2"),
+        (r#"{"a":{"x":1},}"#, "1"),
+        (r#"{"a":[1,2],}"#, "1"),
+        (r#"{"a":1,"b":2}"#, "2"),
+    ] {
         let (output, code) = run_yq_stdin(
             ".[0] | length",
             input,
@@ -5321,32 +5305,6 @@ fn test_yq_length_object_rejects_trailing_comma_2307() -> Result<()> {
         )?;
         assert_eq!(code, 0, "input={input}");
         assert_eq!(output.trim(), expected, "input={input}");
-    }
-
-    Ok(())
-}
-
-/// #2307's remaining gap, closed by #5654 (yq-mode twin of `jq_cli_tests.rs`'s
-/// `test_jq_length_object_trailing_comma_container_last_value_is_rejected_2307`): `checked_len`
-/// shares `census`'s check, so a trailing stray comma after a container-typed last value is
-/// refused as it is after a scalar one (`test_yq_length_object_rejects_trailing_comma_2307`).
-#[test]
-fn test_yq_length_object_trailing_comma_container_last_value_is_rejected_2307() -> Result<()> {
-    for input in [r#"{"a":{"x":1},}"#, r#"{"a":[1,2],}"#] {
-        let (out, stderr, code) = run_yq_stdin_with_stderr(
-            ".[0] | length",
-            input,
-            &["--input-format", "json", "--slurp"],
-        )?;
-        assert_eq!(code, 1, "input={input}: out: {out:?}, stderr: {stderr:?}");
-        assert!(
-            out.trim().is_empty(),
-            "input={input}: unexpected output {out:?}"
-        );
-        assert!(
-            stderr.contains("Invalid JSON text"),
-            "input={input}: stderr: {stderr:?}"
-        );
     }
 
     Ok(())
@@ -5419,7 +5377,9 @@ fn test_input_format_json_bridge_raises_on_colliding_decode_failure_key_1738() -
 /// returned `["a","b"]` with exit 0.
 #[test]
 fn test_input_format_json_bridge_raises_on_malformed_delimiter_1975() -> Result<()> {
-    let json = r#"{"a" 1, "b": 2}"#;
+    // A doubled `:`, which yq refuses too. The missing one this test first used (`{"a" 1}`) is an
+    // object to yq, and to these routes since #2883.
+    let json = r#"{"a"::1, "b": 2}"#;
 
     let (_output, stderr, code) = run_yq_stdin_with_stderr(
         ".[0] | keys_unsorted",

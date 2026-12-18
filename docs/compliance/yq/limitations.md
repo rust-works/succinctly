@@ -2369,21 +2369,20 @@ error at all, others (differing only in which byte is left over) print a stream-
 to stderr while still emitting the correct value and exiting 0. Reproducing this would mean
 modelling a second, top-level-only decoder loop with the same inconsistency, for a shape (a
 bare bracket standing in for a key, with no quotes at all) that essentially never occurs in
-real-world JSON — deferred as
+real-world JSON — recorded in
 [#2883](https://github.com/rust-works/succinctly/issues/2883), and succinctly instead
 reports an ordinary parse error for a `{`/`[`/`]`
 found where a key is expected, always failing the whole document cleanly rather than
 silently producing a truncated one.
 
-**Scope: the plain route only, not `--inplace`/`--slurp`/`--eval-all`.** Those routes
-materialize through `JsonIndex`'s DOM bridge (`yq_runner::parse_input`'s `InputFormat::Json`
-arm), a separate code path from the `YamlIndex`-backed parser this fix touches, and one that
-still applies #1975's own stricter-than-real-yq grammar. `succinctly yq -p json -i '.'` on a
-file containing `{"a":1 "b":2}` still refuses and leaves the file untouched, where real yq
-rewrites it to `a: 1\nb: 2`. Unifying the two routes onto one parser (so the DOM bridge gets
-this same leniency, and so the two stop disagreeing with each other as well as with real yq)
-is a separate, larger change that touches the destructive `--inplace` write path — tracked as
-[#2883](https://github.com/rust-works/succinctly/issues/2883) rather than folded into this fix.
+**`--inplace`, `--slurp` and `--eval-all` read it as a fallback ([#2883](https://github.com/rust-works/succinctly/issues/2883)).**
+Those routes read JSON with the strict reader first (`yq_runner::parse_input`'s `InputFormat::Json` arm), and only a value it refuses goes through the grammar above, so `-i '.x = 1'` rewrites `{"a":1 "b":2}` as yq does.
+What the strict reader accepts is read as before, which leaves two differences from yq there: `+1`, `.5` and a leading byte-order mark are accepted where yq refuses them.
+Only a value made of JSON's own tokens is retried: strings, `{}[],:`, blanks, `true`, `false`, `null` and numbers.
+So one holding a comment, an anchor, an alias, a tag, a `---` marker, a directive or a bare word keeps the refusal, as yq refuses it, although the plain route accepts several of these.
+An integer past the `i64` range keeps the refusal too: the reader would clamp it, and `-i` would write another number.
+Integers past 2^53 inside that range keep their exact digits, as in any `-p json` value (#3605).
+Nesting deeper than the grammar's limit (below 1000) keeps the strict reader's refusal, where yq reads it.
 
 **Cost: `-p json`/`--input-format json` parsing is measurably slower, isolated entirely to
 that path.** Every plain (unquoted) scalar under `json_strict` now costs a byte-charset scan
@@ -2421,57 +2420,10 @@ the suite (identity-shaped, value-heavy) stayed within noise both times. Not cha
 a deliberate optimization -- it fell out of writing the grammar-correct implementation the
 natural way.
 
-**A pre-existing divergence this widens by one case, not a new one.** Real yq's own
-`-p json`/`eval-all -p json --input-format json` path (confirmed live against v4.53.3) is far
-more lenient about a comma or colon inside a JSON *object* than #1975's own delimiter checks
-already were — it accepts a trailing comma (`{"a":1,}`), a leading one (`{,"a":1}`), a doubled
-one (`{"a":1,,}`), and even a missing colon (`{"a" 1}` → `{"a": 1}`) — apparently because its
-JSON input is routed through a YAML flow-mapping parser rather than a strict JSON one; a JSON
-*array* gets none of that leniency (`[1,]`/`[1 2, 3]` both error). #1975 already rejected the
-missing-colon and missing-comma object cases before #2262 touched anything (confirmed: that
-divergence predates this issue, was never gated behind `--jq-extensions` or otherwise
-softened, and was accepted implicitly by #1975's own goal of mirroring
-`eval_generic::to_owned_at_depth`'s *strict* JSON grammar rather than real yq's specific
-JSON-via-YAML-flow routing). #2262's `{"a":1,}` addition is the same design choice applied to
-one more comma shape, not a new departure from it.
-
-**`length` on an object had the identical missing-check shape, in yq mode too, but this one
-is *not* a real-yq divergence fix** — found and fixed as
-[#2307](https://github.com/rust-works/succinctly/issues/2307)/
-[#2316](https://github.com/rust-works/succinctly/pull/2316), the yq-mode half of a fix
-`jq`'s own limitations.md documents in full (its "`length` (objects)" entry). `document.rs`'s
-`checked_len` (this mode's `collapse: false` field-count walk, shared with `census`'s jq-mode
-`collapse: true` one) never checked for a trailing stray comma after the object's real last
-field at all. The same `census`/`checked_len` code is reached from *both* routes -- the
-plain-stdout cursor-native path (`evaluate_yaml_direct_filtered`) evaluates through the same
-`eval_generic.rs` `Length` arm as `--slurp`/`--eval-all`/`--inplace`'s own DOM materialization
-bridge (`to_owned_canonicalizing_numbers_at_depth`) -- but the *cursor type* differs: the
-plain path's `YamlCursor` never overrides `trailing_element_gap_ok`/`scalar_text_end`, so this
-fix is a genuine no-op there (verified live, unchanged before/after); the DOM bridge's
-`JsonCursor` does override them, so the fix's only observable effect is on that one route --
-the same deliberately *stricter-than-real-yq* JSON grammar #1975/#2262 already established
-above:
-
-```console
-$ printf '{"a":1,}' | succinctly yq --input-format json --slurp '.[0] | length'
-1                                                            # WRONG on this bridge's own strict-JSON policy (was: silently accepted)
-$ printf '{"a":1,}' | succinctly yq --input-format json 'length'
-1                                                            # unaffected, correct -- checked_len runs but the check is a no-op on a YamlCursor
-$ printf '{"a":1,}' | yq -p json 'length'
-1                                                            # real yq is lenient here too (no --slurp equivalent exists to compare against)
-```
-
-Real yq has no oracle to check the `--slurp` bridge's own behavior against at all (it has no
-`--slurp` flag, and its one JSON-input route, `-p json`, is the same lenient one #1975 already
-chose not to mirror for other comma shapes) -- this fix is internal consistency with the DOM
-bridge's own established strictness policy, not a new real-yq-parity claim, exactly like every
-other #1975/#2262 comma check on this bridge. Only reachable via `--input-format json`: native
-YAML flow-maps *legitimately* allow a trailing comma on every route, confirmed live against
-the pinned v4.53.3 (`{a: 1,} | length` answers `1` at exit 0 there too), so this fix leaves
-YAML's own leniency untouched everywhere. Same residual gap as the jq-mode fix: a trailing
-comma before a *container*-typed last value (`{"a":[1,2],}`) still slips through on this
-bridge, inherited from `trailing_element_gap_ok`'s own unconditional container skip (#2243) --
-pinned by `test_yq_length_object_trailing_comma_container_last_value_still_a_known_gap_2307`.
+**Those checks no longer refuse what yq pairs ([#2883](https://github.com/rust-works/succinctly/issues/2883)).**
+The `-p json` routes through this bridge (`--slurp`, `--eval-all`, `--inplace`) first read with the strict rules above, then retry a refused value through the grammar the plain route uses.
+So `{"a":1,}`, `{,"a":1}`, `{"a":1,,}` and `{"a" 1}` are objects there as in yq v4.53.3, and `--slurp` answers `1` to `.[0] | length` on `{"a":1,}`, which [#2307](https://github.com/rust-works/succinctly/issues/2307) had refused.
+The strict rules (#1975, #2262, #2307) still give the error for what neither reader takes, such as `[1,]` or `{"a"::1}`, and jq mode keeps them unchanged.
 
 Pulling the other way: [#442](https://github.com/rust-works/succinctly/issues/442),
 [#478](https://github.com/rust-works/succinctly/issues/478),
