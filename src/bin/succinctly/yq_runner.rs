@@ -19694,12 +19694,19 @@ impl WriteThenParent<'_> {
             .writes
             .iter()
             .any(|stage| matches!(strip_parens(stage), Expr::Builtin(Builtin::SetPath(..))));
-        if !sets_path && !self.nav.iter().any(|stage| is_select_stage(stage)) {
+        let selects = self.nav.iter().any(|stage| is_select_stage(stage));
+        if !sets_path && !selects {
             return Ok(Some(pipe_of(&self.nav)));
         }
         let path = Expr::Builtin(Builtin::PathNoArg);
         let listed: Vec<&Expr> = self.nav.iter().copied().chain([&path]).collect();
         let paths = eval_write_on_state(&None, cursor, &pipe_of(&listed), sink)?;
+        if !selects {
+            // Without a `select` the navigation selects the same positions after the write, so the
+            // paths only say how many nodes `setpath` would reach; a node that does not exist yet
+            // (`.a.nope | setpath(["q"]; 1)`) is written by its own navigation all the same.
+            return Ok((paths.len() <= 1).then(|| pipe_of(&self.nav)));
+        }
         let docs = eval_write_on_state(&None, cursor, &Expr::Identity, sink)?;
         let Some((doc, _)) = docs.first() else {
             return Ok(None);
