@@ -10406,7 +10406,11 @@ fn compute_validated_folded_keys<'v, 'c>(
                     OwnedValue::String(t) => Some(t.to_string()),
                     other => plain_scalar_text(other),
                 };
-                let spelled = comments.field(k).meta().spelling().filter(|t| !t.is_empty());
+                let spelled = comments
+                    .field(k)
+                    .meta()
+                    .spelling()
+                    .filter(|t| !t.is_empty());
                 if text
                     .as_deref()
                     .into_iter()
