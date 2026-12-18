@@ -10380,25 +10380,34 @@ fn compute_validated_folded_keys<'v, 'c>(
     }
 
     // #9151: `--sort-keys` writes `<<` ahead of every local key that sorts after it, and yq then
-    // reads the merge differently: a `<<` sequence whose second source supplies the key `1`
-    // loses that key when a local key follows the merge (`<<: [*a, *b]` then `_x: 1`, with `1`
-    // in `*b`), where the order the input had keeps it. Only the key `1` of the source at index
-    // 1 goes (a sweep of keys 0-99 over two to five sources on yq v4.53.3), and only without
-    // `--yaml-fix-merge-anchor-to-spec`. Expand the merge instead of folding it.
-    if sort_keys
-        && !record.spec_mode
-        && record.slots.iter().any(|slot| match slot {
-            MergeSlotRecord::Merge(entry) => entry
-                .anchors
-                .get(1)
-                .is_some_and(|a| anchor_supplies_key(a.as_str(), "1", declared)),
-            MergeSlotRecord::Local(_) => false,
-        })
-        && obj
-            .keys()
-            .any(|k| k > "<<" && !folded_keys.iter().any(|f| f == k))
-    {
-        return MergeVerdict::Decline;
+    // reads the merge differently: when a local key's scalar value is the name of a key that a
+    // source after the first of a `<<` sequence supplies, that key is lost on read-back
+    // (`<<: [*a, *b]` then `t: name`, with `name` in `*b`), where the order the input had keeps
+    // it. The loss was seen at source index 1 only; every later source is declined too, which
+    // costs nothing but the fold. Not under `--yaml-fix-merge-anchor-to-spec`. Expand the merge
+    // instead of folding it.
+    if sort_keys && !record.spec_mode {
+        let later_sources_supply = |text: &str| {
+            record.slots.iter().any(|slot| match slot {
+                MergeSlotRecord::Merge(entry) => entry
+                    .anchors
+                    .iter()
+                    .skip(1)
+                    .any(|a| anchor_supplies_key(a.as_str(), text, declared)),
+                MergeSlotRecord::Local(_) => false,
+            })
+        };
+        for (k, v) in obj {
+            if k > "<<" && !folded_keys.iter().any(|f| f == k) {
+                let text = match v {
+                    OwnedValue::String(t) => Some(t.to_string()),
+                    other => plain_scalar_text(other),
+                };
+                if text.is_some_and(|t| later_sources_supply(&t)) {
+                    return MergeVerdict::Decline;
+                }
+            }
+        }
     }
 
     MergeVerdict::Fold(folded_keys)

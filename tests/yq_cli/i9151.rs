@@ -1,8 +1,10 @@
-//! #9151: `-S` writes `<<` ahead of a local key that sorts after it, and yq then drops the key `1`
-//! a `<<` sequence's second source supplies. Such a merge is written out instead of folded.
+//! #9151: `-S` writes `<<` ahead of a local key that sorts after it, and yq then drops a key a
+//! `<<` sequence's later source supplies when a local scalar value is that key's name. Such a
+//! merge is written out instead of folded.
 //!
-//! The yq side was captured from yq v4.53.3: with `<<: [*b0, *b1]` followed by a local key,
-//! `1` in `*b1` is missing from `.m`; with the local key first, or no local key, it is there.
+//! The yq side was captured from yq v4.53.3: with `<<: [*b0, *b1]` followed by a local key
+//! whose scalar value is a key of `*b1` (`_x: 1` and `1`, or `type: name` and `name`), that key
+//! is missing from `.m`; with the local key first, or no local key, it is there.
 
 use crate::run_yq_stdin;
 
@@ -57,4 +59,27 @@ fn a_spec_mode_merge_still_folds_9151() {
     let out = run(".zz = 1", INPUT, &["-S", "--yaml-fix-merge-anchor-to-spec"]);
     assert!(out.contains("<<: [*b0, *b1]"), "{out}");
     assert!(!out.contains("\n  1: 6"), "{out}");
+}
+
+const NAMED: &str = "base: &base {host: h1}\nlive: &live {name: api, port: 80}\nm:\n  type: name\n  <<: [*base, *live]\n";
+
+/// The reviewer's shape: a local value that names a key of a later source, not the key `1`.
+#[test]
+fn a_local_value_naming_a_later_source_key_expands_the_merge_9151() {
+    let out = run(".zz = 1", NAMED, FIRST);
+    assert!(!out.contains("!!merge"), "{out}");
+    assert_eq!(
+        run(".m", &out, JSON),
+        "{\"host\":\"h1\",\"name\":\"api\",\"port\":80,\"type\":\"name\"}\n"
+    );
+}
+
+/// A local value that names no key of a later source leaves the merge folded.
+#[test]
+fn a_local_value_naming_no_later_source_key_still_folds_9151() {
+    let out = run(".zz = 1", &NAMED.replace("type: name", "type: other"), FIRST);
+    assert!(out.contains("!!merge <<: [*base, *live]"), "{out}");
+    // Naming a key of the FIRST source is read back whole by yq, so it folds too.
+    let out = run(".zz = 1", &NAMED.replace("type: name", "type: host"), FIRST);
+    assert!(out.contains("!!merge <<: [*base, *live]"), "{out}");
 }
