@@ -417,15 +417,16 @@ fn test_alias_without_an_earlier_anchor_prints_its_value_5429() -> Result<()> {
 }
 
 /// What this slice leaves as it was, recorded in `docs/compliance/yq/limitations.md` (#5429): a
-/// repeated key's first occurrence keeps no comment (yq: `a: 1 # first`), and a bound scalar loses
-/// its presentation through arithmetic (yq: `- 5 # n`, a copy of the left operand).
+/// repeated key's first occurrence keeps no comment (yq: `a: 1 # first`). A bound scalar keeps
+/// its presentation through arithmetic that leaves its value as it was since the scalars slice
+/// (`i5429_scalars.rs`), as yq's copy of the left operand does.
 #[test]
 fn test_rows_this_slice_leaves_plain_5429() -> Result<()> {
     check(
         SHADOWED,
         &[(".m as $x | [$x]", "- a: 1\n  a: 2 # second\n  b: \"x\"\n")],
     )?;
-    check(ARITH, &[(".n as $v | [$v + 0]", "- 5\n")])
+    check(ARITH, &[(".n as $v | [$v + 0]", "- 5 # n\n")])
 }
 
 /// `-o=json` opens no presentation gate, and prints what it printed before.

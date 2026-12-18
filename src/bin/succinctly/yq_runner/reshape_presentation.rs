@@ -1649,9 +1649,9 @@ fn entry_pair_opt<C: DocumentCursor>(
                 Expr::tracked_value(r.0.clone()),
             );
             let result = evaluated(&sum, &OwnedValue::Null)?;
-            let null_left = matches!(op, ArithOp::Add | ArithOp::Mul(_)) && l.0.is_null();
+            let null_left = op.yq_null_left_copies_right() && l.0.is_null();
             let mut tree = if null_left {
-                // `null + x` is `x`, node and all.
+                // `null + x` and `null - x` are `x`, node and all; `null * x` is the left node.
                 r.1.clone()
             } else if is_scalar(&l.0) && is_scalar(&r.0) {
                 CommentTree::leaf(arithmetic_scalar_meta(op, &l, &r))

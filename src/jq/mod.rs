@@ -175,7 +175,7 @@ pub use eval::{
     nonfinite_literal_display, substitute_named_args, substitute_vars, sync_aliased_paths,
     sync_merged_mappings, sync_merged_members, with_stack_budget, with_value_depth_on_stack_floor,
     DefScope, EvalSemantics, EveryDocumentReadScope, FileIndexScope, FileNamesScope, JqSemantics,
-    MergedMapping, MergedMember, MergedSlot, MergedSource, QueryResult, SecurityScope,
+    KeptNode, MergedMapping, MergedMember, MergedSlot, MergedSource, QueryResult, SecurityScope,
     SharedNodesScope, SourcePositionsScope, VisibleDef, YqSemantics,
 };
 // #8462: the CLI driver replays runtime self-delete RemovalOps onto CommentTree.

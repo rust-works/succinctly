@@ -86,7 +86,42 @@ pub enum EvalTag {
 /// jq and yq (mikefarah/yq) have different behaviors for some operations.
 /// This trait is implemented by zero-sized marker types, allowing the compiler
 /// to monomorphize and optimize away all branches at compile time.
+/// A left operand's node as [`EvalSemantics::KeptNode`] keeps it: `()` keeps nothing and
+/// `Option<C>` the node, if any.
+#[doc(hidden)]
+pub trait KeptNode<C>: Copy {
+    /// Keeps `node`, or nothing.
+    fn keep(node: Option<C>) -> Self;
+    /// The node kept, if any.
+    fn node(self) -> Option<C>;
+}
+
+impl<C> KeptNode<C> for () {
+    #[inline(always)]
+    fn keep(_: Option<C>) -> Self {}
+    #[inline(always)]
+    fn node(self) -> Option<C> {
+        None
+    }
+}
+
+impl<C: Copy> KeptNode<C> for Option<C> {
+    #[inline(always)]
+    fn keep(node: Self) -> Self {
+        node
+    }
+    #[inline(always)]
+    fn node(self) -> Self {
+        self
+    }
+}
+
 pub trait EvalSemantics: Copy + Default {
+    /// What a binary fanout keeps of its left operand's node for a cursor `C` (ADR-0030 P2,
+    /// #5429): the node itself in yq mode, where an arithmetic result equal to its left scalar
+    /// operand is handed on as that node, and nothing in jq mode, so jq mode's fanout frames,
+    /// which every level of a recursion through arithmetic pays for (ADR-0025), hold no slot.
+    type KeptNode<C: Copy>: KeptNode<C>;
     /// If true, integer overflow wraps (yq). If false, converts to float (jq).
     const OVERFLOW_WRAPS: bool;
     /// If true (jq), numbers follow jq 1.7.1's decNumber literal model
@@ -444,6 +479,7 @@ pub trait EvalSemantics: Copy + Default {
 pub struct JqSemantics;
 
 impl EvalSemantics for JqSemantics {
+    type KeptNode<C: Copy> = ();
     const OVERFLOW_WRAPS: bool = false;
     const DECNUMBER_LITERALS: bool = true;
     const DIV_BY_ZERO_IS_INFINITY: bool = false;
@@ -494,6 +530,7 @@ impl EvalSemantics for JqSemantics {
 pub struct YqSemantics;
 
 impl EvalSemantics for YqSemantics {
+    type KeptNode<C: Copy> = Option<C>;
     const OVERFLOW_WRAPS: bool = true;
     const DECNUMBER_LITERALS: bool = false;
     const DIV_BY_ZERO_IS_INFINITY: bool = true;
@@ -10640,6 +10677,18 @@ pub(crate) struct BinaryFanoutRules {
     /// `compareOperator` does not clone its context read-only, and
     /// `(.zzz | key) == "zzz"` is `true` there, not `false` (v4.53.3).
     pub(crate) read_only: bool,
+    /// `true` for a yq-mode **arithmetic** operator under the open presentation gate (ADR-0030 P2,
+    /// #5429): a result that is exactly its left scalar operand's value (kind and spelling
+    /// alike, `$v + 0`, `$s + ""`) is handed on as that operand's document node, so a builder
+    /// stamps it and the printer gives it the node's tag, comment, anchor and quoting, as yq's
+    /// result (a copy of the left node) has them. `false` everywhere else, so jq mode and
+    /// `-o=json` never see it; only the generic evaluator's fanout reads it.
+    pub(crate) keeps_left_node: bool,
+    /// With [`Self::keeps_left_node`]: whether a `null` left operand still lends its node. yq's
+    /// `null * x` is a copy of the left node, but its `null + x` and `null - x` are a copy of the
+    /// right one (`.z as $v | [$v + .n]` is `- 5 # n`, `[$v + null]` is a plain `- null`), so
+    /// only `*` sets it. An empty right operand keeps the left node either way (`$v + .zz`).
+    pub(crate) null_left_keeps_node: bool,
 }
 
 impl BinaryFanoutRules {
@@ -10663,6 +10712,8 @@ pub(crate) fn binary_fanout_rules<S: EvalSemantics>(op: EmptyOperandOp) -> Binar
         left_major: S::BINARY_FANOUT_IS_LEFT_MAJOR,
         read_only: S::READ_ONLY_ABSENT_KEY_IS_EMPTY
             && matches!(op, EmptyOperandOp::Arith(_) | EmptyOperandOp::Boolean),
+        keeps_left_node: false,
+        null_left_keeps_node: false,
     }
 }
 
