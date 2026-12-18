@@ -46053,6 +46053,14 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
         // text in front of the marker has to read on its own, which it does not when the marker
         // stands inside a quoted scalar or a flow collection of that document.
         Err(e) => match first_of_several_documents(bytes, bytes.len()) {
+            // A control character yq's reader has loaded by then is its error too (see
+            // `control_char_loaded`).
+            Some(first)
+                if matches!(e, crate::yaml::YamlError::ControlCharacter { offset }
+                    if control_char_loaded(&bytes[first.len()..], offset.saturating_sub(first.len()))) =>
+            {
+                Err(e)
+            }
             Some(first) if next_document_token_scans(&bytes[first.len()..]) => match build(first) {
                 Ok(index) => {
                     bytes = first;
@@ -46163,6 +46171,31 @@ fn token_after_property_scans(token: &[u8]) -> bool {
         Some(b'"' | b'\'') => first_token_scans(next),
         _ => true,
     }
+}
+
+/// Whether a control character `at` bytes into `rest` (the text from the marker that ends the first
+/// document) is one yq's reader has loaded when its scanner reads the first token (#9100). go-yaml
+/// checks control characters as it loads its input in 512-byte chunks, counted from the start of
+/// `rest`, and the scanner loads only as far as the chunk holding the end of that token's line; a
+/// `rest` of nothing but comments and markers is read to its end. Measured against yq v4.53.3.
+fn control_char_loaded(rest: &[u8], at: usize) -> bool {
+    const CHUNK: usize = 512;
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    let mut start = 0;
+    for line in rest.split_inclusive(|&b| matches!(b, b'\n' | b'\r')) {
+        let end = start + line.len();
+        let marker = (line.starts_with(b"---") || line.starts_with(b"..."))
+            && line
+                .get(3)
+                .map_or(true, |&b| blank(&b) || matches!(b, b'\n' | b'\r'));
+        let text = if marker { &line[3..] } else { line };
+        let token = text.iter().find(|&&b| !blank(b));
+        if token.is_some_and(|&b| !matches!(b, b'\n' | b'\r' | b'#')) {
+            return at < (end / CHUNK + 1) * CHUNK;
+        }
+        start = end;
+    }
+    true
 }
 
 /// Whether `token`, the content of a `---` line, opens a block collection: a `-`, `?` or `:`

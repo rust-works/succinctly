@@ -248,3 +248,28 @@ fn an_error_in_the_first_document_is_still_an_error_9100() -> Result<()> {
     }
     Ok(())
 }
+
+/// A control character in a later document is yq's error while its reader has loaded it: go-yaml
+/// checks them per 512-byte chunk, and its scanner loads only the chunk holding the first token after
+/// the marker (everything, when only comments follow). Counted from the marker line, so a 3-byte first
+/// document puts the boundary at byte 512 of the later text. Rows are yq v4.53.3's answers.
+#[test]
+fn a_control_character_in_the_chunk_the_scanner_loads_is_still_an_error_9100() -> Result<()> {
+    let far = |n: usize| format!("aa\n---\nb: c\n# {}\u{1}", "x".repeat(n));
+    let refused = [
+        "a\n---\n# \u{1}".to_string(),
+        "a\n...\n# c \u{7}".to_string(),
+        "a\n---\nb: \u{1}".to_string(),
+        "a\n---\nb: \"x\u{1}\"".to_string(),
+        "a\n---\nb: [\u{1}".to_string(),
+        format!("a\n---\n# {}\u{1}", "x".repeat(600)),
+        far(498),
+        far(500),
+    ];
+    for text in &refused {
+        assert_eq!(from_yaml(text)?, (String::new(), Some(1)), "{text:?}");
+    }
+    assert_eq!(from_yaml(&far(501))?, ("\"aa\"\n".to_string(), Some(0)));
+    assert_eq!(from_yaml(&far(600))?, ("\"aa\"\n".to_string(), Some(0)));
+    Ok(())
+}
