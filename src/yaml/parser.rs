@@ -5065,6 +5065,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 match self.peek() {
                     Some(b'"') => {
                         self.advance();
+                        self.check_quoted_holds_no_marker(start)?;
                         return Ok(self.pos - start);
                     }
                     Some(b'\\') => {
@@ -5123,6 +5124,41 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         Ok(())
     }
 
+    /// [`Self::check_holds_no_marker`] for a quoted scalar that just closed. One inside a flow
+    /// collection is left to the collection's own check.
+    #[inline]
+    fn check_quoted_holds_no_marker(&self, start: usize) -> Result<(), YamlError> {
+        if self.flow_depth == 0 {
+            self.check_holds_no_marker(start)?;
+        }
+        Ok(())
+    }
+
+    /// In yq mode, refuse a `---` or `...` line at column 0 inside the quoted scalar or flow
+    /// collection that runs from `start` to the cursor (#9115). A document marker ends the
+    /// document wherever it stands (YAML 1.2 section 9.1), and yq refuses the input, where it was
+    /// read as content.
+    #[inline]
+    fn check_holds_no_marker(&self, start: usize) -> Result<(), YamlError> {
+        if self.yq_check_escapes && self.slice_contains_any_break(start, self.pos) {
+            self.refuse_marker_line(start)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn refuse_marker_line(&self, start: usize) -> Result<(), YamlError> {
+        for at in start + 1..self.pos {
+            if matches!(self.input[at], b'-' | b'.') && self.is_line_start_at(at) {
+                let line = &self.input[at..];
+                if Self::marker_prefix(line, b"---") || Self::marker_prefix(line, b"...") {
+                    return Err(self.err_unexpected_char(at, "found unexpected document indicator"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Parse a single-quoted string.
     ///
     /// Uses SIMD fast-path to skip to the next single quote.
@@ -5142,6 +5178,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     self.advance();
                 } else {
                     self.advance();
+                    self.check_quoted_holds_no_marker(start)?;
                     return Ok(self.pos - start);
                 }
             } else {
@@ -8655,9 +8692,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     fn parse_flow_sequence(&mut self) -> Result<(), YamlError> {
         self.enter_nested()?;
         self.flow_depth += 1;
+        let start = self.pos;
         let result = self.parse_flow_sequence_inner();
         self.flow_depth -= 1;
         self.nesting_depth -= 1;
+        // The outermost collection checks everything inside it at once (#9115).
+        if result.is_ok() && self.flow_depth == 0 {
+            self.check_holds_no_marker(start)?;
+        }
         result
     }
 
@@ -8813,9 +8855,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     fn parse_flow_mapping(&mut self) -> Result<(), YamlError> {
         self.enter_nested()?;
         self.flow_depth += 1;
+        let start = self.pos;
         let result = self.parse_flow_mapping_inner();
         self.flow_depth -= 1;
         self.nesting_depth -= 1;
+        // The outermost collection checks everything inside it at once (#9115).
+        if result.is_ok() && self.flow_depth == 0 {
+            self.check_holds_no_marker(start)?;
+        }
         result
     }
 
