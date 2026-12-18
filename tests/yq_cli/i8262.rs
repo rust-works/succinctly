@@ -129,6 +129,28 @@ fn in_place_over_several_documents_8262() -> Result<()> {
     Ok(())
 }
 
+/// A write ahead of the call in the same pipe, written back to the file.
+#[test]
+fn in_place_after_a_leading_write_8262() -> Result<()> {
+    let mut file = NamedTempFile::new()?;
+    write!(file, "x: 0\nm: {{0x0: a, \"0x0\": b, 1: c, \"1\": d}}\n")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+        .args(["yq", "-i", ".x = 1 | .m |= omit([1])"])
+        .arg(file.path())
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(file.path())?,
+        "x: 1\nm: {0x0: a, \"0x0\": b, \"1\": d}\n"
+    );
+    Ok(())
+}
+
 /// The keys come from the argument's first output, however it is computed.
 #[test]
 fn the_first_output_of_the_argument_8262() -> Result<()> {
@@ -609,12 +631,12 @@ fn rebuilt_mappings_keep_key_tag_and_text_8262() -> Result<()> {
     Ok(())
 }
 
-/// Two shapes still match a key by its text alone, as before this issue: a literal mapping at the
-/// head of the pipe, and `|=` under `ea` over two or more documents. yq v4.53.3 answers
-/// `{"1":"b"}`, the whole mapping, and `0x0: a` removed from each document for these. Pinned so
-/// that closing either gap is seen (#9146).
+/// Some shapes still match a key by its text alone, as before this issue, among them a literal
+/// mapping at the head of the pipe and `|=` under `ea` over two or more documents, where yq
+/// v4.53.3 answers `{"1":"b"}`, the whole mapping, and `0x0: a` removed from each document.
+/// Pinned so that closing a gap is seen (#9146).
 #[test]
-fn a_head_literal_and_an_ea_update_still_match_by_text_8262() -> Result<()> {
+fn some_rebuilt_mappings_still_match_by_text_8262() -> Result<()> {
     for (filter, expected) in [
         (
             "{0: \"a\", \"1\": \"b\"} | omit([0])",
@@ -628,6 +650,21 @@ fn a_head_literal_and_an_ea_update_still_match_by_text_8262() -> Result<()> {
         let got = run_yq_stdin(filter, "x: 1\n", JSON)?;
         assert_eq!(got, (expected.to_string(), 0), "{filter}");
     }
+    // Also a mapping bound to a variable after a write, rebuilt by `to_entries`/`from_entries` or
+    // a construction, or written to after it was navigated to. yq omits `1: c` in each.
+    let doc = "x: 0\nm: {0x0: a, \"0x0\": b, 1: c, \"1\": d}\n";
+    let all = "{\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\"}\n";
+    for filter in [
+        ".x = 1 | .m as $v | $v | omit([1])",
+        ".m | to_entries | from_entries | omit([1])",
+        "{\"q\": .m} | .q | omit([1])",
+    ] {
+        let got = run_yq_stdin(filter, doc, JSON)?;
+        assert_eq!(got, (all.to_string(), 0), "{filter}");
+    }
+    let got = run_yq_stdin(".m | .x = 1 | omit([1])", doc, JSON)?;
+    let with_x = "{\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"x\":1}\n";
+    assert_eq!(got, (with_x.to_string(), 0));
     let docs = "m: {0x0: a, \"0x0\": b, k: c}\n---\nm: {0x0: d, \"0x0\": e, k: f}\n";
     let got = run_yq_stdin(".m |= omit([0x0])", docs, EA_JSON)?;
     let whole = concat!(
