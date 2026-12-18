@@ -10,7 +10,12 @@
 //! - An earlier occurrence of a repeated key keeps its own value presentation (decision 3's
 //!   occurrence-aligned table, ADR-0027) instead of printing plain, or with the last one's.
 
+use std::io::Write;
+
 use anyhow::Result;
+use tempfile::NamedTempFile;
+
+use crate::run_yq_files;
 
 use crate::run_yq_stdin;
 
@@ -309,4 +314,28 @@ fn test_a_held_slice_of_a_built_sequence_through_a_stage_prints_plain_5429() -> 
         SEQ3,
         &[("[.a[]] as $b | [$b[1:]] | .[0]", "- two\n- three\n")],
     )
+}
+
+/// `--eval-all` collects the slices of several files with the handles each slice carries, so
+/// `[.a[1:]]` over two files prints every element as written, as yq does (main printed them plain).
+#[test]
+fn test_eval_all_collect_of_a_slice_keeps_presentation_5429() -> Result<()> {
+    let mut first = NamedTempFile::new()?;
+    write!(
+        first,
+        "a:\n  - 1 # one\n  - \"two\" # two\n  - !!str three\n"
+    )?;
+    let mut second = NamedTempFile::new()?;
+    write!(second, "a:\n  - 4 # four\n  - \"five\" # five\n")?;
+    let (stdout, stderr, code) =
+        run_yq_files("[.a[1:]]", &[first.path(), second.path()], &["--eval-all"])?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        (
+            "- - \"two\" # two\n  - !!str three\n- - \"five\" # five\n",
+            0
+        ),
+        "stderr: {stderr}"
+    );
+    Ok(())
 }

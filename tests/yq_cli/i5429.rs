@@ -416,12 +416,12 @@ fn test_alias_without_an_earlier_anchor_prints_its_value_5429() -> Result<()> {
     Ok(())
 }
 
-/// What this slice leaves as it was, recorded in `docs/compliance/yq/limitations.md` (#5429): a
-/// repeated key's first occurrence keeps its comment since the fifth slice, as yq does. A bound
-/// scalar keeps its presentation through arithmetic that leaves its value as it was since the
-/// scalars slice (`i5429_scalars.rs`), as yq's copy of the left operand does.
+/// Two rows an earlier slice left plain that a later one fixed (#5429): a repeated key's first
+/// occurrence keeps its comment since the fifth slice, as yq does, and a bound scalar keeps its
+/// presentation through arithmetic that leaves its value as it was since the scalars slice
+/// (`i5429_scalars.rs`), as yq's copy of the left operand does.
 #[test]
-fn test_rows_this_slice_leaves_plain_5429() -> Result<()> {
+fn test_rows_an_earlier_slice_left_plain_now_keep_presentation_5429() -> Result<()> {
     check(
         SHADOWED,
         &[(
