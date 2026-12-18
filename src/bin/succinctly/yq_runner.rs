@@ -21745,9 +21745,13 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     } {
         let wrapped_body = wrap_func_defs(&defs, body.clone());
         let uses_var = jq::walk::any_subexpr(body, &mut |e| matches!(e, Expr::Var(v) if v == var));
-        // #8266: `omit` keys inspect bound variables' document node / alias origins (`BindOrigin`),
-        // which eager owned-value substitution here would erase.
-        if uses_var && jq::walk::contains_builtin(body, |b| matches!(b, Builtin::Omit(_))) {
+        // #8266, #8262: `omit`/`pick` keys inspect bound variables' document node / alias origins
+        // (`BindOrigin`), which eager owned-value substitution here would erase.
+        if uses_var
+            && jq::walk::contains_builtin(body, |b| {
+                matches!(b, Builtin::Omit(_) | Builtin::Pick(_))
+            })
+        {
             return Ok(None);
         }
         let var_in_path_arg = uses_var
@@ -23958,6 +23962,74 @@ fn eval_all_shared_nodes_scope(
     })
 }
 
+/// Collect per-document mapping key-node snapshots for `--eval-all` `omit`/`pick` (#8262).
+///
+/// Preserves non-string mapping keys (`0x0` vs `"0x0"`, `1` vs `"1"`, `true`, `~`) across
+/// `--eval-all` document rebuilds so `omit` and `pick` match by tag and text.
+fn eval_all_map_key_nodes_scope(
+    expr: &Expr,
+    sources: &[GatheredSource],
+    document: Option<usize>,
+) -> Option<jq::int_mapping_keys::EvalAllKeyNodesGuard> {
+    if !jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Omit(_) | Builtin::Pick(_))) {
+        return None;
+    }
+    let mut snaps = Vec::new();
+    let mut global_doc_index = 0usize;
+    let mut any_non_empty = false;
+    for (bytes, format, _, after_bom, file_idx) in sources {
+        match format {
+            InputFormat::Json | InputFormat::Base64 | InputFormat::Uri => {
+                let count = parse_input_with_controls(bytes, *format, *after_bom, false)
+                    .map_or(0, |v| v.len());
+                for _ in 0..count {
+                    if document.map_or(true, |target| target == global_doc_index) {
+                        snaps.push(jq::int_mapping_keys::snapshot_from_key_nodes(Vec::new()));
+                    }
+                    global_doc_index += 1;
+                }
+            }
+            _ => {
+                let controls_no_head = !glue_leading_marker_for(true, *file_idx);
+                let Ok(mut index) =
+                    build_yq_source_with_controls(bytes, *after_bom, controls_no_head)
+                else {
+                    return None;
+                };
+                index.render_merges_through_aliases_only();
+                note_synthesized_empty(&mut index);
+                let root = index.root(bytes);
+                match root.value() {
+                    YamlValue::Sequence(mut docs) => {
+                        while let Some((doc_cursor, next)) = docs.uncons_cursor() {
+                            if document.map_or(true, |target| target == global_doc_index) {
+                                let kn = jq::collect_map_key_nodes(doc_cursor);
+                                if !kn.is_empty() {
+                                    any_non_empty = true;
+                                }
+                                snaps.push(jq::int_mapping_keys::snapshot_from_key_nodes(kn));
+                            }
+                            global_doc_index += 1;
+                            docs = next;
+                        }
+                    }
+                    _ => {
+                        if document.map_or(true, |target| target == global_doc_index) {
+                            let kn = jq::collect_map_key_nodes(root);
+                            if !kn.is_empty() {
+                                any_non_empty = true;
+                            }
+                            snaps.push(jq::int_mapping_keys::snapshot_from_key_nodes(kn));
+                        }
+                        global_doc_index += 1;
+                    }
+                }
+            }
+        }
+    }
+    any_non_empty.then(|| jq::int_mapping_keys::enter_eval_all_doc_key_nodes(snaps))
+}
+
 /// Which parts of the document's [`jq::OwnedDocumentShape`] a write or `del()` in `expr` can
 /// consult (#8020): the parts the `select` and `if` conditions of its target read
 /// ([`jq::yq_condition_shape_needs`]), and the alias half for a `..` there. Only a target the shape
@@ -24995,6 +25067,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         matches!(b, Builtin::Del(_) | Builtin::DelPaths(_))
     })
     .then(|| jq::collect_int_mapping_keys(cursor));
+    let map_key_nodes =
+        jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Omit(_) | Builtin::Pick(_)))
+            .then(|| jq::collect_map_key_nodes(cursor));
     let int_keys_slice = int_mapping_keys.as_deref().unwrap_or(&[]);
     let alias_groups = alias_sync_ctx.map_or(&[][..], |(_, groups, _, _)| groups.as_slice());
 
@@ -25048,9 +25123,14 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // where its own targets cannot be told (a right side that is no literal, past a `[]`), the
     // nodes it creates are those of that write (`.r["0"][] = error("m")` creates the string key
     // `"0"`). Asked under the alias table above, as the evaluator asks it.
-    let _int_mapping_keys_guard = int_mapping_keys.as_ref().map(|keys| {
-        jq::int_mapping_keys::enter_for_node(keys.clone(), Some(DocumentCursor::node_id(&cursor)))
-    });
+    let _int_mapping_keys_guard =
+        (int_mapping_keys.is_some() || map_key_nodes.is_some()).then(|| {
+            jq::int_mapping_keys::enter_for_node_with_key_nodes(
+                int_mapping_keys.clone().unwrap_or_default(),
+                map_key_nodes.unwrap_or_default(),
+                Some(DocumentCursor::node_id(&cursor)),
+            )
+        });
     let write_targets = presentation_sync_ctx
         .as_ref()
         .and_then(|(pristine, _)| {
@@ -30950,6 +31030,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 let _positions = source_positions::enter(&program.expr, &gathered.0);
                 let _names = eval_all_names_scope();
                 let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &gathered.0);
+                let _eval_all_key_nodes =
+                    eval_all_map_key_nodes_scope(&program.expr, &gathered.0, args.document);
                 ea_presented = ea_presentation::enter(&gathered.0, presented_indexes, &all_docs);
                 let (query_result, origins) = eval_documents_together_noting_origins(
                     &program.expr,
@@ -32281,6 +32363,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 let _positions = source_positions::enter(&program.expr, &input_sources);
                 let _names = eval_all_names_scope();
                 let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &input_sources);
+                let _eval_all_key_nodes =
+                    eval_all_map_key_nodes_scope(&program.expr, &input_sources, args.document);
                 ea_presented = ea_presentation::enter(&input_sources, presented_indexes, &all_docs);
                 let (query_result, origins) = eval_documents_together_noting_origins(
                     &program.expr,
