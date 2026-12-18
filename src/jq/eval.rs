@@ -46097,6 +46097,30 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
                 Err(e)
             }
         }
+        // A refusal #8239 made and left, whose first token does not scan, is yq's error too.
+        Err(e @ crate::yaml::YamlError::DocumentStartBelowBlockScalar { .. }) => Err(e),
+        // Any other refusal past the first document is one yq never reaches either (#9100): its
+        // decoder stops after that document, and only its scanner reads on, by one token. The
+        // text in front of the marker has to read on its own, which it does not when the marker
+        // stands inside a quoted scalar or a flow collection of that document.
+        Err(e) => match first_of_several_documents(bytes, bytes.len()) {
+            // A control character yq's reader has loaded by then is its error too (see
+            // `control_char_loaded`).
+            Some(first)
+                if matches!(e, crate::yaml::YamlError::ControlCharacter { offset }
+                    if control_char_loaded(&bytes[first.len()..], offset.saturating_sub(first.len()))) =>
+            {
+                Err(e)
+            }
+            Some(first) if next_document_token_scans(&bytes[first.len()..]) => match build(first) {
+                Ok(index) => {
+                    bytes = first;
+                    Ok(index)
+                }
+                Err(_) => Err(e),
+            },
+            _ => Err(e),
+        },
         built => built,
     };
     let index = match built {
@@ -46156,6 +46180,97 @@ fn first_of_several_documents(text: &[u8], offset: usize) -> Option<&[u8]> {
         at += line.len() + 1;
     }
     None
+}
+
+/// Whether go-yaml's scanner reads the first token after a document's end, `rest` starting at the
+/// marker line that ends it (#9100). Blank lines, comments and further markers are no token. A
+/// block collection on a `---` line fails there, since its indicator or key is read with it.
+fn next_document_token_scans(rest: &[u8]) -> bool {
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    for line in rest.split(|&b| matches!(b, b'\n' | b'\r')) {
+        let marker = (line.starts_with(b"---") || line.starts_with(b"..."))
+            && line.get(3).map_or(true, blank);
+        let text = if marker { &line[3..] } else { line };
+        let indent = text
+            .iter()
+            .take_while(|&&b| b == b' ' || (marker && b == b'\t'))
+            .count();
+        let token = &text[indent..];
+        if token.iter().all(blank) || token.first() == Some(&b'#') {
+            continue;
+        }
+        return first_token_scans(token)
+            && !(marker && opens_block_collection(token))
+            && token_after_property_scans(token);
+    }
+    true // patchcov: coverage tolerate-line reason="unreachable: later text with no token fails to parse only on a control character, which control_char_loaded keeps as an error first (#9100)"
+}
+
+/// Whether the token after a leading property or alias on the same line scans: go-yaml reads one
+/// token past `&a`, `*a` and `!t`, so `!t - x`, `&a ? x`, `&a "q`, `` !t `x `` and `!t @x` fail
+/// where `&a : x`, `!t [`, `!t "ok"`, `!t -x`, a second property and a property alone do not (#9100).
+fn token_after_property_scans(token: &[u8]) -> bool {
+    if !matches!(token.first(), Some(b'&' | b'*' | b'!')) {
+        return true;
+    }
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    let after = &token[token.iter().position(blank).unwrap_or(token.len())..];
+    let next = &after[after.iter().take_while(|&b| blank(b)).count()..];
+    match next.first() {
+        Some(b'-' | b'?') => next.get(1).is_some_and(|b| !blank(b)),
+        Some(b'`' | b'@') => false,
+        Some(b'"' | b'\'') => first_token_scans(next),
+        _ => true,
+    }
+}
+
+/// Whether a control character `at` bytes into `rest` (the text from the marker that ends the first
+/// document) is one yq's reader has loaded when its scanner reads the first token (#9100). go-yaml
+/// checks control characters as it loads its input in 512-byte chunks, counted from the start of
+/// `rest`, and the scanner loads only as far as the chunk holding the end of that token's line; a
+/// `rest` of nothing but comments and markers is read to its end. Measured against yq v4.53.3.
+fn control_char_loaded(rest: &[u8], at: usize) -> bool {
+    const CHUNK: usize = 512;
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    let mut start = 0;
+    for line in rest.split_inclusive(|&b| matches!(b, b'\n' | b'\r')) {
+        let end = start + line.len();
+        let marker = (line.starts_with(b"---") || line.starts_with(b"..."))
+            && line
+                .get(3)
+                .map_or(true, |&b| blank(&b) || matches!(b, b'\n' | b'\r'));
+        let text = if marker { &line[3..] } else { line };
+        let token = text.iter().find(|b| !blank(b));
+        if token.is_some_and(|&b| !matches!(b, b'\n' | b'\r' | b'#')) {
+            return at < (end / CHUNK + 1) * CHUNK;
+        }
+        start = end;
+    }
+    true
+}
+
+/// Whether `token`, the content of a `---` line, opens a block collection: a `-`, `?` or `:`
+/// indicator, or a `:` that makes a key of what is before it, outside quotes and flow brackets.
+fn opens_block_collection(token: &[u8]) -> bool {
+    let ends = |at: usize| token.get(at).map_or(true, |b| matches!(b, b' ' | b'\t'));
+    if matches!(token.first(), Some(b'-' | b'?' | b':')) && ends(1) {
+        return true;
+    }
+    if matches!(token.first(), Some(b'[' | b'{' | b'|' | b'>')) {
+        return false;
+    }
+    let mut quote = None;
+    for (at, &b) in token.iter().enumerate() {
+        match quote {
+            Some(open) if b == open => quote = None,
+            Some(_) => {}
+            None if matches!(b, b'"' | b'\'') && (at == 0 || ends(at - 1)) => quote = Some(b),
+            None if b == b'#' && at > 0 && ends(at - 1) => return false,
+            None if b == b':' && ends(at + 1) => return true,
+            None => {}
+        }
+    }
+    false
 }
 
 /// Whether the first document of `text` is over before `text` ends (#8681): another document
