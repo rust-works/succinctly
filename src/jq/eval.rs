@@ -45984,18 +45984,25 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
     // from_yaml` is `"a"` and a lone mark is the empty string's `EOF` (#9153). The transcoded
     // text of `from_props` and the other codecs is not read that way: a mark there is part of a
     // key.
-    let text = match text.strip_prefix('\u{feff}') {
-        Some(rest) if !allow_controls && S::TAG == EvalTag::Yq => rest.to_owned(),
-        _ => text,
+    let (text, marked) = match text.strip_prefix('\u{feff}') {
+        Some(rest) if !allow_controls && S::TAG == EvalTag::Yq => (rest.to_owned(), true),
+        _ => (text, false),
     };
     // Only the empty string is yq's `EOF`: whitespace or a bare comment is a document with no
     // content, which decodes to null.
     if text.is_empty() {
         return suppress_or_raise(EvalError::new("EOF"), optional);
     }
-    let header_preprocess = YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed);
+    // The mark also keeps yq's header step off the text, as a BOM-prefixed file has none (#5357):
+    // `"\u{feff}--- a\nb" | from_yaml` is `"a b"`, `"\u{feff}--- a\nb: 1"` an error and
+    // `"\u{feff}---\n---\nx"` a null document, where the text without the mark is read with its
+    // first `--- a` line glued (`"ab"`, `{"ab": 1}`) and its run of markers as one document (`"x"`).
+    let header_preprocess =
+        !marked && YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed);
     let build = |input: &[u8]| {
-        if allow_controls {
+        if marked {
+            crate::yaml::YamlIndex::build_yq_after_bom(input)
+        } else if allow_controls {
             crate::yaml::YamlIndex::build_yq_allow_controls(input, false)
         } else if !header_preprocess {
             crate::yaml::YamlIndex::build_yq_controls_no_head(input)
