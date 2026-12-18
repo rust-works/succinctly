@@ -276,10 +276,13 @@ class Stale(unittest.TestCase):
             self.assertIn("1454 listed, 1405 found, 49 no longer resolve (3.4%", out)
 
     def test_the_repository_list_has_the_floor_the_comment_names(self):
-        # generate.py's STALE_PERCENT comment: 37 names of the macOS pass and 2 of the C library
+        # generate.py's STALE_PERCENT comment: the macOS pass's names and the C library's. How many
+        # the pass adds changes with each regeneration (37 in November 2026, 33 in #8691).
         names = link.read_list(link.LIST)
-        self.assertGreaterEqual(len(generate.floor_names(names, "x86_64", "Linux")), 39)
-        self.assertLess(len(generate.floor_names(names, "x86_64", "Linux")) / len(names), 0.05)
+        floor = generate.floor_names(names, "x86_64", "Linux")
+        self.assertLessEqual(generate.LIBC_NAMES, set(floor))
+        self.assertGreater(len(floor), len(generate.LIBC_NAMES), "the macOS pass's names are missing")
+        self.assertLess(len(floor) / len(names), 0.05)
 
     def test_a_plain_link_or_no_log_fails_instead_of_passing_unchecked(self):
         with tempfile.TemporaryDirectory() as d:
