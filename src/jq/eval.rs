@@ -30387,7 +30387,7 @@ fn owned_assign_step<S: EvalSemantics>(
                 let (OwnedAssignRhs::Combine(_, right) | OwnedAssignRhs::DefaultCombine(_, right)) =
                     rhs
                 else {
-                    return None;
+                    return None; // patchcov: coverage tolerate-line reason="unreachable: `grows` is true only for a `Combine` or `DefaultCombine` right side (owned_grows_in_place, yq_fold_appends) (#7108)"
                 };
                 return Some(owned_grow::<S>(owned_slot_mut(&key, state)?, right));
             }
