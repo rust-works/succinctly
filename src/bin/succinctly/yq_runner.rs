@@ -25285,14 +25285,24 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // place in an entries result is the first entry's (#7089).
     // #7240: so does a `sort`, `reverse` or `unique` of the document's own sequence, which yq reorders
     // in place (the streaming route's `stream_reordered_sequence_head`).
+    // #7099: so do `map`, `map_values` and `omit` over a scalar or null document, whose result is a
+    // scalar or the `[]` a null becomes.
+    let scalar_document_leading = reshape_presentation::carries_scalar_document_leading(expr)
+        && !cursor.index().synthesized_empty()
+        && !matches!(
+            cursor.value(),
+            YamlValue::Mapping(_) | YamlValue::Sequence(_)
+        );
     if need_comments
         && !cursor.index().after_bom()
         && (reshape_presentation::carries_document_leading(expr)
-            || matches!(split_reorder_read(expr), Some((None, _))))
+            || matches!(split_reorder_read(expr), Some((None, _)))
+            || scalar_document_leading)
     {
         if let Ok(results) = &mut docs {
             if results.len() == 1
-                && matches!(results[0].0, OwnedValue::Array(_) | OwnedValue::Object(_))
+                && (scalar_document_leading
+                    || matches!(results[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
             {
                 let root = document_tree.take().or_else(|| {
                     to_owned_with_comments_pruned::<_, YqSemantics>(&cursor.value(), Some(&cursor))
@@ -30739,6 +30749,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // comma, each as a query of its own (a node keeps what its cursor carries), else the query.
     let stream_branches: Vec<&Expr> = comma_branches.unwrap_or_else(|| vec![&program.expr]);
     let reorders_root_sequence = reorders_a_sequence(&program.expr);
+    // #7099: `map`, `map_values` and `omit` over a scalar or null document stream the node itself,
+    // which has no header of its own to keep.
+    let scalar_document_head = reshape_presentation::carries_scalar_document_leading(&program.expr);
     // #6986: the navigation in front of a `NAV | map(f)`, whose result prints in flow when the node
     // it maps is a flow-style one.
     let map_read_nav = split_map_read(&program.expr).map(|(nav, _)| nav);
@@ -31238,6 +31251,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                 if reordered_head {
                                     $cursor
                                         .stream_reordered_sequence_head(out)
+                                        .map_err(StreamFailure::from)?;
+                                }
+                                if scalar_document_head {
+                                    $cursor
+                                        .stream_scalar_document_head(out)
                                         .map_err(StreamFailure::from)?;
                                 }
                                 result

@@ -824,7 +824,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
 
     /// Whether [`Self::mark_synthesized_empty`] was called.
     #[inline]
-    pub(crate) fn synthesized_empty(&self) -> bool {
+    pub fn synthesized_empty(&self) -> bool {
         self.synthesized_empty
     }
 

@@ -2290,6 +2290,38 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         Ok(())
     }
 
+    /// The head of a scalar or null document whose result is the document's own node, as `map(.)`
+    /// answers it (#7099): the verbatim header the first document carries and the comment block
+    /// above the scalar, which yq keeps on top of the result. A later document has none (yq drops
+    /// its head comment), and nothing for any other cursor (a navigated node, a mapping, a
+    /// sequence), whose result is the replay's, or for a document after a byte-order mark, whose
+    /// comments are the first node's (#6762).
+    pub fn stream_scalar_document_head<Out: core::fmt::Write>(
+        &self,
+        out: &mut Out,
+    ) -> StreamResult {
+        let self_ = self.resolve_bare_seq_item();
+        // The line break the reader stands in for an input with no document (`-n`, empty input,
+        // empty front matter) is no header: yq prints the result alone.
+        if !self_.is_document_content()
+            || self_.bp_pos != FIRST_DOCUMENT_BP
+            || self_.index.after_bom()
+            || self_.index.synthesized_empty()
+        {
+            return Ok(());
+        }
+        let resolved = self_.resolve_alias_target_cursor().unwrap_or(self_);
+        if matches!(
+            resolved.value(),
+            YamlValue::Sequence(_) | YamlValue::Mapping(_)
+        ) {
+            return Ok(());
+        }
+        // The header and the head comments, each in the region a colorizer keeps apart (#5416).
+        self_.write_document_head(out, false)?;
+        Ok(())
+    }
+
     /// Stream YAML, unwrapping single documents (matches yq behavior).
     ///
     /// If the root is a single-document array `[doc]`, outputs just `doc` as YAML.

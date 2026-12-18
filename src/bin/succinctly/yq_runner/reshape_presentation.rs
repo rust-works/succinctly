@@ -2438,6 +2438,31 @@ pub(super) fn carries_document_leading(expr: &Expr) -> bool {
     )
 }
 
+/// Whether `expr` is `map(f)` (whatever its body), `map_values(f)` or `omit(keys)` applied to the whole document, which
+/// over a scalar or null document yq answers with the document's own leading content too (#7099):
+/// the comments above it, an explicit `---` and its head comment come with the result, a scalar
+/// itself (`# c` / `---` / `5` stays `5` under all three) or the `[]` a null becomes. A mapping or a
+/// sequence is already handled by the replay.
+pub(super) fn carries_scalar_document_leading(expr: &Expr) -> bool {
+    fn stages<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::Paren(inner) => stages(inner, out),
+            Expr::Pipe(parts) => parts.iter().for_each(|part| stages(part, out)),
+            Expr::Identity => {}
+            other => out.push(other),
+        }
+    }
+    let mut parts = Vec::new();
+    stages(expr, &mut parts);
+    match parts.as_slice() {
+        [Expr::Builtin(Builtin::Map(_) | Builtin::MapValues(_) | Builtin::Omit(_))] => true,
+        // A `map` whose body only reads (`map(.)`, `map(.a)`, `map(select(.))`) is parsed as the
+        // members' list followed by `map(.)` ([`succinctly::jq::is_yq_map_over_the_list`]).
+        [head, last] => succinctly::jq::is_yq_map_over_the_list(head, last),
+        _ => false,
+    }
+}
+
 /// Puts the head comment of the document `root` and the marker and comments before it on `rebuilt`,
 /// the root of an entries operator's result (#7081).
 pub(super) fn carry_document_leading(rebuilt: &mut CommentTree, root: &CommentTree) {
