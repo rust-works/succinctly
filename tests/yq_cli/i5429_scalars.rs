@@ -227,6 +227,80 @@ fn test_a_null_left_operand_follows_yqs_operator_5429() -> Result<()> {
     )
 }
 
+const TAGGED: &str = "i: !!int 5 # i\nf: !!float 1.5 # f\ns: !!str hi # s\nn: !!null null # n\n\
+c: !custom 7 # c\nfi: !!float 5 # fi\nbn: !!binary aGk= # bn\nm: !!merge x # m\nk: 5 # k\nq: \"q\" # q\n";
+
+/// A node keeps its explicit tag through arithmetic where yq's copy does: a custom tag, and a
+/// core tag the result's own type keeps (`!!float 5 + 0` is still `!!float`). Read straight from
+/// the document, `!!binary` and `!!merge` strings take yq's `!!str`.
+#[test]
+fn test_a_tag_the_result_keeps_stays_on_the_node_5429() -> Result<()> {
+    check(
+        TAGGED,
+        &[
+            (".i as $v | [$v + 0]", "- !!int 5 # i\n"),
+            (".f as $v | [$v * 1]", "- !!float 1.5 # f\n"),
+            (".s as $v | [$v + \"\"]", "- !!str hi # s\n"),
+            (".n as $v | [$v * null]", "- !!null null # n\n"),
+            (".c as $v | [$v + 0]", "- !custom 7 # c\n"),
+            (".fi as $v | [$v + 0]", "- !!float 5 # fi\n"),
+            ("[.bn + \"\"]", "- !!str aGk= # bn\n"),
+            ("[.m + \"\"]", "- !!str x # m\n"),
+            (".bn as $v | [$v + \"\" | tag]", "- '!!str'\n"),
+        ],
+    )
+}
+
+/// `line` and `style` of a result that is its left operand's node answer that node's, as yq's
+/// copy does, under `-o=json` too and over a file whose lines hold no presentation.
+#[test]
+fn test_line_and_style_of_a_kept_node_are_its_own_5429() -> Result<()> {
+    for (filter, input, args, want) in [
+        (".k as $v | [$v + 0 | line]", TAGGED, &[][..], "- 9\n"),
+        (
+            ".k as $v | [$v + 0 | line]",
+            TAGGED,
+            &["-o", "json", "-I0"][..],
+            "[9]\n",
+        ),
+        (".k as $v | [$v + 0 | style]", TAGGED, &[][..], "- \"\"\n"),
+        (
+            ".q as $v | [$v + \"\" | style]",
+            TAGGED,
+            &[][..],
+            "- double\n",
+        ),
+        (
+            ".q as $v | [$v + \"\" | style]",
+            TAGGED,
+            &["-o", "json", "-I0"][..],
+            "[\"double\"]\n",
+        ),
+        (
+            ".k as $v | [$v + 0 | line]",
+            "k: 5\nq: \"q\"\n",
+            &[][..],
+            "- 1\n",
+        ),
+        (
+            ".q as $v | [$v + \"\" | style]",
+            "k: 5\nq: \"q\"\n",
+            &[][..],
+            "- double\n",
+        ),
+        (
+            ".q as $v | [$v + \"\" | line]",
+            "k: 5\nq: \"q\"\n",
+            &[][..],
+            "- 2\n",
+        ),
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, input, args)?;
+        assert_eq!((stdout.as_str(), code), (want, 0), "`{filter}` {args:?}");
+    }
+    Ok(())
+}
+
 /// Rows a bound operand leaves plain, recorded in `docs/compliance/yq/limitations.md`. yq's
 /// `null + x` and `null - x` copy the right node's presentation to the left operand's position,
 /// which no one cursor holds (yq: `- 5 # n`, `- null # w`, `- hi # s`, `- ~ # k`); and a `!!binary`
