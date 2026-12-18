@@ -11728,7 +11728,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     ///
     /// A block scalar header is the content of the entry above it when that entry is a sequence
     /// item (`- &x` / `|`) or a key still waiting for its value, as yq reads it; after a completed
-    /// mapping entry (`a: |` / `  x` / `|`) it is stray like any other node.
+    /// entry (`a: |` / `  x` / `|`, `- *m` / `|`, `- "t"` / `|`) it is stray like any other node
+    /// (#9108).
     fn node_has_no_owner_at_container_indent(&self, indent: usize) -> bool {
         if self.type_stack.len() <= 1 {
             return false;
@@ -11748,7 +11749,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             return false;
         }
         let header = matches!(self.peek(), Some(b'|' | b'>'));
-        !(header && (kind == NodeType::Sequence || self.previous_content_line_defers_its_value()))
+        !(header && self.previous_content_line_defers_its_value())
     }
 
     /// Refuse the node at the cursor when it has no owner at `indent`
