@@ -42084,13 +42084,15 @@ fn fanout_result<V: DocumentValue, S: EvalSemantics>(
     v: OwnedValue,
     right_empty: bool,
 ) -> GenericItem<V> {
-    if S::TAG != EvalTag::Yq
+    // jq mode keeps no node (`()`), so this is `None` there.
+    let node = super::eval::KeptNode::node(left_node);
+    if node.is_none()
         || !rules.keeps_left_node
         || (!right_empty && !rules.null_left_keeps_node && outer_val.is_null())
     {
         return GenericItem::Owned(v);
     }
-    result_keeping_node(super::eval::KeptNode::node(left_node), outer_val, v)
+    result_keeping_node(node, outer_val, v)
 }
 
 /// Pushes [`fanout_result`] for an empty right operand into `sink`, so the outer closure holds
@@ -42170,8 +42172,8 @@ fn tag_survives_arithmetic(tag: Option<&str>, value: &OwnedValue) -> bool {
         OwnedValue::Float(_) | OwnedValue::NumberLiteral(crate::jq::NumberRepr::Float(_), _) => {
             "!!float"
         }
-        OwnedValue::String(_) => "!!str",
-        _ => return false,
+        // A string: `same_scalar` lets no collection through to here.
+        _ => "!!str",
     };
     tag == own
 }

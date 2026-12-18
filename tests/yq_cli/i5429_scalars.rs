@@ -248,6 +248,11 @@ fn test_a_tag_the_result_keeps_stays_on_the_node_5429() -> Result<()> {
             ("[.m + \"\"]", "- !!str x # m\n"),
             (".bn as $v | [$v + \"\" | tag]", "- '!!str'\n"),
         ],
+    )?;
+    // yq refuses arithmetic on a boolean, but an empty right operand hands the left one on.
+    check(
+        "b: !!bool true # b\n",
+        &[(".b as $v | [$v + .zz]", "- !!bool true # b\n")],
     )
 }
 
