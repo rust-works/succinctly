@@ -269,3 +269,44 @@ fn test_to_entries_of_a_repeated_key_with_a_plain_shadow_5429() -> Result<()> {
         )],
     )
 }
+
+const SEQ3: &str = "a:\n  - 1 # one\n  - \"two\" # two\n  - !!str three\n";
+
+/// A slice of a built sequence shares its table from a later start (decision 4), so every reader
+/// of the table goes through `NodeSource::elem_refs`: `to_entries` of a bound one read the table
+/// as if it began at the slice and found none, printing `value: two` (review of #9034).
+#[test]
+fn test_a_slice_of_a_built_sequence_keeps_its_handles_5429() -> Result<()> {
+    check(
+        SEQ3,
+        &[
+            (
+                "[.a[]] as $b | $b[1:] | to_entries",
+                "- key: 0\n  value: \"two\" # two\n- key: 1\n  value: !!str three\n",
+            ),
+            (
+                "[.a[]] | .[1:] | to_entries",
+                "- key: 0\n  value: \"two\" # two\n- key: 1\n  value: !!str three\n",
+            ),
+            (
+                "[.a[]] | .[1:] | select(true)",
+                "- \"two\" # two\n- !!str three\n",
+            ),
+            (
+                "{\"k\": .a[0], \"j\": .a[1], \"m\": .a[2]} | to_entries | .[1:] | from_entries",
+                "j: \"two\" # two\nm: !!str three\n",
+            ),
+        ],
+    )
+}
+
+/// Recorded in `docs/compliance/yq/limitations.md`: a slice of a built sequence that a
+/// construction holds, read back by a later stage, prints plain (yq: `- "two" # two`,
+/// `- !!str three`).
+#[test]
+fn test_a_held_slice_of_a_built_sequence_through_a_stage_prints_plain_5429() -> Result<()> {
+    check(
+        SEQ3,
+        &[("[.a[]] as $b | [$b[1:]] | .[0]", "- two\n- three\n")],
+    )
+}
