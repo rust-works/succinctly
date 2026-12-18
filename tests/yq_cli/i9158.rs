@@ -51,3 +51,20 @@ fn test_from_yaml_keeps_a_mark_that_continues_a_plain_scalar_9158() -> Result<()
         ("\u{feff}---\\n\u{feff}a", "\"\u{feff}a\""),
     ])
 }
+
+#[test]
+fn test_from_yaml_keeps_the_mark_after_a_marker_line_without_the_header_step_9158() -> Result<()> {
+    // The header step is what drops that mark, so under `--header-preprocess=false` it is text.
+    let flags = ["-o=json", "-I=0", "--header-preprocess=false"];
+    for (text, want) in [
+        ("---\\n\u{feff}a: 1", "{\"\u{feff}a\":1}"),
+        ("---\\n\u{feff}b", "\"\u{feff}b\""),
+        // A second leading mark is the scanner's, whatever the header step does.
+        ("\u{feff}\u{feff}a: 1", r#"{"a":1}"#),
+    ] {
+        let filter = format!("\"{text}\" | from_yaml");
+        let (stdout, code) = run_yq_stdin(&filter, "x\n", &flags)?;
+        assert_eq!((stdout, code), (format!("{want}\n"), 0), "{filter}");
+    }
+    Ok(())
+}
