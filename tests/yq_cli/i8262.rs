@@ -470,10 +470,9 @@ fn rebuilt_mappings_keep_key_tag_and_text_8262() -> Result<()> {
             ".l[1:] as $k | .m |= pick($k)",
             "{\"m\":{\"0x0\":\"a\",\"1\":\"d\"},\"l\":[\"x\",0,\"1\"]}\n",
         ),
-        ("{0: \"a\", \"1\": \"b\"} | omit([0])", "{\"1\":\"b\"}\n"),
         (
-            "{0: \"a\", \"1\": \"b\"} | omit([\"0\"])",
-            "{\"0\":\"a\",\"1\":\"b\"}\n",
+            ".x = 1 | {0: \"a\", \"1\": \"b\"} | omit([0])",
+            "{\"1\":\"b\"}\n",
         ),
         (
             ".m[2] = \"e\" | .m | omit([2])",
@@ -596,10 +595,6 @@ fn rebuilt_mappings_keep_key_tag_and_text_8262() -> Result<()> {
         ),
         (".m | pick([0x0])", "{\"0x0\":\"a\"}\n{\"0x0\":\"d\"}\n"),
         (
-            ".m |= omit([0x0])",
-            "{\"m\":{\"0x0\":\"b\",\"k\":\"c\"}}\n{\"m\":{\"0x0\":\"e\",\"k\":\"f\"}}\n",
-        ),
-        (
             ".m | omit([(keys | .[0])])",
             "{\"0x0\":\"b\",\"k\":\"c\"}\n{\"0x0\":\"e\",\"k\":\"f\"}\n",
         ),
@@ -611,6 +606,35 @@ fn rebuilt_mappings_keep_key_tag_and_text_8262() -> Result<()> {
         let got = run_yq_stdin(filter, ea_docs, EA_JSON)?;
         assert_eq!(got, (expected.to_string(), 0), "ea {filter}");
     }
+    Ok(())
+}
+
+/// Two shapes still match a key by its text alone, as before this issue: a literal mapping at the
+/// head of the pipe, and `|=` under `ea` over two or more documents. yq v4.53.3 answers
+/// `{"1":"b"}`, the whole mapping, and `0x0: a` removed from each document for these. Pinned so
+/// that closing either gap is seen (#9146).
+#[test]
+fn a_head_literal_and_an_ea_update_still_match_by_text_8262() -> Result<()> {
+    for (filter, expected) in [
+        (
+            "{0: \"a\", \"1\": \"b\"} | omit([0])",
+            "{\"0\":\"a\",\"1\":\"b\"}\n",
+        ),
+        (
+            "{0: \"a\", \"1\": \"b\"} | omit([\"0\"])",
+            "{\"1\":\"b\"}\n",
+        ),
+    ] {
+        let got = run_yq_stdin(filter, "x: 1\n", JSON)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter}");
+    }
+    let docs = "m: {0x0: a, \"0x0\": b, k: c}\n---\nm: {0x0: d, \"0x0\": e, k: f}\n";
+    let got = run_yq_stdin(".m |= omit([0x0])", docs, EA_JSON)?;
+    let whole = concat!(
+        "{\"m\":{\"0x0\":\"a\",\"0x0\":\"b\",\"k\":\"c\"}}\n",
+        "{\"m\":{\"0x0\":\"d\",\"0x0\":\"e\",\"k\":\"f\"}}\n",
+    );
+    assert_eq!(got, (whole.to_string(), 0));
     Ok(())
 }
 

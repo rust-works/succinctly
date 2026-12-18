@@ -21617,6 +21617,11 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
 ) -> GenericResult<V> {
     #[cfg(feature = "std")]
     let mut alias_pipe_guard = crate::jq::eval::alias_identity::PipeGuard::new();
+    // #8262: a stage here may leave the value's root (`.x = 1 | .m`), and the recorded mapping
+    // keys have to move with it. The table as it was is back when the fold returns.
+    let keys_tracked =
+        S::TAG == EvalTag::Yq && crate::jq::eval::int_mapping_keys::has_any_entries();
+    let _int_keys = keys_tracked.then(crate::jq::eval::int_mapping_keys::hold);
     for (j, expr) in stages.iter().enumerate() {
         // #7337: see `fold_pipe_stages_sink`. The stages, which hold a `?//` bind, run as one pipe
         // over each value in hand, so a later stage's error retries the bind's next alternative.
@@ -21947,7 +21952,12 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
                 // Continue piping from owned value via JSON round-trip.
                 // #2642: `o` is a prior stage's computed value, never
                 // document-backed.
-                eval_on_owned::<S, _>(expr, o, optional, Reentry::REBUILT)
+                let pre = keys_tracked.then(|| o.clone());
+                let out = eval_on_owned::<S, _>(expr, o, optional, Reentry::REBUILT);
+                if let Some(pre) = pre {
+                    crate::jq::eval::int_mapping_keys::advance_past_stage(expr, &pre);
+                }
+                out
             }
             GenericResult::ManyOwned(os) => {
                 // Continue piping from owned values via JSON round-trip
