@@ -516,6 +516,11 @@ impl YamlIndex<Vec<u64>> {
     /// malformed input. See `Parser::json_strict` for the exact scope of
     /// each.
     ///
+    /// YAML text *around* the value is still accepted: `[1] # c`,
+    /// `---\n[1]`, a `...` line or a `%` directive builds an index here,
+    /// where yq fails. A caller reading a whole input has to refuse those
+    /// itself, as `succinctly yq` does (#9134).
+    ///
     /// # Errors
     ///
     /// As [`build`](Self::build), plus the JSON delimiter and scalar-grammar

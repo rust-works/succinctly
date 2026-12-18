@@ -787,6 +787,18 @@ struct Parser<'a, const HAS_CR: bool> {
     /// for these bytes -- `{"a": &x 5}`/`{&x "a":1}` were silently accepted,
     /// a pre-existing gap #2777 closed as a side effect of requiring a
     /// specific key/value shape, not a deliberate new check.)
+    ///
+    /// A flow **sequence**'s items have their own gates (#9134):
+    /// `parse_flow_node_properties` refuses `&`/`!` and
+    /// `parse_flow_value_node` refuses `*`. Inside either kind of container
+    /// a `#` is not a comment (#9169), so it is an unexpected character, and
+    /// `parse_flow_scalar` refuses a U+0085, U+2028 or U+2029 after an
+    /// unquoted scalar, because JSON's whitespace is ASCII.
+    ///
+    /// **Not refused here: text around the value.** A `# c` line or suffix,
+    /// `---`, `...` and a `%` directive outside every container still parse
+    /// as YAML. A caller that must refuse them checks what the index holds,
+    /// as `is_one_json_container` in `yq_runner.rs` does (#9134).
     json_strict: bool,
     /// Reads the stream as yq does, for the input `succinctly yq` reads (see
     /// [`YamlIndex::build_yq`](crate::yaml::YamlIndex::build_yq)); the library loader keeps the
@@ -4002,6 +4014,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// with no leniency to reproduce.
     fn err_json_strict_single_quote(&self) -> YamlError {
         self.err_unexpected_char(self.pos, "single-quoted scalar in JSON input")
+    }
+
+    /// Under `json_strict` (#9134), an array item may not start with `&`, `!` or `*`: an anchor, a
+    /// tag and an alias have no JSON spelling.
+    #[cold]
+    fn err_json_strict_node_syntax(&self) -> YamlError {
+        self.err_unexpected_char(self.pos, "anchor, tag or alias in JSON input")
     }
 
     /// Under `json_strict` (#2778), validate a plain scalar *value*'s
@@ -8079,12 +8098,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
     /// Skip whitespace in flow context (spaces, tabs, newlines, and comments).
     /// Unlike block context, newlines are allowed within flow constructs.
-    /// Comments (`# ...`) are also skipped in flow context.
+    /// Comments (`# ...`) are also skipped in flow context, but not under `json_strict`: JSON has
+    /// none, so the `#` is left for the caller to refuse (#9169).
     fn skip_flow_whitespace(&mut self) {
         while let Some(b) = self.peek() {
             match b {
                 b' ' | b'\t' | b'\n' | b'\r' => self.advance(),
-                b'#' => {
+                b'#' if !self.json_strict => {
                     // Skip comment to end of line
                     self.skip_to_eol();
                 }
@@ -8127,7 +8147,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     same_line = false;
                     self.pos += len;
                 }
-                b'#' => {
+                b'#' if !self.json_strict => {
                     let start = self.pos;
                     match (owner, on_comma_line) {
                         (FlowOwner::Node(bp), CommaLine::Own) if same_line => {
@@ -8496,6 +8516,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
         // A standalone alias
         if self.peek() == Some(b'*') {
+            if self.json_strict {
+                return Err(self.err_json_strict_node_syntax());
+            }
             return self.parse_alias();
         }
         match self.peek() {
@@ -9596,6 +9619,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 let start = self.pos;
                 let end = self.parse_flow_unquoted_value()?;
                 self.check_json_strict_scalar(start, end)?;
+                // The trim also drops a NEL, LS or PS, which JSON does not read as a blank (#9134).
+                if self.json_strict {
+                    let not_blank =
+                        |&at: &usize| !matches!(self.input[at], b' ' | b'\t' | b'\n' | b'\r');
+                    if let Some(at) = (end..self.pos).find(not_blank) {
+                        return Err(self.err_unexpected_char(at, "not JSON whitespace"));
+                    }
+                }
                 end
             }
         };
@@ -11082,6 +11113,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let mut had_property = false;
         loop {
             match self.peek() {
+                Some(b'&' | b'!') if self.json_strict => {
+                    return Err(self.err_json_strict_node_syntax());
+                }
                 Some(b'&') => {
                     self.parse_anchor()?;
                     self.skip_flow_whitespace();
