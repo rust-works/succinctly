@@ -46155,10 +46155,7 @@ fn token_after_property_scans(token: &[u8]) -> bool {
         return true;
     }
     let blank = |b: &u8| matches!(b, b' ' | b'\t');
-    let after = token
-        .iter()
-        .position(blank)
-        .map_or(&token[token.len()..], |end| &token[end..]);
+    let after = &token[token.iter().position(blank).unwrap_or(token.len())..];
     let next = &after[after.iter().take_while(|&b| blank(b)).count()..];
     match next.first() {
         Some(b'-' | b'?') => next.get(1).is_some_and(|b| !blank(b)),
