@@ -38234,6 +38234,7 @@ fn yq_tracked_match_node_expr(value: OwnedValue, node: crate::jq::YqMatchNode<'s
         src: None,
         at_doc_root: None,
         yq_bind_slot: None,
+        yq_var: false,
     }))
 }
 
@@ -38612,6 +38613,7 @@ fn resolved_key_expr(value: OwnedValue) -> Expr {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         })),
     }
 }
@@ -80594,6 +80596,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         });
 
         let result = eval_single::<JqSemantics, _>(

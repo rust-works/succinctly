@@ -181,6 +181,11 @@ pub struct Tracked {
     /// In yq mode, the bound node's concrete slot for `del($v)` (#8454). `None` when parentless
     /// or in jq mode.
     pub(crate) yq_bind_slot: Option<YqBindSlot>,
+    /// In yq mode, whether this value is a `$var` an `as` or a fold bound (#9161), as against a
+    /// frozen read that substitution splices in the same shape (a `file_index`, `filename` or
+    /// `path` in a write's right side, #7154, [`Tracked::snapshot`]). A variable is a value
+    /// whatever the context holds, where such a read answers nothing over an empty one.
+    pub(crate) yq_var: bool,
 }
 
 impl Tracked {
@@ -370,6 +375,7 @@ impl Tracked {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         })
     }
 }
