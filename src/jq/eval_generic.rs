@@ -41942,9 +41942,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
             match combine(&outer_val, inner_val, rules.left_major) {
                 Ok(v) => {
                     let _left = left_snap.enter_with(result_detached, result_at_root);
-                    sink.push(fanout_result::<V, S>(
-                        &rules, left_node, &outer_val, v, false,
-                    ))
+                    push_fanout_result::<V, S>(&mut *sink, &rules, left_node, &outer_val, v, false)
                 }
                 // Reached by `Expr::Arithmetic` (`arith_combine` fails on
                 // `"a" + 1`, `1 / 0`, and friends) and, in yq mode, by
@@ -41999,8 +41997,10 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
             if let Some(op) = rules.empty {
                 if let Some(v) = yq_empty_operand_output(op, Some(&outer_val)) {
                     let _left = left_snap.enter_with(result_detached, result_at_root);
-                    let item = fanout_result::<V, S>(&rules, left_node, &outer_val, v, true);
-                    if matches!(sink.push(item), Demand::Stop) {
+                    let pushed = push_fanout_result::<V, S>(
+                        &mut *sink, &rules, left_node, &outer_val, v, true,
+                    );
+                    if matches!(pushed, Demand::Stop) {
                         return abort.stop_with_downstream(Flow::Stopped { pending: None });
                     }
                 }
@@ -42086,6 +42086,27 @@ fn fanout_result<V: DocumentValue, S: EvalSemantics>(
         return GenericItem::Owned(v);
     }
     result_keeping_node(super::eval::KeptNode::node(left_node), outer_val, v)
+}
+
+/// Pushes [`fanout_result`] into `sink`: the fanout's closures call this rather than build the
+/// item themselves, so that they hold no item of their own for it (ADR-0025, see
+/// [`fanout_result`]).
+#[inline(never)]
+fn push_fanout_result<V: DocumentValue, S: EvalSemantics>(
+    sink: &mut dyn Sink<V>,
+    rules: &BinaryFanoutRules,
+    left_node: S::KeptNode<V::Cursor>,
+    outer_val: &OwnedValue,
+    v: OwnedValue,
+    right_empty: bool,
+) -> Demand {
+    sink.push(fanout_result::<V, S>(
+        rules,
+        left_node,
+        outer_val,
+        v,
+        right_empty,
+    ))
 }
 
 /// The left operand's scalar node for [`fanout_result`], as [`EvalSemantics::KeptNode`] keeps
