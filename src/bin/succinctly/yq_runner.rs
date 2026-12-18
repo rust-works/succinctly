@@ -10386,7 +10386,7 @@ fn compute_validated_folded_keys<'v, 'c>(
     // Redeclaration soundness check (ADR-0018 Rule 4(a)): if any emitted local key placed BEFORE
     // a `<<` slot declares an `&anchor` (on its key or value subtree) with the same name as a
     // merge source anchor, emitting `<<: *c` would resolve `*c` to that local declaration on
-    // read-back. Check source slot order (used by `!sort_keys` and flow mappings), and when
+    // read-back. Check source slot order (used by `!sort_keys`), and when
     // `sort_keys` is set also check sorted order (`k < "<<"` emitted before `!!merge <<:`).
     {
         let mut redeclared_before_merge: std::collections::BTreeSet<&'c str> =
@@ -11174,13 +11174,9 @@ fn scan_anchor_soundness<'v, 'c>(
     }
     match value {
         OwnedValue::Object(fields) => {
-            // Mirror the block-mapping arm's own ordering, so "emitted
-            // before" here means the same thing it will at write time. The
-            // flow arm doesn't sort, but a flow container's keys can only
-            // have come from source order, where a declaration always
-            // precedes its aliases (a forward reference is rejected at
-            // index build) — so walking sorted there can only drop a mark
-            // that would have been fine, never keep one that wouldn't.
+            // Mirror the mapping arms' own ordering (block and flow both
+            // sort under `-S`, #9145), so "emitted before" here means the
+            // same thing it will at write time.
             let mut keys: Vec<&str> = fields.keys().collect();
             if sort_keys {
                 keys.sort_unstable();
@@ -27099,14 +27095,14 @@ fn emit_yaml_value_at_depth(
                     flow_item(format!("{key}:{anchor} {val}"), v, field_comments)
                 };
                 let mut entries: Vec<_> = match validated_merge {
-                    Some(record) => collect_folded_emit_items(obj, record, false)
+                    Some(record) => collect_folded_emit_items(obj, record, config.sort_keys)
                         .into_iter()
                         .map(|item| match item {
                             MappedEmitItem::Merge(entry) => render_flow_merge_entry(entry),
                             MappedEmitItem::Local(k, v) => render_flow_field(k, v, true, 0),
                         })
                         .collect(),
-                    None => ObjectEntries::of(obj, comments, false)
+                    None => ObjectEntries::of(obj, comments, config.sort_keys)
                         .map(|(k, v, live, ordinal)| render_flow_field(k, v, live, ordinal))
                         .collect(),
                 };
@@ -30405,8 +30401,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // #3475: an array of the document's own nodes (`[.users[] | select(.age > 30)]`) streams from
     // their cursors too, to stdout: the DOM route copied the whole sequence into an owned value
     // and a comment tree first. `--inplace` and `--slurp` keep their own gates. `--sort-keys`
-    // sorts a flow mapping in the streamers and not on the DOM route, so it keeps the DOM route
-    // for every document rather than only those without a comment.
+    // keeps the DOM route for every document: the two routes have not been compared under it
+    // since the DOM route began sorting flow mappings (#9145).
     let streams_array_of_nodes = !args.sort_keys && is_array_of_nodes(&program.expr);
     // #8444: a slice alone (`.a[1:]`) streams as the sequence of the element nodes it covers, to
     // stdout, under the same conditions: the DOM route copied the slice and replayed its
