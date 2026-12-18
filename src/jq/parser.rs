@@ -2159,6 +2159,26 @@ fn empty_parens_len(text: &str) -> Option<usize> {
     Some(text.len() - after.len())
 }
 
+/// yq reads `style()`, `tag()` and the rest of its metadata getters, written with empty
+/// parentheses, as an ordinary term, not as the getter `style = "flow"` is refused for
+/// (`'|' expects 2 args but there is 1`): `.a | style()="flow"` and `.a | style() |= "flow"`
+/// select no node and answer their context, as an assignment to a literal does (#9093, v4.53.3).
+/// The getter goes through an identity stage, which the evaluator's refusal does not see.
+fn yq_metadata_with_parens(expr: Expr) -> Expr {
+    match expr {
+        Expr::Builtin(
+            Builtin::LineComment
+            | Builtin::HeadComment
+            | Builtin::FootComment
+            | Builtin::Style
+            | Builtin::Anchor
+            | Builtin::Alias
+            | Builtin::Tag,
+        ) => Expr::Pipe(vec![Expr::Identity, expr].into()),
+        other => other,
+    }
+}
+
 /// `with(PATH; UPDATE)` once its arguments are read: a metadata assignment in the update is a stage
 /// of the filter, with `PATH` ahead of it (#7069), and any other update is `PATH |= effect`
 /// ([`with_update_effect`]). Out of line, like [`Parser::finish_update`], to keep the frame of
@@ -15101,15 +15121,17 @@ impl<'a> Parser<'a> {
 
     /// What yq allows straight after a zero-argument operator written bare (#9078): empty
     /// parentheses, which this consumes, and after most of them no traversal at all.
-    fn read_after_yq_bare_operator(&mut self) -> Result<(), ParseError> {
+    ///
+    /// Returns whether empty parentheses were read after the operator.
+    fn read_after_yq_bare_operator(&mut self) -> Result<bool, ParseError> {
         // A field name may end in any word (`.my-key`, `.a?length`, `.a+keys`).
         if self.mode != ParserMode::Yq || self.pos == self.yq_field_name_end {
-            return Ok(());
+            return Ok(false);
         }
         let ends_the_term = self.just_read_word(YQ_BARE_ENDS_THE_TERM);
         let Some(name) = ends_the_term.or_else(|| self.just_read_word(YQ_BARE_TAKES_A_TRAVERSAL))
         else {
-            return Ok(());
+            return Ok(false);
         };
         let after_word = self.pos;
         self.skip_ws();
@@ -15130,7 +15152,7 @@ impl<'a> Parser<'a> {
         if !parens {
             self.pos = after_word;
         }
-        Ok(())
+        Ok(parens)
     }
 
     /// #2741: applies `parse_postfix` in jq mode, leaves `expr` untouched in
@@ -15148,7 +15170,7 @@ impl<'a> Parser<'a> {
             self.parse_postfix(expr)
         } else {
             // `@json()`, `@base64().b`: the yq-mode rules for a bare operator apply here too.
-            self.read_after_yq_bare_operator()?;
+            let _ = self.read_after_yq_bare_operator()?;
             Ok(expr)
         }
     }
@@ -15216,7 +15238,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix(&mut self, mut expr: Expr) -> Result<Expr, ParseError> {
-        self.read_after_yq_bare_operator()?;
+        if self.read_after_yq_bare_operator()? {
+            expr = yq_metadata_with_parens(expr);
+        }
         // #8053: whether a bracket read now follows the term with nothing but brackets between, so
         // that it is marked ([`Expr::yq_dotless_bracket_of`]). Only after a term the empty-stage
         // rule can re-emit and that is one stage of a pipe: not a path, a call or a pipe in
