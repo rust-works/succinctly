@@ -73,9 +73,6 @@ fn deeper_line_after_block_alias_is_refused_8952() -> Result<()> {
         "- &x 1\n- k:\n    *x\n    z: 1\n",
         "a: &x 1\n? k\n:\n  *x\n  c: 2\n",
         "a: &x 1\n? k\n:\n  *x\n    c\n",
-        "---\n&x 1\n---\n*x\n  c: 2\n",
-        "a: &x 1\n---\n*x\n  c: 2\n",
-        "a: &x 1\n--- *x\n  c: 2\n",
         // Alias followed by `:` on a later line without `?` (invalid simple key).
         "a: &x foo\n*x\n: 1\n",
         "a: &x foo\nouter:\n  *x\n  : 1\n",
@@ -87,6 +84,20 @@ fn deeper_line_after_block_alias_is_refused_8952() -> Result<()> {
             stderr.contains("YAML parse error"),
             "{doc:?}: expected YAML parse error, got {stderr:?}"
         );
+    }
+    Ok(())
+}
+
+/// In a later document, the earlier one is printed first (#8907). yq prints the alias root too.
+#[test]
+fn a_deeper_line_after_an_alias_in_a_later_document_8952() -> Result<()> {
+    for (doc, want) in [
+        ("---\n&x 1\n---\n*x\n  c: 2\n", "1\n"),
+        ("a: &x 1\n---\n*x\n  c: 2\n", "{\"a\":1}\n"),
+        ("a: &x 1\n--- *x\n  c: 2\n", "{\"a\":1}\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(".", doc, ARGS)?;
+        assert_eq!((stdout.as_str(), code), (want, 1), "{doc:?}: {stderr:?}");
     }
     Ok(())
 }

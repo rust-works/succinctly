@@ -201,7 +201,7 @@ impl SliceBounds {
 /// present, which the `?` on the caller's side has already established.
 fn bound(slot: Option<&OwnedValue>) -> Result<Option<f64>, EvalError> {
     match slot {
-        Some(OwnedValue::Null) => Ok(None),
+        Some(owned_null!()) => Ok(None),
         Some(OwnedValue::Int(i)) => Ok(Some(*i as f64)),
         Some(OwnedValue::Float(f)) => Ok(Some(*f)),
         Some(OwnedValue::NumberLiteral(NumberRepr::Int(i), _)) => Ok(Some(*i as f64)),

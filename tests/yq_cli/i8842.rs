@@ -105,11 +105,18 @@ fn implicit_empty_key_flow_mappings_rejected_uniformly_8842() -> Result<()> {
         "[\n  {: x}\n]\n",
         "-\n  {: x}\n",
         "- {\n  : x}\n",
-        "a: 1\n---\n- {: x}\n",
-        "a: 1\n---\n[{: x}]\n",
-        "a: 1\n---\n&a {: x}\n",
     ] {
         assert_rejected(doc, JSON)?;
+    }
+    // In a later document, the earlier one is printed first (#8907).
+    for later in ["- {: x}\n", "[{: x}]\n", "&a {: x}\n"] {
+        let doc = format!("a: 1\n---\n{later}");
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(".", &doc, JSON)?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            ("{\"a\":1}\n", 1),
+            "{doc:?}: {stderr}"
+        );
     }
 
     // Leading blank/comment lines: rejected both with default `--header-preprocess`

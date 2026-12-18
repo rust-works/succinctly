@@ -395,9 +395,9 @@ fn body_yields_only_nodes(body: &Expr) -> bool {
 /// presentation loss this issue already records and not a changed value.
 ///
 /// It claims "no worse than the owned-value route", not "byte for byte": `ea`
-/// has quirks neither route reproduces (it doubles every result of `.[0]` over a
-/// stream of arrays, and separates the results of `.[]` across files differently),
-/// and the plain route has its own gaps (see the limitations doc).
+/// has a quirk neither route reproduces (it repeats the results of an index step,
+/// `.[0]` or `.["a"]`, over several documents), and the plain route has its own gaps
+/// (see the limitations doc).
 pub fn eval_all_matches_per_document(expr: &Expr) -> bool {
     // #4380: `select(fi == 1) | .b`: a test of where the document came from keeps or drops each one
     // on its own, so what follows it is the per-document answer of the documents it keeps (the

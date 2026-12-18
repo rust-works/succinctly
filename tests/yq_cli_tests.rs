@@ -5286,34 +5286,18 @@ fn test_input_format_json_bridge_preserves_decode_failure_key_1642() -> Result<(
     Ok(())
 }
 
-/// #2307: `length` on an object never checked the #2261 trailing-comma gap
-/// in yq mode (`collapse: false`, `checked_len`) either -- the identical
-/// gap #2307's jq-mode fix (`jq_cli_tests.rs`'s
-/// `test_jq_length_object_rejects_trailing_comma_2307`) closes for
-/// `census`. `.[0]`, not bare `length`: `--slurp` wraps the input in an
-/// array, so an un-prefixed `length` would silently answer the array's own
-/// element count (always `1` here) rather than exercising the object's own
-/// field count at all.
+/// #2307 refused a trailing comma here, as jq mode still does. yq v4.53.3 reads such an object, and
+/// since #2883 `--slurp` does too. `.[0]`, not bare `length`: `--slurp` wraps the input in an
+/// array, whose own length is `1` whatever the object holds.
 #[test]
-fn test_yq_length_object_rejects_trailing_comma_2307() -> Result<()> {
-    for input in [r#"{"a":1,}"#, r#"{"a":1,"b":2,}"#] {
-        let (out, stderr, code) = run_yq_stdin_with_stderr(
-            ".[0] | length",
-            input,
-            &["--input-format", "json", "--slurp"],
-        )?;
-        assert_eq!(code, 1, "input={input}: out: {out:?}, stderr: {stderr:?}");
-        assert!(
-            out.trim().is_empty(),
-            "input={input}: unexpected output {out:?}"
-        );
-        assert!(
-            stderr.contains("Invalid JSON text"),
-            "input={input}: stderr: {stderr:?}"
-        );
-    }
-
-    for (input, expected) in [(r#"{"a":1}"#, "1"), (r#"{"a":1,"b":2}"#, "2")] {
+fn test_yq_length_object_counts_a_trailing_comma_object_2883() -> Result<()> {
+    for (input, expected) in [
+        (r#"{"a":1,}"#, "1"),
+        (r#"{"a":1,"b":2,}"#, "2"),
+        (r#"{"a":{"x":1},}"#, "1"),
+        (r#"{"a":[1,2],}"#, "1"),
+        (r#"{"a":1,"b":2}"#, "2"),
+    ] {
         let (output, code) = run_yq_stdin(
             ".[0] | length",
             input,
@@ -5321,32 +5305,6 @@ fn test_yq_length_object_rejects_trailing_comma_2307() -> Result<()> {
         )?;
         assert_eq!(code, 0, "input={input}");
         assert_eq!(output.trim(), expected, "input={input}");
-    }
-
-    Ok(())
-}
-
-/// #2307's remaining gap, closed by #5654 (yq-mode twin of `jq_cli_tests.rs`'s
-/// `test_jq_length_object_trailing_comma_container_last_value_is_rejected_2307`): `checked_len`
-/// shares `census`'s check, so a trailing stray comma after a container-typed last value is
-/// refused as it is after a scalar one (`test_yq_length_object_rejects_trailing_comma_2307`).
-#[test]
-fn test_yq_length_object_trailing_comma_container_last_value_is_rejected_2307() -> Result<()> {
-    for input in [r#"{"a":{"x":1},}"#, r#"{"a":[1,2],}"#] {
-        let (out, stderr, code) = run_yq_stdin_with_stderr(
-            ".[0] | length",
-            input,
-            &["--input-format", "json", "--slurp"],
-        )?;
-        assert_eq!(code, 1, "input={input}: out: {out:?}, stderr: {stderr:?}");
-        assert!(
-            out.trim().is_empty(),
-            "input={input}: unexpected output {out:?}"
-        );
-        assert!(
-            stderr.contains("Invalid JSON text"),
-            "input={input}: stderr: {stderr:?}"
-        );
     }
 
     Ok(())
@@ -5419,7 +5377,9 @@ fn test_input_format_json_bridge_raises_on_colliding_decode_failure_key_1738() -
 /// returned `["a","b"]` with exit 0.
 #[test]
 fn test_input_format_json_bridge_raises_on_malformed_delimiter_1975() -> Result<()> {
-    let json = r#"{"a" 1, "b": 2}"#;
+    // A doubled `:`, which yq refuses too. The missing one this test first used (`{"a" 1}`) is an
+    // object to yq, and to these routes since #2883.
+    let json = r#"{"a"::1, "b": 2}"#;
 
     let (_output, stderr, code) = run_yq_stdin_with_stderr(
         ".[0] | keys_unsorted",
@@ -17392,25 +17352,20 @@ fn test_eval_all_yaml_sourced_float_keeps_literal_spelling_1498() -> Result<()> 
 /// (plain `f64::to_string()`) would render an infinite value as `inf`/
 /// `-inf` -- not valid JSON -- unless guarded the same way the sibling
 /// `Float` arm already guards it (`is_infinite()` before ever consulting
-/// `json_sourced`). No live path reconstructs an infinite `NumberLiteral`
-/// from JSON *document* input (the reindex bridge's own unparseable
-/// sentinel gets intercepted back to a plain `Float` on reparse), but a
-/// query-*text* literal like `1e400` reaches the exact same code path via
-/// the parser directly -- `json_sourced` is a document-level flag that
-/// doesn't distinguish where the number came from. Guarded defensively,
-/// matching the `Float` arm's own `"null"` answer for yq-mode Infinity
-/// (#1087's own scope note: real yq's Go `encoding/json` refuses to
-/// marshal Infinity at all, so `"null"` is this codebase's own established,
-/// deliberate choice here, not a fresh one this fix invents).
+/// `json_sourced`). A query-*text* literal like `1e400` used to reach that
+/// path; since #9069 the parser refuses it as yq's lexer does
+/// (`strconv.ParseFloat: parsing "1e400": value out of range`, v4.53.3), so
+/// the guard is defensive only.
 #[test]
 fn test_eval_all_json_sourced_infinite_literal_does_not_emit_invalid_json_1498() -> Result<()> {
     // `--` before the filter: `-1e400` on its own would otherwise be parsed
     // as an (unrecognised) flag, not the filter argument.
     for expr in ["1e400", "-1e400"] {
-        let (out, code) =
-            run_yq_stdin(expr, "null\n", &["--input-format", "json", "-o=json", "--"])?;
-        assert_eq!(code, 0, "expr {expr}: out: {out:?}");
-        assert_eq!(out.trim(), "null", "expr {expr}: out: {out:?}");
+        let (out, err, code) =
+            run_yq_stdin_with_stderr(expr, "null\n", &["--input-format", "json", "-o=json", "--"])?;
+        assert_eq!((out.as_str(), code), ("", 1), "expr {expr}: {err}");
+        let want = format!("strconv.ParseFloat: parsing \"{expr}\": value out of range");
+        assert!(err.contains(&want), "expr {expr}: {err}");
     }
     Ok(())
 }
@@ -24451,8 +24406,8 @@ fn test_nul_output_front_matter_process_does_not_corrupt_1701() -> Result<()> {
     Ok(())
 }
 
-/// When the document loop produces zero real output (e.g. `empty`), the
-/// closing front-matter fence must NOT gain a spurious leading blank line.
+/// When the document loop produces zero real output (e.g. `empty`), nothing is written, with no
+/// spurious blank line either.
 #[test]
 fn test_front_matter_process_empty_filter_no_spurious_blank_line_1701() -> Result<()> {
     let input = "---\na: 1\n---\nbody one\n";
@@ -24462,10 +24417,9 @@ fn test_front_matter_process_empty_filter_no_spurious_blank_line_1701() -> Resul
         &["--jq-extensions", "--front-matter", "process", "-0"],
     )?;
     assert_eq!(code, 0);
-    // No document is written, so no opening `---` is echoed either: yq writes the front matter's own
-    // opening line as the header of the document it prints (#6910); `empty` is not a yq builtin, so
-    // this row is the header rule applied, not a capture.
-    assert_eq!(output, "---\nbody one\n");
+    // Nothing is written at all (#8908): yq writes the body after a filter's results, and prints
+    // nothing for `select(false)`; `empty` itself is not a yq builtin.
+    assert_eq!(output, "");
     Ok(())
 }
 
@@ -30516,7 +30470,9 @@ fn test_yq_computed_float_slice_bound_in_exponent_form_is_refused_3970() -> Resu
         ".[:(1.0*1234567)]",
         ".[(-1.0*1000000):]",
         ".[(0.5*2000000):]",
-        ".[(1.0*100000000000000000000):]",
+        // `1e20`, not `100000000000000000000`: an integer literal past `i64` is refused as yq's
+        // lexer refuses it, before any slice is taken (#9069).
+        ".[(1.0*1e20):]",
         ".[(1.0*1000000):]?",
         ".[(1.0*1000000):] = [9]",
         "del(.[(1.0*1000000):])",
@@ -37152,7 +37108,11 @@ fn test_jq_urid_invalid_utf8_after_percent_decode_raises_6726() -> Result<()> {
 /// conversion), which this pins.
 #[test]
 fn test_yq_urid_overlong_percent_decode_substitutes_per_byte_1719() -> Result<()> {
-    let (out, code) = run_yq_stdin("@urid | explode", "\"%E0%80%80\"", &["-o", "json", "-I=0"])?;
+    let (out, code) = run_yq_stdin(
+        "@urid | explode",
+        "\"%E0%80%80\"",
+        &["-o", "json", "-I=0", "--jq-extensions"],
+    )?;
     assert_eq!(code, 0, "out: {out:?}");
     assert_eq!(
         out.trim().replace(char::is_whitespace, ""),
@@ -39819,7 +39779,8 @@ fn test_yq_error_value_preview_matches_tostring_number_literal_spelling_1055() -
         let (tostring_out, code) = run_yq_stdin(".a | tostring", &input, &[])?;
         assert_eq!(code, 0, "literal={literal} tostring out: {tostring_out:?}");
         let expected = tostring_out.trim();
-        let (_out, stderr, code) = run_yq_stdin_with_stderr(".a | error", &input, &[])?;
+        let (_out, stderr, code) =
+            run_yq_stdin_with_stderr(".a | error", &input, &["--jq-extensions"])?;
         assert_ne!(code, 0, "literal={literal} unexpectedly succeeded");
         assert!(
             stderr.contains(expected),
@@ -40061,7 +40022,8 @@ fn test_yq_error_value_preview_nonfinite_float_diverges_from_tostring_known_gap_
         assert_eq!(code, 0, "literal={literal} tostring out: {tostring_out:?}");
         assert_eq!(tostring_out.trim(), tostring_expected, "literal={literal}");
 
-        let (_out, stderr, code) = run_yq_stdin_with_stderr(".a | error", &input, &[])?;
+        let (_out, stderr, code) =
+            run_yq_stdin_with_stderr(".a | error", &input, &["--jq-extensions"])?;
         assert_ne!(code, 0, "literal={literal} unexpectedly succeeded");
         // Pre-existing divergence from `tostring` (see doc comment above) --
         // not `tostring_expected`, `null`.
@@ -40088,7 +40050,8 @@ fn test_yq_error_value_preview_computed_whole_float_diverges_from_tostring_known
     assert_eq!(code, 0, "tostring out: {tostring_out:?}");
     assert_eq!(tostring_out.trim(), "100");
 
-    let (_out, stderr, code) = run_yq_stdin_with_stderr("(.a * 2) | error", input, &[])?;
+    let (_out, stderr, code) =
+        run_yq_stdin_with_stderr("(.a * 2) | error", input, &["--jq-extensions"])?;
     assert_ne!(code, 0, "unexpectedly succeeded");
     // Pre-existing divergence from `tostring` (see doc comment above) -- not
     // "100", "100.0".
@@ -57457,7 +57420,7 @@ fn test_postfix_on_string_or_number_literal_is_jq_mode_only_2741() -> Result<()>
         (r#""abc"[0:1]"#, "unexpected character '['"),
         ("1[0]", "unexpected character '['"),
         (r#""abc".x"#, "unexpected character '.'"),
-        (r#""AAAA"|@base64d[0]"#, "unexpected character '['"),
+        (r#""AAAA"|@base64d[0]"#, "after @base64d"),
     ] {
         let (_stdout, stderr, code) = run_yq_stdin_with_stderr(filter, "null\n", &[])?;
         assert_eq!(
@@ -59221,11 +59184,12 @@ mod issue_2091_def_and_binder_wrapped_writes {
         assert_eq!(wrapped, direct);
         assert_eq!(wrapped, "{\"a\":2,\"b\":1,\"c\":1}\n");
         // A direct construction keeps its nodes' anchor marks, as in yq v4.53.3 (#865); one
-        // wrapped in a definition is not replayed and prints plain.
+        // wrapped in a definition is not replayed, and keeps them through its entries' handles
+        // (ADR-0030 P2, #5429).
         let (direct, _) = run_yq_stdin(direct_filter, doc, &[])?;
         assert_eq!(direct, "a: 2\nb: &x 1\nc: *x\n");
         let (wrapped, _) = run_yq_stdin(wrapped_filter, doc, &["--jq-extensions"])?;
-        assert_eq!(wrapped, "a: 2\nb: 1\nc: 1\n");
+        assert_eq!(wrapped, direct);
         Ok(())
     }
 
@@ -61454,8 +61418,8 @@ mod yaml_format_block_style_1183 {
         check_on(
             "null\n",
             &[
-                // yq keeps a multi-line string as a literal block (`|-`): #3587.
-                (r#""x\ny" | @yaml"#, r#""\"x\\ny\"\n""#),
+                // A multi-line string is a literal block, as in yq (#5836).
+                (r#""x\ny" | @yaml"#, r#""|-\n  x\n  y\n""#),
                 // yq tags a root computed float (`!!float 2`) but not a
                 // document-sourced `!!float 2` scalar (#1090's test); an
                 // `OwnedValue::Float` cannot tell them apart, so the root

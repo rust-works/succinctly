@@ -70,6 +70,18 @@
 //! }
 //! ```
 
+/// The pattern that tests an [`OwnedValue`] for null, however it was spelled (ADR-0028, #2802): a plain
+/// `OwnedValue::Null` pattern misses the `~`, `Null`, `NULL` and empty nulls yq mode keeps.
+/// `owned_null!(A | B)` is null, `A` or `B` in one flat pattern (an `owned_null!() | A` would nest
+/// an or-pattern inside another). Declared before the modules, so all of them can use it.
+macro_rules! owned_null {
+    ($($also:pat_param)|*) => {
+        $crate::jq::OwnedValue::Null
+            | $crate::jq::OwnedValue::SpelledScalar($crate::jq::ScalarKind::Null, _)
+            $(| $also)*
+    };
+}
+
 mod array_index;
 mod c_builtin_identity;
 mod collect_object;
@@ -126,6 +138,7 @@ mod parser;
 #[doc(hidden)]
 pub mod path_mode;
 mod prepared;
+mod presentation_bridge;
 #[doc(hidden)]
 pub mod presentation_src;
 pub mod resolve;
@@ -158,13 +171,12 @@ pub use eval::{
     alias_identity, bound_def, enter_document_index_scope, enter_every_document_read_scope,
     enter_file_index_scope, enter_file_names_scope, enter_security_scope, enter_shared_nodes_scope,
     enter_source_positions_scope, eval, eval_documents_together, eval_lenient,
-    eval_owned_with_file_index, expr_key, file_ops_disabled, is_alias_sensitive_assign,
-    nonfinite_display_string, nonfinite_literal_display, substitute_named_args, substitute_vars,
-    sync_aliased_paths, sync_merged_mappings, sync_merged_members, with_stack_budget,
-    with_value_depth_on_stack_floor, DefScope, EvalSemantics, EveryDocumentReadScope,
-    FileIndexScope, FileNamesScope, JqSemantics, MergedMapping, MergedMember, MergedSlot,
-    MergedSource, QueryResult, SecurityScope, SharedNodesScope, SourcePositionsScope, VisibleDef,
-    YqSemantics,
+    eval_owned_with_file_index, expr_key, file_ops_disabled, is_alias_sensitive_assign, nonfinite_display_string,
+    nonfinite_literal_display, substitute_named_args, substitute_vars, sync_aliased_paths,
+    sync_merged_mappings, sync_merged_members, with_stack_budget, with_value_depth_on_stack_floor,
+    DefScope, EvalSemantics, EveryDocumentReadScope, FileIndexScope, FileNamesScope, JqSemantics,
+    KeptNode, MergedMapping, MergedMember, MergedSlot, MergedSource, QueryResult, SecurityScope,
+    SharedNodesScope, SourcePositionsScope, VisibleDef, YqSemantics,
 };
 // #8462: the CLI driver replays runtime self-delete RemovalOps onto CommentTree.
 pub use eval::{
@@ -195,9 +207,15 @@ pub use eval_generic::{yq_keeps_empty_list, yq_navigates_only};
 // #8174: the CLI driver decides once per program whether `with_entries` over an alias may raise.
 #[doc(hidden)]
 pub use eval::{enter_alias_refusal_scope, AliasRefusalScope};
+// #9128: the CLI driver opens the empty-stage scope once per program.
+#[doc(hidden)]
+pub use eval::{enter_yq_run_reemit_scope, YqRunReemitScope};
+// #9086: the CLI driver decides once per program whether `setpath`'s path count runs.
+#[doc(hidden)]
+pub use eval::{enter_yq_setpath_uncounted_scope, YqSetpathUncounted};
 // #7154, #7180: the CLI driver decides once per program whether per-node yq origin tracking runs.
 #[doc(hidden)]
-pub use eval::eval_documents_together_with_origins;
+pub use eval::{eval_documents_together_presenting, eval_documents_together_with_origins};
 #[doc(hidden)]
 pub use eval_generic::{enter_yq_origin_tracking_scope, YqOriginTrackingScope};
 #[doc(hidden)]
@@ -229,7 +247,7 @@ pub use eval::yq_parse_int64;
 pub use eval::{yq_lower_omit_keys_meta, yq_omit_sequence_index};
 // #8262: how yq's `omit`/`pick` match a mapping key, shared with the CLI's comment-keeping route.
 #[doc(hidden)]
-pub use eval::YqScalarNode;
+pub use eval::{YqMatchNode, YqScalarNode};
 // #8020: whether a yq `select` condition can read a node differently on the owned value.
 #[doc(hidden)]
 pub use eval::{
@@ -246,7 +264,7 @@ pub use eval::int_mapping_keys;
 #[doc(hidden)]
 pub use eval::yq_unread_rhs_write;
 #[doc(hidden)]
-pub use eval_generic::collect_int_mapping_keys;
+pub use eval_generic::{collect_int_mapping_keys, collect_map_key_nodes};
 #[doc(hidden)]
 pub use glob::yq_match_key;
 // #6560: the CLI's switch for reading `$ENV` once; `std` only, like the `thread_local!` behind it.

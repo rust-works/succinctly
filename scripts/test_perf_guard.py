@@ -417,6 +417,24 @@ class SyntheticFixtureRowTests(unittest.TestCase):
         for line in text.decode().splitlines():
             json.loads(line)
 
+    def test_the_yaml_records_are_the_records_and_the_header_is_one_comment_line(self):
+        # #5429: block YAML of the same records, as `.yaml` so it is read as YAML; the header
+        # fixture differs only by the one comment line before it.
+        (plain,) = self.read("records-yaml")
+        (header,) = self.read("records-yaml-header")
+        self.assertEqual(header, perf_guard.YAML_HEADER.encode() + plain)
+        self.assertEqual(header.count(b"#"), 1)
+        for pattern in ("records-yaml", "records-yaml-header"):
+            self.assertTrue(all(p.endswith(".yaml") for p in self.paths[pattern]), pattern)
+        # Nothing in the plain fixture can hold presentation: no quote, flow or comment byte.
+        self.assertFalse(set(plain) & set(b"#'\"[]{}|>&*!"))
+        items = plain.decode().split("\n  - ")[1:]
+        self.assertEqual(len(items), perf_guard.RECORDS_COUNT)
+        for item, record in zip(items, perf_guard.synthetic_records()):
+            fields = json.loads(record)
+            self.assertIn(f"name: {fields['name']}\n", item)
+            self.assertIn(f"email: {fields['name']}@example.org\n", item)
+
     def test_a_row_without_a_file_passes_dash_n(self):
         for query_id, pattern, _, _, _ in self.rows():
             if pattern == "none":

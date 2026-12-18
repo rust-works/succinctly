@@ -1237,7 +1237,7 @@ pub fn any_subexpr_outside_omit_keys(expr: &Expr, pred: &mut dyn FnMut(&Expr) ->
     search_subexpr(expr, &mut |e| {
         if pred(e) {
             Visit::Found
-        } else if let Expr::Builtin(Builtin::Omit(keys)) = e {
+        } else if let Expr::Builtin(Builtin::Omit(keys) | Builtin::Pick(keys)) = e {
             if walk_in_omit(keys, pred) {
                 Visit::Found
             } else {
@@ -1265,7 +1265,7 @@ pub fn count_subexpr_outside_omit_keys(expr: &Expr, pred: &mut dyn FnMut(&Expr) 
         if pred(e) {
             count += 1;
         }
-        if let Expr::Builtin(Builtin::Omit(keys)) = e {
+        if let Expr::Builtin(Builtin::Omit(keys) | Builtin::Pick(keys)) = e {
             count_in_omit(keys, pred, &mut count);
             Visit::Skip
         } else {

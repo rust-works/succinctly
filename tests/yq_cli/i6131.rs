@@ -153,12 +153,11 @@ fn csv_and_tsv_refuse_what_go_encoding_csv_does_6131() -> Result<()> {
     Ok(())
 }
 
-/// The one difference left: a `null` is spelled `null`, where yq keeps the source spelling
-/// (`~` here), which a value does not hold (`docs/compliance/yq/limitations.md`, #6131).
+/// A `null` keeps its source spelling (`~` here), as yq does (#2802).
 #[test]
-fn a_tilde_null_is_spelled_null_6131() -> Result<()> {
+fn a_tilde_null_keeps_its_spelling_6131() -> Result<()> {
     let (output, code) = run_yq_stdin("@csv", "[~, null, a]\n", &["-o=json", "-I=0"])?;
-    assert_eq!((output.as_str(), code), ("\"null,null,a\"\n", 0));
+    assert_eq!((output.as_str(), code), ("\"~,null,a\"\n", 0));
     Ok(())
 }
 

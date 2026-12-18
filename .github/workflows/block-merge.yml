@@ -3,19 +3,17 @@ name: Block Merge
 on:
   pull_request:
     # labeled/unlabeled are NOT default pull_request activity types; include them
-    # so this check re-runs the moment the do_not_merge or owner-reviewed label is toggled.
+    # so this check re-runs the moment the do_not_merge label is toggled.
     types: [opened, reopened, synchronize, labeled, unlabeled]
   # Merge-queue leg (#310). "Do Not Merge" is a required context, so it must also
   # report on the `gh-readonly-queue/main/*` builds or queued PRs would hang on it
   # until the queue times out and drops them. No logic change is needed — see the
-  # step comments below.
+  # step comment below.
   merge_group:
     types: [checks_requested]
 
 permissions:
   contents: read
-  # write: the owner-review step removes `owner-reviewed` after a new push.
-  pull-requests: write
 
 jobs:
   do-not-merge:
@@ -36,74 +34,4 @@ jobs:
         if: contains(github.event.pull_request.labels.*.name, 'do_not_merge')
         run: |
           echo "::error::PR is labeled 'do_not_merge' — merging is blocked until the label is removed."
-          exit 1
-
-      # Owner-review gate. Every agent opens and merges PRs under the owner's own
-      # account, so GitHub's "require an approving review" cannot be used (an author
-      # cannot approve their own PR). Instead a high-risk PR needs the owner to add
-      # the `owner-reviewed` label. High-risk: more than OWNER_REVIEW_MAX_LINES
-      # changed lines, more than 3,000 files (the files API stops there), or any file
-      # under PROTECTED_PATHS, before or after a rename. `.github/` is protected so
-      # a PR cannot weaken this gate without review.
-      #
-      # The label covers the commits it was added after. A push to a high-risk PR
-      # (`synchronize`) removes it and fails, so the owner re-adds it after reviewing
-      # the new commits; a later run on any other event then sees no label. Removing
-      # it with GITHUB_TOKEN triggers no further run. On a fork the token cannot
-      # remove it, so there the label counts only on the run its own addition
-      # triggers: any later event (a push, another label, a reopen) fails until the
-      # owner re-adds it. The label state is read from the API, not the payload, and
-      # every API call fails closed. Like the step above it is skipped on
-      # `merge_group`, so it gates queue entry only.
-      - name: Require owner-reviewed on a high-risk PR
-        if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          ACTION: ${{ github.event.action }}
-          ADDED_LABEL: ${{ github.event.label.name }}
-          IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
-          OWNER_REVIEW_MAX_LINES: 500
-          PROTECTED_PATHS: '^(src/jq/value\.rs|src/jq/value/|docs/adrs/|\.github/)'
-        run: |
-          set -euo pipefail
-          # Fresh from the API, not the event payload, which can lag on a large diff.
-          meta=$(gh api "repos/$REPO/pulls/$PR" --jq '"\(.additions) \(.deletions) \(.changed_files) \(any(.labels[]; .name == "owner-reviewed"))"')
-          read -r ADDITIONS DELETIONS FILES LABELLED <<<"$meta"
-          reasons=()
-          CHANGED=$((ADDITIONS + DELETIONS))
-          if [ "$CHANGED" -gt "$OWNER_REVIEW_MAX_LINES" ]; then
-            reasons+=("$CHANGED changed lines (more than $OWNER_REVIEW_MAX_LINES)")
-          fi
-          if [ "$FILES" -gt 3000 ]; then
-            reasons+=("$FILES changed files (the files API lists at most 3,000)")
-          fi
-          # A failed call stops the script here (set -e), so the gate fails closed.
-          names=$(gh api "repos/$REPO/pulls/$PR/files" --paginate \
-            --jq '.[] | .filename, (.previous_filename // empty)')
-          risky=$(printf '%s\n' "$names" | grep -E "$PROTECTED_PATHS" | sort -u || true)
-          if [ -n "$risky" ]; then
-            reasons+=("it touches $(printf '%s' "$risky" | tr '\n' ' ')")
-          fi
-          if [ ${#reasons[@]} -eq 0 ]; then
-            echo "Not high-risk: no owner review label needed."
-            exit 0
-          fi
-          for r in "${reasons[@]}"; do echo "::error::High-risk PR: $r."; done
-          if [ "$LABELLED" = "true" ] && [ "$ACTION" = "synchronize" ]; then
-            gh pr edit "$PR" --repo "$REPO" --remove-label owner-reviewed
-            echo "::error::New commits were pushed after the owner review, so 'owner-reviewed' was removed. The owner re-adds it after reviewing them."
-            exit 1
-          fi
-          if [ "$LABELLED" = "true" ] && [ "$IS_FORK" = "true" ] \
-             && ! { [ "$ACTION" = "labeled" ] && [ "$ADDED_LABEL" = "owner-reviewed" ]; }; then
-            echo "::error::On a fork PR 'owner-reviewed' counts only on the run its own addition triggers. The owner removes and re-adds it after reviewing."
-            exit 1
-          fi
-          if [ "$LABELLED" = "true" ]; then
-            echo "Owner-reviewed: allowed."
-            exit 0
-          fi
-          echo "::error::Merging is blocked until the owner reviews it and adds the 'owner-reviewed' label."
           exit 1

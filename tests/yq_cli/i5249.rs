@@ -339,7 +339,9 @@ fn test_a_computed_operand_that_is_not_one_node_stays_plain_5249() -> Result<()>
             "a: &x 1\nb: *x\nc: 2\n",
         ),
         ("a: !Foo x\n", ".b = \"lit\"", "a: !Foo x\nb: lit\n"),
-        ("a: !Foo x\n", ".c = [.a]", "a: !Foo x\nc:\n  - x\n"),
+        // A construction of reads is the nodes' clones, custom tag and all, as yq v4.53.3 writes
+        // it (#8793).
+        ("a: !Foo x\n", ".c = [.a]", "a: !Foo x\nc:\n  - !Foo x\n"),
         // An operand that falls back to a value has no node to copy.
         ("a: !Foo x\n", ".c = (.nope // 7)", "a: !Foo x\nc: 7\n"),
     ] {

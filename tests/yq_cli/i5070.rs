@@ -62,8 +62,6 @@ const REJECTED_OTHER: &[&str] = &[
     "text\n- b\n- c: d\n",
     // CRLF line breaks.
     "\"a\"\r\nb\r\n",
-    // The error is in a later document: yq has printed the earlier ones, this prints nothing.
-    "x: 1\n---\n\"a\"\nb\n",
 ];
 
 #[test]
@@ -72,6 +70,10 @@ fn test_content_after_a_root_in_other_shapes_is_rejected_5070() -> Result<()> {
         let (stdout, _stderr, code) = run_yq_stdin_with_stderr(".", doc, &[])?;
         assert_eq!((stdout.as_str(), code), ("", 1), "{doc:?}");
     }
+    // The error is in a later document: the earlier one is printed (#8907). yq prints the `"a"`
+    // root before failing too.
+    let (stdout, _stderr, code) = run_yq_stdin_with_stderr(".", "x: 1\n---\n\"a\"\nb\n", &[])?;
+    assert_eq!((stdout.as_str(), code), ("x: 1\n", 1));
     Ok(())
 }
 
