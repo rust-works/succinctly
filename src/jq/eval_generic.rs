@@ -40481,8 +40481,7 @@ fn collect_together<S: EvalSemantics, V: DocumentValue>(
                             if presenting {
                                 if let Some(elems) = elements
                                     .source()
-                                    .and_then(|src| src.elems.as_deref())
-                                    .filter(|elems| elems.len() == elements.len())
+                                    .and_then(|src| src.elem_refs(elements.len()))
                                 {
                                     collected_sources(
                                         &mut refs,
@@ -64105,6 +64104,10 @@ fn yq_map_values_select_of_document<S: EvalSemantics, V: DocumentValue>(
     if yq_unexploded_alias(&cursor) || !cursor.may_hold_presentation() {
         return None;
     }
+    // The ordinary route converts every member, which decodes each scalar and checks each gap
+    // (`[,]`, #2594): a node it would refuse is its to refuse, the same whatever the output
+    // format, so the node is walked with those checks first, before `f` runs on any member.
+    validate_cursor::<S, _>(&cursor).ok()?;
     let run = |member: V, member_cursor: V::Cursor| -> Option<GenericResult<V>> {
         let result = eval_single::<S, V>(f, member, false, Some(member_cursor));
         // `select` answers its input or nothing: only an error or an escape is of interest, so

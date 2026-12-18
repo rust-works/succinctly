@@ -206,10 +206,7 @@ mod imp {
                         src,
                         value: Some(value.clone()),
                     });
-                    let elems = items
-                        .source()
-                        .and_then(|s| s.elems.as_deref())
-                        .filter(|e| e.len() == items.len());
+                    let elems = items.source().and_then(|s| s.elem_refs(items.len()));
                     for (at, item) in items.iter().enumerate() {
                         walk(item, elems.and_then(|e| e[at]), depth + 1, k, out);
                     }
@@ -224,8 +221,8 @@ mod imp {
                     // repeated key; a mapping with one is walked for its positions alone.
                     let elems = map
                         .source()
-                        .and_then(|s| s.elems.as_deref())
-                        .filter(|e| !map.has_shadows() && e.len() == map.len());
+                        .filter(|_| !map.has_shadows())
+                        .and_then(|s| s.elem_refs(map.len()));
                     for (at, (_, field)) in map.occurrences().enumerate() {
                         *k += 1; // the key's own node
                         walk(field, elems.and_then(|e| e[at]), depth + 1, k, out);
