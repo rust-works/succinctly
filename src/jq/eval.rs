@@ -46189,7 +46189,7 @@ fn control_char_loaded(rest: &[u8], at: usize) -> bool {
                 .get(3)
                 .map_or(true, |&b| blank(&b) || matches!(b, b'\n' | b'\r'));
         let text = if marker { &line[3..] } else { line };
-        let token = text.iter().find(|&&b| !blank(b));
+        let token = text.iter().find(|b| !blank(b));
         if token.is_some_and(|&b| !matches!(b, b'\n' | b'\r' | b'#')) {
             return at < (end / CHUNK + 1) * CHUNK;
         }
