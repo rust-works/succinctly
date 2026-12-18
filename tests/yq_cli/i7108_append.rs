@@ -3,7 +3,11 @@
 //! every step, which made the fold quadratic. The rows are yq v4.53.3's answers, anchors, aliases,
 //! comments and styles included.
 
+use std::io::Write;
+use std::process::{Command, Stdio};
+
 use anyhow::Result;
+use tempfile::NamedTempFile;
 
 use crate::run_yq_stdin;
 
@@ -99,6 +103,28 @@ fn a_fold_appending_to_a_field_matches_yq_7108() -> Result<()> {
             "{filter} over {input:?} {args:?}"
         );
     }
+    Ok(())
+}
+
+/// The same fold written back to the file.
+#[test]
+fn a_fold_appending_in_place_matches_yq_7108() -> Result<()> {
+    let mut file = NamedTempFile::new()?;
+    write!(file, "k:\n  x: [1, 2] # xc\n  z: &a [0]\n  y: *a\n")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+        .args(["yq", "-i", ".k |= (.x[] as $v ireduce (.; .z += [$v]))"])
+        .arg(file.path())
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(file.path())?,
+        "k:\n  x: [1, 2] # xc\n  z: &a [0, 1, 2]\n  y: *a\n"
+    );
     Ok(())
 }
 
