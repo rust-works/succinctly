@@ -81,3 +81,55 @@ fn a_program_with_a_per_node_body_keeps_its_reading_9128() -> Result<()> {
     assert_eq!((stdout.as_str(), stderr.as_str(), code), ("[[]]\n", "", 0));
     Ok(())
 }
+
+const TWO: &str = "a: {x: 1, y: 2}\n---\na: {x: 3, y: 4}\n";
+
+fn assert_two(rows: &[(&str, &str)], extra: &[&str]) -> Result<()> {
+    let args: Vec<&str> = JSON.iter().chain(extra).copied().collect();
+    for (filter, expected) in rows {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, TWO, &args)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (*expected, "", 0),
+            "{filter} {extra:?}"
+        );
+    }
+    Ok(())
+}
+
+/// `--eval-all` hands the program a list of nodes: a pipe nested as a stage is asked once for the
+/// whole list, as yq does, where the scope would ask it once per node.
+#[test]
+fn a_nested_pipe_is_asked_once_under_eval_all_9128() -> Result<()> {
+    assert_two(
+        &[
+            ("1 | (.zz | 5)", "5\n"),
+            (".a.x + 0 | (.zz | 5)", "5\n"),
+            ("1 | [(.zz | 5), 6]", "[5,6]\n[5,6]\n"),
+            ("1 | ((.zz | 5), 6)", "5\n6\n6\n"),
+        ],
+        &["--eval-all"],
+    )
+}
+
+/// Over two documents, one at a time, the pipes answer for each, and a result built over an empty
+/// context belongs to no document: no `---` separates `[]` from `[]`.
+#[test]
+fn a_nested_pipe_answers_per_document_9128() -> Result<()> {
+    assert_two(
+        &[
+            ("1 | (.zz | 5)", "5\n5\n"),
+            (".a.x + 0 | (.yy // (.zz | 5))", "5\n5\n"),
+            ("1 | [(.zz | 5), 6]", "[5,6]\n[5,6]\n"),
+            ("1 | ((.zz | 5), 6)", "5\n6\n5\n6\n"),
+        ],
+        &[],
+    )?;
+    let (stdout, stderr, code) =
+        run_yq_stdin_with_stderr(".a.x * 2 | (.zz | [1])", TWO, &["-o=yaml"])?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[]\n[]\n", "", 0)
+    );
+    Ok(())
+}

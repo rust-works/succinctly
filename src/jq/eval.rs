@@ -21829,32 +21829,53 @@ mod yq_rhs_reemit {
 
     /// Whether `program` is built only from expressions that answer one output for one input: a
     /// path, a literal, a pipe, a collection, an operator, an interpolation. A program with a
-    /// fan-out (`.[]`, `..`, a comma, a binding, a fold) or a builtin that runs a body once per
-    /// node (`map`, `with_dtf`) runs a nested pipe once per node, where yq answers the
-    /// emptiness of the whole list once; those keep the reading they had.
+    /// fan-out (`.[]`, `..`, a comma, a binding, a fold), a pipe that is a stage of another pipe,
+    /// or a builtin that runs a body once per node (`map`, `with_dtf`) runs a nested pipe once per
+    /// node, where yq answers the emptiness of the whole list once; those keep the reading they
+    /// had.
     fn single_output_kinds(program: &Expr) -> bool {
         !super::super::walk::any_subexpr(program, &mut |sub| {
-            !matches!(
-                sub,
-                Expr::Identity
-                    | Expr::Field(_)
-                    | Expr::Index { .. }
-                    | Expr::Pipe(_)
-                    | Expr::Array(_)
-                    | Expr::Object(_)
-                    | Expr::Literal(_)
-                    | Expr::Paren(_)
-                    | Expr::Arithmetic { .. }
-                    | Expr::Negate(_)
-                    | Expr::Compare { .. }
-                    | Expr::And(..)
-                    | Expr::Or(..)
-                    | Expr::Alternative(..)
-                    | Expr::StringInterpolation(_)
-                    | Expr::Builtin(Builtin::Select(_) | Builtin::Length | Builtin::ToString)
-                    | Expr::Comma(_)
-            )
+            nested_as_stage(sub) || !is_single_output(sub)
         }) && count_commas(program) == commas_that_fan_nothing_out(program)
+    }
+
+    /// Whether `expr` is one of the expression kinds that answer one output for one input.
+    fn is_single_output(expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::Identity
+                | Expr::Field(_)
+                | Expr::Index { .. }
+                | Expr::Pipe(_)
+                | Expr::Array(_)
+                | Expr::Object(_)
+                | Expr::Literal(_)
+                | Expr::Paren(_)
+                | Expr::Arithmetic { .. }
+                | Expr::Negate(_)
+                | Expr::Compare { .. }
+                | Expr::And(..)
+                | Expr::Or(..)
+                | Expr::Alternative(..)
+                | Expr::StringInterpolation(_)
+                | Expr::Builtin(Builtin::Select(_) | Builtin::Length | Builtin::ToString)
+                | Expr::Comma(_)
+        )
+    }
+
+    /// Whether `expr` is a pipe with a pipe as a stage after its head (through parentheses). The
+    /// document route answers such a pipe flat, once over the list; running it here would ask once
+    /// per node (`--eval-all` over two documents printed `1 | (.zz | 5)` twice).
+    fn nested_as_stage(expr: &Expr) -> bool {
+        let Expr::Pipe(stages) = expr else {
+            return false;
+        };
+        stages.iter().skip(1).any(|stage| {
+            matches!(
+                super::super::eval_generic::strip_parens(stage),
+                Expr::Pipe(_)
+            )
+        })
     }
 
     /// How many commas `expr` holds.
@@ -21867,10 +21888,10 @@ mod yq_rhs_reemit {
         count
     }
 
-    /// How many of those commas fan nothing out: the branches of a collection's own union
-    /// (`[(.zz | 5), 6]`) and of the last stage of the program, whose outputs nothing after it
-    /// reads. A comma anywhere else (a stage before the last, an operand) makes a nested pipe run
-    /// once per output.
+    /// How many of those commas fan nothing out: the branches of the union of a collection that is
+    /// the program's last stage (`1 | [(.zz | 5), 6]`). A comma anywhere else (a stage before the
+    /// last, an operand, a bare last stage, which `--eval-all` runs once per node) makes a nested
+    /// pipe run once per output.
     fn commas_that_fan_nothing_out(program: &Expr) -> usize {
         fn chain(expr: &Expr) -> usize {
             match super::super::eval_generic::strip_parens(expr) {
@@ -21881,7 +21902,7 @@ mod yq_rhs_reemit {
         match super::super::eval_generic::strip_parens(program) {
             Expr::Pipe(stages) => stages.last().map_or(0, commas_that_fan_nothing_out),
             Expr::Array(inner) => chain(inner),
-            other => chain(other),
+            _ => 0,
         }
     }
 
