@@ -2386,7 +2386,8 @@ silently producing a truncated one.
 Those routes read JSON with the strict reader first (`yq_runner::parse_input`'s `InputFormat::Json` arm), and only a value it refuses goes through the grammar above, so `-i '.x = 1'` rewrites `{"a":1 "b":2}` as yq does.
 What the strict reader accepts is read as before, which leaves two differences from yq there: `+1`, `.5` and a leading byte-order mark are accepted where yq refuses them.
 Only a value made of JSON's own tokens is retried: strings, `{}[],:`, blanks, `true`, `false`, `null` and numbers.
-So one holding a comment, an anchor, an alias, a tag, a `---` marker, a directive or a bare word keeps the refusal, as yq refuses it, although the plain route accepts several of these.
+So one holding a comment, an anchor, an alias, a tag, a `---` marker, a directive or a bare word keeps the refusal, as yq refuses it.
+The plain route refuses them too since [#9134](https://github.com/rust-works/succinctly/issues/9134), wherever they stand in the input; a value before one at the top level is printed first (`[1] # c` prints `[1]` and fails), as yq does.
 An integer past the `i64` range keeps the refusal too: the reader would clamp it, and `-i` would write another number.
 Integers past 2^53 inside that range keep their exact digits, as in any `-p json` value (#3605).
 Nesting deeper than the grammar's limit (below 1000) keeps the strict reader's refusal, where yq reads it.

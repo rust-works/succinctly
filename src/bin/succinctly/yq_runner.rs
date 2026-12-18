@@ -2961,8 +2961,11 @@ fn build_json_sourced_streaming(
         .iter()
         .find(|b| !b.is_ascii_whitespace())
         .is_some_and(|b| matches!(b, b'{' | b'['));
+    // Whether something other than a JSON value follows the last one that was cut.
+    let mut stopped = false;
     if !opens_container {
         let split = split_json_values(bytes);
+        stopped = split.stopped_at.is_some();
         if let Some(found) = try_stream(&split) {
             return Ok(found);
         }
@@ -2973,28 +2976,56 @@ fn build_json_sourced_streaming(
             }
         }
     }
-    match YamlIndex::build_json_sourced(bytes) {
-        Ok(index) => Ok((index, None)),
-        Err(e) => {
-            let split = split_json_values(bytes);
-            if let Some(found) = try_stream(&split) {
-                return Ok(found);
-            }
-            // #9167: one value and nothing but JSON whitespace after it (`{"a":1}` / `⇥`): the text
-            // read as YAML fails on the tab on its own line, which a JSON decoder takes as space.
-            if let (true, [(start, end)]) = (split.stopped_at.is_none(), split.pieces.as_slice()) {
-                if let Ok(index) = YamlIndex::build_json_sourced(&bytes[*start..*end]) {
-                    return Ok((index, Some(bytes[*start..*end].to_vec())));
-                }
-            }
-            if !split.pieces.is_empty() {
-                if let Some(found) = salvage(&split, Some(&e.to_string())) {
-                    return Ok(found);
-                }
-            }
-            Err(e)
+    // #9134: the grammar reads a comment, a `---` or `...` line and a `%` directive around the
+    // values as YAML, and JSON has none of them. The markers are its own (`join_json_values` writes
+    // them), so the text as the user gave it is checked here.
+    let refused = match YamlIndex::build_json_sourced(bytes) {
+        Ok(index) if !stopped && (!opens_container || is_one_json_container(&index, bytes)) => {
+            return Ok((index, None));
+        }
+        Ok(_) => None,
+        Err(e) => Some(e),
+    };
+    let split = split_json_values(bytes);
+    if let Some(found) = try_stream(&split) {
+        return Ok(found);
+    }
+    // #9167: one value and nothing but JSON whitespace after it (`{"a":1}` / `⇥`): the text
+    // read as YAML fails on the tab on its own line, which a JSON decoder takes as space.
+    if let (true, [(start, end)]) = (split.stopped_at.is_none(), split.pieces.as_slice()) {
+        if let Ok(index) = YamlIndex::build_json_sourced(&bytes[*start..*end]) {
+            return Ok((index, Some(bytes[*start..*end].to_vec())));
         }
     }
+    let e = refused.unwrap_or_else(|| {
+        let offset = split.stopped_at.unwrap_or(0);
+        succinctly::yaml::YamlError::UnexpectedCharacter {
+            offset,
+            char: succinctly::text::utf8::decode_char_at(bytes, offset),
+            context: "not a valid JSON value",
+        }
+    });
+    if !split.pieces.is_empty() {
+        if let Some(found) = salvage(&split, Some(&e.to_string())) {
+            return Ok(found);
+        }
+    }
+    Err(e)
+}
+
+/// Whether `bytes`, whose first value is a `{` or `[` one, is that value and JSON whitespace
+/// (#9134). The index marks a collection's closing bracket, so the text is not scanned again: its
+/// last byte that is not a blank is a marked one only if no comment, marker or directive follows.
+fn is_one_json_container(index: &YamlIndex, bytes: &[u8]) -> bool {
+    let YamlValue::Sequence(docs) = index.root(bytes).value() else {
+        return false;
+    };
+    docs.uncons_cursor()
+        .is_some_and(|(_, rest)| rest.is_empty())
+        && bytes
+            .iter()
+            .rposition(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            .is_some_and(|last| index.ib()[last / 64] >> (last % 64) & 1 == 1)
 }
 
 /// For a YAML/Auto-format input, always rejects a non-UTF-8 byte stream
