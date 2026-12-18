@@ -8138,6 +8138,10 @@ does, and differs where one does not: `. as $x | [$x]` prints `- null` where yq 
 `line` and `column` are `0`, as in yq (#7052).
 `filename` is empty over it, as in yq ([#5721](https://github.com/rust-works/succinctly/issues/5721)).
 `-n` is this document too (#7052): `yq -n .` prints a blank line, and every row above differs under `-n` as it does for an empty input.
+An assignment to a literal target (`1 = 5`, `"a" |= 5`, `(1, 2) = 5`) selects no node and returns its context, so `yq -n '1 = 5'` is a blank line as in yq ([#5828](https://github.com/rust-works/succinctly/issues/5828)).
+Once that result is built into something it is a plain `null` here, where yq keeps the empty node.
+`[1 = 5]` and `(1 = 5) | [.]` print `- null` where yq prints a bare `-`, `{"a": (1 = 5)}` prints `a: null` where yq prints `a:`, and `(1 = 5), 7` and `(1 = 5) | tostring` print `null` where yq prints an empty line.
+`.a == (1 = 5)` is `true` here and `false` in yq, which tells its empty node from the `null` of an absent key.
 `-n -o=xml .` prints nothing in yq and `<!--` / `-->` / `null` here.
 A result that is a document with no content (`# c`, an empty input) is written once, with no blank line after it, by `select`, `(.)` and `..` as by `.`.
 Under `-0` the NUL replaces the line break the header ends in (`# c<NUL>`, and a lone NUL over an empty input), as in yq; with `--colors` a comment's span keeps its break, as yq's does.
