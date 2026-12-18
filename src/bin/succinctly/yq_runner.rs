@@ -10379,11 +10379,12 @@ fn compute_validated_folded_keys<'v, 'c>(
         }
     }
 
-    // #9151: `--sort-keys` writes `<<` ahead of every local key that sorts after it, and yq then
-    // reads the merge differently: when a local key's scalar value is the name of a key that a
-    // source after the first of a `<<` sequence supplies, that key is lost on read-back
-    // (`<<: [*a, *b]` then `t: name`, with `name` in `*b`), where the order the input had keeps
-    // it. The loss was seen at source index 1 only; every later source is declined too, which
+    // #9151: under `--sort-keys` the written order of a merge and its local keys differs from the
+    // input's, and yq then reads the merge back without a key of a source after the first
+    // whenever a local key's scalar value is that key's name (`<<: [*a, *b]` and `t: name`, with
+    // `name` in `*b`; seen with the local key before or after `<<`, and at source indices 1 and
+    // 3), where the input's own order keeps it. Which written orders lose it is yq's, not
+    // derived here: every local value naming a key of any later source declines the fold, which
     // costs nothing but the fold. Not under `--yaml-fix-merge-anchor-to-spec`. Expand the merge
     // instead of folding it.
     if sort_keys && !record.spec_mode {
@@ -10398,7 +10399,7 @@ fn compute_validated_folded_keys<'v, 'c>(
             })
         };
         for (k, v) in obj {
-            if k > "<<" && !folded_keys.iter().any(|f| f == k) {
+            if !folded_keys.iter().any(|f| f == k) {
                 let text = match v {
                     OwnedValue::String(t) => Some(t.to_string()),
                     other => plain_scalar_text(other),

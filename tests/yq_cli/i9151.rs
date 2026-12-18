@@ -87,3 +87,20 @@ fn a_local_value_naming_no_later_source_key_still_folds_9151() {
     let out = run(".zz = 1", &NAMED.replace("type: name", "type: host"), FIRST);
     assert!(out.contains("!!merge <<: [*base, *live]"), "{out}");
 }
+
+/// The reviewer's counterexamples: the local keys sort before `<<`, and a source past index 1
+/// supplies the key. yq reads the folded form without it, so both are written out.
+#[test]
+fn a_local_value_naming_a_later_source_key_expands_wherever_the_local_key_sorts_9151() {
+    let one = "b0: &b0 {h: 9}\nb1: &b1 {name: api}\nm:\n  2: name\n  1: x\n  <<: [*b0, *b1]\n";
+    let out = run(".zz = 1", one, FIRST);
+    assert!(!out.contains("!!merge"), "{out}");
+    assert_eq!(
+        run(".m", &out, JSON),
+        "{\"1\":\"x\",\"2\":\"name\",\"h\":9,\"name\":\"api\"}\n"
+    );
+    let four = "s0: &s0 {h: 9}\ns1: &s1 {i: 8}\ns2: &s2 {j: 7}\ns3: &s3 {name: api}\nm:\n  _a: x\n  _b: name\n  <<: [*s0, *s1, *s2, *s3]\n";
+    let out = run(".zz = 1", four, FIRST);
+    assert!(!out.contains("!!merge"), "{out}");
+    assert!(run(".m", &out, JSON).contains("\"name\":\"api\""), "{out}");
+}
