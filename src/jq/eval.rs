@@ -46152,7 +46152,7 @@ fn next_document_token_scans(rest: &[u8]) -> bool {
             && !(marker && opens_block_collection(token))
             && token_after_property_scans(token);
     }
-    true // patchcov: coverage tolerate-line reason="unreachable: the later text failed to parse at a token, so a token follows the marker (#9100)"
+    true // patchcov: coverage tolerate-line reason="unreachable: later text with no token fails to parse only on a control character, which control_char_loaded keeps as an error first (#9100)"
 }
 
 /// Whether the token after a leading property or alias on the same line scans: go-yaml reads one
