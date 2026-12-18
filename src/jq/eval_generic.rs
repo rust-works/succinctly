@@ -28719,13 +28719,6 @@ fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
             return flow;
         }
     }
-    let mut rules = binary_fanout_rules::<S>(EmptyOperandOp::Arith(op));
-    // ADR-0030 P2 (#5429): under the presentation gate a result equal to its left scalar operand
-    // is handed on as that node, so it prints with the node's presentation, as yq's does.
-    if S::TAG == EvalTag::Yq {
-        rules.keeps_left_node = crate::jq::presentation_src::is_open();
-        rules.null_left_keeps_node = !op.yq_null_left_copies_right();
-    }
     binary_fanout_each_generic::<V, S>(
         |operand, operand_sink| {
             eval_each_generic::<S, V>(operand, value.clone(), false, cursor, operand_sink)
@@ -28733,7 +28726,7 @@ fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
         left,
         right,
         optional,
-        rules,
+        arithmetic_fanout_rules::<S>(op),
         |outer_val, inner_val, outer_is_left| {
             #[cfg(feature = "std")]
             if S::TAG == EvalTag::Yq {
@@ -42049,6 +42042,20 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
         return empty_outer_operand_pass_generic::<V, S>(&each_operand, inner_expr, op, sink);
     }
     abort.unwrap_or(outer)
+}
+
+/// The fanout rules of the arithmetic `op` (ADR-0030 P2, #5429): under yq's presentation gate a
+/// result equal to its left scalar operand is handed on as that node, so it prints with the node's
+/// presentation, as yq's does. Out of line, so the arithmetic arm, which every level of a
+/// recursion through arithmetic passes, holds no copy of the rules of its own (ADR-0025).
+#[inline(never)]
+fn arithmetic_fanout_rules<S: EvalSemantics>(op: ArithOp) -> BinaryFanoutRules {
+    let mut rules = binary_fanout_rules::<S>(EmptyOperandOp::Arith(op));
+    if S::TAG == EvalTag::Yq {
+        rules.keeps_left_node = crate::jq::presentation_src::is_open();
+        rules.null_left_keeps_node = !op.yq_null_left_copies_right();
+    }
+    rules
 }
 
 /// What a binary fanout pushes for the result `v` of its left operand `outer_val`, read from the
