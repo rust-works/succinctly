@@ -485,6 +485,11 @@ struct Parser<'a, const HAS_CR: bool> {
     flow_own_comments: Vec<(u32, u32)>,
     /// A comment that followed an empty flow value, held for the next value ([`FlowOwner::NextValue`]).
     flow_deferred_comment: Option<(u32, u32)>,
+    /// The value in a flow mapping that took `flow_deferred_comment` from before its key
+    /// (`{a: , # c` / `  b: 2`): yq holds that comment on the key, so the value has none of its own
+    /// and a comment on a later comma's line is its line comment, not a head for the next entry
+    /// ([`Self::comma_line`], #6334). Node positions are unique, so a stale one is never matched.
+    flow_inherited_comment: Option<usize>,
 
     /// A run of standalone `#` lines awaiting forward attachment as the
     /// *next* node's `head` (#798). Distinct from
@@ -913,6 +918,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             pending_head_comment: None,
             flow_own_comments: Vec::new(),
             flow_deferred_comment: None,
+            flow_inherited_comment: None,
             pending_head_lines: Vec::new(),
             last_head_foot_bp: None,
             comment_watermark: 0,
@@ -8125,7 +8131,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let starts_line = self.slice_contains_any_break(element_end.min(comma_pos), comma_pos);
         // Looked up for a comma that starts a line only, which keeps the map off the common path.
         if starts_line
-            && owner.is_some_and(|bp| self.comments.get(&bp).is_some_and(|c| !c.line.is_empty()))
+            && owner.is_some_and(|bp| {
+                self.flow_inherited_comment != Some(bp)
+                    && self.comments.get(&bp).is_some_and(|c| !c.line.is_empty())
+            })
         {
             CommaLine::Head
         } else {
@@ -9279,9 +9288,25 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 let has_value = !matches!(self.peek(), Some(b',' | b'}'));
                 let value_bp = self.bp_pos;
                 if has_value {
+                    // A comment from before the key, when the colon's line has none, is the key's
+                    // in yq; here it rides on the value, which then has no comment of its own.
+                    let from_before_key = self.flow_deferred_comment.is_none() && carried.is_some();
                     self.carry_flow_deferred(carried);
                     self.parse_flow_value_node()?;
+                    let had_line_comment = self
+                        .comments
+                        .get(&value_bp)
+                        .is_some_and(|c| !c.line.is_empty());
                     self.take_flow_deferred(value_bp);
+                    if from_before_key
+                        && !had_line_comment
+                        && self
+                            .comments
+                            .get(&value_bp)
+                            .is_some_and(|c| !c.line.is_empty())
+                    {
+                        self.flow_inherited_comment = Some(value_bp);
+                    }
                     prev_value = FlowOwner::Node(value_bp);
                 } else {
                     self.parse_flow_value_node()?;

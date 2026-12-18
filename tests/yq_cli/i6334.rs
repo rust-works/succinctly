@@ -791,3 +791,32 @@ fn test_flow_comments_that_still_differ_from_yq_6334() -> Result<()> {
     assert_ne!(stdout, "v:\n  - a: 1\nw: # c\n# f\n  - 1\ny: 2 # z\n");
     Ok(())
 }
+
+/// A comment before a key (`{a: , # c` / `  b: 2`) is the key's in yq, so the value after it has no
+/// line comment and takes the one on a later comma's line (`, # e`). The comment after a colon, and
+/// the one after a pair in a flow sequence, are the value's and keep both lines.
+#[test]
+fn test_a_comment_before_a_key_does_not_displace_a_later_comma_comment_6334() -> Result<()> {
+    for (doc, filter, expected) in [
+        (
+            "v: {a: , # c\n  b: 2\n  , # e\n  d: 3}\n",
+            ".",
+            "v: {a: '', b: 2, # e\n  d: 3}\n",
+        ),
+        (
+            "v: {a: # c\n  2\n  , # e\n  d: 3}\n",
+            ".",
+            "v: {a: 2, # c\n  # e\n  d: 3}\n",
+        ),
+        (
+            "v: [a: , # c\n  b\n  , # e\n  d]\n",
+            ".",
+            "v: [{a: ''}, b, # c\n  # e\n  d]\n",
+        ),
+        ("v: {a: , # c\n  b: 2}\n", ".", "v: {a: '', b: 2, # c\n}\n"),
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!((stdout.as_str(), code), (expected, 0), "{doc:?}");
+    }
+    Ok(())
+}
