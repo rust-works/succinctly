@@ -104,3 +104,23 @@ fn a_local_value_naming_a_later_source_key_expands_wherever_the_local_key_sorts_
     assert!(!out.contains("!!merge"), "{out}");
     assert!(run(".m", &out, JSON).contains("\"name\":\"api\""), "{out}");
 }
+
+/// yq compares the value's raw spelling with the key's text: `0x1F` and `~` lose the key like
+/// `name` does, and the same spellings stay whole when they differ (`0x1F` against `31`).
+#[test]
+fn a_local_value_spelled_as_a_later_source_key_expands_the_merge_9151() {
+    for (key, value) in [
+        ("0x1F", "0x1F"),
+        ("\"~\"", "~"),
+        ("\"True\"", "True"),
+        ("1.50", "1.50"),
+    ] {
+        let doc = format!(
+            "b0: &b0 {{h: 9}}\nb1: &b1 {{{key}: api}}\nm:\n  t: {value}\n  <<: [*b0, *b1]\n"
+        );
+        let out = run(".zz = 1", &doc, FIRST);
+        assert!(!out.contains("!!merge"), "{key}/{value}: {out}");
+    }
+    let doc = "b0: &b0 {h: 9}\nb1: &b1 {0x1F: api}\nm:\n  t: 31\n  <<: [*b0, *b1]\n";
+    assert!(run(".zz = 1", doc, FIRST).contains("!!merge"));
+}

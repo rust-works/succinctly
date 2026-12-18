@@ -10384,8 +10384,8 @@ fn compute_validated_folded_keys<'v, 'c>(
     // whenever a local key's scalar value is that key's name (`<<: [*a, *b]` and `t: name`, with
     // `name` in `*b`; seen with the local key before or after `<<`, and at source indices 1 and
     // 3), where the input's own order keeps it. Which written orders lose it is yq's, not
-    // derived here: every local value naming a key of any later source declines the fold, which
-    // costs nothing but the fold. Not under `--yaml-fix-merge-anchor-to-spec`. Expand the merge
+    // derived here: every local value naming a key of any later source declines the fold (by its
+    // text or its source spelling, which is what yq compares), which costs nothing but the fold. Not under `--yaml-fix-merge-anchor-to-spec`. Expand the merge
     // instead of folding it.
     if sort_keys && !record.spec_mode {
         let later_sources_supply = |text: &str| {
@@ -10400,11 +10400,19 @@ fn compute_validated_folded_keys<'v, 'c>(
         };
         for (k, v) in obj {
             if !folded_keys.iter().any(|f| f == k) {
+                // yq compares the raw spelling of the value (`0x1F`, `~`, `True`) with the key's
+                // text, so test the resolved text and the recorded source spelling both.
                 let text = match v {
                     OwnedValue::String(t) => Some(t.to_string()),
                     other => plain_scalar_text(other),
                 };
-                if text.is_some_and(|t| later_sources_supply(&t)) {
+                let spelled = comments.field(k).meta().spelling().filter(|t| !t.is_empty());
+                if text
+                    .as_deref()
+                    .into_iter()
+                    .chain(spelled)
+                    .any(later_sources_supply)
+                {
                     return MergeVerdict::Decline;
                 }
             }
