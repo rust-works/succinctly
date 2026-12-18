@@ -25288,6 +25288,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // #7099: so do `map`, `map_values` and `omit` over a scalar or null document, whose result is a
     // scalar or the `[]` a null becomes.
     let scalar_document_leading = reshape_presentation::carries_scalar_document_leading(expr)
+        && !cursor.index().synthesized_empty()
         && !matches!(
             cursor.value(),
             YamlValue::Mapping(_) | YamlValue::Sequence(_)

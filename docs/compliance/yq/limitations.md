@@ -1834,6 +1834,7 @@ What is still different, each a place that has not been taught the entries (an e
   `map(f)`, `map_values(f)` and `omit(keys)` over a scalar or null document give their result the same (#7099): `# c` / `---` / `5` stays `# c`, `---`, `5`, and a null becomes `[]` under the same comments, the scalar's own line comment dropped.
   That holds for the filter as a whole (`(map(.))`, `map(.) | .`, the first of several documents), not for one with a comma after it: `map(.), 1` still prints the bare result, where yq keeps the leading content (`to_entries, 1` over a mapping differs the same way).
   Over a null document yq's `map` and `map_values` also keep a line comment, a foot comment and an anchor on the `[]` (`# c` / `---` / `&a null` is `&a []`), which are dropped here.
+  `omit(["a"])` over an empty input or under `-n` prints `null` where yq prints an empty line.
   Over several documents `to_entries | from_entries` prints the `---` between them, where yq prints the first and none after it (`to_entries` and `with_entries` agree).
   An anchor a `select` drops while an alias to it stays prints the alias in yq (`b: *x`, unreadable without its anchor) and the alias's value here, the soundness rule of ADR-0017.
   An empty value inside a flow mapping (`{a: , b: 2}`) is `''` in yq and `null` here for every entry, repeated key or not.

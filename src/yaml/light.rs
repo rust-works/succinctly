@@ -2301,9 +2301,12 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         out: &mut Out,
     ) -> StreamResult {
         let self_ = self.resolve_bare_seq_item();
+        // The line break the reader stands in for an input with no document (`-n`, empty input,
+        // empty front matter) is no header: yq prints the result alone.
         if !self_.is_document_content()
             || self_.bp_pos != FIRST_DOCUMENT_BP
             || self_.index.after_bom()
+            || self_.index.synthesized_empty()
         {
             return Ok(());
         }
@@ -2314,8 +2317,8 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         ) {
             return Ok(());
         }
-        write_yq_header(out, self_.text, self_.index)?;
-        self_.write_head_comments_at(out, "", self_.bp_pos)?;
+        // The header and the head comments, each in the region a colorizer keeps apart (#5416).
+        self_.write_document_head(out, false)?;
         Ok(())
     }
 
