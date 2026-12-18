@@ -30414,16 +30414,6 @@ fn owned_assign_step<S: EvalSemantics>(
         SingleStep::Unclosed => None,
         SingleStep::Step(mut key) => {
             let old = owned_write_child::<S>(&mut key, state)?;
-            // #5273: `+` onto a container the slot holds, with the slot's own handle, so the
-            // array, object or string grows where it is instead of being copied.
-            if S::TAG == EvalTag::Jq && owned_grows_in_place(old, &rhs) {
-                let (OwnedAssignRhs::Combine(_, right) | OwnedAssignRhs::DefaultCombine(_, right)) =
-                    rhs
-                else {
-                    return None;
-                };
-                return Some(owned_grow::<S>(owned_slot_mut(&key, state)?, right));
-            }
             let yq_shape = match &key {
                 StepKey::Field(name) if matches!(state, OwnedValue::Object(_)) => {
                     // A key with a glob character writes into every key it matches in yq, and
@@ -30436,6 +30426,22 @@ fn owned_assign_step<S: EvalSemantics>(
                 }
                 _ => YqWrite::Other,
             };
+            // #5273: `+` onto a container the slot holds, with the slot's own handle, so the
+            // array, object or string grows where it is instead of being copied. In yq mode, a
+            // fold step's append of a sequence to a sequence only (#7108).
+            let grows = if S::TAG == EvalTag::Jq {
+                owned_grows_in_place(old, &rhs)
+            } else {
+                yq_fold_appends(expr, old, &rhs, yq_shape)
+            };
+            if grows {
+                let (OwnedAssignRhs::Combine(_, right) | OwnedAssignRhs::DefaultCombine(_, right)) =
+                    rhs
+                else {
+                    return None; // patchcov: coverage tolerate-line reason="unreachable: `grows` is true only for a `Combine` or `DefaultCombine` right side (owned_grows_in_place, yq_fold_appends) (#7108)"
+                };
+                return Some(owned_grow::<S>(owned_slot_mut(&key, state)?, right));
+            }
             let new_value = owned_assign_new_value::<S>(expr, rhs, old, yq_shape)?;
             Some(match key {
                 StepKey::Field(name) => set_field(state, name.into_owned(), new_value)
@@ -30683,6 +30689,20 @@ fn owned_assign_new_value<S: EvalSemantics>(
         OwnedAssignRhs::Alternative(_) if old.is_truthy() => Some(old.clone()),
         OwnedAssignRhs::Alternative(value) => Some(value),
     }
+}
+
+/// Whether a yq-mode fold step's write appends a sequence to the sequence a plain field holds
+/// (#7108): `.a += [$x]`, or `.a |= . + [$x]`. Any other pairing of the two, a `null` or a mapping
+/// on the left among them, is the evaluator's.
+fn yq_fold_appends(expr: &Expr, old: &OwnedValue, rhs: &OwnedAssignRhs, yq_shape: YqWrite) -> bool {
+    matches!(expr, Expr::CompoundAssign { .. } | Expr::Update { .. })
+        && matches!(yq_shape, YqWrite::PlainField)
+        && yq_fold_step_active()
+        && matches!(old, OwnedValue::Array(_))
+        && matches!(
+            rhs,
+            OwnedAssignRhs::Combine(ArithOp::Add, OwnedValue::Array(_))
+        )
 }
 
 /// The error a single-step write reports if its container ever stops being
@@ -46031,14 +46051,29 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
     optional: bool,
     allow_controls: bool,
 ) -> QueryResult<'a, W> {
+    // yq's decoder drops one byte-order mark at the start of the text it reads, so `"\u{feff}a" |
+    // from_yaml` is `"a"` and a lone mark is the empty string's `EOF` (#9153). The transcoded
+    // text of `from_props` and the other codecs is not read that way: a mark there is part of a
+    // key.
+    let (text, marked) = match text.strip_prefix('\u{feff}') {
+        Some(rest) if !allow_controls && S::TAG == EvalTag::Yq => (rest.to_owned(), true),
+        _ => (text, false),
+    };
     // Only the empty string is yq's `EOF`: whitespace or a bare comment is a document with no
     // content, which decodes to null.
     if text.is_empty() {
         return suppress_or_raise(EvalError::new("EOF"), optional);
     }
-    let header_preprocess = YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed);
+    // The mark also keeps yq's header step off the text, as a BOM-prefixed file has none (#5357):
+    // `"\u{feff}--- a\nb" | from_yaml` is `"a b"`, `"\u{feff}--- a\nb: 1"` an error and
+    // `"\u{feff}---\n---\nx"` a null document, where the text without the mark is read with its
+    // first `--- a` line glued (`"ab"`, `{"ab": 1}`) and its run of markers as one document (`"x"`).
+    let header_preprocess =
+        !marked && YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed);
     let build = |input: &[u8]| {
-        if allow_controls {
+        if marked {
+            crate::yaml::YamlIndex::build_yq_after_bom(input)
+        } else if allow_controls {
             crate::yaml::YamlIndex::build_yq_allow_controls(input, false)
         } else if !header_preprocess {
             crate::yaml::YamlIndex::build_yq_controls_no_head(input)
@@ -46097,6 +46132,30 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
                 Err(e)
             }
         }
+        // A refusal #8239 made and left, whose first token does not scan, is yq's error too.
+        Err(e @ crate::yaml::YamlError::DocumentStartBelowBlockScalar { .. }) => Err(e),
+        // Any other refusal past the first document is one yq never reaches either (#9100): its
+        // decoder stops after that document, and only its scanner reads on, by one token. The
+        // text in front of the marker has to read on its own, which it does not when the marker
+        // stands inside a quoted scalar or a flow collection of that document.
+        Err(e) => match first_of_several_documents(bytes, bytes.len()) {
+            // A control character yq's reader has loaded by then is its error too (see
+            // `control_char_loaded`).
+            Some(first)
+                if matches!(e, crate::yaml::YamlError::ControlCharacter { offset }
+                    if control_char_loaded(&bytes[first.len()..], offset.saturating_sub(first.len()))) =>
+            {
+                Err(e)
+            }
+            Some(first) if next_document_token_scans(&bytes[first.len()..]) => match build(first) {
+                Ok(index) => {
+                    bytes = first;
+                    Ok(index)
+                }
+                Err(_) => Err(e),
+            },
+            _ => Err(e),
+        },
         built => built,
     };
     let index = match built {
@@ -46156,6 +46215,97 @@ fn first_of_several_documents(text: &[u8], offset: usize) -> Option<&[u8]> {
         at += line.len() + 1;
     }
     None
+}
+
+/// Whether go-yaml's scanner reads the first token after a document's end, `rest` starting at the
+/// marker line that ends it (#9100). Blank lines, comments and further markers are no token. A
+/// block collection on a `---` line fails there, since its indicator or key is read with it.
+fn next_document_token_scans(rest: &[u8]) -> bool {
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    for line in rest.split(|&b| matches!(b, b'\n' | b'\r')) {
+        let marker = (line.starts_with(b"---") || line.starts_with(b"..."))
+            && line.get(3).map_or(true, blank);
+        let text = if marker { &line[3..] } else { line };
+        let indent = text
+            .iter()
+            .take_while(|&&b| b == b' ' || (marker && b == b'\t'))
+            .count();
+        let token = &text[indent..];
+        if token.iter().all(blank) || token.first() == Some(&b'#') {
+            continue;
+        }
+        return first_token_scans(token)
+            && !(marker && opens_block_collection(token))
+            && token_after_property_scans(token);
+    }
+    true // patchcov: coverage tolerate-line reason="unreachable: later text with no token fails to parse only on a control character, which control_char_loaded keeps as an error first (#9100)"
+}
+
+/// Whether the token after a leading property or alias on the same line scans: go-yaml reads one
+/// token past `&a`, `*a` and `!t`, so `!t - x`, `&a ? x`, `&a "q`, `` !t `x `` and `!t @x` fail
+/// where `&a : x`, `!t [`, `!t "ok"`, `!t -x`, a second property and a property alone do not (#9100).
+fn token_after_property_scans(token: &[u8]) -> bool {
+    if !matches!(token.first(), Some(b'&' | b'*' | b'!')) {
+        return true;
+    }
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    let after = &token[token.iter().position(blank).unwrap_or(token.len())..];
+    let next = &after[after.iter().take_while(|&b| blank(b)).count()..];
+    match next.first() {
+        Some(b'-' | b'?') => next.get(1).is_some_and(|b| !blank(b)),
+        Some(b'`' | b'@') => false,
+        Some(b'"' | b'\'') => first_token_scans(next),
+        _ => true,
+    }
+}
+
+/// Whether a control character `at` bytes into `rest` (the text from the marker that ends the first
+/// document) is one yq's reader has loaded when its scanner reads the first token (#9100). go-yaml
+/// checks control characters as it loads its input in 512-byte chunks, counted from the start of
+/// `rest`, and the scanner loads only as far as the chunk holding the end of that token's line; a
+/// `rest` of nothing but comments and markers is read to its end. Measured against yq v4.53.3.
+fn control_char_loaded(rest: &[u8], at: usize) -> bool {
+    const CHUNK: usize = 512;
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    let mut start = 0;
+    for line in rest.split_inclusive(|&b| matches!(b, b'\n' | b'\r')) {
+        let end = start + line.len();
+        let marker = (line.starts_with(b"---") || line.starts_with(b"..."))
+            && line
+                .get(3)
+                .map_or(true, |&b| blank(&b) || matches!(b, b'\n' | b'\r'));
+        let text = if marker { &line[3..] } else { line };
+        let token = text.iter().find(|b| !blank(b));
+        if token.is_some_and(|&b| !matches!(b, b'\n' | b'\r' | b'#')) {
+            return at < (end / CHUNK + 1) * CHUNK;
+        }
+        start = end;
+    }
+    true
+}
+
+/// Whether `token`, the content of a `---` line, opens a block collection: a `-`, `?` or `:`
+/// indicator, or a `:` that makes a key of what is before it, outside quotes and flow brackets.
+fn opens_block_collection(token: &[u8]) -> bool {
+    let ends = |at: usize| token.get(at).map_or(true, |b| matches!(b, b' ' | b'\t'));
+    if matches!(token.first(), Some(b'-' | b'?' | b':')) && ends(1) {
+        return true;
+    }
+    if matches!(token.first(), Some(b'[' | b'{' | b'|' | b'>')) {
+        return false;
+    }
+    let mut quote = None;
+    for (at, &b) in token.iter().enumerate() {
+        match quote {
+            Some(open) if b == open => quote = None,
+            Some(_) => {}
+            None if matches!(b, b'"' | b'\'') && (at == 0 || ends(at - 1)) => quote = Some(b),
+            None if b == b'#' && at > 0 && ends(at - 1) => return false,
+            None if b == b':' && ends(at + 1) => return true,
+            None => {}
+        }
+    }
+    false
 }
 
 /// Whether the first document of `text` is over before `text` ends (#8681): another document
@@ -109687,6 +109837,50 @@ fn yq_reader_del_target_from_root(stages: &[Expr], split: usize) -> Option<Expr>
     }
 }
 
+/// A `del()` target that reads metadata of its input itself (`. | line`, a bare `tag`, `(key)`),
+/// rewritten to `.` for an input that has a parent (#9119). yq's reader answers a node that keeps
+/// its input's parent and key (`CreateReplacement`), so it is the input's slot in that parent: it
+/// deletes nothing from the value passed on and stops nothing, which the walk answers for `.` there
+/// (#9057). As a reader the walk declined it, and the batch took the resolver, which does not pad
+/// in order: `.a | del(.x[2], (. | line), .c)` left `x: [1]` where yq leaves `x: [1, null]`.
+/// Through parentheses, `?` and commas; `None` where no target has that shape.
+fn yq_input_reader_del_target(expr: &Expr) -> Option<Expr> {
+    let reads_input = |e: &Expr| match unwrap_paren(e) {
+        Expr::Pipe(stages) => {
+            let readers = stages
+                .iter()
+                .position(|stage| !matches!(unwrap_paren(stage), Expr::Identity))
+                .unwrap_or(stages.len());
+            readers < stages.len() && stages[readers..].iter().all(is_yq_slot_reader)
+        }
+        other => is_yq_slot_reader(other),
+    };
+    if reads_input(expr) {
+        return Some(Expr::Identity);
+    }
+    match expr {
+        Expr::Paren(inner) => yq_input_reader_del_target(inner).map(|r| Expr::Paren(Box::new(r))),
+        Expr::Optional(inner) => {
+            yq_input_reader_del_target(inner).map(|r| Expr::Optional(Box::new(r)))
+        }
+        Expr::Comma(branches) => {
+            let rewritten: Vec<Option<Expr>> =
+                branches.iter().map(yq_input_reader_del_target).collect();
+            if rewritten.iter().all(Option::is_none) {
+                return None;
+            }
+            Some(Expr::Comma(
+                branches
+                    .iter()
+                    .zip(rewritten)
+                    .map(|(original, new)| new.unwrap_or_else(|| original.clone()))
+                    .collect(),
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Whether a `del()` navigation step goes below the root (a key, an index, `.[]`, a slice), so the
 /// nodes it yields have a parent in yq. `.`, `..` and the like do not.
 fn del_target_steps_down(e: &Expr) -> bool {
@@ -137745,9 +137939,15 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // yq, which pads and vivifies in order with the other targets: `del(.[5], (.x | key))` on
     // `null` raises at `.x` of the array `.[5]` made. The walk declines the readers, so it takes the
     // target as #4476's rewrite reads it, whose soundness checks (#8020) still apply.
+    // #9119: for an input that has a parent, a reader of the input itself is `.` there.
     if S::TAG == EvalTag::Yq && any_subexpr(path_expr, &mut is_yq_slot_reader) {
-        if let Some(slot_target) =
-            yq_slot_keeping_del_target(path_expr).filter(yq_del_walk_admitted)
+        let of_input = input_stays
+            .then(|| yq_input_reader_del_target(path_expr))
+            .flatten();
+        let target = of_input.as_ref().unwrap_or(path_expr);
+        if let Some(slot_target) = yq_slot_keeping_del_target(target)
+            .or_else(|| of_input.clone())
+            .filter(yq_del_walk_admitted)
         {
             return yq_del_walk_on_owned::<W>(&slot_target, result, optional, input_stays);
         }

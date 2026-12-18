@@ -12,7 +12,7 @@ macro_rules! owned_null {
 }
 
 use anyhow::{Context, Result};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -4500,8 +4500,60 @@ enum ArrayWriteShape {
     /// Appends one string literal (`+= "z"`, `|= . + "z"`, `= PATH + "z"`, #7070): yq copies the
     /// quote style of the sequence's first element onto it.
     AppendsString,
-    /// Reverses the sequence in place via a bare `|= reverse` (#8770).
+    /// Reverses the sequence in place: `|= reverse` (#8770) or `= (PATH | reverse)` (#2511).
     Reverses,
+    /// Keeps one run of the sequence in place: `|= .[S:E]` or `= (PATH | .[S:E])` (#2511).
+    Slices(Option<i64>, Option<i64>),
+}
+
+impl ArrayWriteShape {
+    /// The shape of a stage that rearranges its input without making any element.
+    fn of_reshape(expr: &Expr) -> Self {
+        match strip_parens(expr) {
+            Expr::Builtin(Builtin::Reverse) => Self::Reverses,
+            Expr::Slice { start, end, .. } => Self::Slices(*start, *end),
+            _ => Self::None,
+        }
+    }
+
+    /// The shape of `PATH = value` when `value` is `PATH` itself rearranged (#2511).
+    fn of_self_reshape(path: &Expr, value: &Expr) -> Self {
+        let Expr::Pipe(stages) = strip_parens(value) else {
+            return Self::None;
+        };
+        let Some((last, read)) = stages.split_last() else {
+            return Self::None;
+        };
+        let (mut written, mut source) = (Vec::new(), Vec::new());
+        if static_path_steps(path, &mut written)
+            && read.iter().all(|s| static_path_steps(s, &mut source))
+            && written == source
+        {
+            Self::of_reshape(last)
+        } else {
+            Self::None
+        }
+    }
+
+    /// For each result element of a `len`-element sequence so rearranged, the slot it came from.
+    fn sources(self, len: usize) -> Option<Vec<usize>> {
+        match self {
+            Self::Reverses => Some((0..len).rev().collect()),
+            Self::Slices(start, end) => {
+                let bound = |b: i64| {
+                    let from_end = usize::try_from(b.unsigned_abs()).unwrap_or(usize::MAX);
+                    if b < 0 {
+                        len.saturating_sub(from_end)
+                    } else {
+                        from_end.min(len)
+                    }
+                };
+                let start = start.map_or(0, bound);
+                Some((start..end.map_or(len, bound).max(start)).collect())
+            }
+            Self::None | Self::AppendsString => None,
+        }
+    }
 }
 
 /// A path a write actually touched, plus what it did there (#870).
@@ -5512,7 +5564,7 @@ fn collect_write_targets_with_aliases_and_int_keys(
                 ) {
                     ArrayWriteShape::AppendsString
                 } else {
-                    ArrayWriteShape::None
+                    ArrayWriteShape::of_self_reshape(path, value)
                 };
                 let before = out.len();
                 push_with_shape(
@@ -5534,9 +5586,8 @@ fn collect_write_targets_with_aliases_and_int_keys(
                         true
                     };
                 }
-                // Bare `|= reverse` (#8770) or `.a |= . + "z"` (#7070).
+                // Bare `|= reverse` (#8770), `|= .[S:E]` (#2511) or `.a |= . + "z"` (#7070).
                 let array_shape = match strip_parens(filter) {
-                    Expr::Builtin(Builtin::Reverse) => ArrayWriteShape::Reverses,
                     Expr::Arithmetic {
                         op: ArithOp::Add,
                         left,
@@ -5547,7 +5598,7 @@ fn collect_write_targets_with_aliases_and_int_keys(
                     {
                         ArrayWriteShape::AppendsString
                     }
-                    _ => ArrayWriteShape::None,
+                    _ => ArrayWriteShape::of_reshape(filter),
                 };
                 let before = out.len();
                 push_with_shape(
@@ -6990,19 +7041,17 @@ fn array_sources(
             return vec![None; r_items.len()];
         }
 
-        // #8770: a bare single-stage `|= reverse` maps every element by exact reverse index, even
-        // when elements hold equal values (`[!!bool maybe, !!bool nope]`, `[a # c0, a # c1, b # c2]`)
-        // that `align_by_value` would pair first-come-first-served.
-        if wholesale_sets.len() == 1
-            && !has_child_target
-            && *array_shape == ArrayWriteShape::Reverses
-            && p_items.len() == r_items.len()
-            && r_items
-                .iter()
-                .enumerate()
-                .all(|(i, r)| *r == p_items[p_items.len() - 1 - i])
-        {
-            return (0..p_items.len()).rev().map(Some).collect();
+        // #8770, #2511: a single-stage reverse or slice says which slot every element came from,
+        // even when elements hold equal values (`[!!bool maybe, !!bool nope]`, `[a # c0, a # c1,
+        // b # c2]`) that `align_by_value` would pair first-come-first-served.
+        if wholesale_sets.len() == 1 && !has_child_target {
+            if let Some(sources) = array_shape.sources(p_items.len()) {
+                if sources.len() == r_items.len()
+                    && sources.iter().zip(r_items).all(|(&p, r)| *r == p_items[p])
+                {
+                    return sources.into_iter().map(Some).collect();
+                }
+            }
         }
 
         // Otherwise the expression read the document, so some of these
@@ -7091,10 +7140,8 @@ fn array_sources(
 /// `.arr |= reverse` was quadratic when this matched by rescanning.
 ///
 /// Ties are broken by document order, which is right for an insertion or a
-/// deletion but arbitrary for a permutation of *equal* elements: reversing
-/// `[a # c0, a # c1]` pairs `c0` with the first `a` where real yq, which
-/// tracks node identity, pairs `c1`. Values alone cannot tell those apart;
-/// see [`reconcile_presentation`]'s own doc comment.
+/// deletion but arbitrary for a permutation of *equal* elements. Values alone
+/// cannot tell those apart; see [`reconcile_presentation`]'s own doc comment.
 fn align_by_value(p_items: &[OwnedValue], r_items: &[OwnedValue]) -> Vec<Option<usize>> {
     let mut buckets: HashMap<u64, VecDeque<usize>> = HashMap::new();
     for (i, v) in p_items.iter().enumerate() {
@@ -7373,9 +7420,9 @@ fn without_scalar_root_head_after_bom<W: AsRef<[u64]> + Clone>(
 /// **Remaining gaps.** Both predate #870 and neither is a wrong *value*:
 ///
 /// 1. Real `yq` carries presentation on *node identity*, which values can
-///    only approximate. Under a genuine permutation of **equal** elements
-///    the pairing is arbitrary: reversing `[a # c0, a # c1]` pairs `c0`
-///    with the first `a` where `yq`, which knows the nodes, pairs `c1`.
+///    only approximate. A lone reverse or slice says where each element went
+///    ([`ArrayWriteShape::sources`], #8770, #2511); under any other permutation
+///    of **equal** elements the pairing is arbitrary.
 /// 2. Object fields are matched by key, never aligned by value: a key names
 ///    the same node however the map is reordered, and aligning object
 ///    children by value would let one key inherit a *different* key's
@@ -8981,7 +9028,21 @@ fn enforce_anchor_soundness_printed(
         if copied.is_empty() {
             break;
         }
-        let mut mismatched = merges_not_reading_back(value, comments, sort_keys, &copied);
+        // #9137: found on the value itself, since reading the document back cannot show it.
+        let mut mismatched: Vec<_> = copied
+            .iter()
+            .filter(|path| {
+                copied_merge_overrides_key(
+                    owned_value_at(value, path),
+                    comment_tree_at_meta_path(comments, path),
+                    sort_keys,
+                )
+            })
+            .cloned()
+            .collect();
+        if mismatched.is_empty() {
+            mismatched = merges_not_reading_back(value, comments, sort_keys, &copied);
+        }
         if mismatched.is_empty() {
             break;
         }
@@ -8992,6 +9053,70 @@ fn enforce_anchor_soundness_printed(
         settled.extend(mismatched);
         enforce_anchor_soundness_aliases(value, comments, sort_keys, origin);
         let _ = validate_merge_records(value, comments, sort_keys);
+    }
+}
+
+/// Whether a lookup into the written mapping would answer another value for a key it holds before
+/// its copied `"<<"` entry (#9137).
+///
+/// In yq's merge order a `<<` replaces the keys written before it, the source's own `<<` included,
+/// and the last-listed source of a sequence wins. A reader's rendering of the mapping lists such a
+/// nested `<<` as data instead ([`merges_resolved`] keeps the held key), so
+/// [`merges_not_reading_back`] cannot see the override. The spec order keeps the held key.
+fn copied_merge_overrides_key(
+    value: Option<&OwnedValue>,
+    tree: &CommentTree,
+    sort_keys: bool,
+) -> bool {
+    if succinctly::yaml::merge_anchor_to_spec() {
+        return false;
+    }
+    let Some(OwnedValue::Object(map)) = value else {
+        return false;
+    };
+    let Some(merge) = map.get("<<") else {
+        return false;
+    };
+    let mut merged = IndexMap::new();
+    merged_lookups(merge, tree.field("<<"), &mut merged, 0);
+    // `--sort-keys` writes a block mapping's keys in byte order and leaves a flow mapping's as they
+    // are, so either order can put the key first.
+    let merge_position = map.keys().position(|key| key == "<<");
+    map.iter().enumerate().any(|(position, (key, held))| {
+        let written_before =
+            merge_position.is_some_and(|merge| position < merge) || (sort_keys && key < "<<");
+        written_before
+            && merged.get(key).is_some_and(|(value, value_tree)| {
+                merges_resolved(value, value_tree, 0) != merges_resolved(held, tree.field(key), 0)
+            })
+    })
+}
+
+/// Add to `out` what a yq-order lookup finds in the merge source `value` (a mapping, or a sequence
+/// of them): each member in order, a later one replacing an earlier one.
+fn merged_lookups<'v>(
+    value: &'v OwnedValue,
+    tree: &'v CommentTree,
+    out: &mut IndexMap<&'v str, (&'v OwnedValue, &'v CommentTree)>,
+    depth: usize,
+) {
+    assert_value_tree_depth(depth);
+    match value {
+        OwnedValue::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                merged_lookups(item, tree.at_index(i), out, depth + 1);
+            }
+        }
+        OwnedValue::Object(map) => {
+            for (key, member) in map {
+                if key == "<<" && is_tree_merge_key(tree) {
+                    merged_lookups(member, tree.field("<<"), out, depth + 1);
+                } else {
+                    out.insert(key, (member, tree.field(key)));
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -10134,12 +10259,16 @@ fn compute_validated_folded_keys<'v, 'c>(
     }
 
     // If not sorting keys, decline when surviving local keys were reordered relative to `slots`
-    // (e.g. `sort_keys(..)` reordered local keys around `<<`).
-    if !sort_keys && slot_locals.len() > 1 {
-        let obj_locals: Vec<&str> = obj.keys().filter(|k| slot_local_set.contains(k)).collect();
-        if obj_locals != slot_locals {
-            return MergeVerdict::Decline;
-        }
+    // (e.g. `sort_keys(..)` reordered local keys around `<<`). In default mode an override can
+    // also read as moved where nothing was, which is settled once the folded keys are known.
+    let locals_moved = !sort_keys
+        && slot_locals.len() > 1
+        && !obj
+            .keys()
+            .filter(|k| slot_local_set.contains(k))
+            .eq(slot_locals.iter().copied());
+    if locals_moved && record.spec_mode {
+        return MergeVerdict::Decline;
     }
 
     // v1 pre-merge shadow check: in default mode, decline if any surviving local key written
@@ -10161,7 +10290,11 @@ fn compute_validated_folded_keys<'v, 'c>(
                                 .iter()
                                 .any(|&k| anchor_supplies_key(anchor.as_str(), k, declared))
                             {
-                                return MergeVerdict::DeclinePreMergeShadow;
+                                return if locals_moved {
+                                    MergeVerdict::Decline
+                                } else {
+                                    MergeVerdict::DeclinePreMergeShadow
+                                };
                             }
                         }
                     }
@@ -10300,7 +10433,7 @@ fn compute_validated_folded_keys<'v, 'c>(
     // Redeclaration soundness check (ADR-0018 Rule 4(a)): if any emitted local key placed BEFORE
     // a `<<` slot declares an `&anchor` (on its key or value subtree) with the same name as a
     // merge source anchor, emitting `<<: *c` would resolve `*c` to that local declaration on
-    // read-back. Check source slot order (used by `!sort_keys` and flow mappings), and when
+    // read-back. Check source slot order (used by `!sort_keys`), and when
     // `sort_keys` is set also check sorted order (`k < "<<"` emitted before `!!merge <<:`).
     {
         let mut redeclared_before_merge: std::collections::BTreeSet<&'c str> =
@@ -10423,7 +10556,62 @@ fn compute_validated_folded_keys<'v, 'c>(
         }
     }
 
+    if locals_moved && !merge_reader_keeps_order(obj, record, &folded_keys, declared) {
+        return MergeVerdict::Decline;
+    }
+
     MergeVerdict::Fold(folded_keys)
+}
+
+/// Whether a reader of the folded text would list `obj`'s keys in the order it holds them, so a
+/// local key that overrides a source listed after the first, and so sits at that source's
+/// position, is no reorder (#8904). Default mode only; a source that itself folds a merge is not
+/// answered for.
+#[inline(never)]
+fn merge_reader_keeps_order<'c>(
+    obj: &ObjectMap,
+    record: &MappingMergeRecord,
+    folded_keys: &[String],
+    declared: &IndexMap<&'c str, DeclaredMergeAnchor<'_, 'c>>,
+) -> bool {
+    let items = folded_emit_items(obj, record, folded_keys, false);
+    let local_at: std::collections::BTreeMap<&str, usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(at, item)| match item {
+            MappedEmitItem::Local(k, _) => Some((*k, at)),
+            MappedEmitItem::Merge(_) => None,
+        })
+        .collect();
+    let mut order: IndexSet<&str> = IndexSet::new();
+    for (at, item) in items.iter().enumerate() {
+        match item {
+            MappedEmitItem::Local(k, _) => {
+                order.insert(*k);
+            }
+            MappedEmitItem::Merge(entry) => {
+                // Sources are read from the last listed to the first, whose overridden keys
+                // move to the override.
+                for (n, anchor) in entry.anchors.iter().enumerate().rev() {
+                    let Some(DeclaredMergeAnchor {
+                        value: OwnedValue::Object(source),
+                        folded_keys: None,
+                        ..
+                    }) = declared.get(anchor.as_str())
+                    else {
+                        return false;
+                    };
+                    for key in source.keys() {
+                        let moves = n == 0 && local_at.get(key).is_some_and(|&local| local > at);
+                        if obj.contains_key(key) && !moves {
+                            order.insert(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    obj.keys().eq(order.iter().copied())
 }
 
 /// Non-folded local keys of `obj` in their exact folded emission order (#8721).
@@ -11077,13 +11265,9 @@ fn scan_anchor_soundness<'v, 'c>(
     }
     match value {
         OwnedValue::Object(fields) => {
-            // Mirror the block-mapping arm's own ordering, so "emitted
-            // before" here means the same thing it will at write time. The
-            // flow arm doesn't sort, but a flow container's keys can only
-            // have come from source order, where a declaration always
-            // precedes its aliases (a forward reference is rejected at
-            // index build) — so walking sorted there can only drop a mark
-            // that would have been fine, never keep one that wouldn't.
+            // Mirror the mapping arms' own ordering (block and flow both
+            // sort under `-S`, #9145), so "emitted before" here means the
+            // same thing it will at write time.
             let mut keys: Vec<&str> = fields.keys().collect();
             if sort_keys {
                 keys.sort_unstable();
@@ -15373,8 +15557,8 @@ fn fit_copy_to_value(node: &mut CommentTree, value: &OwnedValue) {
 /// Gives the elements a write appends from document nodes those nodes' presentation (#8711):
 /// `.a += .c`, `.a += [.b, .c]` and their `.a = .a + ...` forms. yq appends a clone of each node, so
 /// quoting and comments come with it. A node appended by itself, not as an item of a sequence, takes
-/// the quote style of the target's first item (#7070); a number or boolean keeps its own, where yq
-/// would quote it into a string.
+/// the style of the target's first item -- a string its quoting, a mapping flow or block -- (#7070);
+/// a number or boolean keeps its own, where yq would quote it into a string.
 ///
 /// #8793: so are the items of a sequence an assignment builds (`.x = [.b, .b]`), from its first
 /// slot, and each stage's of a pipe of appends (`.a += .c | .a += .b`). The stages may share a
@@ -15638,10 +15822,16 @@ fn propagate_appended_copy_presentation(
                         }
                         copy.meta_mut().style = style;
                     }
-                    // yq writes a mapping appended by itself in block style, its comment elsewhere.
-                    (OwnedValue::Object(_), _) => {
-                        copy.meta_mut().style = "";
-                        copy.meta_mut().comment = None;
+                    // A mapping takes the collection style of the target's first item: flow after
+                    // a `{..}` or `[..]`, block after a scalar or a block collection, and then
+                    // its comment goes elsewhere. Into an empty sequence it keeps its own.
+                    (OwnedValue::Object(_), Some(style)) => {
+                        if style == "flow" {
+                            copy.meta_mut().style = "flow";
+                        } else {
+                            copy.meta_mut().style = "";
+                            copy.meta_mut().comment = None;
+                        }
                     }
                     _ => {}
                 }
@@ -27002,14 +27192,14 @@ fn emit_yaml_value_at_depth(
                     flow_item(format!("{key}:{anchor} {val}"), v, field_comments)
                 };
                 let mut entries: Vec<_> = match validated_merge {
-                    Some(record) => collect_folded_emit_items(obj, record, false)
+                    Some(record) => collect_folded_emit_items(obj, record, config.sort_keys)
                         .into_iter()
                         .map(|item| match item {
                             MappedEmitItem::Merge(entry) => render_flow_merge_entry(entry),
                             MappedEmitItem::Local(k, v) => render_flow_field(k, v, true, 0),
                         })
                         .collect(),
-                    None => ObjectEntries::of(obj, comments, false)
+                    None => ObjectEntries::of(obj, comments, config.sort_keys)
                         .map(|(k, v, live, ordinal)| render_flow_field(k, v, live, ordinal))
                         .collect(),
                 };
@@ -27352,7 +27542,18 @@ fn collect_folded_emit_items<'a>(
     sort_keys: bool,
 ) -> Vec<MappedEmitItem<'a>> {
     let folded_keys = record.folded_keys.as_deref().unwrap_or(&[]);
-    let is_folded = |k: &str| folded_keys.iter().any(|f| f == k);
+    folded_emit_items(obj, record, folded_keys, sort_keys)
+}
+
+/// [`collect_folded_emit_items`] for folded keys not yet stored on `record`.
+fn folded_emit_items<'a>(
+    obj: &'a ObjectMap,
+    record: &'a MappingMergeRecord,
+    folded_keys: &[String],
+    sort_keys: bool,
+) -> Vec<MappedEmitItem<'a>> {
+    let folded: std::collections::BTreeSet<&str> = folded_keys.iter().map(String::as_str).collect();
+    let is_folded = |k: &str| folded.contains(k);
     let mut items: Vec<MappedEmitItem<'a>> = Vec::with_capacity(obj.len() + 1);
     let mut emitted_locals: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
 
@@ -30297,8 +30498,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // #3475: an array of the document's own nodes (`[.users[] | select(.age > 30)]`) streams from
     // their cursors too, to stdout: the DOM route copied the whole sequence into an owned value
     // and a comment tree first. `--inplace` and `--slurp` keep their own gates. `--sort-keys`
-    // sorts a flow mapping in the streamers and not on the DOM route, so it keeps the DOM route
-    // for every document rather than only those without a comment.
+    // keeps the DOM route for every document: the two routes have not been compared under it
+    // since the DOM route began sorting flow mappings (#9145).
     let streams_array_of_nodes = !args.sort_keys && is_array_of_nodes(&program.expr);
     // #8444: a slice alone (`.a[1:]`) streams as the sequence of the element nodes it covers, to
     // stdout, under the same conditions: the DOM route copied the slice and replayed its

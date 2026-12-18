@@ -43,9 +43,11 @@ pub(super) fn supported(expr: &Expr) -> bool {
             .is_some_and(|(target, ..)| supported(target)),
         Expr::Paren(inner) => supported(inner),
         // #8140: the value writes of a split comma target may go past a slice.
-        Expr::Pipe(parts) => parts
-            .iter()
-            .all(|part| supported(part) || (sliced_write(part) && parts.iter().any(split_rename))),
+        Expr::Pipe(parts) => parts.iter().enumerate().all(|(i, part)| {
+            supported(part)
+                || (sliced_write(part) && parts.iter().any(split_rename))
+                || (entry_selection(part) && among_entries(parts, i))
+        }),
         Expr::Arithmetic {
             op, left, right, ..
         } => plain_op(op) && supported(left) && supported(right),
@@ -113,6 +115,112 @@ fn restore_head(rebuilt: &mut CommentTree, original: &CommentTree) {
         Vec::new(),
         original.meta(),
     );
+}
+
+/// Whether `expr` only reorders or drops items of the list it reads: `reverse`, a `sort_by` of a
+/// pure test, a slice, or a `del` of literal indexes and slices (#6674).
+fn entry_selection(expr: &Expr) -> bool {
+    fn dropped(path: &Expr) -> bool {
+        match path {
+            Expr::Paren(inner) => dropped(inner),
+            Expr::Index { .. } | Expr::Slice { .. } => true,
+            Expr::Comma(parts) => parts.iter().all(dropped),
+            _ => false,
+        }
+    }
+    match expr {
+        Expr::Paren(inner) => entry_selection(inner),
+        Expr::Builtin(Builtin::Reverse) | Expr::Slice { .. } => true,
+        Expr::Builtin(Builtin::SortBy(f)) => pure_condition(f),
+        Expr::Builtin(Builtin::Del(path)) => dropped(path),
+        _ => false,
+    }
+}
+
+/// An [`entry_selection`] that yq applies to the list it is given (`reverse`, `sort_by`, `del`); a
+/// slice answers a new one.
+fn edits_entries_in_place(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(inner) => edits_entries_in_place(inner),
+        Expr::Slice { .. } => false,
+        other => entry_selection(other),
+    }
+}
+
+/// Whether stage `i` of a pipe reads the list a `to_entries` built and a later `from_entries` takes.
+fn among_entries(parts: &[Expr], i: usize) -> bool {
+    parts[..i]
+        .iter()
+        .any(|part| matches!(part, Expr::Builtin(Builtin::ToEntries)))
+        && parts[i + 1..]
+            .iter()
+            .any(|part| matches!(part, Expr::Builtin(Builtin::FromEntries)))
+}
+
+/// The list [`entry_selection`] `expr` leaves of `input`, each item keeping the node it had (#6674).
+fn selected_entries(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
+    let (value, tree) = input;
+    let OwnedValue::Array(items) = value else {
+        return None;
+    };
+    let positions = if matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::SortBy(_))) {
+        sorted_positions(expr, value, items)?
+    } else {
+        // `reverse`, a slice and `del` never look at an item, so over the list of positions they
+        // answer where each item they keep came from, equal items included.
+        let indexes = OwnedValue::Array(
+            (0..items.len())
+                .map(|i| OwnedValue::Int(i as i64))
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        let OwnedValue::Array(kept) = evaluated(expr, &indexes)? else {
+            return None;
+        };
+        kept.iter()
+            .map(|position| position.to_json().parse::<usize>().ok())
+            .collect::<Option<Vec<_>>>()?
+    };
+    let mut values = Vec::with_capacity(positions.len());
+    let mut trees = Vec::with_capacity(positions.len());
+    for position in positions {
+        values.push(items.get(position)?.clone());
+        trees.push(tree.at_index(position).clone());
+    }
+    Some((
+        OwnedValue::Array(values.into()),
+        CommentTree::array(NodeMeta::empty(), trees),
+    ))
+}
+
+/// Where each item of the `sort_by` `expr` of `value`, the list `items`, came from. An item is
+/// looked for among those of its own `key`, in their order: the sort is stable, so equal items
+/// stay in it.
+fn sorted_positions(expr: &Expr, value: &OwnedValue, items: &[OwnedValue]) -> Option<Vec<usize>> {
+    let OwnedValue::Array(sorted) = evaluated(expr, value)? else {
+        return None;
+    };
+    fn key_of(item: &OwnedValue) -> Option<&str> {
+        match item {
+            OwnedValue::Object(entry) => match entry.get("key")? {
+                OwnedValue::String(key) => Some(key.as_ref()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    let mut unclaimed: IndexMap<&str, Vec<usize>> = IndexMap::new();
+    for (i, item) in items.iter().enumerate() {
+        unclaimed.entry(key_of(item)?).or_default().push(i);
+    }
+    sorted
+        .iter()
+        .map(|item| {
+            let held = unclaimed.get_mut(key_of(item)?)?;
+            let at = held.iter().position(|&i| items.get(i) == Some(item))?;
+            Some(held.remove(at))
+        })
+        .collect()
 }
 
 /// The condition of a `select(c)` filter whose `c` is a pure test of the item, or `None` for any
@@ -2410,7 +2518,11 @@ fn trace_at_depth(
                     }
                 }
                 let groups = loaded_groups.as_deref().unwrap_or(active_groups);
-                pair = trace_at_depth(part, &pair, groups, depth + 1)?;
+                pair = if entry_selection(part) && among_entries(parts, i) {
+                    selected_entries(part, &pair)?
+                } else {
+                    trace_at_depth(part, &pair, groups, depth + 1)?
+                };
                 if has_more
                     && !matches!(
                         unwrap_paren_expr(part),
@@ -2429,13 +2541,12 @@ fn trace_at_depth(
             }
             drop(alias_guard);
             // #6674: yq keeps a mapping's head comment across `to_entries | from_entries` with
-            // nothing between the two, where a `map` between them builds a new sequence and drops it.
+            // nothing between the two but stages that edit the entry list in place, where a `map`
+            // or a slice builds a new sequence and drops it.
             if matches!(
                 parts.as_slice(),
-                [
-                    Expr::Builtin(Builtin::ToEntries),
-                    Expr::Builtin(Builtin::FromEntries)
-                ]
+                [Expr::Builtin(Builtin::ToEntries), between @ .., Expr::Builtin(Builtin::FromEntries)]
+                    if between.iter().all(edits_entries_in_place)
             ) && matches!(value, OwnedValue::Object(_))
             {
                 restore_head(&mut pair.1, tree);
