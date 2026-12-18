@@ -4763,7 +4763,7 @@ impl ArithOp {
     /// The one definition of the rule, which the evaluator's arithmetic fanout and the traced
     /// presentation route of the YAML runner both ask (ADR-0030 P2, #5429).
     pub fn yq_null_left_copies_right(&self) -> bool {
-        matches!(self, ArithOp::Add | ArithOp::Sub)
+        matches!(self, Self::Add | Self::Sub)
     }
 }
 
