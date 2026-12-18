@@ -207,6 +207,9 @@ pub use eval_generic::{yq_keeps_empty_list, yq_navigates_only};
 // #8174: the CLI driver decides once per program whether `with_entries` over an alias may raise.
 #[doc(hidden)]
 pub use eval::{enter_alias_refusal_scope, AliasRefusalScope};
+// #9128: the CLI driver opens the empty-stage scope once per program.
+#[doc(hidden)]
+pub use eval::{enter_yq_run_reemit_scope, YqRunReemitScope};
 // #9086: the CLI driver decides once per program whether `setpath`'s path count runs.
 #[doc(hidden)]
 pub use eval::{enter_yq_setpath_uncounted_scope, YqSetpathUncounted};

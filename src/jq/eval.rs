@@ -1403,6 +1403,24 @@ pub fn enter_yq_setpath_uncounted_scope(program: &Expr) -> Option<YqSetpathUncou
     .then(YqSetpathUncounted::enter)
 }
 
+/// The scope the CLI holds over a whole yq program (#9128): a pipe nested as an operand of `//` or
+/// of arithmetic, as an element of a collection or as the value of an object entry answers yq's
+/// empty-stage rule (#6943) itself, as it does inside a write's right side (#9089) and an update's
+/// filter (#9116) (`1 | (.yy // (.zz | 5))` is `5`, as in yq, where it was empty).
+///
+/// Not a program that holds a loop or a user `def` (`--jq-extensions` in yq): such a body re-emits
+/// after its own `select` empties and calls itself again, as the right side of a write is kept from
+/// ([`yq_rhs_reemit`]).
+///
+/// The setting belongs to the calling thread, as the file-names table does.
+#[must_use = "the scope ends when the guard is dropped"]
+pub fn enter_yq_run_reemit_scope(program: &Expr) -> YqRunReemitScope {
+    YqRunReemitScope(yq_rhs_reemit::enable_for_run(program))
+}
+
+/// The scope [`enter_yq_run_reemit_scope`] opens; dropping it closes the scope.
+pub struct YqRunReemitScope(#[allow(dead_code)] yq_rhs_reemit::Guard);
+
 /// Set while a write's right side is evaluated: an assignment's (`=`, `+=` and the other compound
 /// operators, `//=`) and an update's filter (`|=`), in every mode (#8096). There an `error` after a
 /// stage that matched nothing, whose message answers nothing, declines as it did before #8096
@@ -21793,6 +21811,13 @@ mod yq_rhs_reemit {
     /// Enables the scope for the update filter `filter` in yq mode, unless it may loop (#9116).
     pub(super) fn enable_for_update<S: EvalSemantics>(filter: &Expr) -> Guard {
         enable::<S>(filter, ANY)
+    }
+
+    /// Enables the scope for the whole yq program `program`, in any context (#9128): a pipe nested
+    /// as an operand, a collection element or an object value, which no write's right side or
+    /// update filter encloses, answers yq's empty-stage rule as the document route's pipe does.
+    pub(super) fn enable_for_run(program: &Expr) -> Guard {
+        enable::<super::YqSemantics>(program, ANY)
     }
 
     fn enable<S: EvalSemantics>(expr: &Expr, mode: u8) -> Guard {

@@ -30317,6 +30317,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     if let Err(unresolved) = jq::resolve_func_calls_yq(&mut program.expr) {
         anyhow::bail!("{unresolved}");
     }
+    // #9128: a pipe nested as an operand answers yq's empty-stage rule, outside a write too; asked of
+    // the program as written, as the scope above is.
+    let _run_reemit = jq::enter_yq_run_reemit_scope(&program.expr);
     // #8174: decided on the program as written, before the `-o` encoder is piped on.
     let _alias_refusal = jq::enter_alias_refusal_scope(&program.expr);
     // #7154, #7180: decide once per run whether per-node yq origin tracking is observable.
