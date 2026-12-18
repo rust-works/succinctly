@@ -112,3 +112,21 @@ fn what_yq_refuses_leaves_the_file_alone_2883() -> Result<()> {
     }
     Ok(())
 }
+
+/// A `base64` input shares the reader's arm and is not retried, and a byte outside any string that
+/// is not UTF-8 keeps the refusal.
+#[test]
+fn other_inputs_on_the_same_arm_2883() -> Result<()> {
+    let flags = &["--slurp", "-p", "base64", "-o", "json", "-I", "0"];
+    let (stdout, code) = run_yq_stdin(".", "aGVsbG8=", flags)?;
+    assert_eq!((stdout.as_str(), code), ("[\"hello\"]\n", 0));
+
+    let dir = TempDir::new()?;
+    let path = dir.path().join("in.json");
+    let input: &[u8] = b"{\"a\":1 \"b\":2\xff}";
+    std::fs::write(&path, input)?;
+    let (_, _, code) = run_yq_files(".x = 1", &[&path], &["-i", "-p", "json"])?;
+    assert_ne!(code, 0);
+    assert_eq!(std::fs::read(&path)?, input);
+    Ok(())
+}
