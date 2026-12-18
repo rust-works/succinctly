@@ -10382,8 +10382,11 @@ fn compute_validated_folded_keys<'v, 'c>(
     // #9151: `--sort-keys` writes `<<` ahead of every local key that sorts after it, and yq then
     // reads the merge differently: a `<<` sequence whose second source supplies the key `1`
     // loses that key when a local key follows the merge (`<<: [*a, *b]` then `_x: 1`, with `1`
-    // in `*b`), where the order the input had keeps it. Expand the merge instead of folding it.
+    // in `*b`), where the order the input had keeps it. Only the key `1` of the source at index
+    // 1 goes (a sweep of keys 0-99 over two to five sources on yq v4.53.3), and only without
+    // `--yaml-fix-merge-anchor-to-spec`. Expand the merge instead of folding it.
     if sort_keys
+        && !record.spec_mode
         && record.slots.iter().any(|slot| match slot {
             MergeSlotRecord::Merge(entry) => entry
                 .anchors

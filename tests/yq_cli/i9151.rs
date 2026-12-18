@@ -50,3 +50,11 @@ fn a_merge_yq_reads_back_whole_still_folds_9151() {
         "b0: &b0 {z: 9}\nb1: &b1 {1: 6, b: 9}\nm:\n  _x: 1\n  !!merge <<: [*b0, *b1]\nzz: 1\n"
     );
 }
+
+/// yq keeps the key under `--yaml-fix-merge-anchor-to-spec`, so that merge still folds.
+#[test]
+fn a_spec_mode_merge_still_folds_9151() {
+    let out = run(".zz = 1", INPUT, &["-S", "--yaml-fix-merge-anchor-to-spec"]);
+    assert!(out.contains("<<: [*b0, *b1]"), "{out}");
+    assert!(!out.contains("\n  1: 6"), "{out}");
+}
