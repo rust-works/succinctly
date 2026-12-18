@@ -1403,6 +1403,26 @@ pub fn enter_yq_setpath_uncounted_scope(program: &Expr) -> Option<YqSetpathUncou
     .then(YqSetpathUncounted::enter)
 }
 
+/// The scope the CLI holds over a whole yq program (#9128), for a pipe nested as an operand.
+///
+/// A pipe nested as an operand of `//` or of arithmetic, as an element of a collection or as the
+/// value of an object entry answers yq's empty-stage rule (#6943) itself, as it does inside a
+/// write's right side (#9089) and an update's filter (#9116): `1 | (.yy // (.zz | 5))` is `5`, as
+/// in yq, where it was empty.
+///
+/// Only a program of single-output expressions (a path, a literal, a pipe, a collection, an
+/// operator, an interpolation): one with a fan-out or a builtin that runs a body per node runs its
+/// nested pipes once per node, where yq answers the whole list once.
+///
+/// The setting belongs to the calling thread, as the file-names table does.
+#[must_use = "the scope ends when the guard is dropped"]
+pub fn enter_yq_run_reemit_scope(program: &Expr) -> YqRunReemitScope {
+    YqRunReemitScope(yq_rhs_reemit::enable_for_run(program))
+}
+
+/// The scope [`enter_yq_run_reemit_scope`] opens; dropping it closes the scope.
+pub struct YqRunReemitScope(#[allow(dead_code)] yq_rhs_reemit::Guard);
+
 /// Set while a write's right side is evaluated: an assignment's (`=`, `+=` and the other compound
 /// operators, `//=`) and an update's filter (`|=`), in every mode (#8096). There an `error` after a
 /// stage that matched nothing, whose message answers nothing, declines as it did before #8096
@@ -21793,6 +21813,97 @@ mod yq_rhs_reemit {
     /// Enables the scope for the update filter `filter` in yq mode, unless it may loop (#9116).
     pub(super) fn enable_for_update<S: EvalSemantics>(filter: &Expr) -> Guard {
         enable::<S>(filter, ANY)
+    }
+
+    /// Enables the scope for the whole yq program `program`, in any context (#9128): a pipe nested
+    /// as an operand, a collection element or an object value, which no write's right side or
+    /// update filter encloses, answers yq's empty-stage rule as the document route's pipe does.
+    pub(super) fn enable_for_run(program: &Expr) -> Guard {
+        let mode = if single_output_kinds(program) {
+            ANY
+        } else {
+            OFF
+        };
+        enable::<super::YqSemantics>(program, mode)
+    }
+
+    /// Whether `program` is built only from expressions that answer one output for one input: a
+    /// path, a literal, a pipe, a collection, an operator, an interpolation. A program with a
+    /// fan-out (`.[]`, `..`, a comma, a binding, a fold), a pipe that is a stage of another pipe,
+    /// or a builtin that runs a body once per node (`map`, `with_dtf`) runs a nested pipe once per
+    /// node, where yq answers the emptiness of the whole list once; those keep the reading they
+    /// had.
+    fn single_output_kinds(program: &Expr) -> bool {
+        !super::super::walk::any_subexpr(program, &mut |sub| {
+            nested_as_stage(sub) || !is_single_output(sub)
+        }) && count_commas(program) == commas_that_fan_nothing_out(program)
+    }
+
+    /// Whether `expr` is one of the expression kinds that answer one output for one input.
+    fn is_single_output(expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::Identity
+                | Expr::Field(_)
+                | Expr::Index { .. }
+                | Expr::Pipe(_)
+                | Expr::Array(_)
+                | Expr::Object(_)
+                | Expr::Literal(_)
+                | Expr::Paren(_)
+                | Expr::Arithmetic { .. }
+                | Expr::Negate(_)
+                | Expr::Compare { .. }
+                | Expr::And(..)
+                | Expr::Or(..)
+                | Expr::Alternative(..)
+                | Expr::StringInterpolation(_)
+                | Expr::Builtin(Builtin::Select(_) | Builtin::Length | Builtin::ToString)
+                | Expr::Comma(_)
+        )
+    }
+
+    /// Whether `expr` is a pipe with a pipe as a stage after its head (through parentheses). The
+    /// document route answers such a pipe flat, once over the list; running it here would ask once
+    /// per node (`--eval-all` over two documents printed `1 | (.zz | 5)` twice).
+    fn nested_as_stage(expr: &Expr) -> bool {
+        let Expr::Pipe(stages) = expr else {
+            return false;
+        };
+        stages.iter().skip(1).any(|stage| {
+            matches!(
+                super::super::eval_generic::strip_parens(stage),
+                Expr::Pipe(_)
+            )
+        })
+    }
+
+    /// How many commas `expr` holds.
+    fn count_commas(expr: &Expr) -> usize {
+        let mut count = 0;
+        super::super::walk::any_subexpr(expr, &mut |sub| {
+            count += usize::from(matches!(sub, Expr::Comma(_)));
+            false
+        });
+        count
+    }
+
+    /// How many of those commas fan nothing out: the branches of the union of a collection that is
+    /// the program's last stage (`1 | [(.zz | 5), 6]`). A comma anywhere else (a stage before the
+    /// last, an operand, a bare last stage, which `--eval-all` runs once per node) makes a nested
+    /// pipe run once per output.
+    fn commas_that_fan_nothing_out(program: &Expr) -> usize {
+        fn chain(expr: &Expr) -> usize {
+            match super::super::eval_generic::strip_parens(expr) {
+                Expr::Comma(branches) => 1 + branches.iter().map(chain).sum::<usize>(),
+                _ => 0,
+            }
+        }
+        match super::super::eval_generic::strip_parens(program) {
+            Expr::Pipe(stages) => stages.last().map_or(0, commas_that_fan_nothing_out),
+            Expr::Array(inner) => chain(inner),
+            _ => 0,
+        }
     }
 
     fn enable<S: EvalSemantics>(expr: &Expr, mode: u8) -> Guard {
