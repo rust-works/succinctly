@@ -107,11 +107,11 @@ impl<C> KeptNode<C> for () {
 
 impl<C: Copy> KeptNode<C> for Option<C> {
     #[inline(always)]
-    fn keep(node: Option<C>) -> Self {
+    fn keep(node: Self) -> Self {
         node
     }
     #[inline(always)]
-    fn node(self) -> Option<C> {
+    fn node(self) -> Self {
         self
     }
 }
