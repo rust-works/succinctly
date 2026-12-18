@@ -10379,6 +10379,25 @@ fn compute_validated_folded_keys<'v, 'c>(
         }
     }
 
+    // #9151: `--sort-keys` writes `<<` ahead of every local key that sorts after it, and yq then
+    // reads the merge differently: a `<<` sequence whose second source supplies the key `1`
+    // loses that key when a local key follows the merge (`<<: [*a, *b]` then `_x: 1`, with `1`
+    // in `*b`), where the order the input had keeps it. Expand the merge instead of folding it.
+    if sort_keys
+        && record.slots.iter().any(|slot| match slot {
+            MergeSlotRecord::Merge(entry) => entry
+                .anchors
+                .get(1)
+                .is_some_and(|a| anchor_supplies_key(a.as_str(), "1", declared)),
+            MergeSlotRecord::Local(_) => false,
+        })
+        && obj
+            .keys()
+            .any(|k| k > "<<" && !folded_keys.iter().any(|f| f == k))
+    {
+        return MergeVerdict::Decline;
+    }
+
     MergeVerdict::Fold(folded_keys)
 }
 
