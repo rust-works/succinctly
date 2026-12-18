@@ -41925,7 +41925,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
         let result_at_root = result_detached || left_is_root;
         // ADR-0030 P2 (#5429): the left operand's scalar node, which a result equal to it is
         // handed on as (see [`BinaryFanoutRules::keeps_left_node`]); `None` in jq mode.
-        let left_node = fanout_left_node::<V, S>(rules, &outer_item);
+        let left_node = fanout_left_node::<V, S>(&rules, &outer_item);
         let outer_val = match generic_item_into_owned::<_, S>(outer_item) {
             Ok(v) => v,
             Err(control) => return abort.stop_with_downstream(Flow::Escaped(control)),
@@ -41943,7 +41943,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
                 Ok(v) => {
                     let _left = left_snap.enter_with(result_detached, result_at_root);
                     sink.push(fanout_result::<V, S>(
-                        rules, left_node, &outer_val, v, false,
+                        &rules, left_node, &outer_val, v, false,
                     ))
                 }
                 // Reached by `Expr::Arithmetic` (`arith_combine` fails on
@@ -41999,7 +41999,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
             if let Some(op) = rules.empty {
                 if let Some(v) = yq_empty_operand_output(op, Some(&outer_val)) {
                     let _left = left_snap.enter_with(result_detached, result_at_root);
-                    let item = fanout_result::<V, S>(rules, left_node, &outer_val, v, true);
+                    let item = fanout_result::<V, S>(&rules, left_node, &outer_val, v, true);
                     if matches!(sink.push(item), Demand::Stop) {
                         return abort.stop_with_downstream(Flow::Stopped { pending: None });
                     }
@@ -42073,8 +42073,8 @@ fn arithmetic_fanout_rules<S: EvalSemantics>(op: ArithOp) -> BinaryFanoutRules {
 /// `tests/jq_cli/i3260_depth_capacity.rs`).
 #[inline(never)]
 fn fanout_result<V: DocumentValue, S: EvalSemantics>(
-    rules: BinaryFanoutRules,
-    left_node: Option<V::Cursor>,
+    rules: &BinaryFanoutRules,
+    left_node: S::KeptNode<V::Cursor>,
     outer_val: &OwnedValue,
     v: OwnedValue,
     right_empty: bool,
@@ -42085,21 +42085,23 @@ fn fanout_result<V: DocumentValue, S: EvalSemantics>(
     {
         return GenericItem::Owned(v);
     }
-    result_keeping_node(left_node, outer_val, v)
+    result_keeping_node(super::eval::KeptNode::node(left_node), outer_val, v)
 }
 
-/// The left operand's scalar node for [`fanout_result`]: `None` in jq mode, where nothing keeps
-/// it, and out of line for the reason that function is.
+/// The left operand's scalar node for [`fanout_result`], as [`EvalSemantics::KeptNode`] keeps
+/// it: nothing at all in jq mode, which never hands a node on, and out of line for the reason
+/// that function is.
 #[inline(never)]
 fn fanout_left_node<V: DocumentValue, S: EvalSemantics>(
-    rules: BinaryFanoutRules,
+    rules: &BinaryFanoutRules,
     outer_item: &GenericItem<V>,
-) -> Option<V::Cursor> {
-    if S::TAG == EvalTag::Yq && rules.keeps_left_node && rules.left_major {
+) -> S::KeptNode<V::Cursor> {
+    let node = if S::TAG == EvalTag::Yq && rules.keeps_left_node && rules.left_major {
         scalar_node_of(outer_item)
     } else {
         None
-    }
+    };
+    <S::KeptNode<V::Cursor> as super::eval::KeptNode<V::Cursor>>::keep(node)
 }
 
 /// The scalar document node `item` stands on, for [`BinaryFanoutRules::keeps_left_node`]; `None`

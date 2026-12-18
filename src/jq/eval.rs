@@ -86,7 +86,42 @@ pub enum EvalTag {
 /// jq and yq (mikefarah/yq) have different behaviors for some operations.
 /// This trait is implemented by zero-sized marker types, allowing the compiler
 /// to monomorphize and optimize away all branches at compile time.
+/// A left operand's node as [`EvalSemantics::KeptNode`] keeps it: `()` keeps nothing and
+/// `Option<C>` the node, if any.
+#[doc(hidden)]
+pub trait KeptNode<C>: Copy {
+    /// Keeps `node`, or nothing.
+    fn keep(node: Option<C>) -> Self;
+    /// The node kept, if any.
+    fn node(self) -> Option<C>;
+}
+
+impl<C> KeptNode<C> for () {
+    #[inline(always)]
+    fn keep(_: Option<C>) -> Self {}
+    #[inline(always)]
+    fn node(self) -> Option<C> {
+        None
+    }
+}
+
+impl<C: Copy> KeptNode<C> for Option<C> {
+    #[inline(always)]
+    fn keep(node: Option<C>) -> Self {
+        node
+    }
+    #[inline(always)]
+    fn node(self) -> Option<C> {
+        self
+    }
+}
+
 pub trait EvalSemantics: Copy + Default {
+    /// What a binary fanout keeps of its left operand's node for a cursor `C` (ADR-0030 P2,
+    /// #5429): the node itself in yq mode, where an arithmetic result equal to its left scalar
+    /// operand is handed on as that node, and nothing in jq mode, so jq mode's fanout frames,
+    /// which every level of a recursion through arithmetic pays for (ADR-0025), hold no slot.
+    type KeptNode<C: Copy>: KeptNode<C>;
     /// If true, integer overflow wraps (yq). If false, converts to float (jq).
     const OVERFLOW_WRAPS: bool;
     /// If true (jq), numbers follow jq 1.7.1's decNumber literal model
@@ -444,6 +479,7 @@ pub trait EvalSemantics: Copy + Default {
 pub struct JqSemantics;
 
 impl EvalSemantics for JqSemantics {
+    type KeptNode<C: Copy> = ();
     const OVERFLOW_WRAPS: bool = false;
     const DECNUMBER_LITERALS: bool = true;
     const DIV_BY_ZERO_IS_INFINITY: bool = false;
@@ -494,6 +530,7 @@ impl EvalSemantics for JqSemantics {
 pub struct YqSemantics;
 
 impl EvalSemantics for YqSemantics {
+    type KeptNode<C: Copy> = Option<C>;
     const OVERFLOW_WRAPS: bool = true;
     const DECNUMBER_LITERALS: bool = false;
     const DIV_BY_ZERO_IS_INFINITY: bool = true;
