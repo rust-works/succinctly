@@ -3060,11 +3060,17 @@ same expression already answered without the consumer around it.
   results instead`, `...single value on RHS but found 2`) since #1380.
 - **`setpath` argument reads** ([#9077](https://github.com/rust-works/succinctly/issues/9077), [#9086](https://github.com/rust-works/succinctly/issues/9086)).
   A value that is navigation alone (keys, indexes, slices, `.[]`, `..`, through pipes, commas, `?` and parentheses) is read as yq reads it, so a key lookup that finds nothing is no result and `setpath` refuses it.
-  Any other value, and every path, is read as jq reads it, so a missing key is `null` there:
+  Any other value, and every path that reads no position, is read as jq reads it, so a missing key is `null` there:
   `setpath(["q"]; .b | length)` writes `0` and `setpath(["q"]; [.b])` writes `[null]`, where yq finds no value and writes `[]`;
   `setpath([.b]; 1)` without a `b` is refused, where yq replaces the whole document with `1`.
   Two further differences: a value that is or holds the whole document (`.`, `.b = 1`, `sortKeys(.b)`) is nested once here, where yq nests it repeatedly;
-  and `parent` or `key` inside an argument finds nothing here where yq finds them.
+  and `parent` or `key` inside an argument of an update's filter finds nothing here where yq finds them (`with(.a[0]; setpath(["q"]; key))`, `.a[] |= setpath(["q"]; key)`).
+  Below the document root an argument that reads its input's position (`key`, `parent`, `path`, `line`) reads it as yq does ([#9104](https://github.com/rust-works/succinctly/issues/9104)): `.a[0] | setpath(["q" + (key | tostring)]; 1)` writes `q0`.
+  At the document root nothing changed, so a position or presentation read there is still read as jq reads it.
+  With `c: !foo "q" # cb` under `b`, `setpath(["q"]; .b.c | line)` writes `0` where yq writes the real line, `.b.c | tag` writes `!!str` where yq writes `!foo`, and `.b.c | line_comment` writes nothing where yq writes `cb`.
+  Some shapes that yq refuses now write a value, because the reader finds its position: `.a[0,1] | setpath(["q"]; key)` writes `q` in each member where yq says `expected single path but found 2`, and `.b | setpath(["q"]; parent | .nope | length)` writes `0` where yq finds no value.
+  Main already does the same for the same shapes without a position read (`.a | map(setpath(["q"]; 0))`), and the per-node counts stay open on #9104.
+  A member of a slice is the exception: it reads its index in the sequence it was sliced from, so `.a[1:] | .[] | setpath(["q"]; key)` writes `q: 1`, where yq writes `q: 0`.
   After a `.[]`, `..` or comma in the same pipe the path is counted over every node, as yq counts it (#9086), and two or more paths are refused.
   Each node still reads and writes its own path in an assignment's right side (`.x = [.a[] | setpath(["q"]; 1)]`), inside `with(...)` or `map(...)`, after `.a[0,1]`, and where a stage before `setpath` has an effect or reads a position or presentation (`key`, `line`, a comment).
   The same holds for a pipe that runs once per node of an outer one (`.a[] | [.b[] | setpath(.p; 1)]`), and for a whole filter in which a `setpath` path names a variable (`setpath([$k]; 1)`), though yq counts `[$k]` over every node too.
