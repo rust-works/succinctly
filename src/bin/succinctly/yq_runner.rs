@@ -30741,6 +30741,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // comma, each as a query of its own (a node keeps what its cursor carries), else the query.
     let stream_branches: Vec<&Expr> = comma_branches.unwrap_or_else(|| vec![&program.expr]);
     let reorders_root_sequence = reorders_a_sequence(&program.expr);
+    // #7099: `map`, `map_values` and `omit` over a scalar or null document stream the node itself,
+    // which has no header of its own to keep.
+    let scalar_document_head = reshape_presentation::carries_scalar_document_leading(&program.expr);
     // #6986: the navigation in front of a `NAV | map(f)`, whose result prints in flow when the node
     // it maps is a flow-style one.
     let map_read_nav = split_map_read(&program.expr).map(|(nav, _)| nav);
@@ -31240,6 +31243,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                 if reordered_head {
                                     $cursor
                                         .stream_reordered_sequence_head(out)
+                                        .map_err(StreamFailure::from)?;
+                                }
+                                if scalar_document_head {
+                                    $cursor
+                                        .stream_scalar_document_head(out)
                                         .map_err(StreamFailure::from)?;
                                 }
                                 result

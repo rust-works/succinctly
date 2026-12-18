@@ -2438,7 +2438,7 @@ pub(super) fn carries_document_leading(expr: &Expr) -> bool {
     )
 }
 
-/// Whether `expr` is `map(f)`, `map_values(f)` or `omit(keys)` applied to the whole document, which
+/// Whether `expr` is `map(f)` (whatever its body), `map_values(f)` or `omit(keys)` applied to the whole document, which
 /// over a scalar or null document yq answers with the document's own leading content too (#7099):
 /// the comments above it, an explicit `---` and its head comment come with the result, a scalar
 /// itself (`# c` / `---` / `5` stays `5` under all three) or the `[]` a null becomes. A mapping or a
@@ -2454,12 +2454,13 @@ pub(super) fn carries_scalar_document_leading(expr: &Expr) -> bool {
     }
     let mut parts = Vec::new();
     stages(expr, &mut parts);
-    matches!(
-        parts.as_slice(),
-        [Expr::Builtin(
-            Builtin::Map(_) | Builtin::MapValues(_) | Builtin::Omit(_)
-        )]
-    )
+    match parts.as_slice() {
+        [Expr::Builtin(Builtin::Map(_) | Builtin::MapValues(_) | Builtin::Omit(_))] => true,
+        // A `map` whose body only reads (`map(.)`, `map(.a)`, `map(select(.))`) is parsed as the
+        // members' list followed by `map(.)` ([`succinctly::jq::is_yq_map_over_the_list`]).
+        [head, last] => succinctly::jq::is_yq_map_over_the_list(head, last),
+        _ => false,
+    }
 }
 
 /// Puts the head comment of the document `root` and the marker and comments before it on `rebuilt`,
