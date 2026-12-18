@@ -97,15 +97,17 @@ fn assert_two(rows: &[(&str, &str)], extra: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// `--eval-all` hands the program a list of nodes: a pipe nested as a stage is asked once for the
-/// whole list, as yq does, where the scope would ask it once per node.
+/// `--eval-all` hands the program a list of nodes, where the scope would ask a pipe once per node
+/// (`1 | .zz | (5 + 1)` printed `6` twice, as `1 | (.zz | 5)` printed `5` twice): it does not open
+/// there, and the answers are the ones before it.
 #[test]
-fn a_nested_pipe_is_asked_once_under_eval_all_9128() -> Result<()> {
+fn a_pipe_is_asked_once_under_eval_all_9128() -> Result<()> {
     assert_two(
         &[
             ("1 | (.zz | 5)", "5\n"),
-            (".a.x + 0 | (.zz | 5)", "5\n"),
-            ("1 | [(.zz | 5), 6]", "[5,6]\n[5,6]\n"),
+            ("1 | .zz | (5 + 1)", "6\n"),
+            ("(1 | .zz | 5) | [.]", "[5]\n"),
+            ("(1 | .zz | 5) + 1", "6\n6\n"),
             ("1 | ((.zz | 5), 6)", "5\n6\n6\n"),
         ],
         &["--eval-all"],

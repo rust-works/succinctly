@@ -30318,9 +30318,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         anyhow::bail!("{unresolved}");
     }
     // #9128: a pipe nested as an operand answers yq's empty-stage rule, outside a write too; asked of
-    // the program as written, as the scope above is. Not under `--split-exp`, whose name expression
-    // runs with the scope open and is not the program checked.
-    let _run_reemit = (args.split_exp.is_none() && args.split_exp_file.is_none())
+    // the program as written, as the scope above is. Not under `--eval-all`, which hands the program
+    // a list of nodes where a pipe of the scope's own runs once per node (`1 | .zz | (5 + 1)` over
+    // two documents printed `6` twice, as yq prints it once), nor under `--split-exp`, whose name
+    // expression runs with the scope open and is not the program checked.
+    let _run_reemit = (!args.eval_all && args.split_exp.is_none() && args.split_exp_file.is_none())
         .then(|| jq::enter_yq_run_reemit_scope(&program.expr));
     // #8174: decided on the program as written, before the `-o` encoder is piped on.
     let _alias_refusal = jq::enter_alias_refusal_scope(&program.expr);
