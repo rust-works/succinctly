@@ -86,7 +86,42 @@ pub enum EvalTag {
 /// jq and yq (mikefarah/yq) have different behaviors for some operations.
 /// This trait is implemented by zero-sized marker types, allowing the compiler
 /// to monomorphize and optimize away all branches at compile time.
+/// A left operand's node as [`EvalSemantics::KeptNode`] keeps it: `()` keeps nothing and
+/// `Option<C>` the node, if any.
+#[doc(hidden)]
+pub trait KeptNode<C>: Copy {
+    /// Keeps `node`, or nothing.
+    fn keep(node: Option<C>) -> Self;
+    /// The node kept, if any.
+    fn node(self) -> Option<C>;
+}
+
+impl<C> KeptNode<C> for () {
+    #[inline(always)]
+    fn keep(_: Option<C>) -> Self {}
+    #[inline(always)]
+    fn node(self) -> Option<C> {
+        None
+    }
+}
+
+impl<C: Copy> KeptNode<C> for Option<C> {
+    #[inline(always)]
+    fn keep(node: Self) -> Self {
+        node
+    }
+    #[inline(always)]
+    fn node(self) -> Self {
+        self
+    }
+}
+
 pub trait EvalSemantics: Copy + Default {
+    /// What a binary fanout keeps of its left operand's node for a cursor `C` (ADR-0030 P2,
+    /// #5429): the node itself in yq mode, where an arithmetic result equal to its left scalar
+    /// operand is handed on as that node, and nothing in jq mode, so jq mode's fanout frames,
+    /// which every level of a recursion through arithmetic pays for (ADR-0025), hold no slot.
+    type KeptNode<C: Copy>: KeptNode<C>;
     /// If true, integer overflow wraps (yq). If false, converts to float (jq).
     const OVERFLOW_WRAPS: bool;
     /// If true (jq), numbers follow jq 1.7.1's decNumber literal model
@@ -444,6 +479,7 @@ pub trait EvalSemantics: Copy + Default {
 pub struct JqSemantics;
 
 impl EvalSemantics for JqSemantics {
+    type KeptNode<C: Copy> = ();
     const OVERFLOW_WRAPS: bool = false;
     const DECNUMBER_LITERALS: bool = true;
     const DIV_BY_ZERO_IS_INFINITY: bool = false;
@@ -494,6 +530,7 @@ impl EvalSemantics for JqSemantics {
 pub struct YqSemantics;
 
 impl EvalSemantics for YqSemantics {
+    type KeptNode<C: Copy> = Option<C>;
     const OVERFLOW_WRAPS: bool = true;
     const DECNUMBER_LITERALS: bool = false;
     const DIV_BY_ZERO_IS_INFINITY: bool = true;
@@ -1449,6 +1486,49 @@ pub(crate) mod yq_del_input_has_parent {
     pub(crate) struct Guard;
 
     pub(crate) fn enter(_has_parent: bool) -> Guard {
+        Guard
+    }
+}
+
+/// Whether the `del()` walk running now is over an input that has a parent and stays (#9057,
+/// #9103). A replacement of its root (`.[0:1]`, `tostring` or a metadata reader of `.`) keeps that
+/// parent in yq, so it deletes nothing from the value passed on and stops nothing: it stays a root
+/// slot, which the walk's #9057 filter drops, where an input with no parent makes it a stop.
+#[cfg(feature = "std")]
+mod yq_del_walk_input_stays {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+
+    #[must_use]
+    pub(super) struct Guard(bool);
+
+    pub(super) fn enter(input_stays: bool) -> Guard {
+        Guard(ACTIVE.with(|c| c.replace(input_stays)))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|c| c.set(self.0));
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod yq_del_walk_input_stays {
+    pub(super) fn active() -> bool {
+        false
+    }
+
+    pub(super) struct Guard;
+
+    pub(super) fn enter(_input_stays: bool) -> Guard {
         Guard
     }
 }
@@ -10597,6 +10677,18 @@ pub(crate) struct BinaryFanoutRules {
     /// `compareOperator` does not clone its context read-only, and
     /// `(.zzz | key) == "zzz"` is `true` there, not `false` (v4.53.3).
     pub(crate) read_only: bool,
+    /// `true` for a yq-mode **arithmetic** operator under the open presentation gate (ADR-0030 P2,
+    /// #5429): a result that is exactly its left scalar operand's value (kind and spelling
+    /// alike, `$v + 0`, `$s + ""`) is handed on as that operand's document node, so a builder
+    /// stamps it and the printer gives it the node's tag, comment, anchor and quoting, as yq's
+    /// result (a copy of the left node) has them. `false` everywhere else, so jq mode and
+    /// `-o=json` never see it; only the generic evaluator's fanout reads it.
+    pub(crate) keeps_left_node: bool,
+    /// With [`Self::keeps_left_node`]: whether a `null` left operand still lends its node. yq's
+    /// `null * x` is a copy of the left node, but its `null + x` and `null - x` are a copy of the
+    /// right one (`.z as $v | [$v + .n]` is `- 5 # n`, `[$v + null]` is a plain `- null`), so
+    /// only `*` sets it. An empty right operand keeps the left node either way (`$v + .zz`).
+    pub(crate) null_left_keeps_node: bool,
 }
 
 impl BinaryFanoutRules {
@@ -10620,6 +10712,8 @@ pub(crate) fn binary_fanout_rules<S: EvalSemantics>(op: EmptyOperandOp) -> Binar
         left_major: S::BINARY_FANOUT_IS_LEFT_MAJOR,
         read_only: S::READ_ONLY_ABSENT_KEY_IS_EMPTY
             && matches!(op, EmptyOperandOp::Arith(_) | EmptyOperandOp::Boolean),
+        keeps_left_node: false,
+        null_left_keeps_node: false,
     }
 }
 
@@ -21557,6 +21651,8 @@ fn eval_yq_ordered_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ) -> QueryResult<'a, W> {
     let effect_before_last =
         S::PIPE_EFFECTS_RUN_DEPTH_FIRST && exprs.len() > 1 && pipe_effect_before_last(exprs);
+    let reemits = yq_read_only_pipe_may_reemit::<S>(exprs);
+    let declined = reemits.then(|| yq_read_only_pipe_decline_nested::<S>(exprs));
     let result = eval_pipe::<W, S>(
         PipeTail::whole(exprs),
         Some(pipe_needs_path_context(exprs)),
@@ -21564,6 +21660,15 @@ fn eval_yq_ordered_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         value.clone(),
         optional,
     );
+    if let Some(declined) = declined {
+        drop(declined);
+        if query_result_is_empty(&result) {
+            if let Some(reemit) = yq_read_only_pipe_reemit::<W, S>(exprs, &value, optional) {
+                let _reemit = yq_empty_reemit::enter();
+                return eval_single::<W, S>(&reemit, value, optional);
+            }
+        }
+    }
     let ordered = |e| {
         super::eval_generic::yq_pipe_error::<S, StandardJson<'a, W>>(
             exprs,
@@ -21590,13 +21695,17 @@ fn eval_each_yq_ordered_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
-    let flow = eval_each_pipe::<W, S>(
-        RestTail::whole(exprs),
-        Some(pipe_needs_path_context(exprs)),
-        value.clone(),
-        optional,
-        sink,
-    );
+    let flow = if yq_read_only_pipe_may_reemit::<S>(exprs) {
+        eval_each_yq_read_only_pipe::<W, S>(exprs, value.clone(), optional, sink)
+    } else {
+        eval_each_pipe::<W, S>(
+            RestTail::whole(exprs),
+            Some(pipe_needs_path_context(exprs)),
+            value.clone(),
+            optional,
+            sink,
+        )
+    };
     match flow {
         Flow::Escaped(Control::Error(e)) => {
             Flow::Escaped(Control::Error(super::eval_generic::yq_pipe_error::<
@@ -21607,6 +21716,224 @@ fn eval_each_yq_ordered_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             )))
         }
         other => other,
+    }
+}
+
+/// Whether the cursor evaluator's yq pipe `exprs` answers yq's empty-stage rule (#6943) itself
+/// (#9089): on the right side of `=` or a compound assignment ([`yq_rhs_reemit`]), a
+/// [read-only context](yq_read_only_context) where a key that is absent yields nothing, a stage
+/// after it may have had an empty input. An arithmetic operand outside a write answers these from
+/// the operand table already (`(.yy // (.zz | 5)) + 1` is `6`). The document route's pipe entry answers
+/// the rule everywhere; this evaluator's pipe answered it only as a whole write's right side
+/// ([`collect_rhs_outputs`]), so a pipe nested in `//`, a comma, an `as` body, a collection or an
+/// interpolation lost the stage (`.q = (.yy // (.zz | 5))` wrote `null` where yq writes `5`).
+/// Allocation-free, and the scope is read only for a pipe with a stage that may re-emit.
+///
+/// An update's filter (#9116) answers the rule too, outside the read-only context: `|=` keeps yq's
+/// auto-create, but a lookup on a scalar yields nothing there as anywhere
+/// (`.a.x |= (.yy // (.zz | 5))` writes `5` over `x: 1`, where this left `1`).
+///
+/// Not without `std`, where neither that scope nor a nested pipe's decline can be kept.
+fn yq_read_only_pipe_may_reemit<S: EvalSemantics>(exprs: &[Expr]) -> bool {
+    S::TAG == EvalTag::Yq
+        && cfg!(feature = "std")
+        && exprs.len() > 1
+        && exprs.iter().any(yq_stage_can_reemit)
+        && yq_rhs_reemit::active(yq_read_only_context::active)
+}
+
+/// Where [`yq_read_only_pipe_may_reemit`] may answer (#9089): the right side of `=` and of the
+/// compound assignments, as [`collect_rhs_outputs`] evaluates it, scoped by [`enable_for`], while
+/// it reads in yq's read-only context; and an update's filter ([`update_root_with_filter_step`],
+/// [`enable_for_update`], #9116) in any context.
+///
+/// Not a right side that holds a loop (`recurse(f)`, `recurse(f; cond)`, `repeat`, `while`,
+/// `until`) or a user `def` or call, all `--jq-extensions` in yq: a body that re-emits after its own
+/// `select` empties calls itself again and never stops
+/// (`.q = [recurse((.n + 1) as $m | select($m < 3) | {"n": $m}) | .n]`). Such a right side keeps
+/// the reading it had before. Nor an update filter positioned at its target
+/// ([`position_update_filter`], [`disable`]): its `key` reads are literals there, which would
+/// re-emit after an empty stage where the read as written yields nothing
+/// (`with(.a; . = (.yy // (select(false) | key)))` leaves `a` alone in yq).
+///
+/// [`enable_for`]: yq_rhs_reemit::enable_for
+/// [`enable_for_update`]: yq_rhs_reemit::enable_for_update
+/// [`disable`]: yq_rhs_reemit::disable
+mod yq_rhs_reemit {
+    use super::{Builtin, EvalSemantics, Expr};
+
+    /// The scope is off.
+    const OFF: u8 = 0;
+    /// A right side enabled the scope, while it reads in yq's read-only context.
+    const READ_ONLY: u8 = 1;
+    /// An update's filter enabled the scope, in any context.
+    const ANY: u8 = 2;
+
+    #[cfg(feature = "std")]
+    std::thread_local! {
+        /// Which of [`OFF`], [`READ_ONLY`] or [`ANY`] the innermost right side or filter set.
+        static ENABLED: core::cell::Cell<u8> = const { core::cell::Cell::new(OFF) };
+        /// How many positioned filters are running: any one disables the scope, also for a right
+        /// side evaluated inside it.
+        static POSITIONED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    /// Restores the right side's scope it found on drop.
+    #[must_use]
+    pub(super) struct Guard {
+        #[cfg(feature = "std")]
+        was: u8,
+    }
+
+    /// Enables the scope for the right side `rhs` in yq mode, unless it may loop.
+    pub(super) fn enable_for<S: EvalSemantics>(rhs: &Expr) -> Guard {
+        enable::<S>(rhs, READ_ONLY)
+    }
+
+    /// Enables the scope for the update filter `filter` in yq mode, unless it may loop (#9116).
+    pub(super) fn enable_for_update<S: EvalSemantics>(filter: &Expr) -> Guard {
+        enable::<S>(filter, ANY)
+    }
+
+    fn enable<S: EvalSemantics>(expr: &Expr, mode: u8) -> Guard {
+        let mode = if S::TAG == super::EvalTag::Yq && !may_loop(expr) {
+            mode
+        } else {
+            OFF
+        };
+        let _ = mode;
+        Guard {
+            #[cfg(feature = "std")]
+            was: ENABLED.with(|enabled| enabled.replace(mode)),
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            #[cfg(feature = "std")]
+            ENABLED.with(|enabled| enabled.set(self.was));
+        }
+    }
+
+    /// Leaves the positioned filter's scope on drop.
+    #[must_use]
+    pub(super) struct Positioned;
+
+    /// Disables the scope while a positioned update filter runs.
+    pub(super) fn disable() -> Positioned {
+        #[cfg(feature = "std")]
+        POSITIONED.with(|count| count.set(count.get() + 1));
+        Positioned
+    }
+
+    impl Drop for Positioned {
+        fn drop(&mut self) {
+            #[cfg(feature = "std")]
+            POSITIONED.with(|count| count.set(count.get() - 1));
+        }
+    }
+
+    /// Whether the scope is enabled, asking `read_only` whether yq's read-only context is open
+    /// only for a right side's scope; never without `std`.
+    pub(super) fn active(read_only: impl FnOnce() -> bool) -> bool {
+        #[cfg(feature = "std")]
+        {
+            POSITIONED.with(|count| count.get() == 0)
+                && match ENABLED.with(core::cell::Cell::get) {
+                    READ_ONLY => read_only(),
+                    mode => mode == ANY,
+                }
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = read_only;
+            false
+        }
+    }
+
+    /// Whether `rhs` holds a loop or a user function, either of which can run a body again on what
+    /// it emitted.
+    fn may_loop(rhs: &Expr) -> bool {
+        super::super::walk::any_subexpr(rhs, &mut |sub| {
+            matches!(
+                sub,
+                Expr::FuncDef { .. }
+                    | Expr::FuncCall { .. }
+                    | Expr::DefCall { .. }
+                    | Expr::Repeat(_)
+                    | Expr::Until { .. }
+                    | Expr::While { .. }
+                    | Expr::Builtin(Builtin::RecurseF(_) | Builtin::RecurseCond(..))
+            )
+        })
+    }
+}
+
+/// Declines, while the pipe `exprs` runs, the re-emit of each pipe nested as a stage after its head
+/// (#9089, the document route's #8101): this evaluator runs such a pipe once per node of the stage
+/// before it, and yq answers the emptiness of the flat pipe, once over the list, which this pipe
+/// asks itself when it comes back empty ([`yq_read_only_pipe_reemit`]).
+fn yq_read_only_pipe_decline_nested<S: EvalSemantics>(
+    exprs: &[Expr],
+) -> Option<super::eval_generic::ReemitDeclined> {
+    let nested = exprs
+        .iter()
+        .skip(1)
+        .any(super::eval_generic::yq_nested_pipe_may_reemit::<S>);
+    super::eval_generic::ReemitDeclined::raise(nested, exprs)
+}
+
+/// What the pipe `exprs`, which answered nothing over `value`, emits under yq's empty-stage rule
+/// (#9089, [`yq_reemit_over_values`]): `None` where no stage re-emits, or where a pipe that runs
+/// this one per node declined it ([`yq_read_only_pipe_decline_nested`]) and asks the flat pipe
+/// itself.
+fn yq_read_only_pipe_reemit<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    exprs: &PipeStages,
+    value: &StandardJson<'_, W>,
+    optional: bool,
+) -> Option<Expr> {
+    if super::eval_generic::reemit_declined(exprs) {
+        return None;
+    }
+    yq_reemit_over_values::<W, S>(
+        &Expr::Pipe(exprs.clone()),
+        core::slice::from_ref(value),
+        optional,
+    )
+}
+
+/// [`eval_each_yq_ordered_pipe`]'s run of a pipe [`yq_read_only_pipe_may_reemit`] admits: the pipe
+/// as written, its outputs counted, and when it answered nothing and ran to its end, what yq emits
+/// for it ([`yq_read_only_pipe_reemit`]).
+fn eval_each_yq_read_only_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    exprs: &PipeStages,
+    value: StandardJson<'a, W>,
+    optional: bool,
+    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
+) -> Flow {
+    let mut produced = false;
+    let flow = {
+        let _declined = yq_read_only_pipe_decline_nested::<S>(exprs);
+        eval_each_pipe::<W, S>(
+            RestTail::whole(exprs),
+            Some(pipe_needs_path_context(exprs)),
+            value.clone(),
+            optional,
+            &mut |item| {
+                produced = true;
+                sink(item)
+            },
+        )
+    };
+    if produced || !matches!(flow, Flow::Exhausted) {
+        return flow;
+    }
+    match yq_read_only_pipe_reemit::<W, S>(exprs, &value, optional) {
+        Some(reemit) => {
+            let _reemit = yq_empty_reemit::enter();
+            eval_each::<W, S>(&reemit, value, optional, sink)
+        }
+        None => flow,
     }
 }
 
@@ -45770,6 +46097,30 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
                 Err(e)
             }
         }
+        // A refusal #8239 made and left, whose first token does not scan, is yq's error too.
+        Err(e @ crate::yaml::YamlError::DocumentStartBelowBlockScalar { .. }) => Err(e),
+        // Any other refusal past the first document is one yq never reaches either (#9100): its
+        // decoder stops after that document, and only its scanner reads on, by one token. The
+        // text in front of the marker has to read on its own, which it does not when the marker
+        // stands inside a quoted scalar or a flow collection of that document.
+        Err(e) => match first_of_several_documents(bytes, bytes.len()) {
+            // A control character yq's reader has loaded by then is its error too (see
+            // `control_char_loaded`).
+            Some(first)
+                if matches!(e, crate::yaml::YamlError::ControlCharacter { offset }
+                    if control_char_loaded(&bytes[first.len()..], offset.saturating_sub(first.len()))) =>
+            {
+                Err(e)
+            }
+            Some(first) if next_document_token_scans(&bytes[first.len()..]) => match build(first) {
+                Ok(index) => {
+                    bytes = first;
+                    Ok(index)
+                }
+                Err(_) => Err(e),
+            },
+            _ => Err(e),
+        },
         built => built,
     };
     let index = match built {
@@ -45829,6 +46180,97 @@ fn first_of_several_documents(text: &[u8], offset: usize) -> Option<&[u8]> {
         at += line.len() + 1;
     }
     None
+}
+
+/// Whether go-yaml's scanner reads the first token after a document's end, `rest` starting at the
+/// marker line that ends it (#9100). Blank lines, comments and further markers are no token. A
+/// block collection on a `---` line fails there, since its indicator or key is read with it.
+fn next_document_token_scans(rest: &[u8]) -> bool {
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    for line in rest.split(|&b| matches!(b, b'\n' | b'\r')) {
+        let marker = (line.starts_with(b"---") || line.starts_with(b"..."))
+            && line.get(3).map_or(true, blank);
+        let text = if marker { &line[3..] } else { line };
+        let indent = text
+            .iter()
+            .take_while(|&&b| b == b' ' || (marker && b == b'\t'))
+            .count();
+        let token = &text[indent..];
+        if token.iter().all(blank) || token.first() == Some(&b'#') {
+            continue;
+        }
+        return first_token_scans(token)
+            && !(marker && opens_block_collection(token))
+            && token_after_property_scans(token);
+    }
+    true // patchcov: coverage tolerate-line reason="unreachable: later text with no token fails to parse only on a control character, which control_char_loaded keeps as an error first (#9100)"
+}
+
+/// Whether the token after a leading property or alias on the same line scans: go-yaml reads one
+/// token past `&a`, `*a` and `!t`, so `!t - x`, `&a ? x`, `&a "q`, `` !t `x `` and `!t @x` fail
+/// where `&a : x`, `!t [`, `!t "ok"`, `!t -x`, a second property and a property alone do not (#9100).
+fn token_after_property_scans(token: &[u8]) -> bool {
+    if !matches!(token.first(), Some(b'&' | b'*' | b'!')) {
+        return true;
+    }
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    let after = &token[token.iter().position(blank).unwrap_or(token.len())..];
+    let next = &after[after.iter().take_while(|&b| blank(b)).count()..];
+    match next.first() {
+        Some(b'-' | b'?') => next.get(1).is_some_and(|b| !blank(b)),
+        Some(b'`' | b'@') => false,
+        Some(b'"' | b'\'') => first_token_scans(next),
+        _ => true,
+    }
+}
+
+/// Whether a control character `at` bytes into `rest` (the text from the marker that ends the first
+/// document) is one yq's reader has loaded when its scanner reads the first token (#9100). go-yaml
+/// checks control characters as it loads its input in 512-byte chunks, counted from the start of
+/// `rest`, and the scanner loads only as far as the chunk holding the end of that token's line; a
+/// `rest` of nothing but comments and markers is read to its end. Measured against yq v4.53.3.
+fn control_char_loaded(rest: &[u8], at: usize) -> bool {
+    const CHUNK: usize = 512;
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    let mut start = 0;
+    for line in rest.split_inclusive(|&b| matches!(b, b'\n' | b'\r')) {
+        let end = start + line.len();
+        let marker = (line.starts_with(b"---") || line.starts_with(b"..."))
+            && line
+                .get(3)
+                .map_or(true, |&b| blank(&b) || matches!(b, b'\n' | b'\r'));
+        let text = if marker { &line[3..] } else { line };
+        let token = text.iter().find(|b| !blank(b));
+        if token.is_some_and(|&b| !matches!(b, b'\n' | b'\r' | b'#')) {
+            return at < (end / CHUNK + 1) * CHUNK;
+        }
+        start = end;
+    }
+    true
+}
+
+/// Whether `token`, the content of a `---` line, opens a block collection: a `-`, `?` or `:`
+/// indicator, or a `:` that makes a key of what is before it, outside quotes and flow brackets.
+fn opens_block_collection(token: &[u8]) -> bool {
+    let ends = |at: usize| token.get(at).map_or(true, |b| matches!(b, b' ' | b'\t'));
+    if matches!(token.first(), Some(b'-' | b'?' | b':')) && ends(1) {
+        return true;
+    }
+    if matches!(token.first(), Some(b'[' | b'{' | b'|' | b'>')) {
+        return false;
+    }
+    let mut quote = None;
+    for (at, &b) in token.iter().enumerate() {
+        match quote {
+            Some(open) if b == open => quote = None,
+            Some(_) => {}
+            None if matches!(b, b'"' | b'\'') && (at == 0 || ends(at - 1)) => quote = Some(b),
+            None if b == b'#' && at > 0 && ends(at - 1) => return false,
+            None if b == b':' && ends(at + 1) => return true,
+            None => {}
+        }
+    }
+    false
 }
 
 /// Whether the first document of `text` is over before `text` ends (#8681): another document
@@ -61706,6 +62148,8 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let _iso = alias_identity::isolate_subexpr::<S>();
     let _scope = S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(yq_read_only_context::enter);
     let _write_rhs = yq_write_rhs::enter();
+    // #9089: a pipe nested in this right side answers yq's empty-stage rule itself.
+    let _nested_reemit = yq_rhs_reemit::enable_for::<S>(value_expr);
     let _suspend_log = (S::TAG == EvalTag::Yq).then(yq_self_delete_log::suspend);
     // #2481: `eval_owned_input` round-trips the working copy through a
     // throwaway document, so a node's own *position* (`line`/`column`/
@@ -68308,6 +68752,11 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     let self_delete =
         (S::TAG == EvalTag::Yq && arm_self_delete).then(yq_update_self_delete::Guard::enter);
     let positioned = position_update_filter::<S>(filter_expr, pos)?;
+    // #9089: a positioned filter's `key` reads are literals here, which would re-emit after an
+    // empty stage where the read as written yields nothing; its pipes keep main's reading.
+    let _positioned_scope = positioned.as_ref().map(|_| yq_rhs_reemit::disable());
+    // #9116: a pipe nested in the filter answers yq's empty-stage rule, as a right side's does.
+    let _nested_reemit = yq_rhs_reemit::enable_for_update::<S>(filter_expr);
     let as_written = positioned.is_some().then_some(filter_expr);
     // #8059: the program's tail write inside the filter decides its empty-stage re-emit as written
     // too.
@@ -133657,12 +134106,17 @@ impl YqDelNode {
         match self {
             Self::Live {
                 path, key_state, ..
-            } if !path.is_empty() || yq_update_self_delete::is_armed() => Self::Live {
-                path,
-                value_override: Some(new_val),
-                slice_source,
-                key_state: key_state.after_replace(),
-            },
+            } if !path.is_empty()
+                || yq_update_self_delete::is_armed()
+                || yq_del_walk_input_stays::active() =>
+            {
+                Self::Live {
+                    path,
+                    value_override: Some(new_val),
+                    slice_source,
+                    key_state: key_state.after_replace(),
+                }
+            }
             Self::Live { .. } | Self::Parentless { .. } => Self::Parentless {
                 value: new_val,
                 slice_source,
@@ -137246,6 +137700,7 @@ fn yq_del_walk_on_owned<'a, W: Clone + AsRef<[u64]>>(
     }];
     let targets = {
         let _iso = alias_identity::isolate_subexpr::<YqSemantics>();
+        let _stays = yq_del_walk_input_stays::enter(input_stays);
         match yq_del_walk_expr(path_expr, seed, &mut result, false) {
             Ok(targets) => targets,
             Err(EvalEscape::Error(e)) => return suppress_or_raise(e, optional),
@@ -137400,6 +137855,17 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // resolving later targets over the document earlier targets padded.
     if S::TAG == EvalTag::Yq && yq_del_walk_admitted(path_expr) {
         return yq_del_walk_on_owned::<W>(path_expr, result, optional, input_stays);
+    }
+    // #9103: a slot reader (`key`, `line`, `tag`, ...) after a step down is that step's slot in
+    // yq, which pads and vivifies in order with the other targets: `del(.[5], (.x | key))` on
+    // `null` raises at `.x` of the array `.[5]` made. The walk declines the readers, so it takes the
+    // target as #4476's rewrite reads it, whose soundness checks (#8020) still apply.
+    if S::TAG == EvalTag::Yq && any_subexpr(path_expr, &mut is_yq_slot_reader) {
+        if let Some(slot_target) =
+            yq_slot_keeping_del_target(path_expr).filter(yq_del_walk_admitted)
+        {
+            return yq_del_walk_on_owned::<W>(&slot_target, result, optional, input_stays);
+        }
     }
 
     // #1351: pre-write snapshot for the alias mirror, only while a table is

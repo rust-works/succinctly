@@ -13936,7 +13936,16 @@ impl<'e> UnbindState<'_, 'e> {
     /// After an earlier write, the evaluator leaves a variable's alias link as it was, so a read
     /// is told only where there is no link to keep (#9081): its node is no alias, holds none, and
     /// holds no anchor. Such a node, an anchor or a plain one, is copied, as yq copies it.
-    fn rebound_of(&self, value_expr: &Expr, rhs: &Expr) -> Option<Rebound> {
+    /// A read of an alias position is told too where every target is still an alias of the same
+    /// anchor (#9095): the write leaves the group as it was. Any other target (one the document
+    /// lacks, or one an earlier write took out of the group) is linked by the evaluator alone
+    /// (#9051): to join it here would refuse a later write through it (`.x = $v | .x.d = 9`).
+    fn rebound_of(
+        &self,
+        value_expr: &Expr,
+        rhs: &Expr,
+        targets: &[Vec<MetaPathStep>],
+    ) -> Option<Rebound> {
         let value = strip_parens(value_expr);
         let after_write = !self.mutated_paths.is_empty();
         if is_closed_literal(value) {
@@ -13952,7 +13961,12 @@ impl<'e> UnbindState<'_, 'e> {
                         .any(|alias| meta_paths_overlap(alias, &source))
             })
         };
-        (!after_write || !links()).then_some(Rebound::Read(source))
+        let stays_in_group = || {
+            self.alias_groups.iter().any(|(_, aliases)| {
+                aliases.contains(&source) && targets.iter().all(|target| aliases.contains(target))
+            })
+        };
+        (!after_write || !links() || stays_in_group()).then_some(Rebound::Read(source))
     }
 
     /// After a plain `=` that put `rebound` at `targets`, as `alias_identity::sever_rebound` does:
@@ -14491,7 +14505,7 @@ impl<'e> UnbindState<'_, 'e> {
             ResolvedRhs::Expr(rhs_expr) => {
                 let rebound = compound_op
                     .is_none()
-                    .then(|| self.rebound_of(value_expr, &rhs_expr))
+                    .then(|| self.rebound_of(value_expr, &rhs_expr, &target_meta_paths))
                     .flatten();
                 self.ensure_can_write(&target_meta_paths, rebound.is_some())?;
                 let stage_expr = match compound_op {
@@ -19957,6 +19971,84 @@ fn clear_head_foot(node: &mut CommentTree, head: bool, foot: bool) {
     *node.meta_mut() = written;
 }
 
+/// `NAV | WRITE... | REST`, where `REST` reads `parent`, as the write over the whole document,
+/// `(NAV) |= (WRITE | ...)`, and the reads to run over what it leaves, `NAV | REST` (#9102). yq
+/// writes in place, so `parent` of any written node shows every write; here the node's ancestors are
+/// the ones from before the write.
+///
+/// `NAV` is fields, indexes and `.[]` only, which select the same positions after the write. A
+/// write that asks its node where it stands (`.x = key`) is left alone, as is a `del` that could
+/// remove the node itself (`del(.)`, `del(select(..))`). So is a
+/// filter that reads where in the source a node is (`line`, `filename`): the written document is
+/// read back from its own text, where those differ.
+fn split_write_then_parent(expr: &Expr) -> Option<(Expr, Expr)> {
+    let reads_source_position = jq::walk::contains_builtin(expr, |b| {
+        matches!(
+            b,
+            Builtin::Line
+                | Builtin::Column
+                | Builtin::DocumentIndex
+                | Builtin::FileIndex
+                | Builtin::Filename
+                | Builtin::InputLineNumber
+                | Builtin::AtOffset(_)
+                | Builtin::AtPosition(..)
+        )
+    });
+    if reads_source_position {
+        return None;
+    }
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    fn navigates(stage: &Expr) -> bool {
+        match strip_parens(stage) {
+            Expr::Iterate | Expr::Index { .. } => true,
+            Expr::Optional(inner) => navigates(inner),
+            other => static_nav_steps(other).is_some_and(|steps| !steps.is_empty()),
+        }
+    }
+    let writes = |stage: &Expr| {
+        let written = match strip_parens(stage) {
+            Expr::Assign { .. }
+            | Expr::Update { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. }
+            | Expr::Builtin(Builtin::SetPath(..) | Builtin::SortKeys(_)) => true,
+            Expr::Builtin(Builtin::Del(path)) => {
+                let mut targets = Vec::new();
+                flatten_plain_pipe(path, &mut targets);
+                targets.iter().all(|target| navigates(target))
+            }
+            _ => false,
+        };
+        written && !reads_node_context(stage)
+    };
+    let nav = stages.iter().take_while(|stage| navigates(stage)).count();
+    let end = nav
+        + stages[nav..]
+            .iter()
+            .take_while(|stage| writes(stage))
+            .count();
+    let reads_parent = stages[end..].iter().any(|stage| {
+        jq::walk::contains_builtin(stage, |b| {
+            matches!(b, Builtin::Parent | Builtin::ParentN(_))
+        })
+    });
+    if nav == 0 || end == nav || !reads_parent {
+        return None;
+    }
+    let write = Expr::Update {
+        path: Box::new(pipe_of(&stages[..nav])),
+        filter: Box::new(pipe_of(&stages[nav..end])),
+    };
+    let tail: Vec<&Expr> = stages[..nav]
+        .iter()
+        .chain(&stages[end..])
+        .copied()
+        .collect();
+    Some((write, pipe_of(&tail)))
+}
+
 /// The top-level pipe stages of `expr`, looking through parenthesised pipes only.
 fn flatten_plain_pipe<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
     match expr {
@@ -20603,7 +20695,9 @@ fn serialize_for_reindex(value: &OwnedValue, comments: &CommentTree) -> String {
         }
         out.push_str(&trailing);
     }
-    if !out.ends_with('\n') {
+    // As the printer does: a keep-chomped block scalar (`|+`) that ends the document ends in a
+    // line break of its own, and the one after it is part of its value (#9102).
+    if trailing.is_empty() || !out.ends_with('\n') {
         out.push('\n');
     }
     out
@@ -23791,6 +23885,23 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         )? {
             return Ok(results);
         }
+    }
+    // #9102: `parent` after a write behind a navigation reads the document with every write in it.
+    if let Some((write, tail)) = (!cursor.index().has_aliases())
+        .then(|| split_write_then_parent(expr))
+        .flatten()
+    {
+        let flags = AliasEvalFlags {
+            need_comments,
+            strip_style,
+            sort_keys,
+        };
+        let reports_start = sink.report_count();
+        let docs = eval_write_on_state(&None, cursor, &write, sink)?;
+        if sink.report_count() != reports_start || sink.halted().is_some() {
+            return Ok(Vec::new());
+        }
+        return eval_tail_over_docs(docs, &tail, sink, flags, reports_start);
     }
     // Also for output with no comments on a document with aliases or default-mode `<<` keys: the
     // write runs on its own, so it goes through the aliases / default `explode` expansion and the
@@ -31819,7 +31930,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 if first_holds_selected_doc {
                     if check_inplace_yaml_readback
                         && eval_all_outcome.emitted_string
-                        && !(args.no_doc && several_documents)
                         && !output.is_empty()
                         && YamlIndex::build_yq(&output).is_err()
                     {
@@ -32473,12 +32583,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             let (
                 mut output_buffer,
                 any_real_output,
+                // Whether a top-level string result was emitted (#8520).
                 emitted_string,
-                file_is_multi_doc,
                 dom_doc_results,
             ) = if can_inplace_fast_path {
                 let mut output_buffer = Vec::new();
-                let mut docs_with_output: usize = 0;
                 // M2 streaming fast path (#478): stream cursor results
                 // directly into this file's buffer, skipping the OwnedValue
                 // DOM (and its IndexMap, which cannot represent duplicate
@@ -32514,8 +32623,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                 // file's for the `--doc` check at the write-back (#8172).
                                 global_doc_index += 1;
                                 if should_process {
-                                    let bytes_before =
-                                        buf_writer.get_ref().len() + buf_writer.buffer().len();
                                     stream_cursor!(
                                         cursor,
                                         &mut buf_writer,
@@ -32524,11 +32631,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                         false,
                                         output_config
                                     );
-                                    if buf_writer.get_ref().len() + buf_writer.buffer().len()
-                                        > bytes_before
-                                    {
-                                        docs_with_output += 1;
-                                    }
                                     // halt/halt_error (#791): matches the DOM
                                     // `--inplace` branch below — stop
                                     // streaming further documents into this
@@ -32632,7 +32734,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     output_buffer,
                     any_real_output,
                     stream_emitted_string.get(),
-                    docs_with_output > 1,
                     None,
                 )
             } else {
@@ -32763,7 +32864,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     outcome.buffer,
                     outcome.any_real_output,
                     outcome.emitted_string,
-                    is_multi_doc,
                     Some((doc_results, is_multi_doc)),
                 )
             };
@@ -32783,7 +32883,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             if check_inplace_yaml_readback
                 && emitted_string
                 && will_hold_back
-                && !(args.no_doc && file_is_multi_doc)
                 && !output_buffer.is_empty()
                 && YamlIndex::build_yq(&output_buffer).is_err()
             {

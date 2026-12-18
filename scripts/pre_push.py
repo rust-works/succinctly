@@ -134,6 +134,8 @@ GATES = (
             "scripts/*.py",
             "scripts/*.sh",
             "scripts/lib/*",
+            # `test_link_order.py` reads the committed function list itself (#8691).
+            "scripts/link-order/*",
             ".agents/hooks.json",
             ".agents/hooks/*",
             ".claude/settings.json",
