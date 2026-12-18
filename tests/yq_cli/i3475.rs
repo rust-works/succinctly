@@ -9,7 +9,7 @@
 //!   DOM route's spelling of block scalars and floats;
 //! - a YAML document with a comment or an alias, and any `--sort-keys` run, keeps the DOM route (the
 //!   streamers write a sequence without the comments between its items, write an `*alias` whose
-//!   anchor the array does not hold, and sort flow mappings);
+//!   anchor the array does not hold);
 //! - a node that fails to decode, or a complex key that collides with another, is found before the
 //!   first byte is written, and a failing document writes no `---`.
 //!
@@ -140,13 +140,13 @@ fn test_an_alias_whose_anchor_is_not_in_the_array_is_expanded_3475() -> Result<(
 
 #[test]
 fn test_sort_keys_keeps_the_dom_route_for_an_array_of_nodes_3475() -> Result<()> {
-    // The streamers sort a flow mapping and the DOM route does not, so the answer must not depend
-    // on whether the document happens to have a comment.
+    // The answer must not depend on whether the document happens to have a comment. Both routes
+    // sort a flow mapping (#9145).
     let plain = "- {b: 1, a: 2}\n";
     let commented = "# c\n- {b: 1, a: 2}\n";
     for doc in [plain, commented] {
         let (out, code) = run_yq_stdin("[.[]]", doc, &["-S"])?;
-        assert_eq!((out.as_str(), code), ("- {b: 1, a: 2}\n", 0), "{doc:?}");
+        assert_eq!((out.as_str(), code), ("- {a: 2, b: 1}\n", 0), "{doc:?}");
     }
     Ok(())
 }
