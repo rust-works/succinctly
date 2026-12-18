@@ -4500,8 +4500,60 @@ enum ArrayWriteShape {
     /// Appends one string literal (`+= "z"`, `|= . + "z"`, `= PATH + "z"`, #7070): yq copies the
     /// quote style of the sequence's first element onto it.
     AppendsString,
-    /// Reverses the sequence in place via a bare `|= reverse` (#8770).
+    /// Reverses the sequence in place: `|= reverse` (#8770) or `= (PATH | reverse)` (#2511).
     Reverses,
+    /// Keeps one run of the sequence in place: `|= .[S:E]` or `= (PATH | .[S:E])` (#2511).
+    Slices(Option<i64>, Option<i64>),
+}
+
+impl ArrayWriteShape {
+    /// The shape of a stage that rearranges its input without making any element.
+    fn of_reshape(expr: &Expr) -> Self {
+        match strip_parens(expr) {
+            Expr::Builtin(Builtin::Reverse) => Self::Reverses,
+            Expr::Slice { start, end, .. } => Self::Slices(*start, *end),
+            _ => Self::None,
+        }
+    }
+
+    /// The shape of `PATH = value` when `value` is `PATH` itself rearranged (#2511).
+    fn of_self_reshape(path: &Expr, value: &Expr) -> Self {
+        let Expr::Pipe(stages) = strip_parens(value) else {
+            return Self::None;
+        };
+        let Some((last, read)) = stages.split_last() else {
+            return Self::None;
+        };
+        let (mut written, mut source) = (Vec::new(), Vec::new());
+        if static_path_steps(path, &mut written)
+            && read.iter().all(|s| static_path_steps(s, &mut source))
+            && written == source
+        {
+            Self::of_reshape(last)
+        } else {
+            Self::None
+        }
+    }
+
+    /// For each result element of a `len`-element sequence so rearranged, the slot it came from.
+    fn sources(self, len: usize) -> Option<Vec<usize>> {
+        match self {
+            Self::Reverses => Some((0..len).rev().collect()),
+            Self::Slices(start, end) => {
+                let bound = |b: i64| {
+                    let from_end = usize::try_from(b.unsigned_abs()).unwrap_or(usize::MAX);
+                    if b < 0 {
+                        len.saturating_sub(from_end)
+                    } else {
+                        from_end.min(len)
+                    }
+                };
+                let start = start.map_or(0, bound);
+                Some((start..end.map_or(len, bound).max(start)).collect())
+            }
+            Self::None | Self::AppendsString => None,
+        }
+    }
 }
 
 /// A path a write actually touched, plus what it did there (#870).
@@ -5512,7 +5564,7 @@ fn collect_write_targets_with_aliases_and_int_keys(
                 ) {
                     ArrayWriteShape::AppendsString
                 } else {
-                    ArrayWriteShape::None
+                    ArrayWriteShape::of_self_reshape(path, value)
                 };
                 let before = out.len();
                 push_with_shape(
@@ -5534,9 +5586,8 @@ fn collect_write_targets_with_aliases_and_int_keys(
                         true
                     };
                 }
-                // Bare `|= reverse` (#8770) or `.a |= . + "z"` (#7070).
+                // Bare `|= reverse` (#8770), `|= .[S:E]` (#2511) or `.a |= . + "z"` (#7070).
                 let array_shape = match strip_parens(filter) {
-                    Expr::Builtin(Builtin::Reverse) => ArrayWriteShape::Reverses,
                     Expr::Arithmetic {
                         op: ArithOp::Add,
                         left,
@@ -5547,7 +5598,7 @@ fn collect_write_targets_with_aliases_and_int_keys(
                     {
                         ArrayWriteShape::AppendsString
                     }
-                    _ => ArrayWriteShape::None,
+                    _ => ArrayWriteShape::of_reshape(filter),
                 };
                 let before = out.len();
                 push_with_shape(
@@ -6990,19 +7041,17 @@ fn array_sources(
             return vec![None; r_items.len()];
         }
 
-        // #8770: a bare single-stage `|= reverse` maps every element by exact reverse index, even
-        // when elements hold equal values (`[!!bool maybe, !!bool nope]`, `[a # c0, a # c1, b # c2]`)
-        // that `align_by_value` would pair first-come-first-served.
-        if wholesale_sets.len() == 1
-            && !has_child_target
-            && *array_shape == ArrayWriteShape::Reverses
-            && p_items.len() == r_items.len()
-            && r_items
-                .iter()
-                .enumerate()
-                .all(|(i, r)| *r == p_items[p_items.len() - 1 - i])
-        {
-            return (0..p_items.len()).rev().map(Some).collect();
+        // #8770, #2511: a single-stage reverse or slice says which slot every element came from,
+        // even when elements hold equal values (`[!!bool maybe, !!bool nope]`, `[a # c0, a # c1,
+        // b # c2]`) that `align_by_value` would pair first-come-first-served.
+        if wholesale_sets.len() == 1 && !has_child_target {
+            if let Some(sources) = array_shape.sources(p_items.len()) {
+                if sources.len() == r_items.len()
+                    && sources.iter().zip(r_items).all(|(&p, r)| *r == p_items[p])
+                {
+                    return sources.into_iter().map(Some).collect();
+                }
+            }
         }
 
         // Otherwise the expression read the document, so some of these
@@ -7091,10 +7140,8 @@ fn array_sources(
 /// `.arr |= reverse` was quadratic when this matched by rescanning.
 ///
 /// Ties are broken by document order, which is right for an insertion or a
-/// deletion but arbitrary for a permutation of *equal* elements: reversing
-/// `[a # c0, a # c1]` pairs `c0` with the first `a` where real yq, which
-/// tracks node identity, pairs `c1`. Values alone cannot tell those apart;
-/// see [`reconcile_presentation`]'s own doc comment.
+/// deletion but arbitrary for a permutation of *equal* elements. Values alone
+/// cannot tell those apart; see [`reconcile_presentation`]'s own doc comment.
 fn align_by_value(p_items: &[OwnedValue], r_items: &[OwnedValue]) -> Vec<Option<usize>> {
     let mut buckets: HashMap<u64, VecDeque<usize>> = HashMap::new();
     for (i, v) in p_items.iter().enumerate() {
@@ -7373,9 +7420,9 @@ fn without_scalar_root_head_after_bom<W: AsRef<[u64]> + Clone>(
 /// **Remaining gaps.** Both predate #870 and neither is a wrong *value*:
 ///
 /// 1. Real `yq` carries presentation on *node identity*, which values can
-///    only approximate. Under a genuine permutation of **equal** elements
-///    the pairing is arbitrary: reversing `[a # c0, a # c1]` pairs `c0`
-///    with the first `a` where `yq`, which knows the nodes, pairs `c1`.
+///    only approximate. A lone reverse or slice says where each element went
+///    ([`ArrayWriteShape::sources`], #8770, #2511); under any other permutation
+///    of **equal** elements the pairing is arbitrary.
 /// 2. Object fields are matched by key, never aligned by value: a key names
 ///    the same node however the map is reordered, and aligning object
 ///    children by value would let one key inherit a *different* key's
