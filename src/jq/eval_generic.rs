@@ -25130,13 +25130,7 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     if reads_position && owned_identity_pipe_applies(exprs) {
         return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
     }
-    if S::TAG == EvalTag::Yq
-        && cursor.is_some()
-        && ((exprs.len() >= 2 && yq_pipe_has_bound_slice_after_leave(exprs))
-            || (pre_write_origin::is_active()
-                && exprs.iter().any(expr_has_external_pre_write_var)
-                && owned_identity_pipe_supported(exprs)))
-    {
+    if S::TAG == EvalTag::Yq && cursor.is_some() && yq_pipe_takes_owned_identity_route(exprs) {
         return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
     }
 
@@ -25954,18 +25948,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                         return res;
                     }
                     if pre_write_origin::is_active() {
-                        match &var.node {
-                            Some(
-                                BindOrigin::Node { node, document }
-                                | BindOrigin::Owned {
-                                    meta_node: Some((node, document)),
-                                    ..
-                                },
-                            ) if pre_write_origin::owns_document(*document) => {
-                                pre_write_origin::note_emitted(*document, *node);
-                            }
-                            _ => {}
-                        }
+                        note_pre_write_var_emitted(&var.node);
                     }
                 }
                 GenericResult::Owned(var.value.clone())
@@ -27685,15 +27668,9 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             if S::TAG == EvalTag::Yq
                 && pre_write_origin::is_active()
                 && cursor.is_some()
-                && expr_has_external_pre_write_var(expr)
-                && owned_identity_pipe_supported(core::slice::from_ref(expr)) =>
+                && yq_standalone_pre_write_index_applies(expr) =>
         {
-            eval_yq_owned_identity_from_cursor::<S, V>(
-                core::slice::from_ref(expr),
-                cursor.expect("guarded"),
-                optional,
-                sink,
-            )
+            eval_yq_owned_identity_one_from_cursor::<S, V>(expr, cursor, optional, sink)
         }
 
         // spine 2416 (identity pass): a stage whose reads the owned identity
@@ -57677,6 +57654,64 @@ fn yq_pipe_has_bound_slice_after_leave(exprs: &[Expr]) -> bool {
                 && owned_identity_pipe_enters_at_first(&exprs[i..]));
     }
     false
+}
+
+/// Whether a yq pipe takes the owned identity route (#9008): it leaves the cursor domain before
+/// reading a bound slice, or reads a variable bound before a write.
+/// Out-of-line so [`eval_single_pipe_stages`] keeps its frame small (ADR-0025).
+#[cold]
+#[inline(never)]
+fn yq_pipe_takes_owned_identity_route(exprs: &[Expr]) -> bool {
+    (exprs.len() >= 2 && yq_pipe_has_bound_slice_after_leave(exprs))
+        || (pre_write_origin::is_active()
+            && exprs.iter().any(expr_has_external_pre_write_var)
+            && owned_identity_pipe_supported(exprs))
+}
+
+/// Record that a pre-write bound variable's node was emitted, so YAML output can present it (#9008).
+/// Out-of-line so [`eval_single`] keeps its frame small (ADR-0025).
+#[cold]
+#[inline(never)]
+fn note_pre_write_var_emitted(origin: &Option<BindOrigin>) {
+    match origin {
+        Some(
+            BindOrigin::Node { node, document }
+            | BindOrigin::Owned {
+                meta_node: Some((node, document)),
+                ..
+            },
+        ) if pre_write_origin::owns_document(*document) => {
+            pre_write_origin::note_emitted(*document, *node);
+        }
+        _ => {}
+    }
+}
+
+/// Whether a standalone index/slice step reads a pre-write bound variable and the owned identity
+/// route supports it (#9008). Out-of-line so [`eval_each_generic`] keeps its frame small (ADR-0025).
+#[cold]
+#[inline(never)]
+fn yq_standalone_pre_write_index_applies(expr: &Expr) -> bool {
+    expr_has_external_pre_write_var(expr)
+        && owned_identity_pipe_supported(core::slice::from_ref(expr))
+}
+
+/// [`eval_yq_owned_identity_from_cursor`] for one stage, taking the cursor as the caller holds it.
+/// Out-of-line so [`eval_each_generic`] keeps its frame small (ADR-0025).
+#[cold]
+#[inline(never)]
+fn eval_yq_owned_identity_one_from_cursor<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    cursor: Option<V::Cursor>,
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    eval_yq_owned_identity_from_cursor::<S, V>(
+        core::slice::from_ref(expr),
+        cursor.expect("guarded by the caller"),
+        optional,
+        sink,
+    )
 }
 
 /// Enter [`eval_owned_identity_pipe`] from a live yq document cursor (#9008).
