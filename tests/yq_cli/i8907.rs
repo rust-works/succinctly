@@ -39,6 +39,17 @@ fn earlier_documents_are_printed_before_the_parse_error() -> Result<()> {
         ("a: 1\n---\n[,]\n", "a: 1\n"),
         ("a: 1\n...\n# c\n---\nb: - x\n", "a: 1\n"),
         ("# head\na: 1\n---\nb: - x\n", "# head\na: 1\n"),
+        // A bad directive is raised by yq's parser, so the document above is printed.
+        ("a: 1\n...\n%YAML 1.2\n---\nb: 2\n", "a: 1\n"),
+        ("a: 1\n...\n%YAML 1.1\n%YAML 1.1\n---\nb: 2\n", "a: 1\n"),
+        (
+            "a: 1\n...\n%TAG !e! tag:a,2000:\n%TAG !e! tag:b,2000:\n---\nb: 2\n",
+            "a: 1\n",
+        ),
+        (
+            "a: 1\n---\nb: 2\n...\n%YAML 1.2\n---\nc: 3\n",
+            "a: 1\n---\nb: 2\n",
+        ),
     ] {
         check(".", input, &[], want)?;
     }

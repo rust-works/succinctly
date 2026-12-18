@@ -2735,6 +2735,10 @@ fn scanner_error_offset(bytes: &[u8], error: &succinctly::yaml::YamlError) -> Op
                 "expected ','",
                 "expected ':'",
                 "closing delimiter",
+                // A directive error is raised by yq's parser, on tokens already scanned.
+                "found duplicate %YAML directive",
+                "found incompatible YAML document",
+                "found duplicate %TAG directive",
             ]
             .iter()
             .any(|text| context.contains(text));
