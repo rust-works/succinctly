@@ -30414,16 +30414,6 @@ fn owned_assign_step<S: EvalSemantics>(
         SingleStep::Unclosed => None,
         SingleStep::Step(mut key) => {
             let old = owned_write_child::<S>(&mut key, state)?;
-            // #5273: `+` onto a container the slot holds, with the slot's own handle, so the
-            // array, object or string grows where it is instead of being copied.
-            if S::TAG == EvalTag::Jq && owned_grows_in_place(old, &rhs) {
-                let (OwnedAssignRhs::Combine(_, right) | OwnedAssignRhs::DefaultCombine(_, right)) =
-                    rhs
-                else {
-                    return None;
-                };
-                return Some(owned_grow::<S>(owned_slot_mut(&key, state)?, right));
-            }
             let yq_shape = match &key {
                 StepKey::Field(name) if matches!(state, OwnedValue::Object(_)) => {
                     // A key with a glob character writes into every key it matches in yq, and
@@ -30436,6 +30426,22 @@ fn owned_assign_step<S: EvalSemantics>(
                 }
                 _ => YqWrite::Other,
             };
+            // #5273: `+` onto a container the slot holds, with the slot's own handle, so the
+            // array, object or string grows where it is instead of being copied. In yq mode, a
+            // fold step's append of a sequence to a sequence only (#7108).
+            let grows = if S::TAG == EvalTag::Jq {
+                owned_grows_in_place(old, &rhs)
+            } else {
+                yq_fold_appends(expr, old, &rhs, yq_shape)
+            };
+            if grows {
+                let (OwnedAssignRhs::Combine(_, right) | OwnedAssignRhs::DefaultCombine(_, right)) =
+                    rhs
+                else {
+                    return None; // patchcov: coverage tolerate-line reason="unreachable: `grows` is true only for a `Combine` or `DefaultCombine` right side (owned_grows_in_place, yq_fold_appends) (#7108)"
+                };
+                return Some(owned_grow::<S>(owned_slot_mut(&key, state)?, right));
+            }
             let new_value = owned_assign_new_value::<S>(expr, rhs, old, yq_shape)?;
             Some(match key {
                 StepKey::Field(name) => set_field(state, name.into_owned(), new_value)
@@ -30683,6 +30689,20 @@ fn owned_assign_new_value<S: EvalSemantics>(
         OwnedAssignRhs::Alternative(_) if old.is_truthy() => Some(old.clone()),
         OwnedAssignRhs::Alternative(value) => Some(value),
     }
+}
+
+/// Whether a yq-mode fold step's write appends a sequence to the sequence a plain field holds
+/// (#7108): `.a += [$x]`, or `.a |= . + [$x]`. Any other pairing of the two, a `null` or a mapping
+/// on the left among them, is the evaluator's.
+fn yq_fold_appends(expr: &Expr, old: &OwnedValue, rhs: &OwnedAssignRhs, yq_shape: YqWrite) -> bool {
+    matches!(expr, Expr::CompoundAssign { .. } | Expr::Update { .. })
+        && matches!(yq_shape, YqWrite::PlainField)
+        && yq_fold_step_active()
+        && matches!(old, OwnedValue::Array(_))
+        && matches!(
+            rhs,
+            OwnedAssignRhs::Combine(ArithOp::Add, OwnedValue::Array(_))
+        )
 }
 
 /// The error a single-step write reports if its container ever stops being
