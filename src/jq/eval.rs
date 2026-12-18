@@ -46046,6 +46046,22 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
                 Err(e)
             }
         }
+        // A refusal #8239 made and left, whose first token does not scan, is yq's error too.
+        Err(e @ crate::yaml::YamlError::DocumentStartBelowBlockScalar { .. }) => Err(e),
+        // Any other refusal past the first document is one yq never reaches either (#9100): its
+        // decoder stops after that document, and only its scanner reads on, by one token. The
+        // text in front of the marker has to read on its own, which it does not when the marker
+        // stands inside a quoted scalar or a flow collection of that document.
+        Err(e) => match first_of_several_documents(bytes, bytes.len()) {
+            Some(first) if next_document_token_scans(&bytes[first.len()..]) => match build(first) {
+                Ok(index) => {
+                    bytes = first;
+                    Ok(index)
+                }
+                Err(_) => Err(e),
+            },
+            _ => Err(e),
+        },
         built => built,
     };
     let index = match built {
@@ -46105,6 +46121,52 @@ fn first_of_several_documents(text: &[u8], offset: usize) -> Option<&[u8]> {
         at += line.len() + 1;
     }
     None
+}
+
+/// Whether go-yaml's scanner reads the first token after a document's end, `rest` starting at the
+/// marker line that ends it (#9100). Blank lines, comments and further markers are no token. A
+/// block collection on a `---` line fails there, since its indicator or key is read with it.
+fn next_document_token_scans(rest: &[u8]) -> bool {
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    for line in rest.split(|&b| matches!(b, b'\n' | b'\r')) {
+        let marker = (line.starts_with(b"---") || line.starts_with(b"..."))
+            && line.get(3).map_or(true, blank);
+        let text = if marker { &line[3..] } else { line };
+        let indent = text
+            .iter()
+            .take_while(|&&b| b == b' ' || (marker && b == b'\t'))
+            .count();
+        let token = &text[indent..];
+        if token.iter().all(blank) || token.first() == Some(&b'#') {
+            continue;
+        }
+        return first_token_scans(token) && !(marker && opens_block_collection(token));
+    }
+    true
+}
+
+/// Whether `token`, the content of a `---` line, opens a block collection: a `-`, `?` or `:`
+/// indicator, or a `:` that makes a key of what is before it, outside quotes and flow brackets.
+fn opens_block_collection(token: &[u8]) -> bool {
+    let ends = |at: usize| token.get(at).map_or(true, |b| matches!(b, b' ' | b'\t'));
+    if matches!(token.first(), Some(b'-' | b'?' | b':')) && ends(1) {
+        return true;
+    }
+    if matches!(token.first(), Some(b'[' | b'{' | b'|' | b'>')) {
+        return false;
+    }
+    let mut quote = None;
+    for (at, &b) in token.iter().enumerate() {
+        match quote {
+            Some(open) if b == open => quote = None,
+            Some(_) => {}
+            None if matches!(b, b'"' | b'\'') && (at == 0 || ends(at - 1)) => quote = Some(b),
+            None if b == b'#' && at > 0 && ends(at - 1) => return false,
+            None if b == b':' && ends(at + 1) => return true,
+            None => {}
+        }
+    }
+    false
 }
 
 /// Whether the first document of `text` is over before `text` ends (#8681): another document
