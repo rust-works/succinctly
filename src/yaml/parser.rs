@@ -787,6 +787,18 @@ struct Parser<'a, const HAS_CR: bool> {
     /// for these bytes -- `{"a": &x 5}`/`{&x "a":1}` were silently accepted,
     /// a pre-existing gap #2777 closed as a side effect of requiring a
     /// specific key/value shape, not a deliberate new check.)
+    ///
+    /// A flow **sequence**'s items have their own gates (#9134):
+    /// `parse_flow_node_properties` refuses `&`/`!` and
+    /// `parse_flow_value_node` refuses `*`. Inside either kind of container
+    /// a `#` is not a comment (#9169), so it is an unexpected character, and
+    /// `parse_flow_scalar` refuses a U+0085, U+2028 or U+2029 after an
+    /// unquoted scalar, because JSON's whitespace is ASCII.
+    ///
+    /// **Not refused here: text around the value.** A `# c` line or suffix,
+    /// `---`, `...` and a `%` directive outside every container still parse
+    /// as YAML. A caller that must refuse them checks what the index holds,
+    /// as `is_one_json_container` in `yq_runner.rs` does (#9134).
     json_strict: bool,
     /// Reads the stream as yq does, for the input `succinctly yq` reads (see
     /// [`YamlIndex::build_yq`](crate::yaml::YamlIndex::build_yq)); the library loader keeps the

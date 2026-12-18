@@ -1,10 +1,10 @@
 //! #9134, #9169: yq decodes `-p=json` input with a JSON decoder, which has no comments, anchors,
 //! aliases, tags, document markers or directives. `succinctly yq` read them as the YAML they are.
-//! Every row was captured from yq v4.53.3 as `yq -p=json -o=json -I=0 .`.
+//! Every row was captured from yq v4.53.3 as `yq -p=json -o=json -I=0 <filter>`.
 
 use anyhow::Result;
 
-use crate::run_yq_stdin_with_stderr;
+use crate::{run_yq_files, run_yq_stdin_with_stderr};
 
 const ARGS: &[&str] = &["-p=json", "-o=json", "-I=0"];
 
@@ -100,6 +100,79 @@ fn json_that_looks_like_yaml_is_still_read_9134() -> Result<()> {
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), code),
             (expected, "", 0),
+            "{input:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A filter that computes or writes reads the input on another route than `.` does.
+#[test]
+fn a_computing_or_writing_filter_refuses_the_same_input_9134() -> Result<()> {
+    for (filter, input, printed) in [
+        (".[0]+1", "[1] # c", "2\n"),
+        (".[0]+1", "# c\n[1]", ""),
+        (".[0]+1", "[&x 1]", ""),
+        (".x = 1", "{\"a\":1 # c\n}", ""),
+        (".x = 1", "{\"a\":1} # c", "{\"a\":1,\"x\":1}\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, ARGS)?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (printed, 1),
+            "{filter} on {input:?}: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// The refusal stops the run at the file that holds it.
+#[test]
+fn a_refused_file_ends_the_run_9134() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (suffix, plain, prefix) = (
+        dir.path().join("suffix.json"),
+        dir.path().join("plain.json"),
+        dir.path().join("prefix.json"),
+    );
+    std::fs::write(&suffix, "[1] # c")?;
+    std::fs::write(&plain, "[2]")?;
+    std::fs::write(&prefix, "# c\n[2]")?;
+    for (files, printed) in [
+        (vec![suffix.as_path()], "[1]\n"),
+        (vec![suffix.as_path(), plain.as_path()], "[1]\n"),
+        (vec![plain.as_path(), prefix.as_path()], "[2]\n"),
+        (vec![prefix.as_path(), plain.as_path()], ""),
+    ] {
+        let (stdout, stderr, code) = run_yq_files(".", &files, ARGS)?;
+        assert_eq!((stdout.as_str(), code), (printed, 1), "{files:?}: {stderr}");
+    }
+    Ok(())
+}
+
+/// Whether one container is the whole input is read off the index's bit for its last byte, so the
+/// closer is put on both sides of a 64-bit word boundary.
+#[test]
+fn a_container_that_ends_at_a_word_boundary_is_still_read_9134() -> Result<()> {
+    let mut rows = vec![
+        ("[]".to_string(), "[]\n"),
+        ("{}".to_string(), "{}\n"),
+        ("[[]]".to_string(), "[[]]\n"),
+        ("[{}] ".to_string(), "[{}]\n"),
+    ];
+    for closer_at in 62..=66 {
+        rows.push((format!("[{}]", " ".repeat(closer_at - 1)), "[]\n"));
+        rows.push((format!("[1,{}2]", " ".repeat(closer_at - 4)), "[1,2]\n"));
+        rows.push((
+            format!("{{\"a\":{}1}}", " ".repeat(closer_at - 6)),
+            "{\"a\":1}\n",
+        ));
+    }
+    for (input, expected) in &rows {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(".", input, ARGS)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (*expected, "", 0),
             "{input:?}"
         );
     }
