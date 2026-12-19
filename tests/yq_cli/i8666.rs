@@ -1,5 +1,8 @@
 //! #8666: node properties before an explicit flow key (`{? &k {x: 1} : 1}`). Expected values
 //! are yq v4.53.3's.
+//!
+//! #8991: where yq writes an untagged empty value inside a flow collection as `''`, a row here
+//! holds `null`, on purpose (ADR-0018 rule 4(b)).
 
 use anyhow::Result;
 
@@ -114,8 +117,8 @@ fn comment_between_a_property_and_its_key_8666() -> Result<()> {
         ".",
         &[],
         &[
-            ("a: {?\n  &k # c\n  }\n", "a: {&k '': ''}\n"),
-            ("a: [?\n  &k # c\n  ]\n", "a: [{&k '': ''}]\n"),
+            ("a: {?\n  &k # c\n  }\n", "a: {&k '': null}\n"),
+            ("a: [?\n  &k # c\n  ]\n", "a: [{&k '': null}]\n"),
         ],
     )
 }

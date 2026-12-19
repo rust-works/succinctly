@@ -24053,14 +24053,13 @@ fn test_flow_anchor_keeps_explicit_tag_1115() -> Result<()> {
 }
 
 /// The quote-style half: a flow-style value that materializes as nothing at
-/// all is rendered as a single-quoted empty string (`''`), matching real
-/// yq's own synthesized-empty-value convention -- not the double-quoted
-/// `""` succinctly (and real yq) both use for a literal empty string.
+/// all is rendered as `null`. yq writes `''` there, which reads back as a
+/// string, so #8991 keeps the value's type instead (ADR-0018 rule 4(b)).
 #[test]
-fn test_flow_anchor_empty_value_uses_single_quotes_1115() -> Result<()> {
+fn test_flow_anchor_empty_value_prints_null_1115() -> Result<()> {
     let (out, code) = run_yq_stdin(".", "{a: &anc, b: 1}\n", &[])?;
     assert_eq!(code, 0);
-    assert_eq!(out, "{a: &anc '', b: 1}\n");
+    assert_eq!(out, "{a: &anc null, b: 1}\n");
     Ok(())
 }
 

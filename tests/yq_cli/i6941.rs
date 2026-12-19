@@ -7,6 +7,9 @@
 //! Every row is captured from yq v4.53.3 (`-o=json -I=0 .`, and the YAML output where it is listed).
 //! The comment itself is not printed back in flow style (the open `comment after an empty value` row of
 //! #6334), so the YAML rows hold no comment.
+//!
+//! #8991: where yq writes an untagged empty value inside a flow collection as `''`, a row here
+//! holds `null`, on purpose (ADR-0018 rule 4(b)).
 
 use anyhow::Result;
 
@@ -78,13 +81,13 @@ const REFUSED: &[&str] = &[
 
 /// Block-style and flow-style YAML output of the blank-line shapes: `(document, extra arguments, expected)`.
 const YAML_ROWS: &[(&str, &[&str], &str)] = &[
-    ("{k\n\n}\n", &[], "{k: ''}\n"),
+    ("{k\n\n}\n", &[], "{k: null}\n"),
     ("{k\n\n}\n", &["-P"], "k:\n"),
-    ("{a, b\n\n}\n", &[], "{a: '', b: ''}\n"),
+    ("{a, b\n\n}\n", &[], "{a: null, b: null}\n"),
     ("{a, b\n\n}\n", &["-P"], "a:\nb:\n"),
-    ("k: {\n k\n \n }\n", &[], "k: {k: ''}\n"),
+    ("k: {\n k\n \n }\n", &[], "k: {k: null}\n"),
     ("k: {\n k\n \n }\n", &["-P"], "k:\n  k:\n"),
-    ("a: {k\n\n}\nb: 1\n", &[], "a: {k: ''}\nb: 1\n"),
+    ("a: {k\n\n}\nb: 1\n", &[], "a: {k: null}\nb: 1\n"),
     ("a: {k\n\n}\nb: 1\n", &["-P"], "a:\n  k:\nb: 1\n"),
 ];
 
