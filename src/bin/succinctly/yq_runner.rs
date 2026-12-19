@@ -22097,6 +22097,9 @@ fn static_del_targets(path: &Expr) -> Option<Vec<Vec<TreeStep<'_>>>> {
     }
 }
 
+/// Each path a write-then-read pipe writes, and whether it is a `|= omit(...)` (#8266).
+type WriteTargets = Vec<(Vec<OwnedValue>, bool)>;
+
 /// The paths written by an `expr` that is a pipe of writes to the document followed by stages that
 /// only read it (`.a.p = 2 | [.b]`, `.[0].p = 2 | .[1:]`), a shape [`is_alias_sensitive_assign`]
 /// refuses because its result is not the document (#8774). The writes still have to see which
@@ -22107,7 +22110,7 @@ fn static_del_targets(path: &Expr) -> Option<Vec<Vec<TreeStep<'_>>>> {
 /// not run here, so only what the evaluator's redirect gets right on its own is taken.
 ///
 /// The flag says whether some `del` named several paths; [`writes_before_reads_on`] applies it.
-fn writes_before_reads(expr: &Expr) -> Option<(Vec<(Vec<OwnedValue>, bool)>, bool)> {
+fn writes_before_reads(expr: &Expr) -> Option<(WriteTargets, bool)> {
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
     let last = stages.iter().rposition(|stage| !only_reads(stage))?;
@@ -22150,7 +22153,7 @@ fn writes_before_reads(expr: &Expr) -> Option<(Vec<(Vec<OwnedValue>, bool)>, boo
 fn writes_before_reads_on<W: AsRef<[u64]> + Clone>(
     expr: &Expr,
     cursor: YamlCursor<'_, W>,
-) -> Option<Vec<(Vec<OwnedValue>, bool)>> {
+) -> Option<WriteTargets> {
     let (targets, listed) = writes_before_reads(expr)?;
     (!listed || writes_before_reads_leave_aliases_in_place(&targets, &collect_alias_groups(cursor)))
         .then_some(targets)

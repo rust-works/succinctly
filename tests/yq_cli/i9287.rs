@@ -43,15 +43,15 @@ fn test_a_del_of_a_list_through_an_alias_keeps_the_alias_9287() -> Result<()> {
 fn test_a_del_of_a_list_naming_an_alias_keeps_an_earlier_write_9287() -> Result<()> {
     let doc = "m: &x {a: 1, b: 2}\nn: *x\nk: *x\nz: 1\n";
     for (filter, want) in [
-        (".n.a = 9 | del(.k, .z) | [.m.a]", "- 9\n"),
-        (".m = {\"a\": 7} | del(.k, .z) | [.n.a]", "- 7\n"),
-        (".n.a = 9 | del(.[\"k\", \"z\"]) | [.m.a]", "- 9\n"),
+        (".n.a = 9 | del(.k, .z) | [.m.a]", "[9]\n"),
+        (".n.a = 9 | del(.[\"k\", \"z\"]) | [.m.a]", "[9]\n"),
+        (".m = {\"a\": 7} | del(.k, .z) | [.n.a]", "[7]\n"),
         (
             ".m.a = 9 | del(.n, .z) | {\"r\": .k}",
-            "r:\n  a: 9\n  b: 2\n",
+            "{\"r\":{\"a\":9,\"b\":2}}\n",
         ),
     ] {
-        let (stdout, code) = run_yq_stdin(filter, doc, &[])?;
+        let (stdout, code) = run_yq_stdin(filter, doc, &["-o=json", "-I=0"])?;
         assert_eq!((stdout.as_str(), code), (want, 0), "{filter}");
     }
     Ok(())
