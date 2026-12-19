@@ -2901,7 +2901,8 @@ fn trace_at_depth(
                     false,
                     key_tree.style(),
                     key_tree.declared_anchor().map(str::to_string),
-                    None,
+                    // #9262: the key node's explicit tag, or `!!str 1` reads back as an integer.
+                    key_tree.meta().tag().map(str::to_string),
                     key_tree.alias_name().map(str::to_string),
                 ) {
                     keys.insert(key.to_string(), meta);
