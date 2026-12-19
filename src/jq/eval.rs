@@ -2894,6 +2894,8 @@ pub mod alias_identity {
                 }
             }
             let mut new_merged = vec_with_capacity(self.merged.len());
+            // Once, not per member: it looks at every mapping (#9274).
+            let spec_mode = self.spec_mode();
             for m in &self.merged {
                 if m.member
                     .split_last()
@@ -2933,7 +2935,6 @@ pub mod alias_identity {
                 // reverse listed order (`fallbacks.last()`). If the whole `write_home` mapping was
                 // removed, keep `write_home == member` so writes through `member` do not corrupt
                 // another source mapping while reads still follow a surviving `render_home` (#8762).
-                let spec_mode = self.spec_mode();
                 let write_home = match rebase_path(&m.write_home, ops) {
                     Some(home) => home,
                     None => {
@@ -131763,6 +131764,22 @@ fn refresh_merged_members(
     mappings: &[MergedMapping],
     merged: &mut Vec<MergedMember>,
 ) {
+    if mappings.is_empty() {
+        return;
+    }
+    // Each mapping's own members, so that a mapping does not scan those of every other one
+    // (#9274). A dropped member leaves a hole, which keeps the indices and the order.
+    let mut by_mapping: std::collections::HashMap<Option<Vec<u8>>, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, entry) in merged.iter().enumerate() {
+        if let Some((_, mapping)) = entry.member.split_last() {
+            by_mapping
+                .entry(alias_identity::position_key(mapping))
+                .or_default()
+                .push(idx);
+        }
+    }
+    let mut members: Vec<Option<MergedMember>> = merged.drain(..).map(Some).collect();
     for mm in mappings {
         let Some(OwnedValue::Object(m_post)) = get_value_at_path(post, &mm.mapping) else {
             continue;
@@ -131790,16 +131807,25 @@ fn refresh_merged_members(
         let winners = compute_merged_winners(mm, &mm.slots, &post_sources, post, None);
 
         // Drop stale entries under `mm.mapping` that are no longer supplied by a merge slot.
-        merged.retain(|entry| {
-            if entry.member.len() != mm.mapping.len() + 1
-                || entry.member[..mm.mapping.len()] != mm.mapping[..]
-            {
+        let own = by_mapping
+            .entry(alias_identity::position_key(&mm.mapping))
+            .or_default();
+        let mut by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        own.retain(|&idx| {
+            let Some((OwnedValue::String(k), mapping)) =
+                members[idx].as_ref().and_then(|m| m.member.split_last())
+            else {
+                return true;
+            };
+            if mapping != mm.mapping.as_slice() {
                 return true;
             }
-            match entry.member.last() {
-                Some(OwnedValue::String(k)) => winners.contains_key(k.as_str()),
-                _ => true,
+            if winners.contains_key(k.as_str()) {
+                by_key.entry(k.as_str().to_owned()).or_insert(idx);
+                return true;
             }
+            members[idx] = None;
+            false
         });
 
         for (k, winner) in &winners {
@@ -131862,20 +131888,21 @@ fn refresh_merged_members(
                 .flatten()
                 .filter(|h| h != &render_home)
                 .collect();
-            if let Some(existing) = merged.iter_mut().find(|m| m.member == member_path) {
-                existing.write_home = write_home;
-                existing.render_home = render_home;
-                existing.fallbacks = fallbacks;
+            let refreshed = Some(MergedMember {
+                member: member_path,
+                write_home,
+                render_home,
+                fallbacks,
+            });
+            if let Some(&idx) = by_key.get(k.as_str()) {
+                members[idx] = refreshed;
             } else {
-                merged.push(MergedMember {
-                    member: member_path,
-                    write_home,
-                    render_home,
-                    fallbacks,
-                });
+                own.push(members.len());
+                members.push(refreshed);
             }
         }
     }
+    merged.extend(members.into_iter().flatten());
 }
 
 /// Remove non-own merged keys from `doc` at `container` when `"<<"` is deleted, recording the
