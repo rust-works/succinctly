@@ -809,3 +809,49 @@ fn a_copy_written_whole_does_not_print_the_copied_text() {
         assert_yq(doc, &[], filter, expected);
     }
 }
+
+const COPY_LONE_SCALAR: &str = "n: 0\nd: [!!null d0]\nz: !!null z1\n";
+
+/// With a binding in the filter, a right side may be evaluated ahead of the copy: the write in it counts.
+#[test]
+fn a_nested_write_takes_the_text_copied_through_a_variable() {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &str)] = &[
+        (COPY_LONE, ". as $r | .x = $r.d | .n = (.x[0] = null | 1)", "n: 1\nd: [!!null d0]\nx: [!!null null]\n"),
+        (COPY_LONE, ". as $r | .x = $r.d | .n = (.x | .[0] = null | 1)", "n: 1\nd: [!!null d0]\nx: [!!null null]\n"),
+        (COPY_LONE, ". as $r | .x = $r.d | .n = 1", "n: 1\nd: [!!null d0]\nx: [!!null d0]\n"),
+        (COPY_LONE, ". as $r | .n = (.q = 1 | 2) | .x = $r.d", "n: 2\nd: [!!null d0]\nx: [!!null d0]\n"),
+        (COPY_LONE, ".n as $k | .x = .d | .n = (.x[0] = null | $k)", "n: 0\nd: [!!null d0]\nx: [!!null null]\n"),
+        (COPY_LONE, ".d as $r | .x = $r | .n = (.x[] = null | 1)", "n: 1\nd: [!!null d0]\nx: [!!null null]\n"),
+        (COPY_LONE, ".d as $r | .x = $r | .x[-1] = null", "n: 0\nd: [!!null d0]\nx: [!!null null]\n"),
+        (COPY_LONE, ". as $r | .n as $k | .x = $r.d | .n = (.x[0] = null | $k)", "n: 0\nd: [!!null d0]\nx: [!!null null]\n"),
+        (COPY_LONE, ".x = .d | . as $r | .n = (.x[0] = null | 1)", "n: 1\nd: [!!null d0]\nx: [!!null null]\n"),
+        (COPY_LONE_SCALAR, ". as $r | .x = $r.z | .n = (.x = null | 1)", "n: 1\nd: [!!null d0]\nz: !!null z1\nx: !!null null\n"),
+        (COPY_LONE_SCALAR, ".z as $r | .x = $r | .n = (.x = null | 1)", "n: 1\nd: [!!null d0]\nz: !!null z1\nx: !!null null\n"),
+        (COPY_LONE_SCALAR, ".z as $r | .x = $r | .n = 1", "n: 1\nd: [!!null d0]\nz: !!null z1\nx: !!null z1\n"),
+    ];
+    for &(doc, filter, expected) in rows {
+        assert_yq(doc, &[], filter, expected);
+    }
+}
+
+const COPY_IN_ITEMS: &str = "d: [{t: 1, u: !!null u1}, !!bool d1]\nz: !!null z1\n";
+
+/// One item written or cut into leaves the text of the others to a copy.
+#[test]
+fn a_copy_of_one_item_keeps_its_text_when_another_is_written() {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &str)] = &[
+        (COPY_IN_ITEMS, ".d[1] = 5 | .x = .d[0]", "d: [{t: 1, u: !!null u1}, 5]\nz: !!null z1\nx: {t: 1, u: !!null u1}\n"),
+        (COPY_IN_ITEMS, ".d[0].t = 5 | .x = .d[1]", "d: [{t: 5, u: !!null u1}, !!bool d1]\nz: !!null z1\nx: !!bool d1\n"),
+        (COPY_IN_ITEMS, ".d[1] = false | .x = .d[1]", "d: [{t: 1, u: !!null u1}, !!bool false]\nz: !!null z1\nx: !!bool false\n"),
+        (COPY_IN_ITEMS, "del(.d[0].t) | .x = .d[1]", "d: [{u: !!null u1}, !!bool d1]\nz: !!null z1\nx: !!bool d1\n"),
+        (COPY_IN_ITEMS, "del(.d[0].t) | .x = .d[0]", "d: [{u: !!null u1}, !!bool d1]\nz: !!null z1\nx: {u: !!null u1}\n"),
+        (COPY_IN_ITEMS, ".x[0] = .z | .x[\"-1\"] = null", "d: [{t: 1, u: !!null u1}, !!bool d1]\nz: !!null z1\nx:\n  - !!null null\n"),
+        (COPY_IN_ITEMS, ".x[0] = .z | .x[1] = null", "d: [{t: 1, u: !!null u1}, !!bool d1]\nz: !!null z1\nx:\n  - !!null z1\n  - null\n"),
+        (COPY_IN_ITEMS, ".x[1] = .z | .x[0] = null", "d: [{t: 1, u: !!null u1}, !!bool d1]\nz: !!null z1\nx:\n  - null\n  - !!null z1\n"),
+    ];
+    for &(doc, filter, expected) in rows {
+        assert_yq(doc, &[], filter, expected);
+    }
+}

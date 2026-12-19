@@ -16754,9 +16754,11 @@ fn propagate_assign_spellings(
     // alias reaches a node its path does not name.
     let mut written_paths: Option<Vec<Vec<MetaPathStep>>> = has_text.then(Vec::new);
     // What the writes nested in the stages so far name. They do not reach the result here, so no text is
-    // read there. Those in a bound value, which `expr` is without, may be anywhere in the chain.
+    // read there. Those `expr` is without, in a bound value or a right side evaluated ahead of this pass
+    // (`. as $r | .x = $r.d | .n = (.x[0] = null | 1)`), may be anywhere in the chain.
     let mut nested: Vec<&Expr> = Vec::new();
-    let mut nested_known = !has_text || bound_write_paths(original, &mut nested);
+    let mut nested_known =
+        !has_text || original == expr || bound_write_paths(original, &mut nested);
     let bound = nested.len();
     let has_aliases = has_text && tree_has_anchor_or_alias(pristine);
     for stage in stages {
@@ -16927,8 +16929,8 @@ fn may_write(path: &Expr, value: &OwnedValue, node: &[MetaPathStep]) -> bool {
     })
 }
 
-/// The paths of the writes in what `expr` binds (`(.x[0] = null) as $q | ..`), onto `out`. `false` when
-/// one is nested where its path does not start at the document.
+/// The paths of the writes nested in the filter as written, in a bound value (`(.x[0] = null) as $q | ..`)
+/// or in a stage's path or right side, onto `out`. `false` when one does not start at the document.
 fn bound_write_paths<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
     match expr {
         Expr::Paren(inner) | Expr::Optional(inner) => bound_write_paths(inner, out),
@@ -16936,8 +16938,9 @@ fn bound_write_paths<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
         Expr::As { expr, body, .. } => {
             nested_write_paths(expr, out) && bound_write_paths(body, out)
         }
-        // The stages of the chain, whose own right sides are read in turn.
-        Expr::Assign { .. } | Expr::CompoundAssign { .. } => true,
+        Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
+            nested_write_paths(path, out) && nested_write_paths(value, out)
+        }
         _ => !has_unfollowed_write(expr),
     }
 }
