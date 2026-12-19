@@ -7709,14 +7709,14 @@ impl<'a> Parser<'a> {
                     });
                 }
                 Ok(match Self::fold_index_key(&key) {
-                    // #3374: a wildcard key is a generator over the matching keys.
+                    // #3374: a wildcard key is a generator over the matching keys. It lists the
+                    // keys of its own input, so it is a stage of its own, run on what the bracket
+                    // indexes: `.m["a*"]` is `.m | .["a*"]`, as `.m.a*` is. As a computed key of
+                    // `.m["a*"]` it would list the keys of the filter's input instead (#9256).
                     Some(Expr::Field(name))
                         if self.mode == ParserMode::Yq && Expr::is_yq_key_pattern(&name) =>
                     {
-                        Bracket::Dynamic {
-                            key: Expr::yq_wildcard_keys(&name),
-                            optional: false,
-                        }
+                        Bracket::Static(self.field_or_wildcard(name))
                     }
                     // #2126: yq reads `.["k0"]` through `traverseArrayOperator`, not the
                     // `.k0` field traversal, and the two part ways on `null` -- the array

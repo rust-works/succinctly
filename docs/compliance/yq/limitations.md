@@ -8051,7 +8051,11 @@ of every matching key in document order (`.["x??"]` on `{"x??":3,"x?y":4,"xyz":5
 is `3`, `4`, `5`). When no key matches, a read answers `null` and a write creates
 the pattern as a literal key. In yq mode the parser desugars a wildcard `.name` or
 `.["name"]` into an index over `Expr::yq_wildcard_keys`, so reads, `=`, `|=`, `+=`
-and `del()` all follow the matching keys. **Resolved ([#2800](https://github.com/rust-works/succinctly/issues/2800)):** an
+and `del()` all follow the matching keys.
+**Resolved ([#9256](https://github.com/rust-works/succinctly/issues/9256)):** a wildcard bracket straight after a path (`.m["a*"]`) matches against that mapping's keys, not the keys of the filter's input.
+A pattern inside a list of keys (`.m["a*", "b"]`) is still looked up as an exact key ([#9270](https://github.com/rust-works/succinctly/issues/9270)).
+One read gap remains: a wildcard applied to an alias value (`.n.a*` where `n: *x`) answers `null` where yq follows the alias ([#9267](https://github.com/rust-works/succinctly/issues/9267)).
+**Resolved ([#2800](https://github.com/rust-works/succinctly/issues/2800)):** an
 *unquoted* `*` is part of the name too (`.ab*`, `.*`, `.*c`, `.a**`, `.a*b`), as is a leading digit
 (`.1`), because yq's unquoted field is any run of name bytes; so `.a*2` is the key `a*2`
 and not a product (`.a * 2` is one), and `.a*=2` is `.a* = 2`. A pattern matches a key by its text,
