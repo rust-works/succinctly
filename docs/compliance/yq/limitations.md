@@ -1817,6 +1817,7 @@ What is still different, each a place that has not been taught the entries (an e
 - **An anchor on an earlier entry** is not carried on the routes that hold a `CommentTree`, which is keyed by key and describes the last entry.
   An alias to an anchor declared on an earlier entry is written as that entry's value, since the anchor is not.
   The same holds for an anchor or an alias among the members of an earlier entry that is itself a collection: it prints as its value (`t:` / `  a: &x 1` / `  b: *x` / `t: 2` under `-P .` prints `a: 1` / `b: 1`, where yq prints `a: &x 1` / `b: *x`).
+  A merge key or an alias in a shadow expands with the anchored node's own comments, so a comment of the anchor's node can print in both places.
   The comments, quoting and style of those members are kept since #9190 (`t:` / `  p: x` / `  # c1` / `  image: y` / `t: 5` under `-P .`, a write or `-i` keeps `# c1`, as yq does), where they used to print plain.
   How an earlier entry's value was spelled is carried in the key's `KeyMeta` (#6335: `a:` as the empty value, `~`, `Null`, `True`), and since ADR-0030 P2's fifth slice (#5429) so are its comment, tag and quoting (the "Other categories" section below has the detail).
   `+`, which writes a repeated key's first entry, prints that entry with the right node's comment, tag and quoting, as yq does (`k: !!str 1 # first` with `+ {"k": 5}` is `k: 5`).

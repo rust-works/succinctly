@@ -4491,7 +4491,8 @@ pub struct KeyMeta {
     /// describes the live (last) entry only; a shadow's own spelling (`a:` as the empty value,
     /// `~`, `True`, #6335) and, since ADR-0030 P2 (#5429), its comment, tag and quoting have
     /// nowhere else to live. Empty unless some shadow kept any of them; each leaf is
-    /// [`KeyMeta::shadow_leaf`]'s, with no anchor and nothing below it.
+    /// [`KeyMeta::shadow_leaf`]'s: the earlier entry's whole subtree (#9190), with no anchor or
+    /// alias mark anywhere in it.
     shadows: Vec<CommentTree>,
 }
 
@@ -4625,13 +4626,15 @@ impl KeyMeta {
     /// printed `*alias` against an earlier equal `&anchor` walks the by-key tree and never a
     /// shadow, so a shadow that kept one could print an alias nothing declares. An alias in a
     /// shadow prints as the value it stands for, as every shadow's did before.
-    pub fn shadow_leaf(earlier: &CommentTree) -> CommentTree {
-        let mut tree = earlier.clone();
-        tree.clear_anchor_marks();
-        if tree.says_nothing() {
+    ///
+    /// Takes the tree by value and clears it in place: both callers own the earlier entry's tree
+    /// and drop it after the call, so no subtree is copied, however deep repeated keys nest.
+    pub fn shadow_leaf(mut earlier: CommentTree) -> CommentTree {
+        earlier.clear_anchor_marks();
+        if earlier.says_nothing() {
             return CommentTree::empty();
         }
-        tree
+        earlier
     }
 
     /// Store `leaves` (per repeated key, one per earlier entry in document order) in `keys`,
@@ -5642,7 +5645,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
                     shadow_leaves
                         .entry(key.clone())
                         .or_default()
-                        .push(KeyMeta::shadow_leaf(&earlier));
+                        .push(KeyMeta::shadow_leaf(earlier));
                 }
             }
             // A comment trailing the key's own line, when the value is
@@ -92291,7 +92294,7 @@ mod tests {
         let mut keys = IndexMap::new();
         KeyMeta::record_shadows(
             &mut keys,
-            IndexMap::from([("a".to_string(), vec![KeyMeta::shadow_leaf(&plain)])]),
+            IndexMap::from([("a".to_string(), vec![KeyMeta::shadow_leaf(plain)])]),
         );
         assert!(keys.is_empty());
 
@@ -92302,7 +92305,7 @@ mod tests {
             &mut keys,
             IndexMap::from([(
                 "a".to_string(),
-                vec![KeyMeta::shadow_leaf(&first), KeyMeta::shadow_leaf(&second)],
+                vec![KeyMeta::shadow_leaf(first), KeyMeta::shadow_leaf(second)],
             )]),
         );
         let tree = CommentTree::object(NodeMeta::empty(), IndexMap::new(), keys);
