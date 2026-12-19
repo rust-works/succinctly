@@ -13017,6 +13017,9 @@ pub(crate) fn needs_path_context_outside_errors(expr: &Expr) -> bool {
 fn path_context_reads(expr: &Expr, in_errors: bool) -> bool {
     let reads = |e: &Expr| path_context_reads(e, in_errors);
     match expr {
+        // A yq wildcard key lists a merge map's keys with `.[] | key` (#9278), which reads the
+        // members it iterates, never the position of the stage that holds the wildcard.
+        key if key.is_yq_wildcard_key() => false,
         Expr::Builtin(Builtin::PathNoArg) => true,
         Expr::Builtin(Builtin::IsKey) => true,
         Expr::Builtin(Builtin::Parent) => true,

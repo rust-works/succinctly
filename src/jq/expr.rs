@@ -5174,10 +5174,11 @@ impl Expr {
     /// itself as a literal key when none does (so a read answers `null` and a write creates the
     /// key, as in yq). A non-mapping input yields the pattern too, leaving the ordinary
     /// `cannot index` error to the index step. It is
-    /// `. as $m | [(try keys_unsorted[] catch (try ($m * {} | keys_unsorted[]) catch empty)) | select(. == PAT)
+    /// `. as $m | [[try KEYS catch (try ($m * {} | KEYS) catch empty)] | .[] | select(. == PAT)
     ///   | select(type == "!!str" or (tostring as $k | $m | has($k))) | tostring]
     /// | if length == 0 then PAT else .[] end`, where yq mode's `==` already applies the same
-    /// glob to its right operand.
+    /// glob to its right operand. `KEYS` is `keys_unsorted[]`, or `.[] | key` on a mapping
+    /// with a `<<` merge key, which the traversal looks through (#9278).
     ///
     /// The `has` guard keeps a typed key out of the matches unless its `tostring` spelling is
     /// one the string lookup finds: `OwnedValue` has lost the spelling of `0x10` (the number
@@ -5200,6 +5201,28 @@ impl Expr {
     fn yq_wildcard_keys_as(pattern: &str, map: &str) -> Self {
         const KEY: &str = "yq wildcard key";
         let pat = || Self::Literal(Literal::String(pattern.into()));
+        // A mapping's keys as the traversal visits them: `keys` lists a `<<` merge key, where
+        // `.[]` looks through it to the members it merges (#9278).
+        let listed_keys = || {
+            let has_merge_key = Self::And(
+                Box::new(Self::Compare {
+                    op: CompareOp::Eq,
+                    left: Box::new(Self::Builtin(Builtin::Type)),
+                    right: Box::new(Self::Literal(Literal::String("!!map".into()))),
+                }),
+                Box::new(Self::Builtin(Builtin::Has(Box::new(Self::Literal(
+                    Literal::String("<<".into()),
+                ))))),
+            );
+            Self::If {
+                cond: Box::new(has_merge_key),
+                then_branch: Box::new(Self::pipe(vec![Self::Iterate, Self::Builtin(Builtin::Key)])),
+                else_branch: Box::new(Self::pipe(vec![
+                    Self::Builtin(Builtin::KeysUnsorted),
+                    Self::Iterate,
+                ])),
+            }
+        };
         // `keys` refuses an alias node, as yq's does, where the traversal follows it (#9267):
         // there the keys are read from a merge with `{}`, which follows it too.
         let followed_keys = Self::Try {
@@ -5209,16 +5232,12 @@ impl Expr {
                     Self::Var(map.into()),
                     Self::Object(Vec::new()),
                 ),
-                Self::Builtin(Builtin::KeysUnsorted),
-                Self::Iterate,
+                listed_keys(),
             ])),
             catch: Some(Box::new(Self::Builtin(Builtin::Empty))),
         };
         let keys = Self::Try {
-            expr: Box::new(Self::pipe(vec![
-                Self::Builtin(Builtin::KeysUnsorted),
-                Self::Iterate,
-            ])),
+            expr: Box::new(listed_keys()),
             catch: Some(Box::new(followed_keys)),
         };
         let is_matching = Self::Compare {
@@ -5239,8 +5258,11 @@ impl Expr {
                 Self::Builtin(Builtin::Has(Box::new(Self::Var(KEY.into())))),
             ])),
         };
+        // The keys are collected before they are filtered: a `select` straight after the
+        // `try` reads a merge map as an owned value, whose members are in another order.
         let matches = Self::Array(Box::new(Self::pipe(vec![
-            keys,
+            Self::Array(Box::new(keys)),
+            Self::Iterate,
             Self::Builtin(Builtin::Select(Box::new(is_matching))),
             Self::Builtin(Builtin::Select(Box::new(Self::Or(
                 Box::new(is_string),
