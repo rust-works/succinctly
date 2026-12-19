@@ -7896,10 +7896,15 @@ impl ObjectMap {
     /// Look up `name` in this mapping, following copied YAML `<<` merge entries when
     /// [`has_copied_merge`](Self::has_copied_merge) is set (#9015).
     ///
-    /// Mirrors yq's default-mode traversal (`YamlFields::traverse_fields`): walks entries in
-    /// document order, recursing into each `<<` mapping (or sequence of mappings in listed order),
-    /// last writer wins. A lookup of `"<<"` itself returns the mapping's own entry without
-    /// recursing.
+    /// A key the mapping lists itself is returned as is. Only a key it does not list is looked up
+    /// in its `<<` mappings (or sequences of mappings in listed order), recursively, the last
+    /// source winning. A lookup of `"<<"` itself returns the mapping's own entry without recursing.
+    ///
+    /// The own key wins even where yq's document order would let a later `<<` override it:
+    /// the copy lists a key a merge source wrote at the slot of the own key it replaced, and
+    /// keeps the source's `<<` after it, so `{k: q, <<: {k: 3}}` is both `c: {k: s, <<: *b}` (yq:
+    /// `q`) and `{k: 3-from-<<, ..}` read the other way. A copy records no order, so preferring the
+    /// `<<` turned right answers wrong; it needs the source-node handle of #7243.
     #[inline]
     pub fn get_following_copied_merge(&self, name: &str) -> Option<&OwnedValue> {
         if !self.has_copied_merge() || name == "<<" {
@@ -7915,6 +7920,7 @@ impl ObjectMap {
             return self.get(name);
         }
         let mut result: Option<&OwnedValue> = None;
+        let mut direct: Option<&OwnedValue> = None;
         for (k, v) in self.occurrences() {
             if k == "<<" {
                 match v {
@@ -7938,10 +7944,10 @@ impl ObjectMap {
                     _ => {}
                 }
             } else if k == name {
-                result = Some(v);
+                direct = Some(v);
             }
         }
-        result
+        direct.or(result)
     }
 
     #[inline]

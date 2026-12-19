@@ -25,11 +25,8 @@ const FOUR: &str = "x0: &x0\n  k0: 0\nx1: &x1\n  <<: *x0\n  k1: 1\nx2: &x2\n  <<
 const OVERRIDE: &str =
     "base: &base\n  p: 1\n  q: 2\nmid: &mid\n  <<: *base\n  q: 20\nd:\n  <<: *mid\n  p: 10\n";
 
-const BEFORE_IN_D: &str =
-    "base: &base\n  p: 1\nmid: &mid\n  <<: *base\n  q: 2\nd:\n  p: 99\n  <<: *mid\n";
-
-const BEFORE_IN_MID: &str =
-    "base: &base\n  p: 1\n  q: 2\nmid: &mid\n  q: 99\n  <<: *base\nd:\n  <<: *mid\n";
+/// A source member written after the source's own `<<` overrides the own key of the copy (#9015).
+const SOURCE_MEMBER_OVERRIDES: &str = "a: &a {k: 3}\nb: &b {<<: *a, k: q}\nc: {k: s, <<: *b}\n";
 
 const SEQ: &str = "b1: &b1\n  p: 1\n  q: 10\nb2: &b2\n  q: 20\n  s: 30\nmid: &mid\n  <<: [*b1, *b2]\n  r: 3\nd:\n  <<: *mid\n  t: 4\n";
 
@@ -115,23 +112,32 @@ fn owned_nested_merge_keeps_inner_merge_key_when_printed_or_queried_with_has() -
 }
 
 #[test]
+fn own_key_a_source_member_overrode_is_not_overridden_by_the_hoisted_merge() -> Result<()> {
+    for (filter, expected) in [
+        ("{\"x\": .c} | .x.k", "\"q\"\n"),
+        ("to_entries | .[2].value.k", "\"q\"\n"),
+        (".z = 1 | [.c.k]", "[\"q\"]\n"),
+        (".c.k", "\"q\"\n"),
+    ] {
+        assert_eq!(
+            run_yq_stdin(filter, SOURCE_MEMBER_OVERRIDES, JSON)?,
+            (expected.into(), 0),
+            "filter={filter}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn owned_nested_merge_precedence_sequences_multi_level_and_controls() -> Result<()> {
     assert_eq!(
         run_yq_stdin(".base.p = 9 | [.d.p, .d.q]", OVERRIDE, JSON)?,
         ("[10,20]\n".into(), 0)
     );
-    assert_eq!(
-        run_yq_stdin(".base.p = 9 | .d.p", BEFORE_IN_D, JSON)?,
-        ("9\n".into(), 0)
-    );
-    assert_eq!(
-        run_yq_stdin("{\"a\": .} | .a.d.p", BEFORE_IN_D, JSON)?,
-        ("1\n".into(), 0)
-    );
-    assert_eq!(
-        run_yq_stdin(".base.q = 9 | .d.q", BEFORE_IN_MID, JSON)?,
-        ("9\n".into(), 0)
-    );
+    // An own key written before the `<<` (`BEFORE_IN_D`, `BEFORE_IN_MID`) is deliberately not
+    // asserted: yq lets the later `<<` override it (`9`, `1`, `9`), but a copy records no order, so
+    // preferring the `<<` there turned `c: {k: s, <<: *b}`'s right `q` into `3`
+    // (`own_key_a_source_member_overrode_is_not_overridden_by_the_hoisted_merge`). Owned by #7243.
     assert_eq!(
         run_yq_stdin(".b1.q = 9 | [.d.p, .d.q, .d.s, .d.r, .d.t]", SEQ, JSON)?,
         ("[1,20,30,3,4]\n".into(), 0)

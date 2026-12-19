@@ -2259,9 +2259,11 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
 
     /// Look up `name` in a reindex-bridged object carrying a copied YAML `<<` merge entry (#9015).
     ///
-    /// Follows `"<<"` mappings (and sequences of mappings in listed order) recursively with
-    /// last-writer-wins precedence, matching `ObjectMap::get_following_copied_merge` and
-    /// `YamlFields::traverse_fields`. Past [`MAX_VALUE_TREE_DEPTH`], falls back to a direct key
+    /// A key the mapping lists itself is returned as is; only a key it does not list is looked up
+    /// in its `"<<"` mappings (and sequences of mappings in listed order), recursively, the last
+    /// source winning. Matches `ObjectMap::get_following_copied_merge`, and see its doc for why
+    /// the own key wins: a copy does not record whether a listed key was written before or after
+    /// the `<<` it sits beside (#7243). Past [`MAX_VALUE_TREE_DEPTH`], falls back to a direct key
     /// match without recursing into `"<<"`, matching `ObjectMap::get_following_copied_merge_cold`.
     #[cold]
     #[inline(never)]
@@ -2292,6 +2294,7 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
         }
         let mut fields = *self;
         let mut winner: Option<JsonCursor<'a, W>> = None;
+        let mut direct: Option<JsonCursor<'a, W>> = None;
         let mut walked = 0usize;
         while let Some((field, rest)) = fields.uncons() {
             walked += 1;
@@ -2335,13 +2338,13 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
                             _ => {}
                         }
                     } else if key == name {
-                        winner = Some(field.value_cursor());
+                        direct = Some(field.value_cursor());
                     }
                 }
             }
             fields = rest;
         }
-        (Ok(winner), walked)
+        (Ok(direct.or(winner)), walked)
     }
 
     /// Find a field by name.
