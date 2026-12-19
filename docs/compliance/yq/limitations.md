@@ -6427,6 +6427,9 @@ ruled out), even though real yq supports every one of them:
   way yq composes them. A `tag =` on a route that places no metadata write (behind a comma, an array
   construction, a bind) or under `--eval-all` is an error (`tag = ... is only supported as a top-level
   pipe stage of a plain write`), never a silent no-op.
+  Removing the tag of a quoted `!!str` scalar that reads as another type also drops the quoting:
+  `tag = ""` on `a: !!str "1_000"` (or `!!str "42"`) writes `a: 1_000`, where yq writes `a: "1_000"`
+  (its `-o=json` reads the number, as this does).
 - **The document root takes a text** ([#2796](https://github.com/rust-works/succinctly/issues/2796),
   part 2): `. head_comment = "x"`, `. foot_comment = "x"` and `. comments = "x"` (and `|=`)
   replace the root's own standalone lines, a multi-line text becoming one `# ` line each, and
