@@ -5018,6 +5018,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if prefix == 0 {
             return refuse(at, "did not find expected tag URI");
         }
+        // The escapes of one character spell it in UTF-8, or go-yaml refuses the directive (#9243).
+        let uri = core::str::from_utf8(&line[at..at + prefix]).unwrap_or_default();
+        if let Err(context) = decode_tag_escapes(uri, &mut Vec::new()) {
+            return refuse(at, context);
+        }
         at += prefix;
         if at < line.len() && !is_blank(line[at]) {
             return refuse(at, "did not find expected whitespace or line break");
@@ -13103,7 +13108,7 @@ fn is_verbatim_tag(bytes: &[u8], start: usize) -> bool {
 
 /// Append `text` to `uri` with its `%XX` escapes decoded, as go-yaml's `scan_uri_escapes` reads
 /// them (#8757): the escapes of one character are its UTF-8 octets, back to back.
-pub(super) fn decode_tag_escapes(text: &str, uri: &mut Vec<u8>) -> Result<(), &'static str> {
+pub(crate) fn decode_tag_escapes(text: &str, uri: &mut Vec<u8>) -> Result<(), &'static str> {
     let octet = |at: &[u8]| match at {
         [b'%', high, low, ..] => {
             let digit = |b: u8| (b as char).to_digit(16);
