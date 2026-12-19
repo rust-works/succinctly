@@ -4968,7 +4968,7 @@ impl CommentTree {
     }
 
     /// Whether this node and everything below it say nothing: no comment, style, anchor, tag,
-    /// spelling or key metadata anywhere (what [`Self::is_silent`] says of one level).
+    /// spelling or key metadata anywhere (what `is_silent` says of one level).
     pub fn says_nothing(&self) -> bool {
         match self {
             Self::Leaf(meta) => meta.is_empty(),
