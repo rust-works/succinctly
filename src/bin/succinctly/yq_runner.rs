@@ -3922,6 +3922,23 @@ fn parse_json_values(
         if !split.pieces.is_empty() || matches!(bytes[at], b',' | b':') {
             anyhow::bail!("YAML parse error: unexpected content at byte offset {at}");
         }
+        // The cut stops at a `"` only for a string that never closes (a string inside a container
+        // stops it at the container's own bracket). The single-value parse below reads such a string
+        // as its text, where yq's decoder fails (`json: value of string unexpected end of JSON
+        // input`), and `-i` would write that text over the file (#9188).
+        if bytes[at] == b'"' {
+            anyhow::bail!("YAML parse error: unclosed double quote starting at offset {at}");
+        }
+        // A byte that cannot begin a JSON value, a container, a token or a string (a vertical tab,
+        // `(`, `]`, a non-ASCII byte): the single-value parse reads past some of them, and `-i`
+        // would rewrite the file where yq refuses it (#9188). A token (`foo`, `1.2.3`) and an
+        // unclosed container are left to it, which refuses them.
+        if split.pieces.is_empty()
+            && !(bytes[at].is_ascii_alphanumeric()
+                || matches!(bytes[at], b'-' | b'+' | b'.' | b'{' | b'['))
+        {
+            anyhow::bail!("YAML parse error: unexpected content at byte offset {at}");
+        }
     }
     if split.pieces.len() < 2 && !split.leads_with_separator(bytes) {
         return parse_value(bytes);
