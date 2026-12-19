@@ -2708,7 +2708,7 @@ fn trace_at_depth(
                     shadow_leaves
                         .entry(key.to_string())
                         .or_default()
-                        .push(KeyMeta::shadow_leaf(&earlier));
+                        .push(KeyMeta::shadow_leaf(earlier));
                 }
                 // Last occurrence wins, including an unstyled key. Never
                 // leave the earlier occurrence's style behind on collision.

@@ -4446,6 +4446,14 @@ impl KeyMap {
     pub fn values(&self) -> impl Iterator<Item = &KeyMeta> {
         self.0.as_deref().into_iter().flat_map(IndexMap::values)
     }
+
+    /// Every entry, mutably, in the order the keys were added.
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut KeyMeta> {
+        self.0
+            .as_deref_mut()
+            .into_iter()
+            .flat_map(IndexMap::values_mut)
+    }
 }
 
 /// How a mapping *key* was written in the source: the key-side counterpart of
@@ -4483,7 +4491,8 @@ pub struct KeyMeta {
     /// describes the live (last) entry only; a shadow's own spelling (`a:` as the empty value,
     /// `~`, `True`, #6335) and, since ADR-0030 P2 (#5429), its comment, tag and quoting have
     /// nowhere else to live. Empty unless some shadow kept any of them; each leaf is
-    /// [`KeyMeta::shadow_leaf`]'s, with no anchor and nothing below it.
+    /// [`KeyMeta::shadow_leaf`]'s: the earlier entry's whole subtree (#9190), with no anchor or
+    /// alias mark anywhere in it.
     shadows: Vec<CommentTree>,
 }
 
@@ -4611,18 +4620,21 @@ impl KeyMeta {
     /// an occurrence prints with its own and never with the live entry's (decision 3's
     /// occurrence-aligned table for repeated keys, ADR-0027).
     ///
-    /// Not its anchor, alias or merge record, nor anything below it: the soundness pass that
-    /// checks every printed `*alias` against an earlier equal `&anchor` walks the by-key tree and
-    /// never a shadow, so a shadow that kept one could print an alias nothing declares. A member
-    /// of a repeated key's earlier container prints plain, as every shadow did before.
-    pub fn shadow_leaf(earlier: &CommentTree) -> CommentTree {
-        let mut meta = earlier.meta().clone();
-        meta.anchor = None;
-        meta.clear_merge_record();
-        if meta.is_empty() {
+    /// What sits below the value is kept too (#9190): the comments, quoting and style of a
+    /// repeated key's earlier container's members, as yq prints them. Not an anchor, alias or
+    /// merge record, at the node or anywhere below it: the soundness pass that checks every
+    /// printed `*alias` against an earlier equal `&anchor` walks the by-key tree and never a
+    /// shadow, so a shadow that kept one could print an alias nothing declares. An alias in a
+    /// shadow prints as the value it stands for, as every shadow's did before.
+    ///
+    /// Takes the tree by value and clears it in place: both callers own the earlier entry's tree
+    /// and drop it after the call, so no subtree is copied, however deep repeated keys nest.
+    pub fn shadow_leaf(mut earlier: CommentTree) -> CommentTree {
+        earlier.clear_anchor_marks();
+        if earlier.says_nothing() {
             return CommentTree::empty();
         }
-        CommentTree::leaf(meta)
+        earlier
     }
 
     /// Store `leaves` (per repeated key, one per earlier entry in document order) in `keys`,
@@ -4633,7 +4645,7 @@ impl KeyMeta {
         leaves: IndexMap<String, Vec<CommentTree>>,
     ) {
         for (key, leaves) in leaves {
-            if leaves.iter().any(|leaf| !leaf.meta().is_empty()) {
+            if leaves.iter().any(|leaf| !leaf.says_nothing()) {
                 keys.entry(key).or_default().shadows = leaves;
             }
         }
@@ -4935,6 +4947,40 @@ impl CommentTree {
         self.key_meta(key)
             .and_then(|k| k.shadows.get(ordinal))
             .unwrap_or(&EMPTY_COMMENT_TREE)
+    }
+
+    /// Drop every anchor declaration, alias mark and merge record at or under this node, and
+    /// every key's anchor and alias below it.
+    pub fn clear_anchor_marks(&mut self) {
+        if matches!(self, Self::Silent(_)) {
+            return;
+        }
+        self.meta_mut().anchor = None;
+        self.meta_mut().clear_merge_record();
+        match self {
+            Self::Leaf(_) | Self::Silent(_) => {}
+            Self::Array(_, items) => items.iter_mut().for_each(Self::clear_anchor_marks),
+            Self::Object(_, fields, keys) => {
+                fields.values_mut().for_each(Self::clear_anchor_marks);
+                for key in keys.values_mut() {
+                    key.anchor = None;
+                    key.alias = None;
+                }
+            }
+        }
+    }
+
+    /// Whether this node and everything below it say nothing: no comment, style, anchor, tag,
+    /// spelling or key metadata anywhere (what `is_silent` says of one level).
+    pub fn says_nothing(&self) -> bool {
+        match self {
+            Self::Leaf(meta) => meta.is_empty(),
+            Self::Silent(_) => true,
+            Self::Array(meta, items) => meta.is_empty() && items.iter().all(Self::says_nothing),
+            Self::Object(meta, fields, keys) => {
+                meta.is_empty() && keys.is_empty() && fields.values().all(Self::says_nothing)
+            }
+        }
     }
 
     /// Whether any key of this object kept shadow leaves (see [`KeyMeta::shadows`]): when none
@@ -5599,7 +5645,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
                     shadow_leaves
                         .entry(key.clone())
                         .or_default()
-                        .push(KeyMeta::shadow_leaf(&earlier));
+                        .push(KeyMeta::shadow_leaf(earlier));
                 }
             }
             // A comment trailing the key's own line, when the value is
@@ -92248,7 +92294,7 @@ mod tests {
         let mut keys = IndexMap::new();
         KeyMeta::record_shadows(
             &mut keys,
-            IndexMap::from([("a".to_string(), vec![KeyMeta::shadow_leaf(&plain)])]),
+            IndexMap::from([("a".to_string(), vec![KeyMeta::shadow_leaf(plain)])]),
         );
         assert!(keys.is_empty());
 
@@ -92259,7 +92305,7 @@ mod tests {
             &mut keys,
             IndexMap::from([(
                 "a".to_string(),
-                vec![KeyMeta::shadow_leaf(&first), KeyMeta::shadow_leaf(&second)],
+                vec![KeyMeta::shadow_leaf(first), KeyMeta::shadow_leaf(second)],
             )]),
         );
         let tree = CommentTree::object(NodeMeta::empty(), IndexMap::new(), keys);

@@ -9889,27 +9889,7 @@ fn collect_default_merge_sources<'a>(
 }
 
 fn clear_anchors_recursive(tree: &mut CommentTree) {
-    tree.meta_mut().anchor = None;
-    tree.meta_mut().clear_merge_record();
-    let key_names: Vec<String> = match tree {
-        CommentTree::Leaf(_) | CommentTree::Silent(_) => return,
-        CommentTree::Array(_, items) => {
-            for item in items.iter_mut() {
-                clear_anchors_recursive(item);
-            }
-            return;
-        }
-        CommentTree::Object(_, fields, keys) => {
-            for child in fields.values_mut() {
-                clear_anchors_recursive(child);
-            }
-            keys.iter().map(|(k, _)| k.clone()).collect()
-        }
-    };
-    for k in key_names {
-        tree.clear_key_anchor(&k);
-        tree.clear_key_alias(&k);
-    }
+    tree.clear_anchor_marks();
 }
 
 /// Expand or drop a non-`!!merge` `"<<"` entry in `map` during `explode(...)` in default mode,
@@ -27503,8 +27483,8 @@ fn key_comments_of(comments: &CommentTree, live: bool) -> &CommentTree {
 /// live (last) entry of a repeated key; an earlier entry of that key (a shadow, ADR-0027) never
 /// wears its sibling's comments, anchor and style. It gets the leaf the key kept for it, found
 /// by its `ordinal` among the key's earlier entries: how its value was spelled (`a:` as an empty
-/// value, `~`, `True`, #6335) and its own comment, tag and quoting (#5429), never an anchor or
-/// anything below the value. A key with no leaf for it prints it plain.
+/// value, `~`, `True`, #6335) and its own comment, tag and quoting (#5429), and the same of
+/// what sits below the value (#9190), never an anchor. A key with no tree for it prints it plain.
 fn field_comments_of<'a>(
     comments: &'a CommentTree,
     key: &str,
