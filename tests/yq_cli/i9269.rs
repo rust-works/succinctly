@@ -244,6 +244,23 @@ fn a_detached_node_whose_first_position_is_gone_9269() -> Result<()> {
     )
 }
 
+/// An anchor inside a detached node, at a position that lies inside a second removed node: the
+/// detached node is the nearer of the two, so the anchor follows its other positions.
+#[test]
+fn an_anchor_in_a_detached_node_in_another_removed_node_9269() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("del(.a) | del(.b) | .d.p = 9", r#"{"c":{"z":{"r":{"p":9}}},"e":{"r":{"p":9}},"d":{"p":9}}"#),
+        ("del(.a) | del(.b) | .c.z.r.p = 9", r#"{"c":{"z":{"r":{"p":9}}},"e":{"r":{"p":9}},"d":{"p":9}}"#),
+        ("del(.a) | del(.b) | .e.r.p = 9", r#"{"c":{"z":{"r":{"p":9}}},"e":{"r":{"p":9}},"d":{"p":9}}"#),
+        ("del(.a) | del(.b) | .e.r = 5 | .d.p = 9", r#"{"c":{"z":{"r":5}},"e":{"r":5},"d":5}"#),
+    ];
+    check(
+        "a: &n {r: &r {p: 1}}\nb: &o {z: *n}\nc: *o\ne: *n\nd: *r\n",
+        rows,
+    )
+}
+
 /// What is printed as YAML: an alias whose anchor is still there stays one at every position, and a
 /// value with no anchor left is written out.
 #[test]
