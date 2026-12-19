@@ -132,7 +132,7 @@ fn pjson_routes_reject_bad_escapes_and_preserve_surrogates_and_4536_8511() -> Re
     }
 
     // #4536 & #3589: invalid UTF-8 keys and lone-high-surrogate keys in `-p json` still decode to
-    // U+FFFD across plain `-p json`, `--slurp`, `--eval-all`, `--inplace`, and `load("f.json")`.
+    // U+FFFD across plain `-p json`, `--slurp`, `--eval-all` and `--inplace`.
     let (out, err, code) =
         run_yq_stdin_bytes_with_stderr(".", b"{\"x\xe4y\": 1, \"b\": 2}", &["-p", "json"])?;
     assert_eq!((code, err.as_str()), (0, ""));
@@ -184,9 +184,10 @@ fn pjson_routes_reject_bad_escapes_and_preserve_surrogates_and_4536_8511() -> Re
         let p = dir.path().join("k.json");
         std::fs::write(&p, raw_bytes)?;
         let query = format!("load({:?})", p.to_str().unwrap());
+        // `load` reads the file as YAML (#9194), which refuses the surrogate escape or the bad
+        // byte where `-p json` above decodes it to U+FFFD, as yq does.
         let (out, err, code) = run_yq_stdin_with_stderr(&query, "", &["-n"])?;
-        assert_eq!((code, err.as_str()), (0, ""), "load {raw_bytes:?}");
-        assert_eq!(out, format!("{want_key}: 1\n"), "load {raw_bytes:?}");
+        assert_eq!((code, out.as_str()), (1, ""), "load {raw_bytes:?}: {err}");
     }
 
     Ok(())
