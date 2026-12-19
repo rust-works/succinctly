@@ -18586,12 +18586,31 @@ fn selects_by_node_metadata(target: &Expr) -> bool {
             }))
 }
 
+/// Whether `target` names a tag the owned value can answer wrongly for a plain timestamp: it is
+/// `!!timestamp` to the cursor and `!!str` to the owned value, and no other comparison differs
+/// (#8103).
+fn compares_a_timestamp_tag(target: &Expr) -> bool {
+    jq::walk::any_subexpr(
+        target,
+        &mut |e| matches!(e, Expr::Literal(Literal::String(tag)) if matches!(tag.as_ref(), "!!str" | "!!timestamp")),
+    )
+}
+
+/// Whether the document holds a plain timestamp, asked of the cursor's own `tag`.
+fn holds_timestamp<W: AsRef<[u64]> + Clone>(cursor: YamlCursor<'_, W>) -> bool {
+    let tags = cursor_answers(cursor, &[&Expr::RecursiveDescent], Builtin::Tag);
+    tags.is_some_and(|tags| {
+        tags.iter()
+            .any(|tag| matches!(tag, OwnedValue::String(tag) if tag == "!!timestamp"))
+    })
+}
+
 /// Whether a write's left side reads `tag` only to compare it with the tag of a node that holds no
 /// nodes (#6895): the node's own tag (`!Ref`) is what yq compares, and the owned document answers the
 /// core tag of its value (`!!str`), which selects a custom-tagged scalar wrongly. Resolving on the
 /// cursor writes literal paths, which targets that nest (`select(tag == "!!map")` renaming every
 /// level) cannot take, so a comparison with `!!map` or `!!seq`, and any other read of `tag`, keeps the
-/// owned route. The caller also asks for a document that has an explicit tag.
+/// owned route. The caller also asks for a document that has an explicit tag, or a plain timestamp.
 fn selects_by_tag(target: &Expr) -> bool {
     let mut tag_reads = 0usize;
     let mut scalar_compares = 0usize;
@@ -18829,27 +18848,7 @@ fn resolve_flat_update<W: AsRef<[u64]> + Clone>(
     if succinctly::yaml::may_hold_merge_keys(cursor) || (updates && cursor.index().has_aliases()) {
         return None;
     }
-    // What `prefix | ask` answers on the document.
-    let answers = |prefix: &[&Expr], ask: Builtin| -> Option<Vec<OwnedValue>> {
-        let stages = prefix
-            .iter()
-            .map(|stage| (*stage).clone())
-            .chain([Expr::Builtin(ask)])
-            .collect::<Vec<_>>();
-        let mut scratch = ErrorSink::default();
-        let results = evaluate_yaml_cursor_core(
-            cursor,
-            &Expr::Pipe(stages.into()),
-            &mut scratch,
-            false,
-            false,
-            false,
-            CoreRoute::inner(None),
-        )
-        .ok()?;
-        (!scratch.hit()).then(|| results.into_iter().map(|(value, _)| value).collect())
-    };
-    let is_null = |tag: &OwnedValue| matches!(tag, OwnedValue::String(tag) if tag == "!!null");
+    let answers = |prefix: &[&Expr], ask: Builtin| cursor_answers(cursor, prefix, ask);
     let by_tag = |op| {
         Expr::Builtin(Builtin::Select(Box::new(Expr::Compare {
             op,
@@ -18871,36 +18870,15 @@ fn resolve_flat_update<W: AsRef<[u64]> + Clone>(
     let held = by_tag(jq::CompareOp::Ne);
     // Whether every node the ways through `Q` pass is there, from the updated nodes that are.
     let reaches = comma_alternatives(&[&flat.updated])?.iter().all(|way| {
-        let iterates_no_null = |prefix: &[&Expr]| {
-            answers(prefix, Builtin::Tag).is_some_and(|tags| !tags.iter().any(is_null))
-        };
         let updated = way.iter().enumerate().all(|(at, stage)| {
-            !matches!(strip_optional(stage), Expr::Iterate) || iterates_no_null(&way[..at])
+            !matches!(strip_optional(stage), Expr::Iterate) || iterates_no_null(cursor, &way[..at])
         });
         updated
             && comma_alternatives(&[&flat.target]).is_some_and(|below| {
                 below.iter().all(|below| {
                     let mut from = way.clone();
                     from.push(&held);
-                    below.iter().all(|stage| match strip_optional(stage) {
-                        Expr::Identity | Expr::Builtin(Builtin::Select(_)) => {
-                            from.push(stage);
-                            true
-                        }
-                        Expr::Iterate => {
-                            let ok = iterates_no_null(&from);
-                            from.push(stage);
-                            ok
-                        }
-                        Expr::Field(_) | Expr::Index { .. } => {
-                            from.push(stage);
-                            // A missing node is on no line.
-                            answers(&from, Builtin::Line).is_some_and(|lines| {
-                                !lines.iter().any(|line| matches!(line, OwnedValue::Int(0)))
-                            })
-                        }
-                        _ => false,
-                    })
+                    reaches_nodes(cursor, from, below)
                 })
             })
     });
@@ -18998,6 +18976,68 @@ fn selects_an_item_twice(
             (OwnedValue::Int(line), OwnedValue::Int(column)) => !seen.insert((*line, *column)),
             _ => true,
         })
+}
+
+/// What `prefix | ask` answers on the document.
+fn cursor_answers<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    prefix: &[&Expr],
+    ask: Builtin,
+) -> Option<Vec<OwnedValue>> {
+    let stages = prefix
+        .iter()
+        .map(|stage| (*stage).clone())
+        .chain([Expr::Builtin(ask)])
+        .collect::<Vec<_>>();
+    let mut scratch = ErrorSink::default();
+    let results = evaluate_yaml_cursor_core(
+        cursor,
+        &Expr::Pipe(stages.into()),
+        &mut scratch,
+        false,
+        false,
+        false,
+        CoreRoute::inner(None),
+    )
+    .ok()?;
+    (!scratch.hit()).then(|| results.into_iter().map(|(value, _)| value).collect())
+}
+
+fn is_null(tag: &OwnedValue) -> bool {
+    matches!(tag, OwnedValue::String(tag) if tag == "!!null")
+}
+
+/// Whether `.[]` after `prefix` iterates no null.
+fn iterates_no_null<W: AsRef<[u64]> + Clone>(cursor: YamlCursor<'_, W>, prefix: &[&Expr]) -> bool {
+    cursor_answers(cursor, prefix, Builtin::Tag).is_some_and(|tags| !tags.iter().any(is_null))
+}
+
+/// Whether every node the steps of `way` pass after `from` is there: no missing key or index, and
+/// no null iterated, which yq's traversal creates and a write by paths does not. A `way` that does
+/// more than step and select answers `false`.
+fn reaches_nodes<'e, W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    mut from: Vec<&'e Expr>,
+    way: &[&'e Expr],
+) -> bool {
+    way.iter().all(|stage| match strip_optional(stage) {
+        Expr::Identity | Expr::RecursiveDescent | Expr::Builtin(Builtin::Select(_)) => {
+            from.push(stage);
+            true
+        }
+        Expr::Iterate => {
+            let ok = iterates_no_null(cursor, &from);
+            from.push(stage);
+            ok
+        }
+        Expr::Field(_) | Expr::Index { .. } => {
+            from.push(stage);
+            // A missing node is on no line.
+            cursor_answers(cursor, &from, Builtin::Line)
+                .is_some_and(|lines| !lines.iter().any(|line| matches!(line, OwnedValue::Int(0))))
+        }
+        _ => false,
+    })
 }
 
 /// `stage` without its parentheses and `?`s.
@@ -19258,12 +19298,23 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     let mut inexact = false;
     let shape = jq::yq_owned_document::current();
     let has_merge_keys = succinctly::yaml::may_hold_merge_keys(cursor);
+    // Asked once, and only by a target that compares with a tag a timestamp changes. An alias or a
+    // merge key keeps the owned route: the cursor reads through them.
+    let mut timestamps = None;
+    let mut reads_timestamp = |stage: &Expr| {
+        compares_a_timestamp_tag(stage)
+            && !has_merge_keys
+            && !cursor.index().has_aliases()
+            && *timestamps.get_or_insert_with(|| holds_timestamp(cursor))
+    };
     // Owned `bind_select_alias` resolves `tag` and `type` on untouched alias nodes directly
     // without merge keys or a reader tail (#8718), so only merge-key documents or reader-tailed
     // targets still need the cursor `alias_tag` route (#8480).
     let aliases = deleting && cursor.index().has_aliases() && (has_merge_keys || !tail.is_empty());
     let mut alias_tag = false;
     let mut filters = false;
+    // Whether something other than a timestamp tag asks for the cursor.
+    let mut more_than_a_timestamp = false;
     let mut non_kind_meta = false;
     let mut non_alias_inexact = false;
     for stage in navigation {
@@ -19327,12 +19378,13 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
             }
             _ => false,
         });
-        let stage_explicit_tag = explicit_tags && selects_by_tag(stage);
+        let stage_tag = selects_by_tag(stage) && (explicit_tags || reads_timestamp(stage));
         let stage_meta = selects_by_node_metadata(stage);
-        if beyond_values || stage_meta || stage_explicit_tag {
+        more_than_a_timestamp |= beyond_values || stage_meta || (stage_tag && explicit_tags);
+        if beyond_values || stage_meta || stage_tag {
             filters = true;
             let stage_non_kind_meta = beyond_values
-                || stage_explicit_tag
+                || stage_tag
                 || jq::walk::uses_cursor_metadata_builtins(stage)
                 || jq::walk::any_subexpr(stage, &mut |e| {
                     matches!(e, Expr::Builtin(Builtin::FileIndex | Builtin::Filename))
@@ -19344,6 +19396,23 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     }
     if effectful {
         return None;
+    }
+    // Where only a timestamp asks for the cursor, a target that passes a `null` or missing node
+    // runs as written: yq's traversal creates it, as the owned route does and the paths do not.
+    // So does an update that selects a node and its contents (`..`): once the outer one is
+    // rewritten, the inner paths name something else.
+    if filters && !more_than_a_timestamp {
+        let reaches = comma_alternatives(navigation).is_some_and(|ways| {
+            ways.iter()
+                .all(|way| reaches_nodes(cursor, Vec::new(), way))
+        });
+        let moves_paths = !deleting
+            && !is_meta_assign
+            && cursor_answers(cursor, navigation, Builtin::PathNoArg)
+                .is_none_or(|paths| holds_one_another(&paths));
+        if !reaches || moves_paths {
+            return None;
+        }
     }
     // A navigation that starts at a fresh node (`1 | select(kind == "scalar")`, `line |
     // select(true)`) selects among nodes of its own, whose metadata the owned value answers as yq
