@@ -6081,7 +6081,12 @@ pub(crate) fn key_owned_value<V: DocumentValue, C: DocumentCursor, S: EvalSemant
     let Some((display, is_fallback)) = key_display_string_kind(key) else {
         return Ok(None);
     };
-    if is_fallback || !key_spelling_may_retype(&display) || key_cursor.explicit_tag().is_some() {
+    if is_fallback
+        || !key_spelling_may_retype(&display)
+        || key_cursor
+            .explicit_tag()
+            .is_some_and(|t| !key_tag_retypes(t))
+    {
         return Ok(Some(OwnedValue::String(display.into())));
     }
     let owned = to_owned_cursor::<S, _>(key_cursor)?;
@@ -6092,6 +6097,17 @@ pub(crate) fn key_owned_value<V: DocumentValue, C: DocumentCursor, S: EvalSemant
             OwnedValue::String(display.into())
         },
     ))
+}
+
+/// Whether a key's explicit tag leaves its text to the ordinary scalar resolution
+/// ([`key_owned_value`]): a local tag (`!t 1`) and `!!int`/`!!bool`/`!!null` do, so
+/// `keys` over `!t 1: x` answers the number `1` as yq does (#9212). `!!str`,
+/// `!!binary` and `!!timestamp` keep the key's text (yq prints it as a string), and
+/// `!!float` keeps it too: yq renders `!!float 1` as `1.0`, which the canonical-spelling
+/// gate would refuse anyway.
+fn key_tag_retypes(tag: &str) -> bool {
+    matches!(tag, "!!int" | "!!bool" | "!!null")
+        || (tag.starts_with('!') && !tag.starts_with("!!") && !tag.starts_with("!<"))
 }
 
 /// The canonical-spelling check [`key_owned_value`] and
