@@ -47546,7 +47546,8 @@ fn token_after_plain_scans(mut text: &[u8]) -> bool {
                 return true;
             }
             if line.get(indent) == Some(&b'#') {
-                return next_line_token_scans(text);
+                // The scalar's own scanner reads the blanks, tabs too, in front of this comment.
+                return next_line_token_scans(&text[indent..]);
             }
         }
         for (at, &b) in line.iter().enumerate() {
@@ -47564,7 +47565,8 @@ fn token_after_plain_scans(mut text: &[u8]) -> bool {
 }
 
 /// The lines below the block scalar that starts `text`: from the first one indented less than its
-/// content, which is at least one column. `None` where a tab stands in that indentation, which
+/// content, which is at least one column and, unless the header says, as wide as the widest blank
+/// line in front of the content (#9243). `None` where a tab stands in that indentation, which
 /// go-yaml's scanner refuses.
 fn below_block_scalar(text: &[u8]) -> Option<&[u8]> {
     let header = line_of(text);
@@ -47574,13 +47576,16 @@ fn below_block_scalar(text: &[u8]) -> Option<&[u8]> {
         .find(|b| b.is_ascii_digit())
         .map(|&b| usize::from(b - b'0'));
     let mut text = text.get(header.len() + 1..).unwrap_or_default();
+    let mut widest = 1;
     while !text.is_empty() {
         let line = line_of(text);
         let spaces = line.iter().take_while(|&&b| b == b' ').count();
         if line.get(spaces) == Some(&b'\t') && indent.is_none_or(|indent| spaces < indent) {
             return None;
         }
-        if spaces < line.len() && spaces < *indent.get_or_insert_with(|| spaces.max(1)) {
+        if spaces == line.len() {
+            widest = widest.max(spaces);
+        } else if spaces < *indent.get_or_insert_with(|| spaces.max(widest)) {
             return Some(text);
         }
         text = text.get(line.len() + 1..).unwrap_or_default();
@@ -47733,7 +47738,9 @@ fn first_token_scans(rest: &[u8]) -> bool {
                 tag.len() > 3 && tag.ends_with(b">")
             } else {
                 tag.iter()
-                    .all(|b| name_char(b) || matches!(b, b'!' | b':' | b'.' | b'/'))
+                    .all(|b| name_char(b) || b"!$%&'()*+./:;=?@~".contains(b))
+                    && core::str::from_utf8(tag)
+                        .is_ok_and(|t| crate::yaml::decode_tag_escapes(t, &mut Vec::new()).is_ok())
             }
         }
         Some(b'\'') => {

@@ -16,6 +16,11 @@ const READ: &[&str] = &[
     // A quoted scalar with no `:` behind it opens no mapping, and may run over lines in a `[`.
     "a\n--- \"b\" x: 1",
     "a\n---\n[\n \"q\n r\"",
+    // A tab in front of the comment that ends a plain scalar, a tag's `%XX`, and a block scalar
+    // whose leading blank line is wider than its content, which ends it early.
+    "a\n--- b\n\t# c\n]",
+    "a\n...\n!t%41 x",
+    "a\n---\n|\n   \n  x\n@x",
     // A `:` that starts its own line is no key, and a comment ends a plain scalar.
     "a\n--- b\n: 1",
     "a\n--- b\n # c\n: 1",
@@ -66,6 +71,8 @@ const REFUSED: &[&str] = &[
     // Behind one of go-yaml's own line breaks: a tab, and the token after a property.
     "a\n---\n\u{2028}\tx",
     "a\n---\n\u{85}&a - x",
+    // With the indentation written out, the wide blank line is not it.
+    "a\n---\n|2\n   \n  x\n@x",
     // Escapes that spell no UTF-8.
     "a\n...\n%TAG ! %C3\n---\n",
     "a\n...\n%TAG ! %E9\n---\n",
