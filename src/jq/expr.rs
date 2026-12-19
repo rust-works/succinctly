@@ -1696,6 +1696,11 @@ impl core::fmt::Debug for BoundBody {
     }
 }
 
+/// The variable a wildcard key binds its mapping to, which marks the synthetic expression.
+const YQ_WILDCARD_MAP: &str = "yq wildcard map";
+/// [`YQ_WILDCARD_MAP`] for a pattern written in brackets.
+const YQ_BRACKET_WILDCARD_MAP: &str = "yq wildcard bracket map";
+
 impl Expr {
     /// An [`Expr::Shared`] capturing `expr`.
     pub fn shared(expr: Self) -> Self {
@@ -5181,7 +5186,18 @@ impl Expr {
     /// it too, which keeps `.*` on a sequence the `cannot index array with string "*"` error.
     #[must_use]
     pub fn yq_wildcard_keys(pattern: &str) -> Self {
-        const MAP: &str = "yq wildcard map";
+        Self::yq_wildcard_keys_as(pattern, YQ_WILDCARD_MAP)
+    }
+
+    /// [`Self::yq_wildcard_keys`] for a pattern written in brackets where yq can tell it from a
+    /// field step: a bracket in a `del()` argument turns the `null` it indexes into the mapping
+    /// the key implies, `.["a*"]` as `.["a"]` does and `.a*` does not (#9270, #2126).
+    #[must_use]
+    pub fn yq_bracket_wildcard_keys(pattern: &str) -> Self {
+        Self::yq_wildcard_keys_as(pattern, YQ_BRACKET_WILDCARD_MAP)
+    }
+
+    fn yq_wildcard_keys_as(pattern: &str, map: &str) -> Self {
         const KEY: &str = "yq wildcard key";
         let pat = || Self::Literal(Literal::String(pattern.into()));
         let keys = Self::Try {
@@ -5205,7 +5221,7 @@ impl Expr {
             expr: Box::new(Self::Builtin(Builtin::ToString)),
             var: KEY.into(),
             body: Box::new(Self::pipe(vec![
-                Self::Var(MAP.into()),
+                Self::Var(map.into()),
                 Self::Builtin(Builtin::Has(Box::new(Self::Var(KEY.into())))),
             ])),
         };
@@ -5225,7 +5241,7 @@ impl Expr {
         };
         Self::As {
             expr: Box::new(Self::Identity),
-            var: MAP.into(),
+            var: map.into(),
             body: Box::new(Self::pipe(vec![
                 matches,
                 Self::If {
@@ -5238,10 +5254,32 @@ impl Expr {
     }
 
     /// Whether this expression is the synthetic key built by [`Self::yq_wildcard_keys`] for a yq
-    /// wildcard field step (`.x*`, `.*`).
+    /// wildcard field step (`.x*`, `.*`), or a bracket's list of keys with one in it (#9270).
     #[must_use]
     pub fn is_yq_wildcard_key(&self) -> bool {
-        matches!(self, Self::As { var, .. } if var == "yq wildcard map")
+        match self {
+            Self::As { var, .. } => var == YQ_WILDCARD_MAP || var == YQ_BRACKET_WILDCARD_MAP,
+            Self::Comma(parts) => {
+                parts.iter().any(Self::is_yq_wildcard_key)
+                    && parts
+                        .iter()
+                        .all(|part| matches!(part, Self::Literal(_)) || part.is_yq_wildcard_key())
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this key holds a pattern written in brackets ([`Self::yq_bracket_wildcard_keys`]),
+    /// alone or in a list of keys (#9270).
+    #[must_use]
+    pub fn is_yq_bracket_wildcard_key(&self) -> bool {
+        match self {
+            Self::As { var, .. } => var == YQ_BRACKET_WILDCARD_MAP,
+            Self::Comma(parts) => {
+                self.is_yq_wildcard_key() && parts.iter().any(Self::is_yq_bracket_wildcard_key)
+            }
+            _ => false,
+        }
     }
 
     /// Create a computed-key index expression: `target[key]`.

@@ -19270,6 +19270,8 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         if answers_without_selecting(stage, &is_reader) {
             continue;
         }
+        // #9270: a wildcard key's own `select`s test key names, not nodes.
+        let stage = &*jq::walk::without_yq_wildcard_keys(stage);
         let beyond_values = jq::walk::any_subexpr(stage, &mut |e| match e {
             Expr::Builtin(Builtin::Select(cond)) | Expr::If { cond, .. } => {
                 effectful |=

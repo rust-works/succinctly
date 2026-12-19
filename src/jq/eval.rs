@@ -135421,7 +135421,10 @@ fn vivify_steps<'e>(expr: &'e Expr, next_context: &mut usize, out: &mut Vec<Vivi
         Expr::Index { idx, .. } => out.push(VivifyStep::Index(*idx)),
         Expr::Iterate => out.push(VivifyStep::Iterate),
         Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys => out.push(VivifyStep::Recurse),
-        Expr::IndexExpr { target, key } if is_literal_bracket_key(key) => {
+        // A pattern in brackets names keys too, listed from the node itself (#9270).
+        Expr::IndexExpr { target, key }
+            if is_literal_bracket_key(key) || key.is_yq_bracket_wildcard_key() =>
+        {
             vivify_steps(target, next_context, out);
             out.push(VivifyStep::Bracket { key, context: None });
         }
@@ -135611,6 +135614,7 @@ fn vivify_apply(
         }
         VivifyStep::Bracket { key, context } => {
             let keys = match context {
+                None if key.is_yq_wildcard_key() => vivify_keys(key, node),
                 None => vivify_keys(key, &OwnedValue::Null),
                 Some(id) => match state.contexts.iter().rev().find(|(at, _)| at == id) {
                     Some((_, context)) => vivify_keys(key, context),
@@ -136450,7 +136454,7 @@ fn yq_del_subexpr_admitted(expr: &Expr) -> bool {
     }
     let shape = yq_owned_document::current();
     if (shape.spelled_bools || shape.spelled_nulls || shape.aliases_or_merge_keys)
-        && any_subexpr(expr, &mut |e| {
+        && any_subexpr(&crate::jq::walk::without_yq_wildcard_keys(expr), &mut |e| {
             matches!(
                 e,
                 Expr::Builtin(Builtin::Select(cond))
@@ -138898,6 +138902,9 @@ fn yq_del_walk_expr_inner(
                 // #8439 / #8824: walk the key in place so array indexing pads `doc` and `parent`
                 // resolves, with absent keys yielding empty in yq's read-only key context (#8497).
                 let keys = yq_del_eval_subexpr(key, &input_node, doc)?;
+                // #9270: yq turns a `null` into a mapping for a bracket key (`.["a*"]`), and
+                // leaves it a `null` for a wildcard field step (`.a*`).
+                let field_wildcard = key.is_yq_wildcard_key() && !key.is_yq_bracket_wildcard_key();
                 if target_nodes.is_empty() {
                     continue;
                 }
@@ -138925,7 +138932,9 @@ fn yq_del_walk_expr_inner(
                                         yq_del_lookup_doc(doc, path),
                                         Some(OwnedValue::Null)
                                     ) {
-                                        yq_del_vivify_doc_null_to_object(doc, path);
+                                        if !field_wildcard {
+                                            yq_del_vivify_doc_null_to_object(doc, path);
+                                        }
                                         continue;
                                     }
                                 }
