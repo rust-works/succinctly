@@ -64,7 +64,12 @@ fn test_from_yaml_reads_content_after_a_paragraph_separator_9192() -> Result<()>
 fn test_from_yaml_of_a_mark_and_no_content_is_null_without_the_header_step_9192() -> Result<()> {
     // With no header step the text is a document with no content, as for a text with no mark.
     let flags = ["-o=json", "-I=0", "--header-preprocess=false"];
-    for text in ["\u{feff}# c", "\u{feff}  # c", "\u{feff}\\n", "\u{feff}\u{feff}"] {
+    for text in [
+        "\u{feff}# c",
+        "\u{feff}  # c",
+        "\u{feff}\\n",
+        "\u{feff}\u{feff}",
+    ] {
         let filter = format!("\"{text}\" | from_yaml");
         let (stdout, code) = run_yq_stdin(&filter, "x\n", &flags)?;
         assert_eq!((stdout.as_str(), code), ("null\n", 0), "{filter}");
