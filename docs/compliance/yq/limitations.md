@@ -2384,7 +2384,8 @@ silently producing a truncated one.
 
 **`--inplace`, `--slurp` and `--eval-all` read it as a fallback ([#2883](https://github.com/rust-works/succinctly/issues/2883)).**
 Those routes read JSON with the strict reader first (`yq_runner::parse_input`'s `InputFormat::Json` arm), and only a value it refuses goes through the grammar above, so `-i '.x = 1'` rewrites `{"a":1 "b":2}` as yq does.
-What the strict reader accepts is read as before, which leaves two differences from yq there: `+1`, `.5` and a leading byte-order mark are accepted where yq refuses them.
+What the strict reader accepts is read as before, which leaves two differences from yq there: `+1` and `.5` are accepted where yq refuses them.
+Since [#9188](https://github.com/rust-works/succinctly/issues/9188) a leading byte-order mark, or any first byte no JSON value starts with, is refused on `--inplace`, `--slurp` and `--eval-all` as it is by yq.
 Only a value made of JSON's own tokens is retried: strings, `{}[],:`, blanks, `true`, `false`, `null` and numbers.
 So one holding a comment, an anchor, an alias, a tag, a `---` marker, a directive or a bare word keeps the refusal, as yq refuses it.
 The plain route refuses them too since [#9134](https://github.com/rust-works/succinctly/issues/9134), wherever they stand in the input; a value before one at the top level is printed first (`[1] # c` prints `[1]` and fails), as yq does.
