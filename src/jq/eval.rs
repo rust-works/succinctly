@@ -46890,11 +46890,11 @@ fn header_mark_at(text: &str) -> Option<usize> {
     None
 }
 
-/// Whether `text`, read after a byte-order mark, holds nothing but spaces, line breaks and `#`
-/// comments (#9192): yq's decoder finds no document in it. A tab outside a comment is an error of
-/// its own in yq, left to the parser.
+/// Whether `text`, read after a byte-order mark, holds nothing but spaces, line breaks (U+2029
+/// among them) and `#` comments (#9192): yq's decoder finds no document in it. A tab outside a
+/// comment is an error of its own in yq, left to the parser.
 fn yq_reads_no_content(text: &str) -> bool {
-    text.split(['\n', '\r', '\u{2028}', '\u{85}']).all(|line| {
+    text.split(['\n', '\r', '\u{2028}', '\u{2029}', '\u{85}']).all(|line| {
         let line = line.trim_start_matches(' ');
         line.is_empty() || line.starts_with('#')
     })
@@ -46925,8 +46925,13 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
     let text = skip_scanner_mark::<S>(text, marked, header_preprocess, allow_controls);
     // Only the empty string is yq's `EOF`: whitespace or a bare comment is a document with no
     // content, which decodes to null. After a mark it is `EOF` too (#9192): the header step that
-    // would make a document of it does not run.
-    if text.is_empty() || (marked && yq_reads_no_content(&text)) {
+    // would make a document of it does not run, and under `--header-preprocess=false` it is null
+    // again.
+    if text.is_empty()
+        || (marked
+            && YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed)
+            && yq_reads_no_content(&text))
+    {
         return suppress_or_raise(EvalError::new("EOF"), optional);
     }
     // The mark also keeps yq's header step off the text, as a BOM-prefixed file has none (#5357):

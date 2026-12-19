@@ -51,3 +51,23 @@ fn test_from_yaml_of_no_content_after_a_header_or_with_a_marker_is_null_9192() -
     }
     Ok(())
 }
+
+#[test]
+fn test_from_yaml_reads_content_after_a_paragraph_separator_9192() -> Result<()> {
+    // U+2029 ends the comment, as U+2028 does, so `b` is a document.
+    let (stdout, code) = run_yq_stdin("\"\u{feff}# c\u{2029}b\" | from_yaml", "x\n", JSON)?;
+    assert_eq!((stdout.as_str(), code), ("\"b\"\n", 0));
+    Ok(())
+}
+
+#[test]
+fn test_from_yaml_of_a_mark_and_no_content_is_null_without_the_header_step_9192() -> Result<()> {
+    // With no header step the text is a document with no content, as for a text with no mark.
+    let flags = ["-o=json", "-I=0", "--header-preprocess=false"];
+    for text in ["\u{feff}# c", "\u{feff}  # c", "\u{feff}\\n", "\u{feff}\u{feff}"] {
+        let filter = format!("\"{text}\" | from_yaml");
+        let (stdout, code) = run_yq_stdin(&filter, "x\n", &flags)?;
+        assert_eq!((stdout.as_str(), code), ("null\n", 0), "{filter}");
+    }
+    Ok(())
+}
