@@ -46895,11 +46895,17 @@ fn crlf_header_mark_at(text: &str) -> Option<usize> {
     let rest = text[end + 2..].strip_prefix(MARK)?;
     // A line break, a comment (after blanks too), a `?` key or a `---`/`...` right after that mark
     // is read by yq in ways of its own (the line after it loses a character), so such text keeps
-    // the mark unless nothing follows.
+    // the mark unless nothing follows. An indicator that a plain scalar continues (`?x`, `---x`,
+    // `----`, `...x`) is no indicator: yq drops the mark before it as before any text (#9192).
     let next = rest.trim_start_matches(' ');
-    let odd = (next.starts_with(['\n', '\r', '#', '?'])
-        || next.starts_with("---")
-        || next.starts_with("..."))
+    let indicator = |lead: &str| {
+        next.strip_prefix(lead)
+            .is_some_and(|after| after.is_empty() || after.starts_with([' ', '\t', '\n', '\r']))
+    };
+    let odd = (next.starts_with(['\n', '\r', '#'])
+        || indicator("?")
+        || indicator("---")
+        || indicator("..."))
         && !yq_reads_no_content(rest);
     ((blank || marker) && !odd).then_some(end + 2)
 }

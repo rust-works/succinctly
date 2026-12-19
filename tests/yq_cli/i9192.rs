@@ -125,3 +125,49 @@ fn test_from_yaml_keeps_a_mark_that_the_header_step_does_not_drop_9192() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn test_from_yaml_drops_the_mark_before_text_that_only_looks_like_an_indicator_9192() -> Result<()>
+{
+    // After a `\r\n` first line the header step drops the second mark, also before a plain scalar
+    // that starts with `?`, `---` or `...` but is no indicator, because a character follows it
+    // (`?x`, `---x`, `----`, `...x`, `---#c`). Every row was captured from yq v4.53.3.
+    for head in ["---", "", "--- "] {
+        for (tail, want) in [
+            ("?x", "\"?x\"\n"),
+            ("---x", "\"---x\"\n"),
+            ("----", "\"----\"\n"),
+            ("...x", "\"...x\"\n"),
+            ("....", "\"....\"\n"),
+            ("---#c", "\"---#c\"\n"),
+            (" ?x", "\"?x\"\n"),
+            (" ---x", "\"---x\"\n"),
+            (" ....", "\"....\"\n"),
+        ] {
+            let text = format!("\u{feff}{head}\\r\\n\u{feff}{tail}");
+            assert_eq!(decoded(&text, JSON)?, (want.to_owned(), 0), "{text:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_from_yaml_keeps_the_mark_before_a_real_indicator_after_a_crlf_line_9192() -> Result<()> {
+    // Still different from yq, which drops the mark here and reads the indicator (`{"a":null}` for
+    // `? a`, the text `---` for `---`): the mark stays as text. Pinned so a change to it is a
+    // decision; the rows stay open on #9192.
+    for (tail, ours) in [
+        ("? a", "\u{feff}? a"),
+        ("---", "\u{feff}---"),
+        ("...", "\u{feff}..."),
+    ] {
+        let text = format!("\u{feff}---\\r\\n\u{feff}{tail}");
+        let (stdout, code) = decoded(&text, JSON)?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (format!("\"{ours}\"\n").as_str(), 0),
+            "{text:?}"
+        );
+    }
+    Ok(())
+}
