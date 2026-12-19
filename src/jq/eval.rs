@@ -111058,7 +111058,9 @@ fn yq_stage_keeps_target(stage: &Expr) -> bool {
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
         | Expr::MetaAssign { .. }
-        | Expr::Builtin(Builtin::Del(_) | Builtin::Select(_) | Builtin::SortKeys(_)) => true,
+        | Expr::Builtin(
+            Builtin::Del(_) | Builtin::Select(_) | Builtin::SortKeys(_) | Builtin::MapValues(_),
+        ) => true,
         _ => false,
     }
 }

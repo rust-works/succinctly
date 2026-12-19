@@ -3474,7 +3474,7 @@ In an input file with an alias or a merge key anywhere in it, such a target dele
 With `--eval-all` the same holds for any input that contains a `*` or a `<`, and in every mode for a filter with `load`, `from_yaml`, `env(X)` or `eval`, whose documents may have them.
 A reader after a comma that holds `.` (`.a |= del((.c, .) | line)`) or after a `select` in the target (`.a[] |= del(select(key == 0) | line)`) deletes the updated node in yq, and nothing here, and so does a `del` after a computed value that keeps its node's parent (`.a.c |= (. + 1 | del(line))`).
 After a binding or an `omit` in the body (`.a |= (. as $q | del(line))`) yq deletes the updated node as well, and it stays here.
-So it does after a write or a `sort_keys` in a `with` (`with(.a; sort_keys(.) | del(line))`); the same body in `.a |= (...)` matches yq.
+After a metadata write (`with(.a; .c line_comment="H" | del(line))`) the update is refused here.
 `.a |= map_values(del(line))` empties `.a` in yq and changes nothing here, and `.a |= del(.. | line)` empties `.a` here where yq deletes it.
 Outside an update, a reader of a computed value (`null | del(.[1], line)`) changes nothing about the other targets here; yq stops at it where the value has no parent.
 So it is at the document root after an earlier stage: `.z = 1 | del(.l[2], line)` pads `.l` in yq, and not here.
@@ -7613,7 +7613,10 @@ stage: `with(.[]; . + 1)` over a million-element array, a no-op in yq too, takes
 A `del(...)` or `delpaths(...)` in the update is applied like an assignment (#6840): `with(.a; del(.x))` removes `x`, and an assignment piped after it still runs.
 So is a `setpath(...)`, which yq applies to the node it is given ([#9105](https://github.com/rust-works/succinctly/issues/9105)): `with(.a[0]; setpath(["q"]; 1))` adds `q`, under `-i` too, and a `setpath` next to other writes in the body of `|=` is applied with them (`.a |= (setpath(["q"]; 1), .y = 1)`).
 Since [#8462](https://github.com/rust-works/succinctly/issues/8462), a self-deleting `del` inside `with` or `|=` (`with(.x; del(.[1:]))`, `.x |= del(.[1:])`, `with(.b[]; del(.))`, `with(.x[1:]; del(.))`) also deletes the target slot from its enclosing container while preserving comments (`tests/yq_cli/i8462.rs`).
-Still different: a value-producing head that yq changes in place and hands on (`with(.a; sort_keys(.) | .z = 1)` writes `z` in yq) drops the assignment after it here.
+So are `sort_keys(...)` and `map_values(...)`, which yq applies to the node it is given ([#9221](https://github.com/rust-works/succinctly/issues/9221)): `with(.a; sort_keys(.) | .z = 1)` sorts `.a` and adds `z`, and a metadata write beside either of them is made (`tests/yq_cli/i9221.rs`).
+`map`, `with_entries`, `sort` and `unique` build a new node in yq, so a `with` around one of them alone still changes nothing in either tool.
+Still different: a `sort_keys` that is not a stage of the update (`with(.a; sort_keys(.) as $x | .z = 1)`, `with(.a; sort_keys(.) // 1)`) sorts in yq and not here.
+Where the mapping has a `<<`, yq sorts the entries as written, with the merge first, and here the merged keys are sorted among the others: `with(.f; sort_keys(.))` over `f: {y: *q, <<: *q, a: 0}`, as `.f |= sort_keys(.)` and `sort_keys(.f)` already did.
 A write wrapped in `//` (`with(.a; del(.x) // 1)`, `with(.a; (.z = 1) // 2)`) is dropped here and applied in yq.
 
 `from_yaml` of text the semi-index does not reject still decodes where yq fails: `"--- \n..."` is
