@@ -6,7 +6,7 @@
 
 use crate::run_yq_stdin;
 
-const DOC: &str = "x: [3, 1, 2]\nk: {z: [10, 20], m: {a: 1, b: [5]}, y: 7, s: \"t\", n: 4}\nr: [{n: a, v: 1}, {n: b, v: [2]}, {n: a}]\n";
+const DOC: &str = "x: [3, 1, 2]\nk: {z: [10, 20], m: {a: 1, b: [5]}, y: 7, s: \"t\", n: 4}\nr: [{n: a, v: 1}, {n: b, v: [2]}, {n: a}]\ng: [q*, r?, q*]\n";
 
 #[test]
 fn a_fold_writes_and_deletes_in_place_as_yq_does_9165() {
@@ -49,6 +49,20 @@ fn a_fold_writes_and_deletes_in_place_as_yq_does_9165() {
         (".x[] as $v ireduce ([[0], 1]; .[0][0] += $v)", "[[6],1]"),
         (".x[] as $v ireduce (.k; .m.a = $v | .m.b = $v)", r#"{"z":[10,20],"m":{"a":2,"b":2},"y":7,"s":"t","n":4}"#),
         (".x[] as $v ireduce (null; .a.b += $v)", r#"{"a":{"b":6}}"#),
+        // A key with a glob writes into every key it matches, or is created if it matches none.
+        (r#".x[] as $v ireduce (.k; .["m*"] = $v)"#, r#"{"z":[10,20],"m":2,"y":7,"s":"t","n":4}"#),
+        (r#".x[] as $v ireduce (.k; .["y*"] += $v)"#, r#"{"z":[10,20],"m":{"a":1,"b":[5]},"y":13,"s":"t","n":4}"#),
+        (r#".x[] as $v ireduce (.k; .["?"] = $v)"#, r#"{"z":2,"m":2,"y":2,"s":2,"n":2}"#),
+        (r#".x[] as $v ireduce (.k; .["q*"] = $v)"#, r#"{"z":[10,20],"m":{"a":1,"b":[5]},"y":7,"s":"t","n":4,"q*":2}"#),
+        (r#".x[] as $v ireduce (.k; .["m*"].a = $v)"#, r#"{"z":[10,20],"m":{"a":2,"b":[5]},"y":7,"s":"t","n":4}"#),
+        (r#".x[] as $v ireduce (.k; .["m*"].a += $v)"#, r#"{"z":[10,20],"m":{"a":7,"b":[5]},"y":7,"s":"t","n":4}"#),
+        (r#".x[] as $v ireduce (.k; .m["q*"] = $v)"#, r#"{"z":[10,20],"m":{"a":1,"b":[5],"q*":2},"y":7,"s":"t","n":4}"#),
+        (r#".x[] as $v ireduce (.k; .m["q*"] += $v)"#, r#"{"z":[10,20],"m":{"a":1,"b":[5],"q*":6},"y":7,"s":"t","n":4}"#),
+        // The same from a key the data holds, which the write sees as a plain name.
+        (".g[] as $v ireduce (.k; .[$v] = 1)", r#"{"z":[10,20],"m":{"a":1,"b":[5]},"y":7,"s":"t","n":4,"q*":1,"r?":1}"#),
+        (".g[] as $v ireduce (.k; .[$v] += 1)", r#"{"z":[10,20],"m":{"a":1,"b":[5]},"y":7,"s":"t","n":4,"q*":2,"r?":1}"#),
+        (".g[] as $v ireduce (.k; .m[$v] = 1)", r#"{"z":[10,20],"m":{"a":1,"b":[5],"q*":1,"r?":1},"y":7,"s":"t","n":4}"#),
+        (".g[] as $v ireduce (.k; .m[$v] += 1)", r#"{"z":[10,20],"m":{"a":1,"b":[5],"q*":2,"r?":1},"y":7,"s":"t","n":4}"#),
     ];
     for &(filter, expected) in rows {
         let (out, code) = run_yq_stdin(filter, DOC, &["-o=json", "-I=0"]).unwrap();
