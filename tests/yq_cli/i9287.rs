@@ -37,3 +37,22 @@ fn test_a_del_of_a_list_through_an_alias_keeps_the_alias_9287() -> Result<()> {
         "m: &x {b: 3}\nn: *x\nk: {n: *x}\nl: [*x]\nz: 1\n",
     )])
 }
+
+/// A list naming an alias itself (`k`) keeps the route that records the write before it.
+#[test]
+fn test_a_del_of_a_list_naming_an_alias_keeps_an_earlier_write_9287() -> Result<()> {
+    let doc = "m: &x {a: 1, b: 2}\nn: *x\nk: *x\nz: 1\n";
+    for (filter, want) in [
+        (".n.a = 9 | del(.k, .z) | [.m.a]", "- 9\n"),
+        (".m = {\"a\": 7} | del(.k, .z) | [.n.a]", "- 7\n"),
+        (".n.a = 9 | del(.[\"k\", \"z\"]) | [.m.a]", "- 9\n"),
+        (
+            ".m.a = 9 | del(.n, .z) | {\"r\": .k}",
+            "r:\n  a: 9\n  b: 2\n",
+        ),
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!((stdout.as_str(), code), (want, 0), "{filter}");
+    }
+    Ok(())
+}
