@@ -39,8 +39,9 @@ use super::line_break::{
 use super::scalar::{
     could_be_null_or_bool, is_non_specific_tag, is_overflowed_int_literal,
     is_preservable_float_literal, is_spelled_int, is_zero_padded_with_8_or_9,
-    preservable_float_literal_text, resolve_plain, resolve_plain_sourced, resolve_tagged,
-    whole_float_as_int, yq_tagged_no_match, ResolvedScalar,
+    preservable_float_literal_text, resolve_plain, resolve_plain_sourced, resolve_plain_yq,
+    resolve_tagged, underscored_float_value, whole_float_as_int, yq_tagged_no_match,
+    ResolvedScalar,
 };
 use super::{
     decode_yaml_big_u_escape, decode_yaml_fixed_escape, decode_yaml_u_escape_strict,
@@ -1094,6 +1095,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                     end,
                     base_indent,
                     json_sourced: self.index.canonicalize_numbers(),
+                    yq_numbers: self.index.yq_numbers(),
                 })
             }
         }
@@ -1117,6 +1119,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                     end: self.text.len(),
                     base_indent: 0,
                     json_sourced: self.index.canonicalize_numbers(),
+                    yq_numbers: self.index.yq_numbers(),
                 })
             }
             _ => YamlValue::Null,
@@ -3619,7 +3622,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             if s.is_unquoted() {
                                 // Plain scalar - resolve per the core schema
                                 let canonicalize = self.index.canonicalize_numbers();
-                                let resolved = resolve_plain_sourced(&str_val, canonicalize);
+                                let resolved = s.resolve_plain_scalar(&str_val);
                                 reject_non_finite_json_scalar(resolved, &str_val)?;
 
                                 Ok(stream_resolved_scalar_as_json(
@@ -3856,6 +3859,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                 // Plain scalar - resolve per the core schema
                                 write_yaml_scalar_as_json(
                                     output,
+                                    s.resolve_plain_scalar(&str_val),
                                     &str_val,
                                     self.index.canonicalize_numbers(),
                                 );
@@ -5947,14 +5951,19 @@ fn json_sourced_canonical_float(
 
 /// Fast YAML scalar to JSON conversion.
 ///
-/// The buffered face of [`stream_yaml_scalar_as_json`]. Resolution is
-/// delegated to [`resolve_plain`] (YAML 1.2 core schema); this function only
+/// The buffered face of [`stream_resolved_scalar_as_json`]. `resolved` is the caller's
+/// [`YamlString::resolve_plain_scalar`]; this function only
 /// maps the resolution onto the JSON output buffer. Numeric values are
 /// emitted from the parsed value, never echoed from the source text
 /// (hex/octal like `0x2A` must appear as `42` in JSON).
 #[inline]
-fn write_yaml_scalar_as_json(output: &mut String, str_val: &str, canonicalize: bool) {
-    let _ = stream_yaml_scalar_as_json(output, str_val, canonicalize);
+fn write_yaml_scalar_as_json(
+    output: &mut String,
+    resolved: ResolvedScalar,
+    str_val: &str,
+    canonicalize: bool,
+) {
+    let _ = stream_resolved_scalar_as_json(output, resolved, str_val, canonicalize);
 }
 
 /// Write an already-resolved scalar as JSON into a `String`.
@@ -6646,22 +6655,6 @@ fn wrap_non_finite_marshal_failure(failure: StreamFailure) -> StreamFailure {
         }
         other => other,
     }
-}
-
-/// Stream YAML scalar as JSON with type detection.
-fn stream_yaml_scalar_as_json<Out: core::fmt::Write>(
-    out: &mut Out,
-    str_val: &str,
-    canonicalize: bool,
-) -> core::fmt::Result {
-    // `canonicalize` is the index's JSON-sourced flag (#996), which is also
-    // what decides whether `-0` is a float (#3445).
-    stream_resolved_scalar_as_json(
-        out,
-        resolve_plain_sourced(str_val, canonicalize),
-        str_val,
-        canonicalize,
-    )
 }
 
 /// Stream an already-resolved scalar as JSON.
@@ -9437,6 +9430,9 @@ pub enum YamlString<'a> {
         /// in a YAML document and the integer zero in JSON (#3445); see
         /// [`YamlString::resolve_plain_scalar`].
         json_sourced: bool,
+        /// Set from `YamlIndex::yq_numbers` at construction: the text is a document
+        /// `succinctly yq` reads, whose numbers take go-yaml's spellings too (#8594).
+        yq_numbers: bool,
     },
     /// Block literal scalar (`|`): preserves newlines
     BlockLiteral {
@@ -9478,14 +9474,17 @@ impl<'a> YamlString<'a> {
     /// through [`resolve_plain_sourced`] with this scalar's own source flag.
     #[inline]
     pub fn resolve_plain_scalar(&self, str_val: &str) -> ResolvedScalar {
-        let json_sourced = matches!(
-            self,
+        match self {
             YamlString::Unquoted {
-                json_sourced: true,
+                json_sourced: false,
+                yq_numbers: true,
                 ..
+            } => resolve_plain_yq(str_val),
+            YamlString::Unquoted { json_sourced, .. } => {
+                resolve_plain_sourced(str_val, *json_sourced)
             }
-        );
-        resolve_plain_sourced(str_val, json_sourced)
+            _ => resolve_plain_sourced(str_val, false),
+        }
     }
 
     /// Get the raw bytes of the string (including quotes if applicable).
@@ -12789,6 +12788,11 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for YamlValue<'a, W> {
                     // #6866: `08` is a float that holds no `.` or exponent, so its spelling is
                     // the literal.
                     ResolvedScalar::Float(_) if is_zero_padded_with_8_or_9(&str_val) => {
+                        Some(str_val)
+                    }
+                    // #8594: an underscored float (`1_000.5`) is its spelling too, as `!!float 1_0.5`
+                    // is.
+                    ResolvedScalar::Float(f) if underscored_float_value(&str_val) == Some(f) => {
                         Some(str_val)
                     }
                     // #1356: the spelling is the literal (`+2.0`, `2.`); the JSON writers ask for

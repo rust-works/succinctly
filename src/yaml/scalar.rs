@@ -17,6 +17,9 @@
 //! string (`yq` errors on its own JSON output for such values). See
 //! `docs/compliance/yaml/1.2.md` for the full table.
 //!
+//! `succinctly yq` reads the first two as numbers, as yq does, through
+//! [`resolve_plain_yq`] (#8594).
+//!
 //! # Examples
 //!
 //! ```
@@ -240,6 +243,41 @@ pub fn resolve_plain_sourced(s: &str, json_sourced: bool) -> ResolvedScalar {
             whole_float_as_int(f).map_or(ResolvedScalar::Float(f), ResolvedScalar::Int)
         }
         resolved => resolved,
+    }
+}
+
+/// [`resolve_plain_sourced`] for a plain scalar of a YAML document as `succinctly yq` reads it
+/// (#8594): the core schema, plus the go-yaml number spellings yq can calculate with.
+///
+/// `1_000`, `0x1_0`, `0X2A` and `1_000.5` are numbers here and strings to [`resolve_plain`]. A
+/// spelling yq tags as a number but then fails to read (`0b101`, `0O17`, `-0x2A`, `1__0.5`)
+/// stays a string.
+#[doc(hidden)]
+#[must_use]
+#[inline]
+pub fn resolve_plain_yq(s: &str) -> ResolvedScalar {
+    match resolve_plain_sourced(s, false) {
+        ResolvedScalar::Str => yq_legacy_number(s).unwrap_or(ResolvedScalar::Str),
+        resolved => resolved,
+    }
+}
+
+/// The number yq reads `s` as, for a text the core schema calls a string.
+///
+/// Only an `_` or a `0X` prefix can make one, so every other string leaves after a byte scan.
+/// The type is go-yaml's ([`go_yaml_resolved_tag`]) and the value is what yq's own `parseInt64`
+/// ([`spelled_int_value`]) or `ParseFloat` ([`underscored_float_value`]) then reads.
+fn yq_legacy_number(s: &str) -> Option<ResolvedScalar> {
+    let bytes = s.as_bytes();
+    if !matches!(bytes.first(), Some(b'0'..=b'9' | b'+' | b'-' | b'.'))
+        || !(bytes.starts_with(b"0X") || bytes.contains(&b'_'))
+    {
+        return None;
+    }
+    match super::encode_style::go_yaml_resolved_tag(s) {
+        "!!int" => spelled_int_value(s).map(ResolvedScalar::Int),
+        "!!float" => underscored_float_value(s).map(ResolvedScalar::Float),
+        _ => None,
     }
 }
 
@@ -828,7 +866,7 @@ pub(super) fn preservable_float_literal_text(s: &str) -> Option<String> {
 /// `!!float ` (#1090).
 ///
 /// Deliberately defined as "what this crate's own YAML reader
-/// ([`resolve_plain_sourced`]) would say", rather than a hand-rolled scan for
+/// ([`resolve_plain_yq`]) would say", rather than a hand-rolled scan for
 /// `.`/`e`: a second, independent spelling of YAML's float grammar would drift
 /// from the first (CLAUDE.md's #106 lesson: duplicated predicates diverge
 /// silently), and the emitter and the reader must agree on whatever spelling
@@ -838,7 +876,7 @@ pub(super) fn preservable_float_literal_text(s: &str) -> Option<String> {
 #[doc(hidden)]
 #[must_use]
 pub fn needs_explicit_float_tag_in_yaml(text: &str) -> bool {
-    !matches!(resolve_plain_sourced(text, false), ResolvedScalar::Float(_))
+    !matches!(resolve_plain_yq(text), ResolvedScalar::Float(_))
 }
 
 /// Whether `tag` is the non-specific tag, `!` or its verbatim spelling `!<!>` (#6942).
@@ -1201,6 +1239,29 @@ mod tests {
         assert_resolves("052", Int(52)); // decimal with leading zero, not octal
         assert_resolves("9223372036854775807", Int(i64::MAX));
         assert_resolves("-9223372036854775808", Int(i64::MIN));
+    }
+
+    /// `resolve_plain_yq` adds the go-yaml number spellings yq calculates with;
+    /// `resolve_plain`, the library's core schema, reads each as a string (#8594).
+    #[test]
+    fn yq_reads_more_number_spellings_than_the_core_schema_8594() {
+        for (s, yq) in [
+            ("1_000", Int(1000)),
+            ("0X2A", Int(42)),
+            ("-_1", Int(-1)),
+            ("0_17", Int(17)),
+            ("1_000.5", Float(1000.5)),
+            ("0_8", Float(8.0)),
+            ("0b101", Str),
+            ("-0x2A", Str),
+            ("1__0.5", Str),
+            ("_1", Str),
+            ("-_0", Str),
+            ("2024_01_02x", Str),
+        ] {
+            assert_eq!(resolve_plain_yq(s), yq, "{s:?}");
+            assert_eq!(resolve_plain(s), Str, "{s:?}");
+        }
     }
 
     /// go-yaml resolves exactly `-0` as a float that keeps its sign (#3445);

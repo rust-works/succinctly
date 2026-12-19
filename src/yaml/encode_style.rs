@@ -9,9 +9,9 @@
 //!
 //! This is the *encoding* rule, which is not the decoding rule in
 //! [`super::scalar`]. go-yaml quotes a string that would *read back* as another
-//! type, and its reader accepts YAML 1.1 leftovers (`1_000`, `0b11`, `0X1F`,
-//! timestamps) that [`super::scalar::resolve_plain`] deliberately keeps as
-//! strings, so the two answer differently for exactly those spellings.
+//! type, and its reader accepts YAML 1.1 leftovers (`0b11`, timestamps) that
+//! the reader here ([`super::scalar::resolve_plain_yq`]) keeps as strings, so
+//! the two answer differently for exactly those spellings.
 //!
 //! Every rule below was captured from yq v4.53.3 (`yq -p json -o yaml`), not
 //! derived from go-yaml's source: `yes`, `no`, `on`, `off`, `y` and `n` stay
@@ -25,7 +25,7 @@
 //! or single quotes across lines, and [`go_yaml_explicit_key_scalar`] the `? ` explicit-key
 //! syntax for a key with a break or over 128 bytes.
 
-use super::scalar::{resolve_plain, ResolvedScalar};
+use super::scalar::{resolve_plain_yq, ResolvedScalar};
 
 #[cfg(not(test))]
 use alloc::{
@@ -454,8 +454,7 @@ fn flow_single_quoted(s: &str, flow: bool) -> Option<String> {
 ///   the empty one, which is left to the caller, and, inside `[...]` or `{...}`, one with a
 ///   flow indicator (`12:30:45`, `2001-12-14T01:02:03Z`), which is single-quoted as a value is
 ///   (#5469). A *value* is left to the caller when
-///   the YAML 1.2 core schema calls it a string and yq does not (a timestamp, `1_000`,
-///   `0b11`); `<<` is quoted (#5833); one the core schema also types (`true`, `1`, `null`) can only be a
+///   yq's reader here calls it a string and yq does not (a timestamp, `0b11`); `<<` is quoted (#5833); one the core schema also types (`true`, `1`, `null`) can only be a
 ///   string that was quoted or computed, and is quoted.
 ///
 /// `flow` is whether the scalar sits inside `[...]` or `{...}`. A string with a line
@@ -475,7 +474,7 @@ pub fn go_yaml_dom_scalar(s: &str, flow: bool, json_sourced: bool, is_key: bool)
         if s == "<<" {
             return Some(String::from("\"<<\""));
         }
-        if matches!(resolve_plain(s), ResolvedScalar::Str) {
+        if matches!(resolve_plain_yq(s), ResolvedScalar::Str) {
             // Inside `[...]` or `{...}` yq quotes by characters alone, so a plain timestamp or
             // `12:30:45` is single-quoted there even though it is left bare in block context
             // (#5469).
@@ -1638,18 +1637,18 @@ mod tests {
         );
     }
 
-    /// A YAML document's string value with no style: a spelling the core schema calls a
-    /// string but yq types (a timestamp, `1_000`, `0b11`, `<<`) is a plain scalar of that
-    /// type and is left to the caller to echo; one the core schema types too can only be a
-    /// string that was quoted or computed, and is quoted.
+    /// A YAML document's string value with no style: a spelling this reader calls a
+    /// string but yq types (a timestamp, `0b11`, `<<`) is a plain scalar of that
+    /// type and is left to the caller to echo; one the reader types too (`1_000` and `0X1F`
+    /// among them, #8594) can only be a string that was quoted or computed, and is quoted.
     #[test]
     fn dom_scalar_for_a_yaml_value_leaves_a_yq_typed_plain_scalar_alone() {
         for s in [
             "2001-12-14",
             "2001-12-14T01:02:03Z",
-            "1_000",
             "0b11",
-            "0X1F",
+            "0O17",
+            "1__0.5",
         ] {
             assert_eq!(go_yaml_dom_scalar(s, false, false, false), None, "{s:?}");
         }
@@ -1668,6 +1667,8 @@ mod tests {
             ("a b", "a b"),
             ("- x", "'- x'"),
             ("yes", "yes"),
+            ("1_000", "\"1_000\""),
+            ("0X1F", "\"0X1F\""),
         ] {
             assert_eq!(
                 go_yaml_dom_scalar(s, false, false, false).as_deref(),

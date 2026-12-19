@@ -5636,6 +5636,14 @@ impl OwnedValue {
             };
         }
         let Some(repr) = parse_i64_or_f64_in::<S>(literal) else {
+            // #8594: `1_000.5` is no JSON number, but it is a float of a YAML document.
+            if S::TAG == EvalTag::Yq && literal.contains('_') {
+                if let crate::yaml::ResolvedScalar::Float(f) =
+                    crate::yaml::resolve_plain_yq(literal)
+                {
+                    return Self::NumberLiteral(NumberRepr::Float(f), literal.into());
+                }
+            }
             // #2802: `0x1f`/`0o17` is no JSON number, but it is an integer of a YAML document
             // (and `0x-10`, which yq's arithmetic writes, #3027).
             // jq's number model reads only the forms a YAML document can hold as an integer.

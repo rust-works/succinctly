@@ -6785,7 +6785,12 @@ fn write_yaml_value_as_json<W: AsRef<[u64]>>(output: &mut String, value: YamlVal
                             // `canonicalize_numbers` flag from, and per this
                             // function's own doc comment has no production
                             // call site to matter for anyway (test-only).
-                            write_yaml_scalar_as_json(output, &str_val, false);
+                            write_yaml_scalar_as_json(
+                                output,
+                                s.resolve_plain_scalar(&str_val),
+                                &str_val,
+                                false,
+                            );
                         } else {
                             // Block scalars are always strings
                             write_json_string(output, &str_val);
@@ -8528,6 +8533,7 @@ fn test_may_hold_unicode_line_separator_scans_only_the_scalar_span_4939() {
         end: 5,
         base_indent: 0,
         json_sourced: false,
+        yq_numbers: false,
     };
     let single = YamlString::SingleQuoted { text, start: 9 };
     assert!(!plain.may_hold_unicode_line_separator());
@@ -8541,6 +8547,7 @@ fn test_may_hold_unicode_line_separator_scans_only_the_scalar_span_4939() {
         end: 8,
         base_indent: 0,
         json_sourced: false,
+        yq_numbers: false,
     };
     let single = YamlString::SingleQuoted { text, start: 12 };
     assert!(plain.may_hold_unicode_line_separator());

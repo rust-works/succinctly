@@ -124,6 +124,10 @@ pub struct YamlIndex<W = Vec<u64>> {
     ///
     /// Also read by [`Self::may_have_merge_keys`]: a JSON-sourced index has no merge key (#3600).
     canonicalize_numbers: bool,
+    /// Set by the `build_yq*` constructors: a plain scalar also resolves as a number in the
+    /// go-yaml spellings yq calculates with (#8594, [`crate::yaml::resolve_plain_yq`]).
+    /// [`Self::build`] leaves it off, so the library keeps the YAML 1.2 core schema.
+    yq_numbers: bool,
     /// The text is a transcode of a format whose nodes carry no style (#7031): `-p props`, whose
     /// values yq quotes only as its encoder needs. See [`Self::mark_style_less`].
     style_less: bool,
@@ -228,6 +232,7 @@ impl YamlIndex<Vec<u64>> {
     /// As [`build`](Self::build).
     pub fn build_yq(yaml: &[u8]) -> Result<Self, YamlError> {
         let mut index = Self::from_semi_index(yaml, build_semi_index_yq(yaml)?)?;
+        index.yq_numbers = true;
         index.foot_a_null_documents_comments(yaml);
         Ok(index)
     }
@@ -242,6 +247,7 @@ impl YamlIndex<Vec<u64>> {
     #[doc(hidden)]
     pub fn build_yq_lossy_escapes(yaml: &[u8]) -> Result<Self, YamlError> {
         let mut index = Self::from_semi_index(yaml, build_semi_index_yq_lossy_escapes(yaml)?)?;
+        index.yq_numbers = true;
         index.foot_a_null_documents_comments(yaml);
         Ok(index)
     }
@@ -256,6 +262,7 @@ impl YamlIndex<Vec<u64>> {
     #[doc(hidden)]
     pub fn build_yq_controls_no_head(yaml: &[u8]) -> Result<Self, YamlError> {
         let mut index = Self::from_semi_index(yaml, build_semi_index_yq_controls_no_head(yaml)?)?;
+        index.yq_numbers = true;
         index.foot_a_null_documents_comments(yaml);
         Ok(index)
     }
@@ -272,6 +279,7 @@ impl YamlIndex<Vec<u64>> {
     pub fn build_yq_allow_controls(yaml: &[u8], after_bom: bool) -> Result<Self, YamlError> {
         let mut index =
             Self::from_semi_index(yaml, build_semi_index_yq_allow_controls(yaml, after_bom)?)?;
+        index.yq_numbers = true;
         if after_bom {
             let _ = index.yq_header.set((0, false));
             let _ = index.yq_preamble.set((0, 0));
@@ -493,6 +501,7 @@ impl YamlIndex<Vec<u64>> {
     /// As [`build`](Self::build).
     pub fn build_yq_after_bom(yaml: &[u8]) -> Result<Self, YamlError> {
         let mut index = Self::from_semi_index(yaml, build_semi_index_yq_no_head(yaml)?)?;
+        index.yq_numbers = true;
         // A fresh cell, so this cannot already be set.
         let _ = index.yq_header.set((0, false));
         // No slurped lines to leave out of `line` and `column`: yq counts every line of the text (#6762).
@@ -572,6 +581,7 @@ impl YamlIndex<Vec<u64>> {
             lines: OnceCell::new(),
             presentation_blocks: OnceCell::new(),
             canonicalize_numbers: false,
+            yq_numbers: false,
             style_less: false,
             header_doc_markers: true,
             merge_rendering_aliases_only: false,
@@ -661,6 +671,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             lines: OnceCell::new(),
             presentation_blocks: OnceCell::new(),
             canonicalize_numbers: false,
+            yq_numbers: false,
             style_less: false,
             header_doc_markers: true,
             merge_rendering_aliases_only: false,
@@ -758,6 +769,12 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     #[inline]
     pub(crate) fn canonicalize_numbers(&self) -> bool {
         self.canonicalize_numbers
+    }
+
+    /// Whether one of the `build_yq*` constructors built this index (see the field).
+    #[inline]
+    pub(crate) fn yq_numbers(&self) -> bool {
+        self.yq_numbers
     }
 
     /// Drop the `---` lines from the verbatim header the first document

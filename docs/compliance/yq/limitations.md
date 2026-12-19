@@ -878,30 +878,32 @@ Still different:
 
 ### YAML 1.1 legacy numeric forms
 
-succinctly resolves plain scalars per the YAML **1.2** core schema
-([src/yaml/scalar.rs](../../../src/yaml/scalar.rs)); real yq still accepts several YAML 1.1
-numeric spellings:
+succinctly yq reads the number spellings yq can calculate with as yq does, since [#8594](https://github.com/rust-works/succinctly/issues/8594) (the owner's decision of 2026-12-19): underscored integers and floats (`1_000`, `-1_000`, `0x1_0`, `0_17`, `1_000.5`, `1e1_0`) and the `0X` prefix (`0X2A`).
+`0_17` is seventeen, as yq's `parseInt64` reads it once the `_` is gone.
+The `build_yq*` constructors resolve them (`resolve_plain_yq` in [src/yaml/scalar.rs](../../../src/yaml/scalar.rs)); the library's `YamlIndex::build` and `resolve_plain` keep the YAML 1.2 core schema, where each is a string.
+An ID such as `2024_01_02` is therefore the number `20240102` under `-o=json`, as in yq; YAML output keeps the spelling.
+
+A spelling yq tags as a number and then fails to calculate with stays a string here:
 
 ```bash
-$ for v in 1_000 0X2A 0o17 0b101 +0x1A; do printf "a: $v\n" | yq -o=json -I=0 '.a'; done
-1000
-42
-15
+$ for v in 0b101 0O17 +0x1A; do printf "a: $v\n" | yq -o=json -I=0 '.a'; done
 Error: json: error calling MarshalJSON for type *yqlib.CandidateNode: … parsing "0b101": invalid syntax
+Error: json: error calling MarshalJSON for type *yqlib.CandidateNode: … parsing "0O17": invalid syntax
 Error: json: error calling MarshalJSON for type *yqlib.CandidateNode: … parsing "+0x1A": invalid syntax
 ```
 
-succinctly answers `"1_000"`, `"0X2A"`, `15`, `"0b101"`, `"+0x1A"` — the 1.2 reading, with
-the non-1.2 spellings staying strings. So it agrees with real yq on `0o17` and diverges on
-the other four. The full table lives in
+The class is binary (`0b101`), upper-case `0O17`, a signed prefixed integer (`-0x2A`, `+0o17`), an underscored hex or binary integer past `i64`, and a float with a misplaced `_` (`1__0.5`, `1.5_`, `1_e5`).
+What differs for them:
+- `tag` is `!!str` here, `!!int` or `!!float` in yq, and `to_number` fails.
+- A computed string spelled so (`.b = "0b101"`) is written bare, as a document's plain `0b101` is echoed, where yq quotes it.
+
+Two shapes among the numbers still differ:
+- Arithmetic on `0_x10` is decimal here (`17` for `.a + 1`), where yq keeps the hex base (`0x11`).
+- yq's `sort` panics on a prefixed integer such as `0x1_0`, and this sorts it by value.
+
+The full table lives in
 [YAML 1.2 Compliance § Differences from System yq](../yaml/1.2.md#differences-from-system-yq);
 it is cross-referenced rather than duplicated here.
-
-An earlier draft filed this under rule 4(a), which was wrong twice over: 4(a) is about output
-the reference cannot re-read, and an *error* is not such output; and even read generously it
-would cover only the last two spellings, leaving `1_000` → `1000` and `0X2A` → `42` —
-perfectly consumable output that succinctly simply declines to match — with no justification
-at all. The justification is the spec target, which is why the case belongs here.
 
 A zero-padded decimal that holds an `8` or a `9` (`08`, `0018`, `-09`) is a `!!float` in yq, and here since [#6866](https://github.com/rust-works/succinctly/issues/6866).
 go-yaml tries a leading `0` as octal, which those digits break, and falls back to the float, so `a: 08` is `8.0` in JSON and keeps its spelling elsewhere.
@@ -965,7 +967,7 @@ Both are `!!float` now, as is the same value through a construction (`[.p] | .[0
 yq drops every `_` of a tag-forced number before it reads it (`parseInt64`), so `!!int 1_000` is `1000`, `!!int 0_8` is `8`, `!!int 0x1_f` is `31` and `!!int 1__0` is `10`, wherever the `_` sits.
 `!!float` takes an `_` only between two digits (Go's `ParseFloat`): `!!float 1_0.5` is `10.5` and `!!float 1_0e1_0` is `1e11`, while `1__0`, `_1`, `1_` and `0x_1f` are refused.
 This read all of them as the string.
-A plain `1_000` is still the string here, the recorded input-spec divergence above.
+A plain `1_000` is that number too since [#8594](https://github.com/rust-works/succinctly/issues/8594).
 
 ```console
 $ printf 'd: !!int 1_000\n' | yq -o=json -I0 '.d + 1'                   # 1001
@@ -976,7 +978,8 @@ Not covered here:
 - A form yq cannot encode (`!!int 0b1_0`, `!!int 1_0.5`, `!!int 9_223_372_036_854_775_808`, `!!float 0x1_f`) is an error in yq's JSON encoder and an arithmetic error; this reads it as the string, as it does `!!int abc`.
   A prefixed integer under `!!float` (`!!float 0x1_2`, `!!float 0o1_7`) is the float `18.0`/`15.0` here on the routes that compute, where yq's float parser refuses it; the streamed `-o=json` writer refuses `!!float 0x12` and `0o17` with `ParseFloat`'s syntax error as yq does (#7115).
 - An underscored `!!float` (`!!float 1_0.5`, `1_000`, `1_0e1_0`) keeps its text through `tostring`, `to_yaml`, YAML output, a copy and the JSON writers (`1000.0`), as an underscored `!!int` does (#6958, #8770).
-  Two residuals remain: `-P` over a document that holds one keeps the `!!float` tag, where yq strips it (`a: 1_0.5`), and an untagged `a: 1_0.5` is the string `1_0.5` here, where yq reads the float 10.5 (the recorded input-spec divergence for underscored numbers).
+  An untagged `a: 1_0.5` is the float 10.5 too since [#8594](https://github.com/rust-works/succinctly/issues/8594).
+  One residual remains: `-P` over a document that holds an explicit `!!float 1_0.5` keeps the tag, where yq strips it (`a: 1_0.5`).
 
 ### A scalar under an unknown `!!` tag is its text (#6299)
 
@@ -1335,7 +1338,7 @@ The one place the rule is guarded is a YAML *document*, where the DOM holds a ke
 only as text with no record of whether it was a string. A spelling yq reads as another type is most
 likely a plain scalar of that type, and quoting it would change its type on any write, so
 `yaml::go_yaml_dom_scalar` echoes it: a key (`200: ok`, `~: v`, `2001-12-14T01:02:03Z: a`, `-1: b`),
-and a value the YAML 1.2 core schema calls a string but yq types (`2001-12-14`, `1_000`, `0b11`).
+and a value the YAML 1.2 core schema calls a string but yq types (`2001-12-14`, `0b11`).
 A value the core schema types too (`true`, `1`, `null`) can only be a quoted or computed string,
 and is quoted. A JSON key or value is always a string and takes the encoder's choice. The empty key
 of a YAML document keeps its old `''`. Pinned by the `json_string_style_dom_*_3588` and
@@ -4483,7 +4486,7 @@ A `|=` target its right side gives no node keeps the text the target before it s
 Everywhere else such a target still takes `""`: a head, foot or `comments` write (`.[] head_comment |= select(. == 5)` there prints `# 5` below `c: 1` too in yq), a right side that navigates (`.[] line_comment |= .m` over `x: {m: hh}` / `y: {}` writes `# hh` on `y` in yq), and a document with an alias (`.[] line_comment |= select(. == 5)` over `a: &p 5` / `b: 1` / `c: *p` writes `# 5` on `b` in yq).
 Since #8141 `tag` reads an integer as `!!int` in a metadata write's right side, where it read `!!float`, for a value target of `line_comment`, `style`, `tag`, `anchor` or `alias` in a document without an alias, an explicit tag or a merge key, and for a `|=` only when no target is a string (`.[] line_comment |= (select(tag == "!!int") | error(.))` over `a: 1` / `b: 5` raises `1` in both).
 Elsewhere it still reads `!!float` there, since the text it would give cannot be placed as yq places it: a head or foot text this pass cannot place yet would be refused (#2796), and yq reads an alias node's `tag` as `""`, where this pass reads its anchor's value.
-The value this pass evaluates a right side over carries no explicit tag, so `tag` and `type` there read `!foo 5` as `!!int` and `!!binary aGk=` as `!!str`, a quoted `"2024-01-01"` as `!!timestamp` and a plain `1_000` as `!!str`, where yq reads `!foo`, `!!binary`, `!!str` and `!!int`: `.[] line_comment |= select(tag == "!!str")` over `a: !foo bar` / `b: 1` writes `# bar` on `a` here and nothing in yq, as before #8141.
+The value this pass evaluates a right side over carries no explicit tag, so `tag` and `type` there read `!foo 5` as `!!int` and `!!binary aGk=` as `!!str` and a quoted `"2024-01-01"` as `!!timestamp`, where yq reads `!foo`, `!!binary` and `!!str`: `.[] line_comment |= select(tag == "!!str")` over `a: !foo bar` / `b: 1` writes `# bar` on `a` here and nothing in yq, as before #8141.
 So `.[] foot_comment |= (select(tag == "!!int") | .)` over `# h` / `a: 1 # old` / `# f` / `b: 5` prints `# 1` and `# 5` below the entries in yq and the document as it is here, and `(.a, .b, .c) line_comment |= select(tag == "!!int")` over `a: &p 1` / `b: 5` / `c: *p` writes `# 1`, `# 5` and `# 5` in yq and nothing here.
 Over a list that has nodes, a raising right side is not raised under `--eval-all` either (#4380): `.a[] | .c line_comment = error("x")` exits 0, and `-i` rewrites the file without its comments, where yq raises `x` and keeps it.
 Conversely `ea` raises `EOF` for `select(false) | .b line_comment = ([] | from_yaml)`, where yq writes nothing and exits 0, because the builtin refuses a collection here.
@@ -4977,7 +4980,7 @@ Two integers compare as integers, and a decimal spelling (`007`, `+5`, `1e3`) pa
   the error for a right operand names its text as written in yq and as the value reads here, so `True` is `"True"` there and `"true"` here, and a literal `007` in the filter is `"007"` and `"7"` (a document `~` or empty value reads as written in both since ADR-0028 P2);
   a number past int64 (`100000000000000000000`) raises `strconv.ParseInt: ... value out of range` in yq and a time error here;
   and the type tag in a container error reads `!!str` here for a document date, which `tag` reports as `!!timestamp` (#5836).
-- A signed prefixed integer (`-0x10`), `1_000` and `0b101` read as strings here, so they raise the kind error instead of comparing or raising `ParseFloat`.
+- A signed prefixed integer (`-0x10`) and `0b101` read as strings here, so they raise the kind error instead of comparing or raising `ParseFloat`.
 - `sort`, `min` and `max` over an array holding a prefixed integer and a float use their own comparators here: yq's `min`/`max` raise the same `ParseFloat` error, and its `sort` panics with it, where this orders them by value.
 
 ### Datetime operators: date arithmetic, `format_datetime`, `tz` and `with_dtf` -- resolved ([#5863](https://github.com/rust-works/succinctly/issues/5863)); a quoted date and the timestamp tag remain
@@ -5911,7 +5914,6 @@ Two differences remain, none of them about the digits of an integer past `i64`:
   A `-0` expression literal is the integer zero in both tools: `tostring` and YAML output echo `-0`, and JSON output prints `0` ([#6051](https://github.com/rust-works/succinctly/issues/6051)).
   A `-0` index bound to a variable and used on a literal array (`-0 | . as $i | [10, 20] | .[$i] | path`) still echoes `-0` in the path when it is written as YAML (`- -0`, where yq prints `- 0`); JSON output prints `[0]`.
   A signed or underscored integer past `i64` (`"+9223372036854775808"`, `"1_000_000_000_000_000_000_0"`) normalizes to its double.
-  An underscored or upper-case-prefixed spelling (`1_000`, `0X10`) written to a file and read back by `succinctly yq` is a string, the recorded input-spec divergence; yq reads it as an integer.
 - **A tag is not printed on a nested value.** yq keeps an explicit tag on the node, so a `!!float`
   scalar prints it when it is nested or copied (`[.a]` is `- !!float 99999999999999999999`, `.b = .a`
   writes `b: !!float 99999999999999999999`); a bare `.a` and `tostring` do not. `succinctly yq` drops
@@ -6542,8 +6544,7 @@ ruled out), even though real yq supports every one of them:
   The digit counts from the node the block hangs from: the step under a mapping key, and two under a `- ` whatever `-I` is, where yq writes `-I`'s width and its own reader refuses or misreads the block at `-I` 3 to 9 ([#8750](https://github.com/rust-works/succinctly/issues/8750)).
   A scalar that starts with blank lines is written as yq writes it on both routes (#6446), and a `>+` of nothing but blank lines gains no trailing empty line.
   The divergences that
-  remain for `tagged`: `1_000` is a string here where yq types it `!!int`;
-  `2024-01-01` is `!!str` where yq has `!!timestamp` (no timestamp type); an explicit source
+  remain for `tagged`: `2024-01-01` is `!!str` where yq has `!!timestamp` (no timestamp type); an explicit source
   tag is not kept (`a: !!float 1` prints `!!int 1`, [#1416](https://github.com/rust-works/succinctly/issues/1416));
   a style is applied to the node's *final* value (the known
   no-read-after-write gap), so `.a style = "tagged" | .a = 3.5` prints `!!float 3.5` where yq
@@ -6800,7 +6801,6 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   `1e20`, `1.5e300` and a computed float in a bracket name the key of their own text in both.
   An earlier parse error in the same filter is reported first here (`1 -1 | 1e999` is a bad expression), where yq lexes the whole filter first and refuses the literal ([#9083](https://github.com/rust-works/succinctly/issues/9083)).
   An exponent after any mantissa but one non-zero digit (`12e5`, `0e5`, `0.5e5`, `012e5`) is refused at its `e` as yq's lexer refuses it (`lexer: invalid input text "e5"`, [#9084](https://github.com/rust-works/succinctly/issues/9084)); `--jq-extensions` reads it as jq does.
-  An underscored integer (`1_000`) is a string here, the recorded input-spec divergence.
   A `~` bracket key names the key spelled `~` since #8107, as in yq, where it used to read as `null` and reach a `null:` or `"null":` key: `.m[~] = 5` over `"null": c` adds `~: 5`, and `del(.m[~])`, `key`, `path` and a key rename through it reach the `~:` or `"~":` key alone.
   On a mapping that lacks the key, `.m[~] | key` is the string `"~"` here (`!!str`, `"~"` under `-o json`), where yq answers the bracket's own null node (`!!null`, `null` under `-o json`); YAML output prints `~` in both.
   Only a bracket whose whole key is `~` keeps the spelling: `.m[~, "x"]`, `.m[~, ~]`, `.m[~ | .]`, `.m[(~ | .)] = 5`, `~ as $k | .m[$k]` and `has(~)` still read the key `null` here, where yq reads `~`.
@@ -6967,7 +6967,7 @@ position and then by length, as `sort_by(.a, .b)` is in yq. jq mode is untouched
 - **An unexploded `*alias` as a direct `sort`/`sort_by` key** ([#8485](https://github.com/rust-works/succinctly/issues/8485)): yq's `sortableNodeArray.compare` does not dereference an `AliasNode` (`Tag == ""`, `Value == "<anchor>"`), so `*one` compares as the string `"one"` and sorts after containers (`""`) and `"3"` (`-o=json -I=0` of `.a[1:] | sort_by(.)` over `SEQ` is `[[3,4],"3",{"p":1},"two"]` in yq v4.53.3).
   In `succinctly yq`, `sort` and `sort_by` compare resolved `OwnedValue`s, so `*one` sorts as its anchored mapping `{p: 1}` (`[{"p":1},[3,4],"3","two"]`); keys extracted *through* an alias (`sort_by(.k)`) dereference the target in both tools and agree.
 - **Spellings `OwnedValue` cannot keep** ([#2802](https://github.com/rust-works/succinctly/issues/2802)):
-  an underscored integer (`1_000`) is a string here and sorts after the numbers, where yq reads it as `1000` (the recorded input-spec divergence).
+  an underscored integer (`1_000`) sorts by its value since #8594, as in yq.
   A leading-zero, hex or octal integer of a document sorts by its value as in yq, and the node it returns keeps its spelling.
 - **A mapping** (#2064, #4386). yq's `sort` and `sort_by(f)` reorder a mapping's entries by their
   values and answer a mapping, as `sort_by` does an array; so does this build, with the same
@@ -8750,7 +8750,7 @@ These differ:
   An unset variable is `not provided` for `env()`, as in yq, and `""` for `strenv()`, which yq never checks ([#6771](https://github.com/rust-works/succinctly/issues/6771)).
 - **`env(NAME)` decodes the value as YAML through `from_yaml`'s decoder, so it shares that decoder's gaps ([#6771](https://github.com/rust-works/succinctly/issues/6771)).**
   `12` is a number, `true` a boolean, `{b: fish}` a mapping and `~` a null, an empty value is `not provided`, and the first document of several is the answer, as in yq.
-  A timestamp (`2024-01-02`) keeps the tag `!!str` and not `!!timestamp`, and the YAML 1.1 spellings `0b11` and `1_000` stay strings (`from_yaml` shares both, and [#2802](https://github.com/rust-works/succinctly/issues/2802) tracks the spellings).
+  A timestamp (`2024-01-02`) keeps the tag `!!str` and not `!!timestamp`, and `0b11` stays a string (`from_yaml` shares both, and [#2802](https://github.com/rust-works/succinctly/issues/2802) tracks the spellings).
   A mapping with a repeated key reads as one entry for `length`, where yq counts both.
   A value with a leading byte-order mark keeps it in its first key (`\ufeffa`), where yq drops it.
   A value nested more than 128 levels deep is refused (`nesting depth exceeds limit of 128`), where yq reads up to 10000.
@@ -8887,7 +8887,7 @@ The encoder runs over the value model, which keeps no node style or key tag, so 
 - A key that is not a string (`1: a`, `true: b`) is written `["1"] = "a"`, where yq writes `[1] = "a"` (its tag survives).
 - A line comment is dropped from a value the filter rebuilds where the YAML printer drops its comments too (`with_entries(.)`, `. * {..}`, #5521) and under `--eval-all` (#4380), where yq keeps the comments of the nodes it copies.
 - A timestamp (`2001-01-01`) and `!!binary` are written as strings, where yq stops with `lua encoder NYI -- !!timestamp`.
-- The integer spellings `-0o17` and `0O17` and the YAML 1.1 ones `1_000`, `0b11` and `0XfF` are strings here (see the YAML 1.1 section above), so they are quoted, where yq writes them bare.
+- The integer spellings `-0o17`, `0O17` and `0b11` are strings here (see the YAML 1.1 section above), so they are quoted, where yq writes them bare.
 
 The matching `-p lua` input format remains refused under ADR-0018 rules 4(c) and 4(d) (see *Deliberate divergences* above, [#7246](https://github.com/rust-works/succinctly/issues/7246)).
 
@@ -8902,7 +8902,6 @@ The encoder runs over the value model, which keeps no node style or source spell
 
 - A head, line or foot comment is dropped from a value the filter rebuilds where the YAML printer drops its comments too (`with_entries(.)`, `. * {..}`, #5521) and under `--eval-all` (#4380), where yq keeps the comments of the nodes it copies.
 - A boolean written `True`, `FALSE` or `yes` is `true` or `false`, where yq writes the source text.
-- The YAML 1.1 integers `1_000` and `0b11` are strings here (see the YAML 1.1 section above), so they are quoted, where yq writes them bare.
 - A timestamp (`2001-01-01`) and a `!!binary` scalar are quoted strings, where yq writes their text bare.
 - yq's inline-table hint is set only by its TOML decoder, and `-p toml` writes the nodes as YAML text that is read back, so a TOML file written back as TOML (`*.toml` under `-o auto`, `-i`) writes an inline table as a table (see `-p toml` below).
   The comments of a TOML file are kept (#7170): yq's TOML decoder gives each one to a value node, and a run that writes TOML writes the YAML text with each head comment above the key it belongs to, an array's line comment after its key, and the root mapping's head comment ahead of an explicit `---`, so the encoder finds every comment where yq does.
@@ -8921,7 +8920,6 @@ So on a YAML input these still differ:
 - A mapping built around a document that has comments before its first node (`{"x": .}`) holds them as the first entry's head comment, where yq drops them with the leading block.
 - A `%YAML` directive before the `---` is written by a read and not after a write.
 - A comment block that a blank line splits is one comment here, as in `-o=xml`.
-- The YAML 1.1 integer `1_000` is a string here (see the YAML 1.1 section above), so it is quoted, where yq writes it bare.
 - `-C` colours the output in yq (`-o=kyaml` and `-o=toml` have colour printers of their own) and does nothing here.
 - With `-0`, the separator between documents is `\n---` here and `---` in yq, the existing difference of the `-0` multi-document section above.
 
@@ -8996,7 +8994,7 @@ These rows differ:
 - A comment before or after a scalar cell (`# c` / `5`, `5` / `# c`) is dropped here, where yq keeps it as a comment of the node, and a cell with a leading line break keeps no trailing blank.
 - A header that needs the `? ` explicit-key form (it holds a line break or is over 128 bytes) loses a comment-only or blank cell's comment: `? |-` / `  : # c` prints `:` here.
 - `--front-matter` with an explicit `-p csv` or `-p tsv` is refused (`--front-matter and --input-format csv are incompatible`), as `-p json` is, where yq decodes the front matter as a table.
-- A number that go-yaml types as an integer or float but this YAML reader does not (`1_000`, `0b1`, an integer past 2^63) prints as yq prints it under `-o yaml` and differs under `-o json`, the same difference as for a YAML input.
+- A number that go-yaml types as an integer or float but this YAML reader does not (`0b1`, an integer past 2^63) prints as yq prints it under `-o yaml` and differs under `-o json`, the same difference as for a YAML input.
 - A cell that is a flow collection used as a key (`[1]: v`, `{a: 1} : v`) is refused here, where yq reads a mapping with an empty key; and random cells built from brackets, indicators, tags and markers (5,050 of them) still differ from yq in 319 (594 before #7136), mostly cells where this reader accepts an odd first node that go-yaml refuses (`? ,` / `---`, `{a: 1}*a]*a{`) or where go-yaml's scanner reads a third token (`[1]}!t %`).
 - yq's warning that `-o auto` defaults to YAML when `-p csv` is explicit is not written.
 
@@ -9132,7 +9130,6 @@ These rows differ:
   The value, `-o json` and `-o yaml` agree.
 - **An infinity or NaN in JSON.** `a = inf`, `-inf`, `+inf` and `nan` print as `!!float inf` (and so on) under `-o yaml`, as yq prints them, but `-o json` writes the string here, where yq stops with `json: error calling MarshalJSON ...: json: unsupported value: +Inf`.
   The same difference is there for `a: !!float inf` in a YAML input: the JSON writers here refuse a plain `.inf` as yq does and not a tag-forced one ([#7115](https://github.com/rust-works/succinctly/issues/7115)).
-- **An underscored number.** `1_000`, `1__0`, `0xDEAD_beef` and `1_0.5` are plain scalars in yq's output but strings to the YAML reader here (the recorded input-spec divergence for underscored numbers), so they are written with their tag (`!!int 1_000`, `!!float 1_0.5`) and read back as numbers; `-o json` and arithmetic agree (`.a + .b` is `1000 + 3735928559`), and `-o yaml` shows the tag.
 - **Where a comment is attributed.** The nodes are written as text and read back, so `head_comment`, `line_comment` and `foot_comment` show the YAML reader's attribution, not yq's: yq prints the head comment of a scalar value after its line (`b: x` then `# before b`), and the reader here attributes that line to the next key; the printed text agrees.
   A table's or an array element's head comment, and a scalar's line comment, agree.
 - **A comment on an empty table.** yq writes the head comment of an empty table inside braces (`t: {` / `  # c` / `}`), which no YAML reader keeps; here it is written above its key.
@@ -9186,7 +9183,7 @@ Matching either needs a string that can hold bytes that are not UTF-8, or the su
 - **`--debug-node-info` describes a value the filter computes without a position, style, anchor, tag of its own or comment.**
   yq's results are nodes that keep what they were copied from, so `[.a]`, `{"x": .a}`, `.a + 1` and `keys` have a `line` and `column` there, and `.a | tostring` keeps the style of the number it converted.
   Only a node of the document has them here ([#7243](https://github.com/rust-works/succinctly/issues/7243)).
-  The comments, the tag and the position of a node are the ones `head_comment`, `tag`, `line` and `column` report, so where those differ from yq the description does too (a comment block split by a blank line, a comment after a sequence item's `-`, the column of an empty item, `1_000` tagged `!!str`, the key of a mapping key that is a collection).
+  The comments, the tag and the position of a node are the ones `head_comment`, `tag`, `line` and `column` report, so where those differ from yq the description does too (a comment block split by a blank line, a comment after a sequence item's `-`, the column of an empty item, the key of a mapping key that is a collection).
   An empty document has no position, where yq gives one to an empty document that follows another.
 - **`--debug-node-info` refuses a write (`=`, `|=`, `del`, `explode`, `sort_keys`, `eval`, ...), `-i`, `--split-exp`, `--slurp`, `-R` and input that is not YAML or JSON.**
   yq describes the written nodes, which are not nodes here.

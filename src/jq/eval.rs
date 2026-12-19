@@ -41794,8 +41794,12 @@ fn yq_sort_mapping<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     let key_value = if is_fallback {
                         OwnedValue::String(key.clone().into())
                     } else {
-                        crate::yaml::resolve_plain_sourced(&key, false)
-                            .to_owned_value(Cow::Borrowed(key.as_str()))
+                        if S::TAG == EvalTag::Yq {
+                            crate::yaml::resolve_plain_yq(&key)
+                        } else {
+                            crate::yaml::resolve_plain_sourced(&key, false)
+                        }
+                        .to_owned_value(Cow::Borrowed(key.as_str()))
                     };
                     bind_entry_key(f, &owned_to_expr(&key_value))
                 } else {

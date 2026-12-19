@@ -50201,16 +50201,16 @@ z: !!str '''q'''
 }
 
 /// `style = "tagged"` keeps the spelling of a non-decimal integer, `~` and `True` (#3028,
-/// which closed the gap this test used to pin as #2802's). What stays divergent is
-/// `1_000`: yq types it `!!int`, here it is a string, so it prints `!!str`.
+/// which closed the gap this test used to pin as #2802's), and of `1_000`, an `!!int` as in
+/// yq since #8594.
 #[test]
-fn test_yq_style_tagged_keeps_spellings_but_not_underscore_integers_2802() -> Result<()> {
+fn test_yq_style_tagged_keeps_spellings_2802() -> Result<()> {
     for (doc, want) in [
         ("a: 0x1F\n", "a: !!int 0x1F\n"),
         ("a: 0o17\n", "a: !!int 0o17\n"),
         ("a: ~\n", "a: !!null ~\n"),
         ("a: True\n", "a: !!bool True\n"),
-        ("a: 1_000\n", "a: !!str 1_000\n"),
+        ("a: 1_000\n", "a: !!int 1_000\n"),
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(".a style = \"tagged\"", doc, &[])?;
         assert_eq!(out, want, "{doc:?}: {err}");
