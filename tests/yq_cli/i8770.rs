@@ -239,3 +239,327 @@ fn non_exact_reorders_and_pipes_never_misattribute_mistagged_text() {
         "{\"c\":false,\"d\":[true,null]}\n",
     );
 }
+
+const DOC_WRITES: &str =
+    "n: 1\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool maybe}\nz: null\n";
+
+/// What a `del` removes, for filters that write it again.
+const DOC_DEL: &str = "n: 1\nm: {d: [!!null z1, 2], t: !!null z2, e: {t: !!null z3}}\n";
+
+/// `op=`, a comma of targets and `with(P; write)` replace only what they write.
+#[test]
+fn a_compound_or_with_write_keeps_the_text_it_does_not_write() {
+    let rows: &[(&str, &str)] = &[
+        (".n += 2", "n: 3\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool maybe}\nz: null\n"),
+        (".n -= 2", "n: -1\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool maybe}\nz: null\n"),
+        (".n *= 2", "n: 2\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool maybe}\nz: null\n"),
+        (".m.x += 1", "n: 1\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 2, t: !!bool maybe}\nz: null\n"),
+        (".d += [1]", "n: 1\nc: !!bool maybe\nd: [!!null zzz, !!bool yes, 1]\nm: {x: 1, t: !!bool maybe}\nz: null\n"),
+        (".d += [false]", "n: 1\nc: !!bool maybe\nd: [!!null zzz, !!bool yes, false]\nm: {x: 1, t: !!bool maybe}\nz: null\n"),
+        (".d[0] += null", "n: 1\nc: !!bool maybe\nd: [!!null null, !!bool yes]\nm: {x: 1, t: !!bool maybe}\nz: null\n"),
+        (".m += {\"y\": 2}", "n: 1\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool maybe, y: 2}\nz: null\n"),
+        (".m *= {\"x\": 2}", "n: 1\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 2, t: !!bool maybe}\nz: null\n"),
+        (".m *= {\"t\": false}", "n: 1\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool false}\nz: null\n"),
+        (".m *= {}", "n: 1\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool maybe}\nz: null\n"),
+        (".m += {}", "n: 1\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool maybe}\nz: null\n"),
+        (".[\"n\"] += 2", "n: 3\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool maybe}\nz: null\n"),
+        ("(.n, .m.x) += 1", "n: 2\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 2, t: !!bool maybe}\nz: null\n"),
+        (".n += 1 | .n += 1", "n: 3\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool maybe}\nz: null\n"),
+        (".n += 1 | .c = false", "n: 2\nc: !!bool false\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool maybe}\nz: null\n"),
+        ("with(.n; . += 1)", "n: 2\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool maybe}\nz: null\n"),
+        ("with(.n; . = 3)", "n: 3\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool maybe}\nz: null\n"),
+        ("with(.c; . |= .)", "n: 1\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool maybe}\nz: null\n"),
+        ("with(.c; . = false)", "n: 1\nc: !!bool false\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool maybe}\nz: null\n"),
+        ("with(.m; .x = 2)", "n: 1\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 2, t: !!bool maybe}\nz: null\n"),
+        ("with(.m; .t = false)", "n: 1\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool false}\nz: null\n"),
+        (". += {\"q\": 1}", "n: 1\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool maybe}\nz: null\nq: 1\n"),
+        (". *= {\"q\": 1}", "n: 1\nc: !!bool maybe\nd: [!!null zzz, !!bool yes]\nm: {x: 1, t: !!bool maybe}\nz: null\nq: 1\n"),
+    ];
+    for &(filter, expected) in rows {
+        assert_yq(DOC_WRITES, &[], filter, expected);
+    }
+}
+
+/// Where a later stage may have moved the elements, the text is given up rather than misplaced,
+/// where yq keeps it.
+#[test]
+fn a_removing_write_still_gives_the_text_up() {
+    let (out, code) = run_yq_stdin(".d -= [1]", DOC_WRITES, &[]).unwrap();
+    assert_eq!(code, 0);
+    assert!(out.contains("c: !!bool maybe\n"), "{out:?}");
+    assert!(!out.contains("zzz") && !out.contains("yes"), "{out:?}");
+}
+
+/// A write next to a `del` that moves elements, through an alias, or through a key that names an
+/// integer: the text goes from the node that was written and from no other.
+#[test]
+fn the_written_node_is_found_past_moves_aliases_and_integer_keys() {
+    let rows: &[(&str, &str, &str)] = &[
+        (
+            "d: [0, !!bool maybe]\n",
+            "with(.d; .[1] = false | del(.[0]))",
+            "d: [!!bool false]\n",
+        ),
+        (
+            "d: [!!null z1, !!null z2]\n",
+            "with(.d; .[1] = null | del(.[0]))",
+            "d: [!!null null]\n",
+        ),
+        (
+            "d: [!!null z1, 2, !!null z2]\n",
+            "with(.d; .[2] = null | del(.[0]))",
+            "d: [2, !!null null]\n",
+        ),
+        (
+            "d: [!!null z1, !!null z2]\nc: 1\n",
+            ".d[1] += null | del(.d[0])",
+            "d: [!!null null]\nc: 1\n",
+        ),
+        (
+            "d: [!!null z1, 2, !!null z2]\n",
+            ".d[2] += null | del(.d[0])",
+            "d: [2, !!null null]\n",
+        ),
+        (
+            "d: [!!null z1, 2, !!null z2]\n",
+            ".d[2] += null | del(.d[0], .d[1])",
+            "d: [!!null null]\n",
+        ),
+        (
+            "a: &x {t: !!null maybe, n: 1}\nb: *x\n",
+            ".b.t += null",
+            "a: &x {t: !!null null, n: 1}\nb: *x\n",
+        ),
+        (
+            "a: &x {t: !!null maybe, n: 1}\nb: *x\n",
+            ".b.n += 1 | .b.t += null",
+            "a: &x {t: !!null null, n: 2}\nb: *x\n",
+        ),
+        (
+            "m: {1: !!null maybe, a: 2}\n",
+            ".m[1] += null",
+            "m: {1: !!null null, a: 2}\n",
+        ),
+        (
+            "m: {1: !!null maybe, a: 2}\n",
+            ".m[1] = null",
+            "m: {1: !!null null, a: 2}\n",
+        ),
+        (
+            "m: {0x2: !!null zzz}\n",
+            ".m[0x2] += null",
+            "m: {0x2: !!null null}\n",
+        ),
+        (
+            "d: [!!null zzz, 1]\n",
+            ".d[\"0\"] += null",
+            "d: [!!null null, 1]\n",
+        ),
+        (
+            "d: [!!null zzz, 1]\n",
+            ".d.0 += null",
+            "d: [!!null null, 1]\n",
+        ),
+        (
+            "c: !!bool maybe\nn: 1\nk: 2\n",
+            ".n += 1 | del(.k)",
+            "c: !!bool maybe\nn: 2\n",
+        ),
+        (
+            "c: !!bool maybe\nn: 1\n",
+            ".z += 1",
+            "c: !!bool maybe\nn: 1\nz: 1\n",
+        ),
+        (
+            "c: !!bool maybe\nd: [1]\n",
+            ".d[1] += 1",
+            "c: !!bool maybe\nd: [1, 1]\n",
+        ),
+        (
+            "c: !!bool maybe\nm: {k: 2, n: 1}\n",
+            "with(.m; .n += 1 | del(.k))",
+            "c: !!bool maybe\nm: {n: 2}\n",
+        ),
+        (
+            "c: !!null zzz\nn: 1\n",
+            ".c.x += 1 | .n = 2",
+            "c:\n  x: 1\nn: 2\n",
+        ),
+    ];
+    for &(doc, filter, expected) in rows {
+        assert_yq(doc, &[], filter, expected);
+    }
+    // The text of a deleted or overwritten element is not printed on another one. Where yq keeps
+    // another element's text in these, it is given up: (document, filter, texts that must not show).
+    let rows: &[(&str, &str, &[&str])] = &[
+        (
+            "d: [!!bool maybe, false]\n",
+            "with(.d; del(.[0]))",
+            &["maybe"],
+        ),
+        ("d: [!!bool maybe, false]\n", ".d |= del(.[0])", &["maybe"]),
+        (
+            "m: {a: [!!bool maybe, false]}\n",
+            "with(.m; del(.a[0]))",
+            &["maybe"],
+        ),
+        (
+            "n: 1\nd: [!!null z1, a, !!null z2]\n",
+            ".d |= del(.[0], .[1])",
+            &["z1"],
+        ),
+        (
+            "n: 1\nd: [!!null z1, a, !!null z2]\n",
+            ".d |= (del(.[0]) | .[0] = \"b\")",
+            &["z1"],
+        ),
+        (
+            "n: 1\nd: [!!bool maybe, false]\n",
+            ".n += 1 | del(.d[0]) | .d[1] = 5",
+            &["maybe"],
+        ),
+        (
+            "n: 1\nd: [!!bool maybe, false]\n",
+            "del(.d[0]) | .d[1] = 5 | .n *= 2",
+            &["maybe"],
+        ),
+        (
+            "n: 1\nd: [!!bool maybe, false]\n",
+            ".n -= 1 | del(.d[0]) | .d[1] = false",
+            &["maybe"],
+        ),
+        (
+            "a: &x [!!null z1, !!null z2]\nb: *x\n",
+            ".b[0] += null",
+            &["z1"],
+        ),
+        (
+            "d: [!!null z1, !!null z2, 3]\n",
+            ".d[\"-1\"] = null | .d += [5]",
+            &["z1", "z2"],
+        ),
+        (
+            "d: [!!bool m1, !!bool m2, !!bool m3]\n",
+            "with(.d; .[3] = 2 | .[0] = null)",
+            &["m1", "m2", "m3"],
+        ),
+        (
+            "d: [!!bool m1, !!bool m2, !!bool m3]\n",
+            "with(.d; .[\"0_0\"] = null) | with(.d; .[3] = [false])",
+            &["m1", "m2", "m3"],
+        ),
+        (DOC_DEL, "with(.m; del(.d) | .d[1] = 2)", &["z1"]),
+        (DOC_DEL, "del(.m.d) | (.m.d[1], .n) = 2", &["z1"]),
+        (DOC_DEL, "with(.m; del(.d)) | .m.d[1] = 2", &["z1"]),
+        (DOC_DEL, "with(.m; del(.t) | .t |= .)", &["z2"]),
+        (DOC_DEL, "with(.m; del(.t) | .t = .t)", &["z2"]),
+        (DOC_DEL, ".m |= del(.t) | .m.t |= .", &["z2"]),
+        (DOC_DEL, "with(.m; del(.e) | .e.t |= .)", &["z3"]),
+        (
+            DOC_DEL,
+            "with(.; del(.m) | .m.d[1] += 1)",
+            &["z1", "z2", "z3"],
+        ),
+        (
+            DOC_DEL,
+            "del(.m.d) | .m.d[1] += 1 | .n line_comment = \"x\"",
+            &["z1"],
+        ),
+        (DOC_DEL, ".n += (.m.t = null | 1)", &["z2"]),
+        (DOC_DEL, ".m.d += [(.m.t = null | 1)]", &["z2"]),
+    ];
+    for &(doc, filter, gone) in rows {
+        let (out, code) = run_yq_stdin(filter, doc, &[]).unwrap();
+        assert_eq!(code, 0, "{filter}");
+        for text in gone {
+            assert!(!out.contains(text), "{filter} on {doc:?}: {out:?}");
+        }
+    }
+}
+
+/// A string that yq reads as an index (`"0x0"`, `"1_"`) names that item, a mapping's key is named by
+/// its text, and a write into a scalar other than a null changes nothing.
+#[test]
+fn a_write_names_the_node_by_yqs_own_rules() {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &str)] = &[
+        ("n: 1\nd: [!!null z1, !!null z2, 3]\n", ".d[1] += null | del(.d[\"0x0\"])", "n: 1\nd: [!!null null, 3]\n"),
+        ("n: 1\nd: [!!null z1, !!null z2, 3]\n", "with(.d; .[1] = null | del(.[\"0x0\"]))", "n: 1\nd: [!!null null, 3]\n"),
+        ("n: 1\nd: [!!null z1, !!null z2, 3]\n", ".d |= (.[1] = null | del(.[\"0_0\"]))", "n: 1\nd: [!!null null, 3]\n"),
+        ("d: [{t: !!null z1}, {t: !!null z2}, 3]\n", ".d[1].t += null | del(.d[\"0x0\"])", "d: [{t: !!null null}, 3]\n"),
+        ("n: 1\nd: [!!null z1, !!null z2, 3]\n", ".d[\"1_\"] += null", "n: 1\nd: [!!null z1, !!null null, 3]\n"),
+        ("n: 1\nd: [!!null z1, !!null z2, 3]\n", ".d[\"0x1\"] += null", "n: 1\nd: [!!null z1, !!null null, 3]\n"),
+        ("n: 1\nd: [!!null z1, !!null z2, 3]\n", ".d[\"-2\"] += null", "n: 1\nd: [!!null z1, !!null null, 3]\n"),
+        ("n: 1\nd: [!!null z1, !!null z2, 3]\n", "with(.d; .[\"-2\"] = null)", "n: 1\nd: [!!null z1, !!null null, 3]\n"),
+        ("d: [{t: !!null z1}, {t: !!null z2}, 3]\n", ".d[\"-2\"].t += null", "d: [{t: !!null z1}, {t: !!null null}, 3]\n"),
+        ("d: [!!bool m1, !!bool m2]\n", ".d[\"-2\"] = 2 | .n = 3", "d: [2, !!bool m2]\nn: 3\n"),
+        ("c: !!bool m1\nn: 1\n", ".c.x = 1", "c: !!bool m1\nn: 1\n"),
+        ("c: !!bool \"maybe\"\nn: 1\n", ".c.x |= 1", "c: !!bool \"maybe\"\nn: 1\n"),
+        ("c: !!bool yes\n", ".c[0] = 1", "c: !!bool yes\n"),
+        ("e: !!int -0\n", ".e.x = 1", "e: !!int -0\n"),
+        ("c: !!bool m1\nn: 1\n", "with(.c.x; . = 1)", "c: !!bool m1\nn: 1\n"),
+        ("c: !!bool m1\nn: 1\n", ".c.x += 1", "c: !!bool m1\nn: 1\n"),
+        ("c: !!bool m1\nn: 1\n", ".c.x = 1 | .n = 2", "c: !!bool m1\nn: 2\n"),
+        ("c: !!null m1\nn: 1\n", ".c.x = 1", "c:\n  x: 1\nn: 1\n"),
+        ("!!bool m1\n", ".x = 1", "m1\n"),
+        ("m: {01: !!null z1, a: 2}\n", ".m[1] = null", "m: {01: !!null z1, a: 2, 1: null}\n"),
+        ("m: {0o1: !!null z1, a: 2}\n", ".m[1] += null", "m: {0o1: !!null z1, a: 2, 1: null}\n"),
+        ("m: {1: !!null z1, a: 2}\n", ".m[1] = null", "m: {1: !!null null, a: 2}\n"),
+        ("m: {0: !!null zzz, 0x0: !!null yyy}\n", ".m[0] += null", "m: {0: !!null null, 0x0: !!null yyy}\n"),
+        ("m: {0x2: !!null z1, a: 2}\n", ".m[0x2] += null", "m: {0x2: !!null null, a: 2}\n"),
+        ("d: [!!bool m1]\n", ".d[\"0\"] |= sort_keys(.)", "d: [!!bool m1]\n"),
+        ("d: [!!bool m1]\n", ".d[0] |= sort_keys(.)", "d: [!!bool m1]\n"),
+        ("d: [!!bool m1]\n", ".d[0] |= (. | .)", "d: [!!bool m1]\n"),
+        (DOC_DEL, "with(.m; del(.e.t) | .e.u = 1)", "n: 1\nm: {d: [!!null z1, 2], t: !!null z2, e: {u: 1}}\n"),
+        (DOC_DEL, "del(.m.t) | .n += 1", "n: 2\nm: {d: [!!null z1, 2], e: {t: !!null z3}}\n"),
+        (DOC_DEL, "del(.m.t.x) | .n += 1", "n: 2\nm: {d: [!!null z1, 2], t: !!null z2, e: {t: !!null z3}}\n"),
+        ("d: {b: !!bool m1, a: 2}\n", ".d |= sort_keys(.)", "d: {a: 2, b: !!bool m1}\n"),
+    ];
+    for &(doc, filter, expected) in rows {
+        assert_yq(doc, &[], filter, expected);
+    }
+}
+
+const DOC_BOUND: &str = "n: 1\nc: !!bool c1\nm: {t: !!bool t1}\nz: !!null z1\n";
+
+/// A write in a bound value, a metadata write, a `sort_keys` or a right-hand side reaches the document
+/// too, so the node it wrote does not print its old text. (yq keeps the text of the other nodes, which
+/// is given up here.)
+#[test]
+fn a_write_inside_another_stage_does_not_keep_the_old_text() {
+    for (filter, gone) in [
+        ("(.c = false) as $x | .n += 1", "c1"),
+        ("(.c = false | 1) as $x | .n += $x", "c1"),
+        ("(.c |= false) as $x | .n += 1", "c1"),
+        ("(.m.t |= null) as $x | .n += 1", "t1"),
+        (".z = 1 | (.c = false) as $x | .n += 1", "c1"),
+        ("1 as $y | (.c = false) as $x | .n += $y", "c1"),
+        (".n line_comment = (.c = false | \"x\") | .n += 1", "c1"),
+        ("sort_keys(.c = false) | .n += 1", "c1"),
+        ("sort_keys(.m.t = null) | .n += 1", "t1"),
+        ("sort_keys(.m | .t = null) | .n += 1", "t1"),
+        (".n += 1 | with(.m; (.t = false) as $x | .u = 1)", "t1"),
+        (".n += (.c = false | 1)", "c1"),
+    ] {
+        let (out, code) = run_yq_stdin(filter, DOC_BOUND, &[]).unwrap();
+        assert_eq!(code, 0, "{filter}");
+        assert!(!out.contains(gone), "{filter}: {out:?}");
+    }
+}
+
+/// The text a copy brings goes with the next write to the node, and stays through any other.
+#[test]
+fn a_write_after_a_copy_does_not_keep_the_copied_text() {
+    let written = "n: !!null null\nc: !!bool c1\nm: {t: !!bool t1}\nz: !!null z1\n";
+    let copied = "n: !!null z1\nc: !!bool c1\nm: {t: !!bool t1}\nz: !!null z1\n";
+    for (filter, expected) in [
+        (".n = .z | .n += null", written.to_string()),
+        (".n = .z | .n -= null", written.to_string()),
+        (".n = .z | .n = null", written.to_string()),
+        (".n = .z | .n += .z", copied.to_string()),
+        (".n = .z | .k += null", format!("{copied}k: null\n")),
+        (".n = .z | (.n, .k) += null", format!("{written}k: null\n")),
+    ] {
+        assert_yq(DOC_BOUND, &[], filter, &expected);
+    }
+}
