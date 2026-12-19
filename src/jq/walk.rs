@@ -28,7 +28,7 @@ use std::rc::Rc;
 
 use super::expr::ArithSettleMemo;
 use super::{
-    BoundBody, Builtin, Expr, FuncDefBound, Literal, MetaSlot, ObjectEntry, ObjectKey, Pattern,
+    BoundBody, Builtin, Expr, FuncDefBound, MetaSlot, ObjectEntry, ObjectKey, Pattern,
     PatternEntry, StringPart, YqAsWithOuter,
 };
 #[cfg(test)]
@@ -821,16 +821,19 @@ pub fn any_pattern_key(pattern: &Pattern, pred: &mut dyn FnMut(&Expr) -> bool) -
     }
 }
 
-/// `expr` with each yq wildcard key ([`Expr::is_yq_wildcard_key`]) replaced by a `null` literal,
-/// for a check of the filter's own conditions: the key's `select`s test the names of the keys, not
-/// the nodes (#9270).
+/// `expr` with each yq wildcard step spelled as `E | .[]`, for a condition check.
+///
+/// The step `E[wildcard]` ([`Expr::is_yq_wildcard_key`]) reads node values, while its key's own
+/// `select`s test the names of the keys, not the nodes (#9270, #9284).
 #[must_use]
 pub fn without_yq_wildcard_keys(expr: &Expr) -> Cow<'_, Expr> {
     fn replaced(expr: &Expr) -> Expr {
-        if expr.is_yq_wildcard_key() {
-            return Expr::Literal(Literal::Null);
+        match expr {
+            Expr::IndexExpr { target, key } if key.is_yq_wildcard_key() => {
+                Expr::pipe(vec![replaced(target), Expr::Iterate])
+            }
+            _ => map_subexprs(expr, &mut replaced),
         }
-        map_subexprs(expr, &mut replaced)
     }
     if any_subexpr(expr, &mut |e| e.is_yq_wildcard_key()) {
         Cow::Owned(replaced(expr))
