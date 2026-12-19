@@ -46873,10 +46873,8 @@ fn header_mark_at(text: &str) -> Option<usize> {
             }
             None => false,
         };
-        let is_header = blank.is_empty()
-            || blank.starts_with('#')
-            || blank.starts_with("%YAML ")
-            || is_marker;
+        let is_header =
+            blank.is_empty() || blank.starts_with('#') || blank.starts_with("%YAML ") || is_marker;
         if !is_header {
             // `--- ` then the mark: the text of that line starts at the mark.
             if let Some(rest) = line.strip_prefix("---") {
