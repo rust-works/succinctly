@@ -22036,14 +22036,6 @@ fn pipe_of(parts: &[&Expr]) -> Expr {
     }
 }
 
-/// The paths written by an `expr` that is a pipe of writes to the document followed by stages that
-/// only read it (`.a.p = 2 | [.b]`, `.[0].p = 2 | .[1:]`), a shape [`is_alias_sensitive_assign`]
-/// refuses because its result is not the document (#8774). The writes still have to see which
-/// positions share a node, or an alias is read back with the value from before them.
-///
-/// `None` for any other shape, and unless every write is an assignment, or the deletion of a key,
-/// at a path of fixed keys and indexes: the passes that run after a write on the whole document do
-/// not run here, so only what the evaluator's redirect gets right on its own is taken.
 /// Whether `filter` in `.r |= filter` is a pure chain of `omit(...)` (and `.`) stages, which
 /// leaves an alias target node unchanged in yq (#8266).
 fn is_alias_noop_omit_filter(filter: &Expr) -> bool {
@@ -22060,6 +22052,59 @@ fn is_alias_noop_omit_filter(filter: &Expr) -> bool {
     saw_omit
 }
 
+/// The static paths a `del` argument names: one, or one for each branch of a comma
+/// (`del(.a, .b)`, `del(.n | (.a, .b))`) or of a list of literal keys (`del(.n["a", "b"])`).
+/// `None` when any of them is not a static navigation.
+fn static_del_targets(path: &Expr) -> Option<Vec<Vec<TreeStep<'_>>>> {
+    match strip_parens(path) {
+        Expr::Comma(branches) => {
+            let targets = branches.iter().map(static_del_targets);
+            Some(targets.collect::<Option<Vec<_>>>()?.concat())
+        }
+        Expr::Pipe(stages) => {
+            let (last, head) = stages.split_last()?;
+            let mut base = Vec::new();
+            for stage in head {
+                base.extend(static_nav_steps(stage)?);
+            }
+            let targets = static_del_targets(last)?.into_iter();
+            Some(
+                targets
+                    .map(|steps| base.iter().copied().chain(steps).collect())
+                    .collect(),
+            )
+        }
+        Expr::IndexExpr { target, key } if matches!(strip_parens(key), Expr::Comma(_)) => {
+            let base = match strip_parens(target) {
+                Expr::Identity => Vec::new(),
+                target => static_nav_steps(target)?,
+            };
+            let Expr::Comma(keys) = strip_parens(key) else {
+                return None;
+            };
+            keys.iter()
+                .map(|key| {
+                    let Expr::Literal(Literal::String(name)) = key else {
+                        return None;
+                    };
+                    let mut steps = base.clone();
+                    steps.push(TreeStep::Key(name));
+                    Some(steps)
+                })
+                .collect()
+        }
+        path => Some(vec![static_nav_steps(path)?]),
+    }
+}
+
+/// The paths written by an `expr` that is a pipe of writes to the document followed by stages that
+/// only read it (`.a.p = 2 | [.b]`, `.[0].p = 2 | .[1:]`), a shape [`is_alias_sensitive_assign`]
+/// refuses because its result is not the document (#8774). The writes still have to see which
+/// positions share a node, or an alias is read back with the value from before them.
+///
+/// `None` for any other shape, and unless every write is an assignment, or the deletion of keys,
+/// at paths of fixed keys and indexes: the passes that run after a write on the whole document do
+/// not run here, so only what the evaluator's redirect gets right on its own is taken.
 fn writes_before_reads(expr: &Expr) -> Option<Vec<(Vec<OwnedValue>, bool)>> {
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
@@ -22069,20 +22114,26 @@ fn writes_before_reads(expr: &Expr) -> Option<Vec<(Vec<OwnedValue>, bool)>> {
     }
     let mut targets = Vec::new();
     for stage in &stages[..=last] {
-        let (path, deletes, is_omit_update) = match strip_parens(stage) {
+        let (path, is_omit_update) = match strip_parens(stage) {
             Expr::Identity => continue,
-            Expr::Update { path, filter } => (path, false, is_alias_noop_omit_filter(filter)),
+            Expr::Update { path, filter } => (path, is_alias_noop_omit_filter(filter)),
             Expr::Assign { path, .. }
             | Expr::CompoundAssign { path, .. }
-            | Expr::AlternativeAssign { path, .. } => (path, false, false),
-            Expr::Builtin(Builtin::Del(path)) => (path, true, false),
+            | Expr::AlternativeAssign { path, .. } => (path, false),
+            Expr::Builtin(Builtin::Del(path)) => {
+                for steps in static_del_targets(path)? {
+                    // Deleting an element moves the ones after it, away from where the aliases
+                    // were found.
+                    if !matches!(steps.last(), Some(TreeStep::Key(_))) {
+                        return None;
+                    }
+                    targets.push((steps_to_owned_path(&steps), false));
+                }
+                continue;
+            }
             _ => return None,
         };
         let steps = static_nav_steps(path)?;
-        // Deleting an element moves the ones after it, away from where the aliases were found.
-        if deletes && !matches!(steps.last(), Some(TreeStep::Key(_))) {
-            return None;
-        }
         targets.push((steps_to_owned_path(&steps), is_omit_update));
     }
     Some(targets)
