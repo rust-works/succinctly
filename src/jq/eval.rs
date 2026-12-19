@@ -46819,6 +46819,34 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     decode_yaml_text_with_controls::<W, S>(text, optional, false)
 }
 
+/// The text with the byte-order marks yq reads past after the first one (#9158). go-yaml's
+/// scanner skips a mark at column 0 where a token may start and counts it as a column, so a second
+/// mark is read as the space it takes the place of. After a text's leading `---` line yq drops one
+/// mark itself, as it does at the start of the text (`marked` is whether it did), and the scanner
+/// then skips a second (`header_step` is whether yq's header step runs). Other text is returned
+/// as it was.
+fn skip_scanner_mark<S: EvalSemantics>(
+    text: String,
+    marked: bool,
+    header_step: bool,
+    allow_controls: bool,
+) -> String {
+    const MARK: char = '\u{feff}';
+    if allow_controls || S::TAG != EvalTag::Yq {
+        return text;
+    }
+    let (head, rest) = match (marked, text.strip_prefix("---\n")) {
+        (true, _) => ("", text.as_str()),
+        // The header step is what drops that mark, so it is kept under `--header-preprocess=false`.
+        (false, Some(rest)) if header_step => ("---\n", rest.strip_prefix(MARK).unwrap_or(rest)),
+        (false, _) => return text,
+    };
+    match rest.strip_prefix(MARK) {
+        Some(after) => format!("{head} {after}"),
+        None => format!("{head}{rest}"),
+    }
+}
+
 /// [`decode_yaml_text`], optionally skipping yq's control-character rejection when `allow_controls`
 /// is `true` (for transcoded non-YAML codecs such as `from_props`/`from_xml`/`from_csv` and
 /// `load_props`/`load_xml`, #8804).
@@ -46835,6 +46863,13 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
         Some(rest) if !allow_controls && S::TAG == EvalTag::Yq => (rest.to_owned(), true),
         _ => (text, false),
     };
+    // go-yaml's scanner then skips one more mark at column 0 where a token may start, and counts
+    // it as a column (#9158): a second leading mark, and one on the line after a leading `---`
+    // line (where yq drops one itself first), are read as the space they take the place of. A mark
+    // that continues a plain scalar on a later line is text, which this leaves as it was.
+    let header_preprocess =
+        !marked && YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed);
+    let text = skip_scanner_mark::<S>(text, marked, header_preprocess, allow_controls);
     // Only the empty string is yq's `EOF`: whitespace or a bare comment is a document with no
     // content, which decodes to null.
     if text.is_empty() {
@@ -46844,8 +46879,6 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
     // `"\u{feff}--- a\nb" | from_yaml` is `"a b"`, `"\u{feff}--- a\nb: 1"` an error and
     // `"\u{feff}---\n---\nx"` a null document, where the text without the mark is read with its
     // first `--- a` line glued (`"ab"`, `{"ab": 1}`) and its run of markers as one document (`"x"`).
-    let header_preprocess =
-        !marked && YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed);
     let build = |input: &[u8]| {
         if marked {
             crate::yaml::YamlIndex::build_yq_after_bom(input)
