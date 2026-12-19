@@ -9386,6 +9386,8 @@ These still differ:
 - **A pipe that mixes an append with another change of the sequence's length**: `del(.a[0]) | .a += "z" | .a += "q"` and `.a += "z" | .a += ["w"]` print the appended strings plain where yq quotes them, and `.a += "z" | .a = ["p"]` quotes the `p` that yq leaves plain (as before).
   The style is given to the elements past the old end only when every one of them came from a write that appends a string.
 - **A number or a boolean** appended (`.a + 5`, `+= true`, `.a += .n`) prints bare here and quoted by yq (`['x', '5']`, `['x', 'true']`): yq's copied style turns the scalar into a quoted string.
+  This is kept on purpose (owner decision of 2026-12-19, ADR-0018 rule 4(b)): yq holds a `!!int` or `!!bool` while it runs and the file it writes reads back as a `!!str`, so the written value changes type (`.a[1] + 1` on yq's `['x', '5']` is `51`).
+  `tests/yq_cli/i7070_bare_number_append.rs` pins the bare output.
 - **A right side that reads a variable** (`.a as $x | [$x + "z"]`) loses the sequence's presentation, as it did before.
 
 ## A run of backslashes before `\(` and an unclosed `\(` are read as yq reads them ([#7063](https://github.com/rust-works/succinctly/issues/7063)), with these differences
