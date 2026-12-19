@@ -16963,7 +16963,7 @@ fn propagate_assign_spellings(
 
 /// Whether a write to `path` may reach the node at `node`, inside it or around it.
 fn may_write(path: &Expr, value: &OwnedValue, node: &[MetaPathStep]) -> bool {
-    write_regions(path, value).is_none_or(|regions| {
+    write_regions(path, Some(value)).is_none_or(|regions| {
         regions
             .iter()
             .any(|(steps, _)| same_node_or_under(&meta_path_in(value, steps), node))
@@ -17029,7 +17029,7 @@ fn drop_overwritten_copies(
     tree: &mut CommentTree,
     copies: &mut Vec<Vec<MetaPathStep>>,
 ) {
-    let Some(regions) = write_regions(path, value) else {
+    let Some(regions) = write_regions(path, Some(value)) else {
         drop_text_at(tree, copies.drain(..));
         return;
     };
@@ -17192,7 +17192,12 @@ fn is_bare_reverse_update(expr: &Expr) -> bool {
 /// listed here are known to leave the other nodes be (or, for bare `|= reverse`, align by exact
 /// reverse index); after anything else no text is kept. `expr` is `original` as the reconcile reads
 /// it, without its `as` bindings, so a write inside one of those is only in `original`.
-fn drop_replaced_tagged_text(original: &Expr, expr: &Expr, tree: &mut CommentTree) {
+fn drop_replaced_tagged_text(
+    original: &Expr,
+    expr: &Expr,
+    pristine: Option<&OwnedValue>,
+    tree: &mut CommentTree,
+) {
     if !tree_has_any_mistagged_spelling(tree) || is_bare_reverse_update(expr) {
         return;
     }
@@ -17207,6 +17212,15 @@ fn drop_replaced_tagged_text(original: &Expr, expr: &Expr, tree: &mut CommentTre
         && !tree_has_anchor_or_alias(tree)
         && !has_unfollowed_write(original)
         && !jq::walk::any_subexpr(expr, &mut |e| e.spelled_int_bracket().is_some());
+    // A lone write whose path names its nodes only when it runs (`.d[.n] = 5`, `.m[] = .z`) replaced
+    // the nodes `path(P)` names in the document it read (#9215).
+    if precise {
+        if let Some(pristine) = pristine {
+            if drop_text_at_computed_targets(expr, pristine, tree) {
+                return;
+            }
+        }
+    }
     // `.d += [x]` leaves every element where it was, but only with no other stage to move them.
     if let Expr::CompoundAssign {
         path,
@@ -17234,6 +17248,47 @@ fn drop_replaced_tagged_text(original: &Expr, expr: &Expr, tree: &mut CommentTre
         _ => TextDrop::Precise,
     };
     drop_replaced_tagged_text_walk(expr, tree, mode);
+}
+
+/// [`drop_replaced_tagged_text`] for `expr` a single write whose path is not static, over `pristine`,
+/// the document it reads: the text of each node `path(P)` names is forgotten, and no other's. `false`
+/// when `expr` is not such a write or its nodes cannot be named, which leaves the text to the walk.
+fn drop_text_at_computed_targets(
+    expr: &Expr,
+    pristine: &OwnedValue,
+    tree: &mut CommentTree,
+) -> bool {
+    let path = match strip_parens(expr) {
+        Expr::Assign { path, value } if strip_parens(path) == strip_parens(value) => return false,
+        Expr::Update { filter, .. } if matches!(strip_parens(filter), Expr::Identity) => {
+            return false;
+        }
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. } => path,
+        _ => return false,
+    };
+    if tagged_text_targets(path).is_some() {
+        return false;
+    }
+    let named = Expr::Builtin(Builtin::Path(Box::new((**path).clone())));
+    let Some(found) = evaluate_input_quiet(pristine, &named) else {
+        return false;
+    };
+    let Some(targets) = found
+        .iter()
+        .map(|found| meta_path_from_value(found, pristine))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    for target in &targets {
+        if let Some((node, _)) = written_node(tree, &meta_path_to_tree_steps(target), false) {
+            drop_tagged_text(node);
+        }
+    }
+    true
 }
 
 /// How [`drop_replaced_tagged_text_walk`] follows a write.
@@ -17401,7 +17456,10 @@ fn tagged_text_targets(path: &Expr) -> Option<Vec<Vec<TreeStep<'_>>>> {
 /// Where in `value` the write to `path` happens: the steps of each node it names, with `true`, or those
 /// `path` starts with when the rest only goes down from there (`.x` of `.x[]`, `.x[-1]` and
 /// `.x[] | select(..)`), with `false`. `None` when it may be anywhere.
-fn write_regions<'e>(path: &'e Expr, value: &OwnedValue) -> Option<Vec<(Vec<TreeStep<'e>>, bool)>> {
+fn write_regions<'e>(
+    path: &'e Expr,
+    value: Option<&OwnedValue>,
+) -> Option<Vec<(Vec<TreeStep<'e>>, bool)>> {
     match path {
         Expr::Paren(inner) => write_regions(inner, value),
         Expr::Comma(branches) => {
@@ -17423,11 +17481,11 @@ fn write_regions<'e>(path: &'e Expr, value: &OwnedValue) -> Option<Vec<(Vec<Tree
 /// under the node reached, `None` otherwise (`.x | parent`).
 fn push_leading_steps<'e>(
     path: &'e Expr,
-    value: &OwnedValue,
+    value: Option<&OwnedValue>,
     out: &mut Vec<TreeStep<'e>>,
 ) -> Option<bool> {
     let before = out.len();
-    if matches!(path, Expr::Identity) || push_static_nav_steps(path, Some(value), out) {
+    if matches!(path, Expr::Identity) || push_static_nav_steps(path, value, out) {
         return Some(true);
     }
     out.truncate(before);
@@ -17537,7 +17595,19 @@ fn drop_replaced_tagged_text_walk(expr: &Expr, tree: &mut CommentTree, mode: Tex
             if mode != TextDrop::Coarse =>
         {
             let Some(targets) = tagged_text_targets(path) else {
-                drop_tagged_text(tree);
+                // A path that names its nodes only when it runs (`.d[.n]`, `.m[]`) replaces some of
+                // those under the steps it starts with and none elsewhere (#9215); where it does not
+                // start from the document at all, any node.
+                match write_regions(path, None) {
+                    Some(regions) => {
+                        for (steps, _) in regions {
+                            if let Some((node, _)) = written_node(tree, &steps, false) {
+                                drop_tagged_text(node);
+                            }
+                        }
+                    }
+                    None => drop_tagged_text(tree),
+                }
                 return;
             };
             for steps in targets {
@@ -23803,7 +23873,7 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
                 &mut comments,
             );
         }
-        drop_replaced_tagged_text(analysis_tail, pass_expr, &mut comments);
+        drop_replaced_tagged_text(analysis_tail, pass_expr, Some(&seq_val), &mut comments);
         propagate_assign_spellings(
             analysis_tail,
             pass_expr,
@@ -26658,7 +26728,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     if let Some((pristine_value, pristine_tree)) = presentation_sync_ctx.as_ref() {
         if let Ok(docs) = &mut docs {
             for (value, comments) in docs.iter_mut() {
-                drop_replaced_tagged_text(expr, pass_expr, comments);
+                drop_replaced_tagged_text(expr, pass_expr, Some(pristine_value), comments);
                 propagate_assign_spellings(
                     expr,
                     pass_expr,
