@@ -3357,6 +3357,34 @@ fn test_yq_bare_wildcard_and_digit_fields_2800() {
     assert!(jq(".a.1").is_err());
 }
 
+/// #9256: a literal wildcard key in a bracket is a stage of its own, over what the bracket
+/// indexes, alone or in a list of literal keys; jq mode keeps the string it was written as.
+#[test]
+fn test_yq_wildcard_bracket_is_a_stage_of_its_own_9256() {
+    let yq = |s: &str| parse_with_mode(s, ParserMode::Yq).unwrap();
+    let wildcard = |p: &str| Expr::index_by(Expr::Identity, Expr::yq_wildcard_keys(p));
+    let exact = |k: &str| Expr::index_by(Expr::Identity, Expr::Literal(Literal::String(k.into())));
+    let piped = |stage: Expr| Expr::Pipe(vec![Expr::Field("m".into()), stage].into());
+
+    assert_eq!(yq(r#".m["a*"]"#), piped(wildcard("a*")));
+    assert_eq!(yq(r#".m.["a*"]"#), piped(wildcard("a*")));
+    assert_eq!(
+        yq(r#".m["a*"]?"#),
+        piped(Expr::Optional(Box::new(wildcard("a*"))))
+    );
+    assert_eq!(
+        yq(r#".m["a*", "b"]"#),
+        piped(Expr::Comma(vec![wildcard("a*"), exact("b")]))
+    );
+    assert_eq!(yq(r#".["a*"]"#), wildcard("a*"));
+    // A list without a pattern, and jq mode, are as they were.
+    assert!(matches!(yq(r#".["a", "b"]"#), Expr::IndexExpr { .. }));
+    assert_eq!(
+        parse_with_mode(r#".m["a*"]"#, ParserMode::Jq).unwrap(),
+        Expr::Pipe(vec![Expr::Field("m".into()), Expr::Field("a*".into())].into())
+    );
+}
+
 #[test]
 fn test_yq_merge_flags_non_assign() {
     // Plain `*` still parses with default (all-false) flags.
