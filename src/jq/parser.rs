@@ -7709,14 +7709,17 @@ impl<'a> Parser<'a> {
                     });
                 }
                 Ok(match Self::fold_index_key(&key) {
-                    // #3374: a wildcard key is a generator over the matching keys.
+                    // #3374: a wildcard key is a generator over the matching keys. It lists the
+                    // keys of its own input, so it is a stage of its own, run on what the bracket
+                    // indexes: `.m["a*"]` is `.m | .["a*"]`, as `.m.a*` is. As a computed key of
+                    // `.m["a*"]` it would list the keys of the filter's input instead (#9256).
                     Some(Expr::Field(name))
                         if self.mode == ParserMode::Yq && Expr::is_yq_key_pattern(&name) =>
                     {
-                        Bracket::Dynamic {
-                            key: Expr::yq_wildcard_keys(&name),
-                            optional: false,
-                        }
+                        Bracket::Static(Expr::index_by(
+                            Expr::Identity,
+                            self.bracket_wildcard(&name),
+                        ))
                     }
                     // #2126: yq reads `.["k0"]` through `traverseArrayOperator`, not the
                     // `.k0` field traversal, and the two part ways on `null` -- the array
@@ -7729,9 +7732,14 @@ impl<'a> Parser<'a> {
                         optional: false,
                     },
                     Some(folded) => Bracket::Static(folded),
-                    None => Bracket::Dynamic {
-                        key,
-                        optional: false,
+                    // #9270: yq matches each pattern of a list of keys too, and lists the keys
+                    // of what the bracket indexes, so the list is a stage of its own, as above.
+                    None => match self.wildcard_key_list(&key) {
+                        Some(keys) => Bracket::Static(Expr::index_by(Expr::Identity, keys)),
+                        None => Bracket::Dynamic {
+                            key,
+                            optional: false,
+                        },
                     },
                 })
             }
@@ -15384,6 +15392,51 @@ impl<'a> Parser<'a> {
             self.read_after_yq_bare_operator()?;
             Ok(expr)
         }
+    }
+
+    /// The key generator for a pattern written in brackets: marked as such in a `del()`
+    /// argument, the one place yq tells `.["a*"]` from `.a*` (#9270).
+    fn bracket_wildcard(&self, pattern: &str) -> Expr {
+        if self.keep_bracket_keys {
+            Expr::yq_bracket_wildcard_keys(pattern)
+        } else {
+            Expr::yq_wildcard_keys(pattern)
+        }
+    }
+
+    /// In yq mode, a bracket's list of literal keys with a pattern among them, each pattern as
+    /// the keys it matches (#9270). `None` for any other key.
+    fn wildcard_key_list(&self, key: &Expr) -> Option<Expr> {
+        fn literals<'e>(key: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
+            match key {
+                Expr::Paren(inner) => literals(inner, out),
+                Expr::Comma(parts) => parts.iter().all(|part| literals(part, out)),
+                Expr::Literal(_) => {
+                    out.push(key);
+                    true
+                }
+                _ => false,
+            }
+        }
+        let mut parts = Vec::new();
+        if self.mode != ParserMode::Yq || !literals(key, &mut parts) || parts.len() < 2 {
+            return None;
+        }
+        let pattern = |part: &&Expr| matches!(part, Expr::Literal(Literal::String(name)) if Expr::is_yq_key_pattern(name));
+        if !parts.iter().any(pattern) {
+            return None;
+        }
+        Some(Expr::Comma(
+            parts
+                .into_iter()
+                .map(|part| match part {
+                    Expr::Literal(Literal::String(name)) if Expr::is_yq_key_pattern(name) => {
+                        self.bracket_wildcard(name)
+                    }
+                    literal => literal.clone(),
+                })
+                .collect(),
+        ))
     }
 
     /// Parse postfix operations (field access, indexing) after a primary expression.

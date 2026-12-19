@@ -52,3 +52,21 @@ fn test_a_wildcard_key_finds_a_number_key_through_an_alias_9267() -> Result<()> 
         &[(".n.*", "a\nb\n2\n"), (".n.a*", "2\n")],
     )
 }
+
+/// The bracket forms, one pattern (#9256) and a list of keys (#9270), follow the alias too.
+#[test]
+fn test_a_bracket_pattern_reads_and_writes_through_an_alias_9267() -> Result<()> {
+    check(
+        "m: &x {a: 1, ab: 2, b: 3}\nn: *x\n",
+        &[
+            (".n[\"a*\"]", "1\n2\n"),
+            (".n[\"?\"]", "1\n3\n"),
+            (".n[\"a*\", \"b\"]", "1\n2\n3\n"),
+            (
+                ".n[\"a*\", \"b\"] = 9",
+                "m: &x {a: 9, ab: 9, b: 9}\nn: *x\n",
+            ),
+            ("del(.n[\"a*\", \"b\"])", "m: &x {}\nn: *x\n"),
+        ],
+    )
+}
