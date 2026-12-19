@@ -106218,7 +106218,8 @@ fn yq_pathless_answer(
     input: &OwnedValue,
     before: EvalError,
 ) -> Result<(), EvalEscape> {
-    if is_yq_built_collection_head_member(expr) {
+    // A wildcard step fans out, which the walk below follows for the first match only (#9284).
+    if is_yq_built_collection_head_member(expr) || holds_yq_wildcard_key(expr) {
         // Keep `yq_pathless_walk`'s array-key checks (e.g. `[.a][1.0] = 9` -> non-integer key),
         // then evaluate the full target expression so fan-out keys (`[0, error("e")]`, `[0, "x"]`,
         // `[0, -99]`), post-absent steps (`[99] | .[-5]`, `.y[-5]`), and filtered errors
@@ -111331,6 +111332,8 @@ pub fn yq_condition_shape_needs(cond: &Expr) -> OwnedDocumentShape {
         spelled_bools: false,
         spelled_nulls: false,
     };
+    // #9284: a wildcard step's own key filters (`==`, `has`, `tostring`) are not the condition's.
+    let cond = &*crate::jq::walk::without_yq_wildcard_keys(cond);
     any_subexpr(cond, &mut |e| {
         match e {
             Expr::Builtin(B::ToString) => {
@@ -112131,6 +112134,8 @@ fn is_identity_stage(expr: &Expr) -> bool {
 fn is_yq_built_collection_head_member(expr: &Expr) -> bool {
     fn is_built_collection_subexpr(expr: &Expr) -> bool {
         !search_subexpr(expr, &mut |node| match node {
+            // #9284: a wildcard key is a yq path step, although it is spelled here with `as`.
+            _ if node.is_yq_wildcard_key() => Visit::Skip,
             Expr::Identity
             | Expr::Field(_)
             | Expr::Index { .. }
@@ -113342,6 +113347,11 @@ fn check_yq_noop_target_compound_assign(
     run_yq_noop_target_update_filter(path_expr, &arith_filter, doc)
 }
 
+/// Whether the write target `expr` holds a yq wildcard step (`.a*`, `.["a*"]`).
+fn holds_yq_wildcard_key(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut Expr::is_yq_wildcard_key)
+}
+
 /// The members a failed write target `expr` is recovered from (#4360): `expr` itself, or the members
 /// of its top-level comma, when every member is either a built-collection-headed target (#8454) or
 /// a [`is_yq_grammar_write_target`] with no fan-out (a comma, `.[]` or a slice anywhere inside
@@ -113359,6 +113369,9 @@ fn recoverable_write_members(expr: &Expr) -> Option<&[Expr]> {
             // An array constructor (`[1, 2]`, `[.[]]`) collects its inner expression into a single
             // array value rather than fanning out (#8934).
             Expr::Array(_) => Visit::Skip,
+            // #9284: a wildcard key's own `.[]` walks key names, and the matches of a step
+            // on a built value are all untracked alike.
+            _ if node.is_yq_wildcard_key() => Visit::Skip,
             Expr::Comma(_) | Expr::Iterate | Expr::Slice { .. } => Visit::Found,
             _ => Visit::Descend,
         })
@@ -113399,11 +113412,12 @@ fn is_numeric_parent_arg(expr: &Expr) -> bool {
 /// also accepted (#8012).
 fn is_yq_grammar_subexpr(expr: &Expr, in_key: bool) -> bool {
     !search_subexpr(expr, &mut |node| match node {
-        // Only for a `=` or `del()` ([`yq_pathless_noop`]), and not over an `--eval-all` document
+        // Only for a `=` or `del()` ([`yq_pathless_noop`]) or a wildcard step (#9284), and not over an
+        // `--eval-all` document
         // list, where yq reads a computed container across the documents (`.a + .b` adds every
         // document's `.a` to every one's `.b`).
         Expr::IndexExpr { target, key } => {
-            if yq_pathless_noop::active()
+            if (yq_pathless_noop::active() || key.is_yq_wildcard_key())
                 && !super::eval_generic::yq_documents_together()
                 && is_yq_grammar_subexpr(target, in_key)
                 && is_yq_grammar_subexpr(key, true)
@@ -113414,6 +113428,8 @@ fn is_yq_grammar_subexpr(expr: &Expr, in_key: bool) -> bool {
             }
         }
         Expr::Var(_) | Expr::TrackedVar(_) if in_key => Visit::Descend,
+        // #9284: a wildcard key is a yq path step, although it is spelled here with `as`.
+        _ if node.is_yq_wildcard_key() => Visit::Skip,
         Expr::Builtin(Builtin::ParentN(n)) => {
             if is_numeric_parent_arg(n) {
                 Visit::Skip
@@ -113736,7 +113752,11 @@ fn resolve_dynamic_indexes_with<S: EvalSemantics>(
                 // One target with no fan-out (or a built collection at the head, #8454): it failed,
                 // so there is none -- unless yq raises on its way through it (#8012:
                 // `(.l + .m)[.k] = 9` with a string `.k`, or `([.a[]] | .[error("e")]) = 1`).
-                _ if yq_pathless_noop::active() || is_yq_built_collection_head_member(expr) => {
+                // yq raises `cannot index array with 'a*'` for every operator (#9284).
+                _ if yq_pathless_noop::active()
+                    || is_yq_built_collection_head_member(expr)
+                    || holds_yq_wildcard_key(expr) =>
+                {
                     yq_pathless_answer(expr, input, e).map_err(|escape| (out, escape))?;
                     Ok(Vec::new())
                 }
@@ -136579,12 +136599,15 @@ fn yq_del_subexpr_admitted(expr: &Expr) -> bool {
     }
     let shape = yq_owned_document::current();
     if (shape.spelled_bools || shape.spelled_nulls || shape.aliases_or_merge_keys)
-        && any_subexpr(&crate::jq::walk::without_yq_wildcard_keys(expr), &mut |e| {
-            matches!(
-                e,
-                Expr::Builtin(Builtin::Select(cond))
-                    if yq_condition_reads_differently_on_owned(cond, shape)
-            )
+        && search_subexpr(expr, &mut |e| match e {
+            // #9270: a wildcard key's own `select`s test key names, not nodes.
+            _ if e.is_yq_wildcard_key() => Visit::Skip,
+            Expr::Builtin(Builtin::Select(cond))
+                if yq_condition_reads_differently_on_owned(cond, shape) =>
+            {
+                Visit::Found
+            }
+            _ => Visit::Descend,
         })
     {
         return false;

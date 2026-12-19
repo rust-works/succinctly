@@ -8065,6 +8065,8 @@ and `del()` all follow the matching keys.
 `del()` turns a `null` into `{}` for a pattern in brackets and leaves it for a wildcard field step (`del(.m.a*)` over `m: ~`), as yq does.
 **Resolved ([#9267](https://github.com/rust-works/succinctly/issues/9267)):** a wildcard applied to an alias value (`.n.a*` where `n: *x`) follows the alias, as yq does.
 A wildcard read also lists a `<<` merge key as an ordinary key, where yq looks through it ([#9278](https://github.com/rust-works/succinctly/issues/9278)).
+A pattern read from a variable or a path (`.m[$p, "b"]`, `.m[.p, "b"]`) is looked up exactly ([#9283](https://github.com/rust-works/succinctly/issues/9283)).
+**Resolved ([#9284](https://github.com/rust-works/succinctly/issues/9284)):** a write through a pattern to a value the filter built (`{"a": 1}.a* = 9`) leaves the document unchanged, and `del(select(.m["a*"] == 1))` over `m: ~` writes `{}`.
 **Resolved ([#2800](https://github.com/rust-works/succinctly/issues/2800)):** an
 *unquoted* `*` is part of the name too (`.ab*`, `.*`, `.*c`, `.a**`, `.a*b`), as is a leading digit
 (`.1`), because yq's unquoted field is any run of name bytes; so `.a*2` is the key `a*2`
