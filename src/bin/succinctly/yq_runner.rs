@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use indexmap::{IndexMap, IndexSet};
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{BufWriter, IsTerminal, Read, Write};
 use std::path::Path;
@@ -18445,7 +18445,7 @@ struct FlatUpdate {
 ///
 /// - on a document with a merge key, where the `path` of a selected merged member has no prefix,
 ///   and for `|=` and the compound operators on one with an alias;
-/// - where one updated node holds another;
+/// - where one updated node holds another, or a `del` would reach one list item from two of them;
 /// - where the target reaches a missing node or iterates a null, which yq's traversal creates and
 ///   the flat write does not;
 /// - where no updated node is there to select on.
@@ -18500,20 +18500,11 @@ fn resolve_flat_update<W: AsRef<[u64]> + Clone>(
     if nulls == tags.len() {
         return None;
     }
-    // `(.l, .l[]) |= W` runs `W` inside `.l` on what it left of `.l`; a node listed twice
-    // (`(.x, .x)`) is the same selection both times.
-    if comma_alternatives(&[&flat.updated])?.len() > 1 {
-        let paths = answers(&[&flat.updated], Builtin::PathNoArg)?;
-        let holds = |outer: &OwnedValue, below: &OwnedValue| {
-            matches!((outer, below), (OwnedValue::Array(outer), OwnedValue::Array(below))
-                if below.len() > outer.len() && below.starts_with(outer))
-        };
-        if paths
-            .iter()
-            .any(|outer| paths.iter().any(|below| holds(outer, below)))
-        {
-            return None;
-        }
+    // `(.l, .l[]) |= W` runs `W` inside `.l` on what it left of `.l`.
+    if comma_alternatives(&[&flat.updated])?.len() > 1
+        && holds_one_another(&answers(&[&flat.updated], Builtin::PathNoArg)?)
+    {
+        return None;
     }
     let held = by_tag(jq::CompareOp::Ne);
     // Whether every node the ways through `Q` pass is there, from the updated nodes that are.
@@ -18554,6 +18545,19 @@ fn resolve_flat_update<W: AsRef<[u64]> + Clone>(
     if !reaches {
         return None;
     }
+    // yq selects again on each visit, so a list visited twice (`(.x, .x)`, or an anchor and its
+    // alias) has lost what the first visit deleted; the flat write selects on both visits first
+    // and deletes the same index twice, taking an item yq keeps.
+    if tags.len() - nulls > 1 && matches!(&flat.inner, Expr::Builtin(Builtin::Del(_))) {
+        let selected = [&flat.updated, &held, &flat.target];
+        if selects_an_item_twice(
+            &answers(&selected, Builtin::PathNoArg)?,
+            &answers(&selected, Builtin::Line)?,
+            &answers(&selected, Builtin::Column)?,
+        ) {
+            return None;
+        }
+    }
     let mut over = vec![flat.updated.clone()];
     if nulls > 0 {
         over.push(held.clone());
@@ -18588,6 +18592,50 @@ fn resolve_flat_update<W: AsRef<[u64]> + Clone>(
         filter: Box::new(flat.inner.clone()),
     };
     Some(Expr::Pipe(vec![resolved, created].into()))
+}
+
+/// Whether one of the nodes at `paths` is inside another; a node listed twice is not.
+fn holds_one_another(paths: &[OwnedValue]) -> bool {
+    let keys: BTreeSet<Vec<Result<i64, &str>>> = paths
+        .iter()
+        .filter_map(|path| {
+            let OwnedValue::Array(steps) = path else {
+                return None;
+            };
+            Some(
+                steps
+                    .iter()
+                    .map(|step| match step {
+                        OwnedValue::Int(idx) => Ok(*idx),
+                        OwnedValue::String(key) => Err(&**key),
+                        _ => Err(""),
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    keys.iter()
+        .any(|key| (0..key.len()).any(|len| keys.contains(&key[..len])))
+}
+
+/// Whether two of the selected nodes are one list item: the same position in the document, which
+/// is the anchor's for an item reached through an alias.
+fn selects_an_item_twice(
+    paths: &[OwnedValue],
+    lines: &[OwnedValue],
+    columns: &[OwnedValue],
+) -> bool {
+    let mut seen = BTreeSet::new();
+    paths
+        .iter()
+        .zip(lines.iter().zip(columns))
+        .filter(|(path, _)| {
+            matches!(path, OwnedValue::Array(steps) if matches!(steps.last(), Some(OwnedValue::Int(_))))
+        })
+        .any(|(_, at)| match at {
+            (OwnedValue::Int(line), OwnedValue::Int(column)) => !seen.insert((*line, *column)),
+            _ => true,
+        })
 }
 
 /// `stage` without its parentheses and `?`s.
