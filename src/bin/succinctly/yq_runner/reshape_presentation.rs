@@ -3832,7 +3832,9 @@ fn replaced_first_leaf(right: &CommentTree) -> CommentTree {
 /// have it: yq copies the right key node over the left one, as [`copied_scalar_presentation`] does
 /// for a value (#9282). The anchor is the right key's, so `&p k` merged with `k` is `k`.
 ///
-/// `None` keeps the left key as it is, for a `<<` merge key or an alias key.
+/// `None` keeps the left key as it is, for a `<<` merge key or an alias key, and for a string key
+/// under a plain right key that reads as another type: the tree does not say whether that is a
+/// document's `1: y` or a string a filter built (`with_entries(.key = "1")`).
 fn copied_key<'a>(
     key: &str,
     left: &'a CommentTree,
@@ -3849,26 +3851,43 @@ fn copied_key<'a>(
     if special(left) || special(right) {
         return None;
     }
+    // A side with no tree of its own was built by the filter (`{"1": 5}`), where every key is a
+    // string.
+    let style_of = |tree: &CommentTree| match tree {
+        CommentTree::Leaf(_) => KEY_STYLE_STRING,
+        _ => tree.key_style(key),
+    };
     // A key's type is its tag's, else `!!str` when quoted and what its text reads as when plain; a
     // custom tag does not count, so it is the text's.
     let type_of = |tree: &'a CommentTree| -> &'a str {
         match tree.key_tag(key) {
             Some(tag) if !is_custom_tag(tag) => tag,
-            None if matches!(tree.key_style(key), "single" | "double" | KEY_STYLE_STRING) => {
-                "!!str"
-            }
+            None if matches!(style_of(tree), "single" | "double" | KEY_STYLE_STRING) => "!!str",
             _ => go_yaml_resolved_tag(key),
         }
     };
-    let plain = matches!(left.key_style(key), "" | KEY_STYLE_STRING) && left.key_tag(key).is_none();
+    if style_of(right).is_empty()
+        && right.key_tag(key).is_none()
+        && type_of(right) != "!!str"
+        && type_of(left) == "!!str"
+    {
+        return None;
+    }
+    let plain = matches!(style_of(left), "" | KEY_STYLE_STRING) && left.key_tag(key).is_none();
     let takes_style = copy_takes_style(plain, type_of(left), type_of(right));
-    let style = if takes_style { right } else { left }.key_style(key);
+    let style = style_of(if takes_style { right } else { left });
     let tag = copied_tag(
         left.key_tag(key).filter(|tag| is_custom_tag(tag)),
         right.key_tag(key),
         left.key_tag(key),
         takes_style,
     );
+    // A custom tag already says how the key reads, so a built string under one is written bare.
+    let style = if style == KEY_STYLE_STRING && tag.is_some_and(is_custom_tag) {
+        ""
+    } else {
+        style
+    };
     Some((
         style,
         tag.map(str::to_string),

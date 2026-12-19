@@ -1399,7 +1399,9 @@ separate from this:
   the authoritative evaluator result. Mapping `+` keeps an existing left key's quoting and takes
   the right value's style; `*` copies the right key node over an existing left one, as a plain
   assignment copies a value, so a quoted or tagged left key of the same type and a custom tag stay
-  ([#9282](https://github.com/rust-works/succinctly/issues/9282)); `*=` and `.a = .a * .b` still keep the left key ([#9299](https://github.com/rust-works/succinctly/issues/9299)). New fields take the
+  ([#9282](https://github.com/rust-works/succinctly/issues/9282)); `*=` and `.a = .a * .b` still keep the left key ([#9299](https://github.com/rust-works/succinctly/issues/9299)).
+  A plain right key that reads as another type (`1:`) over a string key (`"1":`) also keeps the left key, where yq writes `1:`: the tree does not tell it from a string a filter built.
+  New fields take the
   right key/value style. The streaming `keys` writer also retains each source key's quoting.
   Pinned by `yaml_reshape_style_*_3615` goldens. A construction of plain reads
   ([#865](https://github.com/rust-works/succinctly/issues/865)) is replayed from the nodes it names:

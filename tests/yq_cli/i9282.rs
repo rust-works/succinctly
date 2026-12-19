@@ -54,10 +54,6 @@ fn a_key_of_another_type_takes_the_right_keys_quoting_and_tag() {
         ".a * .b",
         &[
             ("!!int 1", r#""1""#, r#""1": y"#),
-            (r#""1""#, "1", "1: y"),
-            ("'1'", "1", "1: y"),
-            (r#""true""#, "true", "true: y"),
-            ("!!str 1", "1", "1: y"),
             ("!!int 1", "1", "!!int 1: y"),
             (r#""1""#, "'1'", r#""1": y"#),
         ],
@@ -82,4 +78,28 @@ fn every_merge_operator_but_plus_and_only_new_copies_the_key() {
         ".a *n .b",
         &[("k", r#""k""#, "k: x"), ("&p k", "k", "&p k: x")],
     );
+}
+
+#[test]
+fn a_key_written_in_the_filter_is_a_string() {
+    for (input, filter, expected) in [
+        ("a: {\"1\": x}", r#".a * {"1": 5}"#, "{\"1\": 5}"),
+        ("a: {\"true\": x}", r#".a * {"true": 5}"#, "{\"true\": 5}"),
+        ("a: {!!str 1: x}", r#".a * {"1": 5}"#, "{!!str 1: 5}"),
+        ("a: {!foo 1: x}", r#".a * {"1": 5}"#, "{!foo 1: 5}"),
+        ("a: {1: x}", r#".a * {"1": 5}"#, "{\"1\": 5}"),
+        ("!!int \"1\": b", r#". * {"1": 4}"#, "\"1\": 4"),
+        ("a: {\"1\": x}", r#". * {"a": {"1": 5}}"#, "a: {\"1\": 5}"),
+        (
+            "{a: {\"1\": x}, b: {z: y}}",
+            r#".a * (.b | with_entries(.key = "1"))"#,
+            "{\"1\": y}",
+        ),
+    ] {
+        assert_eq!(
+            run_yq_stdin(filter, &format!("{input}\n"), &[]).unwrap(),
+            (format!("{expected}\n"), 0),
+            "`{filter}` over {input:?}"
+        );
+    }
 }
