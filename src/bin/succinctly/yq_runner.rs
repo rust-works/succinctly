@@ -28311,7 +28311,9 @@ impl<'a> ObjectEntries<'a> {
                     // A tree that kept a different number of shadows for this key than the
                     // mapping now holds (a write changed the count) cannot be aligned by
                     // position: the entry prints plain rather than another one's spelling.
-                    let kept = comments.key_meta(k).map_or(0, |meta| meta.shadows().len());
+                    let kept = comments
+                        .key_meta(k)
+                        .map_or(0, succinctly::jq::eval_generic::KeyMeta::shadow_count);
                     *ordinal = if kept == totals.of(k) {
                         position
                     } else {
@@ -28342,12 +28344,18 @@ impl<'a> Iterator for ObjectEntries<'a> {
 
 /// The tree key-level presentation (quoting, an anchor, a tag, a comment on the key) is read from.
 /// It is keyed by key like [`field_comments_of`]'s, so an earlier entry of a repeated key gets none
-/// of its sibling's: an anchor declared on the live key is not declared twice.
-fn key_comments_of(comments: &CommentTree, live: bool) -> &CommentTree {
+/// of its sibling's: an anchor declared on the live key is not declared twice. It reads the record
+/// kept for it by its `ordinal` among the key's earlier entries (#9254).
+fn key_comments_of<'a>(
+    comments: &'a CommentTree,
+    key: &str,
+    live: bool,
+    ordinal: usize,
+) -> &'a CommentTree {
     if live {
         comments
     } else {
-        CommentTree::shared_empty()
+        comments.shadow_key(key, ordinal)
     }
 }
 
@@ -28755,7 +28763,7 @@ fn emit_yaml_value_at_depth(
                 let ci = flow_continuation(indent, &config.indent_str);
                 let child_indent = flow_child_indent(&ci, &config.indent_str);
                 let render_flow_field = |k: &str, v: &OwnedValue, live: bool, ordinal: usize| {
-                    let kc = key_comments_of(comments, live);
+                    let kc = key_comments_of(comments, k, live, ordinal);
                     let key = with_key_anchor(
                         kc,
                         k,
@@ -28806,7 +28814,7 @@ fn emit_yaml_value_at_depth(
                                           ordinal: usize,
                                           next_has_head: bool|
                  -> (String, bool) {
-                    let kc = key_comments_of(comments, live);
+                    let kc = key_comments_of(comments, k, live, ordinal);
                     // #1485/#1881: rounded up from the field's own
                     // column -- see `compact_child_indent`.
                     //
@@ -28901,7 +28909,7 @@ fn emit_yaml_value_at_depth(
                         // A comment trailing the key's own line, when the
                         // value is deferred to the next line, belongs to
                         // the key, not the value (#765).
-                        let key_comment_suffix = comments
+                        let key_comment_suffix = kc
                             .key_comment(k)
                             .map_or_else(String::new, |c| comment_suffix_text(c, indent));
                         // For nested containers, emit one `config.indent_str`

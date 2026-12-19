@@ -2713,15 +2713,17 @@ fn trace_at_depth(
             // mapping with a repeated key.
             // An earlier entry of a tree that kept no shadow has nothing of its own, and is
             // printed plain rather than with the live entry's presentation (#5429).
-            let has_shadows = matches!(value, OwnedValue::Object(o) if o.has_shadows())
-                && matches!(expr, Expr::Builtin(Builtin::ToEntries));
+            // `keys` lists the earlier entries too, each with its own key's record (#9254).
+            let has_shadows = matches!(value, OwnedValue::Object(o) if o.has_shadows());
             let mut totals = KeyCounts::default();
             if has_shadows {
                 for output in outputs {
-                    if let OwnedValue::Object(entry) = output {
-                        if let Some(OwnedValue::String(key)) = entry.get("key") {
-                            totals.bump(key.as_ref());
-                        }
+                    let key = match output {
+                        OwnedValue::Object(entry) => entry.get("key"),
+                        key => Some(key),
+                    };
+                    if let Some(OwnedValue::String(key)) = key {
+                        totals.bump(key.as_ref());
                     }
                 }
             }
@@ -2741,11 +2743,27 @@ fn trace_at_depth(
                         let OwnedValue::String(key) = key else {
                             return None;
                         };
+                        // An entry before its key's last is a shadow, found by its position
+                        // among them, as the writer finds it. A tree that kept another number
+                        // of shadows than the mapping holds cannot be aligned by position.
+                        let shadow = has_shadows.then(|| {
+                            let ordinal = earlier.bump(key.as_ref());
+                            (ordinal, totals.of(key.as_ref()))
+                        });
+                        let shadow = shadow.filter(|(ordinal, total)| ordinal + 1 < *total);
+                        let aligned = shadow.filter(|(_, total)| {
+                            tree.key_meta(key).map_or(0, KeyMeta::shadow_count) == total - 1
+                        });
+                        let own_key = match (shadow, aligned) {
+                            (None, _) => tree,
+                            (Some(_), Some((ordinal, _))) => tree.shadow_key(key, ordinal),
+                            (Some(_), None) => CommentTree::shared_empty(),
+                        };
                         // The key node is reused as the entry's `key` string, so
                         // its `&anchor` rides along (`key: &k key`, #2598), and so
                         // does an alias used as the key (`key: *a`, #5469).
                         // And its explicit tag (`!foo q`, #5469), as the `keys` writers give it.
-                        let raw_style = tree.key_style(key);
+                        let raw_style = own_key.key_style(key);
                         let (entry_style, fallback_tag) = if raw_style == KEY_STYLE_PLAIN_MERGE {
                             ("", Some("!!merge"))
                         } else {
@@ -2753,36 +2771,31 @@ fn trace_at_depth(
                         };
                         let mut key_meta = NodeMeta::from_comment_and_style(None, entry_style)
                             .with_tag(
-                                tree.key_tag(key)
+                                own_key
+                                    .key_tag(key)
                                     .filter(|t| !succinctly::yaml::is_non_specific_tag(t))
                                     .or(fallback_tag)
                                     .map(str::to_string),
                             );
-                        key_meta.anchor = tree
+                        // An anchor or alias the earlier entry has none of its own for is the
+                        // live entry's: where the two keys are spelled alike, the walk that
+                        // captured the tree moved it there.
+                        key_meta.anchor = own_key
                             .key_anchor(key)
+                            .or_else(|| tree.key_anchor(key))
                             .map(|name| AnchorMark::Declares(name.to_string()))
                             .or_else(|| {
-                                tree.key_alias(key)
+                                own_key
+                                    .key_alias(key)
+                                    .or_else(|| tree.key_alias(key))
                                     .map(|name| AnchorMark::Aliases(name.to_string()))
                             });
-                        let value_tree = if has_shadows {
-                            let ordinal = earlier.bump(key.as_ref());
-                            let total = totals.of(key.as_ref());
-                            if ordinal + 1 < total {
-                                // As the writer: a tree that kept another number of shadows
-                                // than the mapping holds cannot be aligned by position.
-                                if tree.key_meta(key).map_or(0, |meta| meta.shadows().len())
-                                    == total - 1
-                                {
-                                    tree.shadow_field(key, ordinal).clone()
-                                } else {
-                                    CommentTree::empty()
-                                }
-                            } else {
-                                tree.field(key).clone()
+                        let value_tree = match (shadow, aligned) {
+                            (None, _) => tree.field(key).clone(),
+                            (Some(_), Some((ordinal, _))) => {
+                                tree.shadow_field(key, ordinal).clone()
                             }
-                        } else {
-                            tree.field(key).clone()
+                            (Some(_), None) => CommentTree::empty(),
                         };
                         (CommentTree::leaf(key_meta), value_tree)
                     }
@@ -2810,9 +2823,10 @@ fn trace_at_depth(
                 return None;
             };
             let mut fields = IndexMap::new();
-            let mut keys = IndexMap::new();
+            let mut keys: IndexMap<String, KeyMeta> = IndexMap::new();
             // #6335: an entry a later one of the same key replaces is a shadow of it.
             let mut shadow_leaves: IndexMap<String, Vec<CommentTree>> = IndexMap::new();
+            let mut shadow_keys: IndexMap<String, Vec<CommentTree>> = IndexMap::new();
             for (i, entry) in entries.iter().enumerate() {
                 let OwnedValue::Object(entry) = entry else {
                     return None;
@@ -2825,6 +2839,9 @@ fn trace_at_depth(
                 };
                 let value_field = "value";
                 let entry_tree = tree.at_index(i);
+                // Last occurrence wins, including an unstyled key. Never
+                // leave the earlier occurrence's style behind on collision.
+                let earlier_key = keys.swap_remove(key.as_ref());
                 if let Some(earlier) =
                     fields.insert(key.to_string(), entry_tree.field(value_field).clone())
                 {
@@ -2832,10 +2849,15 @@ fn trace_at_depth(
                         .entry(key.to_string())
                         .or_default()
                         .push(KeyMeta::shadow_leaf(earlier));
+                    // #9254: and it keeps its own key's record.
+                    shadow_keys
+                        .entry(key.to_string())
+                        .or_default()
+                        .push(KeyMeta::shadow_key_leaf(
+                            key,
+                            earlier_key.and_then(|earlier| earlier.without_anchor_and_alias()),
+                        ));
                 }
-                // Last occurrence wins, including an unstyled key. Never
-                // leave the earlier occurrence's style behind on collision.
-                keys.shift_remove(key.as_ref());
                 let key_tree = entry_tree.field(key_field);
                 if let Some(meta) = KeyMeta::with_alias(
                     None,
@@ -2849,6 +2871,7 @@ fn trace_at_depth(
                 }
             }
             KeyMeta::record_shadows(&mut keys, shadow_leaves);
+            KeyMeta::record_shadow_keys(&mut keys, shadow_keys);
             Some((result, CommentTree::object(NodeMeta::empty(), fields, keys)))
         }
         // #4386: a sorted mapping is the same entries in another order, each keeping the comments,
@@ -2866,7 +2889,7 @@ fn trace_at_depth(
             let mut keys = IndexMap::new();
             for key in sorted.keys() {
                 fields.insert(key.to_owned(), tree.field(key).clone());
-                if let Some(meta) = KeyMeta::with_shadows(
+                let meta = KeyMeta::with_shadows(
                     None,
                     false,
                     tree.key_style(key),
@@ -2876,7 +2899,8 @@ fn trace_at_depth(
                     // #6335
                     tree.key_meta(key)
                         .map_or_else(Vec::new, |meta| meta.shadows().to_vec()),
-                ) {
+                );
+                if let Some(meta) = KeyMeta::carrying_shadow_keys(meta, tree.key_meta(key)) {
                     keys.insert(key.to_owned(), meta);
                 }
             }
@@ -3963,7 +3987,7 @@ fn merge_tree(
                     !(merge_dropped && (*tag == "!!merge" || *tag == "tag:yaml.org,2002:merge"))
                 })
                 .map(str::to_string);
-            if let Some(meta) = KeyMeta::with_shadows(
+            let meta = KeyMeta::with_shadows(
                 key_comment.map(str::to_string),
                 false,
                 key_style,
@@ -3987,7 +4011,8 @@ fn merge_tree(
                     }
                     shadows
                 },
-            ) {
+            );
+            if let Some(meta) = KeyMeta::carrying_shadow_keys(meta, key_tree.key_meta(key)) {
                 keys.insert(key.to_owned(), meta);
             }
         }

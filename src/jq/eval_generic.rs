@@ -4494,6 +4494,11 @@ pub struct KeyMeta {
     /// [`KeyMeta::shadow_leaf`]'s: the earlier entry's whole subtree (#9190), with no anchor or
     /// alias mark anywhere in it.
     shadows: Vec<CommentTree>,
+    /// How the key's earlier entries were themselves written (quoting, tag, comment, anchor),
+    /// one per shadow in document order (#9254): `"1": a` / `1: b` is two keys of one text, and
+    /// each prints its own. Each is a tree holding this key's record alone
+    /// ([`KeyMeta::shadow_key_leaf`]), or the empty tree. Empty unless some shadow has one.
+    shadow_keys: Vec<CommentTree>,
 }
 
 /// The key style (see [`CommentTree::key_style`]) for a key whose quoting `-P` stripped.
@@ -4605,7 +4610,71 @@ impl KeyMeta {
             tag,
             alias,
             shadows,
+            shadow_keys: Vec::new(),
         })
+    }
+
+    /// What a key keeps about an earlier entry's own key whose record was `earlier` (#9254).
+    /// Not an alias mark: the soundness pass does not read a shadow, so it could print one that
+    /// nothing declares. An anchor is kept when `earlier` still holds one.
+    pub fn shadow_key_leaf(key: &str, earlier: Option<Self>) -> CommentTree {
+        let own = earlier.and_then(|earlier| {
+            Self::with_alias(
+                earlier.comment,
+                earlier.value_absent,
+                earlier.style,
+                earlier.anchor,
+                earlier.tag,
+                None,
+            )
+        });
+        match own {
+            Some(earlier) => CommentTree::object(
+                NodeMeta::empty(),
+                IndexMap::new(),
+                IndexMap::from([(key.to_string(), earlier)]),
+            ),
+            None => CommentTree::empty(),
+        }
+    }
+
+    /// Store `leaves` (as [`Self::record_shadows`] does, of [`Self::shadow_key_leaf`]) for the
+    /// keys of the earlier entries (#9254).
+    pub fn record_shadow_keys(
+        keys: &mut IndexMap<String, Self>,
+        leaves: IndexMap<String, Vec<CommentTree>>,
+    ) {
+        for (key, leaves) in leaves {
+            if leaves.iter().any(|leaf| !leaf.says_nothing_of_keys()) {
+                keys.entry(key).or_default().shadow_keys = leaves;
+            }
+        }
+    }
+
+    /// `entry` with another record's earlier entries' keys carried onto it, for a rebuild that
+    /// makes its entries afresh (#9254).
+    #[must_use]
+    pub fn carrying_shadow_keys(entry: Option<Self>, from: Option<&Self>) -> Option<Self> {
+        match from.filter(|from| !from.shadow_keys.is_empty()) {
+            Some(from) => {
+                let mut entry = entry.unwrap_or_default();
+                entry.shadow_keys.clone_from(&from.shadow_keys);
+                Some(entry)
+            }
+            None => entry,
+        }
+    }
+
+    /// Whether this key and `other` (`None` for a plain one) are written with the same quoting
+    /// and tag (#9254).
+    fn spelled_like(&self, other: Option<&Self>) -> bool {
+        let (style, tag) = other.map_or(("", None), |other| (other.style, other.tag.as_deref()));
+        self.style == style && self.tag.as_deref() == tag
+    }
+
+    /// How many earlier entries this key kept anything about, or 0 (#6335, #9254).
+    pub fn shadow_count(&self) -> usize {
+        self.shadows.len().max(self.shadow_keys.len())
     }
 
     /// The leaves describing how this key's earlier entries were spelled, one per shadow in
@@ -4656,7 +4725,7 @@ impl KeyMeta {
     /// `None` once nothing is left to say.
     #[must_use]
     pub fn carried_over(&self, value_absent: bool, keep_style: bool) -> Option<Self> {
-        Self::with_shadows(
+        let carried = Self::with_shadows(
             self.comment.clone(),
             value_absent,
             if keep_style { self.style } else { "" },
@@ -4664,7 +4733,8 @@ impl KeyMeta {
             self.tag.clone(),
             self.alias.clone(),
             self.shadows.clone(),
-        )
+        );
+        Self::carrying_shadow_keys(carried, Some(self))
     }
 
     /// This entry with its declared `&anchor`, `*alias`, and shadow leaves dropped (when copying a
@@ -4697,7 +4767,7 @@ impl KeyMeta {
             .as_deref()
             .filter(|t| *t != "!!merge" && *t != "tag:yaml.org,2002:merge")
             .map(str::to_string);
-        Self::with_shadows(
+        let entry = Self::with_shadows(
             self.comment.clone(),
             self.value_absent,
             style,
@@ -4705,7 +4775,8 @@ impl KeyMeta {
             tag,
             self.alias.clone(),
             self.shadows.clone(),
-        )
+        );
+        Self::carrying_shadow_keys(entry, Some(self))
     }
 
     /// Whether the source quoted this key ([`is_quoted_string_style`]).
@@ -4949,6 +5020,20 @@ impl CommentTree {
             .unwrap_or(&EMPTY_COMMENT_TREE)
     }
 
+    /// The tree holding the key record of the `ordinal`-th earlier entry of `key`, as
+    /// [`Self::shadow_field`] is for its value (#9254).
+    pub fn shadow_key(&self, key: &str, ordinal: usize) -> &Self {
+        self.key_meta(key)
+            .and_then(|k| k.shadow_keys.get(ordinal))
+            .unwrap_or(&EMPTY_COMMENT_TREE)
+    }
+
+    /// Whether this tree holds no key record at all: what [`KeyMeta::shadow_key_leaf`] gives
+    /// for a key with nothing to keep.
+    fn says_nothing_of_keys(&self) -> bool {
+        !matches!(self, Self::Object(_, _, keys) if !keys.is_empty())
+    }
+
     /// Drop every anchor declaration, alias mark and merge record at or under this node, and
     /// every key's anchor and alias below it.
     pub fn clear_anchor_marks(&mut self) {
@@ -4965,6 +5050,9 @@ impl CommentTree {
                 for key in keys.values_mut() {
                     key.anchor = None;
                     key.alias = None;
+                    key.shadow_keys
+                        .iter_mut()
+                        .for_each(Self::clear_anchor_marks);
                 }
             }
         }
@@ -4987,7 +5075,7 @@ impl CommentTree {
     /// did, a repeated key's earlier entries print plain and need no lookup (#6335, #5429).
     pub fn has_shadow_leaves(&self) -> bool {
         match self {
-            Self::Object(_, _, keys) => keys.values().any(|k| !k.shadows.is_empty()),
+            Self::Object(_, _, keys) => keys.values().any(|k| k.shadow_count() > 0),
             _ => false,
         }
     }
@@ -5549,9 +5637,10 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             map.set_copied_merge();
         }
         let mut comment_map = IndexMap::new();
-        let mut key_comment_map = IndexMap::new();
+        let mut key_comment_map: IndexMap<String, KeyMeta> = IndexMap::new();
         // #6335: per repeated key, one leaf per earlier entry. `IndexMap::new` does not allocate.
         let mut shadow_leaves: IndexMap<String, Vec<CommentTree>> = IndexMap::new();
+        let mut shadow_keys: IndexMap<String, Vec<CommentTree>> = IndexMap::new();
         let mut guard = DisplayKeyGuard::default();
         // #2513: a merge-resolved list holds fields of the merge sources (`<<: *base`), and the
         // source is written where it stands too, so a field of one is a copy whose `&anchor`
@@ -5640,8 +5729,10 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             map.push::<S>(key.clone(), v);
             // #6335: the entry this one replaces in the by-key tree is a shadow, whose own
             // spelling (`a:`, `~`) would otherwise be lost.
+            let mut repeats = false;
             if let Some(earlier) = comment_map.insert(key.clone(), c) {
                 if !S::COLLAPSE_DUPLICATE_KEYS {
+                    repeats = true;
                     shadow_leaves
                         .entry(key.clone())
                         .or_default()
@@ -5730,14 +5821,35 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
                     style
                 }
             };
-            if let Some(meta) = KeyMeta::with_alias(
+            let meta = KeyMeta::with_alias(
                 key_comment,
                 value_absent,
                 key_style,
                 key_anchor,
                 key_tag,
                 key_alias,
-            ) {
+            );
+            if repeats {
+                // #9254: the earlier entry's record is its own, and this entry's is what it was
+                // written with, even nothing. An anchor is the exception where the two keys are
+                // spelled alike: it moves to the live entry, where the soundness pass sees it
+                // and keeps its aliases. Spelled differently, it stays with its own key.
+                let mut earlier = key_comment_map.swap_remove(&key);
+                let meta = match &mut earlier {
+                    Some(earlier) if earlier.spelled_like(meta.as_ref()) => {
+                        let anchor = earlier.anchor.take();
+                        meta.or_else(|| KeyMeta::with_anchor(None, false, "", anchor))
+                    }
+                    _ => meta,
+                };
+                shadow_keys
+                    .entry(key.clone())
+                    .or_default()
+                    .push(KeyMeta::shadow_key_leaf(&key, earlier));
+                if let Some(meta) = meta {
+                    key_comment_map.insert(key, meta);
+                }
+            } else if let Some(meta) = meta {
                 key_comment_map.insert(key, meta);
             }
             last_field = Some(value_cursor);
@@ -5752,6 +5864,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
         // top level, same residual gap its own doc comment describes.
         tail_gap_ok(cursor, last_field.as_ref(), b'}')?;
         KeyMeta::record_shadows(&mut key_comment_map, shadow_leaves);
+        KeyMeta::record_shadow_keys(&mut key_comment_map, shadow_keys);
         Ok((
             OwnedValue::Object(map.finish()),
             CommentTree::object(own_meta, comment_map, key_comment_map),
