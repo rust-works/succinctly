@@ -46809,12 +46809,13 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     decode_yaml_text_with_controls::<W, S>(text, optional, false)
 }
 
-/// The text with the byte-order marks yq reads past after the first one (#9158). go-yaml's
-/// scanner skips a mark at column 0 where a token may start and counts it as a column, so a second
-/// mark is read as the space it takes the place of. After a text's leading `---` line yq drops one
-/// mark itself, as it does at the start of the text (`marked` is whether it did), and the scanner
-/// then skips a second (`header_step` is whether yq's header step runs). Other text is returned
-/// as it was.
+/// The text with the byte-order marks yq reads past after the first one (#9158, #9180).
+/// go-yaml's scanner skips a mark at column 0 where a token may start and counts it as a column,
+/// so a second mark is read as the space it takes the place of. Where the text starts with a
+/// header (blank lines, comments, `---` lines), yq's header step drops one mark itself, at the
+/// start of the first line after it, and the scanner then skips a second; `marked` is whether the
+/// decoder already dropped the text's first mark, and `header_step` whether yq's header step runs.
+/// Other text is returned as it was.
 fn skip_scanner_mark<S: EvalSemantics>(
     text: String,
     marked: bool,
@@ -46825,16 +46826,62 @@ fn skip_scanner_mark<S: EvalSemantics>(
     if allow_controls || S::TAG != EvalTag::Yq {
         return text;
     }
-    let (head, rest) = match (marked, text.strip_prefix("---\n")) {
-        (true, _) => ("", text.as_str()),
-        // The header step is what drops that mark, so it is kept under `--header-preprocess=false`.
-        (false, Some(rest)) if header_step => ("---\n", rest.strip_prefix(MARK).unwrap_or(rest)),
-        (false, _) => return text,
+    // The header step is what drops that mark, so it is kept under `--header-preprocess=false`.
+    let (at, header_drops) = match (marked, header_step) {
+        (true, _) => (0, false),
+        (false, true) => match header_mark_at(&text) {
+            Some(at) => (at, true),
+            None => return text,
+        },
+        (false, false) => return text,
     };
-    match rest.strip_prefix(MARK) {
-        Some(after) => format!("{head} {after}"),
-        None => format!("{head}{rest}"),
+    let after = at + if header_drops { MARK.len_utf8() } else { 0 };
+    match text[after..].strip_prefix(MARK) {
+        Some(rest) => format!("{} {rest}", &text[..at]),
+        None if header_drops => format!("{}{}", &text[..at], &text[after..]),
+        None => text,
     }
+}
+
+/// Where the header yq's header step sets aside from `text` ends, when a byte-order mark stands
+/// there (#9180): at the start of the first line that is not blank, a comment, a `%YAML`
+/// directive or a `---` line with nothing but blanks or a comment after it, or after the blanks
+/// of a `---` line that has the mark where its text would start.
+fn header_mark_at(text: &str) -> Option<usize> {
+    const MARK: char = '\u{feff}';
+    let mut pos = 0;
+    while pos < text.len() {
+        let line_end = text[pos..]
+            .find(['\n', '\r'])
+            .map_or(text.len(), |at| pos + at);
+        let line = &text[pos..line_end];
+        let blank = line.trim_matches([' ', '\t']);
+        let marker_rest = blank.strip_prefix("---");
+        let is_header = blank.is_empty()
+            || blank.starts_with('#')
+            || blank.starts_with("%YAML ")
+            || marker_rest.is_some_and(|rest| {
+                let rest = rest.trim_start_matches([' ', '\t']);
+                rest.is_empty() || rest.starts_with('#')
+            });
+        if !is_header {
+            // `--- ` then the mark: the text of that line starts at the mark.
+            if let Some(rest) = line.strip_prefix("---") {
+                let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+                if spaces > 0 && rest[spaces..].starts_with(MARK) {
+                    return Some(pos + 3 + spaces);
+                }
+            }
+            return line.starts_with(MARK).then_some(pos);
+        }
+        pos = line_end;
+        if text[pos..].starts_with("\r\n") {
+            pos += 2;
+        } else {
+            pos += 1;
+        }
+    }
+    None
 }
 
 /// [`decode_yaml_text`], optionally skipping yq's control-character rejection when `allow_controls`
