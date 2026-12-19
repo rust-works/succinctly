@@ -20816,9 +20816,7 @@ fn resolve_one_meta_assign(
     // A key target keeps the members only: the key of a sequence item is its index, not a node.
     let key_target = key_prefix.is_some() || mixed_keys;
     let mut paths: Vec<(Vec<MetaPathStep>, bool)> = Vec::new();
-    let one_target = [target];
-    let per_branch: &[&Expr] = if mixed_keys { &branches } else { &one_target };
-    for branch in per_branch {
+    for branch in &branches {
         let branch_prefix = if mixed_keys {
             branch.key_node_prefix()
         } else {
@@ -20832,9 +20830,14 @@ fn resolve_one_meta_assign(
             (*branch).clone()
         };
         let path_expr = Expr::Builtin(Builtin::Path(Box::new(path_target)));
-        // A branch the evaluation cannot take leaves the whole target unresolved, as a target of
-        // one branch does: the real evaluation reports it, and nothing is written for the rest.
+        // A branch that cannot be evaluated leaves the whole target unresolved: the real
+        // evaluation reports it, and nothing is written for the rest.
         let Some(found) = evaluate_input_quiet(current, &path_expr) else {
+            // #9293: a branch the filter built (`{"a": 1}.a`) has a value and no path. It is no
+            // node of the document, so yq writes the other branches.
+            if branch_prefix.is_none() && evaluate_input_quiet(current, branch).is_some() {
+                continue;
+            }
             return true;
         };
         let is_key = branch_prefix.is_some();
