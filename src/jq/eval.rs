@@ -46886,7 +46886,9 @@ fn crlf_header_mark_at(text: &str) -> Option<usize> {
     const MARK: char = '\u{feff}';
     let end = text.find("\r\n")?;
     let first = &text[..end];
-    let blank = first.chars().all(|c| matches!(c, ' ' | '\u{2028}' | '\u{2029}' | '\u{85}'));
+    let blank = first
+        .chars()
+        .all(|c| matches!(c, ' ' | '\u{2028}' | '\u{2029}' | '\u{85}'));
     let marker = first
         .strip_prefix("---")
         .is_some_and(|rest| rest.chars().all(|c| matches!(c, ' ' | '\t')));
