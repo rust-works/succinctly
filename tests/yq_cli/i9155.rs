@@ -32,6 +32,8 @@ const READ: &[&str] = &[
     "a\n---\n[\u{65e5}\u{672c}",
     "a\n...\n\u{65e5}\u{672c}: x",
     "a\n---\n\u{2028}x",
+    "a\n---\n\u{2028}\u{2029} \u{85}x",
+    "a\n---\n\u{2028}\u{2028}",
     "a\n---\n\u{a0}@x",
     // Directives with a comment, two digits or an escape.
     "a\n...\n%YAML 1.2#c\n---\n",
@@ -60,6 +62,7 @@ const REFUSED: &[&str] = &[
     "a\n...\n---\n\"q",
     // A line break of go-yaml's in front of the token.
     "a\n---\n\u{2028}@x",
+    "a\n---\n\u{2028}\u{2029} \u{85}@x",
     "a\n---\n[\u{2028}@x",
     // Directives go-yaml does not read.
     "a\n...\n%YAML 1.2 x\n---\n",

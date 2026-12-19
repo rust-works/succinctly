@@ -47517,6 +47517,19 @@ fn first_token_scans(rest: &[u8]) -> bool {
         .map_or(rest, |end| &rest[..end]);
     let blank = |b: &u8| matches!(b, b' ' | b'\t');
     let name_char = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    // U+0085, U+2028 and U+2029 break a line for go-yaml: the token is what follows them.
+    let mut line = line;
+    let mut broken = false;
+    while let Some(after) = [&b"\xC2\x85"[..], b"\xE2\x80\xA8", b"\xE2\x80\xA9"]
+        .iter()
+        .find_map(|&end| line.strip_prefix(end))
+    {
+        line = &after[after.iter().take_while(|&b| blank(b)).count()..];
+        broken = true;
+    }
+    if broken && line.is_empty() {
+        return true;
+    }
     match line.first() {
         None => false, // patchcov: coverage tolerate-line reason="unreachable: every caller passes a token that is there (#8239, #9100)"
         Some(b'&' | b'*') => line.get(1).is_some_and(name_char),
@@ -47556,17 +47569,7 @@ fn first_token_scans(rest: &[u8]) -> bool {
                         && after.iter().find(|b| !blank(b)).is_none_or(|&b| b == b'#')))
         }
         Some(b'#' | b'%' | b'@' | b'`') => false,
-        // U+0085, U+2028 and U+2029 break a line for go-yaml: the token is what follows.
-        Some(&b) => match [&b"\xC2\x85"[..], b"\xE2\x80\xA8", b"\xE2\x80\xA9"]
-            .iter()
-            .find_map(|&end| line.strip_prefix(end))
-        {
-            Some(after) => {
-                let after = &after[after.iter().take_while(|&b| blank(b)).count()..];
-                after.is_empty() || first_token_scans(after)
-            }
-            None => b.is_ascii_graphic() || !b.is_ascii(),
-        },
+        Some(&b) => b.is_ascii_graphic() || !b.is_ascii(),
     }
 }
 
