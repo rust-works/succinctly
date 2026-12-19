@@ -76272,10 +76272,15 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 // #8199: nor, in an `--eval-all` assignment's own run of a document, of one whose
                 // left side selects nothing, as `eval_assign` answers it
                 // (`(.zz[] | select(. == 1)) = (.b | key | error(.))` over `b: 2` is `zz: []`).
-                if assign.is_some_and(|(path, _, _)| {
-                    super::eval::yq_assign_rhs_unused::<S>(path, &value)
-                        || super::eval::yq_dynamic_assign_rhs_unused::<S>(path, &value)
-                        || super::eval::yq_assign_rhs_skipped::<S>(path, &value)
+                // #9223: not when the right side already is the `null` this rewrite puts there, or
+                // the stage comes back here unchanged and the call recurses until the stack is gone
+                // (a target whose own key reads node metadata, `.a[0 | line] = 5`, still needs the
+                // extension after the rewrite).
+                if assign.is_some_and(|(path, rhs, _)| {
+                    !matches!(strip_parens(rhs), Expr::Literal(Literal::Null))
+                        && (super::eval::yq_assign_rhs_unused::<S>(path, &value)
+                            || super::eval::yq_dynamic_assign_rhs_unused::<S>(path, &value)
+                            || super::eval::yq_assign_rhs_skipped::<S>(path, &value))
                 }) {
                     let mut unread = strip_parens(stage).clone();
                     if let Expr::Assign { value: rhs, .. }
