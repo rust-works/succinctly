@@ -3474,6 +3474,8 @@ In an input file with an alias or a merge key anywhere in it, such a target dele
 With `--eval-all` the same holds for any input that contains a `*` or a `<`, and in every mode for a filter with `load`, `from_yaml`, `env(X)` or `eval`, whose documents may have them.
 A reader after a comma that holds `.` (`.a |= del((.c, .) | line)`) or after a `select` in the target (`.a[] |= del(select(key == 0) | line)`) deletes the updated node in yq, and nothing here, and so does a `del` after a computed value that keeps its node's parent (`.a.c |= (. + 1 | del(line))`).
 After a binding or an `omit` in the body (`.a |= (. as $q | del(line))`) yq deletes the updated node as well, and it stays here.
+So it does after a write or a `sort_keys` in a `with` (`with(.a; sort_keys(.) | del(line))`); the same body in `.a |= (...)` matches yq.
+`.a |= map_values(del(line))` empties `.a` in yq and changes nothing here, and `.a |= del(.. | line)` empties `.a` here where yq deletes it.
 Outside an update, a reader of a computed value (`null | del(.[1], line)`) changes nothing about the other targets here; yq stops at it where the value has no parent.
 So it is at the document root after an earlier stage: `.z = 1 | del(.l[2], line)` pads `.l` in yq, and not here.
 `parent` is counted from where the node was read, except for an item of an array the filter has just built and a node `split_doc` has just passed on: after another step (`.a | split_doc | .x | del(.[0], parent)`) it may name nothing here where it stops the delete in yq.
