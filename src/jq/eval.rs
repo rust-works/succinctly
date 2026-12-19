@@ -46845,41 +46845,49 @@ fn skip_scanner_mark<S: EvalSemantics>(
 
 /// Where the header yq's header step sets aside from `text` ends, when a byte-order mark stands
 /// there (#9180): at the start of the first line that is not blank, a comment, a `%YAML`
-/// directive or a `---` line with nothing but blanks or a comment after it, or after the blanks
-/// of a `---` line that has the mark where its text would start.
+/// directive or a `---` line with nothing but blanks or a comment after it (the comment set off by
+/// a blank, as `---#` is text), or after the blanks of a `---` line that has the mark where its
+/// text would start. A line ends at `\n`; a lone `\r` ends only a `---` line, as it does in yq, and
+/// runs on through a blank line or a comment.
 fn header_mark_at(text: &str) -> Option<usize> {
     const MARK: char = '\u{feff}';
+    const BLANKS: [char; 2] = [' ', '\t'];
     let mut pos = 0;
     while pos < text.len() {
-        let line_end = text[pos..]
-            .find(['\n', '\r'])
-            .map_or(text.len(), |at| pos + at);
-        let line = &text[pos..line_end];
-        let blank = line.trim_matches([' ', '\t']);
-        let marker_rest = blank.strip_prefix("---");
+        let line_end = text[pos..].find('\n').map_or(text.len(), |at| pos + at);
+        let mut line = &text[pos..line_end];
+        if line_end < text.len() {
+            line = line.strip_suffix('\r').unwrap_or(line);
+        }
+        let blank = line.trim_matches(BLANKS);
+        let is_marker = match blank.strip_prefix("---") {
+            Some(rest) => {
+                let tail = rest.trim_start_matches(BLANKS);
+                if (rest.is_empty() || rest.starts_with(BLANKS)) && tail.starts_with('\r') {
+                    // A lone `\r` ends the marker line: the next line starts after it.
+                    pos = line.len() - tail.len() + pos + 1;
+                    continue;
+                }
+                rest.is_empty()
+                    || (rest.starts_with(BLANKS) && (tail.is_empty() || tail.starts_with('#')))
+            }
+            None => false,
+        };
         let is_header = blank.is_empty()
             || blank.starts_with('#')
             || blank.starts_with("%YAML ")
-            || marker_rest.is_some_and(|rest| {
-                let rest = rest.trim_start_matches([' ', '\t']);
-                rest.is_empty() || rest.starts_with('#')
-            });
+            || is_marker;
         if !is_header {
             // `--- ` then the mark: the text of that line starts at the mark.
             if let Some(rest) = line.strip_prefix("---") {
-                let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+                let spaces = rest.len() - rest.trim_start_matches(BLANKS).len();
                 if spaces > 0 && rest[spaces..].starts_with(MARK) {
                     return Some(pos + 3 + spaces);
                 }
             }
             return line.starts_with(MARK).then_some(pos);
         }
-        pos = line_end;
-        if text[pos..].starts_with("\r\n") {
-            pos += 2;
-        } else {
-            pos += 1;
-        }
+        pos = (line_end + 1).min(text.len());
     }
     None
 }

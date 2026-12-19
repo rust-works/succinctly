@@ -64,3 +64,19 @@ fn test_from_yaml_keeps_a_mark_after_a_header_without_the_header_step_9180() -> 
         ],
     )
 }
+
+#[test]
+fn test_from_yaml_reads_a_lone_cr_and_a_marker_comment_as_yq_does_9180() -> Result<()> {
+    check(
+        JSON,
+        &[
+            // A lone `\r` ends a `---` line, but runs on through a blank line or a comment.
+            ("---\\r\u{feff}b", r#""b""#),
+            ("\\r\u{feff}b", "\"\u{feff}b\""),
+            ("# c\\r\u{feff}b", "null"),
+            // `---#` is text, not a marker with a comment, so the mark after it is text too.
+            ("---#\\n\u{feff}b", "\"---# \u{feff}b\""),
+            ("--- #\\n\u{feff}b", "null"),
+        ],
+    )
+}
