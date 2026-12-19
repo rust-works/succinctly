@@ -46893,9 +46893,14 @@ fn crlf_header_mark_at(text: &str) -> Option<usize> {
         .strip_prefix("---")
         .is_some_and(|rest| rest.chars().all(|c| matches!(c, ' ' | '\t')));
     let rest = text[end + 2..].strip_prefix(MARK)?;
-    // A line break or a comment right after that mark is read by yq in ways of its own (the line
-    // after it loses a character), so such text keeps the mark unless nothing follows.
-    let odd = rest.starts_with(['\n', '\r', '#']) && !yq_reads_no_content(rest);
+    // A line break, a comment (after blanks too), a `?` key or a `---`/`...` right after that mark
+    // is read by yq in ways of its own (the line after it loses a character), so such text keeps
+    // the mark unless nothing follows.
+    let next = rest.trim_start_matches(' ');
+    let odd = (next.starts_with(['\n', '\r', '#', '?'])
+        || next.starts_with("---")
+        || next.starts_with("..."))
+        && !yq_reads_no_content(rest);
     ((blank || marker) && !odd).then_some(end + 2)
 }
 
