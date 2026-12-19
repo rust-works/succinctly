@@ -46863,7 +46863,7 @@ fn header_mark_at(text: &str) -> Option<usize> {
         let is_marker = match blank.strip_prefix("---") {
             Some(rest) => {
                 let tail = rest.trim_start_matches(BLANKS);
-                if (rest.is_empty() || rest.starts_with(BLANKS)) && tail.starts_with('\r') {
+                if tail.starts_with('\r') {
                     // A lone `\r` ends the marker line: the next line starts after it.
                     pos = line.len() - tail.len() + pos + 1;
                     continue;
