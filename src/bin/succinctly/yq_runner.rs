@@ -1510,10 +1510,7 @@ thread_local! {
     /// Whether a document with no content of the file being printed prints no empty line of its own
     /// under `--unwrapScalar=false` (#8201, #8259), cleared when a run starts: a later file of an
     /// `--eval-all` run ([`glue_leading_marker_for`]), whose such document took the header route
-    /// only to print its comments (#8154), and an `-i` file after the first, which yq does not
-    /// write (its `-i` over several files writes every result to the first), so its bytes stay as
-    /// main wrote them. Single-file `-i` and the first file of a multi-file `-i` print the empty
-    /// line as yq does (a failed run writes no file since #8252).
+    /// only to print its comments (#8154).
     static NO_WRAPPED_EMPTY_LINE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -31976,21 +31973,141 @@ impl PrintedOrigins {
 /// diagnostic `run_jq` already gives it, exiting with yq's own error status;
 /// any other panic is re-raised unchanged.
 pub fn run_yq(args: YqCommand) -> Result<i32> {
+    // Kept for the one run that has to be made twice (see below).
+    let again = (args.inplace && !args.eval_all).then(|| args.clone());
+    let (code, into_first_file) = run_yq_once(args)?;
+    // #9042: nothing is written after an error, `-e` finding no match or a halt.
+    let succeeded = |code: i32| code == exit_codes::SUCCESS && !super::stdin_offset::halted();
+    let Some(mut plan) = into_first_file.filter(|_| succeeded(code)) else {
+        return Ok(code);
+    };
+    // #8520: ADR-0018 rule 4(a) — YAML that does not read back is rendered again as
+    // `--unwrapScalar=false` would, and refused if that still does not. Over several files the
+    // rendering is the whole run's, so the run is made again.
+    if plan.check_readback && plan.unreadable()?.is_some() {
+        let read_stdin = plan
+            .files
+            .iter()
+            .any(|file| is_stdin_file_argument(Path::new(file)));
+        let Some(mut wrapped) = again.filter(|_| !read_stdin) else {
+            anyhow::bail!(
+                "cannot write in-place output to {}: rendered YAML does not read back",
+                plan.files[0]
+            );
+        };
+        wrapped.unwrap_scalar = Some(false);
+        let (code, rerun) = run_yq_once(wrapped)?;
+        let Some(rerun) = rerun.filter(|_| succeeded(code)) else {
+            return Ok(code);
+        };
+        if let Some(err) = rerun.unreadable()? {
+            anyhow::bail!(
+                "cannot write in-place output to {}: rendered YAML does not read back even with --unwrapScalar=false ({err})",
+                rerun.files[0]
+            );
+        }
+        plan = rerun;
+    }
+    plan.commit()?;
+    Ok(code)
+}
+
+/// An `-i` run over several files without `--eval-all` (#9042): yq writes every file's results into
+/// the first one and leaves the others as they are. The run is the stdout one, its output collected
+/// here, and [`run_yq`] writes it once the run has succeeded.
+struct IntoFirstFile {
+    output: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    files: Vec<String>,
+    input_format: InputFormat,
+    output_format: OutputFormat,
+    front_matter: Option<FrontMatterMode>,
+    document: Option<usize>,
+    check_readback: bool,
+}
+
+impl IntoFirstFile {
+    /// Each file's documents, read again: nothing is written yet. A pipe cannot be read a second
+    /// time (and is not rewritten), so it has none.
+    fn sources(&self) -> Result<Vec<Vec<GatheredSource>>> {
+        let format = resolve_run_input_format(self.input_format, &self.files);
+        let mut sources = Vec::new();
+        for file in &self.files {
+            if !Path::new(file).is_file() {
+                sources.push(Vec::new());
+                continue;
+            }
+            let (documents, _) = gather_input_sources(
+                std::slice::from_ref(file),
+                format,
+                self.front_matter,
+                false,
+                self.output_format,
+                false,
+                false,
+            )?;
+            sources.push(documents);
+        }
+        Ok(sources)
+    }
+
+    /// Why the YAML to be written does not read back, if it does not.
+    fn unreadable(&self) -> Result<Option<succinctly::yaml::YamlError>> {
+        let mut yaml = self.output.borrow().clone();
+        // A front matter's body is the input's own text, not YAML to read back.
+        if self.front_matter.is_some() {
+            for (_, _, body, ..) in self.sources()?.iter().flatten() {
+                let Some(body) = body.as_ref().filter(|body| !body.is_empty()) else {
+                    continue;
+                };
+                if let Some(at) = yaml.windows(body.len()).position(|w| w == body.as_slice()) {
+                    yaml.drain(at..at + body.len());
+                }
+            }
+        }
+        if yaml.is_empty() {
+            return Ok(None);
+        }
+        Ok(YamlIndex::build_yq(&yaml).err())
+    }
+
+    fn commit(&self) -> Result<()> {
+        let sources = self.sources()?;
+        // #3463: a complex mapping key would be written back as `""`.
+        for (file, documents) in self.files.iter().zip(&sources) {
+            for (bytes, format, _, had_bom, _) in documents {
+                if *format != InputFormat::Json {
+                    refuse_yaml_complex_keys_for_inplace(bytes, file, *had_bom)?;
+                }
+            }
+        }
+        // #8172: a first file holding no document `--doc` selects keeps its bytes.
+        if let Some(target) = self.document {
+            if eval_all_documents(&sources[0], Some(target))?.is_empty() {
+                return Ok(());
+            }
+        }
+        write_in_place(Path::new(&self.files[0]), &self.output.borrow())
+    }
+}
+
+/// One run of [`run_yq`], with what `-i` over several files has left to write.
+fn run_yq_once(args: YqCommand) -> Result<(i32, Option<IntoFirstFile>)> {
     // yq dies of SIGPIPE on a closed standard output or error whatever it inherited, a blocked
     // mask included (#7732, #7857).
     super::sigpipe::restore_default_on_this_thread();
     super::jq_runner::silence_depth_guard_panic_line();
     STREAM_TAIL_ERROR.with(|e| *e.borrow_mut() = None);
     UNREADABLE_FILE_ERROR.with(|e| *e.borrow_mut() = None);
+    let mut into_first_file = None;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        jq::with_value_depth_on_stack_floor(|| run_yq_inner(args))
+        jq::with_value_depth_on_stack_floor(|| run_yq_inner(args, &mut into_first_file))
     }));
-    match outcome {
+    let code = match outcome {
         // #2839, #8907: what was good before the bad value or document is out; now the error.
         Ok(Ok(code)) if code == exit_codes::SUCCESS || code == exit_codes::YQ_FAILURE => {
             if let Some(message) = STREAM_TAIL_ERROR.with(|e| e.borrow_mut().take()) {
                 eprintln!("Error: {message}");
-                return Ok(exit_codes::YQ_FAILURE);
+                return Ok((exit_codes::YQ_FAILURE, None));
             }
             Ok(code)
         }
@@ -32002,7 +32119,8 @@ pub fn run_yq(args: YqCommand) -> Result<i32> {
             eprintln!("Error: {message}");
             Ok(exit_codes::YQ_FAILURE)
         }
-    }
+    };
+    Ok((code?, into_first_file))
 }
 
 /// The escapes yq reads in `--lua-prefix` and `--lua-suffix` (#6924): `\n`, `\r`, `\t`, `\\`, `\'` and `\"`.
@@ -32043,7 +32161,7 @@ static HEADER_PREPROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 static FRONT_MATTER_AFTER_BOM: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
+fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>) -> Result<i32> {
     HEADER_PREPROCESS.store(args.header_preprocess, std::sync::atomic::Ordering::Relaxed);
     succinctly::jq::set_yq_header_preprocess(args.header_preprocess);
     FRONT_MATTER_AFTER_BOM.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -32624,23 +32742,40 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         args.split_exp.is_some() || args.debug_node_info,
     );
     // #8181: `-e` reads a printed node by yq's rule when the program only navigates, decided before
-    // the `-o` encoder is piped on. Under `-i`, not over several files without `--eval-all` (a match
-    // writes each file back to itself, where yq writes every result into the first file), and not
-    // for an output other than YAML (whose text of `False` or `!foo false` is not yq's): there the
+    // the `-o` encoder is piped on. Under `-i`, not for an output other than YAML (whose text of `False` or `!foo false` is not yq's): there the
     // rule's extra matches would write files yq leaves, or text yq does not write.
     // Only `-e` reads it: a run without one pays nothing per result.
     if args.exit_status {
         jq::set_yq_node_match_rule(
             is_pure_navigation(&program.expr)
                 && !(args.inplace
-                    && ((!args.eval_all && input_files.len() > 1)
-                        || args.output_format != OutputFormat::Yaml
-                        || output_encoder.is_some())),
+                    && (args.output_format != OutputFormat::Yaml || output_encoder.is_some())),
             args.inplace,
         );
         // #8219: `--eval-all` reads its documents through a rebuilt tree that keeps no alias and no
         // custom tag, so a slice there cannot tell a `!!null` node from an alias to one.
         jq::set_yq_slice_reads_node_tags(!args.eval_all);
+    }
+    // #9042: `-i` over several files is yq's plain run with its output written to the first file.
+    // From here on it runs as the stdout run it is; [`run_yq`] writes the file. `--eval-all`
+    // collects its own (#7042).
+    if args.inplace && !args.eval_all && input_files.len() > 1 {
+        // #4367: yq reads `-` as stdin, which has no file to write back to.
+        if is_stdin_file_argument(Path::new(&input_files[0])) {
+            anyhow::bail!(
+                "write in place flag only applicable when giving an expression and at least one file"
+            );
+        }
+        args.inplace = false;
+        *into_first_file = Some(IntoFirstFile {
+            output: std::rc::Rc::default(),
+            files: input_files.clone(),
+            input_format: args.input_format,
+            output_format: args.output_format,
+            front_matter: args.front_matter,
+            document: args.document,
+            check_readback: check_inplace_yaml_readback,
+        });
     }
     // #7019: read before the #5450 fold below, which moves a navigation inside an array, and before
     // the `-o` encoder is piped on.
@@ -32765,19 +32900,20 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // `-i` keeps the separators: without them a file of several documents is rewritten as one
     // (`length` over three becomes `3 3 3`, one string, when read back), which loses the documents
     // (ADR-0018: matching would corrupt the file; recorded in limitations.md).
-    output_config.no_doc |= results_have_no_document && !args.inplace;
+    output_config.no_doc |= results_have_no_document && !args.inplace && into_first_file.is_none();
     // `-i` never writes ANSI to a file (#809), `--eval-all` included (#7042).
-    if args.inplace {
+    if args.inplace || into_first_file.is_some() {
         output_config.use_color = false;
     }
 
     // Set up output
     let stdout = std::io::stdout();
-    // `--eval-all --inplace` collects the results to write them to the first file (#7042).
-    let mut writer = LoudFlushWriter::new(if args.eval_all && args.inplace {
-        OutSink::Buffer(Vec::new())
-    } else {
-        OutSink::Stdout(stdout.lock())
+    // `--eval-all --inplace` collects the results to write them to the first file (#7042), as
+    // `-i` over several files does (#9042).
+    let mut writer = LoudFlushWriter::new(match into_first_file {
+        Some(plan) => OutSink::Shared(plan.output.clone()),
+        None if args.eval_all && args.inplace => OutSink::Buffer(Vec::new()),
+        None => OutSink::Stdout(stdout.lock()),
     });
 
     // yq --exit-status semantics: exit 1 unless some result is truthy.
@@ -34939,7 +35075,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             }
         }
     } else if args.inplace {
-        // Handle --inplace: process each file and write back to it
+        // Handle --inplace: process the file and write back to it. Several files are the
+        // stdout run, written to the first of them (#9042).
         if input_files.is_empty() {
             anyhow::bail!("--inplace requires at least one file argument");
         }
@@ -34957,16 +35094,13 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
 
         let mut global_doc_index: usize = 0;
         let run_input_format = resolve_run_input_format(args.input_format, &input_files);
-        // #8204: the documents and files after a failed one are still edited (#1615), but yq
-        // stops at that first error, so it is the only one printed.
+        // #8204: the documents after a failed one are still edited (#1615), but yq stops at
+        // that first error, so it is the only one printed.
         sink.print_through_first_program_error();
-        // #8252: yq runs `-i` over several files as one run and writes no file when any of them
-        // fails, so every file's output waits here until the run is over. Under `-e` yq also
-        // writes nothing when no result of the whole run is a match (#8171). Keyed by the file
-        // itself, so that a file named twice is read the second time as the run would have
-        // written it. A single file holds the one buffer it always did; several hold one each.
-        let mut held_back: IndexMap<SameFileKey, (std::path::PathBuf, Vec<u8>)> = IndexMap::new();
-        'inplace_files: for (file_index, file_path) in input_files.iter().enumerate() {
+        // #8252: nothing is written when the run fails, so the output waits here until it is
+        // over. Under `-e` yq also writes nothing when no result is a match (#8171).
+        let mut held_back: Option<(&Path, Vec<u8>)> = None;
+        for (file_index, file_path) in input_files.iter().enumerate() {
             // #2427: `file_index` is a per-file constant on this path -- each
             // file is evaluated independently, so there is no combined
             // array whose top-level index could stand in for it. Real yq
@@ -34980,15 +35114,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             }
             // #4394: the first file's extension decides for all of them.
             let resolved_format = run_input_format;
-            let held = (!held_back.is_empty())
-                .then(|| held_back.get(&same_file_key(path)))
-                .flatten();
-            let file_bytes = match held {
-                Some((_, bytes)) => {
-                    decode_transcoded_input(bytes.clone(), &path.display().to_string())?
-                }
-                None => read_file(path)?,
-            };
+            let file_bytes = read_file(path)?;
             let raw_bom = front_matter::leading_bom_len(&file_bytes) > 0;
             let Some((raw_bytes, resolved_format, had_bom)) = read_input_noting_empty_document(
                 file_bytes,
@@ -35003,11 +35129,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // #5721: entered once the file is read, which is when the run learns whether
             // its document is the synthesized empty one (that has no file to name).
             let _file_index_scope = file_index_scope_for(file_index);
-            // #8201, #8259: single-file `-i` and the first file write the empty line as yq does
-            // (a failed run writes no file since #8252); files after the first keep main's bytes
-            // because yq's `-i` over several files writes every result to the first and leaves
-            // later files untouched.
-            NO_WRAPPED_EMPTY_LINE.with(|cell| cell.set(file_index > 0));
             // #8172: where this file's documents start in `--doc`'s run-wide count.
             let first_doc_of_file = global_doc_index;
             let (input_bytes, format, front_matter_body) = apply_front_matter(
@@ -35044,7 +35165,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // rather than a bool so *any* diagnostic raised while building
             // this file's buffer protects it, not only the streamed ones.
             let reports_before_file = sink.report_count();
-            let program_errors_before_file = sink.program_error_count();
             // Reset per file, not just per run: `--inplace` keeps editing the
             // remaining files after one fails, so a flag left set by an
             // earlier file would break the *next* file's document loop on its
@@ -35140,8 +35260,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                     // `--inplace` branch below — stop
                                     // streaming further documents into this
                                     // file, but still let the shared
-                                    // write-back-then-break-'inplace_files
-                                    // logic after this `if`/`else` run, so
+                                    // write-back logic after this `if`/`else` run, so
                                     // the prefix already streamed is still
                                     // committed to disk.
                                     if sink.halted().is_some() {
@@ -35509,35 +35628,15 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // #1615 adds the `report_count` term; see `reports_before_file`.
             // #8172: a file holding no document `--doc` selects keeps its bytes.
             if will_hold_back {
-                // A file named again keeps the spelling it was first named by, which a failed
-                // write reports; only its bytes move on.
-                match held_back.entry(same_file_key(path)) {
-                    indexmap::map::Entry::Occupied(mut held) => held.get_mut().1 = output_buffer,
-                    indexmap::map::Entry::Vacant(slot) => {
-                        slot.insert((path.to_path_buf(), output_buffer));
-                    }
-                }
-            }
-
-            // halt/halt_error (#791) outranks editing any further files.
-            if sink.halted().is_some() {
-                break 'inplace_files;
-            }
-            // `--on-error=stop` (#5507): no later file is evaluated. Without the flag `--inplace`
-            // carries on (#1615), though the run then writes no file (#8252); a decode failure or
-            // a resource cap does not stop it either, as on every other route.
-            if args.on_error == Some(OnError::Stop)
-                && sink.ends_run_since(program_errors_before_file)
-            {
-                break 'inplace_files;
+                held_back = Some((path, output_buffer));
             }
         }
         // #8252: an error anywhere in the run, or `-e` finding no match, writes no file. A run
         // that stopped on an error before this point (a file that cannot be read or parsed, an
         // output it cannot encode) never gets here, so it writes none either.
         if !sink.hit() && !found_no_match(args.exit_status, any_truthy) {
-            for (_, (file, bytes)) in held_back.drain(..) {
-                write_in_place(&file, &bytes)?;
+            if let Some((file, bytes)) = held_back {
+                write_in_place(file, &bytes)?;
             }
         }
     } else {
@@ -35679,6 +35778,10 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         // untouched body (carried alongside `input_sources`, gathered above).
         let mut split_doc_state = SplitDocState::new(has_split_doc);
         let mut any_yaml_doc_output = false;
+        // A front matter that a closing line ends is printed with its body, and without origins.
+        let any_body = input_sources
+            .iter()
+            .any(|(_, _, body, ..)| body.as_ref().is_some_and(|body| !body.is_empty()));
         for (file_idx, doc_results) in all_results.into_iter().enumerate() {
             // #2427: a file after the first printed result's separates every result, not only a
             // document's first.
@@ -35724,7 +35827,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         per_result_origin
                             && file_output_config.output_format == OutputFormat::Yaml
                             && !output_config.no_doc
-                            && front_matter_body.is_none()
+                            && !any_body
                     });
                 // Add document separator in YAML mode for multi-doc,
                 // between YAML-resolved documents only, not before the
@@ -35746,7 +35849,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     && file_output_config.output_format == OutputFormat::Yaml
                     && !output_config.no_doc
                     && is_multi_doc
-                    && front_matter_body.is_none()
+                    // An empty body is a front matter nothing closes, so nothing else separates it.
+                    && front_matter_body.is_none_or(Vec::is_empty)
                     && any_yaml_doc_output;
                 // #1709 code review: deferred to `output_value` itself
                 // under `-0`, same reason as the `--eval-all`/`--inplace`
@@ -35905,25 +36009,6 @@ fn found_no_match(exit_status: bool, any_truthy: bool) -> bool {
     // #6923: under an `-o=<format>` encoder every result is text, so `-e` reads the value the
     // encoder was handed instead.
     exit_status && !jq::output_encoder_saw_truthy().unwrap_or(any_truthy)
-}
-
-/// What tells two `-i` file arguments apart: the file each one names (its device and inode on Unix,
-/// so a hard link is the same file as the name it links, #8252), or the canonical path, or the
-/// argument as written for one that cannot be resolved.
-#[derive(PartialEq, Eq, Hash)]
-enum SameFileKey {
-    #[cfg(unix)]
-    Inode(u64, u64),
-    Path(std::path::PathBuf),
-}
-
-fn same_file_key(path: &Path) -> SameFileKey {
-    #[cfg(unix)]
-    if let Ok(metadata) = std::fs::metadata(path) {
-        use std::os::unix::fs::MetadataExt;
-        return SameFileKey::Inode(metadata.dev(), metadata.ino());
-    }
-    SameFileKey::Path(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 /// Whether a streamed document value is a YAML string scalar (not a container, null, bool, or

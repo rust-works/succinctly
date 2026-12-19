@@ -221,6 +221,11 @@ pub(crate) fn note_taken() {
     TAKEN.with(|t| t.set(t.get() + 1));
 }
 
+/// Whether the program halted, which [`note_halt`] records.
+pub(crate) fn halted() -> bool {
+    HALTED.with(Cell::get)
+}
+
 /// Records that the program halted (`halt`, `halt_error`).
 pub(crate) fn note_halt() {
     HALTED.with(|h| h.set(true));

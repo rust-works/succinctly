@@ -356,11 +356,11 @@ fn inplace_runs_write_what_they_wrote_before_8162() -> Result<()> {
         writes(&["ea", "-i"], ".a = 1", &["", A])?,
         (Some(1), vec![String::new(), A.into()])
     );
-    // yq writes both results into the first file; without `ea` each file is written its own, and
-    // an empty one among several is passed over.
+    // yq writes both results into the first file, as `-i` without `ea` does here (#9042). An empty
+    // XML file is still read as no document under `-i`, so only the other file's result is written.
     assert_eq!(
         writes(&["-i"], ".a = 1", &["", A])?,
-        (Some(0), vec![String::new(), A.into()])
+        (Some(0), vec!["<a>1</a>\n".into(), A.into()])
     );
     assert_eq!(
         writes(&["-i"], ".a = 1", &[A, COMMENT])?,
@@ -381,8 +381,13 @@ fn split_exp_writes_no_file_over_an_empty_input_8162() -> Result<()> {
 fn doc_selects_the_same_documents_with_and_without_inplace_8162() -> Result<()> {
     const WANT: &str = "<b>2</b>\n<x>1</x>\n";
     expect(&["--doc", "1"], ".x = 1", &[A, "", B], WANT)?;
+    // Under `-i` the results go to the first file, which holds no document 1 and so keeps its
+    // bytes (#8172, #9042).
     let (code, after) = writes(&["--doc", "1", "-i"], ".x = 1", &[A, "", B])?;
-    assert_eq!((code, after[2].as_str()), (Some(0), WANT));
+    assert_eq!(
+        (code, after),
+        (Some(0), vec![A.into(), String::new(), B.into()])
+    );
     Ok(())
 }
 

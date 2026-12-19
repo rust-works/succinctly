@@ -537,7 +537,7 @@ fn in_place_writes_by_the_printed_node_8181() -> Result<()> {
 
 /// Not yq's answer (recorded in `docs/compliance/yq/limitations.md`): these keep the value's
 /// truthiness, so they report no match where yq finds one and leave every file yq writes. A program
-/// that does more than navigate (`.a, false`); `-i` over several files without `--eval-all`, with an
+/// that does more than navigate (`.a, false`); `-i` with an
 /// output other than YAML, over several files under `--eval-all`, or on an alias; and `--eval-all`
 /// over a custom-tagged document. yq exits 0 for each.
 #[test]
@@ -556,11 +556,6 @@ fn rule_stays_off_where_it_could_write_text_yq_does_not_8181() -> Result<()> {
         (
             &["ea", "-e", "-i", ".a", "f.yaml", "g.yaml"],
             &[("f.yaml", "a: FALSE\n"), ("g.yaml", "a: false\n")],
-            "",
-        ),
-        (
-            &["-e", "-i", ".a", "f.yaml", "g.yaml"],
-            &[("f.yaml", "a: False\n"), ("g.yaml", "a: false\n")],
             "",
         ),
         (

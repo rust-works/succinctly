@@ -1,8 +1,7 @@
 //! #8172: `--doc N -i` over several files rewrote every file, so a file holding no document `N`
 //! (counted across the files, as `--doc` counts them on stdout) was left empty. A file with no
-//! selected document now keeps its bytes; the file holding it is written as before, without its
-//! unselected documents. Under `--eval-all` the results go to the first file, which is now
-//! written only when it holds the selected document. `--doc` is succinctly's own flag (yq has
+//! selected document keeps its bytes. Over several files the results go to the first file, with
+//! and without `--eval-all` (#9042), which is written only when it holds the selected document. `--doc` is succinctly's own flag (yq has
 //! none), so these rows pin that rule rather than captured yq output.
 
 use std::process::Command;
@@ -51,8 +50,8 @@ fn a_file_with_no_selected_document_keeps_its_bytes_8172() -> Result<()> {
     let rows: &[(&str, [&str; 3])] = &[
         ("0", ["a: 1\nx: 1\n", N.1, O.1]),
         ("1", ["b: 2\nx: 1\n", N.1, O.1]),
-        ("2", [M.1, "c: 3\nx: 1\n", O.1]),
-        ("3", [M.1, N.1, "d: 4\nx: 1\n"]),
+        ("2", [M.1, N.1, O.1]),
+        ("3", [M.1, N.1, O.1]),
         ("9", [M.1, N.1, O.1]),
     ];
     for (doc, want) in rows {
@@ -68,7 +67,7 @@ fn the_streamed_route_keeps_a_file_with_no_selected_document_8172() -> Result<()
     // `-o yaml` with a path read takes the streamed `-i` route.
     let (code, _, after) = run(&["--doc", "2", "-i", "-o", "yaml", ".c"], &[M, N, O])?;
     assert_eq!(code, Some(0));
-    assert_eq!(after, [M.1, "3\n", O.1]);
+    assert_eq!(after, [M.1, N.1, O.1]);
     let (_, _, after) = run(&["--doc", "1", "-i", "-o", "yaml", ".b"], &[M, N, O])?;
     assert_eq!(after, ["2\n", N.1, O.1]);
     Ok(())
@@ -80,7 +79,10 @@ fn a_json_file_with_no_selected_document_keeps_its_bytes_8172() -> Result<()> {
     let n = ("n.json", "{\"c\":3}\n");
     let (code, _, after) = run(&["--doc", "2", "-i", ".x = 1"], &[m, n])?;
     assert_eq!(code, Some(0));
-    assert_eq!(after, [m.1, "{\n  \"c\": 3,\n  \"x\": 1\n}\n"]);
+    assert_eq!(after, [m.1, n.1]);
+    let (code, _, after) = run(&["--doc", "1", "-i", ".x = 1"], &[m, n])?;
+    assert_eq!(code, Some(0));
+    assert_eq!(after, ["{\n  \"b\": 2,\n  \"x\": 1\n}\n", n.1]);
     Ok(())
 }
 
@@ -104,10 +106,14 @@ fn eval_all_writes_the_first_file_only_when_it_holds_the_selected_document_8172(
 
 #[test]
 fn exit_status_follows_the_selected_document_8172() -> Result<()> {
+    // The match is in the second file, so the first keeps its bytes.
     let (code, _, after) = run(&["--doc", "2", "-i", "-e", ".c"], &[M, N, O])?;
     assert_eq!(code, Some(0));
-    assert_eq!(after, [M.1, "3\n", O.1]);
-    // No match: the selected file is kept too (#8171).
+    assert_eq!(after, [M.1, N.1, O.1]);
+    let (code, _, after) = run(&["--doc", "1", "-i", "-e", ".b"], &[M, N, O])?;
+    assert_eq!(code, Some(0));
+    assert_eq!(after, ["2\n", N.1, O.1]);
+    // No match: the run fails and nothing is written (#8171).
     let (code, _, after) = run(&["--doc", "2", "-i", "-e", ".x"], &[M, N, O])?;
     assert_eq!(code, Some(1));
     assert_eq!(after, [M.1, N.1, O.1]);

@@ -435,7 +435,7 @@ succinctly yq '.users[]' input.yaml
 - `-s, --slurp`: Read all inputs into an array and use it as the single input value
 - `-p, --input-format <FORMAT>`: Input format: `auto` (default), `yaml`, `json`, `props`, `csv`, `tsv`, `ini`, `kyaml`, `xml`, `toml`, `base64`, `uri`. `base64` and `uri` decode the whole input to one string, as yq does; `props` reads a Java properties file as yq's decoder does (each key a path, each value a string, comments kept, `--properties-array-brackets` read too); `csv` and `tsv` read a table as a sequence of mappings from its header (each cell a snippet of YAML unless `--csv-auto-parse=false` / `--tsv-auto-parse=false`, `--csv-separator` read too); `ini` reads a file as go-ini does (a mapping per section, the keys before the first at the root, every value a string, `--ini-preserve-quotes` read too); `kyaml` reads KYAML (and block YAML) with the YAML reader and a first file named `*.kyaml` or `*.ky` under `auto` prints as KYAML; `xml` reads an element as a mapping of its attributes (`+@name`) and children, its text as `+content`, every value a string, as yq's decoder does (`--xml-attribute-prefix`, `--xml-content-name`, `--xml-proc-inst-prefix`, `--xml-directive-name`, `--xml-keep-namespace`, `--xml-raw-token`, `--xml-skip-directives`, `--xml-skip-proc-inst` and `--xml-strict-mode` read too) and a first file named `*.xml` or `*.x` under `auto` prints as XML; `toml` reads a TOML file as yq's go-toml decoder does (numbers keep their spelling, comments are kept, tables and `[[arrays of tables]]` are merged as yq merges them); `auto` picks one of them for a first file named `*.xml`, `*.x`, `*.base64`, `*.uri`, `*.csv`, `*.tsv`, `*.ini`, `*.toml` or `*.properties` (`*.props`, `*.p`) and then prints in that format too (#6925)
 - `--validate`: Validate YAML strictly (opt-in) before processing; reports line:column errors and bails without producing output (see [YAML Validation](#yaml-validation))
-- `-i, --inplace`: Update the file in place
+- `-i, --inplace`: Update the file in place. Over several files every file's results are written into the **first** file and the others are left unchanged, as yq does (#9042); to edit each file, run it once per file (`find . -name '*.yaml' -exec succinctly yq -i '.a = 1' {} \;`). Nothing is written when the run fails, when `-e` finds no match, or on `halt`
 - `--doc <N>`: Select specific document by 0-based index from multi-document stream
 - `--eval-all`, `--ea`: Evaluate the filter once over the list of every document of every file, exposing `file_index`/`fileIndex`/`fi` for cross-file merges (e.g. `select(file_index == 0)`). The filter never sees a containing array, so it applies per document; `[E]` collects across the whole list and a binary operator pairs both operands over it, matching real yq — see [yq Language Reference](../reference/yq-language.md#cross-file-operations) (#715, #2427). Reads documents through the `OwnedValue` DOM, same as `--slurp`, so output carries no comments regardless of the input. Incompatible with `--slurp`, `--inplace`, `--raw-input`, `--split-exp`, `--front-matter`
 - `-f, --front-matter <MODE>`: Treat input as text with a `---`-fenced YAML front matter header (e.g. Markdown). `extract` evaluates only the front matter, discarding the body; `process` re-emits the transformed front matter followed by the untouched body. Incompatible with `--doc`, `--null-input`, `--raw-input`, `--eval-all`, an explicit `--input-format json`, `props`, `toml`, `base64` or `uri` (front matter is YAML by definition); `process` mode also requires YAML output and is incompatible with `--slurp`; `extract` mode is incompatible with `--inplace` (it captures no body to reattach, so `-i` would discard everything after the closing fence). Position builtins (`at_offset`, `at_position`, `line`, `column`) resolve against the extracted YAML block's own coordinates, not the original file — a `line`/`column` reported under `--front-matter` does not match the file's line/column
@@ -491,8 +491,8 @@ makes this explicit, or switches it off:
 
 | Mode                  | Behaviour                                                                |
 |-----------------------|--------------------------------------------------------------------------|
-| *(not given)*         | yq's: stop at the first error, exit 1 (`--inplace` carries on)           |
-| `--on-error=stop`     | The same, and `--inplace` too evaluates no file after a failed one       |
+| *(not given)*         | yq's: stop at the first error, exit 1 (`-i` on one file carries on)      |
+| `--on-error=stop`     | The same, spelled out                                                    |
 | `--on-error=continue` | Every document and file is still evaluated, every error reported; exit 1 |
 
 ```bash
@@ -501,7 +501,7 @@ printf 'a: 1\n---\na: x\n---\na: 2\n' | succinctly yq --on-error=continue '.a | 
 ```
 
 The exit code is 1 in every mode (yq's is 1 for an error and for `-e`'s falsy
-result alike). `--inplace` carries on past a failed file unless
+result alike). `-i` on one file carries on past a failed document unless
 `--on-error=stop` is given, but in every mode a run with an error writes no
 file, as yq's does.
 

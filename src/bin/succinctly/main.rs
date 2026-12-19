@@ -1371,7 +1371,7 @@ pub enum FrontMatterMode {
 /// than jq's (`-I` takes a default value, not `Option`; no `-c` at all)
 /// and would need their own oracle verification before adding an
 /// `overrides_with_all` last-wins group, not attempted here.
-#[derive(Debug, Parser)]
+#[derive(Debug, Clone, Parser)]
 #[command(name = "yq")]
 #[command(about = "Command-line YAML processor (yq-compatible)", long_about = None)]
 pub struct YqCommand {
@@ -1742,7 +1742,8 @@ pub struct YqCommand {
     )]
     pub indent: u8,
 
-    /// Update the file in place
+    /// Update the file in place. Over several files every result is written to the first one
+    /// and the others are left as they are, as yq does (#9042)
     #[arg(short = 'i', long, overrides_with = "inplace")]
     pub inplace: bool,
 
