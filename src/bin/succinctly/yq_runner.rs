@@ -16812,36 +16812,297 @@ fn drop_replaced_tagged_text(expr: &Expr, tree: &mut CommentTree) {
     if !tree_has_any_mistagged_spelling(tree) || is_bare_reverse_update(expr) {
         return;
     }
-    drop_replaced_tagged_text_walk(expr, tree);
+    // What a write replaced is looked up in the result's tree by the write's own path. That finds
+    // another node once a `del` has moved elements, and misses the anchor's node that a write
+    // through an alias changes. A spelled key (`.m[0x2]`) loses its spelling in those steps, and
+    // the spelling is what names a mapping's key. After two item writes with one of them in a
+    // `with`, the reconcile may have matched a grown sequence's items by value, one off.
+    let item_writes = item_write_count(expr);
+    let precise = !may_move_items(expr)
+        && (item_writes < 2 || !has_update_by_writes(expr))
+        && !tree_has_anchor_or_alias(tree)
+        && !jq::walk::any_subexpr(expr, &mut |e| {
+            e.spelled_int_bracket().is_some() || writes_in_its_value(e)
+        });
+    // `.d += [x]` leaves every element where it was, but only with no other stage to move them.
+    if let Expr::CompoundAssign {
+        path,
+        op: AssignOp::Add,
+        value,
+    } = strip_parens(expr)
+    {
+        if let (true, Expr::Array(_), Some(targets)) =
+            (precise, strip_parens(value), tagged_text_targets(path))
+        {
+            let appends = targets.iter().all(|steps| {
+                matches!(
+                    comment_tree_at_path_mut(tree, steps),
+                    Some(CommentTree::Array(..))
+                )
+            });
+            if appends {
+                return;
+            }
+        }
+    }
+    let mode = match item_writes {
+        _ if !precise => TextDrop::Coarse,
+        1 => TextDrop::LoneItem,
+        _ => TextDrop::Precise,
+    };
+    drop_replaced_tagged_text_walk(expr, tree, mode);
 }
 
-fn drop_replaced_tagged_text_walk(expr: &Expr, tree: &mut CommentTree) {
+/// How [`drop_replaced_tagged_text_walk`] follows a write.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextDrop {
+    /// Only a plain `=` or `|=` of one static path; any other write gives up the whole tree's text.
+    Coarse,
+    /// Every write of static paths, by the node each one names.
+    Precise,
+    /// The same, where one sequence item at most is written, so an index from the end still names it.
+    LoneItem,
+}
+
+/// Whether a `del` in `expr` may remove a sequence's item and so move the ones after it: any but
+/// one of static paths that each end in a key no sequence has.
+fn may_move_items(expr: &Expr) -> bool {
+    jq::walk::any_subexpr(expr, &mut |e| {
+        let Expr::Builtin(Builtin::Del(path)) = e else {
+            return false;
+        };
+        static_nav_targets(path, false).is_none_or(|targets| {
+            !targets.iter().all(|steps| {
+                matches!(steps.last(), Some(TreeStep::Key(k)) if jq::yq_parse_int64(k).is_none())
+            })
+        })
+    })
+}
+
+/// How many nodes the writes and `del`s of `expr` name through a sequence item or a key yq can read
+/// as one. Only static paths are counted: any other path gives up the whole tree's text anyway.
+fn item_write_count(expr: &Expr) -> usize {
+    let mut count = 0;
+    jq::walk::any_subexpr(expr, &mut |e| {
+        let path = match e {
+            Expr::Assign { path, .. }
+            | Expr::Update { path, .. }
+            | Expr::CompoundAssign { path, .. }
+            | Expr::AlternativeAssign { path, .. }
+            | Expr::Builtin(Builtin::Del(path)) => path,
+            _ => return false,
+        };
+        let is_item = |step: &TreeStep<'_>| match step {
+            TreeStep::Index(_) => true,
+            TreeStep::Key(key) => jq::yq_parse_int64(key).is_some(),
+        };
+        let targets = tagged_text_targets(path).unwrap_or_default();
+        count += targets
+            .iter()
+            .filter(|steps| steps.iter().any(is_item))
+            .count();
+        false
+    });
+    count
+}
+
+/// Whether `expr` is a write whose right-hand side writes too (`.n += (.t = null | 1)`), which yq
+/// applies to the document.
+fn writes_in_its_value(expr: &Expr) -> bool {
+    let (Expr::Assign { value, .. }
+    | Expr::CompoundAssign { value, .. }
+    | Expr::AlternativeAssign { value, .. }) = expr
+    else {
+        return false;
+    };
+    jq::walk::any_subexpr(value, &mut |e| {
+        matches!(
+            e,
+            Expr::Assign { .. }
+                | Expr::Update { .. }
+                | Expr::CompoundAssign { .. }
+                | Expr::AlternativeAssign { .. }
+                | Expr::Builtin(Builtin::Del(_))
+        )
+    })
+}
+
+/// Whether `expr` has an update whose filter is itself writes (`with(P; .a = 1)`).
+fn has_update_by_writes(expr: &Expr) -> bool {
+    jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(e, Expr::Update { filter, .. }
+            if is_write_chain(filter) && !matches!(strip_parens(filter), Expr::Identity))
+    })
+}
+
+/// Whether `tree` declares an anchor or holds an alias anywhere.
+fn tree_has_anchor_or_alias(tree: &CommentTree) -> bool {
+    tree.anchor_mark().is_some()
+        || match tree {
+            CommentTree::Array(_, items) => items.iter().any(tree_has_anchor_or_alias),
+            CommentTree::Object(_, fields, _) => fields.values().any(tree_has_anchor_or_alias),
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => false,
+        }
+}
+
+/// The node a write to `steps` replaces, and whether the steps reach it. `.d["0"]` names an item,
+/// and `.m[1]` the mapping's key `1` (not `0x1` or `01`, which yq compares as text). An item counted
+/// from the end (`.d["-1"]`) is looked up only where this is the one item written (`lone`):
+/// otherwise the sequence may have grown since, and the sequence is the answer, with everything
+/// under it, as a `!!null` is for any step into it. `None` where the result has no such node, or the
+/// steps go into another scalar, which yq ignores. What a write added is there, with the text of a
+/// node an earlier `del` removed if the reconcile matched the two.
+fn written_node<'t>(
+    tree: &'t mut CommentTree,
+    steps: &[TreeStep<'_>],
+    lone: bool,
+) -> Option<(&'t mut CommentTree, bool)> {
+    let Some((step, rest)) = steps.split_first() else {
+        return Some((tree, true));
+    };
+    let at = match (&*tree, step) {
+        (CommentTree::Object(_, fields, _), TreeStep::Key(key)) => fields.get_index_of(*key)?,
+        (CommentTree::Object(_, fields, _), TreeStep::Index(i)) => {
+            fields.get_index_of(i.to_string().as_str())?
+        }
+        (CommentTree::Array(..), TreeStep::Index(i)) => *i,
+        (CommentTree::Array(_, items), TreeStep::Key(key)) => {
+            let at = match jq::yq_parse_int64(key) {
+                Some(i) if i >= 0 || lone => resolved_index(i, items.len()),
+                _ => return Some((tree, false)),
+            };
+            at?
+        }
+        (CommentTree::Leaf(_) | CommentTree::Silent(_), _) => {
+            return (tree.meta().tag() == Some("!!null")).then_some((tree, false));
+        }
+    };
+    let node = match tree {
+        CommentTree::Object(_, fields, _) => fields.get_index_mut(at)?.1,
+        CommentTree::Array(_, items) => items.get_mut(at)?,
+        CommentTree::Leaf(_) | CommentTree::Silent(_) => return None,
+    };
+    written_node(node, rest, lone)
+}
+
+/// The nodes a write to `path` replaces, the document root (no steps) included; `None` when the
+/// path does not say which.
+fn tagged_text_targets(path: &Expr) -> Option<Vec<Vec<TreeStep<'_>>>> {
+    if matches!(strip_parens(path), Expr::Identity) {
+        return Some(vec![Vec::new()]);
+    }
+    static_nav_targets(path, false)
+}
+
+/// The keys `value` names when it is an object built from literal keys alone: what `+=` and `*=`
+/// may replace in the mapping they merge it into.
+fn literal_object_keys(value: &Expr) -> Option<Vec<&str>> {
+    let Expr::Object(entries) = strip_parens(value) else {
+        return None;
+    };
+    entries
+        .iter()
+        .map(|entry| match &entry.key {
+            ObjectKey::Literal(key) => Some(key.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `expr` is nothing but writes, `sort_keys` and `.`, so that as the body of `with(P; expr)`
+/// (an update of `P`) it changes the node at `P` in place and never replaces it with something it
+/// read. A `del` here moves no items ([`may_move_items`]).
+fn is_write_chain(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(inner) => is_write_chain(inner),
+        Expr::Pipe(stages) => stages.iter().all(is_write_chain),
+        Expr::Assign { .. }
+        | Expr::Update { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::AlternativeAssign { .. }
+        | Expr::MetaAssign { .. }
+        | Expr::Identity
+        | Expr::Builtin(Builtin::Del(_) | Builtin::SortKeys(_)) => true,
+        _ => false,
+    }
+}
+
+/// [`drop_replaced_tagged_text`]'s walk of `expr`.
+fn drop_replaced_tagged_text_walk(expr: &Expr, tree: &mut CommentTree, mode: TextDrop) {
     match expr {
         Expr::Paren(inner) | Expr::Optional(inner) | Expr::Array(inner) => {
-            drop_replaced_tagged_text_walk(inner, tree);
+            drop_replaced_tagged_text_walk(inner, tree, mode);
         }
         Expr::Pipe(stages) => {
             for stage in stages {
-                drop_replaced_tagged_text_walk(stage, tree);
+                drop_replaced_tagged_text_walk(stage, tree, mode);
             }
         }
         Expr::Comma(branches) => {
             for branch in branches {
-                drop_replaced_tagged_text_walk(branch, tree);
+                drop_replaced_tagged_text_walk(branch, tree, mode);
             }
         }
-        Expr::As { body, .. } => drop_replaced_tagged_text_walk(body, tree),
-        Expr::YqAsWithOuter(b) => drop_replaced_tagged_text_walk(&b.body, tree),
+        Expr::As { body, .. } => drop_replaced_tagged_text_walk(body, tree, mode),
+        Expr::YqAsWithOuter(b) => drop_replaced_tagged_text_walk(&b.body, tree, mode),
         Expr::Assign { path, value } if strip_parens(path) == strip_parens(value) => {}
         Expr::Update { filter, .. } if matches!(strip_parens(filter), Expr::Identity) => {}
-        Expr::Assign { path, .. } | Expr::Update { path, .. } => match static_nav_steps(path) {
-            Some(steps) => {
-                if let Some(node) = comment_tree_at_path_mut(tree, &steps) {
+        Expr::Assign { path, .. } | Expr::Update { path, .. } if mode == TextDrop::Coarse => {
+            match static_nav_steps(path) {
+                Some(steps) => {
+                    if let Some(node) = comment_tree_at_path_mut(tree, &steps) {
+                        drop_tagged_text(node);
+                    }
+                }
+                None => drop_tagged_text(tree),
+            }
+        }
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. }
+            if mode != TextDrop::Coarse =>
+        {
+            let Some(targets) = tagged_text_targets(path) else {
+                drop_tagged_text(tree);
+                return;
+            };
+            for steps in targets {
+                let Some((node, reached)) = written_node(tree, &steps, mode == TextDrop::LoneItem)
+                else {
+                    continue;
+                };
+                match (expr, node) {
+                    (_, node) if !reached => drop_tagged_text(node),
+                    (Expr::Update { filter, .. }, node) if is_write_chain(filter) => {
+                        drop_replaced_tagged_text_walk(filter, node, mode);
+                    }
+                    (
+                        Expr::CompoundAssign {
+                            op: AssignOp::Add | AssignOp::Mul(_),
+                            value,
+                            ..
+                        },
+                        CommentTree::Object(_, fields, _),
+                    ) if literal_object_keys(value).is_some() => {
+                        for key in literal_object_keys(value).into_iter().flatten() {
+                            if let Some(field) = fields.get_mut(key) {
+                                drop_tagged_text(field);
+                            }
+                        }
+                    }
+                    (_, node) => drop_tagged_text(node),
+                }
+            }
+        }
+        // A deleted key that is in the result was written again, as a new node.
+        Expr::Builtin(Builtin::Del(path)) if mode != TextDrop::Coarse => {
+            for steps in static_nav_targets(path, false).into_iter().flatten() {
+                if let Some((node, true)) = written_node(tree, &steps, false) {
                     drop_tagged_text(node);
                 }
             }
-            None => drop_tagged_text(tree),
-        },
+        }
         Expr::Identity
         | Expr::MetaAssign { .. }
         | Expr::Builtin(Builtin::Del(_) | Builtin::SortKeys(_)) => {}
