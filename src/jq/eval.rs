@@ -14777,7 +14777,8 @@ fn reemit_key_union(keys: &Expr, errors: bool) -> bool {
 /// as a literal is: `.a as $v | select(false) | error($v)` raises `1` and `[1, 2] as $v |
 /// select(false) | {"k": $v}` is `{"k": [1, 2]}` in yq. Such a value records where it was bound
 /// ([`Tracked::node`]): a node of the document, or no position for a container that stands at
-/// none; a scalar from no node is already a literal. A frozen value with no node is not a variable:
+/// none; a scalar from no node is already a literal, except a binding of `.` itself, which stays
+/// a snapshot and is told by [`Tracked::yq_var`] (#9161). A frozen value with no node is not a variable:
 /// a `file_index`, `filename` or `path` read in a write's right side resolves to one (#7154), and
 /// it reads the node, so it answers nothing over an empty context (`.k = (select(fi == 0) | fi)`
 /// writes `k: null` to the other files in yq).
@@ -14785,7 +14786,8 @@ fn reemit_outer_value(expr: &Expr) -> bool {
     matches!(
         expr,
         Expr::TrackedVar(tracked)
-            if tracked.node.is_some()
+            if tracked.yq_var
+                || tracked.node.is_some()
                 || tracked.detached_origin.is_some()
                 || tracked.yq_bind_slot.is_some()
     ) || matches!(expr, Expr::DeferredVar(_))
@@ -26676,6 +26678,7 @@ fn static_path_expr(path: &OwnedValue) -> Option<Expr> {
                         src: None,
                         at_doc_root: None,
                         yq_bind_slot: None,
+                        yq_var: false,
                     }))
                 } else {
                     owned_to_expr(component)
@@ -46819,6 +46822,34 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     decode_yaml_text_with_controls::<W, S>(text, optional, false)
 }
 
+/// The text with the byte-order marks yq reads past after the first one (#9158). go-yaml's
+/// scanner skips a mark at column 0 where a token may start and counts it as a column, so a second
+/// mark is read as the space it takes the place of. After a text's leading `---` line yq drops one
+/// mark itself, as it does at the start of the text (`marked` is whether it did), and the scanner
+/// then skips a second (`header_step` is whether yq's header step runs). Other text is returned
+/// as it was.
+fn skip_scanner_mark<S: EvalSemantics>(
+    text: String,
+    marked: bool,
+    header_step: bool,
+    allow_controls: bool,
+) -> String {
+    const MARK: char = '\u{feff}';
+    if allow_controls || S::TAG != EvalTag::Yq {
+        return text;
+    }
+    let (head, rest) = match (marked, text.strip_prefix("---\n")) {
+        (true, _) => ("", text.as_str()),
+        // The header step is what drops that mark, so it is kept under `--header-preprocess=false`.
+        (false, Some(rest)) if header_step => ("---\n", rest.strip_prefix(MARK).unwrap_or(rest)),
+        (false, _) => return text,
+    };
+    match rest.strip_prefix(MARK) {
+        Some(after) => format!("{head} {after}"),
+        None => format!("{head}{rest}"),
+    }
+}
+
 /// [`decode_yaml_text`], optionally skipping yq's control-character rejection when `allow_controls`
 /// is `true` (for transcoded non-YAML codecs such as `from_props`/`from_xml`/`from_csv` and
 /// `load_props`/`load_xml`, #8804).
@@ -46835,6 +46866,13 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
         Some(rest) if !allow_controls && S::TAG == EvalTag::Yq => (rest.to_owned(), true),
         _ => (text, false),
     };
+    // go-yaml's scanner then skips one more mark at column 0 where a token may start, and counts
+    // it as a column (#9158): a second leading mark, and one on the line after a leading `---`
+    // line (where yq drops one itself first), are read as the space they take the place of. A mark
+    // that continues a plain scalar on a later line is text, which this leaves as it was.
+    let header_preprocess =
+        !marked && YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed);
+    let text = skip_scanner_mark::<S>(text, marked, header_preprocess, allow_controls);
     // Only the empty string is yq's `EOF`: whitespace or a bare comment is a document with no
     // content, which decodes to null.
     if text.is_empty() {
@@ -46844,8 +46882,6 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
     // `"\u{feff}--- a\nb" | from_yaml` is `"a b"`, `"\u{feff}--- a\nb: 1"` an error and
     // `"\u{feff}---\n---\nx"` a null document, where the text without the mark is read with its
     // first `--- a` line glued (`"ab"`, `{"ab": 1}`) and its run of markers as one document (`"x"`).
-    let header_preprocess =
-        !marked && YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed);
     let build = |input: &[u8]| {
         if marked {
             crate::yaml::YamlIndex::build_yq_after_bom(input)
@@ -75237,6 +75273,7 @@ fn rewrite_markers<'e>(
                         src: marker.src.clone(),
                         at_doc_root: marker.at_doc_root,
                         yq_bind_slot: marker.yq_bind_slot.clone(),
+                        yq_var: marker.yq_var,
                     })
                 });
                 return Expr::TrackedVar(Rc::clone(rewritten));
@@ -75480,6 +75517,7 @@ fn rewrite_yq_bind_slots<'e>(
                         src: marker.src.clone(),
                         at_doc_root: marker.at_doc_root,
                         yq_bind_slot: Some(new_slot),
+                        yq_var: marker.yq_var,
                     })
                 });
                 return Expr::TrackedVar(Rc::clone(rewritten));
@@ -113666,6 +113704,7 @@ impl<'a> LazyMarker<'a> {
                 src: self.src.clone(),
                 at_doc_root: self.at_doc_root,
                 yq_bind_slot: self.yq_bind_slot.clone(),
+                yq_var: true,
             })
         }))
     }
@@ -114762,6 +114801,7 @@ pub(crate) fn owned_index_key_to_expr<S: EvalSemantics>(key: &OwnedValue) -> Exp
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         })),
         _ => owned_to_expr(key),
     }
@@ -114789,6 +114829,7 @@ fn owned_operand_to_expr<S: EvalSemantics>(value: &OwnedValue) -> Expr {
                 src: None,
                 at_doc_root: None,
                 yq_bind_slot: None,
+                yq_var: false,
             }))
         }
         _ => owned_to_expr(value),
@@ -159308,6 +159349,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         }));
         let mut exprs = Vec::new();
         for src in [
@@ -159360,6 +159402,7 @@ mod tests {
                 src: None,
                 at_doc_root: None,
                 yq_bind_slot: None,
+                yq_var: false,
             }))
         };
         let state = OwnedValue::object_from([("a".to_string(), OwnedValue::Int(0))]);
@@ -159428,6 +159471,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         }));
         let add = Expr::CompoundAssign {
             op: AssignOp::Add,
@@ -168510,6 +168554,16 @@ mod tests {
         let read = Expr::tracked_value(OwnedValue::Int(1));
         assert_eq!(yq_empty_context_reemit(&read), None);
         assert!(!yq_stage_can_reemit(&read));
+        // The same snapshot bound by an `as` is a variable, so it answers (#9161).
+        let Expr::TrackedVar(snapshot) = &read else {
+            unreachable!("`tracked_value` builds a `TrackedVar`");
+        };
+        let as_bound = Expr::TrackedVar(Rc::new(Tracked {
+            yq_var: true,
+            ..(**snapshot).clone()
+        }));
+        assert_eq!(yq_empty_context_reemit(&as_bound), Some(as_bound.clone()));
+        assert!(yq_stage_can_reemit(&as_bound));
         // A scalar is still a literal, and jq mode keeps a container as a value as before.
         assert!(matches!(bound("$v", &OwnedValue::Int(1)), Expr::Literal(_)));
         let jq =
@@ -174223,6 +174277,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         }));
         let call = parse("def f: .; f").unwrap();
         let def_call = match &call {
@@ -174360,6 +174415,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         }));
         let resolver = parse("keys").unwrap();
         let plain = parse(". + 1").unwrap();
@@ -214110,6 +214166,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         };
         let here = BindOrigin::Node {
             node: 3,
@@ -214154,6 +214211,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         };
         assert!(!marker_needs_demotion(&null_at, &elsewhere));
         // The positional origins are never demoted -- they are certified by
@@ -215487,6 +215545,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         };
         let root = RootWitness::Node {
             node: 3,
@@ -215522,6 +215581,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         };
         assert!(marker_needs_demotion(&bare, &RootWitness::Owned));
         let untracked = Tracked {
@@ -215552,6 +215612,7 @@ mod tests {
                 src: None,
                 at_doc_root: None,
                 yq_bind_slot: None,
+                yq_var: false,
             }))
         };
         let origin_of = |e: &Expr| match e {
@@ -215572,6 +215633,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         });
         assert!(marker_is_root(&same_marker, &root));
         let same = Expr::TrackedVar(same_marker);
@@ -215673,6 +215735,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         };
         let chain = vec![(Rc::new(inner.clone()), OwnedValue::string("b"))];
         let frame_at = |components: &[&str]| {
@@ -215769,6 +215832,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         };
         let frame = Frame::enter(&Expr::Identity);
         assert!(frame.at.is_none(), "no position to certify against");
@@ -215805,6 +215869,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         };
         assert!(!marker_identical::<JqSemantics>(
             &one,
@@ -215823,6 +215888,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         };
         assert!(marker_identical::<JqSemantics>(
             &null,
@@ -215838,6 +215904,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         };
         assert!(marker_identical::<JqSemantics>(&snapshot, &rebuilt, &frame));
         assert!(marker_identical::<YqSemantics>(&snapshot, &rebuilt, &frame));
@@ -215924,6 +215991,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         };
         assert!(marker_identical::<JqSemantics>(&snapshot, &fresh, &at_root));
         assert!(!marker_identical::<JqSemantics>(
@@ -216547,6 +216615,7 @@ mod tests {
                 src: None,
                 at_doc_root: None,
                 yq_bind_slot: None,
+                yq_var: false,
             }))
         };
         let origin_of = |e: &Expr| match e {
@@ -216564,6 +216633,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         });
         assert!(marker_is_root(&same_marker, &root));
         let same = Expr::TrackedVar(same_marker);
@@ -216598,6 +216668,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         });
         assert!(!marker_is_root(
             &exact_root,
@@ -216690,6 +216761,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         }));
         let root = RootWitness::Node {
             node: 3,
@@ -216812,6 +216884,7 @@ mod tests {
                 src: None,
                 at_doc_root: None,
                 yq_bind_slot: None,
+                yq_var: false,
             }))
         };
         let origin_of = |e: &Expr| match e {
@@ -216877,6 +216950,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         }));
         let own = RootWitness::Node {
             node: 3,
@@ -216941,6 +217015,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         }));
         let plain = Expr::Pipe(vec![untracked.clone(), Expr::Identity].into());
         assert!(matches!(
@@ -216993,6 +217068,7 @@ mod tests {
                 src: None,
                 at_doc_root: None,
                 yq_bind_slot: None,
+                yq_var: false,
             }))
         };
         let node = BindOrigin::Node {
@@ -217052,6 +217128,7 @@ mod tests {
                 src: None,
                 at_doc_root: None,
                 yq_bind_slot: None,
+                yq_var: false,
             }))
         };
         let raise = |node: usize| Expr::Error(Some(Box::new(marker(node))));
@@ -217145,6 +217222,7 @@ mod tests {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         })))));
         let named = RootWitness::Node {
             node: 3,
@@ -218387,6 +218465,7 @@ mod tests {
                 src: None,
                 at_doc_root: None,
                 yq_bind_slot: None,
+                yq_var: false,
             }))
         };
         let source =
@@ -225335,6 +225414,7 @@ mod touched_edge_cases_2999 {
             src: None,
             at_doc_root: None,
             yq_bind_slot: None,
+            yq_var: false,
         }));
         let Expr::Builtin(Builtin::IsEmpty(operand)) =
             parse("isempty(foreach (1,2) as $i (1; try .a; .))").unwrap()
