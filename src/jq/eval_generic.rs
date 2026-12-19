@@ -4820,6 +4820,33 @@ impl KeyMeta {
             ..self.clone()
         }
     }
+
+    /// Whether the key was written behind any explicit tag.
+    #[must_use]
+    pub fn is_tagged(&self) -> bool {
+        self.tag.is_some()
+    }
+
+    /// [`Self::with_style_stripped`] for the key whose text is `text` (#9279).
+    ///
+    /// yq's encoder writes an explicit tag other than `!!str` exactly when the unquoted text
+    /// would not resolve to it, so `!!bool yes: v` and `!!float 1: v` keep theirs and
+    /// `!!timestamp 2001-12-14: v` does not, and leaves none of them quoted.
+    #[must_use]
+    pub fn with_style_stripped_for(&self, text: &str) -> Self {
+        match self.tag.as_deref() {
+            Some(tag) if !matches!(tag, "!!str" | "!!merge") && !text.is_empty() => Self {
+                style: if self.style == KEY_STYLE_PLAIN_MERGE {
+                    KEY_STYLE_PLAIN_MERGE
+                } else {
+                    ""
+                },
+                tag: (crate::yaml::go_yaml_resolved_tag(text) != tag).then(|| tag.to_string()),
+                ..self.clone()
+            },
+            _ => self.with_style_stripped(),
+        }
+    }
 }
 
 impl CommentTree {

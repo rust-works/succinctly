@@ -28173,6 +28173,21 @@ fn strip_presentation_style_at_depth(
             };
             let keeps_tagged_spelling = tagged_spelling(tree.meta(), value)
                 .is_some_and(|spelling| !spelling_names_value(spelling, value));
+            // #9279: a string's explicit tag is written when its text would not resolve to it,
+            // and never beside quotes; a `!!str` one only for a YAML 1.1 bool spelling, and
+            // otherwise leaves the node known to be a string.
+            let tagged_text = match (tree.meta().tag(), value) {
+                (Some(tag), OwnedValue::String(text)) if tag != "!!merge" && !text.is_empty() => {
+                    Some((tag, &**text))
+                }
+                _ => None,
+            };
+            let (style, keeps_str_tag) = match tagged_text {
+                Some(("!!str", text)) if is_yaml_11_bool_word(text) => (tree.style(), true),
+                Some(("!!str", _)) => (VALUE_STYLE_STRING, false),
+                Some(_) => ("", false),
+                _ => (style, false),
+            };
             let next = meta.with_style(style).forgetting_alias_flow();
             // `!!float 0X2A` is text yq cannot compute with, which without its tag would be
             // quoted as a string that reads back as a number (#8594). yq keeps the tag.
@@ -28181,11 +28196,22 @@ fn strip_presentation_style_at_depth(
                 (Some("!!int" | "!!float"), OwnedValue::String(text))
                     if !matches!(resolve_plain_yq(text), ResolvedScalar::Str)
             );
-            CommentTree::leaf(if keeps_tagged_spelling || keeps_number_tag {
-                next
-            } else {
-                strip_core_tag(next, None)
-            })
+            CommentTree::leaf(
+                if keeps_tagged_spelling || keeps_number_tag || keeps_str_tag {
+                    next
+                } else {
+                    match tagged_text {
+                        Some((tag, text)) if tag != "!!str" => {
+                            if go_yaml_resolved_tag(text) == tag {
+                                next.with_tag(None)
+                            } else {
+                                next
+                            }
+                        }
+                        _ => strip_core_tag(next, None),
+                    }
+                },
+            )
         }
         CommentTree::Array(meta, items) => {
             let elements = match value {
@@ -28248,15 +28274,17 @@ fn strip_presentation_style_at_depth(
                     .iter()
                     .map(|(k, key_meta)| {
                         // A quoted key spelled as a YAML 1.1 bool keeps its quoting too.
-                        // `!!str yes: v` keeps its tag the same way (#4088).
-                        let kept = (key_meta.is_quoted() || key_meta.is_str_tagged())
+                        // `!!str yes: v` keeps its tag the same way (#4088). Under any other tag
+                        // the quotes go (#9279).
+                        let kept = (key_meta.is_str_tagged()
+                            || (key_meta.is_quoted() && !key_meta.is_tagged()))
                             && is_yaml_11_bool_word(k);
                         (
                             k.clone(),
                             if kept {
                                 key_meta.clone()
                             } else {
-                                key_meta.with_style_stripped()
+                                key_meta.with_style_stripped_for(k)
                             },
                         )
                     })
