@@ -41,3 +41,25 @@ fn test_to_entries_keeps_comments_with_a_typed_key_9236() -> Result<()> {
     }
     Ok(())
 }
+
+/// Two keys with the same text: the replay looks a key's tag and anchor up by that text, so where
+/// one of them is tagged the comments are not replayed, rather than put the string's tag on the
+/// number key (which printed it as a string). yq prints `!!str 1` and keeps the comments; we print
+/// the keys' own values, as before #9236. A quoted string beside the number stays replayed.
+#[test]
+fn test_to_entries_does_not_give_a_number_key_the_tag_of_a_same_text_key_9236() -> Result<()> {
+    for (doc, want) in [
+        (
+            "!!str 1: 5 # s\n1: 6 # n\n",
+            "- key: \"1\"\n  value: 5\n- key: 1\n  value: 6\n",
+        ),
+        (
+            "\"1\": 5 # s\n1: 6 # n\n",
+            "- key: \"1\"\n  value: 5 # s\n- key: 1\n  value: 6 # n\n",
+        ),
+    ] {
+        let (stdout, code) = run_yq_stdin("to_entries", doc, &[])?;
+        assert_eq!((stdout.as_str(), code), (want, 0), "{doc:?}");
+    }
+    Ok(())
+}

@@ -2392,10 +2392,22 @@ pub(super) fn trace_with_aliases(
 /// #2785): the replay reads an owned copy whose keys are strings, so a mapping with a number,
 /// bool or null key would otherwise lose every comment (#9236). Only the key of a list entry, or
 /// of a `{key, value}` entry, may differ, and only where its text is the scalar's own.
-pub(super) fn matches_listed_keys(authoritative: &OwnedValue, replayed: &OwnedValue) -> bool {
+///
+/// `tree` is the replay's: it looks a key's tag and anchor up by text, so a typed key that shares
+/// its text with another entry (`!!str 1: a` beside `1: b`) may carry the other's, and `!!str 1`
+/// on the number key would print it as a string. Such a list is not accepted where one of those
+/// entries' keys has a tag or an anchor.
+pub(super) fn matches_listed_keys(
+    authoritative: &OwnedValue,
+    replayed: &OwnedValue,
+    tree: &CommentTree,
+) -> bool {
     let (OwnedValue::Array(wanted), OwnedValue::Array(got)) = (authoritative, replayed) else {
         return false;
     };
+    if typed_key_shares_a_marked_text(wanted, got, tree) {
+        return false;
+    }
     let same_key = |wanted: &OwnedValue, got: &OwnedValue| {
         wanted == got
             || matches!(got, OwnedValue::String(text)
@@ -2421,6 +2433,45 @@ pub(super) fn matches_listed_keys(authoritative: &OwnedValue, replayed: &OwnedVa
                 }
                 _ => same_key(wanted, got),
             })
+}
+
+/// Whether an entry `got` lists as text where `wanted` types it shares that text with another
+/// entry, one of whose key nodes in `tree` has a tag or an anchor (see [`matches_listed_keys`]).
+fn typed_key_shares_a_marked_text(
+    wanted: &[OwnedValue],
+    got: &[OwnedValue],
+    tree: &CommentTree,
+) -> bool {
+    fn listed(item: &OwnedValue) -> Option<&str> {
+        let key = match item {
+            OwnedValue::Object(entry) => entry.get("key")?,
+            other => other,
+        };
+        match key {
+            OwnedValue::String(text) => Some(text.as_ref()),
+            _ => None,
+        }
+    }
+    // Per text: the entries listing it, and whether one of their key nodes is marked.
+    let mut texts: IndexMap<&str, (usize, bool)> = IndexMap::new();
+    for (at, item) in got.iter().enumerate() {
+        let Some(text) = listed(item) else { continue };
+        let node = tree.at_index(at);
+        let node = match node {
+            CommentTree::Object(..) => node.field("key"),
+            _ => node,
+        };
+        let meta = node.meta();
+        let seen = texts.entry(text).or_default();
+        seen.0 += 1;
+        seen.1 |= meta.tag().is_some() || meta.anchor.is_some();
+    }
+    wanted.iter().zip(got).any(|(wanted, got)| {
+        listed(wanted).is_none()
+            && listed(got)
+                .and_then(|text| texts.get(text))
+                .is_some_and(|&(count, marked)| count > 1 && marked)
+    })
 }
 
 /// Literal file name of a `load("f.yaml")` stage (unwrapping parentheses), for replaying writes
