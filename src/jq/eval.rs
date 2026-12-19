@@ -46857,7 +46857,12 @@ fn skip_scanner_mark<S: EvalSemantics>(
     }
     // The header step is what drops that mark, so it is kept under `--header-preprocess=false`.
     let (at, header_drops) = match (marked, header_step) {
-        (true, _) => (0, false),
+        (true, _) => match crlf_header_mark_at(&text) {
+            Some(at) if YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed) => {
+                return format!("{}{}", &text[..at], &text[at + MARK.len_utf8()..]);
+            }
+            _ => (0, false),
+        },
         (false, true) => match header_mark_at(&text) {
             Some(at) => (at, true),
             None => return text,
@@ -46870,6 +46875,33 @@ fn skip_scanner_mark<S: EvalSemantics>(
         None if header_drops => format!("{}{}", &text[..at], &text[after..]),
         None => text,
     }
+}
+
+/// Where yq's header step drops a mark from text that already lost its first one (#9192): the
+/// first line is blank (spaces, or a line break of the scanner's) or a `---` marker with only
+/// blanks after it, it ends in `\r\n`, and a mark starts the second line. A mark after a first
+/// line that ends in `\n` alone, after a comment, or after a second line is kept as text, and a tab
+/// on a blank first line makes yq read no document at all, left to the parser.
+fn crlf_header_mark_at(text: &str) -> Option<usize> {
+    const MARK: char = '\u{feff}';
+    let end = text.find("\r\n")?;
+    let first = &text[..end];
+    let blank = first
+        .chars()
+        .all(|c| matches!(c, ' ' | '\u{2028}' | '\u{2029}' | '\u{85}'));
+    let marker = first
+        .strip_prefix("---")
+        .is_some_and(|rest| rest.chars().all(|c| matches!(c, ' ' | '\t')));
+    let rest = text[end + 2..].strip_prefix(MARK)?;
+    // A line break, a comment (after blanks too), a `?` key or a `---`/`...` right after that mark
+    // is read by yq in ways of its own (the line after it loses a character), so such text keeps
+    // the mark unless nothing follows.
+    let next = rest.trim_start_matches(' ');
+    let odd = (next.starts_with(['\n', '\r', '#', '?'])
+        || next.starts_with("---")
+        || next.starts_with("..."))
+        && !yq_reads_no_content(rest);
+    ((blank || marker) && !odd).then_some(end + 2)
 }
 
 /// Where the header yq's header step sets aside from `text` ends, when a byte-order mark stands

@@ -76,3 +76,52 @@ fn test_from_yaml_of_a_mark_and_no_content_is_null_without_the_header_step_9192(
     }
     Ok(())
 }
+
+fn decoded(text: &str, flags: &[&str]) -> Result<(String, i32)> {
+    run_yq_stdin(&format!("\"{text}\" | from_yaml"), "x\n", flags)
+}
+
+#[test]
+fn test_from_yaml_header_step_drops_a_mark_after_a_crlf_first_line_9192() -> Result<()> {
+    // yq's header step drops the mark that starts the second line when the first line is blank
+    // or a `---` marker and ends in `\r\n`; every row was captured from yq v4.53.3.
+    for (text, want) in [
+        ("\u{feff}\\r\\n\u{feff}b", "\"b\"\n"),
+        ("\u{feff}  \\r\\n\u{feff}b", "\"b\"\n"),
+        ("\u{feff}---\\r\\n\u{feff}b", "\"b\"\n"),
+        ("\u{feff}--- \\r\\n\u{feff}b", "\"b\"\n"),
+        ("\u{feff}\u{2028}\\r\\n\u{feff}b", "\"b\"\n"),
+        ("\u{feff}\\r\\n\u{feff}\u{feff}b", "\"\u{feff}b\"\n"),
+        ("\u{feff}---\\r\\n\u{feff}", "null\n"),
+    ] {
+        assert_eq!(decoded(text, JSON)?, (want.to_owned(), 0), "{text}");
+    }
+    eof("\u{feff}\\r\\n\u{feff}")?;
+    // A line break and a comment after that mark are read in ways of their own: the mark stays.
+    eof("\u{feff}\\r\\n\u{feff}# c\\na: 1")?;
+    eof("\u{feff}---\\r\\n\u{feff}\\n# c\\na: 1")?;
+    eof("\u{feff}\\r\\n\u{feff}? a\\n: b")?;
+    eof("\u{feff}\\r\\n\u{feff} # c\\nb")
+}
+
+#[test]
+fn test_from_yaml_keeps_a_mark_that_the_header_step_does_not_drop_9192() -> Result<()> {
+    // After a first line that ends in `\n` alone, a comment, a marker with a comment, a second
+    // line, or with the header step off, the mark is text.
+    let off = ["-o=json", "-I=0", "--header-preprocess=false"];
+    for (text, flags) in [
+        ("\u{feff}\\n\u{feff}b", JSON),
+        ("\u{feff}# c\\r\\n\u{feff}b", JSON),
+        ("\u{feff}--- # c\\r\\n\u{feff}b", JSON),
+        ("\u{feff}\\r\\n\\r\\n\u{feff}b", JSON),
+        ("\u{feff}\\r\\n\u{feff}b", &off),
+        ("\u{feff}---\\r\\n\u{feff}b", &off),
+    ] {
+        assert_eq!(
+            decoded(text, flags)?,
+            ("\"\u{feff}b\"\n".to_owned(), 0),
+            "{text}"
+        );
+    }
+    Ok(())
+}
