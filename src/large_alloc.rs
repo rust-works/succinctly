@@ -756,16 +756,25 @@ unsafe fn large_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_take, owns_mapped, unmap_raw, GROWS_INTO, KEPT_BELOW, LENGTH_SLOTS};
+    use super::{
+        cache_take, map_raw, owns_mapped, unmap_raw, GROWS_INTO, KEPT_BELOW, LENGTH_SLOTS,
+    };
     use super::{
         is_mapped, locked, mapped_len, page, plain_requested, region_len, LargeAlloc, CACHE_BYTES,
         CACHE_SLOTS, LARGE,
     };
     use std::alloc::{GlobalAlloc, Layout};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     /// The cache and the length table are process-wide; the tests that read them run one at a time.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Takes [`SERIAL`]. The lock holds no data, so a test that failed while holding it is no
+    /// reason to fail the ones after it.
+    fn serial() -> MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     /// Growths whose pages `move_pages` remapped.
     pub(super) static MOVES: AtomicUsize = AtomicUsize::new(0);
@@ -790,6 +799,24 @@ mod tests {
     fn is_mapped_range(ptr: *mut u8, len: usize) -> bool {
         // SAFETY: `msync` reads no memory; an unmapped range is an error, not a fault.
         unsafe { libc::msync(ptr.cast(), len, libc::MS_ASYNC) == 0 }
+    }
+
+    /// Takes the page right after the region of the block at `ptr` of `size` bytes, so that a
+    /// growth of it cannot stay where it is: where two blocks land is the kernel's choice, and a
+    /// test that counted on them being neighbours failed when they were not (#9244). Answers the
+    /// page to unmap, or `None` when something else already holds it, which blocks as well.
+    fn block_growth(ptr: *mut u8, size: usize) -> Option<usize> {
+        let end = ptr as usize + region_len(ptr as usize, size);
+        let got = map_raw(page(), end).expect("one page maps");
+        if got == end {
+            return Some(got);
+        }
+        unmap_raw(got, page());
+        assert!(
+            is_mapped_range(end as *mut u8, page()),
+            "the page after the region is free, but was not handed out"
+        );
+        None
     }
 
     /// A block of `size` bytes at `align`, filled with a pattern from `seed`.
@@ -842,7 +869,7 @@ mod tests {
 
     #[test]
     fn a_block_keeps_its_contents_and_alignment_whatever_it_is_resized_to_8061() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let page = page();
         for align in [1, 8, 16, 64, 4096, page, page * 4, 1 << 20] {
             // Both sides below the threshold: `System`'s.
@@ -869,7 +896,7 @@ mod tests {
 
     #[test]
     fn a_shrink_stays_in_place_and_unmaps_the_rest_of_its_region_8061() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let (ptr, layout) = filled(LARGE * 4, 8, 5);
         // A shrink that stays at `LARGE` or more stays where it is and gives the region past its
         // new end back to the system.
@@ -897,7 +924,7 @@ mod tests {
     /// than its slots and its bytes.
     #[test]
     fn a_freed_region_is_reused_and_the_cache_stays_bounded_8061() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let (a, la) = filled(LARGE * 2, 8, 1);
         // SAFETY: freed with its layout.
         unsafe { LargeAlloc.dealloc(a, la) };
@@ -932,7 +959,7 @@ mod tests {
     /// whole, and grows into it in place.
     #[test]
     fn a_reused_region_gives_back_what_a_fresh_block_does_not_use_8061() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         while let Some((at, len)) = cache_take(0) {
             unmap_raw(at, len);
         }
@@ -992,19 +1019,19 @@ mod tests {
         unsafe { LargeAlloc.dealloc(large, Layout::from_size_align(LARGE * 3, 8).unwrap()) };
     }
 
-    /// A growth that cannot extend its region (the next block sits right after it) moves its pages
+    /// A growth that cannot extend its region (the page right after it is taken) moves its pages
     /// to the new block; the contents arrive and the old region is not handed out again.
     #[test]
     fn a_blocked_growth_moves_the_pages_8061() {
-        let _serial = SERIAL.lock().unwrap();
-        let mut moved = 0;
+        let _serial = serial();
         for _ in 0..4 {
             let (a, la) = filled(LARGE * 2, 8, 11);
             let (b, lb) = filled(LARGE * 2, 8, 12);
+            let blocker = block_growth(a, LARGE * 2);
             // SAFETY: as in `resize`.
             let grown = unsafe { LargeAlloc.realloc(a, la, LARGE * 8) };
             assert!(!grown.is_null());
-            moved += usize::from(grown != a);
+            assert_ne!(grown, a, "the growth was not blocked");
             assert!(holds(grown, LARGE * 2, 11));
             assert!(holds(b, LARGE * 2, 12), "the neighbour was disturbed");
             // SAFETY: the new block has `LARGE * 8` bytes.
@@ -1020,20 +1047,22 @@ mod tests {
                 LargeAlloc.dealloc(b, lb);
                 LargeAlloc.dealloc(c, lc);
             }
+            if let Some(at) = blocker {
+                unmap_raw(at, page());
+            }
         }
-        assert!(moved > 0, "no growth was blocked by its neighbour");
     }
 
     /// A growth that cannot stay in place moves its pages with `mach_vm_remap`: the contents
     /// arrive, and the old range is unmapped, so nothing can read it or be handed it again.
     #[test]
     fn a_moved_growth_unmaps_the_old_range_8061() {
-        let _serial = SERIAL.lock().unwrap();
-        let before = MOVES.load(Ordering::Relaxed);
+        let _serial = serial();
         let mut seen = false;
         for _ in 0..8 {
             let (a, la) = filled(LARGE * 2, 8, 21);
             let (b, lb) = filled(LARGE * 2, 8, 22);
+            let blocker = block_growth(a, LARGE * 2);
             let moves = MOVES.load(Ordering::Relaxed);
             // SAFETY: as in `resize`.
             let grown = unsafe { LargeAlloc.realloc(a, la, LARGE * 8) };
@@ -1060,18 +1089,18 @@ mod tests {
                 LargeAlloc.dealloc(grown, Layout::from_size_align(LARGE * 8, 8).unwrap());
                 LargeAlloc.dealloc(b, lb);
             }
+            if let Some(at) = blocker {
+                unmap_raw(at, page());
+            }
         }
-        assert!(
-            seen || MOVES.load(Ordering::Relaxed) > before,
-            "no growth took the remap path"
-        );
+        assert!(seen, "no growth took the remap path");
     }
 
     /// A `System` block growing into [`GROWS_INTO`] moves into a region of [`LARGE`] bytes, is
     /// returned here, and grows on to [`LARGE`] where it is.
     #[test]
     fn a_growing_block_moves_into_a_region_and_grows_on_in_place_8061() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let (a, la) = filled(KEPT_BELOW, 8, 41);
         assert!(
             !owns_mapped(a, KEPT_BELOW),
@@ -1098,7 +1127,7 @@ mod tests {
     /// buffer was freed to `System` from a mapping and aborted the process, `tests/jq_cli/i7554.rs`).
     #[test]
     fn a_growth_to_just_below_large_is_returned_to_its_own_allocator_8061() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         for to in [
             GROWS_INTO,
             LARGE - page() - 1,
@@ -1118,7 +1147,7 @@ mod tests {
     /// `System`'s sizes is copied there and its region unmapped, not kept for reuse.
     #[test]
     fn a_shrink_gives_back_its_pages_8061() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let (a, la) = filled(LARGE * 2, 8, 51);
         let before = footprint();
         let small = KEPT_BELOW + page();
@@ -1155,7 +1184,7 @@ mod tests {
     /// had grown to: the rest of the region holds the dirty pages of the block it was cached from.
     #[test]
     fn a_shrink_gives_back_its_whole_region_tail_8061() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         while let Some((at, len)) = cache_take(0) {
             unmap_raw(at, len);
         }
@@ -1206,7 +1235,7 @@ mod tests {
     /// here; one cut further moves to `System`; the length table never holds more than its slots.
     #[test]
     fn a_mapped_block_cut_back_a_little_stays_mapped_8061() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let (a, la) = filled(LARGE * 2, 8, 31);
         let small = KEPT_BELOW + page();
         // SAFETY: as in `resize`.
@@ -1242,7 +1271,7 @@ mod tests {
 
     #[test]
     fn a_mapped_block_from_alloc_zeroed_is_zeroed_8061() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         assert!(is_mapped(LARGE), "the test binary maps large blocks");
         // Leave a dirty region in the cache first: `alloc_zeroed` must not take it.
         let (dirty, ld) = filled(LARGE * 3, 8, 9);
@@ -1265,7 +1294,7 @@ mod tests {
     /// `realloc` does: the contents are still there and it is still freed with its old layout.
     #[test]
     fn a_failed_resize_answers_null_and_keeps_the_old_block_8061() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         for (size, align) in [(LARGE / 2, 8), (LARGE * 2, 8), (LARGE * 2, page())] {
             let (ptr, layout) = filled(size, align, 3);
             // Far beyond any machine's memory, and still a valid layout (below `isize::MAX`).
