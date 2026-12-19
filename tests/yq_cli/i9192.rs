@@ -125,3 +125,83 @@ fn test_from_yaml_keeps_a_mark_that_the_header_step_does_not_drop_9192() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn test_from_yaml_drops_the_mark_before_text_that_only_looks_like_an_indicator_9192() -> Result<()>
+{
+    // After a `\r\n` first line the header step drops the second mark, also before a plain scalar
+    // that starts with `?`, `---` or `...` but is no indicator, because a character follows it
+    // (`?x`, `---x`, `----`, `...x`, `---#c`). Every row was captured from yq v4.53.3.
+    for head in ["---", "", "--- "] {
+        for (tail, want) in [
+            ("?x", "\"?x\"\n"),
+            ("---x", "\"---x\"\n"),
+            ("----", "\"----\"\n"),
+            ("...x", "\"...x\"\n"),
+            ("....", "\"....\"\n"),
+            ("---#c", "\"---#c\"\n"),
+            (" ?x", "\"?x\"\n"),
+            (" ---x", "\"---x\"\n"),
+            (" ....", "\"....\"\n"),
+        ] {
+            let text = format!("\u{feff}{head}\\r\\n\u{feff}{tail}");
+            assert_eq!(decoded(&text, JSON)?, (want.to_owned(), 0), "{text:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_from_yaml_keeps_the_mark_before_a_real_indicator_after_a_crlf_line_9192() -> Result<()> {
+    // Still different from yq, which drops the mark here and reads the indicator (`{"a":null}` for
+    // `? a`, the text `---` for `---`): the mark stays as text. Pinned so a change to it is a
+    // decision; the rows stay open on #9192.
+    for (tail, ours) in [
+        ("? a", "\u{feff}? a"),
+        ("---", "\u{feff}---"),
+        ("...", "\u{feff}..."),
+    ] {
+        let text = format!("\u{feff}---\\r\\n\u{feff}{tail}");
+        let (stdout, code) = decoded(&text, JSON)?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (format!("\"{ours}\"\n").as_str(), 0),
+            "{text:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_from_yaml_keeps_the_mark_before_a_marker_ended_by_a_unicode_break_9192() -> Result<()> {
+    // At the very start of the line after the `\r\n` header, `---` and `...` end at U+0085,
+    // U+2028 and U+2029 too, so the mark stays there: treating the marker as plain text dropped the
+    // mark and then lost everything after the break. Still different from yq v4.53.3, which drops
+    // the mark and keeps the whole text (`---` U+2028 `b`), so this pins what succinctly prints.
+    for head in ["---", ""] {
+        for (tail, ours) in [
+            ("---\u{2028}b", "\u{feff}---\\u2028b"),
+            ("---\u{2029}b", "\u{feff}---\\u2029b"),
+            ("---\u{85}b", "\u{feff}--- b"),
+            ("...\u{2028}b", "\u{feff}...\\u2028b"),
+            ("...\u{2029}", "\u{feff}..."),
+            ("---\u{2028}", "\u{feff}---"),
+        ] {
+            let text = format!("\u{feff}{head}\\r\\n\u{feff}{tail}");
+            let (stdout, code) = decoded(&text, JSON)?;
+            assert_eq!(
+                (stdout.as_str(), code),
+                (format!("\"{ours}\"\n").as_str(), 0),
+                "{text:?}"
+            );
+        }
+        // After a blank the marker is text, and the mark goes, as in yq.
+        let text = format!("\u{feff}{head}\\r\\n\u{feff} ---\u{2028}b");
+        assert_eq!(
+            decoded(&text, JSON)?,
+            ("\"---\\u2028b\"\n".to_owned(), 0),
+            "{text:?}"
+        );
+    }
+    Ok(())
+}
