@@ -2870,14 +2870,7 @@ pub mod alias_identity {
         /// removals `ops` (#8762). Surviving aliases whose anchor survived shift to their
         /// post-delete indices. A group whose anchor was removed is dropped: what still shares its
         /// node was re-homed before ([`rehomed_table`], #2501).
-        fn rebase(&self, ops: &[super::RemovalOp], pre: &OwnedValue, post: &OwnedValue) -> Self {
-            let cleared_containers: Vec<&[OwnedValue]> = ops
-                .iter()
-                .filter_map(|op| match op {
-                    super::RemovalOp::MergeCleared(container) => Some(container.as_slice()),
-                    _ => None,
-                })
-                .collect();
+        fn rebase(&self, ops: &RemovalIndex<'_>, pre: &OwnedValue, post: &OwnedValue) -> Self {
             let mut new_groups = vec_with_capacity(self.groups.len());
             let mut new_orig_defs = vec_with_capacity(self.groups.len());
             for (orig_def, (def, aliases)) in self.orig_defs.iter().zip(&self.groups) {
@@ -2899,7 +2892,7 @@ pub mod alias_identity {
             for m in &self.merged {
                 if m.member
                     .split_last()
-                    .is_some_and(|(_, parent)| cleared_containers.contains(&parent))
+                    .is_some_and(|(_, parent)| ops.cleared_merge(parent))
                 {
                     continue;
                 }
@@ -2966,7 +2959,7 @@ pub mod alias_identity {
             }
             let mut new_mappings = vec_with_capacity(self.merged_mappings.len());
             for mm in &self.merged_mappings {
-                if cleared_containers.contains(&mm.mapping.as_slice()) {
+                if ops.cleared_merge(&mm.mapping) {
                     continue;
                 }
                 let Some(new_mapping) = rebase_path(&mm.mapping, ops) else {
@@ -3036,9 +3029,15 @@ pub mod alias_identity {
                 .iter()
                 .filter_map(|p| rebase_path(p, ops))
                 .collect();
-            for c in cleared_containers {
-                if let Some(rebased) = rebase_path(c, ops) {
-                    if !new_cleared.iter().any(|existing| existing == &rebased) {
+            let mut known: std::collections::HashSet<Vec<u8>> =
+                new_cleared.iter().filter_map(|p| position_key(p)).collect();
+            for op in ops.ops {
+                let super::RemovalOp::MergeCleared(container) = op else {
+                    continue;
+                };
+                if let Some(rebased) = rebase_path(container, ops) {
+                    let seen = position_key(&rebased).is_some_and(|key| !known.insert(key));
+                    if !seen {
                         new_cleared.push(rebased);
                     }
                 }
@@ -7774,15 +7773,148 @@ pub mod alias_identity {
         }
     }
 
+    /// A simultaneous batch of pre-delete [`RemovalOp`]s, which a `del` asks about every position
+    /// it tracks. A batch with many removals is indexed by position, so that each question costs
+    /// the length of its path and not the size of the batch (#9274).
+    pub(crate) struct RemovalIndex<'a> {
+        ops: &'a [super::RemovalOp],
+        by_position: Option<RemovalsByPosition<'a>>,
+    }
+
+    /// The removals of a [`RemovalIndex`] under the [`position_key`] of what they act on.
+    #[derive(Default)]
+    struct RemovalsByPosition<'a> {
+        /// The root document was removed.
+        root: bool,
+        /// The removed mapping entries.
+        entries: std::collections::HashSet<Vec<u8>>,
+        /// The sequences that lost items, with the removed indices.
+        items: std::collections::HashMap<Vec<u8>, Vec<&'a [usize]>>,
+        /// The mappings that lost their `<<`.
+        cleared: std::collections::HashSet<Vec<u8>>,
+    }
+
+    /// A path has a step that [`position_key`] has no key for, so an index cannot answer for it.
+    struct NoPositionKey;
+
+    impl<'a> RemovalIndex<'a> {
+        /// The number of removed keys and indexed containers from which the index is built. Below
+        /// it, as for nearly every `del`, reading the batch is cheaper than hashing the path.
+        const MIN_INDEXED: usize = 16;
+
+        pub(crate) fn new(ops: &'a [super::RemovalOp]) -> Self {
+            let size: usize = ops
+                .iter()
+                .map(|op| match op {
+                    super::RemovalOp::ObjectKeys(_, keys) => keys.len(),
+                    _ => 1,
+                })
+                .sum();
+            let by_position = if size < Self::MIN_INDEXED {
+                None
+            } else {
+                RemovalsByPosition::new(ops)
+            };
+            Self { ops, by_position }
+        }
+
+        /// Whether the mapping at `container` lost its `<<` (`del(.y["<<"])`, #8721).
+        pub(crate) fn cleared_merge(&self, container: &[OwnedValue]) -> bool {
+            if let Some(index) = &self.by_position {
+                if let Some(key) = position_key(container) {
+                    return index.cleared.contains(&key);
+                }
+            }
+            self.ops.iter().any(
+                |op| matches!(op, super::RemovalOp::MergeCleared(cleared) if cleared == container),
+            )
+        }
+    }
+
+    impl<'a> RemovalsByPosition<'a> {
+        /// `None` when a container has a step that [`position_key`] has no key for.
+        fn new(ops: &'a [super::RemovalOp]) -> Option<Self> {
+            let mut index = Self::default();
+            for op in ops {
+                match op {
+                    super::RemovalOp::Root => index.root = true,
+                    super::RemovalOp::ObjectKeys(container, keys) => {
+                        let container = position_key(container)?;
+                        for key in keys {
+                            let mut entry = container.clone();
+                            push_step_key(&mut entry, &OwnedValue::String(key.clone().into()))?;
+                            index.entries.insert(entry);
+                        }
+                    }
+                    super::RemovalOp::ArrayIndices(container, removed) => index
+                        .items
+                        .entry(position_key(container)?)
+                        .or_default()
+                        .push(removed),
+                    super::RemovalOp::MergeCleared(container) => {
+                        index.cleared.insert(position_key(container)?);
+                    }
+                }
+            }
+            Some(index)
+        }
+
+        /// [`rebase_path`] for a path whose steps all have a key.
+        fn rebase(&self, path: &[OwnedValue]) -> Result<Option<Vec<OwnedValue>>, NoPositionKey> {
+            if self.root {
+                return Ok(None);
+            }
+            let mut rebased = path.to_vec();
+            let mut key = Vec::new();
+            for (depth, step) in path.iter().enumerate() {
+                if let OwnedValue::Int(slot) = step {
+                    for removed in self.items.get(&key).into_iter().flatten() {
+                        match slot_after_removal(*slot, removed) {
+                            None => return Ok(None),
+                            Some(moved) if moved != *slot => {
+                                rebased[depth] = OwnedValue::Int(moved);
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+                push_step_key(&mut key, step).ok_or(NoPositionKey)?;
+                if self.entries.contains(&key) {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(rebased))
+        }
+    }
+
+    /// Where item `slot` of a sequence is once the sorted `removed` indices are gone, or `None`
+    /// when it is one of them.
+    fn slot_after_removal(slot: i64, removed: &[usize]) -> Option<i64> {
+        let Ok(at) = usize::try_from(slot) else {
+            return Some(slot);
+        };
+        match removed.binary_search(&at) {
+            Ok(_) => None,
+            Err(shift) => Some((at - shift) as i64),
+        }
+    }
+
     /// Apply a simultaneous batch of pre-delete [`RemovalOp`]s to `path` (#8762).
     /// Returns `None` if `path` or any of its ancestors was removed; otherwise returns the
     /// post-delete path with every affected array index shifted down.
     pub(super) fn rebase_path(
         path: &[OwnedValue],
-        ops: &[super::RemovalOp],
+        removals: &RemovalIndex<'_>,
     ) -> Option<Vec<OwnedValue>> {
+        if let Some(Ok(moved)) = removals
+            .by_position
+            .as_ref()
+            .map(|index| index.rebase(path))
+        {
+            return moved;
+        }
         let mut rebased = path.to_vec();
-        for op in ops {
+        for op in removals.ops {
             match op {
                 super::RemovalOp::Root => return None,
                 super::RemovalOp::ObjectKeys(container, keys) => {
@@ -7797,15 +7929,9 @@ pub mod alias_identity {
                 super::RemovalOp::ArrayIndices(container, removed) => {
                     if path.len() > container.len() && path[..container.len()] == container[..] {
                         if let OwnedValue::Int(slot) = &path[container.len()] {
-                            let Ok(slot_u) = usize::try_from(*slot) else {
-                                continue;
-                            };
-                            if removed.binary_search(&slot_u).is_ok() {
-                                return None;
-                            }
-                            let shift = removed.partition_point(|&r| r < slot_u);
-                            if shift > 0 {
-                                rebased[container.len()] = OwnedValue::Int((slot_u - shift) as i64);
+                            let moved = slot_after_removal(*slot, removed)?;
+                            if moved != *slot {
+                                rebased[container.len()] = OwnedValue::Int(moved);
                             }
                         }
                     }
@@ -7835,6 +7961,8 @@ pub mod alias_identity {
         let Some(table) = TABLE.with(|t| t.borrow().clone()) else {
             return;
         };
+        let removals = ops;
+        let ops = &RemovalIndex::new(removals);
         // #2501: a removed anchor's node lives on in the aliases and merges that still name it.
         let removed = |pos: &[OwnedValue]| rebase_path(pos, ops).is_none();
         let replaced = Replaced {
@@ -7852,7 +7980,7 @@ pub mod alias_identity {
         super::propagate_anchor_writes_rebased(pre, post, &table.mirror_groups(pre), ops);
         let rebased = Rc::new(table.rebase(ops, pre, post));
         TABLE.with(|t| *t.borrow_mut() = Some(rebased));
-        super::int_mapping_keys::rebase(ops);
+        super::int_mapping_keys::rebase(removals);
     }
 
     /// Mirrors an in-place walk pad (array extension or `null` vivification during `del()`, #8728)
@@ -9174,6 +9302,15 @@ pub mod alias_identity {
         _step: SeverStep<'_>,
         _rehome: &mut RehomeMap,
     ) {
+    }
+
+    /// Never built without `std`, where no table tracks a position across a `del`.
+    pub(crate) struct RemovalIndex<'a>(core::marker::PhantomData<&'a ()>);
+
+    impl RemovalIndex<'_> {
+        pub(crate) fn cleared_merge(&self, _container: &[OwnedValue]) -> bool {
+            false
+        }
     }
 
     pub(crate) fn mirror_and_rebase_after_del(
@@ -10698,9 +10835,10 @@ pub mod int_mapping_keys {
         let next = TABLE.with(|t| {
             let borrow = t.borrow();
             let table = borrow.as_ref()?;
+            let removals = alias_identity::RemovalIndex::new(ops);
             let mut rebased = vec_with_capacity(table.entries.len());
             for entry in &table.entries {
-                if let Some(moved) = alias_identity::rebase_path(entry, ops) {
+                if let Some(moved) = alias_identity::rebase_path(entry, &removals) {
                     rebased.push(moved);
                 }
             }
@@ -10717,8 +10855,8 @@ pub mod int_mapping_keys {
                             cur_list.retain(|(d, _)| !keys.iter().any(|k| k == d));
                         }
                         _ => {
-                            match alias_identity::rebase_path(&cur_path, core::slice::from_ref(op))
-                            {
+                            let op = alias_identity::RemovalIndex::new(core::slice::from_ref(op));
+                            match alias_identity::rebase_path(&cur_path, &op) {
                                 Some(moved) => cur_path = moved,
                                 None => {
                                     alive = false;
@@ -131001,7 +131139,7 @@ fn propagate_anchor_writes_rebased(
     pre: &OwnedValue,
     post: &mut OwnedValue,
     groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
-    ops: &[RemovalOp],
+    ops: &alias_identity::RemovalIndex<'_>,
 ) {
     struct RebasedGroup {
         new_def: Vec<OwnedValue>,
@@ -131066,7 +131204,7 @@ fn propagate_merged_members_rebased(
     pre: &OwnedValue,
     post: &mut OwnedValue,
     merged: &[MergedMember],
-    ops: &[RemovalOp],
+    ops: &alias_identity::RemovalIndex<'_>,
 ) {
     for member in merged {
         let Some(new_member) = alias_identity::rebase_path(&member.member, ops) else {
@@ -131139,24 +131277,16 @@ fn reorder_merged_mappings(
     pre: &OwnedValue,
     post: &mut OwnedValue,
     mappings: &[MergedMapping],
-    ops: Option<&[RemovalOp]>,
+    ops: Option<&alias_identity::RemovalIndex<'_>>,
 ) -> bool {
     if mappings.is_empty() {
         return false;
     }
-    let cleared_containers: Vec<&[OwnedValue]> = ops
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|op| match op {
-            RemovalOp::MergeCleared(container) => Some(container.as_slice()),
-            _ => None,
-        })
-        .collect();
     let mut any_changed_overall = false;
     for _ in 0..mappings.len() {
         let mut round_changed = false;
         for mm in mappings {
-            if cleared_containers.contains(&mm.mapping.as_slice()) {
+            if ops.is_some_and(|ops| ops.cleared_merge(&mm.mapping)) {
                 continue;
             }
             let post_mapping_path: alloc::borrow::Cow<'_, [OwnedValue]> = match ops {
@@ -131638,7 +131768,7 @@ fn compute_merged_winners(
     slots: &[MergedSlot],
     source_keys: &[Vec<Vec<String>>],
     doc: &OwnedValue,
-    ops: Option<&[RemovalOp]>,
+    ops: Option<&alias_identity::RemovalIndex<'_>>,
 ) -> alloc::collections::BTreeMap<String, MergedWinner> {
     let mut winners: alloc::collections::BTreeMap<String, MergedWinner> =
         alloc::collections::BTreeMap::new();
@@ -221390,35 +221520,114 @@ mod tests {
             assert!(!alias_identity::active());
         }
 
+        /// A large batch is read through an index; every position answers as it does when the
+        /// removals are applied one small batch at a time (#9274).
+        #[test]
+        fn a_large_removal_batch_answers_like_small_ones_9274() {
+            let name = |s: &str| OwnedValue::String(s.into());
+            let mut ops: Vec<RemovalOp> = (0..12)
+                .map(|i| {
+                    RemovalOp::ObjectKeys(
+                        vec![name("maps"), OwnedValue::Int(i)],
+                        vec!["z".into(), "y".into()],
+                    )
+                })
+                .collect();
+            ops.push(RemovalOp::ArrayIndices(vec![name("maps")], vec![1, 4, 5]));
+            ops.push(RemovalOp::ArrayIndices(
+                vec![name("maps"), OwnedValue::Int(6), name("l")],
+                vec![0],
+            ));
+            ops.push(RemovalOp::ObjectKeys(vec![], vec!["gone".into()]));
+            ops.push(RemovalOp::MergeCleared(vec![
+                name("maps"),
+                OwnedValue::Int(2),
+            ]));
+
+            let mut paths = vec![vec![], vec![name("gone")], vec![name("gone"), name("k")]];
+            paths.push(vec![name("kept"), OwnedValue::Int(4)]);
+            // A step that only compares equal to a position, and one no batch can hold.
+            paths.push(vec![name("maps"), OwnedValue::Int(-1)]);
+            paths.push(vec![name("maps"), OwnedValue::Null]);
+            for i in 0..14 {
+                let item = vec![name("maps"), OwnedValue::Int(i)];
+                for tail in [
+                    vec![],
+                    vec![name("z")],
+                    vec![name("y"), name("deep")],
+                    vec![name("x")],
+                    vec![name("l"), OwnedValue::Int(0)],
+                    vec![name("l"), OwnedValue::Int(2)],
+                ] {
+                    paths.push([item.clone(), tail].concat());
+                }
+            }
+
+            let check = |ops: &[RemovalOp]| {
+                let large = alias_identity::RemovalIndex::new(ops);
+                for path in &paths {
+                    // Each removal is in the coordinates before the batch, so a position is gone
+                    // if any one removes it, and each step moves by the one removal that names
+                    // its container.
+                    let mut want = Some(path.clone());
+                    for op in ops {
+                        let small = alias_identity::RemovalIndex::new(core::slice::from_ref(op));
+                        let moved = alias_identity::rebase_path(path, &small);
+                        want = match (want, moved) {
+                            (Some(mut want), Some(moved)) => {
+                                for (step, (new, old)) in
+                                    want.iter_mut().zip(moved.into_iter().zip(path))
+                                {
+                                    if new != *old {
+                                        *step = new;
+                                    }
+                                }
+                                Some(want)
+                            }
+                            _ => None,
+                        };
+                    }
+                    assert_eq!(alias_identity::rebase_path(path, &large), want, "{path:?}");
+                    let cleared = ops
+                        .iter()
+                        .any(|op| matches!(op, RemovalOp::MergeCleared(at) if at == path));
+                    assert_eq!(large.cleared_merge(path), cleared, "{path:?}");
+                }
+            };
+            check(&ops);
+            // A container no index can name leaves the whole batch to the scan.
+            ops.push(RemovalOp::MergeCleared(vec![OwnedValue::Null]));
+            check(&ops);
+            ops.push(RemovalOp::Root);
+            check(&ops);
+            ops.remove(ops.len() - 2);
+            check(&ops);
+        }
+
         #[test]
         fn rebase_path_and_table_across_removals_8762() {
             let path = vec![OwnedValue::String("s".into()), OwnedValue::Int(3)];
-            assert_eq!(alias_identity::rebase_path(&path, &[RemovalOp::Root]), None);
+            let rebase = |op: RemovalOp| {
+                let ops = [op];
+                alias_identity::rebase_path(&path, &alias_identity::RemovalIndex::new(&ops))
+            };
+            assert_eq!(rebase(RemovalOp::Root), None);
             assert_eq!(
-                alias_identity::rebase_path(
-                    &path,
-                    &[RemovalOp::ObjectKeys(vec![], vec!["s".into()])]
-                ),
+                rebase(RemovalOp::ObjectKeys(vec![], vec!["s".into()])),
                 None
             );
             assert_eq!(
-                alias_identity::rebase_path(
-                    &path,
-                    &[RemovalOp::ArrayIndices(
-                        vec![OwnedValue::String("s".into())],
-                        vec![0, 2]
-                    )]
-                ),
+                rebase(RemovalOp::ArrayIndices(
+                    vec![OwnedValue::String("s".into())],
+                    vec![0, 2]
+                )),
                 Some(vec![OwnedValue::String("s".into()), OwnedValue::Int(1)])
             );
             assert_eq!(
-                alias_identity::rebase_path(
-                    &path,
-                    &[RemovalOp::ArrayIndices(
-                        vec![OwnedValue::String("s".into())],
-                        vec![3]
-                    )]
-                ),
+                rebase(RemovalOp::ArrayIndices(
+                    vec![OwnedValue::String("s".into())],
+                    vec![3]
+                )),
                 None
             );
 
