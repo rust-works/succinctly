@@ -106,6 +106,26 @@ fn a_copy_leaves_each_repeated_key_as_written_9254() -> Result<()> {
     Ok(())
 }
 
+/// An earlier key's anchor is not printed where the name is declared elsewhere: an alias behind
+/// that key would read as the key. The mapping prints as this build always has under `sort_keys`;
+/// yq writes the last entry over the earlier ones.
+#[test]
+fn an_earlier_keys_anchor_never_captures_an_alias_9254() -> Result<()> {
+    const DOCUMENT: &str = "m: &q 5\nz: *q\n&q \"n\": a\nn: b\n";
+    let expected = "m: &q 5\n\"n\": a\nn: b\nz: *q\n";
+    assert_eq!(over(&["sort_keys(.)"], DOCUMENT)?.0, expected);
+    assert_eq!(over(&["-i", "sort_keys(.)"], DOCUMENT)?.1, expected);
+    assert_eq!(
+        over(
+            &["{\"a\": .m, \"b\": ., \"c\": .z}"],
+            "m: &q 5\nz: *q\n&q \"n\": a\nn: b\n"
+        )?
+        .0,
+        "a: &q 5\nb:\n  m: &q 5\n  z: *q\n  \"n\": a\n  n: b\nc: *q\n"
+    );
+    Ok(())
+}
+
 /// An anchor on a key spelled unlike its later twin stays on its own key. yq keeps the `*q` below
 /// it; here the alias is written out, as a shadow entry's anchor is not one an alias can name
 /// (recorded in docs/compliance/yq/limitations.md).

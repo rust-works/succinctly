@@ -5058,6 +5058,86 @@ impl CommentTree {
         }
     }
 
+    /// Drop the anchor an earlier entry's key would print (#9254) where the tree declares that
+    /// name anywhere else. The soundness pass walks the live entries alone, so it would take an
+    /// `*alias` behind the earlier key for the declaration it knows, and print YAML where the
+    /// alias reads as that key.
+    pub fn drop_ambiguous_shadow_anchors(&mut self) {
+        let mut counts = BTreeMap::new();
+        let mut shadowed = Vec::new();
+        self.count_anchors(&mut counts, &mut shadowed);
+        shadowed.retain(|name| counts.get(name).is_some_and(|&count| count > 1));
+        if !shadowed.is_empty() {
+            let ambiguous: Vec<String> = shadowed.into_iter().map(ToString::to_string).collect();
+            self.drop_shadow_anchors(&ambiguous);
+        }
+    }
+
+    /// How often the tree declares each anchor name, and the names earlier entries' keys declare.
+    fn count_anchors<'t>(
+        &'t self,
+        counts: &mut BTreeMap<&'t str, usize>,
+        shadowed: &mut Vec<&'t str>,
+    ) {
+        if matches!(self, Self::Silent(_)) {
+            return;
+        }
+        if let Some(name) = self.declared_anchor() {
+            *counts.entry(name).or_default() += 1;
+        }
+        match self {
+            Self::Leaf(_) | Self::Silent(_) => {}
+            Self::Array(_, items) => {
+                for item in items {
+                    item.count_anchors(counts, shadowed);
+                }
+            }
+            Self::Object(_, fields, keys) => {
+                for field in fields.values() {
+                    field.count_anchors(counts, shadowed);
+                }
+                for key in keys.values() {
+                    if let Some(name) = key.anchor.as_deref() {
+                        *counts.entry(name).or_default() += 1;
+                    }
+                    for leaf in &key.shadow_keys {
+                        let Self::Object(_, _, own) = leaf else {
+                            continue;
+                        };
+                        for name in own.values().filter_map(|key| key.anchor.as_deref()) {
+                            *counts.entry(name).or_default() += 1;
+                            shadowed.push(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Forget the anchors in `names` that earlier entries' keys declare.
+    fn drop_shadow_anchors(&mut self, names: &[String]) {
+        match self {
+            Self::Leaf(_) | Self::Silent(_) => {}
+            Self::Array(_, items) => items
+                .iter_mut()
+                .for_each(|item| item.drop_shadow_anchors(names)),
+            Self::Object(_, fields, keys) => {
+                fields
+                    .values_mut()
+                    .for_each(|field| field.drop_shadow_anchors(names));
+                for leaf in keys.values_mut().flat_map(|key| &mut key.shadow_keys) {
+                    if let Self::Object(_, _, own) = leaf {
+                        for key in own.values_mut() {
+                            if key.anchor.as_ref().is_some_and(|name| names.contains(name)) {
+                                key.anchor = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether this node and everything below it say nothing: no comment, style, anchor, tag,
     /// spelling or key metadata anywhere (what `is_silent` says of one level).
     pub fn says_nothing(&self) -> bool {

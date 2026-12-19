@@ -1828,6 +1828,7 @@ What is still different, each a place that has not been taught the entries (an e
 - **An anchor on an earlier entry's value** is not carried on the routes that hold a `CommentTree`, which is keyed by key and describes the last entry.
   An alias to an anchor declared on an earlier entry is written as that entry's value, since the anchor is not.
   Each entry's own key keeps its quoting, tag, comment and anchor since [#9254](https://github.com/rust-works/succinctly/issues/9254), but an alias to such an anchor is still written as its value (`&q "1": a` / `1: b` / `c: *q` under `.d = 1` prints `c: "1"`, where yq keeps `*q`).
+  Where the document declares that name anywhere else too, the earlier entry's key is written without it, so that no alias can read as the key.
   Where the two keys are spelled alike the anchor moves to the last one (`&k a: 1` / `a: 2` prints `a: 1` / `&k a: 2`), and an alias used as a repeated key is written as its text (`a: &v x` / `*v : 1` / `x: 2` prints `x: 1` / `x: 2`), all of them tracked in [#9263](https://github.com/rust-works/succinctly/issues/9263).
   The same holds for an anchor or an alias among the members of an earlier entry that is itself a collection: it prints as its value (`t:` / `  a: &x 1` / `  b: *x` / `t: 2` under `-P .` prints `a: 1` / `b: 1`, where yq prints `a: &x 1` / `b: *x`).
   A merge key or an alias in a shadow expands with the anchored node's own comments, so a comment of the anchor's node can print in both places.

@@ -10481,6 +10481,8 @@ fn enforce_anchor_soundness_aliases(
     sort_keys: bool,
     origin: Option<&ReplayOrigin>,
 ) -> Vec<Vec<MetaPathStep>> {
+    // #9254: the scan below does not walk an earlier entry of a repeated key.
+    comments.drop_ambiguous_shadow_anchors();
     // Scoped so the scan's immutable borrow of `*comments` (and the anchor
     // names `declared` keys on, which live in it) has certainly ended
     // before the second pass takes a mutable one. The flagged paths borrow
