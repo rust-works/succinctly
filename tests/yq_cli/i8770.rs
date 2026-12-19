@@ -720,3 +720,92 @@ fn a_copy_after_a_write_through_an_alias_takes_the_written_text() {
         assert_yq(doc, &[], filter, expected);
     }
 }
+
+const COPY_ITEM: &str = "n: 0\nd: [!!null d0]\nz: !!null z1\n";
+const COPY_SPELLED: &str = "1: !!null k1\nm: {1: !!null m1, 0x1: !!bool m2}\n";
+const COPY_LONE: &str = "n: 0\nd: [!!null d0]\n";
+const COPY_LONE_KEY: &str = "n: 0\nm: {t: !!null t1}\n";
+const COPY_ITEMS_ALIAS_BOOL: &str = "n: 1\nd: &y [!!bool \"no2q\", 1]\ne: *y\nz: !!bool z1\n";
+
+/// Every later write to a copy takes the old text from the node it writes, however its path names it and
+/// wherever in the filter it is, and leaves it on the others.
+#[test]
+fn a_later_write_takes_the_copied_text_however_it_names_the_copy() {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &str)] = &[
+        (COPY_PLAIN, ".x = .d | .x[\"1\"] = false", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null d0, !!bool false]\n"),
+        (COPY_PLAIN, ".x = .d | . += {\"n\": 2}", "n: 2\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, ".x = .d | . = {\"x\": [null, false]}", "x:\n  - null\n  - false\n"),
+        (COPY_PLAIN, "(.[3], .y) = .z | .[] = null", "n: null\nd: null\nm: null\nz: !!null null\n3: !!null null\ny: !!null null\n"),
+        (COPY_PLAIN, ".[3] = .z | .[\"3\"] = null", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n3: !!null null\n"),
+        (COPY_PLAIN, ".x = .z | .x = .x", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: !!null z1\n"),
+        (COPY_PLAIN, ".x = .d | .x = .x | .x[0] = null", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null null, !!bool d1]\n"),
+        (COPY_PLAIN, ".m.t = .z | .m += {\"k\": 1}", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!null z1, u: !!null u1, k: 1}\nz: !!null z1\n"),
+        (COPY_PLAIN, ".x = .d | (.x?)[0] = null", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null null, !!bool d1]\n"),
+        (COPY_PLAIN, ".x = .z | .y = 1 | del(.y)", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: !!null z1\n"),
+        (COPY_PLAIN, ".x = .d | ((.x | .[0]), .n) = null", "n: null\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null null, !!bool d1]\n"),
+        (COPY_ITEM, ".x = .d | .x[\"-1\"] = null", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null null]\n"),
+        (COPY_ITEM, ".x = .d | .q = (.x[] = null | 1)", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null null]\nq: 1\n"),
+        (COPY_ITEM, ".x = .d | .n = (.x[0] = null | 0)", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null null]\n"),
+        (COPY_ITEM, ".x = .d | (.x[0] = null) as $w | .n = 0", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null null]\n"),
+        (COPY_ITEM, ".x = .d | (.x[0] = null | 1) as $w | .n = 0", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null null]\n"),
+        (COPY_ITEM, ".x = .d | .n = (.x | .[0] = null | 0)", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null null]\n"),
+        (COPY_ITEM, ".x = .d | .n = (.n = 0 | .x[0] = null | 0)", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null null]\n"),
+        (COPY_ITEM, ".x = .d | .n = (del(.q) | 0)", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null d0]\n"),
+        (COPY_ITEM, ".x = .d | .n = (.x[0] |= null | 0)", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null null]\n"),
+        (COPY_ITEM, ".x = .d | .n = (.x[0] += null | 0)", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null null]\n"),
+        (COPY_ITEM, ".x = .d | .n = ((.x[0] = null) as $w | 0)", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null null]\n"),
+        (COPY_ITEM, ".x = .d | .n = ([.x[0] = null] | 0)", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null null]\n"),
+        (COPY_ITEM, ".x = .d | .n = ((.x[0] = null, .n = 0) | 0)", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null null]\n"),
+        (COPY_ITEM, ".x = .d | .n = (.n = 0 | 0)", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null d0]\n"),
+        (COPY_ITEM, ".n = (.n = 0 | 0) | .x = .d", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null d0]\n"),
+        (COPY_ITEM, "(.n = 0) as $w | .x = .d", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null d0]\n"),
+        (COPY_ITEM, ".x = .d | .n = (with(.x; .[0] = null) | 0)", "n: 0\nd: [!!null d0]\nz: !!null z1\nx: [!!null null]\n"),
+        (COPY_SPELLED, ".m = .m | .m[0x1] = false", "1: !!null k1\nm: {1: !!null m1, 0x1: !!bool false}\n"),
+        (COPY_SPELLED, ".m[1] = .[\"1\"]", "1: !!null k1\nm: {1: !!null k1, 0x1: !!bool m2}\n"),
+        (COPY_SPELLED, ".x = .m | .x[0x1] = false", "1: !!null k1\nm: {1: !!null m1, 0x1: !!bool m2}\nx: {1: !!null m1, 0x1: !!bool false}\n"),
+        (COPY_SPELLED, ".x = .m | .x[1] = null", "1: !!null k1\nm: {1: !!null m1, 0x1: !!bool m2}\nx: {1: !!null null, 0x1: !!bool m2}\n"),
+        (COPY_SPELLED, ".m = .m | .m[\"1\"] = null", "1: !!null k1\nm: {1: !!null null, 0x1: !!bool m2}\n"),
+        (COPY_SPELLED, ".x = .m[0x1]", "1: !!null k1\nm: {1: !!null m1, 0x1: !!bool m2}\nx: !!bool m2\n"),
+        (COPY_ITEMS_ALIAS_BOOL, ".d[0] = .z | .e[0] = false", "n: 1\nd: &y [!!bool \"false\", 1]\ne: *y\nz: !!bool z1\n"),
+        (COPY_ITEMS_ALIAS_BOOL, ".e[0] = .z | .d[0] = false", "n: 1\nd: &y [!!bool \"false\", 1]\ne: *y\nz: !!bool z1\n"),
+        (COPY_ITEMS_ALIAS_BOOL, ".d[0] = .z | .n = 2", "n: 2\nd: &y [!!bool \"z1\", 1]\ne: *y\nz: !!bool z1\n"),
+        (COPY_ITEMS_ALIAS_BOOL, ".x = .z | .e[0] = 1", "n: 1\nd: &y [1, 1]\ne: *y\nz: !!bool z1\nx: !!bool z1\n"),
+        (COPY_LONE, ".x = .d | del(.d) | .x[-1] = null", "n: 0\nx: [!!null null]\n"),
+        (COPY_LONE, ".x = .d | del(.d) | .x[] = null", "n: 0\nx: [!!null null]\n"),
+        (COPY_LONE, ".x = .d | del(.d) | (.x[], .n) = null", "n: null\nx: [!!null null]\n"),
+        (COPY_LONE, ".x = .d | del(.d) | .x[.n] = null", "n: 0\nx: [!!null null]\n"),
+        (COPY_LONE, ".x = .d | del(.d) | (.x[] | select(. == null)) = null", "n: 0\nx: [!!null null]\n"),
+        (COPY_LONE, ".x = .d | del(.d) | (.x | .[] | select(. == null)) = null", "n: 0\nx: [!!null null]\n"),
+        (COPY_LONE, ".x = .d | del(.d) | (.x | select(.[0] == null))[0] = null", "n: 0\nx: [!!null null]\n"),
+        (COPY_LONE, ".x = .d | del(.d) | (.q // .x)[0] = null", "n: 0\nx: [!!null null]\nq: null\n"),
+        (COPY_LONE, ".x = .d | del(.d) | (.x | parent | .x[0]) = null", "n: 0\nx: [!!null null]\n"),
+        (COPY_LONE, ".x = .d | del(.d) | .x[-1] += null", "n: 0\nx: [!!null null]\n"),
+        (COPY_LONE, ".x = .d | del(.d) | (.x | (.[0], .[])) = null", "n: 0\nx: [!!null null]\n"),
+        (COPY_LONE, ".x = .d | del(.d) | (.x[0] | .)  = null", "n: 0\nx: [!!null null]\n"),
+        (COPY_LONE, ".x = .d | del(.d) | .n = 2", "n: 2\nx: [!!null d0]\n"),
+        (COPY_LONE, ".x = .d | del(.d) | .n[] = 1", "n: 0\nx: [!!null d0]\n"),
+        (COPY_LONE, ".x = .d | del(.d) | .q[] = 1", "n: 0\nx: [!!null d0]\nq: []\n"),
+        (COPY_LONE_KEY, ".x = .m | del(.m) | .x.[] = null", "n: 0\nx: {t: !!null null}\n"),
+        (COPY_LONE_KEY, ".x = .m | del(.m) | .x[] += null", "n: 0\nx: {t: !!null null}\n"),
+    ];
+    for &(doc, filter, expected) in rows {
+        assert_yq(doc, &[], filter, expected);
+    }
+}
+
+/// The same where the output differs from yq's in the tag or style of the new node.
+#[test]
+fn a_copy_written_whole_does_not_print_the_copied_text() {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &str)] = &[
+        (COPY_LONE, ".x = .d | del(.d) | . += {\"x\": [null]}", "n: 0\nx: [!!null null]\n"),
+        (COPY_LONE, ".x = .d | del(.d) | (.x | ..) = null", "n: 0\nx: [!!null null]\n"),
+        (COPY_LONE, ".x = .d | del(.d) | .x[0:1] = [null]", "n: 0\nx: [!!null null]\n"),
+        (COPY_LONE_KEY, ".x = .m | del(.m) | .x += {\"t\": null}", "n: 0\nx: {t: !!null null}\n"),
+        (COPY_LONE_KEY, ".x = .m | del(.m) | .x[\"t\", \"u\"] = null", "n: 0\nx:\n  t: null\n  u: null\n"),
+    ];
+    for &(doc, filter, expected) in rows {
+        assert_yq(doc, &[], filter, expected);
+    }
+}
