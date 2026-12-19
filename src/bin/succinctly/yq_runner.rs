@@ -5880,6 +5880,30 @@ fn is_self_deleting_update_filter(filter: &Expr) -> bool {
     }
 }
 
+/// Whether `lhs` is a navigation chain that fans out (`.d[]`, `..`) over static steps, which names no
+/// one slot and so is no write target (#9187).
+///
+/// After a `del`, such a write still has to leave the `del`'s targets in the plan: dropping them (the
+/// plan is `None` once a stage is not static) falls back to positional lockstep, and every survivor of
+/// the removed slot's sequence then prints the presentation of the slot it moved into. A fanned-out
+/// update or `sort_keys` rewrites the nodes it reaches in place, so it moves no slot itself.
+fn lhs_is_fanout_path(lhs: &Expr) -> bool {
+    fn walk(expr: &Expr, fans_out: &mut bool) -> bool {
+        match expr {
+            Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
+            Expr::Iterate | Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys => {
+                *fans_out = true;
+                true
+            }
+            Expr::Paren(inner) | Expr::Optional(inner) => walk(inner, fans_out),
+            Expr::Pipe(stages) => stages.iter().all(|s| walk(s, fans_out)),
+            _ => false,
+        }
+    }
+    let mut fans_out = false;
+    walk(lhs, &mut fans_out) && fans_out
+}
+
 /// Whether `lhs` is a navigation chain that steps below a literal slice (e.g. `.s[0:1][0].y.a`,
 /// not a terminal slice like `.s[0][0:]`, #8139).
 fn lhs_is_slice_write_path(lhs: &Expr) -> bool {
@@ -6015,7 +6039,10 @@ fn collect_write_targets_with_aliases_and_int_keys(
                     // slots; when an earlier static target (such as `del(.s[0])`) is already in
                     // `out`, accept the slice write as zero static targets instead of discarding
                     // the earlier targets, while standalone slice writes stay `None` (#870, #8461).
-                    return !out.is_empty() && lhs_is_slice_write_path(lhs);
+                    return !out.is_empty()
+                        && (lhs_is_slice_write_path(lhs)
+                            || (out.iter().all(|t| t.kind == WriteKind::Del)
+                                && lhs_is_fanout_path(lhs)));
                 }
                 out.push(WriteTarget {
                     path,
