@@ -80,3 +80,9 @@ fn test_from_yaml_reads_a_lone_cr_and_a_marker_comment_as_yq_does_9180() -> Resu
         ],
     )
 }
+
+#[test]
+fn test_from_yaml_ends_a_marker_line_at_a_lone_cr_after_blanks_9180() -> Result<()> {
+    // Trailing blanks after the `\r` once put the next line's start past the text.
+    check(JSON, &[("---\\r\\r\u{feff}   ", "null"), ("--- \\r\u{feff}b", r#""b""#)])
+}

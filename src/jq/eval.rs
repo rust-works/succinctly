@@ -46865,7 +46865,7 @@ fn header_mark_at(text: &str) -> Option<usize> {
                 let tail = rest.trim_start_matches(BLANKS);
                 if tail.starts_with('\r') {
                     // A lone `\r` ends the marker line: the next line starts after it.
-                    pos = line.len() - tail.len() + pos + 1;
+                    pos += line.find('\r').map_or(line.len(), |at| at + 1);
                     continue;
                 }
                 rest.is_empty()
