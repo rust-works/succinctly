@@ -64,3 +64,21 @@ fn del_of_a_select_on_a_pattern_in_brackets_turns_a_null_into_a_mapping() {
         ("m: ~\n", "del(.m | select(.a* == 1))", "m: ~\n"),
     ]);
 }
+
+#[test]
+fn an_update_of_a_built_value_still_runs_its_filter() {
+    for filter in [
+        r#"{"a": 1}.a* |= error("r")"#,
+        r#"{"a": 1}["a*"] |= error("r")"#,
+        r#"({"a": 1} | .a*) |= error("r")"#,
+        r#"{"a": 1}.b* |= error("r")"#,
+        r#"{"a": 1}.a* *= {"k": 1}"#,
+        r#"{"a": {"b": 1}}.a* += 9"#,
+        r#"{"a": 1}.b* *= 2"#,
+        r#"{"a": 1}.a* -= "x""#,
+    ] {
+        let (out, code) = yq(filter, "m: ~\n");
+        assert_eq!(out, "", "`{filter}`");
+        assert_ne!(code, 0, "`{filter}`");
+    }
+}

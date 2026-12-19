@@ -112009,6 +112009,8 @@ fn is_identity_stage(expr: &Expr) -> bool {
 fn is_yq_built_collection_head_member(expr: &Expr) -> bool {
     fn is_built_collection_subexpr(expr: &Expr) -> bool {
         !search_subexpr(expr, &mut |node| match node {
+            // #9284: a wildcard key is a yq path step, although it is spelled here with `as`.
+            _ if node.is_yq_wildcard_key() => Visit::Skip,
             Expr::Identity
             | Expr::Field(_)
             | Expr::Index { .. }
