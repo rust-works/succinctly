@@ -8927,6 +8927,7 @@ So on a YAML input these still differ:
 - The YAML 1.1 integer `1_000` is a string here (see the YAML 1.1 section above), so it is quoted, where yq writes it bare.
 - `-C` colours the output in yq (`-o=kyaml` and `-o=toml` have colour printers of their own) and does nothing here.
 - With `-0`, the separator between documents is `\n---` here and `---` in yq, the existing difference of the `-0` multi-document section above.
+- Under `-r`, a string that spells a `---` line followed by a line holding only `{`, `[`, `{}` or `[]` (comment lines between them or not) is taken for the encoder's own text, so no separator is written ahead of it, where yq writes one (#9248).
 
 ### `-p base64|uri` — read as the string they decode to; invalid UTF-8 and `--front-matter` differ ([#6925](https://github.com/rust-works/succinctly/issues/6925))
 
