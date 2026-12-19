@@ -3299,8 +3299,10 @@ fn load_document_pair_with_aliases(
     with_aliases: bool,
 ) -> Option<(ResultWithComments, Option<LoadedAliasInfo>)> {
     let bytes = std::fs::read(name).ok()?;
-    // Past a UTF-8 byte-order mark, as `load` itself reads the file.
+    // Past a UTF-8 byte-order mark, as `load` itself reads the file, and a file with nothing in it
+    // as one holding a line break (#9235).
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let bytes: &[u8] = if bytes.is_empty() { b"\n" } else { bytes };
     document_pair_with_aliases(bytes, with_aliases)
 }
 

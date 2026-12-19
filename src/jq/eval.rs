@@ -145967,6 +145967,13 @@ fn load_file<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         let file_bytes: &[u8] = file_bytes
             .strip_prefix(b"\xEF\xBB\xBF")
             .unwrap_or(&file_bytes);
+        // #9235: a file with nothing in it is an empty document to yq, as one holding a line
+        // break is.
+        let file_bytes: &[u8] = if yq && file_bytes.is_empty() {
+            b"\n"
+        } else {
+            file_bytes
+        };
         // #8511/#8801: in yq mode parse with yq's escape checks (and no header slurp, matching
         // `yq`'s `load()` and `yq_runner::load_document_pair`).
         let built = if yq {

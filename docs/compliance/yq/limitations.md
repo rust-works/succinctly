@@ -254,6 +254,7 @@ A `load("f.yaml")` of a literal name keeps what the loaded file says about its n
 Still the old output, with no comments: a file whose `---` line carries a comment (yq makes it the first node's head comment), a file whose header a blank line detaches, a `load` inside a construction (`{"a": load("f.yaml")}`, `[load("f.yaml")]`) or after a write (`load("f.yaml") | del(.a)`, `sort_keys`), and a non-literal file name.
 `.x = load(..)` over a node with an anchor or a tag also prints the loaded node the old way and drops the target's line comment and the loaded file's comments: over `x: &a 1 # k` yq prints `x: &a {"a": 1} # k`, and `succinctly yq` a block mapping under `x: &a`.
 Where the loaded node is written as a block, yq moves the target's line comment to the next key, and `succinctly yq` drops it.
+A loaded scalar with a comment line above it (`# h`, then `5`) loses that comment when it replaces a `|` or `>` block.
 A repeated key in a loaded flow mapping loses the quotes of its first spelling: `{"a": 1, "a": 2}` prints `{a: 1, "a": 2}`.
 A `.json` file has the YAML reader's gaps since [#9194](https://github.com/rust-works/succinctly/issues/9194): flow nesting past 128 levels is refused, a second byte-order mark stays in the text, and UTF-16 is refused, where yq reads all three.
 Two differences remain where the replay does run: yq prints an anchored flow collection that a merge copies in block style, and keeps a blank line between a document's last block scalar and its foot comment.
