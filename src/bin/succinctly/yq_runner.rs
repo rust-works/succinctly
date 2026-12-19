@@ -5606,6 +5606,18 @@ impl WriteTarget {
     }
 }
 
+/// Whether `expr` is one single write ([`is_lone_write`]) with nothing but `del`s before and after
+/// it. A `del` creates no key, so the keys that write spells are still the ones to mark:
+/// `del(.d[0]) | .m = {"1": 6}` writes the string key `"1"` (#9193).
+fn is_one_write_among_dels(expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    let mut writes = stages
+        .iter()
+        .filter(|stage| !matches!(strip_parens(stage), Expr::Builtin(Builtin::Del(_))));
+    matches!((writes.next(), writes.next()), (Some(write), None) if is_lone_write(write))
+}
+
 /// Whether `expr` is a single write and nothing else (#8137): one `=`, `|=`, compound assignment,
 /// `//=` or `setpath`, with no stage before or after it. Only then is a key absent from the document
 /// one the write itself created, and the key the result holds the one the write left: an earlier
@@ -5627,6 +5639,105 @@ fn is_lone_write(expr: &Expr) -> bool {
         _ => return false,
     };
     !jq::walk::any_subexpr(path, &mut |e| matches!(e, Expr::Comma(_)))
+}
+
+/// A string key a `del` removed and a later stage writes again is a string still, quoted where its
+/// plain spelling would read as another type (`del(.env[] | select(. == "old")) | .env["8080"] = 1`,
+/// #9193). It is not where an integer spells it (`.m[8080] = 1`, `.m += {8080: 1}`), which yq
+/// makes an integer key, nor where the node was copied from another, which brings its own keys.
+fn mark_recreated_string_keys(
+    expr: &Expr,
+    pristine_tree: &CommentTree,
+    result: &OwnedValue,
+    tree: &mut CommentTree,
+    targets: &[WriteTarget],
+) {
+    let spelled_as_integer = |key: &str| {
+        jq::walk::any_subexpr(expr, &mut |e| {
+            matches!(e, Expr::Object(entries) if entries.iter().any(|entry| matches!(
+                &entry.key,
+                ObjectKey::Expr(spelled) if matches!(
+                    static_comma_key_step(spelled),
+                    Some(PathStep::Index(n)) if n.to_string() == key
+                )
+            )))
+        })
+    };
+    // Checked in the order of their cost: nearly every `del` names a key nothing writes again, and
+    // looking through all of `targets` for each of them would be quadratic.
+    for del in targets.iter().filter(|t| t.kind == WriteKind::Del) {
+        let Some((PathStep::Key(key), parent)) = del.path.split_last() else {
+            continue;
+        };
+        if !path_key_needs_mark(key) || !is_recreated_quoted(pristine_tree, result, parent, key) {
+            continue;
+        }
+        let written_otherwise = targets.iter().any(|t| {
+            t.kind == WriteKind::Set
+                && (t.copies && parent.starts_with(&t.path)
+                    || t.path.starts_with(parent)
+                        && matches!(t.path.get(parent.len()), Some(PathStep::Index(n)) if n.to_string() == *key))
+        });
+        if written_otherwise || spelled_as_integer(key) {
+            continue;
+        }
+        if let Some(node) = tree_node_mut(tree, result, parent) {
+            node.mark_key_as_string(key);
+        }
+    }
+}
+
+/// Whether `result` holds `key` again in the mapping at `parent`, and the document spelled it
+/// with quotes there.
+fn is_recreated_quoted(
+    pristine_tree: &CommentTree,
+    result: &OwnedValue,
+    parent: &[PathStep],
+    key: &str,
+) -> bool {
+    let (mut held, mut value) = (pristine_tree, result);
+    for step in parent {
+        match (step, value) {
+            (PathStep::Key(k), OwnedValue::Object(members)) => {
+                let Some(member) = members.get(k.as_str()) else {
+                    return false;
+                };
+                (held, value) = (held.field(k), member);
+            }
+            (PathStep::Index(i), OwnedValue::Array(items)) => {
+                let Some(at) = resolve_index(*i, items.len()) else {
+                    return false;
+                };
+                (held, value) = (held.at_index(at), &items[at]);
+            }
+            _ => return false,
+        }
+    }
+    matches!(value, OwnedValue::Object(members) if members.contains_key(key))
+        && is_quoted_string_style(held.key_style(key))
+}
+
+/// The node of `tree` at `path`, which `result` holds.
+fn tree_node_mut<'t>(
+    mut tree: &'t mut CommentTree,
+    mut result: &OwnedValue,
+    path: &[PathStep],
+) -> Option<&'t mut CommentTree> {
+    for step in path {
+        match (step, result) {
+            (PathStep::Key(k), OwnedValue::Object(members)) => {
+                result = members.get(k.as_str())?;
+                tree = tree.field_mut_or_insert(k)?;
+            }
+            (PathStep::Index(i), OwnedValue::Array(items)) => {
+                let at = resolve_index(*i, items.len())?;
+                result = &items[at];
+                tree = tree.item_mut_or_fill(at, items.len())?;
+            }
+            _ => return None,
+        }
+    }
+    Some(tree)
 }
 
 /// #8137: mark in `tree` each key the write created from a string the filter spells: a key its
@@ -6998,20 +7109,64 @@ fn shift_through_stage(path: &[PathStep], stage: &[StageRemovals], backward: boo
         let PathStep::Index(slot) = &path[array.len()] else {
             continue;
         };
-        if *slot < 0 {
-            return Shifted::Unknown;
+        match shift_slot(*slot, removed, backward) {
+            Ok(moved) => shifted[array.len()] = PathStep::Index(moved),
+            Err(gone) => return gone,
         }
-        let moved = if backward {
-            removed.iter().fold(
-                *slot,
-                |slot, gone| if *gone <= slot { slot + 1 } else { slot },
-            )
-        } else if removed.contains(slot) {
-            return Shifted::Removed;
+    }
+    Shifted::Path(shifted)
+}
+
+/// Carry one slot of an array across the removal of the slots `removed`, which ascend: see
+/// [`shift_through_stage`].
+fn shift_slot(slot: i64, removed: &[i64], backward: bool) -> Result<i64, Shifted> {
+    if slot < 0 {
+        return Err(Shifted::Unknown);
+    }
+    if backward {
+        return Ok(slot_before_removals(slot, removed));
+    }
+    match removed.binary_search(&slot) {
+        Ok(_) => Err(Shifted::Removed),
+        Err(before) => Ok(slot - before as i64),
+    }
+}
+
+/// The slot that became `slot` when the slots `removed`, which ascend, went: one further for each of
+/// them at or before it.
+fn slot_before_removals(slot: i64, removed: &[i64]) -> i64 {
+    // `removed[i] - i` is what `removed[i]` had become by its own turn, and never falls.
+    let (mut from, mut to) = (0, removed.len());
+    while from < to {
+        let mid = from + (to - from) / 2;
+        if removed[mid] - mid as i64 <= slot {
+            from = mid + 1;
         } else {
-            slot - removed.iter().filter(|gone| **gone < *slot).count() as i64
+            to = mid;
+        }
+    }
+    slot + from as i64
+}
+
+/// [`StageRemovals`] of one stage by array, for a stage that removes from many.
+type RemovalsByArray = HashMap<Vec<PathStep>, Vec<i64>>;
+
+/// [`shift_through_stage`] with the stage's arrays looked up by each prefix of `path`, shortest
+/// first, and not walked through for each path.
+fn shift_through_arrays(path: &[PathStep], stage: &RemovalsByArray, backward: bool) -> Shifted {
+    let mut shifted = path.to_vec();
+    for (depth, step) in path.iter().enumerate() {
+        let PathStep::Index(slot) = step else {
+            continue;
         };
-        shifted[array.len()] = PathStep::Index(moved);
+        let before = if backward { &shifted[..] } else { path };
+        let Some(removed) = stage.get(&before[..depth]) else {
+            continue;
+        };
+        match shift_slot(*slot, removed, backward) {
+            Ok(moved) => shifted[depth] = PathStep::Index(moved),
+            Err(gone) => return gone,
+        }
     }
     Shifted::Path(shifted)
 }
@@ -7043,25 +7198,31 @@ fn shift_through_stage(path: &[PathStep], stage: &[StageRemovals], backward: boo
 /// the end of the array is resolved but still prints the old way: the array it makes is longer
 /// than the survivors [`array_sources`] predicts.
 fn resolve_stage_order(out: Vec<WriteTarget>) -> Option<Vec<WriteTarget>> {
-    // `d` renumbers `t` when `t` goes through the array `d` removes a slot of. Deletions of the
+    // A `del` renumbers a target that goes through the array it removes a slot of. Deletions of the
     // same array in one stage are exempt: `array_sources` removes them as one set, which is what
     // `del(.arr[0], .arr[2])` means.
-    let renumbered = |d: &WriteTarget, t: &WriteTarget| {
-        let array = &d.path[..d.path.len() - 1];
-        t.path.len() > array.len()
-            && t.path[..array.len()] == *array
-            && !(t.stage == d.stage && t.kind == WriteKind::Del && t.path.len() == array.len() + 1)
-    };
-    // One pass over the `del`/target pairs: whether any is renumbered at all, whether one stage's
-    // `del`s nest, and whether the renumbering `del` has a negative index (which slot it removes
-    // depends on a length `doc` could not give).
+    // Whether any target is renumbered at all, whether one stage's `del`s nest, and whether the
+    // renumbering `del` has a negative index (which slot it removes depends on a length `doc`
+    // could not give). Asked once per stage and array, not per pair: a `del` may name thousands of
+    // one array's slots (#9193), and no `del` renumbers itself.
+    let mut dels: HashMap<&[PathStep], BTreeMap<usize, bool>> = HashMap::new();
+    for d in out.iter().filter(|d| renumbers_array(d)) {
+        if let Some((slot, array)) = d.path.split_last() {
+            *dels.entry(array).or_default().entry(d.stage).or_default() |=
+                matches!(slot, PathStep::Index(slot) if *slot < 0);
+        }
+    }
     let (mut related, mut nested, mut negative) = (false, false, false);
-    for (di, d) in out.iter().enumerate().filter(|(_, d)| renumbers_array(d)) {
-        for (_, t) in out.iter().enumerate().filter(|(ti, _)| *ti != di) {
-            if renumbered(d, t) {
-                related = true;
-                nested |= d.stage == t.stage;
-                negative |= matches!(d.path.last(), Some(PathStep::Index(slot)) if *slot < 0);
+    for t in out.iter().filter(|_| !dels.is_empty()) {
+        for through in 0..t.path.len() {
+            for (stage, from_end) in dels.get(&t.path[..through]).into_iter().flatten() {
+                let of_same_array =
+                    *stage == t.stage && t.kind == WriteKind::Del && t.path.len() == through + 1;
+                if !of_same_array {
+                    related = true;
+                    nested |= *stage == t.stage;
+                    negative |= *from_end;
+                }
             }
         }
     }
@@ -7079,7 +7240,7 @@ fn resolve_stage_order(out: Vec<WriteTarget>) -> Option<Vec<WriteTarget>> {
     }
 
     let out = expand_repeated_dels(out);
-    let mut stages: BTreeMap<usize, Vec<StageRemovals>> = BTreeMap::new();
+    let mut stages: BTreeMap<usize, RemovalsByArray> = BTreeMap::new();
     for d in out.iter().filter(|d| renumbers_array(d)) {
         let Some((PathStep::Index(slot), array)) = d.path.split_last() else {
             continue;
@@ -7089,16 +7250,10 @@ fn resolve_stage_order(out: Vec<WriteTarget>) -> Option<Vec<WriteTarget>> {
             continue;
         }
         let removals = stages.entry(d.stage).or_default();
-        match removals.iter_mut().find(|(a, _)| a == array) {
-            Some((_, removed)) => removed.push(*slot),
-            None => removals.push((array.to_vec(), vec![*slot])),
-        }
+        removals.entry(array.to_vec()).or_default().push(*slot);
     }
-    for removals in stages.values_mut() {
-        crate::util::sort::sort_slice_by_key(removals, |(array, _)| array.len());
-        for (_, removed) in removals {
-            *removed = effective_removals(removed);
-        }
+    for removed in stages.values_mut().flat_map(HashMap::values_mut) {
+        *removed = effective_removals(removed);
     }
 
     let mut resolved = Vec::with_capacity(out.len());
@@ -7110,7 +7265,7 @@ fn resolve_stage_order(out: Vec<WriteTarget>) -> Option<Vec<WriteTarget>> {
         let steps = target.path.len() - usize::from(renumbers);
         let mut path = target.path[..steps].to_vec();
         for (_, stage) in stages.range(target.stage..) {
-            match shift_through_stage(&path, stage, false) {
+            match shift_through_arrays(&path, stage, false) {
                 Shifted::Path(shifted) => path = shifted,
                 Shifted::Removed => continue 'targets,
                 Shifted::Unknown => return None,
@@ -7119,7 +7274,7 @@ fn resolve_stage_order(out: Vec<WriteTarget>) -> Option<Vec<WriteTarget>> {
         if renumbers {
             let mut pristine = target.path.clone();
             for (_, stage) in stages.range(..target.stage).rev() {
-                match shift_through_stage(&pristine, stage, true) {
+                match shift_through_arrays(&pristine, stage, true) {
                     Shifted::Path(shifted) => pristine = shifted,
                     Shifted::Removed | Shifted::Unknown => return None,
                 }
@@ -7147,28 +7302,21 @@ fn del_slot(d: &WriteTarget) -> Option<(&[PathStep], usize)> {
 /// mention would be carried back to the pristine array on its own and name the same slot twice,
 /// where the stage's second removal is the slot after the first in the array the stage read.
 fn expand_repeated_dels(out: Vec<WriteTarget>) -> Vec<WriteTarget> {
-    type Group = (usize, Vec<PathStep>, Vec<usize>);
-    let mut groups: Vec<Group> = Vec::new();
+    let mut groups: HashMap<(usize, &[PathStep]), Vec<usize>> = HashMap::new();
     for d in &out {
-        let Some((array, slot)) = del_slot(d) else {
-            continue;
-        };
-        match groups
-            .iter_mut()
-            .find(|(stage, a, _)| *stage == d.stage && a == array)
-        {
-            Some((_, _, slots)) => slots.push(slot),
-            None => groups.push((d.stage, array.to_vec(), vec![slot])),
+        if let Some((array, slot)) = del_slot(d) {
+            groups.entry((d.stage, array)).or_default().push(slot);
         }
     }
     // The groups that repeat a slot, with the slots they remove. The others pass through.
-    let mut expanded: Vec<(usize, Vec<PathStep>, Vec<usize>)> = groups
+    let mut expanded: HashMap<(usize, Vec<PathStep>), Vec<usize>> = groups
         .into_iter()
-        .filter_map(|(stage, array, slots)| {
+        .filter_map(|((stage, array), slots)| {
             let mut distinct = slots.clone();
             distinct.sort_unstable();
             distinct.dedup();
-            (distinct.len() < slots.len()).then(|| (stage, array, effective_removals(&slots)))
+            (distinct.len() < slots.len())
+                .then(|| ((stage, array.to_vec()), effective_removals(&slots)))
         })
         .collect();
     if expanded.is_empty() {
@@ -7180,10 +7328,7 @@ fn expand_repeated_dels(out: Vec<WriteTarget>) -> Vec<WriteTarget> {
             resolved.push(d);
             continue;
         };
-        let Some((.., removed)) = expanded
-            .iter_mut()
-            .find(|(stage, a, _)| *stage == d.stage && a == array)
-        else {
+        let Some(removed) = expanded.get_mut(&(d.stage, array.to_vec())) else {
             resolved.push(d);
             continue;
         };
@@ -7401,14 +7546,6 @@ fn resolve_index(idx: i64, len: usize) -> Option<usize> {
     (resolved < len).then_some(resolved)
 }
 
-/// Whether a `del()` in this filter removed object key `key` of the node being reconciled
-/// (#4113): a key that is also in the result was written again afterwards.
-fn key_deleted_here(targets: &[RelTarget<'_>], key: &str) -> bool {
-    targets.iter().any(|(steps, kind, ..)| {
-        *kind == WriteKind::Del && matches!(steps, [PathStep::Key(k)] if k == key)
-    })
-}
-
 /// Whether one of `targets` (already narrowed to a child) writes a closed literal at the child
 /// itself.
 fn has_fresh_set_here(targets: &[RelTarget<'_>]) -> bool {
@@ -7425,42 +7562,77 @@ fn has_copy_here(targets: &[RelTarget<'_>]) -> bool {
         .any(|(steps, kind, _, copies, ..)| steps.is_empty() && *kind == WriteKind::Set && *copies)
 }
 
-/// Narrow `targets` to those descending through object key `key`, dropping
-/// that step (#870).
-fn descend_key<'t>(targets: &[RelTarget<'t>], key: &str) -> Vec<RelTarget<'t>> {
-    targets
-        .iter()
-        .filter_map(
-            |(steps, kind, fresh, copies, array_shape, stage)| match steps.split_first() {
-                Some((PathStep::Key(k), rest)) if k == key => {
-                    Some((rest, *kind, *fresh, *copies, *array_shape, *stage))
-                }
-                Some((PathStep::Each, rest)) => {
-                    Some((rest, *kind, *fresh, *copies, *array_shape, *stage))
-                }
-                _ => None,
-            },
-        )
-        .collect()
+/// The targets descending through each key of a mapping or slot of an array, with that step dropped
+/// (#870). Sorted by the step once, so that a write of every one (`del(.d[] | select(..))`, #9193)
+/// is not read through again for each of them.
+struct StepTargets<'t, K> {
+    /// Those that name one: its key or slot, the target's position among all of them, and the target.
+    named: Vec<(K, usize, RelTarget<'t>)>,
+    /// Those of every one (`.d[].x`).
+    each: Vec<(usize, RelTarget<'t>)>,
 }
 
-/// Narrow `targets` to those descending through array slot `index` of a
-/// `len`-element array, dropping that step (#870).
-fn descend_index<'t>(targets: &[RelTarget<'t>], index: usize, len: usize) -> Vec<RelTarget<'t>> {
-    targets
-        .iter()
-        .filter_map(
-            |(steps, kind, fresh, copies, array_shape, stage)| match steps.split_first() {
-                Some((PathStep::Index(n), rest)) if resolve_index(*n, len) == Some(index) => {
-                    Some((rest, *kind, *fresh, *copies, *array_shape, *stage))
-                }
-                Some((PathStep::Each, rest)) => {
-                    Some((rest, *kind, *fresh, *copies, *array_shape, *stage))
-                }
-                _ => None,
-            },
-        )
-        .collect()
+/// Sort `targets` by the key of a mapping they descend through.
+fn descend_keys<'t>(targets: &[RelTarget<'t>]) -> StepTargets<'t, &'t str> {
+    StepTargets::new(targets, |step| match step {
+        PathStep::Key(key) => Some(key.as_str()),
+        _ => None,
+    })
+}
+
+/// Sort `targets` by the slot of a `len`-element array they descend through.
+fn descend_index<'t>(targets: &[RelTarget<'t>], len: usize) -> StepTargets<'t, usize> {
+    StepTargets::new(targets, |step| match step {
+        PathStep::Index(n) => resolve_index(*n, len),
+        _ => None,
+    })
+}
+
+impl<'t, K: Ord + Copy> StepTargets<'t, K> {
+    fn new(targets: &[RelTarget<'t>], named_by: impl Fn(&'t PathStep) -> Option<K>) -> Self {
+        let (mut named, mut each) = (Vec::new(), Vec::new());
+        for (at, (steps, kind, fresh, copies, array_shape, stage)) in targets.iter().enumerate() {
+            let Some((step, rest)) = steps.split_first() else {
+                continue;
+            };
+            let target = (rest, *kind, *fresh, *copies, *array_shape, *stage);
+            if matches!(step, PathStep::Each) {
+                each.push((at, target));
+            } else if let Some(key) = named_by(step) {
+                named.push((key, at, target));
+            }
+        }
+        named.sort_unstable_by_key(|(key, at, _)| (*key, *at));
+        Self { named, each }
+    }
+
+    /// The targets that name `key`, in the order they were written.
+    fn naming(&self, key: K) -> impl Iterator<Item = &(K, usize, RelTarget<'t>)> {
+        let from = self.named.partition_point(|(named, ..)| *named < key);
+        self.named[from..]
+            .iter()
+            .take_while(move |(named, ..)| *named == key)
+    }
+
+    /// The targets of `key`, in the order they were written.
+    fn at(&self, key: K) -> Vec<RelTarget<'t>> {
+        let mut here = self
+            .naming(key)
+            .map(|(_, at, target)| (*at, *target))
+            .collect::<Vec<_>>();
+        if !self.each.is_empty() {
+            here.extend(self.each.iter().copied());
+            here.sort_unstable_by_key(|(at, _)| *at);
+        }
+        here.into_iter().map(|(_, target)| target).collect()
+    }
+
+    /// Whether a `del()` in this filter removed `key` of the node being reconciled (#4113): a key
+    /// that is also in the result was written again afterwards.
+    fn deleted(&self, key: K) -> bool {
+        self.naming(key)
+            .any(|(.., (steps, kind, ..))| steps.is_empty() && *kind == WriteKind::Del)
+    }
 }
 
 /// The slots a run of `del`s on one array removed, ascending, each named by the index it had
@@ -7498,23 +7670,21 @@ where
 /// [`effective_removals`]' walk: delete last mention first at each node's key. `gone` holds the
 /// slots removed so far, ascending, and `stale` the key each of them had when it went.
 fn removed_slots_by_key(mentions: &[usize]) -> Vec<usize> {
-    let mut gone: Vec<usize> = Vec::new();
-    let mut stale: HashMap<usize, usize> = HashMap::new();
-    for &mention in mentions.iter().rev() {
+    let mut gone: Vec<i64> = Vec::new();
+    let mut stale: HashMap<i64, i64> = HashMap::new();
+    for mention in mentions.iter().rev().map(|mention| *mention as i64) {
         let before = gone.partition_point(|g| *g < mention);
         let index = match gone.get(before) {
             Some(g) if *g == mention => stale[&mention],
-            _ => mention - before,
+            _ => mention - before as i64,
         };
-        // The slot that holds `index` now: step over each removed slot at or before it.
-        let slot = gone
-            .iter()
-            .fold(index, |slot, g| if *g <= slot { slot + 1 } else { slot });
+        // The slot that holds `index` now.
+        let slot = slot_before_removals(index, &gone);
         let at = gone.partition_point(|g| *g < slot);
         gone.insert(at, slot);
         stale.insert(slot, index);
     }
-    gone
+    gone.into_iter().map(|slot| slot as usize).collect()
 }
 
 /// Whether the `del`s among `targets` removed every one of the `len` slots of a sequence (#8605): it
@@ -8027,6 +8197,10 @@ enum ChainStage<'e> {
     /// A `del` of several items of one sequence (`del(.a[0], .a[1])`), or of all of them
     /// (`del(.a[])`, `None`), named by the sequence's path (#8612).
     DelItems(Vec<PathStep>, Option<Vec<i64>>),
+    /// Every stage from the first that is none of the above, after a `del` of a sequence's item
+    /// (`del(.d[0]) | .n = 2 | sort_keys(..)`, #9193): reconciled at once, against the document the `del`
+    /// left. Always the last stage.
+    Rest(Vec<&'e Expr>),
 }
 
 /// The sequence a `del` removes several items of, and which: each branch of a comma an index into
@@ -8063,13 +8237,135 @@ fn items_removed(path: &Expr) -> Option<(Vec<PathStep>, Option<Vec<i64>>)> {
     Some((parent?, Some(slots)))
 }
 
+/// The [`ChainStage`]s of one stage of a write chain, or `None` where it is not a static write of a
+/// literal, a static copy or a `del`.
+fn chain_stages_of(stage: &Expr) -> Option<Vec<ChainStage<'_>>> {
+    let mut stages = Vec::new();
+    // A spelled key (#7999) needs the document each stage reads, which this plan does not
+    // hold: it is the slot of its value, as before #7999, and a stage that finds a mapping
+    // there cannot be applied, so the chain is reconciled whole.
+    let as_slots = |steps: Vec<PathStep>| {
+        steps
+            .into_iter()
+            .map(|step| match step {
+                PathStep::Spelled(idx, _) => PathStep::Index(idx),
+                other => other,
+            })
+            .collect::<Vec<_>>()
+    };
+    let static_path = |path: &Expr| {
+        let mut steps = Vec::new();
+        static_path_steps(path, &mut steps).then(|| as_slots(steps))
+    };
+    let literal = |value: &Expr| evaluate_input_quiet(&OwnedValue::Null, value);
+    match strip_parens(stage) {
+        stage if is_value_identity_stage(stage) => stages.push(ChainStage::Identity),
+        // `=` writes each value of its right side in turn, the last one staying.
+        Expr::Assign { path, value } if is_closed_literal(value) => {
+            let path = static_path(path)?;
+            for value in literal(value)? {
+                stages.push(ChainStage::Set(path.clone(), value, stage));
+            }
+        }
+        // `|=` writes the first.
+        Expr::Update { path, filter } if is_closed_literal(filter) => {
+            let value = literal(filter)?.into_iter().next()?;
+            stages.push(ChainStage::Set(static_path(path)?, value, stage));
+        }
+        Expr::Assign { path, value } => {
+            stages.push(ChainStage::Copy(
+                static_path(path)?,
+                static_path(value)?,
+                stage,
+            ));
+        }
+        Expr::CompoundAssign {
+            path,
+            op: AssignOp::Add,
+            value,
+        } if is_closed_literal(value) => {
+            let [value] = <[OwnedValue; 1]>::try_from(literal(value)?).ok()?;
+            stages.push(ChainStage::Add(static_path(path)?, value, stage));
+        }
+        Expr::CompoundAssign {
+            path,
+            op: op @ (AssignOp::Add | AssignOp::Sub),
+            value,
+        } => {
+            stages.push(ChainStage::AddSubCopy(
+                static_path(path)?,
+                *op,
+                static_path(value)?,
+                stage,
+            ));
+        }
+        Expr::Builtin(Builtin::Del(path)) => {
+            // #8461: as `collect_write_targets` reads it.
+            match del_slice_run_prefix(path)
+                .map(as_slots)
+                .or_else(|| static_path(path))
+            {
+                Some(removed) => stages.push(ChainStage::Del(removed)),
+                None => {
+                    let (parent, slots) = items_removed(path)?;
+                    stages.push(ChainStage::DelItems(as_slots(parent), slots));
+                }
+            }
+        }
+        Expr::Update { path, filter } if is_self_deleting_update_filter(filter) => {
+            // #8462: a self-deleting `with`/`|=` removes `path` just like `del(path)`, while a
+            // root-only target (`with(.; del(.[1:]))`, `with(.[1:]; del(.))`) is a no-op.
+            if !is_non_root_update_del_path(path) {
+                stages.push(ChainStage::Identity);
+                return Some(stages);
+            }
+            match del_slice_run_prefix(path)
+                .map(as_slots)
+                .or_else(|| static_path(path))
+            {
+                Some(removed) => stages.push(ChainStage::Del(removed)),
+                None => {
+                    let (parent, slots) = items_removed(path)?;
+                    stages.push(ChainStage::DelItems(as_slots(parent), slots));
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(stages)
+}
+
+/// Whether `stage` is a chain of writes with no `del` in it, so that [`ChainStage::Rest`] can match
+/// what it leaves to what it was given. That is slot by slot for a write in place. A write that moves
+/// items (`.d |= .[1:]`, `reverse`, `sort_by`, `unique`) passes too, and a later stage in the same
+/// `Rest` then matches by the slot they moved from.
+fn writes_without_del(stage: &Expr) -> bool {
+    is_write_chain(stage)
+        && !jq::walk::contains_builtin(stage, |b| {
+            matches!(b, Builtin::Del(_) | Builtin::DelPaths(_))
+        })
+}
+
+/// The sequence `stage` removes items of, where it is a `del` of some.
+fn removed_from(stage: &ChainStage<'_>) -> Option<Vec<PathStep>> {
+    match stage {
+        ChainStage::Del(path) => match path.split_last() {
+            Some((PathStep::Index(_), parent)) => Some(parent.to_vec()),
+            _ => None,
+        },
+        ChainStage::DelItems(parent, _) => Some(parent.clone()),
+        _ => None,
+    }
+}
+
 /// The stages of `expr` when a later one writes at or below a path an earlier one wrote
 /// (`.a = 5 | .a = [9]`, #7231), or when it both copies a node and `del`s one (#8612), which [`reconcile_presentation`] cannot see from the document and
 /// the final value alone: yq writes each stage onto the node the stage before left, and a node an
 /// earlier write turned into a scalar, a collection of another kind or an empty one takes the style
 /// of what the later write brings (`CandidateNode.UpdateFrom`). `None` for any other expression,
 /// and for a chain with a stage that is not a static write of a literal, a static copy or a
-/// `del`, which the caller reconciles at once, as before.
+/// `del`, which the caller reconciles at once, as before. Only where a `del` of a sequence's item
+/// comes before that stage is the chain replayed up to it ([`ChainStage::Rest`], #9193).
 fn chained_write_stages<'e>(
     expr: &'e Expr,
     targets: &[WriteTarget],
@@ -8079,104 +8375,51 @@ fn chained_write_stages<'e>(
     let several_values = || jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::Comma(_)));
     // No targets at all is a write `collect_write_targets` cannot read (`del(.a[]) | .a[0] = 9`,
     // #8612), which the stages below may.
-    if !targets.is_empty() && !targets.iter().any(|t| t.stage > 0) && !several_values() {
-        return None;
-    }
     let mut flat = Vec::new();
     flatten_pipe_stages(expr, &mut flat);
+    // A stage with no target of its own (`sort_keys(..)`) may follow a `del` (#9193).
+    let dels_before_last = || {
+        flat.split_last().is_some_and(|(_, earlier)| {
+            earlier.iter().any(|stage| match strip_parens(stage) {
+                Expr::Builtin(Builtin::Del(_)) => true,
+                Expr::Update { filter, .. } => is_self_deleting_update_filter(filter),
+                _ => false,
+            })
+        })
+    };
+    if !targets.is_empty()
+        && !targets.iter().any(|t| t.stage > 0)
+        && !several_values()
+        && !dels_before_last()
+    {
+        return None;
+    }
     let mut stages = Vec::new();
-    for stage in flat {
-        // A spelled key (#7999) needs the document each stage reads, which this plan does not
-        // hold: it is the slot of its value, as before #7999, and a stage that finds a mapping
-        // there cannot be applied, so the chain is reconciled whole.
-        let as_slots = |steps: Vec<PathStep>| {
-            steps
-                .into_iter()
-                .map(|step| match step {
-                    PathStep::Spelled(idx, _) => PathStep::Index(idx),
-                    other => other,
-                })
-                .collect::<Vec<_>>()
-        };
-        let static_path = |path: &Expr| {
-            let mut steps = Vec::new();
-            static_path_steps(path, &mut steps).then(|| as_slots(steps))
-        };
-        let literal = |value: &Expr| evaluate_input_quiet(&OwnedValue::Null, value);
-        match strip_parens(stage) {
-            stage if is_value_identity_stage(stage) => stages.push(ChainStage::Identity),
-            // `=` writes each value of its right side in turn, the last one staying.
-            Expr::Assign { path, value } if is_closed_literal(value) => {
-                let path = static_path(path)?;
-                for value in literal(value)? {
-                    stages.push(ChainStage::Set(path.clone(), value, stage));
-                }
-            }
-            // `|=` writes the first.
-            Expr::Update { path, filter } if is_closed_literal(filter) => {
-                let value = literal(filter)?.into_iter().next()?;
-                stages.push(ChainStage::Set(static_path(path)?, value, stage));
-            }
-            Expr::Assign { path, value } => {
-                stages.push(ChainStage::Copy(
-                    static_path(path)?,
-                    static_path(value)?,
-                    stage,
-                ));
-            }
-            Expr::CompoundAssign {
-                path,
-                op: AssignOp::Add,
-                value,
-            } if is_closed_literal(value) => {
-                let [value] = <[OwnedValue; 1]>::try_from(literal(value)?).ok()?;
-                stages.push(ChainStage::Add(static_path(path)?, value, stage));
-            }
-            Expr::CompoundAssign {
-                path,
-                op: op @ (AssignOp::Add | AssignOp::Sub),
-                value,
-            } => {
-                stages.push(ChainStage::AddSubCopy(
-                    static_path(path)?,
-                    *op,
-                    static_path(value)?,
-                    stage,
-                ));
-            }
-            Expr::Builtin(Builtin::Del(path)) => {
-                // #8461: as `collect_write_targets` reads it.
-                match del_slice_run_prefix(path)
-                    .map(as_slots)
-                    .or_else(|| static_path(path))
-                {
-                    Some(removed) => stages.push(ChainStage::Del(removed)),
-                    None => {
-                        let (parent, slots) = items_removed(path)?;
-                        stages.push(ChainStage::DelItems(as_slots(parent), slots));
-                    }
-                }
-            }
-            Expr::Update { path, filter } if is_self_deleting_update_filter(filter) => {
-                // #8462: a self-deleting `with`/`|=` removes `path` just like `del(path)`, while a
-                // root-only target (`with(.; del(.[1:]))`, `with(.[1:]; del(.))`) is a no-op.
-                if !is_non_root_update_del_path(path) {
-                    stages.push(ChainStage::Identity);
-                    continue;
-                }
-                match del_slice_run_prefix(path)
-                    .map(as_slots)
-                    .or_else(|| static_path(path))
-                {
-                    Some(removed) => stages.push(ChainStage::Del(removed)),
-                    None => {
-                        let (parent, slots) = items_removed(path)?;
-                        stages.push(ChainStage::DelItems(as_slots(parent), slots));
-                    }
-                }
-            }
-            _ => return None,
+    for (at, stage) in flat.iter().enumerate() {
+        if let Some(read) = chain_stages_of(stage) {
+            stages.extend(read);
+            continue;
         }
+        let rest = &flat[at..];
+        let removed: Vec<Vec<PathStep>> = stages.iter().filter_map(removed_from).collect();
+        // A later `.d = .e` replaces the sequence whole, whatever was removed from it.
+        let replaces = |stage: &Expr| {
+            let Expr::Assign { path, .. } = strip_parens(stage) else {
+                return false;
+            };
+            let mut written = Vec::new();
+            static_path_steps(path, &mut written)
+                && removed.iter().any(|parent| parent.starts_with(&written))
+        };
+        if removed.is_empty()
+            || !rest
+                .iter()
+                .all(|stage| writes_without_del(stage) && !replaces(stage))
+        {
+            return None;
+        }
+        stages.push(ChainStage::Rest(rest.to_vec()));
+        break;
     }
     // A later write at, above or below a node an earlier one wrote, or one an earlier copy read.
     let related = |p: &[PathStep], q: &[PathStep]| p.starts_with(q) || q.starts_with(p);
@@ -8185,7 +8428,7 @@ fn chained_write_stages<'e>(
         .enumerate()
         .flat_map(|(i, stage)| {
             let (written, read): (Option<&[PathStep]>, Option<&[PathStep]>) = match stage {
-                ChainStage::Identity => (None, None),
+                ChainStage::Identity | ChainStage::Rest(_) => (None, None),
                 ChainStage::Set(path, ..)
                 | ChainStage::Add(path, ..)
                 | ChainStage::Del(path)
@@ -8199,7 +8442,7 @@ fn chained_write_stages<'e>(
         .collect();
     let overlapping = stages.iter().enumerate().any(|(later, stage)| {
         let written = match stage {
-            ChainStage::Identity => return false,
+            ChainStage::Identity | ChainStage::Rest(_) => return false,
             ChainStage::Set(path, ..)
             | ChainStage::Add(path, ..)
             | ChainStage::AddSubCopy(path, ..)
@@ -8213,16 +8456,6 @@ fn chained_write_stages<'e>(
     });
     // The whole-query reconcile maps slots through a `del` only while the sequence comes out as long
     // as its survivors, which a write past its end breaks (#9177).
-    let removed_from = |stage: &ChainStage<'_>| -> Option<Vec<PathStep>> {
-        match stage {
-            ChainStage::Del(path) => match path.split_last() {
-                Some((PathStep::Index(_), parent)) => Some(parent.to_vec()),
-                _ => None,
-            },
-            ChainStage::DelItems(parent, _) => Some(parent.clone()),
-            _ => None,
-        }
-    };
     let dels_and_writes_items = stages.iter().filter_map(removed_from).any(|parent| {
         stages.iter().any(|stage| match stage {
             ChainStage::Set(path, ..)
@@ -8242,7 +8475,8 @@ fn chained_write_stages<'e>(
         && stages
             .iter()
             .any(|s| matches!(s, ChainStage::Del(_) | ChainStage::DelItems(..)));
-    (overlapping || copies_and_dels || dels_and_writes_items).then_some(stages)
+    let has_rest = matches!(stages.last(), Some(ChainStage::Rest(_)));
+    (overlapping || copies_and_dels || dels_and_writes_items || has_rest).then_some(stages)
 }
 
 /// Resolve `path`'s steps against `doc` for [`reconcile_presentation_by_stage`]'s `Del` replay
@@ -8304,6 +8538,68 @@ fn reconcile_presentation_by_stage(
         let mut next = value.clone();
         let (targets, copy) = match stage {
             ChainStage::Identity => continue,
+            ChainStage::Rest(rest) => {
+                let parts = rest;
+                let rest = Expr::Pipe(rest.iter().map(|s| (*s).clone()).collect::<Vec<_>>().into());
+                let written_by = |stages: &Expr| {
+                    collect_write_targets_with_aliases_and_int_keys(
+                        stages,
+                        Some(&value),
+                        &[],
+                        &live_int_keys,
+                    )
+                };
+                // One stage that cannot be read does not hide what the others write: none of them
+                // moves an item.
+                let targets = written_by(&rest).unwrap_or_else(|| {
+                    let Expr::Pipe(stages) = &rest else {
+                        return Vec::new();
+                    };
+                    stages.iter().filter_map(written_by).flatten().collect()
+                });
+                let before = tree;
+                let mut tree = reconcile_presentation(&value, &before, result_value, &targets);
+                propagate_assign_copied_presentation(
+                    &rest,
+                    result_value,
+                    &value,
+                    &before,
+                    &mut tree,
+                );
+                // A key an earlier `del` removed and one of these stages writes again is new, and
+                // a string where the filter spells one (`.m["1"] style="double"`).
+                let mut spelled: Vec<WriteTarget> = Vec::new();
+                for part in parts {
+                    let written = match strip_parens(part) {
+                        Expr::MetaAssign { target, .. } => {
+                            let mut path = Vec::new();
+                            static_path_steps(target, &mut path)
+                                .then(|| WriteTarget {
+                                    path,
+                                    kind: WriteKind::Set,
+                                    fresh: false,
+                                    copies: false,
+                                    stage: 0,
+                                    array_shape: ArrayWriteShape::None,
+                                    literal_keys: None,
+                                    spelled_keys: Vec::new(),
+                                })
+                                .into_iter()
+                                .collect()
+                        }
+                        _ => written_by(part).unwrap_or_default(),
+                    };
+                    // A node replaced whole takes the keys spelled under it (`.m = {1: 6}`).
+                    for new in written.iter().filter(|t| t.fresh || t.copies) {
+                        spelled.retain(|old| {
+                            old.path.len() <= new.path.len() || !old.path.starts_with(&new.path)
+                        });
+                    }
+                    spelled.extend(written);
+                }
+                mark_string_keys(&value, result_value, &mut tree, &spelled, || true);
+                return Some(tree);
+            }
             ChainStage::Set(path, literal, expr) => {
                 set_owned_at(&mut next, path, literal.clone())?;
                 advance_live_int_keys(
@@ -8447,7 +8743,7 @@ fn reconcile_presentation_by_stage(
             // The sequence alone, so that its per-item targets are not looked through for every
             // key beside it.
             ChainStage::DelItems(parent, _) => Some(parent.as_slice()),
-            ChainStage::Identity | ChainStage::Del(_) => None,
+            ChainStage::Identity | ChainStage::Del(_) | ChainStage::Rest(_) => None,
         };
         // A copy is judged against the target as the stage found it, the one node of the tree the
         // copy pass reads from it.
@@ -8460,6 +8756,8 @@ fn reconcile_presentation_by_stage(
             .unwrap_or_else(|| tree.clone())
         });
         reconcile_stage_in_place(&value, &mut tree, &next, &targets, path);
+        // Each stage is one write over the document it finds, which is what this asks for.
+        mark_string_keys(&value, &next, &mut tree, &targets, || true);
         if let (Some(expr), Some(before)) = (copy, before) {
             propagate_assign_copied_presentation(expr, &next, &value, &before, &mut tree);
         }
@@ -8780,11 +9078,12 @@ fn reconcile_presentation_at_depth(
             // #8721: replacing the mapping or explicitly deleting `<<` drops any recorded merge;
             // deleting a local override key (`del(.y.r)`) removes it from the local slot list so
             // the uncovered merged key can fold back into `<<`.
-            if fresh_write || has_copy_here(targets) || key_deleted_here(targets, "<<") {
+            let key_targets = descend_keys(targets);
+            if fresh_write || has_copy_here(targets) || key_targets.deleted("<<") {
                 own_meta.clear_merge_record();
             } else if let Some(record) = own_meta.merge_record_mut() {
                 record.slots.retain(|slot| match slot {
-                    MergeSlotRecord::Local(k) => !key_deleted_here(targets, k),
+                    MergeSlotRecord::Local(k) => !key_targets.deleted(k),
                     MergeSlotRecord::Merge(_) => true,
                 });
             }
@@ -8795,12 +9094,12 @@ fn reconcile_presentation_at_depth(
                 // (verified: `yq '.o = {"b": .o.b, "a": .o.a}'` keeps each
                 // field's own comment with its own key). See this function's
                 // doc comment for the object-side gap this leaves open.
-                let child_targets = descend_key(targets, k);
+                let child_targets = key_targets.at(k);
                 // #4113: a key this filter removed and wrote again is a new node, not the old
                 // one: it keeps none of the old key's properties (below) and nothing beneath
                 // it, unless the write copied another node onto it (`= .j`, `= $x`), whose own
                 // presentation then comes along.
-                let recreated = key_deleted_here(targets, k);
+                let recreated = key_targets.deleted(k);
                 let child = match p_fields
                     .get(k)
                     .filter(|_| !fresh_write && (!recreated || has_copy_here(&child_targets)))
@@ -8832,9 +9131,9 @@ fn reconcile_presentation_at_depth(
                 // survives the same way - `.zz = 1` leaves `"1": 3` alone -
                 // and is dropped on the same terms (`fresh_write`).
                 if let CommentTree::Object(_, _, pristine_keys) = pristine_tree {
-                    let carried = pristine_keys
-                        .get(k)
-                        .filter(|_| !fresh_write && !recreated)
+                    let held = pristine_keys.get(k).filter(|_| !fresh_write);
+                    let carried = held
+                        .filter(|_| !recreated)
                         .and_then(|meta| meta.carried_over(r_v.is_null(), true));
                     if let Some(meta) = carried {
                         key_comments.insert(k.to_owned(), meta);
@@ -8876,11 +9175,12 @@ fn reconcile_presentation_at_depth(
                     .all(|item| matches!(item, OwnedValue::String(_))))
             .then(|| pristine_tree.at_index(0).style())
             .filter(|style| matches!(*style, "single" | "double" | "literal" | "folded"));
+            let slot_targets = descend_index(targets, r_items.len());
             let items = r_items
                 .iter()
                 .enumerate()
                 .map(|(i, r_v)| {
-                    let child_targets = descend_index(targets, i, r_items.len());
+                    let child_targets = slot_targets.at(i);
                     match sources[i].and_then(|p| p_items.get(p).map(|p_v| (p, p_v))) {
                         Some((p, p_v)) => reconcile_presentation_at_depth(
                             p_v,
@@ -23343,6 +23643,154 @@ fn eval_prefix_as_seq_with_tree_at_depth<W: AsRef<[u64]> + Clone>(
     }
 }
 
+/// `expr` with each `del(PATH)` whose `PATH` depends on the data (`del(.d[] | select(. == "b"))`,
+/// #9193) rewritten to the static paths it names. Without them nothing records which items went, and
+/// the items that stay would be matched to the document by position.
+///
+/// For the analysis of a write's presentation only: the evaluation runs `expr` as written. A path is
+/// resolved on `cursor`, behind the stages before it, so its condition may read a node's tag, style,
+/// line or comments. `None` for an expression with no such `del`, for one that is not a chain of
+/// writes, and where the paths cannot be told: the caller then analyses `expr` itself. Nor where the
+/// document `has_aliases` and a condition asks about the node (`kind == "scalar"`): `path` answers
+/// for the node an alias names, and the `del` for the alias.
+fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
+    expr: &Expr,
+    cursor: YamlCursor<'_, W>,
+    doc: &OwnedValue,
+    has_aliases: bool,
+) -> Option<Expr> {
+    // yq's `[]` gives nothing for a scalar, or a `null` such as an item without the key. `path`
+    // raises an error there, unless it is asked with `[]?`.
+    fn iterating_quietly(path: &Expr) -> Expr {
+        let quietly = |steps: &[Expr]| steps.iter().map(iterating_quietly).collect::<Vec<_>>();
+        match path {
+            Expr::Iterate => Expr::Optional(Box::new(Expr::Iterate)),
+            Expr::Paren(inner) => Expr::Paren(Box::new(iterating_quietly(inner))),
+            Expr::Pipe(steps) => Expr::Pipe(quietly(steps).into()),
+            Expr::Comma(paths) => Expr::Comma(quietly(paths)),
+            other => other.clone(),
+        }
+    }
+    // `path` names what `del` deletes only for steps down the document and conditions on them. A
+    // literal or an `env(..)` beside them has no parent, and stops yq's `del`; an index past the end
+    // makes `del` pad the sequence, whatever a later `select` says. So an index is taken only on the
+    // way down from the document as read, and where it is there. `None` for any other path.
+    #[derive(Clone, Copy)]
+    enum Reached<'d> {
+        Node(&'d OwnedValue),
+        Unknown,
+    }
+    fn steps_down<'d>(path: &Expr, at: Reached<'d>) -> Option<Reached<'d>> {
+        match path {
+            Expr::Paren(inner) | Expr::Optional(inner) => steps_down(inner, at),
+            Expr::Pipe(steps) => steps.iter().try_fold(at, |at, step| steps_down(step, at)),
+            Expr::Comma(paths) => {
+                for path in paths {
+                    steps_down(path, at)?;
+                }
+                Some(Reached::Unknown)
+            }
+            Expr::Identity => Some(at),
+            Expr::Field(name) => Some(match at {
+                Reached::Node(OwnedValue::Object(map)) => map
+                    .get(name.as_str())
+                    .map_or(Reached::Unknown, Reached::Node),
+                _ => Reached::Unknown,
+            }),
+            Expr::Index { idx, .. } => match at {
+                Reached::Node(OwnedValue::Array(items)) => {
+                    let item = items.get(resolved_index(*idx, items.len())?)?;
+                    Some(Reached::Node(item))
+                }
+                _ => None,
+            },
+            Expr::Iterate | Expr::RecursiveDescent => Some(Reached::Unknown),
+            Expr::Builtin(Builtin::Select(_)) => Some(at),
+            _ => None,
+        }
+    }
+    let asks_about_the_node = |path: &Expr| {
+        jq::walk::contains_builtin(path, |builtin| {
+            is_node_metadata_slot(builtin) || matches!(builtin, Builtin::Tag)
+        })
+    };
+    let by_data = |stage: &Expr| match strip_parens(stage) {
+        Expr::Builtin(Builtin::Del(path)) => {
+            static_del_paths(path).is_none() && items_removed(path).is_none()
+        }
+        _ => false,
+    };
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    let last = stages.iter().rposition(|stage| by_data(stage))?;
+    if !stages.iter().all(|stage| is_write_chain(stage))
+        || condition_has_effect(expr)
+        || jq::walk::any_subexpr(expr, &mut |e| {
+            matches!(e, Expr::FuncCall { .. } | Expr::FuncDef { .. })
+        })
+    {
+        return None;
+    }
+    let mut out: Vec<Expr> = stages.iter().map(|stage| (*stage).clone()).collect();
+    for at in (0..=last).filter(|at| by_data(stages[*at])) {
+        let Expr::Builtin(Builtin::Del(path)) = strip_parens(stages[at]) else {
+            return None;
+        };
+        let from = if at == 0 {
+            Reached::Node(doc)
+        } else {
+            Reached::Unknown
+        };
+        if holds_write(path)
+            || steps_down(path, from).is_none()
+            || (has_aliases && asks_about_the_node(path))
+        {
+            return None;
+        }
+        // The stages before it as already resolved, which delete the same nodes.
+        let ask = |path: Expr| {
+            let mut asked = out[..at].to_vec();
+            asked.push(Expr::Builtin(Builtin::Path(Box::new(path))));
+            match jq::with_stderr_muted(|| {
+                eval_with_cursor_using::<YqSemantics, _>(&Expr::pipe(asked), cursor)
+            }) {
+                GenericResult::Owned(path) => Some(vec![path]),
+                GenericResult::ManyOwned(paths) => Some(paths),
+                GenericResult::None => Some(Vec::new()),
+                _ => None,
+            }
+        };
+        // `[]?` second, and only where the condition does not ask where the node sits: behind `[]?`
+        // a node does not know its key.
+        let asks_where = jq::walk::contains_builtin(path, |builtin| {
+            matches!(
+                builtin,
+                Builtin::Key
+                    | Builtin::IsKey
+                    | Builtin::Path(_)
+                    | Builtin::PathNoArg
+                    | Builtin::Parent
+                    | Builtin::ParentN(_)
+            )
+        });
+        let paths = ask(path.as_ref().clone()).or_else(|| {
+            (!asks_where)
+                .then(|| ask(iterating_quietly(path)))
+                .flatten()
+        })?;
+        let mut named = paths
+            .iter()
+            .map(|path| nav_expr_of(&meta_path_from_value(path, doc)?))
+            .collect::<Option<Vec<_>>>()?;
+        out[at] = match named.len() {
+            0 => Expr::Identity,
+            1 => Expr::Builtin(Builtin::Del(Box::new(named.remove(0)))),
+            _ => Expr::Builtin(Builtin::Del(Box::new(Expr::Comma(named)))),
+        };
+    }
+    Some(Expr::Pipe(out.into()))
+}
+
 /// Resolve a dynamic single-index `del(.[EXPR])` at the head of a slice/sequence write tail
 /// against `seq_val` (e.g. `.a[0:] | del(.[length - 4])`, #8484).
 ///
@@ -26055,12 +26503,19 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // reconciliation and the three presentation passes below. Resolved before `alias_identity` is
     // entered so probes run without mutating alias-sync state; skipped when `!need_comments`
     // (e.g. `-o=json`) because no presentation is emitted.
+    let resolved_del = presentation_sync_ctx
+        .as_ref()
+        .filter(|_| need_comments)
+        .and_then(|(pristine_value, _)| {
+            resolve_data_dels(expr, cursor, pristine_value, has_aliases)
+        });
+    let analysed = resolved_del.as_ref().unwrap_or(expr);
     let resolved_chain = if need_comments {
         presentation_sync_ctx
             .as_ref()
             .and_then(|(pristine_value, pristine)| {
                 resolve_computed_assign_value(
-                    expr,
+                    analysed,
                     pristine_value,
                     pristine,
                     alias_groups,
@@ -26071,7 +26526,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     } else {
         None
     };
-    let pass_expr = resolved_chain.as_ref().map_or(expr, |r| &r.expr);
+    let pass_expr = resolved_chain.as_ref().map_or(analysed, |r| &r.expr);
     let pristine_var_copies = resolved_chain
         .as_ref()
         .map_or(&[][..], |r| r.pristine_copies.as_slice());
@@ -26112,7 +26567,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         .as_ref()
         .and_then(|(pristine, _)| {
             collect_write_targets_with_aliases_and_int_keys(
-                expr,
+                analysed,
                 Some(pristine),
                 alias_groups,
                 int_keys_slice,
@@ -26150,9 +26605,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         .is_none()
         .then(|| KeyShape::of(expr))
         .filter(KeyShape::needs_marks);
-    // #8137: only a filter that is one write and nothing else, so that the pristine node a key is
-    // checked against is the node the write saw and nothing after it replaces or re-creates the key.
-    let lone_write = is_lone_write(expr);
+    // #8137: only a filter that is one write, with nothing but `del`s beside it (#9193), so that no
+    // other stage replaces a node or writes a key the write spelled.
+    let lone_write = is_one_write_among_dels(expr);
     let self_del_batches: std::cell::RefCell<Vec<Vec<jq::RemovalOp>>> =
         std::cell::RefCell::new(Vec::new());
     let has_unconditional_self_del = has_unconditional_self_deleting_update(expr);
@@ -26185,9 +26640,25 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     })
                 });
         if let Some((pristine, _)) = presentation_sync_ctx.as_ref().filter(|_| lone_write) {
-            mark_string_keys(pristine, &v, &mut comments, &write_targets, || {
+            // The writes alone: a `del` spells no key, and there can be one for every member.
+            // Beside one, only a write that replaces a node: its keys are all its own, where a
+            // path's may name a node the `del` has moved (`del(.a[0]) | .a[]["1"] = 5`).
+            let beside_del = write_targets.iter().any(|t| t.kind == WriteKind::Del);
+            let sets: Vec<WriteTarget> = write_targets
+                .iter()
+                .filter(|t| {
+                    t.kind == WriteKind::Set
+                        && (!beside_del
+                            || t.literal_keys.as_ref().is_some_and(|keys| keys.replaces()))
+                })
+                .cloned()
+                .collect();
+            mark_string_keys(pristine, &v, &mut comments, &sets, || {
                 has_aliases || succinctly::yaml::may_hold_merge_keys(cursor)
             });
+        }
+        if let Some((_, tree)) = presentation_sync_ctx.as_ref() {
+            mark_recreated_string_keys(expr, tree, &v, &mut comments, &write_targets);
         }
         let comments = match presentation_sync_ctx.as_ref() {
             Some((pristine, tree)) => {

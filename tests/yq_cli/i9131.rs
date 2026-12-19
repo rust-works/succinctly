@@ -603,3 +603,37 @@ fn a_reader_deletes_each_element_of_an_iteration_that_goes_on_9131() {
         (ITERATED, "(.[] | .[0:]) |= del(line)", "{}"),
     ]);
 }
+
+/// A null input and `--split-exp` run the filter on routes of their own.
+#[test]
+fn a_reader_deletes_the_target_over_a_null_input_and_split_files_9131() {
+    let filter = r#"{"a": {"b": 1}} | .a.b |= del(line)"#;
+    for (filter, expected) in [
+        (filter, r#"{"a":{}}"#),
+        (r#"{"a": {"b": 1}} | .a |= del(tag)"#, "{}"),
+        (".a = 1 | .a |= del(line)", "{}"),
+    ] {
+        let (out, code) = run_yq_stdin(filter, "", &["-n", "-o=json", "-I=0"]).unwrap();
+        assert_eq!((out.trim_end(), code), (expected, 0), "{filter}");
+    }
+    for (filter, args, expected) in [
+        (filter, &["-n"][..], "a: {}\n"),
+        (".a |= del(line)", &[][..], "b: 3\n"),
+    ] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pattern = format!("\"{}/o\" + ($index | tostring)", dir.path().display());
+        let args = [args, &["--split-exp", &pattern]].concat();
+        let (out, code) = run_yq_stdin(filter, TWO, &args).unwrap();
+        assert_eq!((out.as_str(), code), ("", 0), "{filter}");
+        let written = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(written.path()).unwrap(),
+            expected,
+            "{filter}"
+        );
+    }
+}

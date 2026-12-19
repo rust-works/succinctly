@@ -756,6 +756,10 @@ QUERY_THRESHOLDS = {
     "doc_select_and_or": 2.0,
     "doc_and_def": 2.0,
     "wide_keys_unsorted": 10.0,
+    # #9193 (PR #9247): a `del` that picks items by content now has its paths resolved for the
+    # presentation analysis, so the items left keep their own comments and quoting instead of their
+    # neighbours'. That costs +23.5% x86_64 / +21.5% ARM64-Linux Ir on this row.
+    "users_yq_del_select": 27.0,
 }
 
 # #7913: nine one-off entries above stayed for up to four weeks after `main` had their changes,
@@ -764,7 +768,7 @@ QUERY_THRESHOLDS = {
 # change it covers, or `PERMANENT_LOOSE`. `scripts/test_perf_guard.py` fails once `main` is
 # `ONE_OFF_GRACE_MERGES` merges past that pull request's merge, which leaves the pull request's
 # own runs, the merge queue behind it and the follow-up that removes the entry room to pass.
-ONE_OFF_UNTIL = {}
+ONE_OFF_UNTIL = {"users_yq_del_select": 9247}
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
 ONE_OFF_GRACE_MERGES = 50
 
