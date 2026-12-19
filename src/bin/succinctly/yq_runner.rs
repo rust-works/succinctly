@@ -32027,38 +32027,23 @@ impl PrintedOrigins {
 /// any other panic is re-raised unchanged.
 pub fn run_yq(args: YqCommand) -> Result<i32> {
     KEPT_INPUTS.with(|kept| *kept.borrow_mut() = None);
-    // Kept for the one run that has to be made twice (see below).
-    let again = (args.inplace && !args.eval_all).then(|| args.clone());
     let (code, into_first_file) = run_yq_once(args)?;
     // #9042: nothing is written after an error, `-e` finding no match or a halt.
-    let succeeded = |code: i32| code == exit_codes::SUCCESS && !super::stdin_offset::halted();
-    let Some(mut plan) = into_first_file.filter(|_| succeeded(code)) else {
+    let succeeded = code == exit_codes::SUCCESS && !super::stdin_offset::halted();
+    let Some(plan) = into_first_file.filter(|_| succeeded) else {
         return Ok(code);
     };
-    // #8520: ADR-0018 rule 4(a) — YAML that does not read back is rendered again as
-    // `--unwrapScalar=false` would, and refused if that still does not. Over several files the
-    // rendering is the whole run's, so the run is made again.
-    if plan.check_readback && plan.unreadable()?.is_some() {
-        // `load` reads its file itself, so a pipe it named would be empty the second time.
-        let Some(mut wrapped) = again.filter(|_| !plan.loads_files) else {
+    // #8520: ADR-0018 rule 4(a) — YAML that does not read back is not written. Over one file it
+    // is rendered again as `--unwrapScalar=false` would; here the results are streamed, and a
+    // second run cannot be trusted to produce them again (a filter or a `load` read from a pipe,
+    // `now`), so the run is refused.
+    if plan.check_readback {
+        if let Some(err) = plan.unreadable()? {
             anyhow::bail!(
-                "cannot write in-place output to {}: rendered YAML does not read back",
+                "cannot write in-place output to {}: rendered YAML does not read back ({err}); --unwrapScalar=false writes strings as YAML",
                 plan.files[0]
             );
-        };
-        wrapped.unwrap_scalar = Some(false);
-        rewind_kept_inputs();
-        let (code, rerun) = run_yq_once(wrapped)?;
-        let Some(rerun) = rerun.filter(|_| succeeded(code)) else {
-            return Ok(code);
-        };
-        if let Some(err) = rerun.unreadable()? {
-            anyhow::bail!(
-                "cannot write in-place output to {}: rendered YAML does not read back even with --unwrapScalar=false ({err})",
-                rerun.files[0]
-            );
         }
-        plan = rerun;
     }
     plan.commit()?;
     Ok(code)
@@ -32075,7 +32060,8 @@ struct IntoFirstFile {
     front_matter: Option<FrontMatterMode>,
     document: Option<usize>,
     check_readback: bool,
-    loads_files: bool,
+    /// The files whose front-matter body the run printed.
+    bodies_written: Vec<usize>,
 }
 
 impl IntoFirstFile {
@@ -32103,13 +32089,17 @@ impl IntoFirstFile {
     fn unreadable(&self) -> Result<Option<succinctly::yaml::YamlError>> {
         let mut yaml = self.output.borrow().clone();
         // A front matter's body is the input's own text, not YAML to read back.
-        // Each body is read as the separator its closing line is. The last one ends the output, so
-        // they are found from the end: a body that is only that line is otherwise any separator.
+        // Each printed body is read as the separator its closing line is. The last one ends the
+        // output, so they are found from the end: a body that is only that line is otherwise any
+        // separator.
         if self.front_matter.is_some() {
             let sources = self.sources()?;
             let mut end = yaml.len();
-            for (_, _, body, ..) in sources.iter().flatten().rev() {
-                let Some(body) = body.as_ref().filter(|body| !body.is_empty()) else {
+            for &file in self.bodies_written.iter().rev() {
+                let Some(body) = sources[file]
+                    .first()
+                    .and_then(|(_, _, body, ..)| body.as_ref())
+                else {
                     continue;
                 };
                 if let Some(at) = yaml[..end]
@@ -32147,12 +32137,11 @@ impl IntoFirstFile {
         // yq writes the first file's body after the first results printed, whichever input they
         // are from. Here each body follows its own input's results, so a first file that selected
         // nothing would lose its body.
-        let first_body = sources[0]
-            .first()
-            .and_then(|(_, _, body, ..)| body.as_deref())
-            .filter(|body| !body.is_empty());
-        if let Some(body) = first_body {
-            if !output.windows(body.len()).any(|w| w == body) {
+        if !self.bodies_written.contains(&0) {
+            if let Some(body) = sources[0]
+                .first()
+                .and_then(|(_, _, body, ..)| body.as_ref())
+            {
                 output.extend_from_slice(body);
             }
         }
@@ -32848,9 +32837,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             front_matter: args.front_matter,
             document: args.document,
             check_readback: check_inplace_yaml_readback,
-            loads_files: jq::walk::any_subexpr(&program.expr, &mut |e| {
-                matches!(e, Expr::Builtin(Builtin::Load(..)))
-            }),
+            bodies_written: Vec::new(),
         });
     }
     // #7019: read before the #5450 fold below, which moves a navigation inside an array, and before
@@ -36018,6 +36005,10 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 let line_ending = front_matter::body_line_ending(body);
                 // The body starts with the closing line, written as the input had it (#6910).
                 writer.write_all(body)?;
+                if let Some(plan) = into_first_file.as_mut() {
+                    plan.bodies_written
+                        .extend(input_sources.get(file_idx).map(|source| source.4));
+                }
                 // A body with no trailing line break would otherwise run
                 // straight into the next file's opening fence (or whatever
                 // follows), corrupting the stream -- ensure one separates

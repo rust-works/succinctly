@@ -224,25 +224,40 @@ fn front_matter_keeps_the_first_files_body_9042() -> Result<()> {
     )
 }
 
-/// succinctly: YAML that would not read back is rendered again with `--unwrapScalar=false`, and
-/// refused when that does not read back either, or the filter loads a file itself (#8520).
+/// succinctly: YAML that would not read back is refused over several files, where one file renders
+/// it again (#8520); `--unwrapScalar=false` writes it. The rows that read the filter or a loaded
+/// file from a pipe are the ones a second run would get wrong.
 #[test]
 fn what_is_written_reads_back_9042() -> Result<()> {
+    let p = ("p.yaml", "a: \"*e0\"\n");
+    let refusal = "does not read back";
+    expect_untouched(&["\"[a\"", "p.yaml", "q.yaml"], &[P, Q], refusal)?;
+    expect_untouched(&[".a", "p.yaml", "q.yaml"], &[p, Q], refusal)?;
+    expect_untouched(&["-N", "\"*e0\"", "p.yaml", "q.yaml"], &[P, Q], refusal)?;
     expect_first(
-        &["\"[a\"", "p.yaml", "q.yaml"],
+        &["--unwrapScalar=false", "\"[a\"", "p.yaml", "q.yaml"],
         &[P, Q],
         "'[a'\n---\n'[a'\n",
     )?;
-    expect_untouched(
-        &["load(\"q.yaml\") | \"*e0\"", "p.yaml", "q.yaml"],
-        &[P, Q],
-        "does not read back",
-    )?;
-    expect_untouched(
-        &["-N", "\"*e0\"", "p.yaml", "q.yaml"],
-        &[P, Q],
-        "even with --unwrapScalar=false",
-    )
+    for (args, stdin) in [
+        (&["--from-file", "/dev/stdin", "p.yaml", "q.yaml"][..], ".a"),
+        (
+            &[
+                "eval(\"load(\\\"/dev/stdin\\\")\") | .a",
+                "p.yaml",
+                "q.yaml",
+            ],
+            "a: \"*e0\"\n",
+        ),
+    ] {
+        if cfg!(unix) {
+            let got = run(args, &[p, Q], stdin)?;
+            assert_eq!(got.code, Some(1), "{args:?}: {}", got.stderr);
+            assert!(got.stderr.contains(refusal), "{args:?}: {}", got.stderr);
+            assert_eq!(got.read("p.yaml")?, p.1, "{args:?}");
+        }
+    }
+    Ok(())
 }
 
 /// succinctly: `halt` is a `--jq-extensions` program ending the run, which writes nothing.
@@ -258,17 +273,13 @@ fn a_halted_run_writes_nothing_9042() -> Result<()> {
     Ok(())
 }
 
-/// succinctly: standard input is read once, and what it held is what the second run and the
-/// complex-key check read.
+/// succinctly: standard input is read once, and what it held is what the complex-key check
+/// reads.
 #[test]
 fn standard_input_is_checked_as_it_was_read_9042() -> Result<()> {
-    let got = run(
-        &[".a // .s", "p.yaml", "-"],
-        &[("p.yaml", "a: \"*e0\"\n")],
-        "s: 5\n",
-    )?;
+    let got = run(&[".a // .s", "p.yaml", "-"], &[P], "s: 5\n")?;
     assert_eq!(got.code, Some(0), "{}", got.stderr);
-    assert_eq!(got.read("p.yaml")?, "\"*e0\"\n---\n5\n");
+    assert_eq!(got.read("p.yaml")?, "1\n---\n5\n");
     let got = run(&[".x = 1", "p.yaml", "-"], &[P], "? [1]\n: 2\n")?;
     assert_eq!(got.code, Some(1), "{}", got.stderr);
     assert!(got.stderr.contains("complex mapping key"), "{}", got.stderr);
@@ -280,18 +291,28 @@ fn standard_input_is_checked_as_it_was_read_9042() -> Result<()> {
 #[cfg(unix)]
 #[test]
 fn a_pipe_is_checked_as_it_was_read_9042() -> Result<()> {
-    let got = run(
-        &[".a // .s", "p.yaml", "/dev/stdin"],
-        &[("p.yaml", "a: \"*e0\"\n")],
-        "s: 5\n",
-    )?;
+    let got = run(&[".a // .s", "p.yaml", "/dev/stdin"], &[P], "s: 5\n")?;
     assert_eq!(got.code, Some(0), "{}", got.stderr);
-    assert_eq!(got.read("p.yaml")?, "\"*e0\"\n---\n5\n");
+    assert_eq!(got.read("p.yaml")?, "1\n---\n5\n");
     let got = run(&[".x = 1", "p.yaml", "/dev/stdin"], &[P], "? [1]\n: 2\n")?;
     assert_eq!(got.code, Some(1), "{}", got.stderr);
     assert!(got.stderr.contains("complex mapping key"), "{}", got.stderr);
     assert_eq!(got.read("p.yaml")?, P.1);
     Ok(())
+}
+
+/// A short body is not taken for one a later file happens to print.
+#[test]
+fn a_short_first_body_is_kept_9042() -> Result<()> {
+    let f = ("f.md", "---\nt: 1\n---\ny\n");
+    let text = ("t.yaml", "text: only\n");
+    let args = [
+        "--front-matter=process",
+        "select(has(\"text\"))",
+        "f.md",
+        "t.yaml",
+    ];
+    expect_first(&args, &[f, text], "text: only\n---\ny\n")
 }
 
 /// The first file's body is written whatever was selected, and a first file that is all front

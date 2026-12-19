@@ -1371,7 +1371,7 @@ pub enum FrontMatterMode {
 /// than jq's (`-I` takes a default value, not `Option`; no `-c` at all)
 /// and would need their own oracle verification before adding an
 /// `overrides_with_all` last-wins group, not attempted here.
-#[derive(Debug, Clone, Parser)]
+#[derive(Debug, Parser)]
 #[command(name = "yq")]
 #[command(about = "Command-line YAML processor (yq-compatible)", long_about = None)]
 pub struct YqCommand {
