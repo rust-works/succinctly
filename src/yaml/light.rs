@@ -12229,6 +12229,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
             if (at_column_zero || indented_under_header)
                 && !lines.is_empty()
                 && !blank_line_before(self.text, first_start as usize)
+                && !valueless_key_above(self.text, first_start as usize)
             {
                 // After a byte-order mark no header carries the first document's leading lines
                 // verbatim, so go-yaml reads them: the block is the head comment alone, and the
@@ -14384,6 +14385,45 @@ fn blank_line_before(text: &[u8], at: usize) -> bool {
     text[above_start..above_end]
         .iter()
         .all(|b| matches!(b, b' ' | b'\t' | b'\r'))
+}
+
+/// Whether the line just above the one `at` is on is a column-0 mapping key with no value on its line
+/// (`b:`, `b: &x`, `b: !!str`, #9213). yq reads a comment under such a key while it looks for the key's
+/// value, so the comment is the next sibling's head with the blank lines under it dropped, where the
+/// head of any other node at column 0 keeps them (#4093).
+fn valueless_key_above(text: &[u8], at: usize) -> bool {
+    let line_start = text[..at.min(text.len())]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    if line_start == 0 {
+        return false;
+    }
+    let above_end = line_start - 1;
+    let above_start = text[..above_end]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let line = &text[above_start..above_end];
+    if line
+        .first()
+        .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'#' | b'-'))
+    {
+        return false;
+    }
+    let mut last = None;
+    for token in line
+        .split(u8::is_ascii_whitespace)
+        .filter(|t| !t.is_empty())
+    {
+        if token[0] == b'#' {
+            break;
+        }
+        if !matches!(token[0], b'&' | b'!') {
+            last = Some(token);
+        }
+    }
+    last.is_some_and(|token| token.ends_with(b":"))
 }
 
 /// Whether `line` (without its break) is a `---` behind blanks, with nothing but blanks after it (#6859): in the
