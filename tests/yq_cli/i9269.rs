@@ -210,6 +210,40 @@ fn two_aliases_of_the_node_in_another_anchor_9269() -> Result<()> {
         rows,
     )
 }
+/// The first position of a node with no anchor left is removed for good, while another one lies in a
+/// second removed node and moves.
+#[test]
+fn a_detached_node_whose_first_position_is_gone_9269() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("del(.a) | del(.x, .b) | .m.p = 9", r#"{"m":{"p":9},"c":{"z":{"q":{"p":9}}},"e":{"q":{"p":9}}}"#),
+        ("del(.a) | del(.x, .b) | .c.z.q.p = 9", r#"{"m":{"p":9},"c":{"z":{"q":{"p":9}}},"e":{"q":{"p":9}}}"#),
+        ("del(.a) | del(.x, .b) | .e.q.p = 9", r#"{"m":{"p":9},"c":{"z":{"q":{"p":9}}},"e":{"q":{"p":9}}}"#),
+    ];
+    check(
+        "m: &m {p: 1}\na: &n {q: *m}\nx: {y: *n}\nb: &o {z: *n}\nc: *o\ne: *n\n",
+        rows,
+    )?;
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("del(.a) | del(.x, .b) | .m.p = 9", r#"{"m":{"p":9},"e":{"q":{"p":9}},"c":{"z":{"q":{"p":9}}}}"#),
+        ("del(.a) | del(.x, .b) | .c.z.q.p = 9", r#"{"m":{"p":9},"e":{"q":{"p":9}},"c":{"z":{"q":{"p":9}}}}"#),
+    ];
+    check(
+        "m: &m {p: 1}\na: &n {q: *m}\nx: {y: *n}\ne: *n\nb: &o {z: *n}\nc: *o\n",
+        rows,
+    )?;
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("del(.a) | del(.x, .b) | .m.p = 9", r#"{"m":{"p":9},"c":{"z":{"q":{"p":9}}},"d":{"z":{"q":{"p":9}}}}"#),
+        ("del(.a) | del(.x, .b) | .c.z.q.p = 9", r#"{"m":{"p":9},"c":{"z":{"q":{"p":9}}},"d":{"z":{"q":{"p":9}}}}"#),
+    ];
+    check(
+        "m: &m {p: 1}\na: &n {q: *m}\nx: {y: *n}\nb: &o {z: *n}\nc: *o\nd: *o\n",
+        rows,
+    )
+}
+
 /// What is printed as YAML: an alias whose anchor is still there stays one at every position, and a
 /// value with no anchor left is written out.
 #[test]
