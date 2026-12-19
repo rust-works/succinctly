@@ -10,10 +10,10 @@ Releases are automated via GitHub Actions. When you push a tag matching `v*`, th
 
 1. Packages the crate and builds it from its own files, and stops if it is too large for crates.io (see
    [The published crate](#the-published-crate))
-2. Creates a GitHub release
-3. Builds binaries for 4 platforms (linux-x64, linux-arm64, macos-arm64, windows)
-4. Uploads archives to the GitHub release
-5. Publishes the crate to crates.io
+2. Builds binaries for 4 platforms (linux-x64, linux-arm64, macos-arm64, windows), and checks the Linux ones against
+   their size budget
+3. Creates the GitHub release with the four archives, only if every build passed
+4. Publishes the crate to crates.io
 
 ## Prerequisites
 
@@ -220,8 +220,8 @@ compares with; a line `[size-growth: ok #N]` in a commit message or the PR body 
 is what uses it up, and failing every push to main would leave main red with no owner. Two places catch that drift:
 `Scheduled`'s daily `binary-size` job measures the release binary main's newest push run uploaded and, while it is
 more than 5% over the budget, keeps one open issue labelled `binary-size` per target; and this workflow's
-`build-release` job runs the same check on the Linux binaries it built and fails, before their archives are uploaded
-or the crate is published. The GitHub release exists by then, so look for an open `binary-size` issue before tagging.
+`build-release` job runs the same check on the Linux binaries it built and fails, before the GitHub release is created
+or the crate is published (#9230). The tag is pushed by then, so look for an open `binary-size` issue before tagging.
 Close one by shrinking the binary, or by setting the target's `bytes` to the size CI printed, in a PR of its own.
 Take the number from CI's log, not a local build: another toolchain, linker or `strip` moves it by a percent or two.
 macOS has no budget, since macOS runners are not spent on the perf guard.
@@ -294,9 +294,10 @@ script, and never raise it to within 1 MiB of the limit.
 
 1. Check the [Actions logs](https://github.com/rust-works/succinctly/actions) for the specific error
 2. Common issues:
-   - **Build failure**: Fix the issue, delete the tag, and re-release
+   - **Build failure**, the size budget included: no GitHub release was created. Fix the issue, delete the tag, and
+     re-release
    - **crates.io publish failed**: Check `CARGO_REGISTRY_TOKEN` is valid
-   - **Asset upload failed**: The release may need manual cleanup
+   - **Creating the release failed**: look for a leftover draft on the Releases page, delete it, and re-run the job
 
 ### Deleting a failed release
 
