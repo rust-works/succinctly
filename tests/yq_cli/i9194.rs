@@ -82,3 +82,59 @@ fn what_yaml_refuses_in_a_json_file_is_refused_9194() -> Result<()> {
     }
     Ok(())
 }
+
+/// What `.x = load(name)` rewrites the document `input` to, on stdout and with `-i`.
+fn write_load(input: &str, name: &str, contents: &str) -> Result<(String, String)> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join(name), contents)?;
+    let target = dir.path().join("t.yaml");
+    std::fs::write(&target, input)?;
+    let filter = format!(".x = load(\"{name}\")");
+    let run = |inplace: bool| -> Result<String> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_succinctly"));
+        command
+            .arg("yq")
+            .current_dir(dir.path())
+            .stdin(Stdio::null());
+        if inplace {
+            command.arg("-i");
+        }
+        let output = command.arg(&filter).arg("t.yaml").output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let printed = run(false)?;
+    run(true)?;
+    Ok((printed, std::fs::read_to_string(&target)?))
+}
+
+#[test]
+fn a_write_of_a_loaded_node_keeps_the_target_line_comment_9194() -> Result<()> {
+    for name in ["f.json", "f.yaml"] {
+        for (input, contents, expected) in [
+            ("x: 1 # k\ny: 2\n", "{\"a\":1}", "x: {\"a\": 1} # k\ny: 2\n"),
+            ("x: 1 # k\ny: 2\n", "[]", "x: [] # k\ny: 2\n"),
+            ("x: 1 # k\ny: 2\n", "\"s\"", "x: \"s\" # k\ny: 2\n"),
+            (
+                "x: 1 # k\ny: 2\n",
+                "{\"a\":1} # c",
+                "x: {\"a\": 1} # c\ny: 2\n",
+            ),
+            ("x: |- # k\n  s\ny: 2\n", "\"z\"", "x: |- # k\n  z\ny: 2\n"),
+            (
+                "x: |- # k\n  s\ny: 2\n",
+                "{\"a\":1} # c",
+                "x: {\"a\": 1} # c\ny: 2\n",
+            ),
+        ] {
+            let (printed, written) = write_load(input, name, contents)?;
+            assert_eq!(printed, expected, "{name} {input:?} {contents:?}");
+            assert_eq!(written, expected, "-i {name} {input:?} {contents:?}");
+        }
+    }
+    Ok(())
+}
