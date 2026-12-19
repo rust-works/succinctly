@@ -519,3 +519,47 @@ fn a_write_names_the_node_by_yqs_own_rules() {
         assert_yq(doc, &[], filter, expected);
     }
 }
+
+const DOC_BOUND: &str = "n: 1\nc: !!bool c1\nm: {t: !!bool t1}\nz: !!null z1\n";
+
+/// A write in a bound value, a metadata write, a `sort_keys` or a right-hand side reaches the document
+/// too, so the node it wrote does not print its old text. (yq keeps the text of the other nodes, which
+/// is given up here.)
+#[test]
+fn a_write_inside_another_stage_does_not_keep_the_old_text() {
+    for (filter, gone) in [
+        ("(.c = false) as $x | .n += 1", "c1"),
+        ("(.c = false | 1) as $x | .n += $x", "c1"),
+        ("(.c |= false) as $x | .n += 1", "c1"),
+        ("(.m.t |= null) as $x | .n += 1", "t1"),
+        (".z = 1 | (.c = false) as $x | .n += 1", "c1"),
+        ("1 as $y | (.c = false) as $x | .n += $y", "c1"),
+        (".n line_comment = (.c = false | \"x\") | .n += 1", "c1"),
+        ("sort_keys(.c = false) | .n += 1", "c1"),
+        ("sort_keys(.m.t = null) | .n += 1", "t1"),
+        ("sort_keys(.m | .t = null) | .n += 1", "t1"),
+        (".n += 1 | with(.m; (.t = false) as $x | .u = 1)", "t1"),
+        (".n += (.c = false | 1)", "c1"),
+    ] {
+        let (out, code) = run_yq_stdin(filter, DOC_BOUND, &[]).unwrap();
+        assert_eq!(code, 0, "{filter}");
+        assert!(!out.contains(gone), "{filter}: {out:?}");
+    }
+}
+
+/// The text a copy brings goes with the next write to the node, and stays through any other.
+#[test]
+fn a_write_after_a_copy_does_not_keep_the_copied_text() {
+    let written = "n: !!null null\nc: !!bool c1\nm: {t: !!bool t1}\nz: !!null z1\n";
+    let copied = "n: !!null z1\nc: !!bool c1\nm: {t: !!bool t1}\nz: !!null z1\n";
+    for (filter, expected) in [
+        (".n = .z | .n += null", written.to_string()),
+        (".n = .z | .n -= null", written.to_string()),
+        (".n = .z | .n = null", written.to_string()),
+        (".n = .z | .n += .z", copied.to_string()),
+        (".n = .z | .k += null", format!("{copied}k: null\n")),
+        (".n = .z | (.n, .k) += null", format!("{written}k: null\n")),
+    ] {
+        assert_yq(DOC_BOUND, &[], filter, &expected);
+    }
+}

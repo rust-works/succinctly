@@ -16707,6 +16707,7 @@ fn propagate_assign_spellings(
         } else {
             Some(pristine_value)
         };
+        let mut copied = false;
         if let (Some(path_steps), Some(value_steps)) =
             (static_nav_steps(path_expr), static_nav_steps(value_expr))
         {
@@ -16715,6 +16716,7 @@ fn propagate_assign_spellings(
                     owned_value_at(v, &meta_path_of(&path_steps)).is_none_or(OwnedValue::is_null)
                 });
             if target_empty {
+                copied = true;
                 // The target is a copy of the source node, so it takes the source's spelling or,
                 // when the source has none, none at all: `.c = .a | .c = .b` leaves `c` as `b`
                 // was written.
@@ -16735,6 +16737,15 @@ fn propagate_assign_spellings(
                         let meta = node.meta().with_spelling(spelling);
                         *node.meta_mut() = meta;
                     }
+                }
+            }
+        }
+        // A scalar written outright is a new node, without the text an earlier stage copied there
+        // (`.n = .c | .n += null`, #8770).
+        if !copied {
+            for steps in static_nav_targets(path_expr, false).into_iter().flatten() {
+                if let Some(node @ CommentTree::Leaf(_)) = comment_tree_at_path_mut(tree, &steps) {
+                    drop_tagged_text(node);
                 }
             }
         }
@@ -16807,8 +16818,9 @@ fn is_bare_reverse_update(expr: &Expr) -> bool {
 /// have replaced the node with an equal value, which the reconcile cannot tell from leaving it
 /// alone: `.c = $x` writes `false` over a `c: !!bool maybe` that was false already. Only the writes
 /// listed here are known to leave the other nodes be (or, for bare `|= reverse`, align by exact
-/// reverse index); after anything else no text is kept.
-fn drop_replaced_tagged_text(expr: &Expr, tree: &mut CommentTree) {
+/// reverse index); after anything else no text is kept. `expr` is `original` as the reconcile reads
+/// it, without its `as` bindings, so a write inside one of those is only in `original`.
+fn drop_replaced_tagged_text(original: &Expr, expr: &Expr, tree: &mut CommentTree) {
     if !tree_has_any_mistagged_spelling(tree) || is_bare_reverse_update(expr) {
         return;
     }
@@ -16821,9 +16833,8 @@ fn drop_replaced_tagged_text(expr: &Expr, tree: &mut CommentTree) {
     let precise = !may_move_items(expr)
         && (item_writes < 2 || !has_update_by_writes(expr))
         && !tree_has_anchor_or_alias(tree)
-        && !jq::walk::any_subexpr(expr, &mut |e| {
-            e.spelled_int_bracket().is_some() || writes_in_its_value(e)
-        });
+        && !has_unfollowed_write(original)
+        && !jq::walk::any_subexpr(expr, &mut |e| e.spelled_int_bracket().is_some());
     // `.d += [x]` leaves every element where it was, but only with no other stage to move them.
     if let Expr::CompoundAssign {
         path,
@@ -16906,23 +16917,44 @@ fn item_write_count(expr: &Expr) -> usize {
     count
 }
 
-/// Whether `expr` is a write whose right-hand side writes too (`.n += (.t = null | 1)`), which yq
-/// applies to the document.
-fn writes_in_its_value(expr: &Expr) -> bool {
-    let (Expr::Assign { value, .. }
-    | Expr::CompoundAssign { value, .. }
-    | Expr::AlternativeAssign { value, .. }) = expr
-    else {
-        return false;
-    };
-    jq::walk::any_subexpr(value, &mut |e| {
+/// Whether `expr` holds a write that [`drop_replaced_tagged_text_walk`] does not follow: one in a
+/// right-hand side (`.n += (.t = null | 1)`), a path, a bound value (`(.t = null) as $x | ..`), a
+/// metadata write or a `sort_keys`. yq applies each of them to the document. The arms are the walk's:
+/// what it gives up everything for needs no answer here.
+fn has_unfollowed_write(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(inner) | Expr::Optional(inner) | Expr::Array(inner) => {
+            has_unfollowed_write(inner)
+        }
+        Expr::Pipe(stages) => stages.iter().any(has_unfollowed_write),
+        Expr::Comma(branches) => branches.iter().any(has_unfollowed_write),
+        Expr::As { expr, body, .. } => holds_a_write(expr) || has_unfollowed_write(body),
+        Expr::YqAsWithOuter(b) => {
+            holds_a_write(&b.expr) || holds_a_write(&b.outer) || has_unfollowed_write(&b.body)
+        }
+        Expr::Assign { path, value }
+        | Expr::CompoundAssign { path, value, .. }
+        | Expr::AlternativeAssign { path, value } => holds_a_write(path) || holds_a_write(value),
+        // A filter that is writes is walked into; any other gives up all of its target.
+        Expr::Update { path, filter } => {
+            holds_a_write(path) || (is_write_chain(filter) && has_unfollowed_write(filter))
+        }
+        Expr::Builtin(Builtin::Del(path)) => holds_a_write(path),
+        Expr::MetaAssign { .. } | Expr::Builtin(Builtin::SortKeys(_)) => holds_a_write(expr),
+        _ => false,
+    }
+}
+
+/// Whether `expr` writes a value, or deletes a node, anywhere in it.
+fn holds_a_write(expr: &Expr) -> bool {
+    jq::walk::any_subexpr(expr, &mut |e| {
         matches!(
             e,
             Expr::Assign { .. }
                 | Expr::Update { .. }
                 | Expr::CompoundAssign { .. }
                 | Expr::AlternativeAssign { .. }
-                | Expr::Builtin(Builtin::Del(_))
+                | Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_) | Builtin::SetPath(..))
         )
     })
 }
@@ -23330,7 +23362,7 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
                 &mut comments,
             );
         }
-        drop_replaced_tagged_text(pass_expr, &mut comments);
+        drop_replaced_tagged_text(analysis_tail, pass_expr, &mut comments);
         propagate_assign_spellings(pass_expr, &value, &seq_val, &mut comments);
         if !pristine_var_copies.is_empty() {
             apply_pristine_var_copy_spellings(
@@ -26144,7 +26176,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     if let Some((pristine_value, pristine_tree)) = presentation_sync_ctx.as_ref() {
         if let Ok(docs) = &mut docs {
             for (value, comments) in docs.iter_mut() {
-                drop_replaced_tagged_text(pass_expr, comments);
+                drop_replaced_tagged_text(expr, pass_expr, comments);
                 propagate_assign_spellings(pass_expr, value, pristine_value, comments);
                 if !pristine_var_copies.is_empty() {
                     apply_pristine_var_copy_spellings(
