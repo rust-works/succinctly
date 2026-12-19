@@ -2592,6 +2592,23 @@ thread_local! {
     /// [`run_yq`] reports this once it is done.
     static STREAM_TAIL_ERROR: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// The error of a file that could not be read after files that were (#9173), held by
+    /// `gather_input_sources` until the run has evaluated the files before it
+    /// ([`report_unreadable_file_after`]).
+    static UNREADABLE_FILE_ERROR: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Once the files before an unreadable one are evaluated, the failure to read it is the run's
+/// error, unless the run already ended: yq stops reading at an error the program raised (#2810)
+/// or a `halt`, and at an earlier file that did not parse.
+fn report_unreadable_file_after(sink: &ErrorSink) {
+    let Some(message) = UNREADABLE_FILE_ERROR.with(|e| e.borrow_mut().take()) else {
+        return;
+    };
+    if sink.halted().is_none() && !sink.ends_run_since(0) && !stream_tail_error_pending() {
+        STREAM_TAIL_ERROR.with(|e| *e.borrow_mut() = Some(message));
+    }
 }
 
 /// Forgets a pending bad input: the run ended before reading that far.
@@ -2602,6 +2619,27 @@ fn drop_stream_tail_error() {
 /// Whether an earlier file ended in a bad value or document, which stops yq from reading further.
 fn stream_tail_error_pending() -> bool {
     STREAM_TAIL_ERROR.with(|e| e.borrow().is_some())
+}
+
+/// A file that cannot be evaluated after files that were (#9173): yq prints what the files before
+/// it produced and then fails, so the error waits in [`STREAM_TAIL_ERROR`] for [`run_yq`] to
+/// report once they are out, and the caller stops reading. The first file's error is returned,
+/// there being nothing to print before it. `file` names the input in a parse error that does not.
+fn defer_later_file_error(
+    error: anyhow::Error,
+    file: Option<&str>,
+    earlier_files: bool,
+) -> Result<()> {
+    if !earlier_files {
+        return Err(error);
+    }
+    let message = format!("{error:#}");
+    let message = match (file, message.strip_prefix("YAML parse error: ")) {
+        (Some(file), Some(rest)) => format!("YAML parse error in {file}: {rest}"),
+        _ => message,
+    };
+    STREAM_TAIL_ERROR.with(|e| *e.borrow_mut() = Some(message));
+    Ok(())
 }
 
 /// A `-p json` input whose stream is good up to a bad value: the index over the good prefix, the
@@ -3486,6 +3524,7 @@ fn gather_input_sources(
     validate: bool,
     output_format: OutputFormat,
     eval_all: bool,
+    defer_unreadable: bool,
 ) -> Result<(Vec<GatheredSource>, Option<i32>)> {
     let mut sources = Vec::new();
     let resolved_format = resolve_run_input_format(input_format, input_files);
@@ -3517,7 +3556,16 @@ fn gather_input_sources(
             if is_drained_stdin_file_argument(path) {
                 continue;
             }
-            let file_bytes = read_file(path)?;
+            let file_bytes = match read_file(path) {
+                Ok(bytes) => bytes,
+                // #9173: yq prints what the files before it produced, then fails on the one it
+                // cannot open; a run that evaluates the files one by one reports it last.
+                Err(error) if defer_unreadable && !sources.is_empty() => {
+                    UNREADABLE_FILE_ERROR.with(|e| *e.borrow_mut() = Some(format!("{error:#}")));
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
             let raw_bom = front_matter::leading_bom_len(&file_bytes) > 0;
             let Some((raw_bytes, resolved_format, had_bom)) = read_input_noting_empty_document(
                 file_bytes,
@@ -30169,6 +30217,7 @@ pub fn run_yq(args: YqCommand) -> Result<i32> {
     super::sigpipe::restore_default_on_this_thread();
     super::jq_runner::silence_depth_guard_panic_line();
     STREAM_TAIL_ERROR.with(|e| *e.borrow_mut() = None);
+    UNREADABLE_FILE_ERROR.with(|e| *e.borrow_mut() = None);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         jq::with_value_depth_on_stack_floor(|| run_yq_inner(args))
     }));
@@ -31063,6 +31112,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             args.validate,
             args.output_format,
             args.eval_all,
+            false,
         )?;
         if gathered.1.is_none() {
             // ADR-0030 P2 (#5429): the sources whose presentation the results may name keep the
@@ -32393,6 +32443,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 args.validate,
                 args.output_format,
                 args.eval_all,
+                false,
             )?,
         };
         if let Some(code) = validate_exit_code {
@@ -32669,6 +32720,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 args.validate,
                 args.output_format,
                 args.eval_all,
+                !args.eval_all,
             )?;
             // #1564: unlike --eval-all/--slurp, each file's split output is
             // already written independently of the others (the loop below)
@@ -32714,7 +32766,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 // as YAML, same as the main output path (#710) -- resolved
                 // per-file now, not the invocation-wide default (#1493).
                 let need_comments = file_output_config.output_format == OutputFormat::Yaml;
-                let (doc_results, num_docs) = evaluate_yaml_direct_filtered(
+                let evaluated = evaluate_yaml_direct_filtered(
                     bytes,
                     &program.expr,
                     doc_filter,
@@ -32729,7 +32781,16 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         controls_no_head: !glue_leading_marker_for(args.eval_all, *file_index),
                         print_to_bad_document: !args.eval_all,
                     },
-                )?;
+                );
+                let (doc_results, num_docs) = match evaluated {
+                    Ok(done) => done,
+                    Err(error) => {
+                        // #9173: the files before this one are written.
+                        let file = input_files.get(*file_index).map(String::as_str);
+                        defer_later_file_error(error, file, output_index > 0)?;
+                        break 'files;
+                    }
+                };
                 global_doc_index += num_docs;
                 for results in doc_results {
                     // See the --null-input arm above: a halt already
@@ -32777,6 +32838,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     break 'files;
                 }
             }
+            report_unreadable_file_after(&sink);
         }
     } else if args.null_input {
         // Handle --null-input. No source to resolve `Auto` against
@@ -32894,6 +32956,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             args.validate,
             args.output_format,
             args.eval_all,
+            false,
         )?;
         if let Some(code) = validate_exit_code {
             // #1564: --slurp combines every source into one array (see
@@ -33712,6 +33775,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 args.validate,
                 args.output_format,
                 args.eval_all,
+                !args.eval_all,
             )?,
         };
         // #1564: each file's results are collected/emitted independently
@@ -33763,7 +33827,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // `Auto` must match this source's own format).
             let need_comments =
                 resolve_output_format(output_config.output_format, *format) == OutputFormat::Yaml;
-            let (doc_results, num_docs) = evaluate_yaml_direct_filtered(
+            let evaluated = evaluate_yaml_direct_filtered(
                 bytes,
                 &program.expr,
                 doc_filter,
@@ -33778,7 +33842,16 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     controls_no_head: !glue_leading_marker_for(args.eval_all, *file_index),
                     print_to_bad_document: !args.eval_all,
                 },
-            )?;
+            );
+            let (doc_results, num_docs) = match evaluated {
+                Ok(done) => done,
+                Err(error) => {
+                    // #9173: the files before this one still print.
+                    let file = input_files.get(*file_index).map(String::as_str);
+                    defer_later_file_error(error, file, !all_results.is_empty())?;
+                    break 'collect;
+                }
+            };
             global_doc_index += num_docs;
             all_results.push(doc_results);
             failed_files.push(sink.report_count() > reports_before);
@@ -33799,6 +33872,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 break 'collect;
             }
         }
+
+        report_unreadable_file_after(&sink);
 
         // Count total documents from collected results (after filtering)
         let total_docs: usize = all_results.iter().map(std::vec::Vec::len).sum();
