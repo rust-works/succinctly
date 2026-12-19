@@ -83,7 +83,7 @@ impl Sampling {
             return;
         }
         let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-        if n % PERIOD.load(Ordering::Relaxed) == 0 {
+        if n.is_multiple_of(PERIOD.load(Ordering::Relaxed)) {
             let rendered = Backtrace::force_capture().to_string();
             let site = site(&rendered, DEPTH.load(Ordering::Relaxed));
             *SITES.lock().unwrap().entry(site).or_default() += 1;

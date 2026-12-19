@@ -14,9 +14,9 @@ fn nested(depth: usize, seq: bool) -> Vec<u8> {
     if seq {
         text.push(0x1e);
     }
-    text.extend(std::iter::repeat(b'[').take(depth));
+    text.extend(std::iter::repeat_n(b'[', depth));
     text.push(b'1');
-    text.extend(std::iter::repeat(b']').take(depth));
+    text.extend(std::iter::repeat_n(b']', depth));
     text.push(b'\n');
     if seq {
         text.push(0x1e);

@@ -1526,7 +1526,7 @@ fn several_lazy_windowed_files_take_only_regular_utf8_files_7024() {
     assert_eq!(takes(&["-n"], &[&a, &sub], 0), None);
     // More files than are held open are opened when the run reaches them (#7197), and judged as
     // before: a file that is not UTF-8, a directory and a missing path turn the list down.
-    let many: Vec<&PathBuf> = std::iter::repeat(&a).take(MAX_WINDOWED_FILES + 1).collect();
+    let many: Vec<&PathBuf> = std::iter::repeat_n(&a, MAX_WINDOWED_FILES + 1).collect();
     assert_eq!(takes(&["-n"], &many, 0), Some(MAX_WINDOWED_FILES + 1));
     let mut with_bad = many.clone();
     with_bad.push(&bad);
@@ -1542,7 +1542,7 @@ fn several_lazy_windowed_files_take_only_regular_utf8_files_7024() {
     // A BOM at the front of the first file is skipped when it is opened.
     let bom = write("bom.json", b"\xef\xbb\xbf{\"a\":1}\n");
     let mut with_bom: Vec<&PathBuf> = vec![&bom];
-    with_bom.extend(std::iter::repeat(&a).take(MAX_WINDOWED_FILES));
+    with_bom.extend(std::iter::repeat_n(&a, MAX_WINDOWED_FILES));
     assert_eq!(takes(&["-n"], &with_bom, 0), Some(MAX_WINDOWED_FILES + 1));
     // Every flag that reads the stream another way.
     assert_eq!(
@@ -2447,7 +2447,7 @@ fn a_probe_that_failed_short_is_noted_by_the_whole_route_7024() {
     INPUT_READ_FAILED.with(|failed| failed.set(false));
     STDIN_PUSHBACK.with(|slot| *slot.borrow_mut() = Some(b"1\n".to_vec()));
     STDIN_PUSHBACK_ERROR.with(|slot| {
-        *slot.borrow_mut() = Some(std::io::Error::new(std::io::ErrorKind::Other, "gone"));
+        *slot.borrow_mut() = Some(std::io::Error::other("gone"));
     });
     assert_eq!(read_stdin_bytes().expect("the bytes read"), b"1\n");
     assert!(INPUT_READ_FAILED.with(std::cell::Cell::get));
@@ -7215,7 +7215,11 @@ fn plain_stream_reader_agrees_with_the_checked_route_6110() {
     fn gen(next: &mut impl FnMut() -> u64, depth: usize, out: &mut String) {
         match next() % if depth > 3 { 6 } else { 9 } {
             0 => out.push_str("null"),
-            1 => out.push_str(if next() % 2 == 0 { "true" } else { "false" }),
+            1 => out.push_str(if next().is_multiple_of(2) {
+                "true"
+            } else {
+                "false"
+            }),
             2 => {
                 let n = [
                     "0",
@@ -9267,7 +9271,11 @@ fn the_kept_walk_decides_as_the_stopping_walk_did_6620() {
             // break every 100 bytes, so the final buffer starts in different places.
             let mut broken = b"\x1e1\n".to_vec();
             while broken.len() + tail.len() < target {
-                broken.push(if broken.len() % 100 == 0 { b'\n' } else { b' ' });
+                broken.push(if broken.len().is_multiple_of(100) {
+                    b'\n'
+                } else {
+                    b' '
+                });
             }
             broken.extend_from_slice(tail);
             streams.push(broken);

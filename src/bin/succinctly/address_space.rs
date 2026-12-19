@@ -16,7 +16,7 @@ pub fn cap() -> Option<usize> {
             rlim_max: 0,
         };
         // SAFETY: `getrlimit` writes only into the `rlimit` it is given.
-        let read = unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) };
+        let read = unsafe { libc::getrlimit(libc::RLIMIT_AS, &raw mut limit) };
         if read != 0 || limit.rlim_cur == libc::RLIM_INFINITY {
             return None;
         }

@@ -395,6 +395,13 @@ all      = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery  = { level = "warn", priority = -1 }
 
+# `chunks_exact(N)` -> `as_chunks::<N>()` is MSRV-gated (1.88), so it only fires now that
+# clippy.toml no longer pins `msrv` (#7466). Its 17 sites are the SWAR scanners and block loops
+# the perf guard counts instructions for (`src/json/light.rs`, `src/yaml/light.rs`,
+# `src/jq/escape.rs`, ...); each needs its own A/B before it changes, so they stay
+# `chunks_exact` here and are tracked in #9185.
+chunks_exact_to_as_chunks = "allow"
+
 # --- Restriction lints, opted in only where the pattern has actually
 # recurred ------------------------------------------------------------------
 # `disallowed_methods` is a restriction lint: allowed crate-wide by default,

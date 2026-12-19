@@ -1457,12 +1457,12 @@ mod tests {
         // 32-byte AVX2 chunk: `:@*!$"<foo>` followed by `: ` (colon-space,
         // terminates before the colon) then filler.
         let mut buf = b":@*!$\"<foo>: ".to_vec();
-        buf.extend(std::iter::repeat_n(b'a', 64 - buf.len()));
+        buf.extend(core::iter::repeat_n(b'a', 64 - buf.len()));
         assert_eq!(case(&buf, 0), 11, "name must stop before the `: ` pair");
 
         // A colon immediately followed by whitespace at the very start.
         let mut buf = b": ".to_vec();
-        buf.extend(std::iter::repeat_n(b'a', 62));
+        buf.extend(core::iter::repeat_n(b'a', 62));
         assert_eq!(
             case(&buf, 0),
             0,
@@ -1472,12 +1472,12 @@ mod tests {
         // A colon followed by a non-whitespace name character: content, not a
         // terminator; the scan continues to the real terminator (a space).
         let mut buf = b"a:b c".to_vec();
-        buf.extend(std::iter::repeat_n(b'a', 59));
+        buf.extend(core::iter::repeat_n(b'a', 59));
         assert_eq!(case(&buf, 0), 3, "`a:b` is all name; stops at the space");
 
         // A run of colons before the whitespace that actually terminates.
         let mut buf = b"foo::: bar".to_vec();
-        buf.extend(std::iter::repeat_n(b'a', 54));
+        buf.extend(core::iter::repeat_n(b'a', 54));
         assert_eq!(case(&buf, 0), 5, "stops at the colon adjacent to the space");
 
         // A colon followed by a flow indicator: the colon rule only checks for
@@ -1486,7 +1486,7 @@ mod tests {
         for term in *b",]}" {
             let mut buf = vec![b'a', b':'];
             buf.push(term);
-            buf.extend(std::iter::repeat_n(b'a', 61));
+            buf.extend(core::iter::repeat_n(b'a', 61));
             assert_eq!(
                 case(&buf, 0),
                 2,
@@ -1502,7 +1502,7 @@ mod tests {
         let mut buf = vec![b'a'; 31];
         buf.push(b':');
         buf.push(b' ');
-        buf.extend(std::iter::repeat_n(b'a', 32));
+        buf.extend(core::iter::repeat_n(b'a', 32));
         assert_eq!(case(&buf, 0), 31, "boundary-crossing colon-space");
 
         // The same shape, but the colon is not followed by whitespace across
@@ -1511,7 +1511,7 @@ mod tests {
         buf.push(b':');
         buf.push(b'b');
         buf.push(b' ');
-        buf.extend(std::iter::repeat_n(b'a', 31));
+        buf.extend(core::iter::repeat_n(b'a', 31));
         assert_eq!(case(&buf, 0), 33, "boundary-crossing colon-then-name-char");
     }
 }

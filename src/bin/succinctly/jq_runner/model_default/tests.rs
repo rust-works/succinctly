@@ -49,7 +49,7 @@ fn stream(rng: &mut Rng) -> Vec<u8> {
     for _ in 0..=rng.below(12) {
         out.extend_from_slice(VALUES[rng.below(VALUES.len())]);
         match rng.below(8) {
-            0 => out.extend(std::iter::repeat(b' ').take(4_080 + rng.below(30))),
+            0 => out.extend(std::iter::repeat_n(b' ', 4_080 + rng.below(30))),
             1 | 2 => out.push(b' '),
             _ => out.push(b'\n'),
         }

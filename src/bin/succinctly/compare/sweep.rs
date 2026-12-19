@@ -169,8 +169,7 @@ pub fn run(
 ) -> Result<Vec<Run>> {
     sweeps
         .iter()
-        // `map_or(true, ..)`: clippy's `msrv` (clippy.toml) predates `Option::is_none_or`.
-        .filter(|s| only.map_or(true, |ids| ids.contains(&s.id)))
+        .filter(|s| only.is_none_or(|ids| ids.contains(&s.id)))
         .map(|s| run_one(root, s, reference, secondary, subject))
         .collect()
 }

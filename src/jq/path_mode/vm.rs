@@ -1776,7 +1776,7 @@ fn touch_pages<T>(slice: &[T], page_size: usize) -> usize {
     }
     // Also touch the last byte so an unaligned allocation straddling a page boundary cannot leave
     // its final partial page untouched.
-    if (bytes - 1) % page_size != 0 {
+    if !(bytes - 1).is_multiple_of(page_size) {
         // SAFETY: `bytes >= page_size >= 1`, so `bytes - 1 < bytes` is in bounds.
         let _ = unsafe { core::ptr::read_volatile(base.add(bytes - 1)) };
         touched += 1;

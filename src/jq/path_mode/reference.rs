@@ -948,7 +948,7 @@ impl<'e> Interp<'e> {
     /// `LOADK`: one value per constant site. `None` when `expr` is not
     /// something jq compiles to a single constant.
     fn constant(&self, expr: &'e Expr) -> Option<SVal> {
-        let key = expr as *const Expr as usize;
+        let key = core::ptr::from_ref::<Expr>(expr) as usize;
         if let Some(value) = self.consts.borrow().get(&key) {
             return Some(value.clone());
         }

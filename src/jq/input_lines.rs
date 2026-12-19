@@ -29,7 +29,7 @@ impl LineHighs {
     /// Records that entry `index`, the next after every entry recorded so far, holds `line`, and
     /// returns the low word to store for it.
     pub fn split(&mut self, index: usize, line: u64) -> u32 {
-        debug_assert!(self.runs.last().map_or(true, |&(start, _)| start < index));
+        debug_assert!(self.runs.last().is_none_or(|&(start, _)| start < index));
         let high = (line >> 32) as u32;
         if high != self.runs.last().map_or(0, |&(_, high)| high) {
             self.runs.push((index, high));
@@ -43,7 +43,7 @@ impl LineHighs {
         if self.runs.last().is_some_and(|&(start, _)| start == index) {
             self.runs.pop();
         }
-        debug_assert!(self.runs.last().map_or(true, |&(start, _)| start < index));
+        debug_assert!(self.runs.last().is_none_or(|&(start, _)| start < index));
         let high = (line >> 32) as u32;
         if high != self.runs.last().map_or(0, |&(_, high)| high) {
             self.runs.push((index, high));

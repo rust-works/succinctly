@@ -1537,7 +1537,7 @@ fn holds_no_content(text: &[u8]) -> bool {
         let end = line.iter().rposition(|&b| b != b' ').map_or(0, |at| at + 1);
         let line = &line[..end];
         let indent = line.iter().position(|&b| b != b' ').unwrap_or(line.len());
-        if line.get(indent).map_or(true, |&b| b == b'#') {
+        if line.get(indent).is_none_or(|&b| b == b'#') {
             continue;
         }
         markers += usize::from(line == b"---");
@@ -1753,7 +1753,7 @@ fn is_header_only(text: &[u8]) -> bool {
         let end = line.iter().rposition(|&b| b != b' ').map_or(0, |at| at + 1);
         let line = &line[..end];
         let indent = line.iter().position(|&b| b != b' ').unwrap_or(line.len());
-        line.get(indent).map_or(true, |&b| b == b'#')
+        line.get(indent).is_none_or(|&b| b == b'#')
     })
 }
 
@@ -2666,7 +2666,7 @@ fn without_leading_space(bytes: &[u8]) -> &[u8] {
 /// Splits a line that starts with a `---` or `...` marker from the text after the marker.
 fn split_marker_line(line: &[u8]) -> (bool, &[u8]) {
     match line.get(..3) {
-        Some(b"---" | b"...") if line.get(3).map_or(true, u8::is_ascii_whitespace) => {
+        Some(b"---" | b"...") if line.get(3).is_none_or(u8::is_ascii_whitespace) => {
             (true, &line[3..])
         }
         _ => (false, line),
@@ -2753,7 +2753,7 @@ fn scanner_error_offset(bytes: &[u8], error: &succinctly::yaml::YamlError) -> Op
 /// above it (#8907), so with fewer that document is never printed. `text` scans, so this only
 /// has to find where its tokens end.
 fn two_tokens_scan(text: &[u8]) -> bool {
-    let blank = |i: usize| text.get(i).map_or(true, u8::is_ascii_whitespace);
+    let blank = |i: usize| text.get(i).is_none_or(u8::is_ascii_whitespace);
     let line_end = |i: usize| {
         text[i..]
             .iter()
@@ -3196,7 +3196,7 @@ fn eval_all_documents_keeping(
             parse_input_with_controls(bytes, *format, *after_bom, controls_no_head)?
         };
         for (doc_idx, input) in inputs.into_iter().enumerate() {
-            let should_include = document.map_or(true, |target| target == global_doc_index);
+            let should_include = document.is_none_or(|target| target == global_doc_index);
             if should_include {
                 all_docs.push((input, *file_idx, doc_idx, *format == InputFormat::Json));
             }
@@ -8185,7 +8185,7 @@ fn reconcile_presentation_by_stage(
             ChainStage::AddSubCopy(path, op, source, expr) => {
                 let read = read_owned_at(&value, source)?.clone();
                 let held = read_owned_at(&value, path);
-                if held.map_or(true, OwnedValue::is_null) {
+                if held.is_none_or(OwnedValue::is_null) {
                     set_owned_at(&mut next, path, read)?;
                     (collect_write_targets(expr, Some(&value))?, Some(*expr))
                 } else {
@@ -8233,7 +8233,7 @@ fn reconcile_presentation_by_stage(
                     slots.iter().any(|i| *i < 0)
                         && slots
                             .iter()
-                            .any(|i| !resolved_index(*i, len).is_some_and(|at| at < len))
+                            .any(|i| resolved_index(*i, len).is_none_or(|at| at >= len))
                 }) {
                     return None;
                 }
@@ -11658,9 +11658,6 @@ fn scan_anchor_soundness<'v, 'c>(
         }
         // No such declaration yet (missing entirely, or emitted later than
         // this alias), or one whose value has since diverged from this one.
-        // Spelled as a negated `matches!` rather than clippy's suggested
-        // `is_none_or`, which is stable only since 1.82 and clippy's
-        // `msrv` (clippy.toml) is 1.73.
         // `identical`, not `==` (#1360): jq value equality says `NaN` differs
         // from itself, so an anchored `.nan` reported a divergence that never
         // happened and lost its alias mark. It is also too loose in the other
@@ -13235,7 +13232,7 @@ fn apply_compound_op_owned(
     held: Option<&OwnedValue>,
     rhs: &OwnedValue,
 ) -> Option<OwnedValue> {
-    if held.map_or(true, OwnedValue::is_null) {
+    if held.is_none_or(OwnedValue::is_null) {
         return matches!(op, AssignOp::Add | AssignOp::Sub).then(|| rhs.clone());
     }
     let left = held?;
@@ -13382,7 +13379,7 @@ fn resolve_compound_alias_writes(
     let mut out = Vec::new();
     for target in targets {
         let held = read_owned_at(stage_value, target);
-        if held.map_or(true, OwnedValue::is_null) {
+        if held.is_none_or(OwnedValue::is_null) {
             if let Some(slots) = &slots {
                 out.push(CompoundAliasWrite {
                     target: target.clone(),
@@ -14901,8 +14898,7 @@ impl<'e> UnbindState<'_, 'e> {
                     .iter()
                     .filter(|target| {
                         compound_op.is_none()
-                            || owned_value_at(&self.cur_doc, target)
-                                .map_or(true, OwnedValue::is_null)
+                            || owned_value_at(&self.cur_doc, target).is_none_or(OwnedValue::is_null)
                     })
                     .map(|target| PristineVarCopy {
                         target: target.clone(),
@@ -15255,7 +15251,7 @@ fn path_through_slices(
                         })
                         .collect();
                     if comment_tree_at_path(tree, &steps)
-                        .map_or(true, |node| node.alias_name().is_some())
+                        .is_none_or(|node| node.alias_name().is_some())
                     {
                         return None;
                     }
@@ -15543,7 +15539,7 @@ fn propagate_assign_copied_presentation(
                             if compound_op.is_some() {
                                 stage_val.is_some_and(|v| {
                                     owned_value_at(v, &meta_path_of(steps))
-                                        .map_or(true, OwnedValue::is_null)
+                                        .is_none_or(OwnedValue::is_null)
                                 })
                             } else {
                                 true
@@ -15612,7 +15608,7 @@ fn propagate_assign_copied_presentation(
                     }
                 }
             }
-        } else if compound_op.map_or(true, |op| matches!(op, AssignOp::Add))
+        } else if compound_op.is_none_or(|op| matches!(op, AssignOp::Add))
             && is_assign_merge_rhs(value_expr)
         {
             // #7070: a plain assignment (or `+=` into an absent/null target) whose right side is a
@@ -15629,8 +15625,7 @@ fn propagate_assign_copied_presentation(
                 .filter(|steps| {
                     if compound_op.is_some() {
                         return stage_val.is_some_and(|v| {
-                            owned_value_at(v, &meta_path_of(steps))
-                                .map_or(true, OwnedValue::is_null)
+                            owned_value_at(v, &meta_path_of(steps)).is_none_or(OwnedValue::is_null)
                         });
                     }
                     let target_path = meta_path_of(steps);
@@ -16670,7 +16665,7 @@ fn propagate_assign_spellings(
         {
             let target_empty = compound_op.is_none()
                 || stage_val.is_some_and(|v| {
-                    owned_value_at(v, &meta_path_of(&path_steps)).map_or(true, OwnedValue::is_null)
+                    owned_value_at(v, &meta_path_of(&path_steps)).is_none_or(OwnedValue::is_null)
                 });
             if target_empty {
                 // The target is a copy of the source node, so it takes the source's spelling or,
@@ -17963,7 +17958,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         if roots(found) == 0 || stages_may_answer_root(stages) {
             return false;
         }
-        comma_alternatives(stages).map_or(true, |ways| {
+        comma_alternatives(stages).is_none_or(|ways| {
             let accounted: usize = ways
                 .iter()
                 .filter(|way| stages_may_answer_root(way))
@@ -18966,9 +18961,9 @@ fn meta_rhs_nodes(
         )
         .filter(|paths| paths.len() == outputs.len());
         for (at, output) in outputs.into_iter().enumerate() {
-            let present = paths.as_ref().map_or(true, |paths| {
+            let present = paths.as_ref().is_none_or(|paths| {
                 meta_path_from_value(&paths[at], current)
-                    .map_or(true, |path| owned_value_at(current, &path).is_some())
+                    .is_none_or(|path| owned_value_at(current, &path).is_some())
             });
             // An empty mapping the expression builds (`{}`, `{} | .`, `{} + {}`) is a node whose
             // text is `{}`; one read from the document, and every other container, is not.
@@ -23153,8 +23148,8 @@ fn classify_seq_reshape_stage(stage: &Expr) -> Option<bool> {
         Expr::Builtin(Builtin::SortBy(f)) => is_pure_reshape_subexpr(f).then_some(true),
         Expr::SliceExpr { target, start, end }
             if matches!(strip_parens(target), Expr::Identity)
-                && start.as_deref().map_or(true, is_pure_reshape_subexpr)
-                && end.as_deref().map_or(true, is_pure_reshape_subexpr) =>
+                && start.as_deref().is_none_or(is_pure_reshape_subexpr)
+                && end.as_deref().is_none_or(is_pure_reshape_subexpr) =>
         {
             Some(true)
         }
@@ -24014,7 +24009,7 @@ fn eval_all_map_key_nodes_scope(
                 let count = parse_input_with_controls(bytes, *format, *after_bom, false)
                     .map_or(0, |v| v.len());
                 for _ in 0..count {
-                    if document.map_or(true, |target| target == global_doc_index) {
+                    if document.is_none_or(|target| target == global_doc_index) {
                         snaps.push(jq::int_mapping_keys::snapshot_from_key_nodes(Vec::new()));
                     }
                     global_doc_index += 1;
@@ -24033,7 +24028,7 @@ fn eval_all_map_key_nodes_scope(
                 match root.value() {
                     YamlValue::Sequence(mut docs) => {
                         while let Some((doc_cursor, next)) = docs.uncons_cursor() {
-                            if document.map_or(true, |target| target == global_doc_index) {
+                            if document.is_none_or(|target| target == global_doc_index) {
                                 let kn = jq::collect_map_key_nodes(doc_cursor);
                                 if !kn.is_empty() {
                                     any_non_empty = true;
@@ -24045,7 +24040,7 @@ fn eval_all_map_key_nodes_scope(
                         }
                     }
                     _ => {
-                        if document.map_or(true, |target| target == global_doc_index) {
+                        if document.is_none_or(|target| target == global_doc_index) {
                             let kn = jq::collect_map_key_nodes(root);
                             if !kn.is_empty() {
                                 any_non_empty = true;
@@ -24943,9 +24938,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         None => None,
     };
     let alias_ctx = alias_ctx.filter(|(_, groups, _, _)| {
-        before_reads.as_ref().map_or(true, |targets| {
-            writes_before_reads_leave_aliases_in_place(targets, groups)
-        })
+        before_reads
+            .as_ref()
+            .is_none_or(|targets| writes_before_reads_leave_aliases_in_place(targets, groups))
     });
     // The passes below compare a result with the document path by path, so they run only where the
     // result is the document; the evaluator's own redirect (further down) needs no such thing.
@@ -25538,7 +25533,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                         let origin = origins.next();
                         let pairs = convert(sink, result)?;
                         if let Some(origin) = origin {
-                            converted_origins.extend(core::iter::repeat(origin).take(pairs.len()));
+                            converted_origins.extend(std::iter::repeat_n(origin, pairs.len()));
                         }
                         converted.extend(pairs);
                         if sink.halted().is_some() {
@@ -25576,7 +25571,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     break;
                 }
                 if let Some(origins) = &branch_origins {
-                    all_origins.extend(core::iter::repeat(origins[at]).take(converted.len()));
+                    all_origins.extend(std::iter::repeat_n(origins[at], converted.len()));
                 }
                 all.extend(converted);
                 if sink.halted().is_some() {
@@ -31979,7 +31974,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         // Apply --doc filter if specified
                         let should_process = args
                             .document
-                            .map_or(true, |target| global_doc_index == target);
+                            .is_none_or(|target| global_doc_index == target);
                         if should_process {
                             stream_cursor!(
                                 cursor,
@@ -32202,7 +32197,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                             // Apply --doc filter if specified
                             let should_process = args
                                 .document
-                                .map_or(true, |target| global_doc_index == target);
+                                .is_none_or(|target| global_doc_index == target);
                             if should_process {
                                 stream_cursor!(
                                     cursor,
@@ -32240,7 +32235,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         // arm above.
                         let should_process = args
                             .document
-                            .map_or(true, |target| global_doc_index == target);
+                            .is_none_or(|target| global_doc_index == target);
                         if should_process {
                             if is_identity {
                                 // P9 path for identity on single doc
@@ -32457,7 +32452,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         let several_documents = results.len() > 1
             && !has_split_doc
             // Both routes to here count the documents they read; none counted keeps the separator.
-            && eval_all_document_count.map_or(true, |count| count > 1);
+            && eval_all_document_count.is_none_or(|count| count > 1);
         let eval_all_render = EvalAllRender {
             origins: eval_all_result_origins
                 .as_deref()
@@ -32886,7 +32881,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         while let Some((cursor, rest)) = docs.uncons_cursor() {
                             let should_process = args
                                 .document
-                                .map_or(true, |target| global_doc_index == target);
+                                .is_none_or(|target| global_doc_index == target);
                             if should_process {
                                 cursors.push(cursor);
                             }
@@ -32901,7 +32896,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         // Sequence arm above.
                         let should_process = args
                             .document
-                            .map_or(true, |target| global_doc_index == target);
+                            .is_none_or(|target| global_doc_index == target);
                         if should_process {
                             if let Some(doc_cursor) = root.first_child() {
                                 cursors.push(doc_cursor);
@@ -33219,7 +33214,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                             while let Some((cursor, rest)) = docs.uncons_cursor() {
                                 let should_process = args
                                     .document
-                                    .map_or(true, |target| global_doc_index == target);
+                                    .is_none_or(|target| global_doc_index == target);
                                 // Counted before the breaks below, so a halted document is this
                                 // file's for the `--doc` check at the write-back (#8172).
                                 global_doc_index += 1;
@@ -33266,7 +33261,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                             // so real documents go through the Sequence arm.
                             let should_process = args
                                 .document
-                                .map_or(true, |target| global_doc_index == target);
+                                .is_none_or(|target| global_doc_index == target);
                             if should_process {
                                 if is_identity {
                                     // #1615: a bare `map_err(|_| "Write
@@ -33470,9 +33465,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             };
 
             // #8172: a file holding no document `--doc` selects keeps its bytes.
-            let holds_selected_doc = args.document.map_or(true, |target| {
-                (first_doc_of_file..global_doc_index).contains(&target)
-            });
+            let holds_selected_doc = args
+                .document
+                .is_none_or(|target| (first_doc_of_file..global_doc_index).contains(&target));
             let will_hold_back = (any_real_output || sink.halted().is_none())
                 && sink.report_count() == reports_before_file
                 && holds_selected_doc;

@@ -689,7 +689,7 @@ pub(crate) fn yq_empty_operand_output(
     // `None` (the other operand was empty too) counts as null here for
     // `==`/`!=` and is what flips `<=`/`>=` to `true` -- the two rows the
     // single-empty rule cannot derive (inconsistency 3 above).
-    let other_is_null = other.map_or(true, OwnedValue::is_null);
+    let other_is_null = other.is_none_or(OwnedValue::is_null);
     // The operators that answer nothing are named once, by the predicate that also skips their
     // right operand (#6982).
     if yq_empty_left_skips_right(op) {
@@ -1986,7 +1986,7 @@ mod yq_tail_rhs {
 
     /// `value` as written, when it is the tail right side of a positioned filter.
     pub(super) fn as_written(value: &Expr) -> Option<Rc<Expr>> {
-        let at = value as *const Expr as usize;
+        let at = core::ptr::from_ref::<Expr>(value) as usize;
         POSITIONED.with(|positioned| {
             positioned
                 .borrow()
@@ -3118,7 +3118,7 @@ pub mod alias_identity {
             if self.is_rebuilt(prefix) || self.is_alias_sequence(doc, prefix) {
                 return false;
             }
-            self.wrote.get() || self.pristine.as_ref().map_or(true, |p| p == doc)
+            self.wrote.get() || self.pristine.as_ref().is_none_or(|p| p == doc)
         }
 
         /// Records the document as read (#8139): a slice is collapsed only in a write over it.
@@ -9405,7 +9405,7 @@ pub mod int_mapping_keys {
             Expr::As { body, .. } | Expr::AsPattern { body, .. } => stage_keeps_root(body),
             Expr::YqAsWithOuter(b) => stage_keeps_root(&b.body),
             Expr::Try { expr, catch } => {
-                stage_keeps_root(expr) && catch.as_deref().map_or(true, stage_keeps_root)
+                stage_keeps_root(expr) && catch.as_deref().is_none_or(stage_keeps_root)
             }
             Expr::If {
                 then_branch,
@@ -10986,13 +10986,9 @@ pub struct DefScope<'e> {
 
 /// The address of an expression node, a cheap identity for the
 /// expanding-set and the memo.
-///
-/// A plain cast, not `core::ptr::from_ref`: that is stable only since 1.76
-/// and clippy's `msrv` is 1.73 (clippy.toml; `clippy::incompatible_msrv` is the only
-/// thing that catches the difference — it builds either way).
 #[must_use]
 pub fn expr_key(expr: &Expr) -> usize {
-    expr as *const Expr as usize
+    core::ptr::from_ref::<Expr>(expr) as usize
 }
 
 /// A [`VisibleDef`] for an already-bound [`Expr::DefCall`] (#1371), whose
@@ -13531,11 +13527,7 @@ pub(crate) fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 // Only a slice that can name every element asks for the length again: a start
                 // after the first element or an end before the last never does, which is every
                 // narrow slice of a loop.
-                //
-                // `map_or(true, ..)` rather than `is_none_or`: clippy's `msrv` (clippy.toml) is 1.73
-                // and `Option::is_none_or` is stable since 1.82.
-                #[allow(clippy::unnecessary_map_or)]
-                let may_be_full = start.map_or(true, |s| s <= 0) && end.map_or(true, |e| e >= 0);
+                let may_be_full = start.is_none_or(|s| s <= 0) && end.is_none_or(|e| e >= 0);
                 if S::TAG != EvalTag::Yq
                     && may_be_full
                     && array_index::len_checked_memoized(&elements).is_ok_and(|len| {
@@ -15186,7 +15178,7 @@ fn reemit_always_answers(expr: &Expr) -> bool {
         // A variable is one only where an `as` of the rewrite binds it (#8044).
         Expr::Literal(_) | Expr::Array(_) | Expr::Var(_) | Expr::StringInterpolation(_) => true,
         outer @ (Expr::TrackedVar(_) | Expr::DeferredVar(_)) if reemit_outer_value(outer) => true,
-        Expr::Error(message) => message.as_deref().map_or(true, reemit_always_answers),
+        Expr::Error(message) => message.as_deref().is_none_or(reemit_always_answers),
         Expr::As { expr, body, .. } => reemit_always_answers(expr) && reemit_always_answers(body),
         Expr::YqAsWithOuter(b) => reemit_always_answers(&b.expr) && reemit_always_answers(&b.body),
         Expr::Object(entries) => entries
@@ -17844,9 +17836,8 @@ pub(crate) fn suppresses(e: &EvalError, optional: bool) -> bool {
 /// shortcut evaluates nothing, so no `Shared` read is skipped that a stack
 /// check (ADR-0025) would have guarded.
 ///
-/// Not `Option::is_none_or`: clippy's `msrv` (clippy.toml) is 1.73 and that is 1.82.
 pub(crate) fn try_swallows_scalar_iteration(expr: &Expr, catch: Option<&Expr>) -> bool {
-    matches!(unwrap_bind_source(expr), Expr::Iterate) && catch.map_or(true, is_empty_handler)
+    matches!(unwrap_bind_source(expr), Expr::Iterate) && catch.is_none_or(is_empty_handler)
 }
 
 /// Whether a `?`/`try` boundary over `expr` with this handler is a bare `.a` or `.[N]`
@@ -17863,7 +17854,7 @@ pub(crate) fn try_swallows_scalar_lookup(expr: &Expr, catch: Option<&Expr>) -> b
     matches!(
         unwrap_bind_source(expr),
         Expr::Field(_) | Expr::Index { .. }
-    ) && catch.map_or(true, is_empty_handler)
+    ) && catch.is_none_or(is_empty_handler)
 }
 
 /// [`try_swallows_scalar_iteration`] for a boundary at a *value* position (#4157):
@@ -17882,7 +17873,7 @@ pub(crate) fn try_swallows_scalar_lookup(expr: &Expr, catch: Option<&Expr>) -> b
 /// this one. Operands are peeled by [`unwrap_bind_source`], as above, so a
 /// closure argument (`def opt(f): f?;` called as `opt(path(.[]))`) matches too.
 pub(crate) fn try_swallows_scalar_value_iteration(expr: &Expr, catch: Option<&Expr>) -> bool {
-    iterates_at_value_position(expr) && catch.map_or(true, is_empty_handler)
+    iterates_at_value_position(expr) && catch.is_none_or(is_empty_handler)
 }
 
 /// Whether a value-position boundary's body is a bare `.[]` or `path(.[])`, each
@@ -26549,11 +26540,11 @@ pub(crate) fn owned_write_door<S: EvalSemantics>(
         marked |= matches!(e, Expr::TrackedVar(_));
         if let Expr::IndexExpr { key, .. } = e {
             if matches!(**key, Expr::Object(_)) {
-                descriptor_keys.push(&**key);
+                descriptor_keys.push(&raw const **key);
             }
         }
-        let descriptor_key =
-            matches!(e, Expr::Object(_)) && descriptor_keys.contains(&(e as *const Expr));
+        let descriptor_key = matches!(e, Expr::Object(_))
+            && descriptor_keys.contains(&core::ptr::from_ref::<Expr>(e));
         !(is_pure_navigation_node(e)
             || descriptor_key
             || matches!(
@@ -30435,8 +30426,8 @@ pub(crate) fn reads_no_input(expr: &Expr) -> bool {
         }
         Expr::Range { from, to, step } => {
             reads_no_input(from)
-                && to.as_deref().map_or(true, reads_no_input)
-                && step.as_deref().map_or(true, reads_no_input)
+                && to.as_deref().is_none_or(reads_no_input)
+                && step.as_deref().is_none_or(reads_no_input)
         }
         _ => false,
     }
@@ -39733,8 +39724,7 @@ fn extremum_by_elements<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Ok(key) => key,
             Err(escape) => return escape,
         };
-        // `map_or(true, ..)`, not `is_none_or`: clippy's `msrv` is 1.73 (clippy.toml).
-        let replaces = held.as_ref().map_or(true, |(best, _)| {
+        let replaces = held.as_ref().is_none_or(|(best, _)| {
             let order = compare_key_arrays::<S>(&key, best);
             if want_max {
                 order != core::cmp::Ordering::Less
@@ -42121,7 +42111,7 @@ pub(crate) fn entries_to_object<S: EvalSemantics, I: IntoIterator<Item = OwnedVa
     let mut srcs: Vec<Option<super::value::SrcRef>> = Vec::new();
     for (position, entry) in entries.into_iter().enumerate() {
         if let Some(src) = entry_value_src(&entry) {
-            srcs.extend(core::iter::repeat(None).take(position - srcs.len()));
+            srcs.extend(core::iter::repeat_n(None, position - srcs.len()));
             srcs.push(Some(src));
         }
         let (key, value) = if S::TAG == EvalTag::Yq {
@@ -47012,7 +47002,7 @@ fn first_of_several_documents(text: &[u8], offset: usize) -> Option<&[u8]> {
             break;
         }
         let marker = (line.starts_with(b"---") || line.starts_with(b"..."))
-            && line.get(3).map_or(true, |b| matches!(b, b' ' | b'\t'));
+            && line.get(3).is_none_or(|b| matches!(b, b' ' | b'\t'));
         if marker && content {
             return Some(&text[..at]);
         }
@@ -47032,8 +47022,8 @@ fn first_of_several_documents(text: &[u8], offset: usize) -> Option<&[u8]> {
 fn next_document_token_scans(rest: &[u8]) -> bool {
     let blank = |b: &u8| matches!(b, b' ' | b'\t');
     for line in rest.split(|&b| matches!(b, b'\n' | b'\r')) {
-        let marker = (line.starts_with(b"---") || line.starts_with(b"..."))
-            && line.get(3).map_or(true, blank);
+        let marker =
+            (line.starts_with(b"---") || line.starts_with(b"...")) && line.get(3).is_none_or(blank);
         let text = if marker { &line[3..] } else { line };
         let indent = text
             .iter()
@@ -47082,7 +47072,7 @@ fn control_char_loaded(rest: &[u8], at: usize) -> bool {
         let marker = (line.starts_with(b"---") || line.starts_with(b"..."))
             && line
                 .get(3)
-                .map_or(true, |&b| blank(&b) || matches!(b, b'\n' | b'\r'));
+                .is_none_or(|&b| blank(&b) || matches!(b, b'\n' | b'\r'));
         let text = if marker { &line[3..] } else { line };
         let token = text.iter().find(|b| !blank(b));
         if token.is_some_and(|&b| !matches!(b, b'\n' | b'\r' | b'#')) {
@@ -47096,7 +47086,7 @@ fn control_char_loaded(rest: &[u8], at: usize) -> bool {
 /// Whether `token`, the content of a `---` line, opens a block collection: a `-`, `?` or `:`
 /// indicator, or a `:` that makes a key of what is before it, outside quotes and flow brackets.
 fn opens_block_collection(token: &[u8]) -> bool {
-    let ends = |at: usize| token.get(at).map_or(true, |b| matches!(b, b' ' | b'\t'));
+    let ends = |at: usize| token.get(at).is_none_or(|b| matches!(b, b' ' | b'\t'));
     if matches!(token.first(), Some(b'-' | b'?' | b':')) && ends(1) {
         return true;
     }
@@ -47199,10 +47189,7 @@ fn first_token_scans(rest: &[u8]) -> bool {
             !line[1..=header].contains(&b'0')
                 && (after.is_empty()
                     || (after.first().is_some_and(blank)
-                        && after
-                            .iter()
-                            .find(|b| !blank(b))
-                            .map_or(true, |&b| b == b'#')))
+                        && after.iter().find(|b| !blank(b)).is_none_or(|&b| b == b'#')))
         }
         Some(b'#' | b'%' | b'@' | b'`') => false,
         Some(&b) => b.is_ascii_graphic(),
@@ -62781,7 +62768,7 @@ fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // `L`; the count is known where `L` names the same targets before it creates any
         // (`(.c[0], .c[-1])` over `c: [1, 2]`), and the replay is declined where they differ
         // (`(.c[-1], .c[3])` over `c: [1, 2]`, which pads `c`).
-        || yq_resolve_end_indexes(named_before, &original, &original).map_or(true, |before| {
+        || yq_resolve_end_indexes(named_before, &original, &original).is_none_or(|before| {
             yq_concrete_replay_declined(&before, &original)
                 || (counts_from_the_end(path_expr) && before != targets)
         })
@@ -64443,7 +64430,7 @@ fn cond_disjoint_from_field(expr: &Expr, write_key: &str) -> bool {
 fn is_fixed_static_path(expr: &Expr) -> bool {
     match expr {
         Expr::Identity => true,
-        Expr::Field(name) => !yq_field_name_as_index::<YqSemantics>(name).is_some_and(|i| i < 0),
+        Expr::Field(name) => yq_field_name_as_index::<YqSemantics>(name).is_none_or(|i| i >= 0),
         Expr::Index { idx, key: None } => *idx >= 0,
         Expr::Pipe(stages) => stages.iter().all(is_fixed_static_path),
         Expr::Paren(inner) | Expr::Optional(inner) => is_fixed_static_path(inner),
@@ -64886,16 +64873,9 @@ fn resolves_to_at_most_one_path(expr: &Expr) -> bool {
             resolves_to_at_most_one_path(target) && yields_at_most_one_value(key)
         }
         Expr::SliceExpr { target, start, end } => {
-            // `map_or(true, ..)` rather than `is_none_or`: clippy's `msrv`
-            // (clippy.toml) is 1.73 and `Option::is_none_or` is stable since 1.82, which
-            // `clippy::incompatible_msrv` rejects -- the same substitution
-            // `jq_seq_reader.rs`/`yq_runner.rs` already make.
-            #[allow(clippy::unnecessary_map_or)]
-            {
-                resolves_to_at_most_one_path(target)
-                    && start.as_deref().map_or(true, yields_at_most_one_value)
-                    && end.as_deref().map_or(true, yields_at_most_one_value)
-            }
+            resolves_to_at_most_one_path(target)
+                && start.as_deref().is_none_or(yields_at_most_one_value)
+                && end.as_deref().is_none_or(yields_at_most_one_value)
         }
         _ => false,
     }
@@ -65000,8 +64980,7 @@ pub(crate) fn yields_at_most_one_value(expr: &Expr) -> bool {
         }
         // `error`/`error(msg)` yields nothing at all; `msg` is still checked
         // so this arm never admits a sub-expression the rest refuses.
-        #[allow(clippy::unnecessary_map_or)]
-        Expr::Error(msg) => msg.as_deref().map_or(true, yields_at_most_one_value),
+        Expr::Error(msg) => msg.as_deref().is_none_or(yields_at_most_one_value),
         Expr::StringInterpolation(parts) => parts.iter().all(|part| match part {
             StringPart::Literal(_) => true,
             StringPart::Expr(inner) => yields_at_most_one_value(inner),
@@ -65010,12 +64989,9 @@ pub(crate) fn yields_at_most_one_value(expr: &Expr) -> bool {
             yields_at_most_one_value(target) && yields_at_most_one_value(key)
         }
         Expr::SliceExpr { target, start, end } => {
-            #[allow(clippy::unnecessary_map_or)]
-            {
-                yields_at_most_one_value(target)
-                    && start.as_deref().map_or(true, yields_at_most_one_value)
-                    && end.as_deref().map_or(true, yields_at_most_one_value)
-            }
+            yields_at_most_one_value(target)
+                && start.as_deref().is_none_or(yields_at_most_one_value)
+                && end.as_deref().is_none_or(yields_at_most_one_value)
         }
         Expr::Builtin(builtin) => builtin_yields_at_most_one_value(builtin),
         _ => false,
@@ -71975,9 +71951,9 @@ fn expr_is_inert_with_dot(e: &Expr, caught: bool, mode: EvalTag, dot_obj_or_null
                 && expr_is_inert_with_dot(input, caught, mode, dot_obj_or_null)
                 && expr_is_inert_with_dot(init, caught, mode, dot_obj_or_null)
                 && expr_is_inert_with_dot(update, caught, mode, false)
-                && extract.as_deref().map_or(true, |extract| {
-                    expr_is_inert_with_dot(extract, caught, mode, false)
-                })
+                && extract
+                    .as_deref()
+                    .is_none_or(|extract| expr_is_inert_with_dot(extract, caught, mode, false))
         }
         _ => false,
     }
@@ -72233,7 +72209,7 @@ fn bare_bind_source_key_within(
     match unwrap_paren(e) {
         Expr::Try { expr, catch } => catch
             .as_deref()
-            .map_or(true, |handler| {
+            .is_none_or(|handler| {
                 !refuse_handler && matches!(unwrap_paren(handler), Expr::Identity)
             })
             .then(|| bare_bind_source_key_within(expr, refuse_handler, true))
@@ -72340,7 +72316,7 @@ fn bare_bind_foreach_update_key_within(
                 && (matches!(unwrap_paren(init), Expr::Identity)
                     || inert_ok && matches!(unwrap_paren(init), Expr::Literal(_)))
                 && inert(update)
-                && extract.as_deref().map_or(true, inert))
+                && extract.as_deref().is_none_or(inert))
             .then(|| bare_bind_source_key(input, true))
             .flatten()
         }
@@ -72397,9 +72373,9 @@ fn handler_bind_foreach_update_key(update: &Expr) -> Option<(PatternKey<'_>, &Rc
     if !(matches!(patterns.as_slice(), [Pattern::Var(_)])
         && matches!(unwrap_paren(init), Expr::Identity)
         && matches!(unwrap_paren(body), Expr::Identity)
-        && extract.as_deref().map_or(true, |extract| {
-            matches!(unwrap_paren(extract), Expr::Identity)
-        })
+        && extract
+            .as_deref()
+            .is_none_or(|extract| matches!(unwrap_paren(extract), Expr::Identity))
         && matches!(unwrap_paren(input), Expr::Try { catch: Some(_), .. }))
     {
         return None;
@@ -72529,9 +72505,9 @@ fn update_wraps_bare_bind_foreach(e: &Expr, outer_extract: Option<&Expr>) -> boo
                 matches!(patterns.as_slice(), [Pattern::Var(_)])
                     && matches!(unwrap_paren(init), Expr::Identity)
                     && matches!(unwrap_paren(update), Expr::Identity)
-                    && extract.as_deref().map_or(true, |extract| {
-                        matches!(unwrap_paren(extract), Expr::Identity)
-                    })
+                    && extract
+                        .as_deref()
+                        .is_none_or(|extract| matches!(unwrap_paren(extract), Expr::Identity))
                     && bare_bind_source_key(input, false).is_some()
             }
             Expr::Try { expr, catch: None } | Expr::Optional(expr) => go(expr, budget),
@@ -72559,7 +72535,7 @@ fn update_wraps_bare_bind_foreach(e: &Expr, outer_extract: Option<&Expr>) -> boo
     // ([`bare_bind_foreach_update_key`]), and EXTRACT, a `null`/boolean one included, runs from there, whatever
     // value a pipe tail computes (#5018, #5015).
     (go(e, WRAPPED_CHAIN_DEPTH)
-        && outer_extract.map_or(true, |extract| !may_emit_null_or_bool(extract)))
+        && outer_extract.is_none_or(|extract| !may_emit_null_or_bool(extract)))
         || bare_bind_foreach_update_key(e).is_some()
         // #5015: ...and the handler form, whose pass is decided per step.
         || handler_bind_foreach_update_key(e).is_some()
@@ -73045,7 +73021,7 @@ fn update_returns_its_input(e: &Expr) -> bool {
             extract,
         } => {
             nested_fold_keeps_state(input, patterns, init, update, false)
-                && extract.as_deref().map_or(true, body_performs_no_step)
+                && extract.as_deref().is_none_or(body_performs_no_step)
         }
         // #4320: the nested `reduce` is vetted as the `foreach` is; its INIT is the accumulator it
         // returns, and it needs no EXTRACT. Its source is routed by `foreach_source_destructures_register`
@@ -78599,10 +78575,8 @@ fn never_identical(a: &OwnedValue, b: &OwnedValue) -> bool {
             }
             (OwnedValue::Object(x), OwnedValue::Object(y)) => {
                 x.len() != y.len()
-                    || x.iter().any(|(key, p)| {
-                        y.get(key)
-                            .map_or(true, |q| differs(p, q, depth + 1, budget))
-                    })
+                    || x.iter()
+                        .any(|(key, p)| y.get(key).is_none_or(|q| differs(p, q, depth + 1, budget)))
             }
             (x, y) if number(x) && number(y) => false,
             _ => true,
@@ -84706,7 +84680,7 @@ fn compound_states_register_per_result<S: EvalSemantics>(expr: &Expr) -> bool {
             // so the handler's navigations are tracked and each output states its
             // own register. The handler machinery (#3133, #3987) answers the rest.
             Expr::Try { expr: body, catch } => {
-                catch.as_deref().map_or(true, cannot_move_register)
+                catch.as_deref().is_none_or(cannot_move_register)
                     || matches!(unwrap_paren(body), Expr::Literal(_))
                     || trackable_body_raises_its_input::<S>(body)
             }
@@ -86117,7 +86091,7 @@ fn fold_update_movement_tracked(update: &Expr) -> bool {
             // `cannot_move_register` does not admit keeps the general route.)
             Expr::Try { expr, catch } => {
                 fold_update_movement_tracked(expr)
-                    && catch.as_deref().map_or(true, cannot_move_register)
+                    && catch.as_deref().is_none_or(cannot_move_register)
             }
             _ => false,
         }
@@ -86136,7 +86110,7 @@ fn fold_update_movement_tracked(update: &Expr) -> bool {
 fn foreach_body_cannot_move(input: &Expr, init: &Expr, extract: Option<&Expr>) -> bool {
     cannot_move_register(input)
         && cannot_move_register(init)
-        && extract.map_or(true, cannot_move_register)
+        && extract.is_none_or(cannot_move_register)
 }
 
 /// Whether a `foreach` SOURCE moves jq's register at most through the tracked `INDEX` steps of a
@@ -86383,7 +86357,7 @@ fn moves_register_only_by_binds(expr: &Expr, calls: &mut BindGate) -> bool {
             patterns_all_bare(patterns)
                 && cannot_move_register(init)
                 && cannot_move_register(update)
-                && extract.as_deref().map_or(true, cannot_move_register)
+                && extract.as_deref().is_none_or(cannot_move_register)
                 && moves_register_only_by_binds(input, calls)
         }
         // #4614: `first`, `limit` and `nth` take their operand's outputs, whose register is the
@@ -87051,7 +87025,7 @@ fn foreach_with_caught_bind_source_leaves_register(update: &Expr) -> bool {
         if source_is_caught_destructure(input)
             && cannot_move_register(init)
             && cannot_move_register(update)
-            && extract.as_deref().map_or(true, cannot_move_register))
+            && extract.as_deref().is_none_or(cannot_move_register))
 }
 
 /// [`reduce_cannot_move_register`]'s `foreach` twin: EXTRACT runs in the same
@@ -87064,7 +87038,7 @@ fn foreach_cannot_move_register(
     extract: Option<&Expr>,
 ) -> bool {
     reduce_cannot_move_register(patterns, input, init, update)
-        && extract.map_or(true, cannot_move_register)
+        && extract.is_none_or(cannot_move_register)
 }
 
 /// [`cannot_move_register`] for a `reduce`/`foreach` whose UPDATE is a verdict builtin over
@@ -87087,7 +87061,7 @@ fn fold_with_verdict_update_leaves_register(expr: &Expr) -> bool {
                 && cannot_move_register(input)
                 && cannot_move_register(init)
                 && verdict_builtin_leaves_register(update)
-                && extract.as_deref().map_or(true, cannot_move_register)
+                && extract.as_deref().is_none_or(cannot_move_register)
         }
         Expr::Reduce {
             input,
@@ -93302,7 +93276,7 @@ impl<'e> RegisterSpine<'e> {
                         && body_hands_on_loop_var(update, patterns)
                         && extract
                             .as_deref()
-                            .map_or(true, |extract| extract_leaves_hand_on(extract, patterns)) =>
+                            .is_none_or(|extract| extract_leaves_hand_on(extract, patterns)) =>
                     {
                         // An EXTRACT that is the register on some outputs and a value that moves
                         // nothing on the others fans the register out as a comma stage does.
@@ -97752,7 +97726,7 @@ fn is_constant_key_navigation(e: &Expr) -> bool {
     match e {
         Expr::IndexExpr { key, .. } => literal(key),
         Expr::SliceExpr { start, end, .. } => {
-            start.as_deref().map_or(true, literal) && end.as_deref().map_or(true, literal)
+            start.as_deref().is_none_or(literal) && end.as_deref().is_none_or(literal)
         }
         _ => false,
     }
@@ -100912,7 +100886,7 @@ fn resolve_reduce<'a, S: EvalSemantics>(
                                 )
                             });
                         let update_at_register =
-                            update_at_register && moved_reg.as_ref().map_or(true, |(_, at)| *at);
+                            update_at_register && moved_reg.as_ref().is_none_or(|(_, at)| *at);
                         let acc_input = acc.take().unwrap_or(OwnedValue::Null);
                         if let Some(control) =
                             charge_alternative_update(&mut budget, &mut ran_update, "reduce")
@@ -101736,7 +101710,7 @@ fn resolve_foreach<'a, S: EvalSemantics>(
         // `EXTRACT` for every element, so judged once. (`INIT` and the source are already in the
         // step register: `FoldRegister::enter` and `foreach_step_register` place it after them.)
         let step_cannot_move =
-            cannot_move_register(upd) && extract.map_or(true, cannot_move_register);
+            cannot_move_register(upd) && extract.is_none_or(cannot_move_register);
         UpdateFlags {
             register_unmoved,
             update_states_entry_if_unwalked,
@@ -101772,7 +101746,7 @@ fn resolve_foreach<'a, S: EvalSemantics>(
                 && init_keeps_register
                 && !mentions_frozen_var
                 && input_cannot_move
-                && extract.map_or(true, cannot_move_register),
+                && extract.is_none_or(cannot_move_register),
         }
     };
     let whole_flags = update_flags(update, mentions_frozen_var);
@@ -102628,7 +102602,7 @@ fn resolve_foreach<'a, S: EvalSemantics>(
                         let mut flow = ResolveFlow::Exhausted;
                         for index in 0..comma_items.len() {
                             let item = comma_items.get(index);
-                            in_bind_item.set(bind_item.map_or(true, |at| at == index));
+                            in_bind_item.set(bind_item.is_none_or(|at| at == index));
                             // #5113: a lone `try (if .. else FE end) catch H` whose state took the computed `else` is
                             // the step `try (FE) catch H`, for the marks derived from the item as well as the resolve.
                             let item = if S::TAG == EvalTag::Jq
@@ -113086,7 +113060,7 @@ fn rename_navigation_heads(
             let last_store = stages
                 .iter()
                 .rposition(|stage| any_subexpr(stage, &mut |e| is_assignment_expr(e)));
-            let reading_at = |at: usize| reading && last_store.map_or(true, |last| at >= last);
+            let reading_at = |at: usize| reading && last_store.is_none_or(|last| at >= last);
             let lead = reading_at(0) && stages.len() >= 2 && is_var(&stages[0]);
             let renamed = stages.iter().enumerate().map(|(at, stage)| {
                 if at == 0 && lead && is_navigation_step(&stages[1]) {
@@ -116033,7 +116007,7 @@ impl<'e> FoldOperand<'e> {
         self.by_value
             && self
                 .declines
-                .map_or(true, |seen| seen.get() < MAX_EXTRACT_CONSTRUCTOR_DECLINES)
+                .is_none_or(|seen| seen.get() < MAX_EXTRACT_CONSTRUCTOR_DECLINES)
     }
 
     /// Records that the owned constructor step declined this step.
@@ -116056,10 +116030,10 @@ impl<'e> FoldOperand<'e> {
         let inert = fold_operand_is_inert(self.hoisted, names)
             && self
                 .as_written
-                .map_or(true, |e| fold_operand_is_inert(e, names));
+                .is_none_or(|e| fold_operand_is_inert(e, names));
         let uses_env = !inert
             && fold_operand_can_use_env(self.hoisted)
-            && self.as_written.map_or(true, fold_operand_can_use_env);
+            && self.as_written.is_none_or(fold_operand_can_use_env);
         Self {
             inert,
             uses_env,
@@ -118844,7 +118818,7 @@ fn bsearch_owned_slice<S: EvalSemantics>(elements: &[OwnedValue], x: &OwnedValue
     let mut lo: i64 = 0;
     let mut hi: i64 = elements.len() as i64 - 1;
     while lo <= hi {
-        let mid = (lo + hi) / 2;
+        let mid = i64::midpoint(lo, hi);
         if jq_identical::<S>(&elements[mid as usize], x) {
             return mid;
         }
@@ -120314,7 +120288,7 @@ mod fold_body {
             depth() + 1,
             folds
                 .into_iter()
-                .map(|source| (source as *const super::Expr) as usize)
+                .map(|source| core::ptr::from_ref::<super::Expr>(source) as usize)
                 .collect(),
         );
         RegisterFoldsGuard(Some(REGISTER_FOLDS.with(|a| a.replace(marked))))
@@ -120331,7 +120305,7 @@ mod fold_body {
     /// Whether the fold whose source is `source` is one [`register_folds`] marked for the body
     /// being resolved.
     pub(crate) fn register_fold_here(source: &super::Expr) -> bool {
-        let address = (source as *const super::Expr) as usize;
+        let address = core::ptr::from_ref::<super::Expr>(source) as usize;
         depth() > 0
             && REGISTER_FOLDS.with(|a| {
                 let marked = a.borrow();
@@ -120356,7 +120330,7 @@ mod fold_body {
         SOLE_FOREACH.with(|a| {
             a.set((
                 depth() + 1,
-                (source as *const super::Expr) as usize,
+                core::ptr::from_ref::<super::Expr>(source) as usize,
                 in_foreach,
                 extract,
             ));
@@ -120402,7 +120376,8 @@ mod fold_body {
     pub(crate) fn sole_update_foreach_here(source: &super::Expr) -> bool {
         let (at, address, _, extract) = SOLE_FOREACH.with(Cell::get);
         depth() > 0
-            && ((!extract && (at, address) == (depth(), (source as *const super::Expr) as usize))
+            && ((!extract
+                && (at, address) == (depth(), core::ptr::from_ref::<super::Expr>(source) as usize))
                 || SOLE_PIPE_HEAD.with(|a| {
                     a.borrow().as_ref().is_some_and(|head| {
                         !head.extract && head.depth == depth() && head.source == *source
@@ -120427,7 +120402,8 @@ mod fold_body {
     pub(crate) fn sole_update_foreach_in_loop_here(source: &super::Expr) -> bool {
         let (at, address, in_loop, _) = SOLE_FOREACH.with(Cell::get);
         depth() > 0
-            && ((in_loop && (at, address) == (depth(), (source as *const super::Expr) as usize))
+            && ((in_loop
+                && (at, address) == (depth(), core::ptr::from_ref::<super::Expr>(source) as usize))
                 || SOLE_PIPE_HEAD.with(|a| {
                     a.borrow().as_ref().is_some_and(|head| {
                         head.in_foreach && head.depth == depth() && head.source == *source
@@ -122941,8 +122917,8 @@ mod fold_env {
         let base_depth = DEPTH.with(Cell::get);
         STACK.with(|stack| {
             stack.borrow_mut().push(Frame::Slice {
-                bindings: bindings as *const [(String, OwnedValue)],
-                all_names: all_names as *const [String],
+                bindings: core::ptr::from_ref::<[(String, OwnedValue)]>(bindings),
+                all_names: core::ptr::from_ref::<[String]>(all_names),
             });
         });
         DEPTH.with(|d| d.set(d.get() + 1));
@@ -122959,8 +122935,8 @@ mod fold_env {
         let base_depth = DEPTH.with(Cell::get);
         STACK.with(|stack| {
             stack.borrow_mut().push(Frame::Single {
-                name: name as *const str,
-                value: value as *const OwnedValue,
+                name: core::ptr::from_ref::<str>(name),
+                value: core::ptr::from_ref::<OwnedValue>(value),
             });
         });
         DEPTH.with(|d| d.set(d.get() + 1));
@@ -126290,7 +126266,7 @@ fn range_batch_int(
     // rationale -- nothing downstream cross-checks `first_value` against
     // `from`.
     debug_assert!(
-        first_value.map_or(true, |v| matches!(v, OwnedValue::NumberLiteral(..))),
+        first_value.is_none_or(|v| matches!(v, OwnedValue::NumberLiteral(..))),
         "range's first_value override must be a NumberLiteral, got {first_value:?}"
     );
     if max_len == 0 {
@@ -126539,10 +126515,8 @@ fn range_batch_f64(
     // `from`) would silently splice a wrong value into a numeric range's
     // output with no other defense. #7731 adds the one other: an `Int` past 2^53, the integer
     // `from` itself.
-    // `map_or(true, ..)` rather than `is_none_or`: clippy's `msrv` (clippy.toml) is
-    // 1.73 and `Option::is_none_or` is 1.82.
     debug_assert!(
-        first_value.map_or(true, |v| match v {
+        first_value.is_none_or(|v| match v {
             OwnedValue::NumberLiteral(..) => true,
             OwnedValue::Int(i) => {
                 !jq_int_within_exact_f64_range(*i) && jq_literal_int_to_f64(*i) == from
@@ -132018,9 +131992,9 @@ impl DeleteTrieNode {
     }
 
     fn is_leaf(&self) -> bool {
-        self.edges.as_deref().map_or(true, |edges| {
-            edges.fields.is_empty() && edges.indices.is_empty()
-        })
+        self.edges
+            .as_deref()
+            .is_none_or(|edges| edges.fields.is_empty() && edges.indices.is_empty())
     }
 
     /// The edges of a node that has children: every node the apply walks below
@@ -132617,9 +132591,9 @@ impl DeleteTrieBuilder {
             // A field edge only matters to an array when its name spells an integer; every other
             // name stays out of the list, which keeps an object's many keys out of it.
             if by_field
-                && !self.trie.nodes[parent as usize]
+                && self.trie.nodes[parent as usize]
                     .field_edge(slot)
-                    .is_some_and(|(name, _)| yq_field_name_as_index::<YqSemantics>(name).is_some())
+                    .is_none_or(|(name, _)| yq_field_name_as_index::<YqSemantics>(name).is_none())
             {
                 return;
             }
@@ -134811,7 +134785,6 @@ impl YqDelParent {
     }
 
     fn into_node(mut self) -> Option<YqDelNode> {
-        // Avoid `Rc::unwrap_or_clone` (1.76): clippy's `msrv` (clippy.toml) is 1.73.
         self.0
             .take()
             .map(|rc| Rc::try_unwrap(rc).unwrap_or_else(|rc| (*rc).clone()))
@@ -135522,14 +135495,13 @@ fn yq_del_subexpr_admitted_in(expr: &Expr, parent_intact: bool) -> bool {
             yq_del_subexpr_admitted_in(target, true) && yq_del_subexpr_admitted_in(key, true)
         }
         Expr::SliceExpr { target, start, end } => {
-            // `map_or(true, ..)`, not `is_none_or`: clippy's `msrv` (clippy.toml) is 1.73.
             yq_del_subexpr_admitted_in(target, true)
                 && start
                     .as_deref()
-                    .map_or(true, |e| yq_del_subexpr_admitted_in(e, true))
+                    .is_none_or(|e| yq_del_subexpr_admitted_in(e, true))
                 && end
                     .as_deref()
-                    .map_or(true, |e| yq_del_subexpr_admitted_in(e, true))
+                    .is_none_or(|e| yq_del_subexpr_admitted_in(e, true))
         }
         Expr::Object(entries) => entries.iter().all(|entry| {
             yq_del_subexpr_admitted_in(&entry.value, true)
@@ -135635,7 +135607,7 @@ fn yq_del_arg_is_pure_owned(arg: &Expr, bound_vars: &[&str]) -> bool {
 /// (#4476). When `check_args` is `Some(bound_vars)`, also validates that every argument is safe
 /// to evaluate directly on `OwnedValue`.
 fn yq_del_keeps_builtin(builtin: &Builtin, check_args: Option<&[&str]>) -> bool {
-    let pure = |arg: &Expr| check_args.map_or(true, |bv| yq_del_arg_is_pure_owned(arg, bv));
+    let pure = |arg: &Expr| check_args.is_none_or(|bv| yq_del_arg_is_pure_owned(arg, bv));
     match builtin {
         Builtin::ToString
         | Builtin::Length
@@ -135674,10 +135646,7 @@ fn yq_del_keeps_builtin(builtin: &Builtin, check_args: Option<&[&str]>) -> bool 
         | Builtin::CaptureFlags(a, b)
         | Builtin::Sub(a, b) => pure(a) && pure(b),
         Builtin::SubFlags(a, b, c) => pure(a) && pure(b) && pure(c),
-        Builtin::AnyC(a, b) | Builtin::AllC(a, b) => {
-            // `map_or(true, ..)`, not `is_none_or`: clippy's `msrv` (clippy.toml) is 1.73.
-            pure(a) && b.as_deref().map_or(true, pure)
-        }
+        Builtin::AnyC(a, b) | Builtin::AllC(a, b) => pure(a) && b.as_deref().is_none_or(pure),
         _ => false,
     }
 }
@@ -135693,9 +135662,7 @@ fn yq_del_detaches_builtin(builtin: &Builtin, check_args: Option<&[&str]>) -> bo
         | Builtin::EnvObject(_)
         | Builtin::StrEnv(_)
         | Builtin::Now => true,
-        Builtin::WithEntries(arg) => {
-            check_args.map_or(true, |bv| yq_del_arg_is_pure_owned(arg, bv))
-        }
+        Builtin::WithEntries(arg) => check_args.is_none_or(|bv| yq_del_arg_is_pure_owned(arg, bv)),
         _ => false,
     }
 }
@@ -135819,10 +135786,9 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
             yq_del_walk_admitted_in(target, bound_vars, in_subexpr) && yq_del_subexpr_admitted(key)
         }
         Expr::SliceExpr { target, start, end } => {
-            // `map_or(true, ..)`, not `is_none_or`: clippy's `msrv` (clippy.toml) is 1.73.
             yq_del_walk_admitted_in(target, bound_vars, in_subexpr)
-                && start.as_deref().map_or(true, yq_del_subexpr_admitted)
-                && end.as_deref().map_or(true, yq_del_subexpr_admitted)
+                && start.as_deref().is_none_or(yq_del_subexpr_admitted)
+                && end.as_deref().is_none_or(yq_del_subexpr_admitted)
         }
         Expr::As {
             expr: rhs,
@@ -143217,9 +143183,8 @@ fn parse_strptime(input: &str, fmt: &str) -> Result<(BrokenDownTime, String), St
             Err(format!("month {m} out of range"))
         }
     };
-    let field_is_empty = |it: &core::iter::Peekable<core::str::Chars<'_>>| {
-        it.clone().next().map_or(true, is_c_space)
-    };
+    let field_is_empty =
+        |it: &core::iter::Peekable<core::str::Chars<'_>>| it.clone().next().is_none_or(is_c_space);
 
     while let Some(fc) = fmt_iter.next() {
         if fc == '%' {
@@ -148790,7 +148755,7 @@ fn bsearch_one_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let mut lo: i64 = 0;
     let mut hi: i64 = elements.len() as i64 - 1;
     while lo <= hi {
-        let mid = (lo + hi) / 2;
+        let mid = i64::midpoint(lo, hi);
         // `compare_values` is the one comparator for jq's total order — the same
         // one `sort` uses, so the two cannot disagree about a pair. The private
         // copy that used to live here lacked `(Array, Array)` and
@@ -153261,7 +153226,6 @@ pub(crate) fn checked_def_output<T>(
 /// recursion pays for and which the unoptimised build's floor is within a few levels of (ADR-0025).
 #[inline]
 pub(crate) fn sink_address<T: ?Sized>(sink: &T) -> usize {
-    // Not `core::ptr::from_ref`, which is stable only since 1.76 (`clippy.toml`'s `msrv`).
     core::ptr::addr_of!(*sink).cast::<()>() as usize
 }
 
@@ -170666,7 +170630,7 @@ mod tests {
             panic!("a document node's child must stay borrowed, not be copied") // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design -- this is the failure message for the assertion the test exists to make (#2190)"
         };
         assert!(
-            core::ptr::eq(child, &doc.as_array().expect("array")[1]),
+            core::ptr::eq(child, &raw const doc.as_array().expect("array")[1]),
             "the child must be the document's own node, not a copy of it"
         );
 
@@ -174589,9 +174553,9 @@ mod tests {
             panic!("a pipe");
         };
         let whole = PipeTail::whole(&stages);
-        assert!(core::ptr::eq(whole.stages(), &stages[..]));
+        assert!(core::ptr::eq(whole.stages(), &raw const stages[..]));
         let rest = whole.rest();
-        assert!(core::ptr::eq(rest.stages(), &stages[1..]));
+        assert!(core::ptr::eq(rest.stages(), &raw const stages[1..]));
         assert_eq!(rest.rest().stages().len(), 2);
         assert!(
             matches!(whole.rest().rest().plan::<JqSemantics>(), TailPlan::Copy),
@@ -192041,7 +192005,7 @@ mod tests {
         ];
         let build = |depth: u32, next: &mut dyn FnMut() -> u64| -> OwnedValue {
             fn go(depth: u32, next: &mut dyn FnMut() -> u64, atoms: &[OwnedValue]) -> OwnedValue {
-                if depth == 0 || next() % 3 == 0 {
+                if depth == 0 || next().is_multiple_of(3) {
                     return atoms[(next() % atoms.len() as u64) as usize].clone();
                 }
                 let len = (next() % 3) as usize;
@@ -220853,7 +220817,7 @@ mod tests {
             "the 40-deep def chain does not run on 64 MiB of stack"
         );
         while enough - short > 1 {
-            let mid = (short + enough) / 2;
+            let mid = usize::midpoint(short, enough);
             if fits(mid * STEP) {
                 enough = mid;
             } else {

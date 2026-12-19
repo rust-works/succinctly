@@ -99,7 +99,7 @@ fn lines_appended_to_a_lone_file_are_read_7446() -> Result<()> {
             &["-c", "[., input]"],
             Source::Named,
             "[{\"appended\":1},{\"appended\":2}]\n",
-            (RECORDS + 2) / 2,
+            usize::midpoint(RECORDS, 2),
         ),
     ];
     for (program, source, tail, lines) in cases {

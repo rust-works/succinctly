@@ -421,7 +421,7 @@ mod tests {
             bytes.extend_from_slice(PIECES[next() % PIECES.len()]);
             bytes.extend_from_slice([&b"\n"[..], b" ", b"\n\n", b"  \n"][next() % 4]);
             if next() % 7 == 0 {
-                bytes.extend(std::iter::repeat(b' ').take(4090 + next() % 10));
+                bytes.extend(std::iter::repeat_n(b' ', 4090 + next() % 10));
             }
         }
         bytes

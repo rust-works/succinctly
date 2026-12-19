@@ -3257,9 +3257,9 @@ fn yq_string_input_tag<V: DocumentValue>(
     // an untagged one is accepted here only if its first byte can start none of a null, a bool, a
     // number, a date or `<<` (`~`, `t`/`f`/`n` in any case, a digit, a sign, `.`, `<`); the rest
     // take the full reading below.
-    if cursor.map_or(true, |c| c.explicit_tag().is_none()) {
+    if cursor.is_none_or(|c| c.explicit_tag().is_none()) {
         if let Some(text) = value.as_str() {
-            let can_be_typed = text.as_bytes().first().map_or(true, |b| {
+            let can_be_typed = text.as_bytes().first().is_none_or(|b| {
                 matches!(
                     b,
                     b'<' | b'0'
@@ -3664,8 +3664,8 @@ pub(crate) fn plain_merge_tag<C: DocumentCursor, V: DocumentValue>(
     (cursor.is_plain_merge_scalar()
         && cursor
             .explicit_tag_of_non_alias()
-            .filter(|tag| !crate::yaml::is_non_specific_tag(tag))
-            .is_none()
+            .as_ref()
+            .is_none_or(|tag| crate::yaml::is_non_specific_tag(tag))
         && value.as_str().as_deref() == Some("<<"))
     .then_some("!!merge")
 }
@@ -5346,9 +5346,9 @@ fn member_is_copy_of_source<C: DocumentCursor>(parent: &C, start: usize, end: us
         if up.node_id() == start {
             // A direct child of the mapping: the value of the `<<` key itself holds an inline
             // source, any other is a member a merge key may alias.
-            return !node
+            return node
                 .prev_sibling()
-                .is_some_and(|key| key.value().as_str().is_some_and(|text| text == "<<"));
+                .is_none_or(|key| key.value().as_str().is_none_or(|text| text != "<<"));
         }
         node = up;
     }
@@ -5633,7 +5633,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             };
             let value_absent = key_comment.is_some()
                 && field_value.is_null()
-                && field_value.as_str().map_or(true, |s| s.is_empty());
+                && field_value.as_str().is_none_or(|s| s.is_empty());
             // #2598: a key's own `&anchor`, unless this subtree is an alias
             // expansion, where it is the anchor target's own mark copied onto
             // this position (#2500's rule for a value's `Declares`).
@@ -7209,7 +7209,7 @@ impl<const ON: bool> EntryStamps<ON> {
     fn push_src(&mut self, src: Option<SrcRef>) {
         if ON {
             if src.is_some() && self.refs.is_empty() {
-                self.refs.extend(core::iter::repeat(None).take(self.len));
+                self.refs.extend(core::iter::repeat_n(None, self.len));
             }
             if !self.refs.is_empty() || src.is_some() {
                 self.refs.push(src);
@@ -7446,9 +7446,7 @@ impl<V: DocumentValue> Iterator for LazySeq<V> {
             // (#2913). Only the `Cursors` constructors build such a sequence
             // (a directly printed `[.[]]` #2575, the reordering builtins
             // #1687); `map(.)` pushes an identity stage and does not qualify.
-            // `map_or(true, ..)` rather than `is_none_or`: clippy's `msrv`
-            // (clippy.toml) is 1.73 and `Option::is_none_or` is stable since 1.82.
-            if self.instructions.as_deref().map_or(true, Vec::is_empty) {
+            if self.instructions.as_deref().is_none_or(Vec::is_empty) {
                 return Some(Ok(elem));
             }
             match self.fold_one(elem) {
@@ -9045,7 +9043,7 @@ fn bridge_int_mapping_keys_guard<S: EvalSemantics, V: DocumentValue>(
 ) -> Option<crate::jq::eval::int_mapping_keys::Guard> {
     if S::TAG != EvalTag::Yq
         || (crate::jq::eval::int_mapping_keys::has_scope()
-            && cursor.map_or(true, |c| {
+            && cursor.is_none_or(|c| {
                 c.document_parent().is_none()
                     || crate::jq::eval::int_mapping_keys::is_scoped_to_node(c.node_id())
                     || c.kind().is_none()
@@ -17804,13 +17802,13 @@ mod slot_memo {
             let mut later: Option<&Scan> = None;
             for scan in state.scans.iter().filter(|s| s.parent == parent) {
                 if scan.last < target {
-                    if before.map_or(true, |b| scan.last > b.last) {
+                    if before.is_none_or(|b| scan.last > b.last) {
                         before = Some(scan);
                     }
                 } else if after
                     && !scan.members
                     && scan.last > target
-                    && later.map_or(true, |l| scan.last < l.last)
+                    && later.is_none_or(|l| scan.last < l.last)
                 {
                     later = Some(scan);
                 }
@@ -19347,7 +19345,7 @@ mod doc_memo {
                 .as_ref()
                 .and_then(|m| m.guards.last().map(embed_table::Guard::mark))
         });
-        top.map_or(true, |mark| embed_table::len() == mark + 1)
+        top.is_none_or(|mark| embed_table::len() == mark + 1)
     }
 
     /// Count `nodes` materialized of `document`.
@@ -39685,7 +39683,7 @@ fn boolean_together<S: EvalSemantics, V: DocumentValue>(
             .collect()
     };
     let boolean = |value: bool, origin: Option<NodeOrigin>| {
-        let detached = origin.is_none() || origin.is_some_and(|o| o.detached);
+        let detached = origin.is_none_or(|o| o.detached);
         YqContextItem::new(
             YqContextNode::Owned(OwnedValue::Bool(value)),
             YqContextTag {
@@ -41501,7 +41499,7 @@ fn yq_setpath_pipe_check<S: EvalSemantics, V: DocumentValue>(
         || optional
         || YqSetpathUncounted::active()
         || !yq_pipe_holds_setpath(exprs)
-        || !cursor.is_some_and(|c| c.document_parent().is_none())
+        || cursor.is_none_or(|c| c.document_parent().is_some())
     {
         return Ok(None);
     }
@@ -47234,10 +47232,8 @@ fn is_pure_slice_operand(expr: &Expr) -> bool {
 fn is_pure_fusable_slice(slice: &Expr) -> bool {
     match slice {
         Expr::SliceExpr { target, start, end } => {
-            // `map_or(true, ..)` rather than `is_none_or`: clippy's `msrv` (clippy.toml) is 1.73
-            // and `Option::is_none_or` is stable since 1.82.
             let pure_bound =
-                |bound: &Option<Box<Expr>>| bound.as_deref().map_or(true, is_pure_slice_operand);
+                |bound: &Option<Box<Expr>>| bound.as_deref().is_none_or(is_pure_slice_operand);
             is_pure_slice_operand(target) && pure_bound(start) && pure_bound(end)
         }
         Expr::Slice { .. } => true,
@@ -47284,7 +47280,7 @@ fn navigated_slice(expr: &Expr) -> Option<(&[Expr], ChainSliceBounds<'_>)> {
             if matches!(**target, Expr::Identity)
                 && [start, end]
                     .iter()
-                    .all(|bound| bound.as_deref().map_or(true, is_pure_slice_operand)) =>
+                    .all(|bound| bound.as_deref().is_none_or(is_pure_slice_operand)) =>
         {
             ChainSliceBounds::Computed(start, end)
         }
@@ -47980,7 +47976,7 @@ fn fused_yq_chained_slice_window<S: EvalSemantics, V: DocumentValue>(
         Expr::SliceExpr { target, start, end } => {
             matches!(**target, Expr::Identity)
                 && [start, end].iter().all(|b| {
-                    b.as_deref().map_or(true, |e| {
+                    b.as_deref().is_none_or(|e| {
                         super::path_mode::is_input_free(e) && is_pure_slice_operand(e)
                     })
                 })
@@ -48001,7 +47997,7 @@ fn fused_yq_chained_slice_window<S: EvalSemantics, V: DocumentValue>(
             Expr::SliceExpr { target, start, end }
                 if matches!(**target, Expr::Identity)
                     && [start, end].iter().all(|b| {
-                        b.as_deref().map_or(true, |e| {
+                        b.as_deref().is_none_or(|e| {
                             super::path_mode::is_input_free(e) && is_pure_slice_operand(e)
                         })
                     }) =>
@@ -48379,8 +48375,7 @@ fn fusable_slice_key(exprs: &[Expr]) -> Option<SliceKeyRead<'_>> {
     else {
         return None;
     };
-    let pure_bound =
-        |bound: &Option<Box<Expr>>| bound.as_deref().map_or(true, is_pure_slice_operand);
+    let pure_bound = |bound: &Option<Box<Expr>>| bound.as_deref().is_none_or(is_pure_slice_operand);
     if !matches!(**target, Expr::Identity) || !pure_bound(start) || !pure_bound(end) {
         return None;
     }
@@ -50186,8 +50181,7 @@ fn extremum_by_streaming_generic<S: EvalSemantics, V: DocumentValue>(
             Ok(key) => key,
             Err(control) => return sort_family_control(control),
         };
-        // `map_or(true, ..)`, not `is_none_or`: clippy's `msrv` is 1.73 (clippy.toml).
-        let replaces = held.as_ref().map_or(true, |(best, _)| {
+        let replaces = held.as_ref().is_none_or(|(best, _)| {
             let order = key.cmp::<S>(best);
             if want_max {
                 order != core::cmp::Ordering::Less
@@ -50996,7 +50990,7 @@ fn path_walk_navigable(expr: &Expr, jq_mode: bool) -> bool {
             jq_mode
                 && catch
                     .as_deref()
-                    .map_or(true, crate::jq::eval::is_empty_handler)
+                    .is_none_or(crate::jq::eval::is_empty_handler)
                 && path_walk_navigable(expr, jq_mode)
         }
         Expr::Pipe(exprs) => exprs
@@ -53196,10 +53190,8 @@ fn path_context_is_navigational_at(expr: &Expr, unfolded: u8) -> bool {
         Expr::Builtin(Builtin::RecurseCond(f, cond)) => recurse_cond_is_walkable(f, cond),
         Expr::SliceExpr { target, start, end } => {
             (nav(target) || path_context_component_walkable(target))
-                && start
-                    .as_deref()
-                    .map_or(true, path_context_component_walkable)
-                && end.as_deref().map_or(true, path_context_component_walkable)
+                && start.as_deref().is_none_or(path_context_component_walkable)
+                && end.as_deref().is_none_or(path_context_component_walkable)
         }
         Expr::Builtin(Builtin::GetPath(path_expr)) => path_context_component_walkable(path_expr),
         // #7474: a call whose generator argument the parser bound first walks as written
@@ -53216,10 +53208,7 @@ fn path_context_is_navigational_at(expr: &Expr, unfolded: u8) -> bool {
         // evaluation binds it and the bound body gated like any other, up to
         // the unfold limit.
         Expr::Try { expr, catch } => {
-            nav(expr)
-                && catch
-                    .as_deref()
-                    .map_or(true, path_context_component_walkable)
+            nav(expr) && catch.as_deref().is_none_or(path_context_component_walkable)
         }
         Expr::If {
             cond,
@@ -53241,7 +53230,7 @@ fn path_context_is_navigational_at(expr: &Expr, unfolded: u8) -> bool {
         }
         Expr::Break(_) | Expr::Builtin(Builtin::Empty | Builtin::Halt | Builtin::HaltError) => true,
         Expr::Builtin(Builtin::HaltErrorCode(code)) => path_context_component_walkable(code),
-        Expr::Error(msg) => msg.as_deref().map_or(true, path_context_component_walkable),
+        Expr::Error(msg) => msg.as_deref().is_none_or(path_context_component_walkable),
         Expr::FirstExpr(inner) | Expr::LastExpr(inner) => nav(inner),
         Expr::Shared(inner) => nav(inner),
         Expr::Limit { n, expr } => path_context_component_walkable(n) && nav(expr),
@@ -59313,8 +59302,7 @@ fn resumed_slot<C: DocumentCursor>(c: &C, parent: &C) -> Option<CursorSlot<C>> {
     // the walk gates itself on its own estimate and bound, and when it
     // declines the forward resume decides.
     if let Some((high, index)) = after {
-        // `map_or(true, ..)`, not `is_none_or`: clippy's `msrv` is 1.73 (clippy.toml).
-        if before.map_or(true, |(low, _, _)| high - target < target - low) {
+        if before.is_none_or(|(low, _, _)| high - target < target - low) {
             if let Some(slot) = resumed_slot_back(c, parent, high, index) {
                 return Some(slot);
             }
@@ -60067,7 +60055,7 @@ fn path_context_stage_preserves_node(expr: &Expr) -> bool {
             path_context_stage_preserves_node(expr)
                 && catch
                     .as_ref()
-                    .map_or(true, |c| path_context_stage_preserves_node(c))
+                    .is_none_or(|c| path_context_stage_preserves_node(c))
         }
         Expr::Pipe(exprs) => exprs.iter().all(path_context_stage_preserves_node),
         Expr::Comma(exprs) => exprs.iter().all(path_context_stage_preserves_node),
@@ -60185,8 +60173,8 @@ fn path_context_single_native(expr: &Expr) -> bool {
         // `Arithmetic`'s two operands just above.
         Expr::Range { from, to, step } => {
             path_context_single_native(from)
-                && to.as_deref().map_or(true, path_context_single_native)
-                && step.as_deref().map_or(true, path_context_single_native)
+                && to.as_deref().is_none_or(path_context_single_native)
+                && step.as_deref().is_none_or(path_context_single_native)
         }
         // Native since spine 2416 gate reason 3 (#2473): `eval_single`'s own
         // `Expr::And`/`Expr::Or` arms, above, over `eval_boolean_generic`.
@@ -60216,9 +60204,7 @@ fn path_context_single_native(expr: &Expr) -> bool {
         }
         Expr::Try { expr, catch } => {
             path_context_single_native(expr)
-                && catch
-                    .as_ref()
-                    .map_or(true, |c| path_context_single_native(c))
+                && catch.as_ref().is_none_or(|c| path_context_single_native(c))
         }
         Expr::FirstExpr(inner) | Expr::LastExpr(inner) => path_context_single_native(inner),
         Expr::Builtin(
@@ -60885,7 +60871,7 @@ fn path_context_resolvable(expr: &Expr, admits: ResolveAdmits) -> bool {
         Expr::Until { cond, update } | Expr::While { cond, update } => {
             !needs_path_context(cond) && !needs_path_context(update)
         }
-        Expr::Try { expr, catch } => sub(expr) && catch.as_deref().map_or(true, sub),
+        Expr::Try { expr, catch } => sub(expr) && catch.as_deref().is_none_or(sub),
         Expr::If {
             cond,
             then_branch,
@@ -60906,7 +60892,7 @@ fn path_context_resolvable(expr: &Expr, admits: ResolveAdmits) -> bool {
         // read. That is the whole bug: not a missing position frame in
         // `eval.rs`, but a missing diversion *away* from it.
         Expr::Range { from, to, step } => {
-            sub(from) && to.as_deref().map_or(true, sub) && step.as_deref().map_or(true, sub)
+            sub(from) && to.as_deref().is_none_or(sub) && step.as_deref().is_none_or(sub)
         }
         // #2473 (gate reason 3 of spine 2416): every key and value expression
         // of an object literal is evaluated at the stage's own input, exactly
@@ -60988,10 +60974,10 @@ fn path_context_resolvable(expr: &Expr, admits: ResolveAdmits) -> bool {
         // #4163: `nth(n)` is `.[n]` over the stage's own input.
         Expr::Builtin(Builtin::Nth(n)) => sub(n),
         Expr::SliceExpr { target, start, end } => {
-            sub(target) && start.as_deref().map_or(true, sub) && end.as_deref().map_or(true, sub)
+            sub(target) && start.as_deref().is_none_or(sub) && end.as_deref().is_none_or(sub)
         }
         Expr::Builtin(Builtin::GetPath(path_expr)) => sub(path_expr),
-        Expr::Error(msg) => msg.as_deref().map_or(true, sub),
+        Expr::Error(msg) => msg.as_deref().is_none_or(sub),
         // A definition is transparent and has no rewriter arm: evaluated at
         // the position through the prefetch hook, where the owned identity
         // pipe binds it exactly as evaluation does; only the caller that
@@ -61056,7 +61042,7 @@ fn path_context_absent_keeps_position(expr: &Expr) -> bool {
             path_context_absent_keeps_position(expr)
                 && catch
                     .as_deref()
-                    .map_or(true, path_context_absent_keeps_position)
+                    .is_none_or(path_context_absent_keeps_position)
         }
         Expr::Pipe(exprs) => exprs.iter().all(path_context_absent_keeps_position),
         Expr::Comma(exprs) => exprs.iter().all(path_context_absent_keeps_position),
@@ -62394,7 +62380,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             if S::TAG == EvalTag::Jq {
                 let same_stage = at
                     .resolving
-                    .is_some_and(|p| core::ptr::eq(p, other as *const Expr));
+                    .is_some_and(|p| core::ptr::eq(p, core::ptr::from_ref::<Expr>(other)));
                 if !same_stage {
                     if let Some(prefetch) = at.prefetch {
                         return Ok(prefetched_literal(prefetch(other)?));
@@ -66864,11 +66850,9 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     (0, _) => GenericResult::None,
                     (1, Some(c)) => GenericResult::OneCursor(c),
                     (1, None) => GenericResult::One(value.clone()),
-                    (n, Some(c)) => {
-                        GenericResult::ManyCursor(core::iter::repeat(c).take(n).collect())
-                    }
+                    (n, Some(c)) => GenericResult::ManyCursor(core::iter::repeat_n(c, n).collect()),
                     (n, None) => {
-                        GenericResult::Many(core::iter::repeat(value.clone()).take(n).collect())
+                        GenericResult::Many(core::iter::repeat_n(value.clone(), n).collect())
                     }
                 }
             };
@@ -68117,7 +68101,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             let mut cursors = owned_or_suppress!(elements.collect_cursors_checked(), optional);
             // #7260: an array of document numbers sorts on their parsed values, not on decoded
             // copies of every element; `[.]` keys a number as the number itself.
-            if key.map_or(true, |f| unwrap_paren(f).is_identity()) {
+            if key.is_none_or(|f| unwrap_paren(f).is_identity()) {
                 let out = if dedup {
                     NumberSortOut::Unique
                 } else {
@@ -68136,7 +68120,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 // input order and never sort (`sort`/`sort_by` still do: part 3 of the issue).
                 if dedup && S::TAG == EvalTag::Yq {
                     // #6103: the element itself is the key for `unique` and `unique_by(.)`.
-                    let spelled = key.map_or(true, |f| unwrap_paren(f).is_identity());
+                    let spelled = key.is_none_or(|f| unwrap_paren(f).is_identity());
                     let keyed = keyed
                         .into_iter()
                         .map(|(k, cursor)| (yq_unique_key::<S, V>(&k, &cursor, spelled), cursor));
@@ -70627,10 +70611,10 @@ fn owned_identity_nav_supported(expr: &Expr) -> bool {
             owned_identity_operand_supported(target)
                 && start
                     .as_deref()
-                    .map_or(true, owned_identity_component_supported)
+                    .is_none_or(owned_identity_component_supported)
                 && end
                     .as_deref()
-                    .map_or(true, owned_identity_component_supported)
+                    .is_none_or(owned_identity_component_supported)
         }
         // #2471: `getpath(p)` is navigation by a computed *chain* of
         // components; jq's own `path(getpath(["a","b"]))` is `["a","b"]`
@@ -71057,7 +71041,7 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                 }
             }
             Expr::Try { expr, catch } => {
-                if !body(expr) || !catch.as_deref().map_or(true, body) {
+                if !body(expr) || !catch.as_deref().is_none_or(body) {
                     return false;
                 }
             }
@@ -73201,12 +73185,12 @@ fn yq_body_reads_only_var_position(body: &Expr, var: &str) -> bool {
                         Expr::Builtin(Builtin::PathNoArg | Builtin::IsKey | Builtin::Key)
                     )
                 {
-                    placed.push(unwrap_paren(&pair[0]) as *const Expr);
+                    placed.push(core::ptr::from_ref::<Expr>(unwrap_paren(&pair[0])));
                 }
             }
         }
         match e {
-            Expr::Var(name) if name == var && !placed.contains(&(e as *const Expr)) => {
+            Expr::Var(name) if name == var && !placed.contains(&core::ptr::from_ref::<Expr>(e)) => {
                 crate::jq::walk::Visit::Found
             }
             _ => crate::jq::walk::Visit::Descend,
@@ -74768,7 +74752,7 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
             prefetch_escaped: Some(&prefetch_escaped),
             prefetch_catch_break: Some(&prefetch_catch_break),
             jq_meta: Some(&node_meta),
-            resolving: Some(stage as *const Expr),
+            resolving: Some(core::ptr::from_ref::<Expr>(stage)),
         },
     )
 }
@@ -94909,7 +94893,10 @@ mod tests {
         assert!(matches!(first, Expr::Pipe(stages) if stages.len() == 2));
         assert!(core::ptr::eq(first, rebuilt.get(&tail)));
         let whole = Expr::Pipe(tail.to_vec().into());
-        assert!(core::ptr::eq(PipeWhole::given(&whole).get(&tail), &whole));
+        assert!(core::ptr::eq(
+            PipeWhole::given(&whole).get(&tail),
+            &raw const whole
+        ));
     }
 
     /// #3502, against a reference that does not share the code under test:
@@ -103432,7 +103419,11 @@ mod tests {
         fn gen(next: &mut impl FnMut() -> u64, depth: usize, out: &mut String) {
             match next() % if depth > 4 { 6 } else { 9 } {
                 0 => out.push_str("null"),
-                1 => out.push_str(if next() % 2 == 0 { "true" } else { "false" }),
+                1 => out.push_str(if next().is_multiple_of(2) {
+                    "true"
+                } else {
+                    "false"
+                }),
                 2 => {
                     let n = [
                         "0",
@@ -103479,7 +103470,7 @@ mod tests {
                     out.push('[');
                     for i in 0..next() % 5 {
                         if i > 0 {
-                            out.push(if next() % 30 == 0 { ' ' } else { ',' });
+                            out.push(if next().is_multiple_of(30) { ' ' } else { ',' });
                         }
                         gen(next, depth + 1, out);
                     }

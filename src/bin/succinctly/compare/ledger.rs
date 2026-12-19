@@ -362,7 +362,7 @@ fn file_name(path: &Path) -> Result<String> {
 fn applies_here(e: &Entry) -> bool {
     e.platform
         .as_deref()
-        .map_or(true, |p| p == std::env::consts::OS)
+        .is_none_or(|p| p == std::env::consts::OS)
 }
 
 fn suite_of(id: &str) -> &str {
@@ -458,7 +458,7 @@ fn check_classes_on(
     for (id, reference, subject) in rows {
         let Some(e) = entries
             .iter()
-            .find(|e| e.id == *id && e.platform.as_deref().map_or(true, |p| p == os))
+            .find(|e| e.id == *id && e.platform.as_deref().is_none_or(|p| p == os))
         else {
             continue;
         };

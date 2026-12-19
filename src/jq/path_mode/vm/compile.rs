@@ -1337,7 +1337,7 @@ fn expr_always_owns(e: &Expr) -> bool {
             ..
         } => expr_always_owns(then_branch) && expr_always_owns(else_branch),
         Expr::Try { expr, catch } => {
-            expr_always_owns(expr) && catch.as_deref().map_or(true, expr_always_owns)
+            expr_always_owns(expr) && catch.as_deref().is_none_or(expr_always_owns)
         }
         Expr::Array(_)
         | Expr::Object(_)
@@ -4100,7 +4100,11 @@ impl<'e> Compiler<'e> {
                 let (level, idx) = self
                     .find_var(name)
                     .ok_or_else(|| format!("${name} is not bound"))?;
-                if level == 0 && self.last.contains_key(&(e as *const Expr as usize)) {
+                if level == 0
+                    && self
+                        .last
+                        .contains_key(&(core::ptr::from_ref::<Expr>(e) as usize))
+                {
                     self.emit(Insn::LoadLast(level, idx));
                 } else {
                     self.emit(Insn::Load(level, idx));
@@ -4557,7 +4561,7 @@ impl<'e> Compiler<'e> {
     /// at the end of [`Self::expr_here`], and after any node compiled without it (the
     /// [`Self::map_fold`] pair, #8377).
     fn kills_after(&mut self, e: &Expr) {
-        if let Some(slots) = self.kills.get(&(e as *const Expr as usize)) {
+        if let Some(slots) = self.kills.get(&(core::ptr::from_ref::<Expr>(e) as usize)) {
             for s in slots.clone() {
                 self.emit(Insn::Kill(s));
             }
@@ -4568,7 +4572,7 @@ impl<'e> Compiler<'e> {
     /// [`Self::last`]) that [`Self::kills_within`] will emit once the leaf ends (#8580).
     fn has_kills_within(&self, e: &Expr) -> bool {
         any_subexpr(e, &mut |n| {
-            let at = n as *const Expr as usize;
+            let at = core::ptr::from_ref::<Expr>(n) as usize;
             self.kills.contains_key(&at) || self.last.contains_key(&at)
         })
     }
@@ -4603,7 +4607,7 @@ impl<'e> Compiler<'e> {
         }
         let mut slots = Vec::new();
         any_subexpr(e, &mut |n| {
-            let at = n as *const Expr as usize;
+            let at = core::ptr::from_ref::<Expr>(n) as usize;
             if let Some(dead) = self.kills.get(&at) {
                 for &s in dead {
                     if !slots.contains(&s) {
@@ -5366,7 +5370,7 @@ impl LastUse<'_> {
         match e {
             Expr::Var(v) if self.is_read(v) => {
                 if !live {
-                    self.last.push(e as *const Expr as usize);
+                    self.last.push(core::ptr::from_ref::<Expr>(e) as usize);
                 }
                 true
             }
@@ -5449,7 +5453,7 @@ impl LastUse<'_> {
             other => {
                 let r = self.reads(other);
                 if r && !live {
-                    self.kills.push(other as *const Expr as usize);
+                    self.kills.push(core::ptr::from_ref::<Expr>(other) as usize);
                 }
                 r
             }

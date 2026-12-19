@@ -956,9 +956,7 @@ impl<T: Copy> FnScope<T> {
                 })
             })
             .and_then(|(_, listed)| listed.last().copied())
-            // `map_or(true, ..)`, not `is_none_or`: clippy's `msrv` (1.73,
-            // clippy.toml) predates it (1.82).
-            .filter(|&at| crosses_floors || floor.map_or(true, |open| at > open));
+            .filter(|&at| crosses_floors || floor.is_none_or(|open| at > open));
         if let Some(at) = reached {
             // As `scan_scope`: a hit reports no run, which no caller reads.
             return ScanResult {
@@ -1296,7 +1294,7 @@ fn build_call_graph(
             then,
             ..
         } => {
-            let body_addr = body.as_ref() as *const Expr as usize;
+            let body_addr = core::ptr::from_ref::<Expr>(body.as_ref()) as usize;
 
             let outer = scope.len();
             scope.push(name.clone(), params.len(), ScopeHit::Def(body_addr));
@@ -2798,7 +2796,7 @@ fn check(expr: &mut Expr, cx: &mut CheckCtx, reachable: &BTreeSet<usize>) {
             // skipping the check costs nothing (this is not a second
             // graph walk, just one `BTreeSet` lookup) and never revisits
             // scope/`then`, which still need the same treatment either way.
-            let body_addr = body.as_ref() as *const Expr as usize;
+            let body_addr = core::ptr::from_ref::<Expr>(body.as_ref()) as usize;
             let marker = ModuleRun::parse(name);
             // #3085: a module-level def of an open run is its own counting
             // scope, identified the way the CLI's `DefSite` table can find
@@ -3461,7 +3459,9 @@ fn def_body_addrs(expr: &Expr) -> Vec<usize> {
 fn collect_def_body_addrs(expr: &Expr, addrs: &mut Vec<usize>) {
     any_subexpr(expr, &mut |node| {
         match node {
-            Expr::FuncDef { body, .. } => addrs.push(body.as_ref() as *const Expr as usize),
+            Expr::FuncDef { body, .. } => {
+                addrs.push(core::ptr::from_ref::<Expr>(body.as_ref()) as usize);
+            }
             Expr::FuncCall {
                 builtin_fallback: Some(fallback),
                 ..

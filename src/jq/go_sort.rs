@@ -116,7 +116,7 @@ fn sym_merge(
     if split - lo == 1 {
         let (mut from, mut to) = (split, hi);
         while from < to {
-            let half = (from + to) >> 1;
+            let half = usize::midpoint(from, to);
             if is_less(data, half, lo, cmp) {
                 from = half + 1;
             } else {
@@ -135,7 +135,7 @@ fn sym_merge(
     if hi - split == 1 {
         let (mut from, mut to) = (lo, split);
         while from < to {
-            let half = (from + to) >> 1;
+            let half = usize::midpoint(from, to);
             if !is_less(data, split, half, cmp) {
                 from = half + 1;
             } else {
@@ -151,7 +151,7 @@ fn sym_merge(
         return;
     }
 
-    let mid = (lo + hi) >> 1;
+    let mid = usize::midpoint(lo, hi);
     let total = mid + split;
     let (mut start, mut bound) = if split > mid {
         (total - hi, mid)
@@ -161,7 +161,7 @@ fn sym_merge(
     let last = total - 1;
 
     while start < bound {
-        let probe = (start + bound) >> 1;
+        let probe = usize::midpoint(start, bound);
         if !is_less(data, last - probe, probe, cmp) {
             start = probe + 1;
         } else {

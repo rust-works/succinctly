@@ -84,7 +84,7 @@ mod on_first_call {
                 // on the platform has loaded.
                 lib = unsafe {
                     dlopen(
-                        b"/usr/lib/libSystem.B.dylib\0".as_ptr().cast(),
+                        c"/usr/lib/libSystem.B.dylib".as_ptr(),
                         RTLD_LAZY | RTLD_NOLOAD,
                     )
                 };
@@ -452,7 +452,7 @@ pub(crate) fn frexp(x: f64) -> (f64, i32) {
     {
         let mut e: core::ffi::c_int = 0;
         // `exp` points at a live, writable `c_int` for the call.
-        let m = c_call!(frexp(x => f64, &mut e => *mut core::ffi::c_int) -> f64);
+        let m = c_call!(frexp(x => f64, &raw mut e => *mut core::ffi::c_int) -> f64);
         (m, e)
     }
     #[cfg(not(feature = "std"))]
@@ -468,7 +468,7 @@ pub(crate) fn modf(x: f64) -> (f64, f64) {
     {
         let mut i = 0.0_f64;
         // `iptr` points at a live, writable `f64` for the call.
-        let f = c_call!(modf(x => f64, &mut i => *mut f64) -> f64);
+        let f = c_call!(modf(x => f64, &raw mut i => *mut f64) -> f64);
         (f, i)
     }
     #[cfg(not(feature = "std"))]
@@ -484,7 +484,7 @@ pub(crate) fn lgamma_r(x: f64) -> (f64, i32) {
     {
         let mut s: core::ffi::c_int = 0;
         // `sign` points at a live, writable `c_int` for the call.
-        let v = c_call!(lgamma_r(x => f64, &mut s => *mut core::ffi::c_int) -> f64);
+        let v = c_call!(lgamma_r(x => f64, &raw mut s => *mut core::ffi::c_int) -> f64);
         (v, s)
     }
     #[cfg(any(not(feature = "std"), target_os = "windows"))]

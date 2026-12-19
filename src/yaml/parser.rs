@@ -331,7 +331,7 @@ pub enum EmptyDocument {
     MarkedAt(usize),
 }
 
-/// `<[u8]>::trim_ascii_start`, which is newer than the lint MSRV.
+/// Like `<[u8]>::trim_ascii_start`, over `is_ascii_whitespace`.
 fn skip_ascii_whitespace(bytes: &[u8]) -> &[u8] {
     let blank = bytes.iter().position(|b| !b.is_ascii_whitespace());
     &bytes[blank.unwrap_or(bytes.len())..]
@@ -1931,9 +1931,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let frames = &self.pending_block.frames;
         let column = self.pending_block.column;
         let next_column = next.map(|(_, c)| c);
-        // `next_column.is_none_or(..)` is stable only since 1.82; clippy's
-        // `msrv` (clippy.toml) is 1.73.
-        let closing = |frame: &CommentFrame| next_column.map_or(true, |c| frame.indent > c);
+        let closing = |frame: &CommentFrame| next_column.is_none_or(|c| frame.indent > c);
         let start = frames
             .iter()
             .rposition(|frame| frame.indent == column && closing(frame))
@@ -2460,10 +2458,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let Some(marker) = self.first_marker_line_start().filter(|&at| at > 0) else {
             return false;
         };
-        if !self
+        if self
             .pending_head_lines
             .last()
-            .is_some_and(|&(start, _)| start as usize > marker)
+            .is_none_or(|&(start, _)| start as usize <= marker)
         {
             return false;
         }
@@ -7544,9 +7542,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // Mark that we have an explicit key waiting for a value, unless a key nested in this one's
         // own content is the one waiting (`? - ? x`, #6340): it took the value first, and this one
         // is behind it ([`Self::pending_explicit_key_below`]).
-        if !self
+        if self
             .pending_explicit_key
-            .is_some_and(|nested| nested > owner_depth)
+            .is_none_or(|nested| nested <= owner_depth)
         {
             self.set_pending_explicit_key(owner_depth, false);
         }
@@ -8205,7 +8203,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let Some(range) = self.flow_deferred_comment.take() else {
             return;
         };
-        if self.comments.get(&bp).map_or(true, |c| c.line.is_empty()) {
+        if self.comments.get(&bp).is_none_or(|c| c.line.is_empty()) {
             self.push_line_comment(bp, range);
         }
     }
@@ -8260,7 +8258,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let head = &mut self.comments.entry(bp).or_default().head;
         // Ranges ascend, so one at or before the last recorded was recorded already.
         for range in held {
-            if head.last().map_or(true, |last| last.1 <= range.0) {
+            if head.last().is_none_or(|last| last.1 <= range.0) {
                 head.push(range);
             }
         }
@@ -8277,7 +8275,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
         let foot = &mut self.comments.entry(bp).or_default().foot;
         for range in held {
-            if foot.last().map_or(true, |last| last.1 <= range.0) {
+            if foot.last().is_none_or(|last| last.1 <= range.0) {
                 foot.push(range);
             }
         }
@@ -13078,7 +13076,7 @@ fn line_opens_a_bare_plain_scalar(line: &[u8]) -> bool {
         first,
         b'[' | b'{' | b'"' | b'\'' | b'|' | b'>' | b'*' | b'%' | b'#' | b'@' | b'`'
     ) || (matches!(first, b'-' | b'?' | b':')
-        && code.get(1).map_or(true, |&b| matches!(b, b' ' | b'\t')))
+        && code.get(1).is_none_or(|&b| matches!(b, b' ' | b'\t')))
         || code.last() == Some(&b':')
         || code
             .windows(2)

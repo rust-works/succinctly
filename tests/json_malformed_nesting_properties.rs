@@ -334,7 +334,7 @@ fn check(text: &[u8], well_formed: bool) {
 #[test]
 fn the_issue_reproducer_has_its_closes_supplied_7482() {
     let mut text = b"{\"a\":".to_vec();
-    text.extend(std::iter::repeat(b'[').take(44));
+    text.extend(std::iter::repeat_n(b'[', 44));
     text.extend_from_slice(b"1,\"b\":2}\n");
     check(&text, false);
     let index = JsonIndex::build(&text);
@@ -348,7 +348,7 @@ fn deep_keyed_arrays_with_one_closer_at_every_depth_7482() {
     for depth in 0..270 {
         for tail in ["1,\"b\":2}", "1,\"b\",2]", ""] {
             let mut text = b"{\"a\":".to_vec();
-            text.extend(std::iter::repeat(b'[').take(depth));
+            text.extend(std::iter::repeat_n(b'[', depth));
             text.extend_from_slice(tail.as_bytes());
             check(&text, false);
         }

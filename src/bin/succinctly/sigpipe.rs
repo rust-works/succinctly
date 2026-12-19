@@ -59,7 +59,7 @@ extern "C" fn note_inherited() {
     // plain C struct that all-zero bytes are a valid value of.
     let ignored = unsafe {
         let mut old: libc::sigaction = core::mem::zeroed();
-        libc::sigaction(libc::SIGPIPE, core::ptr::null(), &mut old) == 0
+        libc::sigaction(libc::SIGPIPE, core::ptr::null(), &raw mut old) == 0
             && old.sa_sigaction == libc::SIG_IGN
     };
     INHERITED_IGNORED.store(ignored, Ordering::Relaxed);
@@ -153,7 +153,7 @@ fn unblock_sigpipe_on_this_thread() {
     let set = sigpipe_set();
     // SAFETY: `pthread_sigmask` changes only the calling thread's mask; no old mask is asked for.
     unsafe {
-        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, core::ptr::null_mut());
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, core::ptr::null_mut());
     }
 }
 
@@ -168,8 +168,8 @@ fn sigpipe_set() -> libc::sigset_t {
     // all-zero bytes are a valid `sigset_t` to start from.
     unsafe {
         let mut set: libc::sigset_t = core::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGPIPE);
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, libc::SIGPIPE);
         set
     }
 }
@@ -186,8 +186,8 @@ pub fn block_on_main_thread() {
         // into `old`, a valid `sigset_t`; `sigismember` reads it.
         let newly_blocked = unsafe {
             let mut old: libc::sigset_t = core::mem::zeroed();
-            libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old) == 0
-                && libc::sigismember(&old, libc::SIGPIPE) == 0
+            libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, &raw mut old) == 0
+                && libc::sigismember(&raw const old, libc::SIGPIPE) == 0
         };
         BLOCKED_ON_MAIN_THREAD.store(newly_blocked, Ordering::Relaxed);
     }
@@ -220,8 +220,8 @@ fn blocked_on_this_thread() -> bool {
     // SAFETY: a null new set only reads the calling thread's mask into `mask`.
     unsafe {
         let mut mask: libc::sigset_t = core::mem::zeroed();
-        libc::pthread_sigmask(libc::SIG_BLOCK, core::ptr::null(), &mut mask);
-        libc::sigismember(&mask, libc::SIGPIPE) == 1
+        libc::pthread_sigmask(libc::SIG_BLOCK, core::ptr::null(), &raw mut mask);
+        libc::sigismember(&raw const mask, libc::SIGPIPE) == 1
     }
 }
 
@@ -260,7 +260,9 @@ mod tests {
         let already_blocked = std::thread::spawn(|| {
             let set = sigpipe_set();
             // SAFETY: as in `block_on_main_thread`, on this test's own thread.
-            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, core::ptr::null_mut()) };
+            unsafe {
+                libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, core::ptr::null_mut())
+            };
             masks()
         });
         assert_eq!(

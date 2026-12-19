@@ -248,7 +248,7 @@ pub(crate) fn readable_now(fd: i32) -> bool {
         revents: 0,
     };
     // SAFETY: `poll` reads and writes the one `pollfd` it is given, and waits for nothing.
-    let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+    let ready = unsafe { libc::poll(&raw mut poll, 1, 0) };
     ready > 0 && poll.revents & libc::POLLIN != 0
 }
 

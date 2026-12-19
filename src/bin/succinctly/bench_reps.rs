@@ -15,7 +15,7 @@ pub(crate) enum Tool {
 /// Which tool runs first in repetition `rep`: the reference on even reps, succinctly on odd ones,
 /// so neither tool always runs second (#5409, #6417; benchmarking.md rule 1).
 pub(crate) fn rep_order(rep: usize) -> [Tool; 2] {
-    if rep % 2 == 0 {
+    if rep.is_multiple_of(2) {
         [Tool::Reference, Tool::Succinctly]
     } else {
         [Tool::Succinctly, Tool::Reference]

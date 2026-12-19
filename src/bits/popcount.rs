@@ -221,9 +221,7 @@ unsafe fn popcount_64bytes_neon(ptr: *const u8) -> u32 {
 // `_mm512_loadu_si512`/`_mm512_popcnt_epi64`/`_mm512_reduce_add_epi64` and the
 // `avx512f`/`avx512vpopcntdq` target features stabilized in Rust 1.89, and this kernel
 // is what puts `rust-version` at 1.89.0: without `simd`, or off x86_64, the crate
-// builds on 1.85 (docs/guides/release.md#msrv-policy). The allow is for clippy's own
-// `msrv`, which clippy.toml still holds at 1.73.
-#[allow(clippy::incompatible_msrv)]
+// builds on 1.85 (docs/guides/release.md#msrv-policy).
 unsafe fn popcount_words_avx512vpopcntdq(words: &[u64]) -> usize {
     use core::arch::x86_64::*;
 

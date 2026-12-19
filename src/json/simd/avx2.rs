@@ -784,7 +784,7 @@ mod tests {
         // the skip; backslashes so an escape can straddle a block edge.
         let long_strings: Vec<u8> = {
             let mut v = vec![b'"', b'\\'];
-            v.extend(std::iter::repeat_n(b'x', 60));
+            v.extend(core::iter::repeat_n(b'x', 60));
             v
         };
         let alphabets: [&[u8]; 3] = [
@@ -823,9 +823,9 @@ mod tests {
         }
         for pad in 0..64 {
             let mut json = br#"{"k":""#.to_vec();
-            json.extend(std::iter::repeat_n(b'a', pad));
+            json.extend(core::iter::repeat_n(b'a', pad));
             json.extend_from_slice(br#"\""#);
-            json.extend(std::iter::repeat_n(b'b', 96));
+            json.extend(core::iter::repeat_n(b'b', 96));
             json.extend_from_slice(br#"","n":12,"v":[true,{}]}"#);
             let simd = build_semi_index_standard(&json);
             let scalar = crate::json::standard::build_semi_index_scalar(&json);

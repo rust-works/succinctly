@@ -1019,7 +1019,7 @@ pub fn run(args: CompareJqArgs) -> Result<i32> {
             // Under valgrind a 10 MB row is minutes per tool: only rows up to 1 MB are counted.
             let counted = valgrind
                 .as_deref()
-                .filter(|_| input.map_or(true, |i| i.tier == "1mb"));
+                .filter(|_| input.is_none_or(|i| i.tier == "1mb"));
             let row = perf::run_row_with(&tools, query, *input, &inputs_dir, n, counted)?;
             if row.gate == perf::Gate::Differs || row.subject_unfinished_alone() {
                 observed.insert(format!("perf:{}@{}", row.query, row.input));

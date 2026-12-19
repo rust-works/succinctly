@@ -233,8 +233,7 @@ pub fn split_available<'a>(
 ) -> (Vec<PlannedRow<'a>>, Vec<PlannedRow<'a>>) {
     plan(queries, inputs, top_tier)
         .into_iter()
-        // `map_or(true, ..)`: clippy's `msrv` (clippy.toml) predates `Option::is_none_or`.
-        .partition(|(_, i)| i.map_or(true, |i| available(root, i)))
+        .partition(|(_, i)| i.is_none_or(|i| available(root, i)))
 }
 
 /// Refuse a run whose plan would drop corpus rows. `--write-docs` commits the run as the
@@ -1833,7 +1832,7 @@ mod tests {
         // And nothing else reaches it: a plain `--full` plans no 1gb row.
         assert!(plan(&qs, &m.inputs, "100mb")
             .iter()
-            .all(|(_, i)| i.map_or(true, |i| i.tier != HUGE_TIER)));
+            .all(|(_, i)| i.is_none_or(|i| i.tier != HUGE_TIER)));
         for i in m.inputs.iter().filter(|i| i.tier == HUGE_TIER) {
             assert_eq!(i.sha256.len(), 64, "{} is pinned", i.id);
         }

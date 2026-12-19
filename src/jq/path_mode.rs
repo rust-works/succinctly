@@ -539,8 +539,8 @@ pub(crate) fn is_input_free(expr: &Expr) -> bool {
         } => is_input_free(cond) && is_input_free(then_branch) && is_input_free(else_branch),
         Expr::Range { from, to, step } => {
             is_input_free(from)
-                && to.as_deref().map_or(true, is_input_free)
-                && step.as_deref().map_or(true, is_input_free)
+                && to.as_deref().is_none_or(is_input_free)
+                && step.as_deref().is_none_or(is_input_free)
         }
         _ => false,
     }
@@ -1569,7 +1569,7 @@ const METER_BACKSTOP_STEPS: u32 = 512;
 fn fold_step(it: &Interp<'_>, steps: &Cell<u32>) -> bool {
     let n = steps.get().wrapping_add(1);
     steps.set(n);
-    n % METER_STEPS == 0 && (n % METER_BACKSTOP_STEPS == 0 || vm::meter_due(it))
+    n.is_multiple_of(METER_STEPS) && (n.is_multiple_of(METER_BACKSTOP_STEPS) || vm::meter_due(it))
 }
 
 /// How a run ended.
@@ -2000,7 +2000,7 @@ fn pinned_route(program: &Expr) -> Option<Route> {
     #[cfg(feature = "std")]
     {
         let (key, code) = PINNED_ROUTE.with(Cell::get);
-        if key == program as *const Expr as usize {
+        if key == core::ptr::from_ref::<Expr>(program) as usize {
             return match code {
                 PIN_INTERPRETER | PIN_MACHINE => Some(Route::Interpreter),
                 PIN_SHIPPED | PIN_YQ_MACHINE => Some(Route::Shipped),
@@ -2044,7 +2044,7 @@ fn machine_for(program: &Expr) -> Option<Rc<vm::Compiled>> {
     #[cfg(feature = "std")]
     {
         let (key, code) = PINNED_ROUTE.with(Cell::get);
-        if key == program as *const Expr as usize {
+        if key == core::ptr::from_ref::<Expr>(program) as usize {
             return match code {
                 PIN_MACHINE | PIN_YQ_MACHINE => {
                     PINNED_MACHINE.with(|machine| machine.borrow().clone())
@@ -2056,7 +2056,7 @@ fn machine_for(program: &Expr) -> Option<Rc<vm::Compiled>> {
     #[cfg(feature = "std")]
     if HANDED.with(|handed| handed.replace(false)) {
         if let Some((key, code)) = JUST_DECIDED.with(|slot| slot.borrow_mut().take()) {
-            if key == program as *const Expr as usize {
+            if key == core::ptr::from_ref::<Expr>(program) as usize {
                 return Some(code);
             }
         }
@@ -2090,7 +2090,10 @@ fn hand_to_run(program: &Expr, code: Option<&Rc<vm::Compiled>>) {
     #[cfg(feature = "std")]
     if let Some(code) = code {
         JUST_DECIDED.with(|slot| {
-            *slot.borrow_mut() = Some((program as *const Expr as usize, Rc::clone(code)));
+            *slot.borrow_mut() = Some((
+                core::ptr::from_ref::<Expr>(program) as usize,
+                Rc::clone(code),
+            ));
         });
         HANDED.with(|handed| handed.set(true));
     }
@@ -2127,7 +2130,7 @@ pub(crate) fn machine_handed(program: &Expr) -> bool {
             && JUST_DECIDED.with(|slot| {
                 slot.borrow()
                     .as_ref()
-                    .is_some_and(|(key, _)| *key == program as *const Expr as usize)
+                    .is_some_and(|(key, _)| *key == core::ptr::from_ref::<Expr>(program) as usize)
             })
     }
     #[cfg(not(feature = "std"))]
@@ -2347,7 +2350,7 @@ pub fn pin_yq_route(program: &Expr) -> RoutePin {
         } else {
             PIN_SHIPPED
         };
-        PINNED_ROUTE.with(|pin| pin.set((program as *const Expr as usize, code)));
+        PINNED_ROUTE.with(|pin| pin.set((core::ptr::from_ref::<Expr>(program) as usize, code)));
         PINNED_MACHINE.with(|pinned| *pinned.borrow_mut() = machine.map(Rc::new));
         LabelNumbers::restart();
     }
@@ -2364,7 +2367,7 @@ pub(crate) fn yq_routed(program: &Expr) -> bool {
     {
         vm::yq_switched_on() && {
             let (key, code) = PINNED_ROUTE.with(Cell::get);
-            key == program as *const Expr as usize && code == PIN_YQ_MACHINE
+            key == core::ptr::from_ref::<Expr>(program) as usize && code == PIN_YQ_MACHINE
         }
     }
     #[cfg(not(feature = "std"))]
@@ -2523,7 +2526,7 @@ fn pin(program: &Expr, route: &Route, machine: Option<Rc<vm::Compiled>>) -> Rout
             (Route::Shipped, _) => PIN_SHIPPED,
             (Route::Refused(_), _) => PIN_NONE,
         };
-        PINNED_ROUTE.with(|pin| pin.set((program as *const Expr as usize, code)));
+        PINNED_ROUTE.with(|pin| pin.set((core::ptr::from_ref::<Expr>(program) as usize, code)));
         PINNED_MACHINE.with(|pinned| *pinned.borrow_mut() = machine);
         LabelNumbers::restart();
     }
@@ -2803,7 +2806,7 @@ fn raises_a_computed_value(expr: &Expr) -> bool {
         Expr::Error(None) => true,
         Expr::Error(Some(payload)) => may_be_an_unwritten_object(payload),
         Expr::FuncCall { name, args, .. } if name == "error" => {
-            args.first().map_or(true, may_be_an_unwritten_object)
+            args.first().is_none_or(may_be_an_unwritten_object)
         }
         _ => false,
     }
@@ -3290,7 +3293,7 @@ fn is_static_target(expr: &Expr) -> bool {
             is_static_target(expr)
                 && catch
                     .as_deref()
-                    .map_or(true, |c| matches!(c, Expr::Builtin(Builtin::Empty)))
+                    .is_none_or(|c| matches!(c, Expr::Builtin(Builtin::Empty)))
         }
         Expr::FirstExpr(inner) | Expr::Builtin(Builtin::FirstStream(inner)) => {
             is_static_target(inner)
@@ -4900,7 +4903,7 @@ impl<'e> Interp<'e> {
         if !may_be_constant(expr) {
             return None;
         }
-        let key = expr as *const Expr as usize;
+        let key = core::ptr::from_ref::<Expr>(expr) as usize;
         if let Some(value) = self.consts.borrow().get(&key) {
             return Some(value.clone());
         }
@@ -4920,7 +4923,11 @@ impl<'e> Interp<'e> {
         if !may_be_constant(expr) {
             return None;
         }
-        if let Some(value) = self.consts.borrow().get(&(expr as *const Expr as usize)) {
+        if let Some(value) = self
+            .consts
+            .borrow()
+            .get(&(core::ptr::from_ref::<Expr>(expr) as usize))
+        {
             return plain(value);
         }
         plain(&self.constant(expr)?)
@@ -4933,7 +4940,7 @@ impl<'e> Interp<'e> {
     /// path($k)` is `[]`), and a step allocates no key. Kept in
     /// [`Self::site_keys`], by the component's address.
     fn site_key(&self, site: &'e Expr, make: impl FnOnce() -> OwnedValue) -> OwnedValue {
-        let at = site as *const Expr as usize;
+        let at = core::ptr::from_ref::<Expr>(site) as usize;
         if let Some(value) = self.site_keys.borrow().get(&at) {
             return value.clone();
         }
@@ -5284,7 +5291,7 @@ impl<'e> Interp<'e> {
             // `{a: f}` is `gen_dictpair(gen_const("a"), f)`: one key `jv` per site, so every
             // object the site builds holds the same key (#7401).
             ObjectKey::Literal(s) => {
-                let site = *key as *const ObjectKey as usize;
+                let site = core::ptr::from_ref::<ObjectKey>(*key) as usize;
                 let cached = self.consts.borrow().get(&site).cloned();
                 let k = cached.unwrap_or_else(|| {
                     let k = string(s);
@@ -6044,8 +6051,8 @@ impl<'e> Interp<'e> {
             E::IndexExpr { target, key } => self.single(target, env) && self.single(key, env),
             E::SliceExpr { target, start, end } => {
                 self.single(target, env)
-                    && start.as_deref().map_or(true, |e| self.single(e, env))
-                    && end.as_deref().map_or(true, |e| self.single(e, env))
+                    && start.as_deref().is_none_or(|e| self.single(e, env))
+                    && end.as_deref().is_none_or(|e| self.single(e, env))
             }
             E::Object(entries) => entries.iter().all(|entry| {
                 self.single(&entry.value, env)
@@ -6069,7 +6076,7 @@ impl<'e> Interp<'e> {
                     && self.single(else_branch, env)
             }
             E::Try { expr, catch } => {
-                self.single(expr, env) && catch.as_deref().map_or(true, |c| self.single(c, env))
+                self.single(expr, env) && catch.as_deref().is_none_or(|c| self.single(c, env))
             }
             E::StringInterpolation(parts) => parts.iter().all(|part| match part {
                 StringPart::Expr(e) => self.single(e, env),
@@ -6129,8 +6136,8 @@ impl<'e> Interp<'e> {
             E::IndexExpr { target, key } => self.pure(target, env) && self.pure(key, env),
             E::SliceExpr { target, start, end } => {
                 self.pure(target, env)
-                    && start.as_deref().map_or(true, |e| self.pure(e, env))
-                    && end.as_deref().map_or(true, |e| self.pure(e, env))
+                    && start.as_deref().is_none_or(|e| self.pure(e, env))
+                    && end.as_deref().is_none_or(|e| self.pure(e, env))
             }
             E::Object(entries) => entries.iter().all(|entry| {
                 self.pure(&entry.value, env)
@@ -6150,7 +6157,7 @@ impl<'e> Interp<'e> {
                 else_branch,
             } => self.pure(cond, env) && self.pure(then_branch, env) && self.pure(else_branch, env),
             E::Try { expr, catch } => {
-                self.pure(expr, env) && catch.as_deref().map_or(true, |c| self.pure(c, env))
+                self.pure(expr, env) && catch.as_deref().is_none_or(|c| self.pure(c, env))
             }
             E::StringInterpolation(parts) => parts.iter().all(|part| match part {
                 StringPart::Expr(e) => self.pure(e, env),
@@ -6182,7 +6189,7 @@ impl<'e> Interp<'e> {
     /// definition that reaches itself) or the walk is `MAX_DEF_WALK_DEPTH` definitions
     /// deep (#5263).
     fn in_def_body<T>(&self, body: &'e Expr, f: impl FnOnce() -> T) -> Option<T> {
-        let key = body as *const Expr as usize;
+        let key = core::ptr::from_ref::<Expr>(body) as usize;
         {
             let mut walk = self.def_walk.borrow_mut();
             if walk.contains(&key) || walk.len() >= MAX_DEF_WALK_DEPTH {
@@ -6303,8 +6310,7 @@ impl<'e> Interp<'e> {
         reg: Reg,
         sink: &mut Sink<'_>,
     ) -> R {
-        let pure =
-            f.map_or(true, |f| self.pure(f, env)) && cond.map_or(true, |c| self.pure(c, env));
+        let pure = f.is_none_or(|f| self.pure(f, env)) && cond.is_none_or(|c| self.pure(c, env));
         if !pure {
             let args: Vec<&'e Expr> = f.into_iter().chain(cond).collect();
             return self.call_prelude("_sp_recurse", &args, env, input, reg, sink);
@@ -7304,7 +7310,7 @@ impl<'e> Interp<'e> {
                 Some(Callee::Def {
                     body, env: def_env, ..
                 }) => {
-                    let key = body as *const Expr as usize;
+                    let key = core::ptr::from_ref::<Expr>(body) as usize;
                     if seen.contains(&key) {
                         return false;
                     }
@@ -7314,7 +7320,7 @@ impl<'e> Interp<'e> {
                 Some(Callee::Arg {
                     body, env: arg_env, ..
                 }) => {
-                    let key = body as *const Expr as usize;
+                    let key = core::ptr::from_ref::<Expr>(body) as usize;
                     if seen.contains(&key) {
                         return false;
                     }
@@ -7815,7 +7821,7 @@ fn unique_of(mode: EvalTag, items: &[OwnedValue]) -> OwnedValue {
     let mut out: Vec<OwnedValue> = Vec::new();
     let mut first: Option<usize> = None;
     for &i in &order {
-        if first.map_or(true, |k| !same_group(mode, &items[k], &items[i])) {
+        if first.is_none_or(|k| !same_group(mode, &items[k], &items[i])) {
             first = Some(i);
             out.push(items[i].clone());
         }

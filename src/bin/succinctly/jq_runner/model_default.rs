@@ -423,7 +423,7 @@ impl Entered {
                 .map(|edit| edit.text.start);
             let fault = fault_at.filter(|&at| at >= from);
             match (edit, fault) {
-                (_, Some(fault)) if edit.map_or(true, |edit| fault <= edit) => {
+                (_, Some(fault)) if edit.is_none_or(|edit| fault <= edit) => {
                     // The route met a fault: read from the stream's start (the module's comment).
                     values.clear();
                     return self.fault_mode(file, texts, values);

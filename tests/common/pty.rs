@@ -48,8 +48,15 @@ impl Pty {
         #[cfg(not(target_os = "linux"))]
         let (termios, size) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: `openpty` writes the two descriptors; the name, termios and window size are not asked for.
-        let made =
-            unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), termios, size) };
+        let made = unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                termios,
+                size,
+            )
+        };
         assert_eq!(made, 0, "openpty: {}", std::io::Error::last_os_error());
         // SAFETY: both descriptors were just opened and are owned by nothing else.
         let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
@@ -60,7 +67,7 @@ impl Pty {
             let mut termios = termios.assume_init();
             termios.c_lflag &= !libc::ECHO;
             assert_eq!(
-                libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &termios),
+                libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &raw const termios),
                 0
             );
         }

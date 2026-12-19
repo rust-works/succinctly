@@ -71,13 +71,8 @@ mod imp {
         }
         // SAFETY: an empty name and a null base are the documented arguments; the
         // result is either null (failure) or a handle we keep.
-        let handle = unsafe {
-            libc::newlocale(
-                libc::LC_ALL_MASK,
-                b"\0".as_ptr().cast(),
-                core::ptr::null_mut(),
-            )
-        };
+        let handle =
+            unsafe { libc::newlocale(libc::LC_ALL_MASK, c"".as_ptr(), core::ptr::null_mut()) };
         if handle.is_null() {
             None
         } else {
@@ -264,7 +259,7 @@ mod imp {
                 buf.as_mut_ptr().cast(),
                 buf.len(),
                 spec.as_ptr(),
-                &c_tm,
+                &raw const c_tm,
                 handle.0,
             )
         };

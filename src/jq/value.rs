@@ -1730,7 +1730,7 @@ pub(crate) fn shortest_decimal_is_wrong_tie(f: f64, s: &str, extra_exp10: i64) -
     let Some(&last_byte) = s.as_bytes().last() else {
         return false;
     };
-    if !last_byte.is_ascii_digit() || (last_byte - b'0') % 2 == 0 {
+    if !last_byte.is_ascii_digit() || (last_byte - b'0').is_multiple_of(2) {
         return false;
     }
 
@@ -3043,7 +3043,12 @@ impl<V: Teardown> ArrayOf<V> {
         // SAFETY: `this` is never dropped and never used again, so each field
         // is read out once (`src` is released here) while the wrapper's `Drop`
         // cannot run.
-        let (block, src) = unsafe { (core::ptr::read(&**inner), core::ptr::read(&**src)) };
+        let (block, src) = unsafe {
+            (
+                core::ptr::read(&raw const **inner),
+                core::ptr::read(&raw const **src),
+            )
+        };
         if let Some(rc) = src {
             drop_rc_source_cold(rc);
         }
@@ -13425,7 +13430,7 @@ mod tests {
             let Some(&last_byte) = s.as_bytes().last() else {
                 return s;
             };
-            if !last_byte.is_ascii_digit() || (last_byte - b'0') % 2 == 0 {
+            if !last_byte.is_ascii_digit() || (last_byte - b'0').is_multiple_of(2) {
                 return s;
             }
             let (_, magnitude) = strip_leading_sign(&s);
