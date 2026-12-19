@@ -1450,7 +1450,11 @@ fn stream_yaml_key_node<W: core::fmt::Write, C: DocumentCursor>(
             after_property = true;
             // A plain key reads the same plain behind its tag. One that decodes to a line break
             // (`? !!str a` / `` / `  b`) would not, so it takes the quoting below.
-            if let Some(s) = plain_string.filter(|s| !s.is_empty() && !has_line_break(s)) {
+            // One that ends in a colon (`!!str a :: 1`) is quoted too (#9203): yq's emitter reads the
+            // final colon as a `:` before a blank, tag or no tag.
+            if let Some(s) =
+                plain_string.filter(|s| !s.is_empty() && !has_line_break(s) && !s.ends_with(':'))
+            {
                 out.write_char(' ')?;
                 return out.write_str(s);
             }

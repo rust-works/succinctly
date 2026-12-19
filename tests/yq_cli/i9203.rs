@@ -57,3 +57,12 @@ fn keys_without_a_trailing_colon_are_unchanged_9203() -> Result<()> {
         ("\"a :\": 1\n", "\"a :\": 1\n"),
     ])
 }
+
+/// A tagged key too, on a plain result and under `keys` (reviewer's find on #9211).
+#[test]
+fn a_tagged_key_ending_in_a_colon_is_single_quoted_9203() -> Result<()> {
+    check(&[("!!str a :: 1\n", "!!str 'a :': 1\n")])?;
+    let (stdout, code) = run_yq_stdin("keys", "!!str a :: 1\n", &[])?;
+    assert_eq!((stdout.as_str(), code), ("- !!str 'a :'\n", 0));
+    Ok(())
+}
