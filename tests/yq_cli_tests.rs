@@ -55957,14 +55957,13 @@ fn test_yaml_new_key_compound_and_comma_writes_through_alias_2530() -> Result<()
 }
 
 #[test]
-fn test_yaml_deleted_declaration_writes_positionally_1351() -> Result<()> {
-    // Rule 7, a recorded limitation: with the anchor deleted earlier in the
-    // pipe there is no declaration to redirect to, so `.b.p = 9` is
-    // positional and `c` does not follow. Real yq prints `b: *x` / `c: *x`
-    // with no `&x` anywhere (a document it cannot read back, rule 4(a)).
+fn test_yaml_deleted_declaration_leaves_its_node_shared_1351() -> Result<()> {
+    // The anchor is deleted earlier in the pipe, and `b` and `c` still name its node, so `c`
+    // follows (#2501). Real yq prints `b: *x` / `c: *x` with no `&x` anywhere (a document it
+    // cannot read back, rule 4(a)), so the values are written out.
     let (output, exit_code) = run_yq_stdin("del(.a) | .b.p = 9", ALIAS_MAP_DOC_1351, &[])?;
     assert_eq!(exit_code, 0);
-    assert_eq!(output, "b:\n  p: 9\n  q: 2\nc:\n  p: 1\n  q: 2\n");
+    assert_eq!(output, "b:\n  p: 9\n  q: 2\nc:\n  p: 9\n  q: 2\n");
     Ok(())
 }
 

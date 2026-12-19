@@ -377,11 +377,12 @@ prefix is an alias position onto the anchor's path (transitively, and only while
 position still holds the anchor's value — a slot rebound earlier in the pipe is written
 positionally), then mirror the anchor's new value back into every alias slot that was still
 an untouched copy. Shared positions accumulate (`.[] .p += 1` over three positions is 4, as
-in yq). Two recorded divergences: yq silently *discards* a value-producing update at an
-alias node (`.b += 1`, `.b |= . + {..}`), which succinctly rebinds instead (rule 4(b)); and
-with the anchor deleted earlier in the pipe there is nothing to redirect to, so the write
-stays positional. The equal-value rule above is then the backstop: wherever the redirect
-declines, the values differ and the mark is dropped rather than discarding the write.
+in yq). An anchor a `del` removed leaves its node to the aliases that still name it, so
+`del(.a) | .b.p = 9` still reaches `c` (#2501). One recorded divergence: yq silently
+*discards* a value-producing update at an alias node (`.b += 1`, `.b |= . + {..}`), which
+succinctly rebinds instead (rule 4(b)). The equal-value rule above is then the backstop:
+wherever the redirect declines, the values differ and the mark is dropped rather than
+discarding the write.
 
 ### jq Extensions: Position Navigation and `leaf_paths`
 
