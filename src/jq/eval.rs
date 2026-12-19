@@ -3042,11 +3042,19 @@ pub mod alias_identity {
                     }
                 }
             }
+            // A `del` split in two (`split_below_deleted_anchors`) mirrors twice, so the second
+            // half still needs the record of which of these nodes its paths go through (#9294).
+            let written = self.external_written.borrow();
+            let mut new_external_written = Vec::new();
             let mut new_external_groups = Vec::new();
-            for members in &self.external_groups {
+            for (idx, members) in self.external_groups.iter().enumerate() {
                 let rebased_members: Vec<Vec<OwnedValue>> =
                     members.iter().filter_map(|m| rebase_path(m, ops)).collect();
                 if rebased_members.len() >= 2 {
+                    let entry = written.iter().find(|(group, _)| *group == idx);
+                    if let Some(canon) = entry.and_then(|(_, canon)| rebase_path(canon, ops)) {
+                        new_external_written.push((new_external_groups.len(), canon));
+                    }
                     new_external_groups.push(rebased_members);
                 }
             }
@@ -3055,6 +3063,7 @@ pub mod alias_identity {
                 .with_merged(new_merged)
                 .with_merged_mappings(new_mappings);
             table.orig_defs = new_orig_defs;
+            table.external_written = RefCell::new(new_external_written);
             table.wrote.set(true);
             table.rebased = true;
             table.detached = self.detached;
@@ -8332,9 +8341,10 @@ pub mod alias_identity {
                 .filter(|(_, whole)| *whole)
                 .filter_map(|(s, _)| position_key(s))
                 .collect();
-            // The nodes several positions share: each anchor with an alias, and each mapping a
-            // `<<` merge lists, which is the parent of its members' homes (a mapping reached only
-            // through `<<` has no alias group).
+            // The nodes several positions share: each anchor with an alias, each position of a
+            // node no anchor declares any more (a path through one was redirected to the first,
+            // #9294), and each mapping a `<<` merge lists, which is the parent of its members'
+            // homes (a mapping reached only through `<<` has no alias group).
             let merged_sources = table.merged.iter().flat_map(|member| {
                 core::iter::once(&member.write_home)
                     .chain(core::iter::once(&member.render_home))
@@ -8345,6 +8355,7 @@ pub mod alias_identity {
                 .groups
                 .iter()
                 .map(|(def, _)| def.as_slice())
+                .chain(table.external_groups.iter().flatten().map(Vec::as_slice))
                 .chain(merged_sources)
                 .collect();
             // A path is inside a node when the node is a proper prefix of its steps, or the steps
@@ -8416,6 +8427,7 @@ pub mod alias_identity {
             .groups
             .iter()
             .flat_map(|(def, aliases)| core::iter::once(def).chain(aliases))
+            .chain(table.external_groups.iter().flatten())
             .chain(table.merged.iter().map(|member| &member.member));
         // Every container of a named position and the position itself, and which of them are
         // sequences on the way to one.

@@ -145,3 +145,79 @@ fn a_detached_null_9294() -> Result<()> {
     ];
     check("a: &n\nb: *n\nc: *n\n", rows)
 }
+
+/// The same `del` removes the position the others are read from, so what it deletes inside the
+/// shared node has to go first.
+#[test]
+fn a_del_that_also_removes_the_first_position_9294() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("del(.a) | del(.b, .c[2])", r#"{"c":[1,5],"d":{"h":[1,5]}}"#),
+        ("del(.a) | del(.b, .c[3])", r#"{"c":[1,5,null],"d":{"h":[1,5,null]}}"#),
+        ("del(.a) | del(.c[3], .b)", r#"{"c":[1,5,null],"d":{"h":[1,5,null]}}"#),
+        ("del(.a) | del(.b, .d.h[3])", r#"{"c":[1,5,null],"d":{"h":[1,5,null]}}"#),
+        ("del(.a) | del(.b, .c[2][0])", r#"{"c":[1,5,[]],"d":{"h":[1,5,[]]}}"#),
+        ("del(.a) | del(.b, .c[0])", r#"{"c":[5],"d":{"h":[5]}}"#),
+        ("del(.a) | del(.c[0], .b)", r#"{"c":[5],"d":{"h":[5]}}"#),
+        ("del(.a) | del(.b, .b[0])", r#"{"c":[5],"d":{"h":[5]}}"#),
+        ("del(.a) | del(.b, .d.h[1]) | .c[0] = 9", r#"{"c":[9],"d":{"h":[9]}}"#),
+        ("del(.a) | del(.b, .c, .d.h[3])", r#"{"d":{"h":[1,5,null]}}"#),
+    ];
+    check("a: &n [1, 5]\nb: *n\nc: *n\nd: {h: *n}\n", rows)?;
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("del(.a) | del(.b, .c.l[3])", r#"{"c":{"l":[1,5,null],"k":1}}"#),
+        ("del(.a) | del(.b, .c.k)", r#"{"c":{"l":[1,5]}}"#),
+        ("del(.a) | del(.b.k, .b)", r#"{"c":{"l":[1,5]}}"#),
+    ];
+    check("a: &n {l: [1, 5], k: 1}\nb: *n\nc: *n\n", rows)
+}
+
+/// The second half of a split `del` still mirrors the node its own paths go through.
+#[test]
+fn two_detached_nodes_in_one_del_9294() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("del(.a, .e) | del(.b, .c[0])", r#"{"c":[5],"f":[2,6],"g":[2,6],"k":1}"#),
+        ("del(.a, .e) | del(.b, .c[0], .f)", r#"{"c":[5],"g":[2,6],"k":1}"#),
+        ("del(.a, .e) | del(.b, .f, .c[0])", r#"{"c":[5],"g":[2,6],"k":1}"#),
+        ("del(.a, .e) | del(.b, .g[3], .f)", r#"{"c":[1,5],"g":[2,6,null],"k":1}"#),
+        ("del(.a, .e) | del(.c[0], .f, .b)", r#"{"c":[5],"g":[2,6],"k":1}"#),
+        ("del(.a, .e) | del(.c[3], .b, .f)", r#"{"c":[1,5,null],"g":[2,6],"k":1}"#),
+        ("del(.a, .e) | del(.c[3], .g[0], .f)", r#"{"b":[1,5,null],"c":[1,5,null],"g":[6],"k":1}"#),
+        ("del(.a, .e) | del(.f, .c[0], .g[0])", r#"{"b":[5],"c":[5],"g":[6],"k":1}"#),
+        ("del(.a, .e) | del(.f, .g[0], .k)", r#"{"b":[1,5],"c":[1,5],"g":[6]}"#),
+        ("del(.a, .e) | del(.g[0], .b, .c[3])", r#"{"c":[1,5,null],"f":[6],"g":[6],"k":1}"#),
+        ("del(.a, .e) | del(.g[0], .f, .g[3])", r#"{"b":[1,5],"c":[1,5],"g":[6,null],"k":1}"#),
+        ("del(.a, .e) | del(.g[3], .c[3], .b)", r#"{"c":[1,5,null],"f":[2,6,null],"g":[2,6,null],"k":1}"#),
+        ("del(.a, .e) | del(.k, .b, .c[0])", r#"{"c":[5],"f":[2,6],"g":[2,6]}"#),
+    ];
+    check(
+        "a: &n [1, 5]\ne: &o [2, 6]\nb: *n\nc: *n\nf: *o\ng: *o\nk: 1\n",
+        rows,
+    )
+}
+
+/// The same with a computed, iterated or selected target.
+#[test]
+fn computed_targets_beside_a_fixed_one_9294() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("del(.a) | del(.c[.i], .b)", r#"{"c":[5,7],"d":{"h":[5,7]},"k":1,"i":0}"#),
+        ("del(.a) | del(.c[-1], .b)", r#"{"c":[1,5],"d":{"h":[1,5]},"k":1,"i":0}"#),
+        ("del(.a) | del((.c[] | select(. == 5)), .b)", r#"{"c":[1,7],"d":{"h":[1,7]},"k":1,"i":0}"#),
+        ("del(.a) | del(.d.h[.i], .b)", r#"{"c":[],"d":{"h":[]},"k":1,"i":0}"#),
+        ("del(.a) | del(.d.h[], .b)", r#"{"c":[],"d":{"h":[]},"k":1,"i":0}"#),
+        ("del(.a) | del((.d | .h | .[1]), .b)", r#"{"c":[1,7],"d":{"h":[1,7]},"k":1,"i":0}"#),
+        ("del(.a) | del(.b, .c[.i])", r#"{"c":[5,7],"d":{"h":[5,7]},"k":1,"i":0}"#),
+        ("del(.a) | del(.b, .c[-1])", r#"{"c":[1,5],"d":{"h":[1,5]},"k":1,"i":0}"#),
+        ("del(.a) | del(.b, (.c[] | select(. == 5)))", r#"{"c":[1,7],"d":{"h":[1,7]},"k":1,"i":0}"#),
+        ("del(.a) | del(.b, .d.h[.i])", r#"{"c":[],"d":{"h":[]},"k":1,"i":0}"#),
+        ("del(.a) | del(.b, .d.h[])", r#"{"c":[],"d":{"h":[]},"k":1,"i":0}"#),
+        ("del(.a) | del(.b, (.d | .h | .[1]))", r#"{"c":[1,7],"d":{"h":[1,7]},"k":1,"i":0}"#),
+    ];
+    check(
+        "a: &n [1, 5, 7]\nb: *n\nc: *n\nd: {h: *n}\nk: 1\ni: 0\n",
+        rows,
+    )
+}
