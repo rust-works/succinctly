@@ -103,6 +103,8 @@ A key the copied mapping does list is read as listed, and yq reads it by documen
 Over `a: &a {k: 3}` / `b: &b {<<: *a, k: q}` / `c: {k: s, <<: *b}` the copy of `c` is `{k: q, <<: {k: 3}}`, the same shape as the copy of `d: {p: 99, <<: *mid}` (`{p: 99, <<: {p: 1}, q: 2}`), where yq lets the later `<<` win.
 A copy records no order, so the first reads `q` as yq does and the second reads `99` where yq reads `1` (`.base.p = 9 | .d.p` over `d: {p: 99, <<: *mid}` is `99`, yq `9`).
 Telling them apart needs the source-node handle of [#7243](https://github.com/rust-works/succinctly/issues/7243).
+A `del` of a key that a nested `<<` supplies does not remove it from the mapping it was merged from, so a lookup after it finds the key again: `del(.d.p) | .d.p` over `base: &b {p: 1}` / `mid: &m {<<: *b}` / `d: {<<: *m}` is `1`, where yq reads `null`.
+This is the existing `del`, which this lookup now exposes: the same filter read `null` before the lookup followed `<<`, by not finding the key at all.
 Each result is judged on its own, as `enforce_anchor_soundness` judges each result: `.a | .[]` over `a: [&b {x: 1}, {<<: *b, z: 3}]` prints the second result with its merge resolved, where yq prints `!!merge <<: *b` after the first result's `&b {x: 1}`.
 The branches of a comma are results of their own too: `.x, .y` and `.[]` over `x: &a {p: 1}` / `y: {q: *a}` print `&a {p: 1}` then `q: {p: 1}`, where yq (and succinctly before #8492) print `q: *a` for the second.
 A result can be split off (`--split-exp`, `split_doc`) or piped on by itself, so a `*a` whose `&a` is in another result is not sound either.
