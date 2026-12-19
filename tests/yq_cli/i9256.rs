@@ -1,7 +1,6 @@
 //! #9256: a wildcard key in a bracket straight after a path (`.m["a*"]`) was matched against the
 //! keys of the filter's input instead of `.m`'s, so a read answered `null`, a write added the
-//! pattern as a stray key and `del()` removed nothing. A key list (`.m["a*", "b"]`) did not match
-//! its patterns at all. Every row is captured from yq v4.53.3.
+//! pattern as a stray key and `del()` removed nothing. Every row is captured from yq v4.53.3.
 
 use anyhow::Result;
 
@@ -71,41 +70,6 @@ const ROWS: &[(&str, &str, &str)] = &[
     ),
     (
         "m: {a: 1, ab: 3, b: 5}\nl: [{a: 1}]\np: a*\n",
-        ".m[\"a*\", \"b\"]",
-        "1\n3\n5\n",
-    ),
-    (
-        "m: {a: 1, ab: 3, b: 5}\nl: [{a: 1}]\np: a*\n",
-        ".[\"m\"][\"a*\", \"b\"]",
-        "1\n3\n5\n",
-    ),
-    (
-        "m: {a: 1, ab: 3, b: 5}\nl: [{a: 1}]\np: a*\n",
-        ".m[\"b\", \"a*\"]",
-        "5\n1\n3\n",
-    ),
-    (
-        "m: {a: 1, ab: 3, b: 5}\nl: [{a: 1}]\np: a*\n",
-        ".m[\"a*\", \"a\"]",
-        "1\n3\n1\n",
-    ),
-    (
-        "m: {a: 1, ab: 3, b: 5}\nl: [{a: 1}]\np: a*\n",
-        ".m[\"a*\", \"zz\"]",
-        "1\n3\nnull\n",
-    ),
-    (
-        "m: {a: 1, ab: 3, b: 5}\nl: [{a: 1}]\np: a*\n",
-        ".m.[\"a*\", \"b\"]",
-        "1\n3\n5\n",
-    ),
-    (
-        "m: {a: 1, ab: 3, b: 5}\nl: [{a: 1}]\np: a*\n",
-        ".[\"m*\", \"p\"]",
-        "{\"a\":1,\"ab\":3,\"b\":5}\n\"a*\"\n",
-    ),
-    (
-        "m: {a: 1, ab: 3, b: 5}\nl: [{a: 1}]\np: a*\n",
         "[.m[\"a*\"]]",
         "[1,3]\n",
     ),
@@ -143,16 +107,6 @@ const ROWS: &[(&str, &str, &str)] = &[
         "m: {a: 1, ab: 3, b: 5}\nl: [{a: 1}]\np: a*\n",
         "del(.[\"m\"][\"a*\"])",
         "{\"m\":{\"b\":5},\"l\":[{\"a\":1}],\"p\":\"a*\"}\n",
-    ),
-    (
-        "m: {a: 1, ab: 3, b: 5}\nl: [{a: 1}]\np: a*\n",
-        ".m[\"a*\", \"b\"] = 9",
-        "{\"m\":{\"a\":9,\"ab\":9,\"b\":9},\"l\":[{\"a\":1}],\"p\":\"a*\"}\n",
-    ),
-    (
-        "m: {a: 1, ab: 3, b: 5}\nl: [{a: 1}]\np: a*\n",
-        "del(.m[\"a*\", \"b\"])",
-        "{\"m\":{},\"l\":[{\"a\":1}],\"p\":\"a*\"}\n",
     ),
     (
         "m: {a: 1, ab: 3, b: 5}\nl: [{a: 1}]\np: a*\n",

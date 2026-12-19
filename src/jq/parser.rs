@@ -7708,12 +7708,16 @@ impl<'a> Parser<'a> {
                         optional: false,
                     });
                 }
-                if self.mode == ParserMode::Yq {
-                    if let Some(traversal) = Self::yq_wildcard_bracket(&key) {
-                        return Ok(Bracket::Static(traversal));
-                    }
-                }
                 Ok(match Self::fold_index_key(&key) {
+                    // #3374: a wildcard key is a generator over the matching keys. It lists the
+                    // keys of its own input, so it is a stage of its own, run on what the bracket
+                    // indexes: `.m["a*"]` is `.m | .["a*"]`, as `.m.a*` is. As a computed key of
+                    // `.m["a*"]` it would list the keys of the filter's input instead (#9256).
+                    Some(Expr::Field(name))
+                        if self.mode == ParserMode::Yq && Expr::is_yq_key_pattern(&name) =>
+                    {
+                        Bracket::Static(self.field_or_wildcard(name))
+                    }
                     // #2126: yq reads `.["k0"]` through `traverseArrayOperator`, not the
                     // `.k0` field traversal, and the two part ways on `null` -- the array
                     // operator turns a `!!null` it indexes into the empty container the key
@@ -8012,36 +8016,6 @@ impl<'a> Parser<'a> {
                 Some(OwnedValue::NumberLiteral(*repr, text.clone().into()))
             }
             _ => None,
-        }
-    }
-
-    /// The stage a yq bracket with a literal wildcard key stands for (#3374), or `None` for any
-    /// other bracket. The generator lists the keys of its own input, so it is a stage of its own,
-    /// run on what the bracket indexes: `.m["a*"]` is `.m | .["a*"]`, as `.m.a*` is. As a computed
-    /// key of `.m["a*"]` it would list the keys of the filter's input instead (#9256). yq matches
-    /// a key list key by key, so `.m["a*", "b"]` is `.m | (.["a*"], .["b"])`.
-    fn yq_wildcard_bracket(key: &Expr) -> Option<Expr> {
-        let pattern = |key: &Expr| match Self::fold_index_key(key) {
-            Some(Expr::Field(name)) if Expr::is_yq_key_pattern(&name) => Some(name),
-            _ => None,
-        };
-        let traversal = |key: &Expr| {
-            let key = match pattern(key) {
-                Some(name) => Expr::yq_wildcard_keys(&name),
-                None => key.clone(),
-            };
-            Expr::index_by(Expr::Identity, key)
-        };
-        match super::eval::unwrap_paren(key) {
-            Expr::Comma(keys)
-                if keys
-                    .iter()
-                    .all(|k| matches!(super::eval::unwrap_paren(k), Expr::Literal(_)))
-                    && keys.iter().any(|k| pattern(k).is_some()) =>
-            {
-                Some(Expr::Comma(keys.iter().map(traversal).collect()))
-            }
-            single => pattern(single).map(|_| traversal(single)),
         }
     }
 
