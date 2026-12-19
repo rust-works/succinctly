@@ -7002,16 +7002,26 @@ fn map_then_length_first_or_last_is_a_fold_8582() {
     }
 }
 
+/// A memory probe that holds nothing until a leaf's meter has sampled and more than any limit
+/// from then on ([`METER_TICKS`] counts a meter's sample before it asks). The machine's own reads
+/// are spaced by the clock, so on a slow runner several can come before the leaf's: with a probe
+/// that grows at every read, one of theirs refused the run first (#9251).
+#[cfg(feature = "std")]
+fn over_at_a_meter_sample() -> Option<usize> {
+    let (_, samples, _) = METER_TICKS.with(core::cell::Cell::get);
+    Some(if samples > 0 { 2 << 30 } else { 0 })
+}
+
 /// A run of the machine's whose leaf is a collector, a `reduce` or a `foreach` (`R` below makes the
 /// machine take each program, whose body it runs as one leaf on `Interp::eval`) used to build to
 /// its end before the memory limit was read at the leaf's end, so a long one grew past the limit
 /// until the system stopped it (#8381). The leaf's meter samples within it: each is refused
 /// with the memory bound's wording, before its leaf ends, and a `try` or `?` inside the
-/// program does not catch it. The fake probe reads a gigabyte more at each sample against a
-/// limit of one and a half, so the machine's own reads before the leaf (a stack's first growth
-/// reads the memory) pass and a sample within the leaf refuses it; without the meter each program
-/// here builds at most about 200 MB in a test build, and the test fails on the meter's count,
-/// not on the machine's memory.
+/// program does not catch it. The fake probe ([`over_at_a_meter_sample`]) is over the limit from
+/// the first sample a meter takes, so the machine's own reads before the leaf (a stack's first
+/// growth reads the memory) pass however many there are; without the meter each program here
+/// builds at most about 200 MB in a test build, and the test fails on its answer, not on the
+/// machine's memory.
 #[test]
 #[cfg(feature = "std")]
 fn a_leaf_that_builds_past_the_memory_limit_is_refused_within_it_8381() {
@@ -7029,7 +7039,14 @@ fn a_leaf_that_builds_past_the_memory_limit_is_refused_within_it_8381() {
     ] {
         let filter = format!("{R}{body}");
         METER_TICKS.with(|n| n.set((0, 0, 0)));
-        let answer = machine_within(probed(SHIPPED, 3 << 29, 0, 1 << 30), &filter);
+        let limits = Limits {
+            memory: Some(MemoryProbe {
+                sample: over_at_a_meter_sample,
+                limit: 3 << 29,
+            }),
+            ..SHIPPED
+        };
+        let answer = machine_within(limits, &filter);
         assert_eq!(
             answer,
             refused(0, "memory limit exceeded"),
