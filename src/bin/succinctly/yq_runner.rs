@@ -26568,7 +26568,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 });
                 drop(_trace_alias_guard);
                 if let Some((traced, tree)) = reshaped {
-                    if results[0].0 == traced {
+                    if results[0].0 == traced
+                        || reshape_presentation::matches_listed_keys(&results[0].0, &traced)
+                    {
                         // #8273, #8281: a replay can carry `*alias` marks or `<<: *anchor` merge
                         // records from a `load`ed document even when the outer input has no
                         // aliases; run anchor/merge soundness whenever the replayed tree holds

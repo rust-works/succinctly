@@ -2387,6 +2387,42 @@ pub(super) fn trace_with_aliases(
     trace_at_depth(expr, input, groups, 0)
 }
 
+/// Whether a replayed `keys` or `to_entries` list is `authoritative`'s, where the replay lists a
+/// mapping key as its text and the authoritative route types it (`1: 5` is the key `1`, not `"1"`,
+/// #2785): the replay reads an owned copy whose keys are strings, so a mapping with a number,
+/// bool or null key would otherwise lose every comment (#9236). Only the key of a list entry, or
+/// of a `{key, value}` entry, may differ, and only where its text is the scalar's own.
+pub(super) fn matches_listed_keys(authoritative: &OwnedValue, replayed: &OwnedValue) -> bool {
+    let (OwnedValue::Array(wanted), OwnedValue::Array(got)) = (authoritative, replayed) else {
+        return false;
+    };
+    let same_key = |wanted: &OwnedValue, got: &OwnedValue| {
+        wanted == got
+            || matches!(got, OwnedValue::String(text)
+                if !matches!(wanted, OwnedValue::String(_) | OwnedValue::Array(_) | OwnedValue::Object(_))
+                    && wanted.to_json() == text.as_ref())
+    };
+    wanted.len() == got.len()
+        && wanted
+            .iter()
+            .zip(got.iter())
+            .all(|(wanted, got)| match (wanted, got) {
+                (OwnedValue::Object(wanted), OwnedValue::Object(got)) => {
+                    wanted.len() == got.len()
+                        && wanted.iter().all(|(name, value)| {
+                            got.get(name).is_some_and(|other| {
+                                if name == "key" {
+                                    same_key(value, other)
+                                } else {
+                                    value == other
+                                }
+                            })
+                        })
+                }
+                _ => same_key(wanted, got),
+            })
+}
+
 /// Literal file name of a `load("f.yaml")` stage (unwrapping parentheses), for replaying writes
 /// with the loaded file's alias identity (#8281).
 fn literal_load_document_name(expr: &Expr) -> Option<&str> {
