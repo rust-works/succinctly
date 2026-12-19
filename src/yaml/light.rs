@@ -16022,6 +16022,11 @@ fn stream_yaml_string_value<Out: core::fmt::Write>(
                 && flow_plain_needs_single_quotes(&str_val)
             {
                 Ok(write_go_yaml_single_quoted(out, &str_val)?)
+            } else if is_key && str_val.ends_with(':') {
+                // #9203: a plain key can end in a colon (`a :: 1` is the key `a :`), which go-yaml's
+                // emitter reads as a `:` before a blank (the end of the key included) and so quotes
+                // (`'a :': 1`). A plain value cannot end that way, so only a key reaches this.
+                Ok(write_go_yaml_single_quoted(out, &str_val)?)
             } else {
                 Ok(out.write_str(&str_val)?)
             }
