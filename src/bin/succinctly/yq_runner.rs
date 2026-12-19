@@ -18777,6 +18777,9 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
                     .map(|rest| Expr::Pipe(vec![Expr::Identity, rest].into()))
             }
             _ => {
+                if let Some(resolved) = resolve_del_after_writes(cursor, stages, defs) {
+                    return Some(resolved);
+                }
                 let first = stages.first()?;
                 let around =
                     wrapped || retarget_write(first, &mut |_| Some(Expr::Identity)).is_none();
@@ -18810,6 +18813,84 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
             })
         }
     }
+}
+
+/// `stages` with the `del(Q)` that follows writes to other keys resolved on the document
+/// (`.z = 1 | del(.x[] | select(style == ""))`, #9297): those writes leave every node `Q` can
+/// reach as it was parsed, so it selects the same ones before them as after.
+///
+/// `None`, to run as written, unless each write before the `del` and `Q` itself start at keys of
+/// their own, `Q` does not climb with `parent`, and every node it passes is there. So too on a
+/// document with an alias or a merge key, through which a write reaches other keys.
+fn resolve_del_after_writes<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    stages: &[Expr],
+    defs: &[&Expr],
+) -> Option<Expr> {
+    // The first `del` that selects by metadata; a plain one before it is a write like any other.
+    let by_metadata = |stage: &Expr| {
+        written_target(stage)
+            .is_some_and(|target| selects_by_node_metadata(&target) || selects_by_tag(&target))
+    };
+    let at = stages
+        .iter()
+        .position(|stage| is_del(stage) && by_metadata(stage))?;
+    if at == 0 || cursor.index().has_aliases() || succinctly::yaml::may_hold_merge_keys(cursor) {
+        return None;
+    }
+    let mut written = BTreeSet::new();
+    for stage in &stages[..at] {
+        // An earlier write that selects by metadata is resolved on its own, as the first stage.
+        if by_metadata(stage) {
+            return None;
+        }
+        written.extend(first_keys(&written_target(stage)?)?);
+    }
+    let target = written_target(&stages[at])?;
+    let climbs = jq::walk::contains_builtin(&target, |b| {
+        matches!(b, Builtin::Parent | Builtin::ParentN(_))
+    });
+    if climbs
+        || first_keys(&target)?.iter().any(|key| written.contains(key))
+        || !comma_alternatives(&[&target])?
+            .iter()
+            .all(|way| reaches_nodes(cursor, Vec::new(), way))
+    {
+        return None;
+    }
+    let del = resolve_metadata_write_targets_in(cursor, &stages[at], defs, true)?;
+    // A selection the cursor refuses runs as written, as it did.
+    if jq::walk::any_subexpr(&del, &mut |e| matches!(e, Expr::Error(_))) {
+        return None;
+    }
+    let mut stages = stages.to_vec();
+    // `del(empty)` deletes nothing, and as a stage it costs a copy made before it its quoting.
+    stages[at] = match written_target(&del)? {
+        Expr::Builtin(Builtin::Empty) => Expr::Identity,
+        _ => del,
+    };
+    Some(Expr::Pipe(stages.into()))
+}
+
+/// The left side of the write `stage`.
+fn written_target(stage: &Expr) -> Option<Expr> {
+    let mut target = None;
+    retarget_write(stage, &mut |found| {
+        target = Some(found.clone());
+        Some(Expr::Identity)
+    })?;
+    target
+}
+
+/// The key each way through `target` starts at, or `None` where one starts anywhere else.
+fn first_keys(target: &Expr) -> Option<BTreeSet<String>> {
+    comma_alternatives(&[target])?
+        .iter()
+        .map(|way| match strip_optional(way.first()?) {
+            Expr::Field(key) => Some(key.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A write `W` under `PATH |= W`, which yq runs as one write on the nodes `PATH | Q` (#8103).
