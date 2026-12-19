@@ -18841,7 +18841,7 @@ fn resolve_del_after_writes<W: AsRef<[u64]> + Clone>(
     let mut written = BTreeSet::new();
     for stage in &stages[..at] {
         // An earlier write that selects by metadata is resolved on its own, as the first stage.
-        if by_metadata(stage) {
+        if by_metadata(stage) || may_write_elsewhere(stage) {
             return None;
         }
         written.extend(first_keys(&written_target(stage)?)?);
@@ -18864,12 +18864,51 @@ fn resolve_del_after_writes<W: AsRef<[u64]> + Clone>(
         return None;
     }
     let mut stages = stages.to_vec();
-    // `del(empty)` deletes nothing, and as a stage it costs a copy made before it its quoting.
-    stages[at] = match written_target(&del)? {
-        Expr::Builtin(Builtin::Empty) => Expr::Identity,
-        _ => del,
+    // An `empty` left by a selection of nothing deletes nothing, and in a `del` it costs a copy
+    // made before it its quoting.
+    stages[at] = match without_empties(&written_target(&del)?) {
+        Some(target) => retarget_write(&del, &mut |_| Some(target.clone()))?,
+        None => Expr::Identity,
     };
     Some(Expr::Pipe(stages.into()))
+}
+
+/// Whether the write `stage` can reach past its own target: through `parent`, or through another
+/// write, an `eval` or a `def` call inside it, which yq runs on the document's own nodes
+/// (`(.z | parent | .x) += 1`, `.z = (.x.a style = "double")`).
+fn may_write_elsewhere(stage: &Expr) -> bool {
+    let mut writes = 0usize;
+    jq::walk::any_subexpr(stage, &mut |e| match e {
+        Expr::Assign { .. }
+        | Expr::Update { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::AlternativeAssign { .. }
+        | Expr::MetaAssign { .. }
+        | Expr::Builtin(Builtin::Del(_)) => {
+            writes += 1;
+            writes > 1
+        }
+        Expr::Builtin(Builtin::Parent | Builtin::ParentN(_) | Builtin::EvalExpr(..))
+        | Expr::FuncCall { .. }
+        | Expr::DefCall { .. } => true,
+        _ => false,
+    })
+}
+
+/// `target` without its `empty` alternatives; `None` where nothing is left.
+fn without_empties(target: &Expr) -> Option<Expr> {
+    match strip_parens(target) {
+        Expr::Builtin(Builtin::Empty) => None,
+        Expr::Comma(members) => {
+            let mut kept: Vec<Expr> = members.iter().filter_map(without_empties).collect();
+            match kept.len() {
+                0 => None,
+                1 => kept.pop(),
+                _ => Some(Expr::Paren(Box::new(Expr::Comma(kept)))),
+            }
+        }
+        _ => Some(target.clone()),
+    }
 }
 
 /// The left side of the write `stage`.

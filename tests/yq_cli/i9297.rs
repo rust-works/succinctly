@@ -22,6 +22,7 @@ const ROWS: &[(&str, &str, &str)] = &[
     (".z = 1 | del(.x | .. | select(style == \"\"))", "x: [\"q\", 1]\n", "{\"x\":[\"q\"],\"z\":1}\n"),
     (".z.k = 2 | del(.x[] | select(style == \"\")) | .z", "x: {a: \"q\", b: 1, c: 2}\n", "{\"k\":2}\n"),
     (".z = 1 | del(.x[] | select(tag == \"!!str\"))", "x: {a: 2001-12-14, b: s}\n", "{\"x\":{\"a\":\"2001-12-14\"},\"z\":1}\n"),
+    ("(.z | parent | .x) += {\"c\": 4} | del(.x[] | select(style == \"\"))", "x: {a: 1, b: 2}\nz: 1\n", "{\"x\":{},\"z\":1}\n"),
 ];
 
 /// A copy made before the `del` keeps its quoting and tags.
@@ -29,6 +30,7 @@ const ROWS: &[(&str, &str, &str)] = &[
 const YAML_ROWS: &[(&str, &str, &str)] = &[
     (".n = .x | del(.x[] | select(style == \"double\"))", "x: {a: !c 1, b: \"q\", c: 2}\n", "x: {a: !c 1, c: 2}\nn: {a: !c 1, b: \"q\", c: 2}\n"),
     (".n = .x | del(.x[] | select(document_index == 1))", "x: {a: !c 1, b: \"q\", c: 2}\n", "x: {a: !c 1, b: \"q\", c: 2}\nn: {a: !c 1, b: \"q\", c: 2}\n"),
+    (".n = .x | del(.x.a, (.x[] | select(style == \"single\")))", "x: {a: !c 1, b: \"q\", c: 2}\n", "x: {b: \"q\", c: 2}\nn: {a: !c 1, b: \"q\", c: 2}\n"),
 ];
 
 /// Where the write reaches the key the `del` starts at, it runs as written and deletes too much:
