@@ -44222,7 +44222,7 @@ fn props_comments_of(
         |value: &OwnedValue| matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_));
     match value {
         OwnedValue::Object(entries) => {
-            for (index, (key, entry)) in entries.iter().enumerate() {
+            for (index, (key, entry)) in entries.occurrences().enumerate() {
                 let (key_comments, value_comments) = comments.entry(index, key);
                 let path = if prefix.is_empty() {
                     key.to_owned()

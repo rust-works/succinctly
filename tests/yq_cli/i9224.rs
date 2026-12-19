@@ -83,3 +83,25 @@ fn kyaml_prints_every_entry_of_a_repeated_key_9224() -> Result<()> {
         ],
     )
 }
+
+/// A write before the encoder leaves the presentation tree one node per key, the last entry's: the
+/// comments are looked up by the position of each entry, so a repeated key must not shift them.
+#[test]
+fn comments_stay_on_their_entries_after_a_write_over_a_repeated_key_9224() -> Result<()> {
+    let input = "a: 1\na: 2 # y\nb: 3 # z\n";
+    for (flag, expected) in [
+        ("-o=kyaml", "{\n  a: 1,\n  a: 2, # y\n  b: 3, # z\n  q: 1,\n}\n"),
+        ("-o=lua", "return {\n\t[\"a\"] = 1;\n\t[\"a\"] = 2; -- y\n\t[\"b\"] = 3; -- z\n\t[\"q\"] = 1;\n};\n"),
+        ("-o=toml", "a = 1\na = 2  # y\nb = 3  # z\nq = 1\n"),
+        ("-o=xml", "<a>1</a>\n<a>2<!-- y --></a>\n<b>3<!-- z --></b>\n<q>1</q>\n"),
+        ("-o=props", "# y\na = 2\n\n# z\nb = 3\nq = 1\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(".q = 1", input, &[flag])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{flag}"
+        );
+    }
+    Ok(())
+}
