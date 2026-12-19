@@ -75,7 +75,10 @@ fn a_getter_with_empty_parentheses_is_still_read_outside_an_assignment_9093() ->
         ("foot_comment", "[\"\",\"\"]", "\"\""),
     ] {
         for (filter, expected) in [
-            (format!("del(.a | {getter}())"), "{\"d\":[1,2]}\n".to_string()),
+            (
+                format!("del(.a | {getter}())"),
+                "{\"d\":[1,2]}\n".to_string(),
+            ),
             (format!("del(.a | {getter})"), "{\"d\":[1,2]}\n".to_string()),
             (
                 format!(".d[] as $i ireduce ([]; . + [$i | {getter}()])"),

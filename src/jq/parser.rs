@@ -2186,9 +2186,7 @@ fn yq_metadata_with_parens(expr: Expr) -> Expr {
     match expr {
         Expr::Paren(inner) => Expr::Paren(Box::new(yq_metadata_with_parens(*inner))),
         Expr::Optional(inner) => Expr::Optional(Box::new(yq_metadata_with_parens(*inner))),
-        getter if yq_is_metadata_getter(&getter) => {
-            Expr::Pipe(vec![Expr::Identity, getter].into())
-        }
+        getter if yq_is_metadata_getter(&getter) => Expr::Pipe(vec![Expr::Identity, getter].into()),
         other => other,
     }
 }
