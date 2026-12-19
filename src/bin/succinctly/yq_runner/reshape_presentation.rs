@@ -2720,10 +2720,14 @@ fn trace_at_depth(
                     }
                 }
                 let groups = loaded_groups.as_deref().unwrap_or(active_groups);
-                pair = if entry_selection(part) && after_entry_list(parts, i) {
-                    selected_entries(part, &pair)?
-                } else {
-                    trace_at_depth(part, &pair, groups, depth + 1)?
+                // Not every such stage still reads a list (`to_entries | from_entries |
+                // sort_by(.)` sorts the mapping): the ordinary replay answers those.
+                let selected = (entry_selection(part) && after_entry_list(parts, i))
+                    .then(|| selected_entries(part, &pair))
+                    .flatten();
+                pair = match selected {
+                    Some(selected) => selected,
+                    None => trace_at_depth(part, &pair, groups, depth + 1)?,
                 };
                 if has_more
                     && !matches!(

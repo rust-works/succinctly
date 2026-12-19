@@ -10,6 +10,16 @@ use crate::run_yq_stdin;
 /// `(document, filter, output)`.
 const ROWS: &[(&str, &str, &str)] = &[
     (
+        "b: 2 # two\na: !foo 1\n",
+        "to_entries | from_entries | sort_by(.)",
+        "a: !foo 1\nb: 2 # two\n",
+    ),
+    (
+        "w:\n  x: 2 # two\n  y: !foo 1\n",
+        "to_entries | .[0].value | sort_by(.x)",
+        "x: 2 # two\ny: !foo 1\n",
+    ),
+    (
         "b: 0 # c0\n# h\nc: 5 # c1\n",
         "to_entries | reverse",
         "- key: c\n  # h\n  value: 5 # c1\n- key: b\n  value: 0 # c0\n",
