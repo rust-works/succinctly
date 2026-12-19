@@ -60,3 +60,33 @@ fn an_assignment_to_a_getter_without_parentheses_stays_refused_9093() -> Result<
     }
     Ok(())
 }
+
+/// The getter written with `()` is still the getter wherever it is not assigned to: the rewrite
+/// that makes `style()="x"` a no-op must not reach `del`, a construction or a fold.
+#[test]
+fn a_getter_with_empty_parentheses_is_still_read_outside_an_assignment_9093() -> Result<()> {
+    for (getter, in_fold, of_map) in [
+        ("style", "[\"\",\"\"]", "\"\""),
+        ("tag", "[\"!!int\",\"!!int\"]", "\"!!map\""),
+        ("anchor", "[\"\",\"\"]", "\"\""),
+        ("alias", "[\"1\",\"2\"]", "\"\""),
+        ("line_comment", "[\"\",\"\"]", "\"\""),
+        ("head_comment", "[\"\",\"\"]", "\"\""),
+        ("foot_comment", "[\"\",\"\"]", "\"\""),
+    ] {
+        for (filter, expected) in [
+            (format!("del(.a | {getter}())"), "{\"d\":[1,2]}\n".to_string()),
+            (format!("del(.a | {getter})"), "{\"d\":[1,2]}\n".to_string()),
+            (
+                format!(".d[] as $i ireduce ([]; . + [$i | {getter}()])"),
+                format!("{in_fold}\n"),
+            ),
+            (format!("[.a | {getter}()]"), format!("[{of_map}]\n")),
+            (format!(".a | {getter}()"), format!("{of_map}\n")),
+        ] {
+            let (stdout, code) = run_yq_stdin(&filter, DOC, &["-o=json", "-I=0"])?;
+            assert_eq!((stdout.as_str(), code), (expected.as_str(), 0), "{filter}");
+        }
+    }
+    Ok(())
+}

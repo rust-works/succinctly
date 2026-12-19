@@ -2159,22 +2159,36 @@ fn empty_parens_len(text: &str) -> Option<usize> {
     Some(text.len() - after.len())
 }
 
-/// yq reads `style()`, `tag()` and the rest of its metadata getters, written with empty
-/// parentheses, as an ordinary term, not as the getter `style = "flow"` is refused for
-/// (`'|' expects 2 args but there is 1`): `.a | style()="flow"` and `.a | style() |= "flow"`
-/// select no node and answer their context, as an assignment to a literal does (#9093, v4.53.3).
-/// The getter goes through an identity stage, which the evaluator's refusal does not see.
-fn yq_metadata_with_parens(expr: Expr) -> Expr {
-    match expr {
+/// Whether `expr` is one of the metadata getters whose assignment yq refuses
+/// (`.a | style = "flow"`: `'|' expects 2 args but there is 1`).
+fn yq_is_metadata_getter(expr: &Expr) -> bool {
+    matches!(
+        expr,
         Expr::Builtin(
             Builtin::LineComment
-            | Builtin::HeadComment
-            | Builtin::FootComment
-            | Builtin::Style
-            | Builtin::Anchor
-            | Builtin::Alias
-            | Builtin::Tag,
-        ) => Expr::Pipe(vec![Expr::Identity, expr].into()),
+                | Builtin::HeadComment
+                | Builtin::FootComment
+                | Builtin::Style
+                | Builtin::Anchor
+                | Builtin::Alias
+                | Builtin::Tag,
+        )
+    )
+}
+
+/// yq reads `style()`, `tag()` and the rest of its metadata getters, written with empty
+/// parentheses, as an ordinary term when it is assigned to: `.a | style()="flow"` and
+/// `.a | style() |= "flow"` select no node and answer their context, as an assignment to a
+/// literal does (#9093, v4.53.3). The getter goes through an identity stage, which the
+/// evaluator's refusal does not see. Only an assignment's target is rewritten: `del(.a | tag())`
+/// and a getter read anywhere else stay the getter.
+fn yq_metadata_with_parens(expr: Expr) -> Expr {
+    match expr {
+        Expr::Paren(inner) => Expr::Paren(Box::new(yq_metadata_with_parens(*inner))),
+        Expr::Optional(inner) => Expr::Optional(Box::new(yq_metadata_with_parens(*inner))),
+        getter if yq_is_metadata_getter(&getter) => {
+            Expr::Pipe(vec![Expr::Identity, getter].into())
+        }
         other => other,
     }
 }
@@ -3488,6 +3502,9 @@ struct Parser<'a> {
     interp_depth: usize,
     /// Where the last unquoted yq field name ended: no operator was written there (#9078).
     yq_field_name_end: usize,
+    /// Where the last `()` after a yq operator ended (0: none yet): an assignment to a metadata
+    /// getter written with it is not the refused getter assignment (#9093).
+    yq_parens_end: usize,
     /// Current `Expr` recursion depth; see [`MAX_EXPR_DEPTH`].
     expr_depth: usize,
     /// The native stack this thread has room for when the parser starts, which a jq program's
@@ -6058,6 +6075,7 @@ impl<'a> Parser<'a> {
             pattern_computed_keys: 0,
             interp_depth: 0,
             yq_field_name_end: 0,
+            yq_parens_end: 0,
             expr_depth: 0,
             stack_room: if mode == ParserMode::Jq {
                 super::eval::native_stack_room()
@@ -15121,17 +15139,15 @@ impl<'a> Parser<'a> {
 
     /// What yq allows straight after a zero-argument operator written bare (#9078): empty
     /// parentheses, which this consumes, and after most of them no traversal at all.
-    ///
-    /// Returns whether empty parentheses were read after the operator.
-    fn read_after_yq_bare_operator(&mut self) -> Result<bool, ParseError> {
+    fn read_after_yq_bare_operator(&mut self) -> Result<(), ParseError> {
         // A field name may end in any word (`.my-key`, `.a?length`, `.a+keys`).
         if self.mode != ParserMode::Yq || self.pos == self.yq_field_name_end {
-            return Ok(false);
+            return Ok(());
         }
         let ends_the_term = self.just_read_word(YQ_BARE_ENDS_THE_TERM);
         let Some(name) = ends_the_term.or_else(|| self.just_read_word(YQ_BARE_TAKES_A_TRAVERSAL))
         else {
-            return Ok(false);
+            return Ok(());
         };
         let after_word = self.pos;
         self.skip_ws();
@@ -15149,10 +15165,35 @@ impl<'a> Parser<'a> {
                 self.pos,
             ));
         }
-        if !parens {
+        if parens {
+            self.yq_parens_end = self.pos;
+        } else {
             self.pos = after_word;
         }
-        Ok(parens)
+        Ok(())
+    }
+
+    /// Whether `left`, an assignment's target, is a metadata getter that was written with empty
+    /// parentheses (`style()`, `(tag())`): [`Self::read_after_yq_bare_operator`] noted where its
+    /// `()` ended, and only closing parentheses, `?` and blanks follow it up to the operator.
+    fn is_getter_written_with_parens(&self, left: &Expr) -> bool {
+        let mut target = left;
+        while let Expr::Paren(inner) | Expr::Optional(inner) = target {
+            target = inner;
+        }
+        self.mode == ParserMode::Yq
+            && self.yq_parens_end != 0
+            && yq_is_metadata_getter(target)
+            && self.input[self.yq_parens_end..self.pos]
+                .chars()
+                .all(|c| c == ')' || c == '?' || is_program_whitespace(c))
+    }
+
+    /// Whether an assignment operator (`=`, `|=`, `//=`, `+=`, `-=`, `/=`, `%=`, `*=`) is next.
+    fn at_assignment_operator(&self) -> bool {
+        let two = self.peek_str(2);
+        let one_of_two = two.len() == 2 && two.ends_with('=') && two != "==";
+        two == "|=" || self.peek_str(3) == "//=" || one_of_two || self.peek() == Some('=')
     }
 
     /// #2741: applies `parse_postfix` in jq mode, leaves `expr` untouched in
@@ -15170,7 +15211,7 @@ impl<'a> Parser<'a> {
             self.parse_postfix(expr)
         } else {
             // `@json()`, `@base64().b`: the yq-mode rules for a bare operator apply here too.
-            let _ = self.read_after_yq_bare_operator()?;
+            self.read_after_yq_bare_operator()?;
             Ok(expr)
         }
     }
@@ -15238,9 +15279,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix(&mut self, mut expr: Expr) -> Result<Expr, ParseError> {
-        if self.read_after_yq_bare_operator()? {
-            expr = yq_metadata_with_parens(expr);
-        }
+        self.read_after_yq_bare_operator()?;
         // #8053: whether a bracket read now follows the term with nothing but brackets between, so
         // that it is marked ([`Expr::yq_dotless_bracket_of`]). Only after a term the empty-stage
         // rule can re-emit and that is one stage of a pipe: not a path, a call or a pipe in
@@ -16370,6 +16409,14 @@ impl<'a> Parser<'a> {
                 Ok(meta) => return Ok(meta),
                 Err(left) => left,
             };
+        }
+
+        // #9093: `style()="x"` assigns to a term yq reads as no path, not to the getter.
+        if self.mode == ParserMode::Yq
+            && self.at_assignment_operator()
+            && self.is_getter_written_with_parens(&left)
+        {
+            left = yq_metadata_with_parens(left);
         }
 
         // Check for assignment operators
