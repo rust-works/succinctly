@@ -149,15 +149,15 @@ fn unreadable_multi_result_inplace_refuses_and_leaves_file_untouched_8520() -> R
         );
     }
 
-    // Multi-file `-i`: when a later file fails even after re-render, neither file is modified.
+    // Multi-file `-i` writes into the first file (#9042), where each result of a later file is
+    // separated from the one before it, so these read back, and are written as yq writes them.
     let ok_input = "a:\n  - ok\n";
     let bad_input = "a:\n  - \"a: 1\"\n  - \"- x\"\n";
     let f1 = write_file(&dir, "multi_ok.yaml", ok_input.as_bytes())?;
     let f2 = write_file(&dir, "multi_bad.yaml", bad_input.as_bytes())?;
     let (_, stderr, code) = run_yq_files(".a[]", &[&f1, &f2], &["-i"])?;
-    assert_ne!(code, 0, "multi-file refusal should exit non-zero");
-    assert!(stderr.contains("--unwrapScalar=false"), "{stderr:?}");
-    assert_eq!(std::fs::read_to_string(&f1)?, ok_input);
+    assert_eq!((stderr.as_str(), code), ("", 0));
+    assert_eq!(std::fs::read_to_string(&f1)?, "ok\n---\na: 1\n---\n- x\n");
     assert_eq!(std::fs::read_to_string(&f2)?, bad_input);
     Ok(())
 }
@@ -462,23 +462,33 @@ fn format_gating_json_in_yaml_out_vs_other_formats_8520() -> Result<()> {
 fn multi_file_inplace_and_non_string_edits_8520() -> Result<()> {
     let dir = TempDir::new()?;
 
-    // Multi-file `-i` checks each file independently.
+    // Over several files, output that does not read back is refused rather than rendered again
+    // (#9042).
     let f1 = write_file(&dir, "m1.yaml", b"a: '*e0'\n")?;
     let f2 = write_file(&dir, "m2.yaml", b"a: 'a: b'\n")?;
     let f3 = write_file(&dir, "m3.yaml", b"a: 42\n")?;
     let (_, stderr, code) = run_yq_files(".a", &[&f1, &f2, &f3], &["-i"])?;
-    assert_eq!((stderr.as_str(), code), ("", 0));
-    assert_eq!(std::fs::read_to_string(&f1)?, "'*e0'\n");
-    assert_eq!(std::fs::read_to_string(&f2)?, "a: b\n");
-    assert_eq!(std::fs::read_to_string(&f3)?, "42\n");
+    assert_ne!(code, 0);
+    assert!(stderr.contains("does not read back"), "{stderr:?}");
+    assert_eq!(std::fs::read_to_string(&f1)?, "a: '*e0'\n");
+    assert_eq!(std::fs::read_to_string(&f2)?, "a: 'a: b'\n");
+    assert_eq!(std::fs::read_to_string(&f3)?, "a: 42\n");
 
-    // Multi-file DOM path: only the file whose rendered YAML fails read-back is re-quoted.
+    // The same through the DOM path, and `--unwrapScalar=false` writes it.
     let d1 = write_file(&dir, "d1.yaml", b"a: [&e0 1, *e0]\n")?;
     let d2 = write_file(&dir, "d2.yaml", b"a: [1, 2]\n")?;
     let (_, stderr, code) = run_yq_files(".a[1] | to_yaml", &[&d1, &d2], &["-i"])?;
+    assert_ne!(code, 0);
+    assert!(stderr.contains("does not read back"), "{stderr:?}");
+    assert_eq!(std::fs::read_to_string(&d1)?, "a: [&e0 1, *e0]\n");
+    let (_, stderr, code) = run_yq_files(
+        ".a[1] | to_yaml",
+        &[&d1, &d2],
+        &["-i", "--unwrapScalar=false"],
+    )?;
     assert_eq!((stderr.as_str(), code), ("", 0));
-    assert_eq!(std::fs::read_to_string(&d1)?, "|\n  *e0\n");
-    assert_eq!(std::fs::read_to_string(&d2)?, "2\n\n");
+    assert_eq!(std::fs::read_to_string(&d1)?, "|\n  *e0\n---\n|\n  2\n");
+    assert_eq!(std::fs::read_to_string(&d2)?, "a: [1, 2]\n");
 
     // Non-string `-i` edits (maps, sequences, numbers) are unaffected.
     let map = write_file(&dir, "map.yaml", b"a: 1\nb: [1, 2]\n")?;

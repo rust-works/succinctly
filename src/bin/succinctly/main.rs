@@ -1742,7 +1742,8 @@ pub struct YqCommand {
     )]
     pub indent: u8,
 
-    /// Update the file in place
+    /// Update the file in place. Over several files every result is written to the first one
+    /// and the others are left as they are, as yq does (#9042)
     #[arg(short = 'i', long, overrides_with = "inplace")]
     pub inplace: bool,
 

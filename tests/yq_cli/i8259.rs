@@ -73,8 +73,11 @@ fn multifile_inplace_per_node_pipe_write_succeeds_and_fails_cleanly_8259() -> Re
     std::fs::write(&f1, "c: {d: 2}\n")?;
     let (stdout, stderr, code) = run_yq_files(".[] | .x = 1", &[&f0, &f1], &["-i"])?;
     assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", 0));
-    assert_eq!(std::fs::read_to_string(&f0)?, "{b: 1, x: 1}\n");
-    assert_eq!(std::fs::read_to_string(&f1)?, "{d: 2, x: 1}\n");
+    assert_eq!(
+        std::fs::read_to_string(&f0)?,
+        "{b: 1, x: 1}\n---\n{d: 2, x: 1}\n"
+    );
+    assert_eq!(std::fs::read_to_string(&f1)?, "c: {d: 2}\n");
 
     // Succeeding metadata write applies to both files.
     std::fs::write(&f0, "a: {b: 1}\n")?;
@@ -82,8 +85,11 @@ fn multifile_inplace_per_node_pipe_write_succeeds_and_fails_cleanly_8259() -> Re
     let (stdout, stderr, code) =
         run_yq_files(".[] | .x line_comment = \"n\"", &[&f0, &f1], &["-i"])?;
     assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", 0));
-    assert_eq!(std::fs::read_to_string(&f0)?, "{b: 1, x: null, # n\n}\n");
-    assert_eq!(std::fs::read_to_string(&f1)?, "{d: 2, x: null, # n\n}\n");
+    assert_eq!(
+        std::fs::read_to_string(&f0)?,
+        "{b: 1, x: null, # n\n}\n---\n{d: 2, x: null, # n\n}\n"
+    );
+    assert_eq!(std::fs::read_to_string(&f1)?, "c: {d: 2}\n");
 
     // Failing second file (program error, parse error, or whole-document metadata refusal) leaves
     // every file untouched (#8252), matching yq v4.53.3.
@@ -119,7 +125,7 @@ fn multifile_inplace_per_node_pipe_write_succeeds_and_fails_cleanly_8259() -> Re
 /// nothing (#8252); and a later file (`file_index > 0`) in plain multi-file `-i` keeps main's
 /// bytes because yq leaves files after the first untouched.
 #[test]
-fn unwrap_scalar_false_inplace_writes_empty_line_on_first_file_only_8259() -> Result<()> {
+fn unwrap_scalar_false_inplace_writes_the_empty_line_8259() -> Result<()> {
     // Single-file `-i` (identity and evaluated routes) matches yq v4.53.3.
     for (flags, filter, input, want) in [
         (&["-i", WRAP][..], ".", "# h\n", "# h\n\n"),
@@ -147,8 +153,7 @@ fn unwrap_scalar_false_inplace_writes_empty_line_on_first_file_only_8259() -> Re
         );
     }
 
-    // Multi-file `-i`: succeeding run writes the empty line on file 0 and keeps file 1's bytes
-    // untouched when file 1 is header-only.
+    // Multi-file `-i` writes every result into file 0 (#9042) and leaves file 1 alone.
     let dir = tempfile::tempdir()?;
     let f0 = dir.path().join("f0.yaml");
     let f1 = dir.path().join("f1.yaml");
@@ -156,14 +161,14 @@ fn unwrap_scalar_false_inplace_writes_empty_line_on_first_file_only_8259() -> Re
     std::fs::write(&f1, "a: 1\n")?;
     let (stdout, stderr, code) = run_yq_files(".", &[&f0, &f1], &["-i", WRAP])?;
     assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", 0));
-    assert_eq!(std::fs::read_to_string(&f0)?, "# h\n\n");
+    assert_eq!(std::fs::read_to_string(&f0)?, "# h\n\n---\na: 1\n");
     assert_eq!(std::fs::read_to_string(&f1)?, "a: 1\n");
 
     std::fs::write(&f0, "a: 1\n")?;
     std::fs::write(&f1, "# h\n---\n")?;
     let (stdout, stderr, code) = run_yq_files(".", &[&f0, &f1], &["-i", WRAP])?;
     assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", 0));
-    assert_eq!(std::fs::read_to_string(&f0)?, "a: 1\n");
+    assert_eq!(std::fs::read_to_string(&f0)?, "a: 1\n---\n# h\n---\n\n");
     assert_eq!(std::fs::read_to_string(&f1)?, "# h\n---\n");
 
     // Multi-file `-i` failing on file 1 (parse error or program error) leaves file 0 untouched.

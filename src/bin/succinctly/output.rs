@@ -644,11 +644,13 @@ impl Write for JqStdout {
     }
 }
 
-/// Where a run's results go: standard output, or (for `--eval-all --inplace`, #7042) a buffer that is
-/// written to the first file once the run has produced them.
+/// Where a run's results go: standard output, or (for `--inplace` writing the first file) a buffer
+/// that is written to it once the run has produced them: `Buffer` under `--eval-all` (#7042), and
+/// `Shared` for a run over several files, whose caller reads it after the run has returned (#9042).
 pub enum OutSink {
     Stdout(std::io::StdoutLock<'static>),
     Buffer(Vec<u8>),
+    Shared(std::rc::Rc<std::cell::RefCell<Vec<u8>>>),
 }
 
 impl Write for OutSink {
@@ -656,13 +658,14 @@ impl Write for OutSink {
         match self {
             Self::Stdout(out) => out.write(buf),
             Self::Buffer(bytes) => bytes.write(buf),
+            Self::Shared(bytes) => bytes.borrow_mut().write(buf),
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Stdout(out) => out.flush(),
-            Self::Buffer(_) => Ok(()),
+            Self::Buffer(_) | Self::Shared(_) => Ok(()),
         }
     }
 }
@@ -673,7 +676,7 @@ impl LoudFlushWriter<OutSink> {
         self.0.flush()?;
         Ok(match self.0.get_mut() {
             OutSink::Buffer(bytes) => std::mem::take(bytes),
-            OutSink::Stdout(_) => Vec::new(),
+            OutSink::Stdout(_) | OutSink::Shared(_) => Vec::new(),
         })
     }
 }

@@ -225,7 +225,7 @@ that only navigates (`.`, `.a.b`, `.[0]`, `.[]`, `..`) or writes a literal (`.b.
 the old way, so the bridge's refusals (nesting depth, colliding keys, stray commas), a later
 file failing `--validate`, and an erroring document that leaves stdout empty are all unchanged;
 only a run that succeeds is printed by the plain route. JSON-sourced input stays on the old route.
-Under `-i` the reroute covers a run over one file with a filter that only navigates, writes a literal or deletes by node metadata ([#8748](https://github.com/rust-works/succinctly/issues/8748)); over several files yq writes every result into the first one, and that run stays on the old route.
+Under `-i` the reroute covers a run over one file with a filter that only navigates, writes a literal or deletes by node metadata ([#8748](https://github.com/rust-works/succinctly/issues/8748)); over several files every result is written into the first one (#9042), and that run is the stdout one.
 The gate claims no worse than the owned-value route, not a byte-for-byte match: real `ea`
 repeats the results of an index step (`.[0]`, `.a[0]`, `.["a"]`) over several documents, which neither route reproduces.
 A rerouted run writes `---` as yq's printer does, between the results of a later file too ([#9066](https://github.com/rust-works/succinctly/issues/9066)).
@@ -882,6 +882,7 @@ Still different:
 - an empty front matter in a run of several inputs (each input `a` alone, or only a line break, which the three-byte peek makes the body): yq prints no document for it, as for an empty file among several, so two such inputs under `process` print `a` / `a` there, and this prints the empty document's blank line before each body (`\n` / `a` / `\n` / `a`).
 - `-i --front-matter=process` with a filter that selects nothing (`select(false)`, `del(.)`): yq empties the whole file, body included, and `succinctly yq` keeps the closing line and the body ([#8908](https://github.com/rust-works/succinctly/issues/8908); matching would destroy text the filter never saw). Without `-i`, over one input both print nothing, and a filter that fails prints nothing in both.
 - several inputs under `process`: yq reads only the first as front matter and writes its body after the first results printed, whichever input they are from; `succinctly yq` reads each input's front matter and writes each body after that input's own results, so an input that selects nothing has no body.
+  A later input whose body is not YAML is an error in yq and not here, and under `-i` over several files the first file's body is written even when nothing was selected from it ([#9042](https://github.com/rust-works/succinctly/issues/9042)).
 - an opening line whose header the line join runs into the next line (`--- |9` / a tab line / `  x` / `foo` is `--- |9⇥` / `  x` / `foo`): yq refuses it, and this reads `""` and `"x foo"`, where before #8253 it was refused for the tab.
 
 ### YAML 1.1 legacy numeric forms
@@ -1497,6 +1498,7 @@ What still differs:
 - `document_index` read after a replacement of a written document's root answers that document, where yq answers `0`: `.a = 1 | length | document_index` over `a: 1` / `---` / `a: 2` is `0` / `1` here and `0` / `0` in yq.
   The separators of `.a = 1 | length` agree: the evaluator hands the result over with yq's origin, and only the builtin's read of it differs.
 - `--doc N`, succinctly's own flag, prints the selected document as if it were the only one, so its results are separated as before #2427.
+  Under `-i` over several files the results go to the first file, which is written only when it holds document `N` ([#9042](https://github.com/rust-works/succinctly/issues/9042), as under `ea` since [#8172](https://github.com/rust-works/succinctly/issues/8172)): a document of a later file is written nowhere, and the run exits 0.
 - A value `eval` builds from a literal keeps the document it was evaluated in, where yq's is a fresh node of document 0: `.a, eval("\"x\"")` over `a: 1` / `---` / `a: 2` is `1`, `x`, `---`, `2`, `x` here and `1`, `x`, `---`, `2`, `---`, `x` in yq.
   Before #2427 the second `x` was not separated either; `eval` alone already differs from yq in other ways.
 
@@ -1506,6 +1508,7 @@ Under `-i` (and `ea -i`) with default `--unwrapScalar` (not given explicitly on 
 For example, `yq -i '.a[1] | to_yaml'` over `a: [&e0 1, *e0]` writes `*e0` (which fails on read-back with `unknown anchor 'e0' referenced`), and `yq -i '"*e0"'`, `yq -i '"..."'`, `yq -i '"\tx"'`, `yq -i '"@x"'`, `yq -i '"[a"'`, and `yq -i '"%FOO"'` each leave the target file unreadable.
 Under ADR-0018 rule 4(a) (never emit output the reference cannot read back), when a `-i` / `ea -i` run emits at least one top-level string result and the rendered YAML (the front-matter YAML only under `--front-matter=process`) fails `YamlIndex::build_yq`, `succinctly yq` re-renders that file as `--unwrapScalar=false` would (`|\n  *e0`, `'*e0'`, `'...'`, `"\tx"`, `'@x'`, `'[a'`, `'%FOO'`, verified against v4.53.3).
 If that re-rendered buffer still fails `YamlIndex::build_yq` — for instance `-i '.a[]'` over `["a: 1", "- x"]`, where two unseparated scalars on adjacent lines fail both unwrapped (`a: 1` / `- x`) and wrapped (`"a: 1"` / `"- x"`) — `succinctly yq` refuses to write, exits non-zero, and leaves the target file untouched.
+Over several files without `--eval-all`, where every result goes into the first file, output that does not read back is not re-rendered but refused ([#9042](https://github.com/rust-works/succinctly/issues/9042)): the files are left untouched, and `--unwrapScalar=false` writes it.
 
 A top-level string that reads back as a *different* valid YAML value still matches `yq` unquoted under ADR-0018 rule 3: `"a: b"` (mapping), `"- x"` (sequence), `"&x y"` (anchored scalar), `"123"` (integer), `"# c"` (comment/null), `"x #c"` (scalar plus comment), `"---"` (document marker/null), and `"?"` (empty explicit-key mapping), as well as intentional YAML-emitting idioms such as `.spec | to_yaml` and block scalars holding YAML text (`.raw` holding `k: 1`).
 Passing `--unwrapScalar=true` (or `-r`) explicitly disables the fallback and matches `yq` verbatim, and non-YAML-in/YAML-out combinations (`-p base64 -i`, `-p props -i`, `-o json -i`, `-0 -i`) are untouched.
@@ -8285,8 +8288,7 @@ Under `-0` the NUL replaces the line break the header ends in (`# c<NUL>`, and a
 yq evaluates a list of one document as that document alone, so a list that holds one null document takes the route a run without `--eval-all` takes.
 A list of several documents still prints an empty one among them as `null` (`yq ea '[.]'` over `a: 1` / `---` is `- a: 1` / `-`, and `succinctly yq` prints `- null` for the second), because the route that evaluates the list has no spelling for an empty node.
 Not covered: without `--eval-all`, `-` cannot be known to be empty before it is read, so an
-empty stdin mixed with empty files reads nothing at all; and `-i` over several files edits the file each
-document came from, where yq writes the result into the first file. A file holding only comments, `---` or a line
+empty stdin mixed with empty files reads nothing at all. A file holding only comments, `---` or a line
 break is a document and is read as one, except where `--eval-all` reads none
 ([#8127](#--eval-all-reads-no-document-from-a-later-comment-only-file-8127)). A write to a comment-only file prints the write without the comment,
 where yq keeps it above (`# c` / `a: 1`).
@@ -8318,8 +8320,7 @@ Still different:
 - A comment beside a later `---` is still lost where a blank line, or a comment line ending in `\r`, stands between it and the content, where the content is a sequence item with a comment after its `- `, under `-o=props`, and in what `ea -i` writes; yq keeps it above the content in each (`a: 1` / `--- # e` / blank / `d: 3`).
   So is one on a `---` line that ends in `\r`.
 - `ea -i` writes the empty document of a later file's first `---` of two as `null`, where yq writes it empty (below).
-- Under `--unwrapScalar=false`, single-file `-i` and the first file of a plain multi-file `-i` now write the empty line after a header-only document as yq does ([#8259](https://github.com/rust-works/succinctly/issues/8259)), while a file after the first in plain multi-file `-i` still omits it.
-  yq's `-i` over several files writes every result to the first and leaves later files untouched, where `succinctly yq` writes each file back to itself, so adding the line to a later file would change files yq leaves alone ([#8201](https://github.com/rust-works/succinctly/issues/8201)).
+- Under `--unwrapScalar=false`, `-i` writes the empty line after a header-only document as yq does ([#8259](https://github.com/rust-works/succinctly/issues/8259)); over several files it writes what the run prints (#9042).
 - Under `--unwrapScalar=false` a later file of one `---` document with a comment still takes the header route, which prints the lines under the marker as written, with no empty line of the document's own, and drops a comment beside the marker: yq prints the empty line first and every comment under it (`a: 1` / `---` / blank / `# c` for `--- # c`).
 - A later file's `---` document is not read this way when the file ends a line of text in a lone `\r` or holds a Unicode line break (U+0085, U+2028, U+2029): such a file is read as a first file would be, where yq reads what follows the break.
   A later file containing a disallowed control character (`0x00..=0x1F` other than TAB/LF/CR, `U+FFFE`, or `U+FFFF`) is now rejected at exit 1 as yq does ([#8804](https://github.com/rust-works/succinctly/issues/8804)).
@@ -9116,7 +9117,7 @@ These rows differ:
   `ea -i` with an empty first XML, TOML, properties, CSV or INI file stops with `YAML parse error: empty input`, where yq writes the results into it.
   It also stops with a YAML parse error over a first file of those formats that may hold a comment (`#`, `!` or `<!--`) and is not also YAML text, rather than drop the comment (#4380).
   Otherwise `ea -i` writes the first file as yq does, an empty YAML one included ([#8177](https://github.com/rust-works/succinctly/issues/8177)), with the presentation `--eval-all` keeps (comments and styles can differ).
-  `-i` without `--eval-all` leaves an empty file among several as it was, where yq writes every result into the first file, and `--split-exp` names no file after it.
+  `-i` over several files writes no result for an empty XML file among them, where yq writes one, and `--split-exp` names no file after it.
   Reading the `null` there would write files yq does not write: a comment-only file's comment is lost (yq writes `# c` above `a: 1` for `.a = 1`), `-o=xml` writes nothing for it where yq writes `null`, and `--split-exp '.a // "n"'` writes an empty line where yq writes `a: null`.
 - **The `null` of an empty, blank or comment-only file** ([#8162](https://github.com/rust-works/succinctly/issues/8162)) is not yq's node everywhere.
   A comment-only file's comment is lost (`.a = 1` prints `a: 1`, where yq prints `# c` above it, and `head_comment` is empty where yq's is `c`).
@@ -9452,7 +9453,7 @@ These still differ:
   yq counts every node it prints but a `!!null` one and a `!!bool` one whose text is `false`, so `False`, `FALSE`, `!!bool no`, `false` or `~` under a custom tag, and an alias node are matches to it.
   `tests/yq_cli/i8181.rs` pins the rows captured from yq v4.53.3.
   A program that does more than navigate keeps the value's truthiness, because it can keep a node yq drops (`select(. == false)` keeps `False` here and not in yq), and the rule would then write that file; so `-e '.a, false'` over `a: False` reports no match where yq exits 0.
-  Under `-i` the value's truthiness also decides over several files, with or without `ea`, with an output other than YAML, and for an alias, where this would write other text than yq (`false` for `-o json` over `!foo false`, the target for an alias); those runs leave the files yq writes.
+  Under `-i` the value's truthiness also decides over several files under `ea`, with an output other than YAML, and for an alias, where this would write other text than yq (`false` for `-o json` over `!foo false`, the target for an alias); those runs leave the files yq writes.
   `ea -e .` over a document whose root has a custom tag over `~` reports no match where yq exits 0.
 - **The slice of a `!!null` node is no match only where the node rule applies** ([#8219](https://github.com/rust-works/succinctly/issues/8219)).
   yq's slice keeps its target's tag, so the slice of a null or a missing value is a `!!null` node, printed `!!null []` (`[]` under `-o json`), and `-e` counts it as no match.

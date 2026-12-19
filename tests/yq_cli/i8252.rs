@@ -207,19 +207,19 @@ fn a_match_under_e_does_not_write_a_failed_run_8252() -> Result<()> {
     )
 }
 
-/// succinctly's own: a file named twice is read the second time as the run would have written it
-/// (#8171), so here its second reading raises; the run writes nothing, where the first reading's
-/// `x: 2` used to stay written. yq reads it as it was both times, exits 0 and writes `x: 2` twice
-/// to it.
+/// yq reads a file named twice as it was both times (#9042), so its second reading does not see
+/// the first one's `x: 2` and nothing raises.
 #[test]
-fn a_file_named_twice_that_raises_the_second_time_is_left_alone_8252() -> Result<()> {
-    expect_untouched(
+fn a_file_named_twice_is_read_as_it_was_both_times_8252() -> Result<()> {
+    let got = run(
         &[],
         &["-i", ".x += 1 | with(select(.x == 3); error(\"three\"))"],
         &[("a.yml", "x: 1\n")],
         &["a.yml", "a.yml"],
-        Some("Error: three\n"),
-    )
+    )?;
+    assert_eq!((got.stderr.as_str(), got.code), ("", Some(0)));
+    assert_eq!(got.read("a.yml")?, "x: 2\n---\nx: 2\n");
+    Ok(())
 }
 
 /// `--on-error` (a succinctly extension) does not change it: a run with an error writes no file.
@@ -242,20 +242,20 @@ fn on_error_modes_write_no_file_8252() -> Result<()> {
     Ok(())
 }
 
-/// succinctly's own, unchanged: a run with no error still writes each file back to itself, with
-/// the bytes it wrote before #8252, where yq writes every result into the first file.
+/// yq: a run with no error writes every result into the first file (#9042).
 #[test]
-fn a_run_with_no_error_still_writes_each_file_8252() -> Result<()> {
+fn a_run_with_no_error_writes_the_first_file_8252() -> Result<()> {
+    let second = "x: 2\n---\nx: 3\n";
     let got = run(
         &[],
         &["-i", ".x += 1"],
-        &[("a.yml", "x: 1\n"), ("b.yml", "x: 2\n---\nx: 3\n")],
+        &[("a.yml", "x: 1\n"), ("b.yml", second)],
         &["a.yml", "b.yml"],
     )?;
     assert_eq!((got.stderr.as_str(), got.code), ("", Some(0)));
-    assert_eq!(got.read("a.yml")?, "x: 2\n");
-    assert_eq!(got.read("b.yml")?, "x: 3\n---\nx: 4\n");
-    // A file named twice is read back as written (#8171).
+    assert_eq!(got.read("a.yml")?, "x: 2\n---\nx: 3\n---\nx: 4\n");
+    assert_eq!(got.read("b.yml")?, second);
+    // A file named twice is read as it was both times.
     let got = run(
         &[],
         &["-i", ".x += 1"],
@@ -263,11 +263,11 @@ fn a_run_with_no_error_still_writes_each_file_8252() -> Result<()> {
         &["a.yml", "./a.yml"],
     )?;
     assert_eq!((got.stderr.as_str(), got.code), ("", Some(0)));
-    assert_eq!(got.read("a.yml")?, "x: 3\n");
+    assert_eq!(got.read("a.yml")?, "x: 2\n---\nx: 2\n");
     Ok(())
 }
 
-/// The write keeps a file's permissions and writes through a symbolic link, as before.
+/// The write keeps the first file's permissions and writes through a symbolic link.
 #[cfg(unix)]
 #[test]
 fn a_run_of_several_files_keeps_modes_and_links_8252() -> Result<()> {
@@ -278,28 +278,40 @@ fn a_run_of_several_files_keeps_modes_and_links_8252() -> Result<()> {
     std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o600))?;
     std::fs::write(dir.path().join("real.yml"), "x: 2\n")?;
     std::os::unix::fs::symlink("real.yml", dir.path().join("b.yml"))?;
-    let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
-        .args(["yq", "-i", ".y = 1", "a.yml", "b.yml"])
-        .current_dir(dir.path())
-        .output()?;
+    let write = |names: [&str; 2]| {
+        Command::new(env!("CARGO_BIN_EXE_succinctly"))
+            .args(["yq", "-i", ".y = 1"])
+            .args(names)
+            .current_dir(dir.path())
+            .output()
+    };
+    let output = write(["a.yml", "b.yml"])?;
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(std::fs::read_to_string(&a)?, "x: 1\ny: 1\n");
+    assert_eq!(
+        std::fs::read_to_string(&a)?,
+        "x: 1\ny: 1\n---\nx: 2\ny: 1\n"
+    );
     assert_eq!(std::fs::metadata(&a)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("real.yml"))?,
+        "x: 2\n"
+    );
+    let output = write(["b.yml", "b.yml"])?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     let link = std::fs::symlink_metadata(dir.path().join("b.yml"))?;
     assert!(link.file_type().is_symlink());
     assert_eq!(
         std::fs::read_to_string(dir.path().join("real.yml"))?,
-        "x: 2\ny: 1\n"
+        "x: 2\ny: 1\n---\nx: 2\ny: 1\n"
     );
     Ok(())
 }
 
-/// main's answer, kept: a hard link to a file named before it is the same file, so its reading
-/// sees what the run wrote for the first name (`x: 3`, the program applied twice), as a file named
-/// twice does. yq reads both from the disk and writes both results into the first.
+/// The first file is written in place, so a hard link to it changes with it, where yq replaces the
+/// file and leaves the link's other name as it was. Both readings are of the file as it was.
 #[cfg(unix)]
 #[test]
-fn a_hard_link_is_read_back_as_written_8252() -> Result<()> {
+fn a_hard_link_is_read_as_it_was_8252() -> Result<()> {
     let dir = TempDir::new()?;
     std::fs::write(dir.path().join("a.yml"), "x: 1\n")?;
     std::fs::hard_link(dir.path().join("a.yml"), dir.path().join("b.yml"))?;
@@ -308,8 +320,12 @@ fn a_hard_link_is_read_back_as_written_8252() -> Result<()> {
         .current_dir(dir.path())
         .output()?;
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(std::fs::read_to_string(dir.path().join("a.yml"))?, "x: 3\n");
-    assert_eq!(std::fs::read_to_string(dir.path().join("b.yml"))?, "x: 3\n");
+    for name in ["a.yml", "b.yml"] {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(name))?,
+            "x: 2\n---\nx: 2\n"
+        );
+    }
     Ok(())
 }
 
@@ -341,9 +357,8 @@ fn a_failed_write_names_the_first_spelling_8252() -> Result<()> {
     Ok(())
 }
 
-/// succinctly's own (`halt` is a jq extension yq does not have): `halt` still ends the run with its
-/// own exit status, 0, after an earlier file raised; the run writes no file now, where the files
-/// between the two used to be written.
+/// The run stops at the first error, as yq's does (#9042), so a later `halt` (a jq extension) is
+/// never reached, and no file is written.
 #[test]
 fn halt_after_an_error_writes_no_file_8252() -> Result<()> {
     let files = [
@@ -361,15 +376,14 @@ fn halt_after_an_error_writes_no_file_8252() -> Result<()> {
         &files,
         &["a.yml", "b.yml", "c.yml"],
     )?;
-    assert_eq!((got.stderr.as_str(), got.code), ("Error: boom\n", Some(0)));
+    assert_eq!((got.stderr.as_str(), got.code), ("Error: boom\n", Some(1)));
     for (name, text) in files {
         assert_eq!(got.read(name)?, text, "{name}");
     }
     Ok(())
 }
 
-/// succinctly's own: with nothing written, a file that cannot be written is never reached, so a
-/// run with an error and a later `halt` exits with the halt's 0 where the failed write made it 1.
+/// With nothing written, a file that cannot be written is never reached.
 #[cfg(unix)]
 #[test]
 fn halt_after_an_error_does_not_reach_a_read_only_file_8252() -> Result<()> {
@@ -395,7 +409,7 @@ fn halt_after_an_error_does_not_reach_a_read_only_file_8252() -> Result<()> {
     let stderr = String::from_utf8(output.stderr)?;
     assert_eq!(
         (stderr.as_str(), output.status.code()),
-        ("Error: !!int () cannot be added to a !!map ()\n", Some(0))
+        ("Error: !!int () cannot be added to a !!map ()\n", Some(1))
     );
     assert_eq!(std::fs::read_to_string(&a)?, "x: 0\n");
     assert_eq!(

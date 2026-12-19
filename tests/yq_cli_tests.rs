@@ -5691,11 +5691,13 @@ fn test_yq_inplace_mixed_yaml_json_files_keeps_yaml_duplicate_keys_2276() -> Res
         .stdin(Stdio::null())
         .output()?;
     assert!(output.status.success());
+    // Both files' results go into the first (#9042).
     assert_eq!(
         std::fs::read_to_string(&yaml_file)?,
-        "a: 1\na: 2\n",
-        "a `.yaml` first file keeps the fast path, so its duplicate keys survive"
+        "a: 1\na: 2\n---\n{\"b\": 1, \"b\": 2}\n",
+        "a `.yaml` first file keeps the fast path, so duplicate keys survive"
     );
+    assert_eq!(std::fs::read_to_string(&json_file)?, "{\"b\":1,\"b\":2}");
 
     Ok(())
 }
@@ -17988,7 +17990,8 @@ fn test_inplace_multi_file_halt_leaves_untouched_files_alone() -> Result<()> {
         .output()?;
 
     assert!(output.status.success());
-    assert_eq!(std::fs::read_to_string(f1.path())?, "a: 101\n");
+    // Every result goes into the first file (#9042), and a halted run writes nothing.
+    assert_eq!(std::fs::read_to_string(f1.path())?, "a: 1\n");
     assert_eq!(std::fs::read_to_string(f2.path())?, "a: 2\n");
     assert_eq!(std::fs::read_to_string(f3.path())?, "a: 3\n");
     Ok(())
