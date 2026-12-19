@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use indexmap::{IndexMap, IndexSet};
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{BufWriter, IsTerminal, Read, Write};
 use std::path::Path;
@@ -18766,6 +18766,13 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
             }
         },
         write => {
+            // `.x |= del(Q)` is `del(.x | Q)` in yq, and the flat write is one the cursor answers
+            // (#8103).
+            if let Some(resolved) = flatten_update_write(write)
+                .and_then(|flat| resolve_flat_update(cursor, &flat, defs, wrapped))
+            {
+                return Some(resolved);
+            }
             let deleting = is_del(write);
             let is_meta_assign = matches!(strip_parens(write), Expr::MetaAssign { .. });
             let decline_empty = wrapped && !deleting;
@@ -18780,6 +18787,286 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
                 )
             })
         }
+    }
+}
+
+/// A write `W` under `PATH |= W`, which yq runs as one write on the nodes `PATH | Q` (#8103).
+struct FlatUpdate {
+    /// The navigation to the nodes `W` runs on: `PATH`, or `PATH | P` for `PATH |= (P |= W)`.
+    updated: Expr,
+    /// `W`.
+    inner: Expr,
+    /// `Q`, the target of `W`.
+    target: Expr,
+}
+
+/// `flat` as the flat write, `del(PATH | Q)` for `PATH |= del(Q)`, resolved on the cursor; `None`
+/// where the cursor would not run it as yq runs the nested write, which then runs as written:
+///
+/// - on a document with a merge key, where the `path` of a selected merged member has no prefix,
+///   and for `|=` and the compound operators on one with an alias;
+/// - where one updated node holds another, or a `del` would reach one list item from two of them;
+/// - where the target reaches a missing node or iterates a null, which yq's traversal creates and
+///   the flat write does not;
+/// - where no updated node is there to select on.
+///
+/// `|=` also creates an updated node that is null or missing, so where some are and others are
+/// not, the flat write covers the others and `W` then runs as written over those alone, which
+/// hold nothing for it to select wrongly.
+fn resolve_flat_update<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    flat: &FlatUpdate,
+    defs: &[&Expr],
+    wrapped: bool,
+) -> Option<Expr> {
+    // An update reads each node it writes, and reads an alias there through to its anchor.
+    let updates = !matches!(
+        &flat.inner,
+        Expr::Builtin(Builtin::Del(_)) | Expr::Assign { .. }
+    );
+    if succinctly::yaml::may_hold_merge_keys(cursor) || (updates && cursor.index().has_aliases()) {
+        return None;
+    }
+    // What `prefix | ask` answers on the document.
+    let answers = |prefix: &[&Expr], ask: Builtin| -> Option<Vec<OwnedValue>> {
+        let stages = prefix
+            .iter()
+            .map(|stage| (*stage).clone())
+            .chain([Expr::Builtin(ask)])
+            .collect::<Vec<_>>();
+        let mut scratch = ErrorSink::default();
+        let results = evaluate_yaml_cursor_core(
+            cursor,
+            &Expr::Pipe(stages.into()),
+            &mut scratch,
+            false,
+            false,
+            false,
+            CoreRoute::inner(None),
+        )
+        .ok()?;
+        (!scratch.hit()).then(|| results.into_iter().map(|(value, _)| value).collect())
+    };
+    let is_null = |tag: &OwnedValue| matches!(tag, OwnedValue::String(tag) if tag == "!!null");
+    let by_tag = |op| {
+        Expr::Builtin(Builtin::Select(Box::new(Expr::Compare {
+            op,
+            left: Box::new(Expr::Builtin(Builtin::Tag)),
+            right: Box::new(Expr::Literal(Literal::String("!!null".into()))),
+        })))
+    };
+    let tags = answers(&[&flat.updated], Builtin::Tag)?;
+    let nulls = tags.iter().filter(|tag| is_null(tag)).count();
+    if nulls == tags.len() {
+        return None;
+    }
+    // `(.l, .l[]) |= W` runs `W` inside `.l` on what it left of `.l`.
+    if comma_alternatives(&[&flat.updated])?.len() > 1
+        && holds_one_another(&answers(&[&flat.updated], Builtin::PathNoArg)?)
+    {
+        return None;
+    }
+    let held = by_tag(jq::CompareOp::Ne);
+    // Whether every node the ways through `Q` pass is there, from the updated nodes that are.
+    let reaches = comma_alternatives(&[&flat.updated])?.iter().all(|way| {
+        let iterates_no_null = |prefix: &[&Expr]| {
+            answers(prefix, Builtin::Tag).is_some_and(|tags| !tags.iter().any(is_null))
+        };
+        let updated = way.iter().enumerate().all(|(at, stage)| {
+            !matches!(strip_optional(stage), Expr::Iterate) || iterates_no_null(&way[..at])
+        });
+        updated
+            && comma_alternatives(&[&flat.target]).is_some_and(|below| {
+                below.iter().all(|below| {
+                    let mut from = way.clone();
+                    from.push(&held);
+                    below.iter().all(|stage| match strip_optional(stage) {
+                        Expr::Identity | Expr::Builtin(Builtin::Select(_)) => {
+                            from.push(stage);
+                            true
+                        }
+                        Expr::Iterate => {
+                            let ok = iterates_no_null(&from);
+                            from.push(stage);
+                            ok
+                        }
+                        Expr::Field(_) | Expr::Index { .. } => {
+                            from.push(stage);
+                            // A missing node is on no line.
+                            answers(&from, Builtin::Line).is_some_and(|lines| {
+                                !lines.iter().any(|line| matches!(line, OwnedValue::Int(0)))
+                            })
+                        }
+                        _ => false,
+                    })
+                })
+            })
+    });
+    if !reaches {
+        return None;
+    }
+    // yq selects again on each visit, so a list visited twice (`(.x, .x)`, or an anchor and its
+    // alias) has lost what the first visit deleted; the flat write selects on both visits first
+    // and deletes the same index twice, taking an item yq keeps.
+    if tags.len() - nulls > 1 && matches!(&flat.inner, Expr::Builtin(Builtin::Del(_))) {
+        let selected = [&flat.updated, &held, &flat.target];
+        if selects_an_item_twice(
+            &answers(&selected, Builtin::PathNoArg)?,
+            &answers(&selected, Builtin::Line)?,
+            &answers(&selected, Builtin::Column)?,
+        ) {
+            return None;
+        }
+    }
+    let mut over = vec![flat.updated.clone()];
+    if nulls > 0 {
+        over.push(held.clone());
+    }
+    let write = retarget_write(&flat.inner, &mut |target| {
+        let mut stages = over.clone();
+        stages.push(target.clone());
+        Some(Expr::pipe(stages))
+    })?;
+    let resolved = resolve_metadata_write_targets_in(cursor, &write, defs, wrapped)?;
+    if nulls == 0 {
+        return Some(resolved);
+    }
+    // The null nodes by their paths, so the write does not iterate the others again; a missing
+    // one has no path, and is found by the selection instead.
+    let select_null = Expr::pipe(vec![flat.updated.clone(), by_tag(jq::CompareOp::Eq)]);
+    let paths = answers(&[&select_null], Builtin::PathNoArg)?;
+    let literal: Option<Vec<Expr>> = paths
+        .iter()
+        .map(|at| match navigation_for(at)? {
+            Expr::Identity => None,
+            step => Some(step),
+        })
+        .collect();
+    let nulls = match literal {
+        Some(mut steps) if steps.len() == 1 => steps.remove(0),
+        Some(steps) => Expr::Paren(Box::new(Expr::Comma(steps))),
+        None => select_null,
+    };
+    let created = Expr::Update {
+        path: Box::new(nulls),
+        filter: Box::new(flat.inner.clone()),
+    };
+    Some(Expr::Pipe(vec![resolved, created].into()))
+}
+
+/// Whether one of the nodes at `paths` is inside another; a node listed twice is not.
+fn holds_one_another(paths: &[OwnedValue]) -> bool {
+    let keys: BTreeSet<Vec<Result<i64, &str>>> = paths
+        .iter()
+        .filter_map(|path| {
+            let OwnedValue::Array(steps) = path else {
+                return None;
+            };
+            Some(
+                steps
+                    .iter()
+                    .map(|step| match step {
+                        OwnedValue::Int(idx) => Ok(*idx),
+                        OwnedValue::String(key) => Err(&**key),
+                        _ => Err(""),
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    keys.iter()
+        .any(|key| (0..key.len()).any(|len| keys.contains(&key[..len])))
+}
+
+/// Whether two of the selected nodes are one list item: the same position in the document, which
+/// is the anchor's for an item reached through an alias.
+fn selects_an_item_twice(
+    paths: &[OwnedValue],
+    lines: &[OwnedValue],
+    columns: &[OwnedValue],
+) -> bool {
+    let mut seen = BTreeSet::new();
+    paths
+        .iter()
+        .zip(lines.iter().zip(columns))
+        .filter(|(path, _)| {
+            matches!(path, OwnedValue::Array(steps) if matches!(steps.last(), Some(OwnedValue::Int(_))))
+        })
+        .any(|(_, at)| match at {
+            (OwnedValue::Int(line), OwnedValue::Int(column)) => !seen.insert((*line, *column)),
+            _ => true,
+        })
+}
+
+/// `stage` without its parentheses and `?`s.
+fn strip_optional(stage: &Expr) -> &Expr {
+    let mut stage = strip_parens(stage);
+    while let Expr::Optional(inner) = stage {
+        stage = strip_parens(inner);
+    }
+    stage
+}
+
+/// `write` where it is `PATH |= W` (`with(PATH; W)`) over a write `W` of its own: `del(Q)`,
+/// `Q |= f`, or `Q = v` for a literal `v`, which reads the same from either side.
+///
+/// `None` where that is not the same write: a `PATH` that does more than step (a selection, `..`, a
+/// slice), or a `Q` that can answer the node it starts at ([`may_yield_its_input`]), climbs with
+/// `parent`, or does more than navigate and filter.
+fn flatten_update_write(write: &Expr) -> Option<FlatUpdate> {
+    let Expr::Update { path, filter } = strip_parens(write) else {
+        return None;
+    };
+    let steps_only = is_pure_navigation(path)
+        && !jq::walk::any_subexpr(path, &mut |e| {
+            matches!(
+                e,
+                Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys | Expr::Slice { .. }
+            )
+        });
+    if !steps_only {
+        return None;
+    }
+    if let Some(nested) = flatten_update_write(filter) {
+        return Some(FlatUpdate {
+            updated: Expr::pipe(vec![(**path).clone(), nested.updated]),
+            ..nested
+        });
+    }
+    let inner = strip_parens(filter);
+    let target = match inner {
+        Expr::Builtin(Builtin::Del(target)) => target,
+        Expr::Update { path, .. } => path,
+        Expr::Assign { path, value }
+        | Expr::CompoundAssign { path, value, .. }
+        | Expr::AlternativeAssign { path, value }
+            if is_plain_literal(value) =>
+        {
+            path
+        }
+        _ => return None,
+    };
+    let stays_below = navigates_and_filters_only(target)
+        && !may_yield_its_input(target)
+        && !jq::walk::contains_builtin(target, |b| {
+            matches!(b, Builtin::Parent | Builtin::ParentN(_))
+        });
+    stays_below.then(|| FlatUpdate {
+        updated: (**path).clone(),
+        inner: inner.clone(),
+        target: (**target).clone(),
+    })
+}
+
+/// Whether `expr` builds its value from literals alone.
+fn is_plain_literal(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Literal(_) => true,
+        Expr::Array(inner) => match strip_parens(inner) {
+            Expr::Comma(items) => items.iter().all(is_plain_literal),
+            single => is_plain_literal(single),
+        },
+        _ => false,
     }
 }
 
