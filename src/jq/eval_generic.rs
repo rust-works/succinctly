@@ -48465,11 +48465,11 @@ fn is_field_steps(stage: &Expr) -> bool {
 /// Apply the field steps of `stages` ([`is_field_steps`]) to `element` in order, `None` when a
 /// step is over something jq cannot index by name (anything but an object or `null`); the
 /// second member is the last step's name.
-fn apply_field_steps(
+fn apply_field_steps<S: EvalSemantics>(
     stages: &[Expr],
     mut element: OwnedValue,
 ) -> Option<(OwnedValue, Option<&str>)> {
-    fn step<'a>(
+    fn step<'a, S: EvalSemantics>(
         stage: &'a Expr,
         element: &mut OwnedValue,
         last: &mut Option<&'a str>,
@@ -48478,7 +48478,9 @@ fn apply_field_steps(
             Expr::Field(name) => {
                 *element = match &*element {
                     OwnedValue::Object(map) => {
-                        map.get(name.as_str()).cloned().unwrap_or(OwnedValue::Null)
+                        super::eval::lookup_owned_object_field::<S>(map, name.as_str())
+                            .cloned()
+                            .unwrap_or(OwnedValue::Null)
                     }
                     owned_null!() => OwnedValue::Null,
                     _ => return None,
@@ -48488,13 +48490,13 @@ fn apply_field_steps(
             }
             Expr::Pipe(stages) => stages
                 .iter()
-                .try_for_each(|stage| step(stage, element, last)),
+                .try_for_each(|stage| step::<S>(stage, element, last)),
             _ => None, // patchcov: coverage tolerate-line reason="unreachable: every stage was admitted by `is_field_steps`"
         }
     }
     let mut last = None;
     for stage in stages {
-        step(stage, &mut element, &mut last)?;
+        step::<S>(stage, &mut element, &mut last)?;
     }
     Some((element, last))
 }
@@ -48559,7 +48561,7 @@ fn try_fused_slice_key<S: EvalSemantics, V: DocumentValue>(
                 to_owned::<S, _>(&cursor.value()).ok()?
             }
         };
-        let (_, last) = apply_field_steps(steps, element)?;
+        let (_, last) = apply_field_steps::<S>(steps, element)?;
         OwnedValue::String(last?.into())
     };
     let mut keyed = false;
@@ -65037,7 +65039,9 @@ fn step_owned_binding<'a>(val: &'a OwnedValue, step: BindingKeyStep<'_>) -> Opti
             let slot = resolve_slot_index(items.len(), idx)?;
             items.get(slot)
         }
-        (OwnedValue::Object(map), BindingKeyStep::Field(name)) => map.get(name),
+        (OwnedValue::Object(map), BindingKeyStep::Field(name)) => {
+            map.get_following_copied_merge(name)
+        }
         _ => None,
     }
 }
@@ -72330,7 +72334,7 @@ fn owned_identity_getpath_step<S: EvalSemantics, V: DocumentValue>(
         for component in components {
             let parent = Rc::new(current.clone());
             let step_comp = owned_index_component::<S, V>(&current, &current_id, component.clone());
-            current = owned_child_at(&current, &step_comp);
+            current = owned_child_at::<S>(&current, &step_comp);
             current_id = jq_step_identity::<S, V>(&current_id, &parent, step_comp);
         }
         out.push((v, current_id));
@@ -72345,10 +72349,12 @@ fn owned_identity_getpath_step<S: EvalSemantics, V: DocumentValue>(
 /// ancestor chain [`owned_identity_getpath_step`] records for `parent`,
 /// which is `getpath`'s own "missing is null" rule applied one step at a
 /// time.
-fn owned_child_at(value: &OwnedValue, component: &OwnedValue) -> OwnedValue {
+fn owned_child_at<S: EvalSemantics>(value: &OwnedValue, component: &OwnedValue) -> OwnedValue {
     match (value, component) {
         (OwnedValue::Object(map), OwnedValue::String(k)) => {
-            map.get(k.as_str()).cloned().unwrap_or(OwnedValue::Null)
+            super::eval::lookup_owned_object_field::<S>(map, k.as_str())
+                .cloned()
+                .unwrap_or(OwnedValue::Null)
         }
         (OwnedValue::Array(items), OwnedValue::Int(i)) => usize::try_from(*i)
             .ok()
