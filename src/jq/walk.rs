@@ -23,6 +23,7 @@ use alloc::borrow::Cow;
 use alloc::boxed::Box;
 #[cfg(not(test))]
 use alloc::rc::Rc;
+use alloc::vec;
 #[cfg(test)]
 use std::rc::Rc;
 
