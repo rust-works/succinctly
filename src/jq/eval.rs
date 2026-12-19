@@ -1466,48 +1466,66 @@ pub(crate) mod yq_write_rhs {
     }
 }
 
-/// Whether the input of the `del(...)` about to run is a node with a parent (#9057). yq's
+/// How many ancestors the input of the `del(...)` about to run has, 0 for none, and `None` where
+/// that is not known: a computed value may keep the parent of what it was made from (#9057). yq's
 /// `del(rhs)` removes what `rhs` names from its parents and passes its input node on, so a
 /// `del(.)` of a navigated node still answers that node; only one with no parent (the document
 /// root, a constructed value) is removed from the stream. Set by the cursor bridge for a lone
 /// `del` stage, and taken by the first delete that runs, so a `del` nested in its path sees none.
+/// The count is 1 for any input with a parent unless the path names `parent` (#9131): see
+/// [`yq_del_input_depth`].
 #[cfg(feature = "std")]
 pub(crate) mod yq_del_input_has_parent {
     use std::cell::Cell;
 
     thread_local! {
-        static HAS_PARENT: Cell<bool> = const { Cell::new(false) };
+        static DEPTH: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
-    pub(crate) fn take() -> bool {
-        HAS_PARENT.with(|c| c.replace(false))
+    pub(crate) fn take() -> Option<usize> {
+        DEPTH.with(Cell::take)
     }
 
     #[must_use]
-    pub(crate) struct Guard(bool);
+    pub(crate) struct Guard(Option<usize>);
 
-    pub(crate) fn enter(has_parent: bool) -> Guard {
-        Guard(HAS_PARENT.with(|c| c.replace(has_parent)))
+    pub(crate) fn enter(depth: Option<usize>) -> Guard {
+        Guard(DEPTH.with(|c| c.replace(depth)))
     }
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            HAS_PARENT.with(|c| c.set(self.0));
+            DEPTH.with(|c| c.set(self.0));
         }
     }
 }
 
 #[cfg(not(feature = "std"))]
 pub(crate) mod yq_del_input_has_parent {
-    pub(crate) fn take() -> bool {
-        false
+    pub(crate) fn take() -> Option<usize> {
+        None
     }
 
     pub(crate) struct Guard;
 
-    pub(crate) fn enter(_has_parent: bool) -> Guard {
+    pub(crate) fn enter(_depth: Option<usize>) -> Guard {
         Guard
     }
+}
+
+/// The depth [`yq_del_input_has_parent`] holds for a `del(path_expr)` of the node at `cursor`. The
+/// ancestors are counted only when `path_expr` climbs with `parent`, the one reader of the count.
+pub(crate) fn yq_del_input_depth<C: DocumentCursor>(path_expr: &Expr, cursor: &C) -> usize {
+    let mut at = cursor.document_parent();
+    if !any_subexpr(path_expr, &mut |e| yq_climb_hops(e).is_some()) {
+        return usize::from(at.is_some());
+    }
+    let mut depth = 0;
+    while let Some(parent) = at {
+        depth += 1;
+        at = parent.document_parent();
+    }
+    depth
 }
 
 /// Whether the `del()` walk running now is over an input that has a parent and stays (#9057,
@@ -1598,6 +1616,13 @@ pub(crate) mod yq_owned_at_doc_root {
 ///
 /// Nested updates (`with(.m; with(.x; del(.[1:])))`) save and restore the enclosing state on
 /// [`Guard`], so deleting `.x` sets `DELETED` only for `.x`'s update frame and never leaks to `.m`.
+///
+/// A `del` target that reads the node's metadata (`.x |= del(line)`, #9131) names the node too
+/// ([`yq_reader_del_of_target`]), but yq keeps the value of an integer mapping key there, and
+/// whether a key is an integer is not known on every route. So it deletes only in a slot marked by
+/// [`enter_slot`]: an array item, or a key that cannot be an integer ([`may_be_int_key`]). And only
+/// in a document known to share no node ([`enter_unshared`]): with an alias the body's writes may
+/// belong to the anchor's node, and a copied one may no longer say where it came from.
 #[cfg(feature = "std")]
 mod yq_update_self_delete {
     use std::cell::Cell;
@@ -1608,11 +1633,44 @@ mod yq_update_self_delete {
 
     thread_local! {
         static STATE: Cell<u8> = const { Cell::new(INACTIVE) };
+        static DELETABLE: Cell<bool> = const { Cell::new(false) };
+        static UNSHARED: Cell<bool> = const { Cell::new(false) };
     }
 
     #[inline(always)]
     pub(crate) fn is_armed() -> bool {
         STATE.with(Cell::get) != INACTIVE
+    }
+
+    /// Whether the node the update enters is in a slot yq is known to delete from its parent.
+    pub(crate) fn is_deletable_slot() -> bool {
+        DELETABLE.with(Cell::get) && UNSHARED.with(Cell::get)
+    }
+
+    #[must_use]
+    pub struct SlotGuard(&'static std::thread::LocalKey<Cell<bool>>, bool);
+
+    impl SlotGuard {
+        fn set(cell: &'static std::thread::LocalKey<Cell<bool>>, to: bool) -> Self {
+            Self(cell, cell.with(|c| c.replace(to)))
+        }
+    }
+
+    /// Says what [`is_deletable_slot`] answers for the node the update enters next; its body is run
+    /// with `false`.
+    pub(crate) fn enter_slot(deletable: bool) -> SlotGuard {
+        SlotGuard::set(&DELETABLE, deletable)
+    }
+
+    /// Says whether the document a program runs over is known to have no alias and no merge key.
+    pub(crate) fn enter_unshared(unshared: bool) -> SlotGuard {
+        SlotGuard::set(&UNSHARED, unshared)
+    }
+
+    impl Drop for SlotGuard {
+        fn drop(&mut self) {
+            self.0.with(|c| c.set(self.1));
+        }
     }
 
     #[inline(always)]
@@ -1775,6 +1833,21 @@ mod yq_update_self_delete {
         pub(crate) fn enter() -> Self {
             Self
         }
+    }
+
+    pub(crate) fn is_deletable_slot() -> bool {
+        false
+    }
+
+    #[must_use]
+    pub struct SlotGuard;
+
+    pub(crate) fn enter_slot(_deletable: bool) -> SlotGuard {
+        SlotGuard
+    }
+
+    pub(crate) fn enter_unshared(_unshared: bool) -> SlotGuard {
+        SlotGuard
     }
 
     pub(crate) fn was_deleted() -> bool {
@@ -58727,6 +58800,29 @@ pub fn enter_alias_refusal_scope(program: &Expr) -> AliasRefusalScope {
 /// The scope [`enter_alias_refusal_scope`] opens; dropping it closes the scope.
 pub struct AliasRefusalScope(#[allow(dead_code)] super::eval_generic::AliasRefusalGuard);
 
+/// Let an update's `del(line)` delete the updated node until the guard is dropped (#9131).
+///
+/// yq deletes it. `unshared` says that the document the program runs over has no alias and no merge
+/// key: without this scope such a `del` leaves the node, since it might be an alias's.
+///
+/// The setting belongs to the calling thread, as the file-names table does.
+#[must_use = "the scope ends when the guard is dropped"]
+pub fn enter_yq_unshared_document_scope(unshared: bool) -> YqUnsharedDocumentScope {
+    YqUnsharedDocumentScope(yq_update_self_delete::enter_unshared(unshared))
+}
+
+/// The scope [`enter_yq_unshared_document_scope`] opens; dropping it closes the scope.
+pub struct YqUnsharedDocumentScope(#[allow(dead_code)] yq_update_self_delete::SlotGuard);
+
+/// Whether `expr` has a `del` with a target that reads a node's metadata (`del(line)`), the one
+/// reader of [`enter_yq_unshared_document_scope`].
+pub fn yq_dels_by_metadata(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |e| {
+        matches!(e, Expr::Builtin(Builtin::Del(target))
+            if any_subexpr(target, &mut is_yq_slot_reader))
+    })
+}
+
 /// Refuse the environment and file operators until the returned guard is dropped (#7025).
 ///
 /// `disable_env_ops` refuses `env(..)`, `strenv(..)` and `envsubst`, and `disable_file_ops` refuses
@@ -69515,6 +69611,23 @@ fn is_root_path(path: &Expr) -> bool {
     is_effectively_identity(path)
 }
 
+/// Whether `key` may be the text of an integer mapping key, whose value yq does not delete through
+/// a metadata reader (#9131). A quoted `"0"` counts: the text does not tell it from `0`.
+fn may_be_int_key(key: &str) -> bool {
+    key.trim_start_matches(['-', '+'])
+        .starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// [`yq_update_self_delete::is_deletable_slot`] for the slot at the end of `fresh`, a run of steps
+/// that an update creates.
+fn fresh_slot_is_deletable(fresh: &[Expr]) -> bool {
+    match fresh.last().map(|step| unwrap_path_component(step).0) {
+        Some(Expr::Field(name)) => !may_be_int_key(name),
+        Some(Expr::Index { .. }) => true,
+        _ => false,
+    }
+}
+
 /// Whether an update body writes to the node it runs on (`. = {..}`, `. |= f`, `del(.)`,
 /// `setpath([]; X)`), at the top of a pipe, a group or behind a binding (#6861). That write replaces
 /// the node at the position the update names, so for an alias target it rebinds the position and
@@ -69682,6 +69795,12 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     let _write_rhs = yq_write_rhs::enter();
     let self_delete =
         (S::TAG == EvalTag::Yq && arm_self_delete).then(yq_update_self_delete::Guard::enter);
+    // #9131: before the position reads below become literals.
+    let names_target = (self_delete.is_some() && yq_update_self_delete::is_deletable_slot())
+        .then(|| yq_reader_del_of_target(filter_expr))
+        .flatten();
+    let filter_expr = names_target.as_ref().unwrap_or(filter_expr);
+    let _in_body = (S::TAG == EvalTag::Yq).then(|| yq_update_self_delete::enter_slot(false));
     let positioned = position_update_filter::<S>(filter_expr, pos)?;
     // #9089: a positioned filter's `key` reads are literals here, which would re-emit after an
     // empty stage where the read as written yields nothing; its pipes keep main's reading.
@@ -70186,6 +70305,8 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
                 if let Some(deletes) = deletes.as_mut().and_then(UpdateDeletes::jq) {
                     deletes.enter(OwnedValue::String(name.clone().into()));
                 }
+                let _slot = (S::TAG == EvalTag::Yq)
+                    .then(|| yq_update_self_delete::enter_slot(!may_be_int_key(name)));
                 let step = update_root_with_filter_step::<S>(
                     current,
                     filter_expr,
@@ -70282,6 +70403,7 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
                     // call, unconditional on the filter's outcome.
                     let child = index_child_pos(pos, *idx, arr.len());
                     let slot = write_index_slot(arr, *idx, true)?;
+                    let _slot = yq_update_self_delete::enter_slot(true);
                     let step = update_root_with_filter_step::<S>(
                         &mut arr[slot],
                         filter_expr,
@@ -70447,6 +70569,7 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
                         let mut removed: Option<Vec<usize>> = None;
                         for (index, elem) in arr.iter_mut().enumerate() {
                             let child = pos.map(|pos| pos.child(OwnedValue::Int(index as i64)));
+                            let _slot = yq_update_self_delete::enter_slot(true);
                             let step = update_root_with_filter_step::<S>(
                                 elem,
                                 filter_expr,
@@ -70525,6 +70648,7 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
                         let mut replaced_merge = false;
                         for (key, value) in map.iter_mut() {
                             let child = pos.map(|pos| pos.child(OwnedValue::String(key.into())));
+                            let _slot = yq_update_self_delete::enter_slot(!may_be_int_key(key));
                             let step = update_root_with_filter_step::<S>(
                                 value,
                                 filter_expr,
@@ -70637,6 +70761,11 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
             }
             let mut self_deleted = false;
             let defer_delete = deletes.as_ref().is_some_and(UpdateDeletes::is_jq);
+            // #9131: yq slices a `null` into a `null`, for which a `select` before the `del` may give
+            // nothing, and the body then never reaches the `del`. The slice here is an array.
+            let of_null_if_selected = S::TAG == EvalTag::Yq
+                && root.is_null()
+                && contains_builtin(filter_expr, |b| matches!(b, Builtin::Select(_)));
             let result = through_slice(
                 root,
                 *start,
@@ -70661,6 +70790,8 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
                 // wrongly; `.a[0:1] |= key` answers exactly as it did before
                 // #2522.
                 |sub| {
+                    let _slot =
+                        of_null_if_selected.then(|| yq_update_self_delete::enter_slot(false));
                     let step = update_root_with_filter_step::<S>(
                         sub,
                         filter_expr,
@@ -70917,6 +71048,7 @@ fn update_path_steps_impl<S: EvalSemantics>(
                         let slot = map.entry(name.clone()).or_insert(OwnedValue::Null);
                         let step = {
                             let _arm = yq_update_self_delete::Guard::enter();
+                            let _slot = yq_update_self_delete::enter_slot(!may_be_int_key(name));
                             update_path_steps_impl::<S>(
                                 slot,
                                 rest,
@@ -70989,6 +71121,8 @@ fn update_path_steps_impl<S: EvalSemantics>(
                     let _arm = (S::TAG == EvalTag::Yq
                         && rest_is_yq_slice_or_identity_run(remainder))
                     .then(yq_update_self_delete::Guard::enter);
+                    let _slot = (S::TAG == EvalTag::Yq)
+                        .then(|| yq_update_self_delete::enter_slot(fresh_slot_is_deletable(fresh)));
                     update_path_steps_impl::<S>(
                         &mut scratch,
                         remainder,
@@ -71098,6 +71232,7 @@ fn update_path_steps_impl<S: EvalSemantics>(
                                 pos.map(|pos| pos.child(OwnedValue::Int(actual_idx as i64)));
                             let step = {
                                 let _arm = yq_update_self_delete::Guard::enter();
+                                let _slot = yq_update_self_delete::enter_slot(true);
                                 update_path_steps_impl::<S>(
                                     &mut arr[actual_idx],
                                     rest,
@@ -71158,6 +71293,8 @@ fn update_path_steps_impl<S: EvalSemantics>(
                     let _arm = (S::TAG == EvalTag::Yq
                         && rest_is_yq_slice_or_identity_run(remainder))
                     .then(yq_update_self_delete::Guard::enter);
+                    let _slot = (S::TAG == EvalTag::Yq)
+                        .then(|| yq_update_self_delete::enter_slot(fresh_slot_is_deletable(fresh)));
                     update_path_steps_impl::<S>(
                         &mut scratch,
                         remainder,
@@ -71227,6 +71364,7 @@ fn update_path_steps_impl<S: EvalSemantics>(
                                     .map(|pos| pos.child(OwnedValue::Int(index as i64)));
                                 let step = {
                                     let _arm = yq_update_self_delete::Guard::enter();
+                                    let _slot = yq_update_self_delete::enter_slot(true);
                                     update_path_steps_impl::<S>(
                                         elem,
                                         rest,
@@ -71264,6 +71402,8 @@ fn update_path_steps_impl<S: EvalSemantics>(
                                     .map(|pos| pos.child(OwnedValue::String(key.into())));
                                 let step = {
                                     let _arm = yq_update_self_delete::Guard::enter();
+                                    let _slot =
+                                        yq_update_self_delete::enter_slot(!may_be_int_key(key));
                                     update_path_steps_impl::<S>(
                                         value,
                                         rest,
@@ -110733,35 +110873,200 @@ fn yq_reader_del_target_from_root(stages: &[Expr], split: usize) -> Option<Expr>
     }
 }
 
+/// Whether a `del(target)` names its own input, alone or beside other targets: `.`, or readers of
+/// its metadata (`line`, `. | tag`).
+pub(crate) fn yq_del_names_input(target: &Expr) -> bool {
+    match target {
+        Expr::Paren(inner) | Expr::Optional(inner) => yq_del_names_input(inner),
+        Expr::Comma(branches) => branches.iter().any(yq_del_names_input),
+        Expr::Pipe(stages) => stages
+            .iter()
+            .all(|stage| matches!(unwrap_paren(stage), Expr::Identity) || is_yq_slot_reader(stage)),
+        other => matches!(other, Expr::Identity) || is_yq_slot_reader(other),
+    }
+}
+
+/// `target` without the branches [`yq_del_names_input`] finds; `None` when there is no other.
+pub(crate) fn yq_del_targets_beside_input(target: &Expr) -> Option<Expr> {
+    yq_del_targets_without(target, &yq_del_names_input)
+}
+
+/// `target` without the branches that climb `most` parents or fewer from `del()`'s own input and
+/// end there or read metadata there (`parent`, `parent | line`); `None` when there is no other.
+pub(crate) fn yq_del_targets_not_climbing(target: &Expr, most: usize) -> Option<Expr> {
+    yq_del_targets_without(target, &|branch| {
+        yq_climb_from_input(branch).is_some_and(|(hops, _)| (1..=most).contains(&hops))
+    })
+}
+
+/// `target` without the branches `dropped` picks; `None` when there is no other.
+fn yq_del_targets_without(target: &Expr, dropped: &impl Fn(&Expr) -> bool) -> Option<Expr> {
+    match target {
+        Expr::Paren(inner) => {
+            yq_del_targets_without(inner, dropped).map(|rest| Expr::Paren(Box::new(rest)))
+        }
+        Expr::Optional(inner) => {
+            yq_del_targets_without(inner, dropped).map(|rest| Expr::Optional(Box::new(rest)))
+        }
+        Expr::Comma(branches) => {
+            let mut rest: Vec<Expr> = branches
+                .iter()
+                .filter_map(|branch| yq_del_targets_without(branch, dropped))
+                .collect();
+            match rest.len() {
+                0 => None,
+                1 => rest.pop(),
+                _ => Some(Expr::Comma(rest)),
+            }
+        }
+        other => (!dropped(other)).then(|| other.clone()),
+    }
+}
+
+/// How many parents up `parent` or `parent(N)` with a literal count climbs.
+fn yq_climb_hops(stage: &Expr) -> Option<usize> {
+    match unwrap_paren(stage) {
+        Expr::Builtin(Builtin::Parent) => Some(1),
+        Expr::Builtin(Builtin::ParentN(n)) => usize::try_from(owned_integer_literal(n)?).ok(),
+        _ => None,
+    }
+}
+
+/// How many parents above `del()`'s input the node is that the target `e` reads or names by
+/// climbing, and the metadata readers `e` runs on it. `None` for a target of any other shape.
+fn yq_climb_from_input(e: &Expr) -> Option<(usize, &[Expr])> {
+    let e = unwrap_paren(e);
+    let stages = match e {
+        Expr::Pipe(stages) => stages.as_slice(),
+        other => core::slice::from_ref(other),
+    };
+    let is_identity = |stage: &Expr| matches!(unwrap_paren(stage), Expr::Identity);
+    let start = stages.iter().position(|stage| !is_identity(stage))?;
+    let mut hops = 0usize;
+    let mut readers = &stages[start..];
+    while let Some((climb, rest)) = readers
+        .split_first()
+        .and_then(|(stage, rest)| Some((yq_climb_hops(stage)?, rest)))
+    {
+        hops = hops.saturating_add(climb);
+        readers = rest;
+    }
+    readers
+        .iter()
+        .all(is_yq_slot_reader)
+        .then_some((hops, readers))
+}
+
+/// What a `del()` runs on, which decides what a target that reads the input itself names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum YqDelInput {
+    /// The node an update is writing (`.a |= del(..)`, `with(.a; ..)`).
+    UpdateTarget,
+    /// A node with this many ancestors, 0 for one with no parent.
+    Depth(usize),
+}
+
+impl YqDelInput {
+    /// The target standing for the node `hops` parents above the input: `.` for one that can be
+    /// deleted from its own parent, which is the update's target deleting itself (#9057) or
+    /// nothing in the value passed on, and a literal for one with no parent, which stops yq's
+    /// back-to-front loop after every target has padded (#8020). A climb past the root names
+    /// nothing, and so does the root's own `key` (`reads_key`). `None` for a climb out of an
+    /// update's target, whose depth is not known here.
+    fn target_above(self, hops: usize, reads_key: bool) -> Option<Expr> {
+        match self {
+            Self::UpdateTarget => (hops == 0).then_some(Expr::Identity),
+            Self::Depth(depth) if hops < depth => Some(Expr::Identity),
+            Self::Depth(depth) if hops > depth || reads_key => Some(Expr::Builtin(Builtin::Empty)),
+            Self::Depth(_) => Some(Expr::Literal(Literal::Null)),
+        }
+    }
+}
+
+/// An update's `body` with the `del` targets that read its own target (`.a |= del(line)`, #9131)
+/// rewritten to name it: `.a |= del(.)`. Only a `del` reached through stages that leave the target
+/// in place runs on it; after `{..}` or `.x` it runs on another node. `None` where there is none.
+fn yq_reader_del_of_target(body: &Expr) -> Option<Expr> {
+    match body {
+        Expr::Paren(inner) => Some(Expr::Paren(Box::new(yq_reader_del_of_target(inner)?))),
+        Expr::Optional(inner) => Some(Expr::Optional(Box::new(yq_reader_del_of_target(inner)?))),
+        Expr::Builtin(Builtin::Del(target)) => {
+            yq_input_reader_del_target(target, YqDelInput::UpdateTarget)
+                .map(|target| Expr::Builtin(Builtin::Del(Box::new(target))))
+        }
+        Expr::Update { path, filter } if is_root_path(path) => Some(Expr::Update {
+            path: path.clone(),
+            filter: Box::new(yq_reader_del_of_target(filter)?),
+        }),
+        Expr::Pipe(stages) => {
+            let mut rewritten: Option<Vec<Expr>> = None;
+            for (i, stage) in stages.iter().enumerate() {
+                if let Some(stage) = yq_reader_del_of_target(stage) {
+                    rewritten.get_or_insert_with(|| stages.to_vec())[i] = stage;
+                }
+                if !yq_stage_keeps_target(stage) {
+                    break;
+                }
+            }
+            rewritten.map(|stages| Expr::Pipe(stages.into()))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `stage` of an update's body passes the update's target on: a write, a `del` or a
+/// `select(..)`.
+fn yq_stage_keeps_target(stage: &Expr) -> bool {
+    match stage {
+        Expr::Paren(inner) | Expr::Optional(inner) => yq_stage_keeps_target(inner),
+        Expr::Pipe(stages) => stages.iter().all(yq_stage_keeps_target),
+        Expr::Identity
+        | Expr::Assign { .. }
+        | Expr::Update { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::AlternativeAssign { .. }
+        | Expr::MetaAssign { .. }
+        | Expr::Builtin(Builtin::Del(_) | Builtin::Select(_) | Builtin::SortKeys(_)) => true,
+        _ => false,
+    }
+}
+
 /// A `del()` target that reads metadata of its input itself (`. | line`, a bare `tag`, `(key)`),
 /// rewritten to `.` for an input that has a parent (#9119). yq's reader answers a node that keeps
 /// its input's parent and key (`CreateReplacement`), so it is the input's slot in that parent: it
 /// deletes nothing from the value passed on and stops nothing, which the walk answers for `.` there
 /// (#9057). As a reader the walk declined it, and the batch took the resolver, which does not pad
 /// in order: `.a | del(.x[2], (. | line), .c)` left `x: [1]` where yq leaves `x: [1, null]`.
+/// In an update the slot is the update's own target, which yq deletes, and for an input with no
+/// parent the reader stops the delete; a climb (`parent`, `. | parent | line`) is judged by the
+/// node it reaches (#9131): see [`YqDelInput::target_above`]. A `key` read straight after a `key`
+/// names nothing, since a key has no key.
 /// Through parentheses, `?` and commas; `None` where no target has that shape.
-fn yq_input_reader_del_target(expr: &Expr) -> Option<Expr> {
-    let reads_input = |e: &Expr| match unwrap_paren(e) {
-        Expr::Pipe(stages) => {
-            let readers = stages
-                .iter()
-                .position(|stage| !matches!(unwrap_paren(stage), Expr::Identity))
-                .unwrap_or(stages.len());
-            readers < stages.len() && stages[readers..].iter().all(is_yq_slot_reader)
+fn yq_input_reader_del_target(expr: &Expr, input: YqDelInput) -> Option<Expr> {
+    let is_key = |stage: &Expr| matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Key));
+    // `parent(0)` at the root is the root itself, which `del()` empties.
+    let climb = yq_climb_from_input(expr).filter(|(hops, readers)| {
+        !(readers.is_empty() && *hops == 0 && input == YqDelInput::Depth(0))
+    });
+    if let Some((hops, readers)) = climb {
+        let keys: Vec<bool> = readers.iter().map(is_key).collect();
+        if keys.windows(2).any(|pair| pair == [true, true]) {
+            return Some(Expr::Builtin(Builtin::Empty));
         }
-        other => is_yq_slot_reader(other),
-    };
-    if reads_input(expr) {
-        return Some(Expr::Identity);
+        return input.target_above(hops, keys.contains(&true));
     }
     match expr {
-        Expr::Paren(inner) => yq_input_reader_del_target(inner).map(|r| Expr::Paren(Box::new(r))),
+        Expr::Paren(inner) => {
+            yq_input_reader_del_target(inner, input).map(|r| Expr::Paren(Box::new(r)))
+        }
         Expr::Optional(inner) => {
-            yq_input_reader_del_target(inner).map(|r| Expr::Optional(Box::new(r)))
+            yq_input_reader_del_target(inner, input).map(|r| Expr::Optional(Box::new(r)))
         }
         Expr::Comma(branches) => {
-            let rewritten: Vec<Option<Expr>> =
-                branches.iter().map(yq_input_reader_del_target).collect();
+            let rewritten: Vec<Option<Expr>> = branches
+                .iter()
+                .map(|branch| yq_input_reader_del_target(branch, input))
+                .collect();
             if rewritten.iter().all(Option::is_none) {
                 return None;
             }
@@ -138818,10 +139123,13 @@ fn builtin_del<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     } else {
         Cow::Borrowed(path_expr)
     };
-    // #9057: see `yq_del_input_has_parent`.
-    let _parent = (S::TAG == EvalTag::Yq
-        && standard_json_node_cursor(&value).is_some_and(|c| c.document_parent().is_some()))
-    .then(|| yq_del_input_has_parent::enter(true));
+    // #9057: see `yq_del_input_has_parent`. A node with no parent here may be one a value was
+    // re-indexed from, which says nothing about the input: what the cursor bridge set then stands.
+    let depth = match standard_json_node_cursor(&value) {
+        Some(c) if S::TAG == EvalTag::Yq => yq_del_input_depth(path_expr, &c),
+        _ => 0,
+    };
+    let _parent = (depth > 0).then(|| yq_del_input_has_parent::enter(Some(depth)));
     let result = to_owned_or_suppress!(&value, optional);
     del_on_owned::<W, S>(&rebased_path, result, optional)
 }
@@ -138835,28 +139143,36 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
 ) -> QueryResult<'a, W> {
     // #9057: an update's own target deleting itself (`.a |= del(.)`) still deletes it.
-    let input_stays = S::TAG == EvalTag::Yq
-        && yq_del_input_has_parent::take()
-        && !yq_update_self_delete::is_armed();
+    let depth = match S::TAG {
+        EvalTag::Yq => yq_del_input_has_parent::take(),
+        _ => None,
+    };
+    let input_stays = depth.is_some_and(|depth| depth > 0) && !yq_update_self_delete::is_armed();
+    // #9131: an update has rewritten the readers of its own target (`yq_reader_del_of_target`), and
+    // what any other `del` in it runs on is not known here; a reader then deletes nothing. Nor is it
+    // known for a computed value (`.a | [1, 2]`), which may have `.a`'s parent in yq.
+    let input = depth
+        .filter(|_| !yq_update_self_delete::is_armed())
+        .map(YqDelInput::Depth);
+    // #9119, #9131: a reader of the input itself is not one node of the walk's document.
+    let of_input = (S::TAG == EvalTag::Yq
+        && any_subexpr(path_expr, &mut |e| {
+            is_yq_slot_reader(e) || yq_climb_hops(e).is_some()
+        }))
+    .then(|| yq_input_reader_del_target(path_expr, input?))
+    .flatten();
     // #8728: yq pads and vivifies as it walks each stage of each `del()` target in sequence,
     // resolving later targets over the document earlier targets padded.
-    if S::TAG == EvalTag::Yq && yq_del_walk_admitted(path_expr) {
-        return yq_del_walk_on_owned::<W>(path_expr, result, optional, input_stays);
+    let target = of_input.as_ref().unwrap_or(path_expr);
+    if S::TAG == EvalTag::Yq && yq_del_walk_admitted(target) {
+        return yq_del_walk_on_owned::<W>(target, result, optional, input_stays);
     }
     // #9103: a slot reader (`key`, `line`, `tag`, ...) after a step down is that step's slot in
     // yq, which pads and vivifies in order with the other targets: `del(.[5], (.x | key))` on
     // `null` raises at `.x` of the array `.[5]` made. The walk declines the readers, so it takes the
     // target as #4476's rewrite reads it, whose soundness checks (#8020) still apply.
-    // #9119: for an input that has a parent, a reader of the input itself is `.` there.
     if S::TAG == EvalTag::Yq && any_subexpr(path_expr, &mut is_yq_slot_reader) {
-        let of_input = input_stays
-            .then(|| yq_input_reader_del_target(path_expr))
-            .flatten();
-        let target = of_input.as_ref().unwrap_or(path_expr);
-        if let Some(slot_target) = yq_slot_keeping_del_target(target)
-            .or_else(|| of_input.clone())
-            .filter(yq_del_walk_admitted)
-        {
+        if let Some(slot_target) = yq_slot_keeping_del_target(target).filter(yq_del_walk_admitted) {
             return yq_del_walk_on_owned::<W>(&slot_target, result, optional, input_stays);
         }
     }
