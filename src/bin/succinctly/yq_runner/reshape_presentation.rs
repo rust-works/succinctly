@@ -2104,6 +2104,42 @@ fn env_written(
     Some(node)
 }
 
+/// `node`, what `load` read, with the line comment of `old`, the node `=` writes it over, where
+/// `node` has none of its own (yq keeps it: `x: 1 # k` becomes `x: {"a": 1} # k`, #9194). Only for a
+/// node that ends on its line: yq moves the comment of a node written as a block elsewhere, which
+/// this does not follow. `None`, the plain route, where `old` has an anchor or a tag, or is a block
+/// scalar that a scalar is written over: yq keeps those and the replay would drop them.
+fn keeping_line_comment(
+    old: Option<(&OwnedValue, &CommentTree)>,
+    new: &OwnedValue,
+    mut node: CommentTree,
+) -> Option<CommentTree> {
+    let Some((_, old)) = old else {
+        return Some(node);
+    };
+    let own = old.meta();
+    // A loaded node with its own comment replays as it is.
+    if node.meta().comment.is_some() {
+        return Some(node);
+    }
+    let scalar = !matches!(new, OwnedValue::Object(_) | OwnedValue::Array(_));
+    if own.anchor.is_some()
+        || own.tag().is_some()
+        || (scalar && matches!(own.style, "literal" | "folded"))
+    {
+        return None;
+    }
+    let on_one_line = match new {
+        OwnedValue::Object(fields) => fields.is_empty() || node.meta().style == "flow",
+        OwnedValue::Array(items) => items.is_empty() || node.meta().style == "flow",
+        _ => !matches!(node.meta().style, "literal" | "folded"),
+    };
+    if on_one_line {
+        node.meta_mut().comment.clone_from(&own.comment);
+    }
+    Some(node)
+}
+
 /// A mapping with nothing to say, which a write into a null or an absent step makes.
 fn empty_object() -> CommentTree {
     CommentTree::Object(MetaBox::default(), Box::default(), KeyMap::default())
@@ -3042,19 +3078,19 @@ fn trace_at_depth(
             if *written != loaded_value {
                 return None;
             }
+            // The node at the path before the write, if there was one.
+            let old = names
+                .iter()
+                .try_fold((value, tree), |(at, at_tree), name| match at {
+                    OwnedValue::Object(fields) => fields
+                        .get(name.as_str())
+                        .map(|child| (child, at_tree.field(name))),
+                    _ => None,
+                });
             let loaded = if is_env(rhs) {
-                // The node at the path before the write, if there was one.
-                let old = names
-                    .iter()
-                    .try_fold((value, tree), |(at, at_tree), name| match at {
-                        OwnedValue::Object(fields) => fields
-                            .get(name.as_str())
-                            .map(|child| (child, at_tree.field(name))),
-                        _ => None,
-                    });
                 env_written(old, &loaded_value, loaded)?
             } else {
-                loaded
+                keeping_line_comment(old, &loaded_value, loaded)?
             };
             let targets = collect_write_targets(expr, Some(value))?;
             let base = if value.is_null() {

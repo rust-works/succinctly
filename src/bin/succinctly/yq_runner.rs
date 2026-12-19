@@ -3272,10 +3272,10 @@ fn load_document_pair_with_aliases(
     name: &str,
     with_aliases: bool,
 ) -> Option<(ResultWithComments, Option<LoadedAliasInfo>)> {
-    if name.to_ascii_lowercase().ends_with(".json") {
-        return None;
-    }
-    document_pair_with_aliases(&std::fs::read(name).ok()?, with_aliases)
+    let bytes = std::fs::read(name).ok()?;
+    // Past a UTF-8 byte-order mark, as `load` itself reads the file.
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    document_pair_with_aliases(bytes, with_aliases)
 }
 
 /// The value `env(NAME)` decodes, with its presentation (#8009): yq reads the variable's text through

@@ -206,16 +206,17 @@ fn preserved_escaped_slash_routes_8802() -> Result<()> {
     );
     assert_eq!(String::from_utf8(output.stdout)?.trim(), r#".[0]["b/c"]"#);
 
-    // `fromjson` (#3032) and `load("f.json")` use JSON parsers and remain out of scope (accept `\/`).
+    // `fromjson` (#3032) uses a JSON parser and remains out of scope (accepts `\/`).
     let (out, err, code) =
         run_yq_stdin_with_stderr("fromjson", "'{\"a\":\"x\\/y\"}'\n", &["-o=json", "-I=0"])?;
     assert_eq!((code, err.as_str()), (0, ""));
     assert_eq!(out, "{\"a\":\"x/y\"}\n");
 
     let load_json = format!("load({:?})", json_path.to_str().unwrap());
+    // `load` reads every file as YAML (#9194), which refuses it, as yq does.
     let (out, err, code) = run_yq_stdin_with_stderr(&load_json, "", &["-n", "-o=json", "-I=0"])?;
-    assert_eq!((code, err.as_str()), (0, ""));
-    assert_eq!(out, "{\"a\":\"x/y\"}\n");
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert!(err.contains("unknown escape character"), "{err}");
 
     // `\'` remains accepted in yq YAML mode (#8759).
     let (out, err, code) = run_yq_stdin_with_stderr(".", "\"a\\'b\": \"x\\'y\"\n", &[])?;

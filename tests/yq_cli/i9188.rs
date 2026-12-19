@@ -75,7 +75,7 @@ fn eval_all_and_slurp_refuse_an_unclosed_string_9188() -> Result<()> {
 
 #[test]
 fn load_refuses_an_unclosed_string_9188() -> Result<()> {
-    // `.json` takes the JSON reader of `load_file`, any other name the YAML one.
+    // Every name takes the YAML reader of `load_file` in yq mode (#9194).
     for suffix in [".json", ".yaml", ""] {
         let mut file = tempfile::Builder::new().suffix(suffix).tempfile()?;
         write!(file, "\"x")?;

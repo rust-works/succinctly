@@ -145684,23 +145684,6 @@ fn go_read_error(name: &str, error: &std::io::Error) -> String {
     format!("{op} {name}: {message}")
 }
 
-/// The offset of the string a JSON file opens with when it never closes (`"x`, `  "abc\"`), `None`
-/// for anything else (#9188). The same stop as `split_json_values` in the CLI makes at a `"`.
-#[cfg(feature = "std")]
-fn json_unclosed_leading_string(bytes: &[u8]) -> Option<usize> {
-    let start = bytes
-        .iter()
-        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))?;
-    if bytes[start] != b'"' {
-        return None;
-    }
-    let mut i = start + 1;
-    while i < bytes.len() && bytes[i] != b'"' {
-        i += if bytes[i] == b'\\' { 2 } else { 1 };
-    }
-    (i >= bytes.len()).then_some(start)
-}
-
 /// One file of [`builtin_load`], read as `kind` says.
 #[cfg(feature = "std")]
 fn load_file<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
@@ -145783,27 +145766,18 @@ fn load_file<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
     }
 
-    // Detect format from file extension
+    // Detect format from file extension. yq reads every file `load` opens with its YAML reader,
+    // whatever the name (#9194): a `.json` file is a YAML document there, so a second value is
+    // refused, `1 2` is one plain scalar and a flow collection keeps its style. Only jq mode reads
+    // a `.json` file as JSON.
     let path = Path::new(filename);
-    let is_json = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    let is_json = !yq
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
 
     let result = if is_json {
-        // #9188: yq reads the file as YAML, which refuses a string that never closes (`"x`), where
-        // the JSON index below reads it as its text.
-        if yq {
-            if let Some(at) = json_unclosed_leading_string(&file_bytes) {
-                return if optional {
-                    QueryResult::None
-                } else {
-                    QueryResult::Error(EvalError::new(format!(
-                        "failed to load {filename}: bad file '{filename}': unclosed double quote starting at offset {at}"
-                    )))
-                };
-            }
-        }
         // Parse as JSON
         let index = crate::json::JsonIndex::build(&file_bytes);
         let cursor = index.root(&file_bytes);
@@ -145811,17 +145785,12 @@ fn load_file<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // value in the loaded file must raise, not silently
         // become "".
         match to_owned::<S, _>(&cursor.value()) {
-            Ok(v) => {
-                if yq {
-                    alias_identity::publish_loaded_cleared();
-                }
-                QueryResult::Owned(v)
-            }
+            Ok(v) => QueryResult::Owned(v),
             Err(e) => suppress_or_raise(e, optional),
         }
     } else {
         // Parse as YAML (default). #5356: past a UTF-8 byte-order mark at the front, as
-        // yq reads a YAML file; a JSON file with one is refused above, as in yq.
+        // yq reads every file it loads.
         let file_bytes: &[u8] = file_bytes
             .strip_prefix(b"\xEF\xBB\xBF")
             .unwrap_or(&file_bytes);

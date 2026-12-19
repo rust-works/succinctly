@@ -251,7 +251,11 @@ last document only no longer reproduces; pinned by the `yaml_multidoc_alias_*_25
 
 A `load("f.yaml")` of a literal name keeps what the loaded file says about its nodes too ([#5439](https://github.com/rust-works/succinctly/issues/5439)): its comments, `&anchor`s, `!tag`s, quote style and flow style print as yq prints them.
 `load` itself, `. * load(..)`, `. + load(..)`, `. *= load(..)`, `. += load(..)`, `.a.b = load(..)` and navigation after it are replayed with the file's comment tree (`load_document_pair`), with a file input and under `-n`, and the replay is used only when its value is the evaluator's.
-Still the old output, with no comments: a file whose `---` line carries a comment (yq makes it the first node's head comment), a file whose header a blank line detaches, a `load` inside a construction (`{"a": load("f.yaml")}`, `[load("f.yaml")]`) or after a write (`load("f.yaml") | del(.a)`, `sort_keys`), a `.json` file, and a non-literal file name.
+Still the old output, with no comments: a file whose `---` line carries a comment (yq makes it the first node's head comment), a file whose header a blank line detaches, a `load` inside a construction (`{"a": load("f.yaml")}`, `[load("f.yaml")]`) or after a write (`load("f.yaml") | del(.a)`, `sort_keys`), and a non-literal file name.
+`.x = load(..)` over a node with an anchor or a tag also prints the loaded node the old way and drops the target's line comment and the loaded file's comments: over `x: &a 1 # k` yq prints `x: &a {"a": 1} # k`, and `succinctly yq` a block mapping under `x: &a`.
+Where the loaded node is written as a block, yq moves the target's line comment to the next key, and `succinctly yq` drops it.
+A repeated key in a loaded flow mapping loses the quotes of its first spelling: `{"a": 1, "a": 2}` prints `{a: 1, "a": 2}`.
+A `.json` file has the YAML reader's gaps since [#9194](https://github.com/rust-works/succinctly/issues/9194): flow nesting past 128 levels is refused, a second byte-order mark stays in the text, and UTF-16 is refused, where yq reads all three.
 Two differences remain where the replay does run: yq prints an anchored flow collection that a merge copies in block style, and keeps a blank line between a document's last block scalar and its foot comment.
 An alias of the loaded file whose own node a write changed is dropped ([#8273](https://github.com/rust-works/succinctly/issues/8273)), so that node prints as its value: `load("f.yaml") | .c = 2` over `b: &a 1` / `c: *a` prints `b: &a 1` / `c: 2`, as yq does.
 Since [#8281](https://github.com/rust-works/succinctly/issues/8281), a single YAML document read with `load(...)`, `env(...)`, or `from_yaml` carries live alias and merge-key identity into downstream pipe stages, so writes to an anchor or through an alias or merge key update every node sharing that group (`load("f.yaml") | .b = 2` gives `{"b":2,"c":2}` and `b: &a 2` / `c: *a`; `load("g.yaml") | .c.d = 2` gives `{"b":{"d":2},"c":{"d":2}}` and `b: &x {d: 2}` / `c: *x`, matching yq).
@@ -2679,11 +2683,11 @@ every CLI-reachable case: `Expr`, `Builtin`, `eval`, and `YqSemantics` are publi
 directly and evaluate it with `YqSemantics`, bypassing the parser (and any CLI flag) entirely
 — deleting the check would reopen #723's bug for that surface specifically.
 
-### `load`, `load_str` and `load_base64`: four rows still differ ([#6985](https://github.com/rust-works/succinctly/issues/6985))
+### `load`, `load_str` and `load_base64`: three rows still differ ([#6985](https://github.com/rust-works/succinctly/issues/6985))
 
 The loaders read their file name as yq does: the argument's first output, a scalar by its text, and `filename expression returned nil` when the argument has no output.
 A read failure is worded as Go words it (`failed to load nope: open nope: no such file or directory`, `read adir: is a directory`), and a file that does not parse is `failed to load F: bad file 'F': ...`.
-Four rows differ:
+Three rows differ:
 
 - **A literal `null` name.**
   yq opens the file `null` (`load_str(null)` is `open null: no such file or directory`), and an absent key (`load_str(.zz)`) is `filename expression returned nil`.
@@ -2693,9 +2697,6 @@ Four rows differ:
   `length` and YAML output differ as for `@base64d` (see "Decoded bytes that are not UTF-8" below).
 - **The reason a file does not parse.**
   After `bad file 'F': ` yq gives go-yaml's message (`yaml: while parsing a flow sequence at <unknown position>`), and this gives its own parser's (`unexpected end of input: flow sequence`).
-- **A `.json` name holding YAML.**
-  yq reads every file `load` opens with its YAML decoder, so a `.json` file holding `a: 1` loads as `{"a": 1}`.
-  This picks the JSON reader by the name's extension and refuses it (`bad file 'f.json': unexpected character`); a file that is JSON loads alike.
 
 ### `;` is a parse error here; in yq it is the BLOCK operator, which evaluates to nothing (#2881)
 
@@ -4247,7 +4248,8 @@ What stays different is the rest of go-yaml's decoding, which this hand-written 
 - Three marks before `[1]` leave the third in the text, so yq answers the string; here it is an error.
 - Whitespace alone is `null`; here it is an error.
 - An error is worded by go-yaml (`Error: EOF`, `yaml: while parsing a flow sequence ...`); here it is `Invalid numeric literal` or `Expected JSON value`, with the same exit status.
-- Escaped solidus `\/` in JSON strings is rejected by real `yq` v4.53.3 in both `fromjson` and `load("f.json")` because yq routes them through go-yaml (`found unknown escape character`), while `succinctly yq` continues to accept `\/` in `fromjson` (#3032) and `load("f.json")` because both use JSON parsers ([#8802](https://github.com/rust-works/succinctly/issues/8802), out of scope for YAML-mode escape validation).
+- Escaped solidus `\/` in JSON strings is rejected by real `yq` v4.53.3 in both `fromjson` and `load("f.json")` because yq routes them through go-yaml (`found unknown escape character`).
+  `succinctly yq` refuses it in `load("f.json")` too since [#9194](https://github.com/rust-works/succinctly/issues/9194) (`load` reads every file as YAML), and continues to accept it in `fromjson` (#3032), which uses a JSON parser ([#8802](https://github.com/rust-works/succinctly/issues/8802), out of scope for YAML-mode escape validation).
 
 ### `parent` doesn't auto-vivify the missing node it navigated through
 
