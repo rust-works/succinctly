@@ -3475,7 +3475,7 @@ With `--eval-all` the same holds for any input that contains a `*` or a `<`, and
 A reader after a comma that holds `.` (`.a |= del((.c, .) | line)`) or after a `select` in the target (`.a[] |= del(select(key == 0) | line)`) deletes the updated node in yq, and nothing here, and so does a `del` after a computed value that keeps its node's parent (`.a.c |= (. + 1 | del(line))`).
 After a binding or an `omit` in the body (`.a |= (. as $q | del(line))`) yq deletes the updated node as well, and it stays here.
 After a metadata write (`with(.a; .c line_comment="H" | del(line))`) the update is refused here.
-`.a |= map_values(del(line))` empties `.a` in yq and changes nothing here, and `.a |= del(.. | line)` empties `.a` here where yq deletes it.
+`.a |= del(.. | line)` empties `.a` here where yq deletes it.
 Outside an update, a reader of a computed value (`null | del(.[1], line)`) changes nothing about the other targets here; yq stops at it where the value has no parent.
 So it is at the document root after an earlier stage: `.z = 1 | del(.l[2], line)` pads `.l` in yq, and not here.
 `parent` is counted from where the node was read, except for an item of an array the filter has just built and a node `split_doc` has just passed on: after another step (`.a | split_doc | .x | del(.[0], parent)`) it may name nothing here where it stops the delete in yq.
@@ -7615,8 +7615,22 @@ So is a `setpath(...)`, which yq applies to the node it is given ([#9105](https:
 Since [#8462](https://github.com/rust-works/succinctly/issues/8462), a self-deleting `del` inside `with` or `|=` (`with(.x; del(.[1:]))`, `.x |= del(.[1:])`, `with(.b[]; del(.))`, `with(.x[1:]; del(.))`) also deletes the target slot from its enclosing container while preserving comments (`tests/yq_cli/i8462.rs`).
 So are `sort_keys(...)` and `map_values(...)`, which yq applies to the node it is given ([#9221](https://github.com/rust-works/succinctly/issues/9221)): `with(.a; sort_keys(.) | .z = 1)` sorts `.a` and adds `z`, and a metadata write beside either of them is made (`tests/yq_cli/i9221.rs`).
 `map`, `with_entries`, `sort` and `unique` build a new node in yq, so a `with` around one of them alone still changes nothing in either tool.
+yq's `map_values(f)` is `.[] |= f`, and is read as that update where `f` deletes the value it is given or writes its metadata ([#9222](https://github.com/rust-works/succinctly/issues/9222)): `.a |= map_values(del(.))` leaves `a: {}`, and `map_values(. line_comment="x")` comments each value (`tests/yq_cli/i9222.rs`).
+Still different there: `map_values(delpaths([[]]))` deletes nothing here, as `.[] |= delpaths([[]])` does, where yq deletes every value.
+A `map_values` body that yq reads as a metadata write and a `del` together (`map_values(.q line_comment="k" | del(.))`) is refused, as it is under `.[] |=`.
+So is a metadata write in `map_values` whose result is only read (`.t | map_values(. line_comment="x") | length`, `| keys`), where the write cannot show and yq answers the read.
+Inside brackets, a metadata write (`map_values([. line_comment="x"])`) is refused and `[del(line)]` deletes nothing, under `map_values` and `.[] |=` alike, where yq makes both.
+A `del(line)` of a target that selects the update's own input (`.a.c |= (select(. == 1) |= del(line))`, and the same body in `map_values`) deletes nothing, where yq deletes the value; with `del(.)` it is deleted.
+A `del(.)` after other stages of an update deletes what yq deletes: the target for a value computed from it (`length | del(.)`), and nothing for a node the body built (`.a[] |= ("k" | del(.))`, `{"w": 1} | del(.)`, `map(.) | del(.)`).
+Where the program does not say which it is (`. // "k" | del(.)`, `(select(f), "k") | del(.)`, a `del(.)` inside an `ireduce`, a builtin with no captured rule), `map_values` evaluates the body as it did before, and `.[] |=` still deletes the target.
+`.a[] |= (map(.) | del(.))` over scalars deletes them in yq, and here keeps them: yq's `map` builds a new list only from a collection.
+After a climb (`.a[] |= (parent | del(.))`, and the same body in `map_values`) yq deletes the parent, and here it is not deleted.
+`with(.t; map_values((. | .q = 9), .w = 2))`, a comma whose first write sits behind `. |`, makes only the second write here, where yq makes both.
+yq's `map_values("k")` and `map_values(length)` drop the anchor of a value they replace, where its `.[] |= "k"` keeps it; inside an update (`.t |= map_values("k")`) it is kept here.
 Still different: a `sort_keys` that is not a stage of the update (`with(.a; sort_keys(.) as $x | .z = 1)`, `with(.a; sort_keys(.) // 1)`) sorts in yq and not here.
 Where the mapping has a `<<`, yq sorts the entries as written, with the merge first, and here the merged keys are sorted among the others: `with(.f; sort_keys(.))` over `f: {y: *q, <<: *q, a: 0}`, as `.f |= sort_keys(.)` and `sort_keys(.f)` already did.
+On an alias, yq leaves a `sort_keys` alone and here it sorts the anchor's mapping: `with(.s; sort_keys(.))` over `s: *a`, as `.s |= sort_keys(.)` already did.
+A `map_values` there (`with(.s; map_values(. + 1))`) changes the anchor's values in yq, and here gives `.s` its own changed copy.
 A write wrapped in `//` (`with(.a; del(.x) // 1)`, `with(.a; (.z = 1) // 2)`) is dropped here and applied in yq.
 
 `from_yaml` of text the semi-index does not reject still decodes where yq fails: `"--- \n..."` is

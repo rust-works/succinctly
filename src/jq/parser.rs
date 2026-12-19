@@ -36,6 +36,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::del_place::settle_dels;
 use super::eval::{
     apply_compare_op, arith_combine, contains_retrying_pattern_bind, is_pure_navigation,
     pattern_alternatives_var_names, try_compare_op, yields_at_most_one_value, yq_parse_int64,
@@ -4436,6 +4437,59 @@ fn yq_with_dtf_that_only_navigates(builtin: Builtin) -> Result<Expr, Builtin> {
     }
 }
 
+/// Whether an update's body may write to the node it is given where only the update can apply it
+/// (#9222): a delete of the node (`del(.)`, `select(f) | del(.)`, `del(line)`, `del(select(f))`),
+/// which removes it from its container, or a metadata write (`. line_comment="x"`). A `del` in a
+/// `|=` of something else deletes from that (`.q |= del(.)`), and one in a `map` from a new node.
+/// A collect evaluates its members over the same node, so `[del(.)]` deletes it too.
+fn yq_body_writes_past_its_value(body: &Expr) -> bool {
+    use super::walk::{search_subexpr, Visit};
+    fn may_name_the_input(target: &Expr) -> bool {
+        let passes_on = |stage: &Expr| {
+            super::eval::yq_del_names_input(stage)
+                || matches!(
+                    super::eval::unwrap_paren(stage),
+                    Expr::Builtin(Builtin::Select(_))
+                        | Expr::RecursiveDescent
+                        | Expr::RecursiveDescentWithKeys
+                )
+        };
+        match target {
+            Expr::Paren(inner) | Expr::Optional(inner) => may_name_the_input(inner),
+            Expr::Comma(branches) => branches.iter().any(may_name_the_input),
+            Expr::Pipe(stages) => stages.iter().all(may_name_the_input),
+            Expr::Alternative(left, right) => may_name_the_input(left) || may_name_the_input(right),
+            other => passes_on(other),
+        }
+    }
+    search_subexpr(body, &mut |e: &Expr| match e {
+        Expr::Builtin(Builtin::Del(target)) if may_name_the_input(target) => Visit::Found,
+        // `explode` is not one: yq's update over a `null` container answers `[]`, and its stage fails.
+        Expr::MetaAssign {
+            slot: MetaSlot::Explode,
+            ..
+        } => Visit::Skip,
+        Expr::MetaAssign { .. } => Visit::Found,
+        Expr::Update { path, .. } if !may_name_the_input(path) => Visit::Skip,
+        Expr::Builtin(Builtin::Map(_) | Builtin::MapValues(_)) => Visit::Skip,
+        _ => Visit::Descend,
+    })
+}
+
+/// yq's `map_values(f)` as what it stands for, `.[] |= f` (#9222), read as the parser reads that
+/// update ([`Parser::finish_update`]): the update removes a value its body deletes and keeps a
+/// metadata write, which the builtin's own evaluation, a new container of the body's answers, cannot.
+#[inline(never)]
+fn yq_map_values_update(body: &Expr) -> Expr {
+    if let Some(stages) = with_meta_stages(&Expr::Iterate, body) {
+        return stages;
+    }
+    Expr::Update {
+        path: Box::new(Expr::Iterate),
+        filter: Box::new(update_body_effect(body).unwrap_or_else(|| body.clone())),
+    }
+}
+
 /// A yq-mode builtin call as the parser keeps it: the parenthesis a navigating `with_dtf` stands
 /// for ([`yq_with_dtf_that_only_navigates`]), else the call with its retrying value argument bound
 /// ([`bind_retrying_value_arg`]) and a union body mapped over the list
@@ -4447,6 +4501,20 @@ fn yq_builtin_call(
     env_args_pseudo: bool,
     next_var: &mut usize,
 ) -> Expr {
+    if let Builtin::MapValues(body) = &builtin {
+        let settled = settle_dels(body);
+        let unknown = settled.unknown;
+        let settled = settled.body;
+        let body = settled.as_ref().unwrap_or(body);
+        // A `del` with no known answer keeps the builtin's own evaluation.
+        if !unknown && yq_body_writes_past_its_value(body) {
+            return yq_map_values_update(body);
+        }
+        // A comma of writes is read as it is in an update's body: each of them is made.
+        if let Some(body) = update_body_effect(body).or(settled) {
+            return Expr::Builtin(Builtin::MapValues(Box::new(body)));
+        }
+    }
     match yq_with_dtf_that_only_navigates(builtin) {
         Ok(paren) => paren,
         Err(builtin) => yq_map_union_body_over_the_list(
@@ -16474,6 +16542,7 @@ impl<'a> Parser<'a> {
             if let Some(stages) = with_meta_stages(&left, &filter) {
                 return stages;
             }
+            let filter = settle_dels(&filter).body.unwrap_or(filter);
             update_body_effect(&filter).unwrap_or(filter)
         } else {
             filter

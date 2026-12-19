@@ -86,6 +86,7 @@ mod array_index;
 mod c_builtin_identity;
 mod collect_object;
 mod deferred_bind;
+mod del_place;
 pub mod document;
 mod element_run;
 // Only the `std` build reads the environment; a `no_std` build parses the builtin and refuses it.
