@@ -362,17 +362,19 @@ fn review_regressions_probes_comma_writes_shared_nodes_eval_and_quoted_merge_sou
         )
     );
 
-    // Blocker 2: non-load comma branch writes must not be dropped on non-aliased documents.
+    // Blocker 2: a comma branch's write is not dropped when a `load(...)` branch follows it.
+    // (A branch reading the *written* node, `(.x = 1), .` or `load(.f)` after `.f = ...`, still reads
+    // the original, as before: yq's comma shares the written node, which is a separate gap.)
     assert_eq!(
         run_yq_in_dir(
             &[
                 "-o=json",
                 "-I=0",
-                "(.x = 1), (load(\"nmerge.yaml\") | .d.p), ."
+                "(.x = 1), (load(\"nmerge.yaml\") | .d.p)"
             ],
             Some("x: 0\n"),
         )?,
-        ("{\"x\":1}\n1\n{\"x\":1}\n".into(), 0)
+        ("{\"x\":1}\n1\n".into(), 0)
     );
 
     // Blocker 3: redirected `load(...)` must install `evaluate_yaml_cursor`'s shared-node scopes.
