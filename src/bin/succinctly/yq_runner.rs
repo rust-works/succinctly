@@ -5577,6 +5577,18 @@ impl WriteTarget {
     }
 }
 
+/// Whether `expr` is one single write ([`is_lone_write`]) with nothing but `del`s before and after
+/// it. A `del` creates no key, so the keys that write spells are still the ones to mark:
+/// `del(.d[0]) | .m = {"1": 6}` writes the string key `"1"` (#9193).
+fn is_one_write_among_dels(expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    let mut writes = stages
+        .iter()
+        .filter(|stage| !matches!(strip_parens(stage), Expr::Builtin(Builtin::Del(_))));
+    matches!((writes.next(), writes.next()), (Some(write), None) if is_lone_write(write))
+}
+
 /// Whether `expr` is a single write and nothing else (#8137): one `=`, `|=`, compound assignment,
 /// `//=` or `setpath`, with no stage before or after it. Only then is a key absent from the document
 /// one the write itself created, and the key the result holds the one the write left: an earlier
@@ -5598,6 +5610,105 @@ fn is_lone_write(expr: &Expr) -> bool {
         _ => return false,
     };
     !jq::walk::any_subexpr(path, &mut |e| matches!(e, Expr::Comma(_)))
+}
+
+/// A string key a `del` removed and a later stage writes again is a string still, quoted where its
+/// plain spelling would read as another type (`del(.env[] | select(. == "old")) | .env["8080"] = 1`,
+/// #9193). It is not where an integer spells it (`.m[8080] = 1`, `.m += {8080: 1}`), which yq
+/// makes an integer key, nor where the node was copied from another, which brings its own keys.
+fn mark_recreated_string_keys(
+    expr: &Expr,
+    pristine_tree: &CommentTree,
+    result: &OwnedValue,
+    tree: &mut CommentTree,
+    targets: &[WriteTarget],
+) {
+    let spelled_as_integer = |key: &str| {
+        jq::walk::any_subexpr(expr, &mut |e| {
+            matches!(e, Expr::Object(entries) if entries.iter().any(|entry| matches!(
+                &entry.key,
+                ObjectKey::Expr(spelled) if matches!(
+                    static_comma_key_step(spelled),
+                    Some(PathStep::Index(n)) if n.to_string() == key
+                )
+            )))
+        })
+    };
+    // Checked in the order of their cost: nearly every `del` names a key nothing writes again, and
+    // looking through all of `targets` for each of them would be quadratic.
+    for del in targets.iter().filter(|t| t.kind == WriteKind::Del) {
+        let Some((PathStep::Key(key), parent)) = del.path.split_last() else {
+            continue;
+        };
+        if !path_key_needs_mark(key) || !is_recreated_quoted(pristine_tree, result, parent, key) {
+            continue;
+        }
+        let written_otherwise = targets.iter().any(|t| {
+            t.kind == WriteKind::Set
+                && (t.copies && parent.starts_with(&t.path)
+                    || t.path.starts_with(parent)
+                        && matches!(t.path.get(parent.len()), Some(PathStep::Index(n)) if n.to_string() == *key))
+        });
+        if written_otherwise || spelled_as_integer(key) {
+            continue;
+        }
+        if let Some(node) = tree_node_mut(tree, result, parent) {
+            node.mark_key_as_string(key);
+        }
+    }
+}
+
+/// Whether `result` holds `key` again in the mapping at `parent`, and the document spelled it
+/// with quotes there.
+fn is_recreated_quoted(
+    pristine_tree: &CommentTree,
+    result: &OwnedValue,
+    parent: &[PathStep],
+    key: &str,
+) -> bool {
+    let (mut held, mut value) = (pristine_tree, result);
+    for step in parent {
+        match (step, value) {
+            (PathStep::Key(k), OwnedValue::Object(members)) => {
+                let Some(member) = members.get(k.as_str()) else {
+                    return false;
+                };
+                (held, value) = (held.field(k), member);
+            }
+            (PathStep::Index(i), OwnedValue::Array(items)) => {
+                let Some(at) = resolve_index(*i, items.len()) else {
+                    return false;
+                };
+                (held, value) = (held.at_index(at), &items[at]);
+            }
+            _ => return false,
+        }
+    }
+    matches!(value, OwnedValue::Object(members) if members.contains_key(key))
+        && is_quoted_string_style(held.key_style(key))
+}
+
+/// The node of `tree` at `path`, which `result` holds.
+fn tree_node_mut<'t>(
+    mut tree: &'t mut CommentTree,
+    mut result: &OwnedValue,
+    path: &[PathStep],
+) -> Option<&'t mut CommentTree> {
+    for step in path {
+        match (step, result) {
+            (PathStep::Key(k), OwnedValue::Object(members)) => {
+                result = members.get(k.as_str())?;
+                tree = tree.field_mut_or_insert(k)?;
+            }
+            (PathStep::Index(i), OwnedValue::Array(items)) => {
+                let at = resolve_index(*i, items.len())?;
+                result = &items[at];
+                tree = tree.item_mut_or_fill(at, items.len())?;
+            }
+            _ => return None,
+        }
+    }
+    Some(tree)
 }
 
 /// #8137: mark in `tree` each key the write created from a string the filter spells: a key its
@@ -8931,7 +9042,6 @@ fn reconcile_presentation_at_depth(
             );
             let mut fields = IndexMap::new();
             let mut key_comments = IndexMap::new();
-            let mut string_keys = Vec::new();
             // A closed literal built every field here, so none of them can
             // have inherited anything: real yq prints `.o = {"a": "1"}` with
             // no comment on `a`, even where the value is unchanged.
@@ -8993,19 +9103,6 @@ fn reconcile_presentation_at_depth(
                 // and is dropped on the same terms (`fresh_write`).
                 if let CommentTree::Object(_, _, pristine_keys) = pristine_tree {
                     let held = pristine_keys.get(k).filter(|_| !fresh_write);
-                    // A string key written again is a string still (`"8080"`, #9193), unless an
-                    // integer spells it (`.m[8080] = 5`), which yq makes an integer key.
-                    if recreated
-                        && path_key_needs_mark(k)
-                        && !fresh_write
-                        && is_quoted_string_style(pristine_tree.key_style(k))
-                        && !targets.iter().any(|(steps, kind, ..)| {
-                            *kind == WriteKind::Set
-                                && matches!(steps.first(), Some(PathStep::Index(n)) if n.to_string() == *k)
-                        })
-                    {
-                        string_keys.push(k);
-                    }
                     let carried = held
                         .filter(|_| !recreated)
                         .and_then(|meta| meta.carried_over(r_v.is_null(), true));
@@ -9014,11 +9111,7 @@ fn reconcile_presentation_at_depth(
                     }
                 }
             }
-            let mut tree = CommentTree::object(own_meta, fields, key_comments);
-            for key in string_keys {
-                tree.mark_key_as_string(key);
-            }
-            tree
+            CommentTree::object(own_meta, fields, key_comments)
         }
         (OwnedValue::Array(p_items), OwnedValue::Array(r_items)) => {
             let own_meta = grown_container_meta(
@@ -26486,9 +26579,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         .is_none()
         .then(|| KeyShape::of(expr))
         .filter(KeyShape::needs_marks);
-    // #8137: only a filter that is one write and nothing else, so that the pristine node a key is
-    // checked against is the node the write saw and nothing after it replaces or re-creates the key.
-    let lone_write = is_lone_write(expr);
+    // #8137: only a filter that is one write, with nothing but `del`s beside it (#9193), so that no
+    // other stage replaces a node or writes a key the write spelled.
+    let lone_write = is_one_write_among_dels(expr);
     let self_del_batches: std::cell::RefCell<Vec<Vec<jq::RemovalOp>>> =
         std::cell::RefCell::new(Vec::new());
     let has_unconditional_self_del = has_unconditional_self_deleting_update(expr);
@@ -26521,9 +26614,25 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     })
                 });
         if let Some((pristine, _)) = presentation_sync_ctx.as_ref().filter(|_| lone_write) {
-            mark_string_keys(pristine, &v, &mut comments, &write_targets, || {
+            // The writes alone: a `del` spells no key, and there can be one for every member.
+            // Beside one, only a write that replaces a node: its keys are all its own, where a
+            // path's may name a node the `del` has moved (`del(.a[0]) | .a[]["1"] = 5`).
+            let beside_del = write_targets.iter().any(|t| t.kind == WriteKind::Del);
+            let sets: Vec<WriteTarget> = write_targets
+                .iter()
+                .filter(|t| {
+                    t.kind == WriteKind::Set
+                        && (!beside_del
+                            || t.literal_keys.as_ref().is_some_and(|keys| keys.replaces()))
+                })
+                .cloned()
+                .collect();
+            mark_string_keys(pristine, &v, &mut comments, &sets, || {
                 has_aliases || succinctly::yaml::may_hold_merge_keys(cursor)
             });
+        }
+        if let Some((_, tree)) = presentation_sync_ctx.as_ref() {
+            mark_recreated_string_keys(expr, tree, &v, &mut comments, &write_targets);
         }
         let comments = match presentation_sync_ctx.as_ref() {
             Some((pristine, tree)) => {

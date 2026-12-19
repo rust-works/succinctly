@@ -281,6 +281,30 @@ fn a_string_key_made_again_by_a_later_unread_stage_stays_a_string_9193() {
     }
 }
 
+/// A `del` creates no key, so one write beside `del`s still writes the keys it spells as strings,
+/// and a key a `del` removed comes back with the type the write spells: an integer in a path or in
+/// a literal makes an integer key.
+#[test]
+fn a_write_beside_a_del_keeps_the_type_of_each_key_it_spells_9193() {
+    const INT_AND_STR: &str = "m: {\"1\": b, 2: \"b\"}\nd: [a, b, \"c\"]\n";
+    const INT: &str = "m: {1: b, k: c}\nd: [a, b, \"c\"]\n";
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &str)] = &[
+        (INT_AND_STR, "del(.d[] | select(. == \"b\")) | .m = {\"1\": 6}", "m: {\"1\": 6}\nd: [a, \"c\"]\n"),
+        (INT_AND_STR, "del(.d[0]) | .m = {\"1\": 6}", "m: {\"1\": 6}\nd: [b, \"c\"]\n"),
+        (INT_AND_STR, "del(.d[0]) | .m |= {\"1\": 6}", "m: {\"1\": 6}\nd: [b, \"c\"]\n"),
+        (INT_AND_STR, "del(.m[] | select(. == \"b\")) | .m = {\"1\": 6}", "m: {\"1\": 6}\nd: [a, b, \"c\"]\n"),
+        (INT_AND_STR, "del(.m[] | select(. == \"b\")) | .m[\"1\"] = 6", "m: {2: \"b\", \"1\": 6}\nd: [a, b, \"c\"]\n"),
+        (INT_AND_STR, "del(.m[\"1\"], .d[0]) | .m += {1: 6}", "m: {2: \"b\", 1: 6}\nd: [b, \"c\"]\n"),
+        (INT, "del(.m[] | select(. == \"b\")) | .m[\"1\"] = 5", "m: {1: 5, k: c}\nd: [a, b, \"c\"]\n"),
+        (INT, "del(.d[0]) | .m = {\"1\": 6}", "m: {\"1\": 6}\nd: [b, \"c\"]\n"),
+    ];
+    for &(doc, filter, expected) in rows {
+        let (out, code) = run_yq_stdin(filter, doc, &[]).unwrap();
+        assert_eq!((out.as_str(), code), (expected, 0), "{filter} on {doc:?}");
+    }
+}
+
 /// A sibling with nothing to iterate does not change what a condition on `key` picks.
 #[test]
 fn a_condition_on_the_key_beside_a_node_without_items_9193() {
