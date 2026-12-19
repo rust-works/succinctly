@@ -19397,14 +19397,20 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     }
     // Where only a timestamp asks for the cursor, a target that passes a `null` or missing node
     // runs as written: yq's traversal creates it, as the owned route does and the paths do not.
-    if filters
-        && !more_than_a_timestamp
-        && !comma_alternatives(navigation).is_some_and(|ways| {
+    // So does an update that selects a node and its contents (`..`): once the outer one is
+    // rewritten, the inner paths name something else.
+    if filters && !more_than_a_timestamp {
+        let reaches = comma_alternatives(navigation).is_some_and(|ways| {
             ways.iter()
                 .all(|way| reaches_nodes(cursor, Vec::new(), way))
-        })
-    {
-        return None;
+        });
+        let moves_paths = !deleting
+            && !is_meta_assign
+            && cursor_answers(cursor, navigation, Builtin::PathNoArg)
+                .is_none_or(|paths| holds_one_another(&paths));
+        if !reaches || moves_paths {
+            return None;
+        }
     }
     // A navigation that starts at a fresh node (`1 | select(kind == "scalar")`, `line |
     // select(true)`) selects among nodes of its own, whose metadata the owned value answers as yq
