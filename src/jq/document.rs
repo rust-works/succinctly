@@ -1095,6 +1095,13 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         None
     }
 
+    /// Whether printing this node writes a header that starts with the file's `---` line:
+    /// the first document's content, in a file that begins with that marker (#9238). Unlike
+    /// [`document_preamble`](Self::document_preamble), content on the marker's own line counts.
+    fn prints_header_marker(&self) -> bool {
+        false
+    }
+
     /// The source text of this node when it is a plain (unquoted, single-line) scalar --
     /// `""` for an empty value -- so the DOM writer can print back the spelling a value
     /// resolved from (`~`, `True`, `0x1F`, #3028). `None` for anything else, and for

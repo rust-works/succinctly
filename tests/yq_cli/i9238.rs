@@ -59,6 +59,22 @@ fn a_later_files_marker_is_the_separator_9238() -> Result<()> {
     Ok(())
 }
 
+/// Content on the marker's own line, a marker with no line break and a CR break are the file's
+/// marker all the same.
+#[test]
+fn a_marker_with_content_on_its_line_is_the_separator_9238() -> Result<()> {
+    for (later, expected) in [
+        ("--- {b: 2}\n", "a: 1\n---\n{b: 2}\n"),
+        ("--- b\n", "a: 1\n---\nb\n"),
+        ("--- &x 5\n", "a: 1\n---\n5\n"),
+        ("--- [1]\n", "a: 1\n---\n[1]\n"),
+        ("---", "a: 1\n---\n\n"),
+    ] {
+        assert_eq!(over_files(&["."], &[FIRST, later])?, expected, "{later:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_later_files_marker_is_the_separator_after_a_write_9238() -> Result<()> {
     for (files, expected) in [

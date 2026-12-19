@@ -388,17 +388,13 @@ fn opens_with_marker(preamble: Option<&str>) -> bool {
         .is_some_and(|rest| rest.starts_with(['\n', '\r', ' ', '\t']))
 }
 
-/// [`opens_with_marker`] for a node streamed from the source. Only a file's first document prints
-/// its header; [`DocumentCursor::document_preamble`] answers for later ones too.
-fn cursor_opens_with_marker<C: DocumentCursor>(cursor: &C) -> bool {
-    cursor.is_first_document_content() && opens_with_marker(cursor.document_preamble())
-}
-
-/// [`cursor_opens_with_marker`] for the first node a streamed result prints.
+/// [`DocumentCursor::prints_header_marker`] for the first node a streamed result prints.
 fn result_opens_with_marker<V: DocumentValue>(result: &GenericResult<V>) -> bool {
     match result {
-        GenericResult::OneCursor(cursor) => cursor_opens_with_marker(cursor),
-        GenericResult::ManyCursor(cursors) => cursors.first().is_some_and(cursor_opens_with_marker),
+        GenericResult::OneCursor(cursor) => cursor.prints_header_marker(),
+        GenericResult::ManyCursor(cursors) => cursors
+            .first()
+            .is_some_and(DocumentCursor::prints_header_marker),
         _ => false,
     }
 }
@@ -32462,7 +32458,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     let separator = Some(DocSeparatorArgs {
                         doc_streamed: $doc_streamed,
                         no_doc: $output_config.no_doc,
-                        own_marker: cursor_opens_with_marker(&$cursor),
+                        own_marker: DocumentCursor::prints_header_marker(&$cursor),
                     });
                     // No result ended here -- the terminator is written
                     // directly to `$writer` below, after the colorizer has
