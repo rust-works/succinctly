@@ -351,7 +351,7 @@ impl Encoder<'_> {
         depth: usize,
     ) -> Result<(), EvalError> {
         let mut attributes = Vec::new();
-        for (key, value) in entries {
+        for (key, value) in entries.occurrences() {
             if self.is_attribute(key) {
                 match value {
                     OwnedValue::Array(_) | OwnedValue::Object(_) => {
@@ -373,7 +373,7 @@ impl Encoder<'_> {
         }
         self.printer.start(name, &attributes)?;
         self.comment(&without_first_hash(&comments.own.head))?;
-        for (index, (key, value)) in entries.into_iter().enumerate() {
+        for (index, (key, value)) in entries.occurrences().enumerate() {
             let (key_comments, value_comments) = comments.entry(index, key);
             self.comment(&head_and_line(key_comments))?;
             if key.starts_with(&self.options.proc_inst_prefix) {
@@ -424,7 +424,7 @@ pub(crate) fn format_xml_commented(
     let declaration = format!("{}xml", options.proc_inst_prefix);
     if let OwnedValue::Object(entries) = value {
         let mut first = true;
-        for (key, value) in entries {
+        for (key, value) in entries.occurrences() {
             if *key == declaration {
                 let text = encoder.scalar_text(value);
                 encoder.printer.proc_inst("xml", &text, first)?;
@@ -450,7 +450,7 @@ pub(crate) fn format_xml_commented(
         }
     };
     encoder.comment(&head_and_line(&comments.own))?;
-    for (index, (key, value)) in entries.into_iter().enumerate() {
+    for (index, (key, value)) in entries.occurrences().enumerate() {
         let (key_comments, value_comments) = comments.entry(index, key);
         let key_comment = head_and_line(key_comments);
         encoder.comment(&key_comment)?;

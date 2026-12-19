@@ -44339,16 +44339,56 @@ fn format_props_recursive(
     depth: usize,
     style: &PropsStyle<'_>,
 ) {
+    if depth == 0 && !matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_)) {
+        // A root scalar has no key: yq prints the text as it is, unescaped (#4977)
+        out.push_str(&props_value_to_string(value, false));
+        out.push('\n');
+        return;
+    }
+    // yq's properties writer keeps one value per key, set where the key first appeared: a key that
+    // repeats, here or by the path two entries share (`a.x: 1` beside `a: {x: 2}`), takes the last
+    // entry's value in the first's place (#9198).
+    let mut leaves: Vec<(String, &OwnedValue)> = Vec::new();
+    let mut at: BTreeMap<String, usize> = BTreeMap::new();
+    collect_props_leaves(value, prefix, &mut leaves, &mut at, depth, style);
+    for (prefix, value) in leaves {
+        if let Some(comment) = style.comments.and_then(|comments| comments.get(&prefix)) {
+            write_props_comment(comment, out);
+        }
+        out.push_str(&props_escape(&prefix, true));
+        out.push_str(style.separator);
+        match value {
+            OwnedValue::String(text) if style.quote_spaces && text.contains(' ') => {
+                out.push_str(&props_escape(&go_quote(text), false));
+            }
+            _ => out.push_str(&props_value_to_string(value, true)),
+        }
+        out.push('\n');
+    }
+}
+
+/// The scalar leaves of `value` in document order, each with its joined key (see
+/// [`format_props_recursive`]). A leaf whose joined key is empty (`{"":"v"}`) writes nothing in yq,
+/// not even a line.
+fn collect_props_leaves<'v>(
+    value: &'v OwnedValue,
+    prefix: String,
+    leaves: &mut Vec<(String, &'v OwnedValue)>,
+    at: &mut BTreeMap<String, usize>,
+    depth: usize,
+    style: &PropsStyle<'_>,
+) {
     assert_value_tree_depth(depth);
     match value {
         OwnedValue::Object(obj) => {
-            for (key, val) in obj {
+            // Every entry of a repeated key, as yq prints them (#9198), not the collapsed view.
+            for (key, val) in obj.occurrences() {
                 let new_prefix = if prefix.is_empty() {
                     key.to_owned()
                 } else {
                     format!("{prefix}.{key}")
                 };
-                format_props_recursive(val, new_prefix, out, depth + 1, style);
+                collect_props_leaves(val, new_prefix, leaves, at, depth + 1, style);
             }
         }
         OwnedValue::Array(arr) => {
@@ -44360,31 +44400,17 @@ fn format_props_recursive(
                 } else {
                     format!("{prefix}.{idx}")
                 };
-                format_props_recursive(val, new_prefix, out, depth + 1, style);
+                collect_props_leaves(val, new_prefix, leaves, at, depth + 1, style);
             }
         }
-        _ => {
-            // Scalar value - output as "key = value"
-            if depth == 0 {
-                // A root scalar has no key: yq prints the text as it is, unescaped (#4977)
-                out.push_str(&props_value_to_string(value, false));
-                out.push('\n');
-            } else if !prefix.is_empty() {
-                if let Some(comment) = style.comments.and_then(|comments| comments.get(&prefix)) {
-                    write_props_comment(comment, out);
-                }
-                out.push_str(&props_escape(&prefix, true));
-                out.push_str(style.separator);
-                match value {
-                    OwnedValue::String(text) if style.quote_spaces && text.contains(' ') => {
-                        out.push_str(&props_escape(&go_quote(text), false));
-                    }
-                    _ => out.push_str(&props_value_to_string(value, true)),
-                }
-                out.push('\n');
+        _ if prefix.is_empty() => {}
+        _ => match at.get(&prefix) {
+            Some(&slot) => leaves[slot].1 = value,
+            None => {
+                at.insert(prefix.clone(), leaves.len());
+                leaves.push((prefix, value));
             }
-            // else: a scalar whose joined key is empty (`{"":"v"}`) writes nothing in yq, not even a line
-        }
+        },
     }
 }
 
