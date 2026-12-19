@@ -495,7 +495,8 @@ pub(crate) use scalar::{
 };
 pub use scalar::{is_underscored_float, needs_explicit_float_tag_in_yaml};
 pub use scalar::{
-    resolve_plain, resolve_plain_sourced, resolve_tagged, yq_tagged_no_match, ResolvedScalar,
+    resolve_plain, resolve_plain_sourced, resolve_plain_yq, resolve_tagged, yq_tagged_no_match,
+    ResolvedScalar,
 };
 pub(crate) use scalar::{spelled_int_value, underscored_float_value};
 pub use yq_header::glue_after_leading_marker_text;

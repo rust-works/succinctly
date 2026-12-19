@@ -17,7 +17,9 @@
 //! a sequence indented inside its mapping), and the run reads that text as `-p yaml`.
 
 use succinctly::jq::{go_quote_bytes, yq_match_key, yq_parse_int64};
-use succinctly::yaml::{go_yaml_explicit_key_scalar, go_yaml_key_is_simple, go_yaml_resolved_tag};
+use succinctly::yaml::{
+    go_yaml_explicit_key_scalar, go_yaml_key_is_simple, go_yaml_resolved_tag, resolve_plain_yq,
+};
 
 use super::input_props::{go_parse_int_error, string_scalar};
 
@@ -2255,9 +2257,11 @@ fn inline_text(value: &Node, block_indent: &str) -> String {
             "!!str" => string_scalar(&value.value, block_indent, false),
             "" => value.value.clone(),
             tag => {
-                // An underscored number is plain for yq, but the YAML reader here reads it as a
-                // string (the recorded input-spec divergence), so it carries its tag.
-                if go_yaml_resolved_tag(&value.value) == tag && !value.value.contains('_') {
+                // An underscored number yq tags but cannot calculate with is a string to the
+                // YAML reader here (#8594), so it carries its tag.
+                if go_yaml_resolved_tag(&value.value) == tag
+                    && (!value.value.contains('_') || resolve_plain_yq(&value.value).tag() == tag)
+                {
                     value.value.clone()
                 } else {
                     format!("{tag} {}", value.value)

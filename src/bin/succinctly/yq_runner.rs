@@ -51,8 +51,8 @@ use succinctly::yaml::{
     go_yaml_block_scalar, go_yaml_dom_scalar, go_yaml_double_quoted_scalar,
     go_yaml_explicit_key_scalar, go_yaml_forces_double_quotes, go_yaml_key_is_simple,
     go_yaml_resolved_tag, go_yaml_single_quoted_line_feed, go_yaml_tagged_str_scalar,
-    go_yaml_unicode_separator_scalar, opens_block_scalar, resolve_plain_sourced,
-    stream_json_sequence, stream_yaml_sequence, ResolvedScalar, YamlCursor, YamlIndex, YamlValue,
+    go_yaml_unicode_separator_scalar, opens_block_scalar, resolve_plain_yq, stream_json_sequence,
+    stream_yaml_sequence, ResolvedScalar, YamlCursor, YamlIndex, YamlValue,
 };
 
 use super::m2_gate::{
@@ -9526,8 +9526,7 @@ impl Declared<'_> {
             Self::Node(scalar) => {
                 scalar.to_json() == key
                     || values_render_identically(
-                        &resolve_plain_sourced(key, false)
-                            .to_owned_value(std::borrow::Cow::Borrowed(key)),
+                        &resolve_plain_yq(key).to_owned_value(std::borrow::Cow::Borrowed(key)),
                         scalar,
                     )
             }
@@ -17179,7 +17178,7 @@ fn node_has_mistagged_spelling(meta: &NodeMeta) -> bool {
         return false;
     }
     meta.spelling().is_some_and(|spelling| {
-        let resolved = resolve_plain_sourced(spelling, false);
+        let resolved = resolve_plain_yq(spelling);
         match tag {
             "!!bool" => !matches!(resolved, ResolvedScalar::Bool(_)),
             "!!null" => !matches!(resolved, ResolvedScalar::Null),
@@ -20650,12 +20649,10 @@ fn restyle_drops_tag(node_value: &OwnedValue, meta: &NodeMeta, style: &str) -> (
 /// The scalar a string typed by a source `!!str` reads as once that tag is gone: what its text
 /// resolves to (`"1"` is the integer `1`), or `None` for a string that stays one.
 fn retype_from_text(text: &str) -> Option<OwnedValue> {
-    match resolve_plain_sourced(text, false) {
-        ResolvedScalar::Null => Some(OwnedValue::Null),
-        ResolvedScalar::Bool(b) => Some(OwnedValue::Bool(b)),
-        ResolvedScalar::Int(n) => Some(OwnedValue::Int(n)),
-        ResolvedScalar::Float(f) => Some(OwnedValue::Float(f)),
+    match resolve_plain_yq(text) {
         ResolvedScalar::Str => None,
+        // The value keeps its spelling, so `0X2A` and `1_000` are written as they were (#8594).
+        typed => Some(typed.to_owned_value(std::borrow::Cow::Borrowed(text))),
     }
 }
 
@@ -27385,7 +27382,14 @@ fn strip_presentation_style_at_depth(
             let keeps_tagged_spelling = tagged_spelling(tree.meta(), value)
                 .is_some_and(|spelling| !spelling_names_value(spelling, value));
             let next = meta.with_style(style).forgetting_alias_flow();
-            CommentTree::leaf(if keeps_tagged_spelling {
+            // `!!float 0X2A` is text yq cannot compute with, which without its tag would be
+            // quoted as a string that reads back as a number (#8594). yq keeps the tag.
+            let keeps_number_tag = matches!(
+                (tree.meta().tag(), value),
+                (Some("!!int" | "!!float"), OwnedValue::String(text))
+                    if !matches!(resolve_plain_yq(text), ResolvedScalar::Str)
+            );
+            CommentTree::leaf(if keeps_tagged_spelling || keeps_number_tag {
                 next
             } else {
                 strip_core_tag(next, None)
@@ -29601,7 +29605,7 @@ fn emit_tagged_scalar(
 /// DOM writer prints the spelling back only for a node whose value it did not change
 /// (`True` for `true`, `0x1F` for 31), never for one a write replaced (#3028).
 fn spelling_names_value(spelling: &str, value: &OwnedValue) -> bool {
-    match (resolve_plain_sourced(spelling, false), value) {
+    match (resolve_plain_yq(spelling), value) {
         (ResolvedScalar::Null, OwnedValue::Null) => true,
         // ADR-0028: a spelled null names the spelling only while it is its own; another one
         // (`.b = .a`) prints the value's text.
@@ -29636,7 +29640,7 @@ fn tagged_spelling<'m>(meta: &'m NodeMeta, value: &OwnedValue) -> Option<&'m str
     let holds = match (meta.tag()?, value) {
         ("!!null", OwnedValue::Null) => true,
         ("!!bool", OwnedValue::Bool(b)) => !matches!(
-            resolve_plain_sourced(spelling, false),
+            resolve_plain_yq(spelling),
             ResolvedScalar::Bool(other) if other != *b
         ),
         ("!!int", OwnedValue::Int(0) | OwnedValue::NumberLiteral(NumberRepr::Int(0), _))
