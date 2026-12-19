@@ -93,11 +93,13 @@ fn test_from_yaml_header_step_drops_a_mark_after_a_crlf_first_line_9192() -> Res
         ("\u{feff}\\u2028\\r\\n\u{feff}b", "\"b\"\n"),
         ("\u{feff}\\r\\n\u{feff}\u{feff}b", "\"\u{feff}b\"\n"),
         ("\u{feff}---\\r\\n\u{feff}", "null\n"),
-        ("\u{feff}---\\r\\n\u{feff}\\n# c", "\"c\"\n"),
     ] {
         assert_eq!(decoded(text, JSON)?, (want.to_owned(), 0), "{text}");
     }
-    eof("\u{feff}\\r\\n\u{feff}")
+    eof("\u{feff}\\r\\n\u{feff}")?;
+    // A line break and a comment after that mark are read in ways of their own: the mark stays.
+    eof("\u{feff}\\r\\n\u{feff}# c\\na: 1")?;
+    eof("\u{feff}---\\r\\n\u{feff}\\n# c\\na: 1")
 }
 
 #[test]

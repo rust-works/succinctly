@@ -46890,7 +46890,11 @@ fn crlf_header_mark_at(text: &str) -> Option<usize> {
     let marker = first
         .strip_prefix("---")
         .is_some_and(|rest| rest.chars().all(|c| matches!(c, ' ' | '\t')));
-    ((blank || marker) && text[end + 2..].starts_with(MARK)).then_some(end + 2)
+    let rest = text[end + 2..].strip_prefix(MARK)?;
+    // A line break or a comment right after that mark is read by yq in ways of its own (the line
+    // after it loses a character), so such text keeps the mark unless nothing follows.
+    let odd = rest.starts_with(['\n', '\r', '#']) && !yq_reads_no_content(rest);
+    ((blank || marker) && !odd).then_some(end + 2)
 }
 
 /// Where the header yq's header step sets aside from `text` ends, when a byte-order mark stands
