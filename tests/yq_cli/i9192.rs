@@ -90,7 +90,7 @@ fn test_from_yaml_header_step_drops_a_mark_after_a_crlf_first_line_9192() -> Res
         ("\u{feff}  \\r\\n\u{feff}b", "\"b\"\n"),
         ("\u{feff}---\\r\\n\u{feff}b", "\"b\"\n"),
         ("\u{feff}--- \\r\\n\u{feff}b", "\"b\"\n"),
-        ("\u{feff}\\u2028\\r\\n\u{feff}b", "\"b\"\n"),
+        ("\u{feff}\u{2028}\\r\\n\u{feff}b", "\"b\"\n"),
         ("\u{feff}\\r\\n\u{feff}\u{feff}b", "\"\u{feff}b\"\n"),
         ("\u{feff}---\\r\\n\u{feff}", "null\n"),
     ] {
