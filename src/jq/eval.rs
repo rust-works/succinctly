@@ -47310,7 +47310,7 @@ fn next_document_token_scans(rest: &[u8]) -> bool {
             0 | 1 => {
                 !(marker && opens_block_collection(token))
                     && content_token_scans(from)
-                    && second_token_scans(from)
+                    && second_token_scans(past_unicode_breaks(from))
             }
             2 => !(marker && is_block_indicator(token)) && content_token_scans(from),
             _ => true,
@@ -47375,23 +47375,25 @@ fn is_block_indicator(token: &[u8]) -> bool {
 }
 
 /// Whether the token after a `[` or `{` that opens the content scans: go-yaml reads one token past
-/// it, so `[@x` and `["q` fail where `[a, @x`, `[[@x` and `[&a - x` do not (#9155). `token` is the
-/// rest of the opener's line and `after` the lines below it.
-fn flow_open_scans(token: &[u8], after: &[u8]) -> bool {
-    let [b'[' | b'{', inside @ ..] = token else {
+/// it, so `[@x` and `["q` fail where `[a, @x`, `[[@x` and `[&a - x` do not (#9155). `text` starts
+/// at the opener.
+fn flow_open_scans(text: &[u8]) -> bool {
+    let [b'[' | b'{', rest @ ..] = text else {
         return true;
     };
-    core::iter::once(inside)
-        .chain(after.split(|&b| matches!(b, b'\n' | b'\r')))
-        .map(|line| {
-            let indent = line
-                .iter()
-                .take_while(|&&b| matches!(b, b' ' | b'\t'))
-                .count();
-            &line[indent..]
-        })
-        .find(|line| !line.is_empty() && line[0] != b'#')
-        .is_none_or(|line| matches!(line[0], b']' | b'}' | b',') || first_token_scans(line))
+    let mut rest = rest;
+    while !rest.is_empty() {
+        let line = line_of(rest);
+        let indent = line
+            .iter()
+            .take_while(|&&b| matches!(b, b' ' | b'\t'))
+            .count();
+        if let Some(&first) = line.get(indent).filter(|&&b| b != b'#') {
+            return matches!(first, b']' | b'}' | b',') || content_token_scans(&rest[indent..]);
+        }
+        rest = rest.get(line.len() + 1..).unwrap_or_default();
+    }
+    true
 }
 
 /// The line that starts `text`, without its break.
@@ -47401,10 +47403,23 @@ fn line_of(text: &[u8]) -> &[u8] {
         .map_or(text, |end| &text[..end])
 }
 
-/// Whether the token that starts `text` scans. A quoted scalar may run over lines.
+/// `text` past the U+0085, U+2028 and U+2029 that start it, and the spaces behind them: each breaks
+/// a line for go-yaml, so the token is what follows. A tab there is none, and an error (#9243).
+fn past_unicode_breaks(mut text: &[u8]) -> &[u8] {
+    while let Some(after) = [&b"\xC2\x85"[..], b"\xE2\x80\xA8", b"\xE2\x80\xA9"]
+        .iter()
+        .find_map(|&end| text.strip_prefix(end))
+    {
+        text = &after[after.iter().take_while(|&&b| b == b' ').count()..];
+    }
+    text
+}
+
+/// Whether the token that starts `text` scans. A quoted or block scalar may run over lines.
 fn content_token_scans(text: &[u8]) -> bool {
     match text.first() {
         Some(b'"' | b'\'') => quoted_scalar_len(text).is_some(),
+        Some(b'|' | b'>') => first_token_scans(text) && below_block_scalar(text).is_some(),
         _ => first_token_scans(text),
     }
 }
@@ -47418,23 +47433,30 @@ fn second_token_scans(text: &[u8]) -> bool {
     match text.first() {
         Some(b'&' | b'*' | b'!') => token_after_property_scans(text),
         Some(b'"' | b'\'') => token_after_quoted_scans(text),
-        Some(b'[' | b'{') => flow_open_scans(line, text.get(line.len() + 1..).unwrap_or_default()),
-        Some(b'|' | b'>') => token_after_block_scalar_scans(text),
+        Some(b'[' | b'{') => flow_open_scans(text),
+        Some(b'|' | b'>') => below_block_scalar(text).is_some_and(next_line_token_scans),
         _ if is_block_indicator(line) => true,
         _ => token_after_plain_scans(text),
     }
 }
 
 /// Whether the first token below what `text` starts with, a line break or the lines themselves,
-/// scans. Blank and comment lines are no token.
+/// scans. Blank and comment lines are no token, but a tab in front of anything on such a line is an
+/// error to go-yaml, except in front of a comment that follows a comment.
 fn next_line_token_scans(mut text: &[u8]) -> bool {
+    let mut commented = false;
     while !text.is_empty() {
         let line = line_of(text);
         let indent = line
             .iter()
             .take_while(|&&b| matches!(b, b' ' | b'\t'))
             .count();
-        if line.get(indent).is_some_and(|&b| b != b'#') {
+        let first = line.get(indent);
+        if line[..indent].contains(&b'\t') && !(commented && first == Some(&b'#')) {
+            return false;
+        }
+        commented = first == Some(&b'#');
+        if first.is_some() && !commented {
             return (indent == 0 && is_directive(line)) || content_token_scans(&text[indent..]);
         }
         text = text.get(line.len() + 1..).unwrap_or_default();
@@ -47524,7 +47546,7 @@ fn token_after_plain_scans(mut text: &[u8]) -> bool {
                 return true;
             }
             if line.get(indent) == Some(&b'#') {
-                return next_line_token_scans(below);
+                return next_line_token_scans(text);
             }
         }
         for (at, &b) in line.iter().enumerate() {
@@ -47541,28 +47563,29 @@ fn token_after_plain_scans(mut text: &[u8]) -> bool {
     true
 }
 
-/// Whether the token behind a block scalar scans: the first line that is indented less than its
-/// content, which is at least one column.
-fn token_after_block_scalar_scans(text: &[u8]) -> bool {
+/// The lines below the block scalar that starts `text`: from the first one indented less than its
+/// content, which is at least one column. `None` where a tab stands in that indentation, which
+/// go-yaml's scanner refuses.
+fn below_block_scalar(text: &[u8]) -> Option<&[u8]> {
     let header = line_of(text);
-    let explicit = header
+    let mut indent = header
         .iter()
         .take_while(|&&b| !matches!(b, b' ' | b'\t'))
         .find(|b| b.is_ascii_digit())
         .map(|&b| usize::from(b - b'0'));
-    let mut indent = explicit;
     let mut text = text.get(header.len() + 1..).unwrap_or_default();
     while !text.is_empty() {
         let line = line_of(text);
         let spaces = line.iter().take_while(|&&b| b == b' ').count();
-        if spaces < line.len() {
-            if spaces < *indent.get_or_insert(spaces.max(1)) {
-                return next_line_token_scans(text);
-            }
+        if line.get(spaces) == Some(&b'\t') && indent.is_none_or(|indent| spaces < indent) {
+            return None;
+        }
+        if spaces < line.len() && spaces < *indent.get_or_insert_with(|| spaces.max(1)) {
+            return Some(text);
         }
         text = text.get(line.len() + 1..).unwrap_or_default();
     }
-    true
+    Some(text)
 }
 
 /// Whether the token after a leading property or alias scans: go-yaml reads one token past `&a`,
@@ -47626,6 +47649,15 @@ fn opens_block_collection(token: &[u8]) -> bool {
     if matches!(token.first(), Some(b'[' | b'{' | b'|' | b'>')) {
         return false;
     }
+    // A quoted scalar is a key only with the `:` behind it: in `"b" x: 1` the scanner stops at
+    // `x`, short of the `:` (#9243).
+    if matches!(token.first(), Some(b'"' | b'\'')) {
+        if let Some(len) = quoted_scalar_len(token) {
+            let after = &token[len..];
+            let at = after.iter().take_while(|&b| blank(b)).count();
+            return after.get(at) == Some(&b':') && after.get(at + 1).is_none_or(blank);
+        }
+    }
     let mut quote = None;
     for (at, &b) in token.iter().enumerate() {
         match quote {
@@ -47687,17 +47719,9 @@ fn first_token_scans(rest: &[u8]) -> bool {
         .map_or(rest, |end| &rest[..end]);
     let blank = |b: &u8| matches!(b, b' ' | b'\t');
     let name_char = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
-    // U+0085, U+2028 and U+2029 break a line for go-yaml: the token is what follows them.
-    let mut line = line;
-    let mut broken = false;
-    while let Some(after) = [&b"\xC2\x85"[..], b"\xE2\x80\xA8", b"\xE2\x80\xA9"]
-        .iter()
-        .find_map(|&end| line.strip_prefix(end))
-    {
-        line = &after[after.iter().take_while(|&b| blank(b)).count()..];
-        broken = true;
-    }
-    if broken && line.is_empty() {
+    let whole = line.len();
+    let line = past_unicode_breaks(line);
+    if line.len() < whole && line.is_empty() {
         return true;
     }
     match line.first() {

@@ -9,6 +9,13 @@ use anyhow::Result;
 /// Texts whose first document yq answers with.
 #[rustfmt::skip]
 const READ: &[&str] = &[
+    // A tab in front of a marker's successor, inside a block scalar, or on a comment under one.
+    "a\n--- \"b\"\n...\n\tc",
+    "a\n--- |\n x\n \tc",
+    "a\n--- b\n# c\n\t# c\nc",
+    // A quoted scalar with no `:` behind it opens no mapping, and may run over lines in a `[`.
+    "a\n--- \"b\" x: 1",
+    "a\n---\n[\n \"q\n r\"",
     // A `:` that starts its own line is no key, and a comment ends a plain scalar.
     "a\n--- b\n: 1",
     "a\n--- b\n # c\n: 1",
@@ -49,6 +56,16 @@ const REFUSED: &[&str] = &[
     "a\n--- &a\n@x",
     "a\n--- !t\n@x",
     "a\n--- *a\n@x",
+    // A tab in front of the line behind a finished scalar or property.
+    "a\n--- \"b\"\n\tc",
+    "a\n--- &a\n\t\nc",
+    "a\n--- b #c\n \tc",
+    "a\n--- |\n x\n\tc",
+    // A tab in a block scalar's indentation, past two markers too.
+    "a\n...\n---\n|\n x\n\tc",
+    // Behind one of go-yaml's own line breaks: a tab, and the token after a property.
+    "a\n---\n\u{2028}\tx",
+    "a\n---\n\u{85}&a - x",
     // Escapes that spell no UTF-8.
     "a\n...\n%TAG ! %C3\n---\n",
     "a\n...\n%TAG ! %E9\n---\n",
