@@ -8037,10 +8037,29 @@ fn encoder_comments_of_tree(
     super::value::assert_value_tree_depth(depth);
     let meta = tree.meta();
     let members = match value {
-        OwnedValue::Object(entries) => EncoderMembers::Map(
+        // One entry per occurrence, as the encoders walk them (#9224): the tree holds one node for each
+        // key, the last entry's, so an earlier entry of a repeated key carries no comments.
+        OwnedValue::Object(entries) => EncoderMembers::Map({
+            // Only a mapping that repeats a key has an entry that is not its key's last.
+            let mut left: BTreeMap<&str, usize> = BTreeMap::new();
+            if entries.has_shadows() {
+                for (key, _) in entries.occurrences() {
+                    *left.entry(key).or_insert(0) += 1;
+                }
+            }
             entries
-                .iter()
+                .occurrences()
                 .map(|(key, entry)| {
+                    if let Some(remaining) = left.get_mut(key) {
+                        *remaining -= 1;
+                        if *remaining > 0 {
+                            return EncoderEntry {
+                                key: key.to_owned(),
+                                key_comments: EncoderNodeComments::default(),
+                                value: EncoderComments::default(),
+                            };
+                        }
+                    }
                     let child = tree.field(key);
                     let child_meta = child.meta();
                     let mut value = encoder_comments_of_tree(entry, child, depth + 1);
@@ -8059,8 +8078,8 @@ fn encoder_comments_of_tree(
                         value,
                     }
                 })
-                .collect(),
-        ),
+                .collect()
+        }),
         OwnedValue::Array(items) => EncoderMembers::Seq(
             items
                 .iter()
