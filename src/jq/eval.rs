@@ -47301,21 +47301,72 @@ fn next_document_token_scans(rest: &[u8]) -> bool {
     true // patchcov: coverage tolerate-line reason="unreachable: later text with no token fails to parse only on a control character, which control_char_loaded keeps as an error first (#9100)"
 }
 
-/// Whether `line` is a directive go-yaml's scanner reads: `%YAML 1.x` or `%TAG handle prefix`.
+/// Whether `line` is a directive go-yaml's scanner reads: `%YAML` with a version or `%TAG` with a
+/// handle and a prefix, followed by nothing but blanks and a comment.
 fn is_directive(line: &[u8]) -> bool {
     let mut words = line
         .split(|&b| matches!(b, b' ' | b'\t'))
         .filter(|word| !word.is_empty());
-    match words.next() {
-        Some(b"%YAML") => words.next().is_some_and(|version| {
-            version
-                .strip_prefix(b"1.")
-                .is_some_and(|minor| !minor.is_empty() && minor.iter().all(u8::is_ascii_digit))
-        }),
-        Some(b"%TAG") => {
-            words.next().is_some_and(|handle| handle.starts_with(b"!")) && words.next().is_some()
+    let commented = match words.next() {
+        Some(b"%YAML") => {
+            let Some(word) = words.next() else {
+                return false;
+            };
+            let end = word.iter().position(|&b| b == b'#');
+            let mut numbers = word[..end.unwrap_or(word.len())].split(|&b| b == b'.');
+            let number = |n: Option<&[u8]>| {
+                n.is_some_and(|n| matches!(n.len(), 1 | 2) && n.iter().all(u8::is_ascii_digit))
+            };
+            if !number(numbers.next()) || !number(numbers.next()) || numbers.next().is_some() {
+                return false;
+            }
+            end.is_some()
         }
-        _ => false,
+        Some(b"%TAG") => {
+            let handle = words.next().is_some_and(|handle| match handle {
+                b"!" => true,
+                [b'!', name @ .., b'!'] => name
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+                _ => false,
+            });
+            if !handle || !words.next().is_some_and(is_tag_prefix) {
+                return false;
+            }
+            false
+        }
+        _ => return false,
+    };
+    commented || words.next().is_none_or(|word| word.starts_with(b"#"))
+}
+
+/// Whether `prefix` is a `%TAG` prefix go-yaml reads: URI characters, and `%XX` escapes that spell
+/// UTF-8.
+fn is_tag_prefix(mut prefix: &[u8]) -> bool {
+    let mut escaped = Vec::new();
+    loop {
+        if let [b'%', high, low, after @ ..] = prefix {
+            let digit = |b: u8| char::from(b).to_digit(16);
+            let (Some(high), Some(low)) = (digit(*high), digit(*low)) else {
+                return false;
+            };
+            escaped.push((high * 16 + low) as u8);
+            prefix = after;
+            continue;
+        }
+        if core::str::from_utf8(&escaped).is_err() {
+            return false;
+        }
+        escaped.clear();
+        match prefix {
+            [] => return true,
+            [b, after @ ..]
+                if b.is_ascii_alphanumeric() || b"!$&'()*+,-./:;=?@[]_{}~".contains(b) =>
+            {
+                prefix = after;
+            }
+            _ => return false,
+        }
     }
 }
 
@@ -47456,7 +47507,8 @@ fn holds_one_document(text: &[u8]) -> bool {
 /// to scan even though it reads the first document alone. Scanned: a plain scalar or a flow or
 /// block indicator; a property or alias with a name (`&a`, `*a`, `!t`, `!!str`, `!<x>`, a bare `!`);
 /// a quoted scalar that closes on its line (a double-quoted one without escapes); and a block scalar
-/// header with nothing after it but a comment. Everything else (`@`, a backtick, `& x`, `!<x`, `'q`,
+/// header with nothing after it but a comment; anything outside ASCII, a line break of go-yaml's
+/// aside. Everything else (`@`, a backtick, `& x`, `!<x`, `'q`,
 /// `| x`, `|0`) keeps the error, as does anything this does not recognise.
 fn first_token_scans(rest: &[u8]) -> bool {
     let line = rest
@@ -47466,7 +47518,7 @@ fn first_token_scans(rest: &[u8]) -> bool {
     let blank = |b: &u8| matches!(b, b' ' | b'\t');
     let name_char = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
     match line.first() {
-        None => false, // patchcov: coverage tolerate-line reason="unreachable: the refusal fires only on a line that starts with a printable ASCII character (#8239)"
+        None => false, // patchcov: coverage tolerate-line reason="unreachable: every caller passes a token that is there (#8239, #9100)"
         Some(b'&' | b'*') => line.get(1).is_some_and(name_char),
         Some(b'!') => {
             let tag = line.split(blank).next().unwrap_or_default();
@@ -47504,7 +47556,17 @@ fn first_token_scans(rest: &[u8]) -> bool {
                         && after.iter().find(|b| !blank(b)).is_none_or(|&b| b == b'#')))
         }
         Some(b'#' | b'%' | b'@' | b'`') => false,
-        Some(&b) => b.is_ascii_graphic(),
+        // U+0085, U+2028 and U+2029 break a line for go-yaml: the token is what follows.
+        Some(&b) => match [&b"\xC2\x85"[..], b"\xE2\x80\xA8", b"\xE2\x80\xA9"]
+            .iter()
+            .find_map(|&end| line.strip_prefix(end))
+        {
+            Some(after) => {
+                let after = &after[after.iter().take_while(|&b| blank(b)).count()..];
+                after.is_empty() || first_token_scans(after)
+            }
+            None => b.is_ascii_graphic() || !b.is_ascii(),
+        },
     }
 }
 

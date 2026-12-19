@@ -27,6 +27,18 @@ const READ: &[&str] = &[
     // A `:` inside a flow collection that a property opens is not a key on the marker line.
     "a\n--- !t {a: 1}\n---\n[",
     "a\n---\n--- !t b: [",
+    // Text outside ASCII.
+    "a\n---\n--- \u{65e5}\u{672c}: x",
+    "a\n---\n[\u{65e5}\u{672c}",
+    "a\n...\n\u{65e5}\u{672c}: x",
+    "a\n---\n\u{2028}x",
+    "a\n---\n\u{a0}@x",
+    // Directives with a comment, two digits or an escape.
+    "a\n...\n%YAML 1.2#c\n---\n",
+    "a\n...\n%YAML 2.0\n---\n",
+    "a\n...\n%YAML 01.12 # c\n---\n",
+    "a\n...\n%TAG !e-_1! tag:x.com,2000:\n---\n",
+    "a\n...\n%TAG ! %C3%A9{} #c\n---\n",
     // Already read before #9155.
     "a\n...\nb",
     "\u{feff}a\n...\nb",
@@ -46,6 +58,17 @@ const REFUSED: &[&str] = &[
     // The first token after two markers.
     "a\n...\n---\n@x",
     "a\n...\n---\n\"q",
+    // A line break of go-yaml's in front of the token.
+    "a\n---\n\u{2028}@x",
+    "a\n---\n[\u{2028}@x",
+    // Directives go-yaml does not read.
+    "a\n...\n%YAML 1.2 x\n---\n",
+    "a\n...\n%YAML 1.123\n---\n",
+    "a\n...\n%YAML 1.12345678901\n---\n",
+    "a\n...\n%TAG ! b c\n---\n",
+    "a\n...\n%TAG ! b#c\n---\n",
+    "a\n...\n%TAG !e b\n---\n",
+    "a\n...\n%TAG ! %C3\n---\n[",
     // Content straight after a directive.
     "a\n...\n%YAML 1.2\n- x",
     "a\n...\n%YAML 1.2\n@x",
