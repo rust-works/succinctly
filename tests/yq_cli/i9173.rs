@@ -113,3 +113,35 @@ fn the_parse_error_names_the_file_9173() -> Result<()> {
     );
     Ok(())
 }
+
+/// `--split-exp` writes the earlier files' results before the failing one, as yq does.
+#[test]
+fn the_split_exp_route_writes_the_earlier_files_9173() -> Result<()> {
+    for later in ["e.json", "missing.json"] {
+        let dir = TempDir::new()?;
+        std::fs::write(dir.path().join("b.json"), "[2]")?;
+        std::fs::write(dir.path().join("e.json"), "[2")?;
+        let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+            .current_dir(dir.path())
+            .args([
+                "yq",
+                "-p=json",
+                "-o=json",
+                "-I=0",
+                "--split-exp",
+                "\"out\" + $index",
+            ])
+            .arg(".[0]+1")
+            .args(["b.json", later])
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        assert_eq!(output.status.code(), Some(1), "{later}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out0.json"))?.trim_end(),
+            "3",
+            "{later}"
+        );
+        assert!(!dir.path().join("out1.json").exists(), "{later}");
+    }
+    Ok(())
+}
