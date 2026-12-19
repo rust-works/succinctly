@@ -171,12 +171,13 @@ pub use eval::{
     alias_identity, bound_def, enter_document_index_scope, enter_every_document_read_scope,
     enter_file_index_scope, enter_file_names_scope, enter_security_scope, enter_shared_nodes_scope,
     enter_source_positions_scope, eval, eval_documents_together, eval_lenient,
-    eval_owned_with_file_index, expr_key, file_ops_disabled, is_alias_sensitive_assign, nonfinite_display_string,
-    nonfinite_literal_display, substitute_named_args, substitute_vars, sync_aliased_paths,
-    sync_merged_mappings, sync_merged_members, with_stack_budget, with_value_depth_on_stack_floor,
-    DefScope, EvalSemantics, EveryDocumentReadScope, FileIndexScope, FileNamesScope, JqSemantics,
-    KeptNode, MergedMapping, MergedMember, MergedSlot, MergedSource, QueryResult, SecurityScope,
-    SharedNodesScope, SourcePositionsScope, VisibleDef, YqSemantics,
+    eval_owned_with_file_index, expr_key, file_ops_disabled, is_alias_sensitive_assign,
+    nonfinite_display_string, nonfinite_literal_display, substitute_named_args, substitute_vars,
+    sync_aliased_paths, sync_merged_mappings, sync_merged_members, with_stack_budget,
+    with_value_depth_on_stack_floor, DefScope, EvalSemantics, EveryDocumentReadScope,
+    FileIndexScope, FileNamesScope, JqSemantics, KeptNode, MergedMapping, MergedMember, MergedSlot,
+    MergedSource, QueryResult, SecurityScope, SharedNodesScope, SourcePositionsScope, VisibleDef,
+    YqSemantics,
 };
 // #8462: the CLI driver replays runtime self-delete RemovalOps onto CommentTree.
 pub use eval::{
