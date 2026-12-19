@@ -29701,12 +29701,16 @@ pub(crate) fn owned_assign_moved<S: EvalSemantics>(
     }
 }
 
-/// The stages of a pipe of assignments [`owned_assign_pipe_step`] may apply (#5285): jq mode,
-/// not under the #2889 embed table, an assignment first -- the stage that may still decline
-/// cleanly -- and after it only assignments that yield exactly one value or raise
-/// ([`owned_one_value_assign_shape`]). Any other pipe (`to_entries | ...`, a stage that may
-/// fan out) keeps [`eval_owned_reindex_free`]'s borrowed route.
+/// The stages of a pipe of assignments [`owned_assign_pipe_step`] may apply (#5285): in yq mode
+/// those of [`yq_fold_write_stages`]; in jq mode, not under the #2889 embed table, an assignment
+/// first -- the stage that may still decline cleanly -- and after it only assignments that yield
+/// exactly one value or raise ([`owned_one_value_assign_shape`]). Any other pipe
+/// (`to_entries | ...`, a stage that may fan out) keeps [`eval_owned_reindex_free`]'s borrowed
+/// route.
 fn owned_assign_pipe_stages<S: EvalSemantics>(expr: &Expr) -> Option<&[Expr]> {
+    if S::TAG == EvalTag::Yq {
+        return yq_fold_write_stages(expr);
+    }
     let (EvalTag::Jq, Expr::Pipe(stages)) = (S::TAG, unwrap_paren(expr)) else {
         return None;
     };
@@ -29716,6 +29720,70 @@ fn owned_assign_pipe_stages<S: EvalSemantics>(expr: &Expr) -> Option<&[Expr]> {
         && rest.iter().all(owned_one_value_assign_shape)
         && !super::eval_generic::embed_table_active())
     .then_some(stages.as_slice())
+}
+
+/// [`owned_assign_pipe_stages`] for a yq fold step (#9165): a `del` of a plain field, alone or
+/// piped with writes whose path is static and whose right side is closed (`del(.y) | .z = $v`).
+/// Each such stage hands the document on once, or raises, so a later one may be answered by the
+/// evaluator alone. A `del` of a key that reads as a number is not taken: yq keeps the key typed,
+/// which the owned tree does not.
+fn yq_fold_write_stages(expr: &Expr) -> Option<&[Expr]> {
+    let plain_path = |path: &Expr| {
+        let mut steps = Vec::new();
+        static_path_steps(path, &mut steps).is_some() && !steps.is_empty()
+    };
+    let writes = |stage: &Expr| match unwrap_paren(stage) {
+        Expr::Builtin(Builtin::Del(path)) => yq_plain_del_steps(path).is_some(),
+        Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
+            plain_path(path) && closed_expr_shape(value)
+        }
+        _ => false,
+    };
+    let stages = match unwrap_paren(expr) {
+        Expr::Pipe(stages) => stages.as_slice(),
+        Expr::Builtin(Builtin::Del(_)) => core::slice::from_ref(expr),
+        _ => return None,
+    };
+    (yq_fold_step_active()
+        && !yq_together_rhs::installed()
+        && !super::eval_generic::embed_table_active()
+        && stages.iter().all(writes))
+    .then_some(stages)
+}
+
+/// The names of a `del` path of plain fields (`.y`, `.m.y`), none of which yq could read as a
+/// glob, a merge key or a number.
+fn yq_plain_del_steps(path: &Expr) -> Option<Vec<StepKey<'_>>> {
+    let mut steps = Vec::new();
+    static_path_steps(path, &mut steps)?;
+    (!steps.is_empty()
+        && steps.iter().all(|step| match step {
+            StepKey::Field(name) => {
+                name != "<<"
+                    && !name.contains(['*', '?'])
+                    && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            }
+            StepKey::Index(_) => false,
+        }))
+    .then_some(steps)
+}
+
+/// `del(.m.y)` on the state a yq fold step owns (#9165), the field removed where it lies. `None`,
+/// with the state untouched, where a step does not land in an object.
+fn yq_fold_del_step(path: &Expr, state: &mut OwnedValue) -> Option<Result<(), EvalError>> {
+    let steps = yq_plain_del_steps(path)?;
+    let (last, parents) = steps.split_last()?;
+    let mut slot = state;
+    for step in parents {
+        slot = owned_slot_mut(step, slot)?;
+    }
+    let (StepKey::Field(name), OwnedValue::Object(map)) = (last, slot) else {
+        return None;
+    };
+    if map.contains_key(name.as_ref()) {
+        map.shift_remove(name.as_ref());
+    }
+    Some(Ok(()))
 }
 
 /// Whether `stage` is a plain assignment (`=`, `|=`, `op=`, `//=`) that yields exactly one value
@@ -29750,7 +29818,11 @@ fn owned_one_value_assign_shape(stage: &Expr) -> bool {
 fn owned_assign_pipe_step<S: EvalSemantics>(stages: &[Expr], mut state: OwnedValue) -> OwnedStep {
     for (n, stage) in stages.iter().enumerate() {
         let stage = unwrap_paren(stage);
-        match owned_assign_step::<S>(stage, &mut state) {
+        let written = match stage {
+            Expr::Builtin(Builtin::Del(path)) => yq_fold_del_step(path, &mut state),
+            _ => owned_assign_step::<S>(stage, &mut state),
+        };
+        match written {
             Some(Ok(())) => {}
             Some(Err(error)) => return OwnedStep::Handled(Err(error)), // patchcov: coverage tolerate-line reason="reachable only on a genuine allocation failure, as in try_owned_assign_step (#5285)"
             None if n == 0 => return OwnedStep::Declined(state),
@@ -29764,8 +29836,8 @@ fn owned_assign_pipe_step<S: EvalSemantics>(stages: &[Expr], mut state: OwnedVal
 }
 
 /// The one value `stage` yields on `state` through the evaluator, or the error it raises
-/// ([`owned_assign_pipe_step`]). Only a stage of [`owned_one_value_assign_shape`] reaches it, which
-/// has no other outcome.
+/// ([`owned_assign_pipe_step`]). Only a stage of [`owned_one_value_assign_shape`] or of
+/// [`yq_fold_write_stages`] reaches it, which has no other outcome.
 fn owned_stage_on_evaluator<S: EvalSemantics>(
     stage: &Expr,
     state: &OwnedValue,
@@ -31246,18 +31318,7 @@ fn owned_assign_step<S: EvalSemantics>(
         SingleStep::Unclosed => None,
         SingleStep::Step(mut key) => {
             let old = owned_write_child::<S>(&mut key, state)?;
-            let yq_shape = match &key {
-                StepKey::Field(name) if matches!(state, OwnedValue::Object(_)) => {
-                    // A key with a glob character writes into every key it matches in yq, and
-                    // `<<` is a merge key: neither is a plain field.
-                    if name.contains(['*', '?']) || name == "<<" {
-                        YqWrite::Field
-                    } else {
-                        YqWrite::PlainField
-                    }
-                }
-                _ => YqWrite::Other,
-            };
+            let yq_shape = yq_write_shape(&key, state);
             // #5273: `+` onto a container the slot holds, with the slot's own handle, so the
             // array, object or string grows where it is instead of being copied. In yq mode, a
             // fold step's append of a sequence to a sequence only (#7108).
@@ -31288,11 +31349,28 @@ fn owned_assign_step<S: EvalSemantics>(
             if steps.is_empty() {
                 return None;
             }
+            // #9165: in a yq fold step a path whose every step is a plain one is written as a
+            // single plain step is; any other is the evaluator's ([`owned_assign_new_value`]).
+            let mut yq_shape = if S::TAG != EvalTag::Jq && yq_fold_step_active() {
+                YqWrite::PlainField
+            } else {
+                YqWrite::Other
+            };
             let mut old: &OwnedValue = state;
             for step in &mut steps {
+                if matches!(yq_shape, YqWrite::PlainField)
+                    && !matches!(yq_write_shape(step, old), YqWrite::PlainField)
+                {
+                    yq_shape = YqWrite::Other;
+                }
                 old = owned_write_child::<S>(step, old)?;
             }
-            if S::TAG == EvalTag::Jq && owned_grows_in_place(old, &rhs) {
+            let grows = if S::TAG == EvalTag::Jq {
+                owned_grows_in_place(old, &rhs)
+            } else {
+                yq_fold_appends(expr, old, &rhs, yq_shape)
+            };
+            if grows {
                 let (OwnedAssignRhs::Combine(_, right) | OwnedAssignRhs::DefaultCombine(_, right)) =
                     rhs
                 else {
@@ -31304,7 +31382,20 @@ fn owned_assign_step<S: EvalSemantics>(
                 }
                 return Some(owned_grow::<S>(slot, right));
             }
-            let new_value = owned_assign_new_value::<S>(expr, rhs, old, YqWrite::Other)?;
+            let new_value = owned_assign_new_value::<S>(expr, rhs, old, yq_shape)?;
+            if S::TAG != EvalTag::Jq {
+                let (last, parents) = steps.split_last()?;
+                let mut slot = state;
+                for step in parents {
+                    slot = owned_slot_mut(step, slot)?;
+                }
+                return Some(match last {
+                    StepKey::Field(name) => set_field(slot, name.to_string(), new_value)
+                        .map_err(|_| unreachable_owned_assign_write()),
+                    StepKey::Index(idx) => set_index(slot, *idx, new_value, true)
+                        .unwrap_or_else(|| Err(unreachable_owned_assign_write())),
+                });
+            }
             let path = Expr::Pipe(steps.into_iter().map(StepKey::into_component).collect());
             Some(set_path::<S>(
                 state,
@@ -31466,15 +31557,38 @@ fn owned_box_source<S: EvalSemantics>(source: &Expr) -> Option<OwnedValue> {
     }
 }
 
-/// What a yq-mode single-step write is, for [`owned_assign_new_value`] (#7108).
+/// What a yq-mode write is, for [`owned_assign_new_value`] (#7108).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum YqWrite {
-    /// Not a field of an object state.
+    /// None of the below.
     Other,
     /// A field of an object state whose name yq treats specially (a glob, `<<`).
     Field,
-    /// A plain field of an object state.
+    /// A plain field of an object, or in a fold step an item an array already holds (#9165).
     PlainField,
+}
+
+/// What a write through `step` into `container` is.
+fn yq_write_shape(step: &StepKey<'_>, container: &OwnedValue) -> YqWrite {
+    match (step, container) {
+        (StepKey::Field(name), OwnedValue::Object(_)) => {
+            // A key with a glob character writes into every key it matches in yq, and
+            // `<<` is a merge key: neither is a plain field.
+            if name.contains(['*', '?']) || name == "<<" {
+                YqWrite::Field
+            } else {
+                YqWrite::PlainField
+            }
+        }
+        // #9165: not an index past the end, which pads, nor a negative one.
+        (StepKey::Index(idx), OwnedValue::Array(items))
+            if yq_fold_step_active()
+                && usize::try_from(*idx).is_ok_and(|idx| idx < items.len()) =>
+        {
+            YqWrite::PlainField
+        }
+        _ => YqWrite::Other,
+    }
 }
 
 /// The value [`owned_assign_step`] writes, given the old value at its path,
