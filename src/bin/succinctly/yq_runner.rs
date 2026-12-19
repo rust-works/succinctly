@@ -17037,24 +17037,47 @@ fn copied_scalar_presentation(
     });
     let takes_style = match old_scalar {
         None => true,
-        Some((tree, value)) => {
-            (tree.meta().style.is_empty() && tree.meta().tag().is_none())
-                || scalar_type(tree, value) != scalar_type(source, read)
-        }
+        Some((tree, value)) => copy_takes_style(
+            tree.meta().style.is_empty() && tree.meta().tag().is_none(),
+            scalar_type(tree, value),
+            scalar_type(source, read),
+        ),
     };
-    let old_custom_tag = old_custom_tag(old).map(str::to_string);
+    let tag = copied_tag(
+        old_custom_tag(old),
+        source.meta().tag(),
+        meta.tag(),
+        takes_style,
+    )
+    .map(str::to_string);
     let meta = if takes_style {
         meta.with_style(source.meta().style)
     } else {
         meta
     };
-    match (old_custom_tag, source.meta().tag()) {
-        (Some(tag), _) => meta.with_tag(Some(tag)),
-        // A custom tag is the source's whatever the quoting does; a core one only rides along
-        // with the style that spells it.
-        (None, Some(tag)) if is_custom_tag(tag) => meta.with_tag(Some(tag.to_string())),
-        (None, tag) if takes_style => meta.with_tag(tag.map(str::to_string)),
-        (None, _) => meta,
+    meta.with_tag(tag)
+}
+
+/// Whether go-yaml's `Set` takes the source scalar's style: the target is written plain with no
+/// tag, or the copy changes its type.
+fn copy_takes_style(target_is_plain: bool, target_type: &str, source_type: &str) -> bool {
+    target_is_plain || target_type != source_type
+}
+
+/// The explicit tag a copy over a scalar leaves: a custom tag on the target stays, a custom one on
+/// the source comes across whatever the quoting does, and a core one only rides along with the
+/// style that spells it, so the target otherwise keeps `kept`.
+fn copied_tag<'a>(
+    target_custom: Option<&'a str>,
+    source: Option<&'a str>,
+    kept: Option<&'a str>,
+    takes_style: bool,
+) -> Option<&'a str> {
+    match (target_custom, source) {
+        (Some(tag), _) => Some(tag),
+        (None, Some(tag)) if is_custom_tag(tag) => Some(tag),
+        (None, tag) if takes_style => tag,
+        (None, _) => kept,
     }
 }
 

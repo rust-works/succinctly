@@ -1397,7 +1397,9 @@ separate from this:
   mapping `+`/`*`, including static navigation, pure entry renames/updates, and `map` over entries.
   The YAML runner carries a bounded side-tree and accepts it only when its traced value matches
   the authoritative evaluator result. Mapping `+` keeps an existing left key's quoting and takes
-  the right value's style; `*` keeps the left scalar style at existing keys. New fields take the
+  the right value's style; `*` copies the right key node over an existing left one, as a plain
+  assignment copies a value, so a quoted or tagged left key of the same type and a custom tag stay
+  ([#9282](https://github.com/rust-works/succinctly/issues/9282)); `*=` and `.a = .a * .b` still keep the left key ([#9299](https://github.com/rust-works/succinctly/issues/9299)). New fields take the
   right key/value style. The streaming `keys` writer also retains each source key's quoting.
   Pinned by `yaml_reshape_style_*_3615` goldens. A construction of plain reads
   ([#865](https://github.com/rust-works/succinctly/issues/865)) is replayed from the nodes it names:

@@ -5,9 +5,9 @@
 //! value against the authoritative generic result before using its tree.
 
 use super::{
-    collect_write_targets, copied_scalar_presentation, core_tag_of, is_closed_literal,
-    is_custom_tag, reconcile_presentation, CommentTree, Expr, IndexMap, KeyCounts, NodeMeta,
-    NumberRepr, ObjectMap, OwnedValue, ResultWithComments,
+    collect_write_targets, copied_scalar_presentation, copied_tag, copy_takes_style, core_tag_of,
+    go_yaml_resolved_tag, is_closed_literal, is_custom_tag, reconcile_presentation, CommentTree,
+    Expr, IndexMap, KeyCounts, NodeMeta, NumberRepr, ObjectMap, OwnedValue, ResultWithComments,
 };
 use succinctly::jq::document::{
     empty_elements_tail_gap_ok, empty_fields_tail_gap_ok, DistinctKeyCursors, DocumentCursor,
@@ -3828,6 +3828,54 @@ fn replaced_first_leaf(right: &CommentTree) -> CommentTree {
     }
 }
 
+/// The style, explicit tag and anchor of a mapping key after `*` merges two mappings that both
+/// have it: yq copies the right key node over the left one, as [`copied_scalar_presentation`] does
+/// for a value (#9282). The anchor is the right key's, so `&p k` merged with `k` is `k`.
+///
+/// `None` keeps the left key as it is, for a `<<` merge key or an alias key.
+fn copied_key<'a>(
+    key: &str,
+    left: &'a CommentTree,
+    right: &'a CommentTree,
+) -> Option<(&'static str, Option<String>, Option<String>)> {
+    let special = |tree: &CommentTree| {
+        tree.key_style(key) == KEY_STYLE_PLAIN_MERGE
+            || tree.key_alias(key).is_some()
+            || matches!(
+                tree.key_tag(key),
+                Some("!!merge" | "tag:yaml.org,2002:merge")
+            )
+    };
+    if special(left) || special(right) {
+        return None;
+    }
+    // A key's type is its tag's, else `!!str` when quoted and what its text reads as when plain; a
+    // custom tag does not count, so it is the text's.
+    let type_of = |tree: &'a CommentTree| -> &'a str {
+        match tree.key_tag(key) {
+            Some(tag) if !is_custom_tag(tag) => tag,
+            None if matches!(tree.key_style(key), "single" | "double" | KEY_STYLE_STRING) => {
+                "!!str"
+            }
+            _ => go_yaml_resolved_tag(key),
+        }
+    };
+    let plain = matches!(left.key_style(key), "" | KEY_STYLE_STRING) && left.key_tag(key).is_none();
+    let takes_style = copy_takes_style(plain, type_of(left), type_of(right));
+    let style = if takes_style { right } else { left }.key_style(key);
+    let tag = copied_tag(
+        left.key_tag(key).filter(|tag| is_custom_tag(tag)),
+        right.key_tag(key),
+        left.key_tag(key),
+        takes_style,
+    );
+    Some((
+        style,
+        tag.map(str::to_string),
+        right.key_anchor(key).map(str::to_string),
+    ))
+}
+
 fn merge_tree(
     left: &ResultWithComments,
     right: &ResultWithComments,
@@ -4029,6 +4077,14 @@ fn merge_tree(
             }
             fields.insert(key.to_owned(), child);
             let key_tree = if lvalue.is_some() { lt } else { rt };
+            // #9282: a `*` over a key both sides have copies the right key node over the left's.
+            let copies_key =
+                deep && !flags.only_new && !merge_dropped && lvalue.is_some() && rvalue.is_some();
+            let copied_key = if copies_key {
+                copied_key(key, lt, rt)
+            } else {
+                None
+            };
             // The key's own line comment: the right one's replaces the left's in a `*`, and the left
             // key stays in a `+`.
             let key_comment = match (deep && !flags.only_new, lvalue.is_some()) {
@@ -4047,11 +4103,19 @@ fn merge_tree(
                     !(merge_dropped && (*tag == "!!merge" || *tag == "tag:yaml.org,2002:merge"))
                 })
                 .map(str::to_string);
+            let (key_style, key_tag, key_anchor) = match copied_key {
+                Some(copied) => copied,
+                None => (
+                    key_style,
+                    key_tag,
+                    key_tree.key_anchor(key).map(str::to_string),
+                ),
+            };
             let meta = KeyMeta::with_shadows(
                 key_comment.map(str::to_string),
                 false,
                 key_style,
-                key_tree.key_anchor(key).map(str::to_string),
+                key_anchor,
                 key_tag,
                 key_tree.key_alias(key).map(str::to_string),
                 // #6335: the key's earlier entries are the ones the merge left where they were,
