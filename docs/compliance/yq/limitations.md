@@ -138,6 +138,16 @@ Whether the redirect applies is one answer per update, so a body that writes bel
 - `.b |= (.p = 5 | . = {"p": 3})`, where yq leaves `a` and `c` at `p: 5` and here they keep `p: 1`;
 - `.b |= (del(.p) | . = {"p": 3})`, where yq empties the shared node (`a: &x {}`) and here it keeps `p: 1`.
 
+An update body that writes through an alias *below* its target (`.refs |= (.[0].p = 9)` over `refs: [*x]`, `.svcs[] |= del(.env.p)`, `with(.m; .x.p = 9)`) reaches the anchor's node too ([#9311](https://github.com/rust-works/succinctly/issues/9311)).
+Such a body runs as writes to the document with the target's path in front, as `.refs[0].p = 9` would.
+Targets that share a node take turns on it in yq's order: an update runs them from the last to the first, a `with` from the first to the last.
+A body with one constant or self-updating write per node runs once over all targets; one that writes a value it reads from its target (`.svcs[] |= (.env.p = .n)`) or asks a condition runs a target at a time, so its time grows with the square of the number of aliases it writes through.
+These bodies still write the position's copy only:
+
+- one that builds its value around the write (`.refs |= map(.p = 9)`, `with_entries(.value.p = 3)`, `.m |= (.x | .p = 3)`);
+- one that binds a variable first (`.svcs[] |= (.env.p as $v | .env.q = $v)`);
+- one that writes metadata (`.svcs[] |= (.env.p tag = "!!str")`).
+
 
 A write *above* an anchor or merge source, with a right side or update filter that writes nothing (`.items = [{"n": 5}] + .items`, `.items |= reverse`, `.w *= {..}`, `.l[] = [..]`), puts a new node at that position, so nothing is copied from there into the aliases or merged mappings; the surviving aliases or merged members outside the replaced container still name one node ([#9000](https://github.com/rust-works/succinctly/issues/9000), [#9014](https://github.com/rust-works/succinctly/issues/9014)).
 In a multi-target replacing write that both replaces a container above an anchor or merge source and writes through an alias or merged key of it (`.[][] = {"k": {"n": 5}}`, `(.l[0], .q.n) = 5`, `(.q.n, .l[0]) = 5`, `.[][] += 1`, `with(.[][]; . = 5)`), each target detaches replaced containers and re-homes remaining targets onto the surviving node in turn, so later targets reach the aliases without writing into the newly replaced container ([#9014](https://github.com/rust-works/succinctly/issues/9014)).

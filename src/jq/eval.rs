@@ -8072,6 +8072,107 @@ pub mod alias_identity {
         .unwrap_or(false)
     }
 
+    /// Whether a write at `below`, read from the node at `target`, may go on through an alias that
+    /// lies under `target` (#9311): that write reaches the anchor's node, which the copy an update
+    /// body runs on does not hold. `at_end` asks the same for a path that ends at an alias, which an
+    /// update with a body of its own (`.[0] |= (.p = 6)`) edits too. A step that names no one slot
+    /// answers `true` where an alias lies below it, and `target` itself has to be spelled out.
+    pub(crate) fn leaves_target_through_alias(
+        target: &Expr,
+        below: &Expr,
+        at_end: bool,
+        doc: &OwnedValue,
+    ) -> bool {
+        with_table(|table| {
+            let external = !table.external_by_member.is_empty();
+            let mut components = Vec::new();
+            push_path_components(&mut components, target);
+            let start = components.len();
+            push_path_components(&mut components, below);
+            let mut node = Some(doc);
+            let mut key = Vec::new();
+            for (at, component) in components.iter().enumerate() {
+                if at > start && table.link_of(&key).is_some() {
+                    return true;
+                }
+                if at >= start && !external && !table.alias_prefixes.contains(&key) {
+                    return false;
+                }
+                let Some(step) = resolve_step_for_container(component, node, true) else {
+                    return at >= start;
+                };
+                if push_step_key(&mut key, &step).is_none() {
+                    return false;
+                }
+                node = child(node, &step);
+            }
+            at_end && components.len() > start && table.link_of(&key).is_some()
+        })
+        .unwrap_or(false)
+    }
+
+    /// Whether the writes of `stages` (paths below each of `targets`, in the order the targets run)
+    /// give one document whether each stage runs at every target or each target runs every stage
+    /// (#9311). That holds where, every alias on the way read as its anchor's node, no two stages
+    /// write one node or one inside the other's, none writes an alias itself, whose node the next
+    /// write would no longer reach, and new keys join a mapping in one order either way.
+    pub(crate) fn stages_write_apart(doc: &OwnedValue, targets: &[Expr], stages: &[&Expr]) -> bool {
+        type ByPosition = std::collections::HashMap<Vec<u8>, usize>;
+        // Each node written and each container above one, with the stage whose write it is
+        // (`usize::MAX` for a container above the writes of several), and each container that gets
+        // a new entry, with the first target that adds one.
+        let (mut written, mut above) = (ByPosition::new(), ByPosition::new());
+        let mut grown = ByPosition::new();
+        let other =
+            |by: &ByPosition, key: &[u8], stage: usize| by.get(key).is_some_and(|by| *by != stage);
+        for (stage, path) in stages.iter().enumerate() {
+            let mut grows = ByPosition::new();
+            for (at, target) in targets.iter().enumerate() {
+                let mut paths = vec![super::path_below(target, path)];
+                redirect_paths_preserving_external(&mut paths, doc, Redirect::SINGLE);
+                let [path] = paths.as_slice() else {
+                    return false;
+                };
+                let Some(steps) = concrete_steps(path, doc) else {
+                    return false;
+                };
+                let mut key = Vec::new();
+                let mut node = Some(doc);
+                for step in &steps {
+                    if other(&written, &key, stage) {
+                        return false;
+                    }
+                    let by = above.entry(key.clone()).or_insert(stage);
+                    if *by != stage {
+                        *by = usize::MAX;
+                    }
+                    let next = child(node, step);
+                    if node.is_some() && next.is_none() {
+                        grows.entry(key.clone()).or_insert(at);
+                    }
+                    node = next;
+                    if push_step_key(&mut key, step).is_none() {
+                        return false;
+                    }
+                }
+                let rebinds = with_table(|table| table.link_of(&key).is_some()).unwrap_or(true);
+                if rebinds || other(&written, &key, stage) || other(&above, &key, stage) {
+                    return false;
+                }
+                written.insert(key, stage);
+            }
+            for (container, first) in grows {
+                if grown
+                    .insert(container, first)
+                    .is_some_and(|before| before > first)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Resolves a write path into the concrete container/slot path it replaces, or `None` for
     /// slice-copy writes (which discard their result) and non-concrete paths (#8139).
     fn concrete_rebuilt_path(expr: &Expr, doc: &OwnedValue) -> Option<Vec<OwnedValue>> {
@@ -9369,6 +9470,27 @@ pub mod alias_identity {
 
     pub(crate) fn slice_members_may_leave_copy(_path: &Expr, _doc: &OwnedValue) -> bool {
         false
+    }
+
+    pub(crate) fn leaves_target_through_alias(
+        _target: &Expr,
+        _below: &Expr,
+        _at_end: bool,
+        _doc: &OwnedValue,
+    ) -> bool {
+        false
+    }
+
+    pub(crate) fn stages_write_apart(
+        _doc: &OwnedValue,
+        _targets: &[Expr],
+        _stages: &[&Expr],
+    ) -> bool {
+        false
+    }
+
+    pub(super) fn concrete_steps(_path: &Expr, _doc: &OwnedValue) -> Option<Vec<OwnedValue>> {
+        None
     }
 
     pub(crate) fn mark_rebuilt_paths(_paths: &[Expr], _doc: &OwnedValue) {}
@@ -61157,9 +61279,12 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // *terminal* alias position is also redirected, and only when the filter
     // is itself a shape-preserving write (`.b |= (.p = 9)` mutates the shared
     // node in yq; `.b |= 5` rebinds the position) -- see `alias_identity`.
+    // #9311: a body of writes runs as writes to the document where it goes through an alias.
+    let body_on_document =
+        S::TAG == EvalTag::Yq && alias_identity::active() && body_runs_on_document(filter_expr);
     let update_redirect = alias_identity::Redirect {
-        through_terminal: is_alias_sensitive_assign(filter_expr)
-            && !assigns_to_its_own_target(filter_expr),
+        through_terminal: body_on_document
+            || (is_alias_sensitive_assign(filter_expr) && !assigns_to_its_own_target(filter_expr)),
         fan_out_iterate: true,
         collapse_slices: true,
     };
@@ -61172,7 +61297,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // first, which leaves a parent's paths intact. Equal depths keep their order, and a path
     // expression with no descent in it keeps the order it was named in (`(.a, .a.b) |= f`). A descent
     // reached through a user `def` or another builtin is not recognised here.
-    if S::TAG == EvalTag::Yq
+    let descends = S::TAG == EvalTag::Yq
         && targeted.len() > 1
         && any_subexpr(path_expr, &mut |e| {
             matches!(
@@ -61181,14 +61306,24 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     | Expr::RecursiveDescentWithKeys
                     | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown | Builtin::RecurseF(_))
             )
-        })
-    {
+        });
+    if descends {
         // Cached: the key spells out a path's components, once per path and not once per comparison.
         targeted.sort_by_cached_key(|(path, _)| {
             let mut steps = Vec::new();
             push_path_components(&mut steps, path);
             core::cmp::Reverse(steps.len())
         });
+    }
+    let body_on_document = body_on_document
+        && targeted.iter().any(|(target, was_alias)| {
+            body_needs_document(target, *was_alias, filter_expr, &result)
+        });
+    // yq runs an update's targets from the last to the first and a `with`'s from the first to the
+    // last (#8209), which shows once two of them write one node. The parser keeps the group a
+    // `|=` needs around a body of writes and drops it from a `with`'s (`with_update_effect`).
+    if body_on_document && !descends && matches!(filter_expr, Expr::Paren(_)) {
+        targeted.reverse();
     }
     let (mut paths, target_was_alias): (Vec<Expr>, Vec<bool>) = targeted.into_iter().unzip();
 
@@ -61377,7 +61512,32 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             );
         }
     }
+    if body_on_document {
+        match eval_update_body_for_all::<S>(&result, &paths, filter_expr) {
+            Ok(Some(done)) => return QueryResult::Owned(done),
+            Ok(None) => {}
+            Err(escape) => return escape.into(),
+        }
+    }
     for idx in 0..paths.len() {
+        if body_on_document {
+            match eval_update_body_for_one::<S>(
+                &mut result,
+                &mut pre,
+                &paths[last_rebased_idx..=idx],
+                target_was_alias[idx],
+                filter_expr,
+                first_write,
+            ) {
+                Ok(false) => {}
+                Ok(true) => {
+                    untouched = false;
+                    last_rebased_idx = idx + 1;
+                    continue;
+                }
+                Err(escape) => return escape.into(),
+            }
+        }
         let pos = positioned.then(|| UpdatePos {
             path: base.clone(),
             base_len: base.len(),
@@ -62044,6 +62204,321 @@ fn flush_alias_update_range(
     } else {
         alias_identity::mirror_and_rebase_after_del(pre, post, &body_removals);
     }
+}
+
+/// Whether an update body is a chain of writes, each to a path below its target, that can run as
+/// writes to the document with the target's path in front (#9311): `.m |= (.x.p = 9 | del(.y))` is
+/// `.m.x.p = 9 | del(.m.y)`. A `select` or an `if` may stand between them. Anything that reads where
+/// it stands by climbing, whose order can be observed, or whose path starts at a variable or a slice
+/// is left to the body's own run over the target's value.
+fn body_runs_on_document(body: &Expr) -> bool {
+    fn below(path: &Expr) -> bool {
+        !is_root_path(path)
+            && !path_starts_with_slice(path)
+            && !any_subexpr(path, &mut |e| {
+                matches!(e, Expr::Var(_) | Expr::TrackedVar(_))
+            })
+    }
+    fn chain(body: &Expr) -> bool {
+        match body {
+            Expr::Identity | Expr::Builtin(Builtin::Select(_)) => true,
+            Expr::Paren(inner) => chain(inner),
+            Expr::Pipe(stages) => stages.iter().all(chain),
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            } => chain(then_branch) && chain(else_branch),
+            Expr::Assign { path, .. }
+            | Expr::Update { path, .. }
+            | Expr::CompoundAssign { path, .. }
+            | Expr::AlternativeAssign { path, .. }
+            | Expr::Builtin(Builtin::Del(path)) => below(path),
+            _ => false,
+        }
+    }
+    chain(body) && !reads_parent_or_eval(body) && !super::eval_generic::update_order_is_seen(body)
+}
+
+/// Whether a write of `body` (which [`body_runs_on_document`]) at `target` goes through an alias
+/// below it (#9311).
+fn body_reaches_through_alias(target: &Expr, body: &Expr, doc: &OwnedValue) -> bool {
+    let leaves = |path: &Expr, at_end| {
+        alias_identity::leaves_target_through_alias(target, path, at_end, doc)
+    };
+    match body {
+        Expr::Paren(inner) => body_reaches_through_alias(target, inner, doc),
+        Expr::Pipe(stages) => stages
+            .iter()
+            .any(|stage| body_reaches_through_alias(target, stage, doc)),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            body_reaches_through_alias(target, then_branch, doc)
+                || body_reaches_through_alias(target, else_branch, doc)
+        }
+        Expr::Update { path, filter } => {
+            let edits = is_alias_sensitive_assign(filter) && !assigns_to_its_own_target(filter);
+            leaves(path, edits)
+                || (edits
+                    && body_runs_on_document(filter)
+                    && body_reaches_through_alias(&path_below(target, path), filter, doc))
+        }
+        Expr::Assign { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. }
+        | Expr::Builtin(Builtin::Del(path)) => leaves(path, false),
+        _ => false,
+    }
+}
+
+/// Whether the update at `target` has to run as writes to the document (#9311): its body, which
+/// [`body_runs_on_document`], goes through an alias below the target, or asks a condition of a
+/// target that is an alias itself (`was_alias`; `target` is the anchor's node by then).
+fn body_needs_document(target: &Expr, was_alias: bool, body: &Expr, doc: &OwnedValue) -> bool {
+    !is_root_path(target)
+        && ((was_alias && !is_alias_sensitive_assign(body))
+            || body_reaches_through_alias(target, body, doc))
+}
+
+/// `path`, read from the node at `target`, as a path from the document.
+fn path_below(target: &Expr, path: &Expr) -> Expr {
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, target);
+    prepend_slice_path(&steps, path)
+}
+
+/// The write `stage` of an update body as a write to the document at `targets`, or `None` for a
+/// stage that writes nothing (#9311).
+fn stage_on_document(targets: &[Expr], stage: &Expr) -> Option<Expr> {
+    let at = |path: &Expr| {
+        let mut paths: Vec<Expr> = targets.iter().map(|t| path_below(t, path)).collect();
+        Box::new(match paths.len() {
+            1 => paths.pop().expect("len checked"),
+            _ => Expr::Comma(paths),
+        })
+    };
+    // Read at the target, as the body reads it. Several targets only share a value that reads
+    // nothing ([`body_writes_commute`]).
+    let value_at = |value: &Expr| {
+        Box::new(match targets {
+            [target] if !reads_no_input(value) => {
+                Expr::Pipe(vec![target.clone(), value.clone()].into())
+            }
+            _ => value.clone(),
+        })
+    };
+    Some(match stage {
+        Expr::Assign { path, value } => Expr::Assign {
+            path: at(path),
+            value: value_at(value),
+        },
+        Expr::CompoundAssign { op, path, value } => Expr::CompoundAssign {
+            op: *op,
+            path: at(path),
+            value: value_at(value),
+        },
+        Expr::AlternativeAssign { path, value } => Expr::AlternativeAssign {
+            path: at(path),
+            value: value_at(value),
+        },
+        Expr::Update { path, filter } => Expr::Update {
+            path: at(path),
+            filter: filter.clone(),
+        },
+        Expr::Builtin(Builtin::Del(path)) => Expr::Builtin(Builtin::Del(at(path))),
+        _ => return None,
+    })
+}
+
+/// Runs an update body at `target` as writes to the document (#9311). `false` once a `select` has
+/// passed nothing on.
+fn run_body_on_document<S: EvalSemantics>(
+    doc: &mut OwnedValue,
+    target: &Expr,
+    body: &Expr,
+) -> Result<bool, EvalEscape> {
+    // yq's `select` passes a node on once, whichever of its condition's answers is true.
+    let passes = |doc: &OwnedValue, cond: &Expr| -> Result<bool, EvalEscape> {
+        let _iso = alias_identity::isolate_subexpr::<S>();
+        let answers = if needs_path_context(cond) {
+            let at_target = Expr::Pipe(vec![target.clone(), cond.clone()].into());
+            eval_owned_multi::<S>(&at_target, doc)?
+        } else {
+            let mut steps = Vec::new();
+            push_path_components(&mut steps, target);
+            let node = eval_slice_target_value::<S>(doc, &steps)?.unwrap_or(OwnedValue::Null);
+            eval_owned_multi::<S>(cond, &node)?
+        };
+        Ok(answers.iter().any(OwnedValue::is_truthy))
+    };
+    match body {
+        Expr::Paren(inner) => run_body_on_document::<S>(doc, target, inner),
+        Expr::Pipe(stages) => {
+            for stage in stages {
+                if !run_body_on_document::<S>(doc, target, stage)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Expr::Builtin(Builtin::Select(cond)) => passes(doc, cond),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            let branch = if passes(doc, cond)? {
+                then_branch
+            } else {
+                else_branch
+            };
+            run_body_on_document::<S>(doc, target, branch)
+        }
+        stage => {
+            if let Some(write) = stage_on_document(core::slice::from_ref(target), stage) {
+                eval_doc_write::<S>(doc, &write, false)?;
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// Runs the update at the last of `targets` as writes to the document, when its body goes through
+/// an alias below that target (#9311): the body's copy of the target holds only a copy of the
+/// anchor's node. `targets` starts with the ones written since `pre` was taken, whose own writes
+/// are flushed first. `false`, with nothing written, where the body has no such write or raises: the
+/// run over the target's value then gives its error.
+#[inline(never)]
+fn eval_update_body_for_one<S: EvalSemantics>(
+    result: &mut OwnedValue,
+    pre: &mut Option<OwnedValue>,
+    targets: &[Expr],
+    was_alias: bool,
+    filter_expr: &Expr,
+    first_write: (bool, u32),
+) -> Result<bool, EvalEscape> {
+    let (Some((target, written)), Some(prev)) = (targets.split_last(), pre.as_mut()) else {
+        return Ok(false);
+    };
+    if !body_needs_document(target, was_alias, filter_expr, result) {
+        return Ok(false);
+    }
+    if !written.is_empty() {
+        flush_alias_update_range(
+            prev,
+            result,
+            filter_expr,
+            written,
+            &[],
+            Some((alias_identity::Rebind::Update(filter_expr), first_write)),
+        );
+        *prev = result.clone();
+    }
+    let table = alias_identity::checkpoint();
+    let mut doc = result.clone();
+    match run_body_on_document::<S>(&mut doc, target, filter_expr) {
+        Ok(_) => {
+            *prev = doc.clone();
+            *result = doc;
+            Ok(true)
+        }
+        Err(EvalEscape::Error(_)) => {
+            alias_identity::restore_checkpoint(&table);
+            Ok(false)
+        }
+        Err(escape) => Err(escape),
+    }
+}
+/// [`eval_update_body_for_one`] for every target at once, a write of the body at a time, so that a
+/// fan-out mirrors the document once per write and not once per target (#9311). `None` where running
+/// the targets one after another could differ ([`body_writes_commute`]).
+#[inline(never)]
+fn eval_update_body_for_all<S: EvalSemantics>(
+    doc: &OwnedValue,
+    targets: &[Expr],
+    filter_expr: &Expr,
+) -> Result<Option<OwnedValue>, EvalEscape> {
+    if targets.len() < 2 {
+        return Ok(None);
+    }
+    let mut stages = Vec::new();
+    if !push_body_writes(filter_expr, &mut stages) || !body_writes_commute(doc, targets, &stages) {
+        return Ok(None);
+    }
+    let table = alias_identity::checkpoint();
+    let mut out = doc.clone();
+    for stage in stages {
+        let Some(write) = stage_on_document(targets, stage) else {
+            continue;
+        };
+        match eval_doc_write::<S>(&mut out, &write, false) {
+            Ok(()) => {}
+            Err(EvalEscape::Error(_)) => {
+                alias_identity::restore_checkpoint(&table);
+                return Ok(None);
+            }
+            Err(escape) => return Err(escape),
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The writes of a body that is nothing but writes, in order. `false` for one with a condition.
+fn push_body_writes<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
+    match body {
+        Expr::Identity => true,
+        Expr::Paren(inner) => push_body_writes(inner, out),
+        Expr::Pipe(stages) => stages.iter().all(|stage| push_body_writes(stage, out)),
+        Expr::If { .. } | Expr::Builtin(Builtin::Select(_)) => false,
+        write => {
+            out.push(write);
+            true
+        }
+    }
+}
+
+/// Whether running each of `stages` over all `targets` gives what running all of them at one target
+/// after another does (#9311): no write reads anything but the node it updates, every target is
+/// there, a delete takes a key and not a place in a list, and the stages write apart
+/// ([`alias_identity::stages_write_apart`]).
+fn body_writes_commute(doc: &OwnedValue, targets: &[Expr], stages: &[&Expr]) -> bool {
+    let present = |target: &Expr| {
+        alias_identity::concrete_steps(target, doc)
+            .is_some_and(|steps| get_value_at_path(doc, &steps).is_some())
+    };
+    if !targets.iter().all(present) {
+        return false;
+    }
+    let mut paths = vec_with_capacity(stages.len());
+    for stage in stages {
+        let path = match stage {
+            Expr::Assign { path, value }
+            | Expr::CompoundAssign { path, value, .. }
+            | Expr::AlternativeAssign { path, value }
+                if reads_no_input(value) =>
+            {
+                path
+            }
+            Expr::Update { path, .. } => path,
+            Expr::Builtin(Builtin::Del(path)) => {
+                let mut steps = Vec::new();
+                push_path_components(&mut steps, path);
+                if !steps.iter().all(|s| matches!(s, Expr::Field(_))) {
+                    return false;
+                }
+                path
+            }
+            _ => return false,
+        };
+        if any_subexpr(path, &mut |e| matches!(e, Expr::Comma(_))) {
+            return false;
+        }
+        paths.push(&**path);
+    }
+    paths.len() < 2 || alias_identity::stages_write_apart(doc, targets, &paths)
 }
 
 /// Composes `prefix` with each comma leaf of `inner` into `out` (#8139).
