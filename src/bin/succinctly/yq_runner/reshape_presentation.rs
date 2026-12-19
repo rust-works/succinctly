@@ -46,7 +46,7 @@ pub(super) fn supported(expr: &Expr) -> bool {
         Expr::Pipe(parts) => parts.iter().enumerate().all(|(i, part)| {
             supported(part)
                 || (sliced_write(part) && parts.iter().any(split_rename))
-                || (entry_selection(part) && among_entries(parts, i))
+                || (entry_selection(part) && after_entry_list(parts, i))
         }),
         Expr::Arithmetic {
             op, left, right, ..
@@ -146,14 +146,15 @@ fn edits_entries_in_place(expr: &Expr) -> bool {
     }
 }
 
-/// Whether stage `i` of a pipe reads the list a `to_entries` built and a later `from_entries` takes.
-fn among_entries(parts: &[Expr], i: usize) -> bool {
-    parts[..i]
-        .iter()
-        .any(|part| matches!(part, Expr::Builtin(Builtin::ToEntries)))
-        && parts[i + 1..]
-            .iter()
-            .any(|part| matches!(part, Expr::Builtin(Builtin::FromEntries)))
+/// Whether stage `i` of a pipe reads a list an earlier `to_entries` or `keys` built, whose items
+/// keep their nodes through a reorder or a drop, whatever takes the list after it (#9240).
+fn after_entry_list(parts: &[Expr], i: usize) -> bool {
+    parts[..i].iter().any(|part| {
+        matches!(
+            part,
+            Expr::Builtin(Builtin::ToEntries | Builtin::Keys | Builtin::KeysUnsorted)
+        )
+    })
 }
 
 /// The list [`entry_selection`] `expr` leaves of `input`, each item keeping the node it had (#6674).
@@ -601,15 +602,8 @@ fn is_root_flow_style_assign(expr: &Expr) -> bool {
 /// Split a `keys` (or `<static_path> | keys`) pipe, optionally followed by `. style = "flow"`,
 /// into `(static_path_stages, flow)` (#4913).
 fn keys_pipe_parts(expr: &Expr) -> Option<(Vec<&Expr>, bool)> {
-    fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
-        match expr {
-            Expr::Paren(inner) => flatten(inner, out),
-            Expr::Pipe(parts) => parts.iter().for_each(|part| flatten(part, out)),
-            other => out.push(other),
-        }
-    }
     let mut stages = Vec::new();
-    flatten(expr, &mut stages);
+    flatten_pipe(expr, &mut stages);
     let flow = stages
         .last()
         .copied()
@@ -625,6 +619,52 @@ fn keys_pipe_parts(expr: &Expr) -> Option<(Vec<&Expr>, bool)> {
         .copied()
         .all(static_path)
         .then_some((stages, flow))
+}
+
+/// The stages of a pipe in order, through parentheses and nested pipes.
+fn flatten_pipe<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match expr {
+        Expr::Paren(inner) => flatten_pipe(inner, out),
+        Expr::Pipe(parts) => parts.iter().for_each(|part| flatten_pipe(part, out)),
+        other => out.push(other),
+    }
+}
+
+/// Split a `to_entries` (or `<static_path> | to_entries`) pipe, followed by any number of
+/// [`entry_selection`] stages, into the path and those stages (#9240).
+fn entries_pipe_parts(expr: &Expr) -> Option<(Vec<&Expr>, Vec<&Expr>)> {
+    let mut stages = Vec::new();
+    flatten_pipe(expr, &mut stages);
+    let at = stages
+        .iter()
+        .position(|stage| matches!(stage, Expr::Builtin(Builtin::ToEntries)))?;
+    let tail = stages.split_off(at + 1);
+    stages.pop();
+    (stages.iter().copied().all(static_path) && tail.iter().copied().all(entry_selection))
+        .then_some((stages, tail))
+}
+
+/// The entries `to_entries` lists of a document node, each with its key's and value's presentation
+/// as a bare `to_entries` prints them, after the selections `tail` (#9240). An alias node is the
+/// plain route's, as for `keys`.
+fn node_entries_pair<C: DocumentCursor>(
+    node: &C,
+    tail: &[&Expr],
+    depth: usize,
+) -> Option<ResultWithComments> {
+    if node.is_alias() {
+        return None;
+    }
+    let mut pair = trace_at_depth(
+        &Expr::Builtin(Builtin::ToEntries),
+        &node_pair(node).ok()?,
+        &[],
+        depth + 1,
+    )?;
+    for stage in tail {
+        pair = selected_entries(stage, &pair)?;
+    }
+    Some(pair)
 }
 
 /// A pure post-construction stage that [`trace_at_depth`] can replay over the constructed value
@@ -700,7 +740,7 @@ pub(super) fn navigation_construction(expr: &Expr) -> bool {
             Expr::Paren(inner) => entry(inner),
             Expr::Arithmetic { left, right, .. } => entry(left) && entry(right),
             Expr::Pipe(parts) => {
-                if keys_pipe_parts(expr).is_some() {
+                if keys_pipe_parts(expr).is_some() || entries_pipe_parts(expr).is_some() {
                     true
                 } else if let Some((Expr::Builtin(Builtin::Length), path)) = parts.split_last() {
                     path.iter().all(static_path)
@@ -714,8 +754,9 @@ pub(super) fn navigation_construction(expr: &Expr) -> bool {
                     arithmetic_tail || static_path(expr) || navigation_construction(expr)
                 }
             }
-            // `[keys]`: the keys of the node the construction reads (#5469).
-            Expr::Builtin(Builtin::KeysUnsorted) => true,
+            // `[keys]`: the keys of the node the construction reads (#5469), `[to_entries]` its
+            // entries (#9240).
+            Expr::Builtin(Builtin::KeysUnsorted | Builtin::ToEntries) => true,
             _ => is_closed_literal(expr) || static_path(expr) || navigation_construction(expr),
         }
     }
@@ -1807,6 +1848,15 @@ fn entry_pair_opt<C: DocumentCursor>(
                     tree.meta_mut().style = "flow";
                 }
                 Some(((value, tree), false))
+            } else if let Some((path, tail)) = entries_pipe_parts(e) {
+                // `{x: (.c | to_entries)}`, `[to_entries | reverse]` (#9240).
+                let node = if path.is_empty() {
+                    *root
+                } else {
+                    let path = Expr::Pipe(path.into_iter().cloned().collect());
+                    land(&path, start())?.node?
+                };
+                Some((node_entries_pair(&node, &tail, depth)?, false))
             } else if static_path(e) {
                 let at = land(e, start())?;
                 let absent = at.node.is_none() && !at.element;
@@ -1849,6 +1899,7 @@ fn entry_pair_opt<C: DocumentCursor>(
             }
         }
         Expr::Builtin(Builtin::KeysUnsorted) => Some((node_keys_pair(root)?, false)),
+        Expr::Builtin(Builtin::ToEntries) => Some((node_entries_pair(root, &[], depth)?, false)),
         _ if is_closed_literal(e) => Some((
             (evaluated(e, &OwnedValue::Null)?, CommentTree::empty()),
             false,
@@ -2530,12 +2581,14 @@ fn unwrap_paren_expr(mut expr: &Expr) -> &Expr {
     expr
 }
 
-/// Whether `expr` is an entries operator applied to the whole document: `to_entries`, `from_entries`,
-/// `with_entries(f)`, or `to_entries | from_entries` with nothing between them (#7081). yq builds the
-/// result of each with `CreateReplacementWithComments`, which gives it what the document had before
-/// its first node: the comments above it and an explicit `---` (its leading content), and the head
-/// comment of its root. A `map` between the two builds a new sequence and drops them (#6674), and a
-/// step into the document first (`.a | to_entries`) makes it the node's, which has no leading content.
+/// Whether `expr` is an entries operator applied to the whole document: `from_entries`,
+/// `with_entries(f)`, or `to_entries` followed by nothing but stages that edit its list in place
+/// (`reverse`, `sort_by`, `del`) and at most a `from_entries` (#7081, #9240). yq builds the result
+/// of each entries operator with `CreateReplacementWithComments`, which gives it what the document
+/// had before its first node: the comments above it and an explicit `---` (its leading content),
+/// and the head comment of its root. A `map` or a slice builds a new sequence and drops them
+/// (#6674), and a step into the document first (`.a | to_entries`) makes it the node's, which has
+/// no leading content.
 pub(super) fn carries_document_leading(expr: &Expr) -> bool {
     // The stages of the query, looking through parentheses and pipes, and past the identity (`. | to_entries`,
     // `to_entries | .`), which is the same document.
@@ -2549,15 +2602,17 @@ pub(super) fn carries_document_leading(expr: &Expr) -> bool {
     }
     let mut parts = Vec::new();
     stages(expr, &mut parts);
-    matches!(
-        parts.as_slice(),
-        [Expr::Builtin(
-            Builtin::ToEntries | Builtin::FromEntries | Builtin::WithEntries(_)
-        )] | [
-            Expr::Builtin(Builtin::ToEntries),
-            Expr::Builtin(Builtin::FromEntries)
-        ]
-    )
+    match parts.as_slice() {
+        [Expr::Builtin(Builtin::FromEntries | Builtin::WithEntries(_))] => true,
+        [Expr::Builtin(Builtin::ToEntries), rest @ ..] => {
+            let edits = match rest {
+                [edits @ .., Expr::Builtin(Builtin::FromEntries)] => edits,
+                _ => rest,
+            };
+            edits.iter().copied().all(edits_entries_in_place)
+        }
+        _ => false,
+    }
 }
 
 /// Whether `expr` is `map(f)` (whatever its body), `map_values(f)` or `omit(keys)` applied to the whole document, which
@@ -2665,10 +2720,14 @@ fn trace_at_depth(
                     }
                 }
                 let groups = loaded_groups.as_deref().unwrap_or(active_groups);
-                pair = if entry_selection(part) && among_entries(parts, i) {
-                    selected_entries(part, &pair)?
-                } else {
-                    trace_at_depth(part, &pair, groups, depth + 1)?
+                // Not every such stage still reads a list (`to_entries | from_entries |
+                // sort_by(.)` sorts the mapping): the ordinary replay answers those.
+                let selected = (entry_selection(part) && after_entry_list(parts, i))
+                    .then(|| selected_entries(part, &pair))
+                    .flatten();
+                pair = match selected {
+                    Some(selected) => selected,
+                    None => trace_at_depth(part, &pair, groups, depth + 1)?,
                 };
                 if has_more
                     && !matches!(
