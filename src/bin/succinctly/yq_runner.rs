@@ -18803,6 +18803,7 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
                     decline_empty,
                     deleting,
                     is_meta_assign,
+                    None,
                 )
             })
         }
@@ -19146,6 +19147,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     decline_empty: bool,
     deleting: bool,
     is_meta_assign: bool,
+    comma: Option<&Expr>,
 ) -> Option<Expr> {
     fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
         match strip_parens(expr) {
@@ -19168,6 +19170,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
                     decline_empty,
                     deleting,
                     is_meta_assign,
+                    comma.or(Some(target)),
                 );
                 changed |= resolved.is_some();
                 resolved.unwrap_or_else(|| member.clone())
@@ -19404,10 +19407,15 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
             ways.iter()
                 .all(|way| reaches_nodes(cursor, Vec::new(), way))
         });
-        let moves_paths = !deleting
-            && !is_meta_assign
-            && cursor_answers(cursor, navigation, Builtin::PathNoArg)
-                .is_none_or(|paths| holds_one_another(&paths));
+        // Over the whole comma for a member of one: two members can name a node and its contents.
+        let moves_paths = !deleting && !is_meta_assign && {
+            let paths = match comma {
+                Some(comma) if condition_has_effect(comma) => None,
+                Some(comma) => cursor_answers(cursor, &[comma], Builtin::PathNoArg),
+                None => cursor_answers(cursor, navigation, Builtin::PathNoArg),
+            };
+            paths.is_none_or(|paths| holds_one_another(&paths))
+        };
         if !reaches || moves_paths {
             return None;
         }
