@@ -34,7 +34,10 @@ const UNCLOSED: &[&str] = &["\"x", "\"abc def", "\"", "\"x\\"];
 fn an_in_place_edit_of_an_unclosed_string_leaves_the_file_alone_9188() -> Result<()> {
     for contents in UNCLOSED {
         for filter in [".", ". | length"] {
-            for flags in [&["-i", "-p", "json"][..], &["-i", "-p", "json", "-o", "json"]] {
+            for flags in [
+                &["-i", "-p", "json"][..],
+                &["-i", "-p", "json", "-o", "json"],
+            ] {
                 let args = [flags, &[filter]].concat();
                 let (stdout, stderr, code, after) = run_on_file(contents, &args)?;
                 assert_eq!(
@@ -59,7 +62,11 @@ fn eval_all_and_slurp_refuse_an_unclosed_string_9188() -> Result<()> {
         ] {
             let args = [flags, &["."]].concat();
             let (stdout, stderr, code, _) = run_on_file(contents, &args)?;
-            assert_eq!((code, stdout.as_str()), (1, ""), "{contents:?} {args:?}: {stderr}");
+            assert_eq!(
+                (code, stdout.as_str()),
+                (1, ""),
+                "{contents:?} {args:?}: {stderr}"
+            );
         }
     }
     Ok(())
@@ -91,7 +98,11 @@ fn a_closed_string_and_an_unclosed_one_inside_a_container_keep_their_answers_918
     for contents in ["[\"x", "{\"a\":\"x", "{\"a\":1}\"x"] {
         let (stdout, _, code, after) =
             run_on_file(contents, &["-i", "-p", "json", "-o", "json", "-I0", "."])?;
-        assert_eq!((code, stdout.as_str(), after.as_str()), (1, "", contents), "{contents:?}");
+        assert_eq!(
+            (code, stdout.as_str(), after.as_str()),
+            (1, "", contents),
+            "{contents:?}"
+        );
     }
     Ok(())
 }
