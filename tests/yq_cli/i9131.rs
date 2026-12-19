@@ -594,12 +594,12 @@ fn a_reader_deletes_each_element_of_an_iteration_that_goes_on_9131() {
         (ITERATED, "(.b[] | .) |= del(line)", r#"{"a":1,"b":[],"m":{"x":1,"y":[3]}}"#),
         (ITERATED, "(.m[] | .) |= del(line)", r#"{"a":1,"b":[1,2],"m":{}}"#),
         (ITERATED, "(.m[] | .) |= del(tag)", r#"{"a":1,"b":[1,2],"m":{}}"#),
-        (ITERATED, "(.[] | .) |= del(line)", r#"{}"#),
+        (ITERATED, "(.[] | .) |= del(line)", "{}"),
         (ITERATED, "(.b[] | . | .) |= del(key)", r#"{"a":1,"b":[],"m":{"x":1,"y":[3]}}"#),
         (ITERATED, "(.m.y[] | .) |= del(line)", r#"{"a":1,"b":[1,2],"m":{"x":1,"y":[]}}"#),
         (ITERATED, "(.m.y | .[] | .) |= del(line)", r#"{"a":1,"b":[1,2],"m":{"x":1,"y":[]}}"#),
-        (ITERATED, ".[][0:1] |= del(line)", r#"{}"#),
+        (ITERATED, ".[][0:1] |= del(line)", "{}"),
         (ITERATED, ".b[][0:1] |= del(line)", r#"{"a":1,"b":[],"m":{"x":1,"y":[3]}}"#),
-        (ITERATED, "(.[] | .[0:]) |= del(line)", r#"{}"#),
+        (ITERATED, "(.[] | .[0:]) |= del(line)", "{}"),
     ]);
 }
