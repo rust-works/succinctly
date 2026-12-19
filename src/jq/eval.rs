@@ -7851,7 +7851,7 @@ pub mod alias_identity {
         with_table(|table| {
             propagate_merged_members(pre, post, &table.merged);
             let _ = reorder_merged_mappings(pre, post, &table.merged_mappings, None);
-            propagate_anchor_writes(pre, post, &table.groups);
+            propagate_anchor_writes(pre, post, &table.mirror_groups(pre));
         });
     }
 
