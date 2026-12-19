@@ -140,3 +140,33 @@ fn test_from_yaml_reads_the_spellings_8594() -> Result<()> {
         ("a: \"1_000\"\n", ".a | from_yaml + 1", &[], "1001\n"),
     ])
 }
+
+/// An explicit `!!int` reads `0X` as the untagged spelling does.
+#[test]
+fn test_an_int_tag_reads_the_upper_case_hex_prefix_8594() -> Result<()> {
+    check(&[
+        ("a: !!int 0X2A\n", ".", &["-P"], "a: 0X2A\n"),
+        ("a: !!int 0X2A\n", ".a + 1", &[], "0x2B\n"),
+    ])
+}
+
+/// Removing a tag leaves the spelling, not the number's printed form.
+#[test]
+fn test_removing_a_tag_keeps_the_spelling_8594() -> Result<()> {
+    check(&[
+        ("a: !!str 1_000\n", ".a tag=\"\"", &[], "a: 1_000\n"),
+        ("a: !!str 0X2A\n", ".a tag=\"\"", &[], "a: 0X2A\n"),
+        ("a: !!float 1_000.5\n", ".a tag=\"\"", &[], "a: 1_000.5\n"),
+        ("a: !!str 1_000\n", ".a tag=\"\" | .a", &[], "1_000\n"),
+    ])
+}
+
+/// `-P` keeps the tag on a spelling its tag's parser refuses, which bare would be quoted.
+#[test]
+fn test_pretty_print_keeps_a_number_tag_on_text_8594() -> Result<()> {
+    check(&[
+        ("a: !!float 0X2A\n", ".", &["-P"], "a: !!float 0X2A\n"),
+        ("a: !!float 1_\n", ".", &["-P"], "a: !!float 1_\n"),
+        ("a: !!int 1_000.5\n", ".", &["-P"], "a: !!int 1_000.5\n"),
+    ])
+}

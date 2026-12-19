@@ -972,8 +972,9 @@ pub fn resolve_tagged(text: &str, tag: &str) -> Option<ResolvedScalar> {
             // #6938: yq's `parseInt64` drops every `_` before it reads the number, so
             // `!!int 1_000` is 1000, `!!int 0_8` is 8 and `!!int 1__0` is 10; wherever the `_` sits.
             // The one definition of that grammar is `spelled_int_value`, which spelled-integer
-            // text already goes through.
-            _ if text.contains('_') => {
+            // text already goes through. It reads `0X` too, which the core schema does not
+            // (#8594).
+            _ if text.contains('_') || text.starts_with("0X") => {
                 spelled_int_value(text).map_or(ResolvedScalar::Str, ResolvedScalar::Int)
             }
             _ => ResolvedScalar::Str,

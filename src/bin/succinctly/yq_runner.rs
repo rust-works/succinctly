@@ -20621,11 +20621,9 @@ fn restyle_drops_tag(node_value: &OwnedValue, meta: &NodeMeta, style: &str) -> (
 /// resolves to (`"1"` is the integer `1`), or `None` for a string that stays one.
 fn retype_from_text(text: &str) -> Option<OwnedValue> {
     match resolve_plain_yq(text) {
-        ResolvedScalar::Null => Some(OwnedValue::Null),
-        ResolvedScalar::Bool(b) => Some(OwnedValue::Bool(b)),
-        ResolvedScalar::Int(n) => Some(OwnedValue::Int(n)),
-        ResolvedScalar::Float(f) => Some(OwnedValue::Float(f)),
         ResolvedScalar::Str => None,
+        // The value keeps its spelling, so `0X2A` and `1_000` are written as they were (#8594).
+        typed => Some(typed.to_owned_value(std::borrow::Cow::Borrowed(text))),
     }
 }
 
@@ -27355,7 +27353,14 @@ fn strip_presentation_style_at_depth(
             let keeps_tagged_spelling = tagged_spelling(tree.meta(), value)
                 .is_some_and(|spelling| !spelling_names_value(spelling, value));
             let next = meta.with_style(style).forgetting_alias_flow();
-            CommentTree::leaf(if keeps_tagged_spelling {
+            // `!!float 0X2A` is text yq cannot compute with, which without its tag would be
+            // quoted as a string that reads back as a number (#8594). yq keeps the tag.
+            let keeps_number_tag = matches!(
+                (tree.meta().tag(), value),
+                (Some("!!int" | "!!float"), OwnedValue::String(text))
+                    if !matches!(resolve_plain_yq(text), ResolvedScalar::Str)
+            );
+            CommentTree::leaf(if keeps_tagged_spelling || keeps_number_tag {
                 next
             } else {
                 strip_core_tag(next, None)

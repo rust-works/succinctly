@@ -897,9 +897,15 @@ What differs for them:
 - `tag` is `!!str` here, `!!int` or `!!float` in yq, and `to_number` fails.
 - A computed string spelled so (`.b = "0b101"`) is written bare, as a document's plain `0b101` is echoed, where yq quotes it.
 
-Two shapes among the numbers still differ:
+Some of that arithmetic is refused by yq and answered here: `.a * 1.5` and `.a / 4` on `1_`, `-_1` or `+_1` (`-_1 / 4` is `-0.25`), and `.a | from_unix` on `0x_2A`.
+
+Two other spellings yq tags `!!int` stay strings here: `-_0`, which yq calculates with as zero (`.a + 1` is `1`, here `-_01`), and an underscored decimal past `i64` (`9_223_372_036_854_775_808`).
+
+Some shapes among the numbers still differ:
 - Arithmetic on `0_x10` is decimal here (`17` for `.a + 1`), where yq keeps the hex base (`0x11`).
 - yq's `sort` panics on a prefixed integer such as `0x1_0`, and this sorts it by value.
+- `tag=` or `style=` on a node that is anchored or aliased writes the alias out as its value (`a: &q 1_000` with `b: *q` and `.a style="double"` leaves `b: 1_000`, where yq keeps `b: *q`), as it does for a plain `42`.
+- A write to a document holding `!!int 0_8` drops the tag, which yq keeps.
 
 The full table lives in
 [YAML 1.2 Compliance § Differences from System yq](../yaml/1.2.md#differences-from-system-yq);
