@@ -3001,10 +3001,7 @@ impl NamedFile {
         };
         let file = File::open(&self.path)?;
         if FileIdentity::of(&file.metadata()?) != identity {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "the file is not the one the run read",
-            ));
+            return Err(io::Error::other("the file is not the one the run read"));
         }
         Ok(Some((file, len)))
     }
@@ -3398,7 +3395,7 @@ impl WindowedFiles {
             // in: a stretch it declines past a seam is handed on as above, which resumes that state.
             SeqFileVerdict::Other
                 if opens_with_rs(file)
-                    || check.front.map_or(true, |parser| {
+                    || check.front.is_none_or(|parser| {
                         !parser.waiting_for_rs && parser.bom == succinctly::jq::jv_parse::BOM_DONE
                     }) =>
             {
@@ -7384,7 +7381,7 @@ mod pipe_tests {
         let mut reader = WindowedFile::from_pipe(
             Rc::new(file),
             b"\xEF\xBB\xBF1\n2\n".to_vec(),
-            Some(io::Error::new(io::ErrorKind::Other, "gone")),
+            Some(io::Error::other("gone")),
             16,
             SeenFault::default(),
         );
@@ -7400,7 +7397,7 @@ mod pipe_tests {
         let mut reader = WindowedFile::from_pipe(
             Rc::new(file),
             b"1\n2\n".to_vec(),
-            Some(io::Error::new(io::ErrorKind::Other, "gone")),
+            Some(io::Error::other("gone")),
             16,
             SeenFault::default(),
         );

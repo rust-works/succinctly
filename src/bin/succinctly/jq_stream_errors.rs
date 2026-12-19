@@ -198,12 +198,7 @@ impl ChunkedSources {
     /// Opens source `file`, when the session reaches it.
     fn open(&mut self, file: usize) {
         let opened = self.openers[file].take().map_or_else(
-            || {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "a source opened twice",
-                ))
-            },
+            || Err(std::io::Error::other("a source opened twice")),
             |open| open(),
         );
         let reader = match opened {
@@ -1513,8 +1508,7 @@ mod tests {
                 Ok(Box::new(std::io::Cursor::new(text.as_bytes().to_vec())))
             })
         };
-        let failing: Opener =
-            Box::new(|| Err(std::io::Error::new(std::io::ErrorKind::Other, "gone")));
+        let failing: Opener = Box::new(|| Err(std::io::Error::other("gone")));
         let mut reader = Reader::from_source(ChunkedSources::new(vec![
             make("[1]\n", std::rc::Rc::clone(&opened)),
             failing,
@@ -1543,10 +1537,7 @@ mod tests {
         impl std::io::Read for Failing {
             fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
                 if self.0 == 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "input/output error",
-                    ));
+                    return Err(std::io::Error::other("input/output error"));
                 }
                 self.0 -= 1;
                 out[..4].copy_from_slice(b"[1]\n");
@@ -1600,13 +1591,13 @@ mod tests {
         }
         // A first event that ends past the first prefix read (4096 bytes) is found by the doubling.
         let mut long = b"[\"".to_vec();
-        long.extend(std::iter::repeat(b'x').take(10_000));
+        long.extend(std::iter::repeat_n(b'x', 10_000));
         assert!(!first_event_completes_in(&long));
         long.extend_from_slice(b"\",");
         assert!(first_event_completes_in(&long));
         // And one past the limit is not read for: the answer is `false`.
         let mut huge = b"[\"".to_vec();
-        huge.extend(std::iter::repeat(b'x').take(FIRST_EVENT_PREFIX_LIMIT + 10));
+        huge.extend(std::iter::repeat_n(b'x', FIRST_EVENT_PREFIX_LIMIT + 10));
         huge.extend_from_slice(b"\",");
         assert!(!first_event_completes_in(&huge));
     }

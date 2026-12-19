@@ -393,7 +393,7 @@ fn token_after_the_first_node_scans(rest: &str, starts_a_line: bool) -> bool {
                     at += 1;
                 }
                 // The block's own lines follow: nothing more to scan.
-                return bytes.get(at).map_or(true, |b| matches!(b, b'\n' | b'#'));
+                return bytes.get(at).is_none_or(|b| matches!(b, b'\n' | b'#'));
             }
             b'&' | b'*' => {
                 let start = at + 1;
@@ -437,7 +437,7 @@ fn is_marker_with_comment(line: &str) -> bool {
 }
 
 fn blank_or_end(byte: Option<&u8>) -> bool {
-    byte.map_or(true, |b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    byte.is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
 /// The end of the quoted scalar that opens at `start`, which may run over lines; `None` if it never

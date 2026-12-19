@@ -907,10 +907,7 @@ fn nest_d(k: usize) -> String {
 
 /// `k` trailing `.d` stages, pipe-separated -- the `rest` of the pipeline.
 fn rest_stages(k: usize) -> String {
-    core::iter::repeat(".d")
-        .take(k)
-        .collect::<Vec<_>>()
-        .join(" | ")
+    std::iter::repeat_n(".d", k).collect::<Vec<_>>().join(" | ")
 }
 
 /// `{"foo": [ {"b0": NEST, ..., "b<w-1>": NEST} x AST_ELEMS ]}`.
@@ -952,7 +949,7 @@ fn expected_comma_path(i: usize, j: usize, depth: usize) -> OwnedValue {
         OwnedValue::Int(i as i64),
         OwnedValue::String(format!("b{j}").into()),
     ];
-    p.extend(core::iter::repeat(OwnedValue::String("d".into())).take(depth));
+    p.extend(std::iter::repeat_n(OwnedValue::String("d".into()), depth));
     OwnedValue::array_from(p)
 }
 
@@ -1048,8 +1045,7 @@ fn bench_path_paren_chain_ast(c: &mut Criterion) {
         json.push_str("]}");
         let json = json.into_bytes();
 
-        let chain = core::iter::repeat("(.d)")
-            .take(k)
+        let chain = std::iter::repeat_n("(.d)", k)
             .collect::<Vec<_>>()
             .join(" | ");
         let expr = parse(&format!("[.foo[] | {chain} | path]")).expect("must parse");
@@ -1063,7 +1059,7 @@ fn bench_path_paren_chain_ast(c: &mut Criterion) {
         assert_eq!(paths.len(), AST_ELEMS, "k={k}: one path per element");
         for (i, p) in paths.iter().enumerate() {
             let mut expected = vec![OwnedValue::String("foo".into()), OwnedValue::Int(i as i64)];
-            expected.extend(core::iter::repeat(OwnedValue::String("d".into())).take(k));
+            expected.extend(std::iter::repeat_n(OwnedValue::String("d".into()), k));
             assert_eq!(
                 *p,
                 OwnedValue::array_from(expected),
@@ -1096,8 +1092,7 @@ fn bench_path_if_fanout_ast(c: &mut Criterion) {
     const DEPTH: usize = 4;
     for &width in AST_WIDTHS {
         let nest = nest_d(DEPTH);
-        let flags = core::iter::repeat("true")
-            .take(width)
+        let flags = std::iter::repeat_n("true", width)
             .collect::<Vec<_>>()
             .join(",");
         let elem = format!(r#"{{"f":[{flags}],"b":{nest}}}"#);
@@ -1131,7 +1126,7 @@ fn bench_path_if_fanout_ast(c: &mut Criterion) {
         for i in 0..AST_ELEMS {
             let mut expected = vec![OwnedValue::String("foo".into()), OwnedValue::Int(i as i64)];
             expected.push(OwnedValue::String("b".into()));
-            expected.extend(core::iter::repeat(OwnedValue::String("d".into())).take(DEPTH));
+            expected.extend(std::iter::repeat_n(OwnedValue::String("d".into()), DEPTH));
             let expected = OwnedValue::array_from(expected);
             for j in 0..width {
                 assert_eq!(
@@ -1190,7 +1185,7 @@ fn bench_path_recursive_def_ast(c: &mut Criterion) {
         assert_eq!(paths.len(), AST_ELEMS, "k={k}: one path per element");
         for (i, p) in paths.iter().enumerate() {
             let mut expected = vec![OwnedValue::String("foo".into()), OwnedValue::Int(i as i64)];
-            expected.extend(core::iter::repeat(OwnedValue::String("d".into())).take(k));
+            expected.extend(std::iter::repeat_n(OwnedValue::String("d".into()), k));
             assert_eq!(
                 *p,
                 OwnedValue::array_from(expected),

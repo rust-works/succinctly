@@ -700,7 +700,7 @@ impl Fields<'_> {
             let nanos = self.wall - i128::from(zone_offset) * NANOS_PER_SECOND;
             let unix = nanos.div_euclid(NANOS_PER_SECOND) as i64;
             let (local_name, offset) = local.lookup(unix);
-            if offset == zone_offset && name.as_ref().map_or(true, |name| *name == local_name) {
+            if offset == zone_offset && name.as_ref().is_none_or(|name| *name == local_name) {
                 return GoTime::new(nanos, Zone::Local);
             }
             let name = name.unwrap_or_default();

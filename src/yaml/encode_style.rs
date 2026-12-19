@@ -105,7 +105,7 @@ fn go_yaml_string_style_typed(s: &str, flow: bool, typed: bool) -> Option<Encode
     let mut first = true;
     while let Some(c) = chars.next() {
         // `is_blankz` of the next character: a blank, or the end of the string.
-        let followed_by_blank = chars.peek().map_or(true, |&n| is_blankz(n));
+        let followed_by_blank = chars.peek().is_none_or(|&n| is_blankz(n));
         if first {
             match c {
                 '#' | ',' | '[' | ']' | '{' | '}' | '&' | '*' | '!' | '|' | '>' | '\'' | '"'
@@ -951,7 +951,9 @@ fn is_timestamp(s: &str) -> bool {
 fn days_in_month(year: u32, month: u32) -> u32 {
     match month {
         4 | 6 | 9 | 11 => 30,
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
+            29
+        }
         2 => 28,
         _ => 31,
     }

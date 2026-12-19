@@ -999,8 +999,7 @@ pub fn substitute_invalid_utf8_jq_style_observed(
 /// assert_eq!(substitute_invalid_utf8_per_byte("h\u{e9}llo".as_bytes()), "h\u{e9}llo".as_bytes());
 /// ```
 pub fn substitute_invalid_utf8_per_byte(input: &[u8]) -> alloc::vec::Vec<u8> {
-    // Not `<[u8]>::utf8_chunks`, which is 1.79 and clippy's `msrv` is 1.73;
-    // `Utf8Error` carries the same two facts.
+    // `Utf8Error` carries the two facts a byte-wise scan needs.
     const REPLACEMENT: &[u8] = "\u{FFFD}".as_bytes();
     let mut out = alloc::vec::Vec::with_capacity(input.len());
     let mut rest = input;
@@ -2415,7 +2414,7 @@ mod validate_utf8_differential_tests {
         let mut out = Vec::new();
         for seq in bad_seqs {
             for &off in &BOUNDARY_OFFSETS {
-                let mut buf: Vec<u8> = core::iter::repeat(b'a').take(off).collect();
+                let mut buf: Vec<u8> = core::iter::repeat_n(b'a', off).collect();
                 buf.extend_from_slice(seq);
                 out.push(buf);
             }
@@ -2436,7 +2435,7 @@ mod validate_utf8_differential_tests {
         let mut out = Vec::new();
         for seq in good_seqs {
             for &off in &BOUNDARY_OFFSETS {
-                let mut buf: Vec<u8> = core::iter::repeat(b'a').take(off).collect();
+                let mut buf: Vec<u8> = core::iter::repeat_n(b'a', off).collect();
                 buf.extend_from_slice(seq);
                 buf.push(b'z');
                 out.push(buf);
@@ -3068,7 +3067,7 @@ mod validate_utf8_differential_tests {
         ];
         for seq in truncated {
             for pad in 0..=17usize {
-                let mut buf: Vec<u8> = core::iter::repeat(b'a').take(pad).collect();
+                let mut buf: Vec<u8> = core::iter::repeat_n(b'a', pad).collect();
                 buf.extend_from_slice(seq);
                 assert!(
                     core::str::from_utf8(&buf).is_err(),

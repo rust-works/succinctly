@@ -249,7 +249,7 @@ impl KeyIndex {
                 break;
             }
             let entry = slot.entry as usize - 1;
-            if slot.hash == high && winner.as_ref().map_or(true, |(w, _)| entry > *w) {
+            if slot.hash == high && winner.as_ref().is_none_or(|(w, _)| entry > *w) {
                 let key_cursor = head.at_node_id(self.keys[entry])?;
                 let value = key_cursor.value();
                 if matches!(value.decoded_key_str(), Ok(Some(k)) if k == name) {
@@ -266,13 +266,13 @@ impl KeyIndex {
         let expected = if is_first { None } else { Some(b',') };
         let key_ok = key_cursor
             .text_position()
-            .map_or(true, |at| key_cursor.preceding_delimiter_ok(at, expected));
+            .is_none_or(|at| key_cursor.preceding_delimiter_ok(at, expected));
         if !key_ok {
             return Some(Err(key_cursor.malformed_delimiter_error()));
         }
-        let value_ok = value_cursor.text_position().map_or(true, |at| {
-            value_cursor.preceding_delimiter_ok(at, Some(b':'))
-        });
+        let value_ok = value_cursor
+            .text_position()
+            .is_none_or(|at| value_cursor.preceding_delimiter_ok(at, Some(b':')));
         if !value_ok {
             return Some(Err(value_cursor.malformed_delimiter_error()));
         }

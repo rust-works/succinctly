@@ -285,7 +285,7 @@ pub(super) fn read_region(
                 // At the end of the last file the next call finds the end of input, which closes the
                 // file: that is the model's to read (a fault at EOF is followed by `<unknown>`).
                 let input_over =
-                    file + 1 == entry.files && state.input.map_or(true, |input| input.eof);
+                    file + 1 == entry.files && state.input.is_none_or(|input| input.eof);
                 if file == entry.file
                     && offset > entry.past
                     && state.parser.bom == BOM_DONE

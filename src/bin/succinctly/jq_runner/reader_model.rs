@@ -504,8 +504,7 @@ impl<T: Tokens> Session<T> {
     /// when `source` does not hold the bytes `fgets` would return.
     fn read_more<'x>(&mut self, source: &'x mut impl Source) -> Result<(&'x [u8], bool), Short> {
         let files = source.files();
-        // `map_or(true, ..)`, not `is_none_or`: clippy's `msrv` is 1.73 (clippy.toml).
-        if self.input.map_or(true, |file| file.eof) {
+        if self.input.is_none_or(|file| file.eof) {
             if self.input.take().is_some() {
                 // `fclose`; jq 1.7.1 clears `current_filename` and `current_line` here.
                 self.current_line = 0;
@@ -549,7 +548,7 @@ impl<T: Tokens> Session<T> {
                 }
             }
         }
-        let is_last = self.next_file == files && self.input.map_or(true, |file| file.eof);
+        let is_last = self.next_file == files && self.input.is_none_or(|file| file.eof);
         Ok((chunk, is_last))
     }
 

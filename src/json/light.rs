@@ -3749,7 +3749,10 @@ pub(crate) fn string_literal_end_probed<const PREFIX: usize>(
 /// past-the-end fast exit cover it.
 #[inline(always)]
 fn next_string_special<const PREFIX: usize>(bytes: &[u8], i: usize) -> usize {
-    debug_assert!(PREFIX % 8 == 0, "the probe is measured in 64-bit words");
+    debug_assert!(
+        PREFIX.is_multiple_of(8),
+        "the probe is measured in 64-bit words"
+    );
     if PREFIX > 0 {
         let mut at = i;
         while at + 8 <= bytes.len() && at < i + PREFIX {
@@ -9609,7 +9612,7 @@ mod tests {
     fn assert_string_scan_agrees(body: &[u8]) {
         for pad in 0..130usize {
             let mut doc = vec![b'['; 0];
-            doc.extend(core::iter::repeat(b'1').take(pad));
+            doc.extend(core::iter::repeat_n(b'1', pad));
             let pos = doc.len();
             doc.push(b'"');
             doc.extend_from_slice(body);
@@ -9742,7 +9745,7 @@ mod tests {
                 // across a different set of block boundaries.
                 let pad = (next() % 70) as usize;
                 let mut padded = vec![b'['];
-                padded.extend(core::iter::repeat(b'1').take(pad));
+                padded.extend(core::iter::repeat_n(b'1', pad));
                 padded.push(b',');
                 let value_start = padded.len();
                 padded.extend_from_slice(doc);

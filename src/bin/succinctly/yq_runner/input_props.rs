@@ -84,7 +84,7 @@ fn go_runes(raw: &[u8]) -> Vec<char> {
                 // `valid_up_to` bytes are UTF-8 by the error's own account.
                 out.extend(std::str::from_utf8(valid).unwrap_or_default().chars());
                 let invalid = error.error_len().unwrap_or(after.len());
-                out.extend(std::iter::repeat('\u{FFFD}').take(invalid));
+                out.extend(std::iter::repeat_n('\u{FFFD}', invalid));
                 rest = &after[invalid..];
             }
         }

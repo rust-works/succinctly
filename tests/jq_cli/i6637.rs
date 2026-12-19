@@ -15,13 +15,13 @@ fn nested(shape: &str, depth: usize) -> String {
     let opener = |level: usize| match shape {
         "arr" | "empty" => "[",
         "obj" => "{\"a\":",
-        _ if level % 2 == 0 => "{\"a\":",
+        _ if level.is_multiple_of(2) => "{\"a\":",
         _ => "[",
     };
     let closer = |level: usize| match shape {
         "arr" | "empty" => "]",
         "obj" => "}",
-        _ if level % 2 == 0 => "}",
+        _ if level.is_multiple_of(2) => "}",
         _ => "]",
     };
     let open: String = (0..depth).map(opener).collect();

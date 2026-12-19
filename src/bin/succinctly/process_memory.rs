@@ -93,9 +93,9 @@ fn physical() -> Option<usize> {
         // SAFETY: `hw.memsize` is a `u64`, written into `bytes`, whose size `len` gives.
         let read = unsafe {
             libc::sysctlbyname(
-                b"hw.memsize\0".as_ptr().cast(),
+                c"hw.memsize".as_ptr(),
                 core::ptr::addr_of_mut!(bytes).cast(),
-                &mut len,
+                &raw mut len,
                 core::ptr::null_mut(),
                 0,
             )
@@ -425,7 +425,7 @@ mod apple {
                 task,
                 TASK_VM_INFO,
                 core::ptr::addr_of_mut!(info).cast(),
-                &mut count,
+                &raw mut count,
             )
         };
         (read == libc::KERN_SUCCESS && count >= REV1_COUNT).then_some(info)

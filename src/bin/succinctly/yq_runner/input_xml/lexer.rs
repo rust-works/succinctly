@@ -94,7 +94,7 @@ const XML_PREFIX: &str = "xml";
 fn in_table(table: &[(u32, u32, u32)], c: u32) -> bool {
     table
         .iter()
-        .any(|&(lo, hi, stride)| c >= lo && c <= hi && (c - lo) % stride == 0)
+        .any(|&(lo, hi, stride)| c >= lo && c <= hi && (c - lo).is_multiple_of(stride))
 }
 
 fn is_name_byte(c: u8) -> bool {

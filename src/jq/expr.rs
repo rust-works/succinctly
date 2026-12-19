@@ -5809,14 +5809,20 @@ mod tests {
             unreachable!("an owned `Vec` is copied without asking") // patchcov: coverage tolerate-line reason="unreachable in a passing suite: the closure fails the test if it is asked"
         };
         let owner = program.tail_copy(1, not_asked, |_| 0);
-        assert!(!core::ptr::eq(&owner[0], &program[1]), "a copy of its own");
+        assert!(
+            !core::ptr::eq(&raw const owner[0], &raw const program[1]),
+            "a copy of its own"
+        );
         assert_eq!(owner.as_slice(), &program[1..]);
         assert!(!owner.holds_bind_or_init(|_| false));
 
         let view = owner.tail_copy(2, |_| 0, |_| 0);
         assert!(view.shares_storage_with(&owner), "a view, not a copy");
         assert_eq!(view.as_slice(), &owner[2..]);
-        assert!(core::ptr::eq(&view[0], &owner[2]), "the owner's own stages");
+        assert!(
+            core::ptr::eq(&raw const view[0], &raw const owner[2]),
+            "the owner's own stages"
+        );
         assert_eq!(view.state_end_or_init(|_| unreachable!("inherited")), 0);
         assert!(!view.holds_bind_or_init(|_| unreachable!("inherited")));
         assert!(

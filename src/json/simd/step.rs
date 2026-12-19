@@ -626,18 +626,18 @@ pub(super) mod suite {
     fn prefix(buf: &mut Vec<u8>, p: usize, off: usize) {
         buf.clear();
         match p {
-            0 => buf.extend(std::iter::repeat(b' ').take(64 + off)),
+            0 => buf.extend(core::iter::repeat_n(b' ', 64 + off)),
             1 => {
                 buf.push(b'"');
-                buf.extend(std::iter::repeat(b'x').take(63 + off));
+                buf.extend(core::iter::repeat_n(b'x', 63 + off));
             }
             2 => {
                 buf.push(b'"');
-                buf.extend(std::iter::repeat(b'x').take(62 + off));
+                buf.extend(core::iter::repeat_n(b'x', 62 + off));
                 buf.push(b'\\');
             }
-            3 => buf.extend(std::iter::repeat(b'1').take(64 + off)),
-            _ => buf.extend(std::iter::repeat(b' ').take(off)),
+            3 => buf.extend(core::iter::repeat_n(b'1', 64 + off)),
+            _ => buf.extend(core::iter::repeat_n(b' ', off)),
         }
     }
 
@@ -665,11 +665,11 @@ pub(super) mod suite {
                         0 => doc.push(b'"'),
                         1 => {
                             let run = (xorshift(next) % 70) as usize;
-                            doc.extend(std::iter::repeat(b'\\').take(run));
+                            doc.extend(core::iter::repeat_n(b'\\', run));
                         }
                         2 => {
                             let run = (xorshift(next) % 100) as usize;
-                            doc.extend(std::iter::repeat(b'x').take(run));
+                            doc.extend(core::iter::repeat_n(b'x', run));
                         }
                         3 => {
                             let target = (xorshift(next) % 32) as usize;
@@ -679,7 +679,7 @@ pub(super) mod suite {
                         }
                         4 => {
                             let gap = 30 + (xorshift(next) % 4) as usize;
-                            doc.extend(std::iter::repeat(b'z').take(gap));
+                            doc.extend(core::iter::repeat_n(b'z', gap));
                             doc.push(b'"');
                         }
                         5 => {

@@ -56,13 +56,13 @@ fn run_with_environ(environ: &[&[u8]], program: &str) -> Result<(String, String,
     unsafe {
         let mut actions: libc::posix_spawn_file_actions_t = std::mem::zeroed();
         ensure!(
-            libc::posix_spawn_file_actions_init(&mut actions) == 0,
+            libc::posix_spawn_file_actions_init(&raw mut actions) == 0,
             "file actions"
         );
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC;
         ensure!(
             libc::posix_spawn_file_actions_addopen(
-                &mut actions,
+                &raw mut actions,
                 0,
                 c"/dev/null".as_ptr(),
                 libc::O_RDONLY,
@@ -70,24 +70,24 @@ fn run_with_environ(environ: &[&[u8]], program: &str) -> Result<(String, String,
             ) == 0
         );
         ensure!(
-            libc::posix_spawn_file_actions_addopen(&mut actions, 1, out.as_ptr(), flags, 0o600)
+            libc::posix_spawn_file_actions_addopen(&raw mut actions, 1, out.as_ptr(), flags, 0o600)
                 == 0
         );
         ensure!(
-            libc::posix_spawn_file_actions_addopen(&mut actions, 2, err.as_ptr(), flags, 0o600)
+            libc::posix_spawn_file_actions_addopen(&raw mut actions, 2, err.as_ptr(), flags, 0o600)
                 == 0
         );
         let spawned = libc::posix_spawn(
-            &mut pid,
+            &raw mut pid,
             argv_ptrs[0],
-            &actions,
+            &raw const actions,
             std::ptr::null(),
             argv_ptrs.as_ptr(),
             envp_ptrs.as_ptr(),
         );
-        libc::posix_spawn_file_actions_destroy(&mut actions);
+        libc::posix_spawn_file_actions_destroy(&raw mut actions);
         ensure!(spawned == 0, "posix_spawn failed: {spawned}");
-        ensure!(libc::waitpid(pid, &mut status, 0) == pid, "waitpid");
+        ensure!(libc::waitpid(pid, &raw mut status, 0) == pid, "waitpid");
     }
     ensure!(libc::WIFEXITED(status), "did not exit: {status}");
     Ok((

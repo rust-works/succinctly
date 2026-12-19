@@ -463,7 +463,7 @@ fn sparse_words_and_len(max_words: usize) -> impl Strategy<Value = (Vec<u64>, us
             let mut words = Vec::with_capacity(spec.len() * gap);
             for (bit, set) in spec {
                 words.push(if set == 0 { 1u64 << bit } else { 0 });
-                words.extend(core::iter::repeat(0u64).take(gap.min(8)));
+                words.extend(std::iter::repeat_n(0u64, gap.min(8)));
             }
             let len = words.len() * 64;
             (words, len)

@@ -463,7 +463,7 @@ mod tests {
             let sparse = rng(&mut seed) & 1 == 0;
             for b in &mut block {
                 let r = rng(&mut seed);
-                *b = if sparse && r % 9 != 0 {
+                *b = if sparse && !r.is_multiple_of(9) {
                     b'a' + (r >> 8) as u8 % 26
                 } else {
                     (r >> 16) as u8
@@ -537,7 +537,7 @@ mod tests {
             let sparse = rng(&mut seed) & 1 == 0;
             for b in &mut block {
                 let r = rng(&mut seed);
-                *b = if sparse && r % 9 != 0 {
+                *b = if sparse && !r.is_multiple_of(9) {
                     b'a' + (r >> 8) as u8 % 26
                 } else {
                     (r >> 16) as u8
@@ -561,7 +561,7 @@ mod tests {
                 let bytes: Vec<u8> = (0..len)
                     .map(|_| {
                         let r = rng(&mut seed);
-                        if density != 0 && r % (density + 1) == 0 {
+                        if density != 0 && r.is_multiple_of(density + 1) {
                             [b'"', b'\\', 0x00, 0x1F, 0x7F][(r >> 32) as usize % 5]
                         } else {
                             b'a' + (r >> 8) as u8 % 26

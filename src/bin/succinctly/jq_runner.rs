@@ -4268,8 +4268,7 @@ fn write_json_string_zero_copy<Out: Write>(
 
 /// Trim leading and trailing ASCII whitespace from a byte slice.
 ///
-/// Equivalent to `<[u8]>::trim_ascii` (stable since 1.80), which clippy's
-/// `msrv` (1.73, clippy.toml) still rejects.
+/// Equivalent to `<[u8]>::trim_ascii` (stable since 1.80).
 fn trim_ascii_ws(bytes: &[u8]) -> &[u8] {
     let start = bytes
         .iter()
@@ -5344,8 +5343,7 @@ fn jq_exit_code(
 /// once rather than swapped per call: the hook is process-global, so a
 /// per-call take/restore would interleave across threads and nest one
 /// wrapper deeper per call.
-// `PanicInfo` is the hook's type on clippy's 1.73 `msrv` (clippy.toml); 1.81
-// renamed it `PanicHookInfo` and deprecates the old name.
+// `PanicInfo` is the hook's old name (1.81 renamed it `PanicHookInfo` and deprecates it).
 #[allow(deprecated)]
 pub(crate) fn silence_depth_guard_panic_line() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
@@ -6556,7 +6554,7 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                 };
                 let met = noted
                     .iter()
-                    .take_while(|(at, _)| *at <= idx && fault_at.map_or(true, |fault| *at < fault))
+                    .take_while(|(at, _)| *at <= idx && fault_at.is_none_or(|fault| *at < fault))
                     .count();
                 for (at, failure) in noted.drain(..met) {
                     stop_at.get_or_insert(at);
@@ -6825,7 +6823,7 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                 // `jq_input_depth_fault` across a contiguous run of separated NDJSON documents
                 // instead of building and dropping an index per record.
                 let batched_cursor = if batch_eligible {
-                    let need_new = primary_batch.as_ref().map_or(true, |b| span_idx >= b.end);
+                    let need_new = primary_batch.as_ref().is_none_or(|b| span_idx >= b.end);
                     if need_new {
                         drop(primary_batch.take());
                         held_index = None;
@@ -8858,7 +8856,7 @@ fn read_inputs(
                         .take(at)
                         .rev()
                         .find(|raw| !raw.is_empty())
-                        .map_or(true, |raw| source_ends_cleanly(raw, args))
+                        .is_none_or(|raw| source_ends_cleanly(raw, args))
             });
         // #6525: so does a program that reads `input` without `-n`, whose main loop reads the first
         // file before the program does and stops one value past a failure. Every route that reads
@@ -10601,7 +10599,7 @@ fn read_inputs(
             {
                 debug_assert!(trailing_error
                     .as_ref()
-                    .map_or(true, |t| t.seq_warning || t.line == UNKNOWN_LINE));
+                    .is_none_or(|t| t.seq_warning || t.line == UNKNOWN_LINE));
                 trailing_error
             },
             resumed_errors,
@@ -12262,7 +12260,7 @@ fn first_event_completing_file(raws: &[Vec<u8>]) -> Option<usize> {
 fn text_ends_between_tokens(raws: &[Vec<u8>]) -> bool {
     let last = raws.iter().rev().find_map(|raw| raw.last());
     !text_ends_in_string(raws)
-        && last.map_or(true, |&byte| {
+        && last.is_none_or(|&byte| {
             !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
         })
 }
@@ -12338,7 +12336,7 @@ fn report_reached_open_failures(read: Option<u32>, fault: bool) {
                 {
                     slurp_directory_reached(*at, read, after_slurp_read)
                 }
-                Some(&(at, _)) => read.map_or(true, |source| at <= source as usize),
+                Some(&(at, _)) => read.is_none_or(|source| at <= source as usize),
                 None => false,
             };
             reached
@@ -12393,7 +12391,7 @@ fn reach_last_directory(at: usize, read: Option<u32>) -> bool {
 /// --stream-errors` stream ends in is such a read). The main loop's own read never says it.
 fn slurp_directory_reached(at: usize, read: Option<u32>, after_slurp_read: bool) -> bool {
     (after_slurp_read && REPORTED_BY_READ.with(std::cell::Cell::get))
-        || read.map_or(true, |source| at <= source as usize)
+        || read.is_none_or(|source| at <= source as usize)
 }
 
 /// Whether the directory given last, behind other failures that the run reports up front, is left
@@ -12564,7 +12562,7 @@ fn main_loop_reads_on() -> bool {
         // position that names no later source, and the program's own `input` may have read it.
         Some(at) => {
             !LAZY_OPEN_FAILED.with(std::cell::Cell::get)
-                && jq::current_input_location().map_or(true, |(source, _)| (source as usize) < at)
+                && jq::current_input_location().is_none_or(|(source, _)| (source as usize) < at)
         }
     }
 }
@@ -15456,7 +15454,6 @@ fn non_string_key_fault(bytes: &[u8], at: usize, stream: bool) -> usize {
             // A fault inside the container is met before the container is a value.
             Err(_) => return parse_error_detection(bytes, at, stream),
         },
-        // (`map_or(true, ..)`, not `is_none_or`: clippy's `msrv` is 1.73, clippy.toml.)
         Some(&b) if !is_jq_token_boundary(b) => {
             let end = token_end(bytes, at);
             if validate_jq_lenient(&bytes[at..end]).is_err() {
@@ -15494,7 +15491,6 @@ fn fault_past_invalid_utf8(
     let mut mapped = None;
     let mut rest = tail;
     while !rest.is_empty() {
-        // (`Utf8Chunks` is newer than clippy's `msrv`, clippy.toml.)
         let (valid, invalid) = match core::str::from_utf8(rest) {
             Ok(_) => (rest.len(), 0),
             Err(e) => (
@@ -15608,7 +15604,10 @@ fn stitch_json_file_seams_onto<'a>(
     mut seams: Vec<Seam>,
 ) -> Vec<Seam> {
     let mut raws: Vec<&mut Vec<u8>> = raws.collect();
-    seams.extend(std::iter::repeat(Seam::NONE).take(raws.len().saturating_sub(seams.len())));
+    seams.extend(std::iter::repeat_n(
+        Seam::NONE,
+        raws.len().saturating_sub(seams.len()),
+    ));
     let Some(last) = raws.len().checked_sub(1) else {
         return seams;
     };
@@ -17234,10 +17233,9 @@ fn read_lazy_window(lazy: &mut LazyJsonInputs, more: &mut LazyMore, want: usize)
         let (text, edits) =
             succinctly::jq::utf8_document::substitute_invalid_utf8_jq_document_mapped(&original);
         debug_assert!(
-            edits
-                .first()
-                .map_or(true, |edit| edit.raw.start >= more.scanned_to
-                    && edit.text.start >= more.scanned_to),
+            edits.first().is_none_or(
+                |edit| edit.raw.start >= more.scanned_to && edit.text.start >= more.scanned_to
+            ),
             "the substitution leaves the text already scanned as it was"
         );
         let len = original.len();
@@ -18169,7 +18167,7 @@ fn lazy_fault_by_model(
     let line_start = newline.map(|newline| newline + 1).or_else(|| {
         held.more
             .sync_before
-            .filter(|&at| at >= base && at <= fault_from && carried.map_or(true, |(c, _)| at > c))
+            .filter(|&at| at >= base && at <= fault_from && carried.is_none_or(|(c, _)| at > c))
     });
     let at_line = |entry: usize| {
         model_lazy::at_line_start(
@@ -25444,7 +25442,7 @@ mod plain_record_sequence_tests {
     /// `[[...]]` nested `depth` levels.
     fn nested(depth: usize) -> Vec<u8> {
         let mut out = vec![b'['; depth];
-        out.extend(std::iter::repeat(b']').take(depth));
+        out.extend(std::iter::repeat_n(b']', depth));
         out
     }
 

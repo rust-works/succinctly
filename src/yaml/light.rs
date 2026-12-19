@@ -848,7 +848,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         !self.is_container()
             && self.alias().is_none()
             && self.text_position().is_some_and(|pos| {
-                self.text_end_position().map_or(true, |end| end <= pos)
+                self.text_end_position().is_none_or(|end| end <= pos)
                     && self.text.get(pos.saturating_sub(1)..pos).is_some()
             })
     }
@@ -4226,7 +4226,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         // has no head comment in yq.
         if !collection
             && node.alias().is_none()
-            && node.text_end_position().map_or(true, |end| end <= pos)
+            && node.text_end_position().is_none_or(|end| end <= pos)
         {
             return Vec::new();
         }
@@ -8992,7 +8992,7 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
                     path.push(step(&field));
                     let merged = value
                         .document_parent()
-                        .map_or(true, |parent| parent.bp_pos != cursor.bp_pos);
+                        .is_none_or(|parent| parent.bp_pos != cursor.bp_pos);
                     if merged {
                         // A key spelled by a fallback (a complex key) names no member.
                         let (_, fallback) = field.key().key_string_kind();
@@ -12421,7 +12421,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
             // unwrapped, so a hand-built index cannot panic here.
             YamlValue::Alias { .. } => self
                 .resolve_alias_target_cursor()
-                .map_or(true, |target| target.is_falsy()),
+                .is_none_or(|target| target.is_falsy()),
             _ => false,
         }
     }
@@ -12441,7 +12441,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         match self.value() {
             YamlValue::Null => self
                 .explicit_tag_at(None)
-                .map_or(true, |tag| yq_tagged_no_match("", tag).unwrap_or(false)),
+                .is_none_or(|tag| yq_tagged_no_match("", tag).unwrap_or(false)),
             YamlValue::String(s) => {
                 let Ok(text) = s.as_str() else {
                     return false;
@@ -12463,7 +12463,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
             YamlValue::Alias { .. } if aliases_kept => false,
             YamlValue::Alias { .. } => self
                 .resolve_alias_target_cursor()
-                .map_or(true, |target| target.is_yq_no_match(false)),
+                .is_none_or(|target| target.is_yq_no_match(false)),
             _ => false,
         }
     }
@@ -12669,9 +12669,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for YamlValue<'a, W> {
                 // since #372 refuses an alias it cannot resolve; it is
                 // kept, rather than unwrapped, so a hand-built index
                 // cannot panic here.
-                target.map_or(true, |t| {
-                    t.resolve_alias_chain().map_or(true, |v| v.is_null())
-                })
+                target.is_none_or(|t| t.resolve_alias_chain().is_none_or(|v| v.is_null()))
             }
             _ => false,
         }
@@ -13065,9 +13063,9 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for YamlValue<'a, W> {
             // `true`, matching `is_null`'s own convention for the same
             // unreachable case, not `false` -- so every accessor in this
             // impl agrees on how a dangling alias is treated.
-            YamlValue::Alias { target, .. } => target.map_or(true, |t| {
-                t.resolve_alias_chain().map_or(true, |v| v.is_error())
-            }),
+            YamlValue::Alias { target, .. } => {
+                target.is_none_or(|t| t.resolve_alias_chain().is_none_or(|v| v.is_error()))
+            }
             _ => false,
         }
     }
@@ -15357,7 +15355,7 @@ where
         let mut first = true;
         // The comments between items (#6736), as `stream_yaml_value`'s `Sequence` arm writes them: a
         // foot comment is followed by a blank line when another item comes after it.
-        let level_indent: String = core::iter::repeat(unit).take(current_indent).collect();
+        let level_indent: String = core::iter::repeat_n(unit, current_indent).collect();
         let mut prev_had_foot = false;
         let mut held_key = None;
         for cursor in iter {

@@ -1649,7 +1649,7 @@ fn push_yq_backslash_run(out: &mut String, n: usize, next: Option<char>) -> Opti
     } else {
         pairs
     };
-    out.extend(core::iter::repeat('\\').take(left.div_ceil(2)));
+    out.extend(core::iter::repeat_n('\\', left.div_ceil(2)));
     if let Some(c) = decoded {
         out.push(c);
     }
@@ -1677,7 +1677,7 @@ fn yq_backslashes_kept_in_a_string_that_skips_interpolation(n: usize) -> usize {
 /// three do not, four do, and so on (n = 1, 4, 5, 8, 9 interpolate; 0, 2, 3, 6, 7 do not, live against
 /// yq v4.53.3, with the same answer after a prefix, before a suffix and for a second slot).
 fn yq_backslash_run_starts_interpolation(n: usize) -> bool {
-    n >= 1 && (n / 2) % 2 == 0
+    n >= 1 && (n / 2).is_multiple_of(2)
 }
 
 /// Find the byte offset (relative to `rest`, which starts immediately after `\(`) of the closing
@@ -1708,7 +1708,7 @@ fn yq_scan_interpolation_slot_end(rest: &str) -> Result<usize, usize> {
                     Some(b'"') if run % 2 == 1 => {}
                     Some(b'"') | None => continue,
                     Some(b'(') => depth += 1,
-                    Some(b')') if run.div_ceil(2) % 2 == 0 => {
+                    Some(b')') if run.div_ceil(2).is_multiple_of(2) => {
                         depth -= 1;
                         if depth == 0 {
                             return Ok(j);
@@ -1784,7 +1784,7 @@ fn yq_scan_jq_ext_slot_end(rest: &str) -> Option<usize> {
                             stack.push(false);
                             j += 1;
                         }
-                        Some(b')') if run.div_ceil(2) % 2 == 0 => {
+                        Some(b')') if run.div_ceil(2).is_multiple_of(2) => {
                             stack.pop();
                             if stack.is_empty() {
                                 return Some(j);
@@ -2988,7 +2988,7 @@ fn has_unary_minus(text: &str) -> bool {
             }
             c if is_program_whitespace(c) => {}
             '-' => {
-                if previous.map_or(true, |p| "([{,:;|=!<>+-*/%".contains(p)) {
+                if previous.is_none_or(|p| "([{,:;|=!<>+-*/%".contains(p)) {
                     return true;
                 }
                 previous = Some('-');
@@ -3336,11 +3336,11 @@ fn collect_def_names(input: &str) -> BTreeSet<String> {
         let before_ok = input[..start]
             .chars()
             .next_back()
-            .map_or(true, |c| !is_ident_continue(c) && !is_ident_start_char(c));
+            .is_none_or(|c| !is_ident_continue(c) && !is_ident_start_char(c));
         let after_ok = input[end..]
             .chars()
             .next()
-            .map_or(true, |c| !is_ident_continue(c));
+            .is_none_or(|c| !is_ident_continue(c));
         if !before_ok || !after_ok {
             continue;
         }
@@ -6911,7 +6911,7 @@ impl<'a> Parser<'a> {
                             self.next();
                             let starts = yq_backslash_run_starts_interpolation(run);
                             if interpolations_closed && starts {
-                                current_literal.extend(core::iter::repeat('\\').take(run / 4));
+                                current_literal.extend(core::iter::repeat_n('\\', run / 4));
                                 self.parse_interpolation_slot(&mut parts, &mut current_literal)?;
                             } else {
                                 // Text: the run and the `(` stay, by the count yq keeps (#7063).
@@ -6920,7 +6920,7 @@ impl<'a> Parser<'a> {
                                 } else {
                                     yq_backslashes_kept_in_a_string_that_skips_interpolation(run)
                                 };
-                                current_literal.extend(core::iter::repeat('\\').take(kept));
+                                current_literal.extend(core::iter::repeat_n('\\', kept));
                                 current_literal.push('(');
                             }
                             continue;

@@ -217,7 +217,7 @@ fn peak_child_8381() -> Result<()> {
     loop {
         // SAFETY: `pid` is this process's own unreaped child; `status` and `usage` are valid for
         // writes.
-        let reaped = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) };
+        let reaped = unsafe { libc::wait4(pid, &raw mut status, libc::WNOHANG, &raw mut usage) };
         if reaped == pid {
             break;
         }

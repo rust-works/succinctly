@@ -428,15 +428,15 @@ fn move_pages(src: *mut u8, len: usize, dst: *mut u8) -> bool {
     let kr = unsafe {
         mach_vm_remap(
             task,
-            &mut target,
+            &raw mut target,
             len as u64,
             0,
             VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
             task,
             src as u64,
             0,
-            &mut cur,
-            &mut max,
+            &raw mut cur,
+            &raw mut max,
             1, // VM_INHERIT_COPY, the default for an anonymous mapping
         )
     };

@@ -118,14 +118,14 @@ fn render_awkward_string(s: &str, out: &mut String, depth: usize) {
             // `/` may be escaped; serde never does.
             '/' => out.push_str("\\/"),
             // Occasionally escape an ASCII letter that needs no escaping.
-            c if c.is_ascii_alphabetic() && (i + depth) % 7 == 0 => {
+            c if c.is_ascii_alphabetic() && (i + depth).is_multiple_of(7) => {
                 out.push_str(&format!("\\u{:04x}", c as u32));
             }
             c => out.push(c),
         }
     }
     // A surrogate pair escape, which only the escaped form can express.
-    if depth % 5 == 0 {
+    if depth.is_multiple_of(5) {
         out.push_str("\\uD83D\\uDE00");
     }
     out.push('"');

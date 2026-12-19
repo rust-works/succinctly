@@ -93,7 +93,7 @@ fn generate_mixed(size: usize) -> Vec<u8> {
         } else {
             // Careful: don't split multi-byte sequences
             // Just pad with ASCII to avoid partial sequences
-            result.extend(std::iter::repeat(b'A').take(remaining));
+            result.extend(std::iter::repeat_n(b'A', remaining));
         }
     }
     result.truncate(size);
@@ -112,7 +112,7 @@ fn generate_cjk(size: usize) -> Vec<u8> {
             result.extend_from_slice(cjk_bytes);
         } else {
             // Pad with ASCII to avoid partial sequences
-            result.extend(std::iter::repeat(b'X').take(remaining));
+            result.extend(std::iter::repeat_n(b'X', remaining));
         }
     }
     result.truncate(size);
@@ -131,7 +131,7 @@ fn generate_emoji(size: usize) -> Vec<u8> {
             result.extend_from_slice(emoji_bytes);
         } else {
             // Pad with ASCII to avoid partial sequences
-            result.extend(std::iter::repeat(b'E').take(remaining));
+            result.extend(std::iter::repeat_n(b'E', remaining));
         }
     }
     result.truncate(size);
@@ -150,7 +150,7 @@ fn generate_2byte(size: usize) -> Vec<u8> {
         if remaining >= char_bytes.len() {
             result.extend_from_slice(char_bytes);
         } else {
-            result.extend(std::iter::repeat(b'L').take(remaining));
+            result.extend(std::iter::repeat_n(b'L', remaining));
         }
     }
     result.truncate(size);

@@ -48,7 +48,7 @@ pub fn available_fast() -> Option<usize> {
         rlim_max: 0,
     };
     // SAFETY: `getrlimit` writes only into the `rlimit` it is given.
-    if unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut limit) } == 0
+    if unsafe { libc::getrlimit(libc::RLIMIT_STACK, &raw mut limit) } == 0
         && limit.rlim_cur != libc::RLIM_INFINITY
         && limit.rlim_cur >= 8 * 1024 * 1024
     {
@@ -91,7 +91,7 @@ fn raise_stack_limit() {
         rlim_max: 0,
     };
     // SAFETY: `getrlimit` writes only into the `rlimit` it is given.
-    if unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut limit) } != 0 {
+    if unsafe { libc::getrlimit(libc::RLIMIT_STACK, &raw mut limit) } != 0 {
         return;
     }
     if limit.rlim_cur == libc::RLIM_INFINITY || limit.rlim_cur >= goal {
@@ -106,7 +106,7 @@ fn raise_stack_limit() {
         rlim_max: limit.rlim_max,
     };
     // SAFETY: `setrlimit` reads only the `rlimit` it is given. A refusal leaves the limit as it was.
-    let _ = unsafe { libc::setrlimit(libc::RLIMIT_STACK, &raised) };
+    let _ = unsafe { libc::setrlimit(libc::RLIMIT_STACK, &raw const raised) };
 }
 
 /// The lowest address the main thread's stack may reach.
@@ -119,13 +119,13 @@ fn lowest_address() -> Option<usize> {
     // C struct before it is filled.
     unsafe {
         let mut attr: libc::pthread_attr_t = core::mem::zeroed();
-        if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) != 0 {
+        if libc::pthread_getattr_np(libc::pthread_self(), &raw mut attr) != 0 {
             return None;
         }
         let mut low: *mut libc::c_void = core::ptr::null_mut();
         let mut size: libc::size_t = 0;
-        let read = libc::pthread_attr_getstack(&attr, &mut low, &mut size);
-        libc::pthread_attr_destroy(&mut attr);
+        let read = libc::pthread_attr_getstack(&raw const attr, &raw mut low, &raw mut size);
+        libc::pthread_attr_destroy(&raw mut attr);
         (read == 0 && !low.is_null()).then_some(low as usize)
     }
 }

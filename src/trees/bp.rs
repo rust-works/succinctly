@@ -2809,7 +2809,7 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
                 }
 
                 State::FromL1 => {
-                    if pos % (64 * FACTOR_L1) == 0 {
+                    if pos.is_multiple_of(64 * FACTOR_L1) {
                         if pos < self.len {
                             state = State::FromL2;
                         } else {
@@ -2823,7 +2823,7 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
                 }
 
                 State::FromL2 => {
-                    if pos % (64 * FACTOR_L1 * FACTOR_L2) == 0 {
+                    if pos.is_multiple_of(64 * FACTOR_L1 * FACTOR_L2) {
                         if pos < self.len {
                             state = State::CheckL2;
                         } else {
@@ -2911,7 +2911,7 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
         // `w` and cannot hold the parent, else the word before `w`.
         let mut w = word_idx;
         while w > 0 {
-            if w % (FACTOR_L1 * FACTOR_L2) == 0 {
+            if w.is_multiple_of(FACTOR_L1 * FACTOR_L2) {
                 let block = w / (FACTOR_L1 * FACTOR_L2) - 1;
                 if let (Some(&min), Some(&total)) = (
                     self.l2_min_excess.get(block),
@@ -2924,7 +2924,7 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
                     }
                 }
             }
-            if w % FACTOR_L1 == 0 {
+            if w.is_multiple_of(FACTOR_L1) {
                 let block = w / FACTOR_L1 - 1;
                 if let (Some(&min), Some(&total)) = (
                     self.l1_min_excess.get(block),
@@ -4383,7 +4383,7 @@ mod tests {
         // Create: 2048 opens followed by 2048 closes
         let num_opens = 32; // words
         let mut words = vec![u64::MAX; num_opens]; // 32 words of opens
-        words.extend(std::iter::repeat_n(0u64, num_opens)); // 32 words of closes
+        words.extend(core::iter::repeat_n(0u64, num_opens)); // 32 words of closes
         let len = 64 * 64; // 4096 bits
         let bp = BalancedParens::new(words.clone(), len);
 
@@ -4615,7 +4615,7 @@ mod tests {
         // First L1 block: 32 words of opens (positive excess)
         let mut words = vec![u64::MAX; 32];
         // Second L1 block: 32 words of closes (negative excess)
-        words.extend(std::iter::repeat_n(0u64, 32));
+        words.extend(core::iter::repeat_n(0u64, 32));
         let len = 64 * 64;
         let bp = BalancedParens::new(words.clone(), len);
 
@@ -5039,9 +5039,9 @@ mod tests {
         let mut words = Vec::with_capacity(64);
 
         // First 32 words: all opens (1s)
-        words.extend(std::iter::repeat_n(u64::MAX, 32));
+        words.extend(core::iter::repeat_n(u64::MAX, 32));
         // Next 32 words: all closes (0s)
-        words.extend(std::iter::repeat_n(0u64, 32));
+        words.extend(core::iter::repeat_n(0u64, 32));
 
         let len = 64 * 64; // 4096 bits
         let v1 = BalancedParens::new(words.clone(), len);
@@ -5225,12 +5225,12 @@ mod tests {
         // Alternating pattern: opens then closes
         let mut words = Vec::new();
         // First 16 words: all opens
-        words.extend(std::iter::repeat_n(u64::MAX, 16));
+        words.extend(core::iter::repeat_n(u64::MAX, 16));
         // Next 16 words: all closes
-        words.extend(std::iter::repeat_n(0u64, 16));
+        words.extend(core::iter::repeat_n(0u64, 16));
         // Repeat for second L1 block
-        words.extend(std::iter::repeat_n(u64::MAX, 16));
-        words.extend(std::iter::repeat_n(0u64, 16));
+        words.extend(core::iter::repeat_n(u64::MAX, 16));
+        words.extend(core::iter::repeat_n(0u64, 16));
 
         let (l0_min, l0_excess) = build_l0_index(&words, 64 * 64, 64);
         let num_l1 = 64usize.div_ceil(FACTOR_L1);
@@ -5396,9 +5396,9 @@ mod tests {
         // Large balanced sequence spanning multiple L1/L2 blocks
         let mut words = Vec::new();
         // Opens for first half
-        words.extend(std::iter::repeat_n(u64::MAX, 64));
+        words.extend(core::iter::repeat_n(u64::MAX, 64));
         // Closes for second half
-        words.extend(std::iter::repeat_n(0u64, 64));
+        words.extend(core::iter::repeat_n(0u64, 64));
         let len = 128 * 64;
 
         let bp = BalancedParens::new(words.clone(), len);
@@ -5566,7 +5566,7 @@ mod max_excess_tests {
                 words[i / 64] |= 1 << (i % 64);
             }
         }
-        if len % 64 != 0 {
+        if !len.is_multiple_of(64) {
             *words.last_mut().unwrap() |= u64::MAX << (len % 64);
         }
         BalancedParens::new(words, len)

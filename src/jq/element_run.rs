@@ -286,7 +286,7 @@ mod tests {
                 let mut run = ElementRun::<Counted, Counted>::new(elements(10, &drops));
                 for _ in 0..stop {
                     let e = run.next().expect("an element");
-                    if e.1 % 2 == 0 {
+                    if e.1.is_multiple_of(2) {
                         run.push_value(Counted(values_drops.clone(), e.1));
                     }
                 }

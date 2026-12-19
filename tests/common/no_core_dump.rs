@@ -42,7 +42,7 @@ pub fn without_core_dump(command: &mut Command) -> &mut Command {
                 rlim_cur: 1,
                 rlim_max: 1,
             };
-            if libc::setrlimit(libc::RLIMIT_CORE, &one) == 0 {
+            if libc::setrlimit(libc::RLIMIT_CORE, &raw const one) == 0 {
                 return Ok(());
             }
             let refused = io::Error::last_os_error();
@@ -53,7 +53,7 @@ pub fn without_core_dump(command: &mut Command) -> &mut Command {
                 rlim_cur: 0,
                 rlim_max: 0,
             };
-            if libc::getrlimit(libc::RLIMIT_CORE, &mut now) == 0 && now.rlim_max < 1 {
+            if libc::getrlimit(libc::RLIMIT_CORE, &raw mut now) == 0 && now.rlim_max < 1 {
                 Ok(())
             } else {
                 Err(refused)

@@ -74,9 +74,9 @@ fn run_program(program: &str, closed: Closed, args: &[&str]) -> Result<Run> {
                 libc::close(fds[1]);
             }
             let mut set: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut set);
-            libc::sigaddset(&mut set, libc::SIGPIPE);
-            let e = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            libc::sigemptyset(&raw mut set);
+            libc::sigaddset(&raw mut set, libc::SIGPIPE);
+            let e = libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
             if e != 0 {
                 return Err(std::io::Error::from_raw_os_error(e));
             }

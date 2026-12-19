@@ -11,7 +11,7 @@ use crate::run_jq_full;
 
 /// The escape after object `i`'s plain run: an escaped quote or an escaped backslash.
 fn escape(i: usize) -> &'static str {
-    if i % 2 == 0 {
+    if i.is_multiple_of(2) {
         r#"\""#
     } else {
         r"\\"

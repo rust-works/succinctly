@@ -359,9 +359,8 @@ for that feature set on x86_64 Linux. What sets the floor:
 
 Tests and benches need at least 1.88 for their dev-dependencies (`proptest` 1.12 declares it) and are not
 checked at the MSRV.
-Clippy's own `msrv` in `clippy.toml` stays at 1.73 until its MSRV-gated suggestions (`is_none_or`,
-`is_multiple_of`, `repeat_n`, ...) are applied in a change of their own; it only makes clippy more
-conservative.
+Clippy reads the MSRV from `rust-version`: `clippy.toml` sets no `msrv` of its own (#7466), so its
+MSRV-gated lints (`is_none_or`, `is_multiple_of`, `repeat_n`, ...) apply at 1.89.
 
 When bumping MSRV:
 - Bump `rust-version`; the `MSRV` job follows it, so nothing else in CI names the version

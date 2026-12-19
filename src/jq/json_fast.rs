@@ -1406,7 +1406,11 @@ mod tests {
             let pick = next() % if depth > 4 { 7 } else { 10 };
             match pick {
                 0 => out.push_str("null"),
-                1 => out.push_str(if next() % 2 == 0 { "true" } else { "false" }),
+                1 => out.push_str(if next().is_multiple_of(2) {
+                    "true"
+                } else {
+                    "false"
+                }),
                 2 => {
                     let n = [
                         "0",
@@ -1462,11 +1466,11 @@ mod tests {
                     out.push('[');
                     for i in 0..next() % 4 {
                         if i > 0 {
-                            out.push(if next() % 12 == 0 { ' ' } else { ',' });
+                            out.push(if next().is_multiple_of(12) { ' ' } else { ',' });
                         }
                         gen(next, depth + 1, out);
                     }
-                    if next() % 15 == 0 {
+                    if next().is_multiple_of(15) {
                         out.push(',');
                     }
                     out.push(']');
@@ -1481,7 +1485,7 @@ mod tests {
                         out.push('"');
                         out.push_str(keys[(next() % keys.len() as u64) as usize]);
                         out.push('"');
-                        out.push(if next() % 20 == 0 { ' ' } else { ':' });
+                        out.push(if next().is_multiple_of(20) { ' ' } else { ':' });
                         gen(next, depth + 1, out);
                     }
                     out.push('}');

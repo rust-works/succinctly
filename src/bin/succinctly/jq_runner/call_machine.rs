@@ -64,8 +64,7 @@ const BRIDGE_TEXT_BUDGET_ENV: &str = "SUCCINCTLY_DEBUG_BRIDGE_TEXT_BUDGET";
 /// Whether `value`, the content of [`SWITCH_ENV`], turns the machine on for a `succinctly yq` run:
 /// it is on unless the variable is `0` (#7977 step 6 made it the default).
 fn switch_value_on(value: Option<&OsStr>) -> bool {
-    // `map_or(true, ..)`: clippy's `msrv` (clippy.toml) predates `Option::is_none_or`.
-    value.map_or(true, |value| value != "0")
+    value.is_none_or(|value| value != "0")
 }
 
 /// Turn the machine on for a `succinctly jq` run, and read its logs, before its route is decided.

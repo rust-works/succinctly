@@ -57,7 +57,7 @@ fn set() -> std::io::Result<()> {
         rlim_max: CORE_LIMIT,
     };
     // SAFETY: `setrlimit` reads only the `rlimit` it is given.
-    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &one) } == 0 {
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const one) } == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
@@ -80,7 +80,10 @@ pub(crate) mod testing {
             rlim_max: 0,
         };
         // SAFETY: `getrlimit` writes only into the `rlimit` it is given.
-        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) }, 0);
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_CORE, &raw mut limit) },
+            0
+        );
         (limit.rlim_cur, limit.rlim_max)
     }
 

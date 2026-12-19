@@ -289,7 +289,7 @@ fn settles(expr: &Expr, budget: &mut u32, cx: &Ctx<'_>) -> bool {
         Expr::Comma(items) if cx.wide => comma_settles(items, budget, cx),
         // A `try` or `?`: its body's one output, or else its handler's.
         Expr::Try { expr, catch } if cx.wide => {
-            settles(expr, budget, cx) && catch.as_deref().map_or(true, |c| settles(c, budget, cx))
+            settles(expr, budget, cx) && catch.as_deref().is_none_or(|c| settles(c, budget, cx))
         }
         // A `label` only stops what it holds (a `break` settles, see `comma_settles`).
         Expr::Optional(inner) | Expr::Label { body: inner, .. } if cx.wide => {
@@ -309,7 +309,7 @@ fn settles(expr: &Expr, budget: &mut u32, cx: &Ctx<'_>) -> bool {
                 && settles(input, budget, cx)
                 && settles(init, budget, cx)
                 && settles(update, budget, cx)
-                && extract.as_deref().map_or(true, |e| settles(e, budget, cx))
+                && extract.as_deref().is_none_or(|e| settles(e, budget, cx))
         }
         // `first`, `last` and `nth(n; f)` answer at most once whatever they read; `limit(n; f)`
         // does for a literal count of 0 or 1, or for a source that does. (A `?//` that a later
@@ -361,10 +361,10 @@ fn settles(expr: &Expr, budget: &mut u32, cx: &Ctx<'_>) -> bool {
         }
         Expr::SliceExpr { target, start, end } if cx.wide => {
             settles(target, budget, cx)
-                && start.as_deref().map_or(true, |e| settles(e, budget, cx))
-                && end.as_deref().map_or(true, |e| settles(e, budget, cx))
+                && start.as_deref().is_none_or(|e| settles(e, budget, cx))
+                && end.as_deref().is_none_or(|e| settles(e, budget, cx))
         }
-        Expr::Error(msg) if cx.wide => msg.as_deref().map_or(true, |m| settles(m, budget, cx)),
+        Expr::Error(msg) if cx.wide => msg.as_deref().is_none_or(|m| settles(m, budget, cx)),
         Expr::Builtin(builtin) if cx.wide => builtin_settles_wide(builtin, budget, cx),
         // An argument a call captured: caller-scope code, asked the question once (its answer is
         // remembered on it), so a closure passed down a recursion is not re-walked at each level.
@@ -919,7 +919,7 @@ fn only_ends(expr: &Expr) -> bool {
     match expr {
         Expr::Paren(inner) => only_ends(inner),
         Expr::Break(_) | Expr::Builtin(Builtin::Empty) => true,
-        Expr::Error(msg) => msg.as_deref().map_or(true, |m| {
+        Expr::Error(msg) => msg.as_deref().is_none_or(|m| {
             matches!(
                 m,
                 Expr::Literal(_) | Expr::Identity | Expr::Var(_) | Expr::Field(_)
