@@ -8255,10 +8255,11 @@ The paths of one `del` are resolved together against the array as it was, so `de
 Later-stage negative indices after earlier `del`/`delpaths` stages (`del(.arr[0]) | del(.arr[-1])`) resolve against tracked stage-by-stage array lengths too ([#8834](https://github.com/rust-works/succinctly/issues/8834)).
 Some shapes are not resolved, and print the comment of the slot an element moved into rather than its own.
 A negative index into an array after an unmodelled length change (such as `.arr += ["Z"] | del(.arr[0]) | del(.arr[-1])` or a path past the end of an array that pads it before a negative index is counted), because which slot it names depends on a length the static tracker cannot know.
-A write at the end of the array next to a `del` (`.arr[5] = "Z" | del(.arr[0])`, and a write further out that pads it with `null`), because the array that comes out is longer than the survivors the walk predicts.
+A write at or past the end of the array next to a `del` matches when each stage writes a literal, copies a node or deletes one item, at a path of plain keys and indices (`.arr[5] = "Z" | del(.arr[0])`, [#9177](https://github.com/rust-works/succinctly/issues/9177)).
+It does not inside `with(.arr; del(.[0]) | .[2] = 5)`, through `setpath`/`delpaths`, with an index in quotes (`del(.arr["0"])`), with several indices in one bracket (`del(.arr[0,1])`), when a write goes through an index into a mapping, or in a document that has an alias.
+An element whose text does not fit its tag (`!!bool maybe`) can still lose that text ([#8770](https://github.com/rust-works/succinctly/issues/8770)).
 A `del` that names one slot twice (`del(.arr[0], .arr[0])`), which removes two elements where the walk expects one ([#8551](https://github.com/rust-works/succinctly/issues/8551)).
-Values are right in all of these; only the comments, anchors and styles of the elements differ.
-`tests/yq_cli/i2512.rs` pins the append-next-to-`del` case with yq's own answer.
+JSON output is right in all of these; in YAML the comments, anchors, tags, styles and number or boolean spellings (`0x1` for `1`) of the elements differ.
 
 ### A block scalar header's comment ([#5001](https://github.com/rust-works/succinctly/issues/5001))
 

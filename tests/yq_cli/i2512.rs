@@ -16,6 +16,12 @@ const NEST: &str = "arr:\n  - - a0 # a0\n  - - b0 # b0\n";
 
 /// (document, filter, expected output).
 const ROWS: &[(&str, &str, &str)] = &[
+    // An append next to a `del` (#9177): the array is longer than its survivors.
+    (
+        FLAT,
+        r#".arr[5] = "Z" | del(.arr[0])"#,
+        "arr:\n  - \"b\" # cb\n  - c # cc\n  - d # cd\n  - e # ce\n  - Z\n",
+    ),
     (
         FLAT,
         r#".arr[3] = "Z" | del(.arr[0])"#,
@@ -151,28 +157,6 @@ fn a_del_renumbering_another_stages_index_keeps_each_nodes_presentation_2512() -
         let (output, exit_code) = run_yq_stdin(filter, doc, &[])?;
         assert_eq!(exit_code, 0, "{filter}");
         assert_eq!(&output, expected, "{filter}");
-    }
-    Ok(())
-}
-
-/// **Known divergences** (`docs/compliance/yq/limitations.md`): shapes the stage order does not
-/// resolve. Pinned with yq's own answer in a comment so a fix has to update them deliberately.
-#[test]
-fn what_the_stage_order_does_not_resolve_is_pinned_2512() -> Result<()> {
-    // (document, filter, succinctly's output, yq's output)
-    let rows: &[(&str, &str, &str, &str)] = &[
-        // An append next to a `del`: the array is longer than its survivors.
-        (
-            FLAT,
-            r#".arr[5] = "Z" | del(.arr[0])"#,
-            "arr:\n  - b # ca\n  - \"c\" # cb\n  - d # cc\n  - e # cd\n  - Z # ce\n",
-            "arr:\n  - \"b\" # cb\n  - c # cc\n  - d # cd\n  - e # ce\n  - Z\n",
-        ),
-    ];
-    for (doc, filter, ours, _yq) in rows {
-        let (output, exit_code) = run_yq_stdin(filter, doc, &[])?;
-        assert_eq!(exit_code, 0, "{filter}");
-        assert_eq!(&output, ours, "{filter}");
     }
     Ok(())
 }

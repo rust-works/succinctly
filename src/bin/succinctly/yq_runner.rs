@@ -8076,6 +8076,30 @@ fn chained_write_stages<'e>(
             .iter()
             .any(|(earlier, p)| *earlier < later && related(written, p))
     });
+    // The whole-query reconcile maps slots through a `del` only while the sequence comes out as long
+    // as its survivors, which a write past its end breaks (#9177).
+    let removed_from = |stage: &ChainStage<'_>| -> Option<Vec<PathStep>> {
+        match stage {
+            ChainStage::Del(path) => match path.split_last() {
+                Some((PathStep::Index(_), parent)) => Some(parent.to_vec()),
+                _ => None,
+            },
+            ChainStage::DelItems(parent, _) => Some(parent.clone()),
+            _ => None,
+        }
+    };
+    let dels_and_writes_items = stages.iter().filter_map(removed_from).any(|parent| {
+        stages.iter().any(|stage| match stage {
+            ChainStage::Set(path, ..)
+            | ChainStage::Add(path, ..)
+            | ChainStage::AddSubCopy(path, ..)
+            | ChainStage::Copy(path, ..) => {
+                path.starts_with(&parent)
+                    && matches!(path.get(parent.len()), Some(PathStep::Index(_)))
+            }
+            _ => false,
+        })
+    });
     // The whole-query reconcile copies nothing through a pipe with a `del` in it (#8612).
     let copies_and_dels = stages
         .iter()
@@ -8083,7 +8107,7 @@ fn chained_write_stages<'e>(
         && stages
             .iter()
             .any(|s| matches!(s, ChainStage::Del(_) | ChainStage::DelItems(..)));
-    (overlapping || copies_and_dels).then_some(stages)
+    (overlapping || copies_and_dels || dels_and_writes_items).then_some(stages)
 }
 
 /// Resolve `path`'s steps against `doc` for [`reconcile_presentation_by_stage`]'s `Del` replay
@@ -8178,7 +8202,10 @@ fn reconcile_presentation_by_stage(
                 (collect_write_targets(expr, Some(&value))?, Some(*expr))
             }
             ChainStage::Add(path, literal, expr) => {
-                let sum = added(read_owned_at(&value, path)?, literal)?;
+                let sum = match read_owned_at(&value, path) {
+                    Some(held) if !held.is_null() => added(held, literal)?,
+                    _ => literal.clone(),
+                };
                 set_owned_at(&mut next, path, sum)?;
                 (collect_write_targets(expr, Some(&value))?, None)
             }
@@ -8333,10 +8360,30 @@ fn reconcile_stage_in_place(
             })
             .collect::<Option<_>>()?;
         *node = reconcile_presentation_at_depth(old, node, new, &relative, steps.len());
+        let copied = targets.iter().any(|t| t.copies);
+        rederive_key_entry(tree, &steps, copied && new.is_null());
         Some(())
     });
     if spliced.is_none() {
         *tree = reconcile_presentation(value, tree, next, targets);
+    }
+}
+
+/// Re-derives, in the parent's entry for the key at the end of `steps`, whether the value after the
+/// key is absent, as the object arm of [`reconcile_presentation_at_depth`] does for a key it carries
+/// over. With the entry of `v: # c` left as it was, a value written to `.v` is not printed (#9177).
+/// Only a copy can bring an absent value along: yq prints a `null` that is written as `null`.
+fn rederive_key_entry(tree: &mut CommentTree, steps: &[TreeStep<'_>], value_absent: bool) {
+    let Some((TreeStep::Key(key), parent)) = steps.split_last() else {
+        return;
+    };
+    let Some(CommentTree::Object(_, _, keys)) = comment_tree_at_path_mut(tree, parent) else {
+        return;
+    };
+    if let Some(entry) = keys.get_mut(key) {
+        if let Some(carried) = entry.carried_over(value_absent, true) {
+            *entry = carried;
+        }
     }
 }
 
