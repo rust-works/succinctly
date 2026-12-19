@@ -388,6 +388,38 @@ fn opens_with_marker(preamble: Option<&str>) -> bool {
         .is_some_and(|rest| rest.starts_with(['\n', '\r', ' ', '\t']))
 }
 
+/// Set for a `-o=kyaml` run, whose encoder writes a document's leading block itself: 0 for any
+/// other output, else [`KYAML_QUOTED`] or [`KYAML_UNWRAPPED`] (`-r`).
+static KYAML_OUTPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const KYAML_QUOTED: u8 = 1;
+const KYAML_UNWRAPPED: u8 = 2;
+
+/// Whether `result` is KYAML text that starts with its document's `---` line (#9248). A string
+/// `-r` unwraps can start with that line too, and yq keeps its separator there: with `-r` the
+/// first line after the marker and its comments has to be a collection opening as the encoder
+/// writes it. A string that spells those same lines is read as the encoder's.
+fn kyaml_opens_with_marker(result: &OwnedValue) -> bool {
+    let kyaml = KYAML_OUTPUT.load(std::sync::atomic::Ordering::Relaxed);
+    let OwnedValue::String(text) = result else {
+        return false;
+    };
+    kyaml != 0
+        && opens_with_marker(Some(text))
+        && (kyaml == KYAML_QUOTED
+            || text
+                .lines()
+                .skip(1)
+                .find(|line| !line.is_empty() && !line.trim_start().starts_with('#'))
+                .map(|line| line.split_once(" #").map_or(line, |(opening, _)| opening))
+                .is_some_and(|line| matches!(line, "{" | "[" | "{}" | "[]")))
+}
+
+/// Whether a result prints a `---` line of its own, in its document's leading block or in the
+/// text `-o=kyaml` encoded, which takes the place of the separator ahead of it.
+fn prints_own_marker(result: &OwnedValue, comments: &CommentTree) -> bool {
+    opens_with_marker(comments.meta().preamble()) || kyaml_opens_with_marker(result)
+}
+
 /// [`DocumentCursor::prints_header_marker`] for the first node a streamed result prints.
 fn result_opens_with_marker<V: DocumentValue>(result: &GenericResult<V>) -> bool {
     match result {
@@ -4777,7 +4809,7 @@ fn stream_yaml_sort_keys_alias_fallback<W: Write>(
                 (first_result_in_doc || separate_every_result()).then_some(DocSeparatorArgs {
                     doc_streamed: &mut *doc_streamed,
                     no_doc: output_config.no_doc,
-                    own_marker: opens_with_marker(comments.meta().preamble()),
+                    own_marker: prints_own_marker(&result, &comments),
                 });
             first_result_in_doc = false;
             output_value(writer, &result, &comments, output_config, separator)?;
@@ -27531,6 +27563,7 @@ impl SplitDocState {
         &mut self,
         writer: &mut W,
         config: &OutputConfig,
+        own_marker: bool,
     ) -> Result<Option<DocSeparatorArgs<'_>>> {
         if !self.has_split_doc || config.output_format != OutputFormat::Yaml || config.no_doc {
             return Ok(None);
@@ -27539,10 +27572,10 @@ impl SplitDocState {
             return Ok(Some(DocSeparatorArgs {
                 doc_streamed: &mut self.any_output,
                 no_doc: config.no_doc,
-                own_marker: false,
+                own_marker,
             }));
         }
-        if self.any_output {
+        if self.any_output && !own_marker {
             writeln!(writer, "---")?;
         }
         self.any_output = true;
@@ -31414,6 +31447,12 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         // #6923: `-e` reads the value each encode saw, so start from a clean cell.
         jq::reset_output_encoder_truthy();
         let kyaml = args.output_format == OutputFormat::Kyaml;
+        let kyaml_output = match (kyaml, args.unwrap_scalar) {
+            (false, _) => 0,
+            (true, Some(true)) => KYAML_UNWRAPPED,
+            (true, _) => KYAML_QUOTED,
+        };
+        KYAML_OUTPUT.store(kyaml_output, std::sync::atomic::Ordering::SeqCst);
         args.no_doc = args.no_doc || !kyaml;
         args.output_encoder_joins = !kyaml;
         args.output_format = OutputFormat::Yaml;
@@ -33730,7 +33769,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         });
         // patchcov: coverage end
         for result in results {
-            let split_separator = split_doc_state.write_separator(&mut writer, &output_config)?;
+            let split_separator =
+                split_doc_state.write_separator(&mut writer, &output_config, false)?;
             any_truthy |= !jq::yq_owned_no_match(&result); // patchcov: coverage tolerate-line reason="unreachable: run_yq_inner clears args.null_input before this branch (#7052: -n runs as an empty stdin), so this --null-input route has no caller"
             output_value(
                 &mut writer,
@@ -33772,7 +33812,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             let results = evaluate_input(&slurped, &program.expr, &mut sink)?;
             for result in results {
                 let split_separator =
-                    split_doc_state.write_separator(&mut writer, &output_config)?;
+                    split_doc_state.write_separator(&mut writer, &output_config, false)?;
                 any_truthy |= !jq::yq_owned_no_match(&result);
                 output_value(
                     &mut writer,
@@ -33789,7 +33829,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 let results = evaluate_input(&input, &program.expr, &mut sink)?;
                 for result in results {
                     let split_separator =
-                        split_doc_state.write_separator(&mut writer, &output_config)?;
+                        split_doc_state.write_separator(&mut writer, &output_config, false)?;
                     any_truthy |= !jq::yq_owned_no_match(&result);
                     output_value(
                         &mut writer,
@@ -34008,7 +34048,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             let mut split_doc_state = SplitDocState::new(has_split_doc);
             for result in results {
                 let split_separator =
-                    split_doc_state.write_separator(&mut writer, &output_config)?;
+                    split_doc_state.write_separator(&mut writer, &output_config, false)?;
                 any_truthy |= !jq::yq_owned_no_match(&result);
                 output_value(
                     &mut writer,
@@ -34837,7 +34877,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 let defer_to_nul_check = wants_doc_separator && file_output_config.nul_output;
                 let first_has_marker = results
                     .first()
-                    .is_some_and(|(_, comments)| opens_with_marker(comments.meta().preamble()));
+                    .is_some_and(|(result, comments)| prints_own_marker(result, comments));
                 if wants_doc_separator && !file_output_config.nul_output && !first_has_marker {
                     writeln!(writer, "---")?;
                 }
@@ -34855,7 +34895,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     let origin = origins.as_mut().and_then(Iterator::next);
                     let mut origin_separates =
                         origin.is_some_and(|origin| printed_origins.separates(origin));
-                    let own_marker = opens_with_marker(comments.meta().preamble());
+                    let own_marker = prints_own_marker(&result, &comments);
                     if origin_separates && !file_output_config.nul_output && !own_marker {
                         writeln!(writer, "---")?;
                     }
@@ -34863,8 +34903,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     // the inter-document separator above when both apply --
                     // matches every other call site's own has_split_doc-
                     // first precedence.
-                    let split_separator =
-                        split_doc_state.write_separator(&mut writer, &file_output_config)?;
+                    let split_separator = split_doc_state.write_separator(
+                        &mut writer,
+                        &file_output_config,
+                        own_marker,
+                    )?;
                     any_truthy |= !jq::yq_result_no_match(
                         &result,
                         comments.meta(),
@@ -35116,7 +35159,11 @@ fn render_eval_all_results<W: Write>(
             // machine every other output path uses for that, or no
             // separator is ever written here at all. Deferred into
             // `output_value` under `-0`, same as every other arm here.
-            split_doc_state.write_separator(writer, render.output_config)?
+            split_doc_state.write_separator(
+                writer,
+                render.output_config,
+                kyaml_opens_with_marker(result),
+            )?
         } else if wants_doc_separator && i > 0 && !render.output_config.nul_output {
             // `---` BETWEEN results (not before the first) -- deliberately
             // different from --slurp's no-separator convention, since
@@ -35223,15 +35270,19 @@ fn render_inplace_doc_results(
                     && !render.has_front_matter_body
                     && any_doc_output_this_file;
                 let defer_to_nul_check = wants_doc_separator && render.output_config.nul_output;
-                if wants_doc_separator && !render.output_config.nul_output {
+                let own_marker = prints_own_marker(result, comments);
+                if wants_doc_separator && !render.output_config.nul_output && !own_marker {
                     writeln!(buf_writer, "---")?;
                 }
                 if !defer_to_nul_check {
                     doc_had_output = true;
                     any_doc_output_this_file = true;
                 }
-                let split_separator =
-                    split_doc_state.write_separator(&mut buf_writer, render.output_config)?;
+                let split_separator = split_doc_state.write_separator(
+                    &mut buf_writer,
+                    render.output_config,
+                    own_marker,
+                )?;
                 any_truthy |= !jq::yq_result_no_match(
                     result,
                     comments.meta(),
@@ -35242,7 +35293,7 @@ fn render_inplace_doc_results(
                     defer_to_nul_check.then_some(DocSeparatorArgs {
                         doc_streamed: &mut any_doc_output_this_file,
                         no_doc: render.output_config.no_doc,
-                        own_marker: false,
+                        own_marker,
                     })
                 });
                 output_value(
