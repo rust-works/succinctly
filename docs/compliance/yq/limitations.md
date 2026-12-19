@@ -98,6 +98,11 @@ A comment on the resolved `<<` goes with it, as for a merge a write resolves.
 This applies to a result that is streamed and to a result printed with its presentation (`-P`, `--arg`, a construction, `del(.base)`).
 Where such a `<<` lists several sources and the output holds the anchor of one, it is left as `<<: [*b1, {s: 4}]`, whose source written in place merges nothing.
 A result printed without its presentation — such as a write or reshape after a navigation (`.a[0] | .z = 9`, `.a[0] | del(.z)`, `.a[0] | sort_keys(.)`, `.a[0] | pick(["z", "<<"])`, `.a[0] | with(.z; . = 9)`) — resolves such copied source merges too, while keeping filter-built, replaced, quoted, or inline `"<<"` keys unexpanded ([#8766](https://github.com/rust-works/succinctly/issues/8766)).
+A lookup on an owned value (a result copied out of the document, or one a write changed) finds a key the copied mapping does not list in the `<<` sources it keeps, through any number of levels: `{"a": .} | .a.d.p` over `d: {<<: *mid}`, `mid: {<<: *base}` is `1`, as in yq ([#9015](https://github.com/rust-works/succinctly/issues/9015)).
+A key the copied mapping does list is read as listed, and yq reads it by document order.
+Over `a: &a {k: 3}` / `b: &b {<<: *a, k: q}` / `c: {k: s, <<: *b}` the copy of `c` is `{k: q, <<: {k: 3}}`, the same shape as the copy of `d: {p: 99, <<: *mid}` (`{p: 99, <<: {p: 1}, q: 2}`), where yq lets the later `<<` win.
+A copy records no order, so the first reads `q` as yq does and the second reads `99` where yq reads `1` (`.base.p = 9 | .d.p` over `d: {p: 99, <<: *mid}` is `99`, yq `9`).
+Telling them apart needs the source-node handle of [#7243](https://github.com/rust-works/succinctly/issues/7243).
 Each result is judged on its own, as `enforce_anchor_soundness` judges each result: `.a | .[]` over `a: [&b {x: 1}, {<<: *b, z: 3}]` prints the second result with its merge resolved, where yq prints `!!merge <<: *b` after the first result's `&b {x: 1}`.
 The branches of a comma are results of their own too: `.x, .y` and `.[]` over `x: &a {p: 1}` / `y: {q: *a}` print `&a {p: 1}` then `q: {p: 1}`, where yq (and succinctly before #8492) print `q: *a` for the second.
 A result can be split off (`--split-exp`, `split_doc`) or piped on by itself, so a `*a` whose `&a` is in another result is not sound either.
