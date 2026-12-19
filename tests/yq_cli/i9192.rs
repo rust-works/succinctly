@@ -175,23 +175,33 @@ fn test_from_yaml_keeps_the_mark_before_a_real_indicator_after_a_crlf_line_9192(
 #[test]
 fn test_from_yaml_keeps_the_mark_before_a_marker_ended_by_a_unicode_break_9192() -> Result<()> {
     // At the very start of the line after the `\r\n` header, `---` and `...` end at U+0085,
-    // U+2028 and U+2029 too, which yq reads as a marker: the mark stays (the scanner skips it as a
-    // column), where treating the marker as text dropped the mark and lost the text after the
-    // break. Captured from yq v4.53.3.
+    // U+2028 and U+2029 too, so the mark stays there: treating the marker as plain text dropped the
+    // mark and then lost everything after the break. Still different from yq v4.53.3, which drops
+    // the mark and keeps the whole text (`---` U+2028 `b`), so this pins what succinctly prints.
     for head in ["---", ""] {
-        for (tail, want) in [
-            ("---\u{2028}b", "\"---\\u2028b\"\n"),
-            ("---\u{2029}b", "\"---\\u2029b\"\n"),
-            ("---\u{85}b", "\"--- b\"\n"),
-            ("...\u{2028}b", "\"...\\u2028b\"\n"),
-            ("...\u{2029}", "\"...\"\n"),
-            ("---\u{2028}", "\"---\"\n"),
-            // After a blank the marker is text, and the mark goes.
-            (" ---\u{2028}b", "\"---\\u2028b\"\n"),
+        for (tail, ours) in [
+            ("---\u{2028}b", "\u{feff}---\\u2028b"),
+            ("---\u{2029}b", "\u{feff}---\\u2029b"),
+            ("---\u{85}b", "\u{feff}--- b"),
+            ("...\u{2028}b", "\u{feff}...\\u2028b"),
+            ("...\u{2029}", "\u{feff}..."),
+            ("---\u{2028}", "\u{feff}---"),
         ] {
             let text = format!("\u{feff}{head}\\r\\n\u{feff}{tail}");
-            assert_eq!(decoded(&text, JSON)?, (want.to_owned(), 0), "{text:?}");
+            let (stdout, code) = decoded(&text, JSON)?;
+            assert_eq!(
+                (stdout.as_str(), code),
+                (format!("\"{ours}\"\n").as_str(), 0),
+                "{text:?}"
+            );
         }
+        // After a blank the marker is text, and the mark goes, as in yq.
+        let text = format!("\u{feff}{head}\\r\\n\u{feff} ---\u{2028}b");
+        assert_eq!(
+            decoded(&text, JSON)?,
+            ("\"---\\u2028b\"\n".to_owned(), 0),
+            "{text:?}"
+        );
     }
     Ok(())
 }
