@@ -110871,7 +110871,7 @@ fn is_yq_metadata_reader_builtin(builtin: &Builtin) -> bool {
 /// key are its input's too, so as a `del()` target after a step down it is its input's slot
 /// (`del(.b | key)` deletes `.b`, `del(.c[0] | key)` the element). At the root it answers nothing,
 /// as the root has no key, which the resolver already does.
-fn is_yq_slot_reader(stage: &Expr) -> bool {
+pub(crate) fn is_yq_slot_reader(stage: &Expr) -> bool {
     is_yq_metadata_reader(stage) || matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Key))
 }
 
@@ -111070,7 +111070,9 @@ fn yq_stage_keeps_target(stage: &Expr) -> bool {
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
         | Expr::MetaAssign { .. }
-        | Expr::Builtin(Builtin::Del(_) | Builtin::Select(_) | Builtin::SortKeys(_)) => true,
+        | Expr::Builtin(
+            Builtin::Del(_) | Builtin::Select(_) | Builtin::SortKeys(_) | Builtin::MapValues(_),
+        ) => true,
         _ => false,
     }
 }

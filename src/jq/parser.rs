@@ -36,6 +36,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::del_place::settle_dels;
 use super::eval::{
     apply_compare_op, arith_combine, contains_retrying_pattern_bind, is_pure_navigation,
     pattern_alternatives_var_names, try_compare_op, yields_at_most_one_value, yq_parse_int64,
@@ -2330,8 +2331,9 @@ fn yq_mixed_key_comma(target: &Expr, value: &Expr) -> Option<(Vec<Expr>, Vec<Exp
 /// of the filter, and not inside the body of an update. Only a body that this can state as stages
 /// is rewritten: each stage is a metadata assignment, an `=` or a `|=` whose right side is a literal
 /// (read against the node the body runs on, so any other right side would read a different node
-/// once `PATH` is in front), or `.`. `PATH` has to be navigation with no comma. `None` for any
-/// other body (it keeps the update), and for one with no metadata assignment in it.
+/// once `PATH` is in front), a `sort_keys` or a `map_values` (#9221), or `.`. `PATH` has to be
+/// navigation with no comma. `None` for any other body (it keeps the update), and for one with no
+/// metadata assignment in it.
 fn with_meta_stages(path: &Expr, body: &Expr) -> Option<Expr> {
     fn names_one_node_or_many(expr: &Expr) -> bool {
         match expr {
@@ -2403,6 +2405,19 @@ fn with_meta_stages(path: &Expr, body: &Expr) -> Option<Expr> {
                     filter: filter.clone(),
                 });
             }
+            // yq sorts the node it is given (#9221).
+            Expr::Builtin(Builtin::SortKeys(Some(target))) => {
+                rewritten.push(Expr::Builtin(Builtin::SortKeys(Some(Box::new(under(
+                    target,
+                ))))));
+            }
+            // yq's `map_values(f)` is `.[] |= f`, and `f` reads only the value it is given (#9221).
+            Expr::Builtin(Builtin::MapValues(filter)) => {
+                rewritten.push(Expr::Update {
+                    path: Box::new(under(&Expr::Iterate)),
+                    filter: filter.clone(),
+                });
+            }
             _ => return None,
         }
     }
@@ -2416,8 +2431,8 @@ fn with_meta_stages(path: &Expr, body: &Expr) -> Option<Expr> {
 /// where the select passes. The result is an expression that takes the node and answers it
 /// changed:
 ///
-/// - an assignment is itself, and so is a `del(...)`, `delpaths(...)` (#6840) or `setpath(...)`
-///   (#9105), which changes the node in place;
+/// - an assignment is itself, and so is a `del(...)`, `delpaths(...)` (#6840), `setpath(...)`
+///   (#9105), `sort_keys(...)` or `map_values(...)` (#9221), which changes the node in place;
 /// - a comma applies each part in turn;
 /// - `select(f) | rest` is `if f then <rest> else . end`, so a failing select leaves the node;
 /// - a navigation then `rest` (`.b | .c = 1`, `.[] | select(..) | ..`) is `nav |= <rest>`, which
@@ -2440,7 +2455,7 @@ fn with_update_effect_in(update: &Expr, setpath_writes: bool) -> Expr {
         | Expr::AlternativeAssign { .. } => update.clone(),
         // #6840: a delete changes the node in place, as an assignment does (`with(.a; del(.x))`
         // removes `x`), so it is kept and not evaluated for its discarded value.
-        Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)) => update.clone(),
+        Expr::Builtin(builtin) if writes_its_input(builtin) => update.clone(),
         // #9105: so does yq's `setpath`, which writes the node it is given (`with(.a;
         // setpath(["q"]; 1))` adds `q`). Behind a `.` stage, which `eval::may_be_a_with_body`
         // reads as a `with` body, so its targets run first to last as yq's `with` runs them,
@@ -2464,6 +2479,16 @@ fn with_update_effect_in(update: &Expr, setpath_writes: bool) -> Expr {
         }
         discarded => with_discarded_stage(discarded),
     }
+}
+
+/// Whether yq's `builtin` changes the node it is given and passes it on, whatever reaches it:
+/// `del`, `delpaths` (#6840), `sort_keys` and `map_values` (#9221). `map`, `with_entries`, `sort` and
+/// the like build a new node, and `setpath` writes only where one node reaches it (#9105).
+fn writes_its_input(builtin: &Builtin) -> bool {
+    matches!(
+        builtin,
+        Builtin::Del(_) | Builtin::DelPaths(_) | Builtin::SortKeys(_) | Builtin::MapValues(_)
+    )
 }
 
 /// The variable [`with_binding_effect`] folds over. Its name cannot be written in a filter, so it
@@ -2606,7 +2631,8 @@ fn answers_the_node(expr: &Expr, allow_empty: bool) -> bool {
         | Expr::Update { .. }
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
-        | Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_) | Builtin::SetPath(..)) => true,
+        | Expr::Builtin(Builtin::SetPath(..)) => true,
+        Expr::Builtin(builtin) if writes_its_input(builtin) => true,
         Expr::Paren(inner) => answers_the_node(inner, allow_empty),
         Expr::Pipe(stages) => stages
             .iter()
@@ -2786,8 +2812,8 @@ fn is_navigation_expr(expr: &Expr) -> bool {
 }
 
 /// Whether `expr` is an in-place write of a `with` update: an assignment (`=`, `|=`, `op=`, `//=`),
-/// a delete (`del`, `delpaths`, #6840) or a `setpath` (#9105), alone or comma'd or piped with
-/// others, or behind a binding (#7068). It reads every branch of a comma, where
+/// a builtin that writes its input ([`writes_its_input`]) or a `setpath` (#9105), alone or comma'd
+/// or piped with others, or behind a binding (#7068). It reads every branch of a comma, where
 /// [`answers_the_node`] reads the first. Not `eval::is_assignment_expr`, whose answer serves the
 /// evaluator's own analyses and so has to stay what they need.
 fn is_with_write_expr(expr: &Expr) -> bool {
@@ -2803,10 +2829,9 @@ fn is_with_write_expr_in(expr: &Expr, setpath_writes: bool) -> bool {
         | Expr::Update { .. }
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. } => true,
-        // #6840: `del` and `delpaths` write in place like an assignment (see `with_update_effect`),
-        // and so does `setpath` (#9105).
-        Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)) => true,
+        // These write in place like an assignment (see `with_update_effect`).
         Expr::Builtin(Builtin::SetPath(..)) => setpath_writes,
+        Expr::Builtin(builtin) => writes_its_input(builtin),
         Expr::Paren(inner) => is_write(inner),
         // A binding around writes writes in place (`(.x as $v | .y = $v) | .z = 2` writes `y`
         // and `z`, as yq does; #7068's rewritten `//` updates are such bindings).
@@ -4412,6 +4437,59 @@ fn yq_with_dtf_that_only_navigates(builtin: Builtin) -> Result<Expr, Builtin> {
     }
 }
 
+/// Whether an update's body may write to the node it is given where only the update can apply it
+/// (#9222): a delete of the node (`del(.)`, `select(f) | del(.)`, `del(line)`, `del(select(f))`),
+/// which removes it from its container, or a metadata write (`. line_comment="x"`). A `del` in a
+/// `|=` of something else deletes from that (`.q |= del(.)`), and one in a `map` from a new node.
+/// A collect evaluates its members over the same node, so `[del(.)]` deletes it too.
+fn yq_body_writes_past_its_value(body: &Expr) -> bool {
+    use super::walk::{search_subexpr, Visit};
+    fn may_name_the_input(target: &Expr) -> bool {
+        let passes_on = |stage: &Expr| {
+            super::eval::yq_del_names_input(stage)
+                || matches!(
+                    super::eval::unwrap_paren(stage),
+                    Expr::Builtin(Builtin::Select(_))
+                        | Expr::RecursiveDescent
+                        | Expr::RecursiveDescentWithKeys
+                )
+        };
+        match target {
+            Expr::Paren(inner) | Expr::Optional(inner) => may_name_the_input(inner),
+            Expr::Comma(branches) => branches.iter().any(may_name_the_input),
+            Expr::Pipe(stages) => stages.iter().all(may_name_the_input),
+            Expr::Alternative(left, right) => may_name_the_input(left) || may_name_the_input(right),
+            other => passes_on(other),
+        }
+    }
+    search_subexpr(body, &mut |e: &Expr| match e {
+        Expr::Builtin(Builtin::Del(target)) if may_name_the_input(target) => Visit::Found,
+        // `explode` is not one: yq's update over a `null` container answers `[]`, and its stage fails.
+        Expr::MetaAssign {
+            slot: MetaSlot::Explode,
+            ..
+        } => Visit::Skip,
+        Expr::MetaAssign { .. } => Visit::Found,
+        Expr::Update { path, .. } if !may_name_the_input(path) => Visit::Skip,
+        Expr::Builtin(Builtin::Map(_) | Builtin::MapValues(_)) => Visit::Skip,
+        _ => Visit::Descend,
+    })
+}
+
+/// yq's `map_values(f)` as what it stands for, `.[] |= f` (#9222), read as the parser reads that
+/// update ([`Parser::finish_update`]): the update removes a value its body deletes and keeps a
+/// metadata write, which the builtin's own evaluation, a new container of the body's answers, cannot.
+#[inline(never)]
+fn yq_map_values_update(body: &Expr) -> Expr {
+    if let Some(stages) = with_meta_stages(&Expr::Iterate, body) {
+        return stages;
+    }
+    Expr::Update {
+        path: Box::new(Expr::Iterate),
+        filter: Box::new(update_body_effect(body).unwrap_or_else(|| body.clone())),
+    }
+}
+
 /// A yq-mode builtin call as the parser keeps it: the parenthesis a navigating `with_dtf` stands
 /// for ([`yq_with_dtf_that_only_navigates`]), else the call with its retrying value argument bound
 /// ([`bind_retrying_value_arg`]) and a union body mapped over the list
@@ -4423,6 +4501,20 @@ fn yq_builtin_call(
     env_args_pseudo: bool,
     next_var: &mut usize,
 ) -> Expr {
+    if let Builtin::MapValues(body) = &builtin {
+        let settled = settle_dels(body);
+        let unknown = settled.unknown;
+        let settled = settled.body;
+        let body = settled.as_ref().unwrap_or(body);
+        // A `del` with no known answer keeps the builtin's own evaluation.
+        if !unknown && yq_body_writes_past_its_value(body) {
+            return yq_map_values_update(body);
+        }
+        // A comma of writes is read as it is in an update's body: each of them is made.
+        if let Some(body) = update_body_effect(body).or(settled) {
+            return Expr::Builtin(Builtin::MapValues(Box::new(body)));
+        }
+    }
     match yq_with_dtf_that_only_navigates(builtin) {
         Ok(paren) => paren,
         Err(builtin) => yq_map_union_body_over_the_list(
@@ -16450,6 +16542,7 @@ impl<'a> Parser<'a> {
             if let Some(stages) = with_meta_stages(&left, &filter) {
                 return stages;
             }
+            let filter = settle_dels(&filter).body.unwrap_or(filter);
             update_body_effect(&filter).unwrap_or(filter)
         } else {
             filter
