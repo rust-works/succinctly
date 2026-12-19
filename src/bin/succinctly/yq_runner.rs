@@ -18406,6 +18406,19 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
             }
         },
         write => {
+            // `.x |= del(Q)` is `del(.x | Q)` in yq, and the flat write is one the cursor answers
+            // (#8103).
+            if let Some(flat) = flatten_update_write(write) {
+                if let Some(resolved) =
+                    resolve_metadata_write_targets_in(cursor, &flat.write, defs, wrapped)
+                {
+                    return match updated_nodes(cursor, &flat.updated) {
+                        UpdatedNodes::All => Some(resolved),
+                        UpdatedNodes::None => None,
+                        UpdatedNodes::Some => Some(flat.then_over_nulls(resolved)),
+                    };
+                }
+            }
             let deleting = is_del(write);
             let is_meta_assign = matches!(strip_parens(write), Expr::MetaAssign { .. });
             let decline_empty = wrapped && !deleting;
@@ -18420,6 +18433,146 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
                 )
             })
         }
+    }
+}
+
+/// A write `W` under `PATH |= W`, as the one write yq makes of it (#8103).
+struct FlatUpdate {
+    /// `W` with its target below the navigation: `del(PATH | Q)` for `del(Q)`.
+    write: Expr,
+    /// The navigation to the nodes `W` runs on: `PATH`, or `PATH | P` for `PATH |= (P |= W)`.
+    updated: Expr,
+    /// `W` itself.
+    inner: Expr,
+}
+
+impl FlatUpdate {
+    /// `resolved` (the flat write, resolved on the cursor), then `W` as written over the updated
+    /// nodes that are null or missing: `|=` creates those, which the flat write does not, and they
+    /// hold nothing for `W` to select wrongly.
+    fn then_over_nulls(self, resolved: Expr) -> Expr {
+        let is_null = Expr::Compare {
+            op: jq::CompareOp::Eq,
+            left: Box::new(Expr::Builtin(Builtin::Tag)),
+            right: Box::new(Expr::Literal(Literal::String("!!null".into()))),
+        };
+        let nulls = Expr::Update {
+            path: Box::new(Expr::pipe(vec![
+                self.updated,
+                Expr::Builtin(Builtin::Select(Box::new(is_null))),
+            ])),
+            filter: Box::new(self.inner),
+        };
+        Expr::Pipe(vec![resolved, nulls].into())
+    }
+}
+
+/// `write` where it is `PATH |= W` (`with(PATH; W)`) over a write `W` of its own: `del(Q)`,
+/// `Q |= f`, or `Q = v` for a literal `v`, which reads the same from either side.
+///
+/// `None` where that is not the same write: a `PATH` that does more than step (a selection, `..`, a
+/// slice), or a `Q` that can answer the node it starts at ([`may_yield_its_input`]), climbs with
+/// `parent`, or does more than navigate and filter.
+fn flatten_update_write(write: &Expr) -> Option<FlatUpdate> {
+    let Expr::Update { path, filter } = strip_parens(write) else {
+        return None;
+    };
+    let steps_only = is_pure_navigation(path)
+        && !jq::walk::any_subexpr(path, &mut |e| {
+            matches!(
+                e,
+                Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys | Expr::Slice { .. }
+            )
+        });
+    if !steps_only {
+        return None;
+    }
+    let under = |below: &Expr| Expr::pipe(vec![(**path).clone(), below.clone()]);
+    if let Some(nested) = flatten_update_write(filter) {
+        let outer = Expr::Update {
+            path: path.clone(),
+            filter: Box::new(nested.write),
+        };
+        return Some(FlatUpdate {
+            write: flatten_update_write(&outer)?.write,
+            updated: under(&nested.updated),
+            inner: nested.inner,
+        });
+    }
+    let inner = strip_parens(filter);
+    let target = match inner {
+        Expr::Builtin(Builtin::Del(target)) => target,
+        Expr::Update { path, .. } => path,
+        Expr::Assign { path, value }
+        | Expr::CompoundAssign { path, value, .. }
+        | Expr::AlternativeAssign { path, value }
+            if is_plain_literal(value) =>
+        {
+            path
+        }
+        _ => return None,
+    };
+    let stays_below = navigates_and_filters_only(target)
+        && !may_yield_its_input(target)
+        && !jq::walk::contains_builtin(target, |b| {
+            matches!(b, Builtin::Parent | Builtin::ParentN(_))
+        });
+    if !stays_below {
+        return None;
+    }
+    Some(FlatUpdate {
+        write: retarget_write(inner, &mut |target| Some(under(target)))?,
+        updated: (**path).clone(),
+        inner: inner.clone(),
+    })
+}
+
+/// Whether `expr` builds its value from literals alone.
+fn is_plain_literal(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Literal(_) => true,
+        Expr::Array(inner) => match strip_parens(inner) {
+            Expr::Comma(items) => items.iter().all(is_plain_literal),
+            single => is_plain_literal(single),
+        },
+        _ => false,
+    }
+}
+
+/// Which of the nodes `updated` navigates to on `cursor` are there and not null.
+enum UpdatedNodes {
+    All,
+    Some,
+    None,
+}
+
+fn updated_nodes<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    updated: &Expr,
+) -> UpdatedNodes {
+    let query = Expr::Pipe(vec![updated.clone(), Expr::Builtin(Builtin::Tag)].into());
+    let mut scratch = ErrorSink::default();
+    let Ok(results) = evaluate_yaml_cursor_core(
+        cursor,
+        &query,
+        &mut scratch,
+        false,
+        false,
+        false,
+        CoreRoute::inner(None),
+    ) else {
+        return UpdatedNodes::None;
+    };
+    let null = results
+        .iter()
+        .filter(|(tag, _)| matches!(tag, OwnedValue::String(tag) if tag.as_str() == "!!null"))
+        .count();
+    if scratch.hit() || null == results.len() {
+        UpdatedNodes::None
+    } else if null == 0 {
+        UpdatedNodes::All
+    } else {
+        UpdatedNodes::Some
     }
 }
 
