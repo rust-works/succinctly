@@ -5174,7 +5174,7 @@ impl Expr {
     /// itself as a literal key when none does (so a read answers `null` and a write creates the
     /// key, as in yq). A non-mapping input yields the pattern too, leaving the ordinary
     /// `cannot index` error to the index step. It is
-    /// `. as $m | [(try keys_unsorted[] catch empty) | select(. == PAT)
+    /// `. as $m | [(try keys_unsorted[] catch (try ($m * {} | keys_unsorted[]) catch empty)) | select(. == PAT)
     ///   | select(type == "!!str" or (tostring as $k | $m | has($k))) | tostring]
     /// | if length == 0 then PAT else .[] end`, where yq mode's `==` already applies the same
     /// glob to its right operand.
@@ -5200,12 +5200,26 @@ impl Expr {
     fn yq_wildcard_keys_as(pattern: &str, map: &str) -> Self {
         const KEY: &str = "yq wildcard key";
         let pat = || Self::Literal(Literal::String(pattern.into()));
+        // `keys` refuses an alias node, as yq's does, where the traversal follows it (#9267):
+        // there the keys are read from a merge with `{}`, which follows it too.
+        let followed_keys = Self::Try {
+            expr: Box::new(Self::pipe(vec![
+                Self::arithmetic(
+                    ArithOp::Mul(MergeFlags::default()),
+                    Self::Var(map.into()),
+                    Self::Object(Vec::new()),
+                ),
+                Self::Builtin(Builtin::KeysUnsorted),
+                Self::Iterate,
+            ])),
+            catch: Some(Box::new(Self::Builtin(Builtin::Empty))),
+        };
         let keys = Self::Try {
             expr: Box::new(Self::pipe(vec![
                 Self::Builtin(Builtin::KeysUnsorted),
                 Self::Iterate,
             ])),
-            catch: Some(Box::new(Self::Builtin(Builtin::Empty))),
+            catch: Some(Box::new(followed_keys)),
         };
         let is_matching = Self::Compare {
             op: CompareOp::Eq,

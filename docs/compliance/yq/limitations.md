@@ -8059,7 +8059,7 @@ and `del()` all follow the matching keys.
 **Resolved ([#9256](https://github.com/rust-works/succinctly/issues/9256)):** a wildcard bracket straight after a path (`.m["a*"]`) matches against that mapping's keys, not the keys of the filter's input.
 **Resolved ([#9270](https://github.com/rust-works/succinctly/issues/9270)):** a pattern in a list of keys (`.m["a*", "b"]`) matches keys too.
 `del()` turns a `null` into `{}` for a pattern in brackets and leaves it for a wildcard field step (`del(.m.a*)` over `m: ~`), as yq does.
-One read gap remains: a wildcard applied to an alias value (`.n.a*` where `n: *x`) answers `null` where yq follows the alias ([#9267](https://github.com/rust-works/succinctly/issues/9267)).
+**Resolved ([#9267](https://github.com/rust-works/succinctly/issues/9267)):** a wildcard applied to an alias value (`.n.a*` where `n: *x`) follows the alias, as yq does.
 A wildcard read also lists a `<<` merge key as an ordinary key, where yq looks through it ([#9278](https://github.com/rust-works/succinctly/issues/9278)).
 **Resolved ([#2800](https://github.com/rust-works/succinctly/issues/2800)):** an
 *unquoted* `*` is part of the name too (`.ab*`, `.*`, `.*c`, `.a**`, `.a*b`), as is a leading digit
