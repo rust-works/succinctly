@@ -855,3 +855,38 @@ fn a_copy_of_one_item_keeps_its_text_when_another_is_written() {
         assert_yq(doc, &[], filter, expected);
     }
 }
+
+/// A `+=` of a literal leaves the copied items and the keys it does not name as they were.
+#[test]
+fn a_merge_that_adds_nothing_keeps_the_copied_text() {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &str)] = &[
+        (COPY_LONE, ".x = .d | .x += []", "n: 0\nd: [!!null d0]\nx: [!!null d0]\n"),
+        (COPY_LONE, ".x = .d | .x += ([])", "n: 0\nd: [!!null d0]\nx: [!!null d0]\n"),
+        (COPY_LONE_KEY, ".x = .m | .x += {}", "n: 0\nm: {t: !!null t1}\nx: {t: !!null t1}\n"),
+    ];
+    for &(doc, filter, expected) in rows {
+        assert_yq(doc, &[], filter, expected);
+    }
+}
+
+/// A nested write under a path that names its nodes only when it runs counts however the rest is spelled, and a stage
+/// that writes nothing nested does not.
+#[test]
+fn a_nested_write_is_read_through_parentheses_pipes_and_computed_steps() {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &str)] = &[
+        (COPY_LONE, ".x.a = .d | .n = ((.x[] | (.[0] | .)) = null | 0)", "n: 0\nd: [!!null d0]\nx:\n  a: [!!null null]\n"),
+        (COPY_LONE, ".x.a = .d | .n = ((.x[] | (.[0])) = null | 0)", "n: 0\nd: [!!null d0]\nx:\n  a: [!!null null]\n"),
+        (COPY_LONE, ".x.a = .d | .n = ((.x[] | .[(0)]) = null | 0)", "n: 0\nd: [!!null d0]\nx:\n  a: [!!null null]\n"),
+        (COPY_LONE, ".x.a = .d | .n = ((.x[] | .[(0 + 0)]) = null | 0)", "n: 0\nd: [!!null d0]\nx:\n  a: [!!null null]\n"),
+        (COPY_LONE, ".x.a = .d | .n = ((.x[] | .[]?) = null | 0)", "n: 0\nd: [!!null d0]\nx:\n  a: [!!null null]\n"),
+        (COPY_LONE, ".x.a = .d | ((.x[] | .[(0)]) = null) as $q | .", "n: 0\nd: [!!null d0]\nx:\n  a: [!!null null]\n"),
+        (COPY_LONE, ".x = .d | 1 as $q | del(.q)", "n: 0\nd: [!!null d0]\nx: [!!null d0]\n"),
+        (COPY_LONE, ".x = .d | (.n = 0) as $q | del(.q)", "n: 0\nd: [!!null d0]\nx: [!!null d0]\n"),
+        (COPY_LONE, ".x = .d | 1 as $q | .", "n: 0\nd: [!!null d0]\nx: [!!null d0]\n"),
+    ];
+    for &(doc, filter, expected) in rows {
+        assert_yq(doc, &[], filter, expected);
+    }
+}
