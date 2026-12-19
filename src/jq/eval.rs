@@ -46898,14 +46898,20 @@ fn crlf_header_mark_at(text: &str) -> Option<usize> {
     // the mark unless nothing follows. An indicator that a plain scalar continues (`?x`, `---x`,
     // `----`, `...x`) is no indicator: yq drops the mark before it as before any text (#9192).
     let next = rest.trim_start_matches(' ');
-    let indicator = |lead: &str| {
-        next.strip_prefix(lead)
-            .is_some_and(|after| after.is_empty() || after.starts_with([' ', '\t', '\n', '\r']))
+    let indicator = |lead: &str, at_line_start: bool| {
+        next.strip_prefix(lead).is_some_and(|after| {
+            after.is_empty()
+                || after.starts_with([' ', '\t', '\n', '\r'])
+                // At the very start of the line a `---` or `...` ends at a line break of the
+                // scanner's too, which yq reads as a marker (the text after it is lost).
+                || (at_line_start && after.starts_with(['\u{85}', '\u{2028}', '\u{2029}']))
+        })
     };
+    let at_start = rest.len() == next.len();
     let odd = (next.starts_with(['\n', '\r', '#'])
-        || indicator("?")
-        || indicator("---")
-        || indicator("..."))
+        || indicator("?", false)
+        || indicator("---", at_start)
+        || indicator("...", at_start))
         && !yq_reads_no_content(rest);
     ((blank || marker) && !odd).then_some(end + 2)
 }

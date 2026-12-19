@@ -171,3 +171,27 @@ fn test_from_yaml_keeps_the_mark_before_a_real_indicator_after_a_crlf_line_9192(
     }
     Ok(())
 }
+
+#[test]
+fn test_from_yaml_keeps_the_mark_before_a_marker_ended_by_a_unicode_break_9192() -> Result<()> {
+    // At the very start of the line after the `\r\n` header, `---` and `...` end at U+0085,
+    // U+2028 and U+2029 too, which yq reads as a marker: the mark stays (the scanner skips it as a
+    // column), where treating the marker as text dropped the mark and lost the text after the
+    // break. Captured from yq v4.53.3.
+    for head in ["---", ""] {
+        for (tail, want) in [
+            ("---\u{2028}b", "\"---\\u2028b\"\n"),
+            ("---\u{2029}b", "\"---\\u2029b\"\n"),
+            ("---\u{85}b", "\"--- b\"\n"),
+            ("...\u{2028}b", "\"...\\u2028b\"\n"),
+            ("...\u{2029}", "\"...\"\n"),
+            ("---\u{2028}", "\"---\"\n"),
+            // After a blank the marker is text, and the mark goes.
+            (" ---\u{2028}b", "\"---\\u2028b\"\n"),
+        ] {
+            let text = format!("\u{feff}{head}\\r\\n\u{feff}{tail}");
+            assert_eq!(decoded(&text, JSON)?, (want.to_owned(), 0), "{text:?}");
+        }
+    }
+    Ok(())
+}
