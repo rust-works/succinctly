@@ -3577,8 +3577,22 @@ fn gather_input_sources(
             ) else {
                 continue;
             };
-            let (input_bytes, format, body) =
-                apply_front_matter(raw_bytes, resolved_format, front_matter, file_path, raw_bom)?;
+            let (input_bytes, format, body) = match apply_front_matter(
+                raw_bytes,
+                resolved_format,
+                front_matter,
+                file_path,
+                raw_bom,
+            ) {
+                Ok(split) => split,
+                // #9202: a file that cannot be split fails the run after the files before it
+                // are evaluated, as one that cannot be read does.
+                Err(error) if defer_unreadable && !sources.is_empty() => {
+                    UNREADABLE_FILE_ERROR.with(|e| *e.borrow_mut() = Some(format!("{error:#}")));
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
             note_marked_front_matter(front_matter, raw_bom, at);
             let input_bytes = substitute_json_utf8(input_bytes, format, output_format);
             if let Some(code) = yaml_validate_guard(&input_bytes, format, validate, Some(file_path))
