@@ -375,6 +375,28 @@ impl<W: Write> core::fmt::Write for ColorSink<'_, W> {
 struct DocSeparatorArgs<'a> {
     doc_streamed: &'a mut bool,
     no_doc: bool,
+    /// The first result prints its document's own `---` line ([`opens_with_marker`]), which
+    /// takes the place of the separator ahead of it (#9238).
+    own_marker: bool,
+}
+
+/// Whether a document's leading text starts with its `---` line. yq prints no separator of its
+/// own ahead of such a document: that line is the separator (#9238).
+fn opens_with_marker(preamble: Option<&str>) -> bool {
+    preamble
+        .and_then(|preamble| preamble.strip_prefix("---"))
+        .is_some_and(|rest| rest.starts_with(['\n', '\r', ' ', '\t']))
+}
+
+/// [`DocumentCursor::prints_header_marker`] for the first node a streamed result prints.
+fn result_opens_with_marker<V: DocumentValue>(result: &GenericResult<V>) -> bool {
+    match result {
+        GenericResult::OneCursor(cursor) => cursor.prints_header_marker(),
+        GenericResult::ManyCursor(cursors) => cursors
+            .first()
+            .is_some_and(DocumentCursor::prints_header_marker),
+        _ => false,
+    }
 }
 
 /// Lazy `---` document-separator state carried inside [`ColorSink`]
@@ -398,6 +420,8 @@ struct PendingSeparator<'a> {
     /// already succeeded earlier.
     doc_streamed: &'a mut bool,
     no_doc: bool,
+    /// [`DocSeparatorArgs`]'s own, cleared by the first separator it stands for.
+    own_marker: bool,
     /// #2427: [`separate_every_result`] when the render began. The separator then stays in its
     /// slot, `spent` once written, and [`rearm_pending`] makes it ready again after each result's
     /// terminator, so every result the render writes gets one.
@@ -444,7 +468,7 @@ impl Drop for SeparateEveryResult {
 #[cold]
 #[inline(never)]
 fn emit_pending<W: Write>(writer: &mut W, sep: PendingSeparator<'_>) -> core::fmt::Result {
-    emit_yaml_doc_separator(writer, sep.doc_streamed, true, sep.no_doc)
+    emit_yaml_doc_separator(writer, sep.doc_streamed, true, sep.no_doc || sep.own_marker)
         .map_err(|_| core::fmt::Error)
 }
 
@@ -477,7 +501,8 @@ fn settle_every_result<W: Write>(
 ) -> core::fmt::Result {
     if !sep.spent {
         sep.spent = true;
-        emit_yaml_doc_separator(writer, sep.doc_streamed, true, sep.no_doc)
+        let silent = sep.no_doc || core::mem::take(&mut sep.own_marker);
+        emit_yaml_doc_separator(writer, sep.doc_streamed, true, silent)
             .map_err(|_| core::fmt::Error)?;
     }
     Ok(())
@@ -908,6 +933,7 @@ fn stream_maybe_colored<W: Write, T>(
     let pending = separator.map(|s| PendingSeparator {
         doc_streamed: s.doc_streamed,
         no_doc: s.no_doc,
+        own_marker: s.own_marker,
         every_result: separate_every_result(),
         spent: false,
     });
@@ -4749,6 +4775,7 @@ fn stream_yaml_sort_keys_alias_fallback<W: Write>(
                 (first_result_in_doc || separate_every_result()).then_some(DocSeparatorArgs {
                     doc_streamed: &mut *doc_streamed,
                     no_doc: output_config.no_doc,
+                    own_marker: opens_with_marker(comments.meta().preamble()),
                 });
             first_result_in_doc = false;
             output_value(writer, &result, &comments, output_config, separator)?;
@@ -27510,6 +27537,7 @@ impl SplitDocState {
             return Ok(Some(DocSeparatorArgs {
                 doc_streamed: &mut self.any_output,
                 no_doc: config.no_doc,
+                own_marker: false,
             }));
         }
         if self.any_output {
@@ -27582,7 +27610,7 @@ fn write_pending_separator<W: Write>(
         // through (#1709 code review) -- `true` for `will_output` since
         // reaching this point already means this result survived
         // `output_value`'s own NUL check.
-        emit_yaml_doc_separator(writer, sep.doc_streamed, true, sep.no_doc)?;
+        emit_yaml_doc_separator(writer, sep.doc_streamed, true, sep.no_doc || sep.own_marker)?;
     }
     Ok(())
 }
@@ -32432,6 +32460,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     let separator = Some(DocSeparatorArgs {
                         doc_streamed: $doc_streamed,
                         no_doc: $output_config.no_doc,
+                        own_marker: DocumentCursor::prints_header_marker(&$cursor),
                     });
                     // No result ended here -- the terminator is written
                     // directly to `$writer` below, after the colorizer has
@@ -32555,6 +32584,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         let separator = produces_output.then_some(DocSeparatorArgs {
                             doc_streamed: doc_streamed_ref,
                             no_doc: $output_config.no_doc,
+                            own_marker: result_opens_with_marker(&result),
                         });
                         // #1708: the per-result terminator write runs *inside*
                         // this render callback, so it goes through the sink's
@@ -34803,7 +34833,10 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 // this document's own first result will survive
                 // `output_value`'s NUL check.
                 let defer_to_nul_check = wants_doc_separator && file_output_config.nul_output;
-                if wants_doc_separator && !file_output_config.nul_output {
+                let first_has_marker = results
+                    .first()
+                    .is_some_and(|(_, comments)| opens_with_marker(comments.meta().preamble()));
+                if wants_doc_separator && !file_output_config.nul_output && !first_has_marker {
                     writeln!(writer, "---")?;
                 }
                 if file_output_config.output_format == OutputFormat::Yaml && !defer_to_nul_check {
@@ -34816,26 +34849,13 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 // would flip `any_yaml_doc_output` true in time for result
                 // 2's own (unwanted) separator check to fire on it too.
                 let mut first_result_in_doc = true;
-                for (result, mut comments) in results {
+                for (result, comments) in results {
                     let origin = origins.as_mut().and_then(Iterator::next);
                     let mut origin_separates =
                         origin.is_some_and(|origin| printed_origins.separates(origin));
-                    if origin_separates && !file_output_config.nul_output {
+                    let own_marker = opens_with_marker(comments.meta().preamble());
+                    if origin_separates && !file_output_config.nul_output && !own_marker {
                         writeln!(writer, "---")?;
-                    }
-                    // A later file's `---` preamble marker is the separator written above
-                    // (#4086): yq prints it once.
-                    if (wants_doc_separator && !defer_to_nul_check)
-                        || (origin_separates && !file_output_config.nul_output)
-                    {
-                        if let Some(rest) = comments
-                            .meta()
-                            .preamble()
-                            .and_then(|pre| pre.strip_prefix("---\n"))
-                        {
-                            let rest = (!rest.is_empty()).then(|| rest.to_string());
-                            *comments.meta_mut() = comments.meta().with_preamble(rest);
-                        }
                     }
                     // `split_doc` (#1709 code review) takes priority over
                     // the inter-document separator above when both apply --
@@ -34851,7 +34871,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     // #2427: every result of a file after the first printed result's.
                     let next_in_document =
                         wants_doc_separator && every_result && !first_result_in_doc;
-                    if next_in_document && !defer_to_nul_check && split_separator.is_none() {
+                    if next_in_document
+                        && !defer_to_nul_check
+                        && split_separator.is_none()
+                        && !own_marker
+                    {
                         writeln!(writer, "---")?;
                     }
                     let separator = if origin.is_some() {
@@ -34859,6 +34883,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                             DocSeparatorArgs {
                                 doc_streamed: &mut origin_separates,
                                 no_doc: output_config.no_doc,
+                                own_marker,
                             },
                         )
                     } else {
@@ -34867,6 +34892,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                 .then_some(DocSeparatorArgs {
                                     doc_streamed: &mut any_yaml_doc_output,
                                     no_doc: output_config.no_doc,
+                                    own_marker,
                                 })
                         })
                     };
@@ -35107,6 +35133,7 @@ fn render_eval_all_results<W: Write>(
             (wants_doc_separator && render.output_config.nul_output).then_some(DocSeparatorArgs {
                 doc_streamed: &mut doc_streamed,
                 no_doc: render.output_config.no_doc,
+                own_marker: false,
             })
         };
         any_truthy |= !jq::yq_owned_no_match(result);
@@ -35213,6 +35240,7 @@ fn render_inplace_doc_results(
                     defer_to_nul_check.then_some(DocSeparatorArgs {
                         doc_streamed: &mut any_doc_output_this_file,
                         no_doc: render.output_config.no_doc,
+                        own_marker: false,
                     })
                 });
                 output_value(
@@ -36097,6 +36125,7 @@ mod tests {
             Some(DocSeparatorArgs {
                 doc_streamed: &mut doc_streamed,
                 no_doc: true,
+                own_marker: false,
             }),
             ColorSyntax::Yaml,
             |out| out.write_str("a: 1\n").map_err(StreamFailure::from),
@@ -36130,6 +36159,7 @@ mod tests {
                     Some(DocSeparatorArgs {
                         doc_streamed: &mut doc_streamed,
                         no_doc: false,
+                        own_marker: false,
                     }),
                     ColorSyntax::Yaml,
                     |sink| {
@@ -36160,6 +36190,7 @@ mod tests {
                 Some(DocSeparatorArgs {
                     doc_streamed: &mut doc_streamed,
                     no_doc: false,
+                    own_marker: false,
                 }),
                 ColorSyntax::Yaml,
                 |sink| {
@@ -36190,6 +36221,7 @@ mod tests {
                 Some(DocSeparatorArgs {
                     doc_streamed: &mut doc_streamed,
                     no_doc: false,
+                    own_marker: false,
                 }),
                 ColorSyntax::Yaml,
                 |sink| {
@@ -36215,6 +36247,7 @@ mod tests {
                 Some(DocSeparatorArgs {
                     doc_streamed: &mut doc_streamed,
                     no_doc: false,
+                    own_marker: false,
                 }),
                 ColorSyntax::Yaml,
                 |sink| {

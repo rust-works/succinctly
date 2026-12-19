@@ -11835,6 +11835,16 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         }
     }
 
+    fn prints_header_marker(&self) -> bool {
+        !self.index.after_bom()
+            && self.is_first_document_content()
+            && self.text[..self.header_end()]
+                .strip_prefix(b"---")
+                .is_some_and(|rest| {
+                    matches!(rest.first(), None | Some(b'\n' | b'\r' | b' ' | b'\t'))
+                })
+    }
+
     fn document_preamble(&self) -> Option<&str> {
         // After a byte-order mark yq sets no header aside, so nothing in front of the first
         // document is printed back as one (#6762): its `---` is read, not echoed.
