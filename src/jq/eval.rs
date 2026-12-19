@@ -47132,19 +47132,30 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
                 None => Err(e),
             }
         }
-        // A collection on a `---` line is only reached when that line is what ends the first
-        // document (#8681): `"x\n--- a: 1" | from_yaml` fails in yq, and `"x\n--- y\n--- a: 1"`
-        // and `"x\n...\n--- a: 1"` are `"x"`.
+        // A collection on a `---` line is reached by yq's scanner or not as
+        // `next_document_token_scans` says: `"x\n--- a: 1" | from_yaml` fails in yq, and
+        // `"x\n--- &a b: 1"`, `"x\n--- y\n--- a: 1"` and `"x\n...\n--- a: 1"` are `"x"`
+        // (#8681, #9155).
         Err(e @ crate::yaml::YamlError::CollectionOnMarkerLine { offset, .. }) => {
-            let line = bytes[..offset]
-                .iter()
-                .rposition(|&b| matches!(b, b'\n' | b'\r'))
-                .map_or(0, |end| end + 1);
-            if first_document_ends_within(&bytes[..line]) {
-                bytes = &bytes[..line];
-                build(bytes)
-            } else {
-                Err(e)
+            match first_of_several_documents(bytes, offset) {
+                Some(first) if next_document_token_scans(&bytes[first.len()..]) => {
+                    bytes = first;
+                    build(bytes)
+                }
+                Some(_) => Err(e),
+                // No content in front of the line: what is there is an empty first document.
+                None => {
+                    let line = bytes[..offset]
+                        .iter()
+                        .rposition(|&b| matches!(b, b'\n' | b'\r'))
+                        .map_or(0, |end| end + 1);
+                    if first_document_ends_within(&bytes[..line]) {
+                        bytes = &bytes[..line];
+                        build(bytes)
+                    } else {
+                        Err(e)
+                    }
+                }
             }
         }
         // A refusal #8239 made and left, whose first token does not scan, is yq's error too.
@@ -47232,14 +47243,33 @@ fn first_of_several_documents(text: &[u8], offset: usize) -> Option<&[u8]> {
     None
 }
 
-/// Whether go-yaml's scanner reads the first token after a document's end, `rest` starting at the
-/// marker line that ends it (#9100). Blank lines, comments and further markers are no token. A
-/// block collection on a `---` line fails there, since its indicator or key is read with it.
+/// Whether go-yaml's scanner reads what follows a document's end, `rest` starting at the marker
+/// line that ends it (#9100, #9155). Blank and comment lines are no token. The scanner is a token
+/// ahead of the parser, so how far it looks depends on how many tokens of the stream's own
+/// (marker lines and directives) come before the first content:
+/// - one, the marker that ended the document: the content's first token, a block collection on that
+///   line, the token after a property, and the token after a `[` or `{`;
+/// - two: the first token alone, or a block indicator on the second marker line;
+/// - three or more: none of it.
+///
+/// Measured against yq v4.53.3.
 fn next_document_token_scans(rest: &[u8]) -> bool {
     let blank = |b: &u8| matches!(b, b' ' | b'\t');
-    for line in rest.split(|&b| matches!(b, b'\n' | b'\r')) {
+    let mut tokens = 0;
+    // Whether a directive still waits for its `---`.
+    let mut directive_open = false;
+    let mut start = 0;
+    for line in rest.split_inclusive(|&b| matches!(b, b'\n' | b'\r')) {
+        let next = start + line.len();
+        start = next;
+        let line = line
+            .strip_suffix(b"\n")
+            .or_else(|| line.strip_suffix(b"\r"))
+            .unwrap_or(line);
         let marker =
             (line.starts_with(b"---") || line.starts_with(b"...")) && line.get(3).is_none_or(blank);
+        tokens += usize::from(marker);
+        directive_open &= !marker;
         let text = if marker { &line[3..] } else { line };
         let indent = text
             .iter()
@@ -47249,11 +47279,133 @@ fn next_document_token_scans(rest: &[u8]) -> bool {
         if token.iter().all(blank) || token.first() == Some(&b'#') {
             continue;
         }
-        return first_token_scans(token)
-            && !(marker && opens_block_collection(token))
-            && token_after_property_scans(token);
+        // A token behind a byte-order mark reads, whatever it is, unless it is on the first
+        // marker's own line; a mark before a comment is a comment line.
+        let marked = token
+            .strip_prefix(b"\xEF\xBB\xBF")
+            .filter(|_| !marker || tokens > 1);
+        if let Some(behind) = marked {
+            if behind.iter().find(|b| !blank(b)).is_none_or(|&b| b == b'#') {
+                continue;
+            }
+            return true;
+        }
+        if !marker && indent == 0 && is_directive(token) {
+            tokens += 1;
+            directive_open = true;
+            continue;
+        }
+        // Content straight after a directive is an error only where the scanner sees it at once.
+        if directive_open {
+            return !is_block_indicator(token) && first_token_scans(token);
+        }
+        return match tokens {
+            0 | 1 => {
+                first_token_scans(token)
+                    && !(marker && opens_block_collection(token))
+                    && token_after_property_scans(token)
+                    && flow_open_scans(token, &rest[next..])
+            }
+            2 => !(marker && is_block_indicator(token)) && first_token_scans(token),
+            _ => true,
+        };
     }
     true // patchcov: coverage tolerate-line reason="unreachable: later text with no token fails to parse only on a control character, which control_char_loaded keeps as an error first (#9100)"
+}
+
+/// Whether `line` is a directive go-yaml's scanner reads: `%YAML` with a version or `%TAG` with a
+/// handle and a prefix, followed by nothing but blanks and a comment.
+fn is_directive(line: &[u8]) -> bool {
+    let mut words = line
+        .split(|&b| matches!(b, b' ' | b'\t'))
+        .filter(|word| !word.is_empty());
+    let commented = match words.next() {
+        Some(b"%YAML") => {
+            let Some(word) = words.next() else {
+                return false;
+            };
+            let end = word.iter().position(|&b| b == b'#');
+            let mut numbers = word[..end.unwrap_or(word.len())].split(|&b| b == b'.');
+            let number = |n: Option<&[u8]>| {
+                n.is_some_and(|n| matches!(n.len(), 1 | 2) && n.iter().all(u8::is_ascii_digit))
+            };
+            if !number(numbers.next()) || !number(numbers.next()) || numbers.next().is_some() {
+                return false;
+            }
+            end.is_some()
+        }
+        Some(b"%TAG") => {
+            let handle = words.next().is_some_and(|handle| match handle {
+                b"!" => true,
+                [b'!', name @ .., b'!'] => name
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+                _ => false,
+            });
+            if !handle || !words.next().is_some_and(is_tag_prefix) {
+                return false;
+            }
+            false
+        }
+        _ => return false,
+    };
+    commented || words.next().is_none_or(|word| word.starts_with(b"#"))
+}
+
+/// Whether `prefix` is a `%TAG` prefix go-yaml reads: URI characters, and `%XX` escapes that spell
+/// UTF-8.
+fn is_tag_prefix(mut prefix: &[u8]) -> bool {
+    let mut escaped = Vec::new();
+    loop {
+        if let [b'%', high, low, after @ ..] = prefix {
+            let digit = |b: u8| char::from(b).to_digit(16);
+            let (Some(high), Some(low)) = (digit(*high), digit(*low)) else {
+                return false;
+            };
+            escaped.push((high * 16 + low) as u8);
+            prefix = after;
+            continue;
+        }
+        if core::str::from_utf8(&escaped).is_err() {
+            return false;
+        }
+        escaped.clear();
+        match prefix {
+            [] => return true,
+            [b, after @ ..]
+                if b.is_ascii_alphanumeric() || b"!$&'()*+,-./:;=?@[]_{}~".contains(b) =>
+            {
+                prefix = after;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether `token` starts with a `-`, `?` or `:` that stands alone.
+fn is_block_indicator(token: &[u8]) -> bool {
+    matches!(token.first(), Some(b'-' | b'?' | b':'))
+        && token.get(1).is_none_or(|b| matches!(b, b' ' | b'\t'))
+}
+
+/// Whether the token after a `[` or `{` that opens the content scans: go-yaml reads one token past
+/// it, so `[@x` and `["q` fail where `[a, @x`, `[[@x` and `[&a - x` do not (#9155). `token` is the
+/// rest of the opener's line and `after` the lines below it.
+fn flow_open_scans(token: &[u8], after: &[u8]) -> bool {
+    let [b'[' | b'{', inside @ ..] = token else {
+        return true;
+    };
+    core::iter::once(inside)
+        .chain(after.split(|&b| matches!(b, b'\n' | b'\r')))
+        .map(|line| {
+            let indent = line
+                .iter()
+                .take_while(|&&b| matches!(b, b' ' | b'\t'))
+                .count();
+            &line[indent..]
+        })
+        .find(|line| !line.is_empty() && line[0] != b'#')
+        .is_none_or(|line| matches!(line[0], b']' | b'}' | b',') || first_token_scans(line))
 }
 
 /// Whether the token after a leading property or alias on the same line scans: go-yaml reads one
@@ -47300,11 +47452,18 @@ fn control_char_loaded(rest: &[u8], at: usize) -> bool {
 }
 
 /// Whether `token`, the content of a `---` line, opens a block collection: a `-`, `?` or `:`
-/// indicator, or a `:` that makes a key of what is before it, outside quotes and flow brackets.
+/// indicator, or a `:` that makes a key of what is before it, outside quotes. After a property or
+/// alias only an indicator right behind it does (`&a : x`), not a key (`!t b: x`, #9155), and a
+/// flow collection or block scalar does not.
 fn opens_block_collection(token: &[u8]) -> bool {
-    let ends = |at: usize| token.get(at).is_none_or(|b| matches!(b, b' ' | b'\t'));
-    if matches!(token.first(), Some(b'-' | b'?' | b':')) && ends(1) {
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    let ends = |at: usize| token.get(at).is_none_or(blank);
+    if is_block_indicator(token) {
         return true;
+    }
+    if matches!(token.first(), Some(b'&' | b'*' | b'!')) {
+        let after = &token[token.iter().position(blank).unwrap_or(token.len())..];
+        return is_block_indicator(&after[after.iter().take_while(|&b| blank(b)).count()..]);
     }
     if matches!(token.first(), Some(b'[' | b'{' | b'|' | b'>')) {
         return false;
@@ -47360,7 +47519,8 @@ fn holds_one_document(text: &[u8]) -> bool {
 /// to scan even though it reads the first document alone. Scanned: a plain scalar or a flow or
 /// block indicator; a property or alias with a name (`&a`, `*a`, `!t`, `!!str`, `!<x>`, a bare `!`);
 /// a quoted scalar that closes on its line (a double-quoted one without escapes); and a block scalar
-/// header with nothing after it but a comment. Everything else (`@`, a backtick, `& x`, `!<x`, `'q`,
+/// header with nothing after it but a comment; anything outside ASCII, a line break of go-yaml's
+/// aside. Everything else (`@`, a backtick, `& x`, `!<x`, `'q`,
 /// `| x`, `|0`) keeps the error, as does anything this does not recognise.
 fn first_token_scans(rest: &[u8]) -> bool {
     let line = rest
@@ -47369,8 +47529,21 @@ fn first_token_scans(rest: &[u8]) -> bool {
         .map_or(rest, |end| &rest[..end]);
     let blank = |b: &u8| matches!(b, b' ' | b'\t');
     let name_char = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    // U+0085, U+2028 and U+2029 break a line for go-yaml: the token is what follows them.
+    let mut line = line;
+    let mut broken = false;
+    while let Some(after) = [&b"\xC2\x85"[..], b"\xE2\x80\xA8", b"\xE2\x80\xA9"]
+        .iter()
+        .find_map(|&end| line.strip_prefix(end))
+    {
+        line = &after[after.iter().take_while(|&b| blank(b)).count()..];
+        broken = true;
+    }
+    if broken && line.is_empty() {
+        return true;
+    }
     match line.first() {
-        None => false, // patchcov: coverage tolerate-line reason="unreachable: the refusal fires only on a line that starts with a printable ASCII character (#8239)"
+        None => false, // patchcov: coverage tolerate-line reason="unreachable: every caller passes a token that is there (#8239, #9100)"
         Some(b'&' | b'*') => line.get(1).is_some_and(name_char),
         Some(b'!') => {
             let tag = line.split(blank).next().unwrap_or_default();
@@ -47408,7 +47581,7 @@ fn first_token_scans(rest: &[u8]) -> bool {
                         && after.iter().find(|b| !blank(b)).is_none_or(|&b| b == b'#')))
         }
         Some(b'#' | b'%' | b'@' | b'`') => false,
-        Some(&b) => b.is_ascii_graphic(),
+        Some(&b) => b.is_ascii_graphic() || !b.is_ascii(),
     }
 }
 
