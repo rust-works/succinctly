@@ -16716,11 +16716,15 @@ fn strip_anchor_marks(node: &mut CommentTree) {
 /// which is a wider gap of its own. The spelling is kept only while it still names the value the
 /// target now holds, the check the writer applies again when it prints. The source is read from
 /// the finished tree, so a source a *later* stage rewrites (`.c = .a | .a = 5`) has no spelling
-/// left to copy and its target prints the plain value.
+/// left to copy and its target prints the plain value. A mis-tagged scalar's text is read from the
+/// document as it came in unless an earlier stage wrote there, so it survives that (#8770). `original`
+/// and `expr` are those of [`drop_replaced_tagged_text`].
 fn propagate_assign_spellings(
+    original: &Expr,
     expr: &Expr,
     value: &OwnedValue,
     pristine_value: &OwnedValue,
+    pristine: &CommentTree,
     tree: &mut CommentTree,
 ) {
     // Every step below reads from and writes to the document root, so a stage that navigates
@@ -16733,11 +16737,24 @@ fn propagate_assign_spellings(
             .iter()
             .any(|s| matches!(s, CopyStage::AddSub(..) | CopyStage::Del(_)));
     let mut cur_value: Option<OwnedValue> = track_values.then(|| pristine_value.clone());
+    let has_text = tree_has_any_mistagged_spelling(pristine);
+    // Where a container was copied: a later write there clears the text the copy brought.
+    let mut containers: Vec<Vec<MetaPathStep>> = Vec::new();
+    // What the stages so far wrote or deleted, `None` once one does not say: a copy of anything else
+    // reads the document as it came in, whatever a later stage does to the source. A write nested in a
+    // stage, or through an alias, reaches a node its path does not name.
+    let mut written_paths: Option<Vec<Vec<MetaPathStep>>> =
+        (has_text && !has_unfollowed_write(original)).then(Vec::new);
+    let has_aliases = has_text && tree_has_anchor_or_alias(pristine);
     for stage in stages {
         let (compound_op, path_expr, value_expr) = match stage {
             CopyStage::Assign(path_expr, value_expr) => (None, path_expr, value_expr),
             CopyStage::AddSub(op, path_expr, value_expr) => (Some(op), path_expr, value_expr),
             CopyStage::Del(path) => {
+                written_paths = written_paths.and_then(|mut paths| {
+                    paths.push(meta_path_of_path_steps(&path)?);
+                    Some(paths)
+                });
                 if cur_value
                     .as_mut()
                     .is_some_and(|v| del_owned_at(v, &path).is_none())
@@ -16753,21 +16770,44 @@ fn propagate_assign_spellings(
             Some(pristine_value)
         };
         let mut copied = false;
+        // The text of mis-tagged scalars, as the copy at this stage read it.
+        let copy_text = |tree: &mut CommentTree,
+                         target: &[MetaPathStep],
+                         read: &[TreeStep<'_>],
+                         clear: bool| {
+            let was = meta_path_in(pristine_value, read);
+            let untouched = written_paths
+                .as_ref()
+                .is_some_and(|paths| !overlaps(paths, &was));
+            let source = if untouched {
+                tagged_text_source(pristine_value, pristine, &was)
+            } else {
+                tagged_text_source(value, tree, &meta_path_in(value, read))
+            };
+            copy_tagged_text(value, tree, target, source, clear);
+        };
         if let (Some(path_steps), Some(value_steps)) =
             (static_nav_steps(path_expr), static_nav_steps(value_expr))
         {
             let target_empty = compound_op.is_none()
                 || stage_val.is_some_and(|v| {
-                    owned_value_at(v, &meta_path_of(&path_steps)).is_none_or(OwnedValue::is_null)
+                    owned_value_at(v, &meta_path_in(v, &path_steps)).is_none_or(OwnedValue::is_null)
                 });
             if target_empty {
                 copied = true;
+                let (target, read) = (
+                    meta_path_in(value, &path_steps),
+                    meta_path_in(value, &value_steps),
+                );
+                let source_steps = value_steps.clone();
+                let path_steps = meta_path_to_tree_steps(&target);
+                let value_steps = meta_path_to_tree_steps(&read);
                 // The target is a copy of the source node, so it takes the source's spelling or,
                 // when the source has none, none at all: `.c = .a | .c = .b` leaves `c` as `b`
                 // was written.
                 if let (Some(source), Some(written)) = (
                     comment_tree_at_path_mut(tree, &value_steps).map(|node| node.meta().clone()),
-                    owned_value_at(value, &meta_path_of(&path_steps)),
+                    owned_value_at(value, &target),
                 ) {
                     let spelling = source
                         .spelling()
@@ -16783,15 +16823,45 @@ fn propagate_assign_spellings(
                         *node.meta_mut() = meta;
                     }
                 }
+                // Not under the source above: a later stage may have deleted it (`.x = .d | del(.d)`).
+                if has_text {
+                    copy_text(tree, &target, &source_steps, overlaps(&containers, &target));
+                    if matches!(
+                        owned_value_at(value, &target),
+                        Some(OwnedValue::Array(_) | OwnedValue::Object(_))
+                    ) {
+                        containers.push(target);
+                    }
+                }
             }
         }
         // A scalar written outright is a new node, without the text an earlier stage copied there
         // (`.n = .c | .n += null`, #8770).
         if !copied {
             for steps in static_nav_targets(path_expr, false).into_iter().flatten() {
-                if let Some(node @ CommentTree::Leaf(_)) = comment_tree_at_path_mut(tree, &steps) {
-                    drop_tagged_text(node);
+                let target = meta_path_in(value, &steps);
+                let rewritten = overlaps(&containers, &target);
+                match comment_tree_at_path_mut(tree, &meta_path_to_tree_steps(&target)) {
+                    Some(node) if rewritten || matches!(node, CommentTree::Leaf(_)) => {
+                        drop_tagged_text(node);
+                    }
+                    _ => {}
                 }
+                // A comma of targets (`(.x, .y) = .d`) takes a copy each.
+                if let (true, None, Some(read)) =
+                    (has_text, compound_op, static_nav_steps(value_expr))
+                {
+                    copy_text(tree, &target, &read, false);
+                    containers.push(target);
+                }
+            }
+        }
+        if has_text {
+            match (static_nav_targets(path_expr, false), &mut written_paths) {
+                (Some(targets), Some(paths)) if !has_aliases => {
+                    paths.extend(targets.iter().map(|steps| meta_path_in(value, steps)));
+                }
+                _ => written_paths = None,
             }
         }
         if cur_value.is_some() {
@@ -16811,6 +16881,55 @@ fn propagate_assign_spellings(
             }
         }
     }
+}
+
+/// The value and node at `path`, when a mis-tagged scalar is in it.
+fn tagged_text_source<'v>(
+    value: &'v OwnedValue,
+    tree: &CommentTree,
+    path: &[MetaPathStep],
+) -> Option<(&'v OwnedValue, CommentTree)> {
+    let node = comment_tree_at_path(tree, &meta_path_to_tree_steps(path))
+        .filter(|node| tree_has_any_mistagged_spelling(node))?;
+    Some((owned_value_at(value, path)?, node.clone()))
+}
+
+/// The part of [`propagate_assign_spellings`] for mis-tagged scalars (`.x[0] = .d` on
+/// `d: [!!null zzz]`, #8770): their text in `source`, the value and node the copy read, where the target
+/// still holds that value. With `clear`, what an earlier copy brought to the target goes first.
+fn copy_tagged_text(
+    value: &OwnedValue,
+    tree: &mut CommentTree,
+    target: &[MetaPathStep],
+    source: Option<(&OwnedValue, CommentTree)>,
+    clear: bool,
+) {
+    if !clear && source.is_none() {
+        return;
+    }
+    let Some(node) = comment_tree_at_path_mut(tree, &meta_path_to_tree_steps(target)) else {
+        return;
+    };
+    if clear && !matches!(node, CommentTree::Leaf(_)) {
+        drop_tagged_text(node);
+    }
+    if let (Some((held, source)), Some(written)) = (source, owned_value_at(value, target)) {
+        if held == written {
+            copy_spellings_recursive(&source, written, node);
+        }
+    }
+}
+
+/// Whether `path` names one of `paths`, or a node inside or around one. A key and an index may name the
+/// same node (`.m[3]`, `.d["0"]`), so they count as equal.
+fn overlaps(paths: &[Vec<MetaPathStep>], path: &[MetaPathStep]) -> bool {
+    paths.iter().any(|at| {
+        at.iter().zip(path).all(|steps| match steps {
+            (MetaPathStep::Key(a), MetaPathStep::Key(b)) => a == b,
+            (MetaPathStep::Index(a), MetaPathStep::Index(b)) => a == b,
+            _ => true,
+        })
+    })
 }
 
 /// Whether `meta` holds a mis-tagged `!!bool`, `!!null`, or `!!int` scalar spelling whose text
@@ -23408,7 +23527,14 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
             );
         }
         drop_replaced_tagged_text(analysis_tail, pass_expr, &mut comments);
-        propagate_assign_spellings(pass_expr, &value, &seq_val, &mut comments);
+        propagate_assign_spellings(
+            analysis_tail,
+            pass_expr,
+            &value,
+            &seq_val,
+            &seq_tree,
+            &mut comments,
+        );
         if !pristine_var_copies.is_empty() {
             apply_pristine_var_copy_spellings(
                 pristine_var_copies,
@@ -24300,6 +24426,31 @@ fn meta_path_of(steps: &[TreeStep<'_>]) -> Vec<MetaPathStep> {
             TreeStep::Index(i) => MetaPathStep::Index(*i),
         })
         .collect()
+}
+
+/// `steps` as a [`MetaPathStep`] path, if each is a key or an index from the start.
+fn meta_path_of_path_steps(steps: &[PathStep]) -> Option<Vec<MetaPathStep>> {
+    steps
+        .iter()
+        .map(|step| match step {
+            PathStep::Key(key) => Some(MetaPathStep::Key(key.clone())),
+            PathStep::Index(i) => usize::try_from(*i).ok().map(MetaPathStep::Index),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`meta_path_of`], with an index into a mapping of `value` as the key it names there (`.m[3]`).
+fn meta_path_in(value: &OwnedValue, steps: &[TreeStep<'_>]) -> Vec<MetaPathStep> {
+    let mut node = Some(value);
+    let mut path = meta_path_of(steps);
+    for step in &mut path {
+        if let (Some(OwnedValue::Object(_)), MetaPathStep::Index(i)) = (node, &*step) {
+            *step = MetaPathStep::Key(i.to_string());
+        }
+        node = node.and_then(|node| owned_value_at(node, std::slice::from_ref(step)));
+    }
+    path
 }
 
 /// [`evaluate_yaml_cursor_core`], except that a write followed by a static navigation
@@ -26222,7 +26373,14 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         if let Ok(docs) = &mut docs {
             for (value, comments) in docs.iter_mut() {
                 drop_replaced_tagged_text(expr, pass_expr, comments);
-                propagate_assign_spellings(pass_expr, value, pristine_value, comments);
+                propagate_assign_spellings(
+                    expr,
+                    pass_expr,
+                    value,
+                    pristine_value,
+                    pristine_tree,
+                    comments,
+                );
                 if !pristine_var_copies.is_empty() {
                     apply_pristine_var_copy_spellings(
                         pristine_var_copies,

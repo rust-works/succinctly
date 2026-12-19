@@ -563,3 +563,160 @@ fn a_write_after_a_copy_does_not_keep_the_copied_text() {
         assert_yq(DOC_BOUND, &[], filter, &expected);
     }
 }
+
+const COPY_QUOTED: &str =
+    "n: 1\nd: [!!null 'd0', !!bool \"d1\"]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n";
+const COPY_PLAIN: &str =
+    "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n";
+const COPY_KEYS: &str = "3: !!null k3\n4: [!!bool k4]\nd: [!!null d0]\nz: !!null z1\n";
+
+/// A copied sequence or mapping brings the text of the mis-tagged scalars in it, to an integer key and
+/// a nested target too, and keeps it when the source is written. A later write to the copy takes it away.
+#[test]
+fn a_copied_container_keeps_the_text_of_its_mistagged_scalars() {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &str)] = &[
+        (COPY_QUOTED, ".[3] = .d", "n: 1\nd: [!!null 'd0', !!bool \"d1\"]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n3: [!!null 'd0', !!bool \"d1\"]\n"),
+        (COPY_QUOTED, ".[3][0] = .d", "n: 1\nd: [!!null 'd0', !!bool \"d1\"]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n3:\n  - [!!null 'd0', !!bool \"d1\"]\n"),
+        (COPY_QUOTED, ".x[0] = .d", "n: 1\nd: [!!null 'd0', !!bool \"d1\"]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx:\n  - [!!null 'd0', !!bool \"d1\"]\n"),
+        (COPY_QUOTED, ".x = .d", "n: 1\nd: [!!null 'd0', !!bool \"d1\"]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null 'd0', !!bool \"d1\"]\n"),
+        (COPY_QUOTED, ".x = .m", "n: 1\nd: [!!null 'd0', !!bool \"d1\"]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: {t: !!bool t1, u: !!null u1}\n"),
+        (COPY_QUOTED, ".[3] = .z", "n: 1\nd: [!!null 'd0', !!bool \"d1\"]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n3: !!null z1\n"),
+        (COPY_PLAIN, ".[3] = .d", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n3: [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, ".[3][0] = .d", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n3:\n  - [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, ".x[0] = .d", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx:\n  - [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, ".x = .d", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, ".x = .m", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: {t: !!bool t1, u: !!null u1}\n"),
+        (COPY_PLAIN, ".[3] = .z", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n3: !!null z1\n"),
+        (COPY_PLAIN, ".[3] = .m", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n3: {t: !!bool t1, u: !!null u1}\n"),
+        (COPY_PLAIN, ".x.y = .m", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx:\n  y: {t: !!bool t1, u: !!null u1}\n"),
+        (COPY_PLAIN, ".x = .d | .x[0] = null", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null null, !!bool d1]\n"),
+        (COPY_PLAIN, ".x = .d | .x[1] = false", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null d0, !!bool false]\n"),
+        (COPY_PLAIN, ".x = .d | .x = [null, false]", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [null, false]\n"),
+        (COPY_PLAIN, ".x = .m | .x.t = false", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: {t: !!bool false, u: !!null u1}\n"),
+        (COPY_PLAIN, ".x = .d | .d = null", "n: 1\nd: null\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, ".x = .d | .d[0] = null", "n: 1\nd: [!!null null, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, ".x = .d | .y = .x", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null d0, !!bool d1]\ny: [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, ".d += [5]", "n: 1\nd: [!!null d0, !!bool d1, 5]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n"),
+        (COPY_PLAIN, ".x[0] = .d | .x = [[null, false]]", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx:\n  - - null\n    - false\n"),
+        (COPY_PLAIN, ".[3] = .d | .[3][0] = null", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n3: [!!null null, !!bool d1]\n"),
+        (COPY_PLAIN, ".[3] = .d | .[3] = null", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n3: null\n"),
+        (COPY_PLAIN, ".[3] = .z | .[3] += null", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n3: !!null null\n"),
+        (COPY_PLAIN, "(.x, .y) = .d", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null d0, !!bool d1]\ny: [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, ".m = .d", "n: 1\nd: [!!null d0, !!bool d1]\nm: [!!null d0, !!bool d1]\nz: !!null z1\n"),
+        (COPY_PLAIN, ".d = .m", "n: 1\nd: {t: !!bool t1, u: !!null u1}\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n"),
+        (COPY_PLAIN, ".d[0] = .m", "n: 1\nd: [{t: !!bool t1, u: !!null u1}, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n"),
+        (COPY_PLAIN, ".n = .d | .n[0] += null", "n: [!!null null, !!bool d1]\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n"),
+        (COPY_PLAIN, ".x = .d | .x |= [null, false]", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [null, false]\n"),
+        (COPY_PLAIN, ".m.t = .d | .m.t[0] = null", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: [!!null null, !!bool d1], u: !!null u1}\nz: !!null z1\n"),
+        (COPY_KEYS, ".a = .[3]", "3: !!null k3\n4: [!!bool k4]\nd: [!!null d0]\nz: !!null z1\na: !!null k3\n"),
+        (COPY_KEYS, ".a = .[4]", "3: !!null k3\n4: [!!bool k4]\nd: [!!null d0]\nz: !!null z1\na: [!!bool k4]\n"),
+        (COPY_KEYS, ".[4] = .d", "3: !!null k3\n4: [!!null d0]\nd: [!!null d0]\nz: !!null z1\n"),
+        (COPY_KEYS, ".[3] = .d[0]", "3: !!null d0\n4: [!!bool k4]\nd: [!!null d0]\nz: !!null z1\n"),
+        (COPY_KEYS, ".[3] = .z | .[3] = null", "3: !!null null\n4: [!!bool k4]\nd: [!!null d0]\nz: !!null z1\n"),
+        (COPY_KEYS, ".[4][0] = .z", "3: !!null k3\n4: [!!null z1]\nd: [!!null d0]\nz: !!null z1\n"),
+        (COPY_KEYS, ".[5] = .[4]", "3: !!null k3\n4: [!!bool k4]\nd: [!!null d0]\nz: !!null z1\n5: [!!bool k4]\n"),
+        (COPY_KEYS, ".[4] = .d | .[4][0] = null", "3: !!null k3\n4: [!!null null]\nd: [!!null d0]\nz: !!null z1\n"),
+        (COPY_PLAIN, ".[3] = .m | .m = {\"x\": 1}", "n: 1\nd: [!!null d0, !!bool d1]\nm: {x: 1}\nz: !!null z1\n3: {t: !!bool t1, u: !!null u1}\n"),
+        (COPY_PLAIN, ".n = .z | .z = null", "n: !!null z1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null null\n"),
+        (COPY_PLAIN, ".n = .z | .z = 5", "n: !!null z1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: 5\n"),
+        (COPY_PLAIN, ".n = .z | del(.z)", "n: !!null z1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\n"),
+        (COPY_PLAIN, ".x = .d | del(.d)", "n: 1\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, ".x = .d | .x = .z | del(.z)", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nx: !!null z1\n"),
+        (COPY_PLAIN, ".[3] = .m | del(.m)", "n: 1\nd: [!!null d0, !!bool d1]\nz: !!null z1\n3: {t: !!bool t1, u: !!null u1}\n"),
+        (COPY_PLAIN, ".x = .d | .d = [null, false]", "n: 1\nd: [null, false]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, ".d[0] = null | .x = .d", "n: 1\nd: [!!null null, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null null, !!bool d1]\n"),
+        (COPY_PLAIN, ".d = [null, false] | .x = .d", "n: 1\nd: [null, false]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [null, false]\n"),
+        (COPY_PLAIN, ".d = .m | .x = .d", "n: 1\nd: {t: !!bool t1, u: !!null u1}\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: {t: !!bool t1, u: !!null u1}\n"),
+        (COPY_PLAIN, ".z = .d[0] | .x = .z", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null d0\nx: !!null d0\n"),
+        (COPY_PLAIN, ".x = .z | .x = .d | .z = 1", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: 1\nx: [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, "(.x, .y) = .z", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: !!null z1\ny: !!null z1\n"),
+        (COPY_PLAIN, "(.x, .y) = .d | .x[0] = null", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null null, !!bool d1]\ny: [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, "(.x, .y) = .d | .y = null", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null d0, !!bool d1]\ny: null\n"),
+        (COPY_PLAIN, "(.n, .z) = .d | .x = .n", "n: [!!null d0, !!bool d1]\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: [!!null d0, !!bool d1]\nx: [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, ".x = .d | .d[\"0\"] = null | .y = .d", "n: 1\nd: [!!null null, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null d0, !!bool d1]\ny: [!!null null, !!bool d1]\n"),
+        (COPY_PLAIN, ".d[\"0\"] = null | .x = .d", "n: 1\nd: [!!null null, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null null, !!bool d1]\n"),
+        (COPY_PLAIN, ".m[\"t\"] = false | .x = .m", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool false, u: !!null u1}\nz: !!null z1\nx: {t: !!bool false, u: !!null u1}\n"),
+        (COPY_PLAIN, "del(.m.t) | .x = .m", "n: 1\nd: [!!null d0, !!bool d1]\nm: {u: !!null u1}\nz: !!null z1\nx: {u: !!null u1}\n"),
+        (COPY_PLAIN, ".x = .m | del(.m.t)", "n: 1\nd: [!!null d0, !!bool d1]\nm: {u: !!null u1}\nz: !!null z1\nx: {t: !!bool t1, u: !!null u1}\n"),
+        (COPY_PLAIN, ".x = .m | .m.t = false | .y = .m", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool false, u: !!null u1}\nz: !!null z1\nx: {t: !!bool t1, u: !!null u1}\ny: {t: !!bool false, u: !!null u1}\n"),
+        (COPY_PLAIN, ".x = .d | .y = .x | .x[0] = null", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null null, !!bool d1]\ny: [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, ".x += .d", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, ".x += .d | .d = 1", "n: 1\nd: 1\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null d0, !!bool d1]\n"),
+        (COPY_PLAIN, ".x.y = .m | .x = null", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: null\n"),
+        (COPY_PLAIN, ".m.u = .d | .x = .m", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: [!!null d0, !!bool d1]}\nz: !!null z1\nx: {t: !!bool t1, u: [!!null d0, !!bool d1]}\n"),
+        (COPY_PLAIN, ".x = .m | .m.u = .d", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: [!!null d0, !!bool d1]}\nz: !!null z1\nx: {t: !!bool t1, u: !!null u1}\n"),
+    ];
+    for &(doc, filter, expected) in rows {
+        assert_yq(doc, &[], filter, expected);
+    }
+}
+
+const DOC_WALK: &str =
+    "n: 1\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 1}\nz: !!null z1\ns: ab\n";
+const DOC_WALK_ITEMS: &str = "[!!null r0, !!bool r1, 1]\n";
+
+/// Targets in parentheses, under a binding, below a scalar and past the end of a sequence, and a mapping
+/// merged into the document.
+#[test]
+fn a_write_keeps_the_text_of_every_node_it_does_not_name() {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &str)] = &[
+        (DOC_WALK, "with(.m; (.u += 1))", "n: 1\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 2}\nz: !!null z1\ns: ab\n"),
+        (DOC_WALK, "with(.m; (.u = 2 | .u += 1))", "n: 1\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 3}\nz: !!null z1\ns: ab\n"),
+        (DOC_WALK, ".x.y += 1", "n: 1\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 1}\nz: !!null z1\ns: ab\nx:\n  y: 1\n"),
+        (DOC_WALK, ".q.r += 1", "n: 1\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 1}\nz: !!null z1\ns: ab\nq:\n  r: 1\n"),
+        (DOC_WALK, ".d[5] += 1", "n: 1\nc: !!bool c1\nd: [!!null d0, !!bool d1, null, null, null, 1]\nm: {t: !!bool t1, u: 1}\nz: !!null z1\ns: ab\n"),
+        (DOC_WALK, ".d[\"5\"] += 1", "n: 1\nc: !!bool c1\nd: [!!null d0, !!bool d1, null, null, null, 1]\nm: {t: !!bool t1, u: 1}\nz: !!null z1\ns: ab\n"),
+        (DOC_WALK, ".s.x += 1", "n: 1\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 1}\nz: !!null z1\ns: ab\n"),
+        (DOC_WALK, ".z.x += 1", "n: 1\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 1}\nz:\n  x: 1\ns: ab\n"),
+        (DOC_WALK, ".c.x.y += 1", "n: 1\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 1}\nz: !!null z1\ns: ab\n"),
+        (DOC_WALK, "1 as $x | .n += $x", "n: 2\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 1}\nz: !!null z1\ns: ab\n"),
+        (DOC_WALK, "(.n as $x | .m.u += $x)", "n: 1\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 2}\nz: !!null z1\ns: ab\n"),
+        (DOC_WALK, ".n as $x | .d[0] += $x | .n += 1", "n: 2\nc: !!bool c1\nd: [1, !!bool d1]\nm: {t: !!bool t1, u: 1}\nz: !!null z1\ns: ab\n"),
+        (DOC_WALK, ".n as $x | .m.u |= $x", "n: 1\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 1}\nz: !!null z1\ns: ab\n"),
+        (DOC_WALK, ". += {\"n\": 2}", "n: 2\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 1}\nz: !!null z1\ns: ab\n"),
+        (DOC_WALK, ".n += 1 | .m.u += (.s | length)", "n: 2\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 3}\nz: !!null z1\ns: ab\n"),
+        (DOC_WALK, ".n += 1 | .m", "{t: !!bool t1, u: 1}\n"),
+        (DOC_WALK, ". *= {\"n\": 2}", "n: 2\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 1}\nz: !!null z1\ns: ab\n"),
+        (DOC_WALK, ".m[7] += 1", "n: 1\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 1, 7: 1}\nz: !!null z1\ns: ab\n"),
+        (DOC_WALK, ".n += 1 | del(.s)", "n: 2\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 1}\nz: !!null z1\n"),
+        (DOC_WALK, ".n += 1 | .s as $q | .m.u += 1", "n: 2\nc: !!bool c1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: 2}\nz: !!null z1\ns: ab\n"),
+        (DOC_WALK_ITEMS, ".[2] += 1", "[!!null r0, !!bool r1, 2]\n"),
+        (DOC_WALK_ITEMS, ". += [5]", "[!!null r0, !!bool r1, 1, 5]\n"),
+        (DOC_WALK_ITEMS, ".[\"2\"] += 1", "[!!null r0, !!bool r1, 2]\n"),
+        (DOC_WALK_ITEMS, ".[\"-1\"] += 1", "[!!null r0, !!bool r1, 2]\n"),
+        (DOC_WALK_ITEMS, ".[\"9\"] += 1", "[!!null r0, !!bool r1, 1, null, null, null, null, null, null, 1]\n"),
+    ];
+    for &(doc, filter, expected) in rows {
+        assert_yq(doc, &[], filter, expected);
+    }
+}
+
+const COPY_ITEMS_ALIAS: &str = "n: 1\nd: &y [!!bool \"no2q\", 1]\ne: *y\nz: !!null z1\n";
+const COPY_FIELDS_ALIAS: &str = "n: 1\nm: &x {t: !!bool t1, u: 1}\nb: *x\nz: !!null z1\n";
+const COPY_ONE: &str = "n: 1\nz: !!null z1\n";
+
+/// A write through an alias, or nested in another stage, reaches the source of a later copy without its path
+/// saying so, and the copy then has the new value's text.
+#[test]
+fn a_copy_after_a_write_through_an_alias_takes_the_written_text() {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &str)] = &[
+        (COPY_ITEMS_ALIAS, ".e[0] = false | .x.y = .d", "n: 1\nd: &y [!!bool \"false\", 1]\ne: *y\nz: !!null z1\nx:\n  y: [!!bool \"false\", 1]\n"),
+        (COPY_ITEMS_ALIAS, ".x = .d | .e[0] = false", "n: 1\nd: &y [!!bool \"false\", 1]\ne: *y\nz: !!null z1\nx: [!!bool \"no2q\", 1]\n"),
+        (COPY_ITEMS_ALIAS, ".x = .d", "n: 1\nd: &y [!!bool \"no2q\", 1]\ne: *y\nz: !!null z1\nx: [!!bool \"no2q\", 1]\n"),
+        (COPY_ITEMS_ALIAS, ".n = 2 | .x = .d", "n: 2\nd: &y [!!bool \"no2q\", 1]\ne: *y\nz: !!null z1\nx: [!!bool \"no2q\", 1]\n"),
+        (COPY_ITEMS_ALIAS, ".x.y = .d | .z = 1", "n: 1\nd: &y [!!bool \"no2q\", 1]\ne: *y\nz: 1\nx:\n  y: [!!bool \"no2q\", 1]\n"),
+        (COPY_ITEMS_ALIAS, ".e[0] = false | .x = .z", "n: 1\nd: &y [!!bool \"false\", 1]\ne: *y\nz: !!null z1\nx: !!null z1\n"),
+        (COPY_FIELDS_ALIAS, ".b.t = false | .x = .m", "n: 1\nm: &x {t: !!bool false, u: 1}\nb: *x\nz: !!null z1\nx: {t: !!bool false, u: 1}\n"),
+        (COPY_FIELDS_ALIAS, ".x = .m | .b.t = false", "n: 1\nm: &x {t: !!bool false, u: 1}\nb: *x\nz: !!null z1\nx: {t: !!bool t1, u: 1}\n"),
+        (COPY_FIELDS_ALIAS, ".b.t = false | .x.y = .m.t", "n: 1\nm: &x {t: !!bool false, u: 1}\nb: *x\nz: !!null z1\nx:\n  y: !!bool false\n"),
+        (COPY_FIELDS_ALIAS, ".b.u = 2 | .x = .m", "n: 1\nm: &x {t: !!bool t1, u: 2}\nb: *x\nz: !!null z1\nx: {t: !!bool t1, u: 2}\n"),
+        (COPY_ONE, ".n += (.z = null | 1) | .x = .z", "n: 2\nz: !!null null\nx: !!null null\n"),
+        (COPY_PLAIN, "1 as $q | .x = .d", "n: 1\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\nx: [!!null d0, !!bool d1]\n"),
+    ];
+    for &(doc, filter, expected) in rows {
+        assert_yq(doc, &[], filter, expected);
+    }
+}
