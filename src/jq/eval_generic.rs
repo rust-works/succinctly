@@ -59753,7 +59753,9 @@ fn key_node_spells<C: DocumentCursor>(kc: &C, v: &C::Value, expected: &str) -> b
     if let Some(tag) = kc.explicit_tag() {
         let local = tag.starts_with('!') && !tag.starts_with("!!") && !tag.starts_with("!<");
         let stays_a_string = tag == "!!str" || (local && !key_spelling_may_retype(expected));
-        if !stays_a_string {
+        // A tag that leaves the text to the ordinary resolution hands the node on too, as
+        // [`key_owned_value`] materializes it (#9212).
+        if !stays_a_string && !key_tag_retypes(tag) {
             return false;
         }
     }
