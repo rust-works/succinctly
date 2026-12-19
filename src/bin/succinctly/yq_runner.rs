@@ -2205,15 +2205,67 @@ fn null_input_is_empty_stdin() -> bool {
     NULL_INPUT_IS_EMPTY_STDIN.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+thread_local! {
+    /// What each read of an input returned during an `-i` run over several files (#9042), so the
+    /// checks made before the write, and a run made again, read the same bytes: a pipe or standard
+    /// input is empty the second time. `None` in every other run, which keeps nothing.
+    static KEPT_INPUTS: std::cell::RefCell<Option<Vec<KeptInput>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// One read [`KEPT_INPUTS`] holds: the raw bytes, and whether this reading has had them.
+struct KeptInput {
+    path: std::path::PathBuf,
+    bytes: Vec<u8>,
+    replayed: bool,
+}
+
+/// `read`, through [`KEPT_INPUTS`].
+fn read_kept(path: &Path, read: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    KEPT_INPUTS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        let Some(inputs) = kept.as_mut() else {
+            return read();
+        };
+        if let Some(input) = inputs
+            .iter_mut()
+            .find(|input| !input.replayed && input.path == path)
+        {
+            input.replayed = true;
+            return Ok(input.bytes.clone());
+        }
+        let bytes = read()?;
+        inputs.push(KeptInput {
+            path: path.to_path_buf(),
+            bytes: bytes.clone(),
+            replayed: true,
+        });
+        Ok(bytes)
+    })
+}
+
+/// Starts another reading of the kept inputs, from the first.
+fn rewind_kept_inputs() {
+    KEPT_INPUTS.with(|kept| {
+        for input in kept.borrow_mut().iter_mut().flatten() {
+            input.replayed = false;
+        }
+    });
+    STDIN_FILE_ARGUMENT_READ.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Read input from stdin as bytes, decoded when the run reads a string format (#6925).
 fn read_stdin() -> Result<Vec<u8>> {
     if null_input_is_empty_stdin() {
         return decode_transcoded_input(Vec::new(), "-");
     }
-    let mut buffer = Vec::new();
-    std::io::stdin()
-        .read_to_end(&mut buffer)
-        .context("failed to read from stdin")?;
+    let buffer = read_kept(Path::new("-"), || {
+        let mut buffer = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut buffer)
+            .context("failed to read from stdin")?;
+        Ok(buffer)
+    })?;
     decode_transcoded_input(buffer, "-")
 }
 
@@ -2473,8 +2525,9 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
     if is_stdin_file_argument(path) {
         return read_stdin_file_argument();
     }
-    let raw =
-        std::fs::read(path).with_context(|| format!("failed to read file: {}", path.display()))?;
+    let raw = read_kept(path, || {
+        std::fs::read(path).with_context(|| format!("failed to read file: {}", path.display()))
+    })?;
     decode_transcoded_input(raw, &path.display().to_string())
 }
 
@@ -31973,6 +32026,7 @@ impl PrintedOrigins {
 /// diagnostic `run_jq` already gives it, exiting with yq's own error status;
 /// any other panic is re-raised unchanged.
 pub fn run_yq(args: YqCommand) -> Result<i32> {
+    KEPT_INPUTS.with(|kept| *kept.borrow_mut() = None);
     // Kept for the one run that has to be made twice (see below).
     let again = (args.inplace && !args.eval_all).then(|| args.clone());
     let (code, into_first_file) = run_yq_once(args)?;
@@ -31985,17 +32039,15 @@ pub fn run_yq(args: YqCommand) -> Result<i32> {
     // `--unwrapScalar=false` would, and refused if that still does not. Over several files the
     // rendering is the whole run's, so the run is made again.
     if plan.check_readback && plan.unreadable()?.is_some() {
-        let read_stdin = plan
-            .files
-            .iter()
-            .any(|file| is_stdin_file_argument(Path::new(file)));
-        let Some(mut wrapped) = again.filter(|_| !read_stdin) else {
+        // `load` reads its file itself, so a pipe it named would be empty the second time.
+        let Some(mut wrapped) = again.filter(|_| !plan.loads_files) else {
             anyhow::bail!(
                 "cannot write in-place output to {}: rendered YAML does not read back",
                 plan.files[0]
             );
         };
         wrapped.unwrap_scalar = Some(false);
+        rewind_kept_inputs();
         let (code, rerun) = run_yq_once(wrapped)?;
         let Some(rerun) = rerun.filter(|_| succeeded(code)) else {
             return Ok(code);
@@ -32023,19 +32075,16 @@ struct IntoFirstFile {
     front_matter: Option<FrontMatterMode>,
     document: Option<usize>,
     check_readback: bool,
+    loads_files: bool,
 }
 
 impl IntoFirstFile {
-    /// Each file's documents, read again: nothing is written yet. A pipe cannot be read a second
-    /// time (and is not rewritten), so it has none.
+    /// Each file's documents as the run read them.
     fn sources(&self) -> Result<Vec<Vec<GatheredSource>>> {
+        rewind_kept_inputs();
         let format = resolve_run_input_format(self.input_format, &self.files);
         let mut sources = Vec::new();
         for file in &self.files {
-            if !Path::new(file).is_file() {
-                sources.push(Vec::new());
-                continue;
-            }
             let (documents, _) = gather_input_sources(
                 std::slice::from_ref(file),
                 format,
@@ -32054,13 +32103,21 @@ impl IntoFirstFile {
     fn unreadable(&self) -> Result<Option<succinctly::yaml::YamlError>> {
         let mut yaml = self.output.borrow().clone();
         // A front matter's body is the input's own text, not YAML to read back.
+        // Each body is read as the separator its closing line is. The last one ends the output, so
+        // they are found from the end: a body that is only that line is otherwise any separator.
         if self.front_matter.is_some() {
-            for (_, _, body, ..) in self.sources()?.iter().flatten() {
+            let sources = self.sources()?;
+            let mut end = yaml.len();
+            for (_, _, body, ..) in sources.iter().flatten().rev() {
                 let Some(body) = body.as_ref().filter(|body| !body.is_empty()) else {
                     continue;
                 };
-                if let Some(at) = yaml.windows(body.len()).position(|w| w == body.as_slice()) {
-                    yaml.drain(at..at + body.len());
+                if let Some(at) = yaml[..end]
+                    .windows(body.len())
+                    .rposition(|w| w == body.as_slice())
+                {
+                    yaml.splice(at..at + body.len(), *b"---\n");
+                    end = at;
                 }
             }
         }
@@ -32086,7 +32143,20 @@ impl IntoFirstFile {
                 return Ok(());
             }
         }
-        write_in_place(Path::new(&self.files[0]), &self.output.borrow())
+        let mut output = self.output.borrow().clone();
+        // yq writes the first file's body after the first results printed, whichever input they
+        // are from. Here each body follows its own input's results, so a first file that selected
+        // nothing would lose its body.
+        let first_body = sources[0]
+            .first()
+            .and_then(|(_, _, body, ..)| body.as_deref())
+            .filter(|body| !body.is_empty());
+        if let Some(body) = first_body {
+            if !output.windows(body.len()).any(|w| w == body) {
+                output.extend_from_slice(body);
+            }
+        }
+        write_in_place(Path::new(&self.files[0]), &output)
     }
 }
 
@@ -32767,6 +32837,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             );
         }
         args.inplace = false;
+        KEPT_INPUTS.with(|kept| {
+            kept.borrow_mut().get_or_insert_with(Vec::new);
+        });
         *into_first_file = Some(IntoFirstFile {
             output: std::rc::Rc::default(),
             files: input_files.clone(),
@@ -32775,6 +32848,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             front_matter: args.front_matter,
             document: args.document,
             check_readback: check_inplace_yaml_readback,
+            loads_files: jq::walk::any_subexpr(&program.expr, &mut |e| {
+                matches!(e, Expr::Builtin(Builtin::Load(..)))
+            }),
         });
     }
     // #7019: read before the #5450 fold below, which moves a navigation inside an array, and before

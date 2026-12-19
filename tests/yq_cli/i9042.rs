@@ -225,7 +225,7 @@ fn front_matter_keeps_the_first_files_body_9042() -> Result<()> {
 }
 
 /// succinctly: YAML that would not read back is rendered again with `--unwrapScalar=false`, and
-/// refused when that does not read back either, or standard input cannot be read twice (#8520).
+/// refused when that does not read back either, or the filter loads a file itself (#8520).
 #[test]
 fn what_is_written_reads_back_9042() -> Result<()> {
     expect_first(
@@ -233,7 +233,11 @@ fn what_is_written_reads_back_9042() -> Result<()> {
         &[P, Q],
         "'[a'\n---\n'[a'\n",
     )?;
-    expect_untouched(&["\"*e0\"", "p.yaml", "-"], &[P], "does not read back")?;
+    expect_untouched(
+        &["load(\"q.yaml\") | \"*e0\"", "p.yaml", "q.yaml"],
+        &[P, Q],
+        "does not read back",
+    )?;
     expect_untouched(
         &["-N", "\"*e0\"", "p.yaml", "q.yaml"],
         &[P, Q],
@@ -252,4 +256,65 @@ fn a_halted_run_writes_nothing_9042() -> Result<()> {
     assert_eq!(got.code, Some(0), "{}", got.stderr);
     assert_eq!(got.read("p.yaml")?, P.1);
     Ok(())
+}
+
+/// succinctly: standard input is read once, and what it held is what the second run and the
+/// complex-key check read.
+#[test]
+fn standard_input_is_checked_as_it_was_read_9042() -> Result<()> {
+    let got = run(
+        &[".a // .s", "p.yaml", "-"],
+        &[("p.yaml", "a: \"*e0\"\n")],
+        "s: 5\n",
+    )?;
+    assert_eq!(got.code, Some(0), "{}", got.stderr);
+    assert_eq!(got.read("p.yaml")?, "\"*e0\"\n---\n5\n");
+    let got = run(&[".x = 1", "p.yaml", "-"], &[P], "? [1]\n: 2\n")?;
+    assert_eq!(got.code, Some(1), "{}", got.stderr);
+    assert!(got.stderr.contains("complex mapping key"), "{}", got.stderr);
+    assert_eq!(got.read("p.yaml")?, P.1);
+    Ok(())
+}
+
+/// The same for a pipe named as a file.
+#[cfg(unix)]
+#[test]
+fn a_pipe_is_checked_as_it_was_read_9042() -> Result<()> {
+    let got = run(
+        &[".a // .s", "p.yaml", "/dev/stdin"],
+        &[("p.yaml", "a: \"*e0\"\n")],
+        "s: 5\n",
+    )?;
+    assert_eq!(got.code, Some(0), "{}", got.stderr);
+    assert_eq!(got.read("p.yaml")?, "\"*e0\"\n---\n5\n");
+    let got = run(&[".x = 1", "p.yaml", "/dev/stdin"], &[P], "? [1]\n: 2\n")?;
+    assert_eq!(got.code, Some(1), "{}", got.stderr);
+    assert!(got.stderr.contains("complex mapping key"), "{}", got.stderr);
+    assert_eq!(got.read("p.yaml")?, P.1);
+    Ok(())
+}
+
+/// The first file's body is written whatever was selected, and a first file that is all front
+/// matter reads back beside later files.
+#[test]
+fn the_first_files_body_is_never_lost_9042() -> Result<()> {
+    let f = ("f.md", "---\nt: 1\n---\nbody\n");
+    let flags = "--front-matter=process";
+    expect_first(
+        &[flags, "select(false)", "f.md", "q.yaml"],
+        &[f, Q],
+        "---\nbody\n",
+    )?;
+    expect_first(
+        &[flags, "select(.b == 2)", "f.md", "q.yaml"],
+        &[f, Q],
+        "b: 2\n---\nbody\n",
+    )?;
+    let bare = ("bare.md", "---\nt: 1\n---\n");
+    let g = ("g.md", "---\nu: 1\n---\n");
+    expect_first(
+        &[flags, ".x = \"a: b\" | .x", "bare.md", "g.md"],
+        &[bare, g],
+        "a: b\n---\na: b\n---\n",
+    )
 }
