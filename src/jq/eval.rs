@@ -3387,12 +3387,12 @@ pub mod alias_identity {
         /// The groups to mirror after a write: those of the anchors, and those of nodes no anchor
         /// declares any more that the write reached, read from the member it was written to. They
         /// are mirrored together, since a member of one kind can lie inside a node of the other
-        /// (#2501).
-        fn mirror_groups(&self) -> Cow<'_, [AliasGroup]> {
-            let entries = self.external_written.borrow();
-            if entries.is_empty() {
+        /// (#2501). `pre` is the document before the write.
+        fn mirror_groups(&self, pre: &OwnedValue) -> Cow<'_, [AliasGroup]> {
+            if self.external_groups.is_empty() {
                 return Cow::Borrowed(&self.groups);
             }
+            let entries = self.external_written.borrow();
             let mut out = self.groups.clone();
             for (group_idx, canon) in entries.iter() {
                 let Some(members) = self.external_groups.get(*group_idx) else {
@@ -3407,7 +3407,41 @@ pub mod alias_identity {
                     out.push((canon.clone(), siblings));
                 }
             }
+            for (_, aliases) in &mut out {
+                self.add_slots_of_siblings(pre, &entries, aliases);
+            }
             Cow::Owned(out)
+        }
+
+        /// The table lists an alias inside a node no anchor declares any more at the node's first
+        /// position only (#9269). A write that reached that node is mirrored from there as a
+        /// whole; for the others, this adds the alias's slot in each further position.
+        fn add_slots_of_siblings(
+            &self,
+            pre: &OwnedValue,
+            written: &[(usize, Vec<OwnedValue>)],
+            aliases: &mut Vec<Vec<OwnedValue>>,
+        ) {
+            let mut at = 0;
+            while let Some(alias) = aliases.get(at) {
+                let mut slots = Vec::new();
+                for idx in prefixes_in(&self.external_by_member, alias, false) {
+                    let Some((first, others)) = self.external_groups[idx].split_first() else {
+                        continue;
+                    };
+                    if written.iter().any(|(w, _)| *w == idx) || !path_starts_with(alias, first) {
+                        continue;
+                    }
+                    slots.extend(
+                        others
+                            .iter()
+                            .map(|other| [other, &alias[first.len()..]].concat())
+                            .filter(|slot| get_value_at_path(pre, slot).is_some()),
+                    );
+                }
+                aliases.extend(slots);
+                at += 1;
+            }
         }
 
         /// Whether any alias position lies strictly *below* `prefix` — the
@@ -4395,6 +4429,61 @@ pub mod alias_identity {
         found
     }
 
+    /// Where the nodes that left their position live now, for [`rehomed_table`].
+    struct NewHomes<'t> {
+        table: &'t AliasTable,
+        /// The replaced anchors that have a new home, by position, and that home.
+        anchors_at: HashMap<Vec<u8>, usize>,
+        anchors: Vec<Option<Vec<OwnedValue>>>,
+        /// The replaced members of external groups, by position, each with its group; and the
+        /// positions such a group has now. A position is only ever added at the end, so the first
+        /// one, where the aliases inside the node are listed, stays the same.
+        members_at: HashMap<Vec<u8>, usize>,
+        members: Vec<(&'t [OwnedValue], usize)>,
+        groups: Vec<Vec<Vec<OwnedValue>>>,
+    }
+
+    impl NewHomes<'_> {
+        /// The innermost replaced member above `position` (or at it, when `whole`) whose node
+        /// lives on somewhere: the length of its position, and the node's positions now.
+        fn member_above(
+            &self,
+            position: &[OwnedValue],
+            whole: bool,
+        ) -> Option<(usize, &[Vec<OwnedValue>])> {
+            let above = prefixes_in(&self.members_at, position, whole);
+            above.into_iter().rev().find_map(|at| {
+                let (member, group) = self.members[at];
+                let homes = self.groups[group].as_slice();
+                (!homes.is_empty()).then_some((member.len(), homes))
+            })
+        }
+
+        /// Where `src`, a position inside a node that left (or at it, when `whole`), is now.
+        /// `None` for any other position, and where nothing holds the node any more.
+        fn of(&self, src: &[OwnedValue], whole: bool) -> Option<Vec<OwnedValue>> {
+            let anchor = prefixes_in(&self.anchors_at, src, whole)
+                .pop()
+                .and_then(|at| Some((self.table.groups[at].0.len(), self.anchors[at].as_ref()?)));
+            let member = self
+                .member_above(src, whole)
+                .map(|(len, homes)| (len, &homes[0]));
+            let (len, home) = match (anchor, member) {
+                (Some(anchor), Some(member)) if member.0 > anchor.0 => member,
+                (Some(anchor), _) => anchor,
+                (None, member) => member?,
+            };
+            Some([home, &src[len..]].concat())
+        }
+
+        fn set_anchor(&mut self, at: usize, home: Vec<OwnedValue>) {
+            self.anchors[at] = Some(home);
+            if let Some(key) = position_key(&self.table.groups[at].0) {
+                self.anchors_at.insert(key, at);
+            }
+        }
+    }
+
     /// What a stage did to the positions of a table, for [`rehomed_table`].
     struct Replaced<'f> {
         /// Whether a node above the position was replaced or removed.
@@ -4513,14 +4602,16 @@ pub mod alias_identity {
 
         // Process existing external groups first so nested anchors defined inside a replaced
         // external-group member can re-home onto its surviving sibling(s) (#9014).
-        let mut final_external_groups: Vec<Vec<Vec<OwnedValue>>> =
-            vec_with_capacity(table.external_groups.len());
-        let mut ext_remap: Vec<Option<usize>> = vec![None; table.external_groups.len()];
-        let mut ext_rehomed: Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)> = Vec::new();
+        let mut new_homes = NewHomes {
+            table,
+            anchors_at: HashMap::new(),
+            anchors: vec![None; table.groups.len()],
+            members_at: HashMap::new(),
+            members: Vec::new(),
+            groups: vec![Vec::new(); table.external_groups.len()],
+        };
         for (old_idx, members) in table.external_groups.iter().enumerate() {
             if !ext_affected[old_idx] {
-                ext_remap[old_idx] = Some(final_external_groups.len());
-                final_external_groups.push(members.clone());
                 continue;
             }
             let kept: Vec<Vec<OwnedValue>> = members
@@ -4528,15 +4619,12 @@ pub mod alias_identity {
                 .filter(|m| !ext_member_replaced(m))
                 .cloned()
                 .collect();
-            if !kept.is_empty() {
-                ext_remap[old_idx] = Some(final_external_groups.len());
-                final_external_groups.push(kept.clone());
-            }
             for m in members {
                 if ext_member_replaced(m) {
-                    if !kept.is_empty() {
-                        ext_rehomed.push((m.clone(), kept.clone()));
+                    if let Some(key) = position_key(m) {
+                        new_homes.members_at.insert(key, new_homes.members.len());
                     }
+                    new_homes.members.push((m, old_idx));
                     if let Some(rehome_map) = rehome.as_deref_mut() {
                         rehome_map.record(RehomeEntry {
                             old_prefix: m.clone(),
@@ -4548,6 +4636,7 @@ pub mod alias_identity {
                     }
                 }
             }
+            new_homes.groups[old_idx] = kept;
         }
 
         let kept_aliases: Vec<Vec<Vec<OwnedValue>>> = table
@@ -4571,38 +4660,21 @@ pub mod alias_identity {
             .collect();
         replaced_order.sort_by_key(|&at| table.groups[at].0.len());
 
-        let mut rehomed_def: Vec<Option<Vec<OwnedValue>>> = vec![None; table.groups.len()];
         let mut rehomed_all_homes: Vec<Vec<Vec<OwnedValue>>> = vec![Vec::new(); table.groups.len()];
         let mut new_groups: Vec<AliasGroup> = vec_with_capacity(table.groups.len());
         let mut new_orig_defs: Vec<Vec<OwnedValue>> = vec_with_capacity(table.groups.len());
-        let mut added_external_groups: Vec<Vec<Vec<OwnedValue>>> = Vec::new();
+        // Whether an anchor's new home is one inside the new home of another node.
+        let mut inside_another = vec![false; table.groups.len()];
 
-        for (at, (def, aliases)) in table.groups.iter().enumerate() {
-            if !group_replaced[at] {
-                new_groups.push((def.clone(), aliases.clone()));
-                new_orig_defs.push(table.orig_defs[at].clone());
-            }
-        }
-        // The groups with a new home so far, and the replaced external members, by position.
-        let mut rehomed_at: HashMap<Vec<u8>, usize> = HashMap::new();
-        let ext_rehomed_at: HashMap<Vec<u8>, usize> = ext_rehomed
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (old_m, _))| Some((position_key(old_m)?, i)))
-            .collect();
         for &at in &replaced_order {
             let def = &table.groups[at].0;
-            let outer_group = prefixes_in(&rehomed_at, def, false).pop();
-            let outer_ext = prefixes_in(&ext_rehomed_at, def, false)
+            let outer_group = prefixes_in(&new_homes.anchors_at, def, false)
                 .pop()
-                .map(|i| &ext_rehomed[i]);
-            let outer_bases: Option<(usize, &[Vec<OwnedValue>])> = match (outer_group, outer_ext) {
-                (Some(o), Some((old_m, kept))) if old_m.len() > table.groups[o].0.len() => {
-                    Some((old_m.len(), kept.as_slice()))
-                }
-                (Some(o), _) => Some((table.groups[o].0.len(), rehomed_all_homes[o].as_slice())),
-                (None, Some((old_m, kept))) => Some((old_m.len(), kept.as_slice())),
-                (None, None) => None,
+                .map(|o| (table.groups[o].0.len(), rehomed_all_homes[o].as_slice()));
+            let outer_bases = match (outer_group, new_homes.member_above(def, false)) {
+                (Some(outer), Some(member)) if member.0 > outer.0 => Some(member),
+                (Some(outer), _) => Some(outer),
+                (None, member) => member,
             };
             if let Some((outer_len, outer_homes)) = outer_bases {
                 let suffix = &def[outer_len..];
@@ -4613,12 +4685,8 @@ pub mod alias_identity {
                     h.extend_from_slice(suffix);
                     homes.push(h);
                 }
-                let primary = homes[0].clone();
-                rehomed_def[at] = Some(primary.clone());
-                if !kept_aliases[at].is_empty() {
-                    new_groups.push((primary, kept_aliases[at].clone()));
-                    new_orig_defs.push(table.orig_defs[at].clone());
-                }
+                new_homes.set_anchor(at, homes[0].clone());
+                inside_another[at] = true;
                 let mut candidates = homes;
                 candidates.extend(kept_aliases[at].iter().cloned());
                 rehomed_all_homes[at].clone_from(&candidates);
@@ -4633,10 +4701,9 @@ pub mod alias_identity {
                 }
             } else {
                 let kept = &kept_aliases[at];
-                if !kept.is_empty() {
-                    added_external_groups.push(kept.clone());
+                if let Some(first) = kept.first() {
+                    new_homes.set_anchor(at, first.clone());
                 }
-                rehomed_def[at] = kept.first().cloned();
                 rehomed_all_homes[at].clone_from(kept);
                 if let Some(rehome_map) = rehome.as_deref_mut() {
                     rehome_map.record(RehomeEntry {
@@ -4648,13 +4715,83 @@ pub mod alias_identity {
                     });
                 }
             }
-            if rehomed_def[at].is_some() {
-                if let Some(key) = position_key(def) {
-                    rehomed_at.insert(key, at);
+        }
+
+        // A position inside a node that left moves to the node's first new position (#9269): an
+        // alias, and a member of an external group, which stays shared with the others there.
+        // Where that is all a node has left, it is the node's own new home, which can in turn be
+        // the one a position inside *it* needs. An alias comes after its anchor, so going through
+        // the anchors backwards follows a chain of them in one round.
+        let mut open_members: Vec<usize> = (0..new_homes.members.len()).collect();
+        let mut open_anchors: Vec<usize> = (0..table.groups.len())
+            .rev()
+            .filter(|&at| group_replaced[at] && new_homes.anchors[at].is_none())
+            .collect();
+        loop {
+            let open = open_members.len() + open_anchors.len();
+            open_members.retain(|&i| {
+                let (member, group) = new_homes.members[i];
+                let home = new_homes.of(member, false);
+                let is_open = home.is_none();
+                new_homes.groups[group].extend(home);
+                is_open
+            });
+            open_anchors.retain(|&at| {
+                let (def, aliases) = &table.groups[at];
+                let home = new_homes.of(def, false);
+                inside_another[at] = home.is_some();
+                let home = home.or_else(|| aliases.iter().find_map(|a| new_homes.of(a, false)));
+                let is_open = home.is_none();
+                if let Some(home) = home {
+                    new_homes.set_anchor(at, home);
                 }
+                is_open
+            });
+            if open_members.len() + open_anchors.len() == open {
+                break;
             }
         }
-        final_external_groups.extend(added_external_groups);
+        let moved_aliases: Vec<Vec<Vec<OwnedValue>>> = table
+            .groups
+            .iter()
+            .map(|(_, aliases)| {
+                let moved = aliases.iter().filter_map(|a| new_homes.of(a, false));
+                moved.collect()
+            })
+            .collect();
+
+        let mut final_external_groups: Vec<Vec<Vec<OwnedValue>>> =
+            vec_with_capacity(table.external_groups.len());
+        let mut ext_remap: Vec<Option<usize>> = vec![None; table.external_groups.len()];
+        for (old_idx, members) in table.external_groups.iter().enumerate() {
+            let now = if ext_affected[old_idx] {
+                &new_homes.groups[old_idx]
+            } else {
+                members
+            };
+            if !now.is_empty() {
+                ext_remap[old_idx] = Some(final_external_groups.len());
+                final_external_groups.push(now.clone());
+            }
+        }
+        for (at, (def, aliases)) in table.groups.iter().enumerate() {
+            if !group_replaced[at] {
+                new_groups.push((def.clone(), [&aliases[..], &moved_aliases[at]].concat()));
+                new_orig_defs.push(table.orig_defs[at].clone());
+            }
+        }
+        for &at in &replaced_order {
+            let aliases = [&kept_aliases[at][..], &moved_aliases[at]].concat();
+            match &new_homes.anchors[at] {
+                Some(_) if aliases.is_empty() => {}
+                Some(def) if inside_another[at] => {
+                    new_groups.push((def.clone(), aliases));
+                    new_orig_defs.push(table.orig_defs[at].clone());
+                }
+                Some(_) => final_external_groups.push(aliases),
+                None => {}
+            }
+        }
 
         let mut new_external_written = Vec::new();
         for (old_idx, canon) in table.external_written.borrow().iter() {
@@ -4665,19 +4802,7 @@ pub mod alias_identity {
             }
         }
 
-        let rehome_source = |src: &[OwnedValue]| -> Option<Vec<OwnedValue>> {
-            let (old_len, new_base) = if let Some(at) = prefixes_in(&rehomed_at, src, true).pop() {
-                (table.groups[at].0.len(), rehomed_def[at].as_ref()?)
-            } else {
-                let (old_m, kept) =
-                    &ext_rehomed[prefixes_in(&ext_rehomed_at, src, true).into_iter().min()?];
-                (old_m.len(), kept.first()?)
-            };
-            let mut out = vec_with_capacity(new_base.len() + src.len() - old_len);
-            out.extend_from_slice(new_base);
-            out.extend_from_slice(&src[old_len..]);
-            Some(out)
-        };
+        let rehome_source = |src: &[OwnedValue]| new_homes.of(src, true);
         let rehome_member_home = |home: &[OwnedValue]| -> Option<Vec<OwnedValue>> {
             let (key, src) = home.split_last()?;
             let mut new_home = rehome_source(src)?;
@@ -7252,7 +7377,7 @@ pub mod alias_identity {
         let (sources_changed, updated_mappings) = with_table(|table| {
             propagate_merged_members(pre, post, &table.merged);
             let sources_changed = reorder_merged_mappings(pre, post, &table.merged_mappings, None);
-            propagate_anchor_writes(pre, post, &table.mirror_groups());
+            propagate_anchor_writes(pre, post, &table.mirror_groups(pre));
             table.wrote.set(true);
             (
                 sources_changed,
@@ -7714,7 +7839,7 @@ pub mod alias_identity {
         };
         super::propagate_merged_members_rebased(pre, post, &table.merged, ops);
         let _ = reorder_merged_mappings(pre, post, &table.merged_mappings, Some(ops));
-        super::propagate_anchor_writes_rebased(pre, post, &table.mirror_groups(), ops);
+        super::propagate_anchor_writes_rebased(pre, post, &table.mirror_groups(pre), ops);
         let rebased = Rc::new(table.rebase(ops, pre, post));
         TABLE.with(|t| *t.borrow_mut() = Some(rebased));
         super::int_mapping_keys::rebase(ops);
