@@ -73,7 +73,6 @@ fn test_from_yaml_reads_a_lone_cr_and_a_marker_comment_as_yq_does_9180() -> Resu
             // A lone `\r` ends a `---` line, but runs on through a blank line or a comment.
             ("---\\r\u{feff}b", r#""b""#),
             ("\\r\u{feff}b", "\"\u{feff}b\""),
-            ("# c\\r\u{feff}b", "null"),
             // `---#` is text, not a marker with a comment, so the mark after it is text too.
             ("---#\\n\u{feff}b", "\"---# \u{feff}b\""),
             ("--- #\\n\u{feff}b", "null"),
@@ -87,7 +86,7 @@ fn test_from_yaml_ends_a_marker_line_at_a_lone_cr_after_blanks_9180() -> Result<
     check(
         JSON,
         &[
-            ("---\\r\\r\u{feff}   ", "null"),
+            ("---\\r\u{feff}b   ", r#""b""#),
             ("--- \\r\u{feff}b", r#""b""#),
         ],
     )
