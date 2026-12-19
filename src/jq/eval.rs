@@ -45087,7 +45087,7 @@ fn format_lua_commented(
                 self.out.push('{');
                 self.indent += 1;
             }
-            for (i, (key, value)) in entries.iter().enumerate() {
+            for (i, (key, value)) in entries.occurrences().enumerate() {
                 let (key_comments, value_comments) = comments.entry(i, key);
                 if !global || i > 0 {
                     self.indent();
@@ -45275,7 +45275,7 @@ fn format_toml_commented(
     fn inline_table(entries: &ObjectMap, depth: usize) -> String {
         assert_value_tree_depth(depth);
         let parts: Vec<String> = entries
-            .iter()
+            .occurrences()
             .filter(|(_, value)| !value.is_null())
             .map(|(name, value)| format!("{} = {}", key(name), inline(value, depth + 1)))
             .collect();
@@ -45420,7 +45420,7 @@ fn format_toml_commented(
             assert_value_tree_depth(depth);
             // Not `is_attribute`: yq's `encodeSeparateMapping` does not count a `null` as an attribute, while
             // its `isTomlAttribute` (the root's partition) does -- two predicates in yq, ported as they are.
-            let has_attrs = entries.values().any(|value| match value {
+            let has_attrs = entries.occurrences().any(|(_, value)| match value {
                 OwnedValue::Object(_) => false,
                 OwnedValue::Array(items) => !is_tables(items),
                 other if other.is_null() => false,
@@ -45433,7 +45433,7 @@ fn format_toml_commented(
                 self.body(path, entries, comments, depth + 1);
                 return;
             }
-            for (index, (name, value)) in entries.iter().enumerate() {
+            for (index, (name, value)) in entries.occurrences().enumerate() {
                 let (_, value_comments) = comments.entry(index, name);
                 match value {
                     OwnedValue::Object(inner) => {
@@ -45458,7 +45458,7 @@ fn format_toml_commented(
             depth: usize,
         ) {
             assert_value_tree_depth(depth);
-            for (index, (name, value)) in entries.iter().enumerate() {
+            for (index, (name, value)) in entries.occurrences().enumerate() {
                 let (_, value_comments) = comments.entry(index, name);
                 match value {
                     OwnedValue::Object(_) => {}
@@ -45469,7 +45469,7 @@ fn format_toml_commented(
                     scalar => self.attribute(name, scalar, value_comments),
                 }
             }
-            for (index, (name, value)) in entries.iter().enumerate() {
+            for (index, (name, value)) in entries.occurrences().enumerate() {
                 if let OwnedValue::Array(items) = value {
                     if is_tables(items) {
                         let (_, value_comments) = comments.entry(index, name);
@@ -45477,7 +45477,7 @@ fn format_toml_commented(
                     }
                 }
             }
-            for (index, (name, value)) in entries.iter().enumerate() {
+            for (index, (name, value)) in entries.occurrences().enumerate() {
                 if let OwnedValue::Object(inner) = value {
                     let (_, value_comments) = comments.entry(index, name);
                     let mut child = path.to_vec();
@@ -45501,12 +45501,12 @@ fn format_toml_commented(
         wrote_root_attr: false,
     };
     toml.comment(&comments.own.head);
-    for (index, (name, value)) in entries.iter().enumerate() {
+    for (index, (name, value)) in entries.occurrences().enumerate() {
         if is_attribute(value) {
             toml.top_level(name, value, comments.entry(index, name).1);
         }
     }
-    for (index, (name, value)) in entries.iter().enumerate() {
+    for (index, (name, value)) in entries.occurrences().enumerate() {
         if !is_attribute(value) {
             toml.top_level(name, value, comments.entry(index, name).1);
         }
@@ -45625,7 +45625,7 @@ fn format_kyaml_commented(
             OwnedValue::Object(entries) if entries.is_empty() => out.push_str("{}"),
             OwnedValue::Object(entries) => {
                 out.push_str("{\n");
-                for (index, (name, entry)) in entries.iter().enumerate() {
+                for (index, (name, entry)) in entries.occurrences().enumerate() {
                     let (key_comments, value_comments) = comments.entry(index, name);
                     let entry_level = level + indent;
                     block(out, &key_comments.head, entry_level);
@@ -45892,7 +45892,7 @@ fn format_shell_variables(value: &OwnedValue, separator: &str, unwrap: bool) -> 
         assert_value_tree_depth(depth);
         match value {
             OwnedValue::Object(obj) => {
-                for (key, val) in obj {
+                for (key, val) in obj.occurrences() {
                     walk(
                         val,
                         &append(path, key, separator),
