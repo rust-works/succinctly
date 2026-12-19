@@ -259,6 +259,28 @@ fn a_string_key_written_again_after_the_del_stays_a_string_9193() {
     }
 }
 
+/// The same for a key that a write after another stage makes again, where the stages from the first
+/// unread one are matched at once: a metadata write (`.m["1"] style="double"`) spells a key too.
+#[test]
+fn a_string_key_made_again_by_a_later_unread_stage_stays_a_string_9193() {
+    const SEQ: &str = "m:\n  \"1\": b\n  k: c\nd: [a, \"b\", b]\n";
+    const MAP: &str = "d:\n  \"1\": {k: 0}\n  x: {k: 0}\n";
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &str)] = &[
+        (SEQ, "del(.m[1]) | del(.m[] | select(. == \"b\")) | .m[\"1\"] style=\"double\"", "m:\n  k: c\n  \"1\": \"null\"\nd: [a, \"b\", b]\n"),
+        (SEQ, "del(.m[1]) | .m[\"0x1\"] = \"n\" | .m[\"1\"] style=\"double\"", "m:\n  k: c\n  \"0x1\": n\n  \"1\": \"null\"\nd: [a, \"b\", b]\n"),
+        (SEQ, "del(.d[0]) | del(.m[\"1\"]) | .m[\"1\"] style=\"double\"", "m:\n  k: c\n  \"1\": \"null\"\nd: [\"b\", b]\n"),
+        (SEQ, "del(.d[0]) | del(.m[] | select(. == \"b\")) | .m[\"1\"] style=\"double\"", "m:\n  k: c\n  \"1\": \"null\"\nd: [\"b\", b]\n"),
+        (SEQ, "del(.d[0]) | .x style=\"\" | .m[\"1\"] = 5 | .m = {1: 6}", "m:\n  1: 6\nd: [\"b\", b]\nx: null\n"),
+        (MAP, "del(.d[1]) | .d[].k = 5 | .d[\"1\"] = 5", "d:\n  x: {k: 5}\n  \"1\": 5\n"),
+        (MAP, "del(.d[1]) | .d[].k = 5 | .d[\"1\"].k = 5", "d:\n  x: {k: 5}\n  \"1\":\n    k: 5\n"),
+    ];
+    for &(doc, filter, expected) in rows {
+        let (out, code) = run_yq_stdin(filter, doc, &[]).unwrap();
+        assert_eq!((out.as_str(), code), (expected, 0), "{filter} on {doc:?}");
+    }
+}
+
 /// A sibling with nothing to iterate does not change what a condition on `key` picks.
 #[test]
 fn a_condition_on_the_key_beside_a_node_without_items_9193() {

@@ -8195,8 +8195,10 @@ fn chain_stages_of(stage: &Expr) -> Option<Vec<ChainStage<'_>>> {
     Some(stages)
 }
 
-/// Whether `stage` writes in place and removes nothing, so that what it leaves lines up slot by slot
-/// with what it was given ([`ChainStage::Rest`]).
+/// Whether `stage` is a chain of writes with no `del` in it, so that [`ChainStage::Rest`] can match
+/// what it leaves to what it was given. That is slot by slot for a write in place. A write that moves
+/// items (`.d |= .[1:]`, `reverse`, `sort_by`, `unique`) passes too, and a later stage in the same
+/// `Rest` then matches by the slot they moved from.
 fn writes_without_del(stage: &Expr) -> bool {
     is_write_chain(stage)
         && !jq::walk::contains_builtin(stage, |b| {
@@ -8397,6 +8399,7 @@ fn reconcile_presentation_by_stage(
         let (targets, copy) = match stage {
             ChainStage::Identity => continue,
             ChainStage::Rest(rest) => {
+                let parts = rest;
                 let rest = Expr::Pipe(rest.iter().map(|s| (*s).clone()).collect::<Vec<_>>().into());
                 let written_by = |stages: &Expr| {
                     collect_write_targets_with_aliases_and_int_keys(
@@ -8423,6 +8426,38 @@ fn reconcile_presentation_by_stage(
                     &before,
                     &mut tree,
                 );
+                // A key an earlier `del` removed and one of these stages writes again is new, and
+                // a string where the filter spells one (`.m["1"] style="double"`).
+                let mut spelled: Vec<WriteTarget> = Vec::new();
+                for part in parts {
+                    let written = match strip_parens(part) {
+                        Expr::MetaAssign { target, .. } => {
+                            let mut path = Vec::new();
+                            static_path_steps(target, &mut path)
+                                .then(|| WriteTarget {
+                                    path,
+                                    kind: WriteKind::Set,
+                                    fresh: false,
+                                    copies: false,
+                                    stage: 0,
+                                    array_shape: ArrayWriteShape::None,
+                                    literal_keys: None,
+                                    spelled_keys: Vec::new(),
+                                })
+                                .into_iter()
+                                .collect()
+                        }
+                        _ => written_by(part).unwrap_or_default(),
+                    };
+                    // A node replaced whole takes the keys spelled under it (`.m = {1: 6}`).
+                    for new in written.iter().filter(|t| t.fresh || t.copies) {
+                        spelled.retain(|old| {
+                            old.path.len() <= new.path.len() || !old.path.starts_with(&new.path)
+                        });
+                    }
+                    spelled.extend(written);
+                }
+                mark_string_keys(&value, result_value, &mut tree, &spelled, || true);
                 return Some(tree);
             }
             ChainStage::Set(path, literal, expr) => {
