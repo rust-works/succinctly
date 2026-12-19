@@ -4593,6 +4593,76 @@ fn yq_always_answers(expr: &Expr) -> bool {
     }
 }
 
+/// `expr` inside its parentheses.
+fn unwrap_paren_mut(expr: &mut Expr) -> &mut Expr {
+    match expr {
+        Expr::Paren(inner) => unwrap_paren_mut(inner),
+        other => other,
+    }
+}
+
+/// Take from a `del` stage the targets that climb `idle_climbs` or fewer parents up from its input
+/// (`parent`, `parent | line`), which name nothing it can delete (#9131).
+fn yq_drop_idle_climbs(stage: &mut Expr, idle_climbs: usize) {
+    if idle_climbs == 0 {
+        return;
+    }
+    if let Expr::Builtin(Builtin::Del(target)) = unwrap_paren_mut(stage) {
+        match super::eval::yq_del_targets_not_climbing(target, idle_climbs) {
+            Some(rest) => **target = rest,
+            None => *stage = Expr::Identity,
+        }
+    }
+}
+
+/// What [`yq_pass_on_through_pipe`] knows of the input of one stage.
+#[derive(Clone, Copy, Default)]
+struct YqStageInput {
+    has_parent: bool,
+    /// How many climbs from it name nothing a `del` can delete (#9131), which the place it was read
+    /// from does not tell: `parent` of an item of `.a | [.]` is the array, which has `.a`'s parent,
+    /// and a node `split_doc` passes on has no parent.
+    idle_climbs: usize,
+    /// It is an array just built from a node that has a parent.
+    new_array: bool,
+}
+
+/// [`yq_pass_on_child_self_del`] for the stages of a pipe, those of a pipe in parentheses among
+/// them included. Returns what is known of the pipe's results.
+fn yq_pass_on_through_pipe(
+    stages: &mut super::expr::PipeStages,
+    mut input: YqStageInput,
+) -> YqStageInput {
+    let mut rebuilt: Vec<Expr> = stages.iter().cloned().collect();
+    for stage in &mut rebuilt {
+        match unwrap_paren_mut(stage) {
+            Expr::Pipe(inner) => {
+                input = yq_pass_on_through_pipe(inner, input);
+                continue;
+            }
+            Expr::Builtin(Builtin::Map(f)) if input.new_array => yq_drop_idle_climbs(f, 1),
+            stage => yq_drop_idle_climbs(stage, input.idle_climbs),
+        }
+        let now = super::eval::unwrap_paren(stage);
+        let new_array = input.has_parent && matches!(now, Expr::Array(_));
+        let idle_climbs = match now {
+            Expr::Index { .. } | Expr::Iterate if input.new_array => 1,
+            Expr::Builtin(Builtin::SplitDoc) => usize::MAX,
+            Expr::Identity | Expr::Builtin(Builtin::Del(_) | Builtin::Select(_)) => {
+                input.idle_climbs
+            }
+            _ => 0,
+        };
+        input = YqStageInput {
+            has_parent: yq_pass_on_child_self_del(stage, input.has_parent),
+            idle_climbs,
+            new_array,
+        };
+    }
+    *stages = rebuilt.into();
+    input
+}
+
 /// yq: `del(.)` of a node that has a parent passes the node on (#9057, #9058), and yq gives a
 /// parent to more than what was navigated to: `.b | . + 1 | del(.)` answers `3`, where an owned
 /// value here carries no parent and the `del` dropped it, which with `-i` emptied the file. So
@@ -4616,12 +4686,11 @@ fn yq_pass_on_child_self_del(expr: &mut Expr, has_parent: bool) -> bool {
         Expr::Format(_) => has_parent,
         Expr::Paren(inner) | Expr::Optional(inner) => walk(inner, has_parent),
         Expr::Pipe(stages) => {
-            let mut rebuilt: Vec<Expr> = stages.iter().cloned().collect();
-            let out = rebuilt
-                .iter_mut()
-                .fold(has_parent, |parent, stage| walk(stage, parent));
-            *stages = rebuilt.into();
-            out
+            let input = YqStageInput {
+                has_parent,
+                ..YqStageInput::default()
+            };
+            yq_pass_on_through_pipe(stages, input).has_parent
         }
         Expr::Comma(branches) => {
             let mut all = true;
@@ -4676,6 +4745,17 @@ fn yq_pass_on_child_self_del(expr: &mut Expr, has_parent: bool) -> bool {
             if has_parent && matches!(super::eval::unwrap_paren(target), Expr::Identity) =>
         {
             *expr = Expr::Identity;
+            true
+        }
+        // The same of a target beside others (`.q | del(.[1], line)`, #9131): it deletes nothing
+        // from the node passed on. `.q` may be missing, and its `null` carries no parent here.
+        Expr::Builtin(Builtin::Del(target))
+            if has_parent && super::eval::yq_del_names_input(target) =>
+        {
+            match super::eval::yq_del_targets_beside_input(target) {
+                Some(rest) => **target = rest,
+                None => *expr = Expr::Identity,
+            }
             true
         }
         Expr::Builtin(Builtin::Map(f)) => {

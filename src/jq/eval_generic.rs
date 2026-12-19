@@ -9200,11 +9200,11 @@ fn yq_del_child_input<S: EvalSemantics, C: DocumentCursor>(
     if let Expr::Optional(inner) = stage {
         stage = unwrap_paren(inner);
     }
-    matches!(stage, Expr::Builtin(Builtin::Del(_))).then(|| {
-        crate::jq::eval::yq_del_input_has_parent::enter(
-            cursor.is_some_and(|c| c.document_parent().is_some()),
-        )
-    })
+    let Expr::Builtin(Builtin::Del(target)) = stage else {
+        return None;
+    };
+    let depth = cursor.map(|c| crate::jq::eval::yq_del_input_depth(target, &c));
+    Some(crate::jq::eval::yq_del_input_has_parent::enter(depth))
 }
 
 /// [`bridge_to_full_evaluator`] for a sink-driven caller: same materialize +

@@ -3465,6 +3465,21 @@ that reaches the root variable through anything but identities still empties the
 `. as $y | del($y // .)` and `. as $y | del($y | select(true))` print nothing where yq prints it.
 Since [#8454](https://github.com/rust-works/succinctly/issues/8454) and [#2643](https://github.com/rust-works/succinctly/issues/2643), a variable bound below the root (`.a as $y | del($y)` deletes `.a`) and the mixed orders (`del(.a, $y)`, `del($y, .a)`) match yq as well (`tests/yq_cli/i2643b.rs` and `tests/yq_cli/i8454.rs`).
 
+A target that reads metadata of `del()`'s own input (`line`, `. | tag`, `key`) names that input, as in yq ([#9131](https://github.com/rust-works/succinctly/issues/9131)): `.a |= del(line)` deletes `.a`, and at the document root it stops the delete after every target has padded its array.
+These shapes in an update still differ.
+`parent` there deletes the updated node's parent in yq (`.a.b |= del(parent)` removes `.a`), and changes nothing here; a reader of it (`del((parent | line))`) is refused.
+yq keeps the value of an integer mapping key there (`.a[0] |= del(line)` on `a: {0: 5}`), but deletes it for `key`, and deletes the value of a quoted `"0"`; a key that starts with a digit keeps its value here for every such target, because the type of a key is not known on every route.
+`.a[0] |= del(.)` deletes the value of an integer key here, and yq keeps it.
+In an input file with an alias or a merge key anywhere in it, such a target deletes nothing in an update, and yq deletes the updated node.
+With `--eval-all` the same holds for any input that contains a `*` or a `<`, and in every mode for a filter with `load`, `from_yaml`, `env(X)` or `eval`, whose documents may have them.
+A reader after a comma that holds `.` (`.a |= del((.c, .) | line)`) or after a `select` in the target (`.a[] |= del(select(key == 0) | line)`) deletes the updated node in yq, and nothing here, and so does a `del` after a computed value that keeps its node's parent (`.a.c |= (. + 1 | del(line))`).
+After a binding or an `omit` in the body (`.a |= (. as $q | del(line))`) yq deletes the updated node as well, and it stays here.
+So it does after a write or a `sort_keys` in a `with` (`with(.a; sort_keys(.) | del(line))`); the same body in `.a |= (...)` matches yq.
+`.a |= map_values(del(line))` empties `.a` in yq and changes nothing here, and `.a |= del(.. | line)` empties `.a` here where yq deletes it.
+Outside an update, a reader of a computed value (`null | del(.[1], line)`) changes nothing about the other targets here; yq stops at it where the value has no parent.
+So it is at the document root after an earlier stage: `.z = 1 | del(.l[2], line)` pads `.l` in yq, and not here.
+`parent` is counted from where the node was read, except for an item of an array the filter has just built and a node `split_doc` has just passed on: after another step (`.a | split_doc | .x | del(.[0], parent)`) it may name nothing here where it stops the delete in yq.
+
 `del(.)` of a node that has a parent answers that node ([#9057](https://github.com/rust-works/succinctly/issues/9057)): `.a | del(.)` prints `.a`, and `.a | del(.x, .)` prints it without `x`, as yq does.
 yq also removes the node from the document, which `succinctly yq` does not: after `.a | del(.)`, `parent` and `(.a | del(.)) as $v | .` still see `.a`, where yq's answers lack it.
 A value computed from a node has that node's parent in yq, so `del(.)` passes it on too ([#9058](https://github.com/rust-works/succinctly/issues/9058)): `.b | . + 1 | del(.)` prints `3`, as do `tostring`, `length`, `sort`, comparisons, a missing key's `null` and a write's result (`.a | del(.x) | del(.)`), and `.a |= (.x | del(.))` sets `.a` to `.x`.

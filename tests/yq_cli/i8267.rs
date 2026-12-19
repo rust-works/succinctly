@@ -325,7 +325,7 @@ fn test_del_comma_inside_pipe_8267() -> Result<()> {
     }
 
     // Stored `null` with comma inside pipe vivifies `n: []` and stops at `1` on the direct walker,
-    // and refuses safely on the `line` fallback route instead of silently losing vivification.
+    // and beside a `line` of the document root, which the same walker answers (#9131).
     let null_doc = "b: 2\nn: null\n";
     let (stdout, code) = run(
         &["yq", "-o=json", "-I0", "del(.b, (.n[] | (.a, 1)))"],
@@ -336,7 +336,7 @@ fn test_del_comma_inside_pipe_8267() -> Result<()> {
         &["yq", "-o=json", "-I0", "del(line, .b, (.n[] | (.a, 1)))"],
         null_doc,
     )?;
-    assert_eq!((stdout.as_str(), code), ("", 1));
+    assert_eq!((stdout.as_str(), code), ("{\"b\":2,\"n\":[]}\n", 0));
 
     // Nested document container variable after empty stage: `$v` deletes `.x`, `$v | .sub` does not.
     let nested_var_doc = "x:\n  sub: 10\na: 1\ne: []\nb: 2\n";
@@ -467,43 +467,52 @@ fn test_jq_del_unchanged_8267() -> Result<()> {
 }
 
 /// A list with a genuinely unadmitted mutating target (`flatten`) beside a once-answered stop, or
-/// a non-stop `Other` / slot-keeping `[...]` / empty-left binary fallback / unmarked `IndexExpr`
-/// target on the `line` fallback route, refuses loudly rather than silently mis-ordering or
-/// inserting a bogus stop.
+/// an operator over `key`, refuses loudly rather than silently mis-ordering or inserting a bogus
+/// stop.
 #[test]
 fn test_del_keeps_the_refusal_beside_a_new_stop_8267() -> Result<()> {
     for filter in [
         r#"del(.a, (.e[] | "x\(.)"), (.c | flatten))"#,
-        "del(line, .a, (.e[] | [1] | .[0]))",
-        r#"del(line, .a, (.e[] | {"b": 1} | (.b + 1)))"#,
-        r#"{"k": 1} as $v | del(line, .a, (.e[] | (false // $v.k)))"#,
-        // Blocker 1 fallback refusals: empty-left `or`/`==`/`!=`/`+` falls back to `right`.
-        ".b as $v | del(line, .a, (.e[] | 1 | (select(false) or $v)))",
-        ".b as $v | del(line, .a, (.e[] | 1 | (select(false) == $v)))",
-        ".b as $v | del(line, .a, (.e[] | 1 | (select(false) + $v)))",
-        ".b as $v | del(line, .a, (.e[] | 1 | ((1 | select(false)) or $v)))",
-        r#"del(line, .a, (.e[] | {"b": 1} | (select(false) + .b)))"#,
-        r#"del(line, .a, (.e[] | {"b": 1} | ((. | select(false)) or .b)))"#,
-        r#"del(line, .a, (.e[] | {"b": 1} | ((. | select(false)) == .b)))"#,
-        r#"del(line, .a, (.e[] | {"b": 1} | ((. | select(false)) != .b)))"#,
-        // Blocker 2 fallback refusals: `[...]` after a parented node keeps its slot in yq.
-        "del(line, .a, (.c[] | [.]), (.e[] | 1 | tostring | select(false)))",
-        r#"del(line, .a, (.e[] | "x\(.)"), (.c[] | [.]))"#,
-        "del(line, .a, (.c[] | [1]))",
-        "del(line, .a, (.c[] | []))",
-        ".b as $v | del(line, .a, ($v | [.]))",
-        "([1, 2][0]) as $v | del(line, .a, ($v | [.]))",
-        ".b as $v | del(line, .a, (.e[] | 1 | (false // ($v | [.]))))",
-        // Non-empty `Other` binary ops with `key` still refuse safely on the `line` fallback.
         "del(line, .a, (.c[] | (key == 3)))",
         "del(line, .a, (.c[] | (1 + key)))",
-        // Blocker 3 fallback refusal: `IndexExpr` over re-emitting target on RHS of `//`.
-        r#"del(line, .a, (.e[] | (false // ({"a": 1} + {"k": 2})["k" + ""])))"#,
-        r#"del(line, .a, (.e[] | (false // ({"a": 1} + {"k": 2})["k" + ""]?)))"#,
-        r#"del(line, .a, (.e[] | (false // ({"a": 1} + {"k": 2}).["k" + ""])))"#,
     ] {
         let (stdout, code) = run(&["yq", "-o=json", "-I0", filter], MAP)?;
         assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
+    }
+    Ok(())
+}
+
+/// A bare `line` beside these targets sent the whole list to a route that refused it. It reads the
+/// document root, which the ordered walk answers since #9131, so the list gives yq's answer.
+#[test]
+fn test_del_of_the_input_s_line_beside_a_new_stop_8267() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("del(line, .a, (.e[] | [1] | .[0]))", r#"{"e":[],"o":{},"c":[1,2],"b":2}"#),
+        (r#"del(line, .a, (.e[] | {"b": 1} | (.b + 1)))"#, r#"{"e":[],"o":{},"c":[1,2],"b":2}"#),
+        (r#"{"k": 1} as $v | del(line, .a, (.e[] | (false // $v.k)))"#, r#"{"e":[],"o":{},"c":[1,2],"b":2}"#),
+        (".b as $v | del(line, .a, (.e[] | 1 | (select(false) or $v)))", r#"{"e":[],"o":{},"c":[1,2]}"#),
+        (".b as $v | del(line, .a, (.e[] | 1 | (select(false) == $v)))", r#"{"e":[],"o":{},"c":[1,2]}"#),
+        (".b as $v | del(line, .a, (.e[] | 1 | (select(false) + $v)))", r#"{"e":[],"o":{},"c":[1,2]}"#),
+        (".b as $v | del(line, .a, (.e[] | 1 | ((1 | select(false)) or $v)))", r#"{"e":[],"o":{},"c":[1,2]}"#),
+        (r#"del(line, .a, (.e[] | {"b": 1} | (select(false) + .b)))"#, r#"{"e":[],"o":{},"c":[1,2],"b":2}"#),
+        (r#"del(line, .a, (.e[] | {"b": 1} | ((. | select(false)) or .b)))"#, r#"{"e":[],"o":{},"c":[1,2],"b":2}"#),
+        (r#"del(line, .a, (.e[] | {"b": 1} | ((. | select(false)) == .b)))"#, r#"{"e":[],"o":{},"c":[1,2],"b":2}"#),
+        (r#"del(line, .a, (.e[] | {"b": 1} | ((. | select(false)) != .b)))"#, r#"{"e":[],"o":{},"c":[1,2],"b":2}"#),
+        ("del(line, .a, (.c[] | [.]), (.e[] | 1 | tostring | select(false)))", r#"{"e":[],"o":{},"c":[],"b":2}"#),
+        (r#"del(line, .a, (.e[] | "x\(.)"), (.c[] | [.]))"#, r#"{"a":1,"e":[],"o":{},"c":[],"b":2}"#),
+        ("del(line, .a, (.c[] | [1]))", r#"{"e":[],"o":{},"c":[],"b":2}"#),
+        ("del(line, .a, (.c[] | []))", r#"{"e":[],"o":{},"c":[],"b":2}"#),
+        (".b as $v | del(line, .a, ($v | [.]))", r#"{"e":[],"o":{},"c":[1,2]}"#),
+        ("([1, 2][0]) as $v | del(line, .a, ($v | [.]))", r#"{"e":[],"o":{},"c":[1,2],"b":2}"#),
+        (".b as $v | del(line, .a, (.e[] | 1 | (false // ($v | [.]))))", r#"{"e":[],"o":{},"c":[1,2]}"#),
+        (r#"del(line, .a, (.e[] | (false // ({"a": 1} + {"k": 2})["k" + ""])))"#, r#"{"e":[],"o":{},"c":[1,2],"b":2}"#),
+        (r#"del(line, .a, (.e[] | (false // ({"a": 1} + {"k": 2})["k" + ""]?)))"#, r#"{"e":[],"o":{},"c":[1,2],"b":2}"#),
+        (r#"del(line, .a, (.e[] | (false // ({"a": 1} + {"k": 2}).["k" + ""])))"#, r#"{"e":[],"o":{},"c":[1,2],"b":2}"#),
+    ];
+    for (filter, expected) in rows {
+        let (stdout, code) = run(&["yq", "-o=json", "-I0", filter], MAP)?;
+        assert_eq!((stdout.trim_end(), code), (*expected, 0), "{filter}");
     }
     Ok(())
 }

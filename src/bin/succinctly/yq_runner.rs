@@ -24857,6 +24857,11 @@ fn evaluate_yaml_cursor<W: AsRef<[u64]> + Clone>(
             cursor.index().has_aliases() || succinctly::yaml::may_hold_merge_keys(cursor),
         )
     });
+    let _unshared = unshared_document_scope(expr, || {
+        !cursor.index().has_aliases()
+            && !succinctly::yaml::may_hold_merge_keys(cursor)
+            && !tags_a_merge_key(cursor.text())
+    });
     evaluate_yaml_cursor_in_document(cursor, expr, sink, need_comments, strip_style, sort_keys)
 }
 
@@ -24865,19 +24870,47 @@ fn reads_map_values(expr: &Expr) -> bool {
     jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::MapValues(_)))
 }
 
+/// [`jq::enter_yq_unshared_document_scope`] where `expr` reads it (#9131), for input that `unshared`
+/// says has no alias and no merge key. A document that `expr` itself reads or decodes may have them.
+fn unshared_document_scope(
+    expr: &Expr,
+    unshared: impl FnOnce() -> bool,
+) -> Option<jq::YqUnsharedDocumentScope> {
+    jq::yq_dels_by_metadata(expr).then(|| {
+        let reads_another = jq::walk::contains_builtin(expr, |b| {
+            matches!(
+                b,
+                Builtin::Load(..)
+                    | Builtin::FromYaml
+                    | Builtin::EvalExpr(..)
+                    | Builtin::EnvObject(_)
+            )
+        });
+        jq::enter_yq_unshared_document_scope(!reads_another && unshared())
+    })
+}
+
+/// Whether the bytes of every source rule out an alias and a merge key.
+fn sources_share_no_node(sources: &[GatheredSource]) -> bool {
+    !sources.iter().any(|(bytes, ..)| {
+        bytes.contains(&b'*') || bytes.contains(&b'<') || tags_a_merge_key(bytes)
+    })
+}
+
+/// Whether `text` may hold a key tagged `!!merge`, a merge key whatever it is called: yq's `.[]`
+/// passes it over.
+fn tags_a_merge_key(text: &[u8]) -> bool {
+    const TAG: &[u8] = b"!!merge";
+    text.contains(&b'!') && text.windows(TAG.len()).any(|at| at == TAG)
+}
+
 /// [`jq::enter_shared_nodes_scope`] for an `--eval-all` list read from `sources` (#8233): a byte
 /// scan, as `eval_all_documents_with_trees` makes, for an alias and for the `<` a merge key spells.
 fn eval_all_shared_nodes_scope(
     expr: &Expr,
     sources: &[GatheredSource],
 ) -> Option<jq::SharedNodesScope> {
-    reads_map_values(expr).then(|| {
-        jq::enter_shared_nodes_scope(
-            sources
-                .iter()
-                .any(|(bytes, ..)| bytes.contains(&b'*') || bytes.contains(&b'<')),
-        )
-    })
+    reads_map_values(expr).then(|| jq::enter_shared_nodes_scope(!sources_share_no_node(sources)))
 }
 
 /// Collect per-document mapping key-node snapshots for `--eval-all` `omit`/`pick` (#8262).
@@ -31957,6 +31990,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 let _positions = source_positions::enter(&program.expr, &gathered.0);
                 let _names = eval_all_names_scope();
                 let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &gathered.0);
+                let _unshared =
+                    unshared_document_scope(&program.expr, || sources_share_no_node(&gathered.0));
                 let _eval_all_key_nodes =
                     eval_all_map_key_nodes_scope(&program.expr, &gathered.0, args.document);
                 ea_presented = ea_presentation::enter(&gathered.0, presented_indexes, &all_docs);
@@ -33291,6 +33326,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 let _positions = source_positions::enter(&program.expr, &input_sources);
                 let _names = eval_all_names_scope();
                 let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &input_sources);
+                let _unshared = unshared_document_scope(&program.expr, || {
+                    sources_share_no_node(&input_sources)
+                });
                 let _eval_all_key_nodes =
                     eval_all_map_key_nodes_scope(&program.expr, &input_sources, args.document);
                 ea_presented = ea_presentation::enter(&input_sources, presented_indexes, &all_docs);
@@ -33457,7 +33495,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         let mut written_split_files = SplitFiles::new(split_exp_format, split_encoder.clone());
 
         if args.null_input {
+            let unshared = unshared_document_scope(&program.expr, || true);
             let results = evaluate_input(&OwnedValue::Null, &program.expr, &mut sink)?;
+            drop(unshared);
             // Snapshotted before the loop: if the *main* filter already
             // halted after producing several values (e.g. `1,2,3,halt`),
             // `results` is the full legitimate pre-halt prefix and every
@@ -33634,7 +33674,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         // match" arm.
         let output_config = output_config.for_source(&args, InputFormat::Yaml);
         let mut split_doc_state = SplitDocState::new(has_split_doc);
+        let unshared = unshared_document_scope(&program.expr, || true);
         let results = evaluate_input(&OwnedValue::Null, &program.expr, &mut sink)?;
+        drop(unshared);
         // #5439: a `load` over a null input still prints what the file it read looked like.
         let null_tree = (results.len() == 1
             && matches!(results[0], OwnedValue::Array(_) | OwnedValue::Object(_))
@@ -34292,6 +34334,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                 continue;
                             }
                         }
+                        // JSON has no alias.
+                        let _unshared = unshared_document_scope(&program.expr, || true);
                         let results = evaluate_input(input, &program.expr, &mut sink)?;
                         // A JSON-sourced result has no presentation to carry:
                         // the empty tree is exactly what `output_value`
