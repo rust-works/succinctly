@@ -10842,28 +10842,33 @@ pub mod int_mapping_keys {
                     rebased.push(moved);
                 }
             }
+            // Each removal on its own, built once: the mappings below all ask the same ones.
+            let each: Vec<_> = if table.key_nodes.is_empty() {
+                Vec::new()
+            } else {
+                ops.iter()
+                    .map(|op| alias_identity::RemovalIndex::new(core::slice::from_ref(op)))
+                    .collect()
+            };
             let mut rebased_kn: MapKeyNodeEntries = vec_with_capacity(table.key_nodes.len());
             for (path, list) in &table.key_nodes {
                 let mut cur_path = path.clone();
                 let mut cur_list = list.clone();
                 let mut alive = true;
-                for op in ops {
+                for (op, removal) in ops.iter().zip(&each) {
                     match op {
                         RemovalOp::ObjectKeys(container, keys)
                             if container.as_slice() == cur_path.as_slice() =>
                         {
                             cur_list.retain(|(d, _)| !keys.iter().any(|k| k == d));
                         }
-                        _ => {
-                            let op = alias_identity::RemovalIndex::new(core::slice::from_ref(op));
-                            match alias_identity::rebase_path(&cur_path, &op) {
-                                Some(moved) => cur_path = moved,
-                                None => {
-                                    alive = false;
-                                    break;
-                                }
+                        _ => match alias_identity::rebase_path(&cur_path, removal) {
+                            Some(moved) => cur_path = moved,
+                            None => {
+                                alive = false;
+                                break;
                             }
-                        }
+                        },
                     }
                 }
                 if alive && !cur_list.is_empty() {
