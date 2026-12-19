@@ -270,6 +270,44 @@ fn a_detached_node_inside_an_anchor_stays_in_step_with_its_aliases_2501() -> Res
     Ok(())
 }
 
+/// The first position left holding a removed merge source is removed or replaced as well.
+#[test]
+fn a_merge_source_outlives_the_second_position_removed_2501() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("del(.a) | del(.b) | .m.p = 9", r#"{"m":{"p":9,"z":3},"n":{"p":9},"c":{"p":9},"d":{"p":9}}"#),
+        ("del(.a) | del(.b) | .c.p = 9", r#"{"m":{"p":9,"z":3},"n":{"p":9},"c":{"p":9},"d":{"p":9}}"#),
+        ("del(.a) | del(.b) | .n.p = 9 | .d.q = 1", r#"{"m":{"p":9,"q":1,"z":3},"n":{"p":9,"q":1},"c":{"p":9,"q":1},"d":{"p":9,"q":1}}"#),
+        ("del(.a) | .b = 5 | .m.p = 9", r#"{"m":{"p":9,"z":3},"n":{"p":9},"b":5,"c":{"p":9},"d":{"p":9}}"#),
+        ("del(.a) | del(.b) | del(.m.p)", r#"{"m":{"z":3},"n":{},"c":{},"d":{}}"#),
+        ("del(.a) | del(.b) | .c.q = 1", r#"{"m":{"p":1,"q":1,"z":3},"n":{"p":1,"q":1},"c":{"p":1,"q":1},"d":{"p":1,"q":1}}"#),
+    ];
+    check(
+        "a: &x {p: 1}\nm: {<<: *x, z: 3}\nn: {<<: *x}\nb: *x\nc: *x\nd: *x\n",
+        rows,
+    )?;
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("del(.a) | del(.b) | .m.i.p = 9", r#"{"m":{"i":{"p":9},"z":3},"c":{"i":{"p":9}},"d":{"i":{"p":9}}}"#),
+        ("del(.a) | del(.b) | .c.i.p = 9", r#"{"m":{"i":{"p":9},"z":3},"c":{"i":{"p":9}},"d":{"i":{"p":9}}}"#),
+    ];
+    check(
+        "a: &x {i: {p: 1}}\nm: {<<: *x, z: 3}\nb: *x\nc: *x\nd: *x\n",
+        rows,
+    )?;
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("del(.a) | del(.b) | .m.p = 9", r#"{"m":{"p":9,"z":3},"c":{"i":{"p":9}},"d":{"p":9}}"#),
+        ("del(.a) | del(.b) | .c.i.p = 9", r#"{"m":{"p":9,"z":3},"c":{"i":{"p":9}},"d":{"p":9}}"#),
+        ("del(.a) | del(.b) | .d.p = 9", r#"{"m":{"p":9,"z":3},"c":{"i":{"p":9}},"d":{"p":9}}"#),
+    ];
+    check(
+        "a: &x {i: &i {p: 1}}\nm: {<<: *i, z: 3}\nb: *x\nc: *x\nd: *i\n",
+        rows,
+    )?;
+    Ok(())
+}
+
 /// What is printed as YAML: the shared value at every position, never an alias with no anchor.
 #[test]
 fn the_yaml_output_writes_the_shared_value_out_2501() -> Result<()> {
