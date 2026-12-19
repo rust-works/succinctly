@@ -14391,6 +14391,10 @@ fn blank_line_before(text: &[u8], at: usize) -> bool {
 /// (`b:`, `b: &x`, `b: !!str`, #9213). yq reads a comment under such a key while it looks for the key's
 /// value, so the comment is the next sibling's head with the blank lines under it dropped, where the
 /// head of any other node at column 0 keeps them (#4093).
+///
+/// Only the file's first key is valueless with just a property after its colon (`a: &x`, `a: !!null`):
+/// a later key, or a key of a later document, keeps the blank unless nothing but a comment follows
+/// the colon.
 fn valueless_key_above(text: &[u8], at: usize) -> bool {
     let line_start = text[..at.min(text.len())]
         .iter()
@@ -14412,18 +14416,41 @@ fn valueless_key_above(text: &[u8], at: usize) -> bool {
         return false;
     }
     let mut last = None;
-    for token in line
-        .split(u8::is_ascii_whitespace)
-        .filter(|t| !t.is_empty())
-    {
+    let mut bare_end = 0;
+    let mut offset = 0;
+    for token in line.split(u8::is_ascii_whitespace) {
+        let start = offset;
+        offset += token.len() + 1;
+        if token.is_empty() {
+            continue;
+        }
         if token[0] == b'#' {
             break;
         }
+        bare_end = start + token.len();
         if !matches!(token[0], b'&' | b'!') {
             last = Some(token);
         }
     }
-    last.is_some_and(|token| token.ends_with(b":"))
+    // Nothing but a comment after the colon: the line, comment cut off, ends in it.
+    if line[..bare_end].ends_with(b":") {
+        return true;
+    }
+    last.is_some_and(|token| token.ends_with(b":")) && is_first_key_line(&text[..above_start])
+}
+
+/// Whether `before`, the text above a line, holds nothing a key can follow: blank lines, comment lines,
+/// `%` directives and bare `---` markers, behind an optional byte-order mark.
+fn is_first_key_line(before: &[u8]) -> bool {
+    let before = before.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(before);
+    before.split(|&b| b == b'\n').all(|line| {
+        let line = line.trim_ascii();
+        line.is_empty()
+            || line[0] == b'#'
+            || line[0] == b'%'
+            || (line.starts_with(b"---")
+                && line[3..].trim_ascii().first().is_none_or(|&b| b == b'#'))
+    })
 }
 
 /// Whether `line` (without its break) is a `---` behind blanks, with nothing but blanks after it (#6859): in the

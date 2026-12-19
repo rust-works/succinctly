@@ -57,3 +57,33 @@ fn a_key_with_a_value_keeps_the_blank_9213() -> Result<()> {
     check("a: ~\n# c1\n\nb: 1\n", "a: ~\n# c1\n\nb: 1\n")?;
     check("k:\n  a:\n# c1\n\nz: 1\n", "k:\n  a:\n# c1\n\nz: 1\n")
 }
+
+/// With only a property after its colon, a key is valueless only as the file's first key: a later
+/// key, a key of a later document, and a quoted value that holds `: &z` keep the blank.
+#[test]
+fn a_later_key_with_only_a_property_keeps_the_blank_9213() -> Result<()> {
+    check("x: 1\na: &x\n# c1\n\nb: 1\n", "x: 1\na: &x\n# c1\n\nb: 1\n")?;
+    check("x:\na: &x\n# c1\n\nb: 1\n", "x:\na: &x\n# c1\n\nb: 1\n")?;
+    let (stdout, code) = run_yq_stdin(".", "x: 1\na: !!null\n# c1\n\nb: 1\n", &["-P"])?;
+    assert_eq!((stdout.as_str(), code), ("x: 1\na:\n# c1\n\nb: 1\n", 0));
+    let (stdout, code) = run_yq_stdin(".", "x: 1\n---\na: &x\n# c1\n\nb: 1\n", &["-P"])?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        ("x: 1\n---\na: &x\n# c1\n\nb: 1\n", 0)
+    );
+    let (stdout, code) = run_yq_stdin(".", "x: 1\na: \"y: &z\"\n# c1\n\nb: 1\n", &["-P"])?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        ("x: 1\na: 'y: &z'\n# c1\n\nb: 1\n", 0)
+    );
+    Ok(())
+}
+
+/// A later key with nothing but a comment after its colon drops the blank, as the first does.
+#[test]
+fn a_later_key_with_a_trailing_comment_only_drops_the_blank_9213() -> Result<()> {
+    check(
+        "x: 1\na:   # lc\n# c1\n\nb: 1\n",
+        "x: 1\na: # lc\n# c1\nb: 1\n",
+    )
+}
