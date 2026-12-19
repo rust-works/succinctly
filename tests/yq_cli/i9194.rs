@@ -138,3 +138,19 @@ fn a_write_of_a_loaded_node_keeps_the_target_line_comment_9194() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_write_over_a_block_scalar_keeps_what_the_loaded_file_says_9194() -> Result<()> {
+    for header in ["|", "|-", ">"] {
+        let input = format!("x: {header}\n  s\ny: 2\n");
+        for (contents, expected) in [
+            ("a: 1 # c\nb: 2\n", "x:\n  a: 1 # c\n  b: 2\ny: 2\n"),
+            ("{\"a\":1}", "x: {\"a\": 1}\ny: 2\n"),
+        ] {
+            let (printed, written) = write_load(&input, "f.yaml", contents)?;
+            assert_eq!(printed, expected, "{header} {contents:?}");
+            assert_eq!(written, expected, "-i {header} {contents:?}");
+        }
+    }
+    Ok(())
+}

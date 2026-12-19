@@ -2107,8 +2107,8 @@ fn env_written(
 /// `node`, what `load` read, with the line comment of `old`, the node `=` writes it over, where
 /// `node` has none of its own (yq keeps it: `x: 1 # k` becomes `x: {"a": 1} # k`, #9194). Only for a
 /// node that ends on its line: yq moves the comment of a node written as a block elsewhere, which
-/// this does not follow. `None`, the plain route, where `old` has an anchor, a tag or a block
-/// scalar's header, which yq keeps and the replay would drop.
+/// this does not follow. `None`, the plain route, where `old` has an anchor or a tag, or is a block
+/// scalar that a scalar is written over: yq keeps those and the replay would drop them.
 fn keeping_line_comment(
     old: Option<(&OwnedValue, &CommentTree)>,
     new: &OwnedValue,
@@ -2122,7 +2122,11 @@ fn keeping_line_comment(
     if node.meta().comment.is_some() {
         return Some(node);
     }
-    if own.anchor.is_some() || own.tag().is_some() || matches!(own.style, "literal" | "folded") {
+    let scalar = !matches!(new, OwnedValue::Object(_) | OwnedValue::Array(_));
+    if own.anchor.is_some()
+        || own.tag().is_some()
+        || (scalar && matches!(own.style, "literal" | "folded"))
+    {
         return None;
     }
     let on_one_line = match new {
