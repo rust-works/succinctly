@@ -4060,7 +4060,8 @@ succinctly's writes materialize the expansion, which is why this entry exists. s
 both entries on the streaming routes and refuses on the materializing ones, rather than copy
 yq's expansion into the user's file.
 `.[]`, `map(f)`, `..`, and path-yielding `.[]` (`path`, `key`, `parent`, `line`) are the exception: they collapse every collection key and plain `""` key of a mapping into the first slot with the last field, including across `<<` merge keys in iteration order, as yq's traversal does ([#7292](https://github.com/rust-works/succinctly/issues/7292), [#7354](https://github.com/rust-works/succinctly/issues/7354)).
-Under `[.[] | key]`, a surviving collection key is still spelled `""` rather than yq's collection node ([#2664](https://github.com/rust-works/succinctly/issues/2664)), and wrapping `.[] | parent` in `[...]` still materializes the parent mapping and hits the collision guard above ([#2519](https://github.com/rust-works/succinctly/issues/2519)).
+Under `[.[] | key]`, a surviving collection key is its node since [#8734](https://github.com/rust-works/succinctly/issues/8734), as in yq.
+Wrapping `.[] | parent` in `[...]` still materializes the parent mapping and hits the collision guard above ([#2519](https://github.com/rust-works/succinctly/issues/2519)).
 An alias key keeps the reading it had: yq takes its name as the key text, which differs from ours for an alias beside a plain key of that name.
 How yq's key-list builtins treat a merge key at all is
 the next entry ([#3556](https://github.com/rust-works/succinctly/issues/3556)).
@@ -7084,11 +7085,16 @@ scalars by text (the entry above) -- the divergence #2763 had stopped at.
 The type is decided where a key is materialized (`key_owned_value` and the walk's
 `path_context_item_to_owned`, `src/jq/eval_generic.rs`), behind #2763's
 `key_spelling_may_retype` prefilter, so the `as_i64`/`as_f64` parse attempts are still
-paid only by a key spelled like a number, bool or null. A complex `? [a, b]` key, an
-explicitly tagged key and a key whose bytes do not decode keep the display-string route,
-unchanged from #2763.
+paid only by a key spelled like a number, bool or null. Where a key is built as a string
+(`keys`, `to_entries`), a complex `? [a, b]` key, an explicitly tagged key and a key whose
+bytes do not decode keep the display-string route, unchanged from #2763.
 Since [#8727](https://github.com/rust-works/succinctly/issues/8727) a key tagged `!!str`, or with a local tag over text no schema would retype (`!foo k`), is handed on as its node, so `key | line`, `column` and `tag` and the printed tag are yq's.
-A key with another tag (`!!int k`), a local tag over `1`, `true` or `y`-like text, and a collection key still answer `0` for `line` and `column`.
+Since [#8734](https://github.com/rust-works/succinctly/issues/8734) so is a key with any other tag (`!!int 5`, `!t 5`), an empty `?` key and a collection key: over `[x]: 1`, `.[] | key` is `["x"]` at `[1,1]`.
+What remains of that:
+
+- A key whose node reads as another value than its text spells (`!!null x`, `!t ~`, as an untagged `~`) is its text where the key is computed inside a construct (`[key, 1]`, `{"k": key}`) or bound (`key as $k`), and `line` is `0` there.
+- A collection key that is bound (`key as $k | $k`) or collected per member (`.[] | [key]`) loses its flow style, tag and anchor in YAML output.
+- A collection handed back as a key meets the gap any collection has there ([#6547](https://github.com/rust-works/succinctly/issues/6547)): `has($k)` is `false` where yq says `true`, and `from_entries` and `{(key): 1}` raise `Cannot use array (["x"]) as object key` where yq keeps the collection as the key.
 
 **The canonical-spelling gate.** `OwnedValue` keeps no text of its own for a null, a
 bool, or a non-canonical integer -- `~`, `True` and `01` all resolve to the same
