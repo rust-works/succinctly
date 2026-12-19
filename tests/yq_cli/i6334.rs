@@ -2,6 +2,9 @@
 //! it: the identity route, a write and a navigation all print the collection across lines with the comment
 //! after the element's comma, and the closing bracket on a line of its own when the last element is
 //! commented. Every row was captured from yq v4.53.3 (`yq`, YAML output).
+//!
+//! #8991: where yq writes an untagged empty value inside a flow collection as `''`, a row here
+//! holds `null`, on purpose (ADR-0018 rule 4(b)).
 
 use anyhow::Result;
 
@@ -587,13 +590,13 @@ fn test_flow_comment_after_a_single_pair_or_an_empty_value_6334() -> Result<()> 
             "v: [a: &z , # c\n  b]\n",
             ".",
             &[],
-            "v: [{a: &z ''}, b, # c\n]\n",
+            "v: [{a: &z null}, b, # c\n]\n",
         ),
-        ("v: [a: &z , b]\n", ".", &[], "v: [{a: &z ''}, b]\n"),
+        ("v: [a: &z , b]\n", ".", &[], "v: [{a: &z null}, b]\n"),
         // Not yq's `# c` / blank / `# e`: a comment after the closing bracket is the collection's,
         // and the deferred one is dropped.
-        ("v: {a: , # c\n  } # e\n", ".", &[], "v: {a: ''} # e\n"),
-        ("v: [a: , # c\n  ] # e\n", ".", &[], "v: [{a: ''}] # e\n"),
+        ("v: {a: , # c\n  } # e\n", ".", &[], "v: {a: null} # e\n"),
+        ("v: [a: , # c\n  ] # e\n", ".", &[], "v: [{a: null}] # e\n"),
         // Own-line comments after a single pair's trailing comma stay, though the one on the
         // comma's line is dropped.
         (
@@ -648,64 +651,74 @@ fn test_flow_comment_after_a_single_pair_or_an_empty_value_6334() -> Result<()> 
             &[],
             "v: [{a: &y 1, # c\n}, b]\n",
         ),
-        ("v: [a: , # c\n  b]\n", ".", &[], "v: [{a: ''}, b, # c\n]\n"),
-        ("v: [a: # c\n  , b]\n", ".", &[], "v: [{a: ''}, b, # c\n]\n"),
+        (
+            "v: [a: , # c\n  b]\n",
+            ".",
+            &[],
+            "v: [{a: null}, b, # c\n]\n",
+        ),
+        (
+            "v: [a: # c\n  , b]\n",
+            ".",
+            &[],
+            "v: [{a: null}, b, # c\n]\n",
+        ),
         (
             "v: {a: , # c\n  b: 2}\n",
             ".",
             &[],
-            "v: {a: '', b: 2, # c\n}\n",
+            "v: {a: null, b: 2, # c\n}\n",
         ),
         (
             "v: {a: # c\n  , b: 2}\n",
             ".",
             &[],
-            "v: {a: '', b: 2, # c\n}\n",
+            "v: {a: null, b: 2, # c\n}\n",
         ),
-        ("v: {a: , # c\n  }\n", ".", &[], "v: {a: ''} # c\n"),
-        ("v: {a: # c\n  }\n", ".", &[], "v: {a: ''} # c\n"),
-        ("v: [a: , # c\n  ]\n", ".", &[], "v: [{a: ''}] # c\n"),
+        ("v: {a: , # c\n  }\n", ".", &[], "v: {a: null} # c\n"),
+        ("v: {a: # c\n  }\n", ".", &[], "v: {a: null} # c\n"),
+        ("v: [a: , # c\n  ]\n", ".", &[], "v: [{a: null}] # c\n"),
         (
             "v: [p, q, a: , # c\n  ]\nw: 1\n",
             ".",
             &[],
-            "v: [p, q, {a: ''}] # c\nw: 1\n",
+            "v: [p, q, {a: null}] # c\nw: 1\n",
         ),
         (
             "v: [a: , # c\n  [1], d]\n",
             ".",
             &[],
-            "v: [{a: ''}, [1], d]\n",
+            "v: [{a: null}, [1], d]\n",
         ),
         (
             "v: {a: , # c\n  b: , d: 2}\n",
             ".",
             &[],
-            "v: {a: '', b: '', # c\n  d: 2}\n",
+            "v: {a: null, b: null, # c\n  d: 2}\n",
         ),
         (
             "v: {a: , # c\n  b: 2 # e\n  }\n",
             ".",
             &[],
-            "v: {a: '', b: 2, # e\n}\n",
+            "v: {a: null, b: 2, # e\n}\n",
         ),
         (
             "v: {a: , # c\n  b: , # e\n  d: 2}\n",
             ".",
             &[],
-            "v: {a: '', b: '', # c\n  d: 2, # e\n}\n",
+            "v: {a: null, b: null, # c\n  d: 2, # e\n}\n",
         ),
         (
             "v: {a, # c\n  b: 2}\n",
             ".",
             &[],
-            "v: {a: '', # c\n  b: 2}\n",
+            "v: {a: null, # c\n  b: 2}\n",
         ),
         (
             "v: {a: &z , # c\n  b: 2}\n",
             ".",
             &[],
-            "v: {a: &z '', b: 2, # c\n}\n",
+            "v: {a: &z null, b: 2, # c\n}\n",
         ),
         (
             "v: [a: 1, # c\n  b]\n",
@@ -801,7 +814,7 @@ fn test_a_comment_before_a_key_does_not_displace_a_later_comma_comment_6334() ->
         (
             "v: {a: , # c\n  b: 2\n  , # e\n  d: 3}\n",
             ".",
-            "v: {a: '', b: 2, # e\n  d: 3}\n",
+            "v: {a: null, b: 2, # e\n  d: 3}\n",
         ),
         (
             "v: {a: # c\n  2\n  , # e\n  d: 3}\n",
@@ -811,9 +824,13 @@ fn test_a_comment_before_a_key_does_not_displace_a_later_comma_comment_6334() ->
         (
             "v: [a: , # c\n  b\n  , # e\n  d]\n",
             ".",
-            "v: [{a: ''}, b, # c\n  # e\n  d]\n",
+            "v: [{a: null}, b, # c\n  # e\n  d]\n",
         ),
-        ("v: {a: , # c\n  b: 2}\n", ".", "v: {a: '', b: 2, # c\n}\n"),
+        (
+            "v: {a: , # c\n  b: 2}\n",
+            ".",
+            "v: {a: null, b: 2, # c\n}\n",
+        ),
     ] {
         let (stdout, code) = run_yq_stdin(filter, doc, &[])?;
         assert_eq!((stdout.as_str(), code), (expected, 0), "{doc:?}");

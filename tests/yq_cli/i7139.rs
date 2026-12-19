@@ -3,6 +3,9 @@
 //! non-specific `!<!>`, a bare `!<foo>` and a tag of another namespace stay as written. `-P` drops
 //! the core tag a plain scalar needs none of, as it does for `!!str`. Every row was captured from
 //! yq v4.53.3: (input, flags, filter, stdout).
+//!
+//! #8991: where yq writes an untagged empty value inside a flow collection as `''`, a row here
+//! holds `null`, on purpose (ADR-0018 rule 4(b)).
 
 use anyhow::Result;
 
@@ -168,7 +171,7 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     ("a: !<tag:yaml.org,2002:timestamp> 2001-01-01\n", &[], ".", "a: !!timestamp 2001-01-01\n"),
     ("a: !<tag:yaml.org,2002:timestamp> 2001-01-01\n", &["-o", "json"], ".", "{\n  \"a\": \"2001-01-01\"\n}\n"),
     ("a: !<tag:yaml.org,2002:timestamp> 2001-01-01\n", &[], ".. | tag", "!!map\n!!timestamp\n"),
-    ("a: !<tag:yaml.org,2002:set> {x}\n", &[], ".", "a: !!set {x: ''}\n"),
+    ("a: !<tag:yaml.org,2002:set> {x}\n", &[], ".", "a: !!set {x: null}\n"),
     ("a: !<tag:yaml.org,2002:set> {x}\n", &["-o", "json"], ".", "{\n  \"a\": {\n    \"x\": null\n  }\n}\n"),
     ("a: !<tag:yaml.org,2002:set> {x}\n", &[], ".. | tag", "!!map\n!!set\n!!null\n"),
     ("a: !<tag:yaml.org,2002:omap> [{a: 1}]\n", &[], ".", "a: !!omap [{a: 1}]\n"),

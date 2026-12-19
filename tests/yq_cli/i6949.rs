@@ -6,6 +6,9 @@
 //! quoted key with a continuation are still refused, as in yq.
 //!
 //! Every row is captured from yq v4.53.3 (`-o=json -I=0 .`, and the YAML output of three of them).
+//!
+//! #8991: where yq writes an untagged empty value inside a flow collection as `''`, a row here
+//! holds `null`, on purpose (ADR-0018 rule 4(b)).
 
 use anyhow::Result;
 
@@ -55,15 +58,15 @@ const REFUSED: &[&str] = &[
 
 /// YAML output: `(document, extra arguments, expected)`.
 const YAML_ROWS: &[(&str, &[&str], &str)] = &[
-    ("{a \n b}\n", &[], "{a b: ''}\n"),
+    ("{a \n b}\n", &[], "{a b: null}\n"),
     ("{a \n b}\n", &["-P"], "a b:\n"),
     (
         "{ multi\t\n  line, a: b}\n",
         &[],
-        "{multi line: '', a: b}\n",
+        "{multi line: null, a: b}\n",
     ),
     ("{ multi\t\n  line, a: b}\n", &["-P"], "multi line:\na: b\n"),
-    ("- {a \n b}\n", &[], "- {a b: ''}\n"),
+    ("- {a \n b}\n", &[], "- {a b: null}\n"),
     ("- {a \n b}\n", &["-P"], "- a b:\n"),
 ];
 

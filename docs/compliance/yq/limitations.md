@@ -1876,7 +1876,7 @@ What is still different, each a place that has not been taught the entries (an e
   With a byte-order mark before the front matter, a comment above it (`# c`) prints above the `[]`, where yq prints none.
   Over several documents `to_entries | from_entries` prints the `---` between them, where yq prints the first and none after it (`to_entries` and `with_entries` agree).
   An anchor a `select` drops while an alias to it stays prints the alias in yq (`b: *x`, unreadable without its anchor) and the alias's value here, the soundness rule of ADR-0017.
-  An empty value inside a flow mapping (`{a: , b: 2}`) is `''` in yq and `null` here for every entry, repeated key or not.
+  An empty value inside a flow mapping (`{a: , b: 2}`) is `''` in yq and `null` here for every entry, repeated key or not ([#8991](https://github.com/rust-works/succinctly/issues/8991), on purpose).
 - The other `IndexMap` builders that have not been converted.
   Object slicing was one, closed by #5426.
 
@@ -6800,7 +6800,7 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
     keeps the text. yq copies the whole node, so quoting, flow style and a trailing comment ride
     along there (`.c = .a` on `a: "x" # n` is `c: "x" # n`); the trailing comment and the flow
     style of a plain `=` from a static read are copied since #5249, the quoting is copied since #5257;
-  - an empty value inside a flow collection (`{x: , y: 1}`) prints `null` where yq prints `''`.
+  - an empty value inside a flow collection (`{x: , y: 1}`) prints `null` where yq prints `''` (on purpose, #8991).
   - a mis-tagged `!!bool` or `!!null` scalar whose text does not name its value (`!!bool maybe`, `!!null zzz`, `!!bool yes`) keeps its text through `=`, `|=`, `del`, `sort_keys`, metadata writes ([#8524](https://github.com/rust-works/succinctly/issues/8524)), bare single-stage `|= reverse`, `to_yaml`/`@yaml`, and unwrapped bound reads such as `1 as $i | .c` ([#8770](https://github.com/rust-works/succinctly/issues/8770), `tests/yq_cli/i8770.rs`).
     Compound assignments, a comma of targets and `with(P; ...)` whose body is made of writes give up only the text of what they write: `.n += 2` leaves every other scalar alone, `.m += {"y": 2}` the other keys of `.m`, and `.d += [1]`, as the whole filter, the elements already in `.d`.
     That holds for static paths of keys and non-negative indices, in a document with no anchor or alias and a filter with no `del` that can remove a sequence's item and no write inside a right-hand side; any other such write (`.d[-1] += 1`, `with(.d[]; ...)`, `.d += .e`, `.n += 1 | del(.d[0])`, two items written with one of them in a `with`, or `.d["-1"] = 1` beside a write to another item) gives up every such text in what it may have written, up to the whole document.
@@ -9399,6 +9399,14 @@ These still differ:
   This is kept on purpose (owner decision of 2026-12-19, ADR-0018 rule 4(b)): yq holds a `!!int` or `!!bool` while it runs and the file it writes reads back as a `!!str`, so the written value changes type (`.a[1] + 1` on yq's `['x', '5']` is `51`).
   `tests/yq_cli/i7070_bare_number_append.rs` pins the bare output.
 - **A right side that reads a variable** (`.a as $x | [$x + "z"]`) loses the sequence's presentation, as it did before.
+
+## An empty value inside a flow collection prints `null`, where yq prints `''` ([#8991](https://github.com/rust-works/succinctly/issues/8991))
+
+yq v4.53.3 writes an untagged empty value inside a flow collection as `''` (`a: [1, y: ,]` prints as `a: [1, {y: ''}]`), which reads back as a string: `.a[1].y | tag` is `!!null` on the input and `!!str` on yq's output, for a value nobody edited.
+`succinctly yq` prints `null` there on every route, `.`, `-i`, `to_yaml` and `tostring` included, by the owner's decision of 2026-12-19 (ADR-0018 rule 4(b)).
+A tagged empty value keeps yq's `''` (`{b: !Foo }`), and block style is unchanged (`y:` stays empty).
+One type change remains: an empty *key* is written `''`, as yq writes it, so `{? , z: 2}` prints as `{'': null, z: 2}`.
+`tests/yq_cli/i8991.rs` pins the rows.
 
 ## A run of backslashes before `\(` and an unclosed `\(` are read as yq reads them ([#7063](https://github.com/rust-works/succinctly/issues/7063)), with these differences
 

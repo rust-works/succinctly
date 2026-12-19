@@ -14107,6 +14107,7 @@ fn write_yaml_child_inline<W: AsRef<[u64]>, Out: core::fmt::Write>(
     // identical fix for the full rationale.
     let resolved = if container { None } else { Some(value.value()) };
     let absent = resolved.as_ref().is_some_and(is_deferred_value_absent_at);
+    let mut tagged = false;
     if container || absent {
         // #1114 review, closed by #2617: `explicit_tag()` used to re-resolve
         // `self.value()` internally on both this branch's shapes -- `resolved`
@@ -14114,6 +14115,7 @@ fn write_yaml_child_inline<W: AsRef<[u64]>, Out: core::fmt::Write>(
         // structural check independent of resolving) and `Some(v)` for the
         // `absent` case, exactly matching `explicit_tag_at`'s own contract.
         if let Some(tag) = value.explicit_tag_at(resolved.as_ref()) {
+            tagged = true;
             out.write_str(tag)?;
             out.write_char(' ')?;
         }
@@ -14121,17 +14123,13 @@ fn write_yaml_child_inline<W: AsRef<[u64]>, Out: core::fmt::Write>(
     // A flow-context value that materializes as nothing at all still needs
     // *some* token -- unlike block style, where #1077's `write_deferred_value`
     // can just leave it out entirely -- because a following `,`/`}`/`]`
-    // needs something to close over. Real yq synthesizes a single-quoted
-    // empty string specifically (`''`) for this, not the double-quoted
-    // `""` its own scalar dispatch below would otherwise write for a
-    // *literal* empty string in the source (`{a: "", b: 1}` stays `""`) --
-    // confirmed live, both with and without an anchor (`{a: &anc, b: 1}`
-    // and `{a: , b: 1}` both give `''`). Not a general quoting-convention
-    // difference (#1115's own survey found every other empty-string
-    // position -- block value, flow/block sequence item, flow mapping key
-    // -- already matches real yq's `""`), just this one synthesized case.
+    // needs something to close over. yq writes `''` there (`{a: , b: 1}` is
+    // `{a: '', b: 1}`), which reads back as a string, so it changes the type
+    // of a value nobody edited. The owner's decision on #8991 is to write
+    // `null` (ADR-0018 rule 4(b)). A tagged empty value keeps yq's `''`: its
+    // tag says what it is (`!Foo ''`).
     if absent {
-        return Ok(out.write_str("''")?);
+        return Ok(out.write_str(if tagged { "''" } else { "null" })?);
     }
     // The emitter's indent for what this flow collection holds: its own, one step in. A root flow
     // collection has no block indent to sit under and is indented one step all the same.

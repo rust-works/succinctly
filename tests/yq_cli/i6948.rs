@@ -4,6 +4,9 @@
 //! back as the number `12`. A node's explicit tag is now the one the cursor reports, and that is none
 //! for a non-specific one. Every row was captured from yq v4.53.3 and kept only when both tools agree
 //! (a `tag` row over a custom tag read through a constructed array differs and is left out).
+//!
+//! #8991: where yq writes an untagged empty value inside a flow collection as `''`, a row here
+//! holds `null`, on purpose (ADR-0018 rule 4(b)).
 
 use anyhow::Result;
 
@@ -59,7 +62,7 @@ const ROWS: &[(&str, &str, &str)] = &[
     ("! null: v\n", "keys", "- null\n"),
     ("! 1: v\n", ".1", "v\n"),
     ("? ! 1\n: v\n", "to_entries", "- key: 1\n  value: v\n"),
-    ("[! a, ! , ! 1]\n", ".", "[a, '', 1]\n"),
+    ("[! a, ! , ! 1]\n", ".", "[a, null, 1]\n"),
     ("{! a: ! b}\n", ".", "{a: b}\n"),
     ("a: &r ! x\nb: *r\n", ".b = \"y\"", "a: &r x\nb: y\n"),
     ("a: ! x\n---\nb: ! y\n", ".", "a: x\n---\nb: y\n"),
