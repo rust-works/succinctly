@@ -1777,7 +1777,8 @@ A parenthesised pipe or binding after a pipe step that reads a node's metadata r
 A value it computes or builds can then differ from yq in a `key` or `path` that is outside the parentheses around them both.
 `(.x | (.zz as $z | $z | select(style == "double") | [.])) | key` over `x: {a: s}` gives nothing in yq and `"x"` in `succinctly yq`.
 `(.x | (.b | select(style == "double") | length)) | key` over `x: {b: "q"}` gives `"b"` in yq and nothing in `succinctly yq`.
-A group with a later stage in the same pipe is not affected by this route.
+A group stays on the old route when a stage follows it in the same pipe, or when it holds a parenthesised pipe that a stage follows.
+The old route runs on a copy, so `.x | ((.b | select(style == "")) | key)` over `x: {b: "q"}` gives `"b"`, where yq gives nothing.
 A parenthesised pipe with a `[...]`, string or literal stage still runs on a copy, because yq emits it once over an empty context for every node together: `.x | (.b | [style, key])` over `x: {b: "q"}` gives `["","b"]`, where yq gives `["double","b"]`.
 
 ### `env(NAME)` and `strenv(NAME)` read the variable once for their whole context ([#7996](https://github.com/rust-works/succinctly/issues/7996))

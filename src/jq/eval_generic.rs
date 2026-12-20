@@ -16772,6 +16772,26 @@ fn yq_hoist_binding(flat: &mut Vec<Expr>) {
     }
 }
 
+/// Whether the group holds a parenthesised pipe or binding that a later stage follows. That stage
+/// reads the position the inner group left, which only the identity route keeps for a missing
+/// member: `((.zz | select(style == "")) | path)` (#9381).
+fn yq_group_holds_an_inner_group_before_a_stage(stage: &Expr) -> bool {
+    match unwrap_paren(stage) {
+        Expr::Pipe(inner) => inner.split_last().is_some_and(|(last, before)| {
+            before.iter().any(|s| {
+                let s = match s {
+                    Expr::Optional(s) => s,
+                    s => s,
+                };
+                matches!(s, Expr::Paren(_))
+                    && matches!(unwrap_paren(s), Expr::Pipe(_) | Expr::As { .. })
+            }) || yq_group_holds_an_inner_group_before_a_stage(last)
+        }),
+        Expr::As { body, .. } => yq_group_holds_an_inner_group_before_a_stage(body),
+        _ => false,
+    }
+}
+
 /// Whether the pipe is one parenthesised pipe or binding that reads a node's metadata and does not
 /// end in that metadata. It runs at the cursor: the identity route holds a copy, whose members have
 /// no style, line or own tag (#9381). A group that ends in the metadata, or has a stage after it,
@@ -16795,6 +16815,7 @@ fn yq_group_reads_node_metadata<S: EvalSemantics>(exprs: &[Expr]) -> bool {
     matches!(unwrap_paren(stage), Expr::Pipe(_) | Expr::As { .. })
         && !(node_metadata_getter(last).is_some() || matches!(last, Expr::Builtin(Builtin::Tag)))
         && !yq_nested_pipe_may_reemit::<S>(stage)
+        && !yq_group_holds_an_inner_group_before_a_stage(stage)
         && yq_stage_reads_metadata(stage)
 }
 

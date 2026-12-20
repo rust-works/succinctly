@@ -15,6 +15,9 @@ const ROWS: &[(&str, &str)] = &[
     (".x | (.b | select(style == \"double\") | path)", "[\"x\",\"b\"]\n"),
     // A computed value keeps its position for the stages after the group.
     (".x | (.b | style) | path", "[\"x\",\"b\"]\n"),
+    // So does a missing member an inner group reaches, for the stages after it.
+    (".x | ((.zz | select(style == \"\")) | path)", "[\"x\",\"zz\"]\n"),
+    (".x | ((.zz | select(style == \"\")) | key)", "\"zz\"\n"),
     (".x | (1 as $k | .b | select(style == \"\") | key)", ""),
     (".x | 1 as $k | .b | select(style == \"\") | path", ""),
     (".x | .b as $z | $z | select(style == \"\") | key", ""),
