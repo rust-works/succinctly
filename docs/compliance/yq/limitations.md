@@ -3002,7 +3002,7 @@ Within the shape, still different:
 Reversing the write order alone would not be enough: writing by path, an equal new value does not show that the node was replaced, so with the outer node updated first the write under it would be kept.
 `(.m.x, .m) |= {"x": 1}` over `m: {x: 1}` is `m: {x: 1}` in yq and here, and would become `m: {x: {x: 1}}`.
 
-### A write inside an expression is kept in a right side only (#9407)
+### A write inside an expression is kept where it can be made first (#9407, #9447)
 
 yq evaluates an operand, a right side, a collection's entries and a binding's source over the document's own nodes, so a write inside one of them stays.
 In the right side of `=` and `op=` it stays here too: `.n = (.s[0] = 9 | .s[0])` changes `.s[0]` and `.n`.
@@ -3012,7 +3012,11 @@ So is a removal from a list that holds an anchor or an alias (`.x = (del(.s[0]) 
 So is one under a target of many nodes that does not give the same document when repeated, since yq evaluates the right side once for each node (`.s[] = (.n += 1 | 1)`).
 A write to a key that is not there is dropped in both tools, but a later stage of that right side still reads its value here, where yq reads nothing (`.n = (.zz = 2 | .zz)`).
 A node such a write replaced has no line here (`.n = (.s[0] = 9 | .s[0] | line)` is 0), where yq keeps the old node's.
-Everywhere else the write is dropped ([#9447](https://github.com/rust-works/succinctly/issues/9447)): `(.s[0] = 9 | 1) as $x | .`, `.n + (.s[0] = 9 | 1) | parent`, `{"a": (.s[0] = 9 | 1), "b": .s}`, `[(.s[0] = 9 | 1), .s[0]]`, and the right side of a metadata write (`.n line_comment = (.s[0] = 9 | "c")`).
+A write inside an operand, a collection, a comma, a string interpolation, a `select`, a binding's or a fold's source or the right side of a metadata write stays too ([#9447](https://github.com/rust-works/succinctly/issues/9447)): `(.s[0] = 9 | 1) as $x | .` and `{"a": (.s[0] = 9 | 1), "b": .s}` show the new `.s[0]`.
+It is made before the whole expression, under the same limits, and where the parts evaluated before it answer the same after it.
+So it is still dropped after a part that yq keeps as a copy of what the write changes (`{"a": .n, "b": (.n = 9 | 1)} as $x | .`), after a computed part other than arithmetic, a comparison or a construction (`(.s | length) + (.n = 9 | 1) | parent`), and where the write removes a node an earlier part named (`.n, (del(.n) | 1), .`).
+It is also dropped in the second operand of `and`, `or` and `//`, in the argument of a builtin other than `select` and `map` (`has((.n = 9 | "n"))`), in an index (`.s[(.n = 0 | .n)]`), and under `--eval-all`.
+Over several nodes, each write is made before any of the expressions around them is evaluated: `.s[] | (. = 9 | 1) as $x | (parent | .[1] + 0)` over `s: [4, 6]` is `9`, `9` here and `6`, `9` in yq.
 
 ### String interpolation with a multi-valued `\(...)` slot — yq takes the first value only
 
