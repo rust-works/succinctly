@@ -30853,11 +30853,19 @@ fn owned_to_entries(input: &OwnedValue) -> Option<OwnedValue> {
         }
     };
     let entries: Vec<OwnedValue> = match input {
-        OwnedValue::Object(fields) => fields
-            .occurrences()
-            .enumerate()
-            .map(|(at, (key, value))| entry(at, OwnedValue::String(key.into()), value))
-            .collect(),
+        OwnedValue::Object(fields) => {
+            let notes = fields.occurrence_notes();
+            fields
+                .occurrences()
+                .enumerate()
+                .map(|(at, (key, value))| {
+                    let note = notes.get(at).copied().flatten();
+                    let key = super::eval_generic::noted_key_value(key, note)
+                        .unwrap_or_else(|| OwnedValue::String(key.into()));
+                    entry(at, key, value)
+                })
+                .collect()
+        }
         OwnedValue::Array(items) => items
             .iter()
             .enumerate()
@@ -38709,6 +38717,21 @@ fn builtin_keys<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Ok(keys) => keys,
                 Err(e) => return QueryResult::Error(e),
             };
+            // #6547: in yq a key of a mapping that a filter built is what its note says it is.
+            if S::TAG == EvalTag::Yq
+                && !sorted
+                && keys
+                    .iter()
+                    .any(|key| super::eval_generic::key_text_may_mislead(key))
+            {
+                return match super::eval_generic::effective_key_values::<_, S>(
+                    &fields,
+                    S::COLLAPSE_DUPLICATE_KEYS,
+                ) {
+                    Ok(keys) => QueryResult::Owned(OwnedValue::array_from(keys)),
+                    Err(e) => QueryResult::Error(e),
+                };
+            }
             if sorted {
                 keys.sort_unstable();
             }
@@ -42994,7 +43017,9 @@ fn builtin_to_entries<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 };
 
                 let (val, src) = presented_at::<S, _>(&field.value_cursor, val);
-                let entry = OwnedValue::entry(OwnedValue::String(key.into()), val);
+                let key = super::eval_generic::bridged_key_value(&key, &field.key_cursor)
+                    .unwrap_or_else(|| OwnedValue::String(key.into()));
+                let entry = OwnedValue::entry(key, val);
                 entries.push(entry_with_value_src(entry, src));
             }
             QueryResult::Owned(OwnedValue::array_from(entries))
@@ -69569,7 +69594,7 @@ struct MappingIndexSteps {
 
 impl MappingIndexSteps {
     /// After a write along the path: a key it created is the number the index was, not the string
-    /// [`insert_field`] noted for a field of that text (#6547). A number needs no note.
+    /// [`insert_field`] noted for a field of that text (#6547).
     fn forget_created_notes(&self, root: &mut OwnedValue) {
         if !self.created.is_empty() {
             self.forget_created_notes_cold(root);
@@ -69595,7 +69620,7 @@ impl MappingIndexSteps {
                         _ => None,
                     });
             if let (Some(OwnedValue::Object(map)), Expr::Field(name)) = (parent, &steps[at]) {
-                map.set_key_note(name, None);
+                map.set_key_note(name, Some(KeyNote::Plain));
             }
         }
     }

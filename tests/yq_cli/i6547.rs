@@ -1,5 +1,5 @@
-//! #6547: `del`, `delpaths`, `pick` and `omit` read the type of each key from the mapping itself,
-//! so that the rules of #8726 (yq never deletes a key that is an integer) and #8262 (`pick` and
+//! #6547: `del`, `delpaths`, `pick`, `omit`, `keys`, `to_entries` and `with_entries` read the type
+//! of each key from the mapping itself, so that the rules of #8726 (yq never deletes a key that is an integer) and #8262 (`pick` and
 //! `omit` compare key nodes) also hold on a mapping that a filter built.
 //! Expected values are yq v4.53.3's.
 
@@ -48,5 +48,41 @@ fn a_created_key_has_the_type_of_its_step_6547() -> Result<()> {
         ("m: {}\n", ".m.true = 1 | .m | omit([true])", r#"{"true":1}"#),
         ("m: {}\n", ".m[\"1.5\"] = 1 | .m | omit([\"1.5\"])", "{}"),
         ("m: {}\n", ".m[\"<<\"] = {\"z\":1} | .m | omit([\"<<\"])", "{}"),
+    ])
+}
+
+/// `keys`, `to_entries` and `with_entries` hand on a key of a built mapping as what it is.
+#[test]
+#[rustfmt::skip]
+fn keys_of_a_built_mapping_are_typed_6547() -> Result<()> {
+    let doc = "m: {1: a, \"2\": b, 1.5: c, \"1.5\": d}\n";
+    let two = "m: {1: a, \"2\": b}\n";
+    let entries = concat!(
+        r#"[{"key":1,"value":"a"},{"key":"2","value":"b"},"#,
+        r#"{"key":1.5,"value":"c"},{"key":"1.5","value":"d"}]"#,
+    );
+    check(&[
+        (doc, ".m + {} | keys", r#"[1,"2",1.5,"1.5"]"#),
+        (doc, ".m + {} | to_entries", entries),
+        (two, ".m + {} | with_entries(.value = .key)", r#"{"1":1,"2":"2"}"#),
+        (two, ".m + {} | keys | contains([1])", "true"),
+        ("x: 1\n", "{(1): 0, \"2\": 0} | keys", r#"[1,"2"]"#),
+        ("x: 1\n", "{(1): 0, \"2\": 0} | to_entries", r#"[{"key":1,"value":0},{"key":"2","value":0}]"#),
+        ("m: {}\n", ".m[1] = 1 | .m[\"2\"] = 2 | .m | keys", r#"[1,"2"]"#),
+        (two, ".m + {} | keys | .[0]", "1"),
+        (two, ".m + {} | keys | .[]", "1\n\"2\""),
+        (two, ".m + {} | [keys | .[] | tag]", r#"["!!int","!!str"]"#),
+        (two, "[.m] | .[0] | keys | length", "2"),
+        (two, ".m + {} | keys | .[0] + 1", "2"),
+        (two, ".m + {} | to_entries | .[0].key + 1", "2"),
+        (two, ".m as $x | $x | keys", r#"[1,"2"]"#),
+        (two, "{\"k\": .m} | .k | to_entries | .[].key", "1\n\"2\""),
+        (two, ".m + {} | to_entries | from_entries", r#"{"1":"a","2":"b"}"#),
+        (two, ".m + {} | with_entries(select(.key == 1))", r#"{"1":"a"}"#),
+        (two, ".m + {} | with_entries(.key |= . + 1)", r#"{"2":"a","21":"b"}"#),
+        ("1.0: e\n", ". + {} | keys", "[1.0]"),
+        ("1e3: e\n", ". + {} | keys", "[1e3]"),
+        ("!!str 1: a\n", ". + {} | keys", r#"["1"]"#),
+        ("{\"1\": 0}", ". + {} | keys", r#"["1"]"#),
     ])
 }
