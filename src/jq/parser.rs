@@ -1017,8 +1017,8 @@ fn yq_may_answer_several(stage: &Expr) -> bool {
 /// `.t[.zz] | .l[.k]` takes `.k` from `t`'s first child. Which it does is known only over a
 /// document, so this counts only where the stages can run twice: the usual answer is one node,
 /// which reads the same either way, and must not be refused ([`yq_cannot_run_twice_error`]). Nor
-/// where one of them climbs (`(.t.a | parent)[.w] | .l[.k]`): a `del` cannot
-/// name a target through the binding there.
+/// where one of them climbs (`(.t.a | parent)[.w] | .l[.k]`, `.t | .[(parent | .w)] | .l[.k]`): a
+/// `del` cannot name a target through the binding there.
 fn yq_prefix_may_fan_out(prefix: &[Expr]) -> bool {
     prefix.iter().any(yq_may_answer_several)
         || (prefix.iter().any(yq_index_key_may_be_empty)
@@ -1026,15 +1026,11 @@ fn yq_prefix_may_fan_out(prefix: &[Expr]) -> bool {
             && !prefix.iter().any(yq_climbs))
 }
 
-/// Whether `stage` is a traversal that climbs to a `parent`, outside the key of an index.
+/// Whether `stage` climbs to a `parent`, in an index key too.
 fn yq_climbs(stage: &Expr) -> bool {
-    match stage {
-        Expr::IndexExpr { target, .. } => yq_climbs(target),
-        Expr::Paren(inner) | Expr::Optional(inner) => yq_climbs(inner),
-        Expr::Pipe(stages) => stages.iter().any(yq_climbs),
-        Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)) => true,
-        _ => false,
-    }
+    crate::jq::walk::any_subexpr(stage, &mut |e| {
+        matches!(e, Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)))
+    })
 }
 
 /// Whether `stage` is a traversal holding a computed index whose key may yield nothing.
