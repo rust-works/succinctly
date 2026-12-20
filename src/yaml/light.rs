@@ -1476,8 +1476,8 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// A `pub`, not `pub(crate)`, visibility (unlike its sibling): the CLI's
     /// own materializing walk (`yaml_to_owned_value` in
     /// `src/bin/succinctly/yq_runner.rs`, a separate binary crate) called
-    /// this directly until #2664 folded it onto the library's walk. Nothing
-    /// outside the library calls it now.
+    /// this directly until #2664 folded it onto the library's walk, and its
+    /// alias-write gate calls it since #9321.
     ///
     /// Returns `None` only for a dangling (unresolvable) target. Panics
     /// past `MAX_ALIAS_CHAIN_DEPTH` (both private, not linkable from this
@@ -1500,6 +1500,15 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             current = target?;
         }
         Some(current)
+    }
+
+    /// Whether an alias stands anywhere inside this node (#9321). The node itself being one does
+    /// not count.
+    pub fn holds_alias(&self) -> bool {
+        self.index
+            .bp()
+            .find_close(self.bp_pos)
+            .is_some_and(|close| self.index.has_alias_between(self.bp_pos, close))
     }
 
     /// Skip past a leading `&anchor` and/or `!tag` (either order, each at

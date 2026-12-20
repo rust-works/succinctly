@@ -1125,6 +1125,32 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
         open < close && self.aliases.range(open + 1..close).next().is_some()
     }
 
+    /// How many BP positions the text would take with every alias written out as a copy of its
+    /// node, which is what converting it to owned values builds (#9321). Nodes that each name the
+    /// last one twice double it per level, so a short text can stand for more than fits in memory.
+    ///
+    /// An alias's target closes before the alias (a build rejects a cycle), so in text order the
+    /// targets inside a target are always sized first.
+    pub fn expanded_len(&self) -> usize {
+        let mut sizes: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut total = self.bp.len();
+        for &target in self.aliases.values() {
+            let size = sizes.get(&target).copied().unwrap_or_else(|| {
+                let close = self.bp.find_close(target).unwrap_or(target);
+                let own = close - target + 1;
+                let size = self
+                    .aliases
+                    .range(target..=close)
+                    .filter_map(|(_, inner)| sizes.get(inner))
+                    .fold(own, |sum, &inner| sum.saturating_add(inner));
+                sizes.insert(target, size);
+                size
+            });
+            total = total.saturating_add(size);
+        }
+        total
+    }
+
     /// [`Self::anchor_names_between`] with each anchored node's BP position.
     pub(crate) fn anchors_between(
         &self,
@@ -3467,6 +3493,32 @@ x: !!str 3\n    y: &a 4\n    z: ~\n    e:\n    t: True\n    f: {p: 1,\n      q: 
     #[test]
     fn test_build_rejects_flow_alias_cycle() {
         expect_alias_cycle("a: &x {b: *x}", "x", "*x");
+    }
+
+    /// #9321: the size with every alias written out, without writing any of them out.
+    #[test]
+    fn test_expanded_len_counts_each_alias_as_its_node_9321() {
+        let build = |text: &str| YamlIndex::build(text.as_bytes()).expect("builds");
+        let plain = build("a: [1, 2]\nb: 3\n");
+        assert_eq!(plain.expanded_len(), plain.bp().len());
+
+        let target = |index: &YamlIndex| {
+            let open = index.get_anchor_bp_pos("x").expect("anchored");
+            index.bp().find_close(open).expect("closes") - open + 1
+        };
+        let twice = build("a: &x [1, 2]\nb: *x\nc: *x\n");
+        assert_eq!(twice.expanded_len(), twice.bp().len() + 2 * target(&twice));
+
+        let chain = |levels: usize| {
+            let mut text = String::from("x0: &x0 [0]\n");
+            for i in 1..=levels {
+                text.push_str(&format!("x{i}: &x{i} [*x{}, *x{}]\n", i - 1, i - 1));
+            }
+            build(&text).expanded_len()
+        };
+        assert!(chain(25) > 1 << 25);
+        // Too many to count: the total stays at the largest number there is.
+        assert_eq!(chain(200), usize::MAX);
     }
 
     #[test]

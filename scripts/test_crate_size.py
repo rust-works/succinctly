@@ -135,7 +135,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn(f"run: {COMMAND}\n", release)
         create = re.search(r"\n  create-release:\n(?:.*\n)*?(?=  [A-Za-z0-9_-]+:\n)", release)
         self.assertIsNotNone(create)
-        self.assertRegex(create.group(0), r"\n    needs: package-check\n")
+        self.assertRegex(create.group(0), r"\n    needs: \[package-check, build-release\]\n")
 
 
 if __name__ == "__main__":
