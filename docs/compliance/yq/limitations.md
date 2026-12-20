@@ -6851,6 +6851,9 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
 - **Spellings `OwnedValue` cannot keep** ([#2802](https://github.com/rust-works/succinctly/issues/2802)):
   `!!bool "yes" == true` is `true` here (yq `false`, its text is `yes`).
   A document boolean written `True`, `TRUE`, `False` or `FALSE` keeps that text since ADR-0028 P3, so `True == true` is `false` as in yq (`tests/yq_cli/i2802_bools.rs`).
+  Two comparisons differ because of it.
+  A tagged `True` beside an untagged one: over `a: !!bool True` / `p: True`, `.a == .p` is `true` in yq and `false` here, where the tagged one is still `true` ([#6292](https://github.com/rust-works/succinctly/issues/6292)).
+  An alias beside the text of the scalar it names: yq compares the alias node's own text, the anchor's name, so over `s: &k True` / `r: *k` `.r == "True"` is `false` there and `true` here (`.r == .s` is `false` there and `true` here too, as before).
   A null or bool that a tag forces (`!!bool "yes"`, `!!null x`) prints its text there since [#8734](https://github.com/rust-works/succinctly/issues/8734).
   A document `null` written `~`, `Null`, `NULL` or as an empty value keeps that text since ADR-0028 P2 (`tostring`, interpolation, `@csv`, `@props`, an object key built from it, `unique`, `group_by(.)`, `min`, `max`, `to_entries` and YAML output agree with yq).
   It keeps the text too where a filter rebuilds the value through JSON text (`eval`, a read after a write, `--eval-all`), since [#9106](https://github.com/rust-works/succinctly/issues/9106) (`tests/yq_cli/i9106.rs`).

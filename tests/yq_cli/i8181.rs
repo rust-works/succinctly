@@ -523,6 +523,13 @@ fn in_place_writes_by_the_printed_node_8181() -> Result<()> {
             1,
             &[("f.yaml", "a: false\nb: 1\n")],
         ),
+        // Over several files the value says it, with its own text (#2802).
+        (
+            &["ea", "-e", "-i", ".a", "f.yaml", "g.yaml"],
+            &[("f.yaml", "a: FALSE\n"), ("g.yaml", "a: false\n")],
+            0,
+            &[("f.yaml", "FALSE\n---\nfalse\n"), ("g.yaml", "a: false\n")],
+        ),
         (
             &["-e", "-i", "-o", "props", ".a", "f.yaml"],
             &[("f.yaml", "a: ~\n")],
