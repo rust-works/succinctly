@@ -16613,6 +16613,28 @@ fn yq_pipe_has_flattenable_stage(exprs: &[Expr]) -> bool {
     })
 }
 
+/// Whether a nested pipe stage indexes by a computed key and reads a node's metadata, and a stage
+/// reads the position. The walk splits a pipe only between its own stages, so
+/// `(.x[$k] | select(style == "")) | path` ran the nested one on values, where every style is `""`
+/// (#9336). A nested pipe with no computed key has its own route.
+fn yq_nested_metadata_read_under_position(exprs: &[Expr]) -> bool {
+    fn holds(stages: &[Expr], pred: fn(&Expr) -> bool) -> bool {
+        stages
+            .iter()
+            .any(|stage| any_subexpr(stage, &mut |e| pred(e)))
+    }
+    exprs.iter().any(expr_reads_structural_path)
+        && exprs.iter().any(|stage| {
+            matches!(unwrap_paren(stage), Expr::Pipe(inner)
+            if holds(inner, |e| matches!(e, Expr::IndexExpr { .. }))
+                // `tag` too: a plain timestamp is `!!str` on the value.
+                && holds(inner, |e| {
+                    node_metadata_getter(e).is_some()
+                        || matches!(e, Expr::Builtin(Builtin::Tag))
+                }))
+        })
+}
+
 /// Whether `expr` reads a structural path position (`key`, `path`, `parent`, `parent(n)`), as
 /// opposed to file/origin metadata (`file_index`, `filename`) which reads `node_origin` directly
 /// when no `file_origin` table is active (#8495).
@@ -24935,7 +24957,9 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     if S::TAG == EvalTag::Yq
         && exprs.len() > 1
         && yq_pipe_has_flattenable_stage(exprs)
-        && (ambient_origin_detached() || exprs.iter().any(expr_has_slice))
+        && (ambient_origin_detached()
+            || exprs.iter().any(expr_has_slice)
+            || yq_nested_metadata_read_under_position(exprs))
     {
         return eval_single_pipe_flattened_yq::<S, V>(exprs, value, optional, cursor);
     }
@@ -34224,7 +34248,9 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     if S::TAG == EvalTag::Yq
         && exprs.len() > 1
         && yq_pipe_has_flattenable_stage(exprs)
-        && (ambient_origin_detached() || exprs.iter().any(expr_has_slice))
+        && (ambient_origin_detached()
+            || exprs.iter().any(expr_has_slice)
+            || yq_nested_metadata_read_under_position(exprs))
     {
         return eval_each_pipe_flattened_yq::<S, V>(exprs, value, optional, cursor, sink);
     }
