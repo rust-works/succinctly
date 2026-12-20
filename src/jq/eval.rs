@@ -3843,6 +3843,9 @@ pub mod alias_identity {
                 next.merged_prefixes.clear();
                 next = next.with_merged(merged);
             }
+            // A scope that isolates a subexpression puts this table back, and it does not record the
+            // `explode`. `next` has its own copy of the flag.
+            table.exploded.set(true);
             next
         });
         let Some(next) = next else {

@@ -58,3 +58,28 @@ fn a_write_after_an_explode_reaches_what_still_shares_the_node_9357() -> Result<
     }
     Ok(())
 }
+
+/// An `explode` inside another expression changes the document too, so a body that then writes through
+/// the alias and answers a value changes only its copy.
+#[test]
+fn an_explode_inside_an_expression_still_separates_the_alias_9357() -> Result<()> {
+    const DOC: &str =
+        "x: &x {p: 1, l: [1, 2], o: {r: 5}}\nm: {e: *x, n: 3}\nrefs: [*x, 0]\nz: *x\n";
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("select(explode(.)) | .refs[0] |= (.p = 5 | .o)", r#"{"x":{"p":1,"l":[1,2],"o":{"r":5}},"m":{"e":{"p":1,"l":[1,2],"o":{"r":5}},"n":3},"refs":[{"r":5},0],"z":{"p":1,"l":[1,2],"o":{"r":5}}}"#),
+        (r#".k2 = (explode(.m.e) | .m.n) | .m |= (.e.p = 5 | {"e": .e})"#, r#"{"x":{"p":1,"l":[1,2],"o":{"r":5}},"m":{"e":{"p":5,"l":[1,2],"o":{"r":5}}},"refs":[{"p":1,"l":[1,2],"o":{"r":5}},0],"z":{"p":1,"l":[1,2],"o":{"r":5}},"k2":3}"#),
+        ("(.m | explode(.)) |= . | .m |= (.e.p = 5 | .n)", r#"{"x":{"p":1,"l":[1,2],"o":{"r":5}},"m":3,"refs":[{"p":1,"l":[1,2],"o":{"r":5}},0],"z":{"p":1,"l":[1,2],"o":{"r":5}}}"#),
+        ("(explode(.m.e) | .zz) // . | .m? |= (.e.p = 5 | .n)", r#"{"x":{"p":1,"l":[1,2],"o":{"r":5}},"m":3,"refs":[{"p":1,"l":[1,2],"o":{"r":5}},0],"z":{"p":1,"l":[1,2],"o":{"r":5}},"zz":null}"#),
+        (".k2 = (explode(.m.e) | explode(.z) | .m.n) | .m |= (.e.p = 5 | .n)", r#"{"x":{"p":1,"l":[1,2],"o":{"r":5}},"m":3,"refs":[{"p":1,"l":[1,2],"o":{"r":5}},0],"z":{"p":1,"l":[1,2],"o":{"r":5}},"k2":3}"#),
+    ];
+    for (filter, expected) in rows {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.trim_end(), stderr.as_str(), code),
+            (*expected, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
