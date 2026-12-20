@@ -70048,8 +70048,7 @@ struct OwnedIdentity<V: DocumentValue> {
     /// such a `key` keeps its place, and on the index of a list the filter built has none. The
     /// index outlives the value, so no rebuild of the value clears it.
     placed_index: bool,
-    /// The same for the items of this list. Any rebuild but `del` clears it, and the copy that a
-    /// variable holds does not have it.
+    /// The same for the items of this list. Any rebuild but `del` clears it.
     placed_items: bool,
 }
 

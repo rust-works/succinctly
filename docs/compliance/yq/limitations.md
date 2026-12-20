@@ -4888,6 +4888,8 @@ Where the owned identity rule places a value differently from yq, the update fol
 `.b.c + 1` over an absent `.b.c` has no position in yq and stands at its left operand here: `.x | .b | (.b.c + 1 | key)` is `"c"` here and nothing in yq, and `.x |= (.b |= (.b.c + 1 | . |= key))` on `{"x":{"b":{"c":1},"d":2}}` now writes `"c"` where yq leaves `1`.
 An `ireduce` over a source that yields nothing answers INIT, which has no position in yq, and keeps the source's here: `.x | (.d // 3 | .[]? as $v ireduce (0; $v) | key)` is `"d"` here and nothing in yq, and `.x |= (.d // 3 | .[]? as $v ireduce (0; $v) | . |= key)` now writes `"d"` where yq writes `0`.
 Both are pinned in `tests/yq_cli/i8039.rs` with the read rows, so a fix to the rule changes them together.
+Arithmetic on the key of a list's item read through a variable stands at the item's entry here, where yq gives it no position ([#9467](https://github.com/rust-works/succinctly/issues/9467)): `.s as $x | $x | map(key + 1 | path)` is `[["s","1"],["s","2"]]` here and `[[],[]]` in yq.
+It is pinned in `tests/yq_cli/i9408.rs`.
 Other shapes still differ, as before #8039.
 A read of `key` or `path` after a write in the update's own filter is the target's, as in yq (#9335): `.b |= (.x = 1 | key)` writes `"b"`.
 A read after `parent` answers at the ancestor, as in yq (#9343): `.m.n |= (parent | key)` writes `"m"`.

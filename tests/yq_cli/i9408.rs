@@ -89,10 +89,17 @@ const KEPT: &[(&str, &str)] = &[
     (".l | map(reverse | map(key + 1 | path))", "[[[],[]],[[]]]\n"),
     (".l | map(.[0:1] | map(key + 1 | path))", "[[[]],[[]]]\n"),
     (".l | .[0] = [7, 8] | .[0] | map(key + 1 | path)", "[[],[]]\n"),
-    (".s as $x | $x | map(key + 1 | path)", "[[],[]]\n"),
     ("[.s] | .[0] | map(key + 1 | path)", "[[],[]]\n"),
     ("{\"a\": .s} | .a | map(key + 1 | path)", "[[],[]]\n"),
     (".s | to_entries | map(key + 1 | path)", "[[],[]]\n"),
+];
+
+/// `(filter, yq's answer, this tool's)`: a list read through a variable, whose keys keep their
+/// place here (#9467). Both answers are pinned, so a fix shows.
+#[rustfmt::skip]
+const THROUGH_A_VARIABLE: &[(&str, &str, &str)] = &[
+    (".s as $x | $x | map(key + 1 | path)", "[[],[]]\n", "[[\"s\",\"1\"],[\"s\",\"2\"]]\n"),
+    (".s as $x | $x[1] | key + 1 | path", "[]\n", "[\"s\",\"2\"]\n"),
 ];
 
 /// The copy also keeps the key node's line, column, style and comments, and takes the tag of the
@@ -127,6 +134,16 @@ fn arithmetic_on_a_key_keeps_its_line_9408() -> Result<()> {
             (*expected, 0),
             "{filter}: {stderr}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn arithmetic_on_a_key_of_a_list_read_through_a_variable_keeps_its_place_9467() -> Result<()> {
+    for (filter, yq, ours) in THROUGH_A_VARIABLE {
+        assert_ne!(yq, ours);
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &["-o=json", "-I=0"])?;
+        assert_eq!((stdout.as_str(), code), (*ours, 0), "{filter}: {stderr}");
     }
     Ok(())
 }
