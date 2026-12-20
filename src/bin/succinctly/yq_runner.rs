@@ -10930,7 +10930,14 @@ fn key_presentation_matches_anchor(
 /// Whether `y_node`'s own presentation matches `a_node`'s, ignoring any `&anchor` declared on
 /// `a_node` (which `#2513` strips when copying merged members into `y`) while rejecting any
 /// `&anchor` declared on `y_node` itself (#8721).
-fn node_presentation_matches_anchor(y_node: &CommentTree, a_node: &CommentTree) -> bool {
+///
+/// `val` is the node's value, already found identical on both sides: one that carries its own text
+/// (`True`, `~`, `0x10`) was compared by it, and only the anchor's tree records it as a spelling.
+fn node_presentation_matches_anchor(
+    val: &OwnedValue,
+    y_node: &CommentTree,
+    a_node: &CommentTree,
+) -> bool {
     let ym = y_node.meta();
     let am = a_node.meta();
     y_node.declared_anchor().is_none()
@@ -10940,7 +10947,10 @@ fn node_presentation_matches_anchor(y_node: &CommentTree, a_node: &CommentTree) 
         && ym.head_comment() == am.head_comment()
         && ym.foot_comment() == am.foot_comment()
         && ym.tag() == am.tag()
-        && ym.spelling() == am.spelling()
+        && (matches!(
+            val,
+            OwnedValue::SpelledScalar(..) | OwnedValue::NumberLiteral(..)
+        ) || ym.spelling() == am.spelling())
         && ym.merge_record() == am.merge_record()
 }
 
@@ -10961,7 +10971,7 @@ fn field_presentation_matches_anchor(
     }
     let mut stack = vec![(val, y_parent.field(key), a_parent.field(key))];
     while let Some((v, yn, an)) = stack.pop() {
-        if !node_presentation_matches_anchor(yn, an) {
+        if !node_presentation_matches_anchor(v, yn, an) {
             return false;
         }
         if matches!(yn, CommentTree::Silent(_)) && matches!(an, CommentTree::Silent(_)) {
@@ -30855,6 +30865,7 @@ fn spelling_names_value(spelling: &str, value: &OwnedValue) -> bool {
         // (`.b = .a`) prints the value's text.
         (ResolvedScalar::Null, OwnedValue::SpelledScalar(_, text)) => spelling == &**text,
         (ResolvedScalar::Bool(a), OwnedValue::Bool(b)) => a == *b,
+        (ResolvedScalar::Bool(_), OwnedValue::SpelledScalar(_, text)) => spelling == &**text,
         // A spelled integer is a literal (#2802); a bare `Int` is a computed one, which yq
         // prints canonically wherever it lands (`.a = (.f + 0)` over `a: 0x1f` is `a: 31`).
         (ResolvedScalar::Int(a), OwnedValue::NumberLiteral(NumberRepr::Int(b), _)) => a == *b,

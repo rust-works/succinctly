@@ -82,6 +82,32 @@ macro_rules! owned_null {
     };
 }
 
+/// [`owned_null!`](owned_null) for a boolean: `true`, `false`, or the `True`, `TRUE`, `False` and `FALSE`
+/// yq mode keeps. [`OwnedValue::as_bool`] reads which of the two it is.
+macro_rules! owned_bool {
+    ($($also:pat_param)|*) => {
+        $crate::jq::OwnedValue::Bool(_)
+            | $crate::jq::OwnedValue::SpelledScalar(
+                $crate::jq::ScalarKind::True | $crate::jq::ScalarKind::False,
+                _,
+            )
+            $(| $also)*
+    };
+}
+
+/// What is not truthy, however it was spelled: a null or a `false`. The pattern form of
+/// `!value.is_truthy()`.
+macro_rules! owned_falsy {
+    () => {
+        $crate::jq::OwnedValue::Null
+            | $crate::jq::OwnedValue::Bool(false)
+            | $crate::jq::OwnedValue::SpelledScalar(
+                $crate::jq::ScalarKind::Null | $crate::jq::ScalarKind::False,
+                _,
+            )
+    };
+}
+
 /// [`owned_null!`](owned_null) for a `StandardJson`: `null`, or a null the reindex bridge carried with
 /// its YAML spelling (#9106).
 macro_rules! json_null {

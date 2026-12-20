@@ -12705,6 +12705,41 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for YamlValue<'a, W> {
         }
     }
 
+    fn as_spelled_bool(&self) -> Option<(bool, Option<&'static str>)> {
+        match self {
+            YamlValue::String(s) if s.is_unquoted() => {
+                let str_val = s.as_str().ok()?;
+                if !could_be_null_or_bool(&str_val) {
+                    return None;
+                }
+                let ResolvedScalar::Bool(b) = resolve_plain(&str_val) else {
+                    return None;
+                };
+                let json_sourced = matches!(
+                    s,
+                    YamlString::Unquoted {
+                        json_sourced: true,
+                        ..
+                    }
+                );
+                let spelling = match &*str_val {
+                    _ if json_sourced => None,
+                    "True" => Some("True"),
+                    "TRUE" => Some("TRUE"),
+                    "False" => Some("False"),
+                    "FALSE" => Some("FALSE"),
+                    _ => None,
+                };
+                Some((b, spelling))
+            }
+            // See `is_null`'s `Alias` arm above (#1193/PR #1314).
+            YamlValue::Alias { target, .. } => {
+                target.and_then(|t| t.resolve_alias_chain()?.as_spelled_bool())
+            }
+            _ => None,
+        }
+    }
+
     fn as_i64(&self) -> Option<i64> {
         match self {
             YamlValue::String(s) if s.is_unquoted() => {

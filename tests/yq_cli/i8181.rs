@@ -62,6 +62,19 @@ fn expected_stderr(code: i32) -> &'static str {
 #[test]
 fn match_rule_reads_the_printed_node_8181() -> Result<()> {
     let rows: &[(Args, Files, i32, &str)] = &[
+        // Off the node's route the value says it, with its own text (#2802).
+        (
+            &["-e", ".a, false", "f.yaml"],
+            &[("f.yaml", "a: False\n")],
+            0,
+            "False\nfalse\n",
+        ),
+        (
+            &["-e", "[.a] | .[0]", "f.yaml"],
+            &[("f.yaml", "a: False\n")],
+            0,
+            "False\n",
+        ),
         (
             &["-e", ".a", "f.yaml"],
             &[("f.yaml", "a: False\n")],
@@ -537,9 +550,8 @@ fn in_place_writes_by_the_printed_node_8181() -> Result<()> {
 
 /// Not yq's answer (recorded in `docs/compliance/yq/limitations.md`): these keep the value's
 /// truthiness, so they report no match where yq finds one and leave every file yq writes. A program
-/// that does more than navigate (`.a, false`); `-i` with an
-/// output other than YAML, over several files under `--eval-all`, or on an alias; and `--eval-all`
-/// over a custom-tagged document. yq exits 0 for each.
+/// that does more than navigate; `-i` with an output other than YAML or on an alias; and
+/// `--eval-all` over a custom-tagged document. yq exits 0 for each.
 #[test]
 fn rule_stays_off_where_it_could_write_text_yq_does_not_8181() -> Result<()> {
     let rows: &[(Args, Files, &str)] = &[
@@ -547,16 +559,6 @@ fn rule_stays_off_where_it_could_write_text_yq_does_not_8181() -> Result<()> {
             &["ea", "-e", ".", "f.yaml"],
             &[("f.yaml", "--- !foo ~\n")],
             "~\n",
-        ),
-        (
-            &["-e", ".a, false", "f.yaml"],
-            &[("f.yaml", "a: False\n")],
-            "False\nfalse\n",
-        ),
-        (
-            &["ea", "-e", "-i", ".a", "f.yaml", "g.yaml"],
-            &[("f.yaml", "a: FALSE\n"), ("g.yaml", "a: false\n")],
-            "",
         ),
         (
             &["-e", "-i", "-o", "json", ".a", "f.yaml"],

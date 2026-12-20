@@ -1525,6 +1525,13 @@ pub trait DocumentValue: Sized + Clone {
     /// Try to get as a boolean.
     fn as_bool(&self) -> Option<bool>;
 
+    /// [`as_bool`](Self::as_bool) with the text of a document boolean written `True`, `TRUE`, `False`
+    /// or `FALSE`, as [`null_spelling`](Self::null_spelling) is for a null: `None` beside `true` and
+    /// `false` themselves. One method, so that the scalar's text is read once.
+    fn as_spelled_bool(&self) -> Option<(bool, Option<&'static str>)> {
+        self.as_bool().map(|b| (b, None))
+    }
+
     /// Try to get as an i64.
     fn as_i64(&self) -> Option<i64>;
 
