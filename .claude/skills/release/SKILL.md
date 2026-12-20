@@ -79,8 +79,8 @@ Creates releases for the succinctly crate. Triggered by terms like "release", "p
    ```
 
 7. **Wait for CI** - The release workflow will:
-   - Create GitHub release
    - Build binaries for linux-x64, linux-arm64, macos-arm64, windows
+   - Create the GitHub release with their archives, only if every build passed
    - Publish to crates.io automatically
 
 8. **Monitor the release**

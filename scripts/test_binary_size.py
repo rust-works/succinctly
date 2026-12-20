@@ -457,6 +457,27 @@ class WhereTheBudgetIsEnforcedTests(unittest.TestCase):
         for target in LINUX_CI_TARGETS:
             self.assertIn(f"target: {target}\n", release)
 
+    def test_release_yml_creates_the_release_only_after_every_build(self):
+        # #9230: the budget (or any build) failing must not leave a release without its archives.
+        release = read_workflow("release.yml")
+        build = job_block(release, "build-release")
+        create = job_block(release, "create-release")
+        self.assertIn("\n    needs: package-check\n", build)
+        self.assertIn("\n    needs: [package-check, build-release]\n", create)
+        self.assertIn("\n    needs: [create-release, build-release]\n", job_block(release, "publish-crates"))
+        self.assertEqual(len(commands(release, "gh release create")), 1)
+        # Every archive a build makes is attached, and under the artifact pattern the job downloads.
+        archives = re.findall(r"\n\s+archive-name: (\S+)\n", build)
+        self.assertEqual(len(archives), 4)
+        pattern = re.search(r"\n\s+pattern: (\S+)\*\n", create)
+        self.assertIsNotNone(pattern)
+        self.assertIn("\n        overwrite: true ", build)  # or re-running every job stops at the upload
+        attached = commands(create, "gh release create")[0]
+        for archive in archives:
+            with self.subTest(archive=archive):
+                self.assertTrue(archive.startswith(pattern.group(1)))
+                self.assertIn(f" {archive}", attached)
+
     def test_the_scheduled_job_tracks_each_perf_guard_leg_from_its_artifact(self):
         ci = read_workflow("ci.yml")
         job = job_block(read_workflow("scheduled.yml"), "binary-size")
