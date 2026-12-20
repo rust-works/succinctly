@@ -71582,7 +71582,7 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     if self_delete.is_some() && yq_update_self_delete::was_deleted() {
         return Ok(UpdateStep::SelfDeleted);
     }
-    let wrote = output.is_some();
+    let mut wrote = output.is_some();
     if !wrote {
         if let Some(deletes) = deletes.as_mut() {
             deletes.record();
@@ -71590,8 +71590,70 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     }
     if wrote || (S::TAG != EvalTag::Yq && deletes.is_none()) {
         *root = output.unwrap_or(OwnedValue::Null);
+    } else if S::TAG == EvalTag::Yq {
+        // #9334: yq changes the node as each stage runs, so the writes made before the stage that
+        // gave nothing stay.
+        wrote = keep_leading_writes::<S>(root, filter_expr)?;
     }
     Ok(UpdateStep::from_wrote(wrote))
+}
+
+/// Applies to `root` the stages of an update body that gave nothing, up to the first one that gives
+/// nothing or does not pass its node on. `true` if a write ran (#9334).
+#[inline(never)]
+fn keep_leading_writes<S: EvalSemantics>(
+    root: &mut OwnedValue,
+    body: &Expr,
+) -> Result<bool, EvalEscape> {
+    fn passes_node(stage: &Expr) -> bool {
+        match stage {
+            Expr::Identity | Expr::Builtin(Builtin::Select(_) | Builtin::Del(_)) => true,
+            Expr::Assign { .. }
+            | Expr::Update { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. } => true,
+            Expr::Paren(inner) => passes_node(inner),
+            Expr::Pipe(stages) => stages.iter().all(passes_node),
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            } => passes_node(then_branch) && passes_node(else_branch),
+            _ => false,
+        }
+    }
+    /// `false` once the run has stopped.
+    fn run<S: EvalSemantics>(
+        root: &mut OwnedValue,
+        stage: &Expr,
+        wrote: &mut bool,
+    ) -> Result<bool, EvalEscape> {
+        match stage {
+            Expr::Paren(inner) => run::<S>(root, inner, wrote),
+            Expr::Pipe(stages) => {
+                for stage in stages {
+                    if !run::<S>(root, stage, wrote)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            stage if passes_node(stage) => {
+                let Some(out) =
+                    eval_owned_multi_first_as::<S>(stage, None, root, Reentry::REBUILT)?
+                else {
+                    return Ok(false);
+                };
+                *wrote |= !matches!(stage, Expr::Identity | Expr::Builtin(Builtin::Select(_)));
+                *root = out;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+    let mut wrote = false;
+    run::<S>(root, body, &mut wrote)?;
+    Ok(wrote)
 }
 
 /// jq's `_modify` carries the paths whose update emitted nothing until its
