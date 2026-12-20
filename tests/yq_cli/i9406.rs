@@ -34,6 +34,8 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     ("# top\na = 1\n", &["-p=toml", "-o=props"], "[.]", "0.a = 1\n"),
     ("# t1\n# t2\na = 1 # line\n# mid\nb = 2\n# foot\n", &["-p=toml", "-o=props"], ".zz = 3", "# line\na = 1\n\n# mid\nb = 2\nzz = 3\n"),
     ("# t1\n# t2\na = 1 # line\n# mid\nb = 2\n# foot\n", &["-p=toml", "-o=props"], ".a = 5", "# line\na = 5\n\n# mid\nb = 2\n"),
+    ("# t1\n# t2\na = 1 # line\n# mid\nb = 2\n# foot\n", &["-p=toml", "-o=props"], ".. head_comment = \"\"", "# line\na = 1\nb = 2\n"),
+    ("# top\na.b = 1\n# n\na.c = 2\n", &["-p=toml", "-o=props"], ".. head_comment = \"\"", "a.b = 1\na.c = 2\n"),
     ("# top\n[s]\na = 1\n", &["-p=toml", "-o=yaml"], "to_props", "s.a = 1\n\n"),
     ("# top\na = 1\n", &["ea", "-p=toml", "-o=props"], ".", "a = 1\n"),
 ];

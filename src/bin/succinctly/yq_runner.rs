@@ -33030,6 +33030,23 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         args.jq_extensions,
     )
     .map_err(|e| anyhow::anyhow!("parse error: {e}"))?;
+    // #9406: that layout holds a value's comment at its key, where a write to the value's own
+    // (`.. head_comment = ""`) does not reach it.
+    let writes_a_comment = args.output_format == OutputFormat::Props
+        && jq::walk::any_subexpr(&program.expr, &mut |e| {
+            matches!(
+                e,
+                Expr::MetaAssign {
+                    slot: jq::MetaSlot::HeadComment
+                        | jq::MetaSlot::LineComment
+                        | jq::MetaSlot::FootComment,
+                    ..
+                }
+            )
+        });
+    if writes_a_comment {
+        TOML_OUTPUT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
     // #8125: yq's `~` and container keys are nodes a string key only prints like, so they are
     // read as keys only in a filter that reads and builds, where nothing but the printer sees
     // them. `--split-exp` reads each result.
