@@ -11821,6 +11821,11 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
     }
 
     #[inline]
+    fn word_keys_may_have_notes(&self) -> bool {
+        self.index.has_aliases() || self.index.has_explicit_tags()
+    }
+
+    #[inline]
     fn document_has_standalone_comments(&self) -> bool {
         self.index.has_standalone_comments()
             // #6401: a header line of only blanks is a comment to yq, and the comment index does not hold it.
