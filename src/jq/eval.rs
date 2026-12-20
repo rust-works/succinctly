@@ -60249,6 +60249,22 @@ pub fn enter_result_origin_scope(origin: super::eval_generic::ResultOrigin) -> F
     ))
 }
 
+/// Make `document_index` and `file_index` answer 0 and `filename` answer `""` for a value the filter
+/// built, which yq gives no file, until the returned guard is dropped (#9399).
+#[must_use = "the scope ends when the guard is dropped"]
+pub fn enter_fresh_result_scope() -> FileIndexScope {
+    FileIndexScope(super::eval_generic::enter_node_origin(
+        super::eval_generic::NodeOrigin {
+            file: 0,
+            document: None,
+            document_fallback: None,
+            json_sourced: false,
+            detached: true,
+            synthetic: true,
+        },
+    ))
+}
+
 /// Make `line`/`column` of a node read under `--eval-all` answer the position in the source text
 /// Install `resolver` as the source-node resolver until the returned guard is dropped (#4646,
 /// #8523).

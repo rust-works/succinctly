@@ -9601,6 +9601,8 @@ struct SplitPosition {
     /// Its document and file, where they are known (#9399): yq's printer separates the results by
     /// them, and `di` and `fi` in the name expression read them.
     origin: Option<jq::ResultOrigin>,
+    /// Whether the filter built it, so that it has no file: `filename` is `""` (#9399).
+    fresh: bool,
     /// Whether a separator comes before it where `origin` does not say: it is the first result its
     /// document produced.
     first_in_doc: bool,
@@ -9634,11 +9636,18 @@ fn write_split_result(
     let SplitPosition {
         output_index,
         origin,
+        fresh,
         first_in_doc,
     } = at;
     let _origin_scope = origin
         .filter(|_| !EMPTY_DOCUMENT_RUN.with(Cell::get))
-        .map(jq::enter_result_origin_scope);
+        .map(|origin| {
+            if fresh {
+                jq::enter_fresh_result_scope()
+            } else {
+                jq::enter_result_origin_scope(origin)
+            }
+        });
     let index_val = OwnedValue::Int(output_index);
     let per_result_expr = jq::substitute_vars_yq(split_expr, [("index", &index_val)]);
 
@@ -35061,6 +35070,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     SplitPosition {
                         output_index,
                         origin: None,
+                        fresh: false,
                         first_in_doc: at == 0,
                     },
                     &null_input_output_config,
@@ -35204,6 +35214,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                                 output_index,
                                 origin: known_origin
                                     .or_else(|| origins.as_mut().and_then(Iterator::next)),
+                                fresh: known_origin == Some(FRESH_RESULT)
+                                    && results_have_no_document,
                                 first_in_doc: at == 0 || has_split_doc,
                             },
                             &file_output_config,
@@ -36613,6 +36625,7 @@ fn split_eval_all_results(
             SplitPosition {
                 output_index,
                 origin,
+                fresh: no_document,
                 first_in_doc: i == 0 || render.has_split_doc || render.several_documents,
             },
             render.output_config,

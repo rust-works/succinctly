@@ -31,6 +31,9 @@ const ROWS: &[Row] = &[
     (&["ea", "--split-exp=\"f\" + $index"], ".l[], .a", &["l.yaml"], 0, &[("f0.yml", "1\n"), ("f1.yml", "2\n"), ("f2.yml", "---\n3\n"), ("f3.yml", "4\n"), ("f4.yml", "---\nx\n"), ("f5.yml", "---\nw\n")]),
     (&["ea", "--split-exp=\"f\" + $index"], ".l[] | {\"a\": .}", &["m.yaml", "l.yaml"], 0, &[("f0.yml", "a: 5\n"), ("f1.yml", "---\na: 1\n"), ("f2.yml", "---\na: 2\n"), ("f3.yml", "---\na: 3\n"), ("f4.yml", "---\na: 4\n")]),
     (&["ea", "--split-exp=\"f\" + $index"], "[.a]", &["a.yaml", "b.yaml"], 0, &[("f0.yml", "- x # c\n- y\n- z\n")]),
+    // A built value has no file: its name is empty, and neither input is written over.
+    (&["--split-exp=filename"], "[.a]", &["a.yaml", "m.yaml"], 0, &[(".yml", "- v\n")]),
+    (&["ea", "--split-exp=filename"], "[.a]", &["a.yaml", "m.yaml"], 0, &[(".yml", "- x # c\n- v\n")]),
     (&["ea", "--split-exp=.a", "-o=json", "-I=0"], ". as $i ireduce ({}; . * $i)", &["a.yaml", "b.yaml"], 0, &[("z.json", "{\"a\":\"z\",\"b\":1,\"c\":1}\n")]),
     (&["ea", "--split-exp=\"f\" + $index"], ".l[] | split_doc", &["l.yaml"], 0, &[("f0.yml", "1\n"), ("f1.yml", "---\n2\n"), ("f2.yml", "---\n3\n"), ("f3.yml", "---\n4\n")]),
     (&["ea", "--split-exp=\"f\" + $index"], "1, 2", &["l.yaml"], 0, &[("f0.yml", "1\n"), ("f1.yml", "1\n"), ("f2.yml", "2\n"), ("f3.yml", "2\n")]),
