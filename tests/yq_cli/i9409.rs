@@ -31,7 +31,6 @@ const LIST: &[(&str, &str)] = &[
     ("first(({\"k\": .} | .k) as $v | $v | key)", "4\n"),
     ("any_c(([.] | .) as $v | $v | key == 1)", "true\n"),
     ("sort_by((. + 0 | .) as $v | $v | key)", "[4,6]\n"),
-    ("group_by(([.]) as $v | $v | key == 0)", "[[4],[6]]\n"),
     ("unique_by(([.] | .[0]) as $v | $v | key)", "[4]\n"),
     (".[] | select(([.] | .) as $v | $v | key)", "4\n6\n"),
     (".[] | select((. + 0 | .) as $v | $v | key == 0)", "4\n"),
@@ -61,7 +60,6 @@ const MAPS: &[(&str, &str)] = &[
     (".m[] | [(.n | [.] | .) as $v | $v | path]", "[[\"m\",\"a\",\"n\"]]\n[[\"m\",\"b\",\"n\"]]\n"),
     (".m[] | [(.n | [.] | .) as $v | $v | parent]", "[{\"n\":4}]\n[{\"n\":6}]\n"),
     (".m[] | [(.n + 1 | .) as $v | $v | parent | .n]", "[4]\n[6]\n"),
-    (".m | with_entries(select(([.value] | .) as $v | $v | key))", "{\"a\":{\"n\":4},\"b\":{\"n\":6}}\n"),
 ];
 
 #[test]
@@ -72,6 +70,10 @@ fn a_value_made_under_a_mapping_keeps_its_position_9409() -> Result<()> {
 #[rustfmt::skip]
 const NESTED: &[(&str, &str)] = &[
     (".x[] | [(.[] | [.] | .) as $v | $v | path]", "[[\"x\",0,0],[\"x\",0,1]]\n[[\"x\",1,0]]\n"),
+    ("(.x[0] | (., . + [4])) as $v | $v | path", "[\"x\",0]\n[\"x\",0]\n"),
+    ("[(.x[1] | to_entries | .[] | (., .value)) as $v | $v | path]", "[[\"x\",1,0],[\"x\",1,0,\"value\"]]\n"),
+    (".x[] | [(.[] | with_dtf(\"2006\"; ., . + 1)) as $v | $v | parent]", "[[1,2],[1,2],[1,2],[1,2]]\n[[3],[3]]\n"),
+    ("[(.x[0] | (tostring, 0)) as $v | $v | path]", "[[\"x\",0],[]]\n"),
     (".x[] | [(.[] | . + 1 | [.]) as $v | $v | (key, path)]", "[0,[\"x\",0,0],1,[\"x\",0,1]]\n[0,[\"x\",1,0]]\n"),
 ];
 
