@@ -11943,11 +11943,23 @@ fn contains_assign_scoped<'e>(expr: &'e Expr, scope: &mut DefScope<'e>) -> bool 
     }
 }
 
-/// Whether `expr` is a stage of a `with` body that is evaluated only for the error it may raise
+/// The `STAGE` of a stage of a `with` body that is evaluated only for the error it may raise
 /// (`with_discarded_stage` in the parser): `reduce STAGE as $_ (.; .)`, which answers its input.
+fn discarded_stage(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Reduce {
+            input,
+            init,
+            update,
+            ..
+        } if matches!((&**init, &**update), (Expr::Identity, Expr::Identity)) => Some(input),
+        _ => None,
+    }
+}
+
+/// Whether `expr` is a [`discarded_stage`].
 fn is_discarded_stage(expr: &Expr) -> bool {
-    matches!(expr, Expr::Reduce { init, update, .. }
-        if matches!((&**init, &**update), (Expr::Identity, Expr::Identity)))
+    discarded_stage(expr).is_some()
 }
 
 /// Whether `expr` is a shape-preserving write: "rewrite the document at
@@ -62789,19 +62801,43 @@ fn run_body_on_document<S: EvalSemantics>(
     alias: Option<&Expr>,
     body: &Expr,
 ) -> Result<bool, EvalEscape> {
-    let read = |doc: &OwnedValue, expr: &Expr| -> Result<Vec<OwnedValue>, EvalEscape> {
-        let _target_alias = yq_update_target_is_alias::enter(alias.is_some());
-        let _iso = alias_identity::isolate_subexpr::<S>();
-        if needs_path_context(expr) {
-            let at = alias.unwrap_or(target).clone();
-            eval_owned_multi::<S>(&Expr::Pipe(vec![at, expr.clone()].into()), doc)
-        } else {
-            let mut steps = Vec::new();
-            push_path_components(&mut steps, target);
-            let node = eval_slice_target_value::<S>(doc, &steps)?.unwrap_or(OwnedValue::Null);
-            eval_owned_multi::<S>(expr, &node)
-        }
-    };
+    // Hands `expr` and the node it reads to `eval`: the target's own, or the document where `expr`
+    // asks for a position.
+    let read_with =
+        |doc: &OwnedValue,
+         expr: &Expr,
+         eval: &dyn Fn(&Expr, &OwnedValue) -> Result<Vec<OwnedValue>, EvalEscape>| {
+            let _target_alias = yq_update_target_is_alias::enter(alias.is_some());
+            let _iso = alias_identity::isolate_subexpr::<S>();
+            if needs_path_context(expr) {
+                let at = alias.unwrap_or(target).clone();
+                eval(&Expr::Pipe(vec![at, expr.clone()].into()), doc)
+            } else {
+                let mut steps = Vec::new();
+                push_path_components(&mut steps, target);
+                let node = eval_slice_target_value::<S>(doc, &steps)?.unwrap_or(OwnedValue::Null);
+                eval(expr, &node)
+            }
+        };
+    let read = |doc: &OwnedValue, expr: &Expr| read_with(doc, expr, &eval_owned_multi::<S>);
+    // #9320: only for the error it may raise, as an `error` after an empty stage does too
+    // (`.e[] | error("g")` over `e: []`).
+    if let Some(stage) = discarded_stage(body) {
+        read_with(doc, stage, &|stage, node| {
+            let mut drop_value = |_| Demand::Continue;
+            match eval_each_owned_reemitting::<S>(
+                stage,
+                node,
+                false,
+                Reentry::REBUILT,
+                &mut drop_value,
+            ) {
+                Flow::Escaped(control) => Err(control.into()),
+                _ => Ok(Vec::new()),
+            }
+        })?;
+        return Ok(true);
+    }
     match body {
         Expr::Paren(inner) => run_body_on_document::<S>(doc, target, alias, inner),
         Expr::Pipe(stages) => {
@@ -62814,8 +62850,6 @@ fn run_body_on_document<S: EvalSemantics>(
         }
         // The `select` itself, whose condition reads a missing key as nothing (`.zz | not`).
         Expr::Builtin(Builtin::Select(_)) => Ok(!read(doc, body)?.is_empty()),
-        // #9320: only for the error it may raise.
-        stage if is_discarded_stage(stage) => read(doc, stage).map(|_| true),
         Expr::If {
             cond,
             then_branch,
