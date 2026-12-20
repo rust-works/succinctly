@@ -1773,6 +1773,16 @@ Three things differ.
   `del(.x[] | $v)` deletes `$v`'s live slot in both yq and here since [#8454](https://github.com/rust-works/succinctly/issues/8454) ([#2643](https://github.com/rust-works/succinctly/issues/2643)).
   The left side of a write (`(.x[] | $v) = 5`) is a no-op in both.
 
+### A group after a pipe step can answer `key` and `path` differently outside an enclosing group ([#9381](https://github.com/rust-works/succinctly/issues/9381))
+
+A parenthesised pipe or binding after a pipe step that reads a node's metadata runs on the document's own nodes.
+A value it computes or builds can then differ from yq in a `key` or `path` that is outside the parentheses around them both.
+`(.x | (.zz as $z | $z | select(style == "double") | [.])) | key` over `x: {a: s}` gives nothing in yq and `"x"` in `succinctly yq`.
+`(.x | (.b | select(style == "double") | length)) | key` over `x: {b: "q"}` gives `"b"` in yq and nothing in `succinctly yq`.
+A group stays on the old route when a stage follows it in the same pipe, or when it holds a parenthesised pipe that a stage follows.
+The old route runs on a copy, so `.x | ((.b | select(style == "")) | key)` over `x: {b: "q"}` gives `"b"`, where yq gives nothing.
+A parenthesised pipe with a `[...]`, string or literal stage still runs on a copy, because yq emits it once over an empty context for every node together: `.x | (.b | [style, key])` over `x: {b: "q"}` gives `["","b"]`, where yq gives `["double","b"]`.
+
 ### `env(NAME)` and `strenv(NAME)` read the variable once for their whole context ([#7996](https://github.com/rust-works/succinctly/issues/7996))
 
 yq's `envOperator` returns one new node for the nodes it is given, however many there are and even when there are none, and the node has no document index.
