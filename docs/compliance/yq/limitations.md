@@ -4882,6 +4882,7 @@ Both are pinned in `tests/yq_cli/i8039.rs` with the read rows, so a fix to the r
 Other shapes still differ, as before #8039.
 A read of `key` or `path` after a write in the update's own filter is the target's, as in yq (#9335): `.b |= (.x = 1 | key)` writes `"b"`.
 A `parent` after a write is read from the document, for one target only: over a fan-out (`.l[] |= (.n = 9 | .m = (parent | length))`) it reads nothing.
+So it does on a document with aliases, where the written value could put a node inside itself: `.a |= (.n = 9 | .m = (parent | length))` writes `null` there.
 A nested update reached through a pipe stage rather than an update's body climbs no `parent` above its own input: `.a.b | . |= (parent | keys)` leaves `.a.b` as it was, where yq writes `["b","d"]`.
 A `parent` read by an update nested in one that names no position for its filter climbs nothing: `.x |= (.b |= (.b | . |= (parent | keys)))` writes `null` where yq, which creates `.b.b` on the way, writes `["c","b"]`, and `.zz |= (.q | . |= (parent | kind))` writes `null` where yq writes `"map"`.
 
