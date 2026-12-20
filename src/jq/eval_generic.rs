@@ -1928,8 +1928,35 @@ pub struct ObjectBuilder<V: Teardown> {
     plain: FieldMap<V>,
     shadowed: Option<ObjectMapOf<V>>,
     copied_merge: bool,
-    /// The members' key notes (ADR-0034, #6547), `None` until one has one.
+    /// The one note of all the keys so far that need one (ADR-0034, #6547), while that is all
+    /// there is to say.
+    alike: Option<AlikeKeys>,
+    /// The members' key notes otherwise.
     notes: Option<Box<KeyNotes>>,
+}
+
+/// A note that the keys of a mapping may share, in one byte.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlikeKeys {
+    Str,
+    Plain,
+}
+
+impl AlikeKeys {
+    fn of(note: &KeyNote) -> Option<Self> {
+        match note {
+            KeyNote::Str => Some(Self::Str),
+            KeyNote::Plain => Some(Self::Plain),
+            _ => None,
+        }
+    }
+
+    fn notes(self) -> KeyNotes {
+        KeyNotes::with_rest(match self {
+            Self::Str => KeyNote::Str,
+            Self::Plain => KeyNote::Plain,
+        })
+    }
 }
 
 impl<V: Clone + Teardown> Default for ObjectBuilder<V> {
@@ -1951,6 +1978,7 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
             plain: FieldMap::with_capacity(capacity),
             shadowed: None,
             copied_merge: false,
+            alike: None,
             notes: None,
         }
     }
@@ -1989,14 +2017,26 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
 
     #[inline]
     fn push_key_note(&mut self, key: &str, note: Option<KeyNote>) {
-        match &mut self.notes {
-            Some(notes) => notes.push(key, note),
-            None => {
-                if let Some(note) = note {
-                    self.push_first_key_note(key, note);
-                }
-            }
+        if let Some(notes) = &mut self.notes {
+            return notes.push(key, note);
         }
+        match (self.alike, note) {
+            (None, None) => {}
+            (None, Some(note)) => self.push_first_key_note(key, note),
+            (Some(_), None) if !key_text_may_mislead(key) => {}
+            (Some(alike), Some(note)) if AlikeKeys::of(&note) == Some(alike) => {}
+            (Some(alike), note) => self.push_other_key_note(alike, key, note),
+        }
+    }
+
+    /// The first key that the note of the others is wrong for.
+    #[cold]
+    #[inline(never)]
+    fn push_other_key_note(&mut self, alike: AlikeKeys, key: &str, note: Option<KeyNote>) {
+        let mut notes = alike.notes();
+        notes.push(key, note);
+        self.alike = None;
+        self.notes = Some(Box::new(notes));
     }
 
     /// The first note is the one of the rest of the keys too, unless a key before it has none
@@ -2004,20 +2044,19 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
     #[cold]
     #[inline(never)]
     fn push_first_key_note(&mut self, key: &str, note: KeyNote) {
-        let of_the_rest = matches!(note, KeyNote::Str | KeyNote::Plain)
-            && self.shadowed.is_none()
+        if self.shadowed.is_none()
             && !self
                 .plain
                 .keys()
-                .any(|held| held != key && key_text_may_mislead(held));
-        let notes = if of_the_rest {
-            KeyNotes::with_rest(note)
-        } else {
+                .any(|held| held != key && key_text_may_mislead(held))
+        {
+            self.alike = AlikeKeys::of(&note);
+        }
+        if self.alike.is_none() {
             let mut notes = KeyNotes::new();
             notes.push(key, Some(note));
-            notes
-        };
-        self.notes = Some(Box::new(notes));
+            self.notes = Some(Box::new(notes));
+        }
     }
 
     /// Mark that this object holds a copied YAML merge key (`<<`, #8766).
@@ -2078,7 +2117,9 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
         if self.copied_merge {
             out.set_copied_merge(true);
         }
-        if let Some(notes) = self.notes {
+        if let Some(alike) = self.alike {
+            out.set_key_notes(alike.notes());
+        } else if let Some(notes) = self.notes {
             out.set_key_notes(*notes);
         }
         out
@@ -2098,8 +2139,8 @@ fn key_note_of_cursor<C: DocumentCursor>(
     key_value: Option<&C::Value>,
 ) -> Option<KeyNote> {
     let carried = match key_value {
-        Some(value) => key_cursor.bridged_key_note_of_value(value),
-        None => key_cursor.bridged_key_note(),
+        Some(value) => key_cursor.bridged_key_note_of_value(key, value),
+        None => key_cursor.bridged_key_note(key),
     };
     if let Some(carried) = carried {
         return carried.cloned();

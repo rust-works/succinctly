@@ -2654,6 +2654,14 @@ pub trait Teardown: Sized {
     fn teardown_pop_parent(&mut self) -> Option<Self> {
         None
     }
+
+    /// Give `map`, which has no side data yet, the side data that every object whose keys all
+    /// have the note `rest` shares (#6547). `false` when `Self` has none to share.
+    #[inline]
+    fn share_note_of_alike_keys(map: &mut ObjectMapOf<Self>, rest: &KeyNote) -> bool {
+        let _ = (map, rest);
+        false
+    }
 }
 
 /// [`OwnedValue::Object`]'s backing store: [`ObjectMapOf`] over `OwnedValue`.
@@ -5503,6 +5511,11 @@ impl Teardown for OwnedValue {
     const ITERATIVE: bool = true;
 
     #[inline]
+    fn share_note_of_alike_keys(map: &mut ObjectMap, rest: &KeyNote) -> bool {
+        map.take_shared_note(rest)
+    }
+
+    #[inline]
     fn is_unique_container(&self) -> bool {
         match self {
             Self::Array(items) => !items.is_shared() && !items.inner.is_empty(),
@@ -7332,6 +7345,9 @@ impl OwnedValue {
                     Some(_) if obj.has_shadows() => obj.occurrence_notes(),
                     _ => Vec::new(),
                 };
+                if notes.is_none() {
+                    facts.key_notes.interrupt();
+                }
                 for (i, (k, v)) in obj.occurrences().enumerate() {
                     if i > 0 {
                         out.push(',');
@@ -7341,9 +7357,7 @@ impl OwnedValue {
                             Some(note) => *note,
                             None => notes.live(k),
                         };
-                        if let Some(note) = note {
-                            facts.key_notes.push((out.len(), note.clone()));
-                        }
+                        facts.key_notes.push(out.len(), k, note);
                     }
                     out.push('"');
                     let _ = write_json_body_jq(out, k);
@@ -8169,8 +8183,8 @@ impl From<EvalError> for WriteHalt {
 struct BridgeFacts {
     /// The `{` of every mapping with a copied `<<` (#8766).
     copied_merges: Vec<usize>,
-    /// The opening quote of every key with a note, and that note (ADR-0034, #6547).
-    key_notes: Vec<(usize, KeyNote)>,
+    /// The notes of the keys, by their opening quotes (ADR-0034, #6547).
+    key_notes: crate::json::light::BridgedKeyNotes,
 }
 
 impl ReindexedDoc {

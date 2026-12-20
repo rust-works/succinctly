@@ -1113,11 +1113,12 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         None
     }
 
-    /// What the reindex bridge carried beside its text for this mapping key (ADR-0034, #6547):
+    /// What the reindex bridge carried beside its text for this mapping key, whose decoded text
+    /// is `key` (ADR-0034, #6547):
     /// `None` for a cursor of any other document, whose key says itself what it is, and
     /// `Some(None)` for a bridge key that has no note, whose type is not known.
     #[allow(clippy::option_option)] // the two levels are the two facts above
-    fn bridged_key_note(&self) -> Option<Option<&super::value::KeyNote>> {
+    fn bridged_key_note(&self, _key: &str) -> Option<Option<&super::value::KeyNote>> {
         None
     }
 
@@ -1126,9 +1127,10 @@ pub trait DocumentCursor: Sized + Copy + Clone {
     #[allow(clippy::option_option)] // see `bridged_key_note`
     fn bridged_key_note_of_value(
         &self,
+        key: &str,
         _value: &Self::Value,
     ) -> Option<Option<&super::value::KeyNote>> {
-        self.bridged_key_note()
+        self.bridged_key_note(key)
     }
 
     /// [`Self::explicit_tag`] for a caller that already knows this node is not an

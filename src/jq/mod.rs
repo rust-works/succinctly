@@ -125,6 +125,7 @@ mod json_fast;
 // and then shared by `fromjson` and `--argjson`.
 #[allow(dead_code)]
 pub(crate) mod jv_parse;
+pub(crate) use eval_generic::key_text_may_mislead;
 pub(crate) use eval_generic::SiblingShape;
 #[doc(hidden)]
 pub use eval_generic::{pin_anchor_scope_jq, AnchorScopePin};

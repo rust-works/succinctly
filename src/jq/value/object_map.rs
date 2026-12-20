@@ -608,6 +608,52 @@ fn edit_key_notes_cold<V>(extra: &mut Option<ExtraInnerOf<V>>, edit: impl FnOnce
     }
 }
 
+/// The side data of an object that has nothing but `rest` for its keys.
+#[cfg(feature = "std")]
+fn extra_of_alike_keys<V>(rest: KeyNote) -> ExtraInnerOf<V> {
+    Rc::new(ObjectExtra {
+        shadows: None,
+        meta: Some(Rc::new(ObjectMeta {
+            notes: Some(Rc::new(KeyNotes::with_rest(rest))),
+            ..ObjectMeta::default()
+        })),
+    })
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// The side data of every mapping of integer keys, and of every one of quoted ones: three
+    /// allocations per mapping otherwise, which made such a document's copy 40% larger (#6547).
+    static ALIKE_KEYS: [ExtraInnerOf<super::OwnedValue>; 2] =
+        [extra_of_alike_keys(KeyNote::Str), extra_of_alike_keys(KeyNote::Plain)];
+}
+
+impl ObjectMapOf<super::OwnedValue> {
+    /// [`Teardown::share_note_of_alike_keys`] for `OwnedValue`. `no_std` has no `thread_local!`,
+    /// so there each object allocates its own.
+    pub(super) fn take_shared_note(&mut self, rest: &KeyNote) -> bool {
+        #[cfg(feature = "std")]
+        {
+            let at = match rest {
+                KeyNote::Str => 0,
+                KeyNote::Plain => 1,
+                _ => return false,
+            };
+            let shared = ALIKE_KEYS.try_with(|held| held[at].clone()).ok();
+            let found = shared.is_some();
+            if found {
+                self.extra = shared;
+            }
+            found
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = rest;
+            false
+        }
+    }
+}
+
 /// Forgets `key`'s notes in `extra`, if it has any: the key is gone.
 #[cold]
 #[inline(never)]
@@ -853,6 +899,11 @@ impl<V: Teardown> ObjectMapOf<V> {
             self.has_entries_for(&notes),
             "a note for an entry the object does not have"
         );
+        if let (None, Some(rest), true) = (&self.extra, &notes.rest, notes.by_key.is_empty()) {
+            if V::share_note_of_alike_keys(self, rest) {
+                return;
+            }
+        }
         if !notes.is_empty() || self.key_notes().is_some() {
             edit_key_notes_cold(&mut self.extra, |held| *held = notes);
         }
@@ -3607,6 +3658,37 @@ mod tests {
         );
         map.collapse();
         assert!(map.extra.is_none());
+    }
+
+    /// The mappings whose keys are all integers share one note, and a change to one of them is not
+    /// a change to the others.
+    #[cfg(feature = "std")]
+    #[test]
+    fn objects_of_alike_keys_share_their_note_6547() {
+        use crate::jq::OwnedValue;
+        let build = |rest: KeyNote| {
+            let mut map = ObjectMapOf::<OwnedValue>::new();
+            map.insert("1".into(), OwnedValue::Null);
+            map.set_key_notes(KeyNotes::with_rest(rest));
+            map
+        };
+        let (mut one, two) = (build(KeyNote::Plain), build(KeyNote::Plain));
+        let side = |map: &ObjectMapOf<OwnedValue>| Rc::as_ptr(map.extra.as_ref().unwrap());
+        assert_eq!(side(&one), side(&two));
+        assert_ne!(side(&one), side(&build(KeyNote::Str)));
+
+        one.insert("2".into(), OwnedValue::Null);
+        one.set_key_note("1", Some(KeyNote::Str));
+        one.set_copied_merge(true);
+        assert_eq!(one.key_note("1"), Some(&KeyNote::Str));
+        assert_eq!(one.key_note("2"), None);
+        for map in [two, build(KeyNote::Plain)] {
+            assert_eq!(map.key_note("1"), Some(&KeyNote::Plain));
+            assert_eq!(map.key_note("2"), Some(&KeyNote::Plain));
+            assert!(!map.has_copied_merge());
+            map.assert_invariants();
+        }
+        one.assert_invariants();
     }
 
     /// A mapping whose keys are alike has one note for them all, and an entry that comes later
