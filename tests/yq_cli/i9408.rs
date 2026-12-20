@@ -45,6 +45,41 @@ const KEPT: &[(&str, &str)] = &[
     (".i[] | path", "[\"i\",7]\n[\"i\",\"true\"]\n[\"i\",\"1.50\"]\n"),
 ];
 
+/// The copy also keeps the key node's line, column, style and comments, and takes the tag of the
+/// computed value.
+const COMMENTED: &str = "a:\n  - v0\n  - v1\nm:\n  # hd\n  \"k1\": 1 # lc\n  ? k2\n  : 2\n  7: x\n";
+
+#[rustfmt::skip]
+const METADATA: &[(&str, &str)] = &[
+    (".m.k1 | key + \"z\" | line", "6\n"),
+    (".m.k1 | key + \"z\" | [line, column, style, tag, head_comment, path]", "[6,3,\"double\",\"!!str\",\"hd\",[\"m\",\"k1z\"]]\n"),
+    (".m.k1 | key | . + \"z\" | [line, column, style, tag, head_comment, path]", "[6,3,\"double\",\"!!str\",\"hd\",[\"m\",\"k1z\"]]\n"),
+    (".m.k2 | key + \"z\" | [line, column]", "[7,5]\n"),
+    (".m.k1 | (key + \"z\") as $x | $x | line", "6\n"),
+    (".m.k1 | (key + \"z\") + \"y\" | line", "6\n"),
+    (".m[\"7\"] | key / 2 | [tag, line]", "[\"!!float\",9]\n"),
+    (".a[1] | key + 1 | line", "0\n"),
+    (".a[1] | key | . + 1 | [line, path]", "[0,[\"a\",\"2\"]]\n"),
+    (".m | map(key | . + \"q\" | line)", "[6,7,9]\n"),
+    (".a | map(key + 1 | [line, path])", "[[0,[\"a\",\"1\"]],[0,[\"a\",\"2\"]]]\n"),
+    (".m.k1 | (key == \"k1\") | line", "0\n"),
+    (".m.k1 | key + \"z\" | tostring | line", "0\n"),
+];
+
+#[test]
+fn arithmetic_on_a_key_keeps_its_line_9408() -> Result<()> {
+    for (filter, expected) in METADATA {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(filter, COMMENTED, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (*expected, 0),
+            "{filter}: {stderr}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn arithmetic_on_a_key_stands_at_its_entry_9408() -> Result<()> {
     for (filter, expected) in ROWS.iter().chain(KEPT) {

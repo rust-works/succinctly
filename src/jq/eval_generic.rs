@@ -73431,11 +73431,13 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
         _ => {
             // yq computes arithmetic on a copy of the left operand, so over a key node the result is
             // one too (#9408): `.m.a | key | . + "z" | key` prints nothing.
-            let key_node = rule == OwnedIdentityRule::KeyNode
-                || (placed.key_node && matches!(strip_parens(stage), Expr::Arithmetic { .. }));
+            // It also keeps the key's line, style and comments, which `with_key_node(true)` drops.
+            let copied_key =
+                placed.key_node && matches!(strip_parens(stage), Expr::Arithmetic { .. });
             let mut out_id = placed
                 .rebuilt_by(stage, input_shape, output)
-                .with_key_node(key_node);
+                .with_key_node(rule == OwnedIdentityRule::KeyNode);
+            out_id.key_node |= copied_key;
             if matches!(strip_parens(stage), Expr::Builtin(Builtin::ToEntries)) {
                 if let Some(source) = owned_identity_slice_source::<S, V>(id, value) {
                     if output.as_array().map(<[OwnedValue]>::len) == Some(source.len()) {
@@ -73723,7 +73725,14 @@ fn owned_identity_placed_by<S: EvalSemantics, V: DocumentValue>(
                         // yq has no unary minus.
                         Expr::Negate(_) => None,
                         Expr::Arithmetic { .. } => {
-                            Some((id.clone().with_key_node(true), default_shape))
+                            let mut kid = id.clone().with_key_node(true);
+                            if let Some(c) = id.base {
+                                kid.meta_cursor = owned_identity_key_cursor::<S, V>(c)?;
+                            }
+                            if kid.meta_cursor.is_some() {
+                                kid.meta |= META_ALL;
+                            }
+                            Some((kid, default_shape))
                         }
                         _ => Some((id.clone(), default_shape)),
                     }
@@ -76110,6 +76119,20 @@ fn owned_identity_live_key_node<V: DocumentValue>(id: &OwnedIdentity<V>) -> Opti
     matches!(cursor_slot(&c), Ok(Some(CursorSlot::Key(_)))).then_some(c)
 }
 
+/// The key node of the member `c` stands at, if that key has a node to hand on (an array index has
+/// none); `c` itself where it already is one.
+fn owned_identity_key_cursor<S: EvalSemantics, V: DocumentValue>(
+    c: V::Cursor,
+) -> Result<Option<V::Cursor>, EvalError> {
+    match cursor_slot(&c)? {
+        Some(CursorSlot::Value { key, key_cursor }) => {
+            Ok(member_key_node_stands::<S, _>(&key_cursor, &key)?.then_some(key_cursor))
+        }
+        Some(CursorSlot::Key(_)) => Ok(Some(c)),
+        Some(CursorSlot::Element(_)) | None => Ok(None),
+    }
+}
+
 /// The stages of an owned identity pipe, run from `(value, id)` and ending
 /// in `tail` (spine 2416 step 3; the transparent constructs and the tail
 /// since the identity pass).
@@ -76292,17 +76315,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             // the same guard it retypes a non-canonically-spelled key
             // unconditionally, which is exactly the collision
             // `key_owned_value` exists to prevent.
-            let resolve_key_cursor =
-                |c: V::Cursor| -> Result<Option<V::Cursor>, EvalError> {
-                    match cursor_slot(&c)? {
-                        Some(CursorSlot::Value { key, key_cursor }) => {
-                            Ok(member_key_node_stands::<S, _>(&key_cursor, &key)?
-                                .then_some(key_cursor))
-                        }
-                        Some(CursorSlot::Key(_)) => Ok(Some(c)),
-                        Some(CursorSlot::Element(_)) | None => Ok(None),
-                    }
-                };
+            let resolve_key_cursor = owned_identity_key_cursor::<S, V>;
             // The value a later stage reads beside the node: the node's own, where that is not the
             // display string (a collection key, a tagged `!!int 5`).
             let key_at_node = |kc: &V::Cursor| -> Result<Option<OwnedValue>, EvalError> {
