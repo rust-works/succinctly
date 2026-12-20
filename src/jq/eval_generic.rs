@@ -25038,14 +25038,16 @@ fn eval_single_pipe<S: EvalSemantics, V: DocumentValue>(
                 .iter()
                 .any(|stage| yq_stage_can_reemit_in(stage, false))
         }) || (nested && !REEMIT_DECLINE_HANDS_OFF)
-            || yq_nested_reemit_under_position::<S>(exprs)
         {
             return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
         }
         let declined = ReemitDeclined::raise(nested, exprs);
         let result = eval_single_pipe_stages::<S, V>(exprs, whole, value.clone(), optional, cursor);
         drop(declined);
-        if at.is_some() && generic_result_is_empty(&result) && !reemit_declined(exprs) {
+        if generic_result_is_empty(&result)
+            && (at.is_some() || yq_nested_reemit_under_position::<S>(exprs))
+            && !reemit_declined(exprs)
+        {
             return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
         }
         return result;
@@ -34159,21 +34161,60 @@ fn eval_each_pipe_generic<S: EvalSemantics, V: DocumentValue>(
             );
         }
         if yq_nested_reemit_under_position::<S>(tail.stages()) && !reemit_declined(tail.stages()) {
-            return eval_each_pipe_reemit_flat::<S, V>(
-                tail.stages(),
-                value,
-                optional,
-                cursor,
-                sink,
+            return eval_yq_nested_reemit_pipe::<S, V>(
+                tail, needs_path, value, optional, cursor, sink,
             );
         }
     }
     eval_each_pipe_generic_stages::<S, V>(tail, needs_path, value, optional, cursor, sink)
 }
 
-/// [`eval_each_pipe_generic`] over `exprs` flattened, for the pipe whose only stage that may
-/// re-emit is nested in one of its own (#9349). Out of line so `Vec<Expr>` stays off the frames of
-/// the pipes that have none (ADR-0025).
+/// A pipe whose only stage that may re-emit is nested in one of its own, under a stage that reads
+/// the position (#9349): the pipe as written, and when it answered nothing, the flat pipe, which
+/// runs yq's once-over-an-empty-list stages. A pipe with an output is left as it is, since the flat
+/// spelling spells an integer key in `path` as a string.
+///
+/// The flat pipe answers a node built over an empty list with the position it was run from, where
+/// yq answers nothing or an empty path. At a document's root those are the same; below one, the
+/// flat run contributes only its errors.
+#[inline(never)]
+fn eval_yq_nested_reemit_pipe<S: EvalSemantics, V: DocumentValue>(
+    tail: RestTail<'_>,
+    needs_path: Option<bool>,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let exprs = tail.stages();
+    let mut produced = false;
+    let flow = {
+        let budget = sink.budget();
+        let mut counting = forward_budget(budget, |item: GenericItem<V>| -> Demand {
+            produced = true;
+            sink.push(item)
+        });
+        eval_each_pipe_generic_stages::<S, V>(
+            tail,
+            needs_path,
+            value.clone(),
+            optional,
+            cursor,
+            &mut counting,
+        )
+    };
+    if produced || !matches!(flow, Flow::Exhausted) {
+        return flow;
+    }
+    if cursor.is_some_and(|c| c.document_parent().is_none()) {
+        return eval_each_pipe_reemit_flat::<S, V>(exprs, value, optional, cursor, sink);
+    }
+    let mut discard = |_item: GenericItem<V>| -> Demand { Demand::Continue };
+    eval_each_pipe_reemit_flat::<S, V>(exprs, value, optional, cursor, &mut discard)
+}
+
+/// [`eval_each_pipe_generic`] over `exprs` flattened (#9349). Out of line so `Vec<Expr>` stays off
+/// the frames of the pipes that do not need it (ADR-0025).
 #[inline(never)]
 fn eval_each_pipe_reemit_flat<S: EvalSemantics, V: DocumentValue>(
     exprs: &[Expr],
