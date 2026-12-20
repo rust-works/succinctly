@@ -76941,7 +76941,7 @@ fn expr_reads_any_yq_node_getter(expr: &Expr) -> bool {
 }
 
 /// Whether `expr` reads any kept-node metadata getter anywhere in its tree (#4712).
-fn expr_reads_any_node_metadata(expr: &Expr) -> bool {
+pub(crate) fn expr_reads_any_node_metadata(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_)
         | Expr::Identity

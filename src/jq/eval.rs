@@ -4240,6 +4240,70 @@ pub mod alias_identity {
         None
     }
 
+    /// Whether `found` holds for a position whose value follows another node's: an alias, a
+    /// member a `<<` merge brought in, or a mapping that merges (#9395).
+    pub(crate) fn any_mirrored_position(found: &mut dyn FnMut(&[OwnedValue]) -> bool) -> bool {
+        with_table(|table| {
+            let aliases = table.groups.iter().flat_map(|(_, aliases)| aliases);
+            aliases
+                .chain(table.external_groups.iter().flatten())
+                .chain(table.merged.iter().map(|merged| &merged.member))
+                .chain(table.merged_mappings.iter().map(|merging| &merging.mapping))
+                .any(|position| found(position))
+        })
+        .unwrap_or(false)
+    }
+
+    /// Whether `found` holds for a position another one's value follows: an anchor, or a member's
+    /// place in a mapping a `<<` merge reads (#9395).
+    pub(crate) fn any_followed_position(found: &mut dyn FnMut(&[OwnedValue]) -> bool) -> bool {
+        with_table(|table| {
+            let anchors = table.groups.iter().map(|(anchor, _)| anchor);
+            let homes = table.merged.iter().flat_map(|merged| {
+                [&merged.write_home, &merged.render_home]
+                    .into_iter()
+                    .chain(&merged.fallbacks)
+            });
+            anchors.chain(homes).any(|position| found(position))
+        })
+        .unwrap_or(false)
+    }
+
+    /// Whether a write to `path` may land on the node another position holds, because the path
+    /// passes through an alias or a merged member (#9395). A step that names no one child counts
+    /// as passing through. One look-up for each step, whatever the document's aliases are.
+    pub(crate) fn may_write_through_alias(path: &Expr) -> bool {
+        let mut components = Vec::new();
+        super::push_path_components(&mut components, path);
+        with_table(|table| {
+            if table.alias_group.is_empty() && table.merged.is_empty() {
+                return false;
+            }
+            let mut key = Vec::new();
+            for (i, component) in components.iter().enumerate() {
+                let step = match super::unwrap_path_component(component).0 {
+                    Expr::Field(name)
+                        if super::yq_field_name_as_index::<YqSemantics>(name).is_none() =>
+                    {
+                        OwnedValue::String(name.clone().into())
+                    }
+                    Expr::Index { idx, key: None } if *idx >= 0 => OwnedValue::Int(*idx),
+                    _ => return true,
+                };
+                if push_step_key(&mut key, &step).is_none() {
+                    return true;
+                }
+                if table.merged_by_member.contains_key(&key)
+                    || (i + 1 < components.len() && table.alias_group.contains_key(&key))
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .unwrap_or(false)
+    }
+
     /// Whether a multi-target replacing write needs per-step detach/re-homing (#9014): a target
     /// stands at or above a tracked anchor, external group, or merge position, and another target
     /// can reach what it replaces, because it is named twice, lies under another target, passes
@@ -9866,6 +9930,21 @@ pub mod alias_identity {
             _doc: &OwnedValue,
         ) {
         }
+    }
+
+    /// No position follows another without a table.
+    pub(crate) fn any_mirrored_position(_found: &mut dyn FnMut(&[OwnedValue]) -> bool) -> bool {
+        false
+    }
+
+    /// No position is followed without a table.
+    pub(crate) fn any_followed_position(_found: &mut dyn FnMut(&[OwnedValue]) -> bool) -> bool {
+        false
+    }
+
+    /// No alias to pass through without a table.
+    pub(crate) fn may_write_through_alias(_path: &Expr) -> bool {
+        false
     }
 
     pub(crate) fn any_target_may_detach(_paths: &[Expr], _doc: &OwnedValue) -> bool {
