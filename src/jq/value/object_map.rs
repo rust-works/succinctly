@@ -2230,7 +2230,7 @@ impl<V: Teardown> ObjectMapOf<V> {
             );
             if let Some(notes) = meta.notes.as_deref() {
                 assert!(!notes.is_empty(), "I2: an empty KeyNotes is kept");
-                for (key, slots) in notes.by_key.iter() {
+                for (key, slots) in &notes.by_key {
                     let entries = self.occurrences().filter(|(k, _)| *k == key);
                     assert!(
                         slots.earlier.len() < entries.count(),
