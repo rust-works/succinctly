@@ -124,3 +124,15 @@ fn key_of_an_absent_member_of_a_built_mapping_6547() -> Result<()> {
         (doc, ".m + {} | .[\"1\"] | key", "1"),
     ])
 }
+
+/// A number key keeps its comments and its spelling through a listing, however it is written.
+#[test]
+fn an_oddly_spelled_number_key_keeps_its_comments_6547() -> Result<()> {
+    let entries = "\"k\": 5 # c\n01: a # d\n1_0: b # e\n0x1: c # f\n";
+    let doc = format!("m:\n  {}", entries.trim_end().replace('\n', "\n  "));
+    for filter in [".m | with_entries(.)", ".m + {} | with_entries(.)"] {
+        let (out, code) = run_yq_stdin(filter, &doc, &[])?;
+        assert_eq!((out.as_str(), code), (entries, 0), "{filter}");
+    }
+    Ok(())
+}

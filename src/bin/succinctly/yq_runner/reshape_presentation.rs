@@ -196,12 +196,13 @@ fn selected_entries(expr: &Expr, input: &ResultWithComments) -> Option<ResultWit
 }
 
 /// The text of the mapping key that `keys` or `to_entries` lists as `key`: a number key is a number
-/// there (#6547), and a tree finds a key's presentation by its text. `None` for a collection.
+/// there (#6547), and a tree finds a key's presentation by its text, the document's own (`01`, not
+/// `1`). `None` for a collection.
 fn listed_key_text(key: &OwnedValue) -> Option<Cow<'_, str>> {
     match key {
         OwnedValue::String(text) => Some(Cow::Borrowed(text.as_ref())),
         OwnedValue::Array(_) | OwnedValue::Object(_) => None,
-        scalar => Some(Cow::Owned(scalar.to_json())),
+        scalar => Some(Cow::Owned(succinctly::jq::yq_node_scalar_text(scalar))),
     }
 }
 
