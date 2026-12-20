@@ -26094,8 +26094,7 @@ fn evaluate_yaml_cursor<W: AsRef<[u64]> + Clone>(
     evaluate_yaml_cursor_in_document(cursor, expr, sink, need_comments, strip_style, sort_keys)
 }
 
-/// `expr` with the writes inside its operands moved to the front, so that the document keeps them
-/// (#9447). `None` where it has none, or where that would be another filter.
+/// `expr` with the writes inside its operands moved to the front, which the document keeps (#9447).
 fn hoist_inner_writes<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     expr: &Expr,
@@ -26108,8 +26107,7 @@ fn hoist_inner_writes<W: AsRef<[u64]> + Clone>(
         return None;
     }
     let groups = collect_alias_groups(cursor);
-    // A construction on a document with aliases keeps its route, which answers it as yq does and
-    // keeps the anchors and the style that the document as values does not have (#8717).
+    // An aliased construction keeps #8717's route, which also keeps its anchors and style.
     let (_, inner) = peel_and_expand(expr);
     if cursor.index().has_aliases()
         && matches!(&*inner, Expr::Object(_) | Expr::Array(_))

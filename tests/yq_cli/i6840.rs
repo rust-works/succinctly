@@ -12,12 +12,9 @@ const DOC: &str = "a: {x: 1, y: 2}\nb: [1, 2, 3]\n";
 const ARGS: &[&str] = &["-o=json", "-I=0"];
 
 /// `(filter, output)`.
+#[rustfmt::skip]
 const ROWS: &[(&str, &str)] = &[
-    // #9447: the `del` inside the `//` is made on the document.
-    (
-        "with(.a; del(.x) // 1)",
-        "{\"a\":{\"y\":2},\"b\":[1,2,3]}\n",
-    ),
+    ("with(.a; del(.x) // 1)", "{\"a\":{\"y\":2},\"b\":[1,2,3]}\n"), // #9447
     // The delete alone, on a map, an array, by `delpaths`, and of several keys.
     ("with(.a; del(.x))", "{\"a\":{\"y\":2},\"b\":[1,2,3]}\n"),
     (
@@ -120,11 +117,14 @@ fn test_with_applies_a_delete_in_its_update_6840() -> Result<()> {
 /// is `(filter, what succinctly prints, what yq prints)`.
 #[test]
 fn test_with_delete_residuals_stay_recorded_6840() -> Result<()> {
-    let rows: &[(&str, &str, &str)] = &[(
-        "with(.a; (.z = 1) // 2)",
-        "{\"a\":{\"x\":1,\"y\":2},\"b\":[1,2,3]}\n",
-        "{\"a\":{\"x\":1,\"y\":2,\"z\":1},\"b\":[1,2,3]}\n",
-    )];
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &str)] = &[
+        (
+            "with(.a; (.z = 1) // 2)",
+            "{\"a\":{\"x\":1,\"y\":2},\"b\":[1,2,3]}\n",
+            "{\"a\":{\"x\":1,\"y\":2,\"z\":1},\"b\":[1,2,3]}\n",
+        ),
+    ];
     for (filter, ours, yq) in rows {
         let (stdout, code) = run_yq_stdin(filter, DOC, ARGS)?;
         assert_eq!(code, 0, "exit code of {filter:?}");

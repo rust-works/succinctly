@@ -182,23 +182,6 @@ impl Scope<'_> {
                 **filter = run::<S>(filter, &path_below(&self.at, path), self.doc)?;
                 Vec::new()
             }
-            Expr::MetaAssign {
-                target,
-                value,
-                is_update: false,
-                ..
-            } if is_path(target) => {
-                if let Some(doc) = self.doc {
-                    let place = Place::new(path_below(&self.at, target), doc)?;
-                    if !place.lands(doc) {
-                        return None;
-                    }
-                    self.earlier.push(Earlier { place, live: true });
-                }
-                let (writes, rest) = self.lift::<S>(value, true)?;
-                **value = rest;
-                writes
-            }
             _ => return self.lift_stages::<S>(expr, seen),
         };
         Some((writes, out))

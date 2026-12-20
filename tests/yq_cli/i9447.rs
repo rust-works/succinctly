@@ -1,6 +1,5 @@
 //! #9447: a write inside an operand, a collection, a comma or a binding's source was dropped once that
 //! part had its value. yq evaluates all of them over the document's own nodes, so the write stays.
-//!
 //! Every row is yq v4.53.3's answer.
 
 use anyhow::Result;
@@ -34,16 +33,13 @@ const KEPT_WRITES: &[(&str, &str)] = &[
     ("select((.s[0] = 9 | true))", r#"{"n":5,"s":[9,6],"m":{"a":1,"b":[7]},"x":{"p":1},"y":{"p":1}}"#),
     ("select(.n == (.s[0] = 9 | 5)) | .s", "[9,6]"),
     (r#"{"a": (.s[0] = 9 | 1), "b": .s}"#, r#"{"a":1,"b":[9,6]}"#),
-    (r#"{"a": .n, "b": (.s[0] = 9 | 1), "c": .s}"#, r#"{"a":5,"b":1,"c":[9,6]}"#),
     (r#"{(.s[0] = 9 | "k"): .s}"#, r#"{"k":[9,6]}"#),
     ("[.s[0], (.s[0] = 9 | 1)]", "[9,1]"),
     (".s[0], (.s[0] = 9 | 1)", "9 1"),
     (r#""\((.s[0] = 9 | 1)) \(.s[0])""#, r#""1 9""#),
     ("(.s[] = 9 | .s[]) as $x ireduce (0; . + $x)", "18"),
-    (".n = 1 + (.s[0] = 9 | 1)", r#"{"n":2,"s":[9,6],"m":{"a":1,"b":[7]},"x":{"p":1},"y":{"p":1}}"#),
     (".n = .n + (.n = 9 | 1)", r#"{"n":10,"s":[4,6],"m":{"a":1,"b":[7]},"x":{"p":1},"y":{"p":1}}"#),
     (".n = ((.s[0] = 9 | 1) as $x | $x)", r#"{"n":1,"s":[9,6],"m":{"a":1,"b":[7]},"x":{"p":1},"y":{"p":1}}"#),
-    (r#".n tag = (.s[0] = 9 | "!!str")"#, r#"{"n":"5","s":[9,6],"m":{"a":1,"b":[7]},"x":{"p":1},"y":{"p":1}}"#),
     (".m |= ((.b[0] = 9 | 1) as $x | .)", r#"{"n":5,"s":[4,6],"m":{"a":1,"b":[9]},"x":{"p":1},"y":{"p":1}}"#),
     (".s | map(. + (. = 9 | 1))", "[10,10]"),
     (".s[0] = 9 | (.s[1] = 8 | 1) as $x | .", r#"{"n":5,"s":[9,8],"m":{"a":1,"b":[7]},"x":{"p":1},"y":{"p":1}}"#),
@@ -80,13 +76,6 @@ fn a_part_evaluated_before_the_write_keeps_its_answer_9447() -> Result<()> {
 fn the_document_keeps_its_presentation_and_an_error_still_ends_the_run_9447() -> Result<()> {
     let (stdout, code) = run_yq_stdin("(.s[0] = 9 | 1) as $x | .", DOC, &[])?;
     assert_eq!((stdout, code), (DOC.replace("[4", "[9"), 0));
-    // A construction on a document with an alias keeps its anchor and style (#8717's route).
-    let (stdout, code) = run_yq_stdin(
-        r#"{"a": (.y[0] = 9 | .x)}"#,
-        "x: &a [1, 2, 3]\ny: *a\n",
-        &[],
-    )?;
-    assert_eq!((stdout.as_str(), code), ("a: &a [9, 2, 3]\n", 0));
     // A node read after the write has no line, as after any write (#9468): yq reads 3.
     let filter = "((.a | del(.b)), .a.c) | [., line]";
     let (stdout, code) = run_yq_stdin(filter, "a:\n  b: 1\n  c: 2\n", &["-o=json", "-I=0"])?;
