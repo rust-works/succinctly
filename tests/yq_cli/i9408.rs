@@ -31,6 +31,11 @@ const ROWS: &[(&str, &str)] = &[
     (".i[\"7\"] | key + 1 | length | [path, key]", "[[\"i\",8],8]\n"),
     (".s | map(key + 1 | length | key)", "[1,2]\n"),
     (".s[1] | key | . + 0 | key", ""),
+    (".s | map(key + 1 | path)", "[[\"s\",\"1\"],[\"s\",\"2\"]]\n"),
+    (".m | map(key + \"z\" | path)", "[[\"m\",\"az\"],[\"m\",\"bz\"]]\n"),
+    ("{\"a\": 1} | .a | key + \"z\" | path", "[\"az\"]\n"),
+    (".m | to_entries | .[1] | .key | key + \"z\" | path", "[\"m\",1,\"keyz\"]\n"),
+    (".m * {\"z\": 3} | .z | key + \"y\" | path", "[\"m\",\"zy\"]\n"),
     (".m.a | (key + \"z\") as $x | [$x | path, ($x | key)]", "[[\"m\",\"az\"]]\n"),
     (".m.a | select((key + \"z\" | path | .[-1]) == \"az\")", "1\n"),
     (".m.a | tostring | (key + \"x\") | path", "[\"m\",\"ax\"]\n"),
@@ -50,6 +55,13 @@ const KEPT: &[(&str, &str)] = &[
     (".m.a | (key == \"a\") | [path, key]", "[[\"m\",\"a\"],\"a\"]\n"),
     (".m | to_entries | .[0] | key + 1 | path", "[]\n"),
     (".s | map(key + 1) | path", "[]\n"),
+    (".s | map(.) | map(key + 1 | path)", "[[],[]]\n"),
+    ("[.s[]] | map(key + 1 | path)", "[[],[]]\n"),
+    (".s | map(.) | .[1] | key + 1 | path", "[]\n"),
+    (".m | to_entries | map(key + 1 | path)", "[[],[]]\n"),
+    ("{\"a\": .s} | .a | map(key + 1 | path)", "[[],[]]\n"),
+    (".s | sort | .[1] | key + 1 | path", "[]\n"),
+    (".s[0:2] | .[1] | key + 1 | path", "[]\n"),
     (".i[] | path", "[\"i\",7]\n[\"i\",\"true\"]\n[\"i\",\"1.50\"]\n"),
 ];
 
@@ -70,6 +82,7 @@ const METADATA: &[(&str, &str)] = &[
     (".a[1] | key | . + 1 | [line, path]", "[0,[\"a\",\"2\"]]\n"),
     (".m | map(key | . + \"q\" | line)", "[6,7,9]\n"),
     (".a | map(key + 1 | [line, path])", "[[0,[\"a\",\"1\"]],[0,[\"a\",\"2\"]]]\n"),
+    (".m | map(key + \"q\" | line)", "[6,7,9]\n"),
     (".m.k1 | (key == \"k1\") | line", "0\n"),
     (".m.k1 | key + \"z\" | tostring | line", "0\n"),
 ];

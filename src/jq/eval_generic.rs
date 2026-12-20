@@ -73789,6 +73789,9 @@ fn owned_identity_placed_by<S: EvalSemantics, V: DocumentValue>(
                 return Ok(if matches!(left, Expr::Builtin(Builtin::Key)) {
                     let synthesized = id.base.is_none() || !id.ancestors.is_empty();
                     match strip_parens(stage) {
+                        Expr::Arithmetic { .. } if !id.ancestors.is_empty() => {
+                            owned_identity_member_key::<S, V>(id)?.map(|kid| (kid, default_shape))
+                        }
                         _ if synthesized => None,
                         // yq has no unary minus.
                         Expr::Negate(_) => None,
@@ -76200,6 +76203,40 @@ fn owned_identity_key_cursor<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+/// The document node of the member at `id`, where an owned walk reached it.
+fn owned_identity_member_cursor<V: DocumentValue>(id: &OwnedIdentity<V>) -> Option<V::Cursor> {
+    if id.exact_meta_cursor {
+        return id.meta_cursor;
+    }
+    match (id.ancestors.as_slice(), id.base) {
+        ([(parent, OwnedValue::String(k))], Some(base)) if id.meta & META_POS != 0 => parent
+            .as_object()
+            .filter(|obj| obj.get(k.as_ref() as &str).is_some())
+            .and_then(|_| base.value().as_object()?.find_cursor(k).ok().flatten()),
+        _ => None,
+    }
+}
+
+/// The key node of a member an owned walk reached, for arithmetic that copies it (#9408):
+/// `.m | map(key + "z" | path)`. `None` where yq gives it no place: an element of a list the filter
+/// built (`.s | map(.) | map(key + 1 | path)` is `[[],[]]`).
+fn owned_identity_member_key<S: EvalSemantics, V: DocumentValue>(
+    id: &OwnedIdentity<V>,
+) -> Result<Option<OwnedIdentity<V>>, EvalError> {
+    let in_mapping =
+        matches!(id.ancestors.last(), Some((parent, _)) if parent.as_object().is_some());
+    if id.key_node || id.is_unplaced() || !(in_mapping || (id.exact && id.base.is_some())) {
+        return Ok(None);
+    }
+    let key = owned_identity_member_cursor(id).map(owned_identity_key_cursor::<S, V>);
+    let mut kid = id.clone().without_meta().with_key_node(true);
+    if let Some(key) = key.transpose()?.flatten() {
+        kid.meta_cursor = Some(key);
+        kid.meta |= META_ALL;
+    }
+    Ok(Some(kid))
+}
+
 /// The stages of an owned identity pipe, run from `(value, id)` and ending
 /// in `tail` (spine 2416 step 3; the transparent constructs and the tail
 /// since the identity pass).
@@ -76443,20 +76480,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             // has a real mapping key node whose metadata (`line`, `line_comment`, `style`) survives
             // `key | (. + "x") | line`, while a synthetic sequence/slice index has no key node.
             if !id.key_node && S::TAG == EvalTag::Yq {
-                let member_val_cursor = if id.exact_meta_cursor {
-                    id.meta_cursor
-                } else if id.meta & META_POS != 0 {
-                    match (id.ancestors.as_slice(), id.base) {
-                        ([(parent, OwnedValue::String(k))], Some(base)) => parent
-                            .as_object()
-                            .filter(|obj| obj.get(k.as_ref() as &str).is_some())
-                            .and_then(|_| base.value().as_object()?.find_cursor(k).ok().flatten()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                if let Some(vc) = member_val_cursor {
+                if let Some(vc) = owned_identity_member_cursor(&id) {
                     match resolve_key_cursor(vc) {
                         Ok(Some(kc)) => {
                             let key = match key_at_node(&kc) {
