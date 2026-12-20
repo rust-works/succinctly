@@ -393,6 +393,16 @@ class CommittedBudgetTests(unittest.TestCase):
         self.assertGreater(self.config["max_pr_growth"], 0)
         self.assertLess(self.config["max_pr_growth"], self.config["tolerance"])
 
+    def test_the_per_pr_growth_limit_is_half_a_percent(self):
+        # #9230: at 1%, five PRs of 0.50-0.80% passed without a word and were 54% of three days' growth.
+        self.assertEqual(self.config["max_pr_growth"], 0.005)
+
+    def test_one_aarch64_alignment_step_stays_inside_the_per_pr_growth_limit(self):
+        # The aarch64 binary grows in 64 KB steps, and a PR that adds a few bytes can be the one that takes it.
+        base = self.config["targets"]["aarch64-unknown-linux-gnu"]["bytes"]
+        self.assertEqual(b.check_growth(base + 65536, base, self.config["max_pr_growth"])[0], 0)
+        self.assertEqual(b.check_growth(base + 2 * 65536, base, self.config["max_pr_growth"])[0], 1)
+
     def test_every_linux_ci_leg_has_a_budget(self):
         for target in LINUX_CI_TARGETS:
             with self.subTest(target=target):
@@ -456,6 +466,27 @@ class WhereTheBudgetIsEnforcedTests(unittest.TestCase):
         self.assertLess(release.index("- name: Check the stripped binary"), release.index("- name: Upload release archive"))
         for target in LINUX_CI_TARGETS:
             self.assertIn(f"target: {target}\n", release)
+
+    def test_release_yml_creates_the_release_only_after_every_build(self):
+        # #9230: the budget (or any build) failing must not leave a release without its archives.
+        release = read_workflow("release.yml")
+        build = job_block(release, "build-release")
+        create = job_block(release, "create-release")
+        self.assertIn("\n    needs: package-check\n", build)
+        self.assertIn("\n    needs: [package-check, build-release]\n", create)
+        self.assertIn("\n    needs: [create-release, build-release]\n", job_block(release, "publish-crates"))
+        self.assertEqual(len(commands(release, "gh release create")), 1)
+        # Every archive a build makes is attached, and under the artifact pattern the job downloads.
+        archives = re.findall(r"\n\s+archive-name: (\S+)\n", build)
+        self.assertEqual(len(archives), 4)
+        pattern = re.search(r"\n\s+pattern: (\S+)\*\n", create)
+        self.assertIsNotNone(pattern)
+        self.assertIn("\n        overwrite: true ", build)  # or re-running every job stops at the upload
+        attached = commands(create, "gh release create")[0]
+        for archive in archives:
+            with self.subTest(archive=archive):
+                self.assertTrue(archive.startswith(pattern.group(1)))
+                self.assertIn(f" {archive}", attached)
 
     def test_the_scheduled_job_tracks_each_perf_guard_leg_from_its_artifact(self):
         ci = read_workflow("ci.yml")

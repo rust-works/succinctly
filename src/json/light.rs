@@ -136,6 +136,10 @@ pub struct JsonIndex<W = Vec<u64>> {
     /// carried `copied_merge == true` (#8766). Empty (zero allocation) for every non-bridge index
     /// and every bridge index with no copied merge, and left out of `Debug`.
     copied_merges: Box<[usize]>,
+    /// What the reindex bridge's keys are beyond their text (ADR-0034, #6547), by the byte offset
+    /// of the key string's opening quote, in text order. Empty (zero allocation) for every
+    /// non-bridge index and every bridge index without a noted key, and left out of `Debug`.
+    key_notes: Box<[(usize, crate::jq::KeyNote)]>,
 }
 
 impl<W: core::fmt::Debug> core::fmt::Debug for JsonIndex<W> {
@@ -496,6 +500,7 @@ impl JsonIndex<Vec<u64>> {
                 words_per_one_fp: 0,
                 jq_depth_fault: OnceCell::new(),
                 copied_merges: Box::default(),
+                key_notes: Box::default(),
             };
         }
 
@@ -513,6 +518,7 @@ impl JsonIndex<Vec<u64>> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
+            key_notes: Box::default(),
         }
     }
 
@@ -599,6 +605,7 @@ impl JsonIndex<Vec<u64>> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
+            key_notes: Box::default(),
         }
     }
 
@@ -607,6 +614,14 @@ impl JsonIndex<Vec<u64>> {
     pub(crate) fn set_copied_merges(&mut self, offsets: Vec<usize>) {
         if !offsets.is_empty() {
             self.copied_merges = offsets.into_boxed_slice();
+        }
+    }
+
+    /// Record the noted keys of a reindex-bridge text, in text order (#6547).
+    pub(crate) fn set_key_notes(&mut self, notes: Vec<(usize, crate::jq::KeyNote)>) {
+        debug_assert!(notes.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        if !notes.is_empty() {
+            self.key_notes = notes.into_boxed_slice();
         }
     }
 
@@ -668,6 +683,7 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
+            key_notes: Box::default(),
         }
     }
 
@@ -6064,7 +6080,29 @@ fn scan_canonical_array(
     }
 }
 
+impl<W: AsRef<[u64]>> JsonCursor<'_, W> {
+    #[cold]
+    #[inline(never)]
+    fn bridged_key_note_slow(&self) -> Option<&crate::jq::KeyNote> {
+        let offset = JsonCursor::text_position(self)?;
+        let notes = &self.index.key_notes;
+        let at = notes.binary_search_by_key(&offset, |(at, _)| *at).ok()?;
+        Some(&notes[at].1)
+    }
+}
+
 impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for JsonCursor<'a, W> {
+    #[inline]
+    fn bridged_key_note(&self) -> Option<Option<&crate::jq::KeyNote>> {
+        if !self.index.bridge_tokens {
+            return None;
+        }
+        if self.index.key_notes.is_empty() {
+            return Some(None);
+        }
+        Some(self.bridged_key_note_slow())
+    }
+
     const PROJECTS_MEMBERS: bool = true;
 
     /// `JsonElements::uncons_cursor` yields the first child, then each

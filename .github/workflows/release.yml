@@ -24,34 +24,9 @@ jobs:
     - name: Package the crate and check its size
       run: python3 scripts/crate_size.py check --verify --features cli
 
-  create-release:
-    name: Create Release
-    needs: package-check
-    runs-on: ubuntu-24.04
-    outputs:
-      upload_url: ${{ steps.create_release.outputs.upload_url }}
-      release_version: ${{ env.RELEASE_VERSION }}
-    steps:
-    - name: Get the release version from the tag
-      shell: bash
-      if: env.RELEASE_VERSION == ''
-      run: |
-        echo "RELEASE_VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
-        echo "version is: ${{ env.RELEASE_VERSION }}"
-    - name: Create GitHub release
-      id: create_release
-      uses: actions/create-release@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        tag_name: ${{ env.RELEASE_VERSION }}
-        release_name: ${{ env.RELEASE_VERSION }}
-        draft: false
-        prerelease: false
-
   build-release:
     name: Build Release
-    needs: create-release
+    needs: package-check
     strategy:
       fail-fast: false
       matrix:
@@ -128,11 +103,10 @@ jobs:
 
     # #7959: the binary-size budget (tests/data/binary-size-budget.json), enforced. CI holds each PR to
     # its growth against its base and only reports the budget, and scheduled.yml's `binary-size` job
-    # files a tracking issue while main is over it; a release over it stops here,
-    # before its Linux archives are uploaded or the crate is published (the GitHub release already
-    # exists by then: docs/guides/release.md). The budget is CI's perf-guard measurement, which this
-    # build's own image and `+popcnt` barely move: v0.8.0's x86_64 binary was 0.04% smaller than CI's
-    # build of the same commit, and its aarch64 one the same size to the byte.
+    # files a tracking issue while main is over it; a release over it stops here, before the GitHub
+    # release is created or the crate is published (#9230). The budget is CI's perf-guard measurement,
+    # which this build's own image and `+popcnt` barely move: v0.8.0's x86_64 binary was 0.04% smaller
+    # than CI's build of the same commit, and its aarch64 one the same size to the byte.
     - name: Check the stripped binary against its size budget
       if: matrix.build == 'linux-x64' || matrix.build == 'linux-arm64'
       run: python3 scripts/binary_size.py check --binary "target/${{ matrix.target }}/release/succinctly" --target "${{ matrix.target }}"
@@ -152,15 +126,40 @@ jobs:
           tar czf "${{ matrix.archive-name }}" *
         fi
 
+    # Kept for `create-release`, which attaches all four once every build has passed.
     - name: Upload release archive
-      uses: actions/upload-release-asset@v1.0.2
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      uses: actions/upload-artifact@v7
       with:
-        upload_url: ${{ needs.create-release.outputs.upload_url }}
-        asset_path: archive/${{ matrix.archive-name }}
-        asset_name: ${{ matrix.archive-name }}
-        asset_content_type: application/octet-stream
+        name: ${{ matrix.archive-name }}
+        path: archive/${{ matrix.archive-name }}
+        overwrite: true           # a re-run of this job stays in the same run id
+        if-no-files-found: error
+
+  # After every build, so a failure in one (the size budget, a stale link order, a platform that does
+  # not compile) leaves no release behind (#9230). `gh release create` uploads the archives to a draft
+  # and publishes it once they are all there.
+  create-release:
+    name: Create Release
+    needs: [package-check, build-release]
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Download the release archives
+      uses: actions/download-artifact@v8
+      with:
+        pattern: succinctly-*
+        path: archives
+        merge-multiple: true
+
+    - name: Create GitHub release with its archives
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        # Named one by one: a missing archive fails here, before anything is created.
+        cd archives
+        ls -l succinctly-linux-x64.tar.gz succinctly-linux-arm64.tar.gz succinctly-macos-arm64.tar.gz succinctly-windows-x64.zip
+        gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes "" \
+          succinctly-linux-x64.tar.gz succinctly-linux-arm64.tar.gz succinctly-macos-arm64.tar.gz succinctly-windows-x64.zip
 
   publish-crates:
     name: Publish to crates.io

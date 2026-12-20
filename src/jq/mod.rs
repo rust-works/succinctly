@@ -208,6 +208,9 @@ pub use array_index::set_cap as set_array_index_cap;
 // #8141: the yq CLI driver evaluates such a metadata write's right side for a target with no node.
 #[doc(hidden)]
 pub use eval::reads_no_input_and_has_no_effect;
+// #9337: it evaluates a metadata `|=` that reads where it stands from the target's document.
+#[doc(hidden)]
+pub use eval::needs_path_context;
 // #8141: the yq CLI driver reads an integer's `tag` as `!!int` in a metadata right side it places.
 #[cfg(feature = "std")]
 #[doc(hidden)]
@@ -360,6 +363,10 @@ pub use value::{
     ScalarKind, SharableLiteral, SharableString, Teardown, VacantMapEntry, JQ_MAX_PRINT_DEPTH,
     MAX_VALUE_TREE_DEPTH, SKIPPED_TOO_DEEP, STACK_FLOOR_NESTING_MESSAGE,
 };
+/// ADR-0034's key notes (#6547): internal and unstable, `pub` only for the
+/// `succinctly` binary crate, so hidden from the docs.
+#[doc(hidden)]
+pub use value::{KeyNote, KeyNotes};
 /// ADR-0030's container source handle (#7243): internal and unstable, `pub`
 /// only for the `succinctly` binary crate, so hidden from the docs.
 #[doc(hidden)]
