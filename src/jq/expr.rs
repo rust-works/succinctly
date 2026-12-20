@@ -5168,23 +5168,24 @@ impl Expr {
     }
 
     /// The key generator behind a wildcard traversal `.["a*"]` (yq mode, #3374, #2800):
-    /// every key of the input mapping whose text the pattern matches, in document order,
-    /// spelled as the string `tostring` gives it (so a typed key -- `1: y`, `true: t` -- is found
-    /// by its text through the ordinary string lookup, as in yq's `matchKey`), or the pattern
-    /// itself as a literal key when none does (so a read answers `null` and a write creates the
-    /// key, as in yq). A non-mapping input yields the pattern too, leaving the ordinary
-    /// `cannot index` error to the index step. It is
-    /// `. as $m | [[try KEYS catch (try ($m * {} | KEYS) catch empty)] | .[] | select(. == PAT)
-    ///   | select(type == "!!str" or (tostring as $k | $m | has($k))) | tostring]
+    /// every key of the input mapping whose text the pattern matches, in document order, as that
+    /// text (so a typed key -- `1: y`, `True: t`, `~: n` -- is found through the ordinary string
+    /// lookup, as in yq's `matchKey`), or the pattern itself as a literal key when none does (so
+    /// a read answers `null` and a write creates the key, as in yq). A non-mapping input yields
+    /// the pattern too, leaving the ordinary `cannot index` error to the index step. It is
+    /// `. as $m | [[try KEYS catch (try ($m * {} | KEYS) catch empty)] | .[]
+    ///   | if type == "!!str" then select(. == PAT)
+    ///     else tostring | select(. == PAT) | select(. as $k | $m | has($k)) end]
     /// | if length == 0 then PAT else .[] end`, where yq mode's `==` already applies the same
-    /// glob to its right operand. `KEYS` is `keys_unsorted[]`, or `.[] | key` on a mapping
-    /// with a `<<` merge key, which the traversal looks through (#9278).
+    /// glob to its right operand. `KEYS` is `keys_unsorted[]`, or `.[] | key` on a mapping with
+    /// a `<<` merge key, which the traversal looks through (#9278). Where that lists a boolean
+    /// key, whose spelling `tostring` drops (#9307), `KEYS` is `to_entries[].key`, or on a merge
+    /// map `.[] | key` with each boolean read off the end of its path instead. A pattern that no
+    /// spelling of a boolean matches is listed the first way alone.
     ///
-    /// The `has` guard keeps a typed key out of the matches unless its `tostring` spelling is
-    /// one the string lookup finds: `OwnedValue` has lost the spelling of `0x10` (the number
-    /// 16) and `~` (`null`), so their text cannot be rebuilt and they stay unmatched, as before
-    /// they were matched at all, rather than fabricating a `null` member; an array's indices fail
-    /// it too, which keeps `.*` on a sequence the `cannot index array with string "*"` error.
+    /// The `has` guard keeps a key that is not a string out of the matches unless its `tostring`
+    /// spelling is one the string lookup finds; an array's indices fail it, which keeps `.*` on a
+    /// sequence the `cannot index array with string "*"` error.
     #[must_use]
     pub fn yq_wildcard_keys(pattern: &str) -> Self {
         Self::yq_wildcard_keys_as(pattern, YQ_WILDCARD_MAP)
@@ -5201,8 +5202,49 @@ impl Expr {
     fn yq_wildcard_keys_as(pattern: &str, map: &str) -> Self {
         const KEY: &str = "yq wildcard key";
         let pat = || Self::Literal(Literal::String(pattern.into()));
+        let type_is = |tag: &str| Self::Compare {
+            op: CompareOp::Eq,
+            left: Box::new(Self::Builtin(Builtin::Type)),
+            right: Box::new(Self::Literal(Literal::String(tag.into()))),
+        };
+        let is_found = Self::As {
+            expr: Box::new(Self::Builtin(Builtin::ToString)),
+            var: KEY.into(),
+            body: Box::new(Self::pipe(vec![
+                Self::Var(map.into()),
+                Self::Builtin(Builtin::Has(Box::new(Self::Var(KEY.into())))),
+            ])),
+        };
+        // `tostring` gives a boolean key as `true` however it is spelled, and yq matches the
+        // spelling (#9307): where `listing` has one, the keys are read from `spelled`, which
+        // keeps it. A pattern that no spelling of a boolean matches pays nothing for this.
+        let may_match_bool = ["true", "True", "TRUE", "false", "False", "FALSE"]
+            .iter()
+            .any(|text| super::glob::yq_match_key(text, pattern));
+        let by_spelling = |listing: Self, spelled: Self| {
+            if !may_match_bool {
+                listing
+            } else {
+                Self::If {
+                    cond: Box::new(Self::Compare {
+                        op: CompareOp::Eq,
+                        left: Box::new(Self::pipe(vec![
+                            Self::Array(Box::new(Self::pipe(vec![
+                                listing.clone(),
+                                Self::Builtin(Builtin::Select(Box::new(type_is("!!bool")))),
+                            ]))),
+                            Self::Builtin(Builtin::Length),
+                        ])),
+                        right: Box::new(Self::Literal(Literal::Int(0))),
+                    }),
+                    then_branch: Box::new(listing),
+                    else_branch: Box::new(spelled),
+                }
+            }
+        };
         // A mapping's keys as the traversal visits them: `keys` lists a `<<` merge key, where
-        // `.[]` looks through it to the members it merges (#9278).
+        // `.[]` looks through it to the members it merges (#9278), and a member's path ends
+        // with its key as spelled.
         let listed_keys = || {
             let has_merge_key = Self::And(
                 Box::new(Self::Compare {
@@ -5216,11 +5258,32 @@ impl Expr {
             );
             Self::If {
                 cond: Box::new(has_merge_key),
-                then_branch: Box::new(Self::pipe(vec![Self::Iterate, Self::Builtin(Builtin::Key)])),
-                else_branch: Box::new(Self::pipe(vec![
-                    Self::Builtin(Builtin::KeysUnsorted),
-                    Self::Iterate,
-                ])),
+                then_branch: Box::new(by_spelling(
+                    Self::pipe(vec![Self::Iterate, Self::Builtin(Builtin::Key)]),
+                    // Only a boolean is read off the path: a path gives `0x10` as 16.
+                    Self::pipe(vec![
+                        Self::Iterate,
+                        Self::If {
+                            cond: Box::new(Self::pipe(vec![
+                                Self::Builtin(Builtin::Key),
+                                type_is("!!bool"),
+                            ])),
+                            then_branch: Box::new(Self::pipe(vec![
+                                Self::Builtin(Builtin::PathNoArg),
+                                Self::index_by(Self::Identity, Self::Literal(Literal::Int(-1))),
+                            ])),
+                            else_branch: Box::new(Self::Builtin(Builtin::Key)),
+                        },
+                    ]),
+                )),
+                else_branch: Box::new(by_spelling(
+                    Self::pipe(vec![Self::Builtin(Builtin::KeysUnsorted), Self::Iterate]),
+                    Self::pipe(vec![
+                        Self::Builtin(Builtin::ToEntries),
+                        Self::Iterate,
+                        Self::Field("key".into()),
+                    ]),
+                )),
             }
         };
         // `keys` refuses an alias node, as yq's does, where the traversal follows it (#9267):
@@ -5245,30 +5308,24 @@ impl Expr {
             left: Box::new(Self::Identity),
             right: Box::new(pat()),
         };
-        let is_string = Self::Compare {
-            op: CompareOp::Eq,
-            left: Box::new(Self::Builtin(Builtin::Type)),
-            right: Box::new(Self::Literal(Literal::String("!!str".into()))),
-        };
-        let is_found = Self::As {
-            expr: Box::new(Self::Builtin(Builtin::ToString)),
-            var: KEY.into(),
-            body: Box::new(Self::pipe(vec![
-                Self::Var(map.into()),
-                Self::Builtin(Builtin::Has(Box::new(Self::Var(KEY.into())))),
-            ])),
-        };
         // The keys are collected before they are filtered: a `select` straight after the
         // `try` reads a merge map as an owned value, whose members are in another order.
         let matches = Self::Array(Box::new(Self::pipe(vec![
             Self::Array(Box::new(keys)),
             Self::Iterate,
-            Self::Builtin(Builtin::Select(Box::new(is_matching))),
-            Self::Builtin(Builtin::Select(Box::new(Self::Or(
-                Box::new(is_string),
-                Box::new(is_found),
-            )))),
-            Self::Builtin(Builtin::ToString),
+            // yq matches a key by its text, so one that reads as null, a boolean or a
+            // number is matched as it is spelled (#9307), and kept where that text finds it.
+            Self::If {
+                cond: Box::new(type_is("!!str")),
+                then_branch: Box::new(Self::Builtin(Builtin::Select(Box::new(
+                    is_matching.clone(),
+                )))),
+                else_branch: Box::new(Self::pipe(vec![
+                    Self::Builtin(Builtin::ToString),
+                    Self::Builtin(Builtin::Select(Box::new(is_matching))),
+                    Self::Builtin(Builtin::Select(Box::new(is_found))),
+                ])),
+            },
         ])));
         let none_matched = Self::Compare {
             op: CompareOp::Eq,
