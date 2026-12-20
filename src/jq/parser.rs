@@ -2670,6 +2670,8 @@ fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
         return with_update_effect_in(head, setpath_writes);
     }
     match head {
+        // #9320: `.` passes its node on (`with(.a; . | .b = 2)` writes `b`).
+        Expr::Identity => with_update_pipe_effect(rest, setpath_writes),
         Expr::Builtin(Builtin::Select(condition)) => Expr::If {
             cond: condition.clone(),
             then_branch: Box::new(with_update_pipe_effect(rest, setpath_writes)),

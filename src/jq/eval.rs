@@ -11941,6 +11941,13 @@ fn contains_assign_scoped<'e>(expr: &'e Expr, scope: &mut DefScope<'e>) -> bool 
     }
 }
 
+/// Whether `expr` is a stage of a `with` body that is evaluated only for the error it may raise
+/// (`with_discarded_stage` in the parser): `reduce STAGE as $_ (.; .)`, which answers its input.
+fn is_discarded_stage(expr: &Expr) -> bool {
+    matches!(expr, Expr::Reduce { init, update, .. }
+        if matches!((&**init, &**update), (Expr::Identity, Expr::Identity)))
+}
+
 /// Whether `expr` is a shape-preserving write: "rewrite the document at
 /// specific paths, leaving everything else identical".
 ///
@@ -11990,6 +11997,7 @@ pub fn is_alias_sensitive_assign(expr: &Expr) -> bool {
                 | Builtin::Debug
                 | Builtin::DebugMsg(_),
             ) => true,
+            stage if is_discarded_stage(stage) => true,
             Expr::Paren(inner) | Expr::Optional(inner) => is_shape_preserving(inner, scope),
             Expr::Shared(inner) => is_shape_preserving(inner, scope),
             Expr::Pipe(stages) => stages.iter().all(|stage| is_shape_preserving(stage, scope)),
@@ -62422,9 +62430,9 @@ fn flush_alias_update_range(
 
 /// Whether an update body is a chain of writes, each to a path below its target, that can run as
 /// writes to the document with the target's path in front (#9311): `.m |= (.x.p = 9 | del(.y))` is
-/// `.m.x.p = 9 | del(.m.y)`. A `select` or an `if` may stand between them. Anything that reads where
-/// it stands by climbing, whose order can be observed, or whose path starts at a variable or a slice
-/// is left to the body's own run over the target's value.
+/// `.m.x.p = 9 | del(.m.y)`. A `select`, an `if` or a discarded stage may stand between them.
+/// Anything that reads where it stands by climbing, whose order can be observed, or whose path starts
+/// at a variable or a slice is left to the body's own run over the target's value.
 fn body_runs_on_document(body: &Expr) -> bool {
     fn below(path: &Expr) -> bool {
         !is_root_path(path)
@@ -62436,6 +62444,10 @@ fn body_runs_on_document(body: &Expr) -> bool {
     fn chain(body: &Expr) -> bool {
         match body {
             Expr::Identity | Expr::Builtin(Builtin::Select(_)) => true,
+            // A slice of an alias is empty in yq, which only the body's own run knows (#8462).
+            stage if is_discarded_stage(stage) => !any_subexpr(stage, &mut |e| {
+                matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+            }),
             Expr::Paren(inner) => chain(inner),
             Expr::Pipe(stages) => stages.iter().all(chain),
             Expr::If {
@@ -62761,6 +62773,8 @@ fn run_body_on_document<S: EvalSemantics>(
         }
         // The `select` itself, whose condition reads a missing key as nothing (`.zz | not`).
         Expr::Builtin(Builtin::Select(_)) => Ok(!read(doc, body)?.is_empty()),
+        // #9320: only for the error it may raise.
+        stage if is_discarded_stage(stage) => read(doc, stage).map(|_| true),
         Expr::If {
             cond,
             then_branch,
@@ -62869,6 +62883,7 @@ fn push_body_writes<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
         Expr::Paren(inner) => push_body_writes(inner, out),
         Expr::Pipe(stages) => stages.iter().all(|stage| push_body_writes(stage, out)),
         Expr::If { .. } | Expr::Builtin(Builtin::Select(_)) => false,
+        stage if is_discarded_stage(stage) => false,
         write => {
             out.push(write);
             true
