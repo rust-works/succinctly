@@ -32433,6 +32433,11 @@ impl IntoFirstFile {
                 .first()
                 .and_then(|(_, _, body, ..)| body.as_ref())
             {
+                // A later file's body that ends without a line break would run into this one
+                // (#9308). Under `-0` the output ends in a NUL, which needs none.
+                if !matches!(output.last(), None | Some(b'\n' | b'\r' | 0)) {
+                    output.extend_from_slice(front_matter::body_line_ending(body));
+                }
                 output.extend_from_slice(body);
             }
         }
