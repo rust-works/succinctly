@@ -62680,6 +62680,11 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         Expr::Builtin(Builtin::Map(_) | Builtin::MapValues(_) | Builtin::WithEntries(_)) => {
             expr.clone()
         }
+        // So is a `sort_by`, `group_by` or `unique_by`, whose key filter stands at each element
+        // (#9446): `group_by(key)` is never the container's key.
+        Expr::Builtin(Builtin::SortBy(_) | Builtin::GroupBy(_) | Builtin::UniqueBy(_)) => {
+            expr.clone()
+        }
         // A definition is a transparent construct with no rewriter arm of
         // its own: evaluated at the position through the prefetch hook,
         // where the owned identity pipe binds it exactly as evaluation does.
