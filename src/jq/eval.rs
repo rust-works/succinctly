@@ -126525,17 +126525,40 @@ pub(crate) fn drive_yq_reemitting_source<S: EvalSemantics>(
         matches!(e, Expr::TrackedVar(_) | Expr::DeferredVar(_))
             && !(node_reads.is_some() && reemit_outer_value(e))
     };
-    match yq_reemit_after_empty_stage(written, prefix_yields) {
-        Some(reemitted) if !super::walk::any_subexpr(&reemitted, &mut |e| holds_a_read(e)) => {
-            let reemitted = match node_reads {
-                Some((_, tuple)) => Expr::pipe(vec![reemitted, tuple.clone()]),
-                None => reemitted,
-            };
-            let _declined = decline_wrapper(&reemitted);
+    let mut next = yq_reemit_after_empty_stage(written, prefix_yields);
+    loop {
+        let Some(reemitted) = next
+            .take()
+            .filter(|e| !super::walk::any_subexpr(e, &mut |e| holds_a_read(e)))
+        else {
+            return flow;
+        };
+        let Some((_, tuple)) = node_reads else {
             let _reemit = yq_empty_reemit::enter();
-            drive_source_against_null::<S>(&reemitted, false, per_item)
+            return drive_source_against_null::<S>(&reemitted, false, per_item);
+        };
+        // Declined, the wrapped pipe leaves out the re-emits of the stages the program has too, so
+        // one that comes out empty is asked for its own next one: `1 | select(false) | 2` is `2`.
+        let wrapped = Expr::pipe(vec![reemitted.clone(), tuple.clone()]);
+        let flow = {
+            let _declined = decline_wrapper(&wrapped);
+            let _reemit = yq_empty_reemit::enter();
+            drive_source_against_null::<S>(&wrapped, false, &mut |value| {
+                produced = true;
+                per_item(value)
+            })
+        };
+        if produced || !matches!(flow, Flow::Exhausted) {
+            return flow;
         }
-        _ => flow,
+        next = yq_reemit_after_empty_stage(&reemitted, &mut |prefix| {
+            let mut yields = false;
+            let flow = drive_source_against_null::<S>(prefix, false, &mut |_| {
+                yields = true;
+                Demand::Stop
+            });
+            (!matches!(flow, Flow::Escaped(_))).then_some(yields)
+        });
     }
 }
 
