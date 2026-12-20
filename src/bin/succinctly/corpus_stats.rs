@@ -282,7 +282,10 @@ fn visit_json(index: &JsonIndex<Vec<u64>>, cur: JsonCursor<'_, Vec<u64>>, st: &m
             }
             st.elems_per_array.push(n);
         }
-        StandardJson::Number(_) | StandardJson::Bool(_) | StandardJson::Null => {}
+        StandardJson::Number(_)
+        | StandardJson::Bool(_)
+        | StandardJson::Null
+        | StandardJson::Spelled(..) => {}
         StandardJson::Error(_) => {}
     }
 }

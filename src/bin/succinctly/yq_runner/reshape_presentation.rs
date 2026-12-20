@@ -4174,8 +4174,15 @@ fn merge_tree(
     } else if !matches!(lv, OwnedValue::Array(_) | OwnedValue::Object(_))
         && !matches!(rv, OwnedValue::Array(_) | OwnedValue::Object(_))
     {
+        // #9239: the scalar a merge writes is the right node's, so it is spelled as that node was:
+        // the left one's spelling (`~`) also names the plain `null` that replaced it.
+        let right_spelling = || rt.meta().spelling().map(str::to_string);
         Some(CommentTree::leaf(if flags.only_new {
-            lt.meta().clone()
+            if lv.is_null() {
+                lt.meta().with_spelling(right_spelling())
+            } else {
+                lt.meta().clone()
+            }
         } else if deep && result == rv {
             // #9025: a `*` merge that replaces a scalar sets the left node from the right one as a
             // plain assignment's copy does (go-yaml's `Set`): a value of another type brings its own
@@ -4187,6 +4194,7 @@ fn merge_tree(
                 rv,
                 Some((lt, lv)),
             )
+            .with_spelling(right_spelling())
         } else {
             assigned_scalar(lt.meta(), rt.meta())
         }))

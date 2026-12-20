@@ -26,7 +26,7 @@
 
 use super::value::NumberRepr;
 use super::value::SrcRef;
-use super::{OwnedValue, ScalarKind};
+use super::OwnedValue;
 
 /// Whether two scalars are the same value spelled the same way.
 ///
@@ -39,10 +39,6 @@ use super::{OwnedValue, ScalarKind};
 pub fn same_scalar(a: &OwnedValue, b: &OwnedValue) -> bool {
     match (a, b) {
         (OwnedValue::Null, OwnedValue::Null) => true,
-        // ADR-0028: a route that rebuilds the value (the reindex bridge) answers a plain null
-        // for a spelled one, and the node's own presentation still spells it.
-        (OwnedValue::Null, OwnedValue::SpelledScalar(ScalarKind::Null, _))
-        | (OwnedValue::SpelledScalar(ScalarKind::Null, _), OwnedValue::Null) => true,
         (OwnedValue::Bool(x), OwnedValue::Bool(y)) => x == y,
         (OwnedValue::Int(x), OwnedValue::Int(y)) => x == y,
         (OwnedValue::Float(x), OwnedValue::Float(y)) => x.to_bits() == y.to_bits(),

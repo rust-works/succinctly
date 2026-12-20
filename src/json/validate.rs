@@ -1571,6 +1571,54 @@ pub(crate) fn parse_nonfinite_literal_token(bytes: &[u8]) -> Option<&'static str
     crate::yaml::NONFINITE_LITERALS.get(index).copied()
 }
 
+/// The YAML spellings of a null or a boolean other than `null`, `true` and `false` that cross the
+/// reindex bridge (ADR-0028, #9106), each with what it resolves to. A token names one by its place
+/// here, so the reader hands back the static text without allocating.
+///
+/// The boolean rows are read and written like the null ones, but nothing builds a spelled boolean
+/// yet (#2802's P3).
+const SCALAR_SPELLINGS: [(crate::jq::ScalarKind, &str); 8] = {
+    use crate::jq::ScalarKind::{False, Null, True};
+    [
+        (Null, ""),
+        (Null, "~"),
+        (Null, "Null"),
+        (Null, "NULL"),
+        (True, "True"),
+        (True, "TRUE"),
+        (False, "False"),
+        (False, "FALSE"),
+    ]
+};
+
+/// The reindex bridge's token for a null or boolean spelled `text` (`~`, an empty value, `True`,
+/// #9106): `3`, its place in [`SCALAR_SPELLINGS`], then [`NONFINITE_LITERAL_TOKEN_SUFFIX`]. `None`
+/// for a text with no place there (a tag-forced `!!null x`), which crosses as its canonical value.
+///
+/// It follows [`nonfinite_literal_token`]: `str::parse` rejects it, the semi-index scanners read it
+/// whole as a number span, and the leading `3` keeps it apart from every other family (`4`, `5` and
+/// `6` spellings, `7` document non-finite, `8`/`9` computed non-finite). Only an index built over
+/// bridge text decodes one (`JsonCursor::value`, #3034).
+#[must_use]
+pub(crate) fn scalar_spelling_token(kind: crate::jq::ScalarKind, text: &str) -> Option<String> {
+    let index = SCALAR_SPELLINGS
+        .iter()
+        .position(|&(of, spelling)| of == kind && spelling == text)?;
+    Some(alloc::format!("3{index}{NONFINITE_LITERAL_TOKEN_SUFFIX}"))
+}
+
+/// Decodes a [`scalar_spelling_token`], `None` for anything else.
+#[must_use]
+pub(crate) fn parse_scalar_spelling_token(
+    bytes: &[u8],
+) -> Option<(crate::jq::ScalarKind, &'static str)> {
+    let &[b'3', index @ b'0'..=b'7', ref suffix @ ..] = bytes else {
+        return None;
+    };
+    (suffix == NONFINITE_LITERAL_TOKEN_SUFFIX.as_bytes())
+        .then(|| SCALAR_SPELLINGS[usize::from(index - b'0')])
+}
+
 /// The suffix [`spelling_token`] ends in: [`NONFINITE_LITERAL_TOKEN_SUFFIX`]'s doubled exponent
 /// marker, which `str::parse::<f64>()` and `::<i64>()` both reject. The same constant, not a copy:
 /// the leading digit alone keeps the two families apart.
@@ -1854,6 +1902,45 @@ mod tests {
             );
         }
         assert_eq!(float_spelling_token("1_000"), "4049095048048048e999e999");
+    }
+
+    /// #9106: every null and boolean spelling crosses the bridge as a token of its own family, and a
+    /// text with no place in the table has none.
+    #[test]
+    fn scalar_spelling_token_round_trips_9106() {
+        use crate::jq::ScalarKind;
+        for (kind, text) in SCALAR_SPELLINGS {
+            let token = scalar_spelling_token(kind, text).expect("a spelling in the table");
+            assert_eq!(
+                parse_scalar_spelling_token(token.as_bytes()),
+                Some((kind, text)),
+                "{token}"
+            );
+            assert!(token.parse::<f64>().is_err(), "{token}");
+            assert_eq!(parse_nonfinite_literal_token(token.as_bytes()), None);
+            assert_eq!(parse_spelling_token(token.as_bytes()), None);
+            assert_eq!(parse_int_spelling_token(token.as_bytes()), None);
+            assert_eq!(parse_float_spelling_token(token.as_bytes()), None);
+        }
+        assert_eq!(scalar_spelling_token(ScalarKind::Null, "null"), None);
+        assert_eq!(scalar_spelling_token(ScalarKind::Null, "zzz"), None);
+        assert_eq!(scalar_spelling_token(ScalarKind::True, "~"), None);
+        for other in [
+            "3",
+            "30",
+            "38e999e999",
+            "3e999e999",
+            "31e999",
+            "31e999e9990",
+            &nonfinite_literal_token(0),
+            &spelling_token("~"),
+        ] {
+            assert_eq!(
+                parse_scalar_spelling_token(other.as_bytes()),
+                None,
+                "{other}"
+            );
+        }
     }
 
     /// #6927: the integer's spelling token round-trips like the plain one, decodes only under

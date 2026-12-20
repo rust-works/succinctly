@@ -53,10 +53,9 @@ pub(crate) fn carries_handles(value: &OwnedValue) -> bool {
 }
 
 /// Whether `shared`, the source subtree a bridge node was written from, is `fresh`, the value a
-/// read of that node decodes, exactly: same kinds, keys, values and spellings. The two
-/// differences the bridge is allowed are the ones its text makes: a bare `Int(n)` reads back as
-/// the literal `n` (`bridge_round_trip_eq`), and a spelled null (`~`, `Null`, an empty value,
-/// ADR-0028) as a plain `null`.
+/// read of that node decodes, exactly: same kinds, keys, values and spellings (a null's own,
+/// `~` or an empty value, included: #9106). The one difference the bridge is allowed is the one its
+/// text makes: a bare `Int(n)` reads back as the literal `n` (`bridge_round_trip_eq`).
 pub(crate) fn same_tree(shared: &OwnedValue, fresh: &OwnedValue) -> bool {
     use super::value::NumberRepr;
     match (shared, fresh) {
@@ -70,7 +69,7 @@ pub(crate) fn same_tree(shared: &OwnedValue, fresh: &OwnedValue) -> bool {
                     .zip(b.occurrences())
                     .all(|((ka, va), (kb, vb))| ka == kb && same_tree(va, vb))
         }
-        (owned_null!(), OwnedValue::Null) => true,
+        (OwnedValue::Null, OwnedValue::Null) => true,
         (OwnedValue::Bool(x), OwnedValue::Bool(y)) => x == y,
         (OwnedValue::Int(x), OwnedValue::Int(y)) => x == y,
         (OwnedValue::Int(n), OwnedValue::NumberLiteral(NumberRepr::Int(m), text)) => {
@@ -375,9 +374,10 @@ mod tests {
         let b = OwnedValue::array_from(vec![lit(1)]);
         assert!(same_tree(&a, &b));
         assert!(!same_tree(&a, &OwnedValue::array_from(vec![])));
-        // The bridge writes a spelled null as `null` (ADR-0028), and nothing else as `null`.
+        // The bridge carries a spelled null's text (#9106), so a plain null is another value.
         let tilde = OwnedValue::SpelledScalar(crate::jq::ScalarKind::Null, "~".into());
-        assert!(same_tree(&tilde, &OwnedValue::Null));
+        assert!(same_tree(&tilde, &tilde.clone()));
+        assert!(!same_tree(&tilde, &OwnedValue::Null));
         assert!(!same_tree(&OwnedValue::Null, &tilde));
         let truthy = OwnedValue::SpelledScalar(crate::jq::ScalarKind::True, "True".into());
         assert!(!same_tree(&truthy, &OwnedValue::Null));

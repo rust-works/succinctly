@@ -82,6 +82,16 @@ macro_rules! owned_null {
     };
 }
 
+/// [`owned_null!`](owned_null) for a `StandardJson`: `null`, or a null the reindex bridge carried with
+/// its YAML spelling (#9106).
+macro_rules! json_null {
+    ($($also:pat_param)|*) => {
+        $crate::json::light::StandardJson::Null
+            | $crate::json::light::StandardJson::Spelled($crate::jq::ScalarKind::Null, _)
+            $(| $also)*
+    };
+}
+
 mod array_index;
 mod c_builtin_identity;
 mod collect_object;

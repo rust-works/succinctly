@@ -402,8 +402,7 @@ fn a_later_file_with_two_markers_reads_two_documents_8201() -> Result<()> {
 /// Two-marker shapes that keep the header route, each a known difference from yq, which reads two
 /// documents from them: comments among the markers under `--unwrapScalar=false` (yq prints them
 /// below the empty line), a comment and a blank line among them (yq moves the comment), and a
-/// directive after the first marker. And `ea -i`, which spells the empty document `null` where yq
-/// writes it empty, though it now writes the three documents yq writes.
+/// directive after the first marker. `ea -i` writes the three documents as yq does (#9106).
 #[test]
 fn two_marker_shapes_that_differ_from_yq_8201() -> Result<()> {
     // yq prints `a: 1`, `---`, an empty line, `# x`, `# y`, `---`, `b: 2`.
@@ -430,11 +429,11 @@ fn two_marker_shapes_that_differ_from_yq_8201() -> Result<()> {
     check_inplace(
         &["ea", "-i"],
         &[A, "---\n---\nb: 2\n"],
-        "a: 1\n---\nnull\n---\nb: 2\n",
+        "a: 1\n---\n\n---\nb: 2\n",
     )?;
     check_inplace(
         &["ea", "-i", "-N"],
         &[A, "---\n---\nb: 2\n"],
-        "a: 1\nnull\nb: 2\n",
+        "a: 1\n\nb: 2\n",
     )
 }

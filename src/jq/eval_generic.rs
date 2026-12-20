@@ -7859,6 +7859,7 @@ fn owned_from_standard_json_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
     }
     Ok(match value {
         StandardJson::Null => OwnedValue::Null,
+        StandardJson::Spelled(kind, text) => super::eval::json_spelled_to_owned::<S>(*kind, text),
         StandardJson::Bool(b) => OwnedValue::Bool(*b),
         StandardJson::Number(n) => OwnedValue::from_json_number::<S>(n),
         StandardJson::String(s) => OwnedValue::String(
