@@ -2695,6 +2695,8 @@ fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
         return with_update_effect_in(head, setpath_writes);
     }
     match head {
+        // #9320: `.` passes its node on (`with(.a; . | .b = 2)` writes `b`).
+        Expr::Identity => with_update_pipe_effect(rest, setpath_writes),
         // #9334: `select` decides, not an `if` of its condition: `.q | not` on a missing `q` gives
         // `select` nothing and an `if` a truthy value.
         Expr::Builtin(Builtin::Select(_)) => Expr::If {
