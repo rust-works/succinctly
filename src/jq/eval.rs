@@ -6797,9 +6797,9 @@ pub mod alias_identity {
                                 // through it.
                                 let merged = table.unlisted_members(doc, &prefix);
                                 let slot = !merged.is_empty();
-                                let own = map.keys().filter(|k| !(slot && k.as_str() == "<<"));
-                                let names = merged.iter().chain(own);
-                                names.map(|k| wrap(Expr::Field(k.clone()))).collect()
+                                let own = map.keys().filter(|k| !(slot && *k == "<<"));
+                                let names = merged.iter().map(String::as_str).chain(own);
+                                names.map(|k| wrap(Expr::Field(k.to_owned()))).collect()
                             }
                             Some(OwnedValue::Array(arr)) => (0..arr.len() as i64)
                                 .map(|idx| wrap(Expr::Index { idx, key: None }))
