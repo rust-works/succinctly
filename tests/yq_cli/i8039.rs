@@ -256,21 +256,21 @@ fn a_nested_update_reads_key_and_parent_at_its_own_input_8039() -> Result<()> {
     Ok(())
 }
 
-/// Where the owned identity rule places a value differently from yq (`.b.c + 1` over an absent
-/// operand, an `ireduce` that answers INIT), an update reads that place as a read does (#8039,
+/// Where the owned identity rule places a value differently from yq (an `ireduce` that
+/// answers INIT), an update reads that place as a read does (#8039,
 /// recorded in `docs/compliance/yq/limitations.md`). Main answered these as yq does by accident,
 /// from no position at all; a fix to the rule changes them together with the read rows below.
 #[test]
 fn an_update_reads_the_identity_rules_position_where_it_differs_from_yq_8039() -> Result<()> {
     for (filter, expected, yq) in [
-        // `.b.c + 1` over an absent `.b.c`: yq gives the sum no position (`key` answers nothing,
-        // `path` is `[]`); the rule places it at its left operand.
+        // `.b.c + 1` over an absent `.b.c`: yq gives the sum no position, and so do both here since
+        // #9424.
         (
             ".x |= (.b |= (.b.c + 1 | . |= key))",
-            "{\"x\":{\"b\":\"c\",\"d\":2}}\n",
+            "{\"x\":{\"b\":1,\"d\":2}}\n",
             "{\"x\":{\"b\":1,\"d\":2}}",
         ),
-        (".x | .b | (.b.c + 1 | key)", "\"c\"\n", "(nothing)"),
+        (".x | .b | (.b.c + 1 | key)", "", "(nothing)"),
         // An `ireduce` over a source that yields nothing answers INIT, which has no position in yq;
         // the rule keeps the source's.
         (
