@@ -8811,6 +8811,8 @@ Only the first stage after `$i` is read from the node: in `$i | parent | key` th
 A `$i | READ` stays a value read in an update that binds `$i` again anywhere (the rewrite cannot tell which `$i` a read means), in a nested `ireduce` over the same name, and in a fold whose pattern is not a single `$i` (`as [$a, $b] ireduce`).
 Every read the update names is taken for every element, whether or not the step reaches it.
 `parent` copies the parent once per element, so it costs the parent's size per step.
+The fold's own result stands where its last accumulator stands when a later stage reads that position, as in yq ([#9398](https://github.com/rust-works/succinctly/issues/9398)): `.l | (.[] as $z ireduce (0; $z)) | path` over `l: [1, 2]` is `["l",1]`.
+The fold then runs over the whole list of nodes that reach it; a fold whose result's position is not read still runs once per node, and so does a destructuring one (`as [$a, $b] ireduce`).
 
 ## `@csv` and `@tsv` keep a `null`'s spelling ([#6131](https://github.com/rust-works/succinctly/issues/6131))
 
