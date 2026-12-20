@@ -217,3 +217,41 @@ fn a_with_body_keeps_its_errors_beside_a_later_position_read() {
         )],
     );
 }
+
+/// An alias target stays with the alias rules: a `parent` read in its body must not send the body
+/// to the document, where the write after the `select` landed on the anchor (found in review).
+#[test]
+fn a_parent_read_on_an_alias_target_writes_nothing_through_it() {
+    let doc = "tmpl: &t {n: 1, l: [1, 2]}\nsvcs: {web: *t, own: {n: 5, l: [3]}}\n";
+    let unchanged =
+        r#"{"tmpl":{"n":1,"l":[1,2]},"svcs":{"web":{"n":1,"l":[1,2]},"own":{"n":5,"l":[3]}}}"#;
+    let own =
+        r#"{"tmpl":{"n":1,"l":[1,2]},"svcs":{"web":{"n":1,"l":[1,2]},"own":{"n":9,"l":[3]}}}"#;
+    check(
+        doc,
+        &[
+            (
+                r#"with(.svcs.web; select((.n | parent | key) == "web") | .n = 9)"#,
+                unchanged,
+            ),
+            (
+                r#".svcs.web |= (select((.n | parent | key) == "web") | .n = 9)"#,
+                unchanged,
+            ),
+            (
+                r#"with(.svcs.own; select((.n | parent | key) == "own") | .n = 9)"#,
+                own,
+            ),
+            (
+                r#"with(.svcs.own; .n = 7 | select((.n | parent | key) == "own") | .n = 9)"#,
+                own,
+            ),
+            // With an earlier write this is not yq's answer, which has `tmpl.n` 7 too (#9352):
+            // pinned so that a change to the route is noticed.
+            (
+                r#"with(.svcs.web; .n = 7 | select((.n | parent | key) == "web") | .n = 9)"#,
+                r#"{"tmpl":{"n":1,"l":[1,2]},"svcs":{"web":{"n":7,"l":[1,2]},"own":{"n":5,"l":[3]}}}"#,
+            ),
+        ],
+    );
+}
