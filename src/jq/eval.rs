@@ -68803,16 +68803,15 @@ fn assign_one<S: EvalSemantics>(
 }
 
 /// The key a `(PATH | key)` rename gives the member: the text of the scalar the right side
-/// produced, and whether it was a string (#6089). A mapping or a sequence is not a key `OwnedValue`
+/// produced, and its note (#6089, #6547). A mapping or a sequence is not a key `OwnedValue`
 /// can hold (yq writes it as a complex `? ` key), and neither is a text with a line break (yq
 /// writes a `? |-` block key); both are refused rather than written wrong.
-fn rename_key_text<S: EvalSemantics>(value: &OwnedValue) -> Result<(String, bool), EvalError> {
+fn rename_key_text<S: EvalSemantics>(value: &OwnedValue) -> Result<NewKey, EvalError> {
     match value {
         OwnedValue::Array(_) | OwnedValue::Object(_) => Err(EvalError::new(
             "a mapping key cannot be a mapping or a sequence here (#6089)",
         )),
         scalar => {
-            let is_string = matches!(scalar, OwnedValue::String(_));
             let OwnedValue::String(text) = tostring_owned::<S>(scalar.clone()) else {
                 return Err(EvalError::new("a mapping key must be a scalar (#6089)"));
             };
@@ -68821,7 +68820,10 @@ fn rename_key_text<S: EvalSemantics>(value: &OwnedValue) -> Result<(String, bool
                     "a mapping key with a line break is not supported here (#6089)",
                 ));
             }
-            Ok((text.to_string(), is_string))
+            Ok(NewKey {
+                note: super::eval_generic::key_note_of_value(&text, scalar),
+                text: text.to_string(),
+            })
         }
     }
 }
@@ -68936,8 +68938,15 @@ fn mapping_at_mut<'v>(
     }
 }
 
+/// The key a rename gives a member: its text, and what it is beyond that text (#6547).
+#[derive(Clone)]
+struct NewKey {
+    text: String,
+    note: Option<super::value::KeyNote>,
+}
+
 /// The `(old, new)` names given to the members of one mapping, with the components that lead to it.
-type RenameGroup = (Vec<Expr>, Vec<(String, String)>);
+type RenameGroup = (Vec<Expr>, Vec<(String, NewKey)>);
 
 /// Rename the mapping members at the concrete paths of `renames` to their new names, keeping each
 /// member's position and value (#6089). A path that ends at a sequence item or at no mapping, or
@@ -68945,7 +68954,7 @@ type RenameGroup = (Vec<Expr>, Vec<(String, String)>);
 /// and the result is checked as a whole, so names that swap (`x` to `y` and `y` to `x`) are fine;
 /// a name that two members end up sharing is an error, since yq keeps both entries and a mapping
 /// here cannot.
-fn rename_members(root: &mut OwnedValue, renames: &[(Expr, String)]) -> Result<(), EvalError> {
+fn rename_members(root: &mut OwnedValue, renames: &[(Expr, NewKey)]) -> Result<(), EvalError> {
     // The renames of each parent mapping, in the order the parents first appear.
     let mut groups: Vec<RenameGroup> = Vec::new();
     for (path, new_key) in renames {
@@ -68968,13 +68977,20 @@ fn rename_members(root: &mut OwnedValue, renames: &[(Expr, String)]) -> Result<(
             continue;
         };
         // The last name given to a member wins; one the mapping lacks is skipped.
-        let mut wanted: IndexMap<&str, &str> = IndexMap::new();
+        let mut wanted: IndexMap<&str, &NewKey> = IndexMap::new();
         for (old_key, new_key) in &pairs {
             if map.contains_key(old_key.as_str()) {
-                wanted.insert(old_key.as_str(), new_key.as_str());
+                wanted.insert(old_key.as_str(), new_key);
             }
         }
-        if wanted.iter().all(|(old_key, new_key)| old_key == new_key) {
+        if wanted
+            .iter()
+            .all(|(old_key, new_key)| *old_key == new_key.text)
+        {
+            // The same text may still be another key: `1` renamed to `"1"`.
+            for (key, new_key) in wanted {
+                map.set_key_note(key, new_key.note.clone());
+            }
             continue;
         }
         // A key that repeats (`1: int` / `"1": str` are one key `1` here) cannot be renamed
@@ -68987,12 +69003,17 @@ fn rename_members(root: &mut OwnedValue, renames: &[(Expr, String)]) -> Result<(
             ));
         }
         let mut renamed: FieldMap<OwnedValue> = FieldMap::new();
+        let mut notes = super::value::KeyNotes::new();
         for (key, value) in map.iter() {
-            let name = wanted.get(key).copied().unwrap_or(key);
+            let (name, note) = match wanted.get(key) {
+                Some(new_key) => (new_key.text.as_str(), new_key.note.as_ref()),
+                None => (key, map.key_note(key)),
+            };
+            notes.push(name, note.cloned());
             if renamed.insert(name.to_string(), value.clone()).is_some() {
                 let old_key = wanted
                     .iter()
-                    .find(|(_, new_key)| **new_key == name)
+                    .find(|(_, new_key)| new_key.text == name)
                     .map_or(key, |(old_key, _)| *old_key);
                 return Err(EvalError::new(format!(
                     "cannot rename key '{old_key}' to '{name}': the mapping already has that key (#6089)"
@@ -69000,6 +69021,7 @@ fn rename_members(root: &mut OwnedValue, renames: &[(Expr, String)]) -> Result<(
             }
         }
         *map = renamed.into();
+        map.set_key_notes(notes);
     }
     Ok(())
 }
@@ -69146,10 +69168,10 @@ fn split_rename_is_refused<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let Some(paths) = concrete else {
         return Ok(true);
     };
-    let Ok((name, _)) = rename_key_text::<S>(&literal_to_owned(literal)) else {
+    let Ok(name) = rename_key_text::<S>(&literal_to_owned(literal)) else {
         return Ok(true); // patchcov: coverage tolerate-line reason="unreachable: the parser splits off a string, number or boolean name only, each a key's text (#8140)"
     };
-    let renames: Vec<(Expr, String)> = paths.into_iter().map(|path| (path, name.clone())).collect();
+    let renames: Vec<(Expr, NewKey)> = paths.into_iter().map(|path| (path, name.clone())).collect();
     let mut probe = resolved;
     Ok(rename_members(&mut probe, &renames).is_err())
 }
@@ -69251,7 +69273,7 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     });
 
     if is_update {
-        let mut pending: Vec<(Expr, String)> = Vec::new();
+        let mut pending: Vec<(Expr, NewKey)> = Vec::new();
         for path in &paths {
             let Some(old_key) = member_name(path) else {
                 continue;
@@ -69272,7 +69294,7 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 continue;
             };
             match rename_key_text::<S>(&output) {
-                Ok((text, _)) => pending.push((path.clone(), text)),
+                Ok(new_key) => pending.push((path.clone(), new_key)),
                 Err(e) => return suppress_or_raise(e, optional),
             }
         }
@@ -69312,10 +69334,10 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         false,
         RebuiltPaths::Skip,
         None,
-        |value| (value, Vec::<(Expr, String)>::new()),
+        |value| (value, Vec::<(Expr, NewKey)>::new()),
         |result, path, (value, pending), is_last_path| {
-            let (text, _) = rename_key_text::<S>(value)?;
-            pending.push((path.clone(), text));
+            let new_key = rename_key_text::<S>(value)?;
+            pending.push((path.clone(), new_key));
             // Every target is named first, then the mapping is rebuilt once, so that renames
             // that swap names are not checked against a half-renamed mapping.
             if is_last_path {
@@ -132096,6 +132118,16 @@ pub(crate) fn set_value_at_path<S: EvalSemantics>(
     set_value_at_path_impl::<S, false>(value, path, new_val)
 }
 
+/// Notes the key `name` that `setpath` just created: in yq it is a string, whatever it spells and
+/// also where the path gave a number (#6547).
+fn note_setpath_key<const YQ_SETPATH: bool>(entries: &mut ObjectMap, name: &str) {
+    if YQ_SETPATH {
+        if let Some(note) = super::eval_generic::string_key_note(name) {
+            entries.set_key_note(name, Some(note));
+        }
+    }
+}
+
 /// [`set_value_at_path`] with yq's `setpath` traversal rules when `YQ_SETPATH` is set (#1380): a
 /// key walked through a scalar writes nothing, a string key that spells an integer indexes an
 /// array, and a negative index below the start is yq's `index [-N] out of range` sentence.
@@ -132139,16 +132171,18 @@ fn set_value_at_path_impl<S: EvalSemantics, const YQ_SETPATH: bool>(
                         set_value_at_path_impl::<S, YQ_SETPATH>(OwnedValue::Null, rest, new_val)?;
                     // The path's own key, as jq's `jv_object_set` stores it (#7401).
                     entries.insert_shared(name.clone(), val);
+                    note_setpath_key::<YQ_SETPATH>(&mut entries, name);
                 }
                 Ok(OwnedValue::Object(entries))
             }
             owned_null!() => {
-                let mut entries = FieldMap::new();
+                let mut entries = ObjectMap::new();
                 entries.insert_shared(
                     name.clone(),
                     set_value_at_path_impl::<S, YQ_SETPATH>(OwnedValue::Null, rest, new_val)?,
                 );
-                Ok(OwnedValue::Object(entries.into()))
+                note_setpath_key::<YQ_SETPATH>(&mut entries, name);
+                Ok(OwnedValue::Object(entries))
             }
             // yq spells an array index as a string too: `setpath(["a","1"]; 9)` writes element 1.
             OwnedValue::Array(arr) if YQ_SETPATH && name.parse::<i64>().is_ok() => {

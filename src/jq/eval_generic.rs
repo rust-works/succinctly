@@ -2106,7 +2106,7 @@ fn key_note_of_cursor<C: DocumentCursor>(
 
 /// What a key made from `value`, whose text is `key`, is beyond that text (#6547): a string is a
 /// string whatever it reads as, and any other scalar is what a plain key of that text is.
-fn key_note_of_value(key: &str, value: &OwnedValue) -> Option<KeyNote> {
+pub(crate) fn key_note_of_value(key: &str, value: &OwnedValue) -> Option<KeyNote> {
     match value {
         OwnedValue::String(_) => string_key_note(key),
         OwnedValue::Array(_) | OwnedValue::Object(_) => None,
@@ -105733,6 +105733,40 @@ mod direct_select_and_object_fastpath_tests {
 
         // A path write makes a string of a field step and the index's own type of an index step (a
         // number needs no note). A key that is there already stays what it is.
+        // `setpath` makes strings only. A rename makes the key of the value it is given, and leaves
+        // the other keys alone.
+        let key_writes = [
+            (
+                r#"{"a": {}} | setpath(["a", "1"]; 5) | .a"#,
+                &[("1", str)][..],
+            ),
+            (r#"{"a": {}} | setpath(["a", 1]; 5) | .a"#, &[("1", str)]),
+            (r#"{} | setpath(["a", "true"]; 5) | .a"#, &[("true", str)]),
+            (
+                r#"{"a": {(1): 0}} | setpath(["a", "1"]; 5) | .a"#,
+                &[("1", plain)],
+            ),
+            (
+                r#"{"a": {(1): 0}} | (.a[] | key) = "5" | .a"#,
+                &[("5", str)],
+            ),
+            (
+                r#"{"a": {"1": 0}} | (.a[] | key) = 5 | .a"#,
+                &[("5", plain)],
+            ),
+            (
+                r#"{"a": {(1): 0}} | (.a[] | key) = "1" | .a"#,
+                &[("1", str)],
+            ),
+            (
+                r#"{"a": {"1": 0}} | (.a[] | key) = 1 | .a"#,
+                &[("1", plain)],
+            ),
+            (
+                r#"{"a": {"1": 0, "x": 0}} | (.a.x | key) = "y" | .a"#,
+                &[("1", str), ("y", None)],
+            ),
+        ];
         let path_writes = [
             (r#"{"a": {}} | .a["1"] = 5 | .a"#, &[("1", str)][..]),
             (r#"{"a": {}} | .a["1"] |= 5 | .a"#, &[("1", str)]),
@@ -105757,7 +105791,7 @@ mod direct_select_and_object_fastpath_tests {
                 &[("1", None), ("2", str)],
             ),
         ];
-        for (filter, expected) in path_writes {
+        for (filter, expected) in path_writes.into_iter().chain(key_writes) {
             check(filter, &made(filter), expected);
         }
 
