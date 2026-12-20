@@ -6820,7 +6820,7 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
 - **Spellings `OwnedValue` cannot keep** ([#2802](https://github.com/rust-works/succinctly/issues/2802)):
   `True == "true"` and `!!bool "yes" == true` are `true` here (yq `false`, its text is
   `True`/`yes`).
-  Both already show in `tostring`.
+  The `True` already shows in `tostring`; a null or bool that a tag forces (`!!bool "yes"`, `!!null x`) prints its text there since [#8734](https://github.com/rust-works/succinctly/issues/8734).
   A document `null` written `~`, `Null`, `NULL` or as an empty value keeps that text since ADR-0028 P2 (`tostring`, interpolation, `@csv`, `@props`, an object key built from it, `unique`, `group_by(.)`, `min`, `max`, `to_entries` and YAML output agree with yq).
   It is still lost by `eval`, by `from_yaml`/`from_json` of an empty value, by a `tostring` or other text read of an element a write put back (`.l | .[0] |= . | .[0] | tostring`), and wherever else a filter rebuilds the value through JSON text; those print `null` where yq prints the node's text.
   A mapping key written `~`, `Null` or as nothing is still a key string: `to_entries | .[0] | .key | tag` is `!!str` and `keys | join(",")` writes `~`, where yq reads a `null`.
@@ -7095,7 +7095,13 @@ What remains of that:
 - A key whose node reads as another value than its text spells (`!!null x`, `!t ~`, as an untagged `~`) is its text where the key is computed inside a construct (`[key, 1]`, `{"k": key}`) or bound (`key as $k`), and `line` is `0` there.
 - A collection key that is bound (`key as $k | $k`) or collected per member (`.[] | [key]`) loses its flow style, tag and anchor in YAML output.
 - A collection handed back as a key meets the gap any collection has there ([#6547](https://github.com/rust-works/succinctly/issues/6547)): `from_entries` and `{(key): 1}` raise `Cannot use array (["x"]) as object key` where yq keeps the collection as the key.
-  `has($k)` is yq's answer: a collection has no text, so `has([1])` on a mapping is `has("")`.
+  `has($k)` of a collection key is yq's answer: the collection has no text, so `has([1])` on a mapping is `has("")`.
+  A literal `{}` is the exception: yq gives that node the text `{}`, so `has({})` is false over `"": 1` and true over `"{}": 1`, and here it is `has("")` as for any other collection.
+  An owned value cannot tell that literal from a `{}` of the document, an emptied mapping (`{"a": 1} | del(.a)`) or a `[]`, which have no text in yq either.
+- A key that a tag makes a null or a bool (`!!null x`, `!!bool True`) is that value with its text since #8734 where the node is read (`has($k)`, `to_string`), and without it wherever an owned value is compared or built from: after `(.[] | key) as $k`, `$k == "True"` is `false`, `{($k): 1}` is `{"true": 1}`, and `.new = $k` writes `true`, where yq has `true`, `{"True": 1}` and `!!bool True`.
+  The untagged key `True` is the same, and `has($k)` is `false` for it as well.
+  A value tagged that way (`a: !!bool True`) has the same gap, so it is not the key's to close: the value has to carry its text, which is [ADR-0028](../../adrs/adr-0028.md)'s bool and tagged-form phases ([#2802](https://github.com/rust-works/succinctly/issues/2802), [#6292](https://github.com/rust-works/succinctly/issues/6292)).
+  Binding the text at the key alone would have `.new = $k` write a bare `True` for `!!bool True` and the string `x` for `!!null x`.
 
 **The canonical-spelling gate.** `OwnedValue` keeps no text of its own for a null, a
 bool, or a non-canonical integer -- `~`, `True` and `01` all resolve to the same

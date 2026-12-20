@@ -172,6 +172,29 @@ const HAS: &[(&str, &str, &str)] = &[
     ("m: {a: 1}\n", ".m | select(has([1]))", ""),
 ];
 
+/// A null or bool that a tag makes one is read by its text in `has` and `to_string`, however the
+/// node is reached, and prints as the null or bool it is.
+#[rustfmt::skip]
+const TAG_FORCED: &[(&str, &str, &str)] = &[
+    ("!!null x: 1\n", "(.[] | key) as $k | [has($k), ($k | to_string), $k]", "[true,\"x\",null]\n"),
+    ("!!null ~: 1\n", "(.[] | key) as $k | [has($k), ($k | to_string), $k]", "[true,\"~\",null]\n"),
+    ("!!bool yes: 1\n", "(.[] | key) as $k | [has($k), ($k | to_string), $k]", "[true,\"yes\",true]\n"),
+    ("!!bool True: 1\n", "(.[] | key) as $k | [has($k), ($k | to_string), $k]", "[true,\"True\",true]\n"),
+    ("!!bool zz: 1\n", "(.[] | key) as $k | [has($k), ($k | to_string), $k]", "[true,\"zz\",false]\n"),
+    ("!t True: 1\n", "(.[] | key) as $k | [has($k), ($k | to_string), $k]", "[true,\"True\",true]\n"),
+    ("!!null ~: 1\n", ".[] | key | to_string", "\"~\"\n"),
+    ("!!bool True: 1\n", ".[] | key | to_string", "\"True\"\n"),
+    ("!!bool True: 1\n", ".[] | [key | to_string]", "[\"True\"]\n"),
+    ("!!null x: 1\n", ".[] | key | [to_string]", "[\"x\"]\n"),
+    ("a: !!bool True\n", ".a | to_string", "\"True\"\n"),
+    ("a: !!null\n", ".a | to_string", "\"\"\n"),
+    ("a: !!bool yes\nyes: 1\n", "has(.a)", "true\n"),
+    ("a: !!bool True\nl: [1, 2]\n", ".a as $k | .l | has($k)", "false\n"),
+    ("a: !!null 0\nl: [1, 2]\n", ".a as $k | .l | has($k)", "false\n"),
+    ("a: &x !!bool True\nb: *x\nTrue: 1\n", "has(.b)", "false\n"),
+    ("a: &x !!bool True\nb: *x\n", ".b | to_string", "\"*x\"\n"),
+];
+
 fn assert_rows(args: &[&str], rows: &[(&str, &str, &str)]) -> Result<()> {
     for &(input, filter, want) in rows {
         let (out, code) = run_yq_stdin(filter, input, args)?;
@@ -208,4 +231,9 @@ fn what_key_does_not_change_8734() -> Result<()> {
 #[test]
 fn has_of_a_collection_answers_has_of_an_empty_key_8734() -> Result<()> {
     assert_rows(&["-o=json", "-I=0"], HAS)
+}
+
+#[test]
+fn a_tag_forced_null_or_bool_is_read_by_its_text_8734() -> Result<()> {
+    assert_rows(&["-o=json", "-I=0"], TAG_FORCED)
 }

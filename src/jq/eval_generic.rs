@@ -49442,15 +49442,42 @@ fn eval_has_generic<S: EvalSemantics, V: DocumentValue>(
         // STYLE-0012: declines the fast path -- see the comment above the
         // `match`.
         GenericResult::One(v) => to_owned::<S, _>(&v).ok()?,
-        // STYLE-0012: declines the fast path -- see the comment above the
-        // `match`.
-        GenericResult::OneCursor(c) => to_owned_cursor::<S, _>(&c).ok()?,
+        GenericResult::OneCursor(c) => {
+            // STYLE-0012: declines the fast path -- see the comment above the
+            // `match`.
+            let owned = to_owned_cursor::<S, _>(&c).ok()?;
+            // A mapping compares the node's text, an array reads an index (#8734).
+            match tag_forced_text::<S, _>(&c, &c.value(), &owned) {
+                Some(text) if listed_object::<S, V>(&value).is_some() => text,
+                _ => owned,
+            }
+        }
         GenericResult::Owned(v) => v,
         _ => return None,
     };
     Some(eval_has_one_key::<S, V>(
         &value, cursor, key_owned, optional,
     ))
+}
+
+/// The text of a node that an explicit tag makes a null or a bool (`!!null x`, `!!bool True`), as a
+/// string (#8734). yq's `to_string` and `has` read that text, and `owned`, the value the node
+/// resolved to, keeps none of it (ADR-0028). `None` for every other node, an alias included (its
+/// text is the anchor's name), and in jq mode. An untagged `True` is still read as `true`, which is
+/// that ADR's P3.
+fn tag_forced_text<S: EvalSemantics, C: DocumentCursor>(
+    cursor: &C,
+    value: &C::Value,
+    owned: &OwnedValue,
+) -> Option<OwnedValue> {
+    if S::TAG != EvalTag::Yq
+        || !matches!(owned, OwnedValue::Null | OwnedValue::Bool(_))
+        || cursor.is_alias()
+        || cursor.explicit_tag().is_none()
+    {
+        return None;
+    }
+    Some(OwnedValue::String(value.as_str()?.into()))
 }
 
 /// The fields a key-listing builtin (`keys`, `keys_unsorted`, `length`, `has`) reads (#3556).
@@ -68847,6 +68874,12 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     GenericResult::Owned(OwnedValue::String(text.into()))
                 }
                 None => {
+                    if let Some(text) = cursor
+                        .as_ref()
+                        .and_then(|c| tag_forced_text::<S, _>(c, &value, &owned))
+                    {
+                        return GenericResult::Owned(text);
+                    }
                     // #1130: a container the source wrote in flow style stringifies in flow style.
                     let flow = cursor.is_some_and(|c| c.style() == "flow");
                     GenericResult::Owned(tostring_owned_styled::<S>(owned, flow))
@@ -75752,6 +75785,8 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             let key_at_node = |kc: &V::Cursor| -> Result<Option<OwnedValue>, EvalError> {
                 match id.key::<S>()? {
                     Some(OwnedValue::String(s)) if s.is_empty() || kc.explicit_tag().is_some() => {
+                        // STYLE-0012: routed through `suppresses` by this closure's two callers
+                        // below, past the audit's window.
                         to_owned_cursor::<S, _>(kc).map(Some)
                     }
                     key => Ok(key),
@@ -75785,6 +75820,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 let key = match key_at_node(&kc) {
                     Ok(Some(key)) => key,
                     Ok(None) => return Flow::Exhausted,
+                    Err(e) if suppresses(&e, optional) => return Flow::Exhausted,
                     Err(e) => return Flow::Escaped(Control::Error(e)),
                 };
                 let mut kid = OwnedIdentity::kept(kc).with_key_node(true);
@@ -75823,6 +75859,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                             let key = match key_at_node(&kc) {
                                 Ok(Some(key)) => key,
                                 Ok(None) => return Flow::Exhausted,
+                                Err(e) if suppresses(&e, optional) => return Flow::Exhausted,
                                 Err(e) => return Flow::Escaped(Control::Error(e)),
                             };
                             let mut kid = id.without_meta().with_key_node(true);

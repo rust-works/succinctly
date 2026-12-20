@@ -417,11 +417,11 @@ fn test_path_yielding_iterate_collapses_collection_keys_7354() -> Result<()> {
         );
     }
 
-    // `key` collapses to two entries (the non-string spelling `[2]` vs `""` is tracked by #2664),
-    // and streaming `.[] | parent` emits two copies of the mapping rather than three.
+    // `key` collapses to two entries, the surviving collection key as its node (#8734), and
+    // streaming `.[] | parent` emits two copies of the mapping rather than three.
     let doc = "? [1]\n: p\n? [2]\n: q\nr: 1\n";
     let (out, code) = run_yq_stdin("[.[] | key]", doc, JSON)?;
-    assert_eq!((out.as_str(), code), ("[\"\",\"r\"]\n", 0));
+    assert_eq!((out.as_str(), code), ("[[2],\"r\"]\n", 0));
 
     let (out, stderr, code) = run_yq_stdin_with_stderr(".[] | parent", doc, &[])?;
     assert_eq!(code, 0, "stderr: {stderr}");
