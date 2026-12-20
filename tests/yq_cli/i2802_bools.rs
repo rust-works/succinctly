@@ -8,7 +8,7 @@
 
 use anyhow::Result;
 
-use crate::run_yq_stdin;
+use crate::{run_yq_stdin, run_yq_stdin_with_stderr};
 
 const DOC: &str = "\
 a: True
@@ -217,6 +217,37 @@ const ALIASES: &[(&str, &str)] = &[
     ("explode(.) | .r == true", "false\n"),
 ];
 
+/// Operators that read a computed boolean's text as a length, a separator, a key or an argument.
+const COMPUTED: &[(&str, &str)] = &[
+    ("{\"k\": .a} | .k | length", "4\n"),
+    (".b as $v | $v | length", "5\n"),
+    (".x = 1 | .b | length", "5\n"),
+    (".a as $v | [\"x\", \"y\"] | join($v)", "xTruey\n"),
+    (".b as $v | [1, 2] | join($v)", "1FALSE2\n"),
+    (".a | @csv", "True\n"),
+    (".a as $v | {\"True\": 5} | .[$v]", "5\n"),
+    (".b as $v | {\"FALSE\": 5} | .[$v]", "5\n"),
+    (".a as $v | {\"true\": 5} | .[$v]", "null\n"),
+    (".a as $v | {} | .[$v] = 1", "True: 1\n"),
+    (".b as $v | {} | .[$v] = 1", "FALSE: 1\n"),
+    (".a as $v | {\"z\": 1} | has($v)", "false\n"),
+    (".x = 1 | .a.y", ""),
+    (".x = 1 | [.a.y, .b.z]", "[]\n"),
+    (".a = 2 | .b.x.y", ""),
+    ("del(.c) | .b.x", ""),
+];
+
+const ERRORS: &[(&str, &str)] = &[
+    (
+        "[[1], .a] | @csv",
+        "arrays of scalars (string/numbers/booleans), child[1] is a !!bool",
+    ),
+    (
+        "[{\"k\": 1}, .a] | @csv",
+        "(string key => string/numbers/boolean value), child[1] is a !!bool",
+    ),
+];
+
 const ENCODERS: &[(&str, &str, &str)] = &[
     ("json", "{\"k\": .a}", "{\n  \"k\": true\n}\n"),
     ("json", "[.a, \"x\"]", "[\n  true,\n  \"x\"\n]\n"),
@@ -277,6 +308,17 @@ fn test_a_copied_bool_keeps_its_spelling_2802() -> Result<()> {
 #[test]
 fn test_spelled_bools_behind_aliases_2802() -> Result<()> {
     check(ALIASES, ALIAS_DOC, &[])
+}
+
+#[test]
+fn test_operators_read_a_computed_bools_text_2802() -> Result<()> {
+    check(COMPUTED, DOC, &[])?;
+    for (filter, message) in ERRORS {
+        let (out, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
+        assert_eq!((out.as_str(), code), ("", 1), "{filter}");
+        assert!(stderr.contains(message), "{filter}: {stderr}");
+    }
+    Ok(())
 }
 
 #[test]
