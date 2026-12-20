@@ -63,7 +63,8 @@ fn a_write_behind_a_write_and_a_navigation_reaches_every_alias_9384() -> Result<
 }
 
 /// The comments and the style of what the writes leave alone stay. yq prints `*c` for both aliases,
-/// which names nothing in the result, so the node is written out instead.
+/// which names nothing in the result, so the node is written out
+/// instead, as `explode(.)` writes it in both tools.
 #[test]
 fn the_result_keeps_its_comments_and_style_9384() -> Result<()> {
     let doc = "common: &c\n  X: 1 # one\nsvcs:\n  # first\n  a:\n    env: *c\n  b: {k: 2, env: *c} # second\nn: 1\n";
@@ -72,7 +73,7 @@ fn the_result_keeps_its_comments_and_style_9384() -> Result<()> {
         &[],
         &[(
             ".n = 2 | .svcs | .a.env.X = 9",
-            "# first\na:\n  env:\n    X: 9 # one\nb: {k: 2, env: {X: 9}} # second",
+            "# first\na:\n  env:\n    X: 9 # one\nb: {k: 2, env: {X: 9, # one\n}} # second",
         )],
     )
 }
