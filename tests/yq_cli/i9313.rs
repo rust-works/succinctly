@@ -57,8 +57,39 @@ fn a_right_side_on_an_alias_reads_its_name_9313() -> Result<()> {
         (".[] line_comment |= .", "n: &z a # a\nm: *z # z\nk: c # c\n"),
         ("select(true) | .m line_comment |= .", m_z),
         (".m as $x | .k line_comment = .m", k_z),
+        (".k line_comment = .m?", k_z),
     ];
     check(SCALAR, rows)
+}
+
+#[test]
+fn a_key_of_an_alias_member_reads_as_itself_9313() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("(.m | key) head_comment |= .", "n: &z a\n# m\nm: *z\nk: c\n"),
+        ("(.m | key) foot_comment |= .", "n: &z a\nm: *z\n# m\n\nk: c\n"),
+        ("(.[] | key) head_comment |= .", "# n\nn: &z a\n# m\nm: *z\n# k\nk: c\n"),
+    ];
+    check(SCALAR, rows)
+}
+
+/// The text is the key in these two slots as well; only where the line comment lands differs
+/// from yq, which puts it after the next line.
+#[test]
+fn a_key_line_comment_of_an_alias_member_is_the_key_9313() -> Result<()> {
+    for slot in ["line_comment", "comments"] {
+        let filter = format!("(.m | key) {slot} |= .");
+        let (stdout, code) = run_yq_stdin(&filter, SCALAR, &[])?;
+        assert_eq!(code, 0, "{filter}");
+        assert!(stdout.contains("m: *z # m\n"), "{filter}: {stdout}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_right_side_that_iterates_reads_each_alias_by_name_9313() -> Result<()> {
+    let rows: &[(&str, &str)] = &[(".k line_comment = .l[]", "n: &z a\nl: [*z]\nk: c # z\n")];
+    check("n: &z a\nl: [*z]\nk: c\n", rows)
 }
 
 #[test]

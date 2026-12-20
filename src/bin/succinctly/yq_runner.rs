@@ -20874,7 +20874,6 @@ fn union_branches(expr: &Expr) -> Vec<&Expr> {
     }
 }
 
-/// How a metadata write is spelled, and what its document holds (#8141).
 /// What the document a metadata write is resolved over holds that the plain value does not.
 #[derive(Clone, Copy)]
 struct DocNodes<'t> {
@@ -20913,13 +20912,14 @@ impl<'a> AliasRead<'a> {
 /// Whether `expr` only navigates, so that what it gives is the node it lands on.
 fn lands_on_a_node(expr: &Expr) -> bool {
     match expr {
-        Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
-        Expr::Paren(inner) => lands_on_a_node(inner),
+        Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+        Expr::Paren(inner) | Expr::Optional(inner) => lands_on_a_node(inner),
         Expr::Pipe(stages) => stages.iter().all(lands_on_a_node),
         _ => false,
     }
 }
 
+/// How a metadata write is spelled, and what its document holds (#8141).
 #[derive(Clone, Copy)]
 struct MetaWriteForm<'t> {
     /// The document's presentation tree (#9313).
@@ -21106,7 +21106,8 @@ fn resolve_one_meta_assign(
                     .unwrap_or(OwnedValue::Null),
             };
             let at = AliasRead {
-                tree: form.aliases,
+                // A key is no alias node, whatever its member's value is.
+                tree: form.aliases.filter(|_| !on_key),
                 base: &path,
             };
             let Some(answer) = meta_rhs_answer(&candidate, value, at, sink) else {
