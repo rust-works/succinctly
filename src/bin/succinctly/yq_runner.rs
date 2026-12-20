@@ -26869,6 +26869,43 @@ fn navigated_nodes<'a, W: AsRef<[u64]> + Clone>(
         .then_some(nodes)
 }
 
+/// Whether `expr` writes below a node it navigates to first, and that node holds an alias, so that
+/// the write can reach a node the result shows more than once (#9321). An answer that is no node of
+/// the document says nothing about its aliases, and counts as holding one.
+fn navigated_write_may_share<W: AsRef<[u64]> + Clone>(
+    expr: &Expr,
+    cursor: YamlCursor<'_, W>,
+) -> bool {
+    let Some(nav) = alias_identity::navigated_alias_write(expr) else {
+        return false;
+    };
+    let mut shares = false;
+    // A navigation that raises answers nothing here, and raises again when the filter runs.
+    let _ = eval_each_with_cursor_using::<YqSemantics, _>(nav, cursor, &mut |result| {
+        shares |= match result {
+            GenericResult::OneCursor(node) => node
+                .resolve_alias_target_cursor()
+                .unwrap_or(node)
+                .holds_alias(),
+            _ => true,
+        };
+        !shares
+    });
+    shares
+}
+
+/// Whether writing out every alias of the document stays within a few times its own size, or
+/// within a size that is small anyway (#9321).
+///
+/// [`alias_identity`] needs the document as owned values, where each alias is a copy. The filters
+/// that ask here print only a part of it, which can be small where the whole is too large for
+/// memory (25 nodes that each name the last one twice), so past this they run without it.
+fn aliases_expand_within_bounds<W: AsRef<[u64]> + Clone>(cursor: &YamlCursor<'_, W>) -> bool {
+    const SMALL: usize = 1 << 20;
+    let index = cursor.index();
+    index.expanded_len() <= index.bp().len().saturating_mul(8).saturating_add(SMALL)
+}
+
 /// The branches of a query that is itself a `,`, flattened through parentheses and nested commas
 /// (`.x, (.y, .z)` is three), or `None` for any other query (#4856).
 ///
@@ -27055,7 +27092,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let branching_alias_write = has_aliases
         && !alias_sensitive
         && !before_reads
-        && alias_identity::is_branching_alias_write(expr);
+        && (alias_identity::is_branching_alias_write(expr)
+            || navigated_write_may_share(expr, cursor))
+        && aliases_expand_within_bounds(&cursor);
     let alias_ctx = match (has_aliases
         && (alias_sensitive || before_reads || branching_alias_write))
         .then(|| generic_to_owned_cursor::<YqSemantics, _>(&cursor))
@@ -33193,6 +33232,18 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
 
     // #7036: `--split-exp` encodes each result after naming it, in `write_split_result`.
     let mut split_encoder: Option<Expr> = None;
+    // #9259: the `-o` encoders whose route under `--eval-all` follows the filter as written, so that
+    // it keeps comments. `xml` and `toml` write comments too but keep the list route: the document
+    // route prints a marker line's comment for them where yq prints none.
+    let encoder_piped = args.split_exp.is_none()
+        && matches!(
+            output_encoder,
+            Some(
+                YqOutputEncoder::Kyaml(..)
+                    | YqOutputEncoder::Props { .. }
+                    | YqOutputEncoder::Lua(_)
+            )
+        );
     if let Some(format) = output_encoder {
         let encode = Expr::Format(FormatType::YqOutput(format));
         if args.split_exp.is_some() {
@@ -33352,17 +33403,24 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // ADR-0030 P2 (#5429): the presentation gate of the `--eval-all` evaluation, open from the
     // evaluation to the output of its results.
     let mut ea_presented: Option<ea_presentation::EaPresentation> = None;
+    // The filter as written: an `-o` encoder piped on above is yq's printer, which takes no part
+    // in how the filter runs over the documents (#9259). Not under `-i`, which stays on the list
+    // route: that changes what is written over the input files, and is left to #4380.
+    let filter_expr = match &program.expr {
+        Expr::Pipe(stages) if encoder_piped && !args.inplace => &stages[0],
+        expr => expr,
+    };
     // #8234: a lone write whose right side is no literal answers each document on its own where
     // yq reads that right side in none of them (the documents are checked once read, below).
-    let per_document_by_shape = eval_all_matches_per_document(&program.expr)
-        || eval_all_metadata_write_per_document(&program.expr);
+    let per_document_by_shape = eval_all_matches_per_document(filter_expr)
+        || eval_all_metadata_write_per_document(filter_expr);
     // #8132: a lone key rename to a string answers each document on its own too, where the list
     // is not empty (checked once read, below).
-    let key_rename = eval_all_key_rename_per_document(&program.expr);
+    let key_rename = eval_all_key_rename_per_document(filter_expr);
     // #8054: or a `del()` of its own that selects by node metadata, which the owned value
     // answers with defaults and the per-document route resolves on each document's cursor.
     let by_shape = resolve_run_input_format(args.input_format, &input_files) == InputFormat::Yaml
-        && (per_document_by_shape || key_rename || is_lone_write(&program.expr));
+        && (per_document_by_shape || key_rename || is_lone_write(filter_expr));
     // `-i` writes the one evaluation's results to the first file (#7042). With one file that is the
     // file the per-document route writes back, so a filter of a per-document shape takes the
     // rewrite too (#8748); with several files, or another filter, it never does. Every run without
@@ -33412,9 +33470,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                         && !multi_doc_computed_key
                         && !source_has(b'&')
                         && !source_has(b'*')
-                        && all_docs.iter().all(|(doc, ..)| {
-                            jq::yq_unread_rhs_write(&program.expr, doc).is_some()
-                        })));
+                        && all_docs
+                            .iter()
+                            .all(|(doc, ..)| jq::yq_unread_rhs_write(filter_expr, doc).is_some())));
             // #5721: yq evaluates a list of one document as it evaluates that document alone, so
             // the plain route's answer is `ea`'s whatever the filter. It is taken for a null
             // document, which is how the owned value reads an empty input (an empty stdin or

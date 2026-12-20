@@ -140,8 +140,9 @@ Whether the redirect applies is one answer per update, so a body that writes bel
 
 An update body that writes through an alias *below* its target (`.refs |= (.[0].p = 9)` over `refs: [*x]`, `.svcs[] |= del(.env.p)`, `with(.m; .x.p = 9)`) reaches the anchor's node too ([#9311](https://github.com/rust-works/succinctly/issues/9311)).
 Such a body runs as writes to the document with the target's path in front, as `.refs[0].p = 9` would.
+A write below a navigating stage (`.svcs | .a.env.X = 9`) reaches the other aliases in its result as well, unless the document with every alias written out is over eight times its own size and over half a million nodes: past that only the alias written through changes, because following the rest needs that much memory ([#9321](https://github.com/rust-works/succinctly/issues/9321)).
 Targets that share a node take turns on it in yq's order: an update runs them from the last to the first, a `with` from the first to the last.
-A body with one constant or self-updating write per node runs once over all targets; one that writes a value it reads from its target (`.svcs[] |= (.env.p = .n)`) or asks a condition runs a target at a time, so its time grows with the square of the number of aliases it writes through ([#9326](https://github.com/rust-works/succinctly/issues/9326)).
+A body with one constant or self-updating write per node runs once over all targets; one that writes a value it reads from its target (`.svcs[] |= (.env.p = .n)`) or asks a condition other than a leading `select` of scalars that no write of the body touches runs a target at a time, so its time grows with the square of the number of aliases it writes through ([#9326](https://github.com/rust-works/succinctly/issues/9326)).
 As in yq, such a body keeps the writes it made before a `select` that then passes nothing, where a body on the older route drops them: `.svcs[] |= (.env.X = 9 | select(.env.X < 9))` gives `X: 9` to the services whose `env` is an alias and leaves one with its own `env: {X: 5}` at 5, where yq writes 9 to all of them.
 A `select` in such a body reads an alias as its anchor's value, where yq reads the alias node: over `x: &x {p: 1}` / `m: {x: *x}`, `.m |= (select(.x | has("p")) | .x.q = 1)` writes `q` here and nothing in yq, and `tag` of an alias is `""` there.
 Where the target is an alias itself, a slice, `pick` and `omit` of `.` do read the alias node, and `key` and `path` give its own position (#9320).
@@ -3603,7 +3604,9 @@ A computed key takes the same no-op for `=` and `del()` since [#8012](https://gi
 yq still walks every step of such a target, and so does a `=` or `del()` here since then, for a static key too: a step into an array refuses a key that is not an integer's text (`(.l + .m)[.k] = 9`, `[.a]["x"] = 9`, `[.a][1.0] = 9`) and a negative index before its start (`(.l + .m)[-5] = 9`).
 The array-key refusal keeps jq's message (`Cannot index array with string "x"`), not yq's (`cannot index array with 'x'`).
 The walk is conservative: past a step that finds no node, at a negative index into a scalar or a reached `null`, and at a `null` key on a mapping (yq reads a missing key's `null` as every value of the mapping), the target keeps the answer it had before, a no-op for a static key and the refusal for a computed one (`(.a + .b)[.k][-5] = 9`, `(.a + .b)[.nul] = 9`).
-An update through a computed key (`(.a + .b)[.k] |= 9`, `(.l + .m)[.i] += 1`) still refuses, where yq runs its right side on the value the target reads and leaves the document alone unless that raises; a static key's update keeps its no-op without reading the right side (`(.a + .b)[0] |= error("e")`, as in yq).
+An update through a computed key (`(.a + .b)[.k] |= 9`, `(.l + .m)[.i] += 1`) still refuses, where yq runs its right side on the value the target reads and leaves the document alone unless that raises; a static key's update runs its right side on the value, as in yq, and leaves the document alone unless that raises (`(.l + .m)[0] |= error("e")`, [#9298](https://github.com/rust-works/succinctly/issues/9298)).
+A bracket step that finds no key in a merged mapping reads nothing in yq, so an update there runs nothing in either (`(.a + .b)[0] |= error("e")`, `(.a + .b)["zz"] *= 2`).
+The dot form (`(.a + .b).zz |= error("e")`) reads a `null` in yq, which raises; here it runs nothing too.
 A built collection at the head of a write or `del()` (`([.a[]] | .[0]) = 1`, `[.a[]][0] = 1`, `[1,2][.i] = 9`, `({"x": .a} | .x) = 1`, `del([.a[]] | .[0])`, including `|=` and compound assignments) leaves the document unchanged since [#8454](https://github.com/rust-works/succinctly/issues/8454), while still propagating index, slice, constructor, and right-hand-side errors.
 Still refused where yq leaves the document unchanged: a computed key over a non-collection expression under `--eval-all`, where yq reads a computed container across the documents (`.a + .b` adds every document's `.a` to every one's `.b`).
 Pinned in `tests/yq_cli/i8012.rs` and `tests/yq_cli/i8454.rs`.
@@ -4567,6 +4570,9 @@ An object or a collection emitted after an empty stage is printed with a `---` b
 So does a once-built stage behind `//` or as a fold's INIT, over a context with nodes too: `.x[0] | (now // .)` and `.x[0] | (.[] as $i ireduce (now; .))` print a `---` between the documents here and none in yq.
 `now` is a string here, not yq's `!!timestamp` ([#2802](https://github.com/rust-works/succinctly/issues/2802)), so the date arithmetic and comparisons yq refuses on it answer here after an empty stage as they do over a node: `select(false) | (now + "x")` raises `unable to parse duration` in yq and is a string here, as `.x[0] | (now + "x")` is.
 `succinctly jq` is unchanged: jq's pipe loops zero times over an empty stage.
+Since [#9353](https://github.com/rust-works/succinctly/issues/9353) a fold source run over a computed value does it too: `{"x": 1} | ((select(false) | 3) as $z ireduce (0; $z))` is `3`, and an `error` there raises.
+It does not where the stage that would run holds a variable or a position read (`(select(false) | $v)`, `(select(false) | error(key))`), where yq gives `$v` and raises `aborted`: the fold starts from INIT.
+A `with` body does not raise an `error` where a later stage reads a position either: `with(.[]; select(parent | has("q")) | error("e") | path)` leaves the document alone, where yq raises.
 
 It is answered where the pipe is evaluated: the sink route counts what the pipe emitted and, when that is nothing, asks which stage's input was empty (the stages before it run once more, only then).
 A pipe with outputs pays a counter and nothing else, and the lazy and cursor routes keep their results.
@@ -4894,6 +4900,8 @@ An `ireduce` over a source that yields nothing answers INIT, which has no positi
 Both are pinned in `tests/yq_cli/i8039.rs` with the read rows, so a fix to the rule changes them together.
 Other shapes still differ, as before #8039.
 A read of `key` or `path` after a write in the update's own filter is the target's, as in yq (#9335): `.b |= (.x = 1 | key)` writes `"b"`.
+A read after `parent` answers at the ancestor, as in yq (#9343): `.m.n |= (parent | key)` writes `"m"`.
+A navigation after the climb is not followed, and neither is a climb over an alias target ([#9364](https://github.com/rust-works/succinctly/issues/9364)): `.m.n |= (parent | .o | key)` leaves `m.n` as it was, where yq writes `"o"`.
 A `parent` after a write is read from the document, for one target only: over a fan-out (`.l[] |= (.n = 9 | .m = (parent | length))`) it reads nothing.
 So it does on a document with aliases, where the written value could put a node inside itself: `.a |= (.n = 9 | .m = (parent | length))` writes `null` there.
 A `parent` read in an update body whose target is an alias reads nothing either, written before or not (`with(.svcs.web; .m = (.n | parent | key))`, [#9352](https://github.com/rust-works/succinctly/issues/9352)).
@@ -7219,9 +7227,7 @@ Three residuals, each captured live from v4.53.3:
   `.ab*`, `.*`, `.1`, `has(1)`, `.[1]`, `.[true]` and `.[null]` find the `ab*`-matching members and
   the `1:`, `true:` and `null:` members, and so do `.["ab*"]` and `.["1"]`; a pattern also finds a
   typed key (`*` matches `1: y`, `true: t`, `1.5: w`), and `.[1] = "z"` updates or creates the member.
-  What remains: a mapping key whose spelling the owned value has lost (`~` and `null:` are `null`,
-  `0x10` is the number 16, so a pattern cannot rebuild the text yq matches; such a key is left out of
-  a `.*` rather than answered with a `null`), a literal index's own spelling (`.[01]`, above),
+  What remains: a literal index's own spelling (`.[01]`, above),
   and yq's own quirks, recorded rather than copied: `del(.["1"])` and `del(.[1])` on an int-spelled
   key are no-ops in yq (succinctly deletes), and `pick(.["ab*"])` is `{}` there. Not a key-node
   question, but the same `matchKey`.
@@ -8135,6 +8141,8 @@ and `del()` all follow the matching keys.
 A key that is an alias differs: yq looks up the alias's name (`.m[.s]` over `r: &r a*` / `s: *r` reads `r`), where succinctly looks up the value the alias names, so here `a*` is matched as a pattern.
 Writes differ with it: `.m[.s] = 9` and `del(.m[.s])` change every member `a*` matches, where yq changes none of them (it writes or deletes `r`).
 **Resolved ([#9284](https://github.com/rust-works/succinctly/issues/9284)):** a write through a pattern to a value the filter built (`{"a": 1}.a* = 9`) leaves the document unchanged, and `del(select(.m["a*"] == 1))` over `m: ~` writes `{}`.
+**Resolved ([#9307](https://github.com/rust-works/succinctly/issues/9307)):** a wildcard matches a key that reads as a null or a boolean by its spelling (`~`, `Null`, `True`, `FALSE`), where it passed over them.
+A list inside a merge list (`<<: [[*d], *e]`) is still merged by reads here, where yq's merge nothing from it ([#9361](https://github.com/rust-works/succinctly/issues/9361)).
 **Resolved ([#2800](https://github.com/rust-works/succinctly/issues/2800)):** an
 *unquoted* `*` is part of the name too (`.ab*`, `.*`, `.*c`, `.a**`, `.a*b`), as is a leading digit
 (`.1`), because yq's unquoted field is any run of name bytes; so `.a*2` is the key `a*2`
@@ -8256,6 +8264,7 @@ matches (#4139; captured against yq v4.53.3, on any empty operand such as `selec
   The created field is read in place, not copied, for `length`, `keys`, `has` and field steps; any other key that may see it reads a copy of the context, made once per mapping however many times a loop reads the key over it.
   A key that reads nothing but its input (no variable, no effect, no clock) is evaluated once per mapping and its answers replayed, so `.zz[(.zz | key)]` in a loop does not rebuild the context for each element.
   yq evaluates a traversal over the whole list of nodes the stages before it answer, reads the key once over that list, and indexes every node with the first node's keys, so after a stage that may answer several nodes the key reads the first one: over `l: [{a: [1, 2], i: 1}, {a: [3, 4], i: 0}]`, `.l[].a[.i]` is `2` and `4`, and `.l[].a[.i] = 9` writes both `a[1]`s, as in yq.
+  With several keys over several nodes, every key of one node comes before the next node's ([#9358](https://github.com/rust-works/succinctly/issues/9358)): `.l[][(0, 1)]` over `l: [[1, 2], [3, 4]]` is `1`, `2`, `3`, `4`, where `succinctly jq` answers `1`, `3`, `2`, `4`, as jq does.
   The parser binds that first node (`first(P) as $c | P | .a[$c | K]`), so the stages before the traversal run twice; where they cannot, a key that reads its input raises instead of reading each node's own.
   The stages that cannot are those that call `now`, `shuffle`, `eval`, `system` or a `load` builtin (`load`, `load_str`, `load_props`, `load_xml`, `load_base64`) and, under `--jq-extensions`, a function defined with `def`, `input`, `inputs`, `input_line_number`, `input_filename`, `debug`, `stderr`, `halt`, `halt_error` or `modulemeta`, or destructure with `?//`.
   yq answers them all: `(.l[] | .t = now | del(.t)).a[.i]` over the `l` above is `2` and `4` in yq, was `1` and `3` before #8439, and raises here.

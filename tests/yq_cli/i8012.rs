@@ -242,7 +242,8 @@ fn computed_key_write_in_place_keeps_the_file_8012() -> Result<()> {
     Ok(())
 }
 
-/// A static key's update keeps its no-op, the right side unread, as in yq (#4742).
+/// A static key's update keeps its no-op, as in yq (#4742): a bracket step that finds no key in a
+/// merged mapping reads nothing, so the right side does not run (#9298).
 #[test]
 fn static_key_update_keeps_its_noop_8012() -> Result<()> {
     for filter in ["(.a + .b)[0] |= error(\"e\")", "(.a + .b)[\"zz\"] *= 2"] {

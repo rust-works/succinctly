@@ -139,12 +139,12 @@ fn an_update_keeps_its_in_order_writes_gap_8142() -> Result<()> {
         assert_json(filter, MIX, &[], &mix(M, d, "null", S))?;
     }
     let d = "d: {b: {x: 1}}\n";
-    // yq: {"d":0}.
+    // yq's answer too, since #9343 positions the filter after a `parent`.
     assert_json(
         "(.d.b.x, .d) |= (parent | path | length)",
         d,
         &[],
-        "{\"d\":{\"b\":{\"x\":1}}}\n",
+        "{\"d\":0}\n",
     )?;
     // yq: {"d":{"n":1}}.
     assert_json(

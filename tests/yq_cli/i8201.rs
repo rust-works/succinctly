@@ -317,7 +317,7 @@ fn a_later_documents_marker_comment_8201() -> Result<()> {
 /// comment above the content in every one of them (`--- # e` / blank line / `d: 3` is `# e` /
 /// `d: 3`): a blank line between the comment and the content of a later document, a comment line
 /// that ends in `\r`, the content a sequence item with a comment after its `- ` (whose comment
-/// would be printed above the marker's), and the properties and `-i` routes, which print no head
+/// would be printed above the marker's), and the `-i` route, which prints no head
 /// comment of a later file.
 #[test]
 fn marker_comments_that_keep_mains_answer_8201() -> Result<()> {
@@ -349,12 +349,12 @@ fn marker_comments_that_keep_mains_answer_8201() -> Result<()> {
     // Now matches yq (#8788): the comment after a `--- # e` line stays on the empty last document
     // rather than leaking back onto `a: 1`.
     check(&["-N"], ".", &["a: 1\n--- # e\n# f"], "a: 1\n\n")?;
-    // yq prints `# c` above `b = 2`.
+    // Now matches yq (#9259): `-o=props` under `ea` keeps the comment above `b = 2`.
     check(
         &["ea", "-o=props"],
         ".",
         &[A, "--- # c\nb: 2\n"],
-        "a = 1\nb = 2\n",
+        "a = 1\n# c\nb = 2\n",
     )?;
     // yq writes `# c` above `b: 2`.
     check_inplace(&["ea", "-i"], &[A, "--- # c\nb: 2\n"], "a: 1\n---\nb: 2\n")
