@@ -12285,7 +12285,7 @@ fn to_owned_lossy_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
                     }
                 }
             }
-            OwnedValue::Object(map.finish())
+            OwnedValue::Object(map.finish_copy::<S, _>(value))
         }
         StandardJson::Error(_) => OwnedValue::Null,
     }
@@ -12815,7 +12815,7 @@ fn to_owned_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
             }
             // #2403: same reasoning as the array arm's own check above.
             tail_gap_ok(cursor, last_field.as_ref(), b'}')?;
-            OwnedValue::Object(map.finish())
+            OwnedValue::Object(map.finish_copy::<S, _>(value))
         }
         // #2286 review: this arm used to silently substitute `Null` for a
         // bareword-garbage token (`StandardJson::Error`, e.g. `xyz123`),
@@ -13716,6 +13716,24 @@ pub(crate) fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    if super::merge_record::checks_write::<S>(expr) {
+        super::merge_record::checking();
+        return match eval_single::<W, S>(expr, value, optional) {
+            QueryResult::Owned(mut v) => {
+                super::merge_record::drop_stale(&mut v);
+                QueryResult::Owned(v)
+            }
+            QueryResult::ManyOwned(mut vs) => {
+                vs.iter_mut().for_each(super::merge_record::drop_stale);
+                QueryResult::ManyOwned(vs)
+            }
+            QueryResult::Partial(mut vs, control) => {
+                vs.iter_mut().for_each(super::merge_record::drop_stale);
+                QueryResult::Partial(vs, control)
+            }
+            other => other,
+        };
+    }
     match expr {
         Expr::Identity => QueryResult::One(value),
 
@@ -30352,6 +30370,9 @@ fn owned_to_entries(input: &OwnedValue) -> Option<OwnedValue> {
     };
     let entries: Vec<OwnedValue> = match input {
         OwnedValue::Object(fields) => {
+            if let Some(record) = fields.facts().and_then(|f| f.record.as_ref()) {
+                return Some(record.to_entries());
+            }
             let notes = fields.occurrence_notes();
             fields
                 .occurrences()
@@ -42408,6 +42429,13 @@ fn builtin_to_entries<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 entries.push(entry_with_value_src(entry, src));
             }
             QueryResult::Owned(OwnedValue::array_from(entries))
+        }
+        StandardJson::Object(fields)
+            if fields.bridged_facts().is_some_and(|f| f.record.is_some()) =>
+        {
+            let facts = fields.bridged_facts();
+            let record = facts.as_ref().and_then(|f| f.record.as_ref());
+            record.map_or(QueryResult::None, |r| QueryResult::Owned(r.to_entries()))
         }
         StandardJson::Object(fields) => {
             // #1829: `effective_fields_checked` (`document.rs`) raises on a

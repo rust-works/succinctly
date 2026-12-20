@@ -153,6 +153,8 @@ pub mod utf8_document;
 // Copy-on-write instrumentation for the shared containers (#2999). Compiled
 // under `std`/`test` like `util::select_stats`; the wrappers' call sites are
 // gated on `share-stats` (or `test`).
+#[cfg(feature = "std")]
+pub(crate) mod merge_record;
 #[cfg(any(feature = "std", test))]
 pub mod share_stats;
 mod value;

@@ -852,7 +852,7 @@ fn to_owned_checked_at_depth<S: EvalSemantics, V: DocumentValue>(
             return Err(f.malformed_member_error());
         }
         child_tail_gap_ok(last_field.as_ref(), b'}')?;
-        Ok(OwnedValue::Object(map.finish()))
+        Ok(OwnedValue::Object(map.finish_copy::<S, V>(value)))
     } else if let Some(elements) = value.as_array() {
         check_nesting_depth(depth)?;
         let mut items = Vec::new();
@@ -1120,7 +1120,7 @@ fn to_owned_at_depth<S: EvalSemantics, V: DocumentValue>(
         // (only ever hit at the true top level) still can't, for the reason
         // this function's own doc comment above explains.
         tail_gap_ok(cursor, last_field.as_ref(), b'}')?;
-        Ok(OwnedValue::Object(map.finish()))
+        Ok(OwnedValue::Object(map.finish_copy::<S, V>(value)))
     } else if let Some(elements) = value.as_array() {
         if depth >= MAX_NESTING_DEPTH {
             return Err(too_deep());
@@ -2036,10 +2036,33 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
     }
 }
 
+/// SPIKE (ADR-0035): gives `map`, a copy of the mapping `value`, its merge record and node.
+fn attach_map_facts<S: EvalSemantics, V: DocumentValue>(
+    map: &mut ObjectMapOf<OwnedValue>,
+    value: &V,
+) {
+    if S::TAG == EvalTag::Yq {
+        let facts = super::merge_record::facts_of::<S, V>(value, map);
+        map.set_facts(facts);
+    }
+}
+
+impl ObjectBuilder<OwnedValue> {
+    /// [`finish`](Self::finish) for a copy of the mapping `value`.
+    pub(crate) fn finish_copy<S: EvalSemantics, V: DocumentValue>(
+        self,
+        value: &V,
+    ) -> ObjectMapOf<OwnedValue> {
+        let mut map = self.finish();
+        attach_map_facts::<S, V>(&mut map, value);
+        map
+    }
+}
+
 /// SPIKE (ADR-0034): the note of the key at `key_cursor`, whose text is `key`. One definition for
 /// a YAML document and a reindexed one: both answer through `explicit_tag` and
 /// `plain_scalar_source`.
-fn key_note_of_cursor<C: DocumentCursor>(key: &str, key_cursor: &C) -> Option<KeyNote> {
+pub(crate) fn key_note_of_cursor<C: DocumentCursor>(key: &str, key_cursor: &C) -> Option<KeyNote> {
     if let Some(note) = key_cursor.bridged_key_note() {
         return Some(note.clone());
     }
@@ -2175,6 +2198,8 @@ trait CursorWalkOutput {
     /// are all a walk that builds nothing would spend them on (#3478).
     const KEEPS_MEMBERS: bool;
     fn object(map: ObjectBuilder<Self::Out>) -> Self::Out;
+    /// SPIKE: the merge record and node of the mapping `value` that `out` is a copy of.
+    fn attach_facts<S: EvalSemantics, V: DocumentValue>(_out: &mut Self::Out, _value: &V) {}
     fn array(items: Vec<Self::Out>) -> Self::Out;
     fn scalar(value: OwnedValue) -> Self::Out;
     /// A bound node's own value, standing in for a subtree the walk would
@@ -2204,6 +2229,11 @@ impl CursorWalkOutput for BuildOwned {
     const KEEPS_MEMBERS: bool = true;
     fn object(map: ObjectBuilder<OwnedValue>) -> OwnedValue {
         OwnedValue::Object(map.finish())
+    }
+    fn attach_facts<S: EvalSemantics, V: DocumentValue>(out: &mut OwnedValue, value: &V) {
+        if let OwnedValue::Object(map) = out {
+            attach_map_facts::<S, V>(map, value);
+        }
     }
     fn array(items: Vec<OwnedValue>) -> OwnedValue {
         OwnedValue::array_from(items)
@@ -2657,7 +2687,8 @@ fn to_owned_cursor_at_depth_holed<
         // that left `map` empty -- every iteration sets both -- so the split
         // that decision used to make on `map.is_empty()` is unchanged.
         container_tail_gap_ok(cursor, last_field.as_ref(), b'}')?;
-        let out = B::object(map);
+        let mut out = B::object(map);
+        B::attach_facts::<S, _>(&mut out, &value);
         if !watched.is_empty() {
             B::fill_anchors(cursor, &out, &watched);
         }
@@ -6066,7 +6097,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
         KeyMeta::record_shadows(&mut key_comment_map, shadow_leaves);
         KeyMeta::record_shadow_keys(&mut key_comment_map, shadow_keys);
         Ok((
-            OwnedValue::Object(map.finish()),
+            OwnedValue::Object(map.finish_copy::<S, V>(value)),
             CommentTree::object(own_meta, comment_map, key_comment_map),
         ))
     } else if let Some(elements) = value.as_array() {
@@ -8024,7 +8055,7 @@ fn owned_from_standard_json_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
             if let Some(tail) = remaining.unpaired_tail() {
                 return Err(EvalError::malformed_json_text(tail.text()));
             }
-            OwnedValue::Object(map.finish())
+            OwnedValue::Object(map.finish_copy::<S, _>(value))
         }
         // See `to_owned_at_depth`'s own `is_error` arm (#1194/#1247): a
         // structurally malformed value raises rather than becoming `null`.
@@ -25399,6 +25430,24 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             ),
         "eval_single called with optional=true for an expr with no known unreachable-via-parser exemption: {expr:?}" // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design -- this is the panic message for the #2368 pin itself, only formatted if the assert's own condition is false (#2368)"
     );
+    if super::merge_record::checks_write::<S>(expr) {
+        super::merge_record::checking();
+        return match eval_single::<S, V>(expr, value, optional, cursor) {
+            GenericResult::Owned(mut v) => {
+                super::merge_record::drop_stale(&mut v);
+                GenericResult::Owned(v)
+            }
+            GenericResult::ManyOwned(mut vs) => {
+                vs.iter_mut().for_each(super::merge_record::drop_stale);
+                GenericResult::ManyOwned(vs)
+            }
+            GenericResult::Partial(mut vs, control) => {
+                vs.iter_mut().for_each(super::merge_record::drop_stale);
+                GenericResult::Partial(vs, control)
+            }
+            other => other,
+        };
+    }
     match expr {
         // Forward the cursor when we have one, so a bare `line`/`column`
         // downstream of a no-op navigation step (`. | line`) still resolves
@@ -65995,7 +66044,7 @@ fn eval_yq_cursor_match_node<V: DocumentValue>(
 
 /// Collect the target mapping cursors referenced by a `<<` value cursor (`*a`, `[*a, *b]`, or
 /// inline mapping when `!aliases_only`) (#8262).
-fn collect_yq_merge_source_cursors<C: DocumentCursor>(
+pub(crate) fn collect_yq_merge_source_cursors<C: DocumentCursor>(
     val_cursor: C,
     aliases_only: bool,
 ) -> Result<Vec<C>, EvalError> {
@@ -67821,6 +67870,12 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     ));
                 }
                 GenericResult::Owned(OwnedValue::array_from(entries))
+            } else if let Some(record) = value
+                .as_object_rendered()
+                .and_then(|fields| fields.bridged_facts())
+                .and_then(|facts| facts.record.clone())
+            {
+                GenericResult::Owned(record.to_entries())
             } else if let Some(fields) = value.as_object_rendered() {
                 // Up front, because `effective_fields` reports an unpaired
                 // trailing child as plain exhaustion -- the loop below would

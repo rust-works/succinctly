@@ -2035,6 +2035,10 @@ pub trait DocumentFields: Sized + Clone {
     /// Also returns `true` for a re-indexed JSON bridge object whose original `ObjectMap` carried
     /// `copied_merge == true`.
     #[inline]
+    fn bridged_facts(&self) -> Option<alloc::rc::Rc<super::merge_record::MapFacts>> {
+        None
+    }
+
     fn has_resolvable_merge_key(&self) -> bool {
         false
     }

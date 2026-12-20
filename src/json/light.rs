@@ -138,6 +138,10 @@ pub struct JsonIndex<W = Vec<u64>> {
     copied_merges: Box<[usize]>,
     /// SPIKE (ADR-0034): bridge only, the noted keys by the offset of their opening quote.
     key_notes: Box<[(usize, crate::jq::KeyNote)]>,
+    /// SPIKE (ADR-0035): bridge only, whether `merge_record` holds facts for this text, and the
+    /// lookups (mapping, name) whose answer is written after the document, with its offset.
+    map_facts: bool,
+    winners: Box<[(usize, Box<str>, usize)]>,
 }
 
 impl<W: core::fmt::Debug> core::fmt::Debug for JsonIndex<W> {
@@ -499,6 +503,8 @@ impl JsonIndex<Vec<u64>> {
                 jq_depth_fault: OnceCell::new(),
                 copied_merges: Box::default(),
                 key_notes: Box::default(),
+                map_facts: false,
+                winners: Box::default(),
             };
         }
 
@@ -517,6 +523,8 @@ impl JsonIndex<Vec<u64>> {
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
             key_notes: Box::default(),
+            map_facts: false,
+            winners: Box::default(),
         }
     }
 
@@ -604,6 +612,8 @@ impl JsonIndex<Vec<u64>> {
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
             key_notes: Box::default(),
+            map_facts: false,
+            winners: Box::default(),
         }
     }
 
@@ -613,6 +623,16 @@ impl JsonIndex<Vec<u64>> {
         if !offsets.is_empty() {
             self.copied_merges = offsets.into_boxed_slice();
         }
+    }
+
+    /// SPIKE: `merge_record` holds facts for this text; `winners` in (mapping, name) order.
+    pub(crate) fn set_winners(&mut self, winners: Vec<(usize, Box<str>, usize)>) {
+        self.map_facts = true;
+        self.winners = winners.into_boxed_slice();
+    }
+
+    pub(crate) fn has_map_facts(&self) -> bool {
+        self.map_facts
     }
 
     /// SPIKE: record the noted keys, in text order.
@@ -681,6 +701,8 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
             key_notes: Box::default(),
+            map_facts: false,
+            winners: Box::default(),
         }
     }
 
@@ -2262,6 +2284,21 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
         self.has_copied_merge_slow(slot.index)
     }
 
+    /// SPIKE (ADR-0035): the answer the merge record gives for `name` where the text has another.
+    #[inline]
+    fn recorded_winner(&self, name: &str) -> Option<JsonCursor<'a, W>> {
+        if self.slot.as_ref()?.index.winners.is_empty() {
+            return None;
+        }
+        let container = self.whole_container_cursor()?;
+        let at = container.text_position()?;
+        let winners = &container.index.winners;
+        let i = winners
+            .binary_search_by(|(map, key, _)| (*map, &**key).cmp(&(at, name)))
+            .ok()?;
+        container.cursor_at_offset(winners[i].2)
+    }
+
     #[cold]
     #[inline(never)]
     fn has_copied_merge_slow(&self, index: &JsonIndex<W>) -> bool {
@@ -2399,6 +2436,9 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
     where
         W: Clone,
     {
+        if let Some(winner) = self.recorded_winner(name) {
+            return Ok(Some(winner.value()));
+        }
         if self.has_copied_merge() && name != "<<" {
             return self
                 .find_cursor_following_copied_merge(name, 0)
@@ -2556,6 +2596,9 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
     where
         W: Clone,
     {
+        if let Some(winner) = self.recorded_winner(name) {
+            return (Ok(Some(winner)), 0);
+        }
         if self.has_copied_merge() && name != "<<" {
             return self.find_cursor_following_copied_merge(name, 0);
         }
@@ -7062,6 +7105,17 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentFields for JsonFields<'a, W> {
     #[inline]
     fn has_resolvable_merge_key(&self) -> bool {
         self.has_copied_merge()
+    }
+
+    fn bridged_facts(&self) -> Option<alloc::rc::Rc<crate::jq::merge_record::MapFacts>> {
+        if !self.slot.as_ref()?.index.map_facts {
+            return None;
+        }
+        let container = self.whole_container_cursor()?;
+        crate::jq::merge_record::bridged(
+            container.text.as_ptr() as usize,
+            container.text_position()?,
+        )
     }
 
     fn uncons(&self) -> Option<(DocumentField<Self::Value, Self::Cursor>, Self)> {

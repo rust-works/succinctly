@@ -7155,6 +7155,9 @@ impl OwnedValue {
             &mut facts,
         )
         .map_err(WriteHalt::into_error)?;
+        facts
+            .write_winners::<S, FORCE_TRACK>(&mut out, &mut ReindexBudget::unlimited())
+            .map_err(WriteHalt::into_error)?;
         Ok((out, facts))
     }
 
@@ -7167,7 +7170,10 @@ impl OwnedValue {
     ) -> Result<Option<(String, BridgeFacts)>, EvalError> {
         let mut out = String::new();
         let mut facts = BridgeFacts::default();
-        match self.write_json_for_reindex::<S, false>(&mut out, 0, budget, &mut facts) {
+        let written = self
+            .write_json_for_reindex::<S, false>(&mut out, 0, budget, &mut facts)
+            .and_then(|()| facts.write_winners::<S, false>(&mut out, budget));
+        match written {
             Ok(()) => Ok(Some((out, facts))),
             Err(WriteHalt::Budget) => Ok(None),
             Err(WriteHalt::Error(error)) => Err(error),
@@ -7288,6 +7294,17 @@ impl OwnedValue {
                 }
                 if (S::TAG == EvalTag::Yq || FORCE_TRACK) && obj.has_copied_merge() {
                     facts.copied_merges.push(out.len());
+                }
+                if S::TAG == EvalTag::Yq || FORCE_TRACK {
+                    if let Some(map_facts) = obj.facts() {
+                        let at = out.len();
+                        facts.maps.push((at, map_facts.clone()));
+                        facts.pending.extend(
+                            crate::jq::merge_record::winners_text_lacks(obj)
+                                .into_iter()
+                                .map(|(name, value)| (at, name, value)),
+                        );
+                    }
                 }
                 out.push('{');
                 let notes = if S::TAG == EvalTag::Yq || FORCE_TRACK {
@@ -7919,6 +7936,18 @@ impl ObjectMap {
     /// right answers wrong; telling them apart needs the source-node handle of #7243.
     #[inline]
     pub fn get_following_copied_merge(&self, name: &str) -> Option<&OwnedValue> {
+        if let Some(record) = self.facts().and_then(|f| f.record.as_ref()) {
+            if name != "<<" {
+                if let Some(hit) = record.get(name) {
+                    return Some(hit);
+                }
+            }
+        }
+        self.get_in_expanded(name)
+    }
+
+    /// SPIKE: the lookup without the record.
+    pub(crate) fn get_in_expanded(&self, name: &str) -> Option<&OwnedValue> {
         if !self.has_copied_merge() || name == "<<" {
             return self.get(name);
         }
@@ -8140,6 +8169,31 @@ struct BridgeFacts {
     copied_merges: Vec<usize>,
     /// Opening-quote offsets of the noted keys (ADR-0034).
     key_notes: Vec<(usize, KeyNote)>,
+    /// `{` offsets of the mappings with a merge record or a node (ADR-0035).
+    maps: Vec<(usize, alloc::rc::Rc<crate::jq::merge_record::MapFacts>)>,
+    /// The lookups the text would answer wrongly, not yet written after the document.
+    pending: Vec<(usize, String, OwnedValue)>,
+    /// The same, with the offset each answer was written at.
+    winners: Vec<(usize, Box<str>, usize)>,
+}
+
+impl BridgeFacts {
+    /// Writes the pending answers after the document, so that a lookup can return a cursor.
+    fn write_winners<S: EvalSemantics, const FORCE_TRACK: bool>(
+        &mut self,
+        out: &mut String,
+        budget: &mut ReindexBudget<'_>,
+    ) -> Result<(), WriteHalt> {
+        let mut next = 0;
+        while next < self.pending.len() {
+            let (map, name, value) = self.pending[next].clone();
+            out.push('\n');
+            self.winners.push((map, name.into(), out.len()));
+            value.write_json_for_reindex::<S, FORCE_TRACK>(out, 0, budget, self)?;
+            next += 1;
+        }
+        Ok(())
+    }
 }
 
 impl ReindexedDoc {
@@ -8172,13 +8226,19 @@ impl ReindexedDoc {
         };
         spike_trace(|| {
             alloc::format!(
-                "bridge {} bytes, key notes {:?}",
+                "bridge {} bytes, key notes {:?}, {} mapping facts, winners {:?}",
                 text.len(),
-                facts.key_notes
+                facts.key_notes,
+                facts.maps.len(),
+                facts.winners
             )
         });
         index.set_copied_merges(facts.copied_merges);
         index.set_key_notes(facts.key_notes);
+        if !facts.maps.is_empty() {
+            crate::jq::merge_record::register(text.as_ptr() as usize, facts.maps);
+            index.set_winners(facts.winners);
+        }
         // Only a container has storage to share. The key is the text's heap
         // buffer, which -- unlike the index's own address, the
         // `document_token` -- does not move when this struct is returned by
@@ -8235,6 +8295,9 @@ impl Drop for ReindexedDoc {
     fn drop(&mut self) {
         if self.registered {
             bridge_provenance::unregister(self.text.as_ptr() as usize);
+        }
+        if self.index.has_map_facts() {
+            crate::jq::merge_record::unregister(self.text.as_ptr() as usize);
         }
         if self.presented {
             crate::jq::presentation_bridge::unregister(self.text.as_ptr() as usize);

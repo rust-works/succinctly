@@ -84,6 +84,7 @@
 //! [`SMALL_FIELDS`](super::field_map::SMALL_FIELDS) fields.)
 
 #[cfg(not(test))]
+use crate::jq::merge_record::MapFacts;
 use alloc::borrow::ToOwned;
 #[cfg(not(test))]
 use alloc::string::String;
@@ -187,6 +188,8 @@ struct ObjectMeta {
     src: Option<Rc<NodeSource>>,
     /// SPIKE (ADR-0034): what the keys are beyond their text.
     notes: Option<Rc<KeyNotes>>,
+    /// SPIKE (ADR-0035): the mapping as written, and the node it is a copy of.
+    facts: Option<Rc<MapFacts>>,
     /// Whether this mapping's `"<<"` entry came from a merged source's own
     /// aliased YAML merge key (`<<: *anchor` / `<<: [*a, *b]`) and must be
     /// spliced into its members when printed as YAML without a surviving alias
@@ -196,7 +199,7 @@ struct ObjectMeta {
 
 impl ObjectMeta {
     fn is_empty(&self) -> bool {
-        self.src.is_none() && !self.copied_merge && self.notes.is_none()
+        self.src.is_none() && !self.copied_merge && self.notes.is_none() && self.facts.is_none()
     }
 }
 
@@ -246,6 +249,27 @@ impl KeyNotes {
                     .or_default()
                     .push(note);
             }
+        }
+    }
+
+    /// Replaces the note of the live occurrence of `key`.
+    pub fn set_last(notes: &mut Option<Rc<Self>>, key: &str, note: Option<KeyNote>) {
+        let live = notes
+            .as_ref()
+            .and_then(|n| n.by_key.get(key)?.last())
+            .cloned();
+        match (live, notes.as_mut()) {
+            (Some(old), Some(built)) if old != note => {
+                if let Some(slot) = Rc::make_mut(built)
+                    .by_key
+                    .get_mut(key)
+                    .and_then(|slots| slots.last_mut())
+                {
+                    *slot = note;
+                }
+            }
+            (None, _) => Self::push(notes, key, note),
+            _ => {}
         }
     }
 
@@ -397,10 +421,14 @@ fn clear_source_extra_cold<V>(extra: &mut Option<ExtraInnerOf<V>>) {
     let Some(meta) = rc.meta.as_deref() else {
         return;
     };
-    if meta.src.is_none() {
+    if meta.src.is_none() && meta.facts.is_none() {
         return;
     }
-    edit_meta_cold(extra, |meta| meta.src = None);
+    // SPIKE: every mutator comes here, so a written mapping is no copy of its node any more.
+    edit_meta_cold(extra, |meta| {
+        meta.src = None;
+        meta.facts = None;
+    });
 }
 
 /// Drops any `copied_merge` flag in `extra` while preserving repeated-key
@@ -586,6 +614,18 @@ impl<V: Teardown> ObjectMapOf<V> {
     pub fn set_key_notes(&mut self, notes: Option<Rc<KeyNotes>>) {
         if notes.is_some() || self.key_notes().is_some() {
             edit_meta_cold(&mut self.extra, |meta| meta.notes = notes);
+        }
+    }
+
+    /// SPIKE: this mapping's merge record and node, if any.
+    pub(crate) fn facts(&self) -> Option<&Rc<MapFacts>> {
+        self.extra.as_deref()?.meta.as_deref()?.facts.as_ref()
+    }
+
+    /// SPIKE: replaces this mapping's merge record and node.
+    pub(crate) fn set_facts(&mut self, facts: Option<Rc<MapFacts>>) {
+        if facts.is_some() || self.facts().is_some() {
+            edit_meta_cold(&mut self.extra, |meta| meta.facts = facts);
         }
     }
 
@@ -1843,6 +1883,11 @@ impl<V: Teardown> FromIterator<(String, V)> for ObjectMapOf<V> {
 }
 
 impl<V: Teardown + Clone> ObjectMapOf<V> {
+    /// SPIKE: runs `f` on every live value, keeping all side data.
+    pub(crate) fn for_each_value_in_place(&mut self, f: impl FnMut(&mut V)) {
+        map_mut(&mut self.map).values_mut().for_each(f);
+    }
+
     /// Reserve capacity for `additional` more fields without dropping repeated-key shadows.
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
@@ -1874,6 +1919,12 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
                 if !self.map.contains_key(key) {
                     KeyNotes::push(&mut notes, key, slots.last().cloned().flatten());
                 }
+            }
+        }
+        // yq replaces the key node with the right operand's.
+        if notes.is_some() {
+            for key in other.keys().filter(|key| self.map.contains_key(*key)) {
+                KeyNotes::set_last(&mut notes, key, other.key_note(key).cloned());
             }
         }
         let target = &mut **self;
