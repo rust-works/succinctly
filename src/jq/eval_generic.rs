@@ -2222,7 +2222,7 @@ pub(crate) fn bridged_key_value<C: DocumentCursor>(key: &str, cursor: &C) -> Opt
     if !key_text_may_mislead(key) {
         return None;
     }
-    noted_key_value(key, cursor.bridged_key_note()?)
+    noted_key_value(key, cursor.bridged_key_note(key)?)
 }
 
 /// What an element of `keys` is when it is not the key's own cursor: the text the reader put in
@@ -2231,7 +2231,8 @@ fn key_element_value<V: DocumentValue>(key: &V, cursor: &V::Cursor) -> Option<Ow
     if let Some(text) = key.substituted_key_text() {
         return Some(OwnedValue::String(text.into()));
     }
-    cursor.bridged_key_note()??;
+    // Whatever the key is, this says whether the cursor is the bridge's, before it is decoded.
+    cursor.bridged_key_note("")?;
     bridged_key_value(&key.as_str()?, cursor)
 }
 
@@ -6600,7 +6601,7 @@ pub(crate) fn key_owned_value<V: DocumentValue, C: DocumentCursor, S: EvalSemant
     if is_fallback || !key_spelling_may_retype(&display) || key_cursor.explicit_tag().is_some() {
         return Ok(Some(OwnedValue::String(display.into())));
     }
-    if let Some(note) = key_cursor.bridged_key_note() {
+    if let Some(note) = key_cursor.bridged_key_note(&display) {
         let value = noted_key_value(&display, note);
         return Ok(Some(
             value.unwrap_or_else(|| OwnedValue::String(display.into())),

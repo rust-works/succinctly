@@ -10,6 +10,7 @@ use super::{
     Expr, IndexMap, KeyCounts, NodeMeta, NumberRepr, ObjectMap, OwnedValue, ResultWithComments,
 };
 use indexmap::IndexSet;
+use std::borrow::Cow;
 use succinctly::jq::document::{
     empty_elements_tail_gap_ok, empty_fields_tail_gap_ok, DistinctKeyCursors, DocumentCursor,
     DocumentElements, DocumentFields, DocumentValue,
@@ -194,6 +195,16 @@ fn selected_entries(expr: &Expr, input: &ResultWithComments) -> Option<ResultWit
     ))
 }
 
+/// The text of the mapping key that `keys` or `to_entries` lists as `key`: a number key is a number
+/// there (#6547), and a tree finds a key's presentation by its text. `None` for a collection.
+fn listed_key_text(key: &OwnedValue) -> Option<Cow<'_, str>> {
+    match key {
+        OwnedValue::String(text) => Some(Cow::Borrowed(text.as_ref())),
+        OwnedValue::Array(_) | OwnedValue::Object(_) => None,
+        scalar => Some(Cow::Owned(scalar.to_json())),
+    }
+}
+
 /// Where each item of the `sort_by` `expr` of `value`, the list `items`, came from. An item is
 /// looked for among those of its own `key`, in their order: the sort is stable, so equal items
 /// stay in it.
@@ -201,23 +212,20 @@ fn sorted_positions(expr: &Expr, value: &OwnedValue, items: &[OwnedValue]) -> Op
     let OwnedValue::Array(sorted) = evaluated(expr, value)? else {
         return None;
     };
-    fn key_of(item: &OwnedValue) -> Option<&str> {
+    fn key_of(item: &OwnedValue) -> Option<Cow<'_, str>> {
         match item {
-            OwnedValue::Object(entry) => match entry.get("key")? {
-                OwnedValue::String(key) => Some(key.as_ref()),
-                _ => None,
-            },
+            OwnedValue::Object(entry) => listed_key_text(entry.get("key")?),
             _ => None,
         }
     }
-    let mut unclaimed: IndexMap<&str, Vec<usize>> = IndexMap::new();
+    let mut unclaimed: IndexMap<Cow<'_, str>, Vec<usize>> = IndexMap::new();
     for (i, item) in items.iter().enumerate() {
         unclaimed.entry(key_of(item)?).or_default().push(i);
     }
     sorted
         .iter()
         .map(|item| {
-            let held = unclaimed.get_mut(key_of(item)?)?;
+            let held = unclaimed.get_mut(&*key_of(item)?)?;
             let at = held.iter().position(|&i| items.get(i) == Some(item))?;
             Some(held.remove(at))
         })
@@ -2842,22 +2850,23 @@ fn trace_at_depth(
             // printed plain rather than with the live entry's presentation (#5429).
             // `keys` lists the earlier entries too, each with its own key's record (#9254).
             let has_shadows = matches!(value, OwnedValue::Object(o) if o.has_shadows());
+            let texts: Vec<Option<Cow<'_, str>>> = outputs
+                .iter()
+                .map(|output| match output {
+                    OwnedValue::Object(entry) => listed_key_text(entry.get("key")?),
+                    key => listed_key_text(key),
+                })
+                .collect();
             let mut totals = KeyCounts::default();
             if has_shadows {
-                for output in outputs {
-                    let key = match output {
-                        OwnedValue::Object(entry) => entry.get("key"),
-                        key => Some(key),
-                    };
-                    if let Some(OwnedValue::String(key)) = key {
-                        totals.bump(key.as_ref());
-                    }
+                for key in texts.iter().flatten() {
+                    totals.bump(key);
                 }
             }
             let mut earlier = KeyCounts::default();
             for (i, output) in outputs.iter().enumerate() {
                 let is_entries = matches!(expr, Expr::Builtin(Builtin::ToEntries));
-                let key = if is_entries {
+                let listed = if is_entries {
                     let OwnedValue::Object(entry) = output else {
                         return None;
                     };
@@ -2866,16 +2875,24 @@ fn trace_at_depth(
                     output
                 };
                 let (key_tree, value_tree) = match value {
-                    OwnedValue::Object(_) => {
-                        let OwnedValue::String(key) = key else {
+                    OwnedValue::Object(members) => {
+                        let key = texts[i].as_deref()?;
+                        // A number key is listed as a number only where it has no tag, so a tag
+                        // found by its text is that of another key spelled alike (`!!str 1`
+                        // beside `1`). Such a key's anchor cannot be told apart from its own.
+                        let typed = !matches!(listed, OwnedValue::String(_));
+                        if typed
+                            && (!members.contains_key(key)
+                                || (totals.of(key) > 1 && tree.key_anchor(key).is_some()))
+                        {
                             return None;
-                        };
+                        }
                         // An entry before its key's last is a shadow, found by its position
                         // among them, as the writer finds it. A tree that kept another number
                         // of shadows than the mapping holds cannot be aligned by position.
                         let shadow = has_shadows.then(|| {
-                            let ordinal = earlier.bump(key.as_ref());
-                            (ordinal, totals.of(key.as_ref()))
+                            let ordinal = earlier.bump(key);
+                            (ordinal, totals.of(key))
                         });
                         let shadow = shadow.filter(|(ordinal, total)| ordinal + 1 < *total);
                         let aligned = shadow.filter(|(_, total)| {
@@ -2900,7 +2917,7 @@ fn trace_at_depth(
                             .with_tag(
                                 own_key
                                     .key_tag(key)
-                                    .filter(|t| !succinctly::yaml::is_non_specific_tag(t))
+                                    .filter(|t| !typed && !succinctly::yaml::is_non_specific_tag(t))
                                     .or(fallback_tag)
                                     .map(str::to_string),
                             );
@@ -2946,7 +2963,7 @@ fn trace_at_depth(
         }
         Expr::Builtin(Builtin::FromEntries) => {
             let result = evaluated(expr, value)?;
-            let OwnedValue::Array(entries) = value else {
+            let (OwnedValue::Array(entries), OwnedValue::Object(built)) = (value, &result) else {
                 return None;
             };
             let mut fields = IndexMap::new();
@@ -2961,14 +2978,16 @@ fn trace_at_depth(
                 // yq reads exactly a `key` and a `value` (#4399): `evaluated` above already
                 // refused any entry that lacks either.
                 let key_field = "key";
-                let OwnedValue::String(key) = entry.get(key_field)? else {
+                let key = listed_key_text(entry.get(key_field)?)?;
+                let key = &*key;
+                if !built.contains_key(key) {
                     return None;
-                };
+                }
                 let value_field = "value";
                 let entry_tree = tree.at_index(i);
                 // Last occurrence wins, including an unstyled key. Never
                 // leave the earlier occurrence's style behind on collision.
-                let earlier_key = keys.swap_remove(key.as_ref());
+                let earlier_key = keys.swap_remove(key);
                 if let Some(earlier) =
                     fields.insert(key.to_string(), entry_tree.field(value_field).clone())
                 {

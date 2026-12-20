@@ -428,12 +428,12 @@ fn test_key_operator_assignment_is_refused_6089() -> Result<()> {
 /// Where the rename is not as yq's (the first two columns are this tool's answer, pinned so the
 /// limitations page stays true; the last is yq v4.53.3's).
 const GAPS: &[(&str, &str, &str, &str)] = &[
-    // A key is text here, so a number keeps no type once the mapping is read again.
+    // A boolean key is text here once the mapping is read again (#2802); a number keeps its type.
     (
         "a: {x: 1}\n",
-        "(.a.x | key) = 7 | .a | keys",
-        "- \"7\"\n",
-        "- 7\n",
+        "(.a.x | key) = true | .a | keys",
+        "- \"true\"\n",
+        "- true\n",
     ),
     // A name computed by a filter the presentation replay does not read is a plain key.
     (

@@ -2931,8 +2931,8 @@ Not reproduced:
 - **A rename on a mapping that repeats a key is refused** (#8070): `a key rename is not supported on a mapping that repeats a key`.
   yq renames the last entry and keeps the earlier ones (`(.m[1] | key) = "q"` over `1: int` / `"1": str` prints `1: int` / `"q": str`).
   A mapping here holds one entry per key, so a rebuilt mapping would drop the earlier entries (as `.m["1"]` did before), and the route that prints a mapping from its value alone would quote a kept `1:` as the string `"1"`; a mapping beside it is renamed as usual.
-- **A key is text.**
-  `(.a.x | key) = 7` prints `7:` as yq does, but a later stage reads the key back as the string `"7"` where yq reads the number (`| .a | keys` is `- "7"` here and `- 7` in yq).
+- **A boolean or `null` key is text.**
+  `(.a.x | key) = true` prints `true:` as yq does, but a later stage reads the key back as the string `"true"` where yq reads the boolean (`| .a | keys` is `- "true"` here and `- true` in yq).
 - **A rename of a slice's own key is refused** (#8106): `(.s[0:1] | key) = "q"`, `(.s | .[0:1] | key) = "q"`, `(.s[0:1][0:1] | key) = "q"` and `(.str[1:] | key) = "q"` fail with `(PATH | key) names members that cannot be resolved to paths`.
   yq renames the key the slice was read from (`s`, `str`).
 - **An update of a slice whose body is not a chain of writes writes nothing through an alias member** ([#8139](https://github.com/rust-works/succinctly/issues/8139)).
