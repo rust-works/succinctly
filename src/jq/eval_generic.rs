@@ -73729,6 +73729,8 @@ fn owned_identity_placed_by<S: EvalSemantics, V: DocumentValue>(
             };
             let mut vid =
                 bound_var_identity::<S, V>(var.and_then(|v| v.node.as_ref()), output, value, id);
+            // The copy a variable holds has no placed items (#9408).
+            vid.placed_items = false;
             if S::TAG == EvalTag::Yq {
                 if let Some(var) = var {
                     vid.apply_tracked_origin(var);
