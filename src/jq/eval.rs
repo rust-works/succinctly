@@ -62912,8 +62912,10 @@ fn update_replaces_merged_members(
         return any;
     }
     let paths: Vec<Expr> = targets.iter().map(|(target, _)| target.clone()).collect();
-    let mut stages = Vec::new();
-    push_body_writes(body, &mut stages) && body_writes_commute(doc, &paths, &stages)
+    let (mut selects, mut stages) = (Vec::new(), Vec::new());
+    push_body_writes(body, &mut selects, &mut stages)
+        && selects.is_empty()
+        && body_writes_commute(doc, &paths, &stages)
 }
 
 /// Whether an update body asks a condition of the node it stands on.
