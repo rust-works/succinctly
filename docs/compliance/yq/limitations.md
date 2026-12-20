@@ -2808,6 +2808,8 @@ A bad pattern or flag is still reported first, as yq checks those before the inp
 The output writes it that way too (#7139): `a: !<tag:yaml.org,2002:str> x` prints `a: !!str x` and `-P` drops it as it does `!!str`; the tag is read in that spelling, so every route agrees.
 A verbatim tag whose rest holds a `!`, a flow indicator or a `%` (`!<!!str>`, `!<!e!foo>`, `!<tag:yaml.org,2002:str,x>`) is left as written, where yq rewrites it (`!!str`, `!e%21foo`, `!!str,x`), because the rewritten text would not read back as the same tag.
 An alias node keeps its target's value, where yq applies the builtin to the alias's name (`b: *x` with `upcase` is `X`).
+A metadata write's right side that lands on an alias node does read the name (`.b line_comment |= .`, [#9313](https://github.com/rust-works/succinctly/issues/9313)).
+One that computes on the node there still reads the anchored value (`.b line_comment |= . + "-x"`, `|= tag`, `|= kind`, `|= length`, `|= alias`), as does any right side after a stage other than `select` that changed the document.
 The refusal is made where the builtin reads a document node; a value reached through an update (`.b |= upcase`), `to_entries`/`with_entries`, or a literal under `-n` (`5 | @base64`) still gets jq's wording or, for `@base64` and `@uri`, an answer.
 Under `--jq-extensions`, `ascii_downcase` and `ascii_upcase` are `downcase` and `upcase` and refuse the same inputs, a plain date among them.
 
