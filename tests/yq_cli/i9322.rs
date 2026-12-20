@@ -9,9 +9,9 @@ use crate::run_yq_stdin;
 
 const DOC: &str = "x: &x {p: 1, l: [1, 2], o: {r: 5}}\nm: {e: *x, n: 3}\nrefs: [*x, 0]\nz: *x\n";
 
-fn check(rows: &[(&str, &str)]) -> Result<()> {
+fn check(doc: &str, rows: &[(&str, &str)]) -> Result<()> {
     for (filter, out) in rows {
-        let (stdout, code) = run_yq_stdin(filter, DOC, &["-o=json", "-I=0"])?;
+        let (stdout, code) = run_yq_stdin(filter, doc, &["-o=json", "-I=0"])?;
         assert_eq!((stdout.trim_end(), code), (*out, 0), "{filter}");
     }
     Ok(())
@@ -54,7 +54,25 @@ fn a_write_before_a_body_s_value_reaches_the_shared_node_9322() -> Result<()> {
         (".m |= (.n = 4 | .e.p = 9 | .n)", r#"{"x":{"p":9,"l":[1,2],"o":{"r":5}},"m":4,"refs":[{"p":9,"l":[1,2],"o":{"r":5}},0],"z":{"p":9,"l":[1,2],"o":{"r":5}}}"#),
         (".m |= (.n = 4 | .e.p = 9 | .e.o.r = 2 | .e)", r#"{"x":{"p":9,"l":[1,2],"o":{"r":2}},"m":{"p":9,"l":[1,2],"o":{"r":2}},"refs":[{"p":9,"l":[1,2],"o":{"r":2}},0],"z":{"p":9,"l":[1,2],"o":{"r":2}}}"#),
     ];
-    check(rows)
+    check(DOC, rows)
+}
+
+/// The anchor is inside the target here, and its aliases outside.
+#[test]
+fn a_body_s_write_on_an_anchor_reaches_its_aliases_9322() -> Result<()> {
+    const INSIDE: &str =
+        "m: {e: &x {p: 1, l: [1, 2], o: {r: 5}}, n: 3}\nrefs: [*x, {e: *x, n: 1}, 0]\nz: *x\n";
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (".m |= (.e.p = 9 | .n)", r#"{"m":3,"refs":[{"p":9,"l":[1,2],"o":{"r":5}},{"e":{"p":9,"l":[1,2],"o":{"r":5}},"n":1},0],"z":{"p":9,"l":[1,2],"o":{"r":5}}}"#),
+        (".m |= (.e.p = 9 | .e.p) | .z.p = 77", r#"{"m":9,"refs":[{"p":77,"l":[1,2],"o":{"r":5}},{"e":{"p":77,"l":[1,2],"o":{"r":5}},"n":1},0],"z":{"p":77,"l":[1,2],"o":{"r":5}}}"#),
+        (".m |= (del(.e.p) | .e)", r#"{"m":{"l":[1,2],"o":{"r":5}},"refs":[{"l":[1,2],"o":{"r":5}},{"e":{"l":[1,2],"o":{"r":5}},"n":1},0],"z":{"l":[1,2],"o":{"r":5}}}"#),
+        (".m |= (.e.p = 9 | .e.l[1:])", r#"{"m":[2],"refs":[{"p":9,"l":[1,2],"o":{"r":5}},{"e":{"p":9,"l":[1,2],"o":{"r":5}},"n":1},0],"z":{"p":9,"l":[1,2],"o":{"r":5}}}"#),
+        (r#".m |= (.e.p = 9 | {"k": .n}) | .z.p = 77"#, r#"{"m":{"k":3},"refs":[{"p":77,"l":[1,2],"o":{"r":5}},{"e":{"p":77,"l":[1,2],"o":{"r":5}},"n":1},0],"z":{"p":77,"l":[1,2],"o":{"r":5}}}"#),
+        (".m |= (.e | .p = 3)", r#"{"m":{"p":3,"l":[1,2],"o":{"r":5}},"refs":[{"p":3,"l":[1,2],"o":{"r":5}},{"e":{"p":3,"l":[1,2],"o":{"r":5}},"n":1},0],"z":{"p":3,"l":[1,2],"o":{"r":5}}}"#),
+        (".m |= (.n = 4 | .e.p)", r#"{"m":1,"refs":[{"p":1,"l":[1,2],"o":{"r":5}},{"e":{"p":1,"l":[1,2],"o":{"r":5}},"n":1},0],"z":{"p":1,"l":[1,2],"o":{"r":5}}}"#),
+    ];
+    check(INSIDE, rows)
 }
 
 /// An `explode` gives each alias a node of its own, so the write stays there.
@@ -70,12 +88,12 @@ fn a_body_s_write_after_an_explode_changes_no_other_alias_9322() -> Result<()> {
         (".m |= explode(.) | .m |= (.e | .p = 5)", r#"{"x":{"p":1,"l":[1,2],"o":{"r":5}},"m":{"p":5,"l":[1,2],"o":{"r":5}},"refs":[{"p":1,"l":[1,2],"o":{"r":5}},0],"z":{"p":1,"l":[1,2],"o":{"r":5}}}"#),
         ("del(.refs) | explode(.m) | .m |= (.e.p = 5 | .n)", r#"{"x":{"p":1,"l":[1,2],"o":{"r":5}},"m":3,"z":{"p":1,"l":[1,2],"o":{"r":5}}}"#),
     ];
-    check(rows)
+    check(DOC, rows)
 }
 
-/// A body whose writes stay in the target's copy runs on that copy, as before.
+/// A body whose writes change nothing shared runs on the target's copy, as before.
 #[test]
-fn a_body_that_writes_through_no_alias_is_not_split_9322() -> Result<()> {
+fn a_body_that_writes_nothing_shared_is_not_split_9322() -> Result<()> {
     #[rustfmt::skip]
     let rows: &[(&str, &str)] = &[
         (".m? |= (.[0].e | .p = 5)", r#"{"x":{"p":1,"l":[1,2],"o":{"r":5}},"m":{"p":5},"refs":[{"p":1,"l":[1,2],"o":{"r":5}},0],"z":{"p":1,"l":[1,2],"o":{"r":5}}}"#),
@@ -84,7 +102,7 @@ fn a_body_that_writes_through_no_alias_is_not_split_9322() -> Result<()> {
         (".refs[2].e |= (.k.z += 1 | .e | select(.p))", r#"{"x":{"p":1,"l":[1,2],"o":{"r":5}},"m":{"e":{"p":1,"l":[1,2],"o":{"r":5}},"n":3},"refs":[{"p":1,"l":[1,2],"o":{"r":5}},0,{"e":{"k":{"z":1},"e":null}}],"z":{"p":1,"l":[1,2],"o":{"r":5}}}"#),
         (".m |= (.n = 4 | .q | select(.p))", r#"{"x":{"p":1,"l":[1,2],"o":{"r":5}},"m":{"e":{"p":1,"l":[1,2],"o":{"r":5}},"n":4,"q":null},"refs":[{"p":1,"l":[1,2],"o":{"r":5}},0],"z":{"p":1,"l":[1,2],"o":{"r":5}}}"#),
     ];
-    check(rows)
+    check(DOC, rows)
 }
 
 #[test]

@@ -8170,6 +8170,41 @@ pub mod alias_identity {
         .unwrap_or(false)
     }
 
+    /// Whether a write at `path` may change a node that has more than one position (#9322): an anchor
+    /// with aliases, one of those, or a merged member lies on the way to it, at it or below it.
+    /// Nothing lies below a list item that is not there.
+    pub(crate) fn touches_shared_node(path: &Expr, doc: &OwnedValue) -> bool {
+        with_table(|table| {
+            let mut components = Vec::new();
+            push_path_components(&mut components, path);
+            let (mut steps, mut node, mut below) = (Vec::new(), Some(doc), true);
+            for component in &components {
+                let Some(step) = resolve_step_for_container(component, node, true) else {
+                    below = !matches!(node, Some(OwnedValue::Array(_)))
+                        || !is_static_nav_stage(component);
+                    break;
+                };
+                node = child(node, &step);
+                steps.push(step);
+            }
+            let meets = |position: &Vec<OwnedValue>| {
+                (below || position.len() <= steps.len())
+                    && position.iter().zip(&steps).all(|(a, b)| a == b)
+            };
+            let (groups, external) = (&table.groups, &table.external_groups);
+            groups
+                .iter()
+                .any(|(anchor, aliases)| meets(anchor) || aliases.iter().any(meets))
+                || external.iter().flatten().any(meets)
+                || table.merged.iter().any(|merged| {
+                    [&merged.member, &merged.write_home, &merged.render_home]
+                        .into_iter()
+                        .any(meets)
+                })
+        })
+        .unwrap_or(false)
+    }
+
     /// Whether the writes of `stages` (paths below each of `targets`, in the order the targets run)
     /// give one document whether each stage runs at every target or each target runs every stage
     /// (#9311). That holds where, every alias on the way read as its anchor's node, no two stages
@@ -61166,13 +61201,15 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Ok(doc) => doc,
                 Err(e) => return suppress_or_raise(e, optional),
             };
-            // A write that stays in the copy needs no split.
-            if alias_identity::leaves_target_through_alias(&Expr::Identity, &written, true, &doc)
-                || body_reaches_through_alias(&written, &writes, &doc)
-            {
+            // Writes that change only the target's own nodes need no split.
+            if writes.iter().any(|write| {
+                written_path(write).is_some_and(|path| {
+                    alias_identity::touches_shared_node(&path_below(&written, path), &doc)
+                })
+            }) {
                 let write = Expr::Update {
                     path: Box::new(written),
-                    filter: Box::new(writes),
+                    filter: Box::new(Expr::Pipe(writes.into())),
                 };
                 return match eval_owned_multi::<S>(&Expr::Pipe(vec![write, value].into()), &doc) {
                     Ok(outputs) => match outputs.into_iter().last() {
@@ -61202,7 +61239,7 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// where the target is not one fixed place, and where a `?` guards a way with an index in it: the
 /// longer path may fail past the `?`.
 #[cfg(feature = "std")]
-fn split_body_write(target: &Expr, body: &Expr) -> Option<(Expr, Expr, Expr)> {
+fn split_body_write(target: &Expr, body: &Expr) -> Option<(Expr, Vec<Expr>, Expr)> {
     fn flatten<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) {
         match body {
             Expr::Paren(inner) => flatten(inner, out),
@@ -61212,16 +61249,7 @@ fn split_body_write(target: &Expr, body: &Expr) -> Option<(Expr, Expr, Expr)> {
             stage => out.push(stage),
         }
     }
-    let is_write = |stage: &Expr| {
-        matches!(
-            stage,
-            Expr::Assign { .. }
-                | Expr::Update { .. }
-                | Expr::CompoundAssign { .. }
-                | Expr::AlternativeAssign { .. }
-                | Expr::Builtin(Builtin::Del(_))
-        ) && body_runs_on_document(stage)
-    };
+    let is_write = |stage: &Expr| written_path(stage).is_some() && body_runs_on_document(stage);
     if is_root_path(target) || !alias_identity::is_static_nav_stage(target) {
         return None;
     }
@@ -61254,7 +61282,7 @@ fn split_body_write(target: &Expr, body: &Expr) -> Option<(Expr, Expr, Expr)> {
     }
     Some((
         written,
-        pipe(writes.to_vec()),
+        writes.iter().map(|write| (*write).clone()).collect(),
         Expr::Update {
             path: Box::new(target.clone()),
             filter: Box::new(pipe(nav.iter().chain(rest).copied().collect())),
@@ -63239,14 +63267,10 @@ fn targets_that_pass<S: EvalSemantics>(
     }
     let mut written = vec_with_capacity(stages.len());
     for stage in stages {
-        written.push(match stage {
-            Expr::Assign { path, .. }
-            | Expr::Update { path, .. }
-            | Expr::CompoundAssign { path, .. }
-            | Expr::AlternativeAssign { path, .. }
-            | Expr::Builtin(Builtin::Del(path)) => &**path,
-            _ => return Ok(None),
-        });
+        let Some(path) = written_path(stage) else {
+            return Ok(None);
+        };
+        written.push(path);
     }
     let mut passing = vec_with_capacity(targets.len());
     for target in targets {
@@ -63282,6 +63306,18 @@ fn targets_that_pass<S: EvalSemantics>(
     }
     let apart = alias_identity::writes_miss_reads(doc, (targets, &reads), (&passing, &written));
     Ok(apart.then_some(passing))
+}
+
+/// The path that the write `stage` of an update body writes to, read from its target.
+fn written_path(stage: &Expr) -> Option<&Expr> {
+    match stage {
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. }
+        | Expr::Builtin(Builtin::Del(path)) => Some(path),
+        _ => None,
+    }
 }
 
 /// The paths that the condition `cond` of a `select` reads (#9326). `false` where it is more than
