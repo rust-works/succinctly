@@ -61659,7 +61659,8 @@ fn is_fixed_fan_out(path: &Expr) -> bool {
         match path {
             Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
             Expr::Optional(inner) | Expr::Paren(inner) => plain(inner),
-            Expr::Pipe(stages) | Expr::Comma(stages) => stages.iter().all(plain),
+            Expr::Pipe(stages) => stages.iter().all(plain),
+            Expr::Comma(stages) => stages.iter().all(plain),
             _ => false,
         }
     }
