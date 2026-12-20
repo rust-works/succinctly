@@ -73419,6 +73419,14 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
     // an input `key` left behind is cleared here -- `.a.b | key | tostring |
     // key` is `"b"` again in yq v4.53.3.
     let placed = owned_identity_placed_by::<S, V>(stage, rule, value, id, output, optional)?;
+    // yq computes arithmetic on a copy of the left operand, so over a key node the result is one
+    // too (#9408): `.m.a | key | . + "z" | key` prints nothing.
+    let copied_key = match &placed {
+        Some((placed, _)) if matches!(strip_parens(stage), Expr::Arithmetic { .. }) => {
+            placed.is_key_node()?
+        }
+        _ => false,
+    };
     Ok(placed.map(|(placed, input_shape)| match rule {
         // #2072: a bound variable stands at the node it was bound from, key
         // node or not -- the flag is the bound identity's own, not this
@@ -73429,14 +73437,10 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
         // the few that hand their input on untouched.
         _ if stage_passes_input_through(stage) => placed,
         _ => {
-            // yq computes arithmetic on a copy of the left operand, so over a key node the result is
-            // one too (#9408): `.m.a | key | . + "z" | key` prints nothing.
-            // It also keeps the key's line, style and comments, which `with_key_node(true)` drops.
-            let copied_key =
-                matches!(strip_parens(stage), Expr::Arithmetic { .. }) && placed.is_key_node()?;
             let mut out_id = placed
                 .rebuilt_by(stage, input_shape, output)
                 .with_key_node(rule == OwnedIdentityRule::KeyNode);
+            // Set here: `with_key_node(true)` drops the key's line, style and comments.
             out_id.key_node |= copied_key;
             if matches!(strip_parens(stage), Expr::Builtin(Builtin::ToEntries)) {
                 if let Some(source) = owned_identity_slice_source::<S, V>(id, value) {
