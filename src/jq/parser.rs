@@ -2198,7 +2198,7 @@ fn yq_metadata_with_parens(expr: Expr) -> Expr {
 /// `parse_with_expr`, which sits in the grammar's recursion, as it was.
 #[inline(never)]
 fn finish_with(path: Expr, update: &Expr) -> Expr {
-    if let Some(stages) = with_meta_stages(&path, update) {
+    if let Some(stages) = with_meta_stages(&path, update, true) {
         return stages;
     }
     let filter = with_update_effect(update);
@@ -2328,13 +2328,18 @@ fn yq_mixed_key_comma(target: &Expr, value: &Expr) -> Option<(Vec<Expr>, Vec<Exp
 /// creates it).
 ///
 /// A metadata write is resolved against the document a pipe stage sees, so it only works as a stage
-/// of the filter, and not inside the body of an update. Only a body that this can state as stages
-/// is rewritten: each stage is a metadata assignment, an `=` or a `|=` whose right side is a literal
-/// (read against the node the body runs on, so any other right side would read a different node
-/// once `PATH` is in front), a `sort_keys` or a `map_values` (#9221), or `.`. `PATH` has to be
+/// of the filter, and not inside the body of an update. The other stages of the body are (#9337):
+///
+/// - an `=` or a `|=` of a literal, a `sort_keys` or a `map_values` (#9221), with `PATH` in front;
+/// - any other write to the node, as an update of its own (`PATH |= (.m = key)`);
+/// - in a `with` alone, which discards what a stage answers: a navigation, which `PATH` goes on
+///   by; a `select` before nothing but comments, styles and anchors, which a path may hold; and
+///   whatever follows the last metadata write.
+///
+/// A metadata write's own right side is read at `PATH` ([`meta_value_at`]). `PATH` has to be
 /// navigation with no comma. `None` for any other body (it keeps the update), and for one with no
 /// metadata assignment in it.
-fn with_meta_stages(path: &Expr, body: &Expr) -> Option<Expr> {
+fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
     fn names_one_node_or_many(expr: &Expr) -> bool {
         match expr {
             Expr::Comma(_) => false,
@@ -2350,27 +2355,36 @@ fn with_meta_stages(path: &Expr, body: &Expr) -> Option<Expr> {
             stage => out.push(stage),
         }
     }
-    if !is_navigation_expr(path) || !names_one_node_or_many(path) {
+    let steps_on = |expr: &Expr| is_navigation_expr(expr) && names_one_node_or_many(expr);
+    if !steps_on(path) {
         return None;
     }
     let mut stages = Vec::new();
     stages_of(body, &mut stages);
-    // One flat pipe of steps, as the parser reads `.a.b.c` (`.a[0]` then `.x` is `.a[0].x`).
-    let under = |target: &Expr| {
-        let mut steps = Vec::new();
-        for part in [path, target] {
-            match part {
-                Expr::Identity => {}
-                Expr::Pipe(inner) => steps.extend(inner.iter().cloned()),
-                other => steps.push(other.clone()),
-            }
+    // The writes of a comma that ends the body are made in turn, as a pipe of them is.
+    if let Some(Expr::Comma(writes)) = stages.last().copied() {
+        let mut in_turn = Vec::new();
+        writes
+            .iter()
+            .for_each(|write| stages_of(write, &mut in_turn));
+        if in_turn
+            .iter()
+            .all(|stage| metadata_slot(stage).is_some() || answers_the_node(stage, false))
+        {
+            stages.pop();
+            stages.append(&mut in_turn);
         }
-        // `path` is navigation, so there is at least one step.
-        Expr::pipe(steps)
-    };
+    }
+    let last_metadata = stages
+        .iter()
+        .rposition(|stage| metadata_slot(stage).is_some())?;
+    // The stages run over every node in turn, where yq runs the body on one node after the other.
+    // Only a climb sees what that did to the others.
+    let climbs = stages.len() > 1 && stages.iter().any(|stage| super::eval::reads_parent(stage));
+    let mut at = path.clone();
     let mut rewritten = Vec::with_capacity(stages.len());
-    let mut writes_metadata = false;
-    for stage in stages {
+    for (nth, &stage) in stages.iter().enumerate() {
+        let order_shows = climbs && !is_single_static_path(&at);
         match stage {
             Expr::Identity => {}
             Expr::MetaAssign {
@@ -2378,13 +2392,21 @@ fn with_meta_stages(path: &Expr, body: &Expr) -> Option<Expr> {
                 slot,
                 value,
                 is_update,
-            } if *slot != MetaSlot::KeyName && is_plain_literal(value) => {
-                writes_metadata = true;
+            } if *slot != MetaSlot::KeyName => {
+                let (value, is_update) = if is_plain_literal(value) {
+                    (value.as_ref().clone(), *is_update)
+                } else if order_shows {
+                    return None;
+                } else if *is_update {
+                    (value.as_ref().clone(), true)
+                } else {
+                    meta_value_at(&at, target, value)?
+                };
                 rewritten.push(Expr::MetaAssign {
-                    target: Box::new(under(target)),
+                    target: Box::new(path_under(&at, target)),
                     slot: *slot,
-                    value: value.clone(),
-                    is_update: *is_update,
+                    value: Box::new(value),
+                    is_update,
                 });
             }
             Expr::Assign {
@@ -2392,7 +2414,7 @@ fn with_meta_stages(path: &Expr, body: &Expr) -> Option<Expr> {
                 value,
             } if is_plain_literal(value) => {
                 rewritten.push(Expr::Assign {
-                    path: Box::new(under(target)),
+                    path: Box::new(path_under(&at, target)),
                     value: value.clone(),
                 });
             }
@@ -2401,27 +2423,127 @@ fn with_meta_stages(path: &Expr, body: &Expr) -> Option<Expr> {
                 filter,
             } if is_plain_literal(filter) => {
                 rewritten.push(Expr::Update {
-                    path: Box::new(under(target)),
+                    path: Box::new(path_under(&at, target)),
                     filter: filter.clone(),
                 });
             }
             // yq sorts the node it is given (#9221).
             Expr::Builtin(Builtin::SortKeys(Some(target))) => {
-                rewritten.push(Expr::Builtin(Builtin::SortKeys(Some(Box::new(under(
-                    target,
-                ))))));
+                rewritten.push(Expr::Builtin(Builtin::SortKeys(Some(Box::new(
+                    path_under(&at, target),
+                )))));
             }
             // yq's `map_values(f)` is `.[] |= f`, and `f` reads only the value it is given (#9221).
             Expr::Builtin(Builtin::MapValues(filter)) => {
                 rewritten.push(Expr::Update {
-                    path: Box::new(under(&Expr::Iterate)),
+                    path: Box::new(path_under(&at, &Expr::Iterate)),
                     filter: filter.clone(),
                 });
+            }
+            // The node is gone for the stages after it.
+            Expr::Builtin(Builtin::Del(target)) if super::eval::yq_del_names_input(target) => {
+                return None
+            }
+            write if answers_the_node(write, false) && !order_shows => {
+                rewritten.push(Expr::Update {
+                    path: Box::new(at.clone()),
+                    filter: Box::new(with_update_effect(write)),
+                });
+            }
+            step if in_with && nth < last_metadata && steps_on(step) => at = path_under(&at, step),
+            Expr::Builtin(Builtin::Select(_))
+                if in_with
+                    && stages[nth + 1..]
+                        .iter()
+                        .all(|stage| metadata_slot(stage).is_some_and(shows_only)) =>
+            {
+                at = path_under(&at, stage);
+            }
+            _ if in_with && nth > last_metadata && !order_shows => {
+                let rest: Vec<Expr> = stages[nth..].iter().map(|&stage| stage.clone()).collect();
+                rewritten.push(Expr::Update {
+                    path: Box::new(at.clone()),
+                    filter: Box::new(with_update_effect(&Expr::pipe(rest))),
+                });
+                break;
             }
             _ => return None,
         }
     }
-    writes_metadata.then(|| Expr::pipe(rewritten))
+    Some(Expr::pipe(rewritten))
+}
+
+/// The slot a metadata assignment writes, or `None` for any other stage, a key rename included.
+fn metadata_slot(stage: &Expr) -> Option<MetaSlot> {
+    match stage {
+        Expr::MetaAssign { slot, .. } if *slot != MetaSlot::KeyName => Some(*slot),
+        _ => None,
+    }
+}
+
+/// Whether a write to `slot` changes how a node is written and not its value.
+fn shows_only(slot: MetaSlot) -> bool {
+    matches!(
+        slot,
+        MetaSlot::LineComment
+            | MetaSlot::HeadComment
+            | MetaSlot::FootComment
+            | MetaSlot::Comments
+            | MetaSlot::Style
+            | MetaSlot::Anchor
+    )
+}
+
+/// `expr`, read from the nodes `at` names, as one flat pipe of steps, as the parser reads `.a.b.c`
+/// (`.a[0]` then `.x` is `.a[0].x`). `at` is navigation, so there is at least one step.
+fn path_under(at: &Expr, expr: &Expr) -> Expr {
+    let mut steps = Vec::new();
+    for part in [at, expr] {
+        match part {
+            Expr::Identity => {}
+            Expr::Pipe(inner) => steps.extend(inner.iter().cloned()),
+            other => steps.push(other.clone()),
+        }
+    }
+    Expr::pipe(steps)
+}
+
+/// The right side `value` of a metadata `=` to `target`, where the body it stands in runs on the
+/// nodes `at` names, for a write made from the document, and whether that write is a `|=` (#9337).
+///
+/// One node is read from the document (`.a.n line_comment = (.a | key)`). Of several, each has its
+/// own value, so the write is a `|=`, whose right side runs on each target, and climbs from there to
+/// the body's node (`.m[].n line_comment |= (parent | key)`). `None` where the steps from that node
+/// to the target cannot be counted.
+fn meta_value_at(at: &Expr, target: &Expr, value: &Expr) -> Option<(Expr, bool)> {
+    fn each(at: &Expr, value: &Expr) -> Expr {
+        match value {
+            Expr::Paren(inner) => each(at, inner),
+            // A union's members are read one by one, so each keeps its own path.
+            Expr::Comma(items) => Expr::Comma(items.iter().map(|item| each(at, item)).collect()),
+            value => path_under(at, value),
+        }
+    }
+    fn levels(target: &Expr) -> Option<usize> {
+        match target {
+            Expr::Identity => Some(0),
+            Expr::Field(_) | Expr::Index { .. } => Some(1),
+            Expr::Paren(inner) => levels(inner),
+            Expr::Pipe(steps) => steps.iter().map(levels).sum(),
+            _ => None,
+        }
+    }
+    if is_single_static_path(at) {
+        return Some((each(at, value), false));
+    }
+    let climb = vec![Expr::Builtin(Builtin::Parent); levels(target)?];
+    Some((
+        match climb.is_empty() {
+            true => value.clone(),
+            false => each(&Expr::Pipe(climb.into()), value),
+        },
+        true,
+    ))
 }
 
 /// What yq's `with(path; update)` keeps of `update` (#4206): the in-place changes its assignments
@@ -4596,7 +4718,7 @@ fn yq_body_writes_past_its_value(body: &Expr) -> bool {
 /// metadata write, which the builtin's own evaluation, a new container of the body's answers, cannot.
 #[inline(never)]
 fn yq_map_values_update(body: &Expr) -> Expr {
-    if let Some(stages) = with_meta_stages(&Expr::Iterate, body) {
+    if let Some(stages) = with_meta_stages(&Expr::Iterate, body, false) {
         return stages;
     }
     Expr::Update {
@@ -16707,7 +16829,7 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn finish_update(&self, left: Expr, filter: Expr) -> Expr {
         let filter = if self.mode == ParserMode::Yq {
-            if let Some(stages) = with_meta_stages(&left, &filter) {
+            if let Some(stages) = with_meta_stages(&left, &filter, false) {
                 return stages;
             }
             let filter = settle_dels(&filter).body.unwrap_or(filter);
