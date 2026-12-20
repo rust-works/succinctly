@@ -79,3 +79,20 @@ fn a_read_after_an_empty_stage_gives_a_fold_source_nothing() {
         r#"{"a":{"n":1}}"#,
     );
 }
+
+/// After a write, `key` in a fold source is not rewritten into a literal that would re-emit.
+#[test]
+fn a_key_read_after_a_write_is_not_re_emitted_by_a_fold() {
+    check(
+        r#".a = 5 | .a | ((select(key == "x") | key) as $z ireduce (0; $z))"#,
+        "0",
+    );
+    check(
+        r#".a = 5 | .a | ((select(false) | {"k": key}) as $z ireduce (0; $z))"#,
+        "0",
+    );
+    check(
+        r#".a = 5 | .a | ((select(. == 9) | key) as $z ireduce ([]; . + [$z]))"#,
+        "[]",
+    );
+}
