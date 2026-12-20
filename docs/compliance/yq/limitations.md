@@ -4887,6 +4887,8 @@ So `.x |= (.b |= (.c | . |= path))` writes `["x","c"]` where yq writes `["x","b"
 Where the owned identity rule places a value differently from yq, the update follows the rule, and one shape that answered as yq does before #8039 (from no position at all) now answers as the read does.
 An `ireduce` over a source that yields nothing answers INIT, which has no position in yq, and keeps the source's here: `.x | (.d // 3 | .[]? as $v ireduce (0; $v) | key)` is `"d"` here and nothing in yq, and `.x |= (.d // 3 | .[]? as $v ireduce (0; $v) | . |= key)` now writes `"d"` where yq writes `0`.
 It is pinned in `tests/yq_cli/i8039.rs` with the read row, so a fix to the rule changes them together.
+A sum whose left operand reads a key that is not there stands at its right operand's node in a read, as in yq (#9424), but in an update's filter it answers from the update's target instead of the document ([#9462](https://github.com/rust-works/succinctly/issues/9462)).
+So `.a |= (.zz + .n | path)` writes `["n"]` where yq writes `["a","n"]`, `.zz |= (.zz + [1] | path)` writes `[]` where yq writes `["zz"]`, and `.e |= (.e + [1] | key)` over `e: {f: 2}` leaves `e` where yq writes `"e"`.
 Other shapes still differ, as before #8039.
 A read of `key` or `path` after a write in the update's own filter is the target's, as in yq (#9335): `.b |= (.x = 1 | key)` writes `"b"`.
 A read after `parent` answers at the ancestor, as in yq (#9343): `.m.n |= (parent | key)` writes `"m"`.
