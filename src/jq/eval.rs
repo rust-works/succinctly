@@ -62444,10 +62444,7 @@ fn body_runs_on_document(body: &Expr) -> bool {
     fn chain(body: &Expr) -> bool {
         match body {
             Expr::Identity | Expr::Builtin(Builtin::Select(_)) => true,
-            // A slice of an alias is empty in yq, which only the body's own run knows (#8462).
-            stage if is_discarded_stage(stage) => !any_subexpr(stage, &mut |e| {
-                matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
-            }),
+            stage if is_discarded_stage(stage) => true,
             Expr::Paren(inner) => chain(inner),
             Expr::Pipe(stages) => stages.iter().all(chain),
             Expr::If {
@@ -62743,13 +62740,16 @@ fn stage_on_document(targets: &[Expr], stage: &Expr) -> Option<Expr> {
 }
 
 /// Runs an update body at `target` as writes to the document (#9311). `false` once a `select` has
-/// passed nothing on.
+/// passed nothing on. `on_alias`: the target is an alias node, whose slice is empty and which `pick`
+/// refuses (#8462).
 fn run_body_on_document<S: EvalSemantics>(
     doc: &mut OwnedValue,
     target: &Expr,
+    on_alias: bool,
     body: &Expr,
 ) -> Result<bool, EvalEscape> {
     let read = |doc: &OwnedValue, expr: &Expr| -> Result<Vec<OwnedValue>, EvalEscape> {
+        let _target_alias = yq_update_target_is_alias::enter(on_alias);
         let _iso = alias_identity::isolate_subexpr::<S>();
         if needs_path_context(expr) {
             let at_target = Expr::Pipe(vec![target.clone(), expr.clone()].into());
@@ -62762,10 +62762,10 @@ fn run_body_on_document<S: EvalSemantics>(
         }
     };
     match body {
-        Expr::Paren(inner) => run_body_on_document::<S>(doc, target, inner),
+        Expr::Paren(inner) => run_body_on_document::<S>(doc, target, on_alias, inner),
         Expr::Pipe(stages) => {
             for stage in stages {
-                if !run_body_on_document::<S>(doc, target, stage)? {
+                if !run_body_on_document::<S>(doc, target, on_alias, stage)? {
                     return Ok(false);
                 }
             }
@@ -62785,7 +62785,7 @@ fn run_body_on_document<S: EvalSemantics>(
             } else {
                 else_branch
             };
-            run_body_on_document::<S>(doc, target, branch)
+            run_body_on_document::<S>(doc, target, on_alias, branch)
         }
         stage => {
             if let Some(write) = stage_on_document(core::slice::from_ref(target), stage) {
@@ -62829,7 +62829,7 @@ fn eval_update_body_for_one<S: EvalSemantics>(
     }
     let table = alias_identity::checkpoint();
     let mut doc = result.clone();
-    match run_body_on_document::<S>(&mut doc, target, filter_expr) {
+    match run_body_on_document::<S>(&mut doc, target, was_alias, filter_expr) {
         Ok(_) => {
             *prev = doc.clone();
             *result = doc;
