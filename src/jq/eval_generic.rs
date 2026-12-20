@@ -31168,6 +31168,8 @@ fn identity_from_origin<V: DocumentValue>(
                 origin_detached: *unplaced || ambient_origin_detached(),
                 origin_at_root: chain.is_empty(),
                 origin_src: None,
+                placed_index: false,
+                placed_items: false,
             })
         }
         BindOrigin::Owned {
@@ -31232,6 +31234,8 @@ fn identity_from_origin<V: DocumentValue>(
                 origin_detached: *unplaced || ambient_origin_detached(),
                 origin_at_root: chain.is_empty() && base_c.document_parent().is_none(),
                 origin_src: None,
+                placed_index: false,
+                placed_items: false,
             })
         }
     }
@@ -37765,6 +37769,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                             if writes_in_place {
                                 if let Some(inner) = id.as_mut() {
                                     inner.exact = false;
+                                    inner.placed_items = false;
                                     inner.root = fresh_owned_root();
                                     inner.meta &= kept_meta;
                                 }
@@ -40898,6 +40903,7 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                 .map_err(Control::Error)?;
             if let Some(inner) = id.as_mut() {
                 inner.exact = false;
+                inner.placed_items = false;
                 inner.root = fresh_owned_root();
                 inner.meta &= stage_keeps_node_metadata(stage) | META_UNPLACED;
             }
@@ -41695,6 +41701,7 @@ fn yq_cross_result_identity<V: DocumentValue>(
     tag: YqContextTag,
 ) -> OwnedIdentity<V> {
     id.exact = false;
+    id.placed_items = false;
     id.key_node = false;
     id.root = fresh_owned_root();
     id.meta = if matches!(stage, Expr::Compare { .. }) {
@@ -70037,6 +70044,12 @@ struct OwnedIdentity<V: DocumentValue> {
     /// Explicit per-node document/file origin (`NodeSource`) overriding the ambient scope
     /// (e.g. from a `TrackedVar` bound in another file/document, ADR-0030 P3).
     origin_src: Option<Rc<NodeSource>>,
+    /// The index this value stands at in its list is a node of the document (#9408): arithmetic on
+    /// such a `key` keeps its place, and on the index of a list the filter built has none. The
+    /// index outlives the value, so no rebuild of the value clears it.
+    placed_index: bool,
+    /// The same for the items of this list. Any rebuild but `del` clears it.
+    placed_items: bool,
 }
 
 /// What a stage's input was, as far as yq's style and anchor resets care (#4711).
@@ -70122,6 +70135,8 @@ impl<V: DocumentValue> Clone for OwnedIdentity<V> {
             origin_detached: self.origin_detached,
             origin_at_root: self.origin_at_root,
             origin_src: self.origin_src.clone(),
+            placed_index: self.placed_index,
+            placed_items: self.placed_items,
         }
     }
 }
@@ -70151,6 +70166,8 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_detached: ambient_origin_detached(),
             origin_at_root: base.document_parent().is_none(),
             origin_src: None,
+            placed_index: false,
+            placed_items: false,
         }
     }
 
@@ -70219,6 +70236,8 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_detached: ambient_origin_detached(),
             origin_at_root: crate::jq::eval::yq_owned_at_doc_root::active(),
             origin_src: None,
+            placed_index: false,
+            placed_items: false,
         }
     }
 
@@ -70229,8 +70248,16 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         self.exact = false;
         self.exact_meta_cursor = false;
         self.slice_members = None;
+        self.placed_items = false;
         self.root = fresh_owned_root();
         self
+    }
+
+    /// Whether the items of this list are the document's own nodes
+    /// ([`OwnedIdentity::placed_items`]).
+    fn has_placed_items(&self) -> bool {
+        self.placed_items
+            || (self.is_jq_live_node() && self.slice_members.is_none() && !self.exact_meta_cursor)
     }
 
     /// Clear this node's own metadata (`meta`/`meta_cursor`) while preserving `slice_members`
@@ -70267,7 +70294,11 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         if stage_merges_mappings(stage) && input.is_mapping() {
             keeps &= !META_ANCHOR;
         }
+        let placed_items = self.has_placed_items()
+            && (stage_passes_input_through(stage)
+                || matches!(strip_parens(stage), Expr::Builtin(Builtin::Del(_))));
         let mut rebuilt = self.rebuilt();
+        rebuilt.placed_items = placed_items;
         rebuilt.meta &= keeps | META_UNPLACED | META_JQ_EXT;
         if rebuilt.meta & META_ALL == 0 {
             rebuilt.meta_cursor = None;
@@ -70366,6 +70397,8 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_detached: self.origin_detached,
             origin_at_root: false,
             origin_src: self.origin_src.clone(),
+            placed_index: self.has_placed_items(),
+            placed_items: self.has_placed_items(),
         }
     }
 
@@ -76225,7 +76258,7 @@ fn owned_identity_member_key<S: EvalSemantics, V: DocumentValue>(
 ) -> Result<Option<OwnedIdentity<V>>, EvalError> {
     let in_mapping =
         matches!(id.ancestors.last(), Some((parent, _)) if parent.as_object().is_some());
-    if id.key_node || id.is_unplaced() || !(in_mapping || (id.exact && id.base.is_some())) {
+    if id.key_node || !(in_mapping || id.placed_index) {
         return Ok(None);
     }
     let key = owned_identity_member_cursor(id).map(owned_identity_key_cursor::<S, V>);

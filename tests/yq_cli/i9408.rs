@@ -6,7 +6,7 @@ use anyhow::Result;
 
 use crate::run_yq_stdin_with_stderr;
 
-const DOC: &str = "s: [4, 6]\nm: {a: 1, b: {c: 2}}\ni: {7: x, true: y, 1.50: z}\n";
+const DOC: &str = "s: [4, 6]\nm: {a: 1, b: {c: 2}}\ni: {7: x, true: y, 1.50: z}\nl: [[1, 2], [3]]\nq: {r: &x [[5]], t: *x}\n";
 
 #[rustfmt::skip]
 const ROWS: &[(&str, &str)] = &[
@@ -43,6 +43,22 @@ const ROWS: &[(&str, &str)] = &[
     ("[.s | (.[0] | (key, 0)) as $v | ($v | path)]", "[[\"s\",\"0\"],[]]\n"),
     (".s[1] | key // 3 | path", "[\"s\",\"1\"]\n"),
     (".i[] | key | path", "[\"i\",\"7\"]\n[\"i\",\"true\"]\n[\"i\",\"1.50\"]\n"),
+    ("{\"a\": 1} | .a | key + \"z\" | parent", "{\"a\":1}\n"),
+    ("{\"a\": 1} | map(key + \"z\" | path)", "[[\"az\"]]\n"),
+    ("{\"a\": .m} | .a.a | key + \"z\" | path", "[\"a\",\"az\"]\n"),
+    ("{\"z\": {\"a\": 1}} | .z | map(key + \"q\" | path)", "[[\"z\",\"aq\"]]\n"),
+    (".m | with_entries(.value = 2) | .a | key + \"x\" | path", "[\"ax\"]\n"),
+    (".s | del(.[0]) | map(key + 1 | path)", "[[\"s\",\"1\"]]\n"),
+    (".l | del(.[0][0]) | map(map(key + 1 | path))", "[[[\"l\",0,\"1\"]],[[\"l\",1,\"1\"]]]\n"),
+    (".l | map(map(key + 1 | path))", "[[[\"l\",0,\"1\"],[\"l\",0,\"2\"]],[[\"l\",1,\"1\"]]]\n"),
+    (".l[] | map(key + 1 | path)", "[[\"l\",0,\"1\"],[\"l\",0,\"2\"]]\n[[\"l\",1,\"1\"]]\n"),
+    (".q.t | map(map(key + 1 | path))", "[[[\"q\",\"r\",0,\"1\"]]]\n"),
+    (".s | map(tostring | key + 1 | path)", "[[\"s\",\"1\"],[\"s\",\"2\"]]\n"),
+    (".s | map(. + 1 | key + 1 | path)", "[[\"s\",\"1\"],[\"s\",\"2\"]]\n"),
+    (".s | map(select(. > 4) | key + 1 | path)", "[[\"s\",\"2\"]]\n"),
+    (".s | map((key + 1) as $k | $k | path)", "[[\"s\",\"1\"],[\"s\",\"2\"]]\n"),
+    (".s | map(key - 1 | parent)", "[[4,6],[4,6]]\n"),
+    (".s | map_values(key + 1 | path)", "[[\"s\",\"1\"],[\"s\",\"2\"]]\n"),
 ];
 
 /// Answers that the key node's position leaves as they were.
@@ -63,6 +79,20 @@ const KEPT: &[(&str, &str)] = &[
     (".s | sort | .[1] | key + 1 | path", "[]\n"),
     (".s[0:2] | .[1] | key + 1 | path", "[]\n"),
     (".i[] | path", "[\"i\",7]\n[\"i\",\"true\"]\n[\"i\",\"1.50\"]\n"),
+    (".s | sort | map(key + 1 | path)", "[[],[]]\n"),
+    (".s | reverse | map(key + 1 | path)", "[[],[]]\n"),
+    (".s | pick([0]) | map(key + 1 | path)", "[[]]\n"),
+    (".s | omit([0]) | map(key + 1 | path)", "[[]]\n"),
+    (".s[0:2] | map(key + 1 | path)", "[[],[]]\n"),
+    (".s | . + [3] | map(key + 1 | path)", "[[],[],[]]\n"),
+    (".l | flatten | map(key + 1 | path)", "[[],[],[]]\n"),
+    (".l | map(reverse | map(key + 1 | path))", "[[[],[]],[[]]]\n"),
+    (".l | map(.[0:1] | map(key + 1 | path))", "[[[]],[[]]]\n"),
+    (".l | .[0] = [7, 8] | .[0] | map(key + 1 | path)", "[[],[]]\n"),
+    (".s as $x | $x | map(key + 1 | path)", "[[],[]]\n"),
+    ("[.s] | .[0] | map(key + 1 | path)", "[[],[]]\n"),
+    ("{\"a\": .s} | .a | map(key + 1 | path)", "[[],[]]\n"),
+    (".s | to_entries | map(key + 1 | path)", "[[],[]]\n"),
 ];
 
 /// The copy also keeps the key node's line, column, style and comments, and takes the tag of the
