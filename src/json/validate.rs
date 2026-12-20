@@ -1591,6 +1591,19 @@ const SCALAR_SPELLINGS: [(crate::jq::ScalarKind, &str); 8] = {
     ]
 };
 
+/// The token of each [`SCALAR_SPELLINGS`] entry, written out so that a document full of spelled
+/// nulls crosses without an allocation per null. The round-trip test ties the two tables together.
+const SCALAR_SPELLING_TOKENS: [&str; 8] = [
+    "30e999e999",
+    "31e999e999",
+    "32e999e999",
+    "33e999e999",
+    "34e999e999",
+    "35e999e999",
+    "36e999e999",
+    "37e999e999",
+];
+
 /// The reindex bridge's token for a null or boolean spelled `text` (`~`, an empty value, `True`,
 /// #9106): `3`, its place in [`SCALAR_SPELLINGS`], then [`NONFINITE_LITERAL_TOKEN_SUFFIX`]. `None`
 /// for a text with no place there (a tag-forced `!!null x`), which crosses as its canonical value.
@@ -1600,11 +1613,14 @@ const SCALAR_SPELLINGS: [(crate::jq::ScalarKind, &str); 8] = {
 /// `6` spellings, `7` document non-finite, `8`/`9` computed non-finite). Only an index built over
 /// bridge text decodes one (`JsonCursor::value`, #3034).
 #[must_use]
-pub(crate) fn scalar_spelling_token(kind: crate::jq::ScalarKind, text: &str) -> Option<String> {
+pub(crate) fn scalar_spelling_token(
+    kind: crate::jq::ScalarKind,
+    text: &str,
+) -> Option<&'static str> {
     let index = SCALAR_SPELLINGS
         .iter()
         .position(|&(of, spelling)| of == kind && spelling == text)?;
-    Some(alloc::format!("3{index}{NONFINITE_LITERAL_TOKEN_SUFFIX}"))
+    Some(SCALAR_SPELLING_TOKENS[index])
 }
 
 /// Decodes a [`scalar_spelling_token`], `None` for anything else.
@@ -1911,6 +1927,7 @@ mod tests {
         use crate::jq::ScalarKind;
         for (kind, text) in SCALAR_SPELLINGS {
             let token = scalar_spelling_token(kind, text).expect("a spelling in the table");
+            assert!(token.ends_with(NONFINITE_LITERAL_TOKEN_SUFFIX), "{token}");
             assert_eq!(
                 parse_scalar_spelling_token(token.as_bytes()),
                 Some((kind, text)),

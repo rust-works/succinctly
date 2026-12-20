@@ -7226,10 +7226,10 @@ impl OwnedValue {
             // #9106: a document null keeps its YAML spelling through the bridge. Only yq mode builds
             // one, so the text jq mode writes does not change.
             Self::SpelledScalar(kind, text) => {
-                match crate::json::validate::scalar_spelling_token(*kind, text) {
-                    Some(token) => out.push_str(&token),
-                    None => out.push_str(kind.canonical_text()),
-                }
+                out.push_str(
+                    crate::json::validate::scalar_spelling_token(*kind, text)
+                        .unwrap_or_else(|| kind.canonical_text()),
+                );
             }
             Self::Bool(true) => out.push_str("true"),
             Self::Bool(false) => out.push_str("false"),
