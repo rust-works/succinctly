@@ -8665,6 +8665,8 @@ When the paths cannot be resolved on the cursor (the left side errors, or a path
 A key that is not there after a selection is created, as in yq ([#8621](https://github.com/rust-works/succinctly/issues/8621)): the paths of the left side as far as its last selection are asked for, and the key and index steps after it are appended as written.
 Where the selected node itself is not there (`(.nokey | select(style == "")) = 9`), the write is refused where yq creates the key, and a `del()` removes only the keys whose paths are known (a comma of keys after a selection, such as `(select(line == 1) | (.hit, .m)) = 9`, creates missing keys as yq does since [#4931](https://github.com/rust-works/succinctly/issues/4931)).
 A key missing after `..` or `.[]` and a selection that reads node metadata, in a document with merge keys, refuses the write and the `del()` alike.
+A wildcard step (`.x.*`, `.a*`) is resolved the same way ([#9330](https://github.com/rust-works/succinctly/issues/9330)).
+It is refused where the wildcard matches nothing or a step after it names a missing node (`(.*.zz | select(kind == "scalar")) = 1`), where yq creates the key, and in a document with merge keys.
 A selection that reads none (`select(kind == "map")`, #8623) writes as the same filter without it does, which expands a merge key where yq keeps it.
 A comma that names both the document and a missing node (`((., .nokey) | select(line == 1)) = 1`) is refused too, and its `del()` leaves the document, where yq writes or deletes the document; so is a comma with more than 32 ways through it that answers the root.
 `--eval-all` and `--slurp` evaluate through the owned-value route and are unchanged.

@@ -19595,12 +19595,39 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     if effectful {
         return None;
     }
+    // #9330: a wildcard that matches nothing names its pattern as a key, and a step after one can
+    // name a missing node; yq's traversal creates both and a write by paths does not. A `del()`
+    // creates only under a bracket wildcard, which turns the `null` it indexes into a mapping.
+    let holds_wildcard =
+        |stage: &Expr| jq::walk::any_subexpr(stage, &mut |e| e.is_yq_wildcard_key());
+    let creates = !deleting
+        || navigation
+            .iter()
+            .any(|stage| jq::walk::any_subexpr(stage, &mut |e| e.is_yq_bracket_wildcard_key()));
+    let wildcard_misses = filters
+        && creates
+        && navigation
+            .iter()
+            .position(|stage| holds_wildcard(stage))
+            .is_some_and(|first| {
+                (first..navigation.len()).any(|at| {
+                    cursor_answers(cursor, &navigation[..=at], Builtin::Line).is_none_or(|lines| {
+                        lines.iter().any(|line| matches!(line, OwnedValue::Int(0)))
+                    })
+                })
+            });
     // Where only a timestamp asks for the cursor, a target that passes a `null` or missing node
     // runs as written: yq's traversal creates it, as the owned route does and the paths do not.
     // So does an update that selects a node and its contents (`..`): once the outer one is
     // rewritten, the inner paths name something else.
     if filters && !more_than_a_timestamp {
-        let reaches = comma_alternatives(navigation).is_some_and(|ways| {
+        // #9330: a wildcard key steps into each member, as `.[]` does.
+        let stepped: Vec<_> = navigation
+            .iter()
+            .map(|stage| jq::walk::without_yq_wildcard_keys(stage))
+            .collect();
+        let stepped: Vec<&Expr> = stepped.iter().map(|stage| &**stage).collect();
+        let reaches = comma_alternatives(&stepped).is_some_and(|ways| {
             ways.iter()
                 .all(|way| reaches_nodes(cursor, Vec::new(), way))
         });
@@ -19613,7 +19640,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
             };
             paths.is_none_or(|paths| holds_one_another(&paths))
         };
-        if !reaches || moves_paths {
+        if !reaches || moves_paths || wildcard_misses {
             return None;
         }
     }
@@ -19673,7 +19700,12 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
              key, a spelled true/false/null, or eval)",
         );
     }
-    if !navigates_and_filters_only(&navigation_expr) {
+    // Nor can a wildcard's members be written by path over merge keys, which it lists otherwise
+    // than the paths name them (#9330).
+    if !navigates_and_filters_only(&navigation_expr)
+        || wildcard_misses
+        || (has_merge_keys && navigation.iter().any(|stage| holds_wildcard(stage)))
+    {
         return refusal("a target that selects by node metadata must navigate and filter only");
     }
     // The `path` of each output of `stages`, as the literal navigation to it. A selection the cursor
@@ -19681,8 +19713,16 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     // run as written instead: the owned value would answer its metadata reads with their defaults
     // and keep nodes yq leaves, which a write then overwrites.
     let paths_of = |stages: &[&Expr]| -> Option<Vec<Expr>> {
-        let selection = Expr::pipe(stages.iter().map(|stage| (*stage).clone()).collect());
-        let query = Expr::Pipe(vec![selection, Expr::Builtin(Builtin::PathNoArg)].into());
+        let mut selection: Vec<Expr> = stages.iter().map(|stage| (*stage).clone()).collect();
+        // One flat pipe for a wildcard: `path` after a nested one names the wrong nodes (#9336).
+        if !stages
+            .iter()
+            .any(|stage| jq::walk::any_subexpr(stage, &mut |e| e.is_yq_wildcard_key()))
+        {
+            selection = vec![Expr::pipe(selection)];
+        }
+        selection.push(Expr::Builtin(Builtin::PathNoArg));
+        let query = Expr::Pipe(selection.into());
         // Inside the definitions the write is below, each a copy of its `def` around the query.
         let query = defs.iter().rev().fold(query, |query, def| {
             let mut def = (*def).clone();
@@ -20073,6 +20113,10 @@ fn navigates_and_filters_only(target: &Expr) -> bool {
         | Expr::RecursiveDescentWithKeys
         | Expr::Builtin(Builtin::Select(_) | Builtin::Parent) => true,
         Expr::Builtin(Builtin::ParentN(n)) => is_numeric_parent_arg(n),
+        // A wildcard key (`.x.*`, `.a*`) names the members of its target (#9330).
+        Expr::IndexExpr { target, key } if key.is_yq_wildcard_key() => {
+            navigates_and_filters_only(target)
+        }
         // yq's `first(f)`/`last(f)` pick a child of the context (`first(.[]? | select(f))`).
         Expr::Optional(inner) | Expr::FirstExpr(inner) | Expr::LastExpr(inner) => {
             navigates_and_filters_only(inner)
