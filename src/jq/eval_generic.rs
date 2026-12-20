@@ -1274,7 +1274,8 @@ fn document_string_to_owned<S: EvalSemantics, V: DocumentValue>(
 ) -> OwnedValue {
     let string = crate::jq::SharableString::from(text);
     if S::TAG == EvalTag::Yq && crate::jq::SharableString::is_date_shaped(&string) {
-        return OwnedValue::String(string.with_time_mark(value.time_mark()));
+        let mark = value.time_mark(&string);
+        return OwnedValue::String(string.with_time_mark(mark));
     }
     OwnedValue::String(string)
 }
@@ -3486,8 +3487,8 @@ fn document_value_type_tag<V: DocumentValue>(value: &V) -> &'static str {
         "!!int"
     } else if value.as_f64().is_some() {
         "!!float"
-    } else if value.as_str().is_some() {
-        if value.time_mark() == crate::jq::TimeMark::Date {
+    } else if let Some(text) = value.as_str() {
+        if value.time_mark(&text) == crate::jq::TimeMark::Date {
             "!!timestamp"
         } else {
             "!!str"
@@ -3698,7 +3699,7 @@ fn plain_timestamp<C: DocumentCursor, V: DocumentValue>(cursor: &C, value: &V) -
     };
     // The bridge's list knows what the JSON text cannot say.
     if !C::REUSE_FIELD_VALUE {
-        match value.time_mark() {
+        match value.time_mark(&text) {
             crate::jq::TimeMark::Date => return true,
             crate::jq::TimeMark::Text => return false,
             crate::jq::TimeMark::Unknown => {}

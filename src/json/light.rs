@@ -139,6 +139,9 @@ pub struct JsonIndex<W = Vec<u64>> {
     /// Sorted offsets of the opening quotes of the strings the bridge marked (ADR-0036
     /// prototype, #9315). Empty for every other index.
     time_marks: Box<[(usize, crate::jq::TimeMark)]>,
+    /// Where in `time_marks` the last lookup ended: the strings are nearly always read in order,
+    /// and then neither a marked nor an unmarked one needs a search.
+    time_mark_hint: Cell<usize>,
 }
 
 impl<W: core::fmt::Debug> core::fmt::Debug for JsonIndex<W> {
@@ -500,6 +503,7 @@ impl JsonIndex<Vec<u64>> {
                 jq_depth_fault: OnceCell::new(),
                 copied_merges: Box::default(),
                 time_marks: Box::default(),
+                time_mark_hint: Cell::new(0),
             };
         }
 
@@ -518,6 +522,7 @@ impl JsonIndex<Vec<u64>> {
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
             time_marks: Box::default(),
+            time_mark_hint: Cell::new(0),
         }
     }
 
@@ -605,6 +610,7 @@ impl JsonIndex<Vec<u64>> {
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
             time_marks: Box::default(),
+            time_mark_hint: Cell::new(0),
         }
     }
 
@@ -682,6 +688,7 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
             time_marks: Box::default(),
+            time_mark_hint: Cell::new(0),
         }
     }
 
@@ -691,9 +698,30 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
         if self.time_marks.is_empty() {
             return crate::jq::TimeMark::Unknown;
         }
-        self.time_marks
-            .binary_search_by_key(&offset, |&(at, _)| at)
-            .map_or(crate::jq::TimeMark::Unknown, |i| self.time_marks[i].1)
+        self.time_mark_search(offset)
+    }
+
+    fn time_mark_search(&self, offset: usize) -> crate::jq::TimeMark {
+        let marks = &self.time_marks;
+        let hint = self.time_mark_hint.get();
+        // The first mark at or after `offset`.
+        let next = if (hint == 0 || marks[hint - 1].0 < offset)
+            && marks.get(hint).is_none_or(|&(at, _)| offset <= at)
+        {
+            hint
+        } else {
+            marks.partition_point(|&(at, _)| at < offset)
+        };
+        match marks.get(next) {
+            Some(&(at, mark)) if at == offset => {
+                self.time_mark_hint.set(next + 1);
+                mark
+            }
+            _ => {
+                self.time_mark_hint.set(next);
+                crate::jq::TimeMark::Unknown
+            }
+        }
     }
 
     /// Whether the `{` at byte `offset` in this reindex-bridge index came from an `ObjectMap`
@@ -6679,7 +6707,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for StandardJson<'a, W> {
     }
 
     #[inline]
-    fn time_mark(&self) -> crate::jq::TimeMark {
+    fn time_mark(&self, _text: &str) -> crate::jq::TimeMark {
         match self {
             StandardJson::String(s) => s.time_mark(),
             _ => crate::jq::TimeMark::Unknown,

@@ -4194,6 +4194,18 @@ const TAG_SHARED_BUF: u8 = 0x81;
 /// Base discriminant byte for inline SSO storage; the inline length is `tag - TAG_INLINE_BASE`.
 const TAG_INLINE_BASE: u8 = 0xC0;
 
+/// The inline ranges of a string marked as yq's `!!timestamp` (`0xA0`) and `!!str` (`0xE0`)
+/// (ADR-0036 prototype, #9315). The three bases differ only above [`INLINE_LEN_MASK`], so reading
+/// the length costs the same for all of them.
+const TAG_INLINE_DATE: u8 = 0xA0;
+const TAG_INLINE_TEXT: u8 = 0xE0;
+
+/// The least discriminant of an inline string: every inline test asks this one question.
+const TAG_INLINE_MIN: u8 = TAG_INLINE_DATE;
+
+/// The bits of an inline discriminant that hold the length.
+const INLINE_LEN_MASK: u8 = 0x1F;
+
 /// Word value placing [`TAG_SHARED`] in the discriminant byte (the MSB of the `cap` word).
 const TAG_SHARED_WORD: usize = (TAG_SHARED as usize) << (usize::BITS - 8);
 
@@ -4301,7 +4313,7 @@ const _: () = {
     assert!(core::mem::size_of::<HeapStringParts>() == core::mem::size_of::<InlineStringParts>());
     assert!(core::mem::size_of::<SharedStringParts>() == core::mem::size_of::<InlineStringParts>());
     assert!(core::mem::size_of::<SharedBufParts>() == core::mem::size_of::<InlineStringParts>());
-    assert!((TAG_INLINE_BASE as usize) + INLINE_STRING_CAP <= u8::MAX as usize);
+    assert!(INLINE_STRING_CAP <= INLINE_LEN_MASK as usize);
 };
 
 /// The backing store for [`OwnedValue::String`]: inline SSO, growable heap `String`, or
@@ -4389,28 +4401,47 @@ impl SharableString {
     #[inline]
     #[allow(unsafe_code)] // reads `repr.shared` after checking the tag
     pub fn time_mark(&self) -> TimeMark {
-        if self.tag() != TAG_SHARED {
-            return TimeMark::Unknown;
-        }
-        // SAFETY: `tag == TAG_SHARED` guarantees `repr.shared` is the active form.
-        match unsafe { self.repr.shared.tag_word } & 0xFF {
-            1 => TimeMark::Date,
-            2 => TimeMark::Text,
+        match self.tag() {
+            TAG_INLINE_TEXT.. => TimeMark::Text,
+            TAG_INLINE_BASE.. => TimeMark::Unknown,
+            TAG_INLINE_DATE.. => TimeMark::Date,
+            TAG_SHARED => {
+                // SAFETY: `tag == TAG_SHARED` guarantees `repr.shared` is the active form.
+                match unsafe { self.repr.shared.tag_word } & 0xFF {
+                    1 => TimeMark::Date,
+                    2 => TimeMark::Text,
+                    _ => TimeMark::Unknown,
+                }
+            }
             _ => TimeMark::Unknown,
         }
     }
 
-    /// This string carrying `mark`, in the `Rc<str>` form, whose tag word has room for it
-    /// (ADR-0036 prototype, #9315). `Unknown` leaves the string as it is.
+    /// This string carrying `mark` (ADR-0036 prototype, #9315): in its inline discriminant when it
+    /// is short enough, else in the `Rc<str>` form, whose tag word has room for it. `Unknown`
+    /// leaves the string as it is.
     #[doc(hidden)]
     #[must_use]
     pub fn with_time_mark(self, mark: TimeMark) -> Self {
-        if mark == TimeMark::Unknown || self.time_mark() == mark {
+        let base = match mark {
+            TimeMark::Unknown => return self,
+            TimeMark::Date => TAG_INLINE_DATE,
+            TimeMark::Text => TAG_INLINE_TEXT,
+        };
+        let len = self.len();
+        if len <= INLINE_STRING_CAP && !self.is_shared() {
+            let mut marked = if self.tag() >= TAG_INLINE_MIN {
+                self
+            } else {
+                Self::from_inline_str(&self)
+            };
+            marked.repr.inline.tag = base | len as u8;
+            return marked;
+        }
+        if self.time_mark() == mark {
             return self;
         }
-        let rc: alloc::rc::Rc<str> = alloc::rc::Rc::from(self.as_str());
-        let len = rc.len();
-        let raw = alloc::rc::Rc::into_raw(rc);
+        let raw = alloc::rc::Rc::into_raw(alloc::rc::Rc::<str>::from(self.as_str()));
         Self {
             repr: SharableStringRepr {
                 shared: SharedStringParts {
@@ -4572,16 +4603,17 @@ impl SharableString {
         if tag == TAG_SHARED || tag == TAG_SHARED_BUF {
             return;
         }
-        if tag >= TAG_INLINE_BASE {
+        if tag >= TAG_INLINE_MIN {
             let rc: alloc::rc::Rc<str> = alloc::rc::Rc::from(self.as_str());
             let len = rc.len();
+            let mark = self.time_mark();
             let raw = alloc::rc::Rc::into_raw(rc);
             *self = Self {
                 repr: SharableStringRepr {
                     shared: SharedStringParts {
                         ptr: raw.cast::<u8>(),
                         len,
-                        tag_word: TAG_SHARED_WORD,
+                        tag_word: TAG_SHARED_WORD | mark as usize,
                     },
                 },
             };
@@ -4679,7 +4711,7 @@ impl SharableString {
     pub fn into_string(self) -> String {
         let this = core::mem::ManuallyDrop::new(self);
         let tag = this.tag();
-        if tag >= TAG_INLINE_BASE {
+        if tag >= TAG_INLINE_MIN {
             String::from(this.as_str())
         } else if tag < TAG_SHARED {
             // SAFETY: `tag < TAG_SHARED` guarantees `this.repr.heap` holds valid `String` parts
@@ -4720,8 +4752,8 @@ impl SharableString {
         // which store `(ptr, len)` at the exact same offsets); all constructors preserve valid
         // UTF-8.
         unsafe {
-            if tag >= TAG_INLINE_BASE {
-                let len = (tag - TAG_INLINE_BASE) as usize;
+            if tag >= TAG_INLINE_MIN {
+                let len = (tag & INLINE_LEN_MASK) as usize;
                 core::str::from_utf8_unchecked(core::slice::from_raw_parts(
                     self.repr.inline.buf.as_ptr(),
                     len,
@@ -4826,8 +4858,8 @@ impl SharableString {
     #[allow(unsafe_code)] // writes UTF-8 bytes into `repr.inline.buf` when active and in bounds
     pub fn push(&mut self, ch: char) {
         let tag = self.tag();
-        if tag >= TAG_INLINE_BASE {
-            let len = (tag - TAG_INLINE_BASE) as usize;
+        if tag >= TAG_INLINE_MIN {
+            let len = (tag & INLINE_LEN_MASK) as usize;
             let add = ch.len_utf8();
             if len + add <= INLINE_STRING_CAP {
                 // SAFETY: `tag >= TAG_INLINE_BASE` guarantees `repr.inline` is active and
@@ -4853,8 +4885,8 @@ impl SharableString {
             self.with_mut_string(|s| s.push_str(other));
             return;
         }
-        if tag >= TAG_INLINE_BASE {
-            let len = (tag - TAG_INLINE_BASE) as usize;
+        if tag >= TAG_INLINE_MIN {
+            let len = (tag & INLINE_LEN_MASK) as usize;
             let add = other.len();
             if len + add <= INLINE_STRING_CAP {
                 // SAFETY: `tag >= TAG_INLINE_BASE` guarantees `repr.inline` is active and
@@ -4873,7 +4905,7 @@ impl SharableString {
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn clear(&mut self) {
-        if self.tag() >= TAG_INLINE_BASE {
+        if self.tag() >= TAG_INLINE_MIN {
             *self = Self::new();
         } else {
             self.with_mut_string(String::clear);
@@ -4885,8 +4917,8 @@ impl SharableString {
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn reserve(&mut self, additional: usize) {
         let tag = self.tag();
-        if tag >= TAG_INLINE_BASE {
-            let len = (tag - TAG_INLINE_BASE) as usize;
+        if tag >= TAG_INLINE_MIN {
+            let len = (tag & INLINE_LEN_MASK) as usize;
             if len.saturating_add(additional) <= INLINE_STRING_CAP {
                 return;
             }
@@ -4899,8 +4931,8 @@ impl SharableString {
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn truncate(&mut self, new_len: usize) {
         let tag = self.tag();
-        if tag >= TAG_INLINE_BASE {
-            let len = (tag - TAG_INLINE_BASE) as usize;
+        if tag >= TAG_INLINE_MIN {
+            let len = (tag & INLINE_LEN_MASK) as usize;
             if new_len < len {
                 assert!(self.as_str().is_char_boundary(new_len));
                 self.repr.inline.tag = TAG_INLINE_BASE + new_len as u8;
@@ -4914,7 +4946,7 @@ impl SharableString {
 impl Clone for SharableString {
     #[inline]
     fn clone(&self) -> Self {
-        if self.tag() >= TAG_INLINE_BASE {
+        if self.tag() >= TAG_INLINE_MIN {
             Self { repr: self.repr }
         } else {
             self.clone_heap()
@@ -4925,7 +4957,7 @@ impl Clone for SharableString {
 impl Drop for SharableString {
     #[inline]
     fn drop(&mut self) {
-        if self.tag() < TAG_INLINE_BASE {
+        if self.tag() < TAG_INLINE_MIN {
             self.drop_heap();
         }
     }

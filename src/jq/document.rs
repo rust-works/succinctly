@@ -1525,7 +1525,7 @@ pub trait DocumentValue: Sized + Clone {
     /// What yq's tag says of a string that reads as a date (ADR-0036 prototype, #9315). Asked
     /// only of a string whose text is date-shaped; an explicit tag is the caller's to apply.
     #[doc(hidden)]
-    fn time_mark(&self) -> crate::jq::TimeMark {
+    fn time_mark(&self, _text: &str) -> crate::jq::TimeMark {
         crate::jq::TimeMark::Unknown
     }
 
