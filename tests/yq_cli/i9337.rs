@@ -84,6 +84,7 @@ fn a_body_that_is_no_chain_of_stages_stays_refused_9337() -> Result<()> {
         "with(.a; . as $x | . style=\"\" | .m = $x.n)",
         "with(.a; select(.n == 1) | .n = 2 | . style=\"\")",
         "with(.a; del(.) | . style=\"\")",
+        "with(.a; select(parent | .a) | . line_comment=\"x\")",
         "with(.m[]; . style=\"\" | .k = (parent | keys))",
         "with(.m[]; .[] line_comment = key)",
         ".a |= (.o | . style=\"\")",

@@ -2451,8 +2451,10 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
                 });
             }
             step if in_with && nth < last_metadata && steps_on(step) => at = path_under(&at, step),
+            // A metadata write's path cannot hold a `select` that climbs.
             Expr::Builtin(Builtin::Select(_))
                 if in_with
+                    && !super::eval::reads_parent(stage)
                     && stages[nth + 1..]
                         .iter()
                         .all(|stage| metadata_slot(stage).is_some_and(shows_only)) =>
