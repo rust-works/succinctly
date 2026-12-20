@@ -63121,10 +63121,21 @@ fn targets_that_pass<S: EvalSemantics>(
             return Ok(None);
         }
     }
+    let mut written = vec_with_capacity(stages.len());
+    for stage in stages {
+        written.push(match stage {
+            Expr::Assign { path, .. }
+            | Expr::Update { path, .. }
+            | Expr::CompoundAssign { path, .. }
+            | Expr::AlternativeAssign { path, .. }
+            | Expr::Builtin(Builtin::Del(path)) => &**path,
+            _ => return Ok(None),
+        });
+    }
     let mut passing = vec_with_capacity(targets.len());
     for target in targets {
-        // Not around the check below, which asks the alias table.
-        let _iso = alias_identity::isolate_subexpr::<S>();
+        // Not around the checks, which ask the alias table.
+        let iso = alias_identity::isolate_subexpr::<S>();
         let mut steps = Vec::new();
         push_path_components(&mut steps, target);
         let Some(node) = eval_slice_target_value::<S>(doc, &steps)? else {
@@ -63141,20 +63152,17 @@ fn targets_that_pass<S: EvalSemantics>(
                 break;
             }
         }
+        drop(iso);
         if passes {
+            // A target whose own writes change what it reads declines before the rest are asked.
+            let one = core::slice::from_ref(target);
+            if passing.is_empty()
+                && !alias_identity::writes_miss_reads(doc, (one, &reads), (one, &written))
+            {
+                return Ok(None);
+            }
             passing.push(target.clone());
         }
-    }
-    let mut written = vec_with_capacity(stages.len());
-    for stage in stages {
-        written.push(match stage {
-            Expr::Assign { path, .. }
-            | Expr::Update { path, .. }
-            | Expr::CompoundAssign { path, .. }
-            | Expr::AlternativeAssign { path, .. }
-            | Expr::Builtin(Builtin::Del(path)) => &**path,
-            _ => return Ok(None),
-        });
     }
     let apart = alias_identity::writes_miss_reads(doc, (targets, &reads), (&passing, &written));
     Ok(apart.then_some(passing))
