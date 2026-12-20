@@ -73433,7 +73433,7 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
             // one too (#9408): `.m.a | key | . + "z" | key` prints nothing.
             // It also keeps the key's line, style and comments, which `with_key_node(true)` drops.
             let copied_key =
-                placed.key_node && matches!(strip_parens(stage), Expr::Arithmetic { .. });
+                matches!(strip_parens(stage), Expr::Arithmetic { .. }) && placed.is_key_node()?;
             let mut out_id = placed
                 .rebuilt_by(stage, input_shape, output)
                 .with_key_node(rule == OwnedIdentityRule::KeyNode);
