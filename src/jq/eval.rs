@@ -10191,25 +10191,21 @@ pub mod alias_identity {
     }
 }
 
-/// Ambient table of yq mapping keys whose YAML tag is not `!!str` and whose text parses as an
-/// `i64` (`yq_parse_int64`, #8726).
+/// Ambient table of the key nodes of yq mappings (#8262), keyed by path, and the scope it is
+/// installed for (#8726).
 ///
-/// yq's `deleteChild` turns a mapping key into an `int64` whenever `key.Tag != "!!str"` and its
-/// text parses as `int64`, and deleting an `int64` key from a mapping is a no-op — whether the
-/// filter wrote `del(.m[0])`, `del(.m["0"])`, `del(.m.0)`, `del(.m[])`, or `delpaths`. Conversely,
-/// a `!!str`-tagged key (`"0"`, `'0'`, `!!str 0`, or any JSON key) is always deleted by all of
-/// those forms. Because `OwnedValue::Object` holds string keys without YAML tags, `yq_runner` and
-/// `eval_generic`'s cursor bridge install this table for the duration of any yq query containing
-/// `del` or `delpaths`, rebase it across array/object deletions, and update it when an assignment
-/// creates a new integer-keyed mapping entry or replaces a container.
+/// `yq_runner` and `eval_generic`'s cursor bridge install it for the duration of a yq query that
+/// contains `del`, `delpaths`, `omit` or `pick`. `omit` and `pick` read it for the keys an owned
+/// mapping cannot describe itself, which are the collections: it is rebased across array and object
+/// deletions and follows an assignment. What `del` needs to know of a key is the mapping's own note
+/// (ADR-0034, #6547).
 #[cfg(feature = "std")]
 pub mod int_mapping_keys {
     use alloc::rc::Rc;
     use alloc::string::{String, ToString};
     use alloc::vec::Vec;
     use core::cell::{Cell, RefCell};
-    use indexmap::IndexMap;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     use super::alias_identity;
     use super::{
@@ -10225,28 +10221,13 @@ pub mod int_mapping_keys {
 
     #[derive(Clone, Default)]
     pub(super) struct IntKeyTable {
-        entries: Vec<Vec<OwnedValue>>,
-        by_path: HashSet<Vec<u8>>,
         key_nodes: MapKeyNodeEntries,
         key_nodes_by_path: HashMap<Vec<u8>, usize>,
         owner_node_id: Option<usize>,
     }
 
     impl IntKeyTable {
-        fn from_parts(
-            entries: Vec<Vec<OwnedValue>>,
-            key_nodes: MapKeyNodeEntries,
-            owner_node_id: Option<usize>,
-        ) -> Self {
-            let mut by_path = HashSet::with_capacity(entries.len());
-            let mut deduped = vec_with_capacity(entries.len());
-            for entry in entries {
-                if let Some(key) = alias_identity::position_key(&entry) {
-                    if by_path.insert(key) {
-                        deduped.push(entry);
-                    }
-                }
-            }
+        fn new(key_nodes: MapKeyNodeEntries, owner_node_id: Option<usize>) -> Self {
             let mut kn_by_path: HashMap<Vec<u8>, usize> = HashMap::with_capacity(key_nodes.len());
             let mut kn_deduped: MapKeyNodeEntries = vec_with_capacity(key_nodes.len());
             for (path, list) in key_nodes {
@@ -10264,23 +10245,9 @@ pub mod int_mapping_keys {
                 }
             }
             Self {
-                entries: deduped,
-                by_path,
                 key_nodes: kn_deduped,
                 key_nodes_by_path: kn_by_path,
                 owner_node_id,
-            }
-        }
-
-        fn from_entries(entries: Vec<Vec<OwnedValue>>, owner_node_id: Option<usize>) -> Self {
-            Self::from_parts(entries, Vec::new(), owner_node_id)
-        }
-
-        fn insert(&mut self, entry: Vec<OwnedValue>) {
-            if let Some(key) = alias_identity::position_key(&entry) {
-                if self.by_path.insert(key) {
-                    self.entries.push(entry);
-                }
             }
         }
 
@@ -10296,9 +10263,7 @@ pub mod int_mapping_keys {
                         .filter(|(p, _)| p.as_slice() != path.as_slice())
                         .cloned()
                         .collect();
-                    let entries = core::mem::take(&mut self.entries);
-                    let owner = self.owner_node_id;
-                    *self = Self::from_parts(entries, kept, owner);
+                    *self = Self::new(kept, self.owner_node_id);
                 }
                 return;
             }
@@ -10311,56 +10276,26 @@ pub mod int_mapping_keys {
             }
         }
 
-        fn remove_exact(&mut self, entry: &[OwnedValue]) {
-            if let Some(key) = alias_identity::position_key(entry) {
-                if self.by_path.remove(&key) {
-                    self.entries.retain(|existing| existing.as_slice() != entry);
-                }
-            }
-        }
-
-        fn drop_strictly_under(&mut self, prefix: &[OwnedValue]) {
-            let had_under = self
-                .entries
-                .iter()
-                .any(|entry| entry.len() > prefix.len() && entry[..prefix.len()] == prefix[..]);
-            let had_kn_under = self
-                .key_nodes
-                .iter()
-                .any(|(path, _)| path.len() >= prefix.len() && path[..prefix.len()] == prefix[..]);
-            if had_under || had_kn_under {
-                let owner = self.owner_node_id;
-                let kept: Vec<Vec<OwnedValue>> = if had_under {
-                    self.entries
-                        .iter()
-                        .filter(|entry| {
-                            entry.len() <= prefix.len() || entry[..prefix.len()] != prefix[..]
-                        })
-                        .cloned()
-                        .collect()
-                } else {
-                    core::mem::take(&mut self.entries)
-                };
-                let kept_kn: MapKeyNodeEntries = if had_kn_under {
-                    self.key_nodes
-                        .iter()
-                        .filter(|(path, _)| {
-                            path.len() < prefix.len() || path[..prefix.len()] != prefix[..]
-                        })
-                        .cloned()
-                        .collect()
-                } else {
-                    core::mem::take(&mut self.key_nodes)
-                };
-                *self = Self::from_parts(kept, kept_kn, owner);
+        /// Drop the lists of `prefix` itself and of every mapping under it.
+        fn drop_under(&mut self, prefix: &[OwnedValue]) {
+            let under = |path: &[OwnedValue]| {
+                path.len() >= prefix.len() && path[..prefix.len()] == prefix[..]
+            };
+            if self.key_nodes.iter().any(|(path, _)| under(path)) {
+                let kept: MapKeyNodeEntries = self
+                    .key_nodes
+                    .iter()
+                    .filter(|(path, _)| !under(path))
+                    .cloned()
+                    .collect();
+                *self = Self::new(kept, self.owner_node_id);
             }
         }
     }
 
     const STATE_NONE: u8 = 0;
     const STATE_SCOPE: u8 = 1;
-    const STATE_INT_ENTRIES: u8 = 2;
-    const STATE_KEY_NODES: u8 = 4;
+    const STATE_KEY_NODES: u8 = 2;
 
     thread_local! {
         static TABLE: RefCell<Option<Rc<IntKeyTable>>> = const { RefCell::new(None) };
@@ -10374,9 +10309,6 @@ pub mod int_mapping_keys {
             None => STATE_NONE,
             Some(t) => {
                 let mut mask = STATE_SCOPE;
-                if !t.entries.is_empty() {
-                    mask |= STATE_INT_ENTRIES;
-                }
                 if !t.key_nodes.is_empty() {
                     mask |= STATE_KEY_NODES;
                 }
@@ -10391,22 +10323,10 @@ pub mod int_mapping_keys {
         STATE.with(Cell::get) != STATE_NONE
     }
 
-    /// Whether the currently installed table holds at least one int-keyed mapping entry.
-    #[inline(always)]
-    pub(crate) fn has_entries() -> bool {
-        (STATE.with(Cell::get) & STATE_INT_ENTRIES) != 0
-    }
-
     /// Whether the currently installed table holds at least one mapping key-node list (#8262).
     #[inline(always)]
     pub(crate) fn has_key_nodes() -> bool {
         (STATE.with(Cell::get) & STATE_KEY_NODES) != 0
-    }
-
-    /// Whether the currently installed table holds either int-key entries or key-node lists.
-    #[inline(always)]
-    pub(crate) fn has_any_entries() -> bool {
-        (STATE.with(Cell::get) & (STATE_INT_ENTRIES | STATE_KEY_NODES)) != 0
     }
 
     /// Whether the currently installed scope already tracks the document cursor at `node_id`.
@@ -10444,27 +10364,18 @@ pub mod int_mapping_keys {
         }
     }
 
-    /// Install `entries` for the duration of the returned [`Guard`].
-    pub fn enter(entries: Vec<Vec<OwnedValue>>) -> Guard {
-        enter_for_node(entries, None)
+    /// Install an empty table for the duration of the returned [`Guard`].
+    pub fn enter() -> Guard {
+        enter_for_node_with_key_nodes(Vec::new(), None)
     }
 
-    /// Install `entries` tagged with `owner_node_id` for the duration of the returned [`Guard`].
-    pub fn enter_for_node(entries: Vec<Vec<OwnedValue>>, owner_node_id: Option<usize>) -> Guard {
-        enter_for_node_with_key_nodes(entries, Vec::new(), owner_node_id)
-    }
-
-    /// Install both int-key `entries` and mapping `key_nodes` tagged with `owner_node_id` (#8262).
+    /// Install mapping `key_nodes` tagged with `owner_node_id` for the duration of the returned
+    /// [`Guard`] (#8262).
     pub fn enter_for_node_with_key_nodes(
-        entries: Vec<Vec<OwnedValue>>,
         key_nodes: MapKeyNodeEntries,
         owner_node_id: Option<usize>,
     ) -> Guard {
-        let next = Some(Rc::new(IntKeyTable::from_parts(
-            entries,
-            key_nodes,
-            owner_node_id,
-        )));
+        let next = Some(Rc::new(IntKeyTable::new(key_nodes, owner_node_id)));
         let next_state = state_of(&next);
         let prev = TABLE.with(|t| core::mem::replace(&mut *t.borrow_mut(), next));
         STATE.with(|s| s.set(next_state));
@@ -10475,11 +10386,7 @@ pub mod int_mapping_keys {
     #[cold]
     #[inline(never)]
     pub fn snapshot_from_key_nodes(key_nodes: MapKeyNodeEntries) -> Snapshot {
-        Snapshot(Some(Rc::new(IntKeyTable::from_parts(
-            Vec::new(),
-            key_nodes,
-            None,
-        ))))
+        Snapshot(Some(Rc::new(IntKeyTable::new(key_nodes, None))))
     }
 
     /// RAII guard restoring per-document `--eval-all` key-node snapshots on drop (#8262).
@@ -10606,7 +10513,7 @@ pub mod int_mapping_keys {
         }
     }
 
-    /// An empty scoped [`Snapshot`] representing a constructed value with no int-keyed entries.
+    /// An empty scoped [`Snapshot`] representing a constructed value with no recorded key nodes.
     #[cold]
     #[inline(never)]
     pub(crate) fn empty_snapshot() -> Snapshot {
@@ -10634,18 +10541,8 @@ pub mod int_mapping_keys {
         step: &OwnedValue,
     ) -> Guard {
         let need = prefix.len() + 1;
-        let shift_from = |table: &IntKeyTable| -> (Vec<Vec<OwnedValue>>, MapKeyNodeEntries) {
-            let entries = table
-                .entries
-                .iter()
-                .filter(|entry| {
-                    entry.len() > need
-                        && entry[..prefix.len()] == prefix[..]
-                        && &entry[prefix.len()] == step
-                })
-                .map(|entry| entry[need..].to_vec())
-                .collect();
-            let key_nodes = table
+        let shift_from = |table: &IntKeyTable| -> MapKeyNodeEntries {
+            table
                 .key_nodes
                 .iter()
                 .filter(|(path, _)| {
@@ -10654,22 +10551,16 @@ pub mod int_mapping_keys {
                         && &path[prefix.len()] == step
                 })
                 .map(|(path, list)| (path[need..].to_vec(), list.clone()))
-                .collect();
-            (entries, key_nodes)
+                .collect()
         };
-        let (shifted, shifted_kn) = if let Some(Snapshot(src)) = snap {
-            src.as_deref()
-                .map_or_else(|| (Vec::new(), Vec::new()), shift_from)
-        } else if has_any_entries() {
-            TABLE.with(|t| {
-                t.borrow()
-                    .as_deref()
-                    .map_or_else(|| (Vec::new(), Vec::new()), shift_from)
-            })
+        let shifted = if let Some(Snapshot(src)) = snap {
+            src.as_deref().map_or_else(Vec::new, shift_from)
+        } else if has_key_nodes() {
+            TABLE.with(|t| t.borrow().as_deref().map_or_else(Vec::new, shift_from))
         } else {
-            (Vec::new(), Vec::new())
+            Vec::new()
         };
-        enter_for_node_with_key_nodes(shifted, shifted_kn, None)
+        enter_for_node_with_key_nodes(shifted, None)
     }
 
     /// Shift all entries under `prefix` + `step` down to root (for `map`, `map_values`, `.[]`,
@@ -10755,313 +10646,6 @@ pub mod int_mapping_keys {
                 let d = doc?;
                 let steps = alias_identity::concrete_steps(other, d)?;
                 get_value_at_path(d, &steps)
-            }
-        }
-    }
-
-    /// Resolve a computed object-literal key expression (`{0: 1}`, `{0x1: 5}`, `{(0 + 1): 5}`,
-    /// `{($k): 5}`) to `(key_text, is_int)` without side effects (#8726).
-    fn resolve_object_key_expr(k: &Expr, doc: Option<&OwnedValue>) -> Option<(String, bool)> {
-        match eval_pure_object_key(k, doc)? {
-            OwnedValue::Int(n) => Some((n.to_string(), true)),
-            OwnedValue::NumberLiteral(NumberRepr::Int(_), raw) => Some((raw.to_string(), true)),
-            OwnedValue::String(s) => Some((s.to_string(), false)),
-            _ => None,
-        }
-    }
-
-    /// Collect int-keyed paths for a constructed expression (`{0: 1}`, `[., {"0": 2}]`,
-    /// `{"a": .a, "b": .b}`), respecting duplicate-key last-entry-wins and copying entries from
-    /// `.` or static-path subexpressions out of `src_entries`.
-    fn collect_expr_int_keys(
-        expr: &Expr,
-        doc: Option<&OwnedValue>,
-        src_entries: &[Vec<OwnedValue>],
-        prefix: &mut Vec<OwnedValue>,
-        out: &mut Vec<Vec<OwnedValue>>,
-    ) {
-        let expr = last_branch_expr(expr);
-        match expr {
-            Expr::Object(entries) => {
-                // Duplicate keys follow last-entry-wins (`{0: 1, "0": 2}` is string-keyed;
-                // `{"0": 2, 0: 1}` is int-keyed).
-                let mut resolved: IndexMap<String, (bool, &Expr)> = IndexMap::new();
-                for entry in entries {
-                    let (key_text, is_int) = match &entry.key {
-                        ObjectKey::Literal(s) => (s.clone(), false),
-                        ObjectKey::Expr(k) => match resolve_object_key_expr(k, doc) {
-                            Some(pair) => pair,
-                            None => continue,
-                        },
-                        ObjectKey::Bare => continue,
-                    };
-                    resolved.insert(key_text, (is_int, &entry.value));
-                }
-                for (key_text, (is_int, value_expr)) in resolved {
-                    prefix.push(OwnedValue::String(key_text.into()));
-                    if is_int {
-                        out.push(prefix.clone());
-                    }
-                    collect_expr_int_keys(value_expr, doc, src_entries, prefix, out);
-                    prefix.pop();
-                }
-            }
-            Expr::Array(inner) => {
-                let items: &[Expr] = match unwrap_paren(inner) {
-                    Expr::Comma(items) => items.as_slice(),
-                    Expr::Builtin(Builtin::Empty) => &[],
-                    single => core::slice::from_ref(single),
-                };
-                for (i, item) in items.iter().enumerate() {
-                    prefix.push(OwnedValue::Int(i as i64));
-                    collect_expr_int_keys(item, doc, src_entries, prefix, out);
-                    prefix.pop();
-                }
-            }
-            _ => {
-                if !src_entries.is_empty() {
-                    if let Some(src) = static_steps_opt(expr, doc) {
-                        for entry in src_entries {
-                            if entry.len() > src.len() && entry[..src.len()] == src[..] {
-                                let mut moved =
-                                    vec_with_capacity(prefix.len() + entry.len() - src.len());
-                                moved.extend_from_slice(prefix);
-                                moved.extend_from_slice(&entry[src.len()..]);
-                                out.push(moved);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Apply an object-literal merge (`+` / `*`) onto `table` at `target_prefix` (and optionally
-    /// mirror into `siblings`).
-    fn apply_object_merge_expr(
-        table: &mut IntKeyTable,
-        target_prefix: &[OwnedValue],
-        rhs_expr: &Expr,
-        src_doc: Option<&OwnedValue>,
-        src_entries: &[Vec<OwnedValue>],
-        deep: bool,
-        post_doc: Option<&OwnedValue>,
-    ) {
-        let rhs = last_branch_expr(rhs_expr);
-        match rhs {
-            Expr::Object(entries) => {
-                let mut resolved: IndexMap<String, (bool, &Expr)> = IndexMap::new();
-                for entry in entries {
-                    let (key_text, is_int) = match &entry.key {
-                        ObjectKey::Literal(s) => (s.clone(), false),
-                        ObjectKey::Expr(k) => match resolve_object_key_expr(k, src_doc) {
-                            Some(pair) => pair,
-                            None => continue,
-                        },
-                        ObjectKey::Bare => continue,
-                    };
-                    resolved.insert(key_text, (is_int, &entry.value));
-                }
-                for (key_text, (is_int, val_expr)) in resolved {
-                    let mut key_path = vec_with_capacity(target_prefix.len() + 1);
-                    key_path.extend_from_slice(target_prefix);
-                    key_path.push(OwnedValue::String(key_text.into()));
-                    let siblings = post_doc
-                        .map(|doc| alias_identity::sibling_paths_for(doc, &key_path))
-                        .unwrap_or_default();
-                    if is_int {
-                        table.insert(key_path.clone());
-                        for sib in &siblings {
-                            table.insert(sib.clone());
-                        }
-                    } else {
-                        table.remove_exact(&key_path);
-                        for sib in &siblings {
-                            table.remove_exact(sib);
-                        }
-                    }
-                    if deep && matches!(last_branch_expr(val_expr), Expr::Object(_)) {
-                        apply_object_merge_expr(
-                            table,
-                            &key_path,
-                            val_expr,
-                            src_doc,
-                            src_entries,
-                            true,
-                            post_doc,
-                        );
-                    } else {
-                        table.drop_strictly_under(&key_path);
-                        for sib in &siblings {
-                            table.drop_strictly_under(sib);
-                        }
-                        let mut nested = Vec::new();
-                        let mut scratch = key_path.clone();
-                        collect_expr_int_keys(
-                            val_expr,
-                            src_doc,
-                            src_entries,
-                            &mut scratch,
-                            &mut nested,
-                        );
-                        for entry in nested {
-                            if let Some(doc) = post_doc {
-                                for sib in alias_identity::sibling_paths_for(doc, &entry) {
-                                    table.insert(sib);
-                                }
-                            }
-                            table.insert(entry);
-                        }
-                    }
-                }
-            }
-            _ => {
-                if !src_entries.is_empty() {
-                    if let Some(src) = static_steps_opt(rhs, src_doc) {
-                        for entry in src_entries {
-                            if entry.len() > src.len() && entry[..src.len()] == src[..] {
-                                let mut moved = vec_with_capacity(
-                                    target_prefix.len() + entry.len() - src.len(),
-                                );
-                                moved.extend_from_slice(target_prefix);
-                                moved.extend_from_slice(&entry[src.len()..]);
-                                if let Some(doc) = post_doc {
-                                    for sib in alias_identity::sibling_paths_for(doc, &moved) {
-                                        table.insert(sib);
-                                    }
-                                }
-                                table.insert(moved);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Compute the `int_mapping_keys` entries describing the output of `stage` evaluated against a
-    /// document whose current entries are `src_entries`.
-    fn entries_for_expr(
-        stage: &Expr,
-        doc: Option<&OwnedValue>,
-        src_entries: &[Vec<OwnedValue>],
-    ) -> Vec<Vec<OwnedValue>> {
-        let stage = last_branch_expr(stage);
-        match stage {
-            Expr::Object(_) | Expr::Array(_) => {
-                let mut out = Vec::new();
-                let mut prefix = Vec::new();
-                collect_expr_int_keys(stage, doc, src_entries, &mut prefix, &mut out);
-                out
-            }
-            Expr::Arithmetic {
-                op: op @ (ArithOp::Add | ArithOp::Mul(_)),
-                left,
-                right,
-                ..
-            } if matches!(unwrap_paren(left), Expr::Identity) => {
-                let mut table = IntKeyTable::from_entries(src_entries.to_vec(), None);
-                apply_object_merge_expr(
-                    &mut table,
-                    &[],
-                    right,
-                    doc,
-                    src_entries,
-                    matches!(op, ArithOp::Mul(_)),
-                    None,
-                );
-                table.entries
-            }
-            Expr::Pipe(stages) if !stages.is_empty() => {
-                if !src_entries.is_empty() {
-                    if let Some(src) = static_steps_opt(stage, doc) {
-                        return src_entries
-                            .iter()
-                            .filter(|entry| {
-                                entry.len() > src.len() && entry[..src.len()] == src[..]
-                            })
-                            .map(|entry| entry[src.len()..].to_vec())
-                            .collect();
-                    }
-                }
-                // Fold across compound pipe expressions (e.g. `.[0] | del(.[0])`,
-                // `.[0] | . = {"0": 1}`, `.[0] | .[1] = 2`, `.[0] | . += {1: 2}`).
-                let mut cur_entries = src_entries.to_vec();
-                let mut cur_doc = doc.cloned();
-                for sub in stages {
-                    match unwrap_paren(sub) {
-                        Expr::Assign { path, value } => {
-                            let mut table = IntKeyTable::from_entries(cur_entries, None);
-                            let rhs_rel = entries_for_expr(value, cur_doc.as_ref(), &table.entries);
-                            if let Some(ref d) = cur_doc {
-                                for created in created_int_keys_for_path(d, path) {
-                                    table.insert(created);
-                                }
-                            }
-                            if let Some(target) = static_steps_opt(path, cur_doc.as_ref()) {
-                                table.drop_strictly_under(&target);
-                                for rel in rhs_rel {
-                                    let mut moved = vec_with_capacity(target.len() + rel.len());
-                                    moved.extend_from_slice(&target);
-                                    moved.extend_from_slice(&rel);
-                                    table.insert(moved);
-                                }
-                            }
-                            cur_entries = table.entries;
-                            cur_doc = None;
-                        }
-                        Expr::CompoundAssign {
-                            path,
-                            op: op @ (AssignOp::Add | AssignOp::Mul(_)),
-                            value,
-                        } => {
-                            let mut table = IntKeyTable::from_entries(cur_entries, None);
-                            if let Some(ref d) = cur_doc {
-                                for created in created_int_keys_for_path(d, path) {
-                                    table.insert(created);
-                                }
-                            }
-                            if let Some(target) = static_steps_opt(path, cur_doc.as_ref()) {
-                                let snap = table.entries.clone();
-                                apply_object_merge_expr(
-                                    &mut table,
-                                    &target,
-                                    value,
-                                    cur_doc.as_ref(),
-                                    &snap,
-                                    matches!(op, AssignOp::Mul(_)),
-                                    None,
-                                );
-                            }
-                            cur_entries = table.entries;
-                            cur_doc = None;
-                        }
-                        _ if stage_keeps_root(sub) => {}
-                        _ => {
-                            let next_doc = cur_doc.as_ref().and_then(|d| {
-                                let steps = static_steps_opt(sub, Some(d))?;
-                                get_value_at_path(d, &steps)
-                            });
-                            cur_entries = entries_for_expr(sub, cur_doc.as_ref(), &cur_entries);
-                            cur_doc = next_doc;
-                        }
-                    }
-                }
-                cur_entries
-            }
-            _ => {
-                if !src_entries.is_empty() {
-                    if let Some(src) = static_steps_opt(stage, doc) {
-                        return src_entries
-                            .iter()
-                            .filter(|entry| {
-                                entry.len() > src.len() && entry[..src.len()] == src[..]
-                            })
-                            .map(|entry| entry[src.len()..].to_vec())
-                            .collect();
-                    }
-                }
-                Vec::new()
             }
         }
     }
@@ -11253,7 +10837,7 @@ pub mod int_mapping_keys {
                 if left_kn.is_empty() {
                     return right_kn;
                 }
-                let mut table = IntKeyTable::from_parts(Vec::new(), left_kn, None);
+                let mut table = IntKeyTable::new(left_kn, None);
                 merge_key_nodes_into_table(&mut table, &[], &right_kn, None);
                 table.key_nodes
             }
@@ -11270,11 +10854,11 @@ pub mod int_mapping_keys {
                 for sub in stages {
                     match unwrap_paren(sub) {
                         Expr::Assign { path, value } => {
-                            let mut table = IntKeyTable::from_parts(Vec::new(), cur_kn, None);
+                            let mut table = IntKeyTable::new(cur_kn, None);
                             let rhs_rel =
                                 key_nodes_for_expr(value, cur_doc.as_ref(), &table.key_nodes);
                             if let Some(target) = static_steps_opt(path, cur_doc.as_ref()) {
-                                table.drop_strictly_under(&target);
+                                table.drop_under(&target);
                                 for (rel_path, list) in rhs_rel {
                                     let mut moved =
                                         vec_with_capacity(target.len() + rel_path.len());
@@ -11291,7 +10875,7 @@ pub mod int_mapping_keys {
                             op: AssignOp::Add | AssignOp::Mul(_),
                             value,
                         } => {
-                            let mut table = IntKeyTable::from_parts(Vec::new(), cur_kn, None);
+                            let mut table = IntKeyTable::new(cur_kn, None);
                             let rhs_rel =
                                 key_nodes_for_expr(value, cur_doc.as_ref(), &table.key_nodes);
                             if let Some(target) = static_steps_opt(path, cur_doc.as_ref()) {
@@ -11338,33 +10922,20 @@ pub mod int_mapping_keys {
         stage: &Expr,
         doc: Option<&OwnedValue>,
     ) -> Snapshot {
-        let (entries, key_nodes) = if let Some(Snapshot(src)) = snap {
-            let src_entries: &[Vec<OwnedValue>] =
-                src.as_ref().map_or(&[], |table| table.entries.as_slice());
+        let key_nodes = if let Some(Snapshot(src)) = snap {
             let src_kn: &[(Vec<OwnedValue>, MapKeyNodeList)] =
                 src.as_ref().map_or(&[], |table| table.key_nodes.as_slice());
-            (
-                entries_for_expr(stage, doc, src_entries),
-                key_nodes_for_expr(stage, doc, src_kn),
-            )
+            key_nodes_for_expr(stage, doc, src_kn)
         } else {
             TABLE.with(|t| {
                 let borrow = t.borrow();
-                let src_entries: &[Vec<OwnedValue>] = borrow
-                    .as_ref()
-                    .map_or(&[], |table| table.entries.as_slice());
                 let src_kn: &[(Vec<OwnedValue>, MapKeyNodeList)] = borrow
                     .as_ref()
                     .map_or(&[], |table| table.key_nodes.as_slice());
-                (
-                    entries_for_expr(stage, doc, src_entries),
-                    key_nodes_for_expr(stage, doc, src_kn),
-                )
+                key_nodes_for_expr(stage, doc, src_kn)
             })
         };
-        Snapshot(Some(Rc::new(IntKeyTable::from_parts(
-            entries, key_nodes, None,
-        ))))
+        Snapshot(Some(Rc::new(IntKeyTable::new(key_nodes, None))))
     }
 
     /// Transition `int_mapping_keys` past a pipe `stage` relative to `snap` (or the live table
@@ -11430,37 +11001,22 @@ pub mod int_mapping_keys {
                 return;
             };
             let target_doc = pre_target.or(self.pre_target.as_ref());
-            let (child_entries, child_kn) = TABLE.with(|t| {
+            let child_kn = TABLE.with(|t| {
                 let borrow = t.borrow();
-                let cur: &[Vec<OwnedValue>] = borrow
-                    .as_ref()
-                    .map_or(&[], |table| table.entries.as_slice());
                 let cur_kn: &[(Vec<OwnedValue>, MapKeyNodeList)] = borrow
                     .as_ref()
                     .map_or(&[], |table| table.key_nodes.as_slice());
                 if stage_keeps_root(filter_expr) {
-                    (cur.to_vec(), cur_kn.to_vec())
+                    cur_kn.to_vec()
                 } else {
-                    (
-                        entries_for_expr(filter_expr, target_doc, cur),
-                        key_nodes_for_expr(filter_expr, target_doc, cur_kn),
-                    )
+                    key_nodes_for_expr(filter_expr, target_doc, cur_kn)
                 }
             });
             let mut next = (*prev).clone();
-            next.drop_strictly_under(&prefix);
+            next.drop_under(&prefix);
             let prefix_siblings = alias_identity::sibling_paths_for(post_doc, &prefix);
             for sib in &prefix_siblings {
-                next.drop_strictly_under(sib);
-            }
-            for child in child_entries {
-                let mut full = vec_with_capacity(prefix.len() + child.len());
-                full.extend_from_slice(&prefix);
-                full.extend_from_slice(&child);
-                for sib in alias_identity::sibling_paths_for(post_doc, &full) {
-                    next.insert(sib);
-                }
-                next.insert(full);
+                next.drop_under(sib);
             }
             for (rel_path, list) in child_kn {
                 let mut full = vec_with_capacity(prefix.len() + rel_path.len());
@@ -11481,46 +11037,16 @@ pub mod int_mapping_keys {
     #[inline(never)]
     pub(crate) fn enter_subpath_expr(path: &Expr, doc: &OwnedValue) -> SubpathGuard {
         let prefix = alias_identity::concrete_steps(path, doc);
-        let (shifted_vec, shifted_kn) = if has_any_entries() {
-            prefix
-                .as_ref()
-                .map(|prefix| {
-                    TABLE.with(|t| {
-                        t.borrow()
-                            .as_ref()
-                            .map(|table| {
-                                let entries = table
-                                    .entries
-                                    .iter()
-                                    .filter(|entry| {
-                                        entry.len() > prefix.len()
-                                            && entry[..prefix.len()] == prefix[..]
-                                    })
-                                    .map(|entry| entry[prefix.len()..].to_vec())
-                                    .collect::<Vec<_>>();
-                                let kn = table
-                                    .key_nodes
-                                    .iter()
-                                    .filter(|(p, _)| {
-                                        p.len() >= prefix.len() && p[..prefix.len()] == prefix[..]
-                                    })
-                                    .map(|(p, list)| (p[prefix.len()..].to_vec(), list.clone()))
-                                    .collect::<MapKeyNodeEntries>();
-                                (entries, kn)
-                            })
-                            .unwrap_or_default()
-                    })
-                })
-                .unwrap_or_default()
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let mut shifted = Vec::new();
+        if let Some(prefix) = prefix.as_ref().filter(|_| has_key_nodes()) {
+            TABLE.with(|t| {
+                if let Some(table) = t.borrow().as_ref() {
+                    shift_key_nodes_under(&table.key_nodes, prefix, &[], &mut shifted);
+                }
+            });
+        }
         let pre_target = prefix.as_ref().and_then(|p| get_value_at_path(doc, p));
-        let next = Some(Rc::new(IntKeyTable::from_parts(
-            shifted_vec,
-            shifted_kn,
-            None,
-        )));
+        let next = Some(Rc::new(IntKeyTable::new(shifted, None)));
         let next_state = state_of(&next);
         let prev = TABLE.with(|t| core::mem::replace(&mut *t.borrow_mut(), next));
         STATE.with(|s| s.set(next_state));
@@ -11540,37 +11066,26 @@ pub mod int_mapping_keys {
             return;
         }
         mutate_table(|table| {
-            let next_entries = entries_for_expr(filter_expr, Some(pre_doc), &table.entries);
-            let next_kn = key_nodes_for_expr(filter_expr, Some(pre_doc), &table.key_nodes);
-            *table = IntKeyTable::from_parts(next_entries, next_kn, None);
+            let next = key_nodes_for_expr(filter_expr, Some(pre_doc), &table.key_nodes);
+            *table = IntKeyTable::new(next, None);
         });
     }
 
-    /// Rebase tracked int-keyed mapping entries and key-node lists past `ops`.
+    /// Rebase the recorded key-node lists past `ops`.
     #[cold]
     #[inline(never)]
     pub(crate) fn rebase(ops: &[RemovalOp]) {
-        if ops.is_empty() || !has_any_entries() {
+        if ops.is_empty() || !has_key_nodes() {
             return;
         }
         let next = TABLE.with(|t| {
             let borrow = t.borrow();
             let table = borrow.as_ref()?;
-            let removals = alias_identity::RemovalIndex::new(ops);
-            let mut rebased = vec_with_capacity(table.entries.len());
-            for entry in &table.entries {
-                if let Some(moved) = alias_identity::rebase_path(entry, &removals) {
-                    rebased.push(moved);
-                }
-            }
             // Each removal on its own, built once: the mappings below all ask the same ones.
-            let each: Vec<_> = if table.key_nodes.is_empty() {
-                Vec::new()
-            } else {
-                ops.iter()
-                    .map(|op| alias_identity::RemovalIndex::new(core::slice::from_ref(op)))
-                    .collect()
-            };
+            let each: Vec<_> = ops
+                .iter()
+                .map(|op| alias_identity::RemovalIndex::new(core::slice::from_ref(op)))
+                .collect();
             let mut rebased_kn: MapKeyNodeEntries = vec_with_capacity(table.key_nodes.len());
             for (path, list) in &table.key_nodes {
                 let mut cur_path = path.clone();
@@ -11596,7 +11111,7 @@ pub mod int_mapping_keys {
                     rebased_kn.push((cur_path, cur_list));
                 }
             }
-            Some(Rc::new(IntKeyTable::from_parts(rebased, rebased_kn, None)))
+            Some(Rc::new(IntKeyTable::new(rebased_kn, None)))
         });
         if let Some(next) = next {
             let next_state = state_of(&Some(Rc::clone(&next)));
@@ -11605,44 +11120,11 @@ pub mod int_mapping_keys {
         }
     }
 
-    /// Collect new integer-keyed mapping entries that writing along `path` against `pre` creates.
-    fn created_int_keys_for_path(pre: &OwnedValue, path: &Expr) -> Vec<Vec<OwnedValue>> {
-        let mut components = Vec::new();
-        push_path_components(&mut components, path);
-        let mut prefix: Vec<OwnedValue> = vec_with_capacity(components.len());
-        let mut cur = Some(pre);
-        let mut created: Vec<Vec<OwnedValue>> = Vec::new();
-        for component in &components {
-            if let (Some(OwnedValue::Object(map)), Expr::Index { idx, key: None }) =
-                (cur, unwrap_path_component(component).0)
-            {
-                let text = idx.to_string();
-                let exists = map.contains_key(text.as_str());
-                let next = map.get(text.as_str());
-                prefix.push(OwnedValue::String(text.into()));
-                if !exists {
-                    created.push(prefix.clone());
-                    break;
-                }
-                cur = next;
-                continue;
-            }
-            let Some(step) = alias_identity::resolve_step_for_container(component, cur, false)
-            else {
-                break;
-            };
-            cur = alias_identity::child(cur, &step);
-            prefix.push(step);
-        }
-        created
-    }
-
     /// Precomputed subtree assignment plan resolved against pre-assignment `pristine` so
     /// self-overwriting paths (`.a = .a[0]`, `.a = .a[-1]`) and multi-path assigns (`(.a, .b) = .a`)
-    /// read pre-assignment coordinates and int-key entries (#8726).
+    /// read pre-assignment coordinates and key nodes (#8726).
     pub(crate) struct SubtreeAssignPlan {
         targets: Vec<Vec<OwnedValue>>,
-        rhs_relative: Vec<Vec<OwnedValue>>,
         rhs_key_nodes: MapKeyNodeEntries,
     }
 
@@ -11664,25 +11146,18 @@ pub mod int_mapping_keys {
         if targets.is_empty() {
             return None;
         }
-        let (rhs_relative, rhs_key_nodes) = TABLE.with(|t| {
+        let rhs_key_nodes = TABLE.with(|t| {
             let borrow = t.borrow();
-            let src_entries: &[Vec<OwnedValue>] = borrow
-                .as_ref()
-                .map_or(&[], |table| table.entries.as_slice());
             let src_kn: &[(Vec<OwnedValue>, MapKeyNodeList)] = borrow
                 .as_ref()
                 .map_or(&[], |table| table.key_nodes.as_slice());
-            (
-                entries_for_expr(value_expr, Some(pre), src_entries),
-                key_nodes_for_expr(value_expr, Some(pre), src_kn),
-            )
+            key_nodes_for_expr(value_expr, Some(pre), src_kn)
         });
-        if !has_any_entries() && rhs_relative.is_empty() && rhs_key_nodes.is_empty() {
+        if !has_key_nodes() && rhs_key_nodes.is_empty() {
             return None;
         }
         Some(SubtreeAssignPlan {
             targets,
-            rhs_relative,
             rhs_key_nodes,
         })
     }
@@ -11694,18 +11169,9 @@ pub mod int_mapping_keys {
         pub(crate) fn apply(self, post: &OwnedValue) {
             mutate_table(|table| {
                 for target in &self.targets {
-                    table.drop_strictly_under(target);
+                    table.drop_under(target);
                     for sib in alias_identity::sibling_paths_for(post, target) {
-                        table.drop_strictly_under(&sib);
-                    }
-                    for rel in &self.rhs_relative {
-                        let mut moved = vec_with_capacity(target.len() + rel.len());
-                        moved.extend_from_slice(target);
-                        moved.extend_from_slice(rel);
-                        for sib in alias_identity::sibling_paths_for(post, &moved) {
-                            table.insert(sib);
-                        }
-                        table.insert(moved);
+                        table.drop_under(&sib);
                     }
                     for (rel_path, list) in &self.rhs_key_nodes {
                         let mut moved = vec_with_capacity(target.len() + rel_path.len());
@@ -11725,11 +11191,9 @@ pub mod int_mapping_keys {
     /// Precomputed compound merge (`+=` / `*=`) plan resolved against pre-merge `pristine` (#8726).
     pub(crate) struct CompoundMergePlan<'e> {
         targets: Vec<Vec<OwnedValue>>,
-        src_entries: Vec<Vec<OwnedValue>>,
         src_key_nodes: MapKeyNodeEntries,
         src_doc: Option<OwnedValue>,
         value_expr: &'e Expr,
-        deep: bool,
     }
 
     /// Prepare a [`CompoundMergePlan`] for `+=` / `*=` when RHS is an object literal or static path.
@@ -11739,14 +11203,13 @@ pub mod int_mapping_keys {
         pre: &OwnedValue,
         paths: &[Expr],
         value_expr: &'e Expr,
-        deep: bool,
     ) -> Option<CompoundMergePlan<'e>> {
         if !has_scope() {
             return None;
         }
         let rhs = last_branch_expr(value_expr);
         let is_obj_literal = matches!(rhs, Expr::Object(_));
-        if !is_obj_literal && !has_any_entries() {
+        if !is_obj_literal && !has_key_nodes() {
             return None;
         }
         let targets: Vec<Vec<OwnedValue>> = paths
@@ -11756,20 +11219,18 @@ pub mod int_mapping_keys {
         if targets.is_empty() {
             return None;
         }
-        let (src_entries, src_key_nodes) = TABLE.with(|t| {
+        let src_key_nodes = TABLE.with(|t| {
             t.borrow()
                 .as_ref()
-                .map(|table| (table.entries.clone(), table.key_nodes.clone()))
+                .map(|table| table.key_nodes.clone())
                 .unwrap_or_default()
         });
-        let src_doc = (!src_entries.is_empty() || !src_key_nodes.is_empty()).then(|| pre.clone());
+        let src_doc = (!src_key_nodes.is_empty()).then(|| pre.clone());
         Some(CompoundMergePlan {
             targets,
-            src_entries,
             src_key_nodes,
             src_doc,
             value_expr,
-            deep,
         })
     }
 
@@ -11782,15 +11243,6 @@ pub mod int_mapping_keys {
                 key_nodes_for_expr(self.value_expr, self.src_doc.as_ref(), &self.src_key_nodes);
             mutate_table(|table| {
                 for target in &self.targets {
-                    apply_object_merge_expr(
-                        table,
-                        target,
-                        self.value_expr,
-                        self.src_doc.as_ref(),
-                        &self.src_entries,
-                        self.deep,
-                        Some(post),
-                    );
                     if !rhs_kn.is_empty() {
                         merge_key_nodes_into_table(table, target, &rhs_kn, Some(post));
                     }
@@ -11872,17 +11324,7 @@ pub mod int_mapping_keys {
     }
 
     #[inline(always)]
-    pub(crate) fn has_entries() -> bool {
-        false
-    }
-
-    #[inline(always)]
     pub(crate) fn has_key_nodes() -> bool {
-        false
-    }
-
-    #[inline(always)]
-    pub(crate) fn has_any_entries() -> bool {
         false
     }
 
@@ -11891,16 +11333,11 @@ pub mod int_mapping_keys {
         false
     }
 
-    pub fn enter(_entries: Vec<Vec<OwnedValue>>) -> Guard {
-        Guard
-    }
-
-    pub fn enter_for_node(_entries: Vec<Vec<OwnedValue>>, _owner_node_id: Option<usize>) -> Guard {
+    pub fn enter() -> Guard {
         Guard
     }
 
     pub fn enter_for_node_with_key_nodes(
-        _entries: Vec<Vec<OwnedValue>>,
         _key_nodes: MapKeyNodeEntries,
         _owner_node_id: Option<usize>,
     ) -> Guard {
@@ -12013,7 +11450,6 @@ pub mod int_mapping_keys {
         _pre: &OwnedValue,
         _paths: &[Expr],
         _value_expr: &'e Expr,
-        _deep: bool,
     ) -> Option<CompoundMergePlan<'e>> {
         None
     }
@@ -24213,7 +23649,7 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         && int_keys_comma.is_none()
         && !int_mapping_keys::stage_keeps_root(first);
     let int_keys_pre_doc = ((int_keys_stage_leaves || int_keys_comma.is_some())
-        && int_mapping_keys::has_any_entries())
+        && int_mapping_keys::has_key_nodes())
     // STYLE-0012: best-effort snapshot for int_mapping_keys path resolution; errors are discarded via .ok().
     .then(|| to_owned::<S, _>(&value).ok())
     .flatten();
@@ -24295,7 +23731,7 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             let _alias_target_guard =
                 yq_leaves_alias.then(|| yq_update_target_is_alias::enter(false));
             let _int_keys_guard = if int_keys_first_is_root {
-                (idx > 0).then(|| int_mapping_keys::enter(Vec::new()))
+                (idx > 0).then(int_mapping_keys::enter)
             } else if let Some(ref steps) = int_keys_iterate {
                 Some(steps.guard_for_from(int_keys_pre_table.as_ref(), idx))
             } else if let Some(branches) = int_keys_comma {
@@ -38675,26 +38111,26 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::Any => builtin_any::<W, S>(value, optional),
         Builtin::AnyF(cond) => {
             let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(|| int_mapping_keys::enter(Vec::new()));
+                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || builtin_any_f::<W, S>(cond, value, optional))
         }
         Builtin::AnyCond(gen, cond) => builtin_any_cond::<W, S>(gen, cond, value, optional),
         Builtin::All => builtin_all::<W, S>(value, optional),
         Builtin::AllF(cond) => {
             let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(|| int_mapping_keys::enter(Vec::new()));
+                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || builtin_all_f::<W, S>(cond, value, optional))
         }
         Builtin::AnyC(f, extra) => {
             let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(|| int_mapping_keys::enter(Vec::new()));
+                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || {
                 builtin_any_all_c::<W, S>(f, extra.is_some(), value, optional, true)
             })
         }
         Builtin::AllC(f, extra) => {
             let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(|| int_mapping_keys::enter(Vec::new()));
+                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || {
                 builtin_any_all_c::<W, S>(f, extra.is_some(), value, optional, false)
             })
@@ -38704,12 +38140,12 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::Max => builtin_max::<W, S>(value, optional),
         Builtin::MinBy(f) => {
             let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(|| int_mapping_keys::enter(Vec::new()));
+                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || builtin_min_by::<W, S>(f, value, optional))
         }
         Builtin::MaxBy(f) => {
             let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(|| int_mapping_keys::enter(Vec::new()));
+                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || builtin_max_by::<W, S>(f, value, optional))
         }
 
@@ -38769,19 +38205,19 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::FlattenDepth(depth) => builtin_flatten_depth::<W, S>(depth, value, optional),
         Builtin::GroupBy(f) => {
             let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(|| int_mapping_keys::enter(Vec::new()));
+                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || builtin_group_by::<W, S>(f, value, optional))
         }
         Builtin::Unique => builtin_unique::<W, S>(value, optional),
         Builtin::UniqueBy(f) => {
             let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(|| int_mapping_keys::enter(Vec::new()));
+                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || builtin_unique_by::<W, S>(f, value, optional))
         }
         Builtin::Sort => builtin_sort::<W, S>(value, optional),
         Builtin::SortBy(f) => {
             let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(|| int_mapping_keys::enter(Vec::new()));
+                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || builtin_sort_by::<W, S>(f, value, optional))
         }
 
@@ -38790,7 +38226,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::FromEntries => builtin_from_entries::<W, S>(value, optional),
         Builtin::WithEntries(f) => {
             let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(|| int_mapping_keys::enter(Vec::new()));
+                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || builtin_with_entries::<W, S>(f, value, optional))
         }
 
@@ -38884,7 +38320,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::RecurseCond(f, cond) => builtin_recurse_cond::<W, S>(f, cond, value, optional),
         Builtin::Walk(f) => {
             let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(|| int_mapping_keys::enter(Vec::new()));
+                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || builtin_walk::<W, S>(f, value, optional))
         }
         Builtin::IsValid(expr) => builtin_isvalid::<W, S>(expr, value, optional),
@@ -55364,7 +54800,7 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 && yq_owned_at_doc_root::active();
             let _at_root_guard = at_root.then(|| yq_owned_at_doc_root::enter(false));
             let _int_keys_guard = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(|| int_mapping_keys::enter(Vec::new()));
+                .then(int_mapping_keys::enter);
             let _detach_guard = (at_root && yq_slice_stage_is_root_self(first))
                 .then(|| super::eval_generic::enter_origin_detached(true))
                 .flatten();
@@ -55418,7 +54854,7 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         && int_keys_comma.is_none()
         && !int_mapping_keys::stage_keeps_root(first);
     let int_keys_pre_doc = ((int_keys_stage_leaves || int_keys_comma.is_some())
-        && int_mapping_keys::has_any_entries())
+        && int_mapping_keys::has_key_nodes())
     // STYLE-0012: best-effort snapshot for int_mapping_keys path resolution; errors are discarded via .ok().
     .then(|| to_owned::<S, _>(&value).ok())
     .flatten();
@@ -55520,7 +54956,7 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 let _child_guard =
                     (yq_first_is_root && idx > 0).then(|| yq_owned_at_doc_root::enter(false));
                 let _int_child_guard = if int_keys_first_is_root {
-                    (idx > 0).then(|| int_mapping_keys::enter(Vec::new()))
+                    (idx > 0).then(int_mapping_keys::enter)
                 } else if let Some(ref steps) = int_keys_iterate {
                     Some(steps.guard_for(idx))
                 } else if let Some(branches) = int_keys_comma {
@@ -55724,9 +55160,9 @@ impl YqIterateSteps {
             }
             Self::Object(prefix, keys) => match keys.get(idx) {
                 Some(step) => int_mapping_keys::enter_prefix_step_from(snap, prefix, step),
-                None => int_mapping_keys::enter(Vec::new()),
+                None => int_mapping_keys::enter(),
             },
-            Self::Empty => int_mapping_keys::enter(Vec::new()),
+            Self::Empty => int_mapping_keys::enter(),
         }
     }
 
@@ -55740,7 +55176,7 @@ impl YqIterateSteps {
 fn yq_iterate_child_steps<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: &StandardJson<'_, W>,
 ) -> YqIterateSteps {
-    if !int_mapping_keys::has_any_entries() {
+    if !int_mapping_keys::has_key_nodes() {
         return YqIterateSteps::Empty;
     }
     match value {
@@ -55772,7 +55208,7 @@ pub(crate) fn yq_iterate_steps_from_owned(
 ) -> Option<YqIterateSteps> {
     let prefix = match unwrap_paren(stage) {
         Expr::Iterate => {
-            if !int_mapping_keys::has_any_entries() {
+            if !int_mapping_keys::has_key_nodes() {
                 return Some(YqIterateSteps::Empty);
             }
             Vec::new()
@@ -55782,7 +55218,7 @@ pub(crate) fn yq_iterate_steps_from_owned(
             if prefix_stages.is_empty() || !matches!(unwrap_paren(last), Expr::Iterate) {
                 return None;
             }
-            if !int_mapping_keys::has_any_entries() {
+            if !int_mapping_keys::has_key_nodes() {
                 return Some(YqIterateSteps::Empty);
             }
             let prefix_expr = Expr::Pipe(prefix_stages.to_vec().into());
@@ -55818,7 +55254,7 @@ fn yq_stage_iterate_steps<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             if prefix_stages.is_empty() || !matches!(unwrap_paren(last), Expr::Iterate) {
                 return None;
             }
-            if !int_mapping_keys::has_any_entries() {
+            if !int_mapping_keys::has_key_nodes() {
                 return Some(YqIterateSteps::Empty);
             }
             // STYLE-0012: best-effort snapshot for int_mapping_keys iterate shifting; errors surface during evaluation.
@@ -55860,7 +55296,7 @@ impl<'a> YqPipeItemIntKeys<'a> {
     fn guard_for(&self, idx: usize) -> Option<int_mapping_keys::Guard> {
         match self {
             Self::None => None,
-            Self::FirstIsRoot => (idx > 0).then(|| int_mapping_keys::enter(Vec::new())),
+            Self::FirstIsRoot => (idx > 0).then(int_mapping_keys::enter),
             Self::Iterate(steps) => Some(steps.guard_for(idx)),
             Self::Comma(branches, pre_doc) => branches
                 .get(idx)
@@ -62984,7 +62420,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         && (paths.len() > 1
             || pre.is_some()
             || yq_self_delete_log::is_recording()
-            || int_mapping_keys::has_any_entries()))
+            || int_mapping_keys::has_key_nodes()))
     .then(DeleteRemovals::default);
     let mut untouched = true;
     let mut last_rebased_idx = 0usize;
@@ -63170,7 +62606,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         if idx + 1 < paths.len() {
                             rebase_remaining_update_paths(&mut paths[idx + 1..], &step_ops);
                         }
-                        if int_mapping_keys::has_any_entries() {
+                        if int_mapping_keys::has_key_nodes() {
                             int_mapping_keys::rebase(&step_ops);
                         }
                         if let Some(prev) = pre.as_mut() {
@@ -63408,7 +62844,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                     if idx + 1 < paths.len() {
                         rebase_remaining_update_paths(&mut paths[idx + 1..], &step_ops);
                     }
-                    if int_mapping_keys::has_entries() {
+                    if int_mapping_keys::has_key_nodes() {
                         int_mapping_keys::rebase(&step_ops);
                     }
                     alias_identity::mirror_and_rebase_after_del(&step_pre, &mut result, &step_ops);
@@ -63538,7 +62974,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                             if idx + 1 < paths.len() {
                                 rebase_remaining_update_paths(&mut paths[idx + 1..], &step_ops);
                             }
-                            if int_mapping_keys::has_entries() {
+                            if int_mapping_keys::has_key_nodes() {
                                 int_mapping_keys::rebase(&step_ops);
                             }
                             alias_identity::mirror_and_rebase_after_del(
@@ -69621,12 +69057,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         && int_mapping_keys::has_scope())
     .then(|| {
         yq_targets.as_ref().and_then(|targets| {
-            int_mapping_keys::prepare_compound_merge(
-                &targets.doc,
-                &targets.paths,
-                value_expr,
-                matches!(op, AssignOp::Mul(_)),
-            )
+            int_mapping_keys::prepare_compound_merge(&targets.doc, &targets.paths, value_expr)
         })
     })
     .flatten();
@@ -137224,7 +136655,7 @@ fn delete_redirected_paths(
                 return Ok(OwnedValue::Null);
             }
             let mut log = (alias_identity::active()
-                || (yq_mode && int_mapping_keys::has_any_entries()))
+                || (yq_mode && int_mapping_keys::has_key_nodes()))
             .then(DeleteRemovals::default);
             let mut doc =
                 delete_trie_apply_recording(doc, &trie, DELETE_TRIE_ROOT, yq_mode, log.as_mut())?;
@@ -143199,7 +142630,7 @@ fn yq_del_walk_on_owned<'a, W: Clone + AsRef<[u64]>>(
         }
     }
     let trie = builder.finish();
-    let mut log = int_mapping_keys::has_any_entries().then(DeleteRemovals::default);
+    let mut log = int_mapping_keys::has_key_nodes().then(DeleteRemovals::default);
     match delete_trie_apply_recording(result, &trie, DELETE_TRIE_ROOT, true, log.as_mut()) {
         Ok(doc) => {
             if let Some(log) = log {
@@ -143617,8 +143048,7 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         drop(resolved);
         drop(chains);
         let yq_mode = S::TAG == EvalTag::Yq;
-        let mut log =
-            (yq_mode && int_mapping_keys::has_any_entries()).then(DeleteRemovals::default);
+        let mut log = (yq_mode && int_mapping_keys::has_key_nodes()).then(DeleteRemovals::default);
         return match delete_trie_apply_recording(
             result,
             &trie,
@@ -143755,7 +143185,7 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 _ => {}
             }
         }
-        if S::TAG == EvalTag::Yq && (del_pre.is_some() || int_mapping_keys::has_any_entries()) {
+        if S::TAG == EvalTag::Yq && (del_pre.is_some() || int_mapping_keys::has_key_nodes()) {
             if del_pre.is_some() {
                 if let Some(container) = extract_merge_delete_container(effective_path) {
                     clear_merge_keys_at(&mut result, container, &mut del_ops);
@@ -150961,7 +150391,7 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         }
                     }
                     collect_delpath_removals(pre, path, &mut ops);
-                } else if int_mapping_keys::has_any_entries() {
+                } else if int_mapping_keys::has_key_nodes() {
                     collect_delpath_removals(&v, path, &mut ops);
                 }
                 v = if path.is_empty() {

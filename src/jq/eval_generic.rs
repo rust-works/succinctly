@@ -9723,13 +9723,8 @@ fn bridge_int_mapping_keys_guard<S: EvalSemantics, V: DocumentValue>(
     if !needs_del && !needs_omit_pick {
         return None;
     }
-    let (entries, key_nodes, owner) = match cursor {
+    let (key_nodes, owner) = match cursor {
         Some(c) => (
-            if needs_del {
-                collect_int_mapping_keys(c)
-            } else {
-                Vec::new()
-            },
             if needs_omit_pick {
                 collect_map_key_nodes(c)
             } else {
@@ -9737,11 +9732,9 @@ fn bridge_int_mapping_keys_guard<S: EvalSemantics, V: DocumentValue>(
             },
             Some(c.node_id()),
         ),
-        None => (Vec::new(), Vec::new(), None),
+        None => (Vec::new(), None),
     };
-    Some(
-        crate::jq::eval::int_mapping_keys::enter_for_node_with_key_nodes(entries, key_nodes, owner),
-    )
+    Some(crate::jq::eval::int_mapping_keys::enter_for_node_with_key_nodes(key_nodes, owner))
 }
 
 fn bridge_to_full_evaluator<S: EvalSemantics, V: DocumentValue>(
@@ -11083,7 +11076,7 @@ impl<V: DocumentValue> CommaArray<V> {
             return GenericResult::LazySeq(Box::new(LazySeq::from_repeating_cursors(nodes)));
         };
         let needs_table_materialization = crate::jq::eval::int_mapping_keys::has_scope()
-            && (crate::jq::eval::int_mapping_keys::has_any_entries()
+            && (crate::jq::eval::int_mapping_keys::has_key_nodes()
                 || elems.iter().any(|e| {
                     matches!(
                         e,
@@ -22695,8 +22688,7 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     let mut alias_pipe_guard = crate::jq::eval::alias_identity::PipeGuard::new();
     // #8262: a stage here may leave the value's root (`.x = 1 | .m`), and the recorded mapping
     // keys have to move with it. The table as it was is back when the fold returns.
-    let keys_tracked =
-        S::TAG == EvalTag::Yq && crate::jq::eval::int_mapping_keys::has_any_entries();
+    let keys_tracked = S::TAG == EvalTag::Yq && crate::jq::eval::int_mapping_keys::has_key_nodes();
     let _int_keys = keys_tracked.then(crate::jq::eval::int_mapping_keys::hold);
     for (j, expr) in stages.iter().enumerate() {
         // #7337: see `fold_pipe_stages_sink`. The stages, which hold a `?//` bind, run as one pipe
@@ -35720,11 +35712,6 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         if needs_del || needs_omit_pick {
             cursor.map(|c| {
                 crate::jq::eval::int_mapping_keys::enter_for_node_with_key_nodes(
-                    if needs_del {
-                        collect_int_mapping_keys(c)
-                    } else {
-                        Vec::new()
-                    },
                     if needs_omit_pick {
                         collect_map_key_nodes(c)
                     } else {
@@ -35889,7 +35876,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     };
     let int_keys_pre_doc = if int_keys_active
         && !is_yaml_cursor
-        && crate::jq::eval::int_mapping_keys::has_any_entries()
+        && crate::jq::eval::int_mapping_keys::has_key_nodes()
         && !int_keys_first_is_root
         && !crate::jq::eval::int_mapping_keys::stage_keeps_root(first)
     {
@@ -35955,7 +35942,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
             );
             let _stage_int_keys = if int_keys_active && !item_is_yaml_cursor {
                 if int_keys_first_is_root {
-                    (idx > 0).then(|| crate::jq::eval::int_mapping_keys::enter(Vec::new()))
+                    (idx > 0).then(crate::jq::eval::int_mapping_keys::enter)
                 } else if let Some(ref steps) = int_keys_iterate {
                     Some(steps.guard_for_from(int_keys_pre_table.as_ref(), idx))
                 } else if let Some(branches) = int_keys_comma {
@@ -77769,7 +77756,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         // elsewhere in this file), and only then report the stage's own
         // escape, if it had one.
         let _int_keys_guard = (S::TAG == EvalTag::Yq
-            && crate::jq::eval::int_mapping_keys::has_any_entries())
+            && crate::jq::eval::int_mapping_keys::has_key_nodes())
         .then(|| crate::jq::eval::int_mapping_keys::enter_after_stage(stage, Some(&value)))
         .flatten();
         let cont = continue_owned_identity_items::<S, V>(rest, out, optional, tail.reborrow());
