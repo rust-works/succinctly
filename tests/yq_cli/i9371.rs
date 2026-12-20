@@ -46,3 +46,44 @@ fn an_update_body_leaves_the_anchor_behind_a_merge_key_alone_9371() -> Result<()
     }
     Ok(())
 }
+
+/// yq discards a write through a slice, so a later write of the body must see what the earlier one
+/// did on the copy and not go through the merge again.
+#[test]
+fn a_body_below_a_slice_leaves_the_anchor_behind_a_merge_key_alone_9371() -> Result<()> {
+    let doc = "x: &x {p: 1}\nl:\n  - {e: {<<: *x, q: 0}}\n  - {e: {<<: *x, q: 1}}\nz: *x\n";
+    for filter in [
+        ".l[:1][] |= (del(.e) | .e.p = 9)",
+        r#".l[:1][] |= (.e = {"k": 1} | .e.p = 9)"#,
+        ".l[0:2][] |= (.e = 4 | .e[] = 9)",
+        "with(.l[1:][0]; del(.e) | .e[] = 9)",
+    ] {
+        let filter = format!("({filter}) | [.x.p, .z.p]");
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(&filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            ("[1,1]\n", 0),
+            "{filter}: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// Past 16 targets the body runs as writes only where one pass writes them all.
+#[test]
+fn a_wide_fan_out_leaves_the_anchor_behind_a_merge_key_alone_9371() -> Result<()> {
+    let doc = format!(
+        "x: &x {{p: 1}}\nl:\n{}z: *x\n",
+        "  - {e: {<<: *x, q: 1}}\n".repeat(20)
+    );
+    for filter in [r#".l[] |= (.e *= {"p": 5})"#, r#".l[] |= (.e = {"p": 5})"#] {
+        let filter = format!("({filter}) | [.x.p, .z.p, .l[19].e.p]");
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(&filter, &doc, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            ("[1,1,5]\n", 0),
+            "{filter}: {stderr}"
+        );
+    }
+    Ok(())
+}

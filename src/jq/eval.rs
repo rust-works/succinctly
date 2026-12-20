@@ -61817,8 +61817,8 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             core::cmp::Reverse(steps.len())
         });
     }
-    let replaces_members =
-        body_on_document && update_replaces_merged_members(&targeted, filter_expr, &result);
+    let replaces_members = body_on_document
+        && update_replaces_merged_members(path_expr, &targeted, filter_expr, &result);
     let body_on_document = body_on_document
         && (reads_on_document
             || replaces_members
@@ -62804,13 +62804,24 @@ fn body_replaces_merged_members(target: &Expr, body: &Expr, doc: &OwnedValue, lo
 const MEMBER_REWRITE_TARGETS: usize = 16;
 
 /// Whether an update has to run its body as writes to the document for
-/// [`body_replaces_merged_members`]. A target at a time reads the whole document for each, so more
+/// [`body_replaces_merged_members`]. Not where its path, a target or the body goes through a
+/// slice: yq discards a write through one (#1101), so a later write of the body would read the
+/// document as it was, and go through the merge the first had replaced. A target at a time reads the whole document for each, so more
 /// than [`MEMBER_REWRITE_TARGETS`] only where the body runs at all of them in one pass.
 fn update_replaces_merged_members(
+    path_expr: &Expr,
     targets: &[(Expr, Option<Expr>)],
     body: &Expr,
     doc: &OwnedValue,
 ) -> bool {
+    let sliced = |expr: &Expr| {
+        any_subexpr(expr, &mut |e| {
+            matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+        })
+    };
+    if sliced(path_expr) || sliced(body) || targets.iter().any(|(target, _)| sliced(target)) {
+        return false;
+    }
     let any = targets.iter().any(|(target, _)| {
         !is_root_path(target) && body_replaces_merged_members(target, body, doc, true)
     });
