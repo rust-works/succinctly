@@ -33604,18 +33604,23 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // path already does, so M2 no longer needs to be disabled for JSON
     // input at all: it now gets *both* correct numbers and duplicate-key
     // preservation, matching real yq on both counts.
-    let is_m2_streamable = can_use_m2_streaming_yq(&program.expr);
+    // #9447: a write inside a `select` condition (`select(.n == (.s[0] = 9 | 5)) | .s`) changes the
+    // document the rest reads, which the streamed cursors cannot show: the cursor route makes it first.
+    let writes_inside = jq::yq_writes_inside::<YqSemantics>(&program.expr);
+    let is_m2_streamable = !writes_inside && can_use_m2_streaming_yq(&program.expr);
     // #3475: an array of the document's own nodes (`[.users[] | select(.age > 30)]`) streams from
     // their cursors too, to stdout: the DOM route copied the whole sequence into an owned value
     // and a comment tree first. `--inplace` and `--slurp` keep their own gates. `--sort-keys`
     // keeps the DOM route for every document: the two routes have not been compared under it
     // since the DOM route began sorting flow mappings (#9145).
-    let streams_array_of_nodes = !args.sort_keys && is_array_of_nodes(&program.expr);
+    let streams_array_of_nodes =
+        !writes_inside && !args.sort_keys && is_array_of_nodes(&program.expr);
     // #8444: a slice alone (`.a[1:]`) streams as the sequence of the element nodes it covers, to
     // stdout, under the same conditions: the DOM route copied the slice and replayed its
     // elements' presentation. Each node is checked before the first byte, as for an array of
     // nodes, so the flag that asks for that check covers both.
-    let streams_slice_of_nodes = !args.sort_keys && is_slice_of_nodes(&program.expr);
+    let streams_slice_of_nodes =
+        !writes_inside && !args.sort_keys && is_slice_of_nodes(&program.expr);
     let streams_nodes = streams_array_of_nodes || streams_slice_of_nodes;
     // #5283: a query that is itself a `,` of M2-streamable branches streams too. The evaluator
     // already answers one as the nodes its branches name (`eval_comma_generic`, #1361), and the
@@ -33625,9 +33630,10 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // `ColorSink::Colored`) and `-0` (`NulCheckedSink`, one result at a time) stream like any other
     // query, so neither flag sends a comma back to the DOM route (#5414).
     let comma_branches = top_level_comma_branches(&program.expr).filter(|branches| {
-        branches
-            .iter()
-            .all(|branch| can_use_m2_streaming_yq(branch))
+        !writes_inside
+            && branches
+                .iter()
+                .all(|branch| can_use_m2_streaming_yq(branch))
     });
     let is_m2_streamable_comma = comma_branches.is_some();
     // What each `stream_cursor!` evaluates and streams, in order: the branches of a streamed
