@@ -3092,7 +3092,7 @@ impl<'a, W: AsRef<[u64]>> JsonElements<'a, W> {
 // ============================================================================
 
 /// The strings of a bridge's text that carry a mark (ADR-0036 prototype, #9315).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct TimeMarks {
     /// The offset of each marked string's opening quote, in order.
     marks: Box<[(usize, crate::jq::TimeMark)]>,
