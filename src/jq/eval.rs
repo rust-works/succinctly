@@ -8136,7 +8136,8 @@ pub mod alias_identity {
                     return false;
                 }
                 let Some(step) = resolve_step_for_container(component, node, true) else {
-                    return at >= start;
+                    // Nothing lies below a missing node, whatever the step names (#9321).
+                    return at >= start && !matches!(node, None | Some(OwnedValue::Null));
                 };
                 if push_step_key(&mut key, &step).is_none() {
                     return false;

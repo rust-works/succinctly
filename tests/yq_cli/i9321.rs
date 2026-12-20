@@ -161,6 +161,30 @@ fn an_exploded_alias_is_shared_no_more_9321() -> Result<()> {
     Ok(())
 }
 
+/// A `del` in an update body creates what its bracket step implies, and keeps it.
+#[test]
+fn a_missing_target_below_a_navigating_stage_is_still_created_9321() -> Result<()> {
+    const DOC: &str = "common: &c {X: 1}\nsvcs: {a: {env: *c}, b: {env: *c}}\n";
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (r#".svcs | .zz |= del(.["X"])"#, r#"{"a":{"env":{"X":1}},"b":{"env":{"X":1}},"zz":{}}"#),
+        (r#".svcs | .a.zz |= del(.["X"])"#, r#"{"a":{"env":{"X":1},"zz":{}},"b":{"env":{"X":1}}}"#),
+        (".svcs | .zz |= del(.[0])", r#"{"a":{"env":{"X":1}},"b":{"env":{"X":1}},"zz":[]}"#),
+        (r#".svcs | with(.zz; del(.["X"]))"#, r#"{"a":{"env":{"X":1}},"b":{"env":{"X":1}},"zz":{}}"#),
+        (".svcs | .zz |= del(.X)", r#"{"a":{"env":{"X":1}},"b":{"env":{"X":1}},"zz":null}"#),
+        (r#"del(.common) | .zz |= del(.["X"])"#, r#"{"svcs":{"a":{"env":{"X":1}},"b":{"env":{"X":1}}},"zz":{}}"#),
+    ];
+    for (filter, expected) in rows {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, DOC, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (out.trim_end(), err.as_str(), code),
+            (*expected, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
 /// 20,000 aliases: looking at every alias of the node for each path written does not finish in a
 /// test's time.
 #[test]
