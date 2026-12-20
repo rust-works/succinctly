@@ -14,7 +14,7 @@
 //! A text is read only while the evaluation it was made for runs ([`enter`]): a later stage may
 //! follow such a write.
 //!
-//! `std` only, like its siblings: without a thread-local nothing is put beside a container.
+//! `std` only, like its siblings.
 
 use super::expr::{Builtin, Expr, FormatType, ObjectKey, StringPart};
 use super::OwnedValue;
@@ -235,23 +235,17 @@ mod scope {
     #[must_use]
     pub(crate) struct Guard(usize);
 
-    impl Guard {
-        pub(crate) fn scope(&self) -> usize {
-            self.0
-        }
-    }
-
     impl Drop for Guard {
         fn drop(&mut self) {
             RUNNING.with(|r| r.borrow_mut().retain(|&scope| scope != self.0));
         }
     }
 
-    /// Begins an evaluation whose texts are read until the guard drops.
-    pub(crate) fn enter() -> Option<Guard> {
+    /// Begins an evaluation, given with its number, whose texts are read until the guard drops.
+    pub(crate) fn enter() -> Option<(usize, Guard)> {
         let scope = NEXT.with(|n| n.replace(n.get().wrapping_add(1)));
         RUNNING.with(|r| r.borrow_mut().push(scope));
-        Some(Guard(scope))
+        Some((scope, Guard(scope)))
     }
 
     pub(crate) fn holds(scope: usize) -> bool {
@@ -269,13 +263,7 @@ mod scope {
     #[must_use]
     pub(crate) struct Guard;
 
-    impl Guard {
-        pub(crate) fn scope(&self) -> usize {
-            0
-        }
-    }
-
-    pub(crate) fn enter() -> Option<Guard> {
+    pub(crate) fn enter() -> Option<(usize, Guard)> {
         None
     }
 

@@ -9431,9 +9431,9 @@ fn bridge_node_texts<S: EvalSemantics, C: DocumentCursor>(
     if reads.is_empty() {
         return None;
     }
-    let guard = node_text::enter()?;
+    let (scope, guard) = node_text::enter()?;
     let reads: Vec<_> = reads.iter().map(|(path, at)| (&path[..], *at)).collect();
-    put_node_texts::<S, C>(owned, cursor, &reads, guard.scope());
+    put_node_texts::<S, C>(owned, cursor, &reads, scope);
     Some(guard)
 }
 
@@ -27249,12 +27249,9 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             // #9057: asked of the document's cursor, which the re-indexed one below is not.
             let _del = yq_del_child_input::<S, _>(expr, cursor);
             let rebuilt;
-            let _texts;
+            let mut _texts = None;
             let cursor = match rooted.as_deref() {
-                Some(doc) => {
-                    _texts = None;
-                    doc.root()
-                }
+                Some(doc) => doc.root(),
                 None => {
                     let mut owned =
                         owned_or_err!(bridge_ambient_input::<_, S>(expr, &value, cursor));
