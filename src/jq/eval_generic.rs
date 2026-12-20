@@ -105785,6 +105785,7 @@ mod direct_select_and_object_fastpath_tests {
     #[test]
     fn a_word_key_with_a_tag_or_an_alias_keeps_its_note_6547() {
         use crate::yaml::YamlIndex;
+        type Noted = Vec<(&'static str, Option<KeyNote>)>;
         let notes_of = |value: &OwnedValue| -> Vec<(String, Option<KeyNote>)> {
             let OwnedValue::Object(map) = value else {
                 panic!("expected an object, got {value:?}");
@@ -105794,7 +105795,7 @@ mod direct_select_and_object_fastpath_tests {
                 .collect()
         };
         let tagged = Some(KeyNote::Tagged("!t".into()));
-        let cases: [(&[u8], Vec<(&str, Option<KeyNote>)>); 4] = [
+        let cases: [(&[u8], Noted); 4] = [
             (b"a: 1\nname: 2\n", vec![("a", None), ("name", None)]),
             (
                 b"a: 1\n!t b: 2\n!!str c: 3\nname: 4\n",
