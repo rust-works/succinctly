@@ -4,21 +4,8 @@
 //! `.n = (.s[0] = 9 | .s[0])` changes `.s[0]` as well as `.n`. Here a right side answers a value and
 //! what it wrote is dropped. [`split`] runs such a write as two: `.s[0] = 9 | .n = .s[0]`.
 //!
-//! That is the same filter only where the writes leave the target as it was found, since yq resolves
-//! the target first. `None` keeps the write as it was, for:
-//!
-//! - a path that is more than keys, indexes and `[]`;
-//! - a write to a key that is not there, which yq does not create in a right side;
-//! - a write that replaces, removes or shifts the target (`.m.a = (.m = {} | 2)`), or under `op=` one
-//!   that changes the value the operator reads (`.n += (.n = 8 | 1)`);
-//! - two writes that may meet in one node through an alias;
-//! - a removal from a list that holds an anchor or an alias: the marks of the items after it are moved
-//!   by the stages of the filter, which do not show this one;
-//! - a target of many nodes, unless the writes give the same document when repeated: yq evaluates the
-//!   right side once for each node;
-//! - a target past the end of a list, where the right side has a negative index: yq pads the list
-//!   first, so `.s[-1]` is then the target itself;
-//! - a target whose right side yq never evaluates.
+//! That is the same filter only where the writes leave the target as yq found it, since yq resolves
+//! the target first; [`split`] answers `None` everywhere else, and `limitations.md` lists those cases.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -115,6 +102,23 @@ impl Place {
         false
     }
 
+    /// Whether a write here grows a list that `other` walks with `[]` (`.s[3] = 1` under `.s[]`).
+    fn grows(&self, other: &Self, doc: &OwnedValue) -> bool {
+        let mut node = Some(doc);
+        for (depth, step) in self.steps.iter().enumerate() {
+            node = match (step, node) {
+                (Step::Key(name), Some(OwnedValue::Object(map))) => map.get(name.as_str()),
+                (Step::At(at), Some(OwnedValue::Array(items))) if *at >= items.len() => {
+                    return other.steps.get(depth) == Some(&Step::Each)
+                        && meet(&self.steps[..depth], &other.steps[..depth]);
+                }
+                (Step::At(at), Some(OwnedValue::Array(items))) => items.get(*at),
+                _ => return false,
+            };
+        }
+        false
+    }
+
     /// Whether one of the two places may be the other, or hold it.
     fn overlaps(&self, other: &Self) -> bool {
         meet(&self.steps, &other.steps)
@@ -135,7 +139,7 @@ fn keeps(stage: &Expr, at: &Place, other: &Place, doc: &OwnedValue) -> bool {
     }
     let (written, steps) = (&at.steps, &other.steps);
     if !matches!(stage, Expr::Builtin(Builtin::Del(_))) {
-        return written.len() >= steps.len() || !meet(written, steps);
+        return !at.grows(other, doc) && (written.len() >= steps.len() || !meet(written, steps));
     }
     let Some((gone, list)) = written.split_last() else {
         return false;

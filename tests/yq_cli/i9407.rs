@@ -26,6 +26,7 @@ fn a_write_in_a_right_side_stays_in_the_document_9407() -> Result<()> {
         (".n = ((.s[0] = 9) | .s[0])", r#"{"x":{"p":1},"a":{"p":1},"n":9,"s":[9,6],"m":{"a":1,"c":{"d":3}}}"#),
         (".s[5] = (.s[-1] = 0 | .n)", r#"{"x":{"p":1},"a":{"p":1},"n":5,"s":[4,6,null,null,null,5],"m":{"a":1,"c":{"d":3}}}"#),
         (".s[2] = (.s[0] = 9 | .n)", r#"{"x":{"p":1},"a":{"p":1},"n":5,"s":[9,6,5],"m":{"a":1,"c":{"d":3}}}"#),
+        (".s[2] = (.s[3] = 1 | 7)", r#"{"x":{"p":1},"a":{"p":1},"n":5,"s":[4,6,7,1],"m":{"a":1,"c":{"d":3}}}"#),
         (".n = (.s[-1] = 9 | 1)", r#"{"x":{"p":1},"a":{"p":1},"n":1,"s":[4,9],"m":{"a":1,"c":{"d":3}}}"#),
         (".n = (.s[5] = 9 | 1)", r#"{"x":{"p":1},"a":{"p":1},"n":1,"s":[4,6,null,null,null,9],"m":{"a":1,"c":{"d":3}}}"#),
         (".n = (.s[] = 9 | 1)", r#"{"x":{"p":1},"a":{"p":1},"n":1,"s":[9,9],"m":{"a":1,"c":{"d":3}}}"#),
@@ -71,8 +72,8 @@ fn a_write_in_a_right_side_stays_in_the_document_9407() -> Result<()> {
     check(rows)
 }
 
-/// `op=` reads its target before the right side writes, a right side creates no key, and a right side
-/// with no target to write is never evaluated.
+/// `op=` reads its target first; a right side creates no key and is not run with no target. A
+/// write growing the list a `[]` target walks is still dropped here (yq keeps it: limitations.md).
 #[test]
 fn a_write_in_a_right_side_that_yq_does_not_make_is_not_made_9407() -> Result<()> {
     #[rustfmt::skip]
@@ -86,6 +87,7 @@ fn a_write_in_a_right_side_that_yq_does_not_make_is_not_made_9407() -> Result<()
         (".zz[] = (.n = 9 | 1)", r#"{"x":{"p":1},"a":{"p":1},"n":5,"s":[4,6],"m":{"a":1,"c":{"d":3}},"zz":[]}"#),
         (".n.q = (.s[0] = 9 | 1)", r#"{"x":{"p":1},"a":{"p":1},"n":5,"s":[4,6],"m":{"a":1,"c":{"d":3}}}"#),
         (".a.p += (.x.p = 9 | 1)", r#"{"x":{"p":2},"a":{"p":2},"n":5,"s":[4,6],"m":{"a":1,"c":{"d":3}}}"#),
+        (".s[] = (.s[3] = 1 | 7)", r#"{"x":{"p":1},"a":{"p":1},"n":5,"s":[7,7],"m":{"a":1,"c":{"d":3}}}"#),
     ];
     check(rows)
 }

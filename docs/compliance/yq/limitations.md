@@ -3010,8 +3010,10 @@ There the write has to come first, after no more than keys and indexes, with a p
 A write that replaces or removes the target or what holds it, that meets it through an alias, or that `op=` would read is still dropped with the rest of that right side (`.m.a = (.m = {"z": 1} | 2)`).
 So is a removal from a list that holds an anchor or an alias (`.x = (del(.s[0]) | 1)` over `s: [5, &a 1, *a]`), and a write to the end of a list that the target makes longer (`.s[5] = (.s[-1] = 0 | .n)`, which yq applies to the target itself).
 So is one under a target of many nodes that does not give the same document when repeated, since yq evaluates the right side once for each node (`.s[] = (.n += 1 | 1)`).
+So is a write that makes a list longer under a target that walks that list with `[]`, since yq found the target's nodes before the list grew: `.s[] = (.s[3] = 1 | 7)` over `s: [4, 6]` is `[7,7]` here and `[7,7,null,1]` in yq.
 A write to a key that is not there is dropped in both tools, but a later stage of that right side still reads its value here, where yq reads nothing (`.n = (.zz = 2 | .zz)`).
 A node such a write replaced has no line here (`.n = (.s[0] = 9 | .s[0] | line)` is 0), where yq keeps the old node's.
+A removal from a list in a right side leaves the removed item's comment on the item after it: `.n = (del(.s[0]) | 1)` over `s:` with the items `- 4 # c4` and `- 6` prints `- 6 # c4` here and `- 6` in yq.
 Everywhere else the write is dropped ([#9447](https://github.com/rust-works/succinctly/issues/9447)): `(.s[0] = 9 | 1) as $x | .`, `.n + (.s[0] = 9 | 1) | parent`, `{"a": (.s[0] = 9 | 1), "b": .s}`, `[(.s[0] = 9 | 1), .s[0]]`, and the right side of a metadata write (`.n line_comment = (.s[0] = 9 | "c")`).
 
 ### String interpolation with a multi-valued `\(...)` slot — yq takes the first value only
