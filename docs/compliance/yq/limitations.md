@@ -8813,6 +8813,8 @@ Every read the update names is taken for every element, whether or not the step 
 `parent` copies the parent once per element, so it costs the parent's size per step.
 The fold's own result stands where its last accumulator stands when a later stage reads that position, as in yq ([#9398](https://github.com/rust-works/succinctly/issues/9398)): `.l | (.[] as $z ireduce (0; $z)) | path` over `l: [1, 2]` is `["l",1]`.
 The fold then runs over the whole list of nodes that reach it; a fold whose result's position is not read still runs once per node, and so does a destructuring one (`as [$a, $b] ireduce`).
+Still different: a step that answers a key (`($z | key)`), whose result stands at no node here, or at its place in an enclosing `[...]`, and at that key in yq.
+So is a fold over nothing whose INIT is absent or reads a key (`(select(false) as $z ireduce (.[0]; .a = $z)) | .a | parent`).
 
 ## `@csv` and `@tsv` keep a `null`'s spelling ([#6131](https://github.com/rust-works/succinctly/issues/6131))
 
