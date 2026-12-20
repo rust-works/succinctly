@@ -108,3 +108,77 @@ fn a_missing_target_with_no_condition_is_created_and_named() {
         )],
     );
 }
+
+#[test]
+fn each_member_of_a_fan_out_target_reads_its_own_position() {
+    let doc = "l:\n  - {q: 1}\n  - {q: 2}\n";
+    check(
+        doc,
+        &[
+            (
+                ".l[] |= (.n = 9 | .m = key)",
+                r#"{"l":[{"q":1,"n":9,"m":0},{"q":2,"n":9,"m":1}]}"#,
+            ),
+            (
+                "with(.l[]; .n = 9 | .m = path)",
+                r#"{"l":[{"q":1,"n":9,"m":["l",0]},{"q":2,"n":9,"m":["l",1]}]}"#,
+            ),
+            (
+                ".l[] |= (.n = 9 | select(key > 0) | .m = key)",
+                r#"{"l":[{"q":1,"n":9},{"q":2,"n":9,"m":1}]}"#,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_nested_update_after_a_write_keeps_the_enclosing_position() {
+    check(
+        "x: {b: {c: 1}, d: 2}\n",
+        &[
+            (
+                ".x |= (.b |= (.d = 1 | .c |= path))",
+                r#"{"x":{"b":{"c":["x","b","c"],"d":1},"d":2}}"#,
+            ),
+            (
+                ".x |= (.b |= (5 | . |= path) | .d |= path)",
+                r#"{"x":{"b":[],"d":["x","d"]}}"#,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_write_of_any_kind_leaves_the_position() {
+    check(
+        DOC,
+        &[
+            (
+                "with(.a; sort_keys(.) | .m = key)",
+                r#"{"a":{"l":[3],"n":5,"m":"a"},"b":[7,8]}"#,
+            ),
+            (
+                ".a |= (.n = 9 | .l |= key)",
+                r#"{"a":{"n":9,"l":"l"},"b":[7,8]}"#,
+            ),
+            (".a |= (. = {} | .m = key)", r#"{"a":{"m":"a"},"b":[7,8]}"#),
+        ],
+    );
+}
+
+#[test]
+fn a_condition_after_a_write_creates_a_missing_or_null_target() {
+    check(
+        "a: null\n",
+        &[
+            (
+                ".a |= (.n = 9 | select(key == \"a\") | .o = 1)",
+                r#"{"a":{"n":9,"o":1}}"#,
+            ),
+            (
+                ".zz |= (.n = 9 | select(key == \"zz\") | .o = 1)",
+                r#"{"a":null,"zz":{"n":9,"o":1}}"#,
+            ),
+        ],
+    );
+}

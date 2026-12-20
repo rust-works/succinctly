@@ -311,11 +311,6 @@ fn an_unpositioned_update_names_no_position_for_its_filter_8039() -> Result<()> 
             "[\"x\",\"b\",\"c\"]",
         ),
         (
-            ".x |= (.b |= (.d = 1 | .c |= path))",
-            "{\"x\":{\"b\":{\"c\":[\"x\",\"c\"],\"d\":1},\"d\":2}}\n",
-            "[\"x\",\"b\",\"c\"]",
-        ),
-        (
             ".x |= (.d // 3 | (. |= path))",
             "{\"x\":[\"d\"]}\n",
             "[\"x\",\"d\"]",
@@ -325,11 +320,6 @@ fn an_unpositioned_update_names_no_position_for_its_filter_8039() -> Result<()> 
             ".x |= (to_entries | (. |= path))",
             "{\"x\":[]}\n",
             "[\"x\"]",
-        ),
-        (
-            ".x |= (.b |= (5 | . |= path) | .d |= path)",
-            "{\"x\":{\"b\":[],\"d\":[\"d\"]}}\n",
-            "d: [\"x\",\"d\"]",
         ),
     ] {
         let (stdout, code) = run_yq_stdin(filter, SPINE, &["-p=json", "-o=json", "-I0"])?;

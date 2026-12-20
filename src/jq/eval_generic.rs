@@ -15475,6 +15475,53 @@ pub(crate) fn path_context_at_resolvable(expr: &Expr) -> bool {
     path_context_resolvable(expr, ResolveAdmits::UPDATE_TARGET)
 }
 
+/// [`path_context_at_resolvable`] for a yq update filter, whose writes pass their node on
+/// (#9335).
+pub(crate) fn path_context_at_resolvable_past_writes(expr: &Expr) -> bool {
+    path_context_resolvable(expr, ResolveAdmits::YQ_UPDATE_TARGET)
+}
+
+/// Whether `stage` gives the node it stands on: a write, or stages that keep the position.
+fn stage_passes_its_node(stage: &Expr) -> bool {
+    match stage {
+        Expr::Assign { .. }
+        | Expr::Update { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::AlternativeAssign { .. }
+        | Expr::MetaAssign { .. }
+        | Expr::Builtin(Builtin::SortKeys(_)) => true,
+        Expr::Builtin(Builtin::Del(path)) => !matches!(strip_parens(path), Expr::Identity),
+        Expr::Paren(inner) => stage_passes_its_node(inner),
+        Expr::Pipe(stages) => stages.iter().all(stage_passes_its_node),
+        Expr::Comma(stages) => stages.iter().all(stage_passes_its_node),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => stage_passes_its_node(then_branch) && stage_passes_its_node(else_branch),
+        _ => path_context_absent_keeps_position(stage),
+    }
+}
+
+fn stage_reads_parent(stage: &Expr) -> bool {
+    crate::jq::walk::any_subexpr(stage, &mut |e| {
+        matches!(e, Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)))
+    })
+}
+
+fn stage_may_write(stage: &Expr) -> bool {
+    crate::jq::walk::any_subexpr(stage, &mut |e| {
+        matches!(
+            e,
+            Expr::Assign { .. }
+                | Expr::Update { .. }
+                | Expr::CompoundAssign { .. }
+                | Expr::AlternativeAssign { .. }
+                | Expr::Builtin(Builtin::Del(_))
+        )
+    })
+}
+
 /// Rewrite every path-context read in `expr` to the constant the position
 /// `(key, path)` answers, with `parent_of` climbing `n` levels for
 /// `parent`/`parent(n)` (#2522).
@@ -60989,6 +61036,9 @@ struct ResolveAdmits {
     /// substitute its outputs ([`PathContextAt::prefetch`]). Only that pipe
     /// supplies the evaluation, so only it admits the shape.
     prefetch: bool,
+    /// A stage that writes passes its node on (yq, #9335): a `key` or `path` after it is
+    /// still the position's. A `parent` after it is not, holding what the write left.
+    writes: bool,
 }
 
 impl ResolveAdmits {
@@ -60997,6 +61047,7 @@ impl ResolveAdmits {
         parent: false,
         update: false,
         prefetch: false,
+        writes: false,
     };
     /// The owned identity pipe, which carries the ancestors `parent` needs
     /// and installs its position for a `|=`.
@@ -61004,6 +61055,7 @@ impl ResolveAdmits {
         parent: true,
         update: true,
         prefetch: true,
+        writes: false,
     };
     /// A computed navigation component (`.[K]`, `.[S:T]`, `getpath(P)`, `nth(N)`): admits
     /// `parent` and moved path-context reads (e.g. `.zz[(.a | key)]`, #8457) without admitting
@@ -61012,6 +61064,7 @@ impl ResolveAdmits {
         parent: true,
         update: false,
         prefetch: true,
+        writes: false,
     };
     /// `eval::update_path`'s filter (#2522): the position is a named point in
     /// a value the caller holds, so `parent` is answerable, and the filter is
@@ -61020,6 +61073,12 @@ impl ResolveAdmits {
         parent: true,
         update: true,
         prefetch: false,
+        writes: false,
+    };
+    /// [`Self::UPDATE_TARGET`] in yq mode (#9335).
+    const YQ_UPDATE_TARGET: Self = Self {
+        writes: true,
+        ..Self::UPDATE_TARGET
     };
 }
 
@@ -61303,14 +61362,21 @@ fn path_context_absent_stages_resolvable(stages: &[Expr]) -> bool {
 /// [`path_context_resolvable`] documents.
 fn path_context_stages_resolvable(stages: &[Expr], admits: ResolveAdmits) -> bool {
     let mut moved = false;
+    let mut written = false;
     for stage in stages {
-        if needs_path_context(stage) && (moved || !path_context_resolvable(stage, admits)) {
+        if needs_path_context(stage)
+            && (moved
+                || (written && stage_reads_parent(stage))
+                || !path_context_resolvable(stage, admits))
+        {
             return false;
         }
+        written = written || (admits.writes && stage_may_write(stage));
         // #8585: `key` and `is_key` keep the same path while toggling key-node status
         // (`path_context_resolve_constants`'s `Pipe` arm updates `(key, at_key)` across them).
         moved = moved
             || !(path_context_absent_keeps_position(stage)
+                || (admits.writes && stage_passes_its_node(stage))
                 || matches!(
                     strip_parens(stage),
                     Expr::Builtin(Builtin::Key | Builtin::IsKey)
@@ -62180,7 +62246,16 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         // it.
         Expr::Pipe(exprs)
             if (S::TAG == EvalTag::Jq && at.prefetch.is_some())
-                || !path_context_stages_resolvable(exprs, ResolveAdmits::UPDATE_TARGET)
+                // The same rule the gate used: a yq update body's writes pass their node on,
+                // and only that route rewrites with no prefetch.
+                || !path_context_stages_resolvable(
+                    exprs,
+                    if S::TAG == EvalTag::Yq && at.prefetch.is_none() {
+                        ResolveAdmits::YQ_UPDATE_TARGET
+                    } else {
+                        ResolveAdmits::UPDATE_TARGET
+                    },
+                )
                 || (S::TAG == EvalTag::Yq
                     && at.jq_meta.is_some()
                     && at.prefetch.is_some()

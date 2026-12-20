@@ -61209,8 +61209,14 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     // #2522: whether the filter reads its target's position, and the prefix
     // it stands under -- see the eager loop below.
+    // In yq a write passes its node on, so a `key` or `path` read after one is still the
+    // target's (#9335).
     let positioned = needs_path_context(filter_expr)
-        && super::eval_generic::path_context_at_resolvable(filter_expr);
+        && if S::TAG == EvalTag::Yq {
+            super::eval_generic::path_context_at_resolvable_past_writes(filter_expr)
+        } else {
+            super::eval_generic::path_context_at_resolvable(filter_expr)
+        };
 
     // #2974: jq's `|=` is `_modify(paths; f)`, a `reduce path(paths) as $p`
     // that updates one path before asking for the next, so a filter that
@@ -61493,8 +61499,12 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // node in yq; `.b |= 5` rebinds the position) -- see `alias_identity`.
     // #9311: a body of writes runs as writes to the document where it goes through an alias.
     // #9335: and so does one whose position reads the filter rewrite cannot answer.
+    // One concrete target only: each write of that route reads the whole document, and a
+    // fan-out (`.l[]`) left unexpanded would give every member the last one's position.
     let reads_on_document = S::TAG == EvalTag::Yq
         && !positioned
+        && paths.len() == 1
+        && alias_identity::concrete_steps(&paths[0], &result).is_some()
         && needs_path_context(filter_expr)
         && body_reads_position_on_document(filter_expr)
         && !paths.iter().any(|path| {
@@ -61504,7 +61514,9 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         });
     let body_on_document = S::TAG == EvalTag::Yq
         && (reads_on_document || (alias_identity::active() && body_runs_on_document(filter_expr)))
-        && !body_copies_a_node_into_itself(&paths, filter_expr, &result);
+        // Only aliases can make a node hold itself; without one, `.m = parent` copies a value.
+        && !(alias_identity::active()
+            && body_copies_a_node_into_itself(&paths, filter_expr, &result));
     let update_redirect = alias_identity::Redirect {
         through_terminal: body_on_document
             || (is_alias_sensitive_assign(filter_expr) && !assigns_to_its_own_target(filter_expr)),
@@ -62499,9 +62511,9 @@ fn path_leaves_the_target(path: &Expr) -> bool {
 }
 
 /// Whether an update body that reads where it stands, in a way the constants of a positioned
-/// filter cannot answer, can run as writes to the document instead (#9335). A write passes its
-/// node on, so `key`, `path` and `parent` after one are still the target's, and `parent` holds
-/// what the writes so far have left: `.a |= (.n = 9 | .m = key)` writes `m: a`. A write to the
+/// filter cannot answer, can run as writes to the document instead (#9335): a `parent` after a
+/// write holds what the writes so far have left (`.a |= (.n = 9 | .m = (parent | .a.n))` writes
+/// `m: 9`), and a condition may navigate before it reads (`select(.l | key == "l")`). A write to the
 /// target itself (`. = . + 1`) is one of them only where the document has no alias to rebind.
 /// A body with no write keeps the run over the target's value.
 fn body_reads_position_on_document(body: &Expr) -> bool {

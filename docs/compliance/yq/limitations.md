@@ -4877,7 +4877,8 @@ Where the owned identity rule places a value differently from yq, the update fol
 An `ireduce` over a source that yields nothing answers INIT, which has no position in yq, and keeps the source's here: `.x | (.d // 3 | .[]? as $v ireduce (0; $v) | key)` is `"d"` here and nothing in yq, and `.x |= (.d // 3 | .[]? as $v ireduce (0; $v) | . |= key)` now writes `"d"` where yq writes `0`.
 Both are pinned in `tests/yq_cli/i8039.rs` with the read rows, so a fix to the rule changes them together.
 Other shapes still differ, as before #8039.
-A read of the update's own filter after a write in it is not positioned, because the write is taken to move the position: `.b |= (.x = 1 | key)` leaves `5` where yq writes `"b"`.
+A read of `key` or `path` after a write in the update's own filter is the target's, as in yq (#9335): `.b |= (.x = 1 | key)` writes `"b"`.
+A `parent` after a write is read from the document, for one target only: over a fan-out (`.l[] |= (.n = 9 | .m = (parent | length))`) it reads nothing.
 A nested update reached through a pipe stage rather than an update's body climbs no `parent` above its own input: `.a.b | . |= (parent | keys)` leaves `.a.b` as it was, where yq writes `["b","d"]`.
 A `parent` read by an update nested in one that names no position for its filter climbs nothing: `.x |= (.b |= (.b | . |= (parent | keys)))` writes `null` where yq, which creates `.b.b` on the way, writes `["c","b"]`, and `.zz |= (.q | . |= (parent | kind))` writes `null` where yq writes `"map"`.
 
