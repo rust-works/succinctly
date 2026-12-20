@@ -124,7 +124,7 @@ impl<'a> Plan<'a> {
             Expr::Shared(inner) => self.scan(inner, at),
             Expr::Pipe(stages) => {
                 let mut nodes = at.to_vec();
-                for stage in stages.iter() {
+                for stage in stages {
                     nodes = self.scan(stage, &nodes);
                 }
                 nodes

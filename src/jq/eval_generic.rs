@@ -9552,7 +9552,7 @@ fn put_node_texts<S: EvalSemantics, C: DocumentCursor>(
             .filter(|(path, _)| path.first() == Some(step))
             .map(|(path, at)| (&path[1..], *at))
             .collect();
-        let mut put = |child: &mut OwnedValue, at: &C| {
+        let put = |child: &mut OwnedValue, at: &C| {
             if matches!(child, OwnedValue::Array(_) | OwnedValue::Object(_)) {
                 put_node_texts::<S, C>(child, at, &below, scope);
             }
@@ -27410,7 +27410,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             // #9057: asked of the document's cursor, which the re-indexed one below is not.
             let _del = yq_del_child_input::<S, _>(expr, cursor);
             let rebuilt;
-            let mut _texts = None;
+            let _texts;
             let cursor = match rooted.as_deref() {
                 Some(doc) => doc.root(),
                 None => {
