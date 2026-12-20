@@ -5179,9 +5179,9 @@ impl Expr {
     /// | if length == 0 then PAT else .[] end`, where yq mode's `==` already applies the same
     /// glob to its right operand. `KEYS` is `keys_unsorted[]`, or `.[] | key` on a mapping with
     /// a `<<` merge key, which the traversal looks through (#9278). Where that lists a boolean
-    /// key, `KEYS` is `to_entries[].key`, or `.[] | path | .[-1]` on a merge map, which keep
-    /// the spelling `tostring` drops (#9307); a pattern that no spelling of a boolean matches is
-    /// listed the first way alone.
+    /// key, whose spelling `tostring` drops (#9307), `KEYS` is `to_entries[].key`, or on a merge
+    /// map `.[] | key` with each boolean read off the end of its path instead. A pattern that no
+    /// spelling of a boolean matches is listed the first way alone.
     ///
     /// The `has` guard keeps a key that is not a string out of the matches unless its `tostring`
     /// spelling is one the string lookup finds; an array's indices fail it, which keeps `.*` on a
@@ -5260,10 +5260,20 @@ impl Expr {
                 cond: Box::new(has_merge_key),
                 then_branch: Box::new(by_spelling(
                     Self::pipe(vec![Self::Iterate, Self::Builtin(Builtin::Key)]),
+                    // Only a boolean is read off the path: a path gives `0x10` as 16.
                     Self::pipe(vec![
                         Self::Iterate,
-                        Self::Builtin(Builtin::PathNoArg),
-                        Self::index_by(Self::Identity, Self::Literal(Literal::Int(-1))),
+                        Self::If {
+                            cond: Box::new(Self::pipe(vec![
+                                Self::Builtin(Builtin::Key),
+                                type_is("!!bool"),
+                            ])),
+                            then_branch: Box::new(Self::pipe(vec![
+                                Self::Builtin(Builtin::PathNoArg),
+                                Self::index_by(Self::Identity, Self::Literal(Literal::Int(-1))),
+                            ])),
+                            else_branch: Box::new(Self::Builtin(Builtin::Key)),
+                        },
                     ]),
                 )),
                 else_branch: Box::new(by_spelling(

@@ -85,3 +85,14 @@ fn a_wildcard_matches_a_null_or_boolean_key_two_merges_deep_9307() {
         ],
     );
 }
+
+#[test]
+fn a_wildcard_keeps_an_integer_key_beside_a_boolean_one_under_a_merge_map_9307() {
+    check(
+        "d: &d {a: 1, 0x10: 2, -0: 4, 007: 5, +1: 6, 1_000: 7}\nm:\n  <<: *d\n  true: 3\n  0o7: 8\n",
+        &[
+            ("[.m.*]", "[1,2,4,5,6,7,3,8]\n"),
+            ("[.m.* | key]", "[\"a\",16,-0.0,7,1,1000,true,7]\n"),
+        ],
+    );
+}
