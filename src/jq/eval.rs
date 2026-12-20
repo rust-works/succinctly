@@ -62743,6 +62743,21 @@ fn stage_on_document(targets: &[Expr], alias: Option<&Expr>, stage: &Expr) -> Op
     })
 }
 
+/// The error that the discarded stage `stage` of an update body raises over `node`, if any (#9320).
+/// An `error` after a stage that answered nothing raises too (`.e[] | error("g")` over `e: []`).
+fn raise_from_discarded_stage<S: EvalSemantics>(
+    stage: &Expr,
+    node: &OwnedValue,
+) -> Result<(), EvalEscape> {
+    let flow = eval_each_owned_reemitting::<S>(stage, node, false, Reentry::REBUILT, &mut |_| {
+        Demand::Continue
+    });
+    match flow {
+        Flow::Escaped(control) => Err(control.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Runs an update body at `target` as writes to the document (#9311). `false` once a `select` has
 /// passed nothing on. `alias`: the alias node the target was named by, if it was. The writes go to the
 /// anchor's node at `target`, and what the body reads is the alias: its slice is empty, `pick` refuses
@@ -62753,43 +62768,25 @@ fn run_body_on_document<S: EvalSemantics>(
     alias: Option<&Expr>,
     body: &Expr,
 ) -> Result<bool, EvalEscape> {
-    // Hands `expr` and the node it reads to `eval`: the target's own, or the document where `expr`
-    // asks for a position.
-    let read_with =
-        |doc: &OwnedValue,
-         expr: &Expr,
-         eval: &dyn Fn(&Expr, &OwnedValue) -> Result<Vec<OwnedValue>, EvalEscape>| {
-            let _target_alias = yq_update_target_is_alias::enter(alias.is_some());
-            let _iso = alias_identity::isolate_subexpr::<S>();
-            if needs_path_context(expr) {
-                let at = alias.unwrap_or(target).clone();
-                eval(&Expr::Pipe(vec![at, expr.clone()].into()), doc)
-            } else {
-                let mut steps = Vec::new();
-                push_path_components(&mut steps, target);
-                let node = eval_slice_target_value::<S>(doc, &steps)?.unwrap_or(OwnedValue::Null);
-                eval(expr, &node)
-            }
+    let read = |doc: &OwnedValue, expr: &Expr| -> Result<Vec<OwnedValue>, EvalEscape> {
+        let _target_alias = yq_update_target_is_alias::enter(alias.is_some());
+        let _iso = alias_identity::isolate_subexpr::<S>();
+        let discarded = super::parser::discarded_stage(expr);
+        let expr = discarded.unwrap_or(expr);
+        let eval = |expr: &Expr, node: &OwnedValue| match discarded {
+            Some(_) => raise_from_discarded_stage::<S>(expr, node).map(|()| Vec::new()),
+            None => eval_owned_multi::<S>(expr, node),
         };
-    let read = |doc: &OwnedValue, expr: &Expr| read_with(doc, expr, &eval_owned_multi::<S>);
-    // #9320: only for the error it may raise, as an `error` after an empty stage does too
-    // (`.e[] | error("g")` over `e: []`).
-    if let Some(stage) = super::parser::discarded_stage(body) {
-        read_with(doc, stage, &|stage, node| {
-            let mut drop_value = |_| Demand::Continue;
-            match eval_each_owned_reemitting::<S>(
-                stage,
-                node,
-                false,
-                Reentry::REBUILT,
-                &mut drop_value,
-            ) {
-                Flow::Escaped(control) => Err(control.into()),
-                _ => Ok(Vec::new()),
-            }
-        })?;
-        return Ok(true);
-    }
+        if needs_path_context(expr) {
+            let at = alias.unwrap_or(target).clone();
+            eval(&Expr::Pipe(vec![at, expr.clone()].into()), doc)
+        } else {
+            let mut steps = Vec::new();
+            push_path_components(&mut steps, target);
+            let node = eval_slice_target_value::<S>(doc, &steps)?.unwrap_or(OwnedValue::Null);
+            eval(expr, &node)
+        }
+    };
     match body {
         Expr::Paren(inner) => run_body_on_document::<S>(doc, target, alias, inner),
         Expr::Pipe(stages) => {
@@ -62802,6 +62799,8 @@ fn run_body_on_document<S: EvalSemantics>(
         }
         // The `select` itself, whose condition reads a missing key as nothing (`.zz | not`).
         Expr::Builtin(Builtin::Select(_)) => Ok(!read(doc, body)?.is_empty()),
+        // #9320: only for the error it may raise.
+        stage if is_discarded_stage(stage) => read(doc, stage).map(|_| true),
         Expr::If {
             cond,
             then_branch,
