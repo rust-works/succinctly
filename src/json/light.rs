@@ -138,10 +138,7 @@ pub struct JsonIndex<W = Vec<u64>> {
     copied_merges: Box<[usize]>,
     /// Sorted offsets of the opening quotes of the strings the bridge marked (ADR-0036
     /// prototype, #9315). Empty for every other index.
-    time_marks: Box<[(usize, crate::jq::TimeMark)]>,
-    /// Where in `time_marks` the last lookup ended: the strings are nearly always read in order,
-    /// and then neither a marked nor an unmarked one needs a search.
-    time_mark_hint: Cell<usize>,
+    time_marks: TimeMarks,
 }
 
 impl<W: core::fmt::Debug> core::fmt::Debug for JsonIndex<W> {
@@ -502,8 +499,7 @@ impl JsonIndex<Vec<u64>> {
                 words_per_one_fp: 0,
                 jq_depth_fault: OnceCell::new(),
                 copied_merges: Box::default(),
-                time_marks: Box::default(),
-                time_mark_hint: Cell::new(0),
+                time_marks: TimeMarks::default(),
             };
         }
 
@@ -521,8 +517,7 @@ impl JsonIndex<Vec<u64>> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
-            time_marks: Box::default(),
-            time_mark_hint: Cell::new(0),
+            time_marks: TimeMarks::default(),
         }
     }
 
@@ -609,8 +604,7 @@ impl JsonIndex<Vec<u64>> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
-            time_marks: Box::default(),
-            time_mark_hint: Cell::new(0),
+            time_marks: TimeMarks::default(),
         }
     }
 
@@ -625,7 +619,7 @@ impl JsonIndex<Vec<u64>> {
     /// Record the marked strings of a bridge's text (ADR-0036 prototype, #9315).
     pub(crate) fn set_time_marks(&mut self, marks: Vec<(usize, crate::jq::TimeMark)>) {
         if !marks.is_empty() {
-            self.time_marks = marks.into_boxed_slice();
+            self.time_marks.marks = marks.into_boxed_slice();
         }
     }
 
@@ -687,40 +681,7 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
-            time_marks: Box::default(),
-            time_mark_hint: Cell::new(0),
-        }
-    }
-
-    /// The mark of the string whose opening quote is at byte `offset`.
-    #[inline]
-    pub(crate) fn time_mark_at(&self, offset: usize) -> crate::jq::TimeMark {
-        if self.time_marks.is_empty() {
-            return crate::jq::TimeMark::Unknown;
-        }
-        self.time_mark_search(offset)
-    }
-
-    fn time_mark_search(&self, offset: usize) -> crate::jq::TimeMark {
-        let marks = &self.time_marks;
-        let hint = self.time_mark_hint.get();
-        // The first mark at or after `offset`.
-        let next = if (hint == 0 || marks[hint - 1].0 < offset)
-            && marks.get(hint).is_none_or(|&(at, _)| offset <= at)
-        {
-            hint
-        } else {
-            marks.partition_point(|&(at, _)| at < offset)
-        };
-        match marks.get(next) {
-            Some(&(at, mark)) if at == offset => {
-                self.time_mark_hint.set(next + 1);
-                mark
-            }
-            _ => {
-                self.time_mark_hint.set(next);
-                crate::jq::TimeMark::Unknown
-            }
+            time_marks: TimeMarks::default(),
         }
     }
 
@@ -1548,7 +1509,7 @@ impl<'a, W: AsRef<[u64]>> JsonCursor<'a, W> {
             b'"' => StandardJson::String(JsonString {
                 text: self.text,
                 start: text_pos,
-                mark: self.index.time_mark_at(text_pos),
+                marks: Some(&self.index.time_marks),
             }),
             b't' | b'f' => {
                 // true or false. Same whole-token rule as `keyword_span`
@@ -2519,7 +2480,7 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
             let key_str = JsonString {
                 text: key_cursor.text,
                 start: key_pos,
-                mark: crate::jq::TimeMark::Unknown,
+                marks: None,
             };
             let matched = if name_has_special {
                 key_str.as_str().is_ok_and(|k| k == name)
@@ -2663,7 +2624,7 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
             let key_str = JsonString {
                 text: key_cursor.text,
                 start: key_pos,
-                mark: crate::jq::TimeMark::Unknown,
+                marks: None,
             };
             let matched = if name_has_special {
                 key_str.as_str().is_ok_and(|k| k == name)
@@ -2766,7 +2727,7 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
             let key_str = JsonString {
                 text: key_cursor.text,
                 start: key_pos,
-                mark: crate::jq::TimeMark::Unknown,
+                marks: None,
             };
             let val_cursor = field.value_cursor();
             for (i, &name) in names.iter().enumerate() {
@@ -3130,6 +3091,45 @@ impl<'a, W: AsRef<[u64]>> JsonElements<'a, W> {
 // JsonString: Lazy string decoding
 // ============================================================================
 
+/// The strings of a bridge's text that carry a mark (ADR-0036 prototype, #9315).
+#[derive(Debug, Default)]
+struct TimeMarks {
+    /// The offset of each marked string's opening quote, in order.
+    marks: Box<[(usize, crate::jq::TimeMark)]>,
+    /// Where the last lookup ended: the strings are nearly always read in order, and then neither
+    /// a marked nor an unmarked one needs a search.
+    hint: Cell<usize>,
+}
+
+impl TimeMarks {
+    /// The mark of the string whose opening quote is at byte `offset`.
+    fn at(&self, offset: usize) -> crate::jq::TimeMark {
+        let marks = &self.marks;
+        if marks.is_empty() {
+            return crate::jq::TimeMark::Unknown;
+        }
+        let hint = self.hint.get();
+        // The first mark at or after `offset`.
+        let next = if (hint == 0 || marks[hint - 1].0 < offset)
+            && marks.get(hint).is_none_or(|&(at, _)| offset <= at)
+        {
+            hint
+        } else {
+            marks.partition_point(|&(at, _)| at < offset)
+        };
+        match marks.get(next) {
+            Some(&(at, mark)) if at == offset => {
+                self.hint.set(next + 1);
+                mark
+            }
+            _ => {
+                self.hint.set(next);
+                crate::jq::TimeMark::Unknown
+            }
+        }
+    }
+}
+
 /// A JSON string that hasn't been decoded yet.
 ///
 /// Call `as_str()` to decode escape sequences and get the string value.
@@ -3137,15 +3137,16 @@ impl<'a, W: AsRef<[u64]>> JsonElements<'a, W> {
 pub struct JsonString<'a> {
     text: &'a [u8],
     start: usize,
-    /// What the bridge recorded of this string (ADR-0036 prototype, #9315).
-    mark: crate::jq::TimeMark,
+    /// What the bridge recorded of the document's strings (ADR-0036 prototype, #9315). Only an
+    /// address here: a string costs no read of the index until yq mode asks for its mark.
+    marks: Option<&'a TimeMarks>,
 }
 
 impl<'a> JsonString<'a> {
     /// The mark the owned string this text was written from carried.
-    #[inline]
     pub(crate) fn time_mark(&self) -> crate::jq::TimeMark {
-        self.mark
+        self.marks
+            .map_or(crate::jq::TimeMark::Unknown, |marks| marks.at(self.start))
     }
 
     /// The byte offset of the opening quote in the document text.
@@ -16405,7 +16406,7 @@ mod tests {
             StandardJson::String(JsonString {
                 text,
                 start: 1,
-                mark: crate::jq::TimeMark::Unknown,
+                marks: None,
             })
         }
 
@@ -16446,7 +16447,7 @@ mod tests {
             let s = JsonString {
                 text,
                 start: 1,
-                mark: crate::jq::TimeMark::Unknown,
+                marks: None,
             };
             assert_eq!(s.end(), text.len(), "{:?}", core::str::from_utf8(text));
             assert_eq!(s.raw_bytes(), &text[1..]);
@@ -16454,7 +16455,7 @@ mod tests {
         let closed = JsonString {
             text: br#"["abc"]"#,
             start: 1,
-            mark: crate::jq::TimeMark::Unknown,
+            marks: None,
         };
         assert_eq!(closed.end(), 6);
         assert_eq!(closed.raw_bytes(), br#""abc""#);
@@ -16534,7 +16535,7 @@ mod tests {
             let s = JsonString {
                 text: &text,
                 start: 1,
-                mark: crate::jq::TimeMark::Unknown,
+                marks: None,
             };
             for name in names {
                 assert_eq!(

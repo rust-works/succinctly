@@ -7932,7 +7932,7 @@ fn owned_from_standard_json_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
                 .to_string()
                 .into(),
         )
-        .with_bridge_mark::<S>(s.time_mark()),
+        .with_bridge_mark::<S>(|| s.time_mark()),
         StandardJson::Array(elements) => {
             let mut items = Vec::new();
             for e in *elements {

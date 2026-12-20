@@ -12748,7 +12748,7 @@ fn to_owned_lossy_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
         StandardJson::Number(n) => OwnedValue::from_json_number::<S>(n),
         StandardJson::String(s) => {
             if let Ok(cow) = s.as_str() {
-                OwnedValue::String(cow.into()).with_bridge_mark::<S>(s.time_mark())
+                OwnedValue::String(cow.into()).with_bridge_mark::<S>(|| s.time_mark())
             } else {
                 OwnedValue::String(super::value::SharableString::new())
             }
@@ -13216,7 +13216,7 @@ fn to_owned_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
         StandardJson::Bool(b) => OwnedValue::Bool(*b),
         StandardJson::Number(n) => OwnedValue::from_json_number::<S>(n),
         StandardJson::String(s) => match s.as_str() {
-            Ok(cow) => OwnedValue::String(cow.into()).with_bridge_mark::<S>(s.time_mark()),
+            Ok(cow) => OwnedValue::String(cow.into()).with_bridge_mark::<S>(|| s.time_mark()),
             Err(e) => return Err(EvalError::decode_failure(e.message())),
         },
         StandardJson::Array(elements) => {

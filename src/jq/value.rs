@@ -9786,9 +9786,12 @@ fn owned_value_eq_at_depth(a: &OwnedValue, b: &OwnedValue, depth: usize) -> bool
 impl OwnedValue {
     /// A string read back off the bridge, carrying the mark it crossed with (ADR-0036 prototype).
     #[inline]
-    pub(crate) fn with_bridge_mark<S: EvalSemantics>(self, mark: TimeMark) -> Self {
+    pub(crate) fn with_bridge_mark<S: EvalSemantics>(
+        self,
+        mark: impl FnOnce() -> TimeMark,
+    ) -> Self {
         match self {
-            Self::String(s) if S::TAG == EvalTag::Yq => Self::String(s.with_time_mark(mark)),
+            Self::String(s) if S::TAG == EvalTag::Yq => Self::String(s.with_time_mark(mark())),
             other => other,
         }
     }
