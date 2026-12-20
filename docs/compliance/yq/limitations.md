@@ -139,6 +139,7 @@ Whether the redirect applies is one answer per update, so a body that writes bel
 - `.b |= (del(.p) | . = {"p": 3})`, where yq empties the shared node (`a: &x {}`) and here it keeps `p: 1`.
 
 An update body that writes through an alias *below* its target (`.refs |= (.[0].p = 9)` over `refs: [*x]`, `.svcs[] |= del(.env.p)`, `with(.m; .x.p = 9)`) reaches the anchor's node too ([#9311](https://github.com/rust-works/succinctly/issues/9311)).
+A body that replaces or merges into a mapping holding `<<: *x` writes that mapping and leaves `x` alone ([#9371](https://github.com/rust-works/succinctly/issues/9371)), except over a fan-out of more than 16 targets whose writes read the document (`.l[] |= (.e = .n)`), which runs on each target's copy as before and still writes a merged member's new value to `x`.
 Such a body runs as writes to the document with the target's path in front, as `.refs[0].p = 9` would.
 A write below a navigating stage (`.svcs | .a.env.X = 9`) reaches the other aliases in its result as well, unless the document with every alias written out is over eight times its own size and over half a million nodes: past that only the alias written through changes, because following the rest needs that much memory ([#9321](https://github.com/rust-works/succinctly/issues/9321)).
 Targets that share a node take turns on it in yq's order: an update runs them from the last to the first, a `with` from the first to the last.
@@ -1771,6 +1772,16 @@ Three things differ.
   The argument of `path(f)` (a `--jq-extensions` form, yq's `path` being nullary) keeps its per-node reading, as it had no oracle.
   `del(.x[] | $v)` deletes `$v`'s live slot in both yq and here since [#8454](https://github.com/rust-works/succinctly/issues/8454) ([#2643](https://github.com/rust-works/succinctly/issues/2643)).
   The left side of a write (`(.x[] | $v) = 5`) is a no-op in both.
+
+### A group after a pipe step can answer `key` and `path` differently outside an enclosing group ([#9381](https://github.com/rust-works/succinctly/issues/9381))
+
+A parenthesised pipe or binding after a pipe step that reads a node's metadata runs on the document's own nodes.
+A value it computes or builds can then differ from yq in a `key` or `path` that is outside the parentheses around them both.
+`(.x | (.zz as $z | $z | select(style == "double") | [.])) | key` over `x: {a: s}` gives nothing in yq and `"x"` in `succinctly yq`.
+`(.x | (.b | select(style == "double") | length)) | key` over `x: {b: "q"}` gives `"b"` in yq and nothing in `succinctly yq`.
+A group stays on the old route when a stage follows it in the same pipe, or when it holds a parenthesised pipe that a stage follows.
+The old route runs on a copy, so `.x | ((.b | select(style == "")) | key)` over `x: {b: "q"}` gives `"b"`, where yq gives nothing.
+A parenthesised pipe with a `[...]`, string or literal stage still runs on a copy, because yq emits it once over an empty context for every node together: `.x | (.b | [style, key])` over `x: {b: "q"}` gives `["","b"]`, where yq gives `["double","b"]`.
 
 ### `env(NAME)` and `strenv(NAME)` read the variable once for their whole context ([#7996](https://github.com/rust-works/succinctly/issues/7996))
 
@@ -6609,8 +6620,10 @@ ruled out), even though real yq supports every one of them:
 - **A metadata assignment in a `with` or `|=` body is a stage of the filter with the path in front of it** ([#7069](https://github.com/rust-works/succinctly/issues/7069), `tests/yq_cli/i7069.rs`): `with(.a.b; . = "new" | . style="double")` and `.a.b |= (. = "new" | . style="double")` are `.a.b = "new" | .a.b style="double"`, and `with(.a; .b line_comment="x")` is `.a.b line_comment="x"`, in the order written, whether the path exists or not.
   Both spellings were refused (`metadata assignment ... is only supported as a pipe stage`).
   yq answers the stage form and the two bodies alike on all 2,815 rows of a probe over eight documents, thirteen paths (a key, an index, `?`, `[]`, a missing one) and fourteen bodies.
-  The rewrite is made when every stage of the body is a metadata assignment, or an `=` or `|=` whose right side is a literal, or `.`, and the path has no comma.
-  A body with another right side (`.b line_comment = .c`, `. = .b`), a `del` or any other stage is still refused, as before, because a right side is read against the node the body runs on.
+  The rewrite is made when every stage of the body is a metadata assignment or a write to the node (`=`, `|=`, `+=`, `del`, `sort_keys`, `map_values`), or `.`, and the path has no comma.
+  Since [#9337](https://github.com/rust-works/succinctly/issues/9337) (`tests/yq_cli/i9337.rs`) a right side may read the node the body runs on and its position: `with(.m[]; . line_comment = key)`, `with(.a; . style="" | .m = .n)`.
+  In a `with` a navigation may come first (`with(.a; .o | . style="" | .q = 1)`), as may a `select` when only comments, styles and anchors follow it, and anything may follow the last metadata write.
+  Still refused in YAML output, and losing its other writes under `-o json`, where yq answers: a body with a metadata write behind `as $v`, behind a `select` and another write (`select(.n == 1) | .n = 2 | . style=""`), behind a `select` that reads `parent`, or after `del(.)`; a body of several stages over several nodes that reads `parent`, where yq finishes one node before the next; and a metadata write over several nodes whose target is not fixed steps and whose right side is no literal (`with(.m[]; .[] line_comment = key)`).
   What the stage form does not do stays what it was: a head or foot comment with text (`not yet supported for a non-empty text`), and `... style=` and `ref`, which the issue also names.
   As a stage among others (behind `as $v`, a `select`, a parenthesis, another write) it works as it does in yq; behind a navigation that is not a path to one node (`.[] | with(.[0]; .a style="double")`) it is refused (#2679).
   Inside `map(...)`, a comma or an array constructor a metadata assignment does nothing, bare (`map(.a style="double")`) or in such a body, where yq writes it: the filter answers its value, and that is the input unchanged.
@@ -8266,6 +8279,7 @@ matches (#4139; captured against yq v4.53.3, on any empty operand such as `selec
   The created field is read in place, not copied, for `length`, `keys`, `has` and field steps; any other key that may see it reads a copy of the context, made once per mapping however many times a loop reads the key over it.
   A key that reads nothing but its input (no variable, no effect, no clock) is evaluated once per mapping and its answers replayed, so `.zz[(.zz | key)]` in a loop does not rebuild the context for each element.
   yq evaluates a traversal over the whole list of nodes the stages before it answer, reads the key once over that list, and indexes every node with the first node's keys, so after a stage that may answer several nodes the key reads the first one: over `l: [{a: [1, 2], i: 1}, {a: [3, 4], i: 0}]`, `.l[].a[.i]` is `2` and `4`, and `.l[].a[.i] = 9` writes both `a[1]`s, as in yq.
+  With several keys over several nodes, every key of one node comes before the next node's ([#9358](https://github.com/rust-works/succinctly/issues/9358)): `.l[][(0, 1)]` over `l: [[1, 2], [3, 4]]` is `1`, `2`, `3`, `4`, where `succinctly jq` answers `1`, `3`, `2`, `4`, as jq does.
   The parser binds that first node (`first(P) as $c | P | .a[$c | K]`), so the stages before the traversal run twice; where they cannot, a key that reads its input raises instead of reading each node's own.
   The stages that cannot are those that call `now`, `shuffle`, `eval`, `system` or a `load` builtin (`load`, `load_str`, `load_props`, `load_xml`, `load_base64`) and, under `--jq-extensions`, a function defined with `def`, `input`, `inputs`, `input_line_number`, `input_filename`, `debug`, `stderr`, `halt`, `halt_error` or `modulemeta`, or destructure with `?//`.
   yq answers them all: `(.l[] | .t = now | del(.t)).a[.i]` over the `l` above is `2` and `4` in yq, was `1` and `3` before #8439, and raises here.

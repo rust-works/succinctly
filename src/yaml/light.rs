@@ -13180,12 +13180,22 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentFields for YamlFields<'a, W> {
     #[inline]
     fn try_for_each_member(
         &self,
-        mut each: impl FnMut(Self::Value, Self::Value, Self::Cursor) -> Result<(), EvalError>,
+        mut each: impl FnMut(
+            Self::Value,
+            Self::Value,
+            Self::Cursor,
+            Self::Cursor,
+        ) -> Result<(), EvalError>,
     ) -> Result<(), EvalError> {
         // YAML's grammar never leaves a member unpaired (`ends_unpaired` is
         // `false`), so there is no tail to check.
         for field in self.clone() {
-            each(field.key(), field.value(), field.value_cursor())?;
+            each(
+                field.key(),
+                field.value(),
+                field.key_cursor(),
+                field.value_cursor(),
+            )?;
         }
         Ok(())
     }

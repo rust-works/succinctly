@@ -3861,6 +3861,7 @@ fn to_owned_canonicalizing_numbers_at_depth<V: DocumentValue>(
                 &mut guard,
                 is_first,
             )?;
+            map.note_key::<YqSemantics, _>(&key, &key_cursor);
             // yq keeps a repeated mapping key's earlier entry (ADR-0027, #1344).
             map.push::<YqSemantics>(
                 key,
@@ -21122,7 +21123,20 @@ fn resolve_one_meta_assign(
                 tree: form.aliases.filter(|_| !on_key),
                 base: &path,
             };
-            let Some(answer) = meta_rhs_answer(&candidate, value, at, sink) else {
+            // #9337: a right side that reads where it stands (`.a line_comment |= key`) runs on the
+            // target in its document, which the value alone does not say.
+            let from_document = (!on_key && jq::needs_path_context(value))
+                .then(|| nav_expr_of(&path))
+                .flatten()
+                .map(|target| Expr::pipe(vec![target, value.clone()]));
+            let answer = match &from_document {
+                Some(read) => {
+                    let at = AliasRead { base: &[], ..at };
+                    meta_rhs_answer(current, read, at, sink)
+                }
+                None => meta_rhs_answer(&candidate, value, at, sink),
+            };
+            let Some(answer) = answer else {
                 return false;
             };
             if sink.report_count() != reports_before {
@@ -33232,6 +33246,18 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
 
     // #7036: `--split-exp` encodes each result after naming it, in `write_split_result`.
     let mut split_encoder: Option<Expr> = None;
+    // #9259: the `-o` encoders whose route under `--eval-all` follows the filter as written, so that
+    // it keeps comments. `xml` and `toml` write comments too but keep the list route: the document
+    // route prints a marker line's comment for them where yq prints none.
+    let encoder_piped = args.split_exp.is_none()
+        && matches!(
+            output_encoder,
+            Some(
+                YqOutputEncoder::Kyaml(..)
+                    | YqOutputEncoder::Props { .. }
+                    | YqOutputEncoder::Lua(_)
+            )
+        );
     if let Some(format) = output_encoder {
         let encode = Expr::Format(FormatType::YqOutput(format));
         if args.split_exp.is_some() {
@@ -33391,17 +33417,24 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // ADR-0030 P2 (#5429): the presentation gate of the `--eval-all` evaluation, open from the
     // evaluation to the output of its results.
     let mut ea_presented: Option<ea_presentation::EaPresentation> = None;
+    // The filter as written: an `-o` encoder piped on above is yq's printer, which takes no part
+    // in how the filter runs over the documents (#9259). Not under `-i`, which stays on the list
+    // route: that changes what is written over the input files, and is left to #4380.
+    let filter_expr = match &program.expr {
+        Expr::Pipe(stages) if encoder_piped && !args.inplace => &stages[0],
+        expr => expr,
+    };
     // #8234: a lone write whose right side is no literal answers each document on its own where
     // yq reads that right side in none of them (the documents are checked once read, below).
-    let per_document_by_shape = eval_all_matches_per_document(&program.expr)
-        || eval_all_metadata_write_per_document(&program.expr);
+    let per_document_by_shape = eval_all_matches_per_document(filter_expr)
+        || eval_all_metadata_write_per_document(filter_expr);
     // #8132: a lone key rename to a string answers each document on its own too, where the list
     // is not empty (checked once read, below).
-    let key_rename = eval_all_key_rename_per_document(&program.expr);
+    let key_rename = eval_all_key_rename_per_document(filter_expr);
     // #8054: or a `del()` of its own that selects by node metadata, which the owned value
     // answers with defaults and the per-document route resolves on each document's cursor.
     let by_shape = resolve_run_input_format(args.input_format, &input_files) == InputFormat::Yaml
-        && (per_document_by_shape || key_rename || is_lone_write(&program.expr));
+        && (per_document_by_shape || key_rename || is_lone_write(filter_expr));
     // `-i` writes the one evaluation's results to the first file (#7042). With one file that is the
     // file the per-document route writes back, so a filter of a per-document shape takes the
     // rewrite too (#8748); with several files, or another filter, it never does. Every run without
@@ -33451,9 +33484,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                         && !multi_doc_computed_key
                         && !source_has(b'&')
                         && !source_has(b'*')
-                        && all_docs.iter().all(|(doc, ..)| {
-                            jq::yq_unread_rhs_write(&program.expr, doc).is_some()
-                        })));
+                        && all_docs
+                            .iter()
+                            .all(|(doc, ..)| jq::yq_unread_rhs_write(filter_expr, doc).is_some())));
             // #5721: yq evaluates a list of one document as it evaluates that document alone, so
             // the plain route's answer is `ea`'s whatever the filter. It is taken for a null
             // document, which is how the owned value reads an empty input (an empty stdin or
