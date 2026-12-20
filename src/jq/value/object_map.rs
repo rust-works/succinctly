@@ -75,9 +75,9 @@
 //! | `push_occurrence`                                          | appends; an existing live entry becomes a shadow |
 //! | `first_occurrence`, `first_occurrence_mut`                 | the earliest entry for the key                  |
 //!
-//! The rows that collapse also drop every key note, and so do
-//! [`ObjectMapOf::into_occurrences`] and [`ObjectMapOf::extend_from_map`]
-//! (from both operands). Key notes are made
+//! The rows that collapse also drop every key note, and so does
+//! [`ObjectMapOf::into_occurrences`]. [`ObjectMapOf::extend_from_map`] keeps
+//! the live entries' notes. Key notes are made
 //! when yq mode copies a document's mapping, and cross the reindex bridge.
 //! Nothing reads them yet: the other producers and the readers are the rest of
 //! step 2, and step 3, of ADR-0034.
@@ -2013,7 +2013,8 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
 
     /// Merge all collapsed entries of `other` into `self`, pre-sizing (and
     /// pre-promoting `Small -> Large` when needed) and preserving promoted
-    /// [`SharableString`] key sharing without cloning keys to owned `String`s.
+    /// [`SharableString`] key sharing without cloning keys to owned `String`s. A key both have
+    /// keeps this object's note (#6547): it is this object's entry, with another value.
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn extend_from_map(&mut self, other: Self) {
@@ -2029,6 +2030,11 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         } else {
             false
         };
+        let notes = if self.extra.is_some() || other.extra.is_some() {
+            self.extended_key_notes(&other)
+        } else {
+            KeyNotes::new()
+        };
         let target = &mut **self;
         let (other_map, _extra) = other.into_parts();
         match Rc::try_unwrap(other_map) {
@@ -2041,6 +2047,25 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         if result_copied_merge {
             self.set_copied_merge(true);
         }
+        if !notes.is_empty() {
+            self.set_key_notes(notes);
+        }
+    }
+
+    /// The live entries' notes of this object extended with `other`.
+    #[cold]
+    #[inline(never)]
+    fn extended_key_notes(&self, other: &Self) -> KeyNotes {
+        let mut notes = KeyNotes::new();
+        for (key, slots) in self.key_notes().iter().flat_map(|held| held.by_key.iter()) {
+            notes.push(key, slots.live.clone());
+        }
+        for (key, slots) in other.key_notes().iter().flat_map(|held| held.by_key.iter()) {
+            if !self.map.contains_key(key) {
+                notes.push(key, slots.live.clone());
+            }
+        }
+        notes
     }
 }
 
@@ -3344,12 +3369,22 @@ mod tests {
         assert_eq!(map.source(), Some(&*src));
         assert!(map.has_copied_merge());
 
-        // A merge and the split into entries drop the notes of both sides.
+        // Extending keeps this side's note of a key both have, and takes a new key's.
+        let mut other = Map::from_iter([("1".into(), 3), ("2".into(), 4), ("z".into(), 5)]);
+        other.set_key_note("1", Some(KeyNote::Str));
+        other.set_key_note("2", Some(KeyNote::Alias));
         let mut c = map.clone();
-        c.extend_from_map(Map::from_iter([("2".into(), 3)]));
-        assert!(c.key_notes().is_none());
-        c.extend_from_map(map.clone());
-        assert!(c.key_notes().is_none());
+        c.extend_from_map(other.clone());
+        assert_eq!(c.key_note("1"), Some(&KeyNote::Plain));
+        assert_eq!(c.key_note("2"), Some(&KeyNote::Alias));
+        assert_eq!(c.key_note("z"), None);
+        c.assert_invariants();
+        let mut plain = Map::from_iter([("1".into(), 3)]);
+        plain.extend_from_map(other);
+        assert_eq!(plain.key_note("1"), None, "the key is not the other side's");
+        assert_eq!(plain.key_note("2"), Some(&KeyNote::Alias));
+
+        // The split into entries has nowhere to keep a note.
         let split: Map = map.clone().into_occurrences().into_iter().collect();
         assert!(split.key_notes().is_none());
 

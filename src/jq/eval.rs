@@ -34750,6 +34750,7 @@ pub(crate) fn arith_add<S: EvalSemantics>(
                 // yq overwrites the *first* entry of a repeated key (`{a: 1, a: 2} + {a: 9}` is
                 // `{a: 9, a: 2}`) and appends a key the left lacks (ADR-0027, #1344).
                 let b_copied_merge = b.has_copied_merge();
+                let b_notes = b.key_notes().cloned();
                 for (key, value) in b {
                     if key == "<<" && !b_copied_merge {
                         a.clear_copied_merge();
@@ -34757,7 +34758,16 @@ pub(crate) fn arith_add<S: EvalSemantics>(
                     match a.first_occurrence_mut(key.as_str()) {
                         Some(slot) => *slot = value,
                         None => {
-                            a.insert(key, value);
+                            let note = b_notes.as_ref().and_then(|notes| notes.live(&key));
+                            match note {
+                                Some(note) => {
+                                    a.insert(key.clone(), value);
+                                    a.set_key_note(&key, Some(note.clone()));
+                                }
+                                None => {
+                                    a.insert(key, value);
+                                }
+                            }
                         }
                     }
                 }
@@ -35548,6 +35558,11 @@ fn merge_object_fields(
     if !flags.only_existing && !right.is_empty() {
         left.reserve(right.len());
     }
+    let merged_notes = if left.key_notes().is_some() || right.key_notes().is_some() {
+        merged_key_notes(&left, &right, flags)
+    } else {
+        Vec::new()
+    };
     for (k, v) in right.into_shared_iter() {
         match left.entry_shared(k) {
             ObjectMapEntry::Occupied(mut e) => {
@@ -35566,7 +35581,39 @@ fn merge_object_fields(
     } else if left.has_copied_merge() && !copied_merge {
         left.clear_copied_merge();
     }
+    for (key, note) in merged_notes {
+        left.set_key_note(&key, note);
+    }
     left
+}
+
+/// The notes [`merge_object_fields`] gives the keys of `right` it writes (#6547), yq mode only.
+///
+/// `*` matches keys by their text and assigns `right`'s node over `left`'s, which takes its type
+/// and quoting, but leaves a custom tag in place unless `c` clobbers it: `{!t 5: 1} * {"5": 1}`
+/// is `{!t "5": 1}`. `n` writes no key `left` has. A key `?` does not add is absent afterwards,
+/// where setting a note does nothing.
+#[cold]
+#[inline(never)]
+fn merged_key_notes(
+    left: &ObjectMap,
+    right: &ObjectMap,
+    flags: MergeFlags,
+) -> Vec<(String, Option<super::value::KeyNote>)> {
+    let keeps_left = |key: &str| {
+        left.contains_key(key)
+            && (flags.only_new
+                || !flags.clobber_tags
+                    && matches!(
+                        left.key_note(key),
+                        Some(super::value::KeyNote::Tagged(tag)) if !tag.starts_with("!!")
+                    ))
+    };
+    right
+        .keys()
+        .filter(|key| !keeps_left(key))
+        .map(|key| (key.to_owned(), right.key_note(key).cloned()))
+        .collect()
 }
 
 /// Deep-merge two arrays by index (the `d` flag): treats the array like an

@@ -105660,8 +105660,13 @@ mod direct_select_and_object_fastpath_tests {
             let OwnedValue::Object(map) = value else {
                 panic!("{filter}: expected an object, got {value:?}");
             };
-            let keys = map.occurrences().map(|(key, _)| key);
-            let noted: Vec<_> = keys.zip(map.occurrence_notes()).collect();
+            // One note per entry, or none at all for a mapping without notes.
+            let notes = map.occurrence_notes();
+            let noted: Vec<_> = map
+                .occurrences()
+                .enumerate()
+                .map(|(at, (key, _))| (key, notes.get(at).copied().flatten()))
+                .collect();
             assert_eq!(noted, expected, "{filter}");
         };
         let copy = to_owned_cursor::<YqSemantics, _>(&top).unwrap();
@@ -105700,6 +105705,28 @@ mod direct_select_and_object_fastpath_tests {
             (r#"{(1): 0, "1": 0}"#, &[("1", str)]),
             (r#"{"1": 0, (1): 0}"#, &[("1", plain)]),
             (r#"{"a": .z, (.z): .z}"#, &[("a", None), ("1", plain)]),
+            // `+` keeps both operands' keys. `*` takes the right one's type, `*n` the left's.
+            (
+                r#"{"a": 0} + {(1): 0, "2": 0}"#,
+                &[("a", None), ("1", plain), ("2", str)],
+            ),
+            ("{(1): 0} + {(1): 1}", &[("1", plain)]),
+            (r#"{(1): 0} * {"1": 1}"#, &[("1", str)]),
+            (r#"{"1": 0} * {(1): 1}"#, &[("1", plain)]),
+            (r#"{(1): null} *n {"1": 1}"#, &[("1", plain)]),
+            (r#"{"a": 0} *? {(1): 1}"#, &[("a", None)]),
+            (r#"{"a": {(1): {}}} * {"a": {"1": {}}} | .a"#, &[("1", str)]),
+            // A custom tag stays unless `c` clobbers it.
+            (r#". * {"8": 0}"#, &whole),
+            (
+                r#". *c {"8": 0}"#,
+                &[&whole[..4], &[("8", str), ("true", plain)]].concat(),
+            ),
+            // The left side repeats a key, so `+` writes entry by entry.
+            (
+                r#". + {(9): 0, "b": 0}"#,
+                &[&whole[..], &[("9", plain), ("b", None)]].concat(),
+            ),
         ] {
             check(filter, &made(filter), expected);
         }
