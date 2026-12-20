@@ -87,15 +87,15 @@ fn test_key_tostring_keeps_the_typed_key_route_2789() -> Result<()> {
 }
 
 /// `keys[]` reaches the same arm through the lazy-keys producer, which does not check a key's
-/// explicit tag: a `!!null`/`!!bool` key must still come back typed (this is the cursor route's
-/// answer, unchanged; real yq prints the raw text for `tostring`, a gap that is not this issue's),
-/// while a plain string key and a quoted number-spelled one stay strings.
+/// explicit tag: a `!!null`/`!!bool` key must still come back typed, which `@json` shows, while a
+/// plain string key and a quoted number-spelled one stay strings. `tostring` prints the key's text,
+/// as yq does (#8734).
 #[test]
 fn test_keys_iteration_tostring_keeps_tagged_keys_typed_2789() -> Result<()> {
     let input = "plain: 1\n\"12\": 2\n!!null abc: 3\n!!bool xyz: 4\n";
     assert_eq!(
         lines("keys[] | tostring", input)?,
-        ["plain", "12", "null", "false"]
+        ["plain", "12", "abc", "xyz"]
     );
     assert_eq!(
         lines("keys[] | @json", input)?,

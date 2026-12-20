@@ -6271,9 +6271,9 @@ fn materialize_lazy_keys<V: DocumentValue, S: EvalSemantics>(
 /// `as_i64`/`as_f64` parse attempts stay off the common key (#2763's
 /// measured cost). Both also keep a key's *value* the string when its node
 /// carries an explicit tag, a decode-failure fallback spelling
-/// (#1247/#1642), or is a complex key (which decodes to `""`).
-/// `key_node_spells` refuses a node for the last two and for a tag that
-/// could retype the text (#8727).
+/// (#1247/#1642), or is a complex key (which decodes to `""`): the routes
+/// that build a key here hold it as a string (#6547). `key` itself hands on
+/// the node of a tagged or complex key instead ([`key_node_spells`], #8734).
 ///
 /// **The canonical-spelling gate (#2785 regression, #2802):** `OwnedValue`
 /// cannot keep a non-canonical spelling's text -- `~`, `01` and `True` all
@@ -49442,15 +49442,42 @@ fn eval_has_generic<S: EvalSemantics, V: DocumentValue>(
         // STYLE-0012: declines the fast path -- see the comment above the
         // `match`.
         GenericResult::One(v) => to_owned::<S, _>(&v).ok()?,
-        // STYLE-0012: declines the fast path -- see the comment above the
-        // `match`.
-        GenericResult::OneCursor(c) => to_owned_cursor::<S, _>(&c).ok()?,
+        GenericResult::OneCursor(c) => {
+            // STYLE-0012: declines the fast path -- see the comment above the
+            // `match`.
+            let owned = to_owned_cursor::<S, _>(&c).ok()?;
+            // A mapping compares the node's text, an array reads an index (#8734).
+            match tag_forced_text::<S, _>(&c, &c.value(), &owned) {
+                Some(text) if listed_object::<S, V>(&value).is_some() => text,
+                _ => owned,
+            }
+        }
         GenericResult::Owned(v) => v,
         _ => return None,
     };
     Some(eval_has_one_key::<S, V>(
         &value, cursor, key_owned, optional,
     ))
+}
+
+/// The text of a node that an explicit tag makes a null or a bool (`!!null x`, `!!bool True`), as a
+/// string (#8734). yq's `to_string` and `has` read that text, and `owned`, the value the node
+/// resolved to, keeps none of it (ADR-0028). `None` for every other node, an alias included (its
+/// text is the anchor's name), and in jq mode. An untagged `True` is still read as `true`, which is
+/// that ADR's P3.
+fn tag_forced_text<S: EvalSemantics, C: DocumentCursor>(
+    cursor: &C,
+    value: &C::Value,
+    owned: &OwnedValue,
+) -> Option<OwnedValue> {
+    if S::TAG != EvalTag::Yq
+        || !matches!(owned, OwnedValue::Null | OwnedValue::Bool(_))
+        || cursor.is_alias()
+        || cursor.explicit_tag().is_none()
+    {
+        return None;
+    }
+    Some(OwnedValue::String(value.as_str()?.into()))
 }
 
 /// The fields a key-listing builtin (`keys`, `keys_unsorted`, `length`, `has`) reads (#3556).
@@ -49482,13 +49509,8 @@ fn eval_has_one_key<S: EvalSemantics, V: DocumentValue>(
     if cursor_is_null(value, cursor.as_ref()) {
         return GenericResult::Owned(OwnedValue::Bool(false));
     }
-    // #2800: yq's `has(k)` on a mapping compares the key's *text* for any scalar argument
-    // (`has(1)` is true on a `1:` member); see `eval::has_one_key`'s twin of this arm.
-    if S::TAG == EvalTag::Yq && !matches!(key_owned, OwnedValue::String(_)) {
-        if let (Some(fields), Some(text)) = (
-            listed_object::<S, V>(value),
-            yq_scalar_text::<S>(&key_owned),
-        ) {
+    if let Some(text) = crate::jq::eval::yq_has_key_text::<S>(&key_owned) {
+        if let Some(fields) = listed_object::<S, V>(value) {
             if let Err(err) = empty_fields_tail_gap_ok(&fields, cursor.as_ref()) {
                 return GenericResult::Error(err);
             }
@@ -53936,9 +53958,7 @@ fn path_context_item_to_owned<V: DocumentValue, S: EvalSemantics>(
 ) -> Result<OwnedValue, EvalError> {
     match item {
         GenericItem::OneCursor(c) => to_owned_cursor::<S, _>(&c),
-        // #2763: the *key node* shape -- a scalar key `key_node_spells`
-        // proved spells its display string, untagged or under a tag that
-        // keeps it that string (#8727). A key that
+        // #2763: the *key node* shape `key_node_spells` accepted. A key that
         // cannot be anything but a string (`key_spelling_may_retype`) is
         // taken straight out of the value, because deciding its type is the
         // expensive part: `to_owned` would run `as_i64`/`as_f64` parse
@@ -53958,7 +53978,7 @@ fn path_context_item_to_owned<V: DocumentValue, S: EvalSemantics>(
         GenericItem::OneCursorValue(c, v) => match v.as_str() {
             Some(s) if !key_spelling_may_retype(&s) => {
                 debug_assert!(
-                    key_node_spells(&c, &v, &s),
+                    key_node_spells(&v, &s),
                     "the walk emits OneCursorValue only for a key node \
                      `key_node_spells` accepted"
                 );
@@ -53972,10 +53992,7 @@ fn path_context_item_to_owned<V: DocumentValue, S: EvalSemantics>(
                     OwnedValue::String(s.into())
                 })
             }
-            // Unreachable through the gate above: a non-string token,
-            // materialized the ordinary way rather than asserted, so a
-            // future walk arm emitting this shape for something else is
-            // merely slower, never wrong.
+            // A collection key, or an empty null one (#8734).
             None => to_owned_with_cursor::<_, S>(&v, Some(c)),
         },
         GenericItem::Owned(o) => Ok(o),
@@ -57009,7 +57026,7 @@ fn path_context_emitting_value<S: EvalSemantics, V: DocumentValue>(
                             .or_else(|| c.prev_sibling().map(|kc| (kc, kc.value())))
                             .and_then(|(kc, v)| {
                                 let display = key_display_string(&v)?.into_owned();
-                                Some(if key_node_spells(&kc, &v, &display) {
+                                Some(if key_node_spells(&v, &display) {
                                     GenericItem::OneCursorValue(kc, v)
                                 } else {
                                     GenericItem::Owned(OwnedValue::String(display.into()))
@@ -57049,7 +57066,7 @@ fn path_context_emitting_value<S: EvalSemantics, V: DocumentValue>(
                             c.prev_sibling().is_some_and(|prev| prev.same_node(&kc)),
                             "a recorded key node is the value's previous sibling"
                         );
-                        if key_node_spells(&kc, v, key) {
+                        if key_node_spells(v, key) {
                             GenericItem::OneCursorValue(kc, v.clone())
                         } else {
                             GenericItem::Owned(OwnedValue::String(key.clone()))
@@ -59843,10 +59860,10 @@ fn member_slot_resumable<C: DocumentCursor>(
 /// display string the caller already holds for the member (#2763).
 ///
 /// The equality is the self-check that makes the O(1) sibling hop safe to
-/// take without a scan: a node that is not the raw member value, a complex
-/// (`? [a, b]`) key, a key whose bytes do not decode and an explicitly
-/// tagged key all answer `None`, and `key` then keeps emitting the owned
-/// display string it always has. A *typed* key (`1: x`, `true: y`,
+/// take without a scan: a node that is not the raw member value and a key
+/// whose bytes do not decode answer `None`, and `key` then keeps emitting the
+/// owned display string it always has. A complex (`? [a, b]`) key and an
+/// explicitly tagged one are nodes like the rest (#8734). A *typed* key (`1: x`, `true: y`,
 /// `null: z`) is a node too since #2785: real yq's `key` there is an
 /// `!!int`/`!!bool`/`!!null` node, and now that yq-mode `==` compares
 /// scalars by text (`eval::yq_scalar_text_eq`), `select(key == "1")` and
@@ -59859,7 +59876,7 @@ fn member_slot_resumable<C: DocumentCursor>(
 fn member_key_node<C: DocumentCursor>(c: &C, expected: &str) -> Option<(C, C::Value)> {
     let kc = c.prev_sibling()?;
     let v = kc.value();
-    key_node_spells(&kc, &v, expected).then_some((kc, v))
+    key_node_spells(&v, expected).then_some((kc, v))
 }
 
 /// Whether a key *spelled* like this could be resolved to something other
@@ -59930,37 +59947,44 @@ fn yq_path_component<C: DocumentCursor>(display: Cow<'_, str>, key_cursor: &C) -
     OwnedValue::String(display.into())
 }
 
-/// Whether `key` / `path` may hand on the key *node* of a string-keyed member whose spelling
-/// begins like a null, bool or number ([`key_spelling_may_retype`]) and
-/// [`key_node_spells`] accepted: the one decision `eval_builtin`'s `Builtin::Key` arm and the
-/// owned-identity pipe's copy of it both make (#7043).
+/// Whether `key` may hand on `key_cursor`, the key *node* of the member whose display string is
+/// `display`: the one decision `eval_builtin`'s `Builtin::Key` arm and the owned-identity pipe's
+/// copy of it both make (#7043).
 ///
-/// A typed key that [`key_owned_value`] keeps typed (`1`, `true`, `null`) stays a node. A
-/// `String` answer is two cases: a spelling the ladder retypes but `OwnedValue` cannot keep
-/// (`01`, `~`, `True`), which must not reach a later consumer as a node, since the node would
-/// retype again (#2785); and a spelling that merely begins like one (`n1`, `t1`, `.a`), which
-/// the node also reads as a string, so its comments, line and style stay readable.
-fn string_key_node_survives<S: EvalSemantics, C: DocumentCursor>(
+/// A collection key is always its node (#8734): nothing but the node says what it holds. A typed
+/// key spelled as its value renders (`1`, `true`, `null`, `!!int 5`) is one too, and so is any key
+/// the node reads as a string (`n1`, `.a`, `!t k`), so its comments, line and style stay readable.
+/// A spelling the node retypes but `OwnedValue` cannot keep (`~`, `True`, `!!null x`) must not
+/// reach a later consumer as a node, which would retype again (#2785).
+fn member_key_node_stands<S: EvalSemantics, C: DocumentCursor>(
     key_cursor: &C,
+    display: &OwnedValue,
 ) -> Result<bool, EvalError> {
-    Ok(
-        match key_owned_value::<_, _, S>(&key_cursor.value(), key_cursor)? {
-            None => false,
-            Some(OwnedValue::String(_)) => {
-                matches!(to_owned_cursor::<S, _>(key_cursor)?, OwnedValue::String(_))
-            }
-            Some(_) => true,
-        },
-    )
+    let OwnedValue::String(display) = display else {
+        return Ok(false);
+    };
+    let value = key_cursor.value();
+    if !key_node_spells(&value, display) {
+        return Ok(false);
+    }
+    if value.is_iterable()
+        || !(key_spelling_may_retype(display) || key_cursor.explicit_tag().is_some())
+    {
+        return Ok(true);
+    }
+    let owned = to_owned_cursor::<S, _>(key_cursor)?;
+    Ok(matches!(owned, OwnedValue::String(_))
+        || key_owned_value_spells_canonically(&owned, display))
 }
 
-/// Whether the key node `kc` is a scalar whose raw spelling is exactly
-/// `expected` -- a plain string, a typed key whose text [`to_owned_at_depth`]'s
-/// ladder will retype downstream (#2785), or a string tagged `!!str` or with a
-/// local tag, which yq hands on tag and position and all (#8727).
+/// Whether the key node whose value is `v` is what the display string `expected` stands for: a
+/// scalar spelled exactly that -- a plain string, a typed key whose text [`to_owned_at_depth`]'s
+/// ladder will retype downstream (#2785), a key with any explicit tag (#8727, #8734) -- or a
+/// collection or an empty null key, which are displayed as `""` (#8734). yq's `key` is the node in
+/// every one of these.
 ///
-/// The `as_str` comparison is not redundant with the sibling hop and is
-/// never skipped: it is what keeps an **undecodable** key (#1247/#1642) on
+/// The comparison is not redundant with the sibling hop and is never
+/// skipped: it is what keeps an **undecodable** key (#1247/#1642) on
 /// the owned path, where `key` echoes the raw-byte fallback spelling rather
 /// than raising the decode failure materializing its node would. It is also
 /// all the check costs per key: `as_str` reads the token, and no type is
@@ -59968,19 +59992,11 @@ fn string_key_node_survives<S: EvalSemantics, C: DocumentCursor>(
 /// materializing side ([`path_context_item_to_owned`], [`key_owned_value`]),
 /// where a key spelled like a number, bool or null pays the ladder and
 /// every other key stays a string without it.
-fn key_node_spells<C: DocumentCursor>(kc: &C, v: &C::Value, expected: &str) -> bool {
-    // An explicit tag can change what the node *materializes as* regardless
-    // of how the key is spelled (`!!null anything` resolves to null); such a
-    // key keeps the display-string route, unchanged from #2763. `!!str` cannot,
-    // and neither can a local tag (`!foo`) on text that no schema retypes.
-    if let Some(tag) = kc.explicit_tag() {
-        let local = tag.starts_with('!') && !tag.starts_with("!!") && !tag.starts_with("!<");
-        let stays_a_string = tag == "!!str" || (local && !key_spelling_may_retype(expected));
-        if !stays_a_string {
-            return false;
-        }
+fn key_node_spells<V: DocumentValue>(v: &V, expected: &str) -> bool {
+    match v.as_str() {
+        Some(s) => s == expected,
+        None => expected.is_empty() && (v.is_null() || v.is_iterable()),
     }
-    v.as_str().is_some_and(|s| s == expected)
 }
 
 /// The path from the document root to `c`, the node at every proper prefix
@@ -68858,6 +68874,12 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     GenericResult::Owned(OwnedValue::String(text.into()))
                 }
                 None => {
+                    if let Some(text) = cursor
+                        .as_ref()
+                        .and_then(|c| tag_forced_text::<S, _>(c, &value, &owned))
+                    {
+                        return GenericResult::Owned(text);
+                    }
                     // #1130: a container the source wrote in flow style stringifies in flow style.
                     let flow = cursor.is_some_and(|c| c.style() == "flow");
                     GenericResult::Owned(tostring_owned_styled::<S>(owned, flow))
@@ -69002,7 +69024,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
         // *node*, so `first(key) | line`, `(key // .) | line_comment` and
         // every other construct that threads this result on reads the key's
         // own metadata. `cursor_slot`'s scan already holds the key cursor;
-        // `key_node_spells` is the same string/tag check the walk applies.
+        // `member_key_node_stands` makes the walk's own check of it.
         //
         // #2785 regression guard: `key_node_spells` alone says nothing about
         // *which* type a retypable-looking key resolves to, so handing back
@@ -69012,35 +69034,17 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
         // `key_owned_value` guards against (its own doc comment has the
         // rationale), reached here through a different call site
         // (`select(key == 1)` matching a sibling `01:` too, confirmed live
-        // against yq v4.53.3). Gated on `key_spelling_may_retype` first
-        // (not just `key_owned_value`'s own `String` vs. typed result):
-        // `key_owned_value` answers `String` for an *ordinary* string key
-        // too, and unconditionally reading that as "no node" broke
-        // `line`/`tag`/... for every string-keyed member (caught by
-        // `key_node_metadata_2763`'s own regression suite) -- only a
-        // spelling the ladder could actually retype needs the extra check.
+        // against yq v4.53.3). Only a spelling the ladder could retype, or a
+        // tagged key, pays that extra check.
         Builtin::Key if cursor.is_some() => match cursor_slot(&cursor.expect("guarded")) {
             Ok(Some(CursorSlot::Value { key, key_cursor })) => {
                 if S::TAG == EvalTag::Jq {
                     GenericResult::Owned(key)
                 } else {
-                    match &key {
-                        OwnedValue::String(s)
-                            if key_node_spells(&key_cursor, &key_cursor.value(), s)
-                                && !key_spelling_may_retype(s) =>
-                        {
-                            GenericResult::OneCursor(key_cursor)
-                        }
-                        OwnedValue::String(s)
-                            if key_node_spells(&key_cursor, &key_cursor.value(), s) =>
-                        {
-                            match string_key_node_survives::<S, _>(&key_cursor) {
-                                Ok(true) => GenericResult::OneCursor(key_cursor),
-                                Ok(false) => GenericResult::Owned(OwnedValue::String(s.clone())),
-                                Err(e) => GenericResult::Error(e),
-                            }
-                        }
-                        _ => GenericResult::Owned(key),
+                    match member_key_node_stands::<S, _>(&key_cursor, &key) {
+                        Ok(true) => GenericResult::OneCursor(key_cursor),
+                        Ok(false) => GenericResult::Owned(key),
+                        Err(e) => GenericResult::Error(e),
                     }
                 }
             }
@@ -75764,36 +75768,30 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             // domain here, so it never reaches that other arm), and without
             // the same guard it retypes a non-canonically-spelled key
             // unconditionally, which is exactly the collision
-            // `key_owned_value` exists to prevent. Gated on
-            // `key_spelling_may_retype` first, same as that arm: an
-            // *ordinary* string key also gets `String` back from
-            // `key_owned_value` (correctly, not as a failed retype), so
-            // consulting it for every string key rather than just a
-            // retypable-looking one dropped the key node for every
-            // string-keyed member (caught by `key_node_metadata_2763`'s own
-            // regression suite: `.a | tostring | key | line`).
+            // `key_owned_value` exists to prevent.
             let resolve_key_cursor =
                 |c: V::Cursor| -> Result<Option<V::Cursor>, EvalError> {
                     match cursor_slot(&c)? {
-                        Some(CursorSlot::Value { key, key_cursor }) => match &key {
-                            OwnedValue::String(s)
-                                if key_node_spells(&key_cursor, &key_cursor.value(), s)
-                                    && !key_spelling_may_retype(s) =>
-                            {
-                                Ok(Some(key_cursor))
-                            }
-                            OwnedValue::String(s)
-                                if key_node_spells(&key_cursor, &key_cursor.value(), s) =>
-                            {
-                                Ok(string_key_node_survives::<S, _>(&key_cursor)?
-                                    .then_some(key_cursor))
-                            }
-                            _ => Ok(None),
-                        },
+                        Some(CursorSlot::Value { key, key_cursor }) => {
+                            Ok(member_key_node_stands::<S, _>(&key_cursor, &key)?
+                                .then_some(key_cursor))
+                        }
                         Some(CursorSlot::Key(_)) => Ok(Some(c)),
                         Some(CursorSlot::Element(_)) | None => Ok(None),
                     }
                 };
+            // The value a later stage reads beside the node: the node's own, where that is not the
+            // display string (a collection key, a tagged `!!int 5`).
+            let key_at_node = |kc: &V::Cursor| -> Result<Option<OwnedValue>, EvalError> {
+                match id.key::<S>()? {
+                    Some(OwnedValue::String(s)) if s.is_empty() || kc.explicit_tag().is_some() => {
+                        // STYLE-0012: routed through `suppresses` by this closure's two callers
+                        // below, past the audit's window.
+                        to_owned_cursor::<S, _>(kc).map(Some)
+                    }
+                    key => Ok(key),
+                }
+            };
             let key_node = match (id.key_node, id.ancestors.as_slice(), id.base) {
                 (false, [], Some(c)) => match resolve_key_cursor(c) {
                     Ok(kc) => kc,
@@ -75819,9 +75817,10 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 // what lets the metadata arm below answer from it and what
                 // a binding's `BindOrigin` then carries (`key as $k | $k |
                 // line`).
-                let key = match id.key::<S>() {
+                let key = match key_at_node(&kc) {
                     Ok(Some(key)) => key,
                     Ok(None) => return Flow::Exhausted,
+                    Err(e) if suppresses(&e, optional) => return Flow::Exhausted,
                     Err(e) => return Flow::Escaped(Control::Error(e)),
                 };
                 let mut kid = OwnedIdentity::kept(kc).with_key_node(true);
@@ -75857,9 +75856,10 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 if let Some(vc) = member_val_cursor {
                     match resolve_key_cursor(vc) {
                         Ok(Some(kc)) => {
-                            let key = match id.key::<S>() {
+                            let key = match key_at_node(&kc) {
                                 Ok(Some(key)) => key,
                                 Ok(None) => return Flow::Exhausted,
+                                Err(e) if suppresses(&e, optional) => return Flow::Exhausted,
                                 Err(e) => return Flow::Escaped(Control::Error(e)),
                             };
                             let mut kid = id.without_meta().with_key_node(true);
