@@ -70048,7 +70048,8 @@ struct OwnedIdentity<V: DocumentValue> {
     /// such a `key` keeps its place, and on the index of a list the filter built has none. The
     /// index outlives the value, so no rebuild of the value clears it.
     placed_index: bool,
-    /// The same for the items of this list. Any rebuild but `del` clears it.
+    /// The same for the items of this list. Any rebuild but `del` clears it, and the copy that a
+    /// variable holds does not have it.
     placed_items: bool,
 }
 
@@ -70167,7 +70168,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_at_root: base.document_parent().is_none(),
             origin_src: None,
             placed_index: false,
-            placed_items: false,
+            placed_items: true,
         }
     }
 
@@ -70257,7 +70258,8 @@ impl<V: DocumentValue> OwnedIdentity<V> {
     /// ([`OwnedIdentity::placed_items`]).
     fn has_placed_items(&self) -> bool {
         self.placed_items
-            || (self.is_jq_live_node() && self.slice_members.is_none() && !self.exact_meta_cursor)
+            && self.slice_members.is_none()
+            && !(self.is_jq_live_node() && self.exact_meta_cursor)
     }
 
     /// Clear this node's own metadata (`meta`/`meta_cursor`) while preserving `slice_members`
