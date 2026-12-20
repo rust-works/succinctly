@@ -141,12 +141,14 @@ Whether the redirect applies is one answer per update, so a body that writes bel
 An update body that writes through an alias *below* its target (`.refs |= (.[0].p = 9)` over `refs: [*x]`, `.svcs[] |= del(.env.p)`, `with(.m; .x.p = 9)`) reaches the anchor's node too ([#9311](https://github.com/rust-works/succinctly/issues/9311)).
 Such a body runs as writes to the document with the target's path in front, as `.refs[0].p = 9` would.
 Targets that share a node take turns on it in yq's order: an update runs them from the last to the first, a `with` from the first to the last.
-A body with one constant or self-updating write per node runs once over all targets; one that writes a value it reads from its target (`.svcs[] |= (.env.p = .n)`) or asks a condition runs a target at a time, so its time grows with the square of the number of aliases it writes through.
+A body with one constant or self-updating write per node runs once over all targets; one that writes a value it reads from its target (`.svcs[] |= (.env.p = .n)`) or asks a condition runs a target at a time, so its time grows with the square of the number of aliases it writes through ([#9326](https://github.com/rust-works/succinctly/issues/9326)).
+As in yq, such a body keeps the writes it made before a `select` that then passes nothing, where a body on the older route drops them: `.svcs[] |= (.env.X = 9 | select(.env.X < 9))` gives `X: 9` to the services whose `env` is an alias and leaves one with its own `env: {X: 5}` at 5, where yq writes 9 to all of them.
 These bodies still write the position's copy only:
 
 - one that builds its value around the write (`.refs |= map(.p = 9)`, `with_entries(.value.p = 3)`, `.m |= (.x | .p = 3)`);
 - one that binds a variable first (`.svcs[] |= (.env.p as $v | .env.q = $v)`);
-- one that writes metadata (`.svcs[] |= (.env.p tag = "!!str")`).
+- one that writes metadata (`.svcs[] |= (.env.p tag = "!!str")`);
+- one that copies a node into itself (`.refs[] |= (.e.prev = .e)`, or `.f = .e | .e.prev = .f` in two writes), where yq writes an alias (`prev: *x`) and a copy would gain a level at every target.
 
 
 A write *above* an anchor or merge source, with a right side or update filter that writes nothing (`.items = [{"n": 5}] + .items`, `.items |= reverse`, `.w *= {..}`, `.l[] = [..]`), puts a new node at that position, so nothing is copied from there into the aliases or merged mappings; the surviving aliases or merged members outside the replaced container still name one node ([#9000](https://github.com/rust-works/succinctly/issues/9000), [#9014](https://github.com/rust-works/succinctly/issues/9014)).

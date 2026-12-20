@@ -139,6 +139,11 @@ fn every_target_of_a_fan_out_adds_its_write_9311() -> Result<()> {
         (r#""w" as $q | .svcs[] |= (.env.X = $q)"#, r#"{"common":{"X":"w","l":[1,2,3]},"svcs":[{"n":"one","env":{"X":"w","l":[1,2,3]}},{"n":"two","env":{"X":"w","l":[1,2,3]}},{"n":"three","env":{"X":"w","l":[7,8]}}],"z":{"X":"w","l":[1,2,3]}}"#),
         ("with(.svcs[]; .env.X = 9 | .env.Y = .n)", r#"{"common":{"X":9,"l":[1,2,3],"Y":"two"},"svcs":[{"n":"one","env":{"X":9,"l":[1,2,3],"Y":"two"}},{"n":"two","env":{"X":9,"l":[1,2,3],"Y":"two"}},{"n":"three","env":{"X":9,"l":[7,8],"Y":"three"}}],"z":{"X":9,"l":[1,2,3],"Y":"two"}}"#),
         ("(.svcs[2], .svcs[0], .svcs[1]) |= (.env.l[0] = .n)", r#"{"common":{"X":1,"l":["one",2,3]},"svcs":[{"n":"one","env":{"X":1,"l":["one",2,3]}},{"n":"two","env":{"X":1,"l":["one",2,3]}},{"n":"three","env":{"X":5,"l":["three",8]}}],"z":{"X":1,"l":["one",2,3]}}"#),
+        (".svcs[] |= (.env.l[] += 1 | .env.X = 2)", r#"{"common":{"X":2,"l":[3,4,5]},"svcs":[{"n":"one","env":{"X":2,"l":[3,4,5]}},{"n":"two","env":{"X":2,"l":[3,4,5]}},{"n":"three","env":{"X":2,"l":[8,9]}}],"z":{"X":2,"l":[3,4,5]}}"#),
+        ("with(.svcs[]; .env.l[] += 1 | .env.X += 2)", r#"{"common":{"X":5,"l":[3,4,5]},"svcs":[{"n":"one","env":{"X":5,"l":[3,4,5]}},{"n":"two","env":{"X":5,"l":[3,4,5]}},{"n":"three","env":{"X":7,"l":[8,9]}}],"z":{"X":5,"l":[3,4,5]}}"#),
+        (r#".svcs[] |= (.env.m = {"k": 0} | .env.m.k += 1)"#, r#"{"common":{"X":1,"l":[1,2,3],"m":{"k":1}},"svcs":[{"n":"one","env":{"X":1,"l":[1,2,3],"m":{"k":1}}},{"n":"two","env":{"X":1,"l":[1,2,3],"m":{"k":1}}},{"n":"three","env":{"X":5,"l":[7,8],"m":{"k":1}}}],"z":{"X":1,"l":[1,2,3],"m":{"k":1}}}"#),
+        (".svcs[] |= (.env.l[0] = 9 | .env.l = [4])", r#"{"common":{"X":1,"l":[4]},"svcs":[{"n":"one","env":{"X":1,"l":[4]}},{"n":"two","env":{"X":1,"l":[4]}},{"n":"three","env":{"X":5,"l":[4]}}],"z":{"X":1,"l":[4]}}"#),
+        (".svcs[] |= (.env.X |= . + 1 | .env.l[0] |= . * 2)", r#"{"common":{"X":3,"l":[4,2,3]},"svcs":[{"n":"one","env":{"X":3,"l":[4,2,3]}},{"n":"two","env":{"X":3,"l":[4,2,3]}},{"n":"three","env":{"X":6,"l":[14,8]}}],"z":{"X":3,"l":[4,2,3]}}"#),
     ];
     check(SVCS, rows)?;
     Ok(())
@@ -168,6 +173,55 @@ fn an_update_runs_its_targets_last_first_and_with_first_last_9311() -> Result<()
         (".svcs[] |= (.env.X = key)", r#"{"common":{"X":0,"l":[1,2,3]},"svcs":[{"n":"one","env":{"X":0,"l":[1,2,3]}},{"n":"two","env":{"X":0,"l":[1,2,3]}},{"n":"three","env":{"X":2,"l":[7,8]}}],"z":{"X":0,"l":[1,2,3]}}"#),
     ];
     check(SVCS, rows)?;
+    Ok(())
+}
+
+#[test]
+fn new_keys_come_in_the_order_the_targets_add_them_9311() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (".refs[] |= (.e.new += 1 | .e.aa = null) | .z.p = 77", r#"{"refs":[{"p":77,"n":"a","new":2,"aa":null,"e":{"new":2,"aa":null}},{"p":77,"n":"a","new":2,"aa":null,"e":{"new":2,"aa":null}},{"e":{"p":77,"n":"a","new":2,"aa":null,"e":{"new":2,"aa":null}},"n":"b"},{"e":{"p":77,"n":"a","new":2,"aa":null,"e":{"new":2,"aa":null}},"n":"c"}],"z":{"p":77,"n":"a","new":2,"aa":null,"e":{"new":2,"aa":null}}}"#),
+        (".refs[] |= (.e.a = 1 | .e.b = 2)", r#"{"refs":[{"p":1,"n":"a","a":1,"b":2,"e":{"a":1,"b":2}},{"p":1,"n":"a","a":1,"b":2,"e":{"a":1,"b":2}},{"e":{"p":1,"n":"a","a":1,"b":2,"e":{"a":1,"b":2}},"n":"b"},{"e":{"p":1,"n":"a","a":1,"b":2,"e":{"a":1,"b":2}},"n":"c"}],"z":{"p":1,"n":"a","a":1,"b":2,"e":{"a":1,"b":2}}}"#),
+    ];
+    check(
+        "refs: [&x {p: 1, n: a}, *x, {e: *x, n: b}, {e: *x, n: c}]\nz: *x\n",
+        rows,
+    )?;
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (".t[] |= (.e.a.b = 1 | .f.a.c = 2)", r#"{"x":{"p":1,"a":{"b":1,"c":2}},"y":{"p":2,"a":{"c":2,"b":1}},"t":[{"e":{"p":2,"a":{"c":2,"b":1}},"f":{"p":1,"a":{"b":1,"c":2}}},{"e":{"p":1,"a":{"b":1,"c":2}},"f":{"p":2,"a":{"c":2,"b":1}}}]}"#),
+        ("with(.t[]; .e.a.b = 1 | .f.a.c = 2)", r#"{"x":{"p":1,"a":{"c":2,"b":1}},"y":{"p":2,"a":{"b":1,"c":2}},"t":[{"e":{"p":2,"a":{"b":1,"c":2}},"f":{"p":1,"a":{"c":2,"b":1}}},{"e":{"p":1,"a":{"c":2,"b":1}},"f":{"p":2,"a":{"b":1,"c":2}}}]}"#),
+        (".t[] |= (.e.b = 1 | .f.c = 2)", r#"{"x":{"p":1,"b":1,"c":2},"y":{"p":2,"c":2,"b":1},"t":[{"e":{"p":2,"c":2,"b":1},"f":{"p":1,"b":1,"c":2}},{"e":{"p":1,"b":1,"c":2},"f":{"p":2,"c":2,"b":1}}]}"#),
+        ("with(.t[]; .e.b = 1 | .f.c = 2)", r#"{"x":{"p":1,"c":2,"b":1},"y":{"p":2,"b":1,"c":2},"t":[{"e":{"p":2,"b":1,"c":2},"f":{"p":1,"c":2,"b":1}},{"e":{"p":1,"c":2,"b":1},"f":{"p":2,"b":1,"c":2}}]}"#),
+        (".t[] |= (.e.a.b = 1 | .e.a.c = 2)", r#"{"x":{"p":1,"a":{"b":1,"c":2}},"y":{"p":2,"a":{"b":1,"c":2}},"t":[{"e":{"p":2,"a":{"b":1,"c":2}},"f":{"p":1,"a":{"b":1,"c":2}}},{"e":{"p":1,"a":{"b":1,"c":2}},"f":{"p":2,"a":{"b":1,"c":2}}}]}"#),
+    ];
+    check(
+        "x: &x {p: 1}\ny: &y {p: 2}\nt: [{e: *y, f: *x}, {e: *x, f: *y}]\n",
+        rows,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn a_body_may_copy_what_it_reads_9311() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (".refs[] |= (.e.q = .n | .m = .e)", r#"{"x":{"p":1,"q":1},"refs":[{"e":{"p":1,"q":1},"n":1,"m":{"p":1,"q":1}},{"e":{"p":1,"q":1},"n":2,"m":{"p":1,"q":1}},{"e":{"p":1,"q":1},"f":{"p":1,"q":1},"n":3,"m":{"p":1,"q":1}}],"z":{"p":1,"q":1}}"#),
+        (r#".refs[] |= (.e.p = {"k": .e.p})"#, r#"{"x":{"p":{"k":{"k":{"k":1}}}},"refs":[{"e":{"p":{"k":{"k":{"k":1}}}},"n":1},{"e":{"p":{"k":{"k":{"k":1}}}},"n":2},{"e":{"p":{"k":{"k":{"k":1}}}},"f":{"p":{"k":{"k":{"k":1}}}},"n":3}],"z":{"p":{"k":{"k":{"k":1}}}}}"#),
+        (r#".refs[] |= (.e.p |= {"k": .})"#, r#"{"x":{"p":{"k":{"k":{"k":1}}}},"refs":[{"e":{"p":{"k":{"k":{"k":1}}}},"n":1},{"e":{"p":{"k":{"k":{"k":1}}}},"n":2},{"e":{"p":{"k":{"k":{"k":1}}}},"f":{"p":{"k":{"k":{"k":1}}}},"n":3}],"z":{"p":{"k":{"k":{"k":1}}}}}"#),
+        (".refs[] |= (.e.q = (.e.p // 0) + .n)", r#"{"x":{"p":1,"q":2},"refs":[{"e":{"p":1,"q":2},"n":1},{"e":{"p":1,"q":2},"n":2},{"e":{"p":1,"q":2},"f":{"p":1,"q":2},"n":3}],"z":{"p":1,"q":2}}"#),
+        (r#".refs[] |= (.e.q = "\(.n)-\(.e.p)")"#, r#"{"x":{"p":1,"q":"1-1"},"refs":[{"e":{"p":1,"q":"1-1"},"n":1},{"e":{"p":1,"q":"1-1"},"n":2},{"e":{"p":1,"q":"1-1"},"f":{"p":1,"q":"1-1"},"n":3}],"z":{"p":1,"q":"1-1"}}"#),
+        (".refs[] |= (.e.q = (.n as $v | $v + 1))", r#"{"x":{"p":1,"q":2},"refs":[{"e":{"p":1,"q":2},"n":1},{"e":{"p":1,"q":2},"n":2},{"e":{"p":1,"q":2},"f":{"p":1,"q":2},"n":3}],"z":{"p":1,"q":2}}"#),
+        (".refs[] |= (.e.q = (.e.p | length))", r#"{"x":{"p":1,"q":1},"refs":[{"e":{"p":1,"q":1},"n":1},{"e":{"p":1,"q":1},"n":2},{"e":{"p":1,"q":1},"f":{"p":1,"q":1},"n":3}],"z":{"p":1,"q":1}}"#),
+        (".refs[] |= (.e.q = key)", r#"{"x":{"p":1,"q":0},"refs":[{"e":{"p":1,"q":0},"n":1},{"e":{"p":1,"q":0},"n":2},{"e":{"p":1,"q":0},"f":{"p":1,"q":0},"n":3}],"z":{"p":1,"q":0}}"#),
+        (".refs[] |= (.e.q = (.e.p | line))", r#"{"x":{"p":1,"q":1},"refs":[{"e":{"p":1,"q":1},"n":1},{"e":{"p":1,"q":1},"n":2},{"e":{"p":1,"q":1},"f":{"p":1,"q":1},"n":3}],"z":{"p":1,"q":1}}"#),
+        ("with(.refs[]; .e.q = (path | length))", r#"{"x":{"p":1,"q":2},"refs":[{"e":{"p":1,"q":2},"n":1},{"e":{"p":1,"q":2},"n":2},{"e":{"p":1,"q":2},"f":{"p":1,"q":2},"n":3}],"z":{"p":1,"q":2}}"#),
+        (".refs[] |= (.e.q = (.e.p | kind))", r#"{"x":{"p":1,"q":"scalar"},"refs":[{"e":{"p":1,"q":"scalar"},"n":1},{"e":{"p":1,"q":"scalar"},"n":2},{"e":{"p":1,"q":"scalar"},"f":{"p":1,"q":"scalar"},"n":3}],"z":{"p":1,"q":"scalar"}}"#),
+    ];
+    check(
+        "x: &x {p: 1}\nrefs: [{e: *x, n: 1}, {e: *x, n: 2}, {e: *x, f: *x, n: 3}]\nz: *x\n",
+        rows,
+    )?;
     Ok(())
 }
 
@@ -211,6 +265,91 @@ fn the_yaml_output_keeps_the_aliases_9311() -> Result<()> {
     ] {
         let (stdout, code) = run_yq_stdin(filter, doc, &[])?;
         assert_eq!((stdout.as_str(), code), (out, 0), "{filter} on {doc:?}");
+    }
+    Ok(())
+}
+
+/// `//=` is no yq operator (`--jq-extensions`), so these rows are ours alone: it goes through the
+/// alias as `=` does, and the last target runs first.
+#[test]
+fn an_alternative_assignment_reaches_the_anchor_9311() -> Result<()> {
+    for (filter, common, third) in [
+        (
+            ".svcs[] |= (.env.Q //= 9)",
+            r#"{"X":1,"l":[1,2,3],"Q":9}"#,
+            r#"{"X":5,"l":[7,8],"Q":9}"#,
+        ),
+        (
+            ".svcs[] |= (.env.Q //= .n)",
+            r#"{"X":1,"l":[1,2,3],"Q":"two"}"#,
+            r#"{"X":5,"l":[7,8],"Q":"three"}"#,
+        ),
+        (
+            ".svcs[] |= (.env.X //= 9)",
+            r#"{"X":1,"l":[1,2,3]}"#,
+            r#"{"X":5,"l":[7,8]}"#,
+        ),
+    ] {
+        let args = ["--jq-extensions", "-o=json", "-I=0"];
+        let (stdout, code) = run_yq_stdin(filter, SVCS, &args)?;
+        let expected = format!(
+            r#"{{"common":{common},"svcs":[{{"n":"one","env":{common}}},{{"n":"two","env":{common}}},{{"n":"three","env":{third}}}],"z":{common}}}"#
+        );
+        assert_eq!(
+            (stdout.trim_end(), code),
+            (expected.as_str(), 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// A body that copies a node into itself runs on each target's value (`docs/compliance/yq/limitations.md`):
+/// over the document it would add a level per target, each copied to every alias. yq writes `*x`.
+#[test]
+fn a_body_that_copies_a_node_into_itself_adds_one_level_9311() -> Result<()> {
+    let refs = "{e: *x, f: 0}, ".repeat(300);
+    let doc = format!("x: &x {{p: 1}}\nw: &w {{in: *x}}\nrefs: [{refs}]\n");
+    for body in [
+        ".e.prev = .e",
+        ".e.prev = .",
+        ".e.prev = [{\"k\": .e}]",
+        ".e |= (.prev = .)",
+        ".e.prev = (.e | to_entries)",
+        ".f = .e | .e.prev = .f",
+        ".f = .e | .g = {\"k\": .f} | .e.prev = .g",
+    ] {
+        let filter = format!(".refs[] |= ({body})");
+        let (stdout, code) = run_yq_stdin(&filter, &doc, &["-o=json", "-I=0"])?;
+        assert!(
+            stdout.starts_with("{\"x\":{\"p\":1},"),
+            "{filter}: {stdout:.200}"
+        );
+        assert!(
+            code == 0 && stdout.len() < 300 * 200,
+            "{filter}: {}",
+            stdout.len()
+        );
+    }
+    Ok(())
+}
+
+/// A `halt` or `halt_error` in a body stops the program as it does where no alias is in the way
+/// (`.svcs[2]`).
+#[test]
+fn a_halt_in_a_body_stops_the_program_9311() -> Result<()> {
+    let args = ["--jq-extensions", "-o=json", "-I=0"];
+    for (body, exit) in [
+        ("(.env.X |= halt_error)", 1),
+        ("(.env.X = (.n | halt_error))", 1),
+        ("(.env.X |= halt)", 0),
+        ("(.env.X = (.n | halt))", 0),
+    ] {
+        for target in [".svcs[2]", ".svcs[0]", ".svcs[]"] {
+            let filter = format!("{target} |= {body}");
+            let (stdout, code) = run_yq_stdin(&filter, SVCS, &args)?;
+            assert_eq!((stdout.as_str(), code), ("", exit), "{filter}");
+        }
     }
     Ok(())
 }
