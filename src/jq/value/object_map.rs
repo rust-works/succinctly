@@ -232,7 +232,9 @@ pub enum KeyNote {
 }
 
 /// The notes of one mapping, found by key text, so that moving a key needs no
-/// upkeep here.
+/// upkeep here. A hashed map, not a sorted one: every key of a document of
+/// integer keys has a note, and comparing strings down a tree was most of what
+/// the notes of a large mapping cost. Their order means nothing.
 ///
 /// A key that repeats has a slot per entry, counted back from the live (last)
 /// one. Entries older than the key's first noted entry have no slot and so no
@@ -240,7 +242,7 @@ pub enum KeyNote {
 #[doc(hidden)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyNotes {
-    by_key: BTreeMap<SharableString, KeySlots>,
+    by_key: FieldMap<KeySlots>,
 }
 
 /// One key's notes in a [`KeyNotes`].
@@ -257,7 +259,7 @@ impl KeyNotes {
     /// No notes.
     pub const fn new() -> Self {
         Self {
-            by_key: BTreeMap::new(),
+            by_key: FieldMap::new(),
         }
     }
 
@@ -272,17 +274,22 @@ impl KeyNotes {
     /// [`ObjectMapOf::set_key_notes`]. An entry without a note is only
     /// recorded when an earlier entry of the same key has one.
     pub fn push(&mut self, key: &str, note: Option<KeyNote>) {
-        if let Some(slots) = self.by_key.get_mut(key) {
-            slots.earlier.push(slots.live.take());
-            slots.live = note;
-        } else if note.is_some() {
-            self.by_key.insert(
-                key.into(),
-                KeySlots {
-                    live: note,
-                    earlier: Vec::new(),
-                },
-            );
+        if note.is_none() {
+            if let Some(slots) = self.by_key.get_mut(key) {
+                slots.earlier.push(slots.live.take());
+            }
+            return;
+        }
+        // One lookup: a key seldom repeats, so the entry is put in place first.
+        let slots = KeySlots {
+            live: note,
+            earlier: Vec::new(),
+        };
+        if let (at, Some(old)) = self.by_key.insert_shared_full(key.into(), slots) {
+            if let Some((_, slots)) = self.by_key.get_index_mut(at) {
+                slots.earlier = old.earlier;
+                slots.earlier.push(old.live);
+            }
         }
     }
 
@@ -308,7 +315,7 @@ impl KeyNotes {
             Some(slots) => {
                 slots.live = note;
                 if slots.live.is_none() && slots.earlier.iter().all(Option::is_none) {
-                    self.by_key.remove(key);
+                    self.by_key.swap_remove(key);
                 }
             }
             None => self.push(key, note),
@@ -527,7 +534,7 @@ fn edit_key_notes_cold<V>(extra: &mut Option<ExtraInnerOf<V>>, edit: impl FnOnce
 fn forget_key_note_cold<V>(extra: &mut Option<ExtraInnerOf<V>>, key: &str) {
     if key_notes_of(extra).is_some_and(|notes| notes.by_key.contains_key(key)) {
         edit_key_notes_cold(extra, |notes| {
-            notes.by_key.remove(key);
+            notes.by_key.swap_remove(key);
         });
     }
 }
@@ -777,7 +784,7 @@ impl<V: Teardown> ObjectMapOf<V> {
         notes
             .by_key
             .iter()
-            .all(|(key, slots)| entries.get(key.as_str()) > Some(&slots.earlier.len()))
+            .all(|(key, slots)| entries.get(key) > Some(&slots.earlier.len()))
     }
 
     /// Sets or clears the note of `key`'s live entry. Does nothing for a key
@@ -1672,7 +1679,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     /// Forgets the notes of every key that [`retain`](Self::retain) dropped.
     fn forget_notes_of_absent_keys(&mut self) {
         let map = &self.map;
-        let is_gone = |key: &SharableString| !map.contains_key(key.as_str());
+        let is_gone = |key: &str| !map.contains_key(key);
         if key_notes_of(&self.extra).is_some_and(|notes| notes.by_key.keys().any(is_gone)) {
             edit_key_notes_cold(&mut self.extra, |notes| {
                 notes.by_key.retain(|key, _| !is_gone(key));
@@ -2223,8 +2230,8 @@ impl<V: Teardown> ObjectMapOf<V> {
             );
             if let Some(notes) = meta.notes.as_deref() {
                 assert!(!notes.is_empty(), "I2: an empty KeyNotes is kept");
-                for (key, slots) in &notes.by_key {
-                    let entries = self.occurrences().filter(|(k, _)| *k == key.as_str());
+                for (key, slots) in notes.by_key.iter() {
+                    let entries = self.occurrences().filter(|(k, _)| *k == key);
                     assert!(
                         slots.earlier.len() < entries.count(),
                         "more notes than entries for {key}"
