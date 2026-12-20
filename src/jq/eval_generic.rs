@@ -25045,7 +25045,8 @@ fn eval_single_pipe<S: EvalSemantics, V: DocumentValue>(
         let result = eval_single_pipe_stages::<S, V>(exprs, whole, value.clone(), optional, cursor);
         drop(declined);
         if generic_result_is_empty(&result)
-            && (at.is_some() || yq_nested_reemit_under_position::<S>(exprs))
+            && (at.is_some()
+                || (yq_at_document_root(cursor) && yq_nested_reemit_under_position::<S>(exprs)))
             && !reemit_declined(exprs)
         {
             return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
@@ -34169,6 +34170,11 @@ fn eval_each_pipe_generic<S: EvalSemantics, V: DocumentValue>(
     eval_each_pipe_generic_stages::<S, V>(tail, needs_path, value, optional, cursor, sink)
 }
 
+/// Whether `cursor` is a document's root: a position no node stands above.
+fn yq_at_document_root<C: DocumentCursor>(cursor: Option<C>) -> bool {
+    cursor.is_some_and(|c| c.document_parent().is_none())
+}
+
 /// A pipe whose only stage that may re-emit is nested in one of its own, under a stage that reads
 /// the position (#9349): the pipe as written, and when it answered nothing, the flat pipe, which
 /// runs yq's once-over-an-empty-list stages. A pipe with an output is left as it is, since the flat
@@ -34186,7 +34192,7 @@ fn eval_yq_nested_reemit_pipe<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    if cursor.is_none_or(|c| c.document_parent().is_some()) {
+    if !yq_at_document_root(cursor) {
         return eval_each_pipe_generic_stages::<S, V>(
             tail, needs_path, value, optional, cursor, sink,
         );
