@@ -182,14 +182,93 @@ struct ObjectExtra<V> {
 /// Optional per-object yq metadata stored behind [`ObjectExtra::meta`].
 ///
 /// Invariant: an `ObjectMeta` is only present when `src.is_some() || copied_merge`.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct ObjectMeta {
     src: Option<Rc<NodeSource>>,
+    /// SPIKE (ADR-0034): what the keys are beyond their text.
+    notes: Option<Rc<KeyNotes>>,
     /// Whether this mapping's `"<<"` entry came from a merged source's own
     /// aliased YAML merge key (`<<: *anchor` / `<<: [*a, *b]`) and must be
     /// spliced into its members when printed as YAML without a surviving alias
     /// mark (#8766).
     copied_merge: bool,
+}
+
+impl ObjectMeta {
+    fn is_empty(&self) -> bool {
+        self.src.is_none() && !self.copied_merge && self.notes.is_none()
+    }
+}
+
+/// SPIKE (ADR-0034): what a mapping key is when it is more than its text. `Send`, so that
+/// `JsonIndex` can carry it across the reindex bridge.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyNote {
+    /// A string whose text reads as another type (`"200"`).
+    Str,
+    /// A plain scalar whose type follows from its text (`200`).
+    Plain,
+    /// A scalar with an explicit tag other than `!!str`, as `tag` reports it.
+    Tagged(alloc::boxed::Box<str>),
+    /// A real `<<` merge key.
+    Merge,
+    /// An alias used as the key.
+    Alias,
+}
+
+/// SPIKE: the notes of one mapping, by key text. A repeated key holds one slot per occurrence,
+/// aligned at the end: the last slot is the live entry's.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct KeyNotes {
+    by_key: alloc::collections::BTreeMap<String, Vec<Option<KeyNote>>>,
+}
+
+impl KeyNotes {
+    /// Records the note of the next occurrence of `key`.
+    pub fn push(notes: &mut Option<Rc<Self>>, key: &str, note: Option<KeyNote>) {
+        match notes {
+            None => {
+                let Some(note) = note else { return };
+                crate::jq::value::spike_trace(|| alloc::format!("key notes built for {key:?}"));
+                let mut built = Self::default();
+                built.by_key.insert(key.into(), vec![Some(note)]);
+                *notes = Some(Rc::new(built));
+            }
+            Some(built) => {
+                if note.is_none() && !built.by_key.contains_key(key) {
+                    return;
+                }
+                Rc::make_mut(built)
+                    .by_key
+                    .entry(key.into())
+                    .or_default()
+                    .push(note);
+            }
+        }
+    }
+
+    /// The note of the occurrence of `key` that `later` further occurrences follow.
+    pub fn get(&self, key: &str, later: usize) -> Option<&KeyNote> {
+        let slots = self.by_key.get(key)?;
+        slots.get(slots.len().checked_sub(later + 1)?)?.as_ref()
+    }
+}
+
+/// SPIKE: edits `extra`'s metadata and restores I2 (nothing empty is kept).
+#[cold]
+#[inline(never)]
+fn edit_meta_cold<V>(extra: &mut Option<ExtraInnerOf<V>>, edit: impl FnOnce(&mut ObjectMeta)) {
+    let mut meta = extra
+        .as_deref()
+        .and_then(|e| e.meta.as_deref())
+        .cloned()
+        .unwrap_or_default();
+    edit(&mut meta);
+    let meta = (!meta.is_empty()).then(|| Rc::new(meta));
+    let shadows = extra.as_deref().and_then(|e| e.shadows.clone());
+    *extra = (meta.is_some() || shadows.is_some()).then(|| Rc::new(ObjectExtra { shadows, meta }));
 }
 
 impl<V> Clone for ObjectExtra<V> {
@@ -312,7 +391,7 @@ fn live_shadows_mut<V: Clone>(extra: &mut Option<ExtraInnerOf<V>>) -> Option<&mu
 #[cold]
 #[inline(never)]
 fn clear_source_extra_cold<V>(extra: &mut Option<ExtraInnerOf<V>>) {
-    let Some(rc) = extra.as_mut() else {
+    let Some(rc) = extra.as_ref() else {
         return;
     };
     let Some(meta) = rc.meta.as_deref() else {
@@ -321,17 +400,7 @@ fn clear_source_extra_cold<V>(extra: &mut Option<ExtraInnerOf<V>>) {
     if meta.src.is_none() {
         return;
     }
-    if !meta.copied_merge {
-        if rc.shadows.is_none() {
-            *extra = None;
-            return;
-        }
-        Rc::make_mut(rc).meta = None;
-        return;
-    }
-    if let Some(meta_rc) = Rc::make_mut(rc).meta.as_mut() {
-        Rc::make_mut(meta_rc).src = None;
-    }
+    edit_meta_cold(extra, |meta| meta.src = None);
 }
 
 /// Drops any `copied_merge` flag in `extra` while preserving repeated-key
@@ -339,7 +408,7 @@ fn clear_source_extra_cold<V>(extra: &mut Option<ExtraInnerOf<V>>) {
 #[cold]
 #[inline(never)]
 fn clear_copied_merge_extra_cold<V>(extra: &mut Option<ExtraInnerOf<V>>) {
-    let Some(rc) = extra.as_mut() else {
+    let Some(rc) = extra.as_ref() else {
         return;
     };
     let Some(meta) = rc.meta.as_deref() else {
@@ -348,17 +417,7 @@ fn clear_copied_merge_extra_cold<V>(extra: &mut Option<ExtraInnerOf<V>>) {
     if !meta.copied_merge {
         return;
     }
-    if meta.src.is_none() {
-        if rc.shadows.is_none() {
-            *extra = None;
-            return;
-        }
-        Rc::make_mut(rc).meta = None;
-        return;
-    }
-    if let Some(meta_rc) = Rc::make_mut(rc).meta.as_mut() {
-        Rc::make_mut(meta_rc).copied_merge = false;
-    }
+    edit_meta_cold(extra, |meta| meta.copied_merge = false);
 }
 
 /// Drops `shadows` from `extra` while preserving any `ObjectMeta` (maintaining
@@ -432,7 +491,7 @@ impl<V: Teardown> ObjectMapOf<V> {
                     None => {
                         extra.meta = Some(Rc::new(ObjectMeta {
                             src: Some(src),
-                            copied_merge: false,
+                            ..Default::default()
                         }));
                     }
                 }
@@ -442,7 +501,7 @@ impl<V: Teardown> ObjectMapOf<V> {
                     shadows: None,
                     meta: Some(Rc::new(ObjectMeta {
                         src: Some(src),
-                        copied_merge: false,
+                        ..Default::default()
                     })),
                 }));
             }
@@ -494,8 +553,8 @@ impl<V: Teardown> ObjectMapOf<V> {
                         Some(meta) => Rc::make_mut(meta).copied_merge = true,
                         None => {
                             extra.meta = Some(Rc::new(ObjectMeta {
-                                src: None,
                                 copied_merge: true,
+                                ..Default::default()
                             }));
                         }
                     }
@@ -504,8 +563,8 @@ impl<V: Teardown> ObjectMapOf<V> {
                     self.extra = Some(Rc::new(ObjectExtra {
                         shadows: None,
                         meta: Some(Rc::new(ObjectMeta {
-                            src: None,
                             copied_merge: true,
+                            ..Default::default()
                         })),
                     }));
                 }
@@ -513,6 +572,76 @@ impl<V: Teardown> ObjectMapOf<V> {
         } else {
             self.clear_copied_merge();
         }
+    }
+
+    /// SPIKE: this mapping's key notes, if any.
+    #[doc(hidden)]
+    #[inline]
+    pub fn key_notes(&self) -> Option<&Rc<KeyNotes>> {
+        self.extra.as_deref()?.meta.as_deref()?.notes.as_ref()
+    }
+
+    /// SPIKE: replaces this mapping's key notes.
+    #[doc(hidden)]
+    pub fn set_key_notes(&mut self, notes: Option<Rc<KeyNotes>>) {
+        if notes.is_some() || self.key_notes().is_some() {
+            edit_meta_cold(&mut self.extra, |meta| meta.notes = notes);
+        }
+    }
+
+    /// SPIKE: the note of `key`'s live entry.
+    #[doc(hidden)]
+    #[inline]
+    pub fn key_note(&self, key: &str) -> Option<&KeyNote> {
+        self.key_notes()?.get(key, 0)
+    }
+
+    /// SPIKE: whether `key`'s live entry has a key that is no string and reads as an integer, which
+    /// yq's `del` never removes (#8726).
+    #[doc(hidden)]
+    pub fn key_is_int(&self, key: &str) -> bool {
+        matches!(
+            self.key_note(key),
+            Some(KeyNote::Plain | KeyNote::Tagged(_) | KeyNote::Alias)
+        ) && crate::jq::eval::yq_parse_int64(key).is_some()
+    }
+
+    /// SPIKE: one note per entry of [`occurrences`](Self::occurrences), empty without notes.
+    #[doc(hidden)]
+    pub fn occurrence_notes(&self) -> Vec<Option<KeyNote>> {
+        let Some(notes) = self.key_notes() else {
+            return Vec::new();
+        };
+        let mut later: alloc::collections::BTreeMap<&str, usize> = Default::default();
+        let mut out: Vec<Option<KeyNote>> = self
+            .occurrences()
+            .rev()
+            .map(|(key, _)| {
+                let later = later.entry(key).or_default();
+                let note = notes.get(key, *later).cloned();
+                *later += 1;
+                note
+            })
+            .collect();
+        out.reverse();
+        out
+    }
+
+    /// SPIKE: drops the notes of keys that are gone, and all but the live entry's slot when no
+    /// key repeats any more.
+    fn prune_key_notes(&mut self) {
+        let Some(notes) = self.key_notes() else {
+            return;
+        };
+        let mut notes = (**notes).clone();
+        let repeats = self.has_shadows();
+        notes.by_key.retain(|key, slots| {
+            if !repeats && slots.len() > 1 {
+                slots.drain(..slots.len() - 1);
+            }
+            self.map.contains_key(key)
+        });
+        self.set_key_notes((!notes.by_key.is_empty()).then(|| Rc::new(notes)));
     }
 
     /// Clears any `copied_merge` flag attached to this object while keeping
@@ -977,6 +1106,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         if self.has_shadows() {
             clear_source_extra_cold(&mut self.extra);
             clear_shadows_extra_cold(&mut self.extra);
+            self.prune_key_notes();
         }
     }
 
@@ -1300,6 +1430,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
                 clear_shadows_extra_cold(&mut self.extra);
             }
         }
+        self.prune_key_notes();
         Some(value)
     }
 
@@ -1341,6 +1472,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
                 clear_shadows_extra_cold(&mut self.extra);
             }
         }
+        self.prune_key_notes();
         Some(value)
     }
 
@@ -1358,6 +1490,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
             if self.has_copied_merge() && !self.map.contains_key("<<") {
                 self.clear_copied_merge();
             }
+            self.prune_key_notes();
             return;
         };
         let mut new_slot: Vec<Option<usize>> = Vec::with_capacity(map.len());
@@ -1390,6 +1523,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         if self.has_copied_merge() && !self.map.contains_key("<<") {
             self.clear_copied_merge();
         }
+        self.prune_key_notes();
     }
 
     /// Removes every entry.
@@ -1734,6 +1868,14 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         } else {
             false
         };
+        let mut notes = self.key_notes().cloned();
+        if let Some(more) = other.key_notes() {
+            for (key, slots) in &more.by_key {
+                if !self.map.contains_key(key) {
+                    KeyNotes::push(&mut notes, key, slots.last().cloned().flatten());
+                }
+            }
+        }
         let target = &mut **self;
         let (other_map, _extra) = other.into_parts();
         match Rc::try_unwrap(other_map) {
@@ -1746,6 +1888,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         if result_copied_merge {
             self.set_copied_merge(true);
         }
+        self.set_key_notes(notes);
     }
 }
 

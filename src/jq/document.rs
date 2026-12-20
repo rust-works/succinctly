@@ -1113,6 +1113,11 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         None
     }
 
+    /// SPIKE (ADR-0034): the note the reindex bridge carried for this mapping key.
+    fn bridged_key_note(&self) -> Option<&super::value::KeyNote> {
+        None
+    }
+
     /// [`Self::explicit_tag`] for a caller that already knows this node is not an
     /// alias, which spares a YAML cursor the value decode it otherwise pays to find
     /// that out (#4078: the DOM walk asks every node of a document that has a tag).

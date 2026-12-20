@@ -9484,6 +9484,11 @@ pub mod int_mapping_keys {
 
     #[inline(always)]
     fn state_of(table: &Option<Rc<IntKeyTable>>) -> u8 {
+        // SPIKE: the go/no-go switch, with the table never consulted.
+        static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *DISABLED.get_or_init(|| std::env::var_os("SPIKE_NO_INT_MAPPING_KEYS").is_some()) {
+            return STATE_NONE;
+        }
         match table {
             None => STATE_NONE,
             Some(t) => {
@@ -12272,6 +12277,7 @@ fn to_owned_lossy_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
                 // Get the key as a string
                 if let StandardJson::String(key_str_val) = field.key() {
                     if let Ok(cow) = key_str_val.as_str() {
+                        map.note_key::<S, _>(&cow, &field.key_cursor());
                         map.push_shared::<S>(
                             super::value::SharableString::from(cow),
                             to_owned_lossy_at_depth::<S, W>(&field.value(), depth + 1),
@@ -12795,6 +12801,7 @@ fn to_owned_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
                     &mut guard,
                     is_first,
                 )?;
+                map.note_key::<S, _>(&key, &key_cursor);
                 map.push_shared::<S>(
                     key,
                     to_owned_at_depth::<S, W>(&field_value, Some(&value_cursor), depth + 1)?,
@@ -15990,7 +15997,7 @@ fn build_object_entries<S: EvalSemantics>(
     eval_operand: &mut ObjectSlotEvaluator<'_>,
     optional: bool,
     sole: bool,
-    acc: &mut Vec<(SharableString, OwnedValue)>,
+    acc: &mut Vec<(LitKey, OwnedValue)>,
     out: &mut Vec<OwnedValue>,
 ) -> Result<(), ObjectEscape> {
     let Some((entry, rest)) = entries.split_first() else {
@@ -16033,9 +16040,9 @@ fn build_object_entries<S: EvalSemantics>(
             // (#8125). `None` here covers jq mode and a container key it
             // does not stringify, both of which keep the original error.
             let key_str = match &key {
-                OwnedValue::String(s) => s.clone(),
+                OwnedValue::String(s) => LitKey::from(s.clone()),
                 _ => match yq_construction_key::<S>(&key) {
-                    Some(s) => SharableString::from(s),
+                    Some(s) => LitKey::computed(s, &key),
                     None => {
                         // A single non-string key is jq's `Cannot use <t>
                         // (<v>) as object key` — the same sentence
@@ -16287,19 +16294,29 @@ fn is_plain_navigation(expr: &Expr) -> bool {
 /// This is the one place a construction's pairs become an object, which is why
 /// the fan-out needs no per-construction flag: a computed key that repeats is
 /// only visible here. jq mode collects straight into the map, as it always did.
-pub(crate) fn object_from_pairs<S: EvalSemantics, K: Into<SharableString>>(
+pub(crate) fn object_from_pairs<S: EvalSemantics, K: Into<LitKey>>(
     pairs: impl IntoIterator<Item = (K, OwnedValue)>,
-) -> Result<FieldMap<OwnedValue>, EvalError> {
+) -> Result<ObjectMapOf<OwnedValue>, EvalError> {
     if S::TAG != EvalTag::Yq {
         return Ok(pairs
             .into_iter()
-            .map(|(k, v)| (k.into(), v))
-            .collect::<FieldMap<OwnedValue>>());
+            .map(|(k, v)| (k.into().text, v))
+            .collect::<FieldMap<OwnedValue>>()
+            .into());
     }
     let pairs = pairs.into_iter();
     let mut map = FieldMap::with_capacity(pairs.size_hint().0);
+    // SPIKE: yq compares the keys of a construction by text and keeps the last key node.
+    let mut noted: Vec<(SharableString, Option<super::value::KeyNote>)> = Vec::new();
     for (key, value) in pairs {
-        match map.entry_shared(key.into()) {
+        let key: LitKey = key.into();
+        let note = key
+            .note
+            .or_else(|| super::eval_generic::string_key_note(&key.text));
+        if note.is_some() {
+            noted.push((key.text.clone(), note));
+        }
+        match map.entry_shared(key.text) {
             super::value::field_map::Entry::Vacant(slot) => {
                 slot.insert(value);
             }
@@ -16317,7 +16334,55 @@ pub(crate) fn object_from_pairs<S: EvalSemantics, K: Into<SharableString>>(
             }
         }
     }
+    let mut map = ObjectMapOf::from(map);
+    let mut notes = None;
+    for (key, note) in noted {
+        super::value::KeyNotes::push(&mut notes, &key, note);
+    }
+    map.set_key_notes(notes);
     Ok(map)
+}
+
+/// SPIKE: a construction's key: its text, and the type it had when it was no string.
+#[derive(Clone)]
+pub(crate) struct LitKey {
+    pub(crate) text: SharableString,
+    note: Option<super::value::KeyNote>,
+}
+
+impl LitKey {
+    /// The key `value`, whose text is `text`.
+    pub(crate) fn computed(text: impl Into<SharableString>, value: &OwnedValue) -> Self {
+        Self {
+            text: text.into(),
+            note: typed_key_note(value),
+        }
+    }
+}
+
+/// SPIKE: the note of a key built from the scalar `value`; `None` for a string (see
+/// `string_key_note`) and a container.
+fn typed_key_note(value: &OwnedValue) -> Option<super::value::KeyNote> {
+    (!matches!(
+        value,
+        OwnedValue::String(_) | OwnedValue::Array(_) | OwnedValue::Object(_)
+    ))
+    .then_some(super::value::KeyNote::Plain)
+}
+
+impl From<SharableString> for LitKey {
+    fn from(text: SharableString) -> Self {
+        Self { text, note: None }
+    }
+}
+
+impl From<&str> for LitKey {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            note: None,
+        }
+    }
 }
 
 /// Object construction holding a bare entry, or a pair that may yield nothing, as yq's
@@ -19822,7 +19887,7 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
     entries: &[super::expr::ObjectEntry],
     value: StandardJson<'a, W>,
     optional: bool,
-    acc: &mut Vec<(SharableString, OwnedValue)>,
+    acc: &mut Vec<(LitKey, OwnedValue)>,
     outer: &super::eval_generic::node_origin::OriginSnapshot,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
@@ -19839,7 +19904,7 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
 
     match &entry.key {
         ObjectKey::Literal(name) => each_object_value_yq::<W>(
-            Ok(SharableString::from(name.as_str())),
+            Ok(LitKey::from(name.as_str())),
             &entry.value,
             rest,
             value,
@@ -19859,9 +19924,9 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
                         Err(e) => return escape.stop(Control::Error(e)),
                     };
                     let key_str = match key_owned {
-                        OwnedValue::String(s) => Ok(s),
+                        OwnedValue::String(s) => Ok(LitKey::from(s)),
                         other => yq_construction_key::<YqSemantics>(&other)
-                            .map(SharableString::from)
+                            .map(|s| LitKey::computed(s, &other))
                             .ok_or(other),
                     };
                     let _outer = outer.enter();
@@ -19887,12 +19952,12 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
 
 #[allow(clippy::too_many_arguments)]
 fn each_object_value_yq<'a, W: Clone + AsRef<[u64]>>(
-    key: Result<SharableString, OwnedValue>,
+    key: Result<LitKey, OwnedValue>,
     value_expr: &Expr,
     rest: &[super::expr::ObjectEntry],
     value: StandardJson<'a, W>,
     optional: bool,
-    acc: &mut Vec<(SharableString, OwnedValue)>,
+    acc: &mut Vec<(LitKey, OwnedValue)>,
     outer: &super::eval_generic::node_origin::OriginSnapshot,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
@@ -22210,7 +22275,7 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     entries: &[super::expr::ObjectEntry],
     value: StandardJson<'a, W>,
     optional: bool,
-    acc: &mut Vec<(SharableString, OwnedValue)>,
+    acc: &mut Vec<(LitKey, OwnedValue)>,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
     let Some((entry, rest)) = entries.split_first() else {
@@ -22226,7 +22291,7 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     match &entry.key {
         ObjectKey::Literal(name) => each_object_value::<W, S>(
-            Ok(SharableString::from(name.as_str())),
+            Ok(LitKey::from(name.as_str())),
             &entry.value,
             rest,
             value,
@@ -22253,9 +22318,9 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 // #5915: a key that is no string (and that yq does not stringify) is kept as it is
                 // and raised by `each_object_value` once the entry's value yields one.
                 let key_str = match key_owned {
-                    OwnedValue::String(s) => Ok(s),
+                    OwnedValue::String(s) => Ok(LitKey::from(s)),
                     other => yq_construction_key::<S>(&other)
-                        .map(SharableString::from)
+                        .map(|s| LitKey::computed(s, &other))
                         .ok_or(other),
                 };
                 match each_object_value::<W, S>(
@@ -22286,12 +22351,12 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                                      // threaded straight through the recursion, a struct
                                      // would just rename the same fields.
 fn each_object_value<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    key: Result<SharableString, OwnedValue>,
+    key: Result<LitKey, OwnedValue>,
     value_expr: &Expr,
     rest: &[super::expr::ObjectEntry],
     value: StandardJson<'a, W>,
     optional: bool,
-    acc: &mut Vec<(SharableString, OwnedValue)>,
+    acc: &mut Vec<(LitKey, OwnedValue)>,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
     let escape = StashedEscape::new();
@@ -30286,11 +30351,19 @@ fn owned_to_entries(input: &OwnedValue) -> Option<OwnedValue> {
         }
     };
     let entries: Vec<OwnedValue> = match input {
-        OwnedValue::Object(fields) => fields
-            .occurrences()
-            .enumerate()
-            .map(|(at, (key, value))| entry(at, OwnedValue::String(key.into()), value))
-            .collect(),
+        OwnedValue::Object(fields) => {
+            let notes = fields.occurrence_notes();
+            fields
+                .occurrences()
+                .enumerate()
+                .map(|(at, (key, value))| {
+                    let note = notes.get(at).and_then(Option::as_ref);
+                    let key = super::eval_generic::noted_key_value(key, note)
+                        .unwrap_or_else(|| OwnedValue::String(key.into()));
+                    entry(at, key, value)
+                })
+                .collect()
+        }
         OwnedValue::Array(items) => items
             .iter()
             .enumerate()
@@ -38081,6 +38154,16 @@ fn builtin_keys<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // `jq::eval_lenient`/`eval_owned_with_file_index` directly,
             // since neither shipped CLI ever supplies `JqSemantics` to
             // this function.
+            if S::TAG == EvalTag::Yq && !sorted {
+                // SPIKE: a key is what its note says it is.
+                return match super::eval_generic::effective_key_values::<_, S>(
+                    &fields,
+                    S::COLLAPSE_DUPLICATE_KEYS,
+                ) {
+                    Ok(keys) => QueryResult::Owned(OwnedValue::array_from(keys)),
+                    Err(e) => QueryResult::Error(e),
+                };
+            }
             let mut keys = match effective_keys_shared(&fields, S::COLLAPSE_DUPLICATE_KEYS) {
                 Ok(keys) => keys,
                 Err(e) => return QueryResult::Error(e),
@@ -42362,7 +42445,10 @@ fn builtin_to_entries<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 };
 
                 let (val, src) = presented_at::<S, _>(&field.value_cursor, val);
-                let entry = OwnedValue::entry(OwnedValue::String(key.into()), val);
+                let key =
+                    super::eval_generic::noted_key_value(&key, field.key_cursor.bridged_key_note())
+                        .unwrap_or_else(|| OwnedValue::String(key.into()));
+                let entry = OwnedValue::entry(key, val);
                 entries.push(entry_with_value_src(entry, src));
             }
             QueryResult::Owned(OwnedValue::array_from(entries))
@@ -42516,6 +42602,7 @@ pub(crate) fn entries_to_object<S: EvalSemantics, I: IntoIterator<Item = OwnedVa
         } else {
             entry_key_and_value(&entry)?
         };
+        let note = typed_key_note(&key);
         let k = match key {
             OwnedValue::String(s) => s.into_string(),
             _ => match yq_object_key_stringify::<S>(&key) {
@@ -42523,6 +42610,10 @@ pub(crate) fn entries_to_object<S: EvalSemantics, I: IntoIterator<Item = OwnedVa
                 None => return Err(EvalError::cannot_use_as_object_key(&key)),
             },
         };
+        if S::TAG == EvalTag::Yq {
+            let note = note.or_else(|| super::eval_generic::string_key_note(&k));
+            result.push_key_note(&k, note);
+        }
         result.push::<S>(k, value);
         if !srcs.is_empty() && srcs.len() <= position {
             srcs.push(None);
@@ -55337,6 +55428,10 @@ fn yq_delpath_prepare(root: &OwnedValue, path: &[OwnedValue]) -> YqDelpathPrep {
             OwnedValue::String(name) => yq_field_name_as_index::<YqSemantics>(name).is_some(),
             OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _) => true,
             _ => false,
+        })
+        // SPIKE: a name may be an int key's text.
+        || path.last().is_some_and(|component| {
+            matches!(component, OwnedValue::String(name) if yq_parse_int64(name).is_some())
         });
     if !needs_walk {
         return YqDelpathPrep::Keep;
@@ -55381,8 +55476,9 @@ fn yq_delpath_prepare(root: &OwnedValue, path: &[OwnedValue]) -> YqDelpathPrep {
             }
             (Some(OwnedValue::Object(map)), OwnedValue::String(name)) => {
                 if is_last
-                    && check_int_keys
-                    && int_mapping_keys::is_int_key(&container_path, name.as_str())
+                    && (map.key_is_int(name.as_str())
+                        || check_int_keys
+                            && int_mapping_keys::is_int_key(&container_path, name.as_str()))
                 {
                     return YqDelpathPrep::SkipIntKey;
                 }
@@ -55394,8 +55490,9 @@ fn yq_delpath_prepare(root: &OwnedValue, path: &[OwnedValue]) -> YqDelpathPrep {
             (Some(OwnedValue::Object(map)), step) => match yq_integer_component_text(step) {
                 Some(text) => {
                     if is_last
-                        && check_int_keys
-                        && int_mapping_keys::is_int_key(&container_path, text.as_str())
+                        && (map.key_is_int(text.as_str())
+                            || check_int_keys
+                                && int_mapping_keys::is_int_key(&container_path, text.as_str()))
                     {
                         return YqDelpathPrep::SkipIntKey;
                     }
@@ -132678,8 +132775,10 @@ fn delete_keys_recording(
                 match key {
                     OwnedValue::String(name) => {
                         if !(yq_mode
-                            && cur_path
-                                .is_some_and(|p| int_mapping_keys::is_int_key(p, name.as_str())))
+                            && (entries.key_is_int(name.as_str())
+                                || cur_path.is_some_and(|p| {
+                                    int_mapping_keys::is_int_key(p, name.as_str())
+                                })))
                         {
                             doomed.insert(name.as_str());
                         }
@@ -140473,6 +140572,7 @@ fn collect_single_del_removals(pre: &OwnedValue, path_expr: &Expr, out: &mut Vec
     match (last, cur) {
         (Expr::Field(name), OwnedValue::Object(map))
             if map.contains_key(name.as_str())
+                && !map.key_is_int(name.as_str())
                 && !int_mapping_keys::is_int_key(&container_path, name.as_str()) =>
         {
             out.push(RemovalOp::ObjectKeys(container_path, vec![name.clone()]));
@@ -140481,6 +140581,7 @@ fn collect_single_del_removals(pre: &OwnedValue, path_expr: &Expr, out: &mut Vec
             let val = index_component_value(*idx, key.as_ref());
             if let Some(text) = yq_scalar_text::<YqSemantics>(&val) {
                 if map.contains_key(text.as_ref())
+                    && !map.key_is_int(text.as_ref())
                     && !int_mapping_keys::is_int_key(&container_path, text.as_ref())
                 {
                     out.push(RemovalOp::ObjectKeys(
@@ -140513,7 +140614,7 @@ fn collect_single_del_removals(pre: &OwnedValue, path_expr: &Expr, out: &mut Vec
         (Expr::Iterate, OwnedValue::Object(map)) if !map.is_empty() => {
             let removed: Vec<String> = map
                 .keys()
-                .filter(|k| !int_mapping_keys::is_int_key(&container_path, k))
+                .filter(|k| !map.key_is_int(k) && !int_mapping_keys::is_int_key(&container_path, k))
                 .map(str::to_owned)
                 .collect();
             if !removed.is_empty() {
@@ -140580,6 +140681,7 @@ fn collect_delpath_removals(pre: &OwnedValue, path: &[OwnedValue], out: &mut Vec
     match (last, cur) {
         (OwnedValue::String(name), OwnedValue::Object(map))
             if map.contains_key(name.as_str())
+                && !map.key_is_int(name.as_str())
                 && !int_mapping_keys::is_int_key(&container_path, name.as_str()) =>
         {
             out.push(RemovalOp::ObjectKeys(
@@ -140591,6 +140693,7 @@ fn collect_delpath_removals(pre: &OwnedValue, path: &[OwnedValue], out: &mut Vec
         (step, OwnedValue::Object(map)) => {
             if let Some(text) = yq_integer_component_text(step) {
                 if map.contains_key(text.as_str())
+                    && !map.key_is_int(text.as_str())
                     && !int_mapping_keys::is_int_key(&container_path, text.as_str())
                 {
                     out.push(RemovalOp::ObjectKeys(container_path, vec![text]));
@@ -140721,9 +140824,10 @@ fn delete_at_path_tracked(
         }
         Expr::Field(name) => match root {
             OwnedValue::Object(map) => {
-                if !cur_path
-                    .as_deref()
-                    .is_some_and(|p| int_mapping_keys::is_int_key(p, name.as_str()))
+                if !(yq_mode && map.key_is_int(name))
+                    && !cur_path
+                        .as_deref()
+                        .is_some_and(|p| int_mapping_keys::is_int_key(p, name.as_str()))
                 {
                     map.shift_remove(name);
                 }
@@ -140820,9 +140924,10 @@ fn delete_at_path_tracked(
                     if let Some(text) =
                         yq_literal_index_text::<YqSemantics>(*idx, number_key.as_ref())
                     {
-                        if !cur_path
-                            .as_deref()
-                            .is_some_and(|p| int_mapping_keys::is_int_key(p, text.as_str()))
+                        if !map.key_is_int(text.as_str())
+                            && !cur_path
+                                .as_deref()
+                                .is_some_and(|p| int_mapping_keys::is_int_key(p, text.as_str()))
                         {
                             map.shift_remove(text.as_str());
                         }
@@ -140854,8 +140959,18 @@ fn delete_at_path_tracked(
                     Ok(())
                 }
                 OwnedValue::Object(map) => {
-                    if let Some(p) = cur_path.as_deref() {
-                        map.retain(|k, _| int_mapping_keys::is_int_key(p, k));
+                    if cur_path.is_some() || map.key_notes().is_some() {
+                        let noted: BTreeSet<String> = map
+                            .keys()
+                            .filter(|k| map.key_is_int(k))
+                            .map(str::to_owned)
+                            .collect();
+                        map.retain(|k, _| {
+                            noted.contains(k)
+                                || cur_path
+                                    .as_deref()
+                                    .is_some_and(|p| int_mapping_keys::is_int_key(p, k))
+                        });
                     } else {
                         map.clear();
                     }
@@ -141495,9 +141610,10 @@ fn delete_path_steps_inner(
                             step_res?;
                         }
                         for key in remove_keys {
-                            if !cur_path
-                                .as_deref()
-                                .is_some_and(|p| int_mapping_keys::is_int_key(p, key.as_str()))
+                            if !map.key_is_int(key.as_str())
+                                && !cur_path
+                                    .as_deref()
+                                    .is_some_and(|p| int_mapping_keys::is_int_key(p, key.as_str()))
                             {
                                 map.shift_remove(&key);
                             }
@@ -151371,7 +151487,8 @@ impl<W: Clone + AsRef<[u64]>> YqMatchEvalCtx for OwnedYqMatchCtx<'_, '_, W> {
                             fields.malformed_member_error(),
                         )));
                     };
-                    out.push(key_index.next_for(&key));
+                    let recorded = key_index.next_for(&key);
+                    out.push(noted_key_match_node(&key, &field.key_cursor).unwrap_or(recorded));
                 }
                 Ok(YqMatchSpecial::Node(YqMatchNode::Seq(out)))
             }
@@ -151611,20 +151728,36 @@ impl<'a> YqArgMatcher<'a> {
     }
 }
 
+/// SPIKE: the node a bridged key note says `key` is.
+fn noted_key_match_node<C: DocumentCursor>(key: &str, cursor: &C) -> Option<YqMatchNode<'static>> {
+    use super::value::KeyNote;
+    let (tag, plain) = match cursor.bridged_key_note()? {
+        KeyNote::Str => (None, false),
+        KeyNote::Plain | KeyNote::Merge => (None, true),
+        KeyNote::Tagged(tag) => (Some(&**tag), false),
+        KeyNote::Alias => return Some(YqMatchNode::Alias),
+    };
+    Some(YqMatchNode::Scalar(
+        YqScalarNode::of_document(key, tag, plain).into_owned(),
+    ))
+}
+
 /// Non-generic core for `yq_owned_object_pick`: resolves picked field indices and updated
 /// `MapKeyNodeList` in O((N + K) log N) (#8262).
 #[cold]
 #[inline(never)]
 fn yq_plan_owned_object_pick(
     keys: &[(String, bool)],
+    noted: &[Option<YqMatchNode<'static>>],
     arg_nodes: &[YqMatchNode<'static>],
     track_key_nodes: bool,
 ) -> Result<(Vec<usize>, int_mapping_keys::MapKeyNodeList), EvalError> {
     let recorded = int_mapping_keys::root_key_nodes();
     let mut key_index = RecordedKeyIndex::new(recorded.as_deref());
     let mut nodes: Vec<YqMatchNode<'static>> = vec_with_capacity(keys.len());
-    for (key, _) in keys {
-        nodes.push(key_index.next_for(key));
+    for ((key, _), noted) in keys.iter().zip(noted) {
+        let recorded = key_index.next_for(key);
+        nodes.push(noted.clone().unwrap_or(recorded));
     }
     let mut by_tag_text: BTreeMap<String, BTreeMap<&str, (usize, bool, bool)>> = BTreeMap::new();
     let mut first_null: Option<(usize, bool, bool)> = None;
@@ -151733,6 +151866,7 @@ fn yq_plan_owned_object_pick(
 #[inline(never)]
 fn yq_plan_owned_object_omit(
     keys: &[(String, bool)],
+    noted: &[Option<YqMatchNode<'static>>],
     arg_nodes: &[YqMatchNode<'static>],
     track_key_nodes: bool,
 ) -> (Vec<usize>, int_mapping_keys::MapKeyNodeList) {
@@ -151742,7 +151876,8 @@ fn yq_plan_owned_object_omit(
     let mut kept_indices = Vec::new();
     let mut kept_key_nodes: int_mapping_keys::MapKeyNodeList = Vec::new();
     for (idx, (key, _)) in keys.iter().enumerate() {
-        let key_node = key_index.next_for(key);
+        let recorded = key_index.next_for(key);
+        let key_node = noted[idx].clone().unwrap_or(recorded);
         if !matcher.matches_key(&key_node) {
             kept_indices.push(idx);
             if track_key_nodes {
@@ -151814,9 +151949,14 @@ fn yq_owned_object_pick<'a, W: Clone + AsRef<[u64]>>(
         };
         keys.push((key.into_owned(), is_fallback));
     }
+    let noted: Vec<_> = checked
+        .iter()
+        .zip(&keys)
+        .map(|(field, (key, _))| noted_key_match_node(key, &field.key_cursor))
+        .collect();
     let track_key_nodes = int_mapping_keys::has_scope();
     let (picked_indices, picked_key_nodes) =
-        match yq_plan_owned_object_pick(&keys, arg_nodes, track_key_nodes) {
+        match yq_plan_owned_object_pick(&keys, &noted, arg_nodes, track_key_nodes) {
             Ok(plan) => plan,
             Err(e) => return QueryResult::Error(e),
         };
@@ -151826,6 +151966,7 @@ fn yq_owned_object_pick<'a, W: Clone + AsRef<[u64]>>(
             Ok(v) => v,
             Err(e) => return suppress_or_raise(e, optional),
         };
+        result.note_key::<YqSemantics, _>(&keys[idx].0, &checked[idx].key_cursor);
         result.push::<YqSemantics>(keys[idx].0.clone(), owned);
     }
     if copied_merge && result.map().contains_key("<<") {
@@ -151857,9 +151998,14 @@ fn yq_owned_object_omit<'a, W: Clone + AsRef<[u64]>>(
         };
         keys.push((key.into_owned(), is_fallback));
     }
+    let noted: Vec<_> = checked
+        .iter()
+        .zip(&keys)
+        .map(|(field, (key, _))| noted_key_match_node(key, &field.key_cursor))
+        .collect();
     let track_key_nodes = int_mapping_keys::has_scope();
     let (kept_indices, kept_key_nodes) =
-        yq_plan_owned_object_omit(&keys, arg_nodes, track_key_nodes);
+        yq_plan_owned_object_omit(&keys, &noted, arg_nodes, track_key_nodes);
     let mut result = super::eval_generic::ObjectBuilder::new();
     let mut guard = DisplayKeyGuard::default();
     for idx in kept_indices {
@@ -151871,6 +152017,7 @@ fn yq_owned_object_omit<'a, W: Clone + AsRef<[u64]>>(
             Ok(v) => v,
             Err(e) => return suppress_or_raise(e, optional),
         };
+        result.note_key::<YqSemantics, _>(key, &checked[idx].key_cursor);
         result.push::<YqSemantics>(key.clone(), owned);
     }
     if copied_merge && result.map().contains_key("<<") {
