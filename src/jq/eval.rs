@@ -15906,16 +15906,18 @@ fn query_result_yields<W>(result: &QueryResult<'_, W>) -> Option<bool> {
 /// [`yq_reemit_after_empty_stage`] over the values `body` was evaluated on, one context list: a
 /// stage's input was empty when the stages before it yield nothing over any of them. yq mode
 /// only, over a non-empty list (`None` otherwise): every caller asks under
-/// `S::TAG == EvalTag::Yq`, for one node.
+/// `S::TAG == EvalTag::Yq`, for one node. `as_written` is `body` before its path-context reads were
+/// rewritten, where they were ([`yq_reemit_after_empty_stage_as`]).
 fn yq_reemit_over_values<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     body: &Expr,
+    as_written: Option<&Expr>,
     context: &[StandardJson<'_, W>],
     optional: bool,
 ) -> Option<Expr> {
     if S::TAG != EvalTag::Yq || context.is_empty() {
         return None; // patchcov: coverage tolerate-line reason="guard: every caller asks in yq mode, for one node; it keeps a future jq-mode caller from getting yq's rule"
     }
-    yq_reemit_after_empty_stage(body, &mut |prefix| {
+    yq_reemit_after_empty_stage_as(body, as_written, &mut |prefix| {
         for value in context {
             if query_result_yields(&eval_single::<W, S>(prefix, value.clone(), optional))? {
                 return Some(true);
@@ -16220,9 +16222,15 @@ fn eval_array_construction<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let context = (S::TAG == EvalTag::Yq && yq_pipe_may_reemit(inner)).then(|| [value.clone()]);
     match collect_array_items::<W, S>(inner, value, optional) {
         Ok(items) if items.is_empty() => {
-            match context
-                .and_then(|context| yq_reemit_over_values::<W, S>(inner, &context, optional))
-            {
+            // #9373: in a positioned filter a `key` in the body is a literal, so the body is
+            // decided as it was written: `.a |= ([select(false) | key], 2)` writes `[]`.
+            let as_written = context.as_ref().and_then(|_| match unwrap_paren(inner) {
+                Expr::Pipe(stages) => yq_rhs_reemit::as_written(stages).ok().flatten(),
+                _ => None, // patchcov: coverage tolerate-line reason="unreachable: `context` is only kept for a pipe (`yq_pipe_may_reemit`)"
+            });
+            match context.and_then(|context| {
+                yq_reemit_over_values::<W, S>(inner, as_written.as_deref(), &context, optional)
+            }) {
                 Some(reemitted) => {
                     eval_array_construction::<W, S>(&reemitted, StandardJson::Null, optional)
                 }
@@ -23222,6 +23230,7 @@ fn yq_read_only_pipe_may_reemit<S: EvalSemantics>(exprs: &[Expr]) -> bool {
         && exprs.len() > 1
         && exprs.iter().any(yq_stage_can_reemit)
         && yq_rhs_reemit::active(yq_read_only_context::active)
+        && yq_rhs_reemit::as_written(exprs).is_ok()
 }
 
 /// Where [`yq_read_only_pipe_may_reemit`] may answer (#9089): the right side of `=` and of the
@@ -23233,16 +23242,27 @@ fn yq_read_only_pipe_may_reemit<S: EvalSemantics>(exprs: &[Expr]) -> bool {
 /// `until`) or a user `def` or call, all `--jq-extensions` in yq: a body that re-emits after its own
 /// `select` empties calls itself again and never stops
 /// (`.q = [recurse((.n + 1) as $m | select($m < 3) | {"n": $m}) | .n]`). Such a right side keeps
-/// the reading it had before. Nor an update filter positioned at its target
-/// ([`position_update_filter`], [`disable`]): its `key` reads are literals there, which would
-/// re-emit after an empty stage where the read as written yields nothing
-/// (`with(.a; . = (.yy // (select(false) | key)))` leaves `a` alone in yq).
+/// the reading it had before.
+///
+/// In an update filter positioned at its target ([`position_update_filter`]) the `key` reads are
+/// literals, which would re-emit after an empty stage where the read as written yields nothing
+/// (`with(.a; . = (.yy // (select(false) | key)))` leaves `a` alone in yq). So a pipe in one is
+/// decided as it was written ([`enter_positioned`], [`as_written`], #9373):
+/// `.a |= ((select(false) | [key]), key)` writes `[]`. One that a binding's value was put into is a
+/// new pipe with no reading of its own here, and keeps the reading it had before.
 ///
 /// [`enable_for`]: yq_rhs_reemit::enable_for
 /// [`enable_for_update`]: yq_rhs_reemit::enable_for_update
-/// [`disable`]: yq_rhs_reemit::disable
+/// [`enter_positioned`]: yq_rhs_reemit::enter_positioned
+/// [`as_written`]: yq_rhs_reemit::as_written
 mod yq_rhs_reemit {
-    use super::{Builtin, EvalSemantics, Expr};
+    use super::{Builtin, EvalSemantics, Expr, Rc};
+    #[cfg(feature = "std")]
+    use alloc::vec::Vec;
+
+    /// A pipe of a positioned filter, by the address and number of its stages.
+    #[cfg(feature = "std")]
+    type PipeAt = (usize, usize);
 
     /// The scope is off.
     const OFF: u8 = 0;
@@ -23255,9 +23275,12 @@ mod yq_rhs_reemit {
     std::thread_local! {
         /// Which of [`OFF`], [`READ_ONLY`] or [`ANY`] the innermost right side or filter set.
         static ENABLED: core::cell::Cell<u8> = const { core::cell::Cell::new(OFF) };
-        /// How many positioned filters are running: any one disables the scope, also for a right
-        /// side evaluated inside it.
+        /// How many positioned filters are running: inside any one, a right side included, only a
+        /// pipe [`WRITTEN`] knows answers the rule.
         static POSITIONED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        /// The pipes of the running positioned filters, each with the pipe as it was written.
+        static WRITTEN: core::cell::RefCell<Vec<(PipeAt, Rc<Expr>)>> =
+            const { core::cell::RefCell::new(Vec::new()) };
     }
 
     /// Restores the right side's scope it found on drop.
@@ -23390,19 +23413,119 @@ mod yq_rhs_reemit {
 
     /// Leaves the positioned filter's scope on drop.
     #[must_use]
-    pub(super) struct Positioned;
-
-    /// Disables the scope while a positioned update filter runs.
-    pub(super) fn disable() -> Positioned {
+    pub(super) struct Positioned {
         #[cfg(feature = "std")]
-        POSITIONED.with(|count| count.set(count.get() + 1));
-        Positioned
+        written: usize,
+    }
+
+    /// Opens the scope of `positioned`, the update filter `written` positioned at its target, so
+    /// that each pipe in it is decided as written ([`as_written`], #9373).
+    ///
+    /// Positioning rewrites the stages of a pipe in place, so the two filters hold the same pipes in
+    /// the same order. Where they do not, no pipe is known, and each keeps the reading it had.
+    pub(super) fn enter_positioned(positioned: &Expr, written: &Expr) -> Positioned {
+        #[cfg(feature = "std")]
+        {
+            let pairs = pair_pipes(positioned, written);
+            POSITIONED.with(|count| count.set(count.get() + 1));
+            WRITTEN.with(|known| {
+                let mut known = known.borrow_mut();
+                let written = known.len();
+                known.extend(pairs);
+                Positioned { written }
+            })
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = (positioned, written);
+            Positioned {}
+        }
+    }
+
+    /// Each pipe of `positioned` that may re-emit as written, with that written pipe. A filter
+    /// inside another positioned one was written as the outer one was.
+    #[cfg(feature = "std")]
+    fn pair_pipes(positioned: &Expr, written: &Expr) -> Vec<(PipeAt, Rc<Expr>)> {
+        // A dotless bracket is a pipe of one stage, whose mark positioning may drop.
+        fn stages(expr: &Expr) -> Option<&[Expr]> {
+            match expr {
+                Expr::Pipe(stages) if stages.len() > 1 => Some(stages),
+                _ => None,
+            }
+        }
+        if !super::super::walk::any_subexpr(written, &mut |sub| {
+            stages(sub).is_some() && super::yq_pipe_may_reemit(sub)
+        }) {
+            return Vec::new();
+        }
+        let mut known = Vec::new();
+        super::super::walk::any_subexpr(written, &mut |sub| {
+            if let Some(stages) = stages(sub) {
+                let as_written = match as_written(stages) {
+                    _ if !super::yq_pipe_may_reemit(sub) => None,
+                    Ok(None) => Some(Rc::new(sub.clone())),
+                    Ok(outer) => outer,
+                    Err(Unknown) => None,
+                };
+                known.push((stages.len(), as_written));
+            }
+            false
+        });
+        let mut pairs = Vec::new();
+        let mut at = 0;
+        let differs = super::super::walk::any_subexpr(positioned, &mut |sub| {
+            let Some(stages) = stages(sub) else {
+                return false;
+            };
+            let pair = known.get_mut(at).filter(|(len, _)| *len == stages.len());
+            at += 1;
+            let Some((len, as_written)) = pair else {
+                return true;
+            };
+            pairs.extend(
+                as_written
+                    .take()
+                    .map(|pipe| ((stages.as_ptr() as usize, *len), pipe)),
+            );
+            false
+        });
+        if differs || at != known.len() {
+            return Vec::new(); // patchcov: coverage tolerate-line reason="defensive: positioning rewrites each pipe in place, so the two filters hold the same pipes"
+        }
+        pairs
+    }
+
+    /// A positioned filter is running and the pipe asked about is not one of its own.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    pub(super) struct Unknown;
+
+    /// The pipe `stages` as it was written, when it is one of a running positioned filter's;
+    /// `None` where no such filter runs, and a pipe reads as it stands.
+    pub(super) fn as_written(stages: &[Expr]) -> Result<Option<Rc<Expr>>, Unknown> {
+        #[cfg(feature = "std")]
+        if POSITIONED.with(core::cell::Cell::get) > 0 {
+            let at = (stages.as_ptr() as usize, stages.len());
+            return WRITTEN.with(|known| {
+                known
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|(pipe, _)| *pipe == at)
+                    .map(|(_, written)| Some(Rc::clone(written)))
+                    .ok_or(Unknown)
+            });
+        }
+        let _ = stages;
+        Ok(None)
     }
 
     impl Drop for Positioned {
         fn drop(&mut self) {
             #[cfg(feature = "std")]
-            POSITIONED.with(|count| count.set(count.get() - 1));
+            {
+                POSITIONED.with(|count| count.set(count.get() - 1));
+                WRITTEN.with(|known| known.borrow_mut().truncate(self.written));
+            }
         }
     }
 
@@ -23411,11 +23534,10 @@ mod yq_rhs_reemit {
     pub(super) fn active(read_only: impl FnOnce() -> bool) -> bool {
         #[cfg(feature = "std")]
         {
-            POSITIONED.with(|count| count.get() == 0)
-                && match ENABLED.with(core::cell::Cell::get) {
-                    READ_ONLY => read_only(),
-                    mode => mode == ANY,
-                }
+            match ENABLED.with(core::cell::Cell::get) {
+                READ_ONLY => read_only(),
+                mode => mode == ANY,
+            }
         }
         #[cfg(not(feature = "std"))]
         {
@@ -23468,8 +23590,10 @@ fn yq_read_only_pipe_reemit<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if super::eval_generic::reemit_declined(exprs) {
         return None;
     }
+    let as_written = yq_rhs_reemit::as_written(exprs).ok()?;
     yq_reemit_over_values::<W, S>(
         &Expr::Pipe(exprs.clone()),
+        as_written.as_deref(),
         core::slice::from_ref(value),
         optional,
     )
@@ -39421,7 +39545,12 @@ fn map_values_member<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         if !query_result_is_empty(&result) {
             return result;
         }
-        return match yq_reemit_over_values::<W, S>(f, core::slice::from_ref(&member), optional) {
+        return match yq_reemit_over_values::<W, S>(
+            f,
+            None,
+            core::slice::from_ref(&member),
+            optional,
+        ) {
             Some(reemitted) => {
                 eval_single::<W, S>(&reemitted, StandardJson::Null, optional).materialize_cursor()
             }
@@ -43309,7 +43438,9 @@ fn builtin_with_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // raises `x`), as in a pipe (#6943).
             if S::TAG == EvalTag::Yq && query_result_is_empty(&outputs) {
                 let entry = [cursor.value()];
-                if let Some(reemitted) = yq_reemit_over_values::<Vec<u64>, S>(f, &entry, optional) {
+                if let Some(reemitted) =
+                    yq_reemit_over_values::<Vec<u64>, S>(f, None, &entry, optional)
+                {
                     outputs = eval_single::<Vec<u64>, S>(&reemitted, StandardJson::Null, optional);
                 }
             }
@@ -71896,8 +72027,12 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     let _in_body = (S::TAG == EvalTag::Yq).then(|| yq_update_self_delete::enter_slot(false));
     let positioned = position_update_filter::<S>(filter_expr, pos)?;
     // #9089: a positioned filter's `key` reads are literals here, which would re-emit after an
-    // empty stage where the read as written yields nothing; its pipes keep main's reading.
-    let _positioned_scope = positioned.as_ref().map(|_| yq_rhs_reemit::disable());
+    // empty stage where the read as written yields nothing; its pipes are decided as written
+    // (#9373).
+    let _positioned_scope = positioned
+        .as_ref()
+        .filter(|_| S::TAG == EvalTag::Yq)
+        .map(|positioned| yq_rhs_reemit::enter_positioned(positioned, filter_expr));
     // #9116: a pipe nested in the filter answers yq's empty-stage rule, as a right side's does.
     let _nested_reemit = yq_rhs_reemit::enable_for_update::<S>(filter_expr);
     let as_written = positioned.is_some().then_some(filter_expr);
