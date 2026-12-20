@@ -34221,8 +34221,9 @@ impl ReemitDeclined {
 impl ReemitDeclined {
     /// Declines `copy`, the rest of a pipe [`PipeWhole::get`] rebuilt for one node of a stage
     /// before it (#8101). A pipe nested in it is declined by the route that runs it: the sink
-    /// route flattens a declined pipe, and [`eval_single_pipe`] raises its own.
-    fn carry(copy: &[Expr]) -> Option<Self> {
+    /// route flattens a declined pipe, and [`eval_single_pipe`] raises its own. Also the pipe the
+    /// parser wrapped around a fold's source (#9391), which is not one the program has.
+    pub(crate) fn carry(copy: &[Expr]) -> Option<Self> {
         #[cfg(feature = "std")]
         {
             REEMIT_DECLINED.with(|declined| {

@@ -126485,7 +126485,9 @@ pub(crate) fn drive_source_against_null<S: EvalSemantics>(
 /// input (`None` for one that raised). Jq mode only runs `drive`.
 ///
 /// Where the parser wrapped SOURCE to read the loop variable's node (`patterns`, #6088), the rule
-/// is asked of the source as written: the wrapper's `[...]` stage is not one the program has.
+/// is asked of the source as written: the wrapper's `[...]` stage is not one the program has. So that
+/// stage does not re-emit either (#9391): over a source with no node the fold has nothing to fold,
+/// and answers INIT (`.zz[] as $z ireduce (0; $z | tag)` is `0`).
 pub(crate) fn drive_yq_reemitting_source<S: EvalSemantics>(
     source: &Expr,
     patterns: &[Pattern],
@@ -126495,7 +126497,17 @@ pub(crate) fn drive_yq_reemitting_source<S: EvalSemantics>(
 ) -> Flow {
     let node_reads = super::eval_generic::ireduce_node_read_tuple(source, patterns);
     let written = node_reads.map_or(source, |(written, _)| written);
-    if S::TAG != EvalTag::Yq || !yq_pipe_may_reemit(written) {
+    if S::TAG != EvalTag::Yq {
+        return drive(per_item);
+    }
+    let decline_wrapper = |wrapped: &Expr| match wrapped {
+        Expr::Pipe(stages) if node_reads.is_some() => {
+            super::eval_generic::ReemitDeclined::carry(stages)
+        }
+        _ => None,
+    };
+    let _declined = decline_wrapper(source);
+    if !yq_pipe_may_reemit(written) {
         return drive(per_item);
     }
     let mut produced = false;
@@ -126507,14 +126519,19 @@ pub(crate) fn drive_yq_reemitting_source<S: EvalSemantics>(
         return flow;
     }
     // A stage that holds a value read elsewhere (a positioned filter's `key`, a variable) may
-    // stand for a read that yields nothing here, so it is left out.
-    let holds_a_read = |e: &Expr| matches!(e, Expr::TrackedVar(_) | Expr::DeferredVar(_));
+    // stand for a read that yields nothing here, so it is left out. Where the wrapper's own pipe
+    // used to answer the rule, a variable bound outside the source keeps the value it had there.
+    let holds_a_read = |e: &Expr| {
+        matches!(e, Expr::TrackedVar(_) | Expr::DeferredVar(_))
+            && !(node_reads.is_some() && reemit_outer_value(e))
+    };
     match yq_reemit_after_empty_stage(written, prefix_yields) {
         Some(reemitted) if !super::walk::any_subexpr(&reemitted, &mut |e| holds_a_read(e)) => {
             let reemitted = match node_reads {
                 Some((_, tuple)) => Expr::pipe(vec![reemitted, tuple.clone()]),
                 None => reemitted,
             };
+            let _declined = decline_wrapper(&reemitted);
             let _reemit = yq_empty_reemit::enter();
             drive_source_against_null::<S>(&reemitted, false, per_item)
         }
