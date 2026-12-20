@@ -20,6 +20,10 @@ const ROWS: &[(&str, &str)] = &[
     ("((\"a\" as $k | .x.* | select(style == \"\")) | .) | path", "[\"x\",\"a\"]\n[\"x\",\"c\"]\n"),
     ("[(\"a\" as $k | .x.* | select(style == \"\")) | key]", "[\"a\",\"c\"]\n"),
     ("(\"a\" as $k | \"b\" as $j | .x[$k, $j] | select(style == \"\")) | path", "[\"x\",\"a\"]\n"),
+    // After a binding of two values, a stage that collects or branches sees both results at once.
+    ("((\"a\",\"b\") as $k | .x[$k] | select(style == \"flow\")) | [key]", "[]\n"),
+    ("((\"a\",\"b\") as $k | .x[$k] | select(style == \"flow\")) | \"\\(key)\"", "\"\"\n"),
+    ("((\"a\",\"b\") as $k | .x) | select(line == 1) | (.a, .b) | key", "\"a\"\n\"a\"\n\"b\"\n\"b\"\n"),
     // A later stage that reads the bound name keeps its own binding.
     ("\"b\" as $k | (\"a\" as $k | .x[$k] | select(line == 1)) | [key, $k]", "[\"a\",\"b\"]\n"),
 ];
