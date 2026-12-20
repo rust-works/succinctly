@@ -125,6 +125,7 @@ mod json_fast;
 // and then shared by `fromjson` and `--argjson`.
 #[allow(dead_code)]
 pub(crate) mod jv_parse;
+pub(crate) use eval_generic::key_text_may_mislead;
 pub(crate) use eval_generic::SiblingShape;
 #[doc(hidden)]
 pub use eval_generic::{pin_anchor_scope_jq, AnchorScopePin};
@@ -208,6 +209,9 @@ pub use array_index::set_cap as set_array_index_cap;
 // #8141: the yq CLI driver evaluates such a metadata write's right side for a target with no node.
 #[doc(hidden)]
 pub use eval::reads_no_input_and_has_no_effect;
+// #9337: it evaluates a metadata `|=` that reads where it stands from the target's document.
+#[doc(hidden)]
+pub use eval::needs_path_context;
 // #8141: the yq CLI driver reads an integer's `tag` as `!!int` in a metadata right side it places.
 #[cfg(feature = "std")]
 #[doc(hidden)]

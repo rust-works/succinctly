@@ -3861,6 +3861,7 @@ fn to_owned_canonicalizing_numbers_at_depth<V: DocumentValue>(
                 &mut guard,
                 is_first,
             )?;
+            map.note_key::<YqSemantics, _>(&key, &key_cursor);
             // yq keeps a repeated mapping key's earlier entry (ADR-0027, #1344).
             map.push::<YqSemantics>(
                 key,
@@ -17577,13 +17578,14 @@ fn same_node_or_under(a: &[MetaPathStep], b: &[MetaPathStep]) -> bool {
     })
 }
 
-/// Whether `meta` holds a mis-tagged `!!bool`, `!!null`, or `!!int` scalar spelling whose text
-/// does not resolve to a value of that tag's type (`!!bool maybe`, `!!null zzz`, `!!int -0`).
+/// Whether `meta` holds a mis-tagged `!!bool`, `!!null`, `!!int`, or `!!float` scalar spelling
+/// whose text does not resolve to a value of that tag's type (`!!bool maybe`, `!!null zzz`,
+/// `!!int -0`), or for `!!float` resolves to an integer (`!!float 0x1F`, #9286).
 fn node_has_mistagged_spelling(meta: &NodeMeta) -> bool {
     let Some(tag) = meta.tag() else {
         return false;
     };
-    if !matches!(tag, "!!bool" | "!!null" | "!!int") {
+    if !matches!(tag, "!!bool" | "!!null" | "!!int" | "!!float") {
         return false;
     }
     meta.spelling().is_some_and(|spelling| {
@@ -17592,6 +17594,7 @@ fn node_has_mistagged_spelling(meta: &NodeMeta) -> bool {
             "!!bool" => !matches!(resolved, ResolvedScalar::Bool(_)),
             "!!null" => !matches!(resolved, ResolvedScalar::Null),
             "!!int" => !matches!(resolved, ResolvedScalar::Int(_)),
+            "!!float" => matches!(resolved, ResolvedScalar::Int(_)),
             _ => false,
         }
     })
@@ -18162,7 +18165,7 @@ fn is_plain_assign_chain(expr: &Expr) -> bool {
 /// `..`, `.a[-1]` and a computed `.[(.i)]` resolve at every candidate the
 /// same way a static `.a.b` does (real yq writes every candidate:
 /// `.[] line_comment = "hi"` on `a: 1\nb: 2` => `a: 1 # hi` / `b: 2 # hi`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum MetaPathStep {
     Key(String),
     Index(usize),
@@ -20310,9 +20313,14 @@ fn resolve_meta_assign_writes(
         return None;
     }
     let mut out = Vec::new();
+    let shared = shares_nodes();
     let nodes = DocNodes {
-        shared: shares_nodes(),
+        shared,
         aliases,
+        positions: aliases
+            .filter(|_| shared)
+            .map_or_else(SharedNodes::default, SharedNodes::of)
+            .into(),
     };
     resolve_pipeline_writes(&stages, root_value, true, true, nodes, sink, &mut out).then_some(out)
 }
@@ -20415,7 +20423,7 @@ fn resolve_as_meta_writes(
         let body = jq::substitute_vars_yq(body, [(var, value)]);
         let mut inner = Vec::new();
         flatten_pipe_stages(&body, &mut inner);
-        if !resolve_pipeline_writes(&inner, current, exact, false, nodes, sink, out) {
+        if !resolve_pipeline_writes(&inner, current, exact, false, nodes.clone(), sink, out) {
             return Some(false);
         }
     }
@@ -20456,6 +20464,7 @@ fn resolve_pipeline_writes(
                     update: *is_update,
                     own_nodes: !nodes.shared,
                     aliases: nodes.aliases,
+                    positions: &nodes.positions,
                 };
                 if !resolve_one_meta_assign(target, *slot, value, form, &current, sink, out) {
                     return false;
@@ -20463,7 +20472,15 @@ fn resolve_pipeline_writes(
             }
             Expr::As { expr, var, body } if reachable_meta_assigns(&[*stage]) > 0 => {
                 match resolve_as_meta_writes(
-                    expr, var, body, None, &current, exact, nodes, sink, out,
+                    expr,
+                    var,
+                    body,
+                    None,
+                    &current,
+                    exact,
+                    nodes.clone(),
+                    sink,
+                    out,
                 ) {
                     Some(true) => {}
                     Some(false) => return false,
@@ -20478,7 +20495,7 @@ fn resolve_pipeline_writes(
                     Some(&b.outer),
                     &current,
                     exact,
-                    nodes,
+                    nodes.clone(),
                     sink,
                     out,
                 ) {
@@ -20515,6 +20532,9 @@ fn resolve_pipeline_writes(
                 }
                 Some(mut next) => {
                     exact &= next.len() == 1;
+                    if !nodes.positions.aliases.is_empty() {
+                        std::rc::Rc::make_mut(&mut nodes.positions).after_stage(stage, &current);
+                    }
                     current = std::borrow::Cow::Owned(next.swap_remove(0));
                     // Where an alias is after a stage other than a `select`, which passes its
                     // input on, the document's tree no longer says.
@@ -20886,13 +20906,185 @@ fn union_branches(expr: &Expr) -> Vec<&Expr> {
     }
 }
 
+/// The aliases of a document and the nodes they stand for (#9414). An alias is the anchor's own
+/// node in yq, where the value and the presentation tree hold a copy at each alias.
+#[derive(Clone, Default)]
+struct SharedNodes {
+    /// Each alias and the anchor it names, in document order.
+    aliases: Vec<(Vec<MetaPathStep>, Vec<MetaPathStep>)>,
+    /// [`Self::aliases`] by the alias's path.
+    anchor_of: std::collections::BTreeMap<Vec<MetaPathStep>, Vec<MetaPathStep>>,
+}
+
+impl SharedNodes {
+    fn of(tree: &CommentTree) -> Self {
+        let mut found = Self::default();
+        if holds_alias_mark(tree) {
+            found.collect(
+                tree,
+                &mut Vec::new(),
+                &mut std::collections::BTreeMap::new(),
+            );
+        }
+        found
+    }
+
+    /// `declared` holds the last declaration of each anchor name so far.
+    fn collect<'t>(
+        &mut self,
+        node: &'t CommentTree,
+        path: &mut Vec<MetaPathStep>,
+        declared: &mut std::collections::BTreeMap<&'t str, Vec<MetaPathStep>>,
+    ) {
+        assert_value_tree_depth(path.len());
+        match &node.meta().anchor {
+            Some(AnchorMark::Declares(name)) => {
+                declared.insert(name.as_str(), path.clone());
+            }
+            Some(AnchorMark::Aliases(name)) => {
+                if let Some(anchor) = declared.get(name.as_str()) {
+                    self.aliases.push((path.clone(), anchor.clone()));
+                    self.anchor_of.insert(path.clone(), anchor.clone());
+                }
+                // What is under an alias is the anchor's, found there.
+                return;
+            }
+            None => {}
+        }
+        match node {
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
+            CommentTree::Array(_, items) => {
+                for (i, item) in items.iter().enumerate() {
+                    path.push(MetaPathStep::Index(i));
+                    self.collect(item, path, declared);
+                    path.pop();
+                }
+            }
+            CommentTree::Object(_, fields, _) => {
+                for (key, field) in &**fields {
+                    path.push(MetaPathStep::Key(key.clone()));
+                    self.collect(field, path, declared);
+                    path.pop();
+                }
+            }
+        }
+    }
+
+    /// The node `path` reaches, as a path through no alias. A path that ends at an alias is the
+    /// alias node's own.
+    fn node_at(&self, path: Vec<MetaPathStep>) -> Vec<MetaPathStep> {
+        let mut at = path;
+        // Every round moves the path to a node written earlier in the document.
+        while let Some((len, anchor)) =
+            (1..at.len()).find_map(|len| Some((len, self.anchor_of.get(&at[..len])?)))
+        {
+            at = anchor.iter().chain(&at[len..]).cloned().collect();
+        }
+        at
+    }
+
+    /// Forget what `stage`, run over `before`, no longer leaves where it was. A value write takes the
+    /// aliases at or under its targets and those whose anchor is under one, `explode` the aliases at
+    /// or under its targets, and a `del` what it removes, with all that moves up in a list it
+    /// removes from. Any stage but these and a `select` forgets them all.
+    fn after_stage(&mut self, stage: &Expr, before: &OwnedValue) {
+        if is_value_identity_stage(stage) {
+            return;
+        }
+        let stage = strip_parens(stage);
+        let target = match stage {
+            Expr::MetaAssign {
+                target,
+                slot: MetaSlot::Explode,
+                ..
+            } => target,
+            Expr::Builtin(Builtin::Select(_)) | Expr::MetaAssign { .. } => return,
+            Expr::Builtin(Builtin::Del(path))
+            | Expr::Assign { path, .. }
+            | Expr::Update { path, .. }
+            | Expr::CompoundAssign { path, .. }
+            | Expr::AlternativeAssign { path, .. } => path,
+            _ => return *self = Self::default(),
+        };
+        let paths = Expr::Builtin(Builtin::Path(target.clone()));
+        let Some(written) = evaluate_input_quiet(before, &paths) else {
+            return *self = Self::default();
+        };
+        let written: Vec<_> = written
+            .iter()
+            .filter_map(|path| meta_path_from_value(path, before))
+            .collect();
+        let moved =
+            |to: &Vec<MetaPathStep>, alias: &[MetaPathStep], anchor: &[MetaPathStep]| match stage {
+                Expr::MetaAssign { .. } => alias.starts_with(to),
+                Expr::Builtin(Builtin::Del(_)) => {
+                    let gone = match to.split_last() {
+                        Some((MetaPathStep::Index(_), list)) => list,
+                        _ => to.as_slice(),
+                    };
+                    alias.starts_with(gone) || anchor.starts_with(gone)
+                }
+                _ => alias.starts_with(to) || (to.len() < anchor.len() && anchor.starts_with(to)),
+            };
+        self.aliases
+            .retain(|(alias, anchor)| !written.iter().any(|to| moved(to, alias, anchor)));
+        self.anchor_of = self.aliases.iter().cloned().collect();
+    }
+
+    /// The aliases whose copy in `value` is the anchor's, when one of `writes` reaches an anchor:
+    /// the ones that follow it. Not one that an `explode` made a node of its own before the last of
+    /// them that reaches its anchor.
+    fn following(&self, writes: &[ResolvedMetaWrite], value: &OwnedValue) -> Self {
+        let reached = self
+            .aliases
+            .iter()
+            .any(|(_, anchor)| writes.iter().any(|write| write.path.starts_with(anchor)));
+        let mut found = Self::default();
+        if reached {
+            found.aliases = self
+                .aliases
+                .iter()
+                .filter(|(alias, anchor)| {
+                    let exploded = writes.iter().position(|write| {
+                        matches!(write.effect, MetaEffect::Explode)
+                            && alias.starts_with(&write.path)
+                    });
+                    let changed = writes.iter().rposition(|write| {
+                        !matches!(write.effect, MetaEffect::Explode)
+                            && write.path.starts_with(anchor)
+                    });
+                    if exploded.is_some_and(|exploded| changed.is_some_and(|at| exploded < at)) {
+                        return false;
+                    }
+                    let copy = owned_value_at(value, alias);
+                    copy.is_some() && copy == owned_value_at(value, anchor)
+                })
+                .cloned()
+                .collect();
+        }
+        found
+    }
+
+    /// Bring each alias's copy in `value` up to date with its anchor.
+    fn follow(&self, value: &mut OwnedValue) {
+        for (alias, anchor) in &self.aliases {
+            let shared = owned_value_at(value, anchor).cloned();
+            if let (Some(shared), Some(copy)) = (shared, owned_value_at_mut(value, alias)) {
+                *copy = shared;
+            }
+        }
+    }
+}
+
 /// What the document a metadata write is resolved over holds that the plain value does not.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct DocNodes<'t> {
     /// It holds an alias, an explicit tag or a merge key (#8141).
     shared: bool,
     /// Its presentation tree, while it still is the value being resolved over (#9313).
     aliases: Option<&'t CommentTree>,
+    /// Its aliases that still stand where they stood (#9414).
+    positions: std::rc::Rc<SharedNodes>,
 }
 
 /// Where a metadata right side reads from, for the alias nodes on the way (#9313): yq reads an
@@ -20936,6 +21128,7 @@ fn lands_on_a_node(expr: &Expr) -> bool {
 struct MetaWriteForm<'t> {
     /// The document's presentation tree (#9313).
     aliases: Option<&'t CommentTree>,
+    positions: &'t SharedNodes,
     /// `|=` rather than `=`.
     update: bool,
     /// The document holds no alias, explicit tag or merge key, so the value this pass evaluates
@@ -21122,7 +21315,20 @@ fn resolve_one_meta_assign(
                 tree: form.aliases.filter(|_| !on_key),
                 base: &path,
             };
-            let Some(answer) = meta_rhs_answer(&candidate, value, at, sink) else {
+            // #9337: a right side that reads where it stands (`.a line_comment |= key`) runs on the
+            // target in its document, which the value alone does not say.
+            let from_document = (!on_key && jq::needs_path_context(value))
+                .then(|| nav_expr_of(&path))
+                .flatten()
+                .map(|target| Expr::pipe(vec![target, value.clone()]));
+            let answer = match &from_document {
+                Some(read) => {
+                    let at = AliasRead { base: &[], ..at };
+                    meta_rhs_answer(current, read, at, sink)
+                }
+                None => meta_rhs_answer(&candidate, value, at, sink),
+            };
+            let Some(answer) = answer else {
                 return false;
             };
             if sink.report_count() != reports_before {
@@ -21158,6 +21364,21 @@ fn resolve_one_meta_assign(
                 .into_iter()
                 .map(|(path, on_key)| (path, on_key, s.clone())),
         );
+    }
+
+    // #9414: a target under an alias is the anchor's node, once however many paths reach it, with
+    // the last text. `explode` makes the alias a node of its own instead.
+    if !form.positions.aliases.is_empty() && !matches!(slot, WritableSlot::Explode) {
+        let mut last = std::collections::BTreeMap::new();
+        for (i, (path, on_key, _)) in texts.iter_mut().enumerate() {
+            *path = form.positions.node_at(core::mem::take(path));
+            last.insert((path.clone(), *on_key), i);
+        }
+        let mut i = 0;
+        texts.retain(|(path, on_key, _)| {
+            i += 1;
+            last.get(&(path.clone(), *on_key)) == Some(&(i - 1))
+        });
     }
 
     // A key node and the document root take a text for a single target only (#2796). The entries
@@ -21437,6 +21658,15 @@ fn apply_meta_assign_writes(
     {
         collect_declared_anchors(tree, &mut declared_anchors);
     }
+    // #9414: a style or a tag can change the value of a node, and the node's aliases with it.
+    let retypes = |write: &ResolvedMetaWrite| {
+        matches!(write.effect, MetaEffect::Style(_) | MetaEffect::Tag(_))
+    };
+    let following = if writes.iter().any(retypes) {
+        SharedNodes::of(tree).following(writes, value)
+    } else {
+        SharedNodes::default()
+    };
     let mut container_heads: Vec<&[MetaPathStep]> = Vec::new();
     // The comment tree as the assignment being applied found it (#2796): its targets are judged
     // against it, so a head one target leaves on the next entry is not that entry's own.
@@ -21644,6 +21874,7 @@ fn apply_meta_assign_writes(
             | MetaEffect::SetKey { .. } => {} // patchcov: coverage tolerate-line reason="unreachable: apply_meta_assign_writes handles every Clear, SetRoot, SetEntry and SetKey before reaching this match (#2796)"
         }
     }
+    following.follow(value);
     Ok(())
 }
 
@@ -28630,8 +28861,10 @@ fn strip_presentation_style_at_depth(
             // #9279: a string's explicit tag is written when its text would not resolve to it,
             // and never beside quotes; a `!!str` one only for a YAML 1.1 bool spelling, and
             // otherwise leaves the node known to be a string.
+            // #9286: `!!merge` is kept whatever its text, and an empty string writes the tag
+            // alone, except `!!str ""`.
             let tagged_text = match (tree.meta().tag(), value) {
-                (Some(tag), OwnedValue::String(text)) if tag != "!!merge" && !text.is_empty() => {
+                (Some(tag), OwnedValue::String(text)) if tag != "!!str" || !text.is_empty() => {
                     Some((tag, &**text))
                 }
                 _ => None,
@@ -28656,7 +28889,7 @@ fn strip_presentation_style_at_depth(
                 } else {
                     match tagged_text {
                         Some((tag, text)) if tag != "!!str" => {
-                            if go_yaml_resolved_tag(text) == tag {
+                            if tag != "!!merge" && go_yaml_resolved_tag(text) == tag {
                                 next.with_tag(None)
                             } else {
                                 next
@@ -30912,8 +31145,9 @@ fn spelling_names_value(spelling: &str, value: &OwnedValue) -> bool {
     }
 }
 
-/// The text a `!!bool`, `!!null`, or `!!int -0` node was written with, while the node still holds
-/// that type (#8524, #8259). Under `!!bool`/`!!null` any text is a value (`!!bool maybe` is false,
+/// The text a `!!bool`, `!!null`, `!!int -0`, or `!!float 0x1F` node was written with, while the
+/// node still holds that type (#8524, #8259, #9286). A `!!float` spelled as an integer (`0x1F`,
+/// `+1`, `01`) resolves to a float its own text does not name. Under `!!bool`/`!!null` any text is a value (`!!bool maybe` is false,
 /// `!!null zzz` is null), and `!!int -0` resolves to `Int(0)` (normalized to
 /// `NumberLiteral(Int(0), "0")` through the reindex bridge) while `source_spelling` keeps `"-0"`
 /// (which resolves to `!!float`, so restyling keeps `!!int`). A spelling that names the other
@@ -30930,6 +31164,9 @@ fn tagged_spelling<'m>(meta: &'m NodeMeta, value: &OwnedValue) -> Option<&'m str
             if spelling == "-0" =>
         {
             true
+        }
+        ("!!float", OwnedValue::Float(f) | OwnedValue::NumberLiteral(NumberRepr::Float(f), _)) => {
+            matches!(resolve_plain_yq(spelling), ResolvedScalar::Int(n) if n as f64 == *f)
         }
         _ => false,
     };
