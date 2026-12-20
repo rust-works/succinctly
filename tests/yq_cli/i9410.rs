@@ -70,17 +70,6 @@ fn a_builtin_that_rebuilds_its_input_writes_to_the_shared_node_9410() -> Result<
 }
 
 #[test]
-fn a_metadata_write_reaches_the_shared_node_9410() -> Result<()> {
-    #[rustfmt::skip]
-    let rows: &[(&str, &str)] = &[
-        (r#".m |= (.a.p tag = "!!str")"#, r#"{"x":{"p":"1","o":{"r":5}},"ms":[{"x":{"p":"1","o":{"r":5}},"n":3},{"x":{"p":"1","o":{"r":5}},"n":4}],"refs":[{"p":"1","o":{"r":5}},0],"m":{"a":{"p":"1","o":{"r":5}},"b":{"p":2}},"z":{"p":"1","o":{"r":5}}}"#),
-        (r#".m |= (.a.p tag = "!!str" | .b)"#, r#"{"x":{"p":"1","o":{"r":5}},"ms":[{"x":{"p":"1","o":{"r":5}},"n":3},{"x":{"p":"1","o":{"r":5}},"n":4}],"refs":[{"p":"1","o":{"r":5}},0],"m":{"p":2},"z":{"p":"1","o":{"r":5}}}"#),
-        (r#".m |= (.a.o.r = 7 | .a.p tag = "!!str")"#, r#"{"x":{"p":"1","o":{"r":7}},"ms":[{"x":{"p":"1","o":{"r":7}},"n":3},{"x":{"p":"1","o":{"r":7}},"n":4}],"refs":[{"p":"1","o":{"r":7}},0],"m":{"a":{"p":"1","o":{"r":7}},"b":{"p":2}},"z":{"p":"1","o":{"r":7}}}"#),
-    ];
-    check(rows)
-}
-
-#[test]
 fn a_copied_alias_names_the_anchor_s_node_too_9410() -> Result<()> {
     #[rustfmt::skip]
     let rows: &[(&str, &str)] = &[

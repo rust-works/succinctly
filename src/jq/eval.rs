@@ -61381,8 +61381,7 @@ fn split_body_write(target: &Expr, body: &Expr) -> Option<(Expr, Vec<Expr>, Expr
         return None;
     }
     let BodyParts { nav, writes, rest } = body_parts(body)?;
-    let one_by_one = writes.iter().any(|write| is_metadata_write(write));
-    if (nav.is_empty() && rest.is_empty() && !one_by_one)
+    if (nav.is_empty() && rest.is_empty())
         || rest.iter().any(|stage| {
             alias_identity::stages_may_write_alias(core::slice::from_ref(*stage))
                 || needs_path_context(stage)
@@ -61433,9 +61432,7 @@ fn body_parts(body: &Expr) -> Option<BodyParts<'_>> {
             stage => out.push(stage),
         }
     }
-    let is_write = |stage: &Expr| {
-        is_metadata_write(stage) || (written_path(stage).is_some() && body_runs_on_document(stage))
-    };
+    let is_write = |stage: &Expr| written_path(stage).is_some() && body_runs_on_document(stage);
     let mut nav = Vec::new();
     flatten(body, &mut nav);
     let at = nav
@@ -61448,30 +61445,15 @@ fn body_parts(body: &Expr) -> Option<BodyParts<'_>> {
     (!writes.is_empty()).then_some(BodyParts { nav, writes, rest })
 }
 
-/// Whether `stage` writes the metadata of a node at a fixed place below its input (#9410):
-/// `.x.p tag = "!!str"`. An `explode` is none: it changes which nodes are shared.
-#[cfg(feature = "std")]
-fn is_metadata_write(stage: &Expr) -> bool {
-    matches!(
-        stage,
-        Expr::MetaAssign { target, slot, value, is_update }
-            if !matches!(slot, MetaSlot::Explode)
-                && alias_identity::is_static_nav_stage(target)
-                && (*is_update || reads_no_input(value))
-    )
-}
-
 /// Whether [`update_as_document_updates`] could have an answer for `body`, judged by its form alone.
 #[cfg(feature = "std")]
 fn body_may_need_splitting(body: &Expr) -> bool {
     match unwrap_paren(body) {
         Expr::As { .. }
         | Expr::Builtin(Builtin::Map(_) | Builtin::MapValues(_) | Builtin::WithEntries(_)) => true,
-        body => body_parts(body).is_some_and(|parts| {
-            !parts.nav.is_empty()
-                || !parts.rest.is_empty()
-                || parts.writes.iter().any(|write| is_metadata_write(write))
-        }),
+        body => {
+            body_parts(body).is_some_and(|parts| !parts.nav.is_empty() || !parts.rest.is_empty())
+        }
     }
 }
 
@@ -61479,11 +61461,8 @@ fn body_may_need_splitting(body: &Expr) -> bool {
 #[cfg(feature = "std")]
 fn writes_touch_shared_node(at: &Expr, writes: &[&Expr], doc: &OwnedValue) -> bool {
     writes.iter().any(|write| {
-        let path = match write {
-            Expr::MetaAssign { target, .. } => Some(&**target),
-            write => written_path(write),
-        };
-        path.is_some_and(|path| alias_identity::touches_shared_node(&path_below(at, path), doc))
+        written_path(write)
+            .is_some_and(|path| alias_identity::touches_shared_node(&path_below(at, path), doc))
     })
 }
 
@@ -61555,9 +61534,11 @@ fn update_as_document_updates<S: EvalSemantics>(
             })
         }
         Expr::Builtin(Builtin::MapValues(inner)) => {
-            let parts = body_parts(inner)?;
-            let at = path_below(&members, &pipe_of(parts.nav.iter().copied()));
-            writes_touch_shared_node(&at, &parts.writes, doc)
+            let shared = body_parts(inner).is_some_and(|parts| {
+                let at = path_below(&members, &pipe_of(parts.nav.iter().copied()));
+                writes_touch_shared_node(&at, &parts.writes, doc)
+            });
+            (shared || update_as_document_updates::<S>(&members, inner, doc).is_some())
                 .then(|| vec![update(members, (**inner).clone())])
         }
         Expr::Builtin(Builtin::Map(inner)) => {
@@ -61630,24 +61611,25 @@ fn update_as_document_updates<S: EvalSemantics>(
             if !writes_touch_shared_node(&written, &touched, doc) {
                 return None;
             }
-            let mut updates = Vec::new();
-            if writes.iter().any(is_metadata_write) {
-                for write in &writes {
-                    updates.push(stage_on_document(
-                        core::slice::from_ref(&written),
-                        None,
-                        write,
-                    )?);
+            // A body that answers an alias puts that alias at the target, not a copy of its node:
+            // `.ms[] |= (.x | .p += 1)` writes to `.ms[0]` through the same node as to `.ms[1]`.
+            let value = match value {
+                Expr::Update { path, filter } if alias_identity::is_static_nav_stage(&filter) => {
+                    let answer = path_below(target, &filter);
+                    let mut steps = Vec::new();
+                    push_path_components(&mut steps, &answer);
+                    if alias_identity::is_alias_at(doc, &steps) {
+                        Expr::Assign {
+                            path,
+                            value: Box::new(answer),
+                        }
+                    } else {
+                        Expr::Update { path, filter }
+                    }
                 }
-            } else {
-                updates.push(update(written, flatten_components(writes)));
-            }
-            // `.m |= (.x.p tag = "!!str")` answers the target itself.
-            if !matches!(&value, Expr::Update { filter, .. } if matches!(**filter, Expr::Identity))
-            {
-                updates.push(value);
-            }
-            Some(updates)
+                value => value,
+            };
+            Some(vec![update(written, flatten_components(writes)), value])
         }
     }
 }
@@ -61698,10 +61680,7 @@ fn push_writes_below_value(write: &Expr, out: &mut Vec<Expr>) -> Option<()> {
             return None;
         };
         let parts = body_parts(filter)?;
-        if !parts.nav.is_empty()
-            || !parts.rest.is_empty()
-            || parts.writes.iter().any(|write| is_metadata_write(write))
-        {
+        if !parts.nav.is_empty() || !parts.rest.is_empty() {
             return None;
         }
         out.extend(parts.writes.into_iter().cloned());
@@ -63497,18 +63476,6 @@ fn stage_on_document(targets: &[Expr], alias: Option<&Expr>, stage: &Expr) -> Op
             filter: filter.clone(),
         },
         Expr::Builtin(Builtin::Del(path)) => Expr::Builtin(Builtin::Del(at(path))),
-        // #9410: one that a split update names; its value is a constant or reads the node itself.
-        Expr::MetaAssign {
-            target,
-            slot,
-            value,
-            is_update,
-        } => Expr::MetaAssign {
-            target: at(target),
-            slot: *slot,
-            value: value.clone(),
-            is_update: *is_update,
-        },
         _ => return None,
     })
 }
