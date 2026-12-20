@@ -1121,6 +1121,16 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         None
     }
 
+    /// [`bridged_key_note`](Self::bridged_key_note) for a caller that holds this key's own decoded
+    /// `value`, which spares a JSON cursor the lookup of its position.
+    #[allow(clippy::option_option)] // see `bridged_key_note`
+    fn bridged_key_note_of_value(
+        &self,
+        _value: &Self::Value,
+    ) -> Option<Option<&super::value::KeyNote>> {
+        self.bridged_key_note()
+    }
+
     /// [`Self::explicit_tag`] for a caller that already knows this node is not an
     /// alias, which spares a YAML cursor the value decode it otherwise pays to find
     /// that out (#4078: the DOM walk asks every node of a document that has a tag).

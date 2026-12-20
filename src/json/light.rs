@@ -137,9 +137,36 @@ pub struct JsonIndex<W = Vec<u64>> {
     /// and every bridge index with no copied merge, and left out of `Debug`.
     copied_merges: Box<[usize]>,
     /// What the reindex bridge's keys are beyond their text (ADR-0034, #6547), by the byte offset
-    /// of the key string's opening quote, in text order. Empty (zero allocation) for every
-    /// non-bridge index and every bridge index without a noted key, and left out of `Debug`.
-    key_notes: Box<[(usize, crate::jq::KeyNote)]>,
+    /// of the key string's opening quote, in text order. `None` for every non-bridge index and
+    /// every bridge index without a noted key, and left out of `Debug`.
+    key_notes: Option<Box<BridgedKeyNotes>>,
+}
+
+/// The noted keys of a reindex-bridge text ([`JsonIndex::set_key_notes`]).
+#[derive(Clone)]
+struct BridgedKeyNotes {
+    /// Offset of the key's opening quote, and the note; in text order.
+    notes: Box<[(usize, crate::jq::KeyNote)]>,
+    /// The place in `notes` after the last one found: a walk asks for them in order, and finds
+    /// each there without a search. Advisory.
+    next: Cell<usize>,
+}
+
+impl BridgedKeyNotes {
+    /// The note of the key at byte `offset`.
+    #[inline]
+    fn at(&self, offset: usize) -> Option<&crate::jq::KeyNote> {
+        let is_next = |(at, _): &(usize, crate::jq::KeyNote)| *at == offset;
+        let mut found = self.next.get();
+        if !self.notes.get(found).is_some_and(is_next) {
+            found = self
+                .notes
+                .binary_search_by_key(&offset, |(at, _)| *at)
+                .ok()?;
+        }
+        self.next.set(found + 1);
+        Some(&self.notes[found].1)
+    }
 }
 
 impl<W: core::fmt::Debug> core::fmt::Debug for JsonIndex<W> {
@@ -500,7 +527,7 @@ impl JsonIndex<Vec<u64>> {
                 words_per_one_fp: 0,
                 jq_depth_fault: OnceCell::new(),
                 copied_merges: Box::default(),
-                key_notes: Box::default(),
+                key_notes: None,
             };
         }
 
@@ -518,7 +545,7 @@ impl JsonIndex<Vec<u64>> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
-            key_notes: Box::default(),
+            key_notes: None,
         }
     }
 
@@ -605,7 +632,7 @@ impl JsonIndex<Vec<u64>> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
-            key_notes: Box::default(),
+            key_notes: None,
         }
     }
 
@@ -621,7 +648,10 @@ impl JsonIndex<Vec<u64>> {
     pub(crate) fn set_key_notes(&mut self, notes: Vec<(usize, crate::jq::KeyNote)>) {
         debug_assert!(notes.windows(2).all(|pair| pair[0].0 < pair[1].0));
         if !notes.is_empty() {
-            self.key_notes = notes.into_boxed_slice();
+            self.key_notes = Some(Box::new(BridgedKeyNotes {
+                notes: notes.into_boxed_slice(),
+                next: Cell::new(0),
+            }));
         }
     }
 
@@ -683,7 +713,7 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
-            key_notes: Box::default(),
+            key_notes: None,
         }
     }
 
@@ -6080,27 +6110,29 @@ fn scan_canonical_array(
     }
 }
 
-impl<W: AsRef<[u64]>> JsonCursor<'_, W> {
-    #[cold]
-    #[inline(never)]
-    fn bridged_key_note_slow(&self) -> Option<&crate::jq::KeyNote> {
-        let offset = JsonCursor::text_position(self)?;
-        let notes = &self.index.key_notes;
-        let at = notes.binary_search_by_key(&offset, |(at, _)| *at).ok()?;
-        Some(&notes[at].1)
-    }
-}
-
 impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for JsonCursor<'a, W> {
     #[inline]
     fn bridged_key_note(&self) -> Option<Option<&crate::jq::KeyNote>> {
         if !self.index.bridge_tokens {
             return None;
         }
-        if self.index.key_notes.is_empty() {
+        let Some(notes) = &self.index.key_notes else {
             return Some(None);
+        };
+        Some(JsonCursor::text_position(self).and_then(|offset| notes.at(offset)))
+    }
+
+    #[inline]
+    fn bridged_key_note_of_value(
+        &self,
+        value: &Self::Value,
+    ) -> Option<Option<&crate::jq::KeyNote>> {
+        match (&self.index.key_notes, value) {
+            (Some(notes), StandardJson::String(key)) if self.index.bridge_tokens => {
+                Some(notes.at(key.start()))
+            }
+            _ => self.bridged_key_note(),
         }
-        Some(self.bridged_key_note_slow())
     }
 
     const PROJECTS_MEMBERS: bool = true;
@@ -9381,6 +9413,25 @@ fn stream_json_yaml_double_quoted<Out: core::fmt::Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The place of the last note found is a hint only: any order of lookups, and an offset
+    /// without a note, read the same (#6547).
+    #[test]
+    fn test_bridged_key_notes_are_found_in_any_order_6547() {
+        use crate::jq::KeyNote;
+        let held = [(1, KeyNote::Plain), (9, KeyNote::Str), (20, KeyNote::Merge)];
+        let notes = BridgedKeyNotes {
+            notes: held.to_vec().into_boxed_slice(),
+            next: Cell::new(0),
+        };
+        for first in 0..25 {
+            for offset in (0..25).chain((0..25).rev()) {
+                let want = |at: usize| held.iter().find(|(o, _)| *o == at).map(|(_, n)| n);
+                assert_eq!(notes.at(first), want(first));
+                assert_eq!(notes.at(offset), want(offset), "{offset} after {first}");
+            }
+        }
+    }
 
     // ------------------------------------------------------------------
     // #5650: the byte a sibling ends on, and JSON whitespace only.

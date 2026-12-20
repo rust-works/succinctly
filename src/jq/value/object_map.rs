@@ -297,7 +297,16 @@ impl KeyNotes {
     /// this once per entry and attaches the result with
     /// [`ObjectMapOf::set_key_notes`]. An entry without a note is only
     /// recorded when an earlier entry of the same key has one.
+    #[inline]
     pub fn push(&mut self, key: &str, note: Option<KeyNote>) {
+        if self.by_key.is_empty() && note.is_some() && note == self.rest {
+            debug_assert!(crate::jq::eval_generic::key_text_may_mislead(key));
+            return;
+        }
+        self.push_listed(key, note);
+    }
+
+    fn push_listed(&mut self, key: &str, note: Option<KeyNote>) {
         if self.rest.is_some() {
             return self.push_beside_rest(key, note);
         }
@@ -343,6 +352,9 @@ impl KeyNotes {
     /// The note of `key`'s live entry, where the object has `key`.
     #[inline]
     pub fn live(&self, key: &str) -> Option<&KeyNote> {
+        if self.by_key.is_empty() {
+            return self.rest_for(key);
+        }
         match self.by_key.get(key) {
             Some(slots) => slots.live.as_ref(),
             None => self.rest_for(key),
@@ -2727,6 +2739,40 @@ mod tests {
         assert!(map.is_empty());
         assert!(!map.has_shadows());
         assert_eq!(map.occurrence_len(), 0);
+    }
+
+    /// The shortcut for short decimal keys gives what the tag resolver does (#6547).
+    #[test]
+    fn a_decimal_key_misleads_as_its_tag_says_6547() {
+        for key in [
+            "0",
+            "7",
+            "10",
+            "2024",
+            "20241231",
+            "2024-01-02",
+            "007",
+            "08",
+            "00",
+            "1_0",
+            "1e3",
+            "1.5",
+            "-1",
+            "+1",
+            "1a",
+            "12 ",
+            "",
+            "x",
+            "999999999999999999",
+            "9999999999999999999",
+            "99999999999999999999999",
+        ] {
+            assert_eq!(
+                crate::jq::eval_generic::key_text_may_mislead(key),
+                crate::yaml::go_yaml_resolved_tag(key) != "!!str",
+                "{key:?}"
+            );
+        }
     }
 
     #[test]

@@ -2097,7 +2097,11 @@ fn key_note_of_cursor<C: DocumentCursor>(
     key_cursor: &C,
     key_value: Option<&C::Value>,
 ) -> Option<KeyNote> {
-    if let Some(carried) = key_cursor.bridged_key_note() {
+    let carried = match key_value {
+        Some(value) => key_cursor.bridged_key_note_of_value(value),
+        None => key_cursor.bridged_key_note(),
+    };
+    if let Some(carried) = carried {
         return carried.cloned();
     }
     if key_cursor.document_has_aliases() && key_cursor.is_alias() {
@@ -2148,7 +2152,17 @@ pub(crate) fn string_key_note(key: &str) -> Option<KeyNote> {
 
 /// Whether a plain key spelled `key` is something other than a string, so that the text alone does
 /// not say which of the two a key is.
+#[inline]
 pub(crate) fn key_text_may_mislead(key: &str) -> bool {
+    // The usual such key is a short decimal number, which needs no resolver: it has no second
+    // reading (a leading zero, a date), and is in range.
+    let digits = key.as_bytes();
+    if matches!(digits, [b'0'] | [b'1'..=b'9', ..])
+        && digits.len() <= 18
+        && digits.iter().all(u8::is_ascii_digit)
+    {
+        return true;
+    }
     (key == "<<" || key_spelling_may_retype(key))
         && crate::yaml::go_yaml_resolved_tag(key) != "!!str"
 }

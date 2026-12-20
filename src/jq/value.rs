@@ -7324,17 +7324,26 @@ impl OwnedValue {
                     facts.copied_merges.push(out.len());
                 }
                 out.push('{');
-                let notes = if S::TAG == EvalTag::Yq || FORCE_TRACK {
-                    obj.occurrence_notes()
-                } else {
-                    Vec::new()
+                let notes = (S::TAG == EvalTag::Yq || FORCE_TRACK)
+                    .then(|| obj.key_notes())
+                    .flatten();
+                // Only a repeated key needs the notes listed by position.
+                let listed = match notes {
+                    Some(_) if obj.has_shadows() => obj.occurrence_notes(),
+                    _ => Vec::new(),
                 };
                 for (i, (k, v)) in obj.occurrences().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
-                    if let Some(Some(note)) = notes.get(i) {
-                        facts.key_notes.push((out.len(), (*note).clone()));
+                    if let Some(notes) = notes {
+                        let note = match listed.get(i) {
+                            Some(note) => *note,
+                            None => notes.live(k),
+                        };
+                        if let Some(note) = note {
+                            facts.key_notes.push((out.len(), note.clone()));
+                        }
                     }
                     out.push('"');
                     let _ = write_json_body_jq(out, k);
