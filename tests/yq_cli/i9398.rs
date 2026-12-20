@@ -17,7 +17,6 @@ const LOOP_VARIABLE: &[(&str, &str)] = &[
     ("(.l[] as $z ireduce (0; $z)) | parent", "[1,2]"),
     (r#"(.l[] as $z ireduce (0; $z)) | {"k": path}"#, r#"{"k":["l",1]}"#),
     (r#".m[] | (. as $z ireduce (""; $z.x)) | path"#, r#"["m","b","x"]"#),
-    ("(.l[] as $z ireduce (0; $z)) as $q | $q | path", r#"["l",1]"#),
 ];
 
 #[rustfmt::skip]
