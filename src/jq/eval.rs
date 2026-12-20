@@ -9758,90 +9758,6 @@ pub mod alias_identity {
             );
             assert!(collapsed.is_some());
         }
-
-        /// #8726: `int_mapping_keys` tracks int-keyed entries, rebases past deletions, shifts into
-        /// update subpaths, and records newly created numeric keys.
-        #[test]
-        fn int_mapping_keys_tracks_rebases_and_scopes_8726() {
-            let _guard = super::super::int_mapping_keys::enter(vec![vec![s("s"), i(1), s("0")]]);
-            assert!(super::super::int_mapping_keys::has_scope());
-            assert!(super::super::int_mapping_keys::has_entries());
-            assert!(super::super::int_mapping_keys::is_int_key(
-                &[s("s"), i(1)],
-                "0"
-            ));
-            assert!(!super::super::int_mapping_keys::is_int_key(
-                &[s("s"), i(0)],
-                "0"
-            ));
-
-            super::super::int_mapping_keys::rebase(&[super::super::RemovalOp::ArrayIndices(
-                vec![s("s")],
-                vec![0],
-            )]);
-            assert!(super::super::int_mapping_keys::is_int_key(
-                &[s("s"), i(0)],
-                "0"
-            ));
-
-            let doc = OwnedValue::object_from([(
-                "s".into(),
-                OwnedValue::array_from(vec![OwnedValue::object_from([(
-                    "0".into(),
-                    OwnedValue::Int(1),
-                )])]),
-            )]);
-            {
-                let subpath = Expr::Pipe(vec![Expr::Field("s".into()), Expr::index(0)].into());
-                let _sub = super::super::int_mapping_keys::enter_subpath_expr(&subpath, &doc);
-                assert!(super::super::int_mapping_keys::is_int_key(&[], "0"));
-            }
-            assert!(super::super::int_mapping_keys::is_int_key(
-                &[s("s"), i(0)],
-                "0"
-            ));
-
-            let new_key_path =
-                Expr::Pipe(vec![Expr::Field("s".into()), Expr::index(0), Expr::index(5)].into());
-            super::super::int_mapping_keys::note_created_int_keys(&doc, &new_key_path);
-            assert!(super::super::int_mapping_keys::is_int_key(
-                &[s("s"), i(0)],
-                "5"
-            ));
-
-            // Subpath commit folds mutations back under the prefix, and leaving root clears stale keys.
-            let subpath = Expr::Pipe(vec![Expr::Field("s".into()), Expr::index(0)].into());
-            let sub = super::super::int_mapping_keys::enter_subpath_expr(&subpath, &doc);
-            let inner_new = Expr::index(7);
-            let inner_doc = OwnedValue::object_from([("0".into(), OwnedValue::Int(1))]);
-            super::super::int_mapping_keys::note_created_int_keys(&inner_doc, &inner_new);
-            let assign_filter = Expr::Assign {
-                path: Box::new(inner_new),
-                value: Box::new(Expr::Literal(super::super::Literal::Int(1))),
-            };
-            sub.commit(&assign_filter, None, &doc);
-            assert!(super::super::int_mapping_keys::is_int_key(
-                &[s("s"), i(0)],
-                "7"
-            ));
-
-            {
-                let lit_str_obj = Expr::Object(vec![super::super::ObjectEntry {
-                    key: super::super::ObjectKey::Literal("0".into()),
-                    value: Expr::Literal(super::super::Literal::Int(1)),
-                }]);
-                let _left = super::super::int_mapping_keys::enter_after_stage(&lit_str_obj, None);
-                assert!(!super::super::int_mapping_keys::is_int_key(&[], "0"));
-                assert!(!super::super::int_mapping_keys::is_int_key(
-                    &[s("s"), i(0)],
-                    "0"
-                ));
-            }
-            assert!(super::super::int_mapping_keys::is_int_key(
-                &[s("s"), i(0)],
-                "0"
-            ));
-        }
     }
 }
 
@@ -10290,7 +10206,6 @@ pub mod alias_identity {
 pub mod int_mapping_keys {
     use alloc::rc::Rc;
     use alloc::string::{String, ToString};
-    use alloc::vec;
     use alloc::vec::Vec;
     use core::cell::{Cell, RefCell};
     use indexmap::IndexMap;
@@ -11631,34 +11546,6 @@ pub mod int_mapping_keys {
         });
     }
 
-    /// Whether `(container, key)` names an int-keyed mapping entry. `del` asks
-    /// [`del_keeps_key`](super::value::ObjectMap) instead; this is left for the table's own tests.
-    #[cfg(test)]
-    pub(crate) fn is_int_key(container: &[OwnedValue], key: &str) -> bool {
-        if !has_entries() {
-            return false;
-        }
-        is_int_key_slow(container, key)
-    }
-
-    #[cfg(test)]
-    fn is_int_key_slow(container: &[OwnedValue], key: &str) -> bool {
-        let mut encoded = Vec::new();
-        for step in container {
-            if alias_identity::push_step_key(&mut encoded, step).is_none() {
-                return false;
-            }
-        }
-        encoded.push(b'k');
-        encoded.extend_from_slice(&(key.len() as u64).to_le_bytes());
-        encoded.extend_from_slice(key.as_bytes());
-        TABLE.with(|t| {
-            t.borrow()
-                .as_ref()
-                .is_some_and(|table| table.by_path.contains(&encoded))
-        })
-    }
-
     /// Rebase tracked int-keyed mapping entries and key-node lists past `ops`.
     #[cold]
     #[inline(never)]
@@ -11748,50 +11635,6 @@ pub mod int_mapping_keys {
             prefix.push(step);
         }
         created
-    }
-
-    /// Record any new integer-keyed mapping entries that writing along `path` against `pre` creates
-    /// (`.m[0] = 1`, `.m[0].a = 1`, `.m[0] += 1`, `.m[0] |= 1`), mirroring them into live alias
-    /// siblings (#8726). Updating an existing key keeps its original tag.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn note_created_int_keys(pre: &OwnedValue, path: &Expr) {
-        if !has_scope() {
-            return;
-        }
-        let created = created_int_keys_for_path(pre, path);
-        if created.is_empty() {
-            return;
-        }
-        let mut mirrored = Vec::new();
-        for entry in &created {
-            mirrored.extend(alias_identity::sibling_paths_for(pre, entry));
-        }
-        mutate_table(|table| {
-            let mut note_one = |entry: Vec<OwnedValue>| {
-                if let Some((OwnedValue::String(key_text), parent)) = entry.split_last() {
-                    if let Some(pkey) = alias_identity::position_key(parent) {
-                        let node = YqMatchNode::Scalar(
-                            YqScalarNode::of_document(key_text.as_str(), Some("!!int"), true)
-                                .into_owned(),
-                        );
-                        if let Some(&idx) = table.key_nodes_by_path.get(&pkey) {
-                            table.key_nodes[idx].1.push((key_text.to_string(), node));
-                        } else {
-                            table
-                                .set_key_nodes(parent.to_vec(), vec![(key_text.to_string(), node)]);
-                        }
-                    }
-                }
-                table.insert(entry);
-            };
-            for entry in created {
-                note_one(entry);
-            }
-            for entry in mirrored {
-                note_one(entry);
-            }
-        });
     }
 
     /// Precomputed subtree assignment plan resolved against pre-assignment `pristine` so
@@ -12157,8 +12000,6 @@ pub mod int_mapping_keys {
     pub(crate) fn commit_root_update(_filter_expr: &Expr, _pre_doc: &OwnedValue) {}
 
     pub(crate) fn rebase(_ops: &[RemovalOp]) {}
-
-    pub(crate) fn note_created_int_keys(_pre: &OwnedValue, _path: &Expr) {}
 
     pub(crate) fn prepare_subtree_assign(
         _pre: &OwnedValue,
@@ -63023,11 +62864,6 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Some(snapshot)
     } else if S::TAG == EvalTag::Yq && !alt_vivify_paths.is_empty() {
         redirect_yq_vivify_paths(&mut alt_vivify_paths, &result);
-        if int_mapping_keys::has_scope() {
-            for vp in &alt_vivify_paths {
-                int_mapping_keys::note_created_int_keys(&result, &vp.path);
-            }
-        }
         let snapshot = yq_may_have_noop_write_target(path_expr).then(|| result.clone());
         let mut vivify_cursor = 0usize;
         for (idx, path) in paths.iter().enumerate() {
@@ -63142,11 +62978,6 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // one-pass `.[]` rebuild. Only sibling paths need `_modify`'s deferred
     // `delpaths` state here; the streaming route cannot know its count ahead
     // of time and therefore always collects.
-    if S::TAG == EvalTag::Yq && int_mapping_keys::has_scope() {
-        for path in &paths {
-            int_mapping_keys::note_created_int_keys(&result, path);
-        }
-    }
     let defer_deletes = S::TAG == EvalTag::Jq && paths.len() > 1;
     let mut deletes = DeferredUpdateDeletes::default();
     let mut self_del_log = (S::TAG == EvalTag::Yq
@@ -67450,17 +67281,6 @@ fn yq_vivify_sequential_paths<S: EvalSemantics>(
     {
         return Err(YqSeqError::Unreachable);
     }
-    if S::TAG == EvalTag::Yq
-        && matches!(cfg.mode, YqSeqReread::Create)
-        && int_mapping_keys::has_scope()
-    {
-        for vp in &*alt_vivify_paths {
-            int_mapping_keys::note_created_int_keys(doc, &vp.path);
-        }
-        for path in &*paths {
-            int_mapping_keys::note_created_int_keys(doc, path);
-        }
-    }
     if !paths.is_empty() || !alt_vivify_paths.is_empty() {
         let pre = alias_identity::active().then(|| doc.clone());
         vivify_yq_assign_paths::<S>(doc, paths, alt_vivify_paths, cfg.scalar_slice_noop)
@@ -67573,17 +67393,6 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
                     if matches!(cfg.mode, YqSeqReread::ReadOnlyCheck) {
                         pre_paths.retain(|p| yq_reread_path_reachable::<S>(doc, p));
                         pre_vivify.retain(|vp| yq_reread_path_reachable::<S>(doc, &vp.path));
-                    }
-                    if S::TAG == EvalTag::Yq
-                        && matches!(cfg.mode, YqSeqReread::Create)
-                        && int_mapping_keys::has_scope()
-                    {
-                        for vp in &pre_vivify {
-                            int_mapping_keys::note_created_int_keys(doc, &vp.path);
-                        }
-                        for path in &pre_paths {
-                            int_mapping_keys::note_created_int_keys(doc, path);
-                        }
                     }
                     if !pre_paths.is_empty() || !pre_vivify.is_empty() {
                         let pre = alias_identity::active().then(|| doc.clone());
@@ -68254,14 +68063,6 @@ fn yq_assign_targets_from<S: EvalSemantics>(
     );
     let before = (rhs_reads_doc || reread_path.is_some()).then(|| pristine.clone());
     let pre_creation = alias_identity::active().then(|| pristine.clone());
-    if S::TAG == EvalTag::Yq && int_mapping_keys::has_scope() {
-        for vp in &alt_vivify_paths {
-            int_mapping_keys::note_created_int_keys(&pristine, &vp.path);
-        }
-        for path in &paths {
-            int_mapping_keys::note_created_int_keys(&pristine, path);
-        }
-    }
     let mut original =
         (keep_original && detached_targets::may_nest(&paths)).then(|| pristine.clone());
     let pre_vivify = (!alt_vivify_paths.is_empty()).then(|| pristine.clone());
