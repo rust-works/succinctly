@@ -46828,17 +46828,22 @@ fn eval_index_expr<S: EvalSemantics, V: DocumentValue>(
     // #8439: yq reads the key read-only, so a key lookup that finds nothing is no key, over the
     // context its target's read may have added a field to ([`yq_key_read`]).
     let read = yq_key_read::<S, V>(target, key, &value);
-    let flow = crate::jq::eval::each_yq_index_key::<S, _, _>(&mut sink, |sink| match &read {
-        YqKeyRead::AsIs => {
-            eval_each_generic::<S, V>(key, value.clone(), false, cursor, &mut |item| sink(item))
-        }
-        YqKeyRead::Rewritten(rewritten) => {
-            yq_each_rewritten_key::<S, V>(rewritten, &value, cursor, sink)
-        }
-        YqKeyRead::Created(context) => {
-            yq_each_created_key::<S>(key, context, &mut |v| sink(GenericItem::Owned(v)))
-        }
-    });
+    let flow =
+        crate::jq::eval::each_yq_index_key::<S, _>(key, GenericItem::Owned, &mut sink, |sink| {
+            match &read {
+                YqKeyRead::AsIs => {
+                    eval_each_generic::<S, V>(key, value.clone(), false, cursor, &mut |item| {
+                        sink(item)
+                    })
+                }
+                YqKeyRead::Rewritten(rewritten) => {
+                    yq_each_rewritten_key::<S, V>(rewritten, &value, cursor, sink)
+                }
+                YqKeyRead::Created(context) => {
+                    yq_each_created_key::<S>(key, context, &mut |v| sink(GenericItem::Owned(v)))
+                }
+            }
+        });
 
     // A per-key escape (`escape_generic!`/`ensure_owned!` above) always
     // parks its answer here before stopping the pull -- see `terminal`'s own
@@ -56596,8 +56601,11 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
         PathNode::Owned(v, _) => yq_owned_key_read::<S>(target, key, v),
         PathNode::Absent => yq_owned_key_read::<S>(target, key, &OwnedValue::Null),
     };
-    let components_flow =
-        crate::jq::eval::each_yq_index_key::<S, _, _>(&mut on_component, |sink| match &read {
+    let components_flow = crate::jq::eval::each_yq_index_key::<S, _>(
+        key,
+        |k| k,
+        &mut on_component,
+        |sink| match &read {
             YqKeyRead::AsIs => path_context_component_flow::<S, V>(key, pos, sink),
             YqKeyRead::Rewritten(rewritten) => {
                 path_context_component_flow::<S, V>(rewritten, pos, sink)
@@ -56638,7 +56646,8 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
                     }
                 }
             }
-        });
+        },
+    );
     if let Some(control) = walk_error.take(&components_flow, key_direct_retry) {
         return Err(control);
     }
@@ -73017,8 +73026,11 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                 }
             };
             let read = yq_owned_key_read::<S>(target, key, value);
-            let keys_flow =
-                crate::jq::eval::each_yq_index_key::<S, _, _>(&mut on_key, |sink| match &read {
+            let keys_flow = crate::jq::eval::each_yq_index_key::<S, _>(
+                key,
+                |k| k,
+                &mut on_key,
+                |sink| match &read {
                     YqKeyRead::AsIs => {
                         owned_identity_component_flow::<S, V>(key, value, id, optional, sink)
                     }
@@ -73028,7 +73040,8 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                     YqKeyRead::Created(context) => {
                         owned_identity_component_flow::<S, V>(key, context, id, optional, sink)
                     }
-                });
+                },
+            );
             // #2495: every pair the keys before an escape reached is already
             // in `out`, so the escape reaches the caller alongside them.
             if let Some(control) = walk_error.take(&keys_flow, key_direct_retry) {
