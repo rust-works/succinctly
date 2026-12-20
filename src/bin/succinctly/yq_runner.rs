@@ -20980,16 +20980,24 @@ impl SharedNodes {
         at
     }
 
-    /// Forget what the value write `stage`, run over `before`, no longer leaves where it was: an
-    /// alias it writes to or above, and one whose anchor it writes above. Any stage but a write in
-    /// place forgets them all.
+    /// Forget what `stage`, run over `before`, no longer leaves where it was. A value write takes the
+    /// aliases at or under its targets and those whose anchor is under one, `explode` the aliases at
+    /// or under its targets, and a `del` what it removes, with all that moves up in a list it
+    /// removes from. Any stage but these and a `select` forgets them all.
     fn after_stage(&mut self, stage: &Expr, before: &OwnedValue) {
         if is_value_identity_stage(stage) {
             return;
         }
-        let target = match strip_parens(stage) {
+        let stage = strip_parens(stage);
+        let target = match stage {
+            Expr::MetaAssign {
+                target,
+                slot: WritableSlot::Explode,
+                ..
+            } => target,
             Expr::Builtin(Builtin::Select(_)) | Expr::MetaAssign { .. } => return,
-            Expr::Assign { path, .. }
+            Expr::Builtin(Builtin::Del(path))
+            | Expr::Assign { path, .. }
             | Expr::Update { path, .. }
             | Expr::CompoundAssign { path, .. }
             | Expr::AlternativeAssign { path, .. } => path,
@@ -21003,16 +21011,26 @@ impl SharedNodes {
             .iter()
             .filter_map(|path| meta_path_from_value(path, before))
             .collect();
-        self.aliases.retain(|(alias, anchor)| {
-            !written.iter().any(|to| {
-                alias.starts_with(to) || (to.len() < anchor.len() && anchor.starts_with(to))
-            })
-        });
+        let moved =
+            |to: &Vec<MetaPathStep>, alias: &[MetaPathStep], anchor: &[MetaPathStep]| match stage {
+                Expr::MetaAssign { .. } => alias.starts_with(to),
+                Expr::Builtin(Builtin::Del(_)) => {
+                    let gone = match to.split_last() {
+                        Some((MetaPathStep::Index(_), list)) => list,
+                        _ => to.as_slice(),
+                    };
+                    alias.starts_with(gone) || anchor.starts_with(gone)
+                }
+                _ => alias.starts_with(to) || (to.len() < anchor.len() && anchor.starts_with(to)),
+            };
+        self.aliases
+            .retain(|(alias, anchor)| !written.iter().any(|to| moved(to, alias, anchor)));
         self.anchor_of = self.aliases.iter().cloned().collect();
     }
 
     /// The aliases whose copy in `value` is the anchor's, when one of `writes` reaches an anchor:
-    /// the ones that follow it.
+    /// the ones that follow it. Not one that an `explode` made a node of its own before the last of
+    /// them that reaches its anchor.
     fn following(&self, writes: &[ResolvedMetaWrite], value: &OwnedValue) -> Self {
         let reached = self
             .aliases
@@ -21024,6 +21042,17 @@ impl SharedNodes {
                 .aliases
                 .iter()
                 .filter(|(alias, anchor)| {
+                    let exploded = writes.iter().position(|write| {
+                        matches!(write.effect, MetaEffect::Explode)
+                            && alias.starts_with(&write.path)
+                    });
+                    let changed = writes.iter().rposition(|write| {
+                        !matches!(write.effect, MetaEffect::Explode)
+                            && write.path.starts_with(anchor)
+                    });
+                    if exploded.is_some_and(|exploded| changed.is_some_and(|at| exploded < at)) {
+                        return false;
+                    }
                     let copy = owned_value_at(value, alias);
                     copy.is_some() && copy == owned_value_at(value, anchor)
                 })
