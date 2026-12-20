@@ -1,0 +1,227 @@
+//! A write inside the right side of a yq write stays in the document (#9407).
+//!
+//! yq evaluates the right side of `=` and `op=` over the document's own nodes, so
+//! `.n = (.s[0] = 9 | .s[0])` changes `.s[0]` as well as `.n`. Here a right side answers a value and
+//! what it wrote is dropped. [`split`] runs such a write as two: `.s[0] = 9 | .n = .s[0]`.
+//!
+//! That is the same filter only where the writes leave the target as it was found, since yq resolves
+//! the target first. `None` keeps the write as it was, for:
+//!
+//! - a path that is more than keys, indexes and `[]`;
+//! - a write to a key that is not there, which yq does not create in a right side;
+//! - a write that replaces, removes or shifts the target (`.m.a = (.m = {} | 2)`), or under `op=` one
+//!   that changes the value the operator reads (`.n += (.n = 8 | 1)`);
+//! - two writes that may meet in one node through an alias;
+//! - a target of many nodes, unless the writes give the same document when repeated: yq evaluates the
+//!   right side once for each node;
+//! - a target whose right side yq never evaluates.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::alias_identity::touches_shared_node;
+use super::{
+    array_slot, contains_assign, flatten_stages, path_below, push_path_components, reads_no_input,
+    unwrap_path_component, written_path, yq_assign_rhs_unused, Builtin, EvalSemantics, Expr,
+    OwnedValue,
+};
+
+/// One step of a path, as the document resolves it.
+#[derive(PartialEq)]
+enum Step {
+    Key(String),
+    At(usize),
+    Each,
+}
+
+struct Place {
+    path: Expr,
+    steps: Vec<Step>,
+}
+
+impl Place {
+    fn new(path: Expr, doc: &OwnedValue) -> Option<Self> {
+        let mut components = Vec::new();
+        push_path_components(&mut components, &path);
+        let mut node = Some(doc);
+        let mut steps = Vec::with_capacity(components.len());
+        for component in &components {
+            let (step, next) = match (unwrap_path_component(component), node) {
+                ((Expr::Field(name), false), Some(OwnedValue::Object(map))) => {
+                    (Step::Key(name.clone()), map.get(name.as_str()))
+                }
+                // Nothing is there yet, or the walk is past a `[]`.
+                ((Expr::Field(name), false), None) => (Step::Key(name.clone()), None),
+                ((Expr::Index { idx, key: None }, false), Some(OwnedValue::Array(items))) => {
+                    let at = match array_slot(items.len(), *idx) {
+                        Some(at) => at,
+                        None => usize::try_from(*idx).ok()?,
+                    };
+                    (Step::At(at), items.get(at))
+                }
+                ((Expr::Index { idx, key: None }, false), None) => {
+                    (Step::At(usize::try_from(*idx).ok()?), None)
+                }
+                ((Expr::Iterate, false), _) => (Step::Each, None),
+                _ => return None,
+            };
+            steps.push(step);
+            node = next;
+        }
+        Some(Self { path, steps })
+    }
+
+    /// Whether a write here changes a node of `doc`, or pads a list, and creates no key.
+    fn lands(&self, doc: &OwnedValue) -> bool {
+        fn lands(node: &OwnedValue, steps: &[Step]) -> bool {
+            let Some((step, rest)) = steps.split_first() else {
+                return true;
+            };
+            match (step, node) {
+                (Step::Key(name), OwnedValue::Object(map)) => {
+                    map.get(name.as_str()).is_some_and(|node| lands(node, rest))
+                }
+                (Step::At(at), OwnedValue::Array(items)) => match items.get(*at) {
+                    Some(node) => lands(node, rest),
+                    None => rest.is_empty(),
+                },
+                (Step::Each, OwnedValue::Array(items)) => items.iter().all(|n| lands(n, rest)),
+                (Step::Each, OwnedValue::Object(map)) => map.values().all(|n| lands(n, rest)),
+                _ => false,
+            }
+        }
+        lands(doc, &self.steps)
+    }
+
+    /// Whether one of the two places may be the other, or hold it.
+    fn overlaps(&self, other: &Self) -> bool {
+        meet(&self.steps, &other.steps)
+    }
+}
+
+fn meet(a: &[Step], b: &[Step]) -> bool {
+    a.iter()
+        .zip(b)
+        .all(|(a, b)| a == b || matches!((a, b), (Step::Each, _) | (_, Step::Each)))
+}
+
+/// Whether the node at `other`, found before the write `stage` ran at `at`, is still the one that
+/// its path names.
+fn keeps(stage: &Expr, at: &Place, other: &Place, doc: &OwnedValue) -> bool {
+    if touches_shared_node(&at.path, doc) && touches_shared_node(&other.path, doc) {
+        return false;
+    }
+    let (written, steps) = (&at.steps, &other.steps);
+    if !matches!(stage, Expr::Builtin(Builtin::Del(_))) {
+        return written.len() >= steps.len() || !meet(written, steps);
+    }
+    let Some((gone, list)) = written.split_last() else {
+        return false;
+    };
+    steps.len() < written.len()
+        || !meet(list, steps)
+        || match (gone, &steps[list.len()]) {
+            // A removal also moves the later items of its list.
+            (Step::At(gone), Step::At(at)) => at < gone,
+            (gone, step) => !meet(core::slice::from_ref(gone), core::slice::from_ref(step)),
+        }
+}
+
+/// Whether the write `stage` gives the same document when it runs again.
+fn repeats(stage: &Expr, at: &Place) -> bool {
+    match stage {
+        Expr::Assign { value, .. } => reads_no_input(value),
+        Expr::Builtin(Builtin::Del(_)) => matches!(at.steps.last(), Some(Step::Key(_))),
+        _ => false,
+    }
+}
+
+/// The two writes that the yq write `write` over `doc` is: those its right side makes, and itself with
+/// the rest of that right side.
+pub(super) fn split<S: EvalSemantics>(write: &Expr, doc: &OwnedValue) -> Option<[Expr; 2]> {
+    let (Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. }) = write else {
+        return None;
+    };
+    let (nav, writes, rest) = leading_writes(value)?;
+    let target = Place::new((**path).clone(), doc)?;
+    let nav = Expr::Pipe(nav.into_iter().cloned().collect());
+    let many = target.steps.contains(&Step::Each);
+    let operator = matches!(write, Expr::CompoundAssign { .. });
+    let mut places: Vec<(&Expr, Place)> = Vec::with_capacity(writes.len());
+    for stage in writes {
+        let at = Place::new(path_below(&nav, written_path(stage)?), doc)?;
+        if !at.lands(doc)
+            || !keeps(stage, &at, &target, doc)
+            || (operator && at.overlaps(&target))
+            || (many && !repeats(stage, &at))
+            || places
+                .iter()
+                .any(|(stage, earlier)| !keeps(stage, earlier, &at, doc))
+        {
+            return None;
+        }
+        places.push((stage, at));
+    }
+    if yq_assign_rhs_unused::<S>(path, doc) {
+        return None;
+    }
+    let writes = Expr::Pipe(places.into_iter().map(|(stage, _)| stage.clone()).collect());
+    let at_root = matches!(&nav, Expr::Pipe(stages) if stages.is_empty());
+    let first = match at_root {
+        true => writes,
+        false => Expr::Update {
+            path: Box::new(nav.clone()),
+            filter: Box::new(writes),
+        },
+    };
+    let mut stages = match nav {
+        Expr::Pipe(stages) => stages.to_vec(),
+        _ => Vec::new(),
+    };
+    stages.extend(rest.into_iter().cloned());
+    let rest = match stages.is_empty() {
+        true => Expr::Identity,
+        false => Expr::Pipe(stages.into()),
+    };
+    let mut last = write.clone();
+    if let Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } = &mut last {
+        **value = rest;
+    }
+    Some([first, last])
+}
+
+/// Whether the right side `value` writes before it answers, without asking where.
+pub(super) fn may_split(value: &Expr) -> bool {
+    leading_writes(value).is_some()
+}
+
+/// The keys and indexes that a right side walks before its first write, those writes, and the stages
+/// after them. `None` for a right side that does not write first.
+fn leading_writes(value: &Expr) -> Option<(Vec<&Expr>, Vec<&Expr>, Vec<&Expr>)> {
+    if !matches!(value, Expr::Paren(_) | Expr::Pipe(_)) && written_path(value).is_none() {
+        return None;
+    }
+    let mut nav = Vec::new();
+    flatten_stages(value, &mut nav);
+    let walked = nav
+        .iter()
+        .take_while(|stage| super::alias_identity::is_static_nav_stage(stage))
+        .count();
+    let mut writes = nav.split_off(walked);
+    let written = writes
+        .iter()
+        .take_while(|stage| is_plain_write(stage))
+        .count();
+    let rest = writes.split_off(written);
+    (!writes.is_empty()).then_some((nav, writes, rest))
+}
+
+/// Whether `stage` is a write whose own operands write nothing.
+fn is_plain_write(stage: &Expr) -> bool {
+    match stage {
+        Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } => !contains_assign(value),
+        Expr::Update { .. } | Expr::Builtin(Builtin::Del(_)) => true,
+        _ => false,
+    }
+}

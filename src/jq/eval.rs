@@ -595,6 +595,10 @@ mod owned_call;
 // an earlier write replaced lands in the detached copy.
 mod detached_targets;
 
+// #9407: the writes a yq write's right side makes stay in the document.
+#[cfg(feature = "std")]
+mod rhs_writes;
+
 /// Which binary operator an operand that produced *zero outputs* is being
 /// combined under, for [`yq_empty_operand_output`].
 ///
@@ -14951,6 +14955,12 @@ pub(crate) fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
 
         // Assignment operators
+        #[cfg(feature = "std")]
+        Expr::Assign { value: val, .. } | Expr::CompoundAssign { value: val, .. }
+            if S::TAG == EvalTag::Yq && rhs_writes::may_split(val) =>
+        {
+            eval_write_with_writing_rhs::<W, S>(expr, value, optional)
+        }
         Expr::Assign { path, value: val } => eval_assign::<W, S>(path, val, value, optional),
         Expr::Update { path, filter } => eval_update::<W, S>(path, filter, value, optional, true),
         Expr::CompoundAssign {
@@ -61354,14 +61364,7 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     path: Box::new(written),
                     filter: Box::new(Expr::Pipe(writes.into())),
                 };
-                return match eval_owned_multi::<S>(&Expr::Pipe(vec![write, value].into()), &doc) {
-                    Ok(outputs) => match outputs.into_iter().last() {
-                        Some(out) => QueryResult::Owned(out),
-                        None => QueryResult::None,
-                    },
-                    Err(EvalEscape::Error(e)) => suppress_or_raise(e, optional),
-                    Err(escape) => escape.into(),
-                };
+                return run_writes::<W, S>([write, value], &doc, optional);
             }
         }
     }
@@ -61375,6 +61378,57 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     )
 }
 
+/// Runs two writes over `doc`, one after the other, for a write that is the same as both.
+#[cfg(feature = "std")]
+fn run_writes<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    writes: [Expr; 2],
+    doc: &OwnedValue,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    match eval_owned_multi::<S>(&Expr::Pipe(writes.into()), doc) {
+        Ok(outputs) => match outputs.into_iter().last() {
+            Some(out) => QueryResult::Owned(out),
+            None => QueryResult::None,
+        },
+        Err(EvalEscape::Error(e)) => suppress_or_raise(e, optional),
+        Err(escape) => escape.into(),
+    }
+}
+
+/// A yq write whose right side makes writes of its own (#9407).
+#[cfg(feature = "std")]
+fn eval_write_with_writing_rhs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    write: &Expr,
+    input: StandardJson<'a, W>,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    let doc = match to_owned::<S, _>(&input) {
+        Ok(doc) => doc,
+        Err(e) => return suppress_or_raise(e, optional),
+    };
+    if let Some(writes) = rhs_writes::split::<S>(write, &doc) {
+        return run_writes::<W, S>(writes, &doc, optional);
+    }
+    match write {
+        Expr::Assign { path, value } => eval_assign::<W, S>(path, value, input, optional),
+        Expr::CompoundAssign { op, path, value } => {
+            eval_compound_assign::<W, S>(*op, path, value, input, optional)
+        }
+        _ => unreachable!("only `=` and `op=` are sent here"),
+    }
+}
+
+/// The stages of `body` in order, through groupings, without a leading `.`.
+#[cfg(feature = "std")]
+fn flatten_stages<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match body {
+        Expr::Paren(inner) => flatten_stages(inner, out),
+        Expr::Pipe(stages) => stages.iter().for_each(|stage| flatten_stages(stage, out)),
+        Expr::Identity if out.is_empty() => {}
+        stage => out.push(stage),
+    }
+}
+
 /// `target |= body` as two updates, for a body that writes below its target and then answers another
 /// value (#9322): yq makes `.m |= (.e.p = 9 | .n)` as `.m.e.p = 9 | .m |= .n`, so the write reaches
 /// the node an alias names, and `.m |= (.e | .p = 3)` as `.m.e.p = 3 | .m |= .e`. Answers the node
@@ -61383,21 +61437,12 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// longer path may fail past the `?`.
 #[cfg(feature = "std")]
 fn split_body_write(target: &Expr, body: &Expr) -> Option<(Expr, Vec<Expr>, Expr)> {
-    fn flatten<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) {
-        match body {
-            Expr::Paren(inner) => flatten(inner, out),
-            Expr::Pipe(stages) => stages.iter().for_each(|stage| flatten(stage, out)),
-            // A leading `.` is the target itself.
-            Expr::Identity if out.is_empty() => {}
-            stage => out.push(stage),
-        }
-    }
     let is_write = |stage: &Expr| written_path(stage).is_some() && body_runs_on_document(stage);
     if is_root_path(target) || !alias_identity::is_static_nav_stage(target) {
         return None;
     }
     let mut stages = Vec::new();
-    flatten(body, &mut stages);
+    flatten_stages(body, &mut stages);
     let nav = stages
         .iter()
         .take_while(|stage| alias_identity::is_static_nav_stage(stage))
