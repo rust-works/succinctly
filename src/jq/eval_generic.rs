@@ -28839,8 +28839,31 @@ fn drive_fold_source_generic<S: EvalSemantics, V: DocumentValue>(
     per_item: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
     match source_input {
-        crate::jq::eval::SourceInput::Real => drive_foreach_expr_generic::<S, V>(
-            source, value, optional, cursor, false, project, per_item,
+        // #9353: a yq fold source runs under the empty-stage rule, as a plain pipe does.
+        crate::jq::eval::SourceInput::Real => crate::jq::eval::drive_yq_reemitting_source::<S>(
+            source,
+            per_item,
+            |sink| {
+                drive_foreach_expr_generic::<S, V>(
+                    source, value, optional, cursor, false, project, sink,
+                )
+            },
+            &mut |prefix| {
+                let mut seen = false;
+                let flow = drive_foreach_expr_generic::<S, V>(
+                    prefix,
+                    value,
+                    optional,
+                    cursor,
+                    false,
+                    None,
+                    &mut |_| {
+                        seen = true;
+                        Demand::Stop
+                    },
+                );
+                (!matches!(flow, Flow::Escaped(_))).then_some(seen)
+            },
         ),
         crate::jq::eval::SourceInput::Null => {
             crate::jq::eval::drive_source_against_null::<S>(source, optional, per_item)
