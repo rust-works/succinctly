@@ -63122,8 +63122,9 @@ fn targets_that_pass<S: EvalSemantics>(
         }
     }
     let mut passing = vec_with_capacity(targets.len());
-    let _iso = alias_identity::isolate_subexpr::<S>();
     for target in targets {
+        // Not around the check below, which asks the alias table.
+        let _iso = alias_identity::isolate_subexpr::<S>();
         let mut steps = Vec::new();
         push_path_components(&mut steps, target);
         let Some(node) = eval_slice_target_value::<S>(doc, &steps)? else {
@@ -63144,7 +63145,6 @@ fn targets_that_pass<S: EvalSemantics>(
             passing.push(target.clone());
         }
     }
-    drop(_iso);
     let mut written = vec_with_capacity(stages.len());
     for stage in stages {
         written.push(match stage {
