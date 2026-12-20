@@ -2733,8 +2733,8 @@ pub mod alias_identity {
         /// Whether a write of the filter has run ([`mirror_after_write`]): a slice is collapsed
         /// only in the first (#8139).
         wrote: core::cell::Cell<bool>,
-        /// Whether an `explode` ran, which gives aliases nodes of their own that the table still links
-        /// to their anchors ([`note_explode`], #9322).
+        /// Whether an `explode` ran that the table does not record ([`note_explode`], #9322): it still
+        /// links aliases to their anchors that have a node of their own now.
         exploded: core::cell::Cell<bool>,
         /// Whether an earlier `del` or `delpaths` rebased the table's positions (#8762).
         rebased: bool,
@@ -3257,7 +3257,7 @@ pub mod alias_identity {
         /// names, since the write put that group's alias node there. A group left with no alias is
         /// dropped. An external-anchor group keeps its place with fewer members, because
         /// [`Self::external_written`] names groups by index.
-        fn relinked(&self, cut: &HashSet<Vec<u8>>, link: &[(AliasLink, Vec<OwnedValue>)]) -> Self {
+        fn relinked(&self, cut: &HashSet<Vec<u8>>, link: &[LinkedPosition]) -> Self {
             let kept = |members: &Vec<Vec<OwnedValue>>| -> Vec<Vec<OwnedValue>> {
                 members
                     .iter()
@@ -3310,6 +3310,74 @@ pub mod alias_identity {
                 });
             }
             next
+        }
+
+        /// What [`Self::relinked`] takes for an `explode` of the positions that `exploded` accepts
+        /// (#9357): the aliases there, and the links of the copies that replace them. An alias inside
+        /// the node an exploded one named is an alias in the copy too, unless it was exploded itself.
+        fn exploded_links(
+            &self,
+            exploded: impl Fn(&[OwnedValue]) -> bool,
+        ) -> (HashSet<Vec<u8>>, Vec<LinkedPosition>) {
+            let external = self.external_groups.iter().enumerate();
+            let groups = self.groups.iter().enumerate();
+            // Every node with aliases: where the aliases inside it are listed (its anchor, or the
+            // first position of one no anchor declares), and its positions.
+            let nodes: Vec<SharedNode<'_>> = groups
+                .map(|(idx, (anchor, aliases))| (AliasLink::Group(idx), anchor, aliases))
+                .chain(external.filter_map(|(idx, members)| {
+                    Some((AliasLink::External(idx), members.first()?, members))
+                }))
+                .collect();
+            let homes: HashMap<Vec<u8>, usize> = nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(at, (_, home, _))| Some((position_key(home)?, at)))
+                .collect();
+            let mut inside = vec![Vec::new(); nodes.len()];
+            let mut cut = HashSet::new();
+            for (to, _, positions) in &nodes {
+                for position in *positions {
+                    let around = prefixes_in(&homes, position, false);
+                    // The first position of a node no anchor declares is an alias: exploding it
+                    // leaves the aliases inside it.
+                    let in_alias = around.iter().any(|&at| {
+                        matches!(nodes[at].0, AliasLink::External(_)) && exploded(nodes[at].1)
+                    });
+                    if exploded(position) && !in_alias {
+                        cut.extend(position_key(position));
+                        continue;
+                    }
+                    for at in around {
+                        inside[at].push((*to, position));
+                    }
+                }
+            }
+            let is_cut = |position: &Vec<OwnedValue>| {
+                position_key(position).is_some_and(|key| cut.contains(&key))
+            };
+            let mut link = Vec::new();
+            for ((_, home, positions), inside) in nodes.iter().zip(&inside) {
+                if inside.is_empty() {
+                    continue;
+                }
+                let mut copies: Vec<&Vec<OwnedValue>> = positions
+                    .iter()
+                    .filter(|p| is_cut(p) && p != home)
+                    .collect();
+                if is_cut(home) {
+                    // The other positions are listed under a new first one.
+                    copies.extend(positions.iter().find(|p| !is_cut(p)));
+                }
+                for copy in copies {
+                    link.extend(
+                        inside
+                            .iter()
+                            .map(|(to, at)| (*to, [copy.as_slice(), &at[home.len()..]].concat())),
+                    );
+                }
+            }
+            (cut, link)
         }
 
         /// The group the alias position `key` belongs to, if it is one.
@@ -3744,16 +3812,56 @@ pub mod alias_identity {
         HAS_TABLE.with(std::cell::Cell::get) && !in_update_body()
     }
 
-    /// Records that an `explode` ran, in an update body too (#9322).
-    pub(crate) fn note_explode() {
+    /// Records that an `explode` runs, whatever its targets, in an update body too (#9322). Answers
+    /// whether one was recorded before, which [`explode_at`] puts back.
+    pub(crate) fn note_explode() -> bool {
         TABLE.with(|t| {
-            if let Some(table) = t.borrow().as_ref() {
-                table.exploded.set(true);
-            }
-        });
+            t.borrow()
+                .as_ref()
+                .is_some_and(|table| table.exploded.replace(true))
+        })
     }
 
-    /// Whether the installed table still says which positions share a node: no `explode` has run.
+    /// Takes the aliases and merged members at `paths` or below them out of the table, after an
+    /// `explode` of `paths` gave each a node of its own (#9357). An anchor there keeps its other
+    /// aliases. A path that goes through an alias explodes the anchor's node, as yq does.
+    ///
+    /// The new table answers `noted`, what [`note_explode`] did before the `explode` ran. The table it
+    /// replaces keeps the note, for a scope that isolates a subexpression puts that one back. Nothing
+    /// happens inside an update body, where `paths` are not the document's.
+    pub(crate) fn explode_at(mut paths: Vec<Expr>, doc: &OwnedValue, noted: bool) {
+        redirect_paths_preserving_external(&mut paths, doc, Redirect::SINGLE);
+        let next = with_table(|table| {
+            let at: HashSet<Vec<u8>> = paths
+                .iter()
+                .filter_map(|path| position_key(&concrete_steps(path, doc)?))
+                .collect();
+            let exploded = |position: &[OwnedValue]| {
+                let mut key = Vec::new();
+                at.contains(&key)
+                    || position
+                        .iter()
+                        .any(|step| push_step_key(&mut key, step).is_some() && at.contains(&key))
+            };
+            let (cut, link) = table.exploded_links(exploded);
+            let mut next = table.relinked(&cut, &link);
+            if table.merged.iter().any(|merged| exploded(&merged.member)) {
+                let mut merged = core::mem::take(&mut next.merged);
+                merged.retain(|merged| !exploded(&merged.member));
+                next.merged_by_member.clear();
+                next.merged_prefixes.clear();
+                next = next.with_merged(merged);
+            }
+            next.exploded.set(noted);
+            next
+        });
+        if let Some(next) = next {
+            TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(next)));
+        }
+    }
+
+    /// Whether the installed table still says which positions share a node: every `explode` that has
+    /// run is recorded in it ([`explode_at`]).
     pub(crate) fn unexploded() -> bool {
         with_table(|table| !table.exploded.get()).unwrap_or(false)
     }
@@ -6269,8 +6377,8 @@ pub mod alias_identity {
     ///
     /// Such a result is not the document, so nothing may compare the two path by path, but its
     /// aliases still share their nodes: the table descends with each navigating stage
-    /// (`descend_table_for_stage`). Not where a write follows an `explode`, which gives each alias a
-    /// node of its own.
+    /// (`descend_table_for_stage`). Not where the table would not learn of an `explode`, which gives
+    /// each alias a node of its own.
     ///
     /// Answers the navigating stage.
     pub fn navigated_alias_write(expr: &Expr) -> Option<&Expr> {
@@ -6281,16 +6389,17 @@ pub mod alias_identity {
                 let (before, rest) = stages.split_at(nav);
                 (before.iter().all(stage_keeps_alias_root)
                     && stages_may_write_alias(&rest[1..])
-                    && !writes_after_explode(stages))
+                    && !explodes_unrecorded(stages))
                 .then_some(&rest[0])
             }
             _ => None,
         }
     }
 
-    /// Whether a write may follow an `explode` in `stages`, or run beside one inside a stage.
-    fn writes_after_explode(stages: &[Expr]) -> bool {
-        let is_explode = |expr: &Expr| {
+    /// Whether `stages` hold an `explode` that the table does not record: one that is not a stage, nor
+    /// the body of an update that is one ([`explode_at`]). The writes beside it would still be linked.
+    fn explodes_unrecorded(stages: &[Expr]) -> bool {
+        fn is_explode(expr: &Expr) -> bool {
             matches!(
                 expr,
                 Expr::MetaAssign {
@@ -6298,14 +6407,19 @@ pub mod alias_identity {
                     ..
                 }
             )
-        };
-        let Some(at) = stages
-            .iter()
-            .position(|stage| any_subexpr(stage, &mut |e| is_explode(e)))
-        else {
-            return false;
-        };
-        !is_explode(unwrap_paren(&stages[at])) || stages_may_write_alias(&stages[at + 1..])
+        }
+        stages.iter().any(|stage| {
+            let mut explodes = 0;
+            any_subexpr(stage, &mut |e| {
+                explodes += usize::from(is_explode(e));
+                false
+            });
+            let recorded = match unwrap_paren(stage) {
+                Expr::Update { filter, .. } => is_explode(unwrap_paren(filter)),
+                stage => is_explode(stage),
+            };
+            explodes > usize::from(recorded)
+        })
     }
 
     fn expr_may_write_alias(expr: &Expr) -> bool {
@@ -7494,6 +7608,12 @@ pub mod alias_identity {
         Group(usize),
         External(usize),
     }
+
+    /// A position that shares the node of an alias group.
+    type LinkedPosition = (AliasLink, Vec<OwnedValue>);
+
+    /// A node with aliases: its group, its anchor (or first position) and its alias positions.
+    type SharedNode<'t> = (AliasLink, &'t Vec<OwnedValue>, &'t Vec<Vec<OwnedValue>>);
 
     /// Where a written value's node comes from, as far as the filter spells it.
     enum ValueSource {
@@ -9885,7 +10005,11 @@ pub mod alias_identity {
         false
     }
 
-    pub(crate) fn note_explode() {}
+    pub(crate) fn note_explode() -> bool {
+        false
+    }
+
+    pub(crate) fn explode_at(_paths: Vec<Expr>, _doc: &OwnedValue, _noted: bool) {}
 
     pub(crate) fn writes_miss_reads(
         _doc: &OwnedValue,
@@ -61654,6 +61778,24 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
     scalar_slice_noop: bool,
 ) -> QueryResult<'a, W> {
+    // #9357: `T |= explode(P)` explodes `T.P`, and only here is the position known.
+    if let Expr::MetaAssign {
+        target,
+        slot: MetaSlot::Explode,
+        value,
+        is_update,
+    } = unwrap_paren(filter_expr)
+    {
+        if S::TAG == EvalTag::Yq && alias_identity::active() {
+            let explode = Expr::MetaAssign {
+                target: Box::new(path_below(path_expr, target)),
+                slot: MetaSlot::Explode,
+                value: value.clone(),
+                is_update: *is_update,
+            };
+            return eval_single::<W, S>(&explode, input, optional);
+        }
+    }
     #[cfg(feature = "std")]
     if S::TAG == EvalTag::Yq && alias_identity::unexploded() {
         if let Some((written, writes, value)) = split_body_write(path_expr, filter_expr) {
@@ -70122,16 +70264,42 @@ fn eval_meta_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         | MetaSlot::FootComment
         | MetaSlot::Comments
         | MetaSlot::Tag => {
-            if slot == MetaSlot::Explode {
-                alias_identity::note_explode();
-            }
             let identity = Expr::Identity;
             let target = meta_write_value_target(target);
-            eval_update::<W, S>(&target, &identity, input, optional, true)
+            let noted = (S::TAG == EvalTag::Yq && slot == MetaSlot::Explode)
+                .then(alias_identity::note_explode);
+            let out = eval_update::<W, S>(&target, &identity, input, optional, true);
+            if let Some(noted) = noted {
+                record_explode::<S, W>(&target, &out, noted);
+            }
+            out
         }
         // patchcov: coverage tolerate reason="unreachable: eval dispatches a KeyName write to eval_key_rename before it reaches here (#6089)"
         MetaSlot::KeyName => unreachable!("a key rename is evaluated by eval_key_rename"),
         // patchcov: coverage end
+    }
+}
+
+/// Records in the alias table what an `explode` of `target`, which gave `out`, separated (#9357).
+/// `noted` is what [`alias_identity::note_explode`] answered before it ran: where the paths are not
+/// known, its note stays.
+fn record_explode<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
+    target: &Expr,
+    out: &QueryResult<'_, W>,
+    noted: bool,
+) {
+    let QueryResult::Owned(doc) = out else {
+        return;
+    };
+    if !alias_identity::active() {
+        return;
+    }
+    let paths = {
+        let _iso = alias_identity::isolate_subexpr::<S>();
+        concrete_update_paths::<S>(target, doc)
+    };
+    if let Some(paths) = paths {
+        alias_identity::explode_at(paths, doc, noted);
     }
 }
 
