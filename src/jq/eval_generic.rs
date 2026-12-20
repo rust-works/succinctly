@@ -16442,6 +16442,9 @@ pub(super) fn yq_origin_effect(stage: &Expr) -> Option<YqOriginEffect> {
         Expr::Literal(_) | Expr::StringInterpolation(_) | Expr::Env => Some(YqOriginEffect::Fresh),
         Expr::Object(entries) if entries.is_empty() => Some(YqOriginEffect::Fresh),
         Expr::Object(_) => Some(YqOriginEffect::KeepAsRoot),
+        // The CLI's `-o` encoder is yq's printer, not an operator: it writes the node it is given,
+        // whose document and file decide the `---` ahead of it (#9259). Only the CLI builds it.
+        Expr::Format(FormatType::YqOutput(_)) => Some(YqOriginEffect::KeepNode),
         Expr::Array(_)
         | Expr::Format(_)
         | Expr::Not
