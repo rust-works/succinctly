@@ -15570,7 +15570,7 @@ pub(crate) fn resolve_path_context_at<S: EvalSemantics>(
             prefetch_catch_break: None,
             jq_meta: None,
             resolving: None,
-            climbed: false,
+            tracked_key: false,
         },
     )
 }
@@ -61908,7 +61908,7 @@ fn path_context_resolve_absent<S: EvalSemantics, V: DocumentValue>(
                 None
             },
             resolving: None,
-            climbed: false,
+            tracked_key: false,
         },
     )
 }
@@ -61963,8 +61963,10 @@ struct PathContextAt<'a> {
     /// The top-level stage currently being resolved by [`owned_identity_resolve_at`]: `other =>`
     /// never re-enters `prefetch` on the same pointer, preventing infinite recursion (#8611).
     resolving: Option<*const Expr>,
-    /// The position is an ancestor a `parent` stage climbed to (yq, #9343).
-    climbed: bool,
+    /// A `key` here stays a read, which yields nothing behind a `select` that matched nothing
+    /// where a literal would re-emit: the position is an ancestor a `parent` stage climbed to
+    /// (yq, #9343), or the rewrite stands in a fold source (#9353).
+    tracked_key: bool,
 }
 
 /// Memoized jq-mode position-extension check over a [`RestTail`] (#8611): reads
@@ -62252,9 +62254,9 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             Expr::Builtin(Builtin::SetPath(boxed(p)?, boxed(v)?))
         }
         Expr::Builtin(Builtin::Key) => match key {
-            // #9343: a climbed `key` is a read of the ancestor, like `path` below, so behind a
-            // `select` that matched nothing it gives nothing where a literal would re-emit.
-            Some(component) if at.climbed => Expr::tracked_value(component.clone()),
+            // #9343/#9353: a tracked `key` is a read, like `path` below, so behind a `select`
+            // that matched nothing it gives nothing where a literal would re-emit.
+            Some(component) if at.tracked_key => Expr::tracked_value(component.clone()),
             Some(component) => path_component_literal(component),
             None => Expr::Builtin(Builtin::Empty),
         },
@@ -62663,7 +62665,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                     at.jq_meta
                 },
                 resolving: at.resolving,
-                climbed: at.climbed,
+                tracked_key: at.tracked_key,
             };
             Expr::Try {
                 expr: boxed(expr)?,
@@ -62791,7 +62793,17 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             // prefetched after it runs nothing (`owned_identity_prefetch`).
             let init = boxed(init)?;
             let escaped_before = at.prefetch_escaped.is_some_and(|escaped| escaped());
-            let input = boxed(input)?;
+            // #9353: a yq fold source re-emits after a stage that matched nothing, so a `key` in
+            // one stays a read.
+            let input = if S::TAG == EvalTag::Yq && at.prefetch.is_none() {
+                let source_at = PathContextAt {
+                    tracked_key: true,
+                    ..*at
+                };
+                Box::new(path_context_resolve_constants::<S>(input, &source_at)?)
+            } else {
+                boxed(input)?
+            };
             let reduce = Expr::Reduce {
                 input,
                 patterns: patterns.clone(),
@@ -62994,7 +63006,7 @@ fn path_context_resolve_climbed<S: EvalSemantics>(
         prefetch_catch_break: None,
         jq_meta: None,
         resolving: at.resolving,
-        climbed: true,
+        tracked_key: true,
     };
     path_context_resolve_constants::<S>(expr, &stage_at)
 }
@@ -72311,7 +72323,7 @@ fn owned_identity_resolve_component<S: EvalSemantics, V: DocumentValue>(
             prefetch_catch_break: None,
             jq_meta: Some(&node_meta),
             resolving: None,
-            climbed: false,
+            tracked_key: false,
         },
     )
 }
@@ -75359,7 +75371,7 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
             prefetch_catch_break: Some(&prefetch_catch_break),
             jq_meta: Some(&node_meta),
             resolving: Some(core::ptr::from_ref::<Expr>(stage)),
-            climbed: false,
+            tracked_key: false,
         },
     )
 }
@@ -81078,7 +81090,7 @@ mod tests {
                     prefetch_escaped: None,
                     prefetch_catch_break: None,
                     resolving: None,
-                    climbed: false,
+                    tracked_key: false,
                 },
             )
             .unwrap()
