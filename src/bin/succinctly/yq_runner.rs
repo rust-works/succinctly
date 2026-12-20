@@ -26970,7 +26970,8 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let branching_alias_write = has_aliases
         && !alias_sensitive
         && !before_reads
-        && alias_identity::is_branching_alias_write(expr);
+        && (alias_identity::is_branching_alias_write(expr)
+            || alias_identity::is_navigated_alias_write(expr));
     let alias_ctx = match (has_aliases
         && (alias_sensitive || before_reads || branching_alias_write))
         .then(|| generic_to_owned_cursor::<YqSemantics, _>(&cursor))

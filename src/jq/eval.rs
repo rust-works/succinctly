@@ -6246,6 +6246,26 @@ pub mod alias_identity {
         stage_keeps_alias_root(expr) && expr_may_write_alias(expr)
     }
 
+    /// Whether `expr` navigates into the document by fixed keys and writes below there
+    /// (`.svcs | .a.env.X = 9`, `. | .svcs | .[].env.X += 1`, #9321).
+    ///
+    /// Such a result is not the document, so nothing may compare the two path by path, but its
+    /// aliases still share their nodes: the table descends with each navigating stage
+    /// ([`descend_table_for_stage`]).
+    pub fn is_navigated_alias_write(expr: &Expr) -> bool {
+        match unwrap_paren(expr) {
+            Expr::Shared(shared) => is_navigated_alias_write(shared.expr()),
+            Expr::Pipe(stages) => {
+                let Some(nav) = stages.iter().position(is_static_nav_stage) else {
+                    return false;
+                };
+                stages[..nav].iter().all(stage_keeps_alias_root)
+                    && stages_may_write_alias(&stages[nav + 1..])
+            }
+            _ => false,
+        }
+    }
+
     fn expr_may_write_alias(expr: &Expr) -> bool {
         any_subexpr(expr, &mut |e| {
             matches!(
