@@ -61136,6 +61136,22 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
     scalar_slice_noop: bool,
 ) -> QueryResult<'a, W> {
+    if S::TAG == EvalTag::Yq && alias_identity::active() {
+        if let Some([write, value]) = split_body_write(path_expr, filter_expr) {
+            let doc = match to_owned::<S, _>(&input) {
+                Ok(doc) => doc,
+                Err(e) => return suppress_or_raise(e, optional),
+            };
+            return match eval_owned_multi::<S>(&Expr::Pipe(vec![write, value].into()), &doc) {
+                Ok(outputs) => match outputs.into_iter().last() {
+                    Some(out) => QueryResult::Owned(out),
+                    None => QueryResult::None,
+                },
+                Err(EvalEscape::Error(e)) => suppress_or_raise(e, optional),
+                Err(escape) => escape.into(),
+            };
+        }
+    }
     eval_update_impl::<W, S>(
         path_expr,
         filter_expr,
@@ -61144,6 +61160,66 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         scalar_slice_noop,
         false,
     )
+}
+
+/// `target |= body` as two updates, for a body that writes below its target and then answers another
+/// value (#9322): yq makes `.m |= (.e.p = 9 | .n)` as `.m.e.p = 9 | .m |= .n`, so the write reaches
+/// the node an alias names, and `.m |= (.e | .p = 3)` as `.m.e.p = 3 | .m |= .e`. `None` for any
+/// other body, and where the target is not one fixed place.
+fn split_body_write(target: &Expr, body: &Expr) -> Option<[Expr; 2]> {
+    fn flatten<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match body {
+            Expr::Paren(inner) => flatten(inner, out),
+            Expr::Pipe(stages) => stages.iter().for_each(|stage| flatten(stage, out)),
+            stage => out.push(stage),
+        }
+    }
+    let is_write = |stage: &Expr| {
+        matches!(
+            stage,
+            Expr::Assign { .. }
+                | Expr::Update { .. }
+                | Expr::CompoundAssign { .. }
+                | Expr::AlternativeAssign { .. }
+                | Expr::Builtin(Builtin::Del(_))
+        ) && body_runs_on_document(stage)
+    };
+    if is_root_path(target) || !alias_identity::is_static_nav_stage(target) {
+        return None;
+    }
+    let mut stages = Vec::new();
+    flatten(body, &mut stages);
+    let nav = stages
+        .iter()
+        .take_while(|stage| alias_identity::is_static_nav_stage(stage))
+        .count();
+    let writes = stages[nav..].iter().take_while(|s| is_write(s)).count();
+    let (head, rest) = stages.split_at(nav + writes);
+    let (nav, writes) = head.split_at(nav);
+    if writes.is_empty()
+        || (nav.is_empty() && rest.is_empty())
+        || rest.iter().any(|stage| {
+            alias_identity::stages_may_write_alias(core::slice::from_ref(*stage))
+                || needs_path_context(stage)
+        })
+    {
+        return None;
+    }
+    let pipe = |stages: Vec<&Expr>| Expr::Pipe(stages.into_iter().cloned().collect());
+    let mut written = target.clone();
+    for step in nav {
+        written = path_below(&written, step);
+    }
+    Some([
+        Expr::Update {
+            path: Box::new(written),
+            filter: Box::new(pipe(writes.to_vec())),
+        },
+        Expr::Update {
+            path: Box::new(target.clone()),
+            filter: Box::new(pipe(nav.iter().chain(rest).copied().collect())),
+        },
+    ])
 }
 
 /// #2855: `sort_keys(f)` is the one caller that must *not* vivify an absent
