@@ -50,9 +50,15 @@ const WRITES: &[(&str, &str)] = &[
         ".m *= {\"x\": null}",
         "a: ~\nb: null\nc: Null\nm: {x: null}\nl: [~, 1]\n",
     ),
+    // `|=` reads its right side inside the node it updates, so `.c` is a new null here and
+    // `parent.c` is the document's.
     (
         ".l[0] |= .c",
-        "a: ~\nb: null\nc: Null\nm: {x: ~}\nl: [Null, 1]\n",
+        "a: ~\nb: null\nc: Null\nm: {x: ~}\nl: [null, 1]\n",
+    ),
+    (
+        ".a |= parent.c",
+        "a: Null\nb: null\nc: Null\nm: {x: ~}\nl: [~, 1]\n",
     ),
     (
         "with(.m; .x = null)",
