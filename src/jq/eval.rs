@@ -98080,7 +98080,9 @@ fn drive_fold_source_by_value<S: EvalSemantics>(
     trackable: bool,
     step: &mut dyn FnMut(FoldSourceValue) -> Demand,
 ) -> Flow {
-    eval_each_owned::<S>(
+    // #9353: in yq a fold's source is a pipe like any other, so a literal or `error` after a stage
+    // that matched nothing still runs. Jq mode drives the source as written.
+    eval_each_owned_reemitting::<S>(
         source,
         value,
         false,
