@@ -57367,7 +57367,7 @@ fn eval_container_major_index<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         keys.push(k);
         Demand::Continue
     };
-    let flow = each_yq_index_key::<S, _, _>(&mut sink, |sink| match &read {
+    let flow = each_yq_index_key::<S, _>(key, Item::Owned, &mut sink, |sink| match &read {
         YqKeyRead::AsIs => eval_each::<W, S>(key, value.clone(), false, sink),
         YqKeyRead::Rewritten(rewritten) => eval_each::<W, S>(rewritten, value.clone(), false, sink),
         YqKeyRead::Created(context) => {

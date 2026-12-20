@@ -11,7 +11,8 @@ const DOC: &str = "a: {k: p, l: {p: 1, q: 2}, zn: ~}\nl: [1, 2, 3]\ns: t\n";
 const TWO: &str = "a: {k: 1, l: 2}\nb: {k: 3, l: 4}\n";
 
 /// The run (`two` and `ea` read `TWO`, `ea` under `--eval-all`), the filter, yq's output. The rows
-/// whose key gives nothing at all (`.a[.zz]`) reach every child in both.
+/// whose key gives nothing at all (`.a[.zz]`) reach every child in both. Several keys of several
+/// containers are read container by container (#9358).
 #[rustfmt::skip]
 const ROWS: &[(&str, &str, &str)] = &[
     ("", ".a[(.zz | \"k\")] = 9", "{\"a\":{\"k\":9,\"l\":{\"p\":1,\"q\":2},\"zn\":null},\"l\":[1,2,3],\"s\":\"t\"}\n"),
@@ -56,6 +57,18 @@ const ROWS: &[(&str, &str, &str)] = &[
     ("ea", ".[] | .[(.zz | \"k\")] |= 9", "{\"k\":9,\"l\":2}\n{\"k\":9,\"l\":4}\n"),
     ("ea", "del(.[] | .[(.zz | \"k\")])", "{\"a\":{\"l\":2},\"b\":{\"l\":4}}\n"),
     ("two", ".[] | .[.zz] |= 9", "{\"k\":9,\"l\":9}\n{\"k\":9,\"l\":9}\n"),
+    ("two", ".[][(.zz | \"k\"), \"l\"]", "1\n2\n3\n4\n"),
+    ("two", ".[][(.zz | (\"k\", \"l\"))]", "1\n2\n3\n4\n"),
+    ("two", ".[][(\"l\", (.zz | \"k\"))]", "2\n1\n4\n3\n"),
+    ("two", "[.[][(.zz | \"k\"), \"l\"] | path]", "[[\"a\",\"k\"],[\"a\",\"l\"],[\"b\",\"k\"],[\"b\",\"l\"]]\n"),
+    ("two", ".[][(.zz | (\"k\", \"l\"))] += 1", "{\"a\":{\"k\":2,\"l\":3},\"b\":{\"k\":4,\"l\":5}}\n"),
+    ("two", ".[][(.zz, .yy)]", "1\n2\n3\n4\n"),
+    ("ea", ".[][(.zz | \"k\"), \"l\"]", "1\n2\n3\n4\n"),
+    ("ea", ".[][(.zz | (\"k\", \"l\"))]", "1\n2\n3\n4\n"),
+    ("ea", ".[][(\"l\", (.zz | \"k\"))]", "2\n1\n4\n3\n"),
+    ("ea", "[.[][(.zz | \"k\"), \"l\"] | path]", "[[\"a\",\"k\"],[\"a\",\"l\"],[\"b\",\"k\"],[\"b\",\"l\"]]\n"),
+    ("ea", ".[][(.zz | (\"k\", \"l\"))] += 1", "{\"a\":{\"k\":2,\"l\":3},\"b\":{\"k\":4,\"l\":5}}\n"),
+    ("ea", ".[][(.zz, .yy)]", "1\n2\n3\n4\n"),
 ];
 
 #[test]

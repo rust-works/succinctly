@@ -46120,17 +46120,19 @@ fn container_major_index<S: EvalSemantics, V: DocumentValue>(
         Ok(()) => Demand::Continue,
         Err(control) => stop_with_escape(&mut undecodable, control),
     };
-    let flow = crate::jq::eval::each_yq_index_key::<S, _, _>(&mut sink, |sink| match &read {
-        YqKeyRead::AsIs => {
-            eval_each_generic::<S, V>(key, value.clone(), false, cursor, &mut |item| sink(item))
-        }
-        YqKeyRead::Rewritten(rewritten) => {
-            yq_each_rewritten_key::<S, V>(rewritten, value, cursor, sink)
-        }
-        YqKeyRead::Created(context) => {
-            yq_each_created_key::<S>(key, context, &mut |v| sink(GenericItem::Owned(v)))
-        }
-    });
+    let own = GenericItem::Owned;
+    let flow =
+        crate::jq::eval::each_yq_index_key::<S, _>(key, own, &mut sink, |sink| match &read {
+            YqKeyRead::AsIs => {
+                eval_each_generic::<S, V>(key, value.clone(), false, cursor, &mut |item| sink(item))
+            }
+            YqKeyRead::Rewritten(rewritten) => {
+                yq_each_rewritten_key::<S, V>(rewritten, value, cursor, sink)
+            }
+            YqKeyRead::Created(context) => {
+                yq_each_created_key::<S>(key, context, &mut |v| sink(GenericItem::Owned(v)))
+            }
+        });
     let ended = match resume_from_escape(undecodable, flow) {
         Flow::Exhausted | Flow::Stopped { .. } => None,
         // yq discards what a failing key stream produced (#2326); a halt still owes it (#791).
