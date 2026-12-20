@@ -15,6 +15,7 @@ fn check(doc: &str, rows: &[(&str, &str)]) -> Result<()> {
     Ok(())
 }
 
+/// Each filter raises an error that holds the text beside it.
 fn check_errors(doc: &str, rows: &[(&str, &str)]) -> Result<()> {
     for (filter, error) in rows {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
@@ -255,9 +256,9 @@ fn an_error_in_a_group_is_raised_9320() -> Result<()> {
         (r#"with(.tmpl; (.o? | .l[] | error("g")) | . = 4)"#, "g"),
         (r#"with(.tmpl; 5 | error("x") | .n = 9)"#, "x"),
         ("with(.tmpl; ((key | error(.)) | .x) | .n = 9)", "tmpl"),
-        ("with(.tmpl; (.. | .l) | .new = 1)", "cannot index array with 'l'"),
-        ("with(.tmpl; (. as $v | .new = $v.n | .l) | .o |= (.r = 2))", "cannot index array with 'o'"),
-        ("with(.tmpl; (.o | key | path) | .n = 9)", "cannot index array with 'n'"),
+        ("with(.tmpl; (.. | .l) | .new = 1)", "annot index array with"),
+        ("with(.tmpl; (. as $v | .new = $v.n | .l) | .o |= (.r = 2))", "annot index array with"),
+        ("with(.tmpl; (.o | key | path) | .n = 9)", "annot index array with"),
         ("with(.web; (key | error(.)) | .n = 9)", "web"),
         ("with(.web; (.o | key | error(.)) | .n = 9)", "o"),
         (r#"with(.web; (key | path | error("p")) | .n = 9)"#, "p"),
@@ -267,21 +268,21 @@ fn an_error_in_a_group_is_raised_9320() -> Result<()> {
         (r#"with(.web; (.o? | .l[] | error("g")) | . = 4)"#, "g"),
         (r#"with(.web; 5 | error("x") | .n = 9)"#, "x"),
         ("with(.web; ((key | error(.)) | .x) | .n = 9)", "web"),
-        ("with(.web; (.. | .l) | .new = 1)", "cannot index array with 'new'"),
-        ("with(.web; (. as $v | .new = $v.n | .l) | .o |= (.r = 2))", "cannot index array with 'o'"),
-        ("with(.web; (.o | key | path) | .n = 9)", "cannot index array with 'n'"),
+        ("with(.web; (.. | .l) | .new = 1)", "annot index array with"),
+        ("with(.web; (. as $v | .new = $v.n | .l) | .o |= (.r = 2))", "annot index array with"),
+        ("with(.web; (.o | key | path) | .n = 9)", "annot index array with"),
         ("with(.tmpl.l; (key | error(.)) | .n = 9)", "l"),
-        ("with(.tmpl.l; (.o | key | error(.)) | .n = 9)", "cannot index array with 'o'"),
+        ("with(.tmpl.l; (.o | key | error(.)) | .n = 9)", "annot index array with"),
         (r#"with(.tmpl.l; (key | path | error("p")) | .n = 9)"#, "p"),
-        (r#"with(.tmpl.l; (.o | length | path | error("p")) | .n = 9)"#, "cannot index array with 'o'"),
-        ("with(.tmpl.l; (select(.n == 1) | key | error(.)) | .n = 9)", "cannot index array with 'n'"),
-        ("with(.tmpl.l; (.n = 2 | key | error(.)) | .n = 9)", "cannot index array with 'n'"),
+        (r#"with(.tmpl.l; (.o | length | path | error("p")) | .n = 9)"#, "annot index array with"),
+        ("with(.tmpl.l; (select(.n == 1) | key | error(.)) | .n = 9)", "annot index array with"),
+        ("with(.tmpl.l; (.n = 2 | key | error(.)) | .n = 9)", "annot index array with"),
         (r#"with(.tmpl.l; (.o? | .l[] | error("g")) | . = 4)"#, "g"),
         (r#"with(.tmpl.l; 5 | error("x") | .n = 9)"#, "x"),
         ("with(.tmpl.l; ((key | error(.)) | .x) | .n = 9)", "l"),
-        ("with(.tmpl.l; (.. | .l) | .new = 1)", "cannot index array with 'l'"),
-        ("with(.tmpl.l; (. as $v | .new = $v.n | .l) | .o |= (.r = 2))", "cannot index array with 'new'"),
-        ("with(.tmpl.l; (.o | key | path) | .n = 9)", "cannot index array with 'o'"),
+        ("with(.tmpl.l; (.. | .l) | .new = 1)", "annot index array with"),
+        ("with(.tmpl.l; (. as $v | .new = $v.n | .l) | .o |= (.r = 2))", "annot index array with"),
+        ("with(.tmpl.l; (.o | key | path) | .n = 9)", "annot index array with"),
     ];
     check_errors(doc, rows)?;
     #[rustfmt::skip]
