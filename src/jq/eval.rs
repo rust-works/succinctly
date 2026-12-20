@@ -584,8 +584,8 @@ use super::value::{
     assert_value_tree_depth, check_value_tree_depth, cmp_f64, document_number_f64,
     infinite_float_preview_text, int_to_f64, jq_identical, jq_literal_int_to_f64, jq_numeric_cmp,
     numeric_repr_cmp, owned_value_eq, owned_value_eq_at_depth_generic, subarray_indices,
-    subarray_positions, window_matches, ArrayVec, KeyNote, KeyNotes, NodeSource, NumberRepr,
-    ObjectMap, ObjectMapEntry, ObjectMapOf, OwnedValue, ReindexBudget, ScalarKind,
+    subarray_positions, window_matches, ArrayVec, KeyNote, NodeSource, NumberRepr, ObjectMap,
+    ObjectMapEntry, ObjectMapOf, OwnedValue, ReindexBudget, ScalarKind,
 };
 
 // #7483: a call, a pipe a call leads and an `if` over an owned value, run on the tree.
@@ -34807,66 +34807,6 @@ fn keys_differ_by_type(a: &ObjectMap, b: &ObjectMap) -> bool {
             }))
 }
 
-/// yq's `a + b` entry by entry: each entry of `b` overwrites the *first* entry of the same key
-/// (`{a: 1, a: 2} + {a: 9}` is `{a: 9, a: 2}`) and is appended where there is none (ADR-0027,
-/// #1344). A key of another type is another key, so `{1: x} + {"1": y}` keeps both (#6547).
-#[cold]
-#[inline(never)]
-fn add_by_key_type(a: ObjectMap, b: ObjectMap) -> ObjectMap {
-    if b.is_empty() {
-        return a;
-    }
-    let copied_merge = if b.contains_key("<<") {
-        b.has_copied_merge()
-    } else {
-        a.has_copied_merge()
-    };
-    let noted_entries = |map: ObjectMap| {
-        // No notes at all where no key has one.
-        let notes: Vec<Option<KeyNote>> = map
-            .occurrence_notes()
-            .into_iter()
-            .map(Option::<&KeyNote>::cloned)
-            .collect();
-        let notes = notes.into_iter().chain(core::iter::repeat(None));
-        map.into_occurrences().into_iter().zip(notes)
-    };
-    let mut entries: Vec<_> = noted_entries(a).collect();
-    let mut by_text: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (at, ((key, _), _)) in entries.iter().enumerate() {
-        by_text.entry(key.clone()).or_default().push(at);
-    }
-    for ((key, value), note) in noted_entries(b) {
-        let held = by_text.entry(key.clone()).or_default();
-        let first = held
-            .iter()
-            .find(|at| same_added_key(&key, entries[**at].1.as_ref(), note.as_ref()));
-        match first {
-            Some(&at) => {
-                entries[at].0 .1 = value;
-                if key == "<<" {
-                    entries[at].1 = note;
-                }
-            }
-            None => {
-                held.push(entries.len());
-                entries.push(((key, value), note));
-            }
-        }
-    }
-    let mut sum = ObjectMap::with_capacity(by_text.len());
-    let mut notes = KeyNotes::new();
-    for ((key, value), note) in entries {
-        notes.push(&key, note);
-        sum.push_occurrence(key, value);
-    }
-    sum.set_key_notes(notes);
-    if copied_merge {
-        sum.set_copied_merge(true);
-    }
-    sum
-}
-
 /// Add two values (numbers, strings, arrays, objects).
 pub(crate) fn arith_add<S: EvalSemantics>(
     left: OwnedValue,
@@ -34906,7 +34846,8 @@ pub(crate) fn arith_add<S: EvalSemantics>(
         // the left object back unchanged.
         (OwnedValue::Object(mut a), OwnedValue::Object(b)) => {
             if S::TAG == EvalTag::Yq && (a.has_shadows() || keys_differ_by_type(&a, &b)) {
-                return Ok(OwnedValue::Object(add_by_key_type(a, b)));
+                // A key of another type is another key: `{1: x} + {"1": y}` keeps both (#6547).
+                a.add_entries(b, same_added_key);
             } else if !b.is_empty() {
                 a.extend_from_map(b);
             }
