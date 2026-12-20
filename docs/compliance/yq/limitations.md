@@ -8109,7 +8109,8 @@ and `del()` all follow the matching keys.
 **Resolved ([#9267](https://github.com/rust-works/succinctly/issues/9267)):** a wildcard applied to an alias value (`.n.a*` where `n: *x`) follows the alias, as yq does.
 **Resolved ([#9278](https://github.com/rust-works/succinctly/issues/9278)):** a wildcard read looks through a `<<` merge key, as `.[]` does, instead of listing it as an ordinary key.
 **Resolved ([#9283](https://github.com/rust-works/succinctly/issues/9283)):** a key computed from a value (`.m[.p]`, `.m[$p, "b"]`, `.m["a" + "*"]`) is matched as a written one is, in each mapping it indexes, by reads, writes and `del()`.
-A key that is an alias differs: yq looks up the alias's name (`.m[.s]` over `r: &r a*` / `s: *r` reads `r`), where succinctly looks up the value it names, so here it matches `a*` as a pattern and a write or `del()` reaches every member that matches.
+A key that is an alias differs: yq looks up the alias's name (`.m[.s]` over `r: &r a*` / `s: *r` reads `r`), where succinctly looks up the value the alias names, so here `a*` is matched as a pattern.
+Writes differ with it: `.m[.s] = 9` and `del(.m[.s])` change every member `a*` matches, where yq changes none of them (it writes or deletes `r`).
 **Resolved ([#9284](https://github.com/rust-works/succinctly/issues/9284)):** a write through a pattern to a value the filter built (`{"a": 1}.a* = 9`) leaves the document unchanged, and `del(select(.m["a*"] == 1))` over `m: ~` writes `{}`.
 **Resolved ([#2800](https://github.com/rust-works/succinctly/issues/2800)):** an
 *unquoted* `*` is part of the name too (`.ab*`, `.*`, `.*c`, `.a**`, `.a*b`), as is a leading digit
