@@ -25,7 +25,6 @@ fn writes_before_an_empty_stage_stay_9334() -> Result<()> {
     let rows: &[(&str, &str)] = &[
         (".m |= (.n = 4 | select(false))", n4),
         (".m |= (.n = 4 | select(.n == 3) | .o = 1)", n4),
-        (".m |= ((.n = 4 | select(false)) | .o = 1)", n4),
         (".m |= (.n += 1 | select(false))", n4),
         (".m |= (.n |= . + 1 | select(false))", n4),
         (".m.n |= (. += 1 | select(false))", n4),
@@ -48,6 +47,33 @@ fn a_body_that_gives_nothing_before_any_write_leaves_the_target_9334() -> Result
         (".m |= select(false)", UNCHANGED),
         (".m |= (select(false) | .n = 4)", UNCHANGED),
         (".m += (.n = 4 | select(false))", UNCHANGED),
+    ];
+    check(rows)
+}
+
+#[test]
+fn a_kept_write_reads_its_position_in_the_document_9334() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (".m |= (.n |= key | select(false))", r#"{"m":{"n":"n"},"l":[{"q":1},{"q":2}],"k":1}"#),
+        (".m |= (.n = key | select(false))", r#"{"m":{"n":"m"},"l":[{"q":1},{"q":2}],"k":1}"#),
+        (".m |= (.n = 4 | select(key == \"x\") | .o = 1)", r#"{"m":{"n":4},"l":[{"q":1},{"q":2}],"k":1}"#),
+    ];
+    check(rows)
+}
+
+#[test]
+fn every_way_a_body_writes_stays_9334() -> Result<()> {
+    let n4 = r#"{"m":{"n":4},"l":[{"q":1},{"q":2}],"k":1}"#;
+    let both = r#"{"m":{"n":4,"w":5},"l":[{"q":1},{"q":2}],"k":1}"#;
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (".m |= (setpath([\"n\"]; 4) | select(false))", n4),
+        (". |= (.m | .n = 4 | select(false))", n4),
+        (".m |= ((.n = 4, .w = 5) | select(false))", both),
+        (".m |= ((.n = 4 | select(false)), (.w = 5 | select(false)))", both),
+        (".m |= (.n as $v | .w = $v | select(false))", r#"{"m":{"n":3,"w":3},"l":[{"q":1},{"q":2}],"k":1}"#),
+        (".l[] |= (.q |= . + 10 | select(false))", r#"{"m":{"n":3},"l":[{"q":11},{"q":12}],"k":1}"#),
     ];
     check(rows)
 }

@@ -71559,7 +71559,17 @@ fn update_root_with_filter_step<S: EvalSemantics>(
         _ => None,
     };
     let filter_expr = positioned.as_ref().unwrap_or(filter_expr);
-    let run = || eval_owned_multi_first_as::<S>(filter_expr, as_written, root, reentry);
+    let run = || {
+        let output = eval_owned_multi_first_as::<S>(filter_expr, as_written, root, reentry)?;
+        if S::TAG == EvalTag::Yq && output.is_none() && may_have_written(filter_expr) {
+            // #9334: yq changes the node as each stage runs, so what the body wrote stays when a
+            // later stage gives nothing: its in-place effect, the one `with` keeps of it. Run here,
+            // so that it reads positions from the same base as the run above.
+            let effect = super::parser::with_update_effect(filter_expr);
+            return eval_owned_multi_first::<S>(&effect, root, reentry);
+        }
+        Ok(output)
+    };
     let output = match pos {
         Some(pos) => super::eval_generic::with_absolute_update_base(
             pos.path.clone(),
@@ -71582,7 +71592,7 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     if self_delete.is_some() && yq_update_self_delete::was_deleted() {
         return Ok(UpdateStep::SelfDeleted);
     }
-    let mut wrote = output.is_some();
+    let wrote = output.is_some();
     if !wrote {
         if let Some(deletes) = deletes.as_mut() {
             deletes.record();
@@ -71590,70 +71600,37 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     }
     if wrote || (S::TAG != EvalTag::Yq && deletes.is_none()) {
         *root = output.unwrap_or(OwnedValue::Null);
-    } else if S::TAG == EvalTag::Yq {
-        // #9334: yq changes the node as each stage runs, so the writes made before the stage that
-        // gave nothing stay.
-        wrote = keep_leading_writes::<S>(root, filter_expr)?;
     }
     Ok(UpdateStep::from_wrote(wrote))
 }
 
-/// Applies to `root` the stages of an update body that gave nothing, up to the first one that gives
-/// nothing or does not pass its node on. `true` if a write ran (#9334).
+/// Whether an update body that gave nothing may have written first (#9334).
 #[inline(never)]
-fn keep_leading_writes<S: EvalSemantics>(
-    root: &mut OwnedValue,
-    body: &Expr,
-) -> Result<bool, EvalEscape> {
-    fn passes_node(stage: &Expr) -> bool {
-        match stage {
-            Expr::Identity | Expr::Builtin(Builtin::Select(_) | Builtin::Del(_)) => true,
-            Expr::Assign { .. }
+fn may_have_written(body: &Expr) -> bool {
+    fn push_stages<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match body {
+            Expr::Paren(inner) => push_stages(inner, out),
+            Expr::Pipe(stages) => stages.iter().for_each(|stage| push_stages(stage, out)),
+            stage => out.push(stage),
+        }
+    }
+    let mut stages = Vec::new();
+    push_stages(body, &mut stages);
+    let after_the_reads = stages
+        .iter()
+        .position(|stage| !matches!(stage, Expr::Identity | Expr::Builtin(Builtin::Select(_))))
+        .map_or(&[][..], |first| &stages[first..]);
+    // A write that is all that follows the `select`s is the body's own output, so it did not run.
+    let only_the_output = matches!(
+        after_the_reads,
+        [Expr::Assign { .. }
             | Expr::Update { .. }
             | Expr::CompoundAssign { .. }
-            | Expr::AlternativeAssign { .. } => true,
-            Expr::Paren(inner) => passes_node(inner),
-            Expr::Pipe(stages) => stages.iter().all(passes_node),
-            Expr::If {
-                then_branch,
-                else_branch,
-                ..
-            } => passes_node(then_branch) && passes_node(else_branch),
-            _ => false,
-        }
-    }
-    /// `false` once the run has stopped.
-    fn run<S: EvalSemantics>(
-        root: &mut OwnedValue,
-        stage: &Expr,
-        wrote: &mut bool,
-    ) -> Result<bool, EvalEscape> {
-        match stage {
-            Expr::Paren(inner) => run::<S>(root, inner, wrote),
-            Expr::Pipe(stages) => {
-                for stage in stages {
-                    if !run::<S>(root, stage, wrote)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            stage if passes_node(stage) => {
-                let Some(out) =
-                    eval_owned_multi_first_as::<S>(stage, None, root, Reentry::REBUILT)?
-                else {
-                    return Ok(false);
-                };
-                *wrote |= !matches!(stage, Expr::Identity | Expr::Builtin(Builtin::Select(_)));
-                *root = out;
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
-    }
-    let mut wrote = false;
-    run::<S>(root, body, &mut wrote)?;
-    Ok(wrote)
+            | Expr::AlternativeAssign { .. }
+            | Expr::Builtin(Builtin::Del(_))]
+    );
+    // A body that calls `input` would take another one on a second run.
+    !only_the_output && super::parser::holds_a_write(body) && !super::walk::pulls_inputs(body)
 }
 
 /// jq's `_modify` carries the paths whose update emitted nothing until its

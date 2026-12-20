@@ -2439,7 +2439,7 @@ fn with_meta_stages(path: &Expr, body: &Expr) -> Option<Expr> {
 ///   writes through to the document, creating a missing path as yq does;
 /// - an assignment then `rest` runs `rest` on the changed node;
 /// - anything else (a value-producing stage, whose output yq discards) is `.`.
-fn with_update_effect(update: &Expr) -> Expr {
+pub(super) fn with_update_effect(update: &Expr) -> Expr {
     with_update_effect_in(update, true)
 }
 
@@ -2489,6 +2489,19 @@ fn writes_its_input(builtin: &Builtin) -> bool {
         builtin,
         Builtin::Del(_) | Builtin::DelPaths(_) | Builtin::SortKeys(_) | Builtin::MapValues(_)
     )
+}
+
+/// Whether `expr` holds a write to the node it is given, anywhere inside it (#9334).
+pub(super) fn holds_a_write(expr: &Expr) -> bool {
+    super::walk::any_subexpr(expr, &mut |e| match e {
+        Expr::Assign { .. }
+        | Expr::Update { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::AlternativeAssign { .. }
+        | Expr::Builtin(Builtin::SetPath(..)) => true,
+        Expr::Builtin(builtin) => writes_its_input(builtin),
+        _ => false,
+    })
 }
 
 /// The variable [`with_binding_effect`] folds over. Its name cannot be written in a filter, so it
