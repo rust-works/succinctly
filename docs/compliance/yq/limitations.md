@@ -148,7 +148,8 @@ These bodies still write the position's copy only:
 - one that builds its value around the write (`.refs |= map(.p = 9)`, `with_entries(.value.p = 3)`, `.m |= (.x | .p = 3)`);
 - one that binds a variable first (`.svcs[] |= (.env.p as $v | .env.q = $v)`);
 - one that writes metadata (`.svcs[] |= (.env.p tag = "!!str")`);
-- one that copies a node into itself (`.refs[] |= (.e.prev = .e)`, or `.f = .e | .e.prev = .f` in two writes), where yq writes an alias (`prev: *x`) and a copy would gain a level at every target.
+- one that copies a node into itself (`.refs[] |= (.e.prev = .e)`, or `.f = .e | .e.prev = .f` in two writes), where yq writes an alias (`prev: *x`) and a copy would gain a level at every target;
+- one that raises only because two of its writes meet in one node (`.m |= (.e.k.a = 1 | .f.k += 1)` over `m: {e: *x, f: *x}`), where yq reports the error.
 
 
 A write *above* an anchor or merge source, with a right side or update filter that writes nothing (`.items = [{"n": 5}] + .items`, `.items |= reverse`, `.w *= {..}`, `.l[] = [..]`), puts a new node at that position, so nothing is copied from there into the aliases or merged mappings; the surviving aliases or merged members outside the replaced container still name one node ([#9000](https://github.com/rust-works/succinctly/issues/9000), [#9014](https://github.com/rust-works/succinctly/issues/9014)).

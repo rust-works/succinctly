@@ -62447,9 +62447,17 @@ fn body_reaches_through_alias(target: &Expr, body: &Expr, doc: &OwnedValue) -> b
     }
 }
 
-/// The writes of an update body that copy what they read (#9311): the path each writes, and the
-/// paths its value is read from ([`push_held_paths`]). All of them start at `at`.
-fn push_body_copies(at: &Expr, body: &Expr, out: &mut Vec<(Expr, Vec<Expr>)>) {
+/// A write of an update body that copies what it reads (#9311), every path from the body's target.
+struct BodyCopy {
+    written: Expr,
+    /// Where its value is read from ([`push_held_paths`]).
+    held: Vec<Expr>,
+    /// Whether it is an assignment. An update reads nothing but the node it writes.
+    assigns: bool,
+}
+
+/// The writes of `body`, whose paths start at `at`, that copy what they read (#9311).
+fn push_body_copies(at: &Expr, body: &Expr, out: &mut Vec<BodyCopy>) {
     match body {
         Expr::Paren(inner) => push_body_copies(at, inner, out),
         Expr::Pipe(stages) => {
@@ -62472,7 +62480,11 @@ fn push_body_copies(at: &Expr, body: &Expr, out: &mut Vec<(Expr, Vec<Expr>)>) {
             push_held_paths(at, value, &mut held);
             if !held.is_empty() {
                 compose_rebuilt_path(at, path, &mut written);
-                out.extend(written.into_iter().map(|path| (path, held.clone())));
+                out.extend(written.into_iter().map(|written| BodyCopy {
+                    written,
+                    held: held.clone(),
+                    assigns: true,
+                }));
             }
         }
         Expr::Update { path, filter } => {
@@ -62486,7 +62498,11 @@ fn push_body_copies(at: &Expr, body: &Expr, out: &mut Vec<(Expr, Vec<Expr>)>) {
                 let mut held = Vec::new();
                 push_held_paths(&path, filter, &mut held);
                 if !held.is_empty() {
-                    out.push((path, held));
+                    out.push(BodyCopy {
+                        written: path,
+                        held,
+                        assigns: false,
+                    });
                 }
             }
         }
@@ -62565,7 +62581,10 @@ fn push_held_paths(at: &Expr, value: &Expr, out: &mut Vec<Expr>) {
                 read_at = next;
             }
         }
-        Expr::Compare { .. }
+        // A variable's value was read before: where the body binds it, above.
+        Expr::Var(_)
+        | Expr::TrackedVar(_)
+        | Expr::Compare { .. }
         | Expr::And(..)
         | Expr::Or(..)
         | Expr::Not
@@ -62627,39 +62646,42 @@ fn body_copies_a_node_into_itself(targets: &[Expr], body: &Expr, doc: &OwnedValu
     );
     let mut holders = alias_identity::Holders::new();
     targets.iter().any(|(target, _)| {
-        let copies: Vec<(Expr, Vec<Expr>)> = copies
+        let copies: Vec<BodyCopy> = copies
             .iter()
-            .map(|(written, held)| {
-                let held = held.iter().map(|path| path_below(target, path)).collect();
-                (path_below(target, written), held)
+            .map(|copy| BodyCopy {
+                written: path_below(target, &copy.written),
+                held: copy.held.iter().map(|p| path_below(target, p)).collect(),
+                assigns: copy.assigns,
             })
             .collect();
         let mut takes = |by: usize, from: usize, strictly: bool| {
-            let (written, held) = (&copies[from].0, &copies[by].1);
+            let (written, held) = (&copies[from].written, &copies[by].held);
             held.iter()
                 .any(|held| holders.holds(held, written, strictly, doc))
         };
         // A node above what `from` writes goes into what `by` writes: a circle where that, on its way
-        // through the other writes, goes into what `from` writes.
+        // through the other writes, goes into what `from` writes. An update leaves the node above
+        // where it was, so a circle has an assignment at `by`.
         (0..copies.len()).any(|by| {
-            (0..copies.len()).any(|from| {
-                if !takes(by, from, true) {
-                    return false;
-                }
-                let (mut seen, mut next) = (vec![false; copies.len()], vec![from]);
-                while let Some(at) = next.pop() {
-                    if at == by || takes(at, by, false) {
-                        return true;
+            copies[by].assigns
+                && (0..copies.len()).any(|from| {
+                    if !takes(by, from, true) {
+                        return false;
                     }
-                    for source in 0..copies.len() {
-                        if !seen[source] && takes(at, source, false) {
-                            seen[source] = true;
-                            next.push(source);
+                    let (mut seen, mut next) = (vec![false; copies.len()], vec![from]);
+                    while let Some(at) = next.pop() {
+                        if at == by || takes(at, by, false) {
+                            return true;
+                        }
+                        for source in 0..copies.len() {
+                            if !seen[source] && takes(at, source, false) {
+                                seen[source] = true;
+                                next.push(source);
+                            }
                         }
                     }
-                }
-                false
-            })
+                    false
+                })
         })
     })
 }
