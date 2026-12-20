@@ -3339,7 +3339,9 @@ pub mod alias_identity {
                 }
             }
             let member = &self.merged[*self.merged_by_member.get(&position_key(prefix)?)?];
-            same_node(doc, prefix, &member.render_home).then_some(member)
+            (same_node(doc, prefix, &member.render_home)
+                || unlisted_member(doc, prefix, &member.render_home))
+            .then_some(member)
         }
 
         /// Whether any merged member lies strictly below `prefix`.
@@ -6481,6 +6483,18 @@ pub mod alias_identity {
             (get_value_at_path(doc, a), get_value_at_path(doc, b)),
             (Some(x), Some(y)) if x.identical(&y)
         )
+    }
+
+    /// Whether `member` is one a read finds and its mapping's value does not list: a `<<` that names
+    /// a list through an alias stays in the value as a key (#9361). No write has made it the
+    /// mapping's own, or the value would hold it; `home` still holds it.
+    fn unlisted_member(doc: &OwnedValue, member: &[OwnedValue], home: &[OwnedValue]) -> bool {
+        let Some((OwnedValue::String(name), mapping)) = member.split_last() else {
+            return false;
+        };
+        matches!(get_value_at_path(doc, mapping), Some(OwnedValue::Object(fields))
+            if fields.contains_key("<<") && !fields.contains_key(name.as_str()))
+            && get_value_at_path(doc, home).is_some()
     }
 
     /// Rewrite every path in `paths` per the rules above, against `doc` (the
