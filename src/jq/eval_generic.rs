@@ -34773,6 +34773,19 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                 && owned_identity_pipe_supported(rest)
         }
     });
+    if S::TAG == EvalTag::Yq {
+        if let (
+            Some(c),
+            Expr::Arithmetic {
+                op: ArithOp::Add, ..
+            },
+        ) = (identity_from_first, strip_parens(first))
+        {
+            if let Some(flow) = yq_sum_at_right_sink::<S, V>(first, rest, c, optional, sink) {
+                return flow;
+            }
+        }
+    }
     // #2763: `key` on a string-keyed member emits the key *node* -- a live
     // cursor whose position is its own (`cursor_path_and_ancestors` climbs
     // from it), so it never left the cursor domain and needs no owned
@@ -73364,6 +73377,144 @@ fn owned_identity_operand<S: EvalSemantics, V: DocumentValue>(
     Ok(out.into_iter().next())
 }
 
+/// Whether navigation `expr` over `value` ends at a key that is not there, read off the value
+/// alone: the cheap first question of [`yq_sum_at_right`], which a `true` still has checked by the
+/// evaluator (a `<<` merge may hold the key). A missing index is a node in yq, a missing key is not.
+fn yq_may_read_absent_key(expr: &Expr, value: &OwnedValue) -> bool {
+    fn step<'v>(expr: &Expr, at: Option<&'v OwnedValue>) -> Result<Option<&'v OwnedValue>, ()> {
+        match strip_parens(expr) {
+            Expr::Identity => Ok(at),
+            Expr::Optional(inner) => step(inner, at),
+            Expr::Pipe(stages) => stages.iter().try_fold(at, |at, stage| step(stage, at)),
+            // Nothing is below a key that is not there, whatever is asked of it.
+            nav if at.is_none() && is_plain_navigation(nav) => Ok(None),
+            Expr::Field(name) => match at {
+                Some(OwnedValue::Object(fields)) => Ok(fields.get(name.as_str())),
+                Some(OwnedValue::Array(_)) => Err(()),
+                _ => Ok(None),
+            },
+            Expr::Index { idx, key: None } => match at {
+                Some(OwnedValue::Array(items)) => usize::try_from(*idx)
+                    .ok()
+                    .and_then(|i| items.get(i))
+                    .map(Some)
+                    .ok_or(()),
+                // yq reads a mapping's key by a number as well (`.a[5]` over `a: {n: 1}`).
+                Some(OwnedValue::Object(fields)) => Ok(fields.get(idx.to_string().as_str())),
+                _ => Err(()),
+            },
+            _ => Err(()),
+        }
+    }
+    match strip_parens(expr) {
+        Expr::Arithmetic {
+            op: ArithOp::Add,
+            left,
+            right,
+            ..
+        } => yq_may_read_absent_key(left, value) && yq_may_read_absent_key(right, value),
+        nav => matches!(step(nav, Some(value)), Ok(None)),
+    }
+}
+
+/// What `stage` gives, each value with where it stands, when it is a yq sum whose left operand
+/// reads a key that is not there (#9424). yq reads such a key as no node at all and answers the
+/// right operand's own node, so `.a.zz + .b | path` is `["b"]` and `.a.zz + 1 | path` is `[]`,
+/// where [`OwnedIdentityRule::LeftOperand`] has only the absent key to name. `None` is every other
+/// stage: a left operand that is there (an explicit `null` too), or a right one this pipe does not
+/// place.
+#[cold]
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn yq_sum_at_right<S: EvalSemantics, V: DocumentValue>(
+    stage: &Expr,
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    optional: bool,
+) -> Option<(Vec<(OwnedValue, OwnedIdentity<V>)>, Flow)> {
+    let Expr::Arithmetic {
+        op: ArithOp::Add,
+        left,
+        right,
+        ..
+    } = strip_parens(stage)
+    else {
+        return None;
+    };
+    let right = owned_identity_body_stages(right);
+    if S::TAG != EvalTag::Yq
+        || !yq_may_read_absent_key(left, value)
+        || right.iter().any(yq_pipe_generates_unbounded)
+        || !owned_identity_pipe_supported(right)
+    {
+        return None;
+    }
+    // Both operands are read in yq's read-only context, as `eval::yq_empty_operand_output` says.
+    let _read_only = yq_read_only_context::enter();
+    let reads_nothing = |operand: &Expr| {
+        let mut read = false;
+        let flow = eval_each_owned::<S>(
+            operand,
+            value,
+            false,
+            Reentry::Against(id.root_witness()),
+            &mut |_| {
+                read = true;
+                Demand::Stop
+            },
+        );
+        !read && matches!(flow, Flow::Exhausted)
+    };
+    if !reads_nothing(left) {
+        return None;
+    }
+    let mut placed = Vec::new();
+    if let [only] = right {
+        if yq_may_read_absent_key(only, value) && reads_nothing(only) {
+            return Some((placed, Flow::Exhausted));
+        }
+    }
+    let flow = eval_owned_identity_stages::<S, V>(
+        right,
+        Cow::Borrowed(value),
+        id.clone(),
+        optional,
+        OwnedIdentityTail::Pairs(&mut |v, vid| {
+            placed.push((v.into_owned(), vid));
+            Flow::Exhausted
+        }),
+    );
+    Some((placed, flow))
+}
+
+/// [`yq_sum_at_right`] for a sum read at the document node `cursor`, with `rest` run on what it
+/// gives.
+#[cold]
+#[inline(never)]
+fn yq_sum_at_right_sink<S: EvalSemantics, V: DocumentValue>(
+    first: &Expr,
+    rest: &[Expr],
+    cursor: V::Cursor,
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    // STYLE-0012: a node that does not decode is left to the sum's own route, which raises it.
+    let value = to_owned_cursor::<S, _>(&cursor).ok()?;
+    let (placed, end) =
+        yq_sum_at_right::<S, V>(first, &value, &OwnedIdentity::kept(cursor), optional)?;
+    Some(
+        match continue_owned_identity_items::<S, V>(
+            rest,
+            placed,
+            optional,
+            OwnedIdentityTail::Sink(sink),
+        ) {
+            Flow::Exhausted => end,
+            stopped => stopped,
+        },
+    )
+}
+
 /// The identity of `output`, an output of `stage` evaluated over `value`
 /// (whose identity is `id`), per the stage's [`OwnedIdentityRule`].
 /// `//` has no rule and is not answered here: its outputs are its operands'
@@ -76971,6 +77122,12 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             &mut |_| Demand::Continue,
         ),
         _ => {
+            if let Some((placed, end)) = yq_sum_at_right::<S, V>(stage, &value, &id, optional) {
+                return match continue_owned_identity_items::<S, V>(rest, placed, optional, tail) {
+                    Flow::Exhausted => end,
+                    stopped => stopped,
+                };
+            }
             let rule = match owned_identity_rule(stage) {
                 Some(r) => r,
                 None if S::TAG == EvalTag::Jq => OwnedIdentityRule::Detaches,
