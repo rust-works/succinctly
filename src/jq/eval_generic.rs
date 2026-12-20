@@ -57727,7 +57727,45 @@ fn yq_parent_prefix_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> {
             Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))
         )
     });
-    (climbs && !rest.is_empty() && path_context_pipe_is_walkable(walked)).then_some((walked, rest))
+    (climbs
+        && !rest.is_empty()
+        && path_context_pipe_is_walkable(walked)
+        && walk_keeps_climbed_levels(walked))
+    .then_some((walked, rest))
+}
+
+/// Whether the walk can climb as far as `walked` asks. A computed key or slice over a target it
+/// cannot step (`(.a // .b)[.k]`, `(.a as $v | $v)[.k]`) walks a detached copy, which knows the
+/// node the bracket indexed and nothing above it, so only one `parent` is answerable there.
+fn walk_keeps_climbed_levels(walked: &[Expr]) -> bool {
+    let detaches = walked.iter().any(|stage| {
+        any_subexpr(stage, &mut |e| {
+            matches!(e, Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. }
+                if !path_context_is_navigational(target))
+        })
+    });
+    let (mut climbs, mut further) = (0, false);
+    for stage in walked {
+        any_subexpr(stage, &mut |e| {
+            match e {
+                Expr::Builtin(Builtin::Parent) => climbs += 1,
+                Expr::Builtin(Builtin::ParentN(n)) => {
+                    climbs += 1;
+                    let one = matches!(
+                        **n,
+                        Expr::Literal(
+                            Literal::Int(1)
+                                | Literal::NumberLiteral(super::value::NumberRepr::Int(1), _)
+                        )
+                    );
+                    further |= !one;
+                }
+                _ => {}
+            }
+            false
+        });
+    }
+    !detaches || (climbs == 1 && !further)
 }
 
 /// (#8080) The length of a navigational prefix ending on an `error` whose

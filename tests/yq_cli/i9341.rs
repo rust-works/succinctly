@@ -25,6 +25,15 @@ const ROWS: &[(&str, &str)] = &[
     ("(.m.aa, .m.ab)[.r] | parent | select(true) | keys", "[\"n\",\"a1\"]\n[\"n\",\"a1\"]\n"),
     ("[(.m.aa, .m.ab)[.r] | parent | keys]", "[[\"n\",\"a1\"],[\"n\",\"a1\"]]\n"),
     ("(.m.aa, .m.ab)[(\"n\", \"a1\")] | parent | length", "2\n2\n2\n2\n"),
+    // The walk detaches a `//` or `as` target, so two levels up stays off it.
+    ("(.m.aa // .m.ab)[.r] | parent(2) | keys", "[\"aa\",\"ab\"]\n"),
+    ("(.m.aa // .m.ab)[.r] | parent | parent | keys", "[\"aa\",\"ab\"]\n"),
+    ("(.zz // .m.ab)[.r] | parent(2) | keys", "[\"aa\",\"ab\"]\n"),
+    ("(.m | .aa // .ab)[.r] | parent(2) | keys", "[\"aa\",\"ab\"]\n"),
+    ("(.m.aa as $v | $v)[.r] | parent(2) | keys", "[\"aa\",\"ab\"]\n"),
+    ("(.m.aa // .m.ab)[.r] | parent | keys", "[\"n\",\"a1\"]\n"),
+    ("(.m.aa // .m.ab)[.r] | parent(1) | keys", "[\"n\",\"a1\"]\n"),
+    ("(.m.aa // .m.ab).n | parent(2) | keys", "[\"aa\",\"ab\"]\n"),
 ];
 
 #[test]
