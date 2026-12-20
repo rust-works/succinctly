@@ -2685,7 +2685,32 @@ fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
     if leaves_the_node_alone(&effect) {
         return whole;
     }
+    // Behind another stage, `key` and `path` have no position on a target that is not an alias
+    // (#9335): `(.k = key) | .z = 1` has to stay the first.
+    if effect_reads_position(&effect) {
+        return effect;
+    }
     Expr::pipe(vec![whole, effect])
+}
+
+/// Whether a write, or a condition ahead of one, of an effect built by
+/// [`with_update_stages_effect`] reads a position. A discarded stage that does only raises.
+fn effect_reads_position(effect: &Expr) -> bool {
+    match effect {
+        effect if discarded_stage(effect).is_some() => false,
+        Expr::Pipe(stages) => stages.iter().any(effect_reads_position),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            needs_path_context(cond)
+                || effect_reads_position(then_branch)
+                || effect_reads_position(else_branch)
+        }
+        Expr::Update { path, filter } => needs_path_context(path) || effect_reads_position(filter),
+        effect => needs_path_context(effect),
+    }
 }
 
 /// Whether an effect built by [`with_update_stages_effect`] can only raise: it writes nothing, and
