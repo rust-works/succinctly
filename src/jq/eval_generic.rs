@@ -32328,7 +32328,7 @@ fn yq_each_as_slice<S: EvalSemantics, V: DocumentValue>(
 
 /// Whether a yq `as` source ends in a stage that makes a value from a node and stands it where the
 /// node stood (`.b + 1`, `.k | length`, #9443). Any other source binds a document node, which the
-/// cursor route names itself, or a value that stands nowhere.
+/// cursor route names itself (`.b | key` is the key's own node), or a value that stands nowhere.
 fn yq_bind_source_computes(source: &Expr) -> bool {
     match strip_parens(source) {
         Expr::Pipe(stages) => stages.last().is_some_and(yq_bind_source_computes),
@@ -32338,7 +32338,6 @@ fn yq_bind_source_computes(source: &Expr) -> bool {
                 OwnedIdentityRule::Keeps
                     | OwnedIdentityRule::LeftOperand
                     | OwnedIdentityRule::DetachesContainer
-                    | OwnedIdentityRule::KeyNode
             )
         ),
     }
