@@ -14229,7 +14229,9 @@ pub(crate) fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // did.
         Expr::ArrayKey(key) => index_one::<W, S>(value, key, optional),
 
-        Expr::IndexExpr { target, key } => eval_index_expr::<W, S>(target, key, value, optional),
+        Expr::IndexExpr { target, key } => {
+            eval_index_expr::<W, S>(target, key, value, optional, false)
+        }
 
         Expr::SliceExpr { target, start, end } => {
             eval_slice_expr::<W, S>(target, start, end, value, optional)
@@ -22560,8 +22562,17 @@ fn each_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 TargetEnd::Exhausted => Demand::Continue,
             };
         }
+        if let Some(read) = yq_computed_pattern_read::<S>(target, key, &k, optional) {
+            return match eval_each::<W, S>(&read, value.clone(), false, &mut *sink) {
+                Flow::Exhausted => Demand::Continue,
+                Flow::Stopped { .. } => Demand::Stop,
+                Flow::Escaped(control) => escape.stop(control),
+            };
+        }
         let literal_key = owned_index_key_to_expr::<S>(&k);
-        let one_key_result = eval_index_expr::<W, S>(target, &literal_key, value.clone(), optional);
+        let by_name = key.is_yq_wildcard_key();
+        let one_key_result =
+            eval_index_expr::<W, S>(target, &literal_key, value.clone(), optional, by_name);
         match drain_result(one_key_result, sink) {
             Flow::Exhausted => Demand::Continue,
             Flow::Stopped { .. } => Demand::Stop,
@@ -56311,6 +56322,55 @@ fn combinations_arity_overflow() -> EvalError {
     )
 }
 
+/// The names a computed key holding `*` or `?` matches among `node`'s keys, for a walk that
+/// applies a key itself (#9283, [`yq_computed_pattern_read`]). `None` where the key is used as
+/// it is.
+fn yq_computed_pattern_names(
+    key_expr: &Expr,
+    key: &OwnedValue,
+    node: &OwnedValue,
+) -> Option<Vec<OwnedValue>> {
+    let OwnedValue::String(pattern) = key else {
+        return None;
+    };
+    if key_expr.is_yq_wildcard_key() || !Expr::is_yq_key_pattern(pattern) {
+        return None;
+    }
+    let (names, escape) = eval_owned_multi_keep_partial::<YqSemantics>(
+        &Expr::yq_bracket_wildcard_keys(pattern),
+        node,
+    );
+    escape.is_none().then_some(names)
+}
+
+/// #9283: yq matches a computed key holding `*` or `?` against the keys of what it indexes, as
+/// it does a written `.["a*"]`. The written form `target[k]` stands for, or `None` where the key
+/// is looked up as it is. A wildcard step's own matches are key names, so they are not matched
+/// again.
+pub(crate) fn yq_computed_pattern_read<S: EvalSemantics>(
+    target: &Expr,
+    key_expr: &Expr,
+    key: &OwnedValue,
+    optional: bool,
+) -> Option<Expr> {
+    if S::TAG != EvalTag::Yq || key_expr.is_yq_wildcard_key() {
+        return None;
+    }
+    let OwnedValue::String(name) = key else {
+        return None;
+    };
+    if !Expr::is_yq_key_pattern(name) {
+        return None;
+    }
+    let step = Expr::index_by(Expr::Identity, Expr::yq_bracket_wildcard_keys(name));
+    let step = if optional {
+        Expr::Optional(Box::new(step))
+    } else {
+        step
+    };
+    Some(Expr::pipe(vec![target.clone(), step]))
+}
+
 /// Evaluate `E[K]` — indexing by a computed key.
 ///
 /// jq compiles this as `K as $k | E | .[$k]`, and three consequences of that
@@ -56339,6 +56399,8 @@ fn eval_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     key: &Expr,
     value: StandardJson<'a, W>,
     optional: bool,
+    // `key` is a name a wildcard step matched, not to be matched again (#9283).
+    by_name: bool,
 ) -> QueryResult<'a, W> {
     // #7572: a target with an effect is run depth-first, as jq's `E | .[$k]` runs it and as a pipe
     // with an effect before its last stage is run (#4293): collecting every output of `inputs`
@@ -56457,6 +56519,38 @@ fn eval_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // `break 'process_one_key` instead: "this key contributes
             // nothing, stop processing it" reads the same either way.
             'process_one_key: {
+                if let Some(read) = yq_computed_pattern_read::<S>(target, key, &k, optional)
+                    .filter(|_| !by_name)
+                {
+                    let mut matched: Vec<Item<'a, W>> = Vec::new();
+                    let flow = eval_each::<W, S>(&read, value.clone(), false, &mut |item| {
+                        matched.push(item);
+                        Demand::Continue
+                    });
+                    for item in matched {
+                        let pushed = match item {
+                            Item::Borrowed(v) => {
+                                push_promoted::<_, S>(core::iter::once(v), &mut borrowed, &mut owned)
+                                    .map_err(|e| (Vec::new(), e))
+                            }
+                            Item::Owned(v) => promote_and_extend::<_, S>(
+                                &mut borrowed,
+                                &mut owned,
+                                core::iter::once(v),
+                            ),
+                        };
+                        if let Err((prefix, e)) = pushed {
+                            let control = Control::Error(e);
+                            mark_nonretryable_escape(&control);
+                            terminal = Some(partial(prefix, control));
+                            return Demand::Stop;
+                        }
+                    }
+                    if let Flow::Escaped(control) = flow {
+                        escape_with_prefix!(control);
+                    }
+                    break 'process_one_key;
+                }
                 let target_result =
                     eval_single::<W, S>(target, value.clone(), false).materialize_cursor();
                 // Normalized once per key so the two index loops below (Borrowed vs
@@ -107957,6 +108051,20 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
         // it supersedes whatever the retried-past call decided.
         stash.begin();
         stopped_at = None;
+        if let Some(read) = yq_computed_pattern_read::<S>(target, key, &k, optional) {
+            // A key was seen: yq's empty key list, which splats, is not this.
+            first_key = false;
+            let flow =
+                resolve_node_sink::<S>(&read, value, trackable, snapshot, frame, keep, &mut *sink);
+            return match flow {
+                ResolveFlow::Exhausted => Demand::Continue,
+                ResolveFlow::Stopped => {
+                    stopped_at = Some(pipe_retry_generation());
+                    Demand::Stop
+                }
+                ResolveFlow::Escaped(escape) => stash.stop(Control::from(escape)),
+            };
+        }
         // The shared exit every escape arm below funnels through, so parking
         // the escape and stopping the driver can't drift between arms.
         // Nothing is folded in as a prefix any more: every branch produced
@@ -140335,47 +140443,103 @@ fn yq_del_walk_expr_inner(
                 }
                 for k in &keys {
                     for tnode in &target_nodes {
-                        match k {
-                            OwnedValue::String(s) => {
-                                if let YqDelNode::Live {
-                                    path,
-                                    value_override: None,
-                                    ..
-                                } = tnode
-                                {
-                                    if matches!(yq_del_lookup_doc(doc, path), Some(owned_null!())) {
-                                        if !field_wildcard {
-                                            yq_del_vivify_doc_null_to_object(doc, path);
+                        // #9283: a computed pattern key stands for the names it matches in this node.
+                        let names = yq_computed_pattern_names(key, k, tnode.value(doc));
+                        for k in names.as_deref().unwrap_or_else(|| core::slice::from_ref(k)) {
+                            match k {
+                                OwnedValue::String(s) => {
+                                    if let YqDelNode::Live {
+                                        path,
+                                        value_override: None,
+                                        ..
+                                    } = tnode
+                                    {
+                                        if matches!(
+                                            yq_del_lookup_doc(doc, path),
+                                            Some(owned_null!())
+                                        ) {
+                                            if !field_wildcard {
+                                                yq_del_vivify_doc_null_to_object(doc, path);
+                                            }
+                                            continue;
                                         }
-                                        continue;
+                                    }
+                                    if let Some(next) = yq_del_step_field(
+                                        tnode.clone(),
+                                        s,
+                                        doc,
+                                        optional,
+                                        mode.absent_field_is_null(),
+                                    )? {
+                                        out.push(next);
                                     }
                                 }
-                                if let Some(next) = yq_del_step_field(
-                                    tnode.clone(),
-                                    s,
-                                    doc,
-                                    optional,
-                                    mode.absent_field_is_null(),
-                                )? {
-                                    out.push(next);
+                                k if yq_index_key_is_numeric(k) => {
+                                    let on_arr_or_null = matches!(
+                                        tnode.value(doc),
+                                        owned_null!(OwnedValue::Array(_))
+                                    );
+                                    if on_arr_or_null {
+                                        if matches!(tnode.value(doc), OwnedValue::Array(_))
+                                            && yq_array_number_key_refused::<YqSemantics>(k)
+                                        {
+                                            let err = yq_array_number_key_error();
+                                            if suppresses(&err, optional) {
+                                                continue;
+                                            }
+                                            return Err(err.into());
+                                        }
+                                        if matches!(tnode.value(doc), owned_null!())
+                                            && yq_array_number_key_refused::<YqSemantics>(k)
+                                        {
+                                            if let YqDelNode::Live {
+                                                path,
+                                                value_override: None,
+                                                ..
+                                            } = tnode
+                                            {
+                                                yq_del_vivify_doc_null_to_object(doc, path);
+                                            }
+                                            continue;
+                                        }
+                                        if let Some(idx) = yq_del_number_key_to_i64(k) {
+                                            if let Some(next) =
+                                                yq_del_step_index(tnode.clone(), idx, doc)?
+                                            {
+                                                out.push(next);
+                                            }
+                                        }
+                                    } else if matches!(tnode.value(doc), OwnedValue::Object(_)) {
+                                        if let Some(text) = yq_mapping_index_text::<YqSemantics>(k)
+                                        {
+                                            // Computed and spelled numeric keys in `IndexExpr`
+                                            // (`del(.a[0 + 1])`, `del(.m[0x1])`, `del(.m[-0])`) name
+                                            // the mapping key for deletion (`Field`); only literal
+                                            // `Expr::Index` uses `ObjectIntKey`.
+                                            if let Some(next) = yq_del_step_field(
+                                                tnode.clone(),
+                                                &text,
+                                                doc,
+                                                optional,
+                                                mode.absent_field_is_null(),
+                                            )? {
+                                                out.push(next);
+                                            }
+                                        }
+                                    }
                                 }
-                            }
-                            k if yq_index_key_is_numeric(k) => {
-                                let on_arr_or_null =
-                                    matches!(tnode.value(doc), owned_null!(OwnedValue::Array(_)));
-                                if on_arr_or_null {
-                                    if matches!(tnode.value(doc), OwnedValue::Array(_))
-                                        && yq_array_number_key_refused::<YqSemantics>(k)
-                                    {
-                                        let err = yq_array_number_key_error();
+                                _ => match tnode.value(doc) {
+                                    OwnedValue::Array(_) => {
+                                        let err = EvalError::cannot_index_with_type(
+                                            "array",
+                                            owned_type_name(k),
+                                        );
                                         if suppresses(&err, optional) {
                                             continue;
                                         }
                                         return Err(err.into());
                                     }
-                                    if matches!(tnode.value(doc), owned_null!())
-                                        && yq_array_number_key_refused::<YqSemantics>(k)
-                                    {
+                                    owned_null!() => {
                                         if let YqDelNode::Live {
                                             path,
                                             value_override: None,
@@ -140384,69 +140548,24 @@ fn yq_del_walk_expr_inner(
                                         {
                                             yq_del_vivify_doc_null_to_object(doc, path);
                                         }
-                                        continue;
                                     }
-                                    if let Some(idx) = yq_del_number_key_to_i64(k) {
-                                        if let Some(next) =
-                                            yq_del_step_index(tnode.clone(), idx, doc)?
+                                    OwnedValue::Object(_) => {
+                                        if let Some(text) = yq_mapping_index_text::<YqSemantics>(k)
                                         {
-                                            out.push(next);
+                                            if let Some(next) = yq_del_step_field(
+                                                tnode.clone(),
+                                                &text,
+                                                doc,
+                                                optional,
+                                                mode.absent_field_is_null(),
+                                            )? {
+                                                out.push(next);
+                                            }
                                         }
                                     }
-                                } else if matches!(tnode.value(doc), OwnedValue::Object(_)) {
-                                    if let Some(text) = yq_mapping_index_text::<YqSemantics>(k) {
-                                        // Computed and spelled numeric keys in `IndexExpr`
-                                        // (`del(.a[0 + 1])`, `del(.m[0x1])`, `del(.m[-0])`) name
-                                        // the mapping key for deletion (`Field`); only literal
-                                        // `Expr::Index` uses `ObjectIntKey`.
-                                        if let Some(next) = yq_del_step_field(
-                                            tnode.clone(),
-                                            &text,
-                                            doc,
-                                            optional,
-                                            mode.absent_field_is_null(),
-                                        )? {
-                                            out.push(next);
-                                        }
-                                    }
-                                }
+                                    _ => {}
+                                },
                             }
-                            _ => match tnode.value(doc) {
-                                OwnedValue::Array(_) => {
-                                    let err = EvalError::cannot_index_with_type(
-                                        "array",
-                                        owned_type_name(k),
-                                    );
-                                    if suppresses(&err, optional) {
-                                        continue;
-                                    }
-                                    return Err(err.into());
-                                }
-                                owned_null!() => {
-                                    if let YqDelNode::Live {
-                                        path,
-                                        value_override: None,
-                                        ..
-                                    } = tnode
-                                    {
-                                        yq_del_vivify_doc_null_to_object(doc, path);
-                                    }
-                                }
-                                OwnedValue::Object(_) => {
-                                    if let Some(text) = yq_mapping_index_text::<YqSemantics>(k) {
-                                        if let Some(next) = yq_del_step_field(
-                                            tnode.clone(),
-                                            &text,
-                                            doc,
-                                            optional,
-                                            mode.absent_field_is_null(),
-                                        )? {
-                                            out.push(next);
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            },
                         }
                     }
                 }

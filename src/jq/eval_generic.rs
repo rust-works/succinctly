@@ -25673,7 +25673,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                     return head;
                 }
             }
-            eval_index_expr::<S, V>(target, key, value, optional, cursor)
+            eval_index_expr::<S, V>(target, key, value, optional, cursor, false)
         }
 
         // #4163: jq defines `nth(n)` as `n as $n | .[$n]`, and the owned evaluator already
@@ -25682,7 +25682,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         // evaluation -- 113 s against `.[$i]`'s 0.8 s for 16,000 reads of a 16,000-element array.
         // By reference, as the resolver's own `Builtin::Nth` arm does: no rebuilt `IndexExpr`.
         Expr::Builtin(Builtin::Nth(n)) => {
-            eval_index_expr::<S, V>(&Expr::Identity, n, value, optional, cursor)
+            eval_index_expr::<S, V>(&Expr::Identity, n, value, optional, cursor, false)
         }
 
         // Handled natively for the same two reasons as `Expr::IndexExpr`
@@ -28561,6 +28561,23 @@ fn yq_each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
     let sum_or_merge = crate::jq::eval::yq_sum_or_merge_read::<S>(target);
     let escape = StashedEscape::new();
     let mut index_key = |k: &OwnedValue| -> bool {
+        if let Some(read) = crate::jq::eval::yq_computed_pattern_read::<S>(target, key, k, optional)
+        {
+            let flow = with_opt_node_origin(outer_origin, || {
+                eval_each_generic::<S, V>(&read, value.clone(), false, cursor, &mut *sink)
+            });
+            return match flow {
+                Flow::Exhausted => true,
+                Flow::Stopped { pending: None } => false,
+                Flow::Stopped {
+                    pending: Some(control),
+                }
+                | Flow::Escaped(control) => {
+                    escape.stop(control);
+                    false
+                }
+            };
+        }
         let mut targets: Vec<(GenericItem<V>, bool)> = Vec::new();
         let target_flow = with_opt_node_origin(outer_origin, || {
             eval_each_generic::<S, V>(target, value.clone(), false, cursor, &mut |item| {
@@ -33521,6 +33538,7 @@ fn each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
                 };
                 if process_index_key::<S, V>(
                     target,
+                    key,
                     &k,
                     value.clone(),
                     optional,
@@ -33541,6 +33559,7 @@ fn each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
                 };
                 if process_index_key::<S, V>(
                     target,
+                    key,
                     &k,
                     value.clone(),
                     optional,
@@ -33566,6 +33585,7 @@ fn each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
                 for k in &ks {
                     if !process_index_key::<S, V>(
                         target,
+                        key,
                         k,
                         value.clone(),
                         optional,
@@ -33600,6 +33620,7 @@ fn each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
                                      // call; a struct would just rename the same fields.
 fn process_index_key<S: EvalSemantics, V: DocumentValue>(
     target: &Expr,
+    key: &Expr,
     k: &OwnedValue,
     value: V,
     optional: bool,
@@ -33644,8 +33665,23 @@ fn process_index_key<S: EvalSemantics, V: DocumentValue>(
             TargetEnd::Exhausted => true,
         };
     }
+    if let Some(read) = crate::jq::eval::yq_computed_pattern_read::<S>(target, key, k, optional) {
+        return match eval_each_generic::<S, V>(&read, value, false, cursor, sink) {
+            Flow::Exhausted => true,
+            Flow::Stopped { pending: None } => false,
+            Flow::Stopped {
+                pending: Some(control),
+            }
+            | Flow::Escaped(control) => {
+                escape.stop(control);
+                false
+            }
+        };
+    }
     let literal_key = owned_index_key_to_expr::<S>(k);
-    let one_key_result = eval_index_expr::<S, V>(target, &literal_key, value, optional, cursor);
+    let by_name = key.is_yq_wildcard_key();
+    let one_key_result =
+        eval_index_expr::<S, V>(target, &literal_key, value, optional, cursor, by_name);
     match drain_result_generic(one_key_result, sink) {
         Flow::Exhausted => true,
         Flow::Stopped { .. } => false,
@@ -45735,6 +45771,8 @@ fn eval_index_expr<S: EvalSemantics, V: DocumentValue>(
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
+    // `key` is a name a wildcard step matched, not to be matched again (#9283).
+    by_name: bool,
 ) -> GenericResult<V> {
     // #7572: a target with an effect runs depth-first, as in `eval::eval_index_expr`.
     if crate::jq::eval::generator_runs_depth_first::<S>(target) {
@@ -45901,6 +45939,34 @@ fn eval_index_expr<S: EvalSemantics, V: DocumentValue>(
         enum KeyTargets<V: DocumentValue> {
             Native(Vec<(V, Option<V::Cursor>)>),
             Owned(Vec<OwnedValue>),
+        }
+        if let Some(read) = crate::jq::eval::yq_computed_pattern_read::<S>(target, key, k, optional)
+            .filter(|_| !by_name)
+        {
+            let mut matched: Vec<GenericItem<V>> = Vec::new();
+            let flow = eval_each_generic::<S, V>(&read, value.clone(), false, cursor, &mut |item| {
+                matched.push(item);
+                Demand::Continue
+            });
+            for item in matched {
+                match item {
+                    GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) if !any_owned => {
+                        cursors.push(c);
+                    }
+                    other => {
+                        let v = match generic_item_into_owned::<V, S>(other) {
+                            Ok(v) => v,
+                            Err(control) => escape_generic!(control),
+                        };
+                        ensure_owned!();
+                        owned.push(v);
+                    }
+                }
+            }
+            if let Flow::Escaped(control) = flow {
+                escape_generic!(control);
+            }
+            break 'process_one_key;
         }
         let key_targets = match eval_single::<S, V>(target, value.clone(), false, cursor) {
             GenericResult::Error(e) => escape_generic!(Control::Error(e)),
@@ -56048,6 +56114,18 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
             (t, stepped)
         });
         for tpos in targets.iter() {
+            // #9283: a pattern is stepped as its written form, to the members it matches.
+            if let Some(read) = crate::jq::eval::yq_computed_pattern_read::<S>(
+                &Expr::Identity,
+                key,
+                &component,
+                bracket_optional,
+            ) {
+                match path_context_step_generic::<S, V>(&read, tpos, out) {
+                    Ok(()) => continue,
+                    Err(control) => return walk_error.stop(control),
+                }
+            }
             if let Some(stepped) =
                 path_context_step_spelled_key::<S, V>(&component, bracket_optional, tpos, out)
             {
@@ -72141,7 +72219,14 @@ fn owned_identity_index_read<S: EvalSemantics>(
     target: &Expr,
     target_value: &OwnedValue,
     k: &OwnedValue,
+    by_name: bool,
 ) -> Expr {
+    // #9283: a name a wildcard step matched is read as it is, not matched again.
+    if let OwnedValue::String(name) = k {
+        if by_name && Expr::is_yq_key_pattern(name) {
+            return Expr::pipe(vec![target.clone(), Expr::Field(name.to_string())]);
+        }
+    }
     if S::TAG == EvalTag::Yq
         && matches!(unwrap_paren(target), Expr::Identity)
         && matches!(target_value, OwnedValue::Array(_))
@@ -72292,8 +72377,33 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                     Ok(None) => return Demand::Continue,
                     Err(e) => return walk_error.stop(Control::Error(e.clone())),
                 };
+                // #9283: a computed pattern is stepped as its written form, which names each
+                // member it matches.
+                if let Some(read) = crate::jq::eval::yq_computed_pattern_read::<S>(
+                    &Expr::Identity,
+                    key,
+                    &k,
+                    bracket_optional,
+                ) {
+                    return match owned_identity_step::<S, V>(
+                        &read,
+                        target_value,
+                        target_id,
+                        optional,
+                        out,
+                    ) {
+                        Ok(()) => Demand::Continue,
+                        Err(control) => walk_error.stop(control),
+                    };
+                }
+                let by_name = key.is_yq_wildcard_key();
                 let (values, control) = owned_identity_values::<S>(
-                    &wrap(owned_identity_index_read::<S>(target, target_value, &k)),
+                    &wrap(owned_identity_index_read::<S>(
+                        target,
+                        target_value,
+                        &k,
+                        by_name,
+                    )),
                     value,
                     optional,
                     &id.root_witness(),

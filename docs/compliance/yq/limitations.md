@@ -8112,7 +8112,9 @@ and `del()` all follow the matching keys.
 `del()` turns a `null` into `{}` for a pattern in brackets and leaves it for a wildcard field step (`del(.m.a*)` over `m: ~`), as yq does.
 **Resolved ([#9267](https://github.com/rust-works/succinctly/issues/9267)):** a wildcard applied to an alias value (`.n.a*` where `n: *x`) follows the alias, as yq does.
 **Resolved ([#9278](https://github.com/rust-works/succinctly/issues/9278)):** a wildcard read looks through a `<<` merge key, as `.[]` does, instead of listing it as an ordinary key.
-A pattern read from a variable or a path (`.m[$p, "b"]`, `.m[.p, "b"]`) is looked up exactly ([#9283](https://github.com/rust-works/succinctly/issues/9283)).
+**Resolved ([#9283](https://github.com/rust-works/succinctly/issues/9283)):** a key computed from a value (`.m[.p]`, `.m[$p, "b"]`, `.m["a" + "*"]`) is matched as a written one is, in each mapping it indexes, by reads, writes and `del()`.
+A key that is an alias differs: yq looks up the alias's name (`.m[.s]` over `r: &r a*` / `s: *r` reads `r`), where succinctly looks up the value the alias names, so here `a*` is matched as a pattern.
+Writes differ with it: `.m[.s] = 9` and `del(.m[.s])` change every member `a*` matches, where yq changes none of them (it writes or deletes `r`).
 **Resolved ([#9284](https://github.com/rust-works/succinctly/issues/9284)):** a write through a pattern to a value the filter built (`{"a": 1}.a* = 9`) leaves the document unchanged, and `del(select(.m["a*"] == 1))` over `m: ~` writes `{}`.
 **Resolved ([#2800](https://github.com/rust-works/succinctly/issues/2800)):** an
 *unquoted* `*` is part of the name too (`.ab*`, `.*`, `.*c`, `.a**`, `.a*b`), as is a leading digit
@@ -8121,9 +8123,8 @@ and not a product (`.a * 2` is one), and `.a*=2` is `.a* = 2`. A pattern matches
 so `*` also finds `1: y`, `true: t` and `1.5: w` (the generator spells a matching key with
 `tostring` and the ordinary string lookup finds it), and `has(k)` on a mapping compares the key
 text for any scalar `k` (`has(1)`, `has(true)`, `has(1.5)`); a leading-zero literal compares by
-its resolved text (`has(01)` is true here, false in yq, the recorded `01` residual). One gap
-remains: a *computed* string key (`.[ "x?" + "?" ]`) is still an exact lookup, because it is not
-a literal in the filter text. Once a name holds a `*` the rest of the run stays in it, as in yq (`.a*+=3` writes the key `a*+`).
+its resolved text (`has(01)` is true here, false in yq, the recorded `01` residual).
+Once a name holds a `*` the rest of the run stays in it, as in yq (`.a*+=3` writes the key `a*+`).
 **Resolved ([#4237](https://github.com/rust-works/succinctly/issues/4237), the rest of
 [#4079](https://github.com/rust-works/succinctly/issues/4079)):** the same holds for a plain name:
 yq's `PathElement` token is `\.[^ ;\}\{\:\[\],\|\.\[\(\)=\n!]+\??`, so every operator byte
