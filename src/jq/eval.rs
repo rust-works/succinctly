@@ -56462,6 +56462,9 @@ fn eval_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             each_index_expr::<W, S>(target, key, value, optional, sink)
         });
     }
+    if !by_name && yq_index_is_container_major::<S>(target, key) {
+        return eval_container_major_index::<W, S>(target, key, value, optional);
+    }
     let sum_or_merge = yq_sum_or_merge_read::<S>(target);
     // (3) Keys first: an empty key stream must not evaluate the target.
     //
@@ -57055,6 +57058,106 @@ fn eval_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// #4464), which would turn a no-op write into a failure.
 pub(crate) fn yq_empty_index_children(target: &Expr) -> Expr {
     Expr::Pipe(vec![target.clone(), Expr::Optional(Box::new(Expr::Iterate))].into())
+}
+
+/// Whether `E[K]` is read container by container (#9358): yq mode, where `E` may yield several
+/// containers and `K` several keys.
+///
+/// yq evaluates `E` and `K` once each and takes every key of the first container, then every key
+/// of the next, where jq's `K as $k | E | .[$k]` takes the first key of every container:
+/// `.m[][("n", "a")]` is `n`, `a` of the first member, then `n`, `a` of the second. With one
+/// container or one key the two orders are the same, and the key-outer loop stays. A wildcard key
+/// ([`Expr::is_yq_wildcard_key`]) is matched against the mapping it reads, so it is already read
+/// per container.
+pub(crate) fn yq_index_is_container_major<S: EvalSemantics>(target: &Expr, key: &Expr) -> bool {
+    S::TAG == EvalTag::Yq
+        && !yields_at_most_one_value(key)
+        && !yields_at_most_one_value(target)
+        && !key.is_yq_wildcard_key()
+}
+
+/// The read [`yq_index_is_container_major`] describes, over the keys `K` yielded (#9358).
+///
+/// Several keys are read off each output of `target` in turn, `E | .[k1, k2]`. One key keeps the
+/// target in place, and none is every child ([`yq_empty_index_children`]). After a `+` or `*` an
+/// absent key answers nothing ([`yq_sum_or_merge_read`]); `null + .` keeps that and is each output
+/// unchanged (`. + null` raises over a mapping).
+pub(crate) fn yq_container_major_index<S: EvalSemantics>(
+    target: &Expr,
+    keys: Vec<OwnedValue>,
+    optional: bool,
+) -> Expr {
+    let wrap = |read: Expr| if optional { read.optional() } else { read };
+    let mut keys: Vec<Expr> = keys.into_iter().map(Expr::tracked_value).collect();
+    match keys.len() {
+        0 => yq_empty_index_children(target),
+        1 => wrap(Expr::index_by(target.clone(), keys.remove(0))),
+        _ => {
+            let container = if yq_sum_or_merge_read::<S>(target) {
+                Expr::arithmetic(ArithOp::Add, Expr::Literal(Literal::Null), Expr::Identity)
+            } else {
+                Expr::Identity
+            };
+            Expr::Pipe(
+                vec![
+                    target.clone(),
+                    wrap(Expr::index_by(container, Expr::Comma(keys))),
+                ]
+                .into(),
+            )
+        }
+    }
+}
+
+/// [`eval_index_expr`] for a read [`yq_index_is_container_major`] flagged (#9358). Out of line, so
+/// its locals stay out of the frame of a function that recurses once per nesting level.
+#[inline(never)]
+fn eval_container_major_index<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    target: &Expr,
+    key: &Expr,
+    value: StandardJson<'a, W>,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    let mut keys = Vec::new();
+    let mut undecodable = None;
+    let read = super::eval_generic::yq_key_read::<S, _>(target, key, &value);
+    let mut sink = |item: Item<'a, W>| {
+        let k = match item {
+            // STYLE-0012: the key generator's output; `?` covers the index step alone, as in
+            // `eval_index_expr`.
+            Item::Borrowed(v) => match to_owned_index_key::<_, S>(&v) {
+                Ok(k) => k,
+                Err(e) => return stop_with_escape(&mut undecodable, Control::Error(e)),
+            },
+            Item::Owned(k) => k,
+        };
+        keys.push(k);
+        Demand::Continue
+    };
+    let flow = each_yq_index_key::<S, _, _>(&mut sink, |sink| match &read {
+        YqKeyRead::AsIs => eval_each::<W, S>(key, value.clone(), false, sink),
+        YqKeyRead::Rewritten(rewritten) => eval_each::<W, S>(rewritten, value.clone(), false, sink),
+        YqKeyRead::Created(context) => {
+            super::eval_generic::yq_each_created_key::<S>(key, context, &mut |v| {
+                sink(Item::Owned(v))
+            })
+        }
+    });
+    let ended = match resume_from_escape(undecodable, flow) {
+        Flow::Exhausted | Flow::Stopped { .. } => None,
+        // yq discards what a failing key stream produced (#2326); a halt still owes it (#791).
+        Flow::Escaped(control @ Control::Halt(_)) if !keys.is_empty() => Some(control),
+        Flow::Escaped(control) => return partial(Vec::new(), control),
+    };
+    let read = yq_container_major_index::<S>(target, keys, optional);
+    let result = eval_single::<W, S>(&read, value, false);
+    let Some(control) = ended else {
+        return result;
+    };
+    collect_depth_first::<W, S>(|sink| match drain_result(result, sink) {
+        Flow::Exhausted => Flow::Escaped(control),
+        ended => ended,
+    })
 }
 
 /// Evaluate `E[S:T]` — slicing by computed bounds.

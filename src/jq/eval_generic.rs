@@ -28699,6 +28699,20 @@ fn yq_each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let outer_origin = node_origin::current();
+    if crate::jq::eval::yq_index_is_container_major::<S>(target, key) {
+        return match container_major_index::<S, V>(target, key, &value, optional, cursor) {
+            Ok((read, ended)) => {
+                let flow = with_opt_node_origin(outer_origin, || {
+                    eval_each_generic::<S, V>(&read, value, false, cursor, sink)
+                });
+                match (flow, ended) {
+                    (Flow::Exhausted, Some(control)) => Flow::Escaped(control),
+                    (flow, _) => flow,
+                }
+            }
+            Err(control) => Flow::Escaped(control),
+        };
+    }
     let sum_or_merge = crate::jq::eval::yq_sum_or_merge_read::<S>(target);
     let escape = StashedEscape::new();
     let mut index_key = |k: &OwnedValue| -> bool {
@@ -45912,6 +45926,95 @@ fn index_owned_checked<S: EvalSemantics>(
     index_owned_by_key::<S>(sum_or_merge, target, key, optional)
 }
 
+/// Add the index keys one output of a key generator holds to `keys`, decoded as
+/// [`eval_index_expr`] decodes them.
+fn push_index_keys<S: EvalSemantics, V: DocumentValue>(
+    item: GenericItem<V>,
+    keys: &mut Vec<OwnedValue>,
+) -> Result<(), Control> {
+    // STYLE-0012: the key generator's output; a bracket's `?` covers the index step alone.
+    match item {
+        GenericItem::One(v) => {
+            keys.push(to_owned_index_key::<_, S>(&v).map_err(Control::Error)?);
+        }
+        GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+            keys.push(to_owned_index_key_cursor::<_, S>(&c).map_err(Control::Error)?);
+        }
+        other => {
+            let (ks, ended) = generic_item_to_result(other)
+                .collect_owned_with_escape::<S>()
+                .map_err(Control::Error)?;
+            keys.extend(ks);
+            if let Some(control) = ended {
+                return Err(control);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The read of `E[K]` that takes every key of one container before the next (#9358,
+/// [`crate::jq::eval::yq_index_is_container_major`]), with the halt that ended the key stream
+/// after some keys, or the escape that leaves nothing to read.
+fn container_major_index<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    key: &Expr,
+    value: &V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+) -> Result<(Expr, Option<Control>), Control> {
+    let mut keys = Vec::new();
+    let mut undecodable = None;
+    let read = yq_key_read::<S, V>(target, key, value);
+    let mut sink = |item: GenericItem<V>| match push_index_keys::<S, V>(item, &mut keys) {
+        Ok(()) => Demand::Continue,
+        Err(control) => stop_with_escape(&mut undecodable, control),
+    };
+    let flow = crate::jq::eval::each_yq_index_key::<S, _, _>(&mut sink, |sink| match &read {
+        YqKeyRead::AsIs => {
+            eval_each_generic::<S, V>(key, value.clone(), false, cursor, &mut |item| sink(item))
+        }
+        YqKeyRead::Rewritten(rewritten) => {
+            yq_each_rewritten_key::<S, V>(rewritten, value, cursor, sink)
+        }
+        YqKeyRead::Created(context) => {
+            yq_each_created_key::<S>(key, context, &mut |v| sink(GenericItem::Owned(v)))
+        }
+    });
+    let ended = match resume_from_escape(undecodable, flow) {
+        Flow::Exhausted | Flow::Stopped { .. } => None,
+        // yq discards what a failing key stream produced (#2326); a halt still owes it (#791).
+        Flow::Escaped(control @ Control::Halt(_)) if !keys.is_empty() => Some(control),
+        Flow::Escaped(control) => return Err(control),
+    };
+    let read = crate::jq::eval::yq_container_major_index::<S>(target, keys, optional);
+    Ok((read, ended))
+}
+
+/// [`eval_index_expr`] for a read that is container-major (#9358). Out of line, so its locals stay
+/// out of the frame of a function that recurses once per nesting level.
+#[inline(never)]
+fn eval_container_major_index<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    key: &Expr,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+) -> GenericResult<V> {
+    let (read, ended) = match container_major_index::<S, V>(target, key, &value, optional, cursor) {
+        Ok(read) => read,
+        Err(control) => return partial_generic(Vec::new(), control),
+    };
+    let result = eval_single::<S, V>(&read, value, false, cursor);
+    let Some(control) = ended else {
+        return result;
+    };
+    collect_drive_generic::<S, V>(|sink| match drain_result_generic(result, sink) {
+        Flow::Exhausted => Flow::Escaped(control),
+        ended => ended,
+    })
+}
+
 /// Evaluate `E[K]` — indexing by a computed key.
 ///
 /// The counterpart of `eval::eval_index_expr`; see that function for why the
@@ -45931,6 +46034,9 @@ fn eval_index_expr<S: EvalSemantics, V: DocumentValue>(
         return collect_drive_generic::<S, V>(|sink| {
             each_index_expr_generic::<S, V>(target, key, value, optional, cursor, sink)
         });
+    }
+    if !by_name && crate::jq::eval::yq_index_is_container_major::<S>(target, key) {
+        return eval_container_major_index::<S, V>(target, key, value, optional, cursor);
     }
     let sum_or_merge = crate::jq::eval::yq_sum_or_merge_read::<S>(target);
     // Keys first: an empty key stream must not evaluate the target at all.
@@ -56263,10 +56369,17 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
     let walk_error = StashedEscape::new();
     let key_direct_retry = crate::jq::eval::direct_pattern_retry(key);
     let mut keys_seen = false;
+    // #9358: every key of one target position before the next one, as the value route reads them.
+    let container_major = crate::jq::eval::yq_index_is_container_major::<S>(target, key);
+    let mut components = Vec::new();
     // #8439: yq reads the key read-only, as the value route does
     // ([`crate::jq::eval::each_yq_index_key`]); the sink is back in `was_read_only`'s scope.
     let mut on_component = |component: OwnedValue| {
         keys_seen = true;
+        if container_major {
+            components.push(Expr::tracked_value(component));
+            return Demand::Continue;
+        }
         walk_error.begin();
         let _scope = was_read_only.then(yq_read_only_context::enter);
         let (targets, _) = targets.get_or_insert_with(|| {
@@ -56403,6 +56516,21 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
             path_context_step_generic::<S, V>(&children, tpos, out)?;
         }
         return stepped.map_err(|c| path_context_component_escape::<S, V>(out, produced_from, c));
+    }
+    if !components.is_empty() {
+        let keys = Expr::Comma(components);
+        let mut stepped_targets = Vec::new();
+        let stepped = path_context_step_target::<S, V>(target, pos, &mut stepped_targets);
+        for tpos in &stepped_targets {
+            path_context_step_computed_index::<S, V>(
+                &Expr::Identity,
+                &keys,
+                bracket_optional,
+                tpos,
+                out,
+            )?;
+        }
+        targets = Some((Vec::new(), stepped));
     }
     // The key stream's own escape (a `halt` after some keys, #1897) is
     // reported after every position the keys before it reached -- jq's
