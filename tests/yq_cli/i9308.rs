@@ -7,22 +7,32 @@ use std::process::Command;
 use anyhow::Result;
 use tempfile::TempDir;
 
-/// Runs `yq -i --front-matter=process FILTER f.md g.md` and returns what `f.md` holds afterwards.
-fn first_file_after(filter: &str, f: &str, g: &str) -> Result<String> {
+/// Writes `files`, runs `yq -i --front-matter=process ARGS` over all of them and returns what the
+/// first holds afterwards.
+fn first_file_after_all(args: &[&str], files: &[(&str, &str)]) -> Result<String> {
     let dir = TempDir::new()?;
-    std::fs::write(dir.path().join("f.md"), f)?;
-    std::fs::write(dir.path().join("g.md"), g)?;
+    for (name, text) in files {
+        std::fs::write(dir.path().join(name), text)?;
+    }
     let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
-        .args(["yq", "-i", "--front-matter=process", filter, "f.md", "g.md"])
+        .args(["yq", "-i", "--front-matter=process"])
+        .args(args)
+        .args(files.iter().map(|(name, _)| name))
         .current_dir(dir.path())
         .output()?;
     assert!(
         output.status.success(),
-        "`{filter}`: {}",
+        "{args:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(std::fs::read_to_string(dir.path().join("g.md"))?, g);
-    Ok(std::fs::read_to_string(dir.path().join("f.md"))?)
+    for (name, text) in &files[1..] {
+        assert_eq!(&std::fs::read_to_string(dir.path().join(name))?, text);
+    }
+    Ok(std::fs::read_to_string(dir.path().join(files[0].0))?)
+}
+
+fn first_file_after(filter: &str, f: &str, g: &str) -> Result<String> {
+    first_file_after_all(&[filter], &[("f.md", f), ("g.md", g)])
 }
 
 #[test]
@@ -59,5 +69,33 @@ fn a_first_file_that_printed_its_body_gains_nothing_9308() -> Result<()> {
         "---\nu: 1\n---\ny",
     )?;
     assert_eq!(got, "---\nt: 1\n---\nbody\n");
+    Ok(())
+}
+
+/// yq: a result that ends the output without a line break runs into the body, as yq writes it.
+#[test]
+fn a_result_without_a_line_break_is_left_as_yq_writes_it_9308() -> Result<()> {
+    let files = [("f.md", "---\nt: 1\n---\nbody\n"), ("g.md", "u: abc\n")];
+    let got = first_file_after_all(&["-o=xml", "select(fi == 1) | .u"], &files)?;
+    assert_eq!(got, "abc---\nbody\n");
+    Ok(())
+}
+
+#[test]
+fn a_body_in_the_middle_of_the_files_keeps_its_own_line_9308() -> Result<()> {
+    let files = [
+        ("f.md", "---\nt: 1\n---\nbody\n"),
+        ("g.md", "---\nu: 1\n---\ny"),
+        ("h.yaml", "v: 1\n"),
+    ];
+    for (filter, want) in [
+        (
+            "select(.u == 1 or .v == 1)",
+            "---\nu: 1\n---\ny\n---\nv: 1\n---\nbody\n",
+        ),
+        ("select(.u == 1)", "---\nu: 1\n---\ny\n---\nbody\n"),
+    ] {
+        assert_eq!(first_file_after_all(&[filter], &files)?, want, "`{filter}`");
+    }
     Ok(())
 }
