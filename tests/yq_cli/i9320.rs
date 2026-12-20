@@ -230,3 +230,61 @@ fn an_identity_stage_in_a_group_passes_its_node_on_9320() -> Result<()> {
     check(doc, rows)?;
     Ok(())
 }
+
+/// A group raises what its stages raise, after a stage that made a value and where one of them reads
+/// that value's position too.
+#[test]
+fn an_error_in_a_group_is_raised_9320() -> Result<()> {
+    let doc = "tmpl: &t {n: 1, l: [1, 2], o: {r: 5}}\nweb: *t\n";
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("with(.tmpl; (key | error(.)) | .n = 9)", "tmpl"),
+        ("with(.tmpl; (.o | key | error(.)) | .n = 9)", "o"),
+        (r#"with(.tmpl; (key | path | error("p")) | .n = 9)"#, "p"),
+        (r#"with(.tmpl; (.o | length | path | error("p")) | .n = 9)"#, "p"),
+        ("with(.tmpl; (select(.n == 1) | key | error(.)) | .n = 9)", "tmpl"),
+        ("with(.tmpl; (.n = 2 | key | error(.)) | .n = 9)", "tmpl"),
+        (r#"with(.tmpl; (.o? | .l[] | error("g")) | . = 4)"#, "g"),
+        (r#"with(.tmpl; 5 | error("x") | .n = 9)"#, "x"),
+        ("with(.tmpl; ((key | error(.)) | .x) | .n = 9)", "tmpl"),
+        ("with(.tmpl; (.. | .l) | .new = 1)", "cannot index array with 'l'"),
+        ("with(.tmpl; (. as $v | .new = $v.n | .l) | .o |= (.r = 2))", "cannot index array with 'o'"),
+        ("with(.tmpl; (.o | key | path) | .n = 9)", "cannot index array with 'n'"),
+        ("with(.web; (key | error(.)) | .n = 9)", "web"),
+        ("with(.web; (.o | key | error(.)) | .n = 9)", "o"),
+        (r#"with(.web; (key | path | error("p")) | .n = 9)"#, "p"),
+        (r#"with(.web; (.o | length | path | error("p")) | .n = 9)"#, "p"),
+        ("with(.web; (select(.n == 1) | key | error(.)) | .n = 9)", "web"),
+        ("with(.web; (.n = 2 | key | error(.)) | .n = 9)", "web"),
+        (r#"with(.web; (.o? | .l[] | error("g")) | . = 4)"#, "g"),
+        (r#"with(.web; 5 | error("x") | .n = 9)"#, "x"),
+        ("with(.web; ((key | error(.)) | .x) | .n = 9)", "web"),
+        ("with(.web; (.. | .l) | .new = 1)", "cannot index array with 'new'"),
+        ("with(.web; (. as $v | .new = $v.n | .l) | .o |= (.r = 2))", "cannot index array with 'o'"),
+        ("with(.web; (.o | key | path) | .n = 9)", "cannot index array with 'n'"),
+        ("with(.tmpl.l; (key | error(.)) | .n = 9)", "l"),
+        ("with(.tmpl.l; (.o | key | error(.)) | .n = 9)", "cannot index array with 'o'"),
+        (r#"with(.tmpl.l; (key | path | error("p")) | .n = 9)"#, "p"),
+        (r#"with(.tmpl.l; (.o | length | path | error("p")) | .n = 9)"#, "cannot index array with 'o'"),
+        ("with(.tmpl.l; (select(.n == 1) | key | error(.)) | .n = 9)", "cannot index array with 'n'"),
+        ("with(.tmpl.l; (.n = 2 | key | error(.)) | .n = 9)", "cannot index array with 'n'"),
+        (r#"with(.tmpl.l; (.o? | .l[] | error("g")) | . = 4)"#, "g"),
+        (r#"with(.tmpl.l; 5 | error("x") | .n = 9)"#, "x"),
+        ("with(.tmpl.l; ((key | error(.)) | .x) | .n = 9)", "l"),
+        ("with(.tmpl.l; (.. | .l) | .new = 1)", "cannot index array with 'l'"),
+        ("with(.tmpl.l; (. as $v | .new = $v.n | .l) | .o |= (.r = 2))", "cannot index array with 'new'"),
+        ("with(.tmpl.l; (.o | key | path) | .n = 9)", "cannot index array with 'o'"),
+    ];
+    for (filter, error) in rows {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
+        assert!(stderr.contains(error), "{filter}: {stderr}");
+    }
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("with(.tmpl; (key | length) | .n = 9)", r#"{"tmpl":{"n":1,"l":[1,2],"o":{"r":5}},"web":{"n":1,"l":[1,2],"o":{"r":5}}}"#),
+        ("with(.web; (key | length) | .n = 9)", r#"{"tmpl":{"n":1,"l":[1,2],"o":{"r":5}},"web":{"n":1,"l":[1,2],"o":{"r":5}}}"#),
+        ("with(.tmpl.l; (key | length) | .n = 9)", r#"{"tmpl":{"n":1,"l":[1,2],"o":{"r":5}},"web":{"n":1,"l":[1,2],"o":{"r":5}}}"#),
+    ];
+    check(doc, rows)
+}
