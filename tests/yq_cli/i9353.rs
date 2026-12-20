@@ -111,7 +111,7 @@ fn a_fold_that_reads_its_variables_node_folds_nothing_over_an_empty_source() {
         r#""!!int""#,
     );
     check(
-        r#"{"x": 1} | ((select(false) | "k") as $z ireduce (0; [$z, $z | path]))"#,
-        r#"["k",[]]"#,
+        r#"{"x": 1} | ((select(false) | "k") as $z ireduce (0; $z | tag))"#,
+        r#""!!str""#,
     );
 }
