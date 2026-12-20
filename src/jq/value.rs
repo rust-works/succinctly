@@ -7506,13 +7506,17 @@ impl OwnedValue {
         let Some((text, copied_merges)) = self.to_json_for_reindex_within::<S>(budget)? else {
             return Ok(None);
         };
-        ReindexedDoc::new(
+        let mut doc = ReindexedDoc::new(
             text,
             S::REINDEX_BRIDGE_KEEPS_IDENTITY.then_some(self),
             self.is_scalar_root(),
             copied_merges,
-        )
-        .map(Some)
+        )?;
+        // #9420: a right side or an update body is re-indexed here.
+        if S::TAG == EvalTag::Yq && crate::jq::node_text::active() {
+            doc.register_presentation(self);
+        }
+        Ok(Some(doc))
     }
 
     /// How many nodes this value's text writes out, and how many distinct nodes it holds
