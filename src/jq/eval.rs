@@ -2728,6 +2728,9 @@ pub mod alias_identity {
         /// Whether a write of the filter has run ([`mirror_after_write`]): a slice is collapsed
         /// only in the first (#8139).
         wrote: core::cell::Cell<bool>,
+        /// Whether an `explode` ran, which gives aliases nodes of their own that the table still links
+        /// to their anchors ([`note_explode`], #9322).
+        exploded: core::cell::Cell<bool>,
         /// Whether an earlier `del` or `delpaths` rebased the table's positions (#8762).
         rebased: bool,
         /// Whether a write dropped or regrouped an anchor it replaced ([`detach_replaced`],
@@ -2804,6 +2807,7 @@ pub mod alias_identity {
                 merged_prefixes: std::collections::HashSet::new(),
                 pristine: None,
                 wrote: core::cell::Cell::new(false),
+                exploded: core::cell::Cell::new(false),
                 rebased: false,
                 detached: false,
                 cleared_merges: Vec::new(),
@@ -2855,6 +2859,7 @@ pub mod alias_identity {
                 orig_defs: next.orig_defs,
                 pristine: self.pristine.clone(),
                 wrote: self.wrote.clone(),
+                exploded: self.exploded.clone(),
                 rebased: self.rebased,
                 detached: true,
                 cleared_merges: self.cleared_merges.clone(),
@@ -3065,6 +3070,7 @@ pub mod alias_identity {
             table.orig_defs = new_orig_defs;
             table.external_written = RefCell::new(new_external_written);
             table.wrote.set(true);
+            table.exploded.set(self.exploded.get());
             table.rebased = true;
             table.detached = self.detached;
             table.cleared_merges = new_cleared;
@@ -3584,6 +3590,7 @@ pub mod alias_identity {
                 .with_merged(new_merged)
                 .with_merged_mappings(new_mappings);
             table.wrote.set(self.wrote.get());
+            table.exploded.set(self.exploded.get());
             if let Some(pristine) = self
                 .pristine
                 .as_ref()
@@ -3730,6 +3737,20 @@ pub mod alias_identity {
     #[inline(always)]
     pub fn active() -> bool {
         HAS_TABLE.with(std::cell::Cell::get) && !in_update_body()
+    }
+
+    /// Records that an `explode` ran, in an update body too (#9322).
+    pub(crate) fn note_explode() {
+        TABLE.with(|t| {
+            if let Some(table) = t.borrow().as_ref() {
+                table.exploded.set(true);
+            }
+        });
+    }
+
+    /// Whether the installed table still says which positions share a node: no `explode` has run.
+    pub(crate) fn unexploded() -> bool {
+        with_table(|table| !table.exploded.get()).unwrap_or(false)
     }
 
     /// Whether the currently installed table has been rebased past a `del` or `delpaths` (#8762).
@@ -9793,6 +9814,8 @@ pub mod alias_identity {
     ) -> bool {
         false
     }
+
+    pub(crate) fn note_explode() {}
 
     pub(crate) fn writes_miss_reads(
         _doc: &OwnedValue,
@@ -61137,20 +61160,29 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     scalar_slice_noop: bool,
 ) -> QueryResult<'a, W> {
     #[cfg(feature = "std")]
-    if S::TAG == EvalTag::Yq && alias_identity::active() {
-        if let Some([write, value]) = split_body_write(path_expr, filter_expr) {
+    if S::TAG == EvalTag::Yq && alias_identity::unexploded() {
+        if let Some((written, writes, value)) = split_body_write(path_expr, filter_expr) {
             let doc = match to_owned::<S, _>(&input) {
                 Ok(doc) => doc,
                 Err(e) => return suppress_or_raise(e, optional),
             };
-            return match eval_owned_multi::<S>(&Expr::Pipe(vec![write, value].into()), &doc) {
-                Ok(outputs) => match outputs.into_iter().last() {
-                    Some(out) => QueryResult::Owned(out),
-                    None => QueryResult::None,
-                },
-                Err(EvalEscape::Error(e)) => suppress_or_raise(e, optional),
-                Err(escape) => escape.into(),
-            };
+            // A write that stays in the copy needs no split.
+            if alias_identity::leaves_target_through_alias(&Expr::Identity, &written, true, &doc)
+                || body_reaches_through_alias(&written, &writes, &doc)
+            {
+                let write = Expr::Update {
+                    path: Box::new(written),
+                    filter: Box::new(writes),
+                };
+                return match eval_owned_multi::<S>(&Expr::Pipe(vec![write, value].into()), &doc) {
+                    Ok(outputs) => match outputs.into_iter().last() {
+                        Some(out) => QueryResult::Owned(out),
+                        None => QueryResult::None,
+                    },
+                    Err(EvalEscape::Error(e)) => suppress_or_raise(e, optional),
+                    Err(escape) => escape.into(),
+                };
+            }
         }
     }
     eval_update_impl::<W, S>(
@@ -61165,10 +61197,12 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
 /// `target |= body` as two updates, for a body that writes below its target and then answers another
 /// value (#9322): yq makes `.m |= (.e.p = 9 | .n)` as `.m.e.p = 9 | .m |= .n`, so the write reaches
-/// the node an alias names, and `.m |= (.e | .p = 3)` as `.m.e.p = 3 | .m |= .e`. `None` for any
-/// other body, and where the target is not one fixed place.
+/// the node an alias names, and `.m |= (.e | .p = 3)` as `.m.e.p = 3 | .m |= .e`. Answers the node
+/// written at, its writes, and the update that gives the target its value. `None` for any other body,
+/// where the target is not one fixed place, and where a `?` guards a way with an index in it: the
+/// longer path may fail past the `?`.
 #[cfg(feature = "std")]
-fn split_body_write(target: &Expr, body: &Expr) -> Option<[Expr; 2]> {
+fn split_body_write(target: &Expr, body: &Expr) -> Option<(Expr, Expr, Expr)> {
     fn flatten<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) {
         match body {
             Expr::Paren(inner) => flatten(inner, out),
@@ -61214,16 +61248,18 @@ fn split_body_write(target: &Expr, body: &Expr) -> Option<[Expr; 2]> {
     for step in nav {
         written = path_below(&written, step);
     }
-    Some([
-        Expr::Update {
-            path: Box::new(written),
-            filter: Box::new(pipe(writes.to_vec())),
-        },
+    let has = |is: fn(&Expr) -> bool| any_subexpr(&written, &mut |e| is(e));
+    if has(|e| matches!(e, Expr::Optional(_))) && has(|e| matches!(e, Expr::Index { .. })) {
+        return None;
+    }
+    Some((
+        written,
+        pipe(writes.to_vec()),
         Expr::Update {
             path: Box::new(target.clone()),
             filter: Box::new(pipe(nav.iter().chain(rest).copied().collect())),
         },
-    ])
+    ))
 }
 
 /// #2855: `sort_keys(f)` is the one caller that must *not* vivify an absent
@@ -69421,6 +69457,9 @@ fn eval_meta_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         | MetaSlot::FootComment
         | MetaSlot::Comments
         | MetaSlot::Tag => {
+            if slot == MetaSlot::Explode {
+                alias_identity::note_explode();
+            }
             let identity = Expr::Identity;
             let target = meta_write_value_target(target);
             eval_update::<W, S>(&target, &identity, input, optional, true)
