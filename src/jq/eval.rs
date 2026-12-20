@@ -62819,6 +62819,7 @@ fn body_reads_position_on_document(body: &Expr) -> bool {
 fn body_reaches_through_alias(target: &Expr, body: &Expr, doc: &OwnedValue) -> bool {
     let leaves = |path: &Expr, at_end| {
         alias_identity::leaves_target_through_alias(target, path, at_end, doc)
+            || passes_an_unlisted_member(target, path, doc)
     };
     match body {
         Expr::Paren(inner) => body_reaches_through_alias(target, inner, doc),
@@ -62846,6 +62847,19 @@ fn body_reaches_through_alias(target: &Expr, body: &Expr, doc: &OwnedValue) -> b
         | Expr::Builtin(Builtin::Del(path)) => leaves(path, false),
         _ => false,
     }
+}
+
+/// Whether `below`, read from the node at `target`, passes a member that the mapping there finds
+/// through an alias to a merge list (#9361). The target's own value does not hold that member.
+fn passes_an_unlisted_member(target: &Expr, below: &Expr, doc: &OwnedValue) -> bool {
+    let mut above = Vec::new();
+    push_path_components(&mut above, target);
+    alias_identity::concrete_steps(&path_below(target, below), doc).is_some_and(|steps| {
+        (above.len()..steps.len()).any(|at| {
+            matches!(&steps[at], OwnedValue::String(name)
+                if alias_identity::unlisted_member_home(doc, &steps[..at], name).is_some())
+        })
+    })
 }
 
 /// The assignments of `body` that copy what they read (#9311): the path each writes, and the paths its
