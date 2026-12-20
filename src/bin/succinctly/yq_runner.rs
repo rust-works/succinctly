@@ -36632,26 +36632,41 @@ fn eval_all_result_tree<'a>(
     i: usize,
     result: &'a OwnedValue,
     render: &EvalAllRender<'a>,
-) -> (Cow<'a, OwnedValue>, Cow<'a, CommentTree>) {
+) -> (
+    std::borrow::Cow<'a, OwnedValue>,
+    std::borrow::Cow<'a, CommentTree>,
+) {
     let renamed = render.rename_trees.and_then(|trees| trees.get(i)?.as_ref());
     if let Some(tree) = render.merged_tree.or(renamed) {
-        return (Cow::Borrowed(result), Cow::Borrowed(tree));
+        return (
+            std::borrow::Cow::Borrowed(result),
+            std::borrow::Cow::Borrowed(tree),
+        );
     }
     let presented = render
         .presented
         .and_then(|(presented, sources)| presented.tree_of(result, sources));
     let Some(mut tree) = presented else {
-        return (Cow::Borrowed(result), Cow::Owned(CommentTree::empty()));
+        return (
+            std::borrow::Cow::Borrowed(result),
+            std::borrow::Cow::Owned(CommentTree::empty()),
+        );
     };
     // A tree the handles gave may hold an `*alias` its result cannot resolve (one into an
     // earlier document, `[.b]` over `a: &x 1` / `---` / `b: *x`): the soundness pass drops it,
     // as it does for every other printed tree.
     if !holds_alias_mark(&tree) && !holds_merge_record(&tree) {
-        return (Cow::Borrowed(result), Cow::Owned(tree));
+        return (
+            std::borrow::Cow::Borrowed(result),
+            std::borrow::Cow::Owned(tree),
+        );
     }
     let mut value = result.clone();
     enforce_anchor_soundness_printed(&mut value, &mut tree, render.output_config.sort_keys, None);
-    (Cow::Owned(value), Cow::Owned(tree))
+    (
+        std::borrow::Cow::Owned(value),
+        std::borrow::Cow::Owned(tree),
+    )
 }
 
 /// Render `--eval-all` results into `writer`, returning whether any result was truthy and whether
