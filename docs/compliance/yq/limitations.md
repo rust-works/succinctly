@@ -7809,7 +7809,7 @@ The text is indented by the run's `-I` as yq's is (`0` is four spaces, `1` and `
 Since [#9420](https://github.com/rust-works/succinctly/issues/9420) so is one that a write encodes on its right side or in an update body: `.l = "\(.l)"` over `l: [3, 4]` writes `"[3, 4]"`.
 Not matched:
 
-- in a write, a document node that only evaluation finds (a variable's, `parent`'s, `.[$k]`'s), one whose value the same write has already changed, and any node when the filter also writes metadata (`style = "flow"`): each takes the block style.
+- in a write, a document node that only evaluation finds (a variable's, `parent`'s, `.[$k]`'s), one whose value the same write has already changed, any node in a write after the first of a pipe (`.one = 1 | .two = (.a | tostring)`), and any node when the filter also writes metadata (`style = "flow"`): each takes the block style.
 - a container the filter builds, rebuilt by `with_entries`, behind a write or read under `--eval-all`
   takes the block style whatever its source, and carries none of the comments, quotes or aliases.
 
