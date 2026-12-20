@@ -61385,7 +61385,7 @@ fn run_writes<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     doc: &OwnedValue,
     optional: bool,
 ) -> QueryResult<'a, W> {
-    match eval_owned_multi::<S>(&Expr::Pipe(writes.into()), doc) {
+    match eval_owned_multi::<S>(&Expr::Pipe(writes.to_vec().into()), doc) {
         Ok(outputs) => match outputs.into_iter().last() {
             Some(out) => QueryResult::Owned(out),
             None => QueryResult::None,
