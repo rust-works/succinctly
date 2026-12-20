@@ -35654,8 +35654,8 @@ fn yq_omit_stage_needs_list(stage: &Expr) -> bool {
 /// ([`yq_error_reads_the_list`], #8097), and a non-closed `omit(keys)` after a fan-out (#8266).
 /// `seen` is whether a stage already stands before `stages`, in the pipe that holds them.
 fn yq_pipe_has_list_stage(stages: &[Expr], seen: bool) -> bool {
-    fn walk(stages: &[Expr], seen: &mut bool, fanned_out: &mut bool) -> bool {
-        for stage in stages {
+    fn walk(stages: &[Expr], seen: &mut bool, fanned_out: &mut bool, folded: &mut bool) -> bool {
+        for (i, stage) in stages.iter().enumerate() {
             match unwrap_paren(stage) {
                 Expr::Comma(_) => return true,
                 other if *seen && yq_stage_built_once(other) => return true,
@@ -35663,15 +35663,19 @@ fn yq_pipe_has_list_stage(stages: &[Expr], seen: bool) -> bool {
                 other if *seen && yq_error_reads_the_list(other) => return true,
                 other if *fanned_out && yq_omit_stage_needs_list(other) => return true,
                 Expr::Pipe(inner) => {
-                    if walk(inner, seen, fanned_out) {
+                    if walk(inner, seen, fanned_out, folded) {
                         return true;
                     }
                     continue;
+                }
+                other if *folded && yq_reads_node_position(core::slice::from_ref(other)) => {
+                    return true;
                 }
                 other => {
                     if yq_stage_fans_out(other) {
                         *fanned_out = true;
                     }
+                    *folded |= yq_fold_keeps_places(&stages[i..]);
                 }
             }
             *seen = true;
@@ -35680,7 +35684,24 @@ fn yq_pipe_has_list_stage(stages: &[Expr], seen: bool) -> bool {
     }
     let mut seen = seen;
     let mut fanned_out = false;
-    walk(stages, &mut seen, &mut fanned_out)
+    let mut folded = false;
+    walk(stages, &mut seen, &mut fanned_out, &mut folded)
+}
+
+/// Whether `stages` starts with a fold whose result [`YqListStage::FoldPlaced`] can place (#9398):
+/// one `SRC as $x` of the program's own. The folds the parser builds for other operators bind a
+/// name no program of yq's means (`$_`, the box of a `with`) and are read for their value alone.
+fn yq_fold_keeps_places(stages: &[Expr]) -> bool {
+    let Some(Expr::Reduce {
+        input, patterns, ..
+    }) = stages.first().map(unwrap_paren)
+    else {
+        return false;
+    };
+    match patterns.as_slice() {
+        [Pattern::Var(name)] => name != "_" && name != crate::jq::parser::WITH_BINDING_BOX,
+        _ => ireduce_node_read_tuple(input, patterns).is_some(),
+    }
 }
 
 /// Splice nested pipes into one flat stage list, stripping parens.
@@ -37207,6 +37228,9 @@ enum YqListStage<'a> {
     /// file -- `. as $item ireduce ({}; . * $item)` is yq's own recipe for
     /// merging several files into one (#2427).
     Fold,
+    /// A fold whose result a later stage asks for its place (`path`, `key`, `line`, ...), with or
+    /// without `EvaluateTogether` (#9398, [`fold_placed`]).
+    FoldPlaced,
     /// A stage yq builds once over its whole context ([`yq_stage_built_once`]), with or without
     /// `EvaluateTogether`: real yq builds **one** empty mapping however many nodes its context
     /// holds (`yq ea '{}' f1 f2` prints one `{}`, where `0` prints one per document), so
@@ -37506,6 +37530,11 @@ fn yq_list_stage_over(
             found = Some((i, YqListStage::BuiltOnce));
             break;
         }
+        // #9398: ahead of the rules for `EvaluateTogether`, which place nothing.
+        if yq_fold_keeps_places(&stages[i..]) && yq_reads_node_position(&stages[i + 1..]) {
+            found = Some((i, YqListStage::FoldPlaced));
+            break;
+        }
         // #8497, #6973: a bare bound variable emits its bound value once over a multi-entry
         // context list, and on a single entry resolves cross-document `BindOrigin` against
         // `cur.anchors` so `$v | line` answers from `$v`'s own document inside `collect_together`.
@@ -37695,6 +37724,7 @@ fn yq_list_stage_over(
                 | YqListStage::AsTogether
                 | YqListStage::IndexKeys
                 | YqListStage::OmitKeys
+                | YqListStage::FoldPlaced
         )
         && !(matches!(kind, YqListStage::Union | YqListStage::Scope(..))
             && stages[..at].iter().all(yq_stage_steps_position))
@@ -38375,6 +38405,12 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             Ok(items) => items,
             Err(flow) => return flow,
         },
+        YqListStage::FoldPlaced => {
+            match fold_placed::<S, V>(&stages[at], &context, optional, cur) {
+                Ok(items) => items,
+                Err(flow) => return flow,
+            }
+        }
         YqListStage::Alternative => {
             let keep_alt_positions = if rest.iter().any(needs_path_context) {
                 KeepPositions::SlicesAndAbsent
@@ -39838,12 +39874,6 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
         });
         (res.map_err(Flow::Escaped)?, saw)
     };
-    let doc_id = |o: NodeOrigin| YqOuterDoc {
-        file: o.file,
-        document: o.document.or(o.document_fallback),
-    };
-    let mut body_flat: Vec<Expr> = Vec::new();
-    yq_flatten_pipe_stages(core::slice::from_ref(body), &mut body_flat);
     if bound_items.is_empty() {
         if let Some(outer_expr) = outer {
             let resolved = substitute_var_expr_with_doc(body, var, outer_expr, outer_doc);
@@ -39865,9 +39895,46 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
             return collect_yq_context::<S, V>(&resolved_flat, context, optional, cur)
                 .map_err(Flow::Escaped);
         }
+        let mut body_flat: Vec<Expr> = Vec::new();
+        yq_flatten_pipe_stages(core::slice::from_ref(body), &mut body_flat);
         return collect_yq_context::<S, V>(&body_flat, context, optional, cur)
             .map_err(Flow::Escaped);
     }
+    bind_items_together::<S, V>(
+        bound_items,
+        from_empty_reemit,
+        bind_expr,
+        var,
+        body,
+        context,
+        optional,
+        cur,
+        KeepPositions::None,
+    )
+}
+
+/// The body of an `E as $var | B` ([`as_together`]) and the UPDATE of a fold ([`fold_placed`]):
+/// `B` over the whole list `context`, once per node `E` found, with `$var` standing where that node
+/// stands. `keep` is which places a later stage reads of `B`'s outputs.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn bind_items_together<S: EvalSemantics, V: DocumentValue>(
+    bound_items: Vec<YqContextItem<V>>,
+    from_empty_reemit: bool,
+    bind_expr: &Expr,
+    var: &str,
+    body: &Expr,
+    context: &[YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+    keep: KeepPositions,
+) -> Result<Vec<YqContextItem<V>>, Flow> {
+    let doc_id = |o: NodeOrigin| YqOuterDoc {
+        file: o.file,
+        document: o.document.or(o.document_fallback),
+    };
+    let mut body_flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(core::slice::from_ref(body), &mut body_flat);
     let head_is_var =
         matches!(body_flat.first().map(unwrap_paren), Some(Expr::Var(name)) if name == var);
     let single_bound = bound_items.len() == 1;
@@ -39970,11 +40037,23 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
                     substitute_with_bound_origin(&tail_expr, &bound_val, yq_bind_slot, None);
                 let mut sub_flat: Vec<Expr> = Vec::new();
                 yq_flatten_pipe_stages(core::slice::from_ref(&substituted), &mut sub_flat);
-                collect_yq_context::<S, V>(&sub_flat, core::slice::from_ref(&alone), optional, cur)
-                    .map_err(Flow::Escaped)?
+                collect_yq_context_with_positions::<S, V>(
+                    &sub_flat,
+                    core::slice::from_ref(&alone),
+                    optional,
+                    cur,
+                    keep,
+                )
+                .map_err(Flow::Escaped)?
             } else {
-                collect_yq_context::<S, V>(tail, core::slice::from_ref(&alone), optional, cur)
-                    .map_err(Flow::Escaped)?
+                collect_yq_context_with_positions::<S, V>(
+                    tail,
+                    core::slice::from_ref(&alone),
+                    optional,
+                    cur,
+                    keep,
+                )
+                .map_err(Flow::Escaped)?
             };
             out.extend(items);
             continue;
@@ -40007,7 +40086,8 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
                 &sub_flat, context, bound_doc, optional, cur,
             )?
         } else {
-            collect_yq_context::<S, V>(&sub_flat, context, optional, cur).map_err(Flow::Escaped)?
+            collect_yq_context_with_positions::<S, V>(&sub_flat, context, optional, cur, keep)
+                .map_err(Flow::Escaped)?
         };
         out.extend(items);
     }
@@ -41739,6 +41819,104 @@ fn fold_together<S: EvalSemantics, V: DocumentValue>(
         }
         | Flow::Escaped(control) => Err(Flow::Escaped(control)),
     }
+}
+
+/// `SRC as $x ireduce (INIT; UPDATE)` before a stage that reads where its result stands (#9398).
+///
+/// yq's accumulators are nodes: each stands where INIT found it, and then where UPDATE's answer
+/// stands, so `.l | (.[] as $z ireduce (0; $z)) | path` is `["l",1]` and `(select(false) as $z
+/// ireduce (.l[0]; .)) | path` is `["l",0]`. SRC and INIT are read over the whole list, as
+/// [`fold_together`] reads them, and UPDATE runs over the list of accumulators once per node of SRC,
+/// as the body of an `as` does ([`bind_items_together`]).
+#[inline(never)]
+fn fold_placed<S: EvalSemantics, V: DocumentValue>(
+    stage: &Expr,
+    context: &[YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Result<Vec<YqContextItem<V>>, Flow> {
+    let Expr::Reduce {
+        input,
+        patterns,
+        init,
+        update,
+    } = unwrap_paren(stage)
+    else {
+        unreachable!("yq_fold_keeps_places admits an Expr::Reduce only") // patchcov: coverage tolerate-line reason="unreachable: yq_fold_keeps_places matched this pattern to pick the stage (#9398)"
+    };
+    let keep = KeepPositions::SlicesAndAbsent;
+    let over = |operand: &Expr, list: &[YqContextItem<V>]| {
+        let mut flat: Vec<Expr> = Vec::new();
+        yq_flatten_pipe_stages(core::slice::from_ref(operand), &mut flat);
+        collect_yq_context_with_positions::<S, V>(&flat, list, optional, cur, keep)
+            .map_err(Flow::Escaped)
+    };
+    // The parser's own `SRC | [., [READ], ...]` (#6088): `$x` is the node SRC found, and each read
+    // is taken of it where it stands.
+    let (source, reads) = match ireduce_node_read_tuple(input, patterns) {
+        Some((source, tuple)) => (source, Some(tuple)),
+        None => (&**input, None),
+    };
+    let vars: &[Pattern] = match patterns.as_slice() {
+        [Pattern::Array(vars)] => vars,
+        other => other,
+    };
+    let [Pattern::Var(name), read_vars @ ..] = vars else {
+        unreachable!("yq_fold_keeps_places admits a variable only") // patchcov: coverage tolerate-line reason="unreachable: yq_fold_keeps_places admits one variable, or the tuple whose first pattern is one (#9398)"
+    };
+    let nodes = over(source, context)?;
+    let mut accumulators = over(init, context)?;
+    // What a step adds to the list is charged, as the ordinary fold charges it.
+    let mut extra_budget = super::eval::REDUCE_FOREACH_MAX_STEPS;
+    for node in nodes {
+        let mut body = Cow::Borrowed(&**update);
+        if let Some(tuple) = reads {
+            let read = collect_yq_context::<S, V>(
+                core::slice::from_ref(tuple),
+                core::slice::from_ref(&node),
+                optional,
+                cur,
+            )
+            .map_err(Flow::Escaped)?;
+            for item in read {
+                let value = generic_item_into_owned::<_, S>(item.to_generic_item())
+                    .map_err(Flow::Escaped)?;
+                let OwnedValue::Array(values) = value else {
+                    continue; // patchcov: coverage tolerate-line reason="unreachable: the tuple is an array construction (#6088)"
+                };
+                for (var, value) in read_vars.iter().zip(values.iter().skip(1)) {
+                    if let Pattern::Var(read_name) = var {
+                        body = Cow::Owned(substitute_bound_var_from::<S>(
+                            tuple,
+                            &body,
+                            read_name,
+                            value,
+                            Some(unplaced_bind_origin()),
+                        ));
+                    }
+                }
+            }
+        }
+        accumulators = bind_items_together::<S, V>(
+            vec![node],
+            false,
+            source,
+            name,
+            &body,
+            &accumulators,
+            optional,
+            cur,
+            keep,
+        )?;
+        let extra = accumulators.len().saturating_sub(1);
+        if extra > extra_budget {
+            return Err(Flow::Escaped(Control::Error(
+                super::eval::iterations_refusal("reduce"),
+            )));
+        }
+        extra_budget -= extra;
+    }
+    Ok(accumulators)
 }
 
 /// The source of an `ireduce` the parser rewrote to read its loop variable's node
