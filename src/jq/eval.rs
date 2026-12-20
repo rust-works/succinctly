@@ -60232,6 +60232,23 @@ pub fn enter_document_index_scope(document: usize) -> Option<FileIndexScope> {
     super::eval_generic::enter_document_in_origin(document).map(FileIndexScope)
 }
 
+/// Make `document_index` and `file_index` (and so `filename`) answer `origin` for a result the CLI
+/// evaluates a second expression against, as `--split-exp` does, until the returned guard is
+/// dropped (#9399).
+#[must_use = "the scope ends when the guard is dropped"]
+pub fn enter_result_origin_scope(origin: super::eval_generic::ResultOrigin) -> FileIndexScope {
+    FileIndexScope(super::eval_generic::enter_node_origin(
+        super::eval_generic::NodeOrigin {
+            file: origin.file,
+            document: Some(origin.document),
+            document_fallback: None,
+            json_sourced: false,
+            detached: false,
+            synthetic: false,
+        },
+    ))
+}
+
 /// Make `line`/`column` of a node read under `--eval-all` answer the position in the source text
 /// Install `resolver` as the source-node resolver until the returned guard is dropped (#4646,
 /// #8523).
