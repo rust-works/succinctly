@@ -63026,6 +63026,22 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         {
             prefetched_literal(at.prefetch.expect("checked")(expr)?)
         }
+        // #9401: nor can any other variable be read where it stands before it is bound:
+        // `[.[] as $v | $v | path]` over a computed value lost its outputs.
+        Expr::As { body, .. } | Expr::AsPattern { body, .. }
+            if S::TAG == EvalTag::Yq
+                && at.prefetch.is_some()
+                && moves_before_it_reads(body, expr) =>
+        {
+            prefetched_literal(at.prefetch.expect("checked")(expr)?)
+        }
+        Expr::YqAsWithOuter(b)
+            if S::TAG == EvalTag::Yq
+                && at.prefetch.is_some()
+                && moves_before_it_reads(&b.body, expr) =>
+        {
+            prefetched_literal(at.prefetch.expect("checked")(expr)?)
+        }
         Expr::As { expr, var, body } => Expr::As {
             expr: boxed(expr)?,
             var: var.clone(),
@@ -63095,6 +63111,14 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             other.clone()
         }
     })
+}
+
+/// Whether the `body` of the binding `bind` moves before it reads path context, and the owned
+/// identity pipe can run the binding.
+fn moves_before_it_reads(body: &Expr, bind: &Expr) -> bool {
+    needs_path_context(body)
+        && !path_context_resolvable(body, ResolveAdmits::UPDATE_TARGET)
+        && owned_identity_pipe_supported(core::slice::from_ref(bind))
 }
 
 /// `expr` evaluated whole at the stage's position through the prefetch hook,
