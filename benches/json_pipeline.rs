@@ -297,6 +297,9 @@ fn print_value<W: Write>(value: &StandardJson, out: &mut W) {
         StandardJson::Null => {
             let _ = out.write_all(b"null");
         }
+        StandardJson::Spelled(kind, _) => {
+            let _ = out.write_all(kind.canonical_text().as_bytes());
+        }
         StandardJson::Bool(b) => {
             let _ = out.write_all(if *b { b"true" } else { b"false" });
         }

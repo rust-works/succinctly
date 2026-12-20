@@ -9506,10 +9506,9 @@ fn same_scalar(a: &OwnedValue, b: &OwnedValue) -> bool {
     core_tag_of(a) == core_tag_of(b)
         && match (a, b) {
             (OwnedValue::Null, OwnedValue::Null) => true,
-            // ADR-0028: a plain null is what a route that rebuilds a spelled one answers, so
-            // the node is unchanged; two spellings are the same only when their text is.
-            (OwnedValue::Null, OwnedValue::SpelledScalar(..))
-            | (OwnedValue::SpelledScalar(..), OwnedValue::Null) => true,
+            // ADR-0028: two nulls are one value only when they are spelled alike. A plain `null`
+            // over a `~` is one the filter wrote (#9239): an untouched `~` keeps its text on every
+            // route (#9106).
             (OwnedValue::SpelledScalar(_, x), OwnedValue::SpelledScalar(_, y)) => x == y,
             (OwnedValue::Bool(x), OwnedValue::Bool(y)) => x == y,
             (OwnedValue::String(x), OwnedValue::String(y)) => x == y,
@@ -9891,6 +9890,7 @@ impl Declared<'_> {
             Self::Key(text) => match value {
                 OwnedValue::String(s) => s.as_ref() == *text,
                 OwnedValue::Array(_) | OwnedValue::Object(_) => false,
+                OwnedValue::SpelledScalar(_, spelled) => **spelled == **text,
                 scalar => scalar.to_json() == *text,
             },
         }
@@ -9905,6 +9905,8 @@ impl Declared<'_> {
         match self {
             Self::Node(OwnedValue::String(s)) => s.as_ref() == key,
             Self::Node(OwnedValue::Array(_) | OwnedValue::Object(_)) => false,
+            // A key is its source text, which a spelled null carries too (ADR-0028).
+            Self::Node(OwnedValue::SpelledScalar(_, text)) => **text == *key,
             Self::Node(scalar) => {
                 scalar.to_json() == key
                     || values_render_identically(

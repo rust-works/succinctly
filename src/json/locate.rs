@@ -364,6 +364,7 @@ pub fn locate_offset_detailed<W: AsRef<[u64]>>(
         StandardJson::Number(_) => "number",
         StandardJson::Bool(_) => "boolean",
         StandardJson::Null => "null",
+        StandardJson::Spelled(kind, _) => kind.type_name(),
         StandardJson::Error(_) => "error",
     };
 

@@ -5415,6 +5415,32 @@ impl ScalarKind {
             Self::False => OwnedValue::Bool(false),
         }
     }
+
+    /// The boolean this kind resolves to, or `None` for a null.
+    pub const fn as_bool(self) -> Option<bool> {
+        match self {
+            Self::Null => None,
+            Self::True => Some(true),
+            Self::False => Some(false),
+        }
+    }
+
+    /// The canonical value's JSON text.
+    pub const fn canonical_text(self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::True => "true",
+            Self::False => "false",
+        }
+    }
+
+    /// jq's name for the type this kind resolves to.
+    pub(crate) const fn type_name(self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::True | Self::False => "boolean",
+        }
+    }
 }
 
 /// An owned JSON value.
@@ -7197,6 +7223,14 @@ impl OwnedValue {
         check_value_tree_depth(depth)?;
         match self {
             Self::Null => out.push_str("null"),
+            // #9106: a document null keeps its YAML spelling through the bridge. Only yq mode builds
+            // one, so the text jq mode writes does not change.
+            Self::SpelledScalar(kind, text) => {
+                out.push_str(
+                    crate::json::validate::scalar_spelling_token(*kind, text)
+                        .unwrap_or_else(|| kind.canonical_text()),
+                );
+            }
             Self::Bool(true) => out.push_str("true"),
             Self::Bool(false) => out.push_str("false"),
             // #6275: in jq's number model a bare `Int` is a computed double, which the bridge's

@@ -1596,6 +1596,13 @@ impl<'a, W: AsRef<[u64]>> JsonCursor<'a, W> {
     #[inline(never)]
     fn lenient_number_at(&self, text_pos: usize) -> StandardJson<'a, W> {
         let end = nested_number_span(self.text, text_pos);
+        if self.index.bridge_tokens {
+            if let Some((kind, text)) =
+                crate::json::validate::parse_scalar_spelling_token(&self.text[text_pos..end])
+            {
+                return StandardJson::Spelled(kind, text);
+            }
+        }
         let n = JsonNumber {
             text: self.text,
             start: text_pos,
@@ -1982,8 +1989,32 @@ pub enum StandardJson<'a, W = Vec<u64>> {
     Bool(bool),
     /// JSON null
     Null,
+    /// A null or boolean the jq evaluator wrote out with the YAML spelling it was read with (`~`,
+    /// `Null`, an empty value), which `yq` prints back (ADR-0028, #9106): what it resolves to, and
+    /// the text.
+    ///
+    /// Only an index the evaluator builds over its own text hands one out, never one over a
+    /// document.
+    Spelled(crate::jq::ScalarKind, &'static str),
     /// An error encountered during navigation
     Error(&'static str),
+}
+
+impl<W> StandardJson<'_, W> {
+    /// Whether jq's truth test passes: anything but `null` and `false`, however they were spelled.
+    /// A value the index could not read is truthy.
+    #[inline]
+    pub(crate) fn is_truthy(&self) -> bool {
+        !matches!(
+            self,
+            StandardJson::Null
+                | StandardJson::Bool(false)
+                | StandardJson::Spelled(
+                    crate::jq::ScalarKind::Null | crate::jq::ScalarKind::False,
+                    _
+                )
+        )
+    }
 }
 
 // ============================================================================
@@ -5004,6 +5035,9 @@ fn scalar_end_pos<W: AsRef<[u64]> + Clone>(
         StandardJson::Bool(true) => Some(start + 4),
         StandardJson::Bool(false) => Some(start + 5),
         StandardJson::Null => Some(start + 4),
+        StandardJson::Spelled(kind, text) => {
+            crate::json::validate::scalar_spelling_token(*kind, text).map(|t| start + t.len())
+        }
         StandardJson::Array(_) | StandardJson::Object(_) | StandardJson::Error(_) => None,
     }
 }
@@ -6461,7 +6495,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for JsonCursor<'a, W> {
     /// output's `JsonConvention` to keep `-e` consistent (#1576).
     #[inline]
     fn is_falsy(&self) -> bool {
-        matches!(self.value(), StandardJson::Null | StandardJson::Bool(false))
+        !self.value().is_truthy()
     }
 
     /// [`is_falsy`](Self::is_falsy)'s one `value()`, with the token the index
@@ -6593,12 +6627,24 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for StandardJson<'a, W> {
 
     #[inline]
     fn is_null(&self) -> bool {
-        matches!(self, StandardJson::Null)
+        matches!(
+            self,
+            StandardJson::Null | StandardJson::Spelled(crate::jq::ScalarKind::Null, _)
+        )
+    }
+
+    #[inline]
+    fn null_spelling(&self) -> Option<&'static str> {
+        match self {
+            StandardJson::Spelled(crate::jq::ScalarKind::Null, text) => Some(text),
+            _ => None,
+        }
     }
 
     fn as_bool(&self) -> Option<bool> {
         match self {
             StandardJson::Bool(b) => Some(*b),
+            StandardJson::Spelled(kind, _) => kind.as_bool(),
             _ => None,
         }
     }
@@ -6844,6 +6890,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for StandardJson<'a, W> {
     fn type_name(&self) -> &'static str {
         match self {
             StandardJson::Null => "null",
+            StandardJson::Spelled(kind, _) => kind.type_name(),
             StandardJson::Bool(_) => "boolean",
             StandardJson::Number(_) => "number",
             StandardJson::String(_) => "string",
@@ -6881,6 +6928,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for StandardJson<'a, W> {
         matches!(
             self,
             StandardJson::Null
+                | StandardJson::Spelled(..)
                 | StandardJson::Bool(_)
                 | StandardJson::Number(_)
                 | StandardJson::String(_)
@@ -7676,6 +7724,7 @@ fn stream_json_pretty<W: AsRef<[u64]> + Clone, Out: core::fmt::Write>(
     }
     match value {
         StandardJson::Null => Ok(out.write_str("null")?),
+        StandardJson::Spelled(kind, _) => Ok(out.write_str(kind.canonical_text())?),
         StandardJson::Bool(b) => Ok(out.write_str(if b { "true" } else { "false" })?),
         StandardJson::Number(n) => Ok(write_json_number(out, n, numbers)?),
         StandardJson::String(s) => write_json_string_pretty(out, s, numbers),
@@ -8972,6 +9021,7 @@ fn stream_json_as_yaml<W: AsRef<[u64]> + Clone, Out: core::fmt::Write>(
 ) -> StreamResult {
     match value {
         StandardJson::Null => Ok(out.write_str("null")?),
+        StandardJson::Spelled(kind, _) => Ok(out.write_str(kind.canonical_text())?),
         StandardJson::Bool(b) => Ok(out.write_str(if b { "true" } else { "false" })?),
         StandardJson::Number(n) => {
             // Try integer first, then float
@@ -15818,6 +15868,51 @@ mod tests {
                 None => assert!(n.as_f64().is_ok_and(f64::is_nan), "{token}"),
                 Some(v) => assert_eq!(n.as_f64(), Ok(v), "{token}"),
             }
+        }
+    }
+
+    /// #9106: a spelled null or boolean token is a `Spelled` value under the bridge index, reads as
+    /// what it resolves to, and prints as JSON; in a user document it is a malformed number.
+    #[test]
+    fn a_spelled_scalar_decodes_only_under_the_bridge_index_9106() {
+        use crate::jq::ScalarKind;
+        for (kind, text, json) in [
+            (ScalarKind::Null, "~", "null"),
+            (ScalarKind::Null, "", "null"),
+            (ScalarKind::True, "True", "true"),
+            (ScalarKind::False, "FALSE", "false"),
+        ] {
+            let token = crate::json::validate::scalar_spelling_token(kind, text).expect("a token");
+            let doc = format!("[{token},7]");
+            let bytes = doc.as_bytes();
+            let index = JsonIndex::build_reindex(bytes);
+            let cursor = index.root(bytes).first_child().expect("one child");
+            let value = cursor.value();
+            assert!(
+                matches!(value, StandardJson::Spelled(k, t) if k == kind && t == text),
+                "{token}"
+            );
+            assert_eq!(DocumentValue::is_null(&value), kind == ScalarKind::Null);
+            assert_eq!(DocumentValue::as_bool(&value), kind.as_bool());
+            assert_eq!(
+                value.null_spelling(),
+                (kind == ScalarKind::Null).then_some(text)
+            );
+            assert_eq!(value.is_truthy(), kind == ScalarKind::True);
+            assert_eq!(DocumentCursor::is_falsy(&cursor), kind != ScalarKind::True);
+            assert_eq!(DocumentValue::type_name(&value), kind.type_name());
+            assert_eq!(kind.canonical_text(), json);
+            assert_eq!(
+                scalar_end_pos(1, &value),
+                Some(1 + token.len()),
+                "{token} is one token"
+            );
+
+            let user = JsonIndex::build(bytes);
+            assert!(matches!(
+                user.root(bytes).first_child().expect("one child").value(),
+                StandardJson::Error(MALFORMED_NUMBER)
+            ));
         }
     }
 

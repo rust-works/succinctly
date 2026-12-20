@@ -757,7 +757,7 @@ const UNCHANGED_ROWS: &[(&[&str], &str, &str, &str)] = &[
         &["-o=json", "-I0"],
         ".q = {(~): 1, (.a): 2}",
         "a: ~\n",
-        "{\"a\":null,\"q\":{\"null\":2}}\n",
+        "{\"a\":null,\"q\":{\"null\":1,\"~\":2}}\n",
     ),
 ];
 

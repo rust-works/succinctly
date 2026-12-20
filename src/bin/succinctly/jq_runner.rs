@@ -22999,6 +22999,7 @@ fn standard_json_to_jq_value<'a, W: Clone + AsRef<[u64]>>(
     // has for free.
     Ok(match value {
         StandardJson::Null => JqValue::Null,
+        StandardJson::Spelled(kind, _) => kind.as_bool().map_or(JqValue::Null, JqValue::Bool),
         StandardJson::Bool(b) => JqValue::Bool(b),
         // A reindex-bridge token (#3034) is a computed value, not a
         // spelling: decode it here, so a `RawNumber` only ever holds
@@ -24445,6 +24446,9 @@ where
             };
             match resolved {
                 StandardJson::Null => out.write_all(b"null")?,
+                StandardJson::Spelled(kind, _) => {
+                    out.write_all(kind.canonical_text().as_bytes())?;
+                }
                 StandardJson::Bool(true) => out.write_all(b"true")?,
                 StandardJson::Bool(false) => out.write_all(b"false")?,
                 // A cursor can point into reindex-bridge text: its tokens
