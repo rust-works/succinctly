@@ -1279,14 +1279,6 @@ fn document_string_to_owned<S: EvalSemantics, V: DocumentValue>(
     OwnedValue::String(string)
 }
 
-/// The string of a node under a custom tag (`!foo 2001-12-14`), which is no `!!timestamp`.
-fn retagged_string<S: EvalSemantics>(owned: OwnedValue) -> OwnedValue {
-    match owned {
-        OwnedValue::String(s) if S::TAG == EvalTag::Yq => OwnedValue::String(s.as_yq_text()),
-        owned => owned,
-    }
-}
-
 /// [`document_string_to_owned`] for a string under an explicit tag, which decides alone.
 #[inline]
 fn tagged_string_mark<S: EvalSemantics>(owned: OwnedValue, tag: &str) -> OwnedValue {
@@ -1858,10 +1850,8 @@ fn yaml_scalar_in_one_resolve<S: EvalSemantics, W: AsRef<[u64]> + Clone>(
                     return Some(tagged_string_mark::<S>(owned, tag));
                 }
                 if S::TAG == EvalTag::Yq && !crate::yaml::is_non_specific_tag(tag) {
-                    // A custom tag: the walk below decides, and then this.
-                    return scalar_to_owned::<S, _>(value, true)
-                        .ok()
-                        .map(|owned| retagged_string::<S>(owned));
+                    // A custom tag is neither: left unknown.
+                    return None;
                 }
             }
             if !s.is_unquoted() {
@@ -2741,13 +2731,12 @@ fn tagged_scalar_to_owned<S: EvalSemantics, V: DocumentValue>(
 ) -> Option<OwnedValue> {
     let text = value.as_str()?;
     let Some(resolved) = crate::yaml::resolve_tagged(&text, tag) else {
+        // A custom tag (`!foo 2001-12-14`) is neither `!!timestamp` nor `!!str`: left unknown.
         if S::TAG == EvalTag::Yq
             && crate::jq::SharableString::is_date_shaped(&text)
             && !crate::yaml::is_non_specific_tag(tag)
         {
-            return Some(OwnedValue::String(
-                crate::jq::SharableString::from(text).as_yq_text(),
-            ));
+            return Some(OwnedValue::String(text.into()));
         }
         return None;
     };

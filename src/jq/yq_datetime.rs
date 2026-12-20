@@ -155,9 +155,10 @@ pub(crate) fn has_time_tag(text: &SharableString) -> bool {
     }
 }
 
-/// [`has_time_tag`], or a string the custom layout reads, which yq treats as a time whatever its tag.
-pub(crate) fn reads_as_time(text: &SharableString) -> bool {
-    has_time_tag(text) || custom_datetime(text).is_some()
+/// Whether yq compares `text` as a time when it is the left operand: by its tag, or, for a
+/// `!!str`, by its text.
+pub(crate) fn compares_as_time(text: &SharableString) -> bool {
+    text.time_mark() == TimeMark::Date || is_timestamp(text)
 }
 
 /// [`instant_of`] for a string that may be marked: text is a time only under a custom layout.

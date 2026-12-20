@@ -34271,7 +34271,15 @@ pub(crate) fn arith_combine<S: EvalSemantics>(
             return result;
         }
     }
-    arith_combine_plain::<S>(op, left, right)
+    // ADR-0036: text joined to a string is `!!str`, whatever it now spells. A left operand that is
+    // yq's `!!timestamp` never gets here: it took a duration above.
+    let joins = S::TAG == EvalTag::Yq
+        && matches!(op, ArithOp::Add)
+        && matches!(left, OwnedValue::String(_));
+    match arith_combine_plain::<S>(op, left, right) {
+        Ok(OwnedValue::String(s)) if joins => Ok(OwnedValue::String(s.as_yq_text())),
+        result => result,
+    }
 }
 
 /// yq's failure on a document `.inf`, `-.inf`, `.nan` (any of [`NONFINITE_LITERALS`]) used as a
@@ -40389,7 +40397,7 @@ pub(crate) fn yq_extremum_index<T: core::borrow::Borrow<OwnedValue>>(
                 )))
             }
             // #7058: a `null` pick against a timestamp is read as a time and refused.
-            (owned_null!(), OwnedValue::String(b)) if super::yq_datetime::reads_as_time(b) => {
+            (owned_null!(), OwnedValue::String(b)) if super::yq_datetime::compares_as_time(b) => {
                 return Err(EvalError::new(
                     super::go_time::yq_datetime_error("null").unwrap_or_default(),
                 ));
@@ -40404,7 +40412,7 @@ pub(crate) fn yq_extremum_index<T: core::borrow::Borrow<OwnedValue>>(
             // A timestamp pick against a string that is none is refused with that string's tag.
             // Two other strings compare bytewise.
             (OwnedValue::String(a), OwnedValue::String(b)) => {
-                if super::yq_datetime::reads_as_time(b) {
+                if super::yq_datetime::compares_as_time(b) {
                     match super::yq_datetime::compare_instants(a, b) {
                         Some(Ok((a, b))) => a.cmp(&b),
                         Some(Err(message)) => return Err(EvalError::new(message)),
@@ -40414,14 +40422,14 @@ pub(crate) fn yq_extremum_index<T: core::borrow::Borrow<OwnedValue>>(
                             ))
                         }
                     }
-                } else if super::yq_datetime::reads_as_time(a) {
+                } else if super::yq_datetime::has_time_tag(a) {
                     return Err(refused(element));
                 } else {
                     a.as_bytes().cmp(b.as_bytes())
                 }
             }
             // A number, or a boolean, against a timestamp element is read as a time too.
-            (_, OwnedValue::String(b)) if super::yq_datetime::reads_as_time(b) => {
+            (_, OwnedValue::String(b)) if super::yq_datetime::compares_as_time(b) => {
                 let text = yq_scalar_text::<YqSemantics>(pick).unwrap_or_default();
                 return Err(EvalError::new(
                     super::go_time::yq_datetime_error(&text).unwrap_or_default(),
@@ -147302,7 +147310,11 @@ fn yq_parse_snippet<S: EvalSemantics>(text: String) -> OwnedValue {
         super::eval_generic::to_owned_yaml_cursor::<S, _>(&doc).ok()
     });
     match parsed {
-        Some(OwnedValue::String(_)) | None => OwnedValue::String(text.into()),
+        // A date read back plain is one; the text is kept as written.
+        Some(OwnedValue::String(s)) => {
+            OwnedValue::String(SharableString::from(text).with_time_mark(s.time_mark()))
+        }
+        None => OwnedValue::String(text.into()),
         Some(value) => value,
     }
 }
