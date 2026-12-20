@@ -143,6 +143,7 @@ Such a body runs as writes to the document with the target's path in front, as `
 Targets that share a node take turns on it in yq's order: an update runs them from the last to the first, a `with` from the first to the last.
 A body with one constant or self-updating write per node runs once over all targets; one that writes a value it reads from its target (`.svcs[] |= (.env.p = .n)`) or asks a condition runs a target at a time, so its time grows with the square of the number of aliases it writes through ([#9326](https://github.com/rust-works/succinctly/issues/9326)).
 As in yq, such a body keeps the writes it made before a `select` that then passes nothing, where a body on the older route drops them: `.svcs[] |= (.env.X = 9 | select(.env.X < 9))` gives `X: 9` to the services whose `env` is an alias and leaves one with its own `env: {X: 5}` at 5, where yq writes 9 to all of them.
+A `select` in such a body reads an alias as its anchor's value, where yq reads the alias node: over `x: &x {p: 1}` / `m: {x: *x}`, `.m |= (select(.x | has("p")) | .x.q = 1)` writes `q` here and nothing in yq, and `tag` of an alias is `""` there.
 yq's `to_json` replaces an alias it reads by a copy, so after `.new = (.e | to_json)` a later write of the body through `.e` (`del(.e.k)`) changes the copy there and the anchor here.
 These bodies still write the position's copy only:
 
