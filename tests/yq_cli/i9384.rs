@@ -58,6 +58,14 @@ fn a_write_behind_a_write_and_a_navigation_reaches_every_alias_9384() -> Result<
         (".n = 2 | .zz | .a = 1", r#"{"a":1}"#),
         (".n = 2 | .svcs.a.env | . = 5", "5"),
         (".n = 2 | .svcs | .a.env.X = 9 | keys", r#"["a","b","d"]"#),
+        (".n = 2 | .svcs[] | del(.env.X)", "{\"env\":{}}\n{\"env\":{}}\n{\"env\":{}}"),
+        (".n = 2 | .svcs | del(.zz.q)", r#"{"a":{"env":{"X":1}},"b":{"env":{"X":1}},"d":{"env":{"X":5}}}"#),
+        // A `del` below what is no mapping or sequence stays where it is.
+        (".n = 2 | .zz | del(.[0])", "[]"),
+        (".n = 2 | .svcs | .zz | del(.[0])", "[]"),
+        ("(.zz | del(.[0])), .common", "[]\n{\"X\":1}"),
+        (".n = 2 | .zz | del(.a)", "null"),
+        (".n = 2 | .n | del(.[0])", "2"),
     ];
     check(DOC, &["-o=json", "-I=0"], rows)
 }
