@@ -2675,7 +2675,7 @@ pub mod alias_identity {
         vec_with_capacity, Expr, MergeFlags, MergedMapping, MergedMember, MergedSlot, MergedSource,
         NumberRepr, ObjectMap, OwnedValue, RemovalOp, YqBindSlot, YqBindStep,
     };
-    use crate::jq::expr::{BindStamp, BoundLink};
+    use crate::jq::expr::{BindStamp, BoundLink, MetaSlot};
     use alloc::borrow::Cow;
     use alloc::rc::Rc;
     use alloc::vec::Vec;
@@ -3369,21 +3369,13 @@ pub mod alias_identity {
             }
             let &group_idx = self.external_by_member.get(&position_key(prefix)?)?;
             let members = &self.external_groups[group_idx];
-            let mut first_live: Option<&[OwnedValue]> = None;
-            let mut live_count = 0usize;
-            for member in members {
-                if member.as_slice() == prefix || same_node(doc, prefix, member) {
-                    if first_live.is_none() {
-                        first_live = Some(member.as_slice());
-                    }
-                    live_count += 1;
-                }
-            }
-            if live_count >= 2 {
-                first_live.map(|canon| (group_idx, canon))
-            } else {
-                None
-            }
+            // Only the first two: a fan-out over N aliases asks this for each of its N paths (#9321).
+            let mut live = members
+                .iter()
+                .map(Vec::as_slice)
+                .filter(|member| *member == prefix || same_node(doc, prefix, member));
+            let canon = live.next()?;
+            live.next().map(|_| (group_idx, canon))
         }
 
         fn record_external_write(&self, group_idx: usize, canon: &[OwnedValue]) {
@@ -6251,7 +6243,8 @@ pub mod alias_identity {
     ///
     /// Such a result is not the document, so nothing may compare the two path by path, but its
     /// aliases still share their nodes: the table descends with each navigating stage
-    /// (`descend_table_for_stage`).
+    /// (`descend_table_for_stage`). Not where a write follows an `explode`, which gives each alias a
+    /// node of its own.
     ///
     /// Answers the navigating stage.
     pub fn navigated_alias_write(expr: &Expr) -> Option<&Expr> {
@@ -6260,11 +6253,33 @@ pub mod alias_identity {
             Expr::Pipe(stages) => {
                 let nav = stages.iter().position(is_static_nav_stage)?;
                 let (before, rest) = stages.split_at(nav);
-                (before.iter().all(stage_keeps_alias_root) && stages_may_write_alias(&rest[1..]))
-                    .then_some(&rest[0])
+                (before.iter().all(stage_keeps_alias_root)
+                    && stages_may_write_alias(&rest[1..])
+                    && !writes_after_explode(stages))
+                .then_some(&rest[0])
             }
             _ => None,
         }
+    }
+
+    /// Whether a write may follow an `explode` in `stages`, or run beside one inside a stage.
+    fn writes_after_explode(stages: &[Expr]) -> bool {
+        let is_explode = |expr: &Expr| {
+            matches!(
+                expr,
+                Expr::MetaAssign {
+                    slot: MetaSlot::Explode,
+                    ..
+                }
+            )
+        };
+        let Some(at) = stages
+            .iter()
+            .position(|stage| any_subexpr(stage, &mut |e| is_explode(e)))
+        else {
+            return false;
+        };
+        !is_explode(unwrap_paren(&stages[at])) || stages_may_write_alias(&stages[at + 1..])
     }
 
     fn expr_may_write_alias(expr: &Expr) -> bool {

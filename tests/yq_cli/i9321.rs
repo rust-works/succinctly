@@ -130,3 +130,55 @@ fn a_stage_before_the_navigation_changes_nothing_9321() -> Result<()> {
     }
     Ok(())
 }
+
+/// An `explode` gives each alias a node of its own, so a write after it reaches only one. A write
+/// before it still reaches them all.
+#[test]
+fn an_exploded_alias_is_shared_no_more_9321() -> Result<()> {
+    const DOC: &str = "common: &c {X: 1}\nsvcs: {a: {env: *c}, b: {env: *c}}\n";
+    for (filter, a, b) in [
+        ("explode(.) | .svcs | .a.env.X = 9", 9, 1),
+        (".svcs | explode(.) | .a.env.X = 9", 9, 1),
+        (".svcs | explode(.a) | .a.env.X = 9", 9, 1),
+        (".svcs | explode(.a) | .b.env.X = 9", 1, 9),
+        (".svcs | . |= explode(.) | .a.env.X = 9", 9, 1),
+        (".svcs | .a |= explode(.) | .a.env.X = 9", 9, 1),
+        ("explode(.svcs) | .svcs | .a.env.X = 9", 9, 1),
+        (".svcs | explode(.) | .a.env.X += 1", 2, 1),
+        (".svcs | explode(.) | with(.a; .env.X = 9)", 9, 1),
+        (".svcs | .a |= (explode(.) | .env.X = 9)", 9, 1),
+        (".svcs | .a.env.X = 9 | explode(.)", 9, 9),
+        (".svcs | .a.env.X = 9 | explode(.a)", 9, 9),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, DOC, &["-o=json", "-I=0"])?;
+        let expected = format!(r#"{{"a":{{"env":{{"X":{a}}}}},"b":{{"env":{{"X":{b}}}}}}}"#);
+        assert_eq!(
+            (out.trim_end(), err.as_str(), code),
+            (expected.as_str(), "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// 20,000 aliases: looking at every alias of the node for each path written does not finish in a
+/// test's time.
+#[test]
+fn a_write_through_many_aliases_is_not_quadratic_9321() -> Result<()> {
+    const N: usize = 20_000;
+    let doc = format!("i: &i {{X: 1}}\nl: [{}]\n", vec!["{e: *i}"; N].join(", "));
+    for (filter, x) in [
+        (".l | .[].e.X = 9", 9),
+        (".l | .[].e.X += 1", N + 1),
+        (".l | with(.[]; .e.X = 9)", 9),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, &doc, &["-o=json", "-I=0"])?;
+        assert_eq!((err.as_str(), code), ("", 0), "{filter}");
+        assert_eq!(
+            out.matches(&format!("{{\"X\":{x}}}")).count(),
+            N,
+            "{filter}"
+        );
+    }
+    Ok(())
+}
