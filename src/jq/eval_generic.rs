@@ -2003,7 +2003,16 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
         key_value: Option<&C::Value>,
     ) {
         if S::TAG == EvalTag::Yq {
-            self.push_key_note(key, key_note_of_cursor(key, key_cursor, key_value));
+            // Most keys: a word, in a document where a word is all a key can be. Without a list
+            // of notes to keep in step, there is nothing to record.
+            let misleads = key_text_may_mislead(key);
+            if !misleads && self.notes.is_none() && !key_cursor.word_keys_may_have_notes() {
+                return;
+            }
+            self.push_key_note(
+                key,
+                key_note_of_cursor(key, misleads, key_cursor, key_value),
+            );
         }
     }
 
@@ -2132,9 +2141,11 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
 /// A key of the reindex bridge is what the bridge carried for it. One that lost its note stays
 /// without one: its text is all there is, and calling it a string would be a guess.
 ///
-/// `key_value` is the cursor's value where the caller has it.
+/// `misleads` is [`key_text_may_mislead`] of `key`, and `key_value` the cursor's value where the
+/// caller has it.
 fn key_note_of_cursor<C: DocumentCursor>(
     key: &str,
+    misleads: bool,
     key_cursor: &C,
     key_value: Option<&C::Value>,
 ) -> Option<KeyNote> {
@@ -2153,9 +2164,9 @@ fn key_note_of_cursor<C: DocumentCursor>(
         if tag != "!!str" {
             return Some(KeyNote::Tagged(tag.into()));
         }
-        return string_key_note(key);
+        return misleads.then_some(KeyNote::Str);
     }
-    if !key_text_may_mislead(key) {
+    if !misleads {
         return None;
     }
     let read;
@@ -105767,6 +105778,56 @@ mod direct_select_and_object_fastpath_tests {
         let doc = jq.reindexed::<YqSemantics>().unwrap();
         let back = to_owned_cursor::<YqSemantics, _>(&doc.root()).unwrap();
         assert_eq!(notes(&back), None, "a lost note is not a string's");
+    }
+
+    /// #6547: a key whose text is a word has a note where a tag or an alias makes it more than that
+    /// word, over the document and over the bridge, beside words that have none.
+    #[test]
+    fn a_word_key_with_a_tag_or_an_alias_keeps_its_note_6547() {
+        use crate::yaml::YamlIndex;
+        let notes_of = |value: &OwnedValue| -> Vec<(String, Option<KeyNote>)> {
+            let OwnedValue::Object(map) = value else {
+                panic!("expected an object, got {value:?}");
+            };
+            map.iter()
+                .map(|(key, _)| (key.to_owned(), map.key_note(key).cloned()))
+                .collect()
+        };
+        let tagged = Some(KeyNote::Tagged("!t".into()));
+        let cases: [(&[u8], Vec<(&str, Option<KeyNote>)>); 4] = [
+            (b"a: 1\nname: 2\n", vec![("a", None), ("name", None)]),
+            (
+                b"a: 1\n!t b: 2\n!!str c: 3\nname: 4\n",
+                vec![("a", None), ("b", tagged), ("c", None), ("name", None)],
+            ),
+            (
+                b"a: &k w\n*k : 1\nname: 2\n",
+                vec![("a", None), ("w", Some(KeyNote::Alias)), ("name", None)],
+            ),
+            (
+                b"a: 1\n1: 2\nname: 3\n\"2\": 4\nb: 5\n",
+                vec![
+                    ("a", None),
+                    ("1", Some(KeyNote::Plain)),
+                    ("name", None),
+                    ("2", Some(KeyNote::Str)),
+                    ("b", None),
+                ],
+            ),
+        ];
+        for (yaml, want) in cases {
+            let want: Vec<_> = want
+                .into_iter()
+                .map(|(key, note)| (key.to_owned(), note))
+                .collect();
+            let index = YamlIndex::build_yq(yaml).unwrap();
+            let top = index.root(yaml).first_child().expect("document root");
+            let copy = to_owned_cursor::<YqSemantics, _>(&top).unwrap();
+            assert_eq!(notes_of(&copy), want);
+            let doc = copy.reindexed::<YqSemantics>().unwrap();
+            let back = to_owned_cursor::<YqSemantics, _>(&doc.root()).unwrap();
+            assert_eq!(notes_of(&back), want, "over the bridge");
+        }
     }
 
     /// #6547: the shortcuts of `key_text_may_mislead` never differ from the resolver they spare:

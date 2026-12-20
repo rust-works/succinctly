@@ -1122,6 +1122,14 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         None
     }
 
+    /// Whether a key of this document can have a note (ADR-0034, #6547) although its text reads as
+    /// a string: one with a tag, an alias, or one that the reindex bridge carried a note for. Asked
+    /// once per key, so that the keys of a document with none of those cost no more than their text.
+    #[inline]
+    fn word_keys_may_have_notes(&self) -> bool {
+        true
+    }
+
     /// [`bridged_key_note`](Self::bridged_key_note) for a caller that holds this key's own decoded
     /// `value`, which spares a JSON cursor the lookup of its position.
     #[allow(clippy::option_option)] // see `bridged_key_note`

@@ -6170,6 +6170,11 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for JsonCursor<'a, W> {
     }
 
     #[inline]
+    fn word_keys_may_have_notes(&self) -> bool {
+        self.index.bridge_tokens && self.index.key_notes.is_some()
+    }
+
+    #[inline]
     fn bridged_key_note_of_value(
         &self,
         key: &str,
