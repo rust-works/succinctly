@@ -42481,10 +42481,37 @@ pub(crate) fn yq_reemitted_index_keys<S: EvalSemantics>(
     key: &Expr,
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
-    // Context-free by construction, so what it is run over is never read.
-    yq_empty_context_reemit(key).map_or(Flow::Exhausted, |reemit| {
-        eval_each_owned::<S>(&reemit, &OwnedValue::Null, false, Reentry::REBUILT, sink)
-    })
+    let mut stages = Vec::new();
+    super::eval_generic::yq_flatten_pipe_stages(core::slice::from_ref(key), &mut stages);
+    let mut seen = false;
+    let mut sink = |value| {
+        seen = true;
+        sink(value)
+    };
+    // The first stage that emits may be followed by one that drops the value, and then a later
+    // stage is the one that emits: the node the parser puts in front of the key of `.[K]`
+    // (`yq_first_node_key`) is such a first stage (`.[] | .[(.zz | "k")]`).
+    for start in 0..stages.len() {
+        let rest = match &stages[start..] {
+            [one] => Cow::Borrowed(one),
+            many => Cow::Owned(Expr::pipe(many.to_vec())),
+        };
+        let Some(reemit) = yq_empty_context_reemit(&rest) else {
+            break;
+        };
+        // Context-free by construction, so what it is run over is never read.
+        let flow = eval_each_owned::<S>(
+            &reemit,
+            &OwnedValue::Null,
+            false,
+            Reentry::REBUILT,
+            &mut sink,
+        );
+        if seen || !matches!(flow, Flow::Exhausted) {
+            return flow;
+        }
+    }
+    Flow::Exhausted
 }
 
 /// Builtin: group_by(f) - group by key function
