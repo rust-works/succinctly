@@ -113372,6 +113372,30 @@ fn is_yq_computed_update_target(expr: &Expr) -> bool {
         })
 }
 
+/// Whether the computed update target `expr` starts with a bracket step that finds no key in a mapping
+/// that `+` or `*` built (`(.a + .b)[0]`, `(.a + .b)["zz"]`): yq reads nothing there, not even a `null`,
+/// so the update has no target (#9298). `(.a + .b).zz` reads a `null` in yq; it is the same `Expr` here
+/// and is left out with them.
+fn yq_misses_key_of_merged_mapping(expr: &Expr, doc: &OwnedValue) -> bool {
+    let Expr::Pipe(stages) = unwrap_paren(expr) else {
+        return false;
+    };
+    match stages.as_slice() {
+        [head, step @ (Expr::Index { .. } | Expr::Field(_)), ..]
+            if matches!(unwrap_paren(head), Expr::Arithmetic { .. }) =>
+        {
+            let (values, _) = eval_owned_multi_keep_partial::<YqSemantics>(head, doc);
+            values.iter().any(|value| match (value, step) {
+                (OwnedValue::Object(map), Expr::Field(key)) => !map.contains_key(key),
+                (OwnedValue::Object(_), _) => true,
+                _ => false,
+            })
+        }
+        [head, ..] => yq_misses_key_of_merged_mapping(head, doc),
+        [] => false,
+    }
+}
+
 /// Whether `path_expr` is or contains (in a top-level comma) a [`is_yq_computed_update_target`].
 fn yq_has_computed_update_target(path_expr: &Expr) -> bool {
     match unwrap_paren(path_expr) {
@@ -114383,7 +114407,8 @@ fn run_yq_built_collection_update_filter(
             return Ok(());
         }
         _ if !is_yq_built_collection_head_member(path_expr)
-            && !is_yq_computed_update_target(path_expr) =>
+            && (!is_yq_computed_update_target(path_expr)
+                || yq_misses_key_of_merged_mapping(path_expr, doc)) =>
         {
             return Ok(());
         }

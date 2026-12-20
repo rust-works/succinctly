@@ -17,6 +17,8 @@ fn an_update_on_a_computed_value_raises_what_its_filter_raises_9298() -> Result<
         r#"(.m.x + 1) |= error("r")"#,
         r#"(.m + {"a": 5}) |= . + 1"#,
         r#"(.l + [9])[0] |= error("r")"#,
+        r#"(.m + {"a": {"b": 1}}).a[0] |= error("r")"#,
+        r#"(.m + {"a": 5})["a"] |= error("r")"#,
         "(.l + [9]).a |= 9",
         r#"(.m | keys) |= error("r")"#,
         r#"(.m | to_entries)[0] |= error("r")"#,
@@ -54,6 +56,18 @@ fn an_update_on_a_computed_value_leaves_the_document_alone_9298() -> Result<()> 
             r#"{"m":{"x":1},"l":[3,4],"s":"ab"}"#,
         ),
         ("(.l[] + 1) |= . + 1", r#"{"m":{"x":1},"l":[3,4],"s":"ab"}"#),
+        (
+            r#"(.m + {"a": 5})[0] |= error("r")"#,
+            r#"{"m":{"x":1},"l":[3,4],"s":"ab"}"#,
+        ),
+        (
+            r#"(.m + {"a": 5})["zz"] |= error("r")"#,
+            r#"{"m":{"x":1},"l":[3,4],"s":"ab"}"#,
+        ),
+        (
+            r#"(.m * {"a": 5})[0].b |= error("r")"#,
+            r#"{"m":{"x":1},"l":[3,4],"s":"ab"}"#,
+        ),
     ] {
         let (stdout, code) = run_yq_stdin(filter, DOC, &["-o=json", "-I=0"])?;
         assert_eq!((stdout.trim_end(), code), (expected, 0), "{filter}");
