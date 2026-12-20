@@ -24,6 +24,8 @@ const ROWS: &[(&str, &str)] = &[
     ("((\"a\",\"b\") as $k | .x[$k] | select(style == \"flow\")) | [key]", "[]\n"),
     ("((\"a\",\"b\") as $k | .x[$k] | select(style == \"flow\")) | \"\\(key)\"", "\"\"\n"),
     ("((\"a\",\"b\") as $k | .x) | select(line == 1) | (.a, .b) | key", "\"a\"\n\"a\"\n\"b\"\n\"b\"\n"),
+    // So does one run once for each node flowing into the binding.
+    ("(.x, .x) | (.zz as $k | .a | select(anchor != \"\")) | [key]", "[]\n"),
     // A later stage that reads the bound name keeps its own binding.
     ("\"b\" as $k | (\"a\" as $k | .x[$k] | select(line == 1)) | [key, $k]", "[\"a\",\"b\"]\n"),
 ];

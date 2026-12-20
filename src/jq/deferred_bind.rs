@@ -304,7 +304,7 @@ pub(crate) fn mentions_var(expr: &Expr, var: &str) -> bool {
 /// Whether `expr` may yield more than one output (or, for a form this does not
 /// know, whether it might). A generator makes whatever is evaluated alongside
 /// or after it run once per output.
-pub(crate) fn may_yield_many(expr: &Expr) -> bool {
+fn may_yield_many(expr: &Expr) -> bool {
     match expr {
         Expr::Identity
         | Expr::Field(_)

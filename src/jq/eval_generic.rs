@@ -16723,17 +16723,16 @@ fn yq_stage_reads_metadata(stage: &Expr) -> bool {
 /// into its body (#9350): one of them reads the position, the binding or a later stage reads a
 /// node's metadata, and none reads the bound variable. The walk runs a binding's body on values, so
 /// `("a" as $k | .x.*) | select(line == 1) | key` had no line to test. The later stages may move
-/// only where that keeps what they see: each runs per node, or the binding comes first and yields
-/// one value.
+/// only where that keeps what they see, so each has to run per node: a binding that comes first
+/// here may still be run once for each of several nodes flowing in.
 fn yq_binding_to_hoist(flat: &[Expr]) -> Option<usize> {
     let at = flat.iter().position(|s| matches!(s, Expr::As { .. }))?;
-    let Expr::As { expr, var, .. } = &flat[at] else {
+    let Expr::As { var, .. } = &flat[at] else {
         return None;
     };
     let rest = &flat[at + 1..];
     (rest.iter().any(expr_reads_structural_path)
-        && (rest.iter().all(yq_stage_runs_per_node)
-            || (at == 0 && !crate::jq::deferred_bind::may_yield_many(expr)))
+        && rest.iter().all(yq_stage_runs_per_node)
         && !crate::jq::parser::is_yq_key_context_var(var)
         && !crate::jq::parser::is_value_arg_var(var)
         && !rest
