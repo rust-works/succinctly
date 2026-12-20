@@ -39,8 +39,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::del_place::settle_dels;
 use super::eval::{
     apply_compare_op, arith_combine, contains_retrying_pattern_bind, is_pure_navigation,
-    pattern_alternatives_var_names, try_compare_op, yields_at_most_one_value, yq_parse_int64,
-    EvalError, EvalSemantics, JqSemantics, YqSemantics,
+    needs_path_context, pattern_alternatives_var_names, try_compare_op, yields_at_most_one_value,
+    yq_parse_int64, EvalError, EvalSemantics, JqSemantics, YqSemantics,
 };
 use super::eval_generic::{yq_has_flat_built_once_stage, yq_once_wrapper_body};
 use super::expr::{
@@ -2677,6 +2677,13 @@ fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
             then_branch: Box::new(with_update_pipe_effect(rest, setpath_writes)),
             else_branch: Box::new(Expr::Identity),
         },
+        // A group whose value has its position read stays one stage: spliced, the stages that read
+        // it would be left out, and an error they raise with them.
+        Expr::Paren(_)
+            if !is_with_write_expr_in(head, setpath_writes) && group_reads_place_of_value(head) =>
+        {
+            with_discarded_pipe(stages)
+        }
         // A group's own stages come first, each read as it is outside a group (#9320).
         Expr::Paren(inner) if !matches!(**inner, Expr::Comma(_)) => {
             let mut stages = match &**inner {
@@ -2698,10 +2705,42 @@ fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
                 setpath_writes && is_single_static_path(head),
             )),
         },
-        // A value-producing head: yq discards its value and still evaluates it; the stages
-        // after it run on its (discarded) output, so they are not evaluated here.
-        head => with_discarded_stage(head),
+        _ => with_discarded_pipe(stages),
     }
+}
+
+/// The stages of a pipe whose first one makes a value: the rest run on that value, which yq discards
+/// with whatever they write to it, so only an error any of them raises counts (#9331). When a later
+/// stage reads a position (`5 | key`), the first alone is evaluated: the others would make the whole
+/// body track one.
+fn with_discarded_pipe(stages: &[Expr]) -> Expr {
+    match stages {
+        [head, rest @ ..] if rest.iter().any(needs_path_context) => with_discarded_stage(head),
+        _ => with_discarded_stage(&Expr::pipe(stages.to_vec())),
+    }
+}
+
+/// Whether a stage of the group `group` reads a position (`key`, `path`) after one that made a new
+/// value (`(.o | length | path)`).
+fn group_reads_place_of_value(group: &Expr) -> bool {
+    fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::Paren(inner) if !matches!(**inner, Expr::Comma(_)) => flatten(inner, out),
+            Expr::Pipe(stages) => stages.iter().for_each(|stage| flatten(stage, out)),
+            stage => out.push(stage),
+        }
+    }
+    let mut stages = Vec::new();
+    flatten(group, &mut stages);
+    let value = stages.iter().position(|stage| {
+        !matches!(stage, Expr::Identity | Expr::Builtin(Builtin::Select(_)))
+            && !is_navigation_expr(stage)
+    });
+    value.is_some_and(|at| {
+        stages[at + 1..]
+            .iter()
+            .any(|stage| needs_path_context(stage))
+    })
 }
 
 /// Whether `expr` names one node by fixed steps (`.a`, `.a.b`, `.l[3]`, an optional `.a?`, in
