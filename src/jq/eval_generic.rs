@@ -31820,6 +31820,8 @@ fn yq_each_as_over_stages<S: EvalSemantics, V: DocumentValue>(
     }
     let mut made: Vec<(OwnedValue, BindOrigin, YqBoundOrigin)> = Vec::new();
     for node in nodes {
+        // STYLE-0012: a node that cannot be read leaves the bind to `each_as_generic`, which reads it
+        // again and raises or drops the error by its own `optional`.
         let start = to_owned_cursor::<S, _>(&node).ok()?;
         let flow = eval_owned_identity_stages::<S, V>(
             stages,
