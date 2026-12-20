@@ -17577,13 +17577,14 @@ fn same_node_or_under(a: &[MetaPathStep], b: &[MetaPathStep]) -> bool {
     })
 }
 
-/// Whether `meta` holds a mis-tagged `!!bool`, `!!null`, or `!!int` scalar spelling whose text
-/// does not resolve to a value of that tag's type (`!!bool maybe`, `!!null zzz`, `!!int -0`).
+/// Whether `meta` holds a mis-tagged `!!bool`, `!!null`, `!!int`, or `!!float` scalar spelling
+/// whose text does not resolve to a value of that tag's type (`!!bool maybe`, `!!null zzz`,
+/// `!!int -0`), or for `!!float` resolves to an integer (`!!float 0x1F`, #9286).
 fn node_has_mistagged_spelling(meta: &NodeMeta) -> bool {
     let Some(tag) = meta.tag() else {
         return false;
     };
-    if !matches!(tag, "!!bool" | "!!null" | "!!int") {
+    if !matches!(tag, "!!bool" | "!!null" | "!!int" | "!!float") {
         return false;
     }
     meta.spelling().is_some_and(|spelling| {
@@ -17592,6 +17593,7 @@ fn node_has_mistagged_spelling(meta: &NodeMeta) -> bool {
             "!!bool" => !matches!(resolved, ResolvedScalar::Bool(_)),
             "!!null" => !matches!(resolved, ResolvedScalar::Null),
             "!!int" => !matches!(resolved, ResolvedScalar::Int(_)),
+            "!!float" => matches!(resolved, ResolvedScalar::Int(_)),
             _ => false,
         }
     })
@@ -28630,8 +28632,10 @@ fn strip_presentation_style_at_depth(
             // #9279: a string's explicit tag is written when its text would not resolve to it,
             // and never beside quotes; a `!!str` one only for a YAML 1.1 bool spelling, and
             // otherwise leaves the node known to be a string.
+            // #9286: `!!merge` is kept whatever its text, and an empty string writes the tag
+            // alone, except `!!str ""`.
             let tagged_text = match (tree.meta().tag(), value) {
-                (Some(tag), OwnedValue::String(text)) if tag != "!!merge" && !text.is_empty() => {
+                (Some(tag), OwnedValue::String(text)) if tag != "!!str" || !text.is_empty() => {
                     Some((tag, &**text))
                 }
                 _ => None,
@@ -28656,7 +28660,7 @@ fn strip_presentation_style_at_depth(
                 } else {
                     match tagged_text {
                         Some((tag, text)) if tag != "!!str" => {
-                            if go_yaml_resolved_tag(text) == tag {
+                            if tag != "!!merge" && go_yaml_resolved_tag(text) == tag {
                                 next.with_tag(None)
                             } else {
                                 next
@@ -30912,8 +30916,9 @@ fn spelling_names_value(spelling: &str, value: &OwnedValue) -> bool {
     }
 }
 
-/// The text a `!!bool`, `!!null`, or `!!int -0` node was written with, while the node still holds
-/// that type (#8524, #8259). Under `!!bool`/`!!null` any text is a value (`!!bool maybe` is false,
+/// The text a `!!bool`, `!!null`, `!!int -0`, or `!!float 0x1F` node was written with, while the
+/// node still holds that type (#8524, #8259, #9286). A `!!float` spelled as an integer (`0x1F`,
+/// `+1`, `01`) resolves to a float its own text does not name. Under `!!bool`/`!!null` any text is a value (`!!bool maybe` is false,
 /// `!!null zzz` is null), and `!!int -0` resolves to `Int(0)` (normalized to
 /// `NumberLiteral(Int(0), "0")` through the reindex bridge) while `source_spelling` keeps `"-0"`
 /// (which resolves to `!!float`, so restyling keeps `!!int`). A spelling that names the other
@@ -30930,6 +30935,9 @@ fn tagged_spelling<'m>(meta: &'m NodeMeta, value: &OwnedValue) -> Option<&'m str
             if spelling == "-0" =>
         {
             true
+        }
+        ("!!float", OwnedValue::Float(f) | OwnedValue::NumberLiteral(NumberRepr::Float(f), _)) => {
+            matches!(resolve_plain_yq(spelling), ResolvedScalar::Int(n) if n as f64 == *f)
         }
         _ => false,
     };

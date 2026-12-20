@@ -4835,13 +4835,14 @@ impl KeyMeta {
     #[must_use]
     pub fn with_style_stripped_for(&self, text: &str) -> Self {
         match self.tag.as_deref() {
-            Some(tag) if !matches!(tag, "!!str" | "!!merge") && !text.is_empty() => Self {
+            Some(tag) if tag != "!!str" => Self {
                 style: if self.style == KEY_STYLE_PLAIN_MERGE {
                     KEY_STYLE_PLAIN_MERGE
                 } else {
                     ""
                 },
-                tag: (crate::yaml::go_yaml_resolved_tag(text) != tag).then(|| tag.to_string()),
+                tag: (tag == "!!merge" || crate::yaml::go_yaml_resolved_tag(text) != tag)
+                    .then(|| tag.to_string()),
                 ..self.clone()
             },
             _ => self.with_style_stripped(),
@@ -6064,8 +6065,9 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
 /// the user never addressed.
 ///
 /// Only a plain scalar has one worth keeping (a quoted one is a string, which already
-/// travels verbatim), and only a value that resolved to null, a bool or a number. The one
-/// quoted scalar kept is a `!!bool` or `!!null` one, whose value does not hold its text (#8524).
+/// travels verbatim), and only a value that resolved to null, a bool or a number. The quoted
+/// scalars kept are those whose value does not hold their text: a `!!bool` or `!!null` one
+/// (#8524), `!!int "-0"` and a `!!float` spelled as an integer (#9286).
 fn source_spelling<C: DocumentCursor>(
     cursor: &C,
     raw: &C::Value,
@@ -6086,10 +6088,25 @@ fn source_spelling<C: DocumentCursor>(
     }
     let source = match cursor.plain_scalar_source(raw) {
         Some(source) => source,
-        None if matches!(cursor.explicit_tag(), Some("!!bool" | "!!null")) => {
-            raw.as_str().filter(|text| !text.contains('\n'))?
+        None => {
+            let tag = cursor.explicit_tag()?;
+            if !matches!(tag, "!!bool" | "!!null" | "!!int" | "!!float") {
+                return None;
+            }
+            let text = raw.as_str().filter(|text| !text.contains('\n'))?;
+            let lost = match tag {
+                "!!int" => text == "-0",
+                "!!float" => matches!(
+                    crate::yaml::resolve_plain_yq(&text),
+                    crate::yaml::ResolvedScalar::Int(_)
+                ),
+                _ => true,
+            };
+            if !lost {
+                return None;
+            }
+            text
         }
-        None => return None,
     };
     let canonical = match value {
         OwnedValue::Null => source == "null",
