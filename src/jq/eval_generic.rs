@@ -27409,17 +27409,16 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             let rooted = reindexed_root_for::<S, _>(expr, cursor.as_ref());
             // #9057: asked of the document's cursor, which the re-indexed one below is not.
             let _del = yq_del_child_input::<S, _>(expr, cursor);
+            // #9420: a yq write comes this way; the texts stay readable while the document lives.
             let rebuilt;
-            let _texts;
             let cursor = match rooted.as_deref() {
                 Some(doc) => doc.root(),
                 None => {
                     let mut owned =
                         owned_or_err!(bridge_ambient_input::<_, S>(expr, &value, cursor));
-                    // #9420: a yq write comes this way.
-                    _texts = bridge_node_texts::<S, _>(expr, cursor.as_ref(), &mut owned);
-                    rebuilt = owned_or_err!(owned.reindexed::<S>());
-                    rebuilt.root()
+                    let texts = bridge_node_texts::<S, _>(expr, cursor.as_ref(), &mut owned);
+                    rebuilt = (texts, owned_or_err!(owned.reindexed::<S>()));
+                    rebuilt.1.root()
                 }
             };
 
