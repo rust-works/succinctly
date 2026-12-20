@@ -71771,9 +71771,12 @@ fn edits_no_node(expr: &Expr) -> bool {
 }
 
 /// [`edits_no_node`] for an update filter, where a write to `.` itself (the body of
-/// `with(P; . = X)`) replaces the node at the target just as the same write to `P` does.
+/// `with(P; . = X)`) replaces the node at the target just as the same write to `P` does, and `.`
+/// alone, which every metadata write runs (`eval_meta_assign`), replaces none (#9347): it has
+/// nothing to detach, and the loop that detaches per target scans every alias each time.
 fn update_replaces_nodes(filter: &Expr) -> bool {
     match filter {
+        Expr::Identity => false,
         Expr::Paren(inner) => update_replaces_nodes(inner),
         Expr::Assign { path, value }
         | Expr::CompoundAssign { path, value, .. }
@@ -113610,6 +113613,90 @@ fn yq_has_built_collection_head_member(path_expr: &Expr) -> bool {
     }
 }
 
+/// Whether the update target `expr` is a value yq computes (`.m + {"a": 5}`, `(.l + [9])[0]`,
+/// `.m | length`, a literal), or a step into one (#9298).
+///
+/// There is nothing of the document to write to, but yq runs the update's filter on the value all the
+/// same, and raises what it raises. Evaluated once more for that, so only constructs that do nothing
+/// but compute; `parent` can lead back to the document. Not over an `--eval-all` document list, where
+/// yq computes across the documents.
+fn is_yq_computed_update_target(expr: &Expr) -> bool {
+    fn computing(builtin: &Builtin) -> bool {
+        matches!(
+            builtin,
+            Builtin::Length
+                | Builtin::Keys
+                | Builtin::KeysUnsorted
+                | Builtin::ToEntries
+                | Builtin::ToString
+                | Builtin::Sort
+                | Builtin::Split(_)
+                | Builtin::Upcase
+        )
+    }
+    fn computes(expr: &Expr) -> bool {
+        match unwrap_paren(expr) {
+            Expr::Arithmetic { .. } | Expr::Compare { .. } | Expr::Literal(_) | Expr::Negate(_) => {
+                true
+            }
+            Expr::Builtin(builtin) => computing(builtin),
+            Expr::Pipe(stages) => stages.iter().any(computes),
+            _ => false,
+        }
+    }
+    computes(expr)
+        && !super::eval_generic::yq_documents_together()
+        && !search_subexpr(expr, &mut |node| match node {
+            Expr::Identity
+            | Expr::Field(_)
+            | Expr::Index { .. }
+            | Expr::Slice { .. }
+            | Expr::Iterate
+            | Expr::Literal(_)
+            | Expr::Negate(_)
+            | Expr::Paren(_)
+            | Expr::Pipe(_)
+            | Expr::Array(_)
+            | Expr::Object(_)
+            | Expr::Arithmetic { .. }
+            | Expr::Compare { .. } => Visit::Descend,
+            Expr::Builtin(builtin) if computing(builtin) => Visit::Descend,
+            _ => Visit::Found,
+        })
+}
+
+/// Whether the computed update target `expr` starts with a bracket step that finds no key in a mapping
+/// that `+` or `*` built (`(.a + .b)[0]`, `(.a + .b)["zz"]`): yq reads nothing there, not even a `null`,
+/// so the update has no target (#9298). `(.a + .b).zz` reads a `null` in yq; it is the same `Expr` here
+/// and is left out with them.
+fn yq_misses_key_of_merged_mapping(expr: &Expr, doc: &OwnedValue) -> bool {
+    let Expr::Pipe(stages) = unwrap_paren(expr) else {
+        return false;
+    };
+    match stages.as_slice() {
+        [head, step @ (Expr::Index { .. } | Expr::Field(_)), ..]
+            if matches!(unwrap_paren(head), Expr::Arithmetic { .. }) =>
+        {
+            let (values, _) = eval_owned_multi_keep_partial::<YqSemantics>(head, doc);
+            values.iter().any(|value| match (value, step) {
+                (OwnedValue::Object(map), Expr::Field(key)) => !map.contains_key(key),
+                (OwnedValue::Object(_), _) => true,
+                _ => false,
+            })
+        }
+        [head, ..] => yq_misses_key_of_merged_mapping(head, doc),
+        [] => false,
+    }
+}
+
+/// Whether `path_expr` is or contains (in a top-level comma) a [`is_yq_computed_update_target`].
+fn yq_has_computed_update_target(path_expr: &Expr) -> bool {
+    match unwrap_paren(path_expr) {
+        Expr::Comma(members) => members.iter().any(yq_has_computed_update_target),
+        _ => is_yq_computed_update_target(path_expr),
+    }
+}
+
 /// Whether every subexpression in `expr` is admitted for a yq variable-rooted write target
 /// (#2643): yq-grammar navigation, constructors, literals, operators, `as`, `select`, and `#6821`
 /// drain prefixes, excluding `parent`/`parent(n)` (which can climb back to the live document) and
@@ -114588,14 +114675,16 @@ fn yq_may_have_alt_vivify(expr: &Expr) -> bool {
     any_subexpr(expr, &mut |e| matches!(e, Expr::Alternative(..)))
 }
 
-/// Whether `path_expr` may produce built-collection-headed (#8454) or variable-rooted (#2643)
-/// no-op write targets that still need `|=` / compound-assignment error checks.
+/// Whether `path_expr` may produce built-collection-headed (#8454), computed (#9298) or
+/// variable-rooted (#2643) no-op write targets that still need `|=` / compound-assignment error checks.
 fn yq_may_have_noop_write_target(path_expr: &Expr) -> bool {
-    yq_has_built_collection_head_member(path_expr) || yq_may_have_var_write_target(path_expr)
+    yq_has_built_collection_head_member(path_expr)
+        || yq_has_computed_update_target(path_expr)
+        || yq_may_have_var_write_target(path_expr)
 }
 
-/// Run `filter_expr` against every target produced by built-collection-headed member(s) of
-/// `path_expr`, discarding outputs and propagating the first escape (#8454).
+/// Run `filter_expr` against every target produced by built-collection-headed (#8454) or computed
+/// (#9298) member(s) of `path_expr`, discarding outputs and propagating the first escape.
 #[cold]
 #[inline(never)]
 fn run_yq_built_collection_update_filter(
@@ -114610,7 +114699,12 @@ fn run_yq_built_collection_update_filter(
             }
             return Ok(());
         }
-        _ if !is_yq_built_collection_head_member(path_expr) => return Ok(()),
+        _ if !is_yq_built_collection_head_member(path_expr)
+            && (!is_yq_computed_update_target(path_expr)
+                || yq_misses_key_of_merged_mapping(path_expr, doc)) =>
+        {
+            return Ok(());
+        }
         _ => {}
     }
     let (targets, escape) = eval_owned_multi_keep_partial::<YqSemantics>(path_expr, doc);
@@ -114698,8 +114792,8 @@ fn collect_yq_var_noop_targets(path_expr: &Expr, doc: &OwnedValue, out: &mut Vec
     }
 }
 
-/// Run `filter_expr` against every target produced by built-collection-headed (#8454) or
-/// variable-rooted (#2643) member(s) of `path_expr` (including through `//`, `as`, pipes, and
+/// Run `filter_expr` against every target produced by built-collection-headed (#8454), computed
+/// (#9298) or variable-rooted (#2643) member(s) of `path_expr` (including through `//`, `as`, pipes, and
 /// nested commas), discarding outputs and propagating the first escape.
 #[cold]
 #[inline(never)]
@@ -114708,7 +114802,7 @@ fn run_yq_noop_target_update_filter(
     filter_expr: &Expr,
     doc: &OwnedValue,
 ) -> Result<(), EvalEscape> {
-    if yq_has_built_collection_head_member(path_expr) {
+    if yq_has_built_collection_head_member(path_expr) || yq_has_computed_update_target(path_expr) {
         run_yq_built_collection_update_filter(path_expr, filter_expr, doc)?;
     }
     if yq_may_have_var_write_target(path_expr) {

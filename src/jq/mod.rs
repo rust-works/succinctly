@@ -360,6 +360,10 @@ pub use value::{
     ScalarKind, SharableLiteral, SharableString, Teardown, VacantMapEntry, JQ_MAX_PRINT_DEPTH,
     MAX_VALUE_TREE_DEPTH, SKIPPED_TOO_DEEP, STACK_FLOOR_NESTING_MESSAGE,
 };
+/// ADR-0034's key notes (#6547): internal and unstable, `pub` only for the
+/// `succinctly` binary crate, so hidden from the docs.
+#[doc(hidden)]
+pub use value::{KeyNote, KeyNotes};
 /// ADR-0030's container source handle (#7243): internal and unstable, `pub`
 /// only for the `succinctly` binary crate, so hidden from the docs.
 #[doc(hidden)]
