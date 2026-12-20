@@ -46,7 +46,7 @@ fn a_fold_source_runs_a_literal_after_an_empty_stage() {
         "3",
     );
     check(
-        r#".a = 5 | .a | ((select(false) | 3) as $z ireduce (0; $z))"#,
+        r".a = 5 | .a | ((select(false) | 3) as $z ireduce (0; $z))",
         "3",
     );
     check(
@@ -92,7 +92,7 @@ fn a_key_read_after_a_write_is_not_re_emitted_by_a_fold() {
         "0",
     );
     check(
-        r#".a = 5 | .a | ((select(. == 9) | key) as $z ireduce ([]; . + [$z]))"#,
+        r".a = 5 | .a | ((select(. == 9) | key) as $z ireduce ([]; . + [$z]))",
         "[]",
     );
 }
