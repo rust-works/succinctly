@@ -60,7 +60,7 @@ by Michael Nygard.
 | [ADR-0031](adr-0031.md) | ✅ Accepted   | 2026-11-27 | jq-Mode Regex Runs on Oniguruma at jq 1.7.1's Pin (#7965)     |
 | [ADR-0032](adr-0032.md) | ✅ Accepted   | 2026-11-27 | A Call Machine for jq Programs with a Recursive `def` (#7977) |
 | [ADR-0033](adr-0033.md) | ✅ Accepted   | 2026-11-27 | One Model of jq's Input Reader Entered at Sync Points (#7987) |
-| [ADR-0034](adr-0034.md) | 🟡 Proposed   | 2026-12-20 | Owned Mappings Keep Text Keys and Carry Key Notes (#6547)     |
+| [ADR-0034](adr-0034.md) | ✅ Accepted   | 2026-12-20 | Owned Mappings Keep Text Keys and Carry Key Notes (#6547)     |
 | [ADR-0035](adr-0035.md) | 🟡 Proposed   | 2026-12-20 | Owned Mappings Carry a Record of Their `<<` Merges (#9250)    |
 
 The inventory is maintained by the [`update-adr-inventory`](../../.claude/skills/update-adr-inventory/SKILL.md)
