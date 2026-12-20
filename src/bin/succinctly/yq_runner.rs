@@ -33032,7 +33032,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     .map_err(|e| anyhow::anyhow!("parse error: {e}"))?;
     // #9406: that layout holds a value's comment at its key, where a write to the value's own
     // (`.. head_comment = ""`) does not reach it.
-    let writes_a_comment = args.output_format == OutputFormat::Props
+    let writes_a_comment = split_exp_format == OutputFormat::Props
         && jq::walk::any_subexpr(&program.expr, &mut |e| {
             matches!(
                 e,
