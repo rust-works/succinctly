@@ -20767,10 +20767,11 @@ fn meta_rhs_reads_a_tag(value: &Expr) -> bool {
 }
 
 /// The outputs of a metadata write's right-hand side that yq reads as a node to take a text
-/// from (#4526). An absent path (`.a line_comment = .zz`) produces no node there, and neither does
-/// a container (`= .b` over a mapping or sequence, `= []`); `null`, a scalar
-/// and an empty mapping the expression builds (`{}`, which yq reads as its text) are nodes. A member of a top-level `,` is
-/// judged on its own, so `(.zz, "y")` writes `y`.
+/// from (#4526). An absent path (`.a line_comment = .zz`) produces no node there; `null`, a
+/// scalar, a container and an empty mapping the expression builds (`{}`, which yq reads as its
+/// text) are nodes. A container's text is empty (`= .b` over a mapping or sequence, `= []`), so it
+/// is given here as `""` and a later member of a top-level `,` does not stand in for it: `(.zz,
+/// "y")` writes `y`, `(.seq, "y")` nothing (#9346).
 ///
 /// A path-shaped member is told from the others by `path(MEMBER)` answering one path per output:
 /// that path is then looked up in `current`. Any other member (a literal, an arithmetic result)
@@ -20825,8 +20826,14 @@ fn meta_rhs_nodes(
                 paths.is_none() && matches!(&output, OwnedValue::Object(map) if map.is_empty());
             let container = matches!(output, OwnedValue::Object(_) | OwnedValue::Array(_));
             answered |= present;
-            if present && (!container || built_empty_mapping) {
-                nodes.push(output);
+            if present {
+                // #9346: a container is a node with no text, so a later result does not stand in
+                // for it: `(.seq, "q")` writes nothing.
+                nodes.push(if container && !built_empty_mapping {
+                    OwnedValue::String(String::new().into())
+                } else {
+                    output
+                });
             }
         }
     }
