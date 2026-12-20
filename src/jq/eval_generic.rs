@@ -75020,18 +75020,35 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
 /// The key filter of `stage` when it is a `sort_by`, `group_by` or `unique_by` whose key reads where
 /// an element stands, in stages the owned identity pipe runs (#9446): [`map_family_positioned`] for
 /// those three.
-fn by_key_positioned(stage: &Expr) -> Option<&Expr> {
-    by_key_filter(stage).filter(|f| {
+fn by_key_positioned(stage: &Expr) -> Option<(&Builtin, &Expr)> {
+    by_key_filter(stage).filter(|(_, f)| {
         needs_path_context(f) && owned_identity_pipe_supported(owned_identity_body_stages(f))
     })
 }
 
-/// The key filter of a `sort_by`, `group_by` or `unique_by` stage.
-fn by_key_filter(stage: &Expr) -> Option<&Expr> {
+/// A `sort_by`, `group_by` or `unique_by` stage, with its key filter.
+fn by_key_filter(stage: &Expr) -> Option<(&Builtin, &Expr)> {
     match strip_parens(stage) {
-        Expr::Builtin(Builtin::SortBy(f) | Builtin::GroupBy(f) | Builtin::UniqueBy(f)) => Some(f),
+        Expr::Builtin(
+            builtin @ (Builtin::SortBy(f) | Builtin::GroupBy(f) | Builtin::UniqueBy(f)),
+        ) => Some((builtin, f)),
         _ => None,
     }
+}
+
+/// [`eval_by_key_positioned`] over a value that stands nowhere, for `eval::yq_by_key_at_positions`:
+/// an element's place in the list is all its key can read. `None` also when the owned identity pipe
+/// does not run `f`.
+pub(crate) fn yq_by_key_over_a_value<S: EvalSemantics, V: DocumentValue>(
+    builtin: &Builtin,
+    f: &Expr,
+    container: &OwnedValue,
+    optional: bool,
+) -> Option<Result<OwnedValue, Control>> {
+    if !owned_identity_pipe_supported(owned_identity_body_stages(f)) {
+        return None;
+    }
+    eval_by_key_positioned::<S, V>(builtin, f, container, &OwnedIdentity::unplaced(), optional)
 }
 
 /// yq's `sort_by(f)`, `group_by(f)` and `unique_by(f)` over a list the filter built, with `f` run at
@@ -75045,7 +75062,7 @@ fn by_key_filter(stage: &Expr) -> Option<&Expr> {
 #[cold]
 #[inline(never)]
 fn eval_by_key_positioned<S: EvalSemantics, V: DocumentValue>(
-    stage: &Expr,
+    builtin: &Builtin,
     f: &Expr,
     container: &OwnedValue,
     id: &OwnedIdentity<V>,
@@ -75077,12 +75094,12 @@ fn eval_by_key_positioned<S: EvalSemantics, V: DocumentValue>(
             keyed.push((key, element.clone()));
         }
     }
-    let list = match strip_parens(stage) {
-        Expr::Builtin(Builtin::SortBy(_)) => {
+    let list = match builtin {
+        Builtin::SortBy(_) => {
             yq_sort_by(&mut keyed, |(key, _)| key.as_slice());
             keyed.into_iter().map(|(_, element)| element).collect()
         }
-        Expr::Builtin(Builtin::GroupBy(_)) => {
+        Builtin::GroupBy(_) => {
             let keyed = keyed
                 .into_iter()
                 .map(|(key, element)| (yq_dedup_key::<S>(key.first(), true), element));
@@ -77345,18 +77362,19 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                         if S::TAG != EvalTag::Yq {
                             return None;
                         }
-                        let f = by_key_positioned(stage).or_else(|| {
+                        let (builtin, f) = by_key_positioned(stage).or_else(|| {
                             (id.slice_members.is_some() || id.exact_meta_cursor)
                                 .then(|| by_key_filter(stage))
                                 .flatten()
-                                .filter(|f| {
+                                .filter(|(_, f)| {
                                     expr_reads_any_yq_node_getter(f)
                                         && owned_identity_pipe_supported(
                                             owned_identity_body_stages(f),
                                         )
                                 })
                         })?;
-                        let list = eval_by_key_positioned::<S, V>(stage, f, &value, &id, optional)?;
+                        let list =
+                            eval_by_key_positioned::<S, V>(builtin, f, &value, &id, optional)?;
                         Some(match list {
                             Ok(list) => match emit(list) {
                                 Demand::Continue => Flow::Exhausted,
