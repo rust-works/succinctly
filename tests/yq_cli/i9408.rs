@@ -1,0 +1,59 @@
+//! #9408: yq computes arithmetic on a copy of its left operand, so arithmetic on `key` is still the
+//! key node of its entry: `path` ends in the computed value, `parent` climbs to the container, and it
+//! has no `key` of its own. Every expected output was captured from yq v4.53.3.
+
+use anyhow::Result;
+
+use crate::run_yq_stdin_with_stderr;
+
+const DOC: &str = "s: [4, 6]\nm: {a: 1, b: {c: 2}}\ni: {7: x, true: y, 1.50: z}\n";
+
+#[rustfmt::skip]
+const ROWS: &[(&str, &str)] = &[
+    (".s[1] | key + 0 | path", "[\"s\",\"1\"]\n"),
+    (".s[1] | key - 1 | path", "[\"s\",\"0\"]\n"),
+    (".s[1] | key / 4 | path", "[\"s\",\"0.25\"]\n"),
+    (".s[1] | key + 0 | parent", "[4,6]\n"),
+    (".s[] | [key + 10 | path]", "[[\"s\",\"10\"]]\n[[\"s\",\"11\"]]\n"),
+    ("[.s[] | key + 10 | parent] | length", "2\n"),
+    (".m.a | key + \"z\" | path", "[\"m\",\"az\"]\n"),
+    (".m.a | key + \"z\" | parent", "{\"a\":1,\"b\":{\"c\":2}}\n"),
+    (".m.b.c | key + \"x\" | parent | key", "\"b\"\n"),
+    (".m.a | (key + \"z\") + \"y\" | [path, .]", "[[\"m\",\"azy\"],\"azy\"]\n"),
+    (".m.a | key | . + \"q\" | . + \"r\" | [path, .]", "[[\"m\",\"aqr\"],\"aqr\"]\n"),
+    (".m.a | key + \"z\" | key", ""),
+    (".s[1] | key | . + 0 | key", ""),
+    (".m.a | (key + \"z\") as $x | [$x | path, ($x | key)]", "[[\"m\",\"az\"]]\n"),
+    (".m.a | select((key + \"z\" | path | .[-1]) == \"az\")", "1\n"),
+    (".m.a | tostring | (key + \"x\") | path", "[\"m\",\"ax\"]\n"),
+    (".s[1] | key | path", "[\"s\",\"1\"]\n"),
+    (".s[1] | key // 3 | path", "[\"s\",\"1\"]\n"),
+    (".i[] | key | path", "[\"i\",\"7\"]\n[\"i\",\"true\"]\n[\"i\",\"1.50\"]\n"),
+];
+
+/// Answers that the key node's position leaves as they were.
+#[rustfmt::skip]
+const KEPT: &[(&str, &str)] = &[
+    (".s[1] | . + 0 | path", "[\"s\",1]\n"),
+    (".s[1] | 0 + key | path", "[]\n"),
+    (".s[1] | key + 0 | tostring | [path, key]", "[[\"s\",1],1]\n"),
+    (".s[1] | key | length | [path, key]", "[[\"s\",1],1]\n"),
+    (".m.a | key + \"z\" | . == \"az\" | key", "\"az\"\n"),
+    (".m.a | (key == \"a\") | [path, key]", "[[\"m\",\"a\"],\"a\"]\n"),
+    (".m | to_entries | .[0] | key + 1 | path", "[]\n"),
+    (".s | map(key + 1) | path", "[]\n"),
+    (".i[] | path", "[\"i\",7]\n[\"i\",\"true\"]\n[\"i\",\"1.50\"]\n"),
+];
+
+#[test]
+fn arithmetic_on_a_key_stands_at_its_entry_9408() -> Result<()> {
+    for (filter, expected) in ROWS.iter().chain(KEPT) {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (*expected, 0),
+            "{filter}: {stderr}"
+        );
+    }
+    Ok(())
+}

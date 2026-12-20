@@ -70526,6 +70526,20 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         }
     }
 
+    /// [`Self::path`] of the node here, whose value is `value`. In yq the path of a key node ends in
+    /// the text of that node, which arithmetic changes (#9408): `.s[1] | key + 1 | path` is
+    /// `["s","2"]`. A null has no text of its own here, so the key stays as it was.
+    fn path_of<S: EvalSemantics>(&self, value: &OwnedValue) -> Result<Vec<OwnedValue>, EvalError> {
+        let mut path = self.path()?;
+        if S::TAG == EvalTag::Yq && !matches!(value, OwnedValue::Null) && self.is_key_node()? {
+            let text = crate::jq::eval::yq_scalar_text::<S>(value);
+            if let (Some(last), Some(text)) = (path.last_mut(), text) {
+                *last = OwnedValue::String(text.into());
+            }
+        }
+        Ok(path)
+    }
+
     /// `path`: the base node's path, then every component taken.
     fn path(&self) -> Result<Vec<OwnedValue>, EvalError> {
         let mut path = match self.base {
@@ -72481,7 +72495,7 @@ fn owned_identity_resolve_component<S: EvalSemantics, V: DocumentValue>(
         return Ok(expr.clone());
     }
     let key = id.key::<S>()?;
-    let path = id.path()?;
+    let path = id.path_of::<S>(value)?;
     let at_key = id.is_key_node()?;
     let node_meta = |builtin: &Builtin| -> Result<Option<OwnedValue>, EvalError> {
         if S::TAG == EvalTag::Jq {
@@ -73415,9 +73429,13 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
         // the few that hand their input on untouched.
         _ if stage_passes_input_through(stage) => placed,
         _ => {
+            // yq computes arithmetic on a copy of the left operand, so over a key node the result is
+            // one too (#9408): `.m.a | key | . + "z" | key` prints nothing.
+            let key_node = rule == OwnedIdentityRule::KeyNode
+                || (placed.key_node && matches!(strip_parens(stage), Expr::Arithmetic { .. }));
             let mut out_id = placed
                 .rebuilt_by(stage, input_shape, output)
-                .with_key_node(rule == OwnedIdentityRule::KeyNode);
+                .with_key_node(key_node);
             if matches!(strip_parens(stage), Expr::Builtin(Builtin::ToEntries)) {
                 if let Some(source) = owned_identity_slice_source::<S, V>(id, value) {
                     if output.as_array().map(<[OwnedValue]>::len) == Some(source.len()) {
@@ -73687,28 +73705,27 @@ fn owned_identity_placed_by<S: EvalSemantics, V: DocumentValue>(
             // the output stands where the input stood; `key`'s own output is
             // a key node, and yq's key node for an entry of a value it
             // synthesized carries no parent, so arithmetic over it is
-            // detached. (The one shape succinctly does not follow is yq's
-            // `.a.c | tostring | (key + "x") | path` => `["a","cx"]`, a path
-            // naming a node that does not exist -- an artifact of yq
-            // mutating the key node in place. succinctly answers `[]`.)
+            // detached. Over a *document* key node it is a copy of that node
+            // (#9408): `.a.c | (key + "x") | path` is `["a","cx"]`, a path to
+            // no node of the document.
             //
-            // A comparison or `and`/`or` over a *document* key node stands
+            // A comparison or `and`/`or` over a document key node stands
             // where the node stood (spine 2416, identity pass): `.a.b |
             // (key == "b") | key` is `"b"` and `.a.b | (key and 1) | path`
             // is `["a","b"]` in yq v4.53.3, where the same stages over an
             // entry's synthesized key node (`to_entries | .[0] | (key and
-            // 1) | key`) print nothing, as arithmetic over either does.
+            // 1) | key`) print nothing.
             if owned_identity_emits_position(left) {
                 return Ok(if matches!(left, Expr::Builtin(Builtin::Key)) {
                     let synthesized = id.base.is_none() || !id.ancestors.is_empty();
-                    let arithmetic = matches!(
-                        strip_parens(stage),
-                        Expr::Arithmetic { .. } | Expr::Negate(_)
-                    );
-                    if synthesized || arithmetic {
-                        None
-                    } else {
-                        Some((id.clone(), default_shape))
+                    match strip_parens(stage) {
+                        _ if synthesized => None,
+                        // yq has no unary minus.
+                        Expr::Negate(_) => None,
+                        Expr::Arithmetic { .. } => {
+                            Some((id.clone().with_key_node(true), default_shape))
+                        }
+                        _ => Some((id.clone(), default_shape)),
                     }
                 } else {
                     Some((id.clone(), default_shape))
@@ -75505,7 +75522,7 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
         return Ok(stage.clone());
     }
     let key = id.key::<S>()?;
-    let path = id.path()?;
+    let path = id.path_of::<S>(value)?;
     let parent_of = |n: usize| -> Result<Option<OwnedValue>, EvalError> {
         Ok(match owned_identity_ancestor::<S, V>(value, id, n) {
             OwnedAncestor::Owned(v, _) => Some(v),
