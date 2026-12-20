@@ -2316,9 +2316,10 @@ static TSV_AUTO_PARSE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// where yq's TOML encoder reads it (#7170).
 static TOML_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the run writes YAML (not JSON, props, ...): only there is a quoted scalar whose tag a write
-/// cleared printed as the string it was written as, `"0"`, where yq's other encoders read the text
-/// back as what it resolves to (`-o=json` prints `0`, #9441).
+/// Whether the run writes YAML that keeps its quotes (not JSON, props, ... and not `-P`, which drops
+/// them): only there is a quoted scalar whose tag a write cleared printed as the string it was
+/// written as, `"0"`, where yq's other encoders read the text back as what it resolves to
+/// (`-o=json` and `-P` print `0`, #9441).
 static YAML_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// `--ini-preserve-quotes`, which `-p ini` reads (#6925).
@@ -32745,7 +32746,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         std::sync::atomic::Ordering::SeqCst,
     );
     YAML_OUTPUT.store(
-        args.output_format == OutputFormat::Yaml,
+        args.output_format == OutputFormat::Yaml && !args.pretty_print,
         std::sync::atomic::Ordering::SeqCst,
     );
     *XML_INPUT_OPTIONS

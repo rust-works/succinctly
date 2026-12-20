@@ -309,3 +309,24 @@ fn a_cleared_tag_then_a_write_reads_a_quoted_scalar_as_its_text_in_json_9441() -
     }
     Ok(())
 }
+
+/// `-P` drops the quotes of a scalar whose tag was cleared, so it reads as its text again.
+#[test]
+fn a_cleared_tag_with_pretty_print_drops_the_quotes_9441() -> Result<()> {
+    for (input, expected) in [
+        ("a: !!int \"0\"\n", "a: 0\n"),
+        ("a: !!float \"-0\"\n", "a: -0\n"),
+        ("a: !!int \"true\"\n", "a: true\n"),
+        ("a: !!int '7'\n", "a: 7\n"),
+        ("a: !!bool \"True\"\n", "a: True\n"),
+    ] {
+        check(&["-P"], ".a tag = \"\"", input, expected)?;
+        check(
+            &["-P"],
+            ".a tag = \"\" | .b = 1",
+            input,
+            &format!("{expected}b: 1\n"),
+        )?;
+    }
+    Ok(())
+}
