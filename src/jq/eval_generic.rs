@@ -903,7 +903,7 @@ fn to_owned_checked_at_depth<S: EvalSemantics, V: DocumentValue>(
         // accessor rather than the plain `as_f64()`.
         Ok(document_float_to_owned::<S, V>(value, f))
     } else if let Some(s) = value.as_str() {
-        Ok(OwnedValue::String(s.into()))
+        Ok(document_string_to_owned::<S, V>(s, value))
     } else if let Some(reason) = value.string_decode_error() {
         Err(EvalError::decode_failure(reason))
     } else if value.is_error() {
@@ -1229,7 +1229,7 @@ fn scalar_to_owned<S: EvalSemantics, V: DocumentValue>(
         })
     } else if let Some(s) = value.as_str() {
         Ok(if keep {
-            OwnedValue::String(s.into())
+            document_string_to_owned::<S, V>(s, value)
         } else {
             OwnedValue::Null
         })
@@ -1262,6 +1262,47 @@ fn scalar_to_owned<S: EvalSemantics, V: DocumentValue>(
         // A genuinely unknown type: no format implements one today, so this
         // is exhaustiveness rather than a live path.
         Ok(OwnedValue::Null)
+    }
+}
+
+/// A document string as an owned value: in yq mode one that reads as a date carries what its tag
+/// is (ADR-0036 prototype, #9315).
+#[inline]
+fn document_string_to_owned<S: EvalSemantics, V: DocumentValue>(
+    text: Cow<'_, str>,
+    value: &V,
+) -> OwnedValue {
+    let string = crate::jq::SharableString::from(text);
+    if S::TAG == EvalTag::Yq && crate::jq::SharableString::is_date_shaped(&string) {
+        return OwnedValue::String(string.with_time_mark(value.time_mark()));
+    }
+    OwnedValue::String(string)
+}
+
+/// The string of a node under a custom tag (`!foo 2001-12-14`), which is no `!!timestamp`.
+fn retagged_string<S: EvalSemantics>(owned: OwnedValue) -> OwnedValue {
+    match owned {
+        OwnedValue::String(s) if S::TAG == EvalTag::Yq => OwnedValue::String(s.as_yq_text()),
+        owned => owned,
+    }
+}
+
+/// [`document_string_to_owned`] for a string under an explicit tag, which decides alone.
+#[inline]
+fn tagged_string_mark<S: EvalSemantics>(owned: OwnedValue, tag: &str) -> OwnedValue {
+    match owned {
+        OwnedValue::String(s)
+            if S::TAG == EvalTag::Yq && !crate::yaml::is_non_specific_tag(tag) =>
+        {
+            OwnedValue::String(
+                if matches!(tag, "!!timestamp" | "!<tag:yaml.org,2002:timestamp>") {
+                    s.with_time_mark(crate::jq::TimeMark::Date)
+                } else {
+                    s.as_yq_text()
+                },
+            )
+        }
+        owned => owned,
     }
 }
 
@@ -1813,15 +1854,23 @@ fn yaml_scalar_in_one_resolve<S: EvalSemantics, W: AsRef<[u64]> + Clone>(
             // `None` skips a second resolve.
             if let Some(tag) = cursor.explicit_tag_at(None) {
                 if let Some(resolved) = crate::yaml::resolve_tagged(&text, tag) {
-                    return Some(resolved_scalar_to_owned::<S>(resolved, text));
+                    let owned = resolved_scalar_to_owned::<S>(resolved, text);
+                    return Some(tagged_string_mark::<S>(owned, tag));
+                }
+                if S::TAG == EvalTag::Yq && !crate::yaml::is_non_specific_tag(tag) {
+                    // A custom tag: the walk below decides, and then this.
+                    return scalar_to_owned::<S, _>(value, true)
+                        .ok()
+                        .map(|owned| retagged_string::<S>(owned));
                 }
             }
             if !s.is_unquoted() {
-                return Some(OwnedValue::String(text.into()));
+                return Some(document_string_to_owned::<S, _>(text, value));
             }
             Some(match s.resolve_plain_scalar(&text) {
                 // ADR-0028: as the accessor chain does, keeping the spelling.
                 crate::yaml::ResolvedScalar::Null => document_null_to_owned::<S, _>(value),
+                crate::yaml::ResolvedScalar::Str => document_string_to_owned::<S, _>(text, value),
                 resolved => resolved_scalar_to_owned::<S>(resolved, text),
             })
         }
@@ -2691,8 +2740,21 @@ fn tagged_scalar_to_owned<S: EvalSemantics, V: DocumentValue>(
     value: &V,
 ) -> Option<OwnedValue> {
     let text = value.as_str()?;
-    let resolved = crate::yaml::resolve_tagged(&text, tag)?;
-    Some(resolved_scalar_to_owned::<S>(resolved, text))
+    let Some(resolved) = crate::yaml::resolve_tagged(&text, tag) else {
+        if S::TAG == EvalTag::Yq
+            && crate::jq::SharableString::is_date_shaped(&text)
+            && !crate::yaml::is_non_specific_tag(tag)
+        {
+            return Some(OwnedValue::String(
+                crate::jq::SharableString::from(text).as_yq_text(),
+            ));
+        }
+        return None;
+    };
+    Some(tagged_string_mark::<S>(
+        resolved_scalar_to_owned::<S>(resolved, text),
+        tag,
+    ))
 }
 
 /// [`ResolvedScalar::to_owned_value`] under `S`'s number model (#1071).
@@ -3436,7 +3498,11 @@ fn document_value_type_tag<V: DocumentValue>(value: &V) -> &'static str {
     } else if value.as_f64().is_some() {
         "!!float"
     } else if value.as_str().is_some() {
-        "!!str"
+        if value.time_mark() == crate::jq::TimeMark::Date {
+            "!!timestamp"
+        } else {
+            "!!str"
+        }
     } else if value.as_array().is_some() {
         "!!seq"
     } else if value.as_object().is_some() {
@@ -3641,6 +3707,14 @@ fn plain_timestamp<C: DocumentCursor, V: DocumentValue>(cursor: &C, value: &V) -
     let Some(text) = value.as_str() else {
         return false;
     };
+    // The bridge's list knows what the JSON text cannot say.
+    if !C::REUSE_FIELD_VALUE {
+        match value.time_mark() {
+            crate::jq::TimeMark::Date => return true,
+            crate::jq::TimeMark::Text => return false,
+            crate::jq::TimeMark::Unknown => {}
+        }
+    }
     text.as_bytes().first().is_some_and(u8::is_ascii_digit)
         && !cursor.canonicalize_numbers()
         && cursor.style().is_empty()
@@ -7867,7 +7941,8 @@ fn owned_from_standard_json_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
                 .map_err(|e| EvalError::decode_failure(format!("{e}")))?
                 .to_string()
                 .into(),
-        ),
+        )
+        .with_bridge_mark::<S>(s.time_mark()),
         StandardJson::Array(elements) => {
             let mut items = Vec::new();
             for e in *elements {

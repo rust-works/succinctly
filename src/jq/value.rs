@@ -4324,6 +4324,22 @@ pub struct SharableString {
     repr: SharableStringRepr,
 }
 
+/// ADR-0036 prototype (#9315): whether yq tags a string that reads as a date `!!timestamp`.
+///
+/// Not part of the string's value: equality, hashing and ordering ignore it, and an edit drops it.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum TimeMark {
+    /// Nothing is known: the text decides (`yq_datetime::is_timestamp`).
+    #[default]
+    Unknown = 0,
+    /// yq's `!!timestamp`.
+    Date = 1,
+    /// yq's `!!str`.
+    Text = 2,
+}
+
 impl SharableString {
     /// An empty string (inline, zero allocation).
     #[inline]
@@ -4366,6 +4382,64 @@ impl SharableString {
         // SAFETY: Every union variant initializes the discriminant byte (`cap`'s MSB < 0x80,
         // `tag_word`'s MSB == 0x80 or 0x81, or `inline.tag` >= 0xC0).
         unsafe { self.repr.inline.tag }
+    }
+
+    /// The mark this string carries (ADR-0036 prototype, #9315).
+    #[doc(hidden)]
+    #[inline]
+    #[allow(unsafe_code)] // reads `repr.shared` after checking the tag
+    pub fn time_mark(&self) -> TimeMark {
+        if self.tag() != TAG_SHARED {
+            return TimeMark::Unknown;
+        }
+        // SAFETY: `tag == TAG_SHARED` guarantees `repr.shared` is the active form.
+        match unsafe { self.repr.shared.tag_word } & 0xFF {
+            1 => TimeMark::Date,
+            2 => TimeMark::Text,
+            _ => TimeMark::Unknown,
+        }
+    }
+
+    /// This string carrying `mark`, in the `Rc<str>` form, whose tag word has room for it
+    /// (ADR-0036 prototype, #9315). `Unknown` leaves the string as it is.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_time_mark(self, mark: TimeMark) -> Self {
+        if mark == TimeMark::Unknown || self.time_mark() == mark {
+            return self;
+        }
+        let rc: alloc::rc::Rc<str> = alloc::rc::Rc::from(self.as_str());
+        let len = rc.len();
+        let raw = alloc::rc::Rc::into_raw(rc);
+        Self {
+            repr: SharableStringRepr {
+                shared: SharedStringParts {
+                    ptr: raw.cast::<u8>(),
+                    len,
+                    tag_word: TAG_SHARED_WORD | mark as usize,
+                },
+            },
+        }
+    }
+
+    /// Whether `text` starts as a date does (`2001-`), the only strings worth a mark.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_date_shaped(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        bytes.len() >= 8 && bytes[4] == b'-' && bytes[..4].iter().all(u8::is_ascii_digit)
+    }
+
+    /// This string as yq's `!!str`: marked when its text could be taken for a date.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn as_yq_text(self) -> Self {
+        if Self::is_date_shaped(&self) {
+            self.with_time_mark(TimeMark::Text)
+        } else {
+            self
+        }
     }
 
     #[inline]
@@ -7152,12 +7226,12 @@ impl OwnedValue {
     /// pre-flight walk.
     pub fn to_json_for_reindex<S: EvalSemantics>(&self) -> Result<String, EvalError> {
         let mut out = String::new();
-        let mut copied_merges = Vec::new();
+        let mut notes = BridgeNotes::default();
         self.write_json_for_reindex::<S, false>(
             &mut out,
             0,
             &mut ReindexBudget::unlimited(),
-            &mut copied_merges,
+            &mut notes,
         )
         .map_err(WriteHalt::into_error)?;
         Ok(out)
@@ -7171,17 +7245,17 @@ impl OwnedValue {
     /// because `yq_runner` invokes it with `S = JqSemantics`.
     fn to_json_for_reindex_with_merges<S: EvalSemantics, const FORCE_TRACK: bool>(
         &self,
-    ) -> Result<(String, Vec<usize>), EvalError> {
+    ) -> Result<(String, BridgeNotes), EvalError> {
         let mut out = String::new();
-        let mut copied_merges = Vec::new();
+        let mut notes = BridgeNotes::default();
         self.write_json_for_reindex::<S, FORCE_TRACK>(
             &mut out,
             0,
             &mut ReindexBudget::unlimited(),
-            &mut copied_merges,
+            &mut notes,
         )
         .map_err(WriteHalt::into_error)?;
-        Ok((out, copied_merges))
+        Ok((out, notes))
     }
 
     /// [`to_json_for_reindex`](Self::to_json_for_reindex) within `budget` (#7946): `Ok(None)`
@@ -7190,11 +7264,11 @@ impl OwnedValue {
     fn to_json_for_reindex_within<S: EvalSemantics>(
         &self,
         budget: &mut ReindexBudget<'_>,
-    ) -> Result<Option<(String, Vec<usize>)>, EvalError> {
+    ) -> Result<Option<(String, BridgeNotes)>, EvalError> {
         let mut out = String::new();
-        let mut copied_merges = Vec::new();
-        match self.write_json_for_reindex::<S, false>(&mut out, 0, budget, &mut copied_merges) {
-            Ok(()) => Ok(Some((out, copied_merges))),
+        let mut notes = BridgeNotes::default();
+        match self.write_json_for_reindex::<S, false>(&mut out, 0, budget, &mut notes) {
+            Ok(()) => Ok(Some((out, notes))),
             Err(WriteHalt::Budget) => Ok(None),
             Err(WriteHalt::Error(error)) => Err(error),
         }
@@ -7217,7 +7291,7 @@ impl OwnedValue {
         out: &mut String,
         depth: usize,
         budget: &mut ReindexBudget<'_>,
-        copied_merges: &mut Vec<usize>,
+        notes: &mut BridgeNotes,
     ) -> Result<(), WriteHalt> {
         use core::fmt::Write;
         check_value_tree_depth(depth)?;
@@ -7246,6 +7320,12 @@ impl OwnedValue {
                 let _ = write!(out, "{n}");
             }
             Self::String(s) => {
+                if S::TAG == EvalTag::Yq || FORCE_TRACK {
+                    let mark = s.time_mark();
+                    if mark != TimeMark::Unknown {
+                        notes.time_marks.push((out.len(), mark));
+                    }
+                }
                 out.push('"');
                 let _ = write_json_body_jq(out, s);
                 out.push('"');
@@ -7312,12 +7392,7 @@ impl OwnedValue {
                     if i > 0 {
                         out.push(',');
                     }
-                    v.write_json_for_reindex::<S, FORCE_TRACK>(
-                        out,
-                        depth + 1,
-                        budget,
-                        copied_merges,
-                    )?;
+                    v.write_json_for_reindex::<S, FORCE_TRACK>(out, depth + 1, budget, notes)?;
                 }
                 out.push(']');
             }
@@ -7326,7 +7401,7 @@ impl OwnedValue {
                     budget.passed(out.len())?;
                 }
                 if (S::TAG == EvalTag::Yq || FORCE_TRACK) && obj.has_copied_merge() {
-                    copied_merges.push(out.len());
+                    notes.copied_merges.push(out.len());
                 }
                 out.push('{');
                 for (i, (k, v)) in obj.occurrences().enumerate() {
@@ -7336,12 +7411,7 @@ impl OwnedValue {
                     out.push('"');
                     let _ = write_json_body_jq(out, k);
                     out.push_str("\":");
-                    v.write_json_for_reindex::<S, FORCE_TRACK>(
-                        out,
-                        depth + 1,
-                        budget,
-                        copied_merges,
-                    )?;
+                    v.write_json_for_reindex::<S, FORCE_TRACK>(out, depth + 1, budget, notes)?;
                 }
                 out.push('}');
             }
@@ -7465,12 +7535,12 @@ impl OwnedValue {
                 reindex_count::bump_container();
             }
         }
-        let (text, copied_merges) = self.to_json_for_reindex_with_merges::<S, false>()?;
+        let (text, notes) = self.to_json_for_reindex_with_merges::<S, false>()?;
         let mut doc = ReindexedDoc::new(
             text,
             S::REINDEX_BRIDGE_KEEPS_IDENTITY.then_some(self),
             self.is_scalar_root(),
-            copied_merges,
+            notes,
         )?;
         // ADR-0030 P2 (#5429): a built value crossing the bridge under the presentation gate keeps
         // its handles for the stage on the other side (`presentation_bridge`).
@@ -7496,14 +7566,14 @@ impl OwnedValue {
                 reindex_count::bump_container();
             }
         }
-        let Some((text, copied_merges)) = self.to_json_for_reindex_within::<S>(budget)? else {
+        let Some((text, notes)) = self.to_json_for_reindex_within::<S>(budget)? else {
             return Ok(None);
         };
         ReindexedDoc::new(
             text,
             S::REINDEX_BRIDGE_KEEPS_IDENTITY.then_some(self),
             self.is_scalar_root(),
-            copied_merges,
+            notes,
         )
         .map(Some)
     }
@@ -7776,8 +7846,8 @@ impl OwnedValue {
     ) -> Result<ReindexedDoc, EvalError> {
         #[cfg(test)]
         reindex_count::bump();
-        let (text, copied_merges) = self.to_json_for_reindex_with_merges::<S, true>()?;
-        let mut doc = ReindexedDoc::new(text, None, self.is_scalar_root(), copied_merges)?;
+        let (text, notes) = self.to_json_for_reindex_with_merges::<S, true>()?;
+        let mut doc = ReindexedDoc::new(text, None, self.is_scalar_root(), notes)?;
         if matches!(self, Self::String(_)) {
             doc.root_string = Some(self.clone());
         }
@@ -7794,7 +7864,7 @@ impl OwnedValue {
             self.to_json_input_bridge(),
             None,
             self.is_scalar_root(),
-            Vec::new(),
+            BridgeNotes::default(),
         )
     }
 
@@ -7816,7 +7886,7 @@ impl OwnedValue {
             self.to_json_input_bridge(),
             None,
             self.is_scalar_root(),
-            Vec::new(),
+            BridgeNotes::default(),
         )
         .unwrap_or_else(|error| panic!("{}", error.message))
     }
@@ -8091,6 +8161,15 @@ pub struct ReindexedDoc {
     root_string: Option<OwnedValue>,
 }
 
+/// What the bridge's text cannot say, by byte offset into it.
+#[derive(Default)]
+struct BridgeNotes {
+    /// The `{` of every object that carried `copied_merge` (#8766).
+    copied_merges: Vec<usize>,
+    /// The opening quote of every marked string (ADR-0036 prototype, #9315).
+    time_marks: Vec<(usize, TimeMark)>,
+}
+
 /// A byte limit on [`OwnedValue::reindexed_within`]'s text (#7946), and what to do past it.
 ///
 /// Below `limit` the writer pays one compare per container. The first container written past it
@@ -8161,7 +8240,7 @@ impl ReindexedDoc {
         text: String,
         source: Option<&OwnedValue>,
         scalar_root: bool,
-        copied_merges: Vec<usize>,
+        notes: BridgeNotes,
     ) -> Result<Self, EvalError> {
         // #4154: a one-token document's index follows from its length alone,
         // so it skips the scanner and the directory build the general
@@ -8183,7 +8262,8 @@ impl ReindexedDoc {
             crate::json::JsonIndex::try_build_reindex(text.as_bytes())
                 .ok_or_else(|| EvalError::resource_limit(index_ceiling_message(text.len())))?
         };
-        index.set_copied_merges(copied_merges);
+        index.set_copied_merges(notes.copied_merges);
+        index.set_time_marks(notes.time_marks);
         // Only a container has storage to share. The key is the text's heap
         // buffer, which -- unlike the index's own address, the
         // `document_token` -- does not move when this struct is returned by
@@ -9671,6 +9751,17 @@ fn owned_value_eq_at_depth(a: &OwnedValue, b: &OwnedValue, depth: usize) -> bool
 /// also delegates here for every variant except `NumberLiteral` -- `JqValue`
 /// defers that one's parsing until read, a genuine target-type difference
 /// this impl doesn't share, so it can't fully delegate.
+impl OwnedValue {
+    /// A string read back off the bridge, carrying the mark it crossed with (ADR-0036 prototype).
+    #[inline]
+    pub(crate) fn with_bridge_mark<S: EvalSemantics>(self, mark: TimeMark) -> Self {
+        match self {
+            Self::String(s) if S::TAG == EvalTag::Yq => Self::String(s.with_time_mark(mark)),
+            other => other,
+        }
+    }
+}
+
 impl From<&Literal> for OwnedValue {
     #[inline]
     fn from(lit: &Literal) -> Self {

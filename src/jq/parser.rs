@@ -7369,7 +7369,9 @@ impl<'a> Parser<'a> {
 
         // If no interpolations, return a simple string literal
         if parts.is_empty() {
-            return Ok(Expr::Literal(Literal::String(current_literal.into())));
+            return Ok(Expr::Literal(Literal::String(
+                self.string_literal(current_literal),
+            )));
         }
 
         // Add final literal if any
@@ -12922,6 +12924,16 @@ impl<'a> Parser<'a> {
             }
         }
         built.unwrap_or_else(|| Expr::Literal(Literal::String(text.into())))
+    }
+
+    /// A string written in the filter, which to yq is `!!str` (ADR-0036 prototype, #9315).
+    fn string_literal(&self, text: String) -> crate::jq::SharableString {
+        let text = crate::jq::SharableString::from(text);
+        if self.mode == ParserMode::Yq {
+            text.as_yq_text()
+        } else {
+            text
+        }
     }
 
     /// The bare identifier text starting at `pos`, independent of how far

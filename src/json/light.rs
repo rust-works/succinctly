@@ -136,6 +136,9 @@ pub struct JsonIndex<W = Vec<u64>> {
     /// carried `copied_merge == true` (#8766). Empty (zero allocation) for every non-bridge index
     /// and every bridge index with no copied merge, and left out of `Debug`.
     copied_merges: Box<[usize]>,
+    /// Sorted offsets of the opening quotes of the strings the bridge marked (ADR-0036
+    /// prototype, #9315). Empty for every other index.
+    time_marks: Box<[(usize, crate::jq::TimeMark)]>,
 }
 
 impl<W: core::fmt::Debug> core::fmt::Debug for JsonIndex<W> {
@@ -496,6 +499,7 @@ impl JsonIndex<Vec<u64>> {
                 words_per_one_fp: 0,
                 jq_depth_fault: OnceCell::new(),
                 copied_merges: Box::default(),
+                time_marks: Box::default(),
             };
         }
 
@@ -513,6 +517,7 @@ impl JsonIndex<Vec<u64>> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
+            time_marks: Box::default(),
         }
     }
 
@@ -599,6 +604,7 @@ impl JsonIndex<Vec<u64>> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
+            time_marks: Box::default(),
         }
     }
 
@@ -607,6 +613,13 @@ impl JsonIndex<Vec<u64>> {
     pub(crate) fn set_copied_merges(&mut self, offsets: Vec<usize>) {
         if !offsets.is_empty() {
             self.copied_merges = offsets.into_boxed_slice();
+        }
+    }
+
+    /// Record the marked strings of a bridge's text (ADR-0036 prototype, #9315).
+    pub(crate) fn set_time_marks(&mut self, marks: Vec<(usize, crate::jq::TimeMark)>) {
+        if !marks.is_empty() {
+            self.time_marks = marks.into_boxed_slice();
         }
     }
 
@@ -668,7 +681,19 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
+            time_marks: Box::default(),
         }
+    }
+
+    /// The mark of the string whose opening quote is at byte `offset`.
+    #[inline]
+    pub(crate) fn time_mark_at(&self, offset: usize) -> crate::jq::TimeMark {
+        if self.time_marks.is_empty() {
+            return crate::jq::TimeMark::Unknown;
+        }
+        self.time_marks
+            .binary_search_by_key(&offset, |&(at, _)| at)
+            .map_or(crate::jq::TimeMark::Unknown, |i| self.time_marks[i].1)
     }
 
     /// Whether the `{` at byte `offset` in this reindex-bridge index came from an `ObjectMap`
@@ -1495,6 +1520,7 @@ impl<'a, W: AsRef<[u64]>> JsonCursor<'a, W> {
             b'"' => StandardJson::String(JsonString {
                 text: self.text,
                 start: text_pos,
+                mark: self.index.time_mark_at(text_pos),
             }),
             b't' | b'f' => {
                 // true or false. Same whole-token rule as `keyword_span`
@@ -2465,6 +2491,7 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
             let key_str = JsonString {
                 text: key_cursor.text,
                 start: key_pos,
+                mark: crate::jq::TimeMark::Unknown,
             };
             let matched = if name_has_special {
                 key_str.as_str().is_ok_and(|k| k == name)
@@ -2608,6 +2635,7 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
             let key_str = JsonString {
                 text: key_cursor.text,
                 start: key_pos,
+                mark: crate::jq::TimeMark::Unknown,
             };
             let matched = if name_has_special {
                 key_str.as_str().is_ok_and(|k| k == name)
@@ -2710,6 +2738,7 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
             let key_str = JsonString {
                 text: key_cursor.text,
                 start: key_pos,
+                mark: crate::jq::TimeMark::Unknown,
             };
             let val_cursor = field.value_cursor();
             for (i, &name) in names.iter().enumerate() {
@@ -3080,9 +3109,17 @@ impl<'a, W: AsRef<[u64]>> JsonElements<'a, W> {
 pub struct JsonString<'a> {
     text: &'a [u8],
     start: usize,
+    /// What the bridge recorded of this string (ADR-0036 prototype, #9315).
+    mark: crate::jq::TimeMark,
 }
 
 impl<'a> JsonString<'a> {
+    /// The mark the owned string this text was written from carried.
+    #[inline]
+    pub(crate) fn time_mark(&self) -> crate::jq::TimeMark {
+        self.mark
+    }
+
     /// The byte offset of the opening quote in the document text.
     ///
     /// Lets a caller that already resolved this string via
@@ -6638,6 +6675,14 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for StandardJson<'a, W> {
         match self {
             StandardJson::Spelled(crate::jq::ScalarKind::Null, text) => Some(text),
             _ => None,
+        }
+    }
+
+    #[inline]
+    fn time_mark(&self) -> crate::jq::TimeMark {
+        match self {
+            StandardJson::String(s) => s.time_mark(),
+            _ => crate::jq::TimeMark::Unknown,
         }
     }
 
@@ -16329,7 +16374,11 @@ mod tests {
     fn key_raw_unescaped_with_end_declines_what_the_two_calls_would_split_3343() {
         use crate::jq::document::DocumentValue;
         fn key(text: &[u8]) -> StandardJson<'_> {
-            StandardJson::String(JsonString { text, start: 1 })
+            StandardJson::String(JsonString {
+                text,
+                start: 1,
+                mark: crate::jq::TimeMark::Unknown,
+            })
         }
 
         let closed = key(br#"{"abc":1}"#);
@@ -16366,13 +16415,18 @@ mod tests {
             &br#"["abc\\"#[..],
             &b"["[..],
         ] {
-            let s = JsonString { text, start: 1 };
+            let s = JsonString {
+                text,
+                start: 1,
+                mark: crate::jq::TimeMark::Unknown,
+            };
             assert_eq!(s.end(), text.len(), "{:?}", core::str::from_utf8(text));
             assert_eq!(s.raw_bytes(), &text[1..]);
         }
         let closed = JsonString {
             text: br#"["abc"]"#,
             start: 1,
+            mark: crate::jq::TimeMark::Unknown,
         };
         assert_eq!(closed.end(), 6);
         assert_eq!(closed.raw_bytes(), br#""abc""#);
@@ -16452,6 +16506,7 @@ mod tests {
             let s = JsonString {
                 text: &text,
                 start: 1,
+                mark: crate::jq::TimeMark::Unknown,
             };
             for name in names {
                 assert_eq!(

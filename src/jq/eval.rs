@@ -59,7 +59,7 @@ use super::tail_call::{
     bind_next, body_is_reusable, pipe_settles_before_last, stage_settles, tail_def, tail_reachable,
     Tail, TailRounds,
 };
-use super::value::SharableString;
+use super::value::{SharableString, TimeMark};
 use super::walk::{
     any_pattern_key, any_subexpr, contains_builtin, map_builtin_subexprs, map_pattern_subexprs,
     map_subexprs, search_subexpr, Visit,
@@ -12748,7 +12748,7 @@ fn to_owned_lossy_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
         StandardJson::Number(n) => OwnedValue::from_json_number::<S>(n),
         StandardJson::String(s) => {
             if let Ok(cow) = s.as_str() {
-                OwnedValue::String(cow.into())
+                OwnedValue::String(cow.into()).with_bridge_mark::<S>(s.time_mark())
             } else {
                 OwnedValue::String(super::value::SharableString::new())
             }
@@ -13216,7 +13216,7 @@ fn to_owned_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
         StandardJson::Bool(b) => OwnedValue::Bool(*b),
         StandardJson::Number(n) => OwnedValue::from_json_number::<S>(n),
         StandardJson::String(s) => match s.as_str() {
-            Ok(cow) => OwnedValue::String(cow.into()),
+            Ok(cow) => OwnedValue::String(cow.into()).with_bridge_mark::<S>(s.time_mark()),
             Err(e) => return Err(EvalError::decode_failure(e.message())),
         },
         StandardJson::Array(elements) => {
@@ -26804,7 +26804,7 @@ fn eval_owned_door_arm<S: EvalSemantics>(
             _ => return None,
         },
         Builtin::ToString => match input {
-            OwnedValue::String(_) => input.clone(),
+            OwnedValue::String(s) => OwnedValue::String(tostring_string::<S>(s.clone())),
             _ => OwnedValue::String(tostring_text::<S>(input, false).into()),
         },
         // #5816: a literal needle in a string, through the cursor builtin's own search. jq mode
@@ -34344,7 +34344,7 @@ fn yq_timestamp_arith<S: EvalSemantics>(
         if !subtract {
             return None;
         }
-        let left_tag = if super::yq_datetime::is_timestamp(left) {
+        let left_tag = if super::yq_datetime::has_time_tag(left) {
             "!!timestamp"
         } else {
             "!!str"
@@ -34361,7 +34361,10 @@ fn yq_timestamp_arith<S: EvalSemantics>(
     match super::yq_datetime::add_duration(left, &right_text, subtract) {
         Some(result) => Some(
             result
-                .map(|text| OwnedValue::String(text.into()))
+                .map(|text| {
+                    // The result keeps the left operand's tag.
+                    OwnedValue::String(SharableString::from(text).with_time_mark(left.time_mark()))
+                })
                 .map_err(EvalError::new),
         ),
         None if subtract => Some(Err(EvalError::new("strings cannot be subtracted"))),
@@ -34371,7 +34374,7 @@ fn yq_timestamp_arith<S: EvalSemantics>(
 
 /// Whether `value` is a string that reads as yq's `!!timestamp` (see `super::yq_datetime`).
 fn yq_is_timestamp(value: &OwnedValue) -> bool {
-    matches!(value, OwnedValue::String(text) if super::yq_datetime::is_timestamp(text))
+    matches!(value, OwnedValue::String(text) if super::yq_datetime::has_time_tag(text))
 }
 
 /// The tag yq names an operand of an arithmetic error by: `!!timestamp` for a string that reads as
@@ -35956,6 +35959,10 @@ pub(crate) fn yq_ordering_refusal<S: EvalSemantics>(
     };
     match (left, right) {
         (owned_null!(), _) | (_, owned_null!()) => None,
+        // ADR-0036: a left string that is no time against yq's `!!timestamp`.
+        (OwnedValue::String(_), OwnedValue::String(r)) if r.time_mark() == TimeMark::Date => {
+            Some(EvalError::new("!!str not yet supported for comparison"))
+        }
         (OwnedValue::String(_), OwnedValue::String(_)) => None,
         (l, r) if is_number(l) && is_number(r) => {
             yq_non_finite_operand_error(l, r).or_else(|| yq_float_parse_refusal::<S>(l, r))
@@ -36811,7 +36818,7 @@ pub(crate) fn yq_sort_by<T>(items: &mut [T], keys: impl Fn(&T) -> &[OwnedValue])
             let mut flag = yq_sort_flag(key);
             if let OwnedValue::String(text) = key {
                 if super::yq_datetime::could_be_timestamp(text) {
-                    if let Some(instant) = super::yq_datetime::instant_of(text) {
+                    if let Some(instant) = super::yq_datetime::instant_of_string(text) {
                         flag = YQ_TIMESTAMP;
                         if instants.is_empty() {
                             instants = (0..items.len()).map(|_| Vec::new()).collect();
@@ -40336,6 +40343,7 @@ fn yq_extremum_tag(value: &OwnedValue) -> &'static str {
         OwnedValue::SpelledScalar(kind, _) => yq_extremum_tag(&kind.canonical()),
         OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(..), _) => "!!int",
         OwnedValue::Float(_) | OwnedValue::NumberLiteral(NumberRepr::Float(..), _) => "!!float",
+        OwnedValue::String(s) if s.time_mark() == TimeMark::Date => "!!timestamp",
         OwnedValue::String(_) => "!!str",
         OwnedValue::Array(_) => "!!seq",
         OwnedValue::Object(_) => "!!map",
@@ -40381,7 +40389,7 @@ pub(crate) fn yq_extremum_index<T: core::borrow::Borrow<OwnedValue>>(
                 )))
             }
             // #7058: a `null` pick against a timestamp is read as a time and refused.
-            (owned_null!(), OwnedValue::String(b)) if super::yq_datetime::is_timestamp(b) => {
+            (owned_null!(), OwnedValue::String(b)) if super::yq_datetime::reads_as_time(b) => {
                 return Err(EvalError::new(
                     super::go_time::yq_datetime_error("null").unwrap_or_default(),
                 ));
@@ -40396,7 +40404,7 @@ pub(crate) fn yq_extremum_index<T: core::borrow::Borrow<OwnedValue>>(
             // A timestamp pick against a string that is none is refused with that string's tag.
             // Two other strings compare bytewise.
             (OwnedValue::String(a), OwnedValue::String(b)) => {
-                if super::yq_datetime::is_timestamp(b) {
+                if super::yq_datetime::reads_as_time(b) {
                     match super::yq_datetime::compare_instants(a, b) {
                         Some(Ok((a, b))) => a.cmp(&b),
                         Some(Err(message)) => return Err(EvalError::new(message)),
@@ -40406,14 +40414,14 @@ pub(crate) fn yq_extremum_index<T: core::borrow::Borrow<OwnedValue>>(
                             ))
                         }
                     }
-                } else if super::yq_datetime::is_timestamp(a) {
+                } else if super::yq_datetime::reads_as_time(a) {
                     return Err(refused(element));
                 } else {
                     a.as_bytes().cmp(b.as_bytes())
                 }
             }
             // A number, or a boolean, against a timestamp element is read as a time too.
-            (_, OwnedValue::String(b)) if super::yq_datetime::is_timestamp(b) => {
+            (_, OwnedValue::String(b)) if super::yq_datetime::reads_as_time(b) => {
                 let text = yq_scalar_text::<YqSemantics>(pick).unwrap_or_default();
                 return Err(EvalError::new(
                     super::go_time::yq_datetime_error(&text).unwrap_or_default(),
@@ -46993,10 +47001,20 @@ pub(crate) fn tostring_owned<S: EvalSemantics>(owned: OwnedValue) -> OwnedValue 
 /// written in (block when it was built by the filter), not jq's JSON text (#1130); jq mode keeps
 /// the JSON. `flow` means nothing to a scalar.
 pub(crate) fn tostring_owned_styled<S: EvalSemantics>(owned: OwnedValue, flow: bool) -> OwnedValue {
-    if let OwnedValue::String(_) = owned {
-        return owned;
+    if let OwnedValue::String(s) = owned {
+        return OwnedValue::String(tostring_string::<S>(s));
     }
     OwnedValue::String(tostring_text::<S>(&owned, flow).into())
+}
+
+/// `tostring` of a string: the string itself, which to yq is `!!str` from here on (ADR-0036).
+#[inline]
+fn tostring_string<S: EvalSemantics>(s: SharableString) -> SharableString {
+    if S::TAG == EvalTag::Yq {
+        s.as_yq_text()
+    } else {
+        s
+    }
 }
 
 /// The text `tostring` makes of a value that is not a string: the one definition the generic
@@ -73867,6 +73885,7 @@ pub(crate) fn owned_yaml_type_tag(value: &OwnedValue) -> &'static str {
             NumberRepr::Int(_) => "!!int",
             NumberRepr::Float(_) => "!!float",
         },
+        OwnedValue::String(s) if s.time_mark() == TimeMark::Date => "!!timestamp",
         OwnedValue::String(_) => "!!str",
         OwnedValue::Array(_) => "!!seq",
         OwnedValue::Object(_) => "!!map",
@@ -118336,7 +118355,7 @@ pub(crate) fn eval_owned_fast_path<S: EvalSemantics>(
         // `tostring_owned` does on the other routes (#3191) -- borrowed
         // here, so only a string is cloned, never a container to render.
         Expr::Builtin(Builtin::ToString) => Some(Ok(Some(match input {
-            OwnedValue::String(_) => input.clone(),
+            OwnedValue::String(s) => OwnedValue::String(tostring_string::<S>(s.clone())),
             _ => OwnedValue::String(tostring_text::<S>(input, false).into()),
         }))),
         // #2086: `. + <literal>` (the common string/number-accumulator
@@ -143062,7 +143081,8 @@ fn builtin_now<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>() -> QueryResult<'
         use std::time::{SystemTime, UNIX_EPOCH};
         match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(duration) if S::TAG == EvalTag::Yq => QueryResult::Owned(OwnedValue::String(
-                super::yq_datetime::now(duration.as_nanos() as i128).into(),
+                SharableString::from(super::yq_datetime::now(duration.as_nanos() as i128))
+                    .with_time_mark(TimeMark::Date),
             )),
             Ok(duration) => {
                 QueryResult::Owned(OwnedValue::Float(unix_seconds_in_microseconds(duration)))
@@ -146856,7 +146876,8 @@ fn builtin_from_unix<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // yq's `from_unix` is a `!!timestamp` in the local zone (#5863); the range check above stays.
     if S::TAG == EvalTag::Yq {
         return QueryResult::Owned(OwnedValue::String(
-            super::yq_datetime::from_unix(timestamp).into(),
+            SharableString::from(super::yq_datetime::from_unix(timestamp))
+                .with_time_mark(TimeMark::Date),
         ));
     }
 
@@ -147324,7 +147345,16 @@ fn builtin_yq_tz<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err(e) => return suppress_or_raise(e, optional),
     };
     match super::yq_datetime::tz(&text, &zone) {
-        Ok(moved) => QueryResult::Owned(OwnedValue::String(moved.into())),
+        Ok(moved) => {
+            // The result keeps the input's tag.
+            let mark = match &value {
+                StandardJson::String(s) => s.time_mark(),
+                _ => TimeMark::Unknown,
+            };
+            QueryResult::Owned(OwnedValue::String(
+                SharableString::from(moved).with_time_mark(mark),
+            ))
+        }
         Err(e) => suppress_or_raise(EvalError::new(e), optional),
     }
 }
@@ -150861,7 +150891,7 @@ fn builtin_strenv<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return QueryResult::Error(EvalError::new(refusal));
     }
     match std::env::var(name) {
-        Ok(val) => QueryResult::Owned(OwnedValue::String(val.into())),
+        Ok(val) => QueryResult::Owned(OwnedValue::String(tostring_string::<S>(val.into()))),
         Err(std::env::VarError::NotPresent) if S::TAG == EvalTag::Yq => {
             QueryResult::Owned(OwnedValue::String("".into()))
         }
@@ -153602,6 +153632,7 @@ fn yaml_type_tag<W: Clone + AsRef<[u64]>>(value: &StandardJson<'_, W>) -> &'stat
                 "!!float"
             }
         }
+        StandardJson::String(s) if s.time_mark() == TimeMark::Date => "!!timestamp",
         StandardJson::String(_) => "!!str",
         StandardJson::Array(_) => "!!seq",
         StandardJson::Object(_) => "!!map",

@@ -22,6 +22,7 @@ use alloc::string::String;
 
 use super::go_time::{self, GoTime, Instant, Zone, RFC3339};
 use super::local_zone::{self, GoLocal};
+use super::value::{SharableString, TimeMark};
 
 /// The layout `with_dtf` sets, for everything its expression evaluates (yq's
 /// `Context.SetDateTimeLayout`, which every operator below it inherits).
@@ -144,6 +145,29 @@ pub(crate) fn is_timestamp(text: &str) -> bool {
     go_time::yq_datetime(text).is_some() || custom_datetime(text).is_some()
 }
 
+/// Whether yq tags `text` `!!timestamp`, going by its mark and by the text only where nothing is
+/// known of it (ADR-0036 prototype, #9315).
+pub(crate) fn has_time_tag(text: &SharableString) -> bool {
+    match text.time_mark() {
+        TimeMark::Date => true,
+        TimeMark::Text => false,
+        TimeMark::Unknown => is_timestamp(text),
+    }
+}
+
+/// [`has_time_tag`], or a string the custom layout reads, which yq treats as a time whatever its tag.
+pub(crate) fn reads_as_time(text: &SharableString) -> bool {
+    has_time_tag(text) || custom_datetime(text).is_some()
+}
+
+/// [`instant_of`] for a string that may be marked: text is a time only under a custom layout.
+pub(crate) fn instant_of_string(text: &SharableString) -> Option<Instant> {
+    if text.time_mark() == TimeMark::Text && custom_datetime(text).is_none() {
+        return None;
+    }
+    instant_of(text)
+}
+
 /// Whether `text` can begin a Go duration: after an optional sign, a digit or a `.`, which is
 /// where `time.ParseDuration` starts reading a number.
 fn starts_like_a_duration(text: &str) -> bool {
@@ -168,18 +192,25 @@ fn starts_like_a_duration(text: &str) -> bool {
 /// refused. A string that reads under a custom layout is a timestamp to yq whatever its tag, so
 /// that rule has no exception.
 pub(crate) fn add_duration(
-    left: &str,
+    left: &SharableString,
     right: &str,
     subtract: bool,
 ) -> Option<Result<String, String>> {
     // The common case, a string `+` text that cannot begin a duration, is a concatenation unless
     // a custom layout reads `left`; with none ever set it needs neither a layout lookup nor a
     // `time.Parse` of every left side.
-    if !subtract && !context::ever_custom() && !starts_like_a_duration(right) {
+    let mark = left.time_mark();
+    if mark != TimeMark::Date
+        && !subtract
+        && !context::ever_custom()
+        && !starts_like_a_duration(right)
+    {
         return None;
     }
     let layout = match custom_datetime(left) {
         Some(custom) => Cow::Owned(custom),
+        None if mark == TimeMark::Date => layout(),
+        None if mark == TimeMark::Text => return None,
         None if !subtract && !starts_like_a_duration(right) => return None,
         None if go_time::yq_datetime(left).is_some() => layout(),
         None => return None,

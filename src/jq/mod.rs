@@ -357,8 +357,8 @@ pub use value::{
     nesting_depth_exceeded_message, write_jq_bare_float, ArrayIntoIter, ArrayOf, ArrayVec,
     ArrayVecMut, FieldMap, FlaggedOccurrences, NumberRepr, ObjectMap, ObjectMapEntry,
     ObjectMapIntoIter, ObjectMapOf, OccupiedMapEntry, Occurrences, OwnedValue, ReindexedDoc,
-    ScalarKind, SharableLiteral, SharableString, Teardown, VacantMapEntry, JQ_MAX_PRINT_DEPTH,
-    MAX_VALUE_TREE_DEPTH, SKIPPED_TOO_DEEP, STACK_FLOOR_NESTING_MESSAGE,
+    ScalarKind, SharableLiteral, SharableString, Teardown, TimeMark, VacantMapEntry,
+    JQ_MAX_PRINT_DEPTH, MAX_VALUE_TREE_DEPTH, SKIPPED_TOO_DEEP, STACK_FLOOR_NESTING_MESSAGE,
 };
 /// ADR-0030's container source handle (#7243): internal and unstable, `pub`
 /// only for the `succinctly` binary crate, so hidden from the docs.

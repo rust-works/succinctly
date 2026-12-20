@@ -12657,6 +12657,28 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for YamlValue<'a, W> {
         }
     }
 
+    fn time_mark(&self) -> crate::jq::TimeMark {
+        use crate::jq::TimeMark;
+        match self {
+            YamlValue::String(
+                s @ YamlString::Unquoted {
+                    json_sourced: false,
+                    ..
+                },
+            ) => match s.as_str() {
+                Ok(text) if crate::yaml::go_yaml_resolved_tag(&text) == "!!timestamp" => {
+                    TimeMark::Date
+                }
+                _ => TimeMark::Text,
+            },
+            YamlValue::String(_) => TimeMark::Text,
+            YamlValue::Alias { target, .. } => target
+                .and_then(|t| t.resolve_alias_chain())
+                .map_or(TimeMark::Unknown, |value| value.time_mark()),
+            _ => TimeMark::Unknown,
+        }
+    }
+
     fn is_null(&self) -> bool {
         match self {
             YamlValue::Null => true,
