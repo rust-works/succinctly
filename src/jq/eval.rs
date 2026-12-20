@@ -118344,20 +118344,24 @@ fn eval_reduce<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     let mut outputs: Vec<OwnedValue> = Vec::new();
     let mut lazy_drive = |source_input: SourceInput, per_element: ForeachElementSink<'_>| -> Flow {
-        drive_lazy::<W, S>(
+        drive_reduce_source::<W, S>(
             input,
+            patterns,
             source_value(&value, source_input),
             optional,
             per_element,
+            drive_lazy::<W, S>,
         )
     };
     let mut eager_drive =
         |source_input: SourceInput, per_element: ForeachElementSink<'_>| -> Flow {
-            drive_eager::<W, S>(
+            drive_reduce_source::<W, S>(
                 input,
+                patterns,
                 source_value(&value, source_input),
                 optional,
                 per_element,
+                drive_eager::<W, S>,
             )
         };
     let drive: ForeachSourceDrive<'_> = if streams_unbounded(input) {
@@ -126475,6 +126479,67 @@ pub(crate) fn drive_source_against_null<S: EvalSemantics>(
     )
 }
 
+/// A fold's SOURCE under yq's empty-stage rule (#9353, #8002): a source that answered nothing and
+/// whose literal or `error` stage had an empty input still hands that to the fold, as a plain pipe
+/// does. `drive` runs the source as written, `prefix_yields` one of its prefixes over the source's
+/// input (`None` for one that raised). Jq mode only runs `drive`.
+///
+/// Where the parser wrapped SOURCE to read the loop variable's node (`patterns`, #6088), the rule
+/// is asked of the source as written: the wrapper's `[...]` stage is not one the program has.
+pub(crate) fn drive_yq_reemitting_source<S: EvalSemantics>(
+    source: &Expr,
+    patterns: &[Pattern],
+    per_item: ForeachElementSink<'_>,
+    drive: impl FnOnce(ForeachElementSink<'_>) -> Flow,
+    prefix_yields: &mut dyn FnMut(&Expr) -> Option<bool>,
+) -> Flow {
+    let node_reads = super::eval_generic::ireduce_node_read_tuple(source, patterns);
+    let written = node_reads.map_or(source, |(written, _)| written);
+    if S::TAG != EvalTag::Yq || !yq_pipe_may_reemit(written) {
+        return drive(per_item);
+    }
+    let mut produced = false;
+    let flow = drive(&mut |value| {
+        produced = true;
+        per_item(value)
+    });
+    if produced || !matches!(flow, Flow::Exhausted) {
+        return flow;
+    }
+    // A stage that holds a value read elsewhere (a positioned filter's `key`, a variable) may
+    // stand for a read that yields nothing here, so it is left out.
+    let holds_a_read = |e: &Expr| matches!(e, Expr::TrackedVar(_) | Expr::DeferredVar(_));
+    match yq_reemit_after_empty_stage(written, prefix_yields) {
+        Some(reemitted) if !super::walk::any_subexpr(&reemitted, &mut |e| holds_a_read(e)) => {
+            let reemitted = match node_reads {
+                Some((_, tuple)) => Expr::pipe(vec![reemitted, tuple.clone()]),
+                None => reemitted,
+            };
+            let _reemit = yq_empty_reemit::enter();
+            drive_source_against_null::<S>(&reemitted, false, per_item)
+        }
+        _ => flow,
+    }
+}
+
+/// [`drive_yq_reemitting_source`] for a source run over a cursor value.
+fn drive_reduce_source<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    source: &Expr,
+    patterns: &[Pattern],
+    value: StandardJson<'_, W>,
+    optional: bool,
+    per_item: ForeachElementSink<'_>,
+    drive: fn(&Expr, StandardJson<'_, W>, bool, ForeachElementSink<'_>) -> Flow,
+) -> Flow {
+    drive_yq_reemitting_source::<S>(
+        source,
+        patterns,
+        per_item,
+        |sink| drive(source, value.clone(), optional, sink),
+        &mut |prefix| query_result_yields(&eval_single::<W, S>(prefix, value.clone(), optional)),
+    )
+}
+
 /// The value a fold's SOURCE runs against on a fork reading `input`: the
 /// fold's own `value` for the first, `null` for every later one (#3895).
 fn source_value<'a, W: Clone>(
@@ -127212,11 +127277,13 @@ fn each_reduce<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         drive_lazy::<W, S>(init, value.clone(), optional, per_init)
     };
     let mut drive = |source_input: SourceInput, per_element: ForeachElementSink<'_>| -> Flow {
-        drive_lazy::<W, S>(
+        drive_reduce_source::<W, S>(
             input,
+            patterns,
             source_value(&value, source_input),
             optional,
             per_element,
+            drive_lazy::<W, S>,
         )
     };
     reduce_forks::<S>(

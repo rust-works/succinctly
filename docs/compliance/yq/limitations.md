@@ -4560,6 +4560,9 @@ An object or a collection emitted after an empty stage is printed with a `---` b
 So does a once-built stage behind `//` or as a fold's INIT, over a context with nodes too: `.x[0] | (now // .)` and `.x[0] | (.[] as $i ireduce (now; .))` print a `---` between the documents here and none in yq.
 `now` is a string here, not yq's `!!timestamp` ([#2802](https://github.com/rust-works/succinctly/issues/2802)), so the date arithmetic and comparisons yq refuses on it answer here after an empty stage as they do over a node: `select(false) | (now + "x")` raises `unable to parse duration` in yq and is a string here, as `.x[0] | (now + "x")` is.
 `succinctly jq` is unchanged: jq's pipe loops zero times over an empty stage.
+Since [#9353](https://github.com/rust-works/succinctly/issues/9353) a fold source run over a computed value does it too: `{"x": 1} | ((select(false) | 3) as $z ireduce (0; $z))` is `3`, and an `error` there raises.
+It does not where the stage that would run holds a variable or a position read (`(select(false) | $v)`, `(select(false) | error(key))`), where yq gives `$v` and raises `aborted`: the fold starts from INIT.
+A `with` body does not raise an `error` where a later stage reads a position either: `with(.[]; select(parent | has("q")) | error("e") | path)` leaves the document alone, where yq raises.
 
 It is answered where the pipe is evaluated: the sink route counts what the pipe emitted and, when that is nothing, asks which stage's input was empty (the stages before it run once more, only then).
 A pipe with outputs pays a counter and nothing else, and the lazy and cursor routes keep their results.
