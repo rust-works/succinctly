@@ -1,7 +1,7 @@
-//! #6547: `del`, `delpaths`, `pick`, `omit`, `keys`, `to_entries` and `with_entries` read the type
-//! of each key from the mapping itself, so that the rules of #8726 (yq never deletes a key that is an integer) and #8262 (`pick` and
-//! `omit` compare key nodes) also hold on a mapping that a filter built.
-//! Expected values are yq v4.53.3's.
+//! #6547: `del`, `delpaths`, `pick`, `omit`, `keys`, `key`, `to_entries` and `with_entries` read the
+//! type of each key from the mapping itself, so that the rules of #8726 (yq never deletes a key that
+//! is an integer) and #8262 (`pick` and `omit` compare key nodes) also hold on a mapping that a
+//! filter built. Expected values are yq v4.53.3's.
 
 use anyhow::Result;
 
@@ -84,5 +84,28 @@ fn keys_of_a_built_mapping_are_typed_6547() -> Result<()> {
         ("1e3: e\n", ". + {} | keys", "[1e3]"),
         ("!!str 1: a\n", ". + {} | keys", r#"["1"]"#),
         ("{\"1\": 0}", ". + {} | keys", r#"["1"]"#),
+    ])
+}
+
+/// `key` on a member of a built mapping is the typed key.
+#[test]
+#[rustfmt::skip]
+fn key_of_a_built_mappings_member_is_typed_6547() -> Result<()> {
+    let doc = "m: {1: a, \"2\": b}\n";
+    check(&[
+        (doc, ".m + {} | [.[] | key]", r#"[1,"2"]"#),
+        (doc, ".m + {} | [.[] | key | tag]", r#"["!!int","!!str"]"#),
+        (doc, ".m + {} | .[1] | key", "1"),
+        (doc, ".m + {} | .[\"2\"] | key", r#""2""#),
+        (doc, ".m + {} | map_values(key)", r#"{"1":1,"2":"2"}"#),
+        (doc, ".m as $x | [$x[] | key]", r#"[1,"2"]"#),
+        (doc, "[.m] | .[0] | [.[] | key]", r#"[1,"2"]"#),
+        (doc, "{\"k\": .m} | [.k[] | key]", r#"[1,"2"]"#),
+        (doc, ".m[3] = 5 | [.m[] | key]", r#"[1,"2",3]"#),
+        (doc, ".m[\"4\"] = 5 | [.m[] | key]", r#"[1,"2","4"]"#),
+        (doc, ".m + {} | .[] | select(key == 1)", r#""a""#),
+        (doc, ".m + {} | [.[] | key + 1]", r#"[2,"21"]"#),
+        (doc, "del(.m[\"2\"]) | [.m[] | key]", "[1]"),
+        (doc, ".m |= sort_keys(.) | [.m[] | key]", r#"[1,"2"]"#),
     ])
 }

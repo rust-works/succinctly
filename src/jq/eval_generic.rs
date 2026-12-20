@@ -2225,6 +2225,21 @@ pub(crate) fn bridged_key_value<C: DocumentCursor>(key: &str, cursor: &C) -> Opt
     noted_key_value(key, cursor.bridged_key_note(key)?)
 }
 
+/// The key `component` of the built mapping `parent`, where its note says that it is no string
+/// (#6547). `None` in jq mode, and for an element of an array.
+fn noted_member_key<S: EvalSemantics>(
+    parent: &OwnedValue,
+    component: &OwnedValue,
+) -> Option<OwnedValue> {
+    if S::TAG != EvalTag::Yq {
+        return None;
+    }
+    let (OwnedValue::Object(members), OwnedValue::String(key)) = (parent, component) else {
+        return None;
+    };
+    noted_key_value(key, members.key_note(key))
+}
+
 /// What an element of `keys` is when it is not the key's own cursor: the text the reader put in
 /// place of bytes it could not decode (#4741), or the value of a bridged key that is no string.
 fn key_element_value<V: DocumentValue>(key: &V, cursor: &V::Cursor) -> Option<OwnedValue> {
@@ -60416,6 +60431,10 @@ fn member_key_node_stands<S: EvalSemantics, C: DocumentCursor>(
     let OwnedValue::String(display) = display else {
         return Ok(false);
     };
+    // A bridged key that is no string is spelled as one there: its note's value answers (#6547).
+    if S::TAG == EvalTag::Yq && bridged_key_value(display, key_cursor).is_some() {
+        return Ok(false);
+    }
     let value = key_cursor.value();
     if !key_node_spells(&value, display) {
         return Ok(false);
@@ -69540,7 +69559,13 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 } else {
                     match member_key_node_stands::<S, _>(&key_cursor, &key) {
                         Ok(true) => GenericResult::OneCursor(key_cursor),
-                        Ok(false) => GenericResult::Owned(key),
+                        Ok(false) => {
+                            let typed = match &key {
+                                OwnedValue::String(text) => bridged_key_value(text, &key_cursor),
+                                _ => None,
+                            };
+                            GenericResult::Owned(typed.unwrap_or(key))
+                        }
                         Err(e) => GenericResult::Error(e),
                     }
                 }
@@ -70525,7 +70550,9 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             return Ok(None);
         }
         match self.ancestors.last() {
-            Some((_, component)) => Ok(Some(component.clone())),
+            Some((parent, component)) => Ok(Some(
+                noted_member_key::<S>(parent, component).unwrap_or_else(|| component.clone()),
+            )),
             None => match self.base {
                 Some(c) => Ok(match cursor_slot(&c)? {
                     Some(CursorSlot::Value { key, key_cursor }) => {
