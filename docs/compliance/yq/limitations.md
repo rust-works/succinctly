@@ -9425,8 +9425,11 @@ The name is the first value the expression produces, read as its scalar text, wi
 - **A directory that cannot be made or a name that cannot be written is worded differently.**
   yq says `Error: mkdir blocker: not a directory`; this says `failed to create --split-exp directory: blocker`, with the cause.
   Both exit 1 and write nothing.
-- **The second and later files of `-o=yaml` and `-o=kyaml` start with `---` in yq**, where here no file does (a YAML printer shared by every result writes the document separator before each after the first).
-  An encoder format's files agree: `-o=props`, `-o=xml`, `-o=csv` and the rest are named by the result and hold only the encoding ([#7036](https://github.com/rust-works/succinctly/issues/7036)).
+- **A name that reads the result's place in its document (`key`, `path`, `parent`, `line`, a comment) reads a root's**, where yq names the file after the node the filter selected: `--split-exp=key '.[]'` writes one `.yml` where yq writes a file per key ([#9427](https://github.com/rust-works/succinctly/issues/9427)).
+  `di`, `fi` and `filename` read the result's own document and file ([#9399](https://github.com/rust-works/succinctly/issues/9399)), and a value the filter built has none: `filename` is `""` and `di` and `fi` are 0, as in yq.
+  A result below a document's root still reads `di` 0, where yq reads its document's index ([#9474](https://github.com/rust-works/succinctly/issues/9474)): `-s '"d" + (di | tostring)' '.l[]'` over two documents writes `d1.yml` for the second's items in yq.
+- **The files of an encoder format that writes comments (`-o=props`, `-o=kyaml`, `-o=lua`, `-o=toml`, `-o=xml`) have none**, where yq keeps them ([#9427](https://github.com/rust-works/succinctly/issues/9427)).
+  They agree otherwise: they are named by the result and hold only the encoding ([#7036](https://github.com/rust-works/succinctly/issues/7036)).
 
 ## yq's `eval` and `eval-all` subcommands are accepted; its other subcommands and `--version` text are not ([#7040](https://github.com/rust-works/succinctly/issues/7040))
 

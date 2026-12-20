@@ -9577,6 +9577,8 @@ struct SplitFiles {
     /// one printer, which keeps its "document already printed" state across them: the first result
     /// of a document after the run's first is written with the `---` separator, as it is on stdout.
     doc_streamed: bool,
+    /// The same state where the results' documents and files are known (#9399).
+    printed: PrintedOrigins,
 }
 
 impl SplitFiles {
@@ -9587,6 +9589,7 @@ impl SplitFiles {
             encoder,
             run_ended: false,
             doc_streamed: false,
+            printed: PrintedOrigins::default(),
         }
     }
 }
@@ -9596,7 +9599,13 @@ impl SplitFiles {
 struct SplitPosition {
     /// Its zero-based output index, which `$index` is bound to.
     output_index: i64,
-    /// The first result its document produced.
+    /// Its document and file, where they are known (#9399): yq's printer separates the results by
+    /// them, and `di` and `fi` in the name expression read them.
+    origin: Option<jq::ResultOrigin>,
+    /// Whether the filter built it, so that it has no file: `filename` is `""` (#9399).
+    fresh: bool,
+    /// Whether a separator comes before it where `origin` does not say: it is the first result its
+    /// document produced.
     first_in_doc: bool,
 }
 
@@ -9612,10 +9621,10 @@ struct SplitPosition {
 /// for other uncaught evaluation errors in this file — rather than aborting
 /// the run outright.
 ///
-/// `at.first_in_doc` says `result` is the first its document produced (#7053): only then does the
-/// printer's document separator come before it (never before the run's first result, never under
-/// `--no-doc`, and only for the encodings that write one), where two results of one document are
-/// written back to back as they are on stdout (#2486).
+/// The printer's document separator comes before `result` when `at` says its document is another than
+/// the one before it (#7053): never before the run's first result, never under `--no-doc`, and only
+/// for the encodings that write one. Two results of one document are written back to back as they
+/// are on stdout (#2486), and a document that opens with a `---` of its own has no second one.
 fn write_split_result(
     result: &OwnedValue,
     comments: &CommentTree,
@@ -9627,8 +9636,19 @@ fn write_split_result(
 ) -> Result<()> {
     let SplitPosition {
         output_index,
+        origin,
+        fresh,
         first_in_doc,
     } = at;
+    let _origin_scope = origin
+        .filter(|_| !EMPTY_DOCUMENT_RUN.with(Cell::get))
+        .map(|origin| {
+            if fresh {
+                jq::enter_fresh_result_scope()
+            } else {
+                jq::enter_result_origin_scope(origin)
+            }
+        });
     let index_val = OwnedValue::Int(output_index);
     let per_result_expr = jq::substitute_vars_yq(split_expr, [("index", &index_val)]);
 
@@ -9715,13 +9735,21 @@ fn write_split_result(
     no_color_config.use_color = false;
     // The separator opens a file that is not the run's first. JSON has no separator; every
     // encoder but kyaml is `--no-doc` (see `run_yq`).
-    if first_in_doc && no_color_config.output_format == OutputFormat::Yaml {
+    let separates = match origin {
+        Some(origin) => files.printed.separates(origin),
+        None => first_in_doc,
+    };
+    if separates && no_color_config.output_format == OutputFormat::Yaml {
         emit_yaml_doc_separator(
             &mut buf,
             &mut files.doc_streamed,
             true,
-            no_color_config.no_doc,
+            no_color_config.no_doc || prints_own_marker(content, content_comments),
         )?;
+    }
+    files.doc_streamed = true;
+    if let Some(origin) = origin {
+        files.printed.printed(origin);
     }
     output_value(&mut buf, content, content_comments, &no_color_config, None)?;
     std::fs::write(&filename, &buf).with_context(write_failure)
@@ -33235,9 +33263,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         if args.raw_input {
             anyhow::bail!("--eval-all and --raw-input are incompatible");
         }
-        if args.split_exp.is_some() {
-            anyhow::bail!("--eval-all and --split-exp are incompatible");
-        }
         if args.front_matter.is_some() {
             anyhow::bail!("--eval-all and --front-matter are incompatible");
         }
@@ -33433,7 +33458,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     let results_need_origins = !args.inplace
         && !args.null_input
         && args.document.is_none()
-        && matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto)
+        // A `--split-exp` name reads them whatever the output format (#9399).
+        && (args.split_exp.is_some()
+            || matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto))
         && !results_have_no_document
         && !input_document_results
         && !contains_split_doc(&program.expr);
@@ -33445,7 +33472,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         && !args.inplace
         && !args.null_input
         && args.document.is_none()
-        && matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto)
+        && (args.split_exp.is_some()
+            || matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto))
         && !results_have_no_document
         && !contains_split_doc(&program.expr);
     let mut eval_all_result_origins: Option<Vec<jq::ResultOrigin>> = None;
@@ -35151,7 +35179,20 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             has_split_doc,
             several_documents,
         };
-        let eval_all_outcome = render_eval_all_results(&mut writer, &results, &eval_all_render)?;
+        let eval_all_outcome = match split_expr.as_ref() {
+            Some(split_expr) => EvalAllRenderOutcome {
+                any_truthy: split_eval_all_results(
+                    &results,
+                    &eval_all_render,
+                    split_expr,
+                    SplitFiles::new(split_exp_format, split_encoder.clone()),
+                    results_have_no_document,
+                    &mut sink,
+                )?,
+                emitted_string: false,
+            },
+            None => render_eval_all_results(&mut writer, &results, &eval_all_render)?,
+        };
         any_truthy |= eval_all_outcome.any_truthy;
         // #7042: `-i` with `--eval-all` writes the results of the one evaluation to the first file and
         // leaves the others as they are, as yq does. A halt or a reported error keeps the file as it
@@ -35265,6 +35306,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     split_expr,
                     SplitPosition {
                         output_index,
+                        origin: None,
+                        fresh: false,
                         first_in_doc: at == 0,
                     },
                     &null_input_output_config,
@@ -35285,15 +35328,18 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         } else {
             // `--front-matter` is rejected in combination above, so every
             // gathered body is `None` here.
-            let (input_sources, validate_exit_code) = gather_input_sources(
-                &input_files,
-                args.input_format,
-                args.front_matter,
-                args.validate,
-                args.output_format,
-                args.eval_all,
-                !args.eval_all,
-            )?;
+            let (input_sources, validate_exit_code) = match eval_all_pregathered.take() {
+                Some(gathered) => gathered,
+                None => gather_input_sources(
+                    &input_files,
+                    args.input_format,
+                    args.front_matter,
+                    args.validate,
+                    args.output_format,
+                    args.eval_all,
+                    !args.eval_all,
+                )?,
+            };
             // #1564: unlike --eval-all/--slurp, each file's split output is
             // already written independently of the others (the loop below)
             // -- process whatever passed and report the failure once done,
@@ -35315,6 +35361,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 // equivalent, and `yq 'file_index' f1 f2` prints `0` then `1`
                 // on both binaries because of it.
                 let _file_index_scope = file_index_scope_for(*file_index);
+                let dom_origins = per_result_origin.then(|| DomOriginsScope::enter(*file_index));
 
                 // Yaml/Auto and Json both go through the same cursor-native
                 // evaluator now (#1398) -- JSON is a YAML subset, and
@@ -35364,7 +35411,28 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     }
                 };
                 global_doc_index += num_docs;
-                for results in doc_results {
+                let file_origins = dom_origins
+                    .as_ref()
+                    .map(|_| DomOriginsScope::take_documents())
+                    .unwrap_or_default();
+                let mut file_origins = file_origins.iter();
+                for (document, results) in doc_results.into_iter().enumerate() {
+                    let mut origins = file_origins
+                        .next()
+                        .flatten()
+                        .filter(|origins| origins.len() == results.len());
+                    // The filter's text says which document every result is of (#9399). Not under
+                    // `--doc`, whose document prints as if it were the only one.
+                    let known_origin = if args.document.is_some() {
+                        None
+                    } else if results_have_no_document {
+                        Some(FRESH_RESULT)
+                    } else {
+                        input_document_results.then_some(jq::ResultOrigin {
+                            document,
+                            file: *file_index,
+                        })
+                    };
                     // See the --null-input arm above: a halt already
                     // present when this document's batch starts
                     // means every element of `results` is a
@@ -35381,7 +35449,11 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                             split_expr,
                             SplitPosition {
                                 output_index,
-                                first_in_doc: at == 0,
+                                origin: known_origin
+                                    .or_else(|| origins.as_mut().and_then(Iterator::next)),
+                                fresh: known_origin == Some(FRESH_RESULT)
+                                    && results_have_no_document,
+                                first_in_doc: at == 0 || has_split_doc,
                             },
                             &file_output_config,
                             &mut written_split_files,
@@ -36756,6 +36828,97 @@ fn eval_documents_together_noting_origins<'a>(
     }
 }
 
+/// The origin of a result yq builds with no document (#7019).
+const FRESH_RESULT: jq::ResultOrigin = jq::ResultOrigin {
+    document: 0,
+    file: 0,
+};
+
+/// Write each `--eval-all` result to the file `split_expr` names (#9399), returning whether any
+/// was truthy.
+fn split_eval_all_results(
+    results: &[OwnedValue],
+    render: &EvalAllRender<'_>,
+    split_expr: &Expr,
+    mut files: SplitFiles,
+    no_document: bool,
+    sink: &mut ErrorSink,
+) -> Result<bool> {
+    let mut any_truthy = false;
+    // A halt the filter raised leaves the results before it, which are written; one a name
+    // expression raises ends the run (#791).
+    let halted_before = sink.halted().is_some();
+    for (i, (result, output_index)) in results.iter().zip(0_i64..).enumerate() {
+        any_truthy |= !jq::yq_owned_no_match(result);
+        let (value, tree) = eval_all_result_tree(i, result, render);
+        let origin = match render.origins {
+            Some(origins) => Some(origins[i]),
+            None => no_document.then_some(FRESH_RESULT),
+        };
+        write_split_result(
+            &value,
+            &tree,
+            split_expr,
+            SplitPosition {
+                output_index,
+                origin,
+                fresh: no_document,
+                first_in_doc: i == 0 || render.has_split_doc || render.several_documents,
+            },
+            render.output_config,
+            &mut files,
+            sink,
+        )?;
+        if files.run_ended || (!halted_before && sink.halted().is_some()) {
+            break;
+        }
+    }
+    Ok(any_truthy)
+}
+
+/// `--eval-all`'s result number `i` as it is printed: the value, and the comments, style and anchors
+/// it keeps.
+fn eval_all_result_tree<'a>(
+    i: usize,
+    result: &'a OwnedValue,
+    render: &EvalAllRender<'a>,
+) -> (
+    std::borrow::Cow<'a, OwnedValue>,
+    std::borrow::Cow<'a, CommentTree>,
+) {
+    let renamed = render.rename_trees.and_then(|trees| trees.get(i)?.as_ref());
+    if let Some(tree) = render.merged_tree.or(renamed) {
+        return (
+            std::borrow::Cow::Borrowed(result),
+            std::borrow::Cow::Borrowed(tree),
+        );
+    }
+    let presented = render
+        .presented
+        .and_then(|(presented, sources)| presented.tree_of(result, sources));
+    let Some(mut tree) = presented else {
+        return (
+            std::borrow::Cow::Borrowed(result),
+            std::borrow::Cow::Owned(CommentTree::empty()),
+        );
+    };
+    // A tree the handles gave may hold an `*alias` its result cannot resolve (one into an
+    // earlier document, `[.b]` over `a: &x 1` / `---` / `b: *x`): the soundness pass drops it,
+    // as it does for every other printed tree.
+    if !holds_alias_mark(&tree) && !holds_merge_record(&tree) {
+        return (
+            std::borrow::Cow::Borrowed(result),
+            std::borrow::Cow::Owned(tree),
+        );
+    }
+    let mut value = result.clone();
+    enforce_anchor_soundness_printed(&mut value, &mut tree, render.output_config.sort_keys, None);
+    (
+        std::borrow::Cow::Owned(value),
+        std::borrow::Cow::Owned(tree),
+    )
+}
+
 /// Render `--eval-all` results into `writer`, returning whether any result was truthy and whether
 /// any top-level result was a string (#8520).
 fn render_eval_all_results<W: Write>(
@@ -36812,36 +36975,8 @@ fn render_eval_all_results<W: Write>(
         };
         any_truthy |= !jq::yq_owned_no_match(result);
         emitted_string |= matches!(result, OwnedValue::String(_));
-        let renamed = render.rename_trees.and_then(|trees| trees.get(i)?.as_ref());
-        let presented = render
-            .merged_tree
-            .or(renamed)
-            .is_none()
-            .then_some(render.presented)
-            .flatten()
-            .and_then(|(presented, sources)| presented.tree_of(result, sources));
-        // A tree the handles gave may hold an `*alias` its result cannot resolve (one into an
-        // earlier document, `[.b]` over `a: &x 1` / `---` / `b: *x`): the soundness pass drops it,
-        // as it does for every other printed tree.
-        let presented = presented.map(|mut tree| {
-            let value = (holds_alias_mark(&tree) || holds_merge_record(&tree)).then(|| {
-                let mut value = result.clone();
-                enforce_anchor_soundness_printed(
-                    &mut value,
-                    &mut tree,
-                    render.output_config.sort_keys,
-                    None,
-                );
-                value
-            });
-            (value, tree)
-        });
-        let empty = CommentTree::empty();
-        let (result, tree) = match &presented {
-            Some((value, tree)) => (value.as_ref().unwrap_or(result), tree),
-            None => (result, render.merged_tree.or(renamed).unwrap_or(&empty)),
-        };
-        output_value(writer, result, tree, render.output_config, separator)?;
+        let (value, tree) = eval_all_result_tree(i, result, render);
+        output_value(writer, &value, &tree, render.output_config, separator)?;
         if let Some(origin) = origin {
             printed_origins.printed(origin);
         }
