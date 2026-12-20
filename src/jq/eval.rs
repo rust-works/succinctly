@@ -61638,16 +61638,25 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #9335: and so does one whose position reads the filter rewrite cannot answer.
     // One concrete target only: each write of that route reads the whole document, and a
     // fan-out (`.l[]`) left unexpanded would give every member the last one's position.
+    // A target that is itself an alias stays with the alias rules (`body_needs_document`). So
+    // does a condition asked of a missing or `null` target: yq creates the target before it
+    // asks, and a body that then passes nothing on leaves it `null`.
+    // Decided before the redirect below, which a `true` here switches on for an alias target.
     let reads_on_document = S::TAG == EvalTag::Yq
         && !positioned
         && paths.len() == 1
-        && alias_identity::concrete_steps(&paths[0], &result).is_some()
         && needs_path_context(filter_expr)
         && body_reads_position_on_document(filter_expr)
-        && !paths.iter().any(|path| {
-            any_subexpr(path, &mut |e| {
-                matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
-            })
+        && !any_subexpr(&paths[0], &mut |e| {
+            matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+        })
+        && alias_identity::concrete_steps(&paths[0], &result).is_some_and(|steps| {
+            let mut components = Vec::new();
+            push_path_components(&mut components, &paths[0]);
+            !alias_identity::is_alias_at(&result, &components)
+                && (!body_has_condition(filter_expr)
+                    || get_value_at_path(&result, &steps)
+                        .is_some_and(|value| !matches!(value, OwnedValue::Null)))
         });
     let body_on_document = S::TAG == EvalTag::Yq
         && (reads_on_document || (alias_identity::active() && body_runs_on_document(filter_expr)))
@@ -61687,17 +61696,6 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             core::cmp::Reverse(steps.len())
         });
     }
-    // A target that is itself an alias stays with the alias rules (`body_needs_document`). So
-    // does a condition asked of a missing or `null` target: yq creates the target before it
-    // asks, and a body that then passes nothing on leaves it `null`.
-    let reads_on_document = reads_on_document
-        && !targeted.iter().any(|(_, alias)| alias.is_some())
-        && (!body_has_condition(filter_expr)
-            || targeted.iter().all(|(target, _)| {
-                alias_identity::concrete_steps(target, &result)
-                    .and_then(|steps| get_value_at_path(&result, &steps))
-                    .is_some_and(|value| !matches!(value, OwnedValue::Null))
-            }));
     let body_on_document = body_on_document
         && (reads_on_document
             || targeted.iter().any(|(target, alias)| {
