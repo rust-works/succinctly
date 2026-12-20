@@ -1975,10 +1975,21 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
         key_value: Option<&C::Value>,
     ) {
         if S::TAG == EvalTag::Yq {
-            let note = key_note_of_cursor(key, key_cursor, key_value);
-            if note.is_some() || self.notes.is_some() {
-                self.notes.get_or_insert_with(Box::default).push(key, note);
-            }
+            self.push_key_note(key, key_note_of_cursor(key, key_cursor, key_value));
+        }
+    }
+
+    /// [`note_key`](Self::note_key) for a key made from the scalar `value`, whose text is `key`.
+    #[inline]
+    pub(crate) fn note_key_value<S: EvalSemantics>(&mut self, key: &str, value: &OwnedValue) {
+        if S::TAG == EvalTag::Yq {
+            self.push_key_note(key, key_note_of_value(key, value));
+        }
+    }
+
+    fn push_key_note(&mut self, key: &str, note: Option<KeyNote>) {
+        if note.is_some() || self.notes.is_some() {
+            self.notes.get_or_insert_with(Box::default).push(key, note);
         }
     }
 
@@ -2091,6 +2102,16 @@ fn key_note_of_cursor<C: DocumentCursor>(
         Some(_) if key == "<<" => KeyNote::Merge,
         Some(_) => KeyNote::Plain,
     })
+}
+
+/// What a key made from `value`, whose text is `key`, is beyond that text (#6547): a string is a
+/// string whatever it reads as, and any other scalar is what a plain key of that text is.
+fn key_note_of_value(key: &str, value: &OwnedValue) -> Option<KeyNote> {
+    match value {
+        OwnedValue::String(_) => key_text_may_mislead(key).then_some(KeyNote::Str),
+        OwnedValue::Array(_) | OwnedValue::Object(_) => None,
+        _ => Some(KeyNote::Plain),
+    }
 }
 
 /// Whether a plain key spelled `key` is something other than a string, so that the text alone does
@@ -65003,21 +65024,26 @@ fn yq_map_values_of_document<S: EvalSemantics, V: DocumentValue>(
         let Ok(walk) = effective_fields_checked_iter(&fields, S::COLLAPSE_DUPLICATE_KEYS) else {
             return None;
         };
-        let mut result_map = FieldMap::with_capacity(walk.len());
+        let mut result_map = ObjectBuilder::with_capacity(walk.len());
         let mut guard = DisplayKeyGuard::default();
         for field in walk {
             let (key, is_fallback) = key_display_string_kind(&field.key)?;
             let key = key.into_owned();
-            if result_map.contains_key(&key) || !guard.check(&result_map, &key, is_fallback) {
+            if result_map.map().contains_key(&key)
+                || !guard.check(result_map.map(), &key, is_fallback)
+            {
                 return None;
             }
             let val = match eval_member(field.value, field.value_cursor) {
                 Ok(v) => v,
                 Err(escape) => return Some(finish_escape(escape)),
             };
-            result_map.insert(key, val);
+            result_map.note_key::<S, _>(&key, &field.key_cursor);
+            result_map.push::<S>(key, val);
         }
-        return Some(GenericResult::Owned(OwnedValue::Object(result_map.into())));
+        return Some(GenericResult::Owned(OwnedValue::Object(
+            result_map.finish(),
+        )));
     }
     if let Some(elements) = value.as_array() {
         let mut items = Vec::new();
@@ -66209,6 +66235,7 @@ fn collect_yq_merge_source_cursors<C: DocumentCursor>(
 /// Expand surviving `!!merge <<` entries into `result` after `omit`/`pick` filtering (#8262).
 ///
 /// Mirrors yq v4.53.3 under both default mode and `--yaml-fix-merge-anchor-to-spec`.
+/// The keys get no notes here (#6547), so they are read by their text.
 #[cold]
 #[inline(never)]
 fn yq_push_surviving_with_merges<V: DocumentValue>(
@@ -66403,6 +66430,7 @@ fn yq_omit_pick_of_document_object<V: DocumentValue>(
     let members = effective_fields_checked(&fields, YqSemantics::COLLAPSE_DUPLICATE_KEYS).ok()?;
     let mut displays: Vec<String> = vec_with_capacity(members.len());
     let mut key_nodes: Vec<crate::jq::YqMatchNode<'static>> = vec_with_capacity(members.len());
+    let mut key_cursors: Vec<V::Cursor> = vec_with_capacity(members.len());
     let mut val_cursors: Vec<V::Cursor> = vec_with_capacity(members.len());
     for member in members {
         let (display, is_fallback) = key_display_string_kind(&member.key)?;
@@ -66415,6 +66443,7 @@ fn yq_omit_pick_of_document_object<V: DocumentValue>(
         let node = yq_cursor_match_node(&member.key_cursor, 0).ok()?;
         displays.push(display.into_owned());
         key_nodes.push(node);
+        key_cursors.push(member.key_cursor);
         val_cursors.push(member.value_cursor);
     }
     let args = match eval_yq_cursor_match_node::<V>(keys_expr, value, optional, cursor) {
@@ -66424,7 +66453,8 @@ fn yq_omit_pick_of_document_object<V: DocumentValue>(
     };
     let selected = crate::jq::eval::yq_select_doc_object_keys(&key_nodes, &args, omit);
     let surviving: Vec<(String, crate::jq::YqMatchNode<'static>, V::Cursor)> = selected
-        .into_iter()
+        .iter()
+        .copied()
         .map(|i| (displays[i].clone(), key_nodes[i].clone(), val_cursors[i]))
         .collect();
     let mut result = ObjectBuilder::new();
@@ -66438,13 +66468,17 @@ fn yq_omit_pick_of_document_object<V: DocumentValue>(
     let pushed = if surviving.iter().any(is_expanding_merge) {
         yq_push_surviving_with_merges::<V>(&surviving, &mut result)
     } else {
-        surviving.iter().try_for_each(|(display, _, value_cursor)| {
-            result.push::<YqSemantics>(
-                display.clone(),
-                to_owned_cursor::<YqSemantics, _>(value_cursor)?,
-            );
-            Ok(())
-        })
+        let kept = surviving.iter().zip(&selected);
+        kept.map(|(kept, &i)| (kept, &key_cursors[i])).try_for_each(
+            |((display, _, value_cursor), key_cursor)| {
+                result.note_key::<YqSemantics, _>(display, key_cursor);
+                result.push::<YqSemantics>(
+                    display.clone(),
+                    to_owned_cursor::<YqSemantics, _>(value_cursor)?,
+                );
+                Ok(())
+            },
+        )
     };
     if let Err(e) = pushed {
         return Some(if suppresses(&e, optional) {
@@ -105600,6 +105634,72 @@ mod direct_select_and_object_fastpath_tests {
         let doc = jq.reindexed::<YqSemantics>().unwrap();
         let back = to_owned_cursor::<YqSemantics, _>(&doc.root()).unwrap();
         assert_eq!(notes(&back), None, "a lost note is not a string's");
+    }
+
+    /// #6547 (ADR-0034): the stages that rebuild a mapping from its members note the same keys the
+    /// document has, over the document and over a copy of it alike.
+    #[test]
+    fn rebuilding_a_mapping_keeps_its_key_notes_6547() {
+        use crate::jq::{parse_with_mode, ParserMode};
+        use crate::yaml::YamlIndex;
+
+        let yaml = b"z: 1\n200: 2\n\"200\": 3\n\"7\": 4\n!t 8: 5\ntrue: 6\n";
+        let index = YamlIndex::build_yq(yaml).unwrap();
+        let top = index.root(yaml).first_child().expect("document root");
+        let tagged = KeyNote::Tagged("!t".into());
+        let (str, plain) = (Some(&KeyNote::Str), Some(&KeyNote::Plain));
+        let two_hundreds = [("200", plain), ("200", str)];
+        let tail = [("7", str), ("8", Some(&tagged)), ("true", plain)];
+        let whole = [&[("z", None)][..], &two_hundreds, &tail].concat();
+        let sorted = [&two_hundreds[..], &tail, &[("z", None)]].concat();
+        let check = |filter: &str, value: &OwnedValue, expected: &[(&str, Option<&KeyNote>)]| {
+            let OwnedValue::Object(map) = value else {
+                panic!("{filter}: expected an object, got {value:?}");
+            };
+            let keys = map.occurrences().map(|(key, _)| key);
+            let noted: Vec<_> = keys.zip(map.occurrence_notes()).collect();
+            assert_eq!(noted, expected, "{filter}");
+        };
+        let copy = to_owned_cursor::<YqSemantics, _>(&top).unwrap();
+        let bridge = copy.reindexed::<YqSemantics>().unwrap();
+        for (filter, expected) in [
+            ("map_values(.)", &whole[..]),
+            ("map_values(. + 1)", &whole[..]),
+            ("sort_keys(.)", &sorted[..]),
+            (r#"omit(["z"])"#, &sorted[..5]),
+            (r#"pick(["7"])"#, &tail[..1]),
+        ] {
+            let expr = parse_with_mode(filter, ParserMode::Yq).unwrap();
+            let one = |result: Result<Option<OwnedValue>, EvalError>| {
+                result.unwrap().expect("one result")
+            };
+            let document = eval_with_cursor_using::<YqSemantics, _>(&expr, top);
+            let document = one(document.into_owned::<YqSemantics>());
+            check(filter, &document, expected);
+            let copied = eval_with_cursor_using::<YqSemantics, _>(&expr, bridge.root());
+            let copied = one(copied.into_owned::<YqSemantics>());
+            check(&format!("{filter} over a copy"), &copied, expected);
+        }
+
+        // `from_entries` makes each key of the value it is given.
+        let entry = |key: OwnedValue| OwnedValue::entry(key, OwnedValue::Null);
+        let made = || {
+            let keys = [OwnedValue::Int(1), OwnedValue::Null, OwnedValue::Bool(true)];
+            let strings = ["2", "a"].map(|key| OwnedValue::String(key.into()));
+            keys.into_iter().chain(strings).map(entry)
+        };
+        let object = crate::jq::eval::entries_to_object::<YqSemantics, _>(made()).unwrap();
+        let expected = [
+            ("1", plain),
+            ("null", plain),
+            ("true", plain),
+            ("2", str),
+            ("a", None),
+        ];
+        check("from_entries", &OwnedValue::Object(object), &expected);
+        let strings = made().skip(3);
+        let object = crate::jq::eval::entries_to_object::<JqSemantics, _>(strings).unwrap();
+        assert!(object.key_notes().is_none());
     }
 
     /// #8766: `copied_merge` survives a `ReindexedDoc` crossing (`(.a[0] | .z = 9) | select(.z == 9)`)

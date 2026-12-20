@@ -38321,6 +38321,8 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             match owned {
                 OwnedValue::Object(obj) => {
                     let copied_merge = obj.has_copied_merge();
+                    // Found by key and by its entries' order, which a stable sort keeps (#6547).
+                    let key_notes = obj.key_notes().cloned();
                     // #5426 (ADR-0027 P4): every entry of a repeated key is kept, stable-sorted
                     // (`a:1, a:2, b:3`); yq copies the last value over the earlier entries.
                     let mut sorted: Vec<(String, OwnedValue)> = obj.into_occurrences();
@@ -38331,6 +38333,9 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     }
                     if copied_merge && sorted_map.contains_key("<<") && !sorted_map.has_shadows() {
                         sorted_map.set_copied_merge(true);
+                    }
+                    if let Some(key_notes) = key_notes {
+                        sorted_map.set_key_notes(key_notes);
                     }
                     QueryResult::Owned(OwnedValue::Object(sorted_map))
                 }
@@ -39483,17 +39488,17 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // one. yq's `map_values` rewrites that entry and leaves a repeated key's earlier entries
             // as they were (ADR-0027, #1344); jq mode's `checked` is already collapsed, so every
             // field is live there.
-            let mut keyed: Vec<(String, bool)> = vec_with_capacity(checked.len());
+            let mut keyed: Vec<(String, bool, _)> = vec_with_capacity(checked.len());
             for field in &checked {
                 let Some((key, is_fallback)) = key_display_string_kind(&field.key) else {
                     return QueryResult::Error(fields.malformed_member_error());
                 };
-                keyed.push((key.into_owned(), is_fallback));
+                keyed.push((key.into_owned(), is_fallback, field.key_cursor));
             }
             let last_of: alloc::collections::BTreeMap<&str, usize> = keyed
                 .iter()
                 .enumerate()
-                .map(|(i, (key, _))| (key.as_str(), i))
+                .map(|(i, (key, ..))| (key.as_str(), i))
                 .collect();
             let is_live = |i: usize| last_of[keyed[i].0.as_str()] == i;
             // What each field becomes: an earlier entry of a repeated key is kept as read.
@@ -39541,12 +39546,13 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             let mut result_map = super::eval_generic::ObjectBuilder::new();
             let mut guard = DisplayKeyGuard::default();
             for (i, outcome) in rewritten.into_iter().enumerate() {
-                let (key, is_fallback) = &keyed[i];
+                let (key, is_fallback, key_cursor) = &keyed[i];
                 match outcome {
                     Rewritten::Live(Some(value)) => {
                         if !guard.check(result_map.map(), key, *is_fallback) {
                             return QueryResult::Error(EvalError::colliding_display_key(key));
                         }
+                        result_map.note_key::<S, _>(key, key_cursor);
                         result_map.push::<S>(key.clone(), value);
                     }
                     Rewritten::Live(None) => {}
@@ -39554,6 +39560,7 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     Rewritten::Earlier(value) => {
                         let live_at = last_of[key.as_str()];
                         if !dropped[live_at] {
+                            result_map.note_key::<S, _>(key, key_cursor);
                             result_map.push::<S>(key.clone(), value);
                         }
                     }
@@ -43041,14 +43048,15 @@ pub(crate) fn entries_to_object<S: EvalSemantics, I: IntoIterator<Item = OwnedVa
         } else {
             entry_key_and_value(&entry)?
         };
-        let k = match key {
-            OwnedValue::String(s) => s.into_string(),
+        let k = match &key {
+            OwnedValue::String(s) => s.clone(),
             _ => match yq_object_key_stringify::<S>(&key) {
-                Some(s) => s,
+                Some(s) => s.into(),
                 None => return Err(EvalError::cannot_use_as_object_key(&key)),
             },
         };
-        result.push::<S>(k, value);
+        result.note_key_value::<S>(&k, &key);
+        result.push_shared::<S>(k, value);
         if !srcs.is_empty() && srcs.len() <= position {
             srcs.push(None);
         }
@@ -133343,6 +133351,8 @@ fn expr_deletes_merge_key(expr: &Expr) -> bool {
 
 /// Rebuilds `entries` with its keys in `order`, preserving duplicate-key shadows when present.
 fn reorder_object_map(entries: &mut ObjectMap, order: &[String]) {
+    // Found by key and by its entries' order, which both arms keep (#6547).
+    let key_notes = entries.key_notes().cloned();
     if !entries.has_shadows() {
         let mut old = core::mem::take(entries);
         let mut next = ObjectMap::with_capacity(order.len());
@@ -133376,6 +133386,9 @@ fn reorder_object_map(entries: &mut ObjectMap, order: &[String]) {
             }
         }
         *entries = next;
+    }
+    if let Some(key_notes) = key_notes {
+        entries.set_key_notes(key_notes);
     }
 }
 
@@ -153192,6 +153205,7 @@ fn yq_owned_object_pick<'a, W: Clone + AsRef<[u64]>>(
             Ok(v) => v,
             Err(e) => return suppress_or_raise(e, optional),
         };
+        result.note_key::<YqSemantics, _>(&keys[idx].0, &checked[idx].key_cursor);
         result.push::<YqSemantics>(keys[idx].0.clone(), owned);
     }
     if copied_merge && result.map().contains_key("<<") {
@@ -153237,6 +153251,7 @@ fn yq_owned_object_omit<'a, W: Clone + AsRef<[u64]>>(
             Ok(v) => v,
             Err(e) => return suppress_or_raise(e, optional),
         };
+        result.note_key::<YqSemantics, _>(key, &checked[idx].key_cursor);
         result.push::<YqSemantics>(key.clone(), owned);
     }
     if copied_merge && result.map().contains_key("<<") {
@@ -153491,6 +153506,7 @@ fn builtin_omit<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     // silently become "".
                     // #2001: ...or_suppress -- see `pick`'s identical fix.
                     let owned = to_owned_or_suppress!(&field.value, optional);
+                    result.note_key::<S, _>(&key, &field.key_cursor);
                     result.push::<S>(key.into_owned(), owned);
                 }
             }
@@ -222971,6 +222987,8 @@ mod tests {
 
         #[test]
         fn reorder_merged_mappings_and_object_map_shadows_8482() {
+            use crate::jq::value::KeyNote;
+
             let s = |name: &str| OwnedValue::String(name.into());
             // `sync_merged_mappings` reorders when a source lost a key without needing an active
             // `AliasTable`, and preserves duplicate-key shadows when present.
@@ -223009,8 +223027,13 @@ mod tests {
             plain.insert("k".into(), OwnedValue::Int(1));
             plain.insert("j".into(), OwnedValue::Int(5));
             plain.insert("extra".into(), OwnedValue::Int(99));
+            plain.set_key_note("k", Some(KeyNote::Alias));
             reorder_object_map(&mut plain, &["j".into(), "k".into()]);
             assert_eq!(plain.keys().collect::<Vec<_>>(), vec!["j", "k", "extra"]);
+            assert_eq!(
+                plain.occurrence_notes(),
+                [None, Some(&KeyNote::Alias), None]
+            );
 
             // Shadowed `ObjectMap` reordering preserves every shadow occurrence.
             let mut shadowed = ObjectMap::new();
@@ -223019,7 +223042,13 @@ mod tests {
             shadowed.push_occurrence("k".into(), OwnedValue::Int(10));
             shadowed.push_occurrence("extra".into(), OwnedValue::Int(99));
             assert!(shadowed.has_shadows());
+            shadowed.set_key_note("k", Some(KeyNote::Alias));
             reorder_object_map(&mut shadowed, &["j".into(), "k".into()]);
+            assert_eq!(
+                shadowed.occurrence_notes(),
+                [None, None, Some(&KeyNote::Alias), None],
+                "the note stays with the later `k`"
+            );
             let occs: Vec<(String, OwnedValue)> = shadowed.into_occurrences();
             assert_eq!(
                 occs,
