@@ -20767,10 +20767,14 @@ fn meta_rhs_reads_a_tag(value: &Expr) -> bool {
 }
 
 /// The outputs of a metadata write's right-hand side that yq reads as a node to take a text
-/// from (#4526). An absent path (`.a line_comment = .zz`) produces no node there, and neither does
-/// a container (`= .b` over a mapping or sequence, `= []`); `null`, a scalar
-/// and an empty mapping the expression builds (`{}`, which yq reads as its text) are nodes. A member of a top-level `,` is
-/// judged on its own, so `(.zz, "y")` writes `y`.
+/// from (#4526). An absent path (`.a line_comment = .zz`) produces no node there; `null`, a
+/// scalar, a container and an empty mapping the expression builds (`{}`, which yq reads as its
+/// text) are nodes. A container's text is empty (`= .b` over a mapping or sequence, `= []`), so it
+/// is given here as `""` and a later member of a top-level `,` does not stand in for it: `(.zz,
+/// "y")` writes `y`, `(.seq, "y")` nothing (#9346). That holds for a container read from the
+/// document or built from literals. One built from the input is passed over as before: after an
+/// absent path yq builds no node there (`(.zz | {"a": .}, "y")` writes `y`), which this
+/// evaluation, reading `null`, cannot tell.
 ///
 /// A path-shaped member is told from the others by `path(MEMBER)` answering one path per output:
 /// that path is then looked up in `current`. Any other member (a literal, an arithmetic result)
@@ -20802,6 +20806,8 @@ fn meta_rhs_nodes(
             &Expr::Builtin(Builtin::Path(Box::new(member.clone()))),
         )
         .filter(|paths| paths.len() == outputs.len());
+        // #9346: whether a container this member gives is a node in yq too.
+        let surely_a_node = paths.is_some() || jq::reads_no_input_and_has_no_effect(member);
         for (nth, output) in outputs.into_iter().enumerate() {
             let landed = paths
                 .as_ref()
@@ -20825,8 +20831,14 @@ fn meta_rhs_nodes(
                 paths.is_none() && matches!(&output, OwnedValue::Object(map) if map.is_empty());
             let container = matches!(output, OwnedValue::Object(_) | OwnedValue::Array(_));
             answered |= present;
-            if present && (!container || built_empty_mapping) {
-                nodes.push(output);
+            if present {
+                if !container || built_empty_mapping {
+                    nodes.push(output);
+                } else if surely_a_node {
+                    // #9346: a container is a node with no text, so a later result does not stand
+                    // in for it: `(.seq, "q")` writes nothing.
+                    nodes.push(OwnedValue::String(String::new().into()));
+                }
             }
         }
     }

@@ -6456,6 +6456,9 @@ absentness is read from a right-hand side that is a path (`path(RHS)` answers on
 so it does not survive a stage after it, and `.a line_comment = (.zz | tostring)` writes `# null`
 where yq writes nothing; an out-of-range positive index (`.b[5]`) reads as absent here where yq
 pads `b` with `null`s and writes `# null`.
+A container that is the first node ends the right side, with no text: `(.seq, "y")` writes nothing ([#9346](https://github.com/rust-works/succinctly/issues/9346)).
+That is so for a container read from the document or built from literals; one built from the input (`[.seq]`, `{"a": .b}`) is passed over, and a later member of the `,` is taken.
+yq passes over some of those too (`(.zz | {"a": .}, "y")` writes `y`), but not all of them: `[.b]` and `{"a": .b}` over a present `b` write nothing.
 
 What is refused explicitly (an error, never a silent no-op — the outcome #798's triage
 ruled out), even though real yq supports every one of them:
