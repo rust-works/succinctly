@@ -1403,6 +1403,7 @@ separate from this:
   ([#9282](https://github.com/rust-works/succinctly/issues/9282)); `*=` and `.a = .a * .b` still keep the left key ([#9299](https://github.com/rust-works/succinctly/issues/9299)).
   A plain right key that reads as another type (`1:`) over a string key (`"1":`) also keeps the left key, where yq writes `1:`: the tree does not tell it from a string a filter built.
   A key a literal writes as a string stays quoted where it would read back as another type, through `+`, `*` and a `{...}` construction ([#9303](https://github.com/rust-works/succinctly/issues/9303)); a write of one (`.a = .a * {"1": 4}`, `.a = {"b": [{"1": 4}]}`) and a nested literal printed on its own still print it bare.
+  A literal that spells one key text both ways (`{"x": {1: 2}, "y": {"1": 3}}`) prints both bare.
   New fields take the
   right key/value style. The streaming `keys` writer also retains each source key's quoting.
   Pinned by `yaml_reshape_style_*_3615` goldens. A construction of plain reads
