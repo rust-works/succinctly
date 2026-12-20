@@ -95,13 +95,15 @@ impl<'a> Plan<'a> {
         plan.reads
     }
 
-    fn encoded(&mut self, at: &[Vec<Step<'a>>], indent: usize) {
+    /// Notes that the nodes `at` are encoded, to a string that is no node.
+    fn encoded(&mut self, at: &[Vec<Step<'a>>], indent: usize) -> Vec<Vec<Step<'a>>> {
         for path in at {
             let read = (path.clone(), indent);
             if !self.reads.contains(&read) {
                 self.reads.push(read);
             }
         }
+        Vec::new()
     }
 
     /// Reads `expr` as it runs over the nodes `at`, and answers the nodes its outputs are.
@@ -141,17 +143,10 @@ impl<'a> Plan<'a> {
                 self.scan(cond, at);
                 at.to_vec()
             }
-            Expr::Builtin(Builtin::ToString) => {
-                self.encoded(at, super::eval::yq_tostring_indent());
-                Vec::new()
-            }
-            Expr::Format(FormatType::Yaml) => {
-                self.encoded(at, 2);
-                Vec::new()
-            }
+            Expr::Builtin(Builtin::ToString) => self.encoded(at, super::eval::yq_tostring_indent()),
+            Expr::Format(FormatType::Yaml) => self.encoded(at, 2),
             Expr::Format(FormatType::YqYaml(indent)) => {
-                self.encoded(at, super::stream::yq_to_yaml_indent_width(*indent));
-                Vec::new()
+                self.encoded(at, super::stream::yq_to_yaml_indent_width(*indent))
             }
             Expr::Builtin(Builtin::Map(body) | Builtin::MapValues(body)) => {
                 self.scan(body, &step(Step::Iterate));
