@@ -31784,8 +31784,8 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
 /// is bound exactly as [`each_as_generic`] binds it, a document node as the node it is; the only
 /// change is that a value a branch computed from a node (`. + 1`, `[.]`) stands at that node,
 /// where it stood nowhere. `None` leaves the bind to [`each_as_generic`]: a body that reads no
-/// position or reads the variable other than by `path` or `key`
-/// ([`yq_body_reads_only_var_position`]), any other source, and navigation that lands on no node
+/// position or reads more of the variable than where it stands ([`yq_body_position_reads`]), any
+/// other source ([`yq_each_as_over_stages`] has the longer ones), and navigation that lands on no node
 /// or on a missing key, which reads nothing but the document, so running it again there has no effect.
 ///
 /// Its own function, so [`each_as_generic`]'s frame does not grow (see
@@ -31806,37 +31806,12 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
     let mut flat: Vec<Expr> = Vec::new();
     yq_flatten_pipe_stages(owned_identity_body_stages(source), &mut flat);
     let shape = yq_bind_shape(&flat)?;
-    if !yq_body_reads_only_var_position(body, var) {
+    if yq_body_position_reads(body, var) != Some(YqPositionReads::OfTheValue) {
         return None;
     }
     // #2650: the source reads under the read-only absent-key rule and the body does not.
     let source_scope = super::eval::yq_as_source_scope::<S>();
-    let mut nodes: Vec<V::Cursor> = Vec::new();
-    if shape.head == 0 {
-        nodes.push(root);
-    } else {
-        let head = Expr::pipe(flat[..shape.head].to_vec());
-        let mut on_nodes = true;
-        let flow =
-            eval_each_generic::<S, V>(&head, value.clone(), optional, Some(root), &mut |item| {
-                match item {
-                    GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
-                        nodes.push(c);
-                        Demand::Continue
-                    }
-                    _ => {
-                        on_nodes = false;
-                        Demand::Stop
-                    }
-                }
-            });
-        if !on_nodes || !matches!(flow, Flow::Exhausted) {
-            return None;
-        }
-    }
-    if nodes.is_empty() {
-        return None;
-    }
+    let nodes = yq_source_head_nodes::<S, V>(&flat[..shape.head], value, optional, root)?;
     let layout = match shape.layout {
         Some(layout) => Some(scope_layout::<S, V>(layout, optional).ok()?),
         None => None,
@@ -31949,6 +31924,187 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
         match bind(bound, origin, bound_origin, bound_at_root) {
             Flow::Exhausted => {}
             other => return Some(other),
+        }
+    }
+    Some(Flow::Exhausted)
+}
+
+/// The nodes the navigation `head` of a yq `as` source reaches from `root`, or `None` when it
+/// reaches none, reaches anything but a node of the document, or raises.
+fn yq_source_head_nodes<S: EvalSemantics, V: DocumentValue>(
+    head: &[Expr],
+    value: &V,
+    optional: bool,
+    root: V::Cursor,
+) -> Option<Vec<V::Cursor>> {
+    if head.is_empty() {
+        return Some(vec![root]);
+    }
+    let mut nodes: Vec<V::Cursor> = Vec::new();
+    let mut on_nodes = true;
+    let flow = eval_each_generic::<S, V>(
+        &Expr::pipe(head.to_vec()),
+        value.clone(),
+        optional,
+        Some(root),
+        &mut |item| match item {
+            GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+                nodes.push(c);
+                Demand::Continue
+            }
+            _ => {
+                on_nodes = false;
+                Demand::Stop
+            }
+        },
+    );
+    (on_nodes && matches!(flow, Flow::Exhausted) && !nodes.is_empty()).then_some(nodes)
+}
+
+/// Whether `stage`, the first of a yq `as` source, builds a value without reading its input (#9409):
+/// `[]`, which is also what is left of `.zz | [.] | .` where `.zz` finds nothing and the rest of
+/// the source runs again over no node at all ([`each_as_empty_source_generic`], the operands of an
+/// operator). yq gives that value no position, so the bind is left as it was. A literal and an
+/// object stand nowhere either way, and a step into the object has a path of its own.
+fn yq_source_head_reads_nothing(stage: &Expr) -> bool {
+    !matches!(unwrap_paren(stage), Expr::Literal(_) | Expr::Object(_))
+        && yq_key_reads_no_input(stage)
+}
+
+/// Whether a yq `as` source holds a stage [`yq_each_as_over_stages`] would place wrongly (#9409): a
+/// `..`, which stops at an alias in yq and runs into the copy it stands for here, and an
+/// assignment, which gives the key it adds no position in yq (`(.k = 1 | .k) as $v`).
+fn yq_source_stays_unplaced(stages: &[Expr]) -> bool {
+    stages.iter().any(|stage| {
+        crate::jq::walk::any_subexpr(stage, &mut |e| {
+            crate::jq::eval::is_assignment_expr(e)
+                || matches!(
+                    e,
+                    Expr::RecursiveDescent
+                        | Expr::RecursiveDescentWithKeys
+                        | Expr::Builtin(
+                            Builtin::Recurse
+                                | Builtin::RecurseF(_)
+                                | Builtin::RecurseCond(..)
+                                | Builtin::RecurseDown
+                        )
+                )
+        })
+    })
+}
+
+/// [`yq_each_as_over_list`] for a source that computes its value in any other stages (#9409):
+/// `([.] | .) as $v | $v | key`, `({"k": .} | .k) as $v`, `([.] | .[0]) as $v`.
+///
+/// Where such an `as` is a stage of a pipe the owned identity pipe places its values
+/// ([`owned_identity_bind_values`]). Evaluated on its own, in `select(...)`, `[...]`, `first(...)`
+/// or an operand, it bound them nowhere, and the body's `key`, `path` and `parent` had no answer.
+/// This runs the source's stages after its navigation through the same pipe, from each node the
+/// navigation reaches, and binds each value where it came to stand. `None` leaves the bind to
+/// [`each_as_generic`]: a source that yields nothing or raises, which is why one with an effect,
+/// one that may not end, and a union over several nodes (yq runs it branch by branch over all of
+/// them) are not asked here.
+#[cold]
+#[inline(never)]
+fn yq_each_as_over_stages<S: EvalSemantics, V: DocumentValue>(
+    source: &Expr,
+    var: &str,
+    body: &Expr,
+    value: &V,
+    optional: bool,
+    root: V::Cursor,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    if is_plain_navigation(source)
+        || !needs_path_context(body)
+        || !super::eval::as_body_reads_var_for::<S>(body, var).reads
+    {
+        return None;
+    }
+    let reads = yq_body_position_reads(body, var)?;
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(owned_identity_body_stages(source), &mut flat);
+    let head = flat
+        .iter()
+        .take_while(|s| matches!(unwrap_paren(s), Expr::Identity) || is_plain_navigation(s))
+        .count();
+    let (head, stages) = flat.split_at(head);
+    if stages.is_empty()
+        || stages.iter().any(yq_pipe_generates_unbounded)
+        || update_order_is_seen(source)
+        || (head.is_empty() && yq_source_head_reads_nothing(&stages[0]))
+        || yq_source_stays_unplaced(stages)
+        || !owned_identity_pipe_supported(stages)
+    {
+        return None;
+    }
+    let alias_scope = super::eval::alias_identity::Scope::<S>::enter();
+    let source_scope = super::eval::yq_as_source_scope::<S>();
+    let nodes = yq_source_head_nodes::<S, V>(head, value, optional, root)?;
+    if nodes.len() > 1 && yq_bind_source_splits(stages) {
+        return None;
+    }
+    let mut made: Vec<(OwnedValue, BindOrigin, YqBoundOrigin)> = Vec::new();
+    for node in nodes {
+        // STYLE-0012: a node that cannot be read leaves the bind to `each_as_generic`, which reads it
+        // again and raises or drops the error by its own `optional`.
+        let start = to_owned_cursor::<S, _>(&node).ok()?;
+        let flow = eval_owned_identity_stages::<S, V>(
+            stages,
+            Cow::Owned(start),
+            OwnedIdentity::kept(node),
+            optional,
+            OwnedIdentityTail::Pairs(&mut |bound, id| {
+                // A value that stands at the node itself is named by the node, which the body
+                // reads without decoding the document (see [`yq_bind_leaf_origin`]).
+                let at_node = reads == YqPositionReads::OfTheValue
+                    && id.ancestors.is_empty()
+                    && !id.is_unplaced()
+                    && !id.key_node
+                    && id.base.is_some_and(|base| base.same_node(&node));
+                let origin = if at_node {
+                    bind_origin_of_cursor(&node)
+                } else {
+                    bind_origin_of_identity(&id, false)
+                };
+                let from = YqBoundOrigin {
+                    detached: id.origin_detached,
+                    at_doc_root: id.origin_at_root,
+                    src: id.origin_src.clone(),
+                };
+                made.push((bound.into_owned(), origin, from));
+                Flow::Exhausted
+            }),
+        );
+        if !matches!(flow, Flow::Exhausted) {
+            return None;
+        }
+    }
+    drop(source_scope);
+    if made.is_empty() {
+        return None;
+    }
+    let outer_origin = node_origin::current();
+    let outer_at_root = crate::jq::eval::yq_owned_at_doc_root::active();
+    for (bound, origin, from) in made {
+        let _body_alias = alias_scope.enter_body();
+        let substituted = with_yq_bound_origin(&from, || {
+            substitute_bound_var_from_with_yq_slot::<S>(
+                source,
+                body,
+                var,
+                &bound,
+                Some(origin),
+                None,
+            )
+        });
+        let flow = crate::jq::eval::yq_owned_at_doc_root::with(outer_at_root, || {
+            with_opt_node_origin(outer_origin, || {
+                eval_each_generic::<S, V>(&substituted, value.clone(), optional, Some(root), sink)
+            })
+        });
+        if !matches!(flow, Flow::Exhausted) {
+            return Some(flow);
         }
     }
     Some(Flow::Exhausted)
@@ -32188,6 +32344,11 @@ fn each_as_mode_ext<S: EvalSemantics, V: DocumentValue>(
         if !has_outer {
             if let Some(flow) =
                 yq_each_as_over_list::<S, V>(expr, var, body, value, optional, root, sink)
+            {
+                return Some(flow);
+            }
+            if let Some(flow) =
+                yq_each_as_over_stages::<S, V>(expr, var, body, value, optional, root, sink)
             {
                 return Some(flow);
             }
@@ -74423,26 +74584,36 @@ fn yq_bind_walks_over_list(stages: &[Expr]) -> bool {
     yq_bind_shape(&flat).is_some_and(|shape| !head_can_yield_absent(&flat[..shape.head]))
 }
 
-/// Whether `body` reads `$var` only as `$var | path` or `$var | key` (#8210): the one use of a
-/// value [`yq_each_as_over_list`] places that reads nothing but its position. A body that hands the
-/// value itself on would print it, and default YAML output that holds a computed value is printed
-/// from copies, flow style, quotes, anchors and tags gone (on main as well, for
-/// `(.x[0][] | (., [.])) as $v | $v`): the computed values such a bind adds would take the
-/// presentation of the nodes beside them. A `parent` climbs from a computed value through the
-/// owned identity pipe, which hands on a copy of the node it lands on. Both keep their bind.
-fn yq_body_reads_only_var_position(body: &Expr, var: &str) -> bool {
+/// How a body reads `$var` when it reads nothing but where it stands ([`yq_body_position_reads`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum YqPositionReads {
+    /// Where the bound value itself stands (`$v | key`).
+    OfTheValue,
+    /// Somewhere, where a node under it stands (`$v | .[0] | key`).
+    OfAChild,
+}
+
+/// How `body` reads `$var`, if every read asks only for a position (#8210, #9409): `$var`, then any
+/// navigation, then a stage that [`yq_reads_only_position`]. That is the one use of a value
+/// [`yq_each_as_over_list`] and [`yq_each_as_over_stages`] place that reads nothing else of it. A
+/// body that hands the value itself on would print it, and default YAML output that holds a
+/// computed value is printed from copies, flow style, quotes, anchors and tags gone (on main as
+/// well, for `(.x[0][] | (., [.])) as $v | $v`): the computed values such a bind adds would take
+/// the presentation of the nodes beside them. It keeps its bind.
+fn yq_body_position_reads(body: &Expr, var: &str) -> Option<YqPositionReads> {
     let is_var = |e: &Expr| matches!(unwrap_paren(e), Expr::Var(name) if name == var);
     let mut placed: Vec<*const Expr> = Vec::new();
-    !crate::jq::walk::search_subexpr(body, &mut |e| {
+    let mut reads = YqPositionReads::OfTheValue;
+    let other_use = crate::jq::walk::search_subexpr(body, &mut |e| {
         if let Expr::Pipe(stages) = e {
-            for pair in stages.windows(2) {
-                if is_var(&pair[0])
-                    && matches!(
-                        unwrap_paren(&pair[1]),
-                        Expr::Builtin(Builtin::PathNoArg | Builtin::IsKey | Builtin::Key)
-                    )
-                {
-                    placed.push(core::ptr::from_ref::<Expr>(unwrap_paren(&pair[0])));
+            for (i, stage) in stages.iter().enumerate().filter(|(_, stage)| is_var(stage)) {
+                let after = &stages[i + 1..];
+                let steps = after.iter().take_while(|s| is_plain_navigation(s)).count();
+                if after.get(steps).is_some_and(yq_reads_only_position) {
+                    placed.push(core::ptr::from_ref::<Expr>(unwrap_paren(stage)));
+                    if steps > 0 {
+                        reads = YqPositionReads::OfAChild;
+                    }
                 }
             }
         }
@@ -74452,7 +74623,26 @@ fn yq_body_reads_only_var_position(body: &Expr, var: &str) -> bool {
             }
             _ => crate::jq::walk::Visit::Descend,
         }
-    })
+    });
+    (!other_use).then_some(reads)
+}
+
+/// Whether `stage` reads nothing of its input but where it stands: `path`, `key`, `is_key`,
+/// `parent`, what an operator makes of them and of literals (`key == 0`), a pipe that begins with
+/// one, and a union of them.
+fn yq_reads_only_position(stage: &Expr) -> bool {
+    let operand =
+        |e: &Expr| matches!(unwrap_paren(e), Expr::Literal(_)) || yq_reads_only_position(e);
+    match unwrap_paren(stage) {
+        Expr::Builtin(Builtin::PathNoArg | Builtin::IsKey | Builtin::Key | Builtin::Parent) => true,
+        Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
+            operand(left) && operand(right)
+        }
+        Expr::And(left, right) | Expr::Or(left, right) => operand(left) && operand(right),
+        Expr::Comma(branches) => branches.iter().all(yq_reads_only_position),
+        Expr::Pipe(stages) => stages.first().is_some_and(yq_reads_only_position),
+        _ => false,
+    }
 }
 
 /// Whether the stages of a yq `as` source hold a union or a `with_dtf`, through parentheses and
@@ -74561,7 +74751,7 @@ fn yq_bind_leaf_computes(stage: &Expr) -> bool {
 /// nowhere: at `node`, as yq places `. + 1` and `[.]`. A literal stands nowhere.
 ///
 /// The value is named by the node itself ([`bind_origin_of_cursor`]), which the body reads only
-/// for its position ([`yq_body_reads_only_var_position`]): `path` and `key` then answer from the
+/// for its position ([`yq_body_position_reads`]): `path` and `key` then answer from the
 /// node as they do for a bound node, on the cursor route, where an owned-identity origin would
 /// read them by materializing the whole input once per value.
 fn yq_bind_leaf_origin<C: DocumentCursor>(leaf: &Expr, node: &C) -> Option<BindOrigin> {
