@@ -61395,6 +61395,31 @@ fn run_writes<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 }
 
+/// `write | rest` with the writes that the right side of `write` makes taken out in front (#9407), for
+/// a right side that also reads a position (`.n = (.s[0] = 9 | .s[0] | parent)`).
+#[inline(never)]
+pub(crate) fn yq_split_writing_rhs<S: EvalSemantics>(
+    write: &Expr,
+    rest: &[Expr],
+    doc: &OwnedValue,
+) -> Option<Vec<Expr>> {
+    #[cfg(feature = "std")]
+    {
+        let mut write = write;
+        while let Expr::Paren(inner) = write {
+            write = inner;
+        }
+        let mut stages = rhs_writes::split::<S>(write, doc)?.to_vec();
+        stages.extend_from_slice(rest);
+        Some(stages)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = (write, rest, doc);
+        None
+    }
+}
+
 /// A yq write whose right side makes writes of its own (#9407).
 #[cfg(feature = "std")]
 fn eval_write_with_writing_rhs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
