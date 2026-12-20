@@ -22454,151 +22454,65 @@ fn pipe_of(parts: &[&Expr]) -> Expr {
     }
 }
 
-/// Whether `filter` in `.r |= filter` is a pure chain of `omit(...)` (and `.`) stages, which
-/// leaves an alias target node unchanged in yq (#8266).
-fn is_alias_noop_omit_filter(filter: &Expr) -> bool {
-    let mut stages = Vec::new();
-    flatten_plain_pipe(filter, &mut stages);
-    let mut saw_omit = false;
-    for stage in stages {
-        match strip_parens(stage) {
-            Expr::Identity => {}
-            Expr::Builtin(Builtin::Omit(_)) => saw_omit = true,
-            _ => return false,
-        }
-    }
-    saw_omit
-}
-
-/// The static paths a `del` argument names: one, or one for each branch of a comma
-/// (`del(.a, .b)`, `del(.n | (.a, .b))`) or of a list of literal keys (`del(.n["a", "b"])`).
-/// `None` when any of them is not a static navigation.
-fn static_del_targets(path: &Expr) -> Option<Vec<Vec<TreeStep<'_>>>> {
-    match strip_parens(path) {
-        Expr::Comma(branches) => {
-            let targets = branches.iter().map(static_del_targets);
-            Some(targets.collect::<Option<Vec<_>>>()?.concat())
-        }
-        Expr::Pipe(stages) => {
-            let (last, head) = stages.split_last()?;
-            let mut base = Vec::new();
-            for stage in head {
-                base.extend(static_nav_steps(stage)?);
-            }
-            let targets = static_del_targets(last)?.into_iter();
-            Some(
-                targets
-                    .map(|steps| base.iter().copied().chain(steps).collect())
-                    .collect(),
+/// Whether `expr` is a pipe of writes to the document followed by stages that only read it
+/// (`.a.p = 2 | [.b]`, `.[0].p = 2 | .[1:]`), a shape [`is_alias_sensitive_assign`] refuses because
+/// its result is not the document (#8774). The writes still have to see which positions share a
+/// node, or an alias is read back with the value from before them. The evaluator's own redirect does
+/// that whatever their paths are (#9295), with two exceptions that keep another route:
+///
+/// - A path that descends with `..` reaches a shared node once for each alias in our copy of the
+///   document and only once in yq (`(.. | select(tag == "!!int")) |= . + 1 | [.a]`).
+/// - A last write that deletes a list item, after none but writes at one fixed position each
+///   (`.a.p = 2 | del(.a.l[0]) | [.a, .b]`): [`evaluate_alias_write_remainder`] gets those right
+///   and also keeps the marks of what is read.
+fn writes_before_reads(expr: &Expr) -> bool {
+    fn descends(path: &Expr) -> bool {
+        jq::walk::any_subexpr(path, &mut |e| {
+            matches!(
+                e,
+                Expr::RecursiveDescent
+                    | Expr::RecursiveDescentWithKeys
+                    | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown | Builtin::RecurseF(_))
             )
-        }
-        Expr::IndexExpr { target, key } if matches!(strip_parens(key), Expr::Comma(_)) => {
-            let base = match strip_parens(target) {
-                Expr::Identity => Vec::new(),
-                target => static_nav_steps(target)?,
-            };
-            let Expr::Comma(keys) = strip_parens(key) else {
-                return None;
-            };
-            keys.iter()
-                .map(|key| {
-                    let Expr::Literal(Literal::String(name)) = key else {
-                        return None;
-                    };
-                    let mut steps = base.clone();
-                    steps.push(TreeStep::Key(name));
-                    Some(steps)
-                })
-                .collect()
-        }
-        path => Some(vec![static_nav_steps(path)?]),
+        })
     }
-}
-
-/// Each path a write-then-read pipe writes, and whether it is a `|= omit(...)` (#8266).
-type WriteTargets = Vec<(Vec<OwnedValue>, bool)>;
-
-/// The paths written by an `expr` that is a pipe of writes to the document followed by stages that
-/// only read it (`.a.p = 2 | [.b]`, `.[0].p = 2 | .[1:]`), a shape [`is_alias_sensitive_assign`]
-/// refuses because its result is not the document (#8774). The writes still have to see which
-/// positions share a node, or an alias is read back with the value from before them.
-///
-/// `None` for any other shape, and unless every write is an assignment, or the deletion of keys,
-/// at paths of fixed keys and indexes: the passes that run after a write on the whole document do
-/// not run here, so only what the evaluator's redirect gets right on its own is taken.
-///
-/// The flag says whether some `del` named several paths; [`writes_before_reads_on`] applies it.
-fn writes_before_reads(expr: &Expr) -> Option<(WriteTargets, bool)> {
+    fn deletes_list_item(stage: &Expr) -> bool {
+        fn names_one(path: &Expr) -> bool {
+            match path {
+                Expr::Index { .. } => true,
+                Expr::Paren(inner) | Expr::Optional(inner) => names_one(inner),
+                Expr::Comma(items) => items.iter().any(names_one),
+                Expr::Pipe(stages) => stages.last().is_some_and(names_one),
+                _ => false,
+            }
+        }
+        matches!(stage, Expr::Builtin(Builtin::Del(path)) if names_one(path))
+    }
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
-    let last = stages.iter().rposition(|stage| !only_reads(stage))?;
+    let Some(last) = stages.iter().rposition(|stage| !only_reads(stage)) else {
+        return false;
+    };
     if last + 1 == stages.len() {
-        return None;
+        return false;
     }
-    let mut targets = Vec::new();
-    let mut listed = false;
-    for stage in &stages[..=last] {
-        let (path, is_omit_update) = match strip_parens(stage) {
+    let mut all_fixed = true;
+    for (at, stage) in stages[..=last].iter().enumerate() {
+        let (path, body_writes) = match strip_parens(stage) {
             Expr::Identity => continue,
-            Expr::Update { path, filter } => (path, is_alias_noop_omit_filter(filter)),
+            Expr::Update { path, filter } => (path, holds_write(filter)),
             Expr::Assign { path, .. }
             | Expr::CompoundAssign { path, .. }
-            | Expr::AlternativeAssign { path, .. } => (path, false),
-            Expr::Builtin(Builtin::Del(path)) => {
-                let deleted = static_del_targets(path)?;
-                listed |= deleted.len() > 1;
-                for steps in deleted {
-                    // Deleting an element moves the ones after it, away from where the aliases
-                    // were found.
-                    if !matches!(steps.last(), Some(TreeStep::Key(_))) {
-                        return None;
-                    }
-                    targets.push((steps_to_owned_path(&steps), false));
-                }
-                continue;
-            }
-            _ => return None,
+            | Expr::AlternativeAssign { path, .. }
+            | Expr::Builtin(Builtin::Del(path)) => (path, false),
+            _ => return false,
         };
-        let steps = static_nav_steps(path)?;
-        targets.push((steps_to_owned_path(&steps), is_omit_update));
-    }
-    Some((targets, listed))
-}
-
-/// [`writes_before_reads`] over `cursor`'s document. A `del` of several paths is taken only when
-/// no target would cost the alias table, so that otherwise it keeps the route that records the
-/// earlier writes (`.n.a = 9 | del(.k, .z) | [.m.a]` with `k: *x`).
-fn writes_before_reads_on<W: AsRef<[u64]> + Clone>(
-    expr: &Expr,
-    cursor: YamlCursor<'_, W>,
-) -> Option<WriteTargets> {
-    let (targets, listed) = writes_before_reads(expr)?;
-    (!listed || writes_before_reads_leave_aliases_in_place(&targets, &collect_alias_groups(cursor)))
-        .then_some(targets)
-}
-
-/// Like [`writes_leave_aliases_in_place`], also allowing a direct `.r |= omit(...)` targeting an
-/// alias slot itself (#8266): yq's `omit` on an alias is a no-op, so it leaves the alias in place.
-fn writes_before_reads_leave_aliases_in_place(
-    targets: &[(Vec<OwnedValue>, bool)],
-    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
-) -> bool {
-    targets.iter().all(|(target, is_omit_update)| {
-        if *is_omit_update
-            && groups
-                .iter()
-                .any(|(_, aliases)| aliases.iter().any(|a| path_eq(a, target)))
-            && !groups.iter().any(|(anchor, aliases)| {
-                (target.len() < anchor.len() && path_starts_with(anchor, target))
-                    || aliases
-                        .iter()
-                        .any(|a| target.len() < a.len() && path_starts_with(a, target))
-            })
-        {
-            return true;
+        if descends(path) {
+            return false;
         }
-        writes_leave_aliases_in_place(std::slice::from_ref(target), groups)
-    })
+        all_fixed &= at == last || (!body_writes && static_nav_steps(path).is_some());
+    }
+    !(all_fixed && deletes_list_item(strip_parens(stages[last])))
 }
 
 /// Whether no write in `targets` moves or replaces what `groups` records, so that copying each
@@ -23741,7 +23655,7 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
         return Ok(None);
     }
     let (defs, inner) = peel_and_expand(expr);
-    if defs.is_empty() && writes_before_reads_on(expr, cursor).is_some() {
+    if defs.is_empty() && writes_before_reads(expr) {
         return Ok(None);
     }
     let groups = collect_alias_groups(cursor);
@@ -27125,15 +27039,13 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         (None, Vec::new())
     };
     let expr = rewritten_keys_expr.as_ref().unwrap_or(expr);
-    let before_reads = (has_aliases && !alias_sensitive)
-        .then(|| writes_before_reads_on(expr, cursor))
-        .flatten();
+    let before_reads = has_aliases && !alias_sensitive && writes_before_reads(expr);
     let branching_alias_write = has_aliases
         && !alias_sensitive
-        && before_reads.is_none()
+        && !before_reads
         && alias_identity::is_branching_alias_write(expr);
     let alias_ctx = match (has_aliases
-        && (alias_sensitive || before_reads.is_some() || branching_alias_write))
+        && (alias_sensitive || before_reads || branching_alias_write))
         .then(|| generic_to_owned_cursor::<YqSemantics, _>(&cursor))
     {
         Some(pristine) => {
@@ -27150,11 +27062,6 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
         None => None,
     };
-    let alias_ctx = alias_ctx.filter(|(_, groups, _, _)| {
-        before_reads
-            .as_ref()
-            .is_none_or(|targets| writes_before_reads_leave_aliases_in_place(targets, groups))
-    });
     // The passes below compare a result with the document path by path, so they run only where the
     // result is the document; the evaluator's own redirect (further down) needs no such thing.
     let alias_sync_ctx = alias_ctx.as_ref().filter(|_| alias_sensitive);
