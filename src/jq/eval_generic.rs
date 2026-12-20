@@ -28835,6 +28835,7 @@ fn drive_foreach_expr_generic<S: EvalSemantics, V: DocumentValue>(
 /// own value type to hand `eval_each_generic`, so a later fork runs the
 /// as-written source against an owned `null` instead
 /// ([`crate::jq::eval::drive_source_against_null`]).
+#[allow(clippy::too_many_arguments)] // STYLE-0004: the drive list plus the patterns the yq rule reads
 fn drive_fold_source_generic<S: EvalSemantics, V: DocumentValue>(
     source: &Expr,
     patterns: &[Pattern],
