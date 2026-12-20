@@ -64546,8 +64546,12 @@ pub(crate) fn yq_path_needs_sequential_carry(expr: &Expr) -> bool {
         match expr {
             Expr::Paren(inner) | Expr::Optional(inner) => walk(inner),
             Expr::Pipe(stages) => stages.iter().any(walk),
+            // #9290: a first branch that steps and then selects can name nothing, and only the
+            // sequential resolution creates what it stepped to (`((.x.zz | select(f)), .y)`).
             Expr::Comma(branches) => {
-                (branches.len() > 1 && branches[1..].iter().any(has_dynamic))
+                (branches.len() > 1
+                    && (branches[1..].iter().any(has_dynamic)
+                        || yq_pre_select_prefix(&branches[0]).is_some()))
                     || branches.iter().any(walk)
             }
             Expr::Alternative(left, right) => has_dynamic(right) || walk(left) || walk(right),
