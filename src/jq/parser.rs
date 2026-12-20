@@ -2439,7 +2439,7 @@ fn with_meta_stages(path: &Expr, body: &Expr) -> Option<Expr> {
 ///   writes through to the document, creating a missing path as yq does;
 /// - an assignment then `rest` runs `rest` on the changed node;
 /// - anything else (a value-producing stage, whose output yq discards) is `.`.
-fn with_update_effect(update: &Expr) -> Expr {
+pub(super) fn with_update_effect(update: &Expr) -> Expr {
     with_update_effect_in(update, true)
 }
 
@@ -2489,6 +2489,19 @@ fn writes_its_input(builtin: &Builtin) -> bool {
         builtin,
         Builtin::Del(_) | Builtin::DelPaths(_) | Builtin::SortKeys(_) | Builtin::MapValues(_)
     )
+}
+
+/// Whether `expr` holds a write to the node it is given, anywhere inside it (#9334).
+pub(super) fn holds_a_write(expr: &Expr) -> bool {
+    super::walk::any_subexpr(expr, &mut |e| match e {
+        Expr::Assign { .. }
+        | Expr::Update { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::AlternativeAssign { .. }
+        | Expr::Builtin(Builtin::SetPath(..)) => true,
+        Expr::Builtin(builtin) => writes_its_input(builtin),
+        _ => false,
+    })
 }
 
 /// The variable [`with_binding_effect`] folds over. Its name cannot be written in a filter, so it
@@ -2661,6 +2674,18 @@ fn with_discarded_stage(stage: &Expr) -> Expr {
     }
 }
 
+/// `reduce select(f) as $_ (false; true)`: whether `select` passes its node on. Not
+/// `(select(f) | true) // false`, where a literal answers after a stage that gave nothing, nor
+/// `[select(f)] | length > 0`, which copies the node and so loses an alias's errors.
+fn passes_select(select: &Expr) -> Expr {
+    Expr::Reduce {
+        input: Box::new(select.clone()),
+        patterns: vec![Pattern::Var("_".to_string())],
+        init: Box::new(Expr::Literal(Literal::Bool(false))),
+        update: Box::new(Expr::Literal(Literal::Bool(true))),
+    }
+}
+
 /// [`with_update_effect_in`] for the stages of a pipe: the first decides what the rest runs on.
 fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
     let Some((head, rest)) = stages.split_first() else {
@@ -2670,8 +2695,10 @@ fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
         return with_update_effect_in(head, setpath_writes);
     }
     match head {
-        Expr::Builtin(Builtin::Select(condition)) => Expr::If {
-            cond: condition.clone(),
+        // #9334: `select` decides, not an `if` of its condition: `.q | not` on a missing `q` gives
+        // `select` nothing and an `if` a truthy value.
+        Expr::Builtin(Builtin::Select(_)) => Expr::If {
+            cond: Box::new(passes_select(head)),
             then_branch: Box::new(with_update_pipe_effect(rest, setpath_writes)),
             else_branch: Box::new(Expr::Identity),
         },
