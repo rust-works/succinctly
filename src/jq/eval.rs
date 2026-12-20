@@ -42470,20 +42470,21 @@ pub(crate) fn each_yq_index_key<S: EvalSemantics, I>(
     if seen || !matches!(flow, Flow::Exhausted) {
         return flow;
     }
-    match yq_empty_context_reemit(key) {
-        // Context-free by construction, so what it is run over is never read.
-        Some(reemit) => eval_each_owned::<S>(
-            &reemit,
-            &OwnedValue::Null,
-            false,
-            Reentry::REBUILT,
-            &mut |value| {
-                let _restored = yq_read_only_context::restore(previous);
-                sink(own(value))
-            },
-        ),
-        None => flow,
-    }
+    yq_reemitted_index_keys::<S>(key, &mut |value| {
+        let _restored = yq_read_only_context::restore(previous);
+        sink(own(value))
+    })
+}
+
+/// What the stages of `key`, a yq index key that gave nothing, emit over the empty list (#9426).
+pub(crate) fn yq_reemitted_index_keys<S: EvalSemantics>(
+    key: &Expr,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
+    // Context-free by construction, so what it is run over is never read.
+    yq_empty_context_reemit(key).map_or(Flow::Exhausted, |reemit| {
+        eval_each_owned::<S>(&reemit, &OwnedValue::Null, false, Reentry::REBUILT, sink)
+    })
 }
 
 /// Builtin: group_by(f) - group by key function

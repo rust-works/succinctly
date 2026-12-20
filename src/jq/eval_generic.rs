@@ -39382,11 +39382,24 @@ fn eval_yq_list_index_keys<S: EvalSemantics, V: DocumentValue>(
         }
         Err(control) => return Err(Flow::Escaped(control)),
     };
-    items
+    let keys = items
         .into_iter()
         .map(|item| generic_item_into_owned::<_, S>(item.to_generic_item()))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(Flow::Escaped)
+        .map_err(Flow::Escaped)?;
+    if !keys.is_empty() {
+        return Ok(keys);
+    }
+    // #9426: as [`crate::jq::eval::each_yq_index_key`] does, what a later stage emits is the key.
+    let mut emitted = Vec::new();
+    match crate::jq::eval::yq_reemitted_index_keys::<S>(key, &mut |value| {
+        emitted.push(value);
+        Demand::Continue
+    }) {
+        Flow::Escaped(Control::Error(_)) if mode.optional => Ok(emitted),
+        Flow::Escaped(control) => Err(Flow::Escaped(control)),
+        _ => Ok(emitted),
+    }
 }
 
 /// Evaluate a synthetic `%key context` initializer (`first(P)` or `first(P) | created`) once over

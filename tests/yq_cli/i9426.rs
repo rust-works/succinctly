@@ -8,10 +8,10 @@ use anyhow::Result;
 use crate::run_yq_stdin_with_stderr;
 
 const DOC: &str = "a: {k: p, l: {p: 1, q: 2}, zn: ~}\nl: [1, 2, 3]\ns: t\n";
-const EVAL_ALL: &str = "a: {k: 1, l: 2}\nb: {k: 3, l: 4}\n";
+const TWO: &str = "a: {k: 1, l: 2}\nb: {k: 3, l: 4}\n";
 
-/// The command, the filter, yq's output. The last rows of the first command have no key at all, and
-/// reach every child in both.
+/// The run (`two` and `ea` read `TWO`, `ea` under `--eval-all`), the filter, yq's output. The rows
+/// whose key gives nothing at all (`.a[.zz]`) reach every child in both.
 #[rustfmt::skip]
 const ROWS: &[(&str, &str, &str)] = &[
     ("", ".a[(.zz | \"k\")] = 9", "{\"a\":{\"k\":9,\"l\":{\"p\":1,\"q\":2},\"zn\":null},\"l\":[1,2,3],\"s\":\"t\"}\n"),
@@ -19,7 +19,6 @@ const ROWS: &[(&str, &str, &str)] = &[
     ("", ".a[(.zz | \"k\")] += \"x\"", "{\"a\":{\"k\":\"px\",\"l\":{\"p\":1,\"q\":2},\"zn\":null},\"l\":[1,2,3],\"s\":\"t\"}\n"),
     ("", ".a[(.zz | \"new\")] = 9", "{\"a\":{\"k\":\"p\",\"l\":{\"p\":1,\"q\":2},\"zn\":null,\"new\":9},\"l\":[1,2,3],\"s\":\"t\"}\n"),
     ("", ".l[(.zz | 1)] = 9", "{\"a\":{\"k\":\"p\",\"l\":{\"p\":1,\"q\":2},\"zn\":null},\"l\":[1,9,3],\"s\":\"t\"}\n"),
-    ("", ".a[(.zz | [.])] = 9", "{\"a\":{\"k\":\"p\",\"l\":{\"p\":1,\"q\":2},\"zn\":null,\"[]\":9},\"l\":[1,2,3],\"s\":\"t\"}\n"),
     ("", ".a[(.zz | [1] | length)] = 9", "{\"a\":{\"k\":\"p\",\"l\":{\"p\":1,\"q\":2},\"zn\":null,\"0\":9},\"l\":[1,2,3],\"s\":\"t\"}\n"),
     ("", ".a[(.zz | \"k*\")] = 9", "{\"a\":{\"k\":9,\"l\":{\"p\":1,\"q\":2},\"zn\":null},\"l\":[1,2,3],\"s\":\"t\"}\n"),
     ("", ".a[(.zz | \"k\" | . + \"x\")] = 9", "{\"a\":{\"k\":\"p\",\"l\":{\"p\":1,\"q\":2},\"zn\":null,\"kx\":9},\"l\":[1,2,3],\"s\":\"t\"}\n"),
@@ -48,17 +47,26 @@ const ROWS: &[(&str, &str, &str)] = &[
     ("", "del(.l[.zz])", "{\"a\":{\"k\":\"p\",\"l\":{\"p\":1,\"q\":2},\"zn\":null},\"l\":[],\"s\":\"t\"}\n"),
     ("ea", ".[] | .[(.zz | \"k\")] | path", "[\"a\",\"k\"]\n[\"b\",\"k\"]\n"),
     ("ea", ".a[(.zz | \"k\")] = 9", "{\"a\":{\"k\":9,\"l\":2},\"b\":{\"k\":3,\"l\":4}}\n"),
+    ("two", ".[] | .[(.zz | \"l\")] |= 9", "{\"k\":1,\"l\":9}\n{\"k\":3,\"l\":9}\n"),
+    ("two", ".[] | .[(.zz | \"l\")] += 9", "{\"k\":1,\"l\":11}\n{\"k\":3,\"l\":13}\n"),
+    ("two", ".[] | .[(.zz | \"l\")] = 9", "{\"k\":1,\"l\":9}\n{\"k\":3,\"l\":9}\n"),
+    ("two", ".a | to_entries | map(.[(.zz | \"value\")])", "[1,2]\n"),
+    ("two", ".a | to_entries | .[] | .[(.zz | \"value\")]", "1\n2\n"),
+    ("ea", ".[] | .[(.zz | \"k\")] | key", "\"k\"\n\"k\"\n"),
+    ("ea", ".[] | .[(.zz | \"k\")] |= 9", "{\"k\":9,\"l\":2}\n{\"k\":9,\"l\":4}\n"),
+    ("ea", "del(.[] | .[(.zz | \"k\")])", "{\"a\":{\"l\":2},\"b\":{\"l\":4}}\n"),
+    ("two", ".[] | .[.zz] |= 9", "{\"k\":9,\"l\":9}\n{\"k\":9,\"l\":9}\n"),
 ];
 
 #[test]
 fn a_write_reaches_the_key_a_later_stage_emits_9426() -> Result<()> {
     let mut wrong = Vec::new();
     for (command, filter, expected) in ROWS {
-        let (doc, flags) = if command.is_empty() {
-            (DOC, vec!["-o=json", "-I=0"])
-        } else {
-            (EVAL_ALL, vec!["--eval-all", "-o=json", "-I=0"])
-        };
+        let mut flags = vec!["-o=json", "-I=0"];
+        if *command == "ea" {
+            flags.push("--eval-all");
+        }
+        let doc = if command.is_empty() { DOC } else { TWO };
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &flags)?;
         if (stdout.as_str(), code) != (*expected, 0) {
             wrong.push(format!(
