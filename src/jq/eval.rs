@@ -13676,7 +13676,7 @@ pub(crate) fn json_truthiness<W>(value: &StandardJson<'_, W>) -> Result<bool, Ev
 }
 
 /// Check if an expression contains PathNoArg, Parent, or Key builtins that need path context.
-pub(crate) fn needs_path_context(expr: &Expr) -> bool {
+pub fn needs_path_context(expr: &Expr) -> bool {
     path_context_reads(expr, true)
 }
 

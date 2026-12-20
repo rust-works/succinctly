@@ -21122,7 +21122,20 @@ fn resolve_one_meta_assign(
                 tree: form.aliases.filter(|_| !on_key),
                 base: &path,
             };
-            let Some(answer) = meta_rhs_answer(&candidate, value, at, sink) else {
+            // #9337: a right side that reads where it stands (`.a line_comment |= key`) runs on the
+            // target in its document, which the value alone does not say.
+            let from_document = (!on_key && jq::needs_path_context(value))
+                .then(|| nav_expr_of(&path))
+                .flatten()
+                .map(|target| Expr::pipe(vec![target, value.clone()]));
+            let answer = match &from_document {
+                Some(read) => {
+                    let at = AliasRead { base: &[], ..at };
+                    meta_rhs_answer(current, read, at, sink)
+                }
+                None => meta_rhs_answer(&candidate, value, at, sink),
+            };
+            let Some(answer) = answer else {
                 return false;
             };
             if sink.report_count() != reports_before {

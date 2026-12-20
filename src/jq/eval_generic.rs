@@ -71241,6 +71241,8 @@ fn owned_identity_rule(stage: &Expr) -> Option<OwnedIdentityRule> {
         // the node stands where the node stood).
         Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
+        // #9337: so is a metadata write.
+        | Expr::MetaAssign { .. }
         | Expr::Reduce { .. }
         | Expr::Foreach { .. } => Keeps,
         Expr::Object(_) | Expr::Literal(_) => Detaches,
