@@ -30448,7 +30448,11 @@ fn yq_fold_write_stages(expr: &Expr) -> Option<&[Expr]> {
     let writes = |stage: &Expr| match unwrap_paren(stage) {
         Expr::Builtin(Builtin::Del(path)) => yq_plain_del_steps(path).is_some(),
         Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
-            plain_path(path) && closed_expr_shape(value)
+            plain_path(path)
+                && (closed_expr_shape(value)
+                    // #9266: a plain field of the state is one value, or raises.
+                    || (matches!(unwrap_paren(stage), Expr::Assign { .. })
+                        && yq_plain_del_steps(value).is_some()))
         }
         _ => false,
     };
@@ -30479,6 +30483,41 @@ fn yq_plain_del_steps(path: &Expr) -> Option<Vec<StepKey<'_>>> {
             StepKey::Index(_) => false,
         }))
     .then_some(steps)
+}
+
+/// The node `.m.y` of the state that a yq fold step's `PATH = .m.y` copies (#9266), read where it
+/// lies; a container is shared until one of the two is written. `None`, for the evaluator, where the
+/// field is not there, where `PATH` is the node itself or inside it (yq creates the target before it
+/// reads), and for a container while mapping keys are typed, which the owned tree does not hold.
+fn yq_fold_state_read<S: EvalSemantics>(
+    path: &Expr,
+    value: &Expr,
+    state: &OwnedValue,
+) -> Option<OwnedValue> {
+    if S::TAG != EvalTag::Yq || !yq_fold_step_active() || super::eval_generic::embed_table_active()
+    {
+        return None;
+    }
+    let read = yq_plain_del_steps(value)?;
+    let mut write = Vec::new();
+    static_path_steps(path, &mut write)?;
+    let same = |(read, write): (&StepKey<'_>, &StepKey<'_>)| match (read, write) {
+        (StepKey::Field(read), StepKey::Field(write)) => read == write,
+        _ => false,
+    };
+    if write.len() >= read.len() && read.iter().zip(&write).all(same) {
+        return None;
+    }
+    let mut node = state;
+    for step in &read {
+        let (StepKey::Field(name), OwnedValue::Object(map)) = (step, node) else {
+            return None;
+        };
+        node = map.get(name.as_ref())?;
+    }
+    let typed_keys = matches!(node, OwnedValue::Array(_) | OwnedValue::Object(_))
+        && int_mapping_keys::has_scope();
+    (!typed_keys).then(|| node.clone())
 }
 
 /// `del(.m.y)` on the state a yq fold step owns (#9165), the field removed where it lies. `None`,
@@ -31785,6 +31824,8 @@ fn closed_unary_builtin<S: EvalSemantics>(stage: &Expr, input: &OwnedValue) -> O
 enum OwnedAssignRhs<'f> {
     /// `=`, and `|=` with a closed filter: the value itself.
     Value(OwnedValue),
+    /// `=` in a yq fold step, with the node of the state it names ([`yq_fold_state_read`], #9266).
+    Read(OwnedValue),
     /// `|=` with a filter that reads the old value ([`owned_state_expr_shape`],
     /// #5263): evaluated on it, once it is known.
     Filter(&'f Expr),
@@ -31935,7 +31976,10 @@ fn owned_assign_step<S: EvalSemantics>(
             path,
             match owned_self_read_grow::<S>(path, value) {
                 Some(rhs) => rhs,
-                None => OwnedAssignRhs::Value(owned_assign_operand::<S>(value, state)?),
+                None => match yq_fold_state_read::<S>(path, value, state) {
+                    Some(read) => OwnedAssignRhs::Read(read),
+                    None => OwnedAssignRhs::Value(owned_assign_operand::<S>(value, state)?),
+                },
             },
         ),
         Expr::Update { path, filter } => {
@@ -32327,8 +32371,13 @@ fn owned_assign_new_value<S: EvalSemantics>(
             Expr::Update { .. } => in_fold && numbers,
             Expr::Assign { .. } => {
                 in_fold
-                    && matches!(&rhs, OwnedAssignRhs::Value(value)
-                        if !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)))
+                    && match &rhs {
+                        OwnedAssignRhs::Read(_) => true,
+                        OwnedAssignRhs::Value(value) => {
+                            !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+                        }
+                        _ => false,
+                    }
             }
             _ => false,
         };
@@ -32337,7 +32386,7 @@ fn owned_assign_new_value<S: EvalSemantics>(
         }
     }
     match rhs {
-        OwnedAssignRhs::Value(value) => Some(value),
+        OwnedAssignRhs::Value(value) | OwnedAssignRhs::Read(value) => Some(value),
         OwnedAssignRhs::Filter(_) if super::eval_generic::embed_table_active() => None,
         OwnedAssignRhs::Filter(filter) => {
             match eval_owned_multi_first::<S>(filter, old, Reentry::REBUILT) {
