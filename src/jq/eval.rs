@@ -71766,9 +71766,12 @@ fn edits_no_node(expr: &Expr) -> bool {
 }
 
 /// [`edits_no_node`] for an update filter, where a write to `.` itself (the body of
-/// `with(P; . = X)`) replaces the node at the target just as the same write to `P` does.
+/// `with(P; . = X)`) replaces the node at the target just as the same write to `P` does, and `.`
+/// alone, which every metadata write runs (`eval_meta_assign`), replaces none (#9347): it has
+/// nothing to detach, and the loop that detaches per target scans every alias each time.
 fn update_replaces_nodes(filter: &Expr) -> bool {
     match filter {
+        Expr::Identity => false,
         Expr::Paren(inner) => update_replaces_nodes(inner),
         Expr::Assign { path, value }
         | Expr::CompoundAssign { path, value, .. }
