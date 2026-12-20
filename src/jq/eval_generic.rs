@@ -73381,11 +73381,17 @@ fn owned_identity_operand<S: EvalSemantics, V: DocumentValue>(
 /// alone: the cheap first question of [`yq_sum_at_right`], which a `true` still has checked by the
 /// evaluator (a `<<` merge may hold the key). A missing index is a node in yq, a missing key is not.
 fn yq_may_read_absent_key(expr: &Expr, value: &OwnedValue) -> bool {
-    fn step<'v>(expr: &Expr, at: Option<&'v OwnedValue>) -> Result<Option<&'v OwnedValue>, ()> {
+    fn step<'v>(
+        expr: &Expr,
+        at: Option<&'v OwnedValue>,
+        null: &'v OwnedValue,
+    ) -> Result<Option<&'v OwnedValue>, ()> {
         match strip_parens(expr) {
             Expr::Identity => Ok(at),
-            Expr::Optional(inner) => step(inner, at),
-            Expr::Pipe(stages) => stages.iter().try_fold(at, |at, stage| step(stage, at)),
+            Expr::Optional(inner) => step(inner, at, null),
+            Expr::Pipe(stages) => stages
+                .iter()
+                .try_fold(at, |at, stage| step(stage, at, null)),
             // Nothing is below a key that is not there, whatever is asked of it.
             nav if at.is_none() && is_plain_navigation(nav) => Ok(None),
             Expr::Field(name) => match at {
@@ -73396,8 +73402,7 @@ fn yq_may_read_absent_key(expr: &Expr, value: &OwnedValue) -> bool {
             Expr::Index { idx, key: None } => match at {
                 Some(OwnedValue::Array(items)) => usize::try_from(*idx)
                     .ok()
-                    .and_then(|i| items.get(i))
-                    .map(Some)
+                    .map(|i| Some(items.get(i).unwrap_or(null)))
                     .ok_or(()),
                 // yq reads a mapping's key by a number as well (`.a[5]` over `a: {n: 1}`).
                 Some(OwnedValue::Object(fields)) => Ok(fields.get(idx.to_string().as_str())),
@@ -73413,7 +73418,7 @@ fn yq_may_read_absent_key(expr: &Expr, value: &OwnedValue) -> bool {
             right,
             ..
         } => yq_may_read_absent_key(left, value) && yq_may_read_absent_key(right, value),
-        nav => matches!(step(nav, Some(value)), Ok(None)),
+        nav => matches!(step(nav, Some(value), &OwnedValue::Null), Ok(None)),
     }
 }
 

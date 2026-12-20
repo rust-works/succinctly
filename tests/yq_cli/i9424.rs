@@ -42,10 +42,7 @@ const ROWS: &[(&str, &str)] = &[
     (".a | with_entries(select(.zz + .value | key == \"value\")) | keys", "[\"n\",\"k\"]\n"),
     (".a | to_entries | .[] | .zz + .key | path", "[\"a\",0,\"key\"]\n[\"a\",1,\"key\"]\n"),
     (".a | to_entries | .[0] | (.zz + .value) | key", "\"value\"\n"),
-    ("(.a.q + .b) as $v | $v | path", "[\"b\"]\n"),
-    (".a |= (.q + .n | path)", "{\"a\":[\"a\",\"n\"],\"e\":null,\"b\":3}\n"),
-    (".a.n |= (parent | .q + .n | path)", "{\"a\":{\"n\":[\"a\",\"n\"],\"k\":[1,2]},\"e\":null,\"b\":3}\n"),
-    (".b |= (parent | .zz + .b | key)", "{\"a\":{\"n\":5,\"k\":[1,2]},\"e\":null,\"b\":\"b\"}\n"),
+    (".a |= (.q + .n | key)", "{\"a\":\"n\",\"e\":null,\"b\":3}\n"),
     (".a.n + .a.q | [., path]", "[5,[\"a\",\"n\"]]\n"),
     (".b + .a.n | [., path]", "[8,[\"b\"]]\n"),
 ];

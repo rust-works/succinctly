@@ -263,11 +263,11 @@ fn a_nested_update_reads_key_and_parent_at_its_own_input_8039() -> Result<()> {
 #[test]
 fn an_update_reads_the_identity_rules_position_where_it_differs_from_yq_8039() -> Result<()> {
     for (filter, expected, yq) in [
-        // `.b.c + 1` over an absent `.b.c`: yq gives the sum no position (`key` answers nothing,
-        // `path` is `[]`); the rule places it at its left operand.
+        // `.b.c + 1` over an absent `.b.c`: yq gives the sum no position, and so does an update since
+        // #9424. The rule still places a read inside the grouping at its left operand.
         (
             ".x |= (.b |= (.b.c + 1 | . |= key))",
-            "{\"x\":{\"b\":\"c\",\"d\":2}}\n",
+            "{\"x\":{\"b\":1,\"d\":2}}\n",
             "{\"x\":{\"b\":1,\"d\":2}}",
         ),
         (".x | .b | (.b.c + 1 | key)", "\"c\"\n", "(nothing)"),
