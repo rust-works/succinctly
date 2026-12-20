@@ -20771,7 +20771,10 @@ fn meta_rhs_reads_a_tag(value: &Expr) -> bool {
 /// scalar, a container and an empty mapping the expression builds (`{}`, which yq reads as its
 /// text) are nodes. A container's text is empty (`= .b` over a mapping or sequence, `= []`), so it
 /// is given here as `""` and a later member of a top-level `,` does not stand in for it: `(.zz,
-/// "y")` writes `y`, `(.seq, "y")` nothing (#9346).
+/// "y")` writes `y`, `(.seq, "y")` nothing (#9346). That holds for a container read from the
+/// document or built from literals. One built from the input is passed over as before: after an
+/// absent path yq builds no node there (`(.zz | {"a": .}, "y")` writes `y`), which this
+/// evaluation, reading `null`, cannot tell.
 ///
 /// A path-shaped member is told from the others by `path(MEMBER)` answering one path per output:
 /// that path is then looked up in `current`. Any other member (a literal, an arithmetic result)
@@ -20803,6 +20806,8 @@ fn meta_rhs_nodes(
             &Expr::Builtin(Builtin::Path(Box::new(member.clone()))),
         )
         .filter(|paths| paths.len() == outputs.len());
+        // #9346: whether a container this member gives is a node in yq too.
+        let surely_a_node = paths.is_some() || jq::reads_no_input_and_has_no_effect(member);
         for (nth, output) in outputs.into_iter().enumerate() {
             let landed = paths
                 .as_ref()
@@ -20827,13 +20832,13 @@ fn meta_rhs_nodes(
             let container = matches!(output, OwnedValue::Object(_) | OwnedValue::Array(_));
             answered |= present;
             if present {
-                // #9346: a container is a node with no text, so a later result does not stand in
-                // for it: `(.seq, "q")` writes nothing.
-                nodes.push(if container && !built_empty_mapping {
-                    OwnedValue::String(String::new().into())
-                } else {
-                    output
-                });
+                if !container || built_empty_mapping {
+                    nodes.push(output);
+                } else if surely_a_node {
+                    // #9346: a container is a node with no text, so a later result does not stand
+                    // in for it: `(.seq, "q")` writes nothing.
+                    nodes.push(OwnedValue::String(String::new().into()));
+                }
             }
         }
     }

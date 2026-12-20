@@ -59,6 +59,18 @@ fn an_absent_path_is_passed_over_and_an_earlier_scalar_wins_9346() -> Result<()>
     check(DOC, rows)
 }
 
+/// A container built from the input may be no node at all in yq, so it is passed over.
+#[test]
+fn a_container_built_from_an_absent_path_is_passed_over_9346() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (".k line_comment = ((.zz | {\"a\": .}), \"q\")", "k: c # q"),
+        (".k line_comment = ({\"a\": .zz}, \"q\")", "k: c # q"),
+        (".k line_comment = ((.zz | . + [1]), \"q\")", "k: c # q"),
+    ];
+    check(DOC, rows)
+}
+
 /// The case the alias reading of #9313 reached.
 #[test]
 fn a_container_first_among_aliases_gives_no_text_9346() -> Result<()> {
