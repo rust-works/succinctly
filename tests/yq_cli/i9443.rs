@@ -1,6 +1,6 @@
 //! #9443: a value computed in an `as` source stands where the node it was made from stood, also when
 //! the `as` starts a pipe or stands alone in a collect, an object or one branch of a comma.
-//! `(.b + 1) as $v | $v | path` printed nothing.
+//! `(.b + 1) as $v | $v | path` was `[]`.
 //! Every expected output was captured from yq v4.53.3.
 
 use anyhow::Result;
