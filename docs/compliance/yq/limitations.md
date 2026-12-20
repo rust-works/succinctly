@@ -6822,11 +6822,13 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   Both already show in `tostring`.
   A document `null` written `~`, `Null`, `NULL` or as an empty value keeps that text since ADR-0028 P2 (`tostring`, interpolation, `@csv`, `@props`, an object key built from it, `unique`, `group_by(.)`, `min`, `max`, `to_entries` and YAML output agree with yq).
   It keeps the text too where a filter rebuilds the value through JSON text (`eval`, a read after a write, `--eval-all`), since [#9106](https://github.com/rust-works/succinctly/issues/9106) (`tests/yq_cli/i9106.rs`).
-  A null under an explicit tag keeps its text only where it is printed: `tostring` of `!!null ~` is `null` here and `~` in yq, and a `null` written over one prints `!!null ~`, where yq writes `!!null null`.
+  A null under an explicit `!!null` keeps its text only where it is printed: `tostring` of `!!null ~` is `null` here and `~` in yq.
+  `.a = null` over `a: !!null ~` writes `a: !!null null`, as in yq, but `(.a, .b) = null`, `.a += null` and `with(.a; . = null)` leave `a: !!null ~` there.
+  A null under a custom tag is a null to `*n` and to a path read inside an update, where yq takes it for no null: `. *n {"a": null}` and `.a |= .b` over `a: !t ~` write `a: !t null`, and yq leaves `a: !t ~`.
   The filter literal `~` is the plain `null`, so `.a = ~` and `.a |= ~` write `a: null`, where yq writes `a: ~`.
   A mapping key written `~`, `Null` or as nothing is still a key string: `to_entries | .[0] | .key | tag` is `!!str` and `keys | join(",")` writes `~`, where yq reads a `null`.
   `sort` and `sort_by` order two nulls by their text, as yq does, in an update too.
-  A write whose new value is a `null` from elsewhere is spelled as that `null` was, as in yq ([#9239](https://github.com/rust-works/succinctly/issues/9239), `tests/yq_cli/i9239.rs`): `.a |= .b` over `a: ~` and `b: null` writes `a: null`.
+  A write whose new value is a `null` from elsewhere is spelled as that `null` was, as in yq ([#9239](https://github.com/rust-works/succinctly/issues/9239), `tests/yq_cli/i9239.rs`): `.a |= parent.c` over `a: ~` and `c: Null` writes `a: Null`, and `.a |= .b`, which reads `.b` inside the null, writes `a: null`.
   Over an alias that is the rebinding recorded for aliases: `.a += null` on `a: *n` writes `a: null`, where yq leaves `a: *n`.
   An integer of a *document* written `0x1f`, `0o17`, `01`, `+5` or `007` keeps its spelling since the integer slice of #2802, so `==`, `tostring`, `join`, `sort`, `unique` and `split` by such a separator (#4263) read its text as yq does (`.a == 31` on `a: 0x1f` is `false`).
   A decimal filter literal with leading zeros (`01`, `007`, `-01`) keeps its spelling since #7999, as a document's does: `1 == 01` is `false` and `01 | tostring` is `"01"`, as in yq.
