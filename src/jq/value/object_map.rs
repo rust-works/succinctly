@@ -23,8 +23,9 @@
 //!   `JqValue` against those very chunk sizes). The map is an `IndexMap`'s
 //!   semantics in a plain field list, hash-indexed only past
 //!   [`SMALL_FIELDS`](super::field_map::SMALL_FIELDS) fields (#7260).
-//! - `extra` is `None` unless some key repeats (ADR-0027 shadows) or a yq
-//!   source handle is attached (ADR-0030, #7243) (I2). When shadows are
+//! - `extra` is `None` unless some key repeats (ADR-0027 shadows) or yq
+//!   metadata is attached: a source handle (ADR-0030, #7243), the copied-merge
+//!   flag (#8766) or key notes (ADR-0034, #6547) (I2). When shadows are
 //!   present, they list every entry in document order, so the full view
 //!   ([`ObjectMapOf::occurrences`]) is recoverable.
 //!
@@ -37,16 +38,20 @@
 //! Invariants, kept by every method here:
 //!
 //! - **I1.** `map` is the collapsed view described above.
-//! - **I2.** `extra.is_none()` exactly when no key repeats and no source
-//!   handle is attached; whenever `extra` holds shadows, at least one key
-//!   repeats.
+//! - **I2.** `extra.is_none()` exactly when no key repeats and no metadata is
+//!   attached; whenever `extra` holds shadows, at least one key repeats, and
+//!   whenever it holds key notes, at least one key has one.
 //! - **I3.** A shadow is created ([`ObjectMapOf::push_occurrence`]), removed
 //!   with its key, or dropped wholesale ([`ObjectMapOf::collapse`]). The one
 //!   method that writes through to a shadow is
 //!   [`ObjectMapOf::first_occurrence_mut`], which exists for yq's `+`.
 //! - **I4.** Nothing in `jq` mode creates a shadow or attaches a source
-//!   handle: the producers that do are gated on the evaluation mode, so a
-//!   consumer needs no mode check.
+//!   handle or a key note: the producers that do are gated on the evaluation
+//!   mode, so a consumer needs no mode check.
+//! - **I5.** A key note ([`KeyNote`]) belongs to an entry. It goes with its
+//!   key, stays when the entry's value is written, and stays with a live entry
+//!   that a repeat turns into a shadow. A method that cannot keep notes in step
+//!   drops them all, never some: a key without a note is read by its text.
 //!
 //! # How the existing call sites stay correct
 //!
@@ -70,6 +75,10 @@
 //! | `push_occurrence`                                          | appends; an existing live entry becomes a shadow |
 //! | `first_occurrence`, `first_occurrence_mut`                 | the earliest entry for the key                  |
 //!
+//! The rows that collapse also drop every key note, and so does
+//! [`ObjectMapOf::extend_from_map`], from both operands. No producer or reader
+//! of key notes exists yet: they are steps 2 and 3 of ADR-0034.
+//!
 //! # Why the map keeps the default hasher
 //!
 //! A large map's index (#7260) hashes with `IndexMap`'s default, SipHash 1-3 seeded per process,
@@ -86,10 +95,13 @@
 #[cfg(not(test))]
 use alloc::borrow::ToOwned;
 #[cfg(not(test))]
+use alloc::boxed::Box;
+#[cfg(not(test))]
 use alloc::string::String;
 #[cfg(not(test))]
 use alloc::vec::Vec;
 
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
@@ -166,8 +178,8 @@ type ExtraInnerOf<V> = Rc<ObjectExtra<V>>;
 
 /// Optional yq-only side data carried beside [`ObjectMapOf`]'s collapsed
 /// [`FieldMap`]: repeated-key shadows (ADR-0027) and/or per-object metadata
-/// (a source-document handle per ADR-0030 #7243, or a copied YAML merge key
-/// flag per #8766).
+/// (a source-document handle per ADR-0030 #7243, a copied YAML merge key flag
+/// per #8766, or key notes per ADR-0034 #6547).
 ///
 /// Storing `shadows` behind its own `Rc` keeps `ObjectExtra::clone` O(1)
 /// without a `V: Clone` bound, lets `ptr_eq`/`storage_key` compare shadow
@@ -181,15 +193,132 @@ struct ObjectExtra<V> {
 
 /// Optional per-object yq metadata stored behind [`ObjectExtra::meta`].
 ///
-/// Invariant: an `ObjectMeta` is only present when `src.is_some() || copied_merge`.
-#[derive(Clone)]
+/// Invariant: an `ObjectMeta` is only present when `src.is_some() || copied_merge ||
+/// notes.is_some()`.
+#[derive(Clone, Default)]
 struct ObjectMeta {
     src: Option<Rc<NodeSource>>,
+    /// What the keys are beyond their text (ADR-0034, #6547). Never an empty
+    /// [`KeyNotes`].
+    notes: Option<Rc<KeyNotes>>,
     /// Whether this mapping's `"<<"` entry came from a merged source's own
     /// aliased YAML merge key (`<<: *anchor` / `<<: [*a, *b]`) and must be
     /// spliced into its members when printed as YAML without a surviving alias
     /// mark (#8766).
     copied_merge: bool,
+}
+
+/// What a mapping key is when it is more than its text (ADR-0034, #6547).
+///
+/// A key without a note is read by its text, so a string whose text reads as
+/// another type has a note of its own. The type holds no `Rc`: `JsonIndex` has
+/// to be able to carry it across the reindex bridge and stay `Send`.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyNote {
+    /// A string whose text reads as another type (`"200"`).
+    Str,
+    /// A plain scalar whose type follows from its text (`200`, `~`, `true`).
+    Plain,
+    /// A scalar with an explicit tag other than `!!str`: that tag.
+    Tagged(Box<str>),
+    /// An alias (`*a : v`): not a string, and never equal to another key.
+    Alias,
+    /// A real `<<` merge key, as opposed to a string `"<<"`.
+    Merge,
+}
+
+/// The notes of one mapping, found by key text, so that moving a key needs no
+/// upkeep here.
+///
+/// A key that repeats has a slot per entry, counted back from the live (last)
+/// one. Entries older than the key's first noted entry have no slot and so no
+/// note. A key is only present while one of its slots holds a note.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyNotes {
+    by_key: BTreeMap<SharableString, KeySlots>,
+}
+
+/// One key's notes in a [`KeyNotes`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KeySlots {
+    /// The live entry's note.
+    live: Option<KeyNote>,
+    /// The shadowed entries' notes, oldest first. Unallocated unless the key
+    /// repeats.
+    earlier: Vec<Option<KeyNote>>,
+}
+
+impl KeyNotes {
+    /// No notes.
+    pub const fn new() -> Self {
+        Self {
+            by_key: BTreeMap::new(),
+        }
+    }
+
+    /// Whether no key has a note.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
+    }
+
+    /// Records the next entry of `key` in document order: a builder calls
+    /// this once per entry and attaches the result with
+    /// [`ObjectMapOf::set_key_notes`]. An entry without a note is only
+    /// recorded when an earlier entry of the same key has one.
+    pub fn push(&mut self, key: &str, note: Option<KeyNote>) {
+        if let Some(slots) = self.by_key.get_mut(key) {
+            slots.earlier.push(slots.live.take());
+            slots.live = note;
+        } else if note.is_some() {
+            self.by_key.insert(
+                key.into(),
+                KeySlots {
+                    live: note,
+                    earlier: Vec::new(),
+                },
+            );
+        }
+    }
+
+    /// The note of `key`'s live entry.
+    #[inline]
+    pub fn live(&self, key: &str) -> Option<&KeyNote> {
+        self.by_key.get(key)?.live.as_ref()
+    }
+
+    /// The note of the entry of `key` that `later` more entries of it follow;
+    /// 0 is the live one.
+    pub fn nth_back(&self, key: &str, later: usize) -> Option<&KeyNote> {
+        let slots = self.by_key.get(key)?;
+        let Some(back) = later.checked_sub(1) else {
+            return slots.live.as_ref();
+        };
+        slots.earlier.iter().rev().nth(back)?.as_ref()
+    }
+
+    /// Sets the live entry's note, dropping the key once it has none left.
+    fn set_live(&mut self, key: &str, note: Option<KeyNote>) {
+        match self.by_key.get_mut(key) {
+            Some(slots) => {
+                slots.live = note;
+                if slots.live.is_none() && slots.earlier.iter().all(Option::is_none) {
+                    self.by_key.remove(key);
+                }
+            }
+            None => self.push(key, note),
+        }
+    }
+
+    /// Forgets every entry but the live one, for each key.
+    fn collapse(&mut self) {
+        self.by_key.retain(|_, slots| {
+            slots.earlier = Vec::new();
+            slots.live.is_some()
+        });
+    }
 }
 
 impl<V> Clone for ObjectExtra<V> {
@@ -321,7 +450,7 @@ fn clear_source_extra_cold<V>(extra: &mut Option<ExtraInnerOf<V>>) {
     if meta.src.is_none() {
         return;
     }
-    if !meta.copied_merge {
+    if !meta.copied_merge && meta.notes.is_none() {
         if rc.shadows.is_none() {
             *extra = None;
             return;
@@ -348,7 +477,7 @@ fn clear_copied_merge_extra_cold<V>(extra: &mut Option<ExtraInnerOf<V>>) {
     if !meta.copied_merge {
         return;
     }
-    if meta.src.is_none() {
+    if meta.src.is_none() && meta.notes.is_none() {
         if rc.shadows.is_none() {
             *extra = None;
             return;
@@ -359,6 +488,61 @@ fn clear_copied_merge_extra_cold<V>(extra: &mut Option<ExtraInnerOf<V>>) {
     if let Some(meta_rc) = Rc::make_mut(rc).meta.as_mut() {
         Rc::make_mut(meta_rc).copied_merge = false;
     }
+}
+
+/// Runs `edit` on `extra`'s key notes, then restores I2 if it left none. Only
+/// what holds the notes is copied when shared, never the side list.
+#[cold]
+#[inline(never)]
+fn edit_key_notes_cold<V>(extra: &mut Option<ExtraInnerOf<V>>, edit: impl FnOnce(&mut KeyNotes)) {
+    let rc = extra.get_or_insert_with(|| {
+        Rc::new(ObjectExtra {
+            shadows: None,
+            meta: None,
+        })
+    });
+    let side = Rc::make_mut(rc);
+    let meta = Rc::make_mut(side.meta.get_or_insert_with(Rc::default));
+    let notes = Rc::make_mut(meta.notes.get_or_insert_with(Rc::default));
+    edit(notes);
+    if !notes.is_empty() {
+        return;
+    }
+    meta.notes = None;
+    if meta.src.is_some() || meta.copied_merge {
+        return;
+    }
+    side.meta = None;
+    if side.shadows.is_none() {
+        *extra = None;
+    }
+}
+
+/// Forgets `key`'s notes in `extra`, if it has any: the key is gone.
+#[cold]
+#[inline(never)]
+fn forget_key_note_cold<V>(extra: &mut Option<ExtraInnerOf<V>>, key: &str) {
+    if key_notes_of(extra).is_some_and(|notes| notes.by_key.contains_key(key)) {
+        edit_key_notes_cold(extra, |notes| {
+            notes.by_key.remove(key);
+        });
+    }
+}
+
+/// Records in `extra` that `key` has one more entry, which has no note. Only a
+/// key with a note needs it: its slots count back from the live entry.
+#[cold]
+#[inline(never)]
+fn repeat_key_note_cold<V>(extra: &mut Option<ExtraInnerOf<V>>, key: &str) {
+    if key_notes_of(extra).is_some_and(|notes| notes.by_key.contains_key(key)) {
+        edit_key_notes_cold(extra, |notes| notes.push(key, None));
+    }
+}
+
+/// The key notes in `extra`, if any.
+#[inline]
+fn key_notes_of<V>(extra: &Option<ExtraInnerOf<V>>) -> Option<&KeyNotes> {
+    extra.as_deref()?.meta.as_deref()?.notes.as_deref()
 }
 
 /// Drops `shadows` from `extra` while preserving any `ObjectMeta` (maintaining
@@ -432,7 +616,7 @@ impl<V: Teardown> ObjectMapOf<V> {
                     None => {
                         extra.meta = Some(Rc::new(ObjectMeta {
                             src: Some(src),
-                            copied_merge: false,
+                            ..ObjectMeta::default()
                         }));
                     }
                 }
@@ -442,7 +626,7 @@ impl<V: Teardown> ObjectMapOf<V> {
                     shadows: None,
                     meta: Some(Rc::new(ObjectMeta {
                         src: Some(src),
-                        copied_merge: false,
+                        ..ObjectMeta::default()
                     })),
                 }));
             }
@@ -494,8 +678,8 @@ impl<V: Teardown> ObjectMapOf<V> {
                         Some(meta) => Rc::make_mut(meta).copied_merge = true,
                         None => {
                             extra.meta = Some(Rc::new(ObjectMeta {
-                                src: None,
                                 copied_merge: true,
+                                ..ObjectMeta::default()
                             }));
                         }
                     }
@@ -504,8 +688,8 @@ impl<V: Teardown> ObjectMapOf<V> {
                     self.extra = Some(Rc::new(ObjectExtra {
                         shadows: None,
                         meta: Some(Rc::new(ObjectMeta {
-                            src: None,
                             copied_merge: true,
+                            ..ObjectMeta::default()
                         })),
                     }));
                 }
@@ -525,6 +709,47 @@ impl<V: Teardown> ObjectMapOf<V> {
         }
     }
 
+    /// What this object's keys are beyond their text (ADR-0034), if any key
+    /// has a note.
+    #[doc(hidden)]
+    #[inline]
+    pub fn key_notes(&self) -> Option<&KeyNotes> {
+        key_notes_of(&self.extra)
+    }
+
+    /// The note of `key`'s live entry.
+    #[doc(hidden)]
+    #[inline]
+    pub fn key_note(&self, key: &str) -> Option<&KeyNote> {
+        self.key_notes()?.live(key)
+    }
+
+    /// Replaces this object's key notes with `notes`, which a builder filled
+    /// with [`KeyNotes::push`] while it built the entries.
+    #[doc(hidden)]
+    pub fn set_key_notes(&mut self, notes: KeyNotes) {
+        debug_assert!(
+            notes
+                .by_key
+                .keys()
+                .all(|key| self.map.contains_key(key.as_str())),
+            "a note for a key the object does not have"
+        );
+        if !notes.is_empty() || self.key_notes().is_some() {
+            edit_key_notes_cold(&mut self.extra, |held| *held = notes);
+        }
+    }
+
+    /// Sets or clears the note of `key`'s live entry. Does nothing for a key
+    /// the object does not have. The source handle stays: a note describes the
+    /// key the entry already has, it does not change the value.
+    #[doc(hidden)]
+    pub fn set_key_note(&mut self, key: &str, note: Option<KeyNote>) {
+        if self.map.contains_key(key) && self.key_note(key) != note.as_ref() {
+            edit_key_notes_cold(&mut self.extra, |notes| notes.set_live(key, note));
+        }
+    }
+
     /// Whether `self` and `other` are two handles on the *same*
     /// storage -- the pointer identity real jq's `jv_identical`
     /// has for arrays and objects, which the embed table (#2889)
@@ -536,8 +761,8 @@ impl<V: Teardown> ObjectMapOf<V> {
     /// while the answer is `true`, neither handle has been written
     /// through since they were split. Every method that changes the side
     /// list also changes the map, so equal map pointers with different side
-    /// lists cannot happen. Source handles (ADR-0030) are metadata, not
-    /// storage identity, and are ignored here.
+    /// lists cannot happen. Source handles (ADR-0030) and key notes (ADR-0034)
+    /// are metadata, not storage identity, and are ignored here.
     #[inline]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.map, &other.map)
@@ -977,6 +1202,9 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         if self.has_shadows() {
             clear_source_extra_cold(&mut self.extra);
             clear_shadows_extra_cold(&mut self.extra);
+            if self.key_notes().is_some() {
+                edit_key_notes_cold(&mut self.extra, KeyNotes::collapse);
+            }
         }
     }
 
@@ -1039,6 +1267,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         shadows.order[pos] = Occurrence::Shadow(key.to_owned(), old);
         shadows.live_pos[slot] = shadows.order.len();
         shadows.order.push(Occurrence::Live(slot));
+        repeat_key_note_cold(&mut self.extra, key);
     }
 
     /// A mutable reference to the earliest entry for `key`.
@@ -1300,6 +1529,9 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
                 clear_shadows_extra_cold(&mut self.extra);
             }
         }
+        if self.extra.is_some() {
+            forget_key_note_cold(&mut self.extra, key.as_ref());
+        }
         Some(value)
     }
 
@@ -1341,6 +1573,9 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
                 clear_shadows_extra_cold(&mut self.extra);
             }
         }
+        if self.extra.is_some() {
+            forget_key_note_cold(&mut self.extra, key.as_ref());
+        }
         Some(value)
     }
 
@@ -1358,6 +1593,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
             if self.has_copied_merge() && !self.map.contains_key("<<") {
                 self.clear_copied_merge();
             }
+            self.forget_notes_of_absent_keys();
             return;
         };
         let mut new_slot: Vec<Option<usize>> = Vec::with_capacity(map.len());
@@ -1389,6 +1625,18 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         }
         if self.has_copied_merge() && !self.map.contains_key("<<") {
             self.clear_copied_merge();
+        }
+        self.forget_notes_of_absent_keys();
+    }
+
+    /// Forgets the notes of every key that [`retain`](Self::retain) dropped.
+    fn forget_notes_of_absent_keys(&mut self) {
+        let map = &self.map;
+        let is_gone = |key: &SharableString| !map.contains_key(key.as_str());
+        if key_notes_of(&self.extra).is_some_and(|notes| notes.by_key.keys().any(is_gone)) {
+            edit_key_notes_cold(&mut self.extra, |notes| {
+                notes.by_key.retain(|key, _| !is_gone(key));
+            });
         }
     }
 
@@ -1664,8 +1912,8 @@ impl<V: Teardown> Deref for ObjectMapOf<V> {
     }
 }
 
-/// The copy-on-write point, and the point where shadows and source handles are
-/// dropped: a raw `&mut FieldMap` cannot keep them in step, so the caller gets
+/// The copy-on-write point, and the point where shadows, source handles and key
+/// notes are dropped: a raw `&mut FieldMap` cannot keep them in step, so the caller gets
 /// today's answer rather than a mix of today's answer and yq's.
 impl<V: Teardown + Clone> DerefMut for ObjectMapOf<V> {
     #[inline]
@@ -1930,9 +2178,23 @@ impl<V: Teardown> ObjectMapOf<V> {
         );
         if let Some(meta) = extra.meta.as_deref() {
             assert!(
-                meta.src.is_some() || meta.copied_merge,
+                meta.src.is_some() || meta.copied_merge || meta.notes.is_some(),
                 "I2: an empty ObjectMeta is kept"
             );
+            if let Some(notes) = meta.notes.as_deref() {
+                assert!(!notes.is_empty(), "I2: an empty KeyNotes is kept");
+                for (key, slots) in &notes.by_key {
+                    let entries = self.occurrences().filter(|(k, _)| *k == key.as_str());
+                    assert!(
+                        slots.earlier.len() < entries.count(),
+                        "more notes than entries for {key}"
+                    );
+                    assert!(
+                        slots.live.is_some() || slots.earlier.iter().any(Option::is_some),
+                        "slots without a note are kept for {key}"
+                    );
+                }
+            }
         }
         let Some(shadows) = extra.shadows.as_deref() else {
             return;
@@ -2551,8 +2813,115 @@ mod tests {
         }
     }
 
+    /// A step of the key-note model test: an object operation, or a note set
+    /// on a key's live entry.
+    #[derive(Debug, Clone)]
+    enum NoteStep {
+        Map(Op),
+        SetNote(u8, Option<KeyNote>),
+    }
+
+    fn note() -> impl Strategy<Value = Option<KeyNote>> {
+        prop_oneof![
+            Just(None),
+            Just(Some(KeyNote::Str)),
+            Just(Some(KeyNote::Plain)),
+            Just(Some(KeyNote::Alias)),
+            Just(Some(KeyNote::Merge)),
+            Just(Some(KeyNote::Tagged("!t".into()))),
+        ]
+    }
+
+    fn note_step() -> impl Strategy<Value = NoteStep> {
+        prop_oneof![
+            op().prop_map(NoteStep::Map),
+            (0u8..44, note()).prop_map(|(k, note)| NoteStep::SetNote(k, note)),
+        ]
+    }
+
+    /// What `op` does to `entries`, every entry's key and note in document
+    /// order. `map` is the object after the operation.
+    fn apply_to_notes(entries: &mut Vec<(String, Option<KeyNote>)>, map: &Map, op: &Op) {
+        match op {
+            Op::Insert(k, _) | Op::EntryOrInsert(k, _) | Op::EntryAndModify(k, _) => {
+                let k = key(*k);
+                if entries.iter().all(|(held, _)| *held != k) {
+                    entries.push((k, None));
+                }
+            }
+            Op::PushOccurrence(k, _) | Op::CloneThenWriteTheOriginal(k, _) => {
+                entries.push((key(*k), None));
+            }
+            Op::ShiftRemove(_) | Op::SwapRemove(_) | Op::Retain(_) | Op::Clear => {
+                entries.retain(|(held, _)| map.contains_key(held));
+            }
+            Op::RawDerefMut(..) => {
+                *entries = map.keys().map(|k| (k.to_owned(), None)).collect();
+            }
+            Op::GetMut(..)
+            | Op::IterMutAdd(_)
+            | Op::FirstOccurrenceMut(..)
+            | Op::IntoOccurrences => {}
+        }
+    }
+
+    fn check_notes(map: &Map, entries: &[(String, Option<KeyNote>)]) {
+        map.assert_invariants();
+        assert_eq!(
+            map.key_notes().is_some(),
+            entries.iter().any(|(_, note)| note.is_some())
+        );
+        for k in 0..22 {
+            let k = key(k);
+            let notes = entries.iter().rev().filter(|(held, _)| *held == k);
+            let mut entry_count = 0;
+            for (later, (_, note)) in notes.enumerate() {
+                let held = map.key_notes().and_then(|notes| notes.nth_back(&k, later));
+                assert_eq!(held, note.as_ref(), "{k}, {later} from the last");
+                if later == 0 {
+                    assert_eq!(map.key_note(&k), note.as_ref(), "{k}, live");
+                }
+                entry_count += 1;
+            }
+            let past = map
+                .key_notes()
+                .and_then(|notes| notes.nth_back(&k, entry_count));
+            assert_eq!(past, None, "{k} has no entry {entry_count} from the last");
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn key_notes_follow_their_entries_after_every_operation_6547(
+            steps in proptest::collection::vec(note_step(), 0..128)
+        ) {
+            let mut map = Map::new();
+            let mut reference = Reference {
+                entries: Vec::new(),
+                collapsed: IndexMap::new(),
+            };
+            let mut entries = Vec::new();
+            for step in &steps {
+                match step {
+                    NoteStep::Map(op) => {
+                        apply(&mut map, &mut reference, op);
+                        apply_to_notes(&mut entries, &map, op);
+                    }
+                    NoteStep::SetNote(k, note) => {
+                        let k = key(*k);
+                        map.set_key_note(&k, note.clone());
+                        if let Some(entry) = entries.iter_mut().rev().find(|(held, _)| *held == k) {
+                            entry.1 = note.clone();
+                        }
+                    }
+                }
+                // Notes change no value and no order.
+                check(&map, &mut reference);
+                check_notes(&map, &entries);
+            }
+        }
 
         #[test]
         fn matches_a_multimap_reference_after_every_operation(
@@ -2864,6 +3233,133 @@ mod tests {
         shadowed.push_occurrence("a".into(), 2);
         assert!(shadowed.has_shadows());
         assert!(call(shadowed).is_err(), "shadows");
+    }
+
+    /// `JsonIndex` is `Send`, and has to carry notes across the reindex bridge.
+    const _: () = {
+        const fn is_send<T: Send>() {}
+        is_send::<KeyNote>();
+    };
+
+    #[test]
+    fn key_notes_share_extra_with_the_other_metadata_6547() {
+        let src = Rc::new(NodeSource::origin(1, 0));
+        let mut map = Map::new();
+        map.insert("1".into(), 1);
+        map.insert("<<".into(), 2);
+        map.set_key_note("absent", Some(KeyNote::Plain));
+        assert!(map.extra.is_none(), "a note needs its key");
+        map.set_key_note("1", None);
+        assert!(map.extra.is_none(), "no note is nothing to keep");
+
+        map.set_source(Rc::clone(&src));
+        map.set_copied_merge(true);
+        map.set_key_note("1", Some(KeyNote::Plain));
+        assert_eq!(map.source(), Some(&*src), "a note is not a write");
+        assert!(map.has_copied_merge());
+        map.assert_invariants();
+
+        // Each of the three goes by itself, in any order.
+        let mut a = map.clone();
+        a.clear_source();
+        assert_eq!(a.key_note("1"), Some(&KeyNote::Plain));
+        assert!(a.has_copied_merge());
+        a.clear_copied_merge();
+        assert_eq!(a.key_note("1"), Some(&KeyNote::Plain));
+        a.assert_invariants();
+        a.set_key_note("1", None);
+        assert!(a.extra.is_none());
+
+        let mut b = map.clone();
+        b.set_key_note("1", None);
+        assert!(b.key_notes().is_none());
+        assert_eq!(b.source(), Some(&*src));
+        assert!(b.has_copied_merge());
+        b.assert_invariants();
+
+        // The handle they were cloned from still has all three.
+        assert_eq!(map.key_note("1"), Some(&KeyNote::Plain));
+        assert_eq!(map.source(), Some(&*src));
+        assert!(map.has_copied_merge());
+
+        // A write keeps the note and drops the handle; `clear` drops all.
+        map.insert("1".into(), 9);
+        assert_eq!(map.key_note("1"), Some(&KeyNote::Plain));
+        assert!(map.source().is_none());
+        map.clear();
+        assert!(map.extra.is_none());
+    }
+
+    #[test]
+    fn a_repeated_key_has_a_note_per_entry_6547() {
+        // `"1": a / x: b / 1: c / !t 1: d`, as a builder records it.
+        let mut notes = KeyNotes::new();
+        let mut map = Map::new();
+        for (k, v, note) in [
+            ("1", 1, None),
+            ("1", 2, Some(KeyNote::Str)),
+            ("x", 3, None),
+            ("1", 4, Some(KeyNote::Plain)),
+            ("1", 5, Some(KeyNote::Tagged("!t".into()))),
+        ] {
+            map.push_occurrence(k.into(), v);
+            notes.push(k, note);
+        }
+        map.set_key_notes(notes);
+        map.assert_invariants();
+        let held = map.key_notes().unwrap();
+        assert_eq!(held.live("1"), Some(&KeyNote::Tagged("!t".into())));
+        assert_eq!(held.nth_back("1", 1), Some(&KeyNote::Plain));
+        assert_eq!(held.nth_back("1", 2), Some(&KeyNote::Str));
+        assert_eq!(
+            held.nth_back("1", 3),
+            None,
+            "the entry before the first note"
+        );
+        assert_eq!(held.live("x"), None);
+
+        // Without the shadows, only the live entry's note is left.
+        let mut collapsed = map.clone();
+        collapsed.collapse();
+        collapsed.assert_invariants();
+        let held = collapsed.key_notes().unwrap();
+        assert_eq!(held.live("1"), Some(&KeyNote::Tagged("!t".into())));
+        assert_eq!(held.nth_back("1", 1), None);
+
+        // A live entry without a note leaves none behind.
+        map.push_occurrence("1".into(), 6);
+        assert_eq!(map.key_note("1"), None);
+        assert_eq!(
+            map.key_notes().unwrap().nth_back("1", 2),
+            Some(&KeyNote::Plain)
+        );
+        map.collapse();
+        assert!(map.extra.is_none());
+    }
+
+    /// Removing keys one by one from a noted object must not copy the other
+    /// notes each time, which would be quadratic in the number of keys.
+    #[test]
+    fn removing_a_key_edits_the_notes_in_place_6547() {
+        let mut map = Map::new();
+        for k in 0..100 {
+            map.insert(k.to_string(), k);
+            map.set_key_note(&k.to_string(), Some(KeyNote::Plain));
+        }
+        let notes: *const KeyNotes = map.key_notes().unwrap();
+        for k in 0..99 {
+            if k % 2 == 0 {
+                map.shift_remove(&k.to_string());
+            } else {
+                map.swap_remove(&k.to_string());
+            }
+            let held: *const KeyNotes = map.key_notes().unwrap();
+            assert!(core::ptr::eq(held, notes), "copied when {k} was removed");
+        }
+        assert_eq!(map.key_note("99"), Some(&KeyNote::Plain));
+        map.assert_invariants();
+        map.retain(|_, _| false);
+        assert!(map.extra.is_none());
     }
 
     #[test]

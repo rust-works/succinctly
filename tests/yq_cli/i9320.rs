@@ -339,8 +339,7 @@ fn an_error_after_an_empty_stage_is_raised_9320() -> Result<()> {
     check(doc, rows)
 }
 
-/// A write or a condition in a group reads its position as it does outside one. On a target that is
-/// not an alias, a second stage that reads one loses both (#9335).
+/// A write or a condition in a group reads its position as it does outside one.
 #[test]
 fn a_write_in_a_group_reads_its_position_9320() -> Result<()> {
     let doc = "a: {n: 1, l: [1, 2], o: {r: 5}}\nt: &t {n: 1, l: [1, 2], o: {r: 5}}\nw: *t\n";
