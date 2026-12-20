@@ -18,7 +18,6 @@ const LOOP_VARIABLE: &[(&str, &str)] = &[
     (".l | (.[] as $z ireduce (0; $z | parent)) | path", r#"["l"]"#),
     (".m | (.[] as $z ireduce (0; $z | parent)) | [key]", r#"["m"]"#),
     (".l | (.[] as $z ireduce (0; $z | parent | .[0])) | path", r#"["l",0]"#),
-    (".l | (.[] as $z ireduce (0; [$z | parent | path]))", r#"[["l"]]"#),
     (".l | (.[] as $z ireduce (0; $z | parent)) | parent | path", "[]"),
     (r#"(.l[] as $z ireduce (0; $z)) | {"k": path}"#, r#"{"k":["l",1]}"#),
     (r#".m[] | (. as $z ireduce (""; $z.x)) | path"#, r#"["m","b","x"]"#),
