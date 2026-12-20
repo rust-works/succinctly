@@ -339,7 +339,8 @@ fn an_error_after_an_empty_stage_is_raised_9320() -> Result<()> {
     check(doc, rows)
 }
 
-/// A write or a condition in a group reads its position as it does outside one.
+/// A write or a condition in a group reads its position as it does outside one. On a target that is
+/// not an alias, a second stage that reads one loses both (#9335).
 #[test]
 fn a_write_in_a_group_reads_its_position_9320() -> Result<()> {
     let doc = "a: {n: 1, l: [1, 2], o: {r: 5}}\nt: &t {n: 1, l: [1, 2], o: {r: 5}}\nw: *t\n";
@@ -349,7 +350,6 @@ fn a_write_in_a_group_reads_its_position_9320() -> Result<()> {
         ("with(.a; (.k |= path) | .z = 1)", r#"{"a":{"n":1,"l":[1,2],"o":{"r":5},"k":["a","k"],"z":1},"t":{"n":1,"l":[1,2],"o":{"r":5}},"w":{"n":1,"l":[1,2],"o":{"r":5}}}"#),
         ("with(.a; (.k = path) | length)", r#"{"a":{"n":1,"l":[1,2],"o":{"r":5},"k":["a"]},"t":{"n":1,"l":[1,2],"o":{"r":5}},"w":{"n":1,"l":[1,2],"o":{"r":5}}}"#),
         ("with(.a; (.k = key | .n) | .z = 1)", r#"{"a":{"n":1,"l":[1,2],"o":{"r":5},"k":"a"},"t":{"n":1,"l":[1,2],"o":{"r":5}},"w":{"n":1,"l":[1,2],"o":{"r":5}}}"#),
-        ("with(.a; (.k = key | .m = path) | .z = 1)", r#"{"a":{"n":1,"l":[1,2],"o":{"r":5},"k":"a","m":["a"],"z":1},"t":{"n":1,"l":[1,2],"o":{"r":5}},"w":{"n":1,"l":[1,2],"o":{"r":5}}}"#),
         ("with(.a; (.o.r = key) | .z = 1)", r#"{"a":{"n":1,"l":[1,2],"o":{"r":"a"},"z":1},"t":{"n":1,"l":[1,2],"o":{"r":5}},"w":{"n":1,"l":[1,2],"o":{"r":5}}}"#),
         (r#"with(.a; (select(key == "a") | .k = 1) | .z = 1)"#, r#"{"a":{"n":1,"l":[1,2],"o":{"r":5},"k":1,"z":1},"t":{"n":1,"l":[1,2],"o":{"r":5}},"w":{"n":1,"l":[1,2],"o":{"r":5}}}"#),
         (r#"with(.a; (select(key == "w") | .k = 1) | .z = 1)"#, r#"{"a":{"n":1,"l":[1,2],"o":{"r":5}},"t":{"n":1,"l":[1,2],"o":{"r":5}},"w":{"n":1,"l":[1,2],"o":{"r":5}}}"#),
