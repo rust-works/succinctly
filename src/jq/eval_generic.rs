@@ -2187,11 +2187,11 @@ fn key_note_of_cursor<C: DocumentCursor>(
     })
 }
 
-/// What a key made from `value`, whose text is `key`, is beyond that text (#6547): a string is a
-/// string whatever it reads as, and any other scalar is what a plain key of that text is.
+/// What a key made from `value`, whose text is `key`, is beyond that text (#6547): a string is what
+/// [`computed_key_note`] says, and any other scalar is what a plain key of that text is.
 pub(crate) fn key_note_of_value(key: &str, value: &OwnedValue) -> Option<KeyNote> {
     match value {
-        OwnedValue::String(_) => string_key_note(key),
+        OwnedValue::String(_) => computed_key_note(key),
         OwnedValue::Array(_) | OwnedValue::Object(_) => None,
         _ => Some(KeyNote::Plain),
     }
@@ -2255,6 +2255,36 @@ fn key_element_value<V: DocumentValue>(key: &V, cursor: &V::Cursor) -> Option<Ow
     // Whatever the key is, this says whether the cursor is the bridge's, before it is decoded.
     cursor.bridged_key_note("")?;
     bridged_key_value(&key.as_str()?, cursor)
+}
+
+/// The note of a key made from the string `key` that a filter computed. `keys` and `to_entries` give
+/// a plain `true`, `~` or date as a string too (#2802), so there the string may be such a key.
+pub(crate) fn computed_key_note(key: &str) -> Option<KeyNote> {
+    string_key_note(key).map(|note| {
+        if key == "<<" || noted_key_value(key, Some(&KeyNote::Plain)).is_some() {
+            note
+        } else {
+            KeyNote::Text
+        }
+    })
+}
+
+/// The note of the key `key` that a path step created. An index step is told apart by its caller,
+/// so the text of an integer was a string; `.a[true]`, `.a[~]` and `.a[1.5]` are the same step as
+/// the strings.
+pub(crate) fn path_key_note(key: &str) -> Option<KeyNote> {
+    string_key_note(key).map(|note| {
+        if key == "<<" || is_integer_key_text(key) {
+            note
+        } else {
+            KeyNote::Text
+        }
+    })
+}
+
+/// Whether `key` is an integer as a number prints one: no sign but `-`, no leading zero.
+pub(crate) fn is_integer_key_text(key: &str) -> bool {
+    key.parse::<i64>().is_ok_and(|n| n.to_string() == key)
 }
 
 /// The note of the string key `key`: needed only where a plain key of that text is no string.
@@ -34188,7 +34218,7 @@ fn each_object_value_generic<S: EvalSemantics, V: DocumentValue, const ON: bool>
             let key_str = match &key {
                 ObjectKeySlot::Literal(s) => LitKey::from(*s),
                 ObjectKeySlot::Computed(key_owned) => match key_owned {
-                    OwnedValue::String(s) => LitKey::from(s.clone()),
+                    OwnedValue::String(s) => LitKey::of_string(s.clone()),
                     _ => match yq_construction_key::<S>(key_owned) {
                         Some(s) => LitKey::of_non_string(s),
                         None => {
@@ -58722,7 +58752,7 @@ fn each_object_value_yq_generic<V: DocumentValue, const ON: bool>(
             let key_str = match &key {
                 ObjectKeySlot::Literal(s) => LitKey::from(*s),
                 ObjectKeySlot::Computed(key_owned) => match key_owned {
-                    OwnedValue::String(s) => LitKey::from(s.clone()),
+                    OwnedValue::String(s) => LitKey::of_string(s.clone()),
                     _ => match yq_construction_key::<YqSemantics>(key_owned) {
                         Some(s) => LitKey::of_non_string(s),
                         None => {
@@ -59395,7 +59425,7 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue, const ON: bo
             // #2508 (yq mode): same rule as `eval::build_object_entries`'s
             // own arm -- see `eval::yq_construction_key`'s doc comment.
             let key_str = match &key {
-                OwnedValue::String(s) => LitKey::from(s.clone()),
+                OwnedValue::String(s) => LitKey::of_entry(&entry.key, s.clone()),
                 _ => match yq_construction_key::<S>(&key) {
                     Some(s) => LitKey::of_non_string(s),
                     None => {
@@ -105914,6 +105944,27 @@ mod direct_select_and_object_fastpath_tests {
             let doc = copy.reindexed::<YqSemantics>().unwrap();
             let back = to_owned_cursor::<YqSemantics, _>(&doc.root()).unwrap();
             assert_eq!(notes_of(&back), want, "over the bridge");
+        }
+    }
+
+    /// #6547: which strings a filter is sure of. A computed one may be the key that `to_entries`
+    /// gave as a string, and a path step may be the key of another type that has the same step.
+    #[test]
+    fn a_string_that_may_be_a_typed_key_is_noted_as_one_6547() {
+        use KeyNote::{Str, Text};
+        for (key, computed, path) in [
+            ("name", None, None),
+            ("1", Some(Str), Some(Str)),
+            ("-3", Some(Str), Some(Str)),
+            ("<<", Some(Str), Some(Str)),
+            ("1.5", Some(Str), Some(Text)),
+            ("0x1", Some(Str), Some(Text)),
+            ("true", Some(Text), Some(Text)),
+            ("~", Some(Text), Some(Text)),
+            ("2020-01-01", Some(Text), Some(Text)),
+        ] {
+            assert_eq!(computed_key_note(key), computed, "computed {key}");
+            assert_eq!(path_key_note(key), path, "path {key}");
         }
     }
 

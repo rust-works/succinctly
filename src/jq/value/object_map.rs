@@ -221,6 +221,11 @@ struct ObjectMeta {
 pub enum KeyNote {
     /// A string whose text reads as another type (`"200"`).
     Str,
+    /// A key whose text reads as another type, and that the filter has as a string without knowing
+    /// whether it is one: `.a[true]` and `.a["true"]` are one path step, and `to_entries` gives
+    /// the key `true` as the string `"true"` (#2802). A reader of the key takes it for a string.
+    /// Whoever compares two keys takes it for either.
+    Text,
     /// A plain scalar whose type follows from its text (`200`, `~`, `true`).
     Plain,
     /// A scalar with an explicit tag other than `!!str`: that tag.
@@ -3091,6 +3096,7 @@ mod tests {
         prop_oneof![
             Just(None),
             Just(Some(KeyNote::Str)),
+            Just(Some(KeyNote::Text)),
             Just(Some(KeyNote::Plain)),
             Just(Some(KeyNote::Alias)),
             Just(Some(KeyNote::Merge)),
@@ -3198,7 +3204,7 @@ mod tests {
                 apply(&mut map, &mut reference, &Op::PushOccurrence(k, 1));
                 let k = key(k);
                 let note = note.filter(|note| {
-                    !matches!(note, KeyNote::Str | KeyNote::Plain)
+                    !matches!(note, KeyNote::Str | KeyNote::Text | KeyNote::Plain)
                         || crate::jq::eval_generic::key_text_may_mislead(&k)
                 });
                 notes.push(&k, note.clone());

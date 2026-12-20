@@ -15126,10 +15126,17 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                     ObjectKey::Expr(k) => {
                         match yq_empty_context_reemit_in(k, scope)? {
                             Expr::Literal(lit) => {
-                                ObjectKey::Literal(match literal_to_owned(&lit) {
+                                let key = match literal_to_owned(&lit) {
                                     OwnedValue::String(s) => s.into_string(),
                                     v => yq_object_key_stringify::<YqSemantics>(&v)?,
-                                })
+                                };
+                                // A literal key is a string that the filter spells, and this one
+                                // may be a number or come from a variable (#6547).
+                                if super::eval_generic::string_key_note(&key).is_some() {
+                                    ObjectKey::Expr(Box::new(Expr::Literal(lit)))
+                                } else {
+                                    ObjectKey::Literal(key)
+                                }
                             }
                             // #8044: a variable an `as` of the rewrite binds is a key the object
                             // stringifies when it is built, as it does over a context with nodes
@@ -16534,7 +16541,7 @@ fn build_object_entries<S: EvalSemantics>(
             // (#8125). `None` here covers jq mode and a container key it
             // does not stringify, both of which keep the original error.
             let key_str = match &key {
-                OwnedValue::String(s) => LitKey::from(s.clone()),
+                OwnedValue::String(s) => LitKey::of_entry(&entry.key, s.clone()),
                 _ => match yq_construction_key::<S>(&key) {
                     Some(s) => LitKey::of_non_string(s),
                     None => {
@@ -16836,11 +16843,22 @@ pub(crate) fn object_from_pairs<S: EvalSemantics, K: Into<LitKey>>(
     Ok(map)
 }
 
-/// A key of an object construction: its text, and whether it was a string (#6547).
+/// A key of an object construction: its text, and what made it (#6547).
 #[derive(Clone)]
 pub(crate) struct LitKey {
     text: SharableString,
-    non_string: bool,
+    from: KeySource,
+}
+
+/// What made the key of an object construction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeySource {
+    /// A string that the filter spells.
+    Literal,
+    /// A string that an expression gave.
+    Computed,
+    /// A value that is no string.
+    NonString,
 }
 
 impl LitKey {
@@ -16848,7 +16866,23 @@ impl LitKey {
     pub(crate) fn of_non_string(text: String) -> Self {
         Self {
             text: text.into(),
-            non_string: true,
+            from: KeySource::NonString,
+        }
+    }
+
+    /// The key `key` of a construction, which is the string `text`.
+    pub(crate) fn of_entry(key: &ObjectKey, text: SharableString) -> Self {
+        match key {
+            ObjectKey::Literal(_) => Self::from(text),
+            _ => Self::of_string(text),
+        }
+    }
+
+    /// The key an expression that gave the string `text` makes.
+    pub(crate) fn of_string(text: SharableString) -> Self {
+        Self {
+            text,
+            from: KeySource::Computed,
         }
     }
 
@@ -16861,10 +16895,11 @@ impl LitKey {
     /// What the key is beyond its text. The empty key of a container
     /// ([`yq_construction_key`]) has no scalar to be.
     fn note(&self) -> Option<super::value::KeyNote> {
-        if self.non_string {
-            return (!self.text.is_empty()).then_some(super::value::KeyNote::Plain);
+        match self.from {
+            KeySource::NonString => (!self.text.is_empty()).then_some(super::value::KeyNote::Plain),
+            KeySource::Literal => super::eval_generic::string_key_note(&self.text),
+            KeySource::Computed => super::eval_generic::computed_key_note(&self.text),
         }
-        super::eval_generic::string_key_note(&self.text)
     }
 }
 
@@ -16873,7 +16908,7 @@ impl<T: Into<SharableString>> From<T> for LitKey {
     fn from(text: T) -> Self {
         Self {
             text: text.into(),
-            non_string: false,
+            from: KeySource::Literal,
         }
     }
 }
@@ -20417,7 +20452,7 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
                         Err(e) => return escape.stop(Control::Error(e)),
                     };
                     let key_str = match key_owned {
-                        OwnedValue::String(s) => Ok(LitKey::from(s)),
+                        OwnedValue::String(s) => Ok(LitKey::of_string(s)),
                         other => yq_construction_key::<YqSemantics>(&other)
                             .map(LitKey::of_non_string)
                             .ok_or(other),
@@ -22820,7 +22855,7 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 // #5915: a key that is no string (and that yq does not stringify) is kept as it is
                 // and raised by `each_object_value` once the entry's value yields one.
                 let key_str = match key_owned {
-                    OwnedValue::String(s) => Ok(LitKey::from(s)),
+                    OwnedValue::String(s) => Ok(LitKey::of_string(s)),
                     other => yq_construction_key::<S>(&other)
                         .map(LitKey::of_non_string)
                         .ok_or(other),
@@ -31785,7 +31820,7 @@ fn closed_expr_to_owned_node<S: EvalSemantics>(
                     }
                 };
                 out.push((
-                    key,
+                    LitKey::of_entry(&entry.key, key),
                     closed_expr_to_owned_at_depth::<S>(&entry.value, depth + 1, escaped)?,
                 ));
             }
@@ -69652,10 +69687,11 @@ fn set_field<S: EvalSemantics>(
 /// [`MappingIndexSteps::forget_created_notes`] takes the note back.
 ///
 /// `.a[true]` and `.a["true"]` are the same field step by the time they get here, and so are the
-/// spellings of `null` and of a float: both are noted as the string, the common one.
+/// spellings of `null` and of a float: the note of both says so
+/// ([`path_key_note`](super::eval_generic::path_key_note)).
 fn insert_field<S: EvalSemantics>(map: &mut ObjectMap, name: String, value: OwnedValue) {
     let note = match S::TAG {
-        EvalTag::Yq => super::eval_generic::string_key_note(&name),
+        EvalTag::Yq => super::eval_generic::path_key_note(&name),
         EvalTag::Jq => None,
     };
     if note.is_some() && !map.contains_key(name.as_str()) {
@@ -153212,7 +153248,7 @@ impl<'a> RecordedKeyIndex<'a> {
             *slot += 1;
         }
         let (tag, plain) = match (note, recorded) {
-            (Some(Some(KeyNote::Str)), _) => (None, false),
+            (Some(Some(KeyNote::Str | KeyNote::Text)), _) => (None, false),
             (Some(Some(KeyNote::Plain | KeyNote::Merge)), _) => (None, true),
             (Some(Some(KeyNote::Tagged(tag))), _) => (Some(&**tag), false),
             (Some(Some(KeyNote::Alias)), _) => return YqMatchNode::Alias,
@@ -170689,9 +170725,17 @@ mod tests {
         let yq_reemit = |src: &str| {
             yq_empty_context_reemit(&crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap())
         };
+        // The key stays a number, which yq writes `5: 1` (#6547); a word is a string in any case.
+        let Some(Expr::Object(entries)) = yq_reemit("{(5): 1}") else {
+            panic!("the object is kept");
+        };
+        assert!(matches!(
+            &entries[..],
+            [ObjectEntry { key: ObjectKey::Expr(key), .. }] if matches!(**key, Expr::Literal(_))
+        ));
         assert_eq!(
-            yq_reemit("{(5): 1}"),
-            Some(crate::jq::parse_with_mode("{\"5\": 1}", ParserMode::Yq).unwrap())
+            yq_reemit("{(\"a\"): 1}"),
+            Some(crate::jq::parse_with_mode("{\"a\": 1}", ParserMode::Yq).unwrap())
         );
         assert_eq!(yq_reemit("{([1]): 1}"), None);
         // Anything that reads its input propagates the emptiness.
