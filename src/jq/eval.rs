@@ -3344,6 +3344,23 @@ pub mod alias_identity {
             .then_some(member)
         }
 
+        /// The members that a read of the mapping at `prefix` finds and its value does not list
+        /// ([`unlisted_member`]).
+        fn unlisted_members(&self, doc: &OwnedValue, prefix: &[OwnedValue]) -> Vec<String> {
+            self.merged
+                .iter()
+                .filter_map(|found| match found.member.split_last() {
+                    Some((OwnedValue::String(name), mapping))
+                        if mapping == prefix
+                            && unlisted_member(doc, &found.member, &found.render_home) =>
+                    {
+                        Some(name.to_string())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
         /// Whether any merged member lies strictly below `prefix`.
         fn has_merged_under(&self, prefix: &[OwnedValue]) -> bool {
             !self.merged.is_empty()
@@ -6775,10 +6792,15 @@ pub mod alias_identity {
                             }
                         };
                         let elements: Vec<Expr> = match get_value_at_path(doc, &prefix) {
-                            Some(OwnedValue::Object(map)) => map
-                                .keys()
-                                .map(|k| wrap(Expr::Field(k.to_owned())))
-                                .collect(),
+                            Some(OwnedValue::Object(map)) => {
+                                // #9361: a `<<` left in the value stands for the members read
+                                // through it.
+                                let merged = table.unlisted_members(doc, &prefix);
+                                let slot = !merged.is_empty();
+                                let own = map.keys().filter(|k| !(slot && k.as_str() == "<<"));
+                                let names = merged.iter().chain(own);
+                                names.map(|k| wrap(Expr::Field(k.clone()))).collect()
+                            }
                             Some(OwnedValue::Array(arr)) => (0..arr.len() as i64)
                                 .map(|idx| wrap(Expr::Index { idx, key: None }))
                                 .collect(),
