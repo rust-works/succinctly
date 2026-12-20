@@ -15301,11 +15301,13 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
             // bracket (#8053) counts too: the decline keeps main's answer, which matches yq on a
             // position (`.c | map(. = (select(false) | {"k": key}[0]))` is `[2,7]` in yq). Over an
             // empty input an explicit `| .[0]` is no part of the term and runs as written (#9373).
-            let navigates = || match scope.input_empty {
-                true => yq_dotless_splat_follows(&stages[at + 1..]),
-                false => stages[at + 1..]
-                    .iter()
-                    .any(yq_stage_navigates_through_marks),
+            let after = &stages[at + 1..];
+            let navigates = || {
+                if scope.input_empty {
+                    yq_dotless_splat_follows(after)
+                } else {
+                    after.iter().any(yq_stage_navigates_through_marks)
+                }
             };
             if needs_path_context_outside_errors(&stages[at]) && navigates() {
                 return None;
