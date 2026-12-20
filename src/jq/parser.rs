@@ -2677,11 +2677,10 @@ fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
             then_branch: Box::new(with_update_pipe_effect(rest, setpath_writes)),
             else_branch: Box::new(Expr::Identity),
         },
-        // A group whose value has its position read stays one stage: spliced, the stages that read
-        // it would be left out, and an error they raise with them.
-        Expr::Paren(_)
-            if !is_with_write_expr_in(head, setpath_writes) && group_reads_place_of_value(head) =>
-        {
+        // A group that makes a value and writes nothing first stays one stage, read only for its
+        // error: spliced, a stage that reads a position (`(key | path | error("p"))`) would be left
+        // out, and one after an empty `.l[]` would not run, where yq raises its error.
+        Expr::Paren(_) if group_only_makes_a_value(head, setpath_writes) => {
             with_discarded_pipe(stages)
         }
         // A group's own stages come first, each read as it is outside a group (#9320).
@@ -2720,9 +2719,9 @@ fn with_discarded_pipe(stages: &[Expr]) -> Expr {
     }
 }
 
-/// Whether a stage of the group `group` reads a position (`key`, `path`) after one that made a new
-/// value (`(.o | length | path)`).
-fn group_reads_place_of_value(group: &Expr) -> bool {
+/// Whether the group `group` makes a new value (`(.o | length)`) with no in-place write before it.
+/// A group that passes nodes on (`.`, `select`, navigation) to its end makes none.
+fn group_only_makes_a_value(group: &Expr, setpath_writes: bool) -> bool {
     fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
         match expr {
             Expr::Paren(inner) if !matches!(**inner, Expr::Comma(_)) => flatten(inner, out),
@@ -2732,15 +2731,13 @@ fn group_reads_place_of_value(group: &Expr) -> bool {
     }
     let mut stages = Vec::new();
     flatten(group, &mut stages);
-    let value = stages.iter().position(|stage| {
-        !matches!(stage, Expr::Identity | Expr::Builtin(Builtin::Select(_)))
-            && !is_navigation_expr(stage)
-    });
-    value.is_some_and(|at| {
-        stages[at + 1..]
-            .iter()
-            .any(|stage| needs_path_context(stage))
-    })
+    stages
+        .iter()
+        .find(|stage| {
+            !matches!(stage, Expr::Identity | Expr::Builtin(Builtin::Select(_)))
+                && !is_navigation_expr(stage)
+        })
+        .is_some_and(|stage| !is_with_write_expr_in(stage, setpath_writes))
 }
 
 /// Whether `expr` names one node by fixed steps (`.a`, `.a.b`, `.l[3]`, an optional `.a?`, in
