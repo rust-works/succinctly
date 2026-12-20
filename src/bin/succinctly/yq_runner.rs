@@ -20992,7 +20992,7 @@ impl SharedNodes {
         let target = match stage {
             Expr::MetaAssign {
                 target,
-                slot: WritableSlot::Explode,
+                slot: MetaSlot::Explode,
                 ..
             } => target,
             Expr::Builtin(Builtin::Select(_)) | Expr::MetaAssign { .. } => return,
