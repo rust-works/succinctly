@@ -61173,6 +61173,8 @@ fn split_body_write(target: &Expr, body: &Expr) -> Option<[Expr; 2]> {
         match body {
             Expr::Paren(inner) => flatten(inner, out),
             Expr::Pipe(stages) => stages.iter().for_each(|stage| flatten(stage, out)),
+            // A leading `.` is the target itself.
+            Expr::Identity if out.is_empty() => {}
             stage => out.push(stage),
         }
     }
