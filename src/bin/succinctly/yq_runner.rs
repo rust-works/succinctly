@@ -20958,7 +20958,7 @@ impl SharedNodes {
                 }
             }
             CommentTree::Object(_, fields, _) => {
-                for (key, field) in fields {
+                for (key, field) in &**fields {
                     path.push(MetaPathStep::Key(key.clone()));
                     self.collect(field, path, declared);
                     path.pop();
