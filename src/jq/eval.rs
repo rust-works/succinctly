@@ -69018,7 +69018,7 @@ fn renamed_key_operand(root: &mut OwnedValue, path: &Expr, name: &str) -> OwnedV
     components
         .split_last()
         .and_then(|(_, parents)| mapping_at_mut(root, parents))
-        .and_then(|map| super::eval_generic::noted_key_value(name, map.key_note(name)))
+        .and_then(|map| super::eval_generic::held_key_value(map, name))
         .unwrap_or_else(|| OwnedValue::String(name.into()))
 }
 
