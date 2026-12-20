@@ -29606,17 +29606,13 @@ fn records_by_key_type(
     }
     for (key, places) in by_text.into_iter().filter(|(_, places)| places.len() > 1) {
         let note_of = |at: usize| notes.get(at).copied().flatten();
-        let (earlier, live) = places.split_at(places.len() - 1);
-        let live = live[0];
-        let kept = comments.key_meta(key).map_or(0, KeyMeta::shadow_count);
-        if kept != earlier.len() && !is_record_of(comments, key, note_of(live)) {
-            // The record is of the entry that the write left where it was, if one of them fits.
-            if let Some(&at) = earlier
-                .iter()
-                .find(|at| note_of(**at).is_some() && is_record_of(comments, key, note_of(**at)))
-            {
+        let live = places[places.len() - 1];
+        let held: Vec<_> = places.iter().map(|at| note_of(*at)).collect();
+        let wearer = record_wearer(comments, key, &held).map(|nth| places[nth]);
+        if wearer != Some(live) {
+            (entries[live].2, entries[live].3) = (false, usize::MAX);
+            if let Some(at) = wearer {
                 (entries[at].2, entries[at].3) = (true, 0);
-                (entries[live].2, entries[live].3) = (false, usize::MAX);
             }
         }
         for at in places {
@@ -29629,6 +29625,31 @@ fn records_by_key_type(
     }
 }
 
+/// Which entry of `key`, whose entries have `notes` in document order, the record is of that `tree`
+/// keeps for the live one (#6547). That is the last entry, unless a write added it beside the entry
+/// the record describes. `None` where the record could be of either.
+fn record_wearer(tree: &CommentTree, key: &str, notes: &[Option<&KeyNote>]) -> Option<usize> {
+    let live = notes.len().checked_sub(1)?;
+    let kept = tree.key_meta(key).map_or(0, KeyMeta::shadow_count);
+    if kept == live || notes.iter().all(Option::is_none) {
+        return Some(live);
+    }
+    // The mark of an alias whose anchor is not printed is gone, and its key looks like a plain one.
+    let was_alias = |note: Option<&KeyNote>| {
+        note == Some(&KeyNote::Alias) && is_record_of(tree, key, Some(&KeyNote::Plain))
+    };
+    if is_record_of(tree, key, notes[live]) {
+        let unsure = notes[..live].iter().copied().any(was_alias);
+        return (!unsure).then_some(live);
+    }
+    let fits = |note: Option<&KeyNote>| note.is_some() && is_record_of(tree, key, note);
+    let earlier = notes[..live].iter().copied();
+    let found = earlier.clone().position(fits);
+    found
+        .or_else(|| earlier.clone().position(was_alias))
+        .or(Some(live))
+}
+
 /// Whether the record `tree` keeps for `key` can be that of a key with `note`.
 fn is_record_of(tree: &CommentTree, key: &str, note: Option<&KeyNote>) -> bool {
     let record = tree.key_meta(key);
@@ -29636,7 +29657,8 @@ fn is_record_of(tree: &CommentTree, key: &str, note: Option<&KeyNote>) -> bool {
     let tag = tree.key_tag(key);
     let alias = tree.key_alias(key).is_some();
     match note {
-        None => true,
+        // The text says what the key is, which is not so of an alias or a tagged key.
+        None => !alias && tag.is_none_or(|tag| tag == "!!str"),
         Some(KeyNote::Str) => quoted || tag == Some("!!str"),
         // The string or the typed key of that text (#2802).
         Some(KeyNote::Text) => !alias && tag.is_none_or(|tag| tag == "!!str"),

@@ -2288,7 +2288,8 @@ pub(crate) fn is_integer_key_text(key: &str) -> bool {
 }
 
 /// The note of the string key `key`: needed only where a plain key of that text is no string.
-pub(crate) fn string_key_note(key: &str) -> Option<KeyNote> {
+#[doc(hidden)]
+pub fn string_key_note(key: &str) -> Option<KeyNote> {
     key_text_may_mislead(key).then_some(KeyNote::Str)
 }
 

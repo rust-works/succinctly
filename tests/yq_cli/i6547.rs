@@ -362,3 +362,46 @@ fn two_keys_of_one_text_are_written_by_type_6547() -> Result<()> {
     }
     Ok(())
 }
+
+/// Each of two keys of one text keeps the comment its own side wrote, and an alias key its mark.
+#[test]
+fn two_keys_of_one_text_keep_their_comments_6547() -> Result<()> {
+    let doc = "m:\n  1: a # ca\nn:\n  \"1\": y # cy\n";
+    let both = "m:\n  1: a # ca\n  \"1\": b # cb\nn:\n  \"1\": y # cy\n";
+    let alias = "x: &x z\nm: {*x : a}\n";
+    for (doc, filter, want) in [
+        (doc, ".m + .n", "1: a # ca\n\"1\": y # cy\n"),
+        (doc, ".n + .m", "\"1\": y # cy\n1: a # ca\n"),
+        (doc, ".m + .n + .m", "1: a # ca\n\"1\": y # cy\n"),
+        (doc, ".m + {\"1\": 9}", "1: a # ca\n\"1\": 9\n"),
+        (doc, ".q = .m + .n | .q", "1: a # ca\n\"1\": y # cy\n"),
+        (
+            "m:\n  # ha\n  1:\n    q: 1 # cq\nn:\n  \"1\": y\n",
+            ".q = .m + .n + .m | .q",
+            "# ha\n1:\n  q: 1 # cq\n\"1\": y\n",
+        ),
+        (
+            "m:\n  '1': a\n  k: p # cp\n",
+            ".m + {\"1\": .m.k}",
+            "'1': p # cp\nk: p # cp\n",
+        ),
+        (
+            "x: &x 1\nm:\n  1: a # ca\nn:\n  *x : y # cy\n",
+            ".q = (.m + .n + .m) | .q | keys | length",
+            "2\n",
+        ),
+        // The alias's mark goes with its anchor; the comments stay where they were.
+        (
+            "x: &x 1\nm:\n  1: a # ca\nn:\n  *x : y # cy\n",
+            ".m + .n",
+            "1: a # ca\n1: y # cy\n",
+        ),
+        (both, ".m + .n", "1: a # ca\n\"1\": y # cy\n"),
+        (alias, ".m += {\"z\": 1}", "x: &x z\nm: {*x: a, z: 1}\n"),
+        ("m: {!t z: a}\n", ".m += {\"z\": 1} | .m", "{!t z: 1}\n"),
+    ] {
+        let got = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!(got, (want.to_string(), 0), "{filter} on {doc:?}");
+    }
+    Ok(())
+}
