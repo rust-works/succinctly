@@ -11943,23 +11943,10 @@ fn contains_assign_scoped<'e>(expr: &'e Expr, scope: &mut DefScope<'e>) -> bool 
     }
 }
 
-/// The `STAGE` of a stage of a `with` body that is evaluated only for the error it may raise
-/// (`with_discarded_stage` in the parser): `reduce STAGE as $_ (.; .)`, which answers its input.
-fn discarded_stage(expr: &Expr) -> Option<&Expr> {
-    match expr {
-        Expr::Reduce {
-            input,
-            init,
-            update,
-            ..
-        } if matches!((&**init, &**update), (Expr::Identity, Expr::Identity)) => Some(input),
-        _ => None,
-    }
-}
-
-/// Whether `expr` is a [`discarded_stage`].
+/// Whether `expr` is a stage of a `with` body that is evaluated only for the error it may raise
+/// ([`super::parser::discarded_stage`]).
 fn is_discarded_stage(expr: &Expr) -> bool {
-    discarded_stage(expr).is_some()
+    super::parser::discarded_stage(expr).is_some()
 }
 
 /// Whether `expr` is a shape-preserving write: "rewrite the document at
@@ -62822,7 +62809,7 @@ fn run_body_on_document<S: EvalSemantics>(
     let read = |doc: &OwnedValue, expr: &Expr| read_with(doc, expr, &eval_owned_multi::<S>);
     // #9320: only for the error it may raise, as an `error` after an empty stage does too
     // (`.e[] | error("g")` over `e: []`).
-    if let Some(stage) = discarded_stage(body) {
+    if let Some(stage) = super::parser::discarded_stage(body) {
         read_with(doc, stage, &|stage, node| {
             let mut drop_value = |_| Demand::Continue;
             match eval_each_owned_reemitting::<S>(

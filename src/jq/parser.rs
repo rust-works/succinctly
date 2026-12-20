@@ -2686,6 +2686,19 @@ fn passes_select(select: &Expr) -> Expr {
     }
 }
 
+/// The `STAGE` of a [`with_discarded_stage`].
+pub(crate) fn discarded_stage(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Reduce {
+            input,
+            init,
+            update,
+            ..
+        } if matches!((&**init, &**update), (Expr::Identity, Expr::Identity)) => Some(input),
+        _ => None,
+    }
+}
+
 /// [`with_update_effect_in`] for the stages of a pipe. Where running them stage by stage loses an
 /// error ([`stages_lose_an_error`]), the pipe is first evaluated whole for it.
 fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
@@ -2694,10 +2707,24 @@ fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
         return effect;
     }
     let whole = with_discarded_pipe(stages);
-    if whole == effect {
-        return effect;
+    if leaves_the_node_alone(&effect) {
+        return whole;
     }
     Expr::pipe(vec![whole, effect])
+}
+
+/// Whether an effect built by [`with_update_stages_effect`] can only raise: it writes nothing, and
+/// has no navigation that would create a key it reads.
+fn leaves_the_node_alone(effect: &Expr) -> bool {
+    match effect {
+        Expr::Identity => true,
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => leaves_the_node_alone(then_branch) && leaves_the_node_alone(else_branch),
+        effect => discarded_stage(effect).is_some(),
+    }
 }
 
 /// The stages of a pipe one by one: the first decides what the rest runs on.
