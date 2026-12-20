@@ -3000,7 +3000,8 @@ A write that replaces or removes the target or what holds it, that meets it thro
 So is a removal from a list that holds an anchor or an alias (`.x = (del(.s[0]) | 1)` over `s: [5, &a 1, *a]`), and a write to the end of a list that the target makes longer (`.s[5] = (.s[-1] = 0 | .n)`, which yq applies to the target itself).
 So is one under a target of many nodes that does not give the same document when repeated, since yq evaluates the right side once for each node (`.s[] = (.n += 1 | 1)`).
 A write to a key that is not there is dropped in both tools, but a later stage of that right side still reads its value here, where yq reads nothing (`.n = (.zz = 2 | .zz)`).
-Everywhere else the write is dropped: `(.s[0] = 9 | 1) as $x | .`, `.n + (.s[0] = 9 | 1) | parent`, `{"a": (.s[0] = 9 | 1), "b": .s}`, `[(.s[0] = 9 | 1), .s[0]]`, and the right side of a metadata write (`.n line_comment = (.s[0] = 9 | "c")`).
+A node such a write replaced has no line here (`.n = (.s[0] = 9 | .s[0] | line)` is 0), where yq keeps the old node's.
+Everywhere else the write is dropped ([#9447](https://github.com/rust-works/succinctly/issues/9447)): `(.s[0] = 9 | 1) as $x | .`, `.n + (.s[0] = 9 | 1) | parent`, `{"a": (.s[0] = 9 | 1), "b": .s}`, `[(.s[0] = 9 | 1), .s[0]]`, and the right side of a metadata write (`.n line_comment = (.s[0] = 9 | "c")`).
 
 ### String interpolation with a multi-valued `\(...)` slot — yq takes the first value only
 
