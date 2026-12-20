@@ -8673,25 +8673,53 @@ pub mod alias_identity {
         removals
     }
 
+    /// The node `path` stands for in `doc`: `path` itself, or the anchor it aliases.
+    fn through_aliases(
+        table: &AliasTable,
+        doc: &OwnedValue,
+        path: &[OwnedValue],
+    ) -> Vec<OwnedValue> {
+        let mut cur = path.to_vec();
+        for _ in 0..table.hop_bound() {
+            let Some(anchor) = table.anchor_for(&cur) else {
+                break;
+            };
+            if !same_node(doc, &cur, anchor) {
+                break;
+            }
+            cur = anchor.to_vec();
+        }
+        cur
+    }
+
     /// Whether `path` (or the anchor it aliases) names a live merging mapping in `doc` (#8721).
     pub(crate) fn has_live_merge_at(doc: &OwnedValue, path: &[OwnedValue]) -> bool {
         with_table(|table| {
             if table.merged_mappings.is_empty() {
                 return false;
             }
-            let mut cur = path.to_vec();
-            for _ in 0..table.hop_bound() {
-                let Some(anchor) = table.anchor_for(&cur) else {
-                    break;
-                };
-                if !same_node(doc, &cur, anchor) {
-                    break;
-                }
-                cur = anchor.to_vec();
-            }
+            let cur = through_aliases(table, doc, path);
             table.merged_mappings.iter().any(|mm| mm.mapping == cur)
         })
         .unwrap_or(false)
+    }
+
+    /// Where the member `name` of the mapping at `path` lives, when a read finds it there and the
+    /// mapping's value does not list it ([`unlisted_member`]).
+    pub(crate) fn unlisted_member_home(
+        doc: &OwnedValue,
+        path: &[OwnedValue],
+        name: &str,
+    ) -> Option<Vec<OwnedValue>> {
+        with_table(|table| {
+            if table.merged.is_empty() {
+                return None;
+            }
+            let mut member = through_aliases(table, doc, path);
+            member.push(OwnedValue::string(name));
+            let found = table.merged_at(doc, &member)?;
+            unlisted_member(doc, &member, &found.render_home).then(|| found.write_home.clone())
+        })?
     }
 
     /// If `container` is a live merging mapping in `doc`, returns the non-own merged keys that
@@ -9804,6 +9832,14 @@ pub mod alias_identity {
 
     pub(crate) fn has_live_merge_at(_doc: &OwnedValue, _path: &[OwnedValue]) -> bool {
         false
+    }
+
+    pub(crate) fn unlisted_member_home(
+        _doc: &OwnedValue,
+        _path: &[OwnedValue],
+        _name: &str,
+    ) -> Option<Vec<OwnedValue>> {
+        None
     }
 
     pub(crate) fn merge_key_delete_targets(
@@ -139526,6 +139562,33 @@ fn yq_del_step_index(
     }
 }
 
+/// [`alias_identity::unlisted_member_home`] for the member `name` of the live mapping `node`.
+fn yq_del_unlisted_member_home(
+    node: &YqDelNode,
+    name: &str,
+    doc: &OwnedValue,
+) -> Option<Vec<YqDelPathStep>> {
+    let YqDelNode::Live {
+        path,
+        value_override: None,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    if !alias_identity::active() {
+        return None;
+    }
+    alias_identity::unlisted_member_home(doc, &yq_del_steps_to_owned(path)?, name)?
+        .iter()
+        .map(|step| match step {
+            OwnedValue::String(key) => Some(YqDelPathStep::Field(key.to_string())),
+            OwnedValue::Int(slot) => usize::try_from(*slot).ok().map(YqDelPathStep::Index),
+            _ => None,
+        })
+        .collect()
+}
+
 fn yq_del_step_field(
     node: YqDelNode,
     name: &str,
@@ -139565,6 +139628,17 @@ fn yq_del_step_field(
         }
         _ => return Ok(None),
     };
+    // #9361: a member read through an alias to a merge list is the source's node.
+    if target_kind == Some(false) {
+        if let Some(path) = yq_del_unlisted_member_home(&node, name, doc) {
+            return Ok(Some(YqDelNode::Live {
+                path,
+                value_override: None,
+                slice_source: None,
+                key_state: YqDelKeyState::Normal,
+            }));
+        }
+    }
     match target_kind {
         Some(false) => Ok(absent_field_is_null.then(|| YqDelNode::parentless(OwnedValue::Null))),
         Some(true) => match node {
