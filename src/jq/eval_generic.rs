@@ -60554,6 +60554,7 @@ pub(crate) fn path_context_needs_owned_position(exprs: &[Expr]) -> bool {
             // already exact on the eager route (#2493), and moving a correct
             // answer to a new route is risk with nothing to buy.
             if map_family_positioned(stage).is_none()
+                && by_key_positioned(stage).is_none()
                 && (!is_node || can_absent || !path_context_stage_native(stage))
             {
                 return true;
@@ -61058,6 +61059,10 @@ fn path_context_single_native(expr: &Expr) -> bool {
         // [`map_family_positioned`]).
         Expr::Builtin(Builtin::Map(_) | Builtin::MapValues(_) | Builtin::WithEntries(_)) => {
             map_family_positioned(expr).is_some()
+        }
+        // #9446: `sort_key_generic` reads the key at each element's own cursor.
+        Expr::Builtin(Builtin::SortBy(_) | Builtin::GroupBy(_) | Builtin::UniqueBy(_)) => {
+            !needs_path_context(expr) || by_key_positioned(expr).is_some()
         }
         // #8080: `eval_single`'s and `eval_each_generic`'s `Expr::Error` arms
         // evaluate a message that reads the position with the cursor, so the
@@ -72015,6 +72020,7 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                     // `eval_map_family_positioned`.
                     if needs_path_context(stage)
                         && map_family_positioned(stage).is_none()
+                        && by_key_positioned(stage).is_none()
                         && !owned_identity_stage_resolvable(stage)
                     {
                         return false;
@@ -75011,6 +75017,88 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
     })
 }
 
+/// The key filter of `stage` when it is a `sort_by`, `group_by` or `unique_by` whose key reads where
+/// an element stands, in stages the owned identity pipe runs (#9446): [`map_family_positioned`] for
+/// those three.
+fn by_key_positioned(stage: &Expr) -> Option<&Expr> {
+    by_key_filter(stage).filter(|f| {
+        needs_path_context(f) && owned_identity_pipe_supported(owned_identity_body_stages(f))
+    })
+}
+
+/// The key filter of a `sort_by`, `group_by` or `unique_by` stage.
+fn by_key_filter(stage: &Expr) -> Option<&Expr> {
+    match strip_parens(stage) {
+        Expr::Builtin(Builtin::SortBy(f) | Builtin::GroupBy(f) | Builtin::UniqueBy(f)) => Some(f),
+        _ => None,
+    }
+}
+
+/// yq's `sort_by(f)`, `group_by(f)` and `unique_by(f)` over a list the filter built, with `f` run at
+/// each element's own position (#9446): `[4, 6] | group_by(key)` is two groups, where a copy of an
+/// element that stands nowhere gave every one the same key. The order, the groups and what counts
+/// as one key are the shared `eval::yq_sort_by`, `eval::yq_group_in_order` and
+/// `eval::yq_first_of_each_key`.
+///
+/// `None` when `container` is no list: the caller runs the stage the ordinary way, which owns the
+/// wording of the refusal.
+#[cold]
+#[inline(never)]
+fn eval_by_key_positioned<S: EvalSemantics, V: DocumentValue>(
+    stage: &Expr,
+    f: &Expr,
+    container: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    optional: bool,
+) -> Option<Result<OwnedValue, Control>> {
+    let OwnedValue::Array(elements) = container else {
+        return None;
+    };
+    let parent = Rc::new(container.clone());
+    let stages = owned_identity_body_stages(f);
+    let mut keyed: Vec<(Vec<OwnedValue>, OwnedValue)> = vec_with_capacity(elements.len());
+    {
+        let _scope = by_key_scope::<S>();
+        for (i, element) in elements.iter().enumerate() {
+            let mut key: Vec<OwnedValue> = Vec::new();
+            let flow = eval_owned_identity_stages::<S, V>(
+                stages,
+                Cow::Borrowed(element),
+                id.child_for::<S>(&parent, OwnedValue::Int(i as i64)),
+                optional,
+                OwnedIdentityTail::Pairs(&mut |v, _| {
+                    key.push(v.into_owned());
+                    Flow::Exhausted
+                }),
+            );
+            if let Flow::Escaped(control) = flow {
+                return Some(Err(control));
+            }
+            keyed.push((key, element.clone()));
+        }
+    }
+    let list = match strip_parens(stage) {
+        Expr::Builtin(Builtin::SortBy(_)) => {
+            yq_sort_by(&mut keyed, |(key, _)| key.as_slice());
+            keyed.into_iter().map(|(_, element)| element).collect()
+        }
+        Expr::Builtin(Builtin::GroupBy(_)) => {
+            let keyed = keyed
+                .into_iter()
+                .map(|(key, element)| (yq_dedup_key::<S>(key.first(), true), element));
+            let groups = crate::jq::eval::yq_group_in_order(keyed);
+            groups.into_iter().map(OwnedValue::array_from).collect()
+        }
+        _ => {
+            let keyed = keyed
+                .into_iter()
+                .map(|(key, element)| (yq_dedup_key::<S>(key.first(), false), element));
+            yq_first_of_each_key(keyed)
+        }
+    };
+    Some(Ok(OwnedValue::array_from(list)))
+}
+
 /// Whether the stages before a candidate of yq's empty-stage rule (#8002,
 /// [`super::eval::yq_reemit_after_empty_stage`]) yield anything over one member of a positioned
 /// map-family body, or `None` when they raise.
@@ -77251,6 +77339,31 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                         eval_map_family_positioned::<S, V>(
                             family, f, &value, None, &id, optional, &mut emit,
                         )
+                    })
+                    .or_else(|| {
+                        // #9446: and a `sort_by`, `group_by` or `unique_by` key at each element's.
+                        if S::TAG != EvalTag::Yq {
+                            return None;
+                        }
+                        let f = by_key_positioned(stage).or_else(|| {
+                            (id.slice_members.is_some() || id.exact_meta_cursor)
+                                .then(|| by_key_filter(stage))
+                                .flatten()
+                                .filter(|f| {
+                                    expr_reads_any_yq_node_getter(f)
+                                        && owned_identity_pipe_supported(
+                                            owned_identity_body_stages(f),
+                                        )
+                                })
+                        })?;
+                        let list = eval_by_key_positioned::<S, V>(stage, f, &value, &id, optional)?;
+                        Some(match list {
+                            Ok(list) => match emit(list) {
+                                Demand::Continue => Flow::Exhausted,
+                                Demand::Stop => Flow::Stopped { pending: None },
+                            },
+                            Err(control) => Flow::Escaped(control),
+                        })
                     })
             });
             let upstream = with_owned_identity_origin::<S, V, _>(&id, || match positioned {

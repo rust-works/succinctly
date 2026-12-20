@@ -13729,6 +13729,10 @@ fn path_context_reads(expr: &Expr, in_errors: bool) -> bool {
         // `eval_map_family_positioned` (`eval_generic.rs`) are what answer
         // these instead.
         Expr::Builtin(Builtin::MapValues(f) | Builtin::WithEntries(f)) => reads(f),
+        // `sort_by(f)`/`group_by(f)`/`unique_by(f)` (#9446): `f` stands at each element, as a
+        // `map` body does, so a read in it needs a list whose elements have a position
+        // (`eval_generic::eval_by_key_positioned`).
+        Expr::Builtin(Builtin::SortBy(f) | Builtin::GroupBy(f) | Builtin::UniqueBy(f)) => reads(f),
         // `.b = key` (#2471, gate reason 1 of spine 2416): an assignment's
         // right-hand side is evaluated against the assignment's own input --
         // `eval_assign` hands it the same `value` the whole stage received --
