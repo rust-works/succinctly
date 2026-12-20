@@ -42483,9 +42483,9 @@ pub(crate) fn yq_reemitted_index_keys<S: EvalSemantics>(
 ) -> Flow {
     let mut stages = Vec::new();
     super::eval_generic::yq_flatten_pipe_stages(core::slice::from_ref(key), &mut stages);
-    let mut seen = false;
+    let seen = core::cell::Cell::new(false);
     let mut sink = |value| {
-        seen = true;
+        seen.set(true);
         sink(value)
     };
     // The first stage that emits may be followed by one that drops the value, and then a later
@@ -42507,7 +42507,7 @@ pub(crate) fn yq_reemitted_index_keys<S: EvalSemantics>(
             Reentry::REBUILT,
             &mut sink,
         );
-        if seen || !matches!(flow, Flow::Exhausted) {
+        if seen.get() || !matches!(flow, Flow::Exhausted) {
             return flow;
         }
     }
