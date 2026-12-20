@@ -168,21 +168,23 @@ pub(super) fn split<S: EvalSemantics>(write: &Expr, doc: &OwnedValue) -> Option<
     }
     let writes = Expr::Pipe(places.into_iter().map(|(stage, _)| stage.clone()).collect());
     let at_root = matches!(&nav, Expr::Pipe(stages) if stages.is_empty());
-    let first = match at_root {
-        true => writes,
-        false => Expr::Update {
+    let first = if at_root {
+        writes
+    } else {
+        Expr::Update {
             path: Box::new(nav.clone()),
             filter: Box::new(writes),
-        },
+        }
     };
     let mut stages = match nav {
         Expr::Pipe(stages) => stages.to_vec(),
         _ => Vec::new(),
     };
     stages.extend(rest.into_iter().cloned());
-    let rest = match stages.is_empty() {
-        true => Expr::Identity,
-        false => Expr::Pipe(stages.into()),
+    let rest = if stages.is_empty() {
+        Expr::Identity
+    } else {
+        Expr::Pipe(stages.into())
     };
     let mut last = write.clone();
     if let Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } = &mut last {
