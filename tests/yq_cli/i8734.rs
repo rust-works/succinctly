@@ -154,6 +154,24 @@ const UNCHANGED: &[(&str, &str, &str)] = &[
     ("!!null x: 1\n", "[.[] | {\"key\": key, \"value\": .}] | from_entries", "{\"x\":1}\n"),
 ];
 
+/// `has` of a collection on a mapping answers what `has("")` does, whether the collection is written,
+/// or is a key handed back; on an array it is `false`.
+#[rustfmt::skip]
+const HAS: &[(&str, &str, &str)] = &[
+    ("? [x]\n: 1\n", "[has([1]), has([\"x\"]), has({\"a\":1}), has([]), has(\"\")]", "[true,true,true,true,true]\n"),
+    ("\"\": 1\n", "[has([1]), has([\"x\"]), has({\"a\":1}), has([]), has(\"\")]", "[true,true,true,true,true]\n"),
+    ("? {a: 1}\n: 1\n", "[has([1]), has([\"x\"]), has({\"a\":1}), has([]), has(\"\")]", "[true,true,true,true,true]\n"),
+    ("b: 2\n", "[has([1]), has([\"x\"]), has({\"a\":1}), has([]), has(\"\")]", "[false,false,false,false,false]\n"),
+    ("~: 1\n", "[has([1]), has([\"x\"]), has({\"a\":1}), has([]), has(\"\")]", "[false,false,false,false,false]\n"),
+    ("? [x]\n: 1\n", ". as $d | .[] | key as $k | $d | has($k)", "true\n"),
+    ("? {a: 1}\n: 1\n", ". as $d | .[] | key as $k | $d | has($k)", "true\n"),
+    ("{? [x] : 1}\n", ". as $d | .[] | key as $k | $d | has($k)", "true\n"),
+    ("[5]\n", "[has([0]), has({})]", "[false,false]\n"),
+    ("? [x]\n: 1\n", ".b = 2 | has([1])", "true\n"),
+    ("m: {\"\": 1}\n", ".m | select(has([1]))", "{\"\":1}\n"),
+    ("m: {a: 1}\n", ".m | select(has([1]))", ""),
+];
+
 fn assert_rows(args: &[&str], rows: &[(&str, &str, &str)]) -> Result<()> {
     for &(input, filter, want) in rows {
         let (out, code) = run_yq_stdin(filter, input, args)?;
@@ -185,4 +203,9 @@ fn a_tagged_key_is_its_typed_node_8734() -> Result<()> {
 #[test]
 fn what_key_does_not_change_8734() -> Result<()> {
     assert_rows(&["-o=json", "-I=0"], UNCHANGED)
+}
+
+#[test]
+fn has_of_a_collection_answers_has_of_an_empty_key_8734() -> Result<()> {
+    assert_rows(&["-o=json", "-I=0"], HAS)
 }

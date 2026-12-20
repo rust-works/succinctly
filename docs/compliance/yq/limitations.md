@@ -7094,7 +7094,8 @@ What remains of that:
 
 - A key whose node reads as another value than its text spells (`!!null x`, `!t ~`, as an untagged `~`) is its text where the key is computed inside a construct (`[key, 1]`, `{"k": key}`) or bound (`key as $k`), and `line` is `0` there.
 - A collection key that is bound (`key as $k | $k`) or collected per member (`.[] | [key]`) loses its flow style, tag and anchor in YAML output.
-- A collection handed back as a key meets the gap any collection has there ([#6547](https://github.com/rust-works/succinctly/issues/6547)): `has($k)` is `false` where yq says `true`, and `from_entries` and `{(key): 1}` raise `Cannot use array (["x"]) as object key` where yq keeps the collection as the key.
+- A collection handed back as a key meets the gap any collection has there ([#6547](https://github.com/rust-works/succinctly/issues/6547)): `from_entries` and `{(key): 1}` raise `Cannot use array (["x"]) as object key` where yq keeps the collection as the key.
+  `has($k)` is yq's answer: a collection has no text, so `has([1])` on a mapping is `has("")`.
 
 **The canonical-spelling gate.** `OwnedValue` keeps no text of its own for a null, a
 bool, or a non-canonical integer -- `~`, `True` and `01` all resolve to the same

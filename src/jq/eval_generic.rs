@@ -49482,13 +49482,8 @@ fn eval_has_one_key<S: EvalSemantics, V: DocumentValue>(
     if cursor_is_null(value, cursor.as_ref()) {
         return GenericResult::Owned(OwnedValue::Bool(false));
     }
-    // #2800: yq's `has(k)` on a mapping compares the key's *text* for any scalar argument
-    // (`has(1)` is true on a `1:` member); see `eval::has_one_key`'s twin of this arm.
-    if S::TAG == EvalTag::Yq && !matches!(key_owned, OwnedValue::String(_)) {
-        if let (Some(fields), Some(text)) = (
-            listed_object::<S, V>(value),
-            yq_scalar_text::<S>(&key_owned),
-        ) {
+    if let Some(text) = crate::jq::eval::yq_has_key_text::<S>(&key_owned) {
+        if let Some(fields) = listed_object::<S, V>(value) {
             if let Err(err) = empty_fields_tail_gap_ok(&fields, cursor.as_ref()) {
                 return GenericResult::Error(err);
             }
