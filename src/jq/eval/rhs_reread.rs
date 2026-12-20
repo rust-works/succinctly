@@ -395,15 +395,14 @@ impl<'r> RhsReread<'r> {
             Some(last) if !fans_out(last) => &targets[..targets.len() - 1],
             _ => &targets[..],
         };
-        if !through_alias
-            && !seen
+        let changed = seen
+            .iter()
+            .any(|target| regions.iter().any(|read| read.changed_by(target)));
+        let shared = followed
+            && paths[..seen.len()]
                 .iter()
-                .any(|target| regions.iter().any(|read| read.changed_by(target)))
-            && !(followed
-                && paths[..seen.len()]
-                    .iter()
-                    .any(alias_identity::may_write_through_alias))
-        {
+                .any(alias_identity::may_write_through_alias);
+        if !(through_alias || changed || shared) {
             return None;
         }
         if plain_assign
