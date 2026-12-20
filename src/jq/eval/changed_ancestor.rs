@@ -122,6 +122,25 @@ fn walk(expr: &Expr, at: Level, written: &mut Written) -> Result<Level, Changed>
             value(cond, at, written)?;
             return Ok(at);
         }
+        // Whether a stage gives anything, and a stage run for its errors alone: a `with` body's
+        // spellings (`with_update_effect`).
+        Expr::Reduce {
+            input,
+            init,
+            update,
+            ..
+        } if matches!(
+            (&**init, &**update),
+            (Expr::Literal(_), Expr::Literal(_)) | (Expr::Identity, Expr::Identity)
+        ) =>
+        {
+            value(input, at, written)?;
+            return Ok(if matches!(**init, Expr::Identity) {
+                at
+            } else {
+                None
+            });
+        }
         // A `with` body's `select(COND) | REST` is an `if` too (`with_update_effect`).
         Expr::If {
             cond,
@@ -218,6 +237,16 @@ mod tests {
             (
                 ".c",
                 ".n = 9 | if (.n | parent | parent | .c.n) == 9 then 1 else . end",
+                true,
+            ),
+            (
+                ".c",
+                "with(.; .n = 9 | select((.n | parent | key) == \"c\") | .n = 8)",
+                false,
+            ),
+            (
+                ".c",
+                "with(.; .n = 9 | select((.n | parent | parent | .c.n) == 9) | .n = 8)",
                 true,
             ),
             (".c", "if .n then .n = 9 else . end | parent | .c.n", true),
