@@ -77,3 +77,31 @@ fn every_way_a_body_writes_stays_9334() -> Result<()> {
     ];
     check(rows)
 }
+
+/// The second run must stop at the `select` the first one stopped at, a missing key included; `with`
+/// reads its body the same way.
+#[test]
+fn a_select_that_gives_nothing_stops_the_body_9334() -> Result<()> {
+    const ITEMS: &str = "l: [{n: 1, q: true}, {n: 2, q: false}, {n: 3}]\n";
+    let only_false = r#"{"l":[{"n":9,"q":true},{"n":9,"q":false,"k":1},{"n":9}]}"#;
+    let none = r#"{"l":[{"n":9,"q":true},{"n":9,"q":false},{"n":9}]}"#;
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (".q | not", only_false),
+        (".q | . == null", none),
+        (".q | length == 0", none),
+        (".q | tag == \"!!null\"", none),
+        (".q.r | not", none),
+        (".q == null", r#"{"l":[{"n":9,"q":true},{"n":9,"q":false},{"n":9,"k":1}]}"#),
+    ];
+    for (condition, out) in rows {
+        for filter in [
+            format!(".l[] |= (.n = 9 | select({condition}) | .k = 1)"),
+            format!("with(.l[]; .n = 9 | select({condition}) | .k = 1)"),
+        ] {
+            let (stdout, code) = run_yq_stdin(&filter, ITEMS, &["-o=json", "-I=0"])?;
+            assert_eq!((stdout.trim_end(), code), (*out, 0), "{filter}");
+        }
+    }
+    Ok(())
+}

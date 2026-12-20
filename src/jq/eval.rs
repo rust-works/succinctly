@@ -71565,6 +71565,7 @@ fn update_root_with_filter_step<S: EvalSemantics>(
             // #9334: yq changes the node as each stage runs, so what the body wrote stays when a
             // later stage gives nothing: its in-place effect, the one `with` keeps of it. Run here,
             // so that it reads positions from the same base as the run above.
+            // Each level of a nested body that gives nothing runs twice; the nesting limit caps it.
             let effect = super::parser::with_update_effect(filter_expr);
             return eval_owned_multi_first::<S>(&effect, root, reentry);
         }
