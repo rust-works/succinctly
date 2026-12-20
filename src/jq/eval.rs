@@ -69010,6 +69010,18 @@ fn mapping_at_mut<'v>(
     }
 }
 
+/// The key of the member `name` at the concrete `path` of `root`, as `.` of a `|=` rename reads it:
+/// a number where the mapping notes a plain number key (#6547), else its text.
+fn renamed_key_operand(root: &mut OwnedValue, path: &Expr, name: &str) -> OwnedValue {
+    let mut components = Vec::new();
+    push_path_components(&mut components, path);
+    components
+        .split_last()
+        .and_then(|(_, parents)| mapping_at_mut(root, parents))
+        .and_then(|map| super::eval_generic::noted_key_value(name, map.key_note(name)))
+        .unwrap_or_else(|| OwnedValue::String(name.into()))
+}
+
 /// The key a rename gives a member: its text, and what it is beyond that text (#6547).
 #[derive(Clone)]
 struct NewKey {
@@ -69251,7 +69263,7 @@ fn split_rename_is_refused<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// `(PATH | key) = value` and `(PATH | key) |= filter` (yq mode, #6089): rename the key of the
 /// member each node `PATH` selects, in place and keeping its position. `=` evaluates its right
 /// side against the document, once, and every target takes its last output; `|=` binds `.` to each
-/// key's own text and takes the first output. A right side that produces nothing renames nothing.
+/// key (its text, or the number a plain number key is, #6547) and takes the first output. A right side that produces nothing renames nothing.
 ///
 /// The target is resolved and vivified as for any yq assignment (`(.a.zz | key) = "q"` creates
 /// `zz: null` and renames it), so this reuses that machinery instead of walking the paths again.
@@ -69350,7 +69362,7 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             let Some(old_key) = member_name(path) else {
                 continue;
             };
-            let key_doc = OwnedValue::String(old_key.as_str().into());
+            let key_doc = renamed_key_operand(&mut pristine, path, &old_key);
             let (outputs, terminal) =
                 match collect_rhs_outputs::<W, S>(value_expr, &input, Some(&key_doc), optional) {
                     Ok(v) => v,

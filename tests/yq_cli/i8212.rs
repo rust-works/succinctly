@@ -70,6 +70,11 @@ const FIXED_ROWS: &[(&str, &str, &str)] = &[
     ),
     // An integer key renamed to a string.
     (r#"(.[1] | key) = "7""#, "a: 1\n1: x\n", "a: 1\n\"7\": x\n"),
+    (
+        r#"(.t | key) = ("1", "2")"#,
+        "a: 1\nt: 2\n",
+        "a: 1\n\"2\": 2\n",
+    ),
 ];
 
 /// `(filter, input, yq's output)`: a renamed key yq prints bare stays bare.
@@ -84,16 +89,9 @@ const HELD_ROWS: &[(&str, &str, &str)] = &[
 
 /// `(filter, input, succinctly's output, yq's output)`: still bare where yq quotes. A key the
 /// rename creates (`.nope`, a padded slot, a null document), a name with its old text, a right side
-/// that yields several names, reads the document or binds a variable, a target with a `select`, and
-/// a rename in a pipe mark nothing.
+/// that reads the document or binds a variable, a target with a `select`, and a rename in a pipe
+/// mark nothing.
 const LEFT_ROWS: &[(&str, &str, &str, &str)] = &[
-    // `|=` over a key whose old text reads as another type: yq runs the right side on the integer.
-    (
-        r#"(.m[] | key) |= "0x" + ."#,
-        "m:\n  1: a\n  b: c\n",
-        "m:\n  0x1: a\n  \"0xb\": c\n",
-        "m:\n  \"0x1\": a\n  \"0xb\": c\n",
-    ),
     (
         r#"(.nope | key) = "5""#,
         "a: 1\n",
@@ -105,12 +103,6 @@ const LEFT_ROWS: &[(&str, &str, &str, &str)] = &[
         "a: 1\n1: x\n",
         "a: 1\n1: x\n",
         "a: 1\n\"1\": x\n",
-    ),
-    (
-        r#"(.t | key) = ("1", "2")"#,
-        "a: 1\nt: 2\n",
-        "a: 1\n2: 2\n",
-        "a: 1\n\"2\": 2\n",
     ),
     (
         "(.t | key) = .a",
@@ -145,32 +137,24 @@ const LEFT_ROWS: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
-/// `(filter, input, succinctly's output, yq's output)`: a key yq prints bare that this still prints
-/// bare, though with other text, as before. yq runs `|=`'s right side on an integer key as the
-/// integer (`. * 2` doubles it), where the owned value has only its text, so a key whose old text
-/// reads as another type is not marked under `|=`. (A key with an explicit tag, which the owned
-/// value does not carry, is pinned in `i8132.rs`: `ea` now answers its rename a document at a time.)
-const UNMARKED_ROWS: &[(&str, &str, &str, &str)] = &[
-    ("(.[1] | key) |= . * 2", "1: x\n", "11: x\n", "2: x\n"),
-    ("(.[1] | key) |= . * 3", "1: x\n", "111: x\n", "3: x\n"),
-    ("(.[1] | key) |= . + .", "1: x\n", "11: x\n", "2: x\n"),
+/// `(filter, input, yq's output)`: `|=`'s right side runs on a plain number key as the number
+/// (#6547), and on any other key as its text.
+const TYPED_ROWS: &[(&str, &str, &str)] = &[
+    ("(.[1] | key) |= . * 2", "1: x\n", "2: x\n"),
+    ("(.[1] | key) |= . * 3", "1: x\n", "3: x\n"),
+    ("(.[1] | key) |= . + .", "1: x\n", "2: x\n"),
+    ("(.[123] | key) |= . * 2", "123: x\n", "246: x\n"),
+    ("(.[] | key) |= . * 2", "a: 1\n1: x\n", "aa: 1\n2: x\n"),
+    ("(.m[1] | key) |= . * 2", "m:\n  1: x\n", "m:\n  2: x\n"),
     (
-        "(.[123] | key) |= . * 2",
-        "123: x\n",
-        "123123: x\n",
-        "246: x\n",
+        r#"(.m[] | key) |= "0x" + ."#,
+        "m:\n  1: a\n  b: c\n",
+        "m:\n  \"0x1\": a\n  \"0xb\": c\n",
     ),
     (
         "(.[] | key) |= . * 2",
-        "a: 1\n1: x\n",
-        "aa: 1\n11: x\n",
-        "aa: 1\n2: x\n",
-    ),
-    (
-        "(.m[1] | key) |= . * 2",
-        "m:\n  1: x\n",
-        "m:\n  11: x\n",
-        "m:\n  2: x\n",
+        "\"1\": x\na: y\n",
+        "\"11\": x\naa: y\n",
     ),
 ];
 
@@ -255,8 +239,8 @@ fn ea_inplace_writes_the_quoted_key_8212() -> Result<()> {
 }
 
 #[test]
-fn ea_marks_no_integer_key_under_update_nor_a_tagged_source_8212() -> Result<()> {
-    for (filter, input, expected, _yq) in UNMARKED_ROWS {
+fn ea_renames_a_number_key_as_the_number_6547() -> Result<()> {
+    for (filter, input, expected) in TYPED_ROWS {
         let (stdout, code) = ea(filter, input, &[])?;
         assert_eq!((stdout.as_str(), code), (*expected, 0), "ea {filter}");
         let mut file = NamedTempFile::new()?;

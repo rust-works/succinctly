@@ -2913,7 +2913,7 @@ and a string-literal `@format` (`@base64 "x\q"`, where both refuse with differen
 
 `(.a.x | key) = "meow"` and `(.a.x | key) |= "m_" + .` rename the key of the member the path names, in place, as yq does.
 The new name keeps the key's quoting, anchor and comments, and the value under it is untouched.
-`=` evaluates its right side against the document and every target takes its last output; `|=` binds `.` to each key's text and takes the first.
+`=` evaluates its right side against the document and every target takes its last output; `|=` binds `.` to each key and takes the first: a number key is the number since [#6547](https://github.com/rust-works/succinctly/issues/6547), and a boolean or `null` key is still its text (`|= tag` gives `!!str`, yq `!!bool`).
 A target that is a sequence item or the document root renames nothing, as in yq.
 A target that does not exist is created as `null` and renamed (`(.a.zz | key) = "q"` adds `q: null`), as in yq.
 An integer bracket on a mapping names the member its read takes, so `(.m[1] | key) = "q"` renames the key `'1'` or `1`, and `(.m[0x1] | key) = "q"` the key `"0x1"`, as in yq (#8070).

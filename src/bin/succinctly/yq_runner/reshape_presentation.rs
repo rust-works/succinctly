@@ -3312,22 +3312,10 @@ fn trace_at_depth(
         // and the value under it is untouched.
         Expr::MetaAssign {
             slot: MetaSlot::KeyName,
-            value: rhs,
-            is_update,
             ..
         } => {
             let result = evaluated(expr, value)?;
-            // Whether the name a key was given is a string, which decides whether a plain key that
-            // reads as another type is quoted (`= "1"` is `"1":`, `= 1` is `1:`).
-            let is_string = |old: &str| {
-                let operand = if *is_update {
-                    OwnedValue::String(old.into())
-                } else {
-                    value.clone()
-                };
-                evaluated(rhs, &operand).map(|name| matches!(name, OwnedValue::String(_)))
-            };
-            let tree = renamed_tree(value, &result, tree, &is_string, depth + 1)?;
+            let tree = renamed_tree(value, &result, tree, depth + 1)?;
             Some((result, tree))
         }
         _ if is_closed_literal(expr) => closed_literal_pair(expr),
@@ -3400,6 +3388,13 @@ fn pivot_pair(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComme
     }
 }
 
+/// Whether a key rename gave the member `key` of `renamed` a string for a name, which decides
+/// whether a plain key that reads as another type is quoted (`= "1"` is `"1":`, `= 1` is `1:`). A
+/// rename notes a name that is any other scalar as [`KeyNote::Plain`] (#6547).
+fn named_by_a_string(renamed: &ObjectMap, key: &str) -> bool {
+    renamed.key_note(key) != Some(&KeyNote::Plain)
+}
+
 /// The tree of `new`, the document `old` became when a key rename gave some of its mapping members
 /// new names (#6089): the same tree with each renamed member's field and key entry moved to the new
 /// name, in the same position. `None` where the two differ in anything but the names (a member added
@@ -3408,7 +3403,6 @@ fn renamed_tree(
     old: &OwnedValue,
     new: &OwnedValue,
     tree: &CommentTree,
-    is_string: &dyn Fn(&str) -> Option<bool>,
     depth: usize,
 ) -> Option<CommentTree> {
     if depth >= MAX_VALUE_TREE_DEPTH {
@@ -3422,20 +3416,14 @@ fn renamed_tree(
             let mut fields = IndexMap::new();
             let mut keys = IndexMap::new();
             for ((old_key, old_value), (new_key, new_value)) in before.iter().zip(after.iter()) {
-                let child = renamed_tree(
-                    old_value,
-                    new_value,
-                    tree.field(old_key),
-                    is_string,
-                    depth + 1,
-                )?;
+                let child = renamed_tree(old_value, new_value, tree.field(old_key), depth + 1)?;
                 fields.insert(new_key.to_owned(), child);
                 let meta = if old_key == new_key {
                     tree.key_meta(old_key).cloned()
                 } else {
                     // A quoted key stays quoted; a plain one is a string key when it was given a
                     // string, so that it is quoted if it reads as another type.
-                    let style = if !is_string(old_key)? {
+                    let style = if !named_by_a_string(after, new_key) {
                         ""
                     } else if tree.key_meta(old_key).is_some_and(KeyMeta::is_quoted) {
                         tree.key_style(old_key)
@@ -3467,7 +3455,6 @@ fn renamed_tree(
                     old_item,
                     new_item,
                     tree.at_index(i),
-                    is_string,
                     depth + 1,
                 )?);
             }
@@ -3490,8 +3477,6 @@ fn renamed_tree(
 /// position for position; a result that differs in anything else marks nothing. A key whose text
 /// the rename kept, or that it gave a name that is not a string (`= 123`), is not marked: yq
 /// prints both bare.
-/// Nor is a key whose old text reads as another type under `|=`, whose right side yq runs on
-/// that type.
 ///
 /// `docs` lists the documents the filter was evaluated over; it is called only for such a filter.
 pub(super) fn eval_all_rename_trees(
@@ -3521,26 +3506,12 @@ pub(super) fn eval_all_rename_trees(
         return None;
     }
     let docs = docs().filter(|docs| docs.len() == results.len())?;
-    let is_string = |old: &str| {
-        // yq runs `|=`'s right side on the key node, which is an integer, a bool or a null where its
-        // text reads as one (`(.[1] | key) |= . * 2` over `1: x` is `2: x`), and the owned value
-        // keeps only the text: such a key is not marked.
-        if *is_update && super::key_reads_as_non_string(old) {
-            return Some(false);
-        }
-        let operand = if *is_update {
-            OwnedValue::String(old.into())
-        } else {
-            OwnedValue::Null
-        };
-        evaluated(rhs, &operand).map(|name| matches!(name, OwnedValue::String(_)))
-    };
     Some(
         docs.iter()
             .zip(results)
             .map(|(doc, result)| {
                 let mut tree = CommentTree::empty();
-                mark_renamed_keys(doc, result, &mut tree, &is_string, 0)?.then_some(tree)
+                mark_renamed_keys(doc, result, &mut tree, 0)?.then_some(tree)
             })
             .collect(),
     )
@@ -3553,7 +3524,6 @@ fn mark_renamed_keys(
     old: &OwnedValue,
     new: &OwnedValue,
     tree: &mut CommentTree,
-    is_string: &dyn Fn(&str) -> Option<bool>,
     depth: usize,
 ) -> Option<bool> {
     if depth >= MAX_VALUE_TREE_DEPTH {
@@ -3568,13 +3538,13 @@ fn mark_renamed_keys(
             for ((old_key, old_value), (new_key, new_value)) in before.iter().zip(after.iter()) {
                 if old_key != new_key
                     && super::key_reads_as_non_string(new_key)
-                    && is_string(old_key)?
+                    && named_by_a_string(after, new_key)
                 {
                     tree.mark_key_as_string(new_key);
                     marked = true;
                 }
                 let mut child = CommentTree::empty();
-                if mark_renamed_keys(old_value, new_value, &mut child, is_string, depth + 1)? {
+                if mark_renamed_keys(old_value, new_value, &mut child, depth + 1)? {
                     *tree.field_mut_or_insert(new_key)? = child;
                     marked = true;
                 }
@@ -3586,7 +3556,7 @@ fn mark_renamed_keys(
             }
             for (i, (old_item, new_item)) in before.iter().zip(after.iter()).enumerate() {
                 let mut child = CommentTree::empty();
-                if mark_renamed_keys(old_item, new_item, &mut child, is_string, depth + 1)? {
+                if mark_renamed_keys(old_item, new_item, &mut child, depth + 1)? {
                     *tree.item_mut_or_fill(i, after.len())? = child;
                     marked = true;
                 }

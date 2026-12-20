@@ -405,3 +405,32 @@ fn two_keys_of_one_text_keep_their_comments_6547() -> Result<()> {
     }
     Ok(())
 }
+
+/// `.` of a `|=` key rename is the key as what it is: a number key adds, a string key joins.
+#[test]
+#[rustfmt::skip]
+fn a_rename_reads_the_typed_key_6547() -> Result<()> {
+    let two = "m: {1: a, \"2\": b}\n";
+    check(&[
+        (two, "(.m[] | key) |= . + 1", r#"{"m":{"2":"a","21":"b"}}"#),
+        (two, "(.m[] | key) |= . * 2", r#"{"m":{"2":"a","22":"b"}}"#),
+        (two, "(.m[1] | key) |= . - 1", r#"{"m":{"0":"a","2":"b"}}"#),
+        (two, "(.m[] | key) |= tag", r#"{"m":{"!!int":"a","!!str":"b"}}"#),
+        (two, ".m += {} | (.m[] | key) |= . + 1", r#"{"m":{"2":"a","21":"b"}}"#),
+        (two, ".m | (.[] | key) |= . + 1", r#"{"2":"a","21":"b"}"#),
+        (two, "(.m[1] | key) |= . | .m | keys", r#"[1,"2"]"#),
+        (two, "(.m[1] | key) |= tostring | .m | keys", r#"["1","2"]"#),
+    ])?;
+    for (filter, input, want) in [
+        (
+            "(.[] | key) |= . + 1",
+            "1: x # c\n\"2\": y\n# h\n1.5: z\n",
+            "2: x # c\n\"21\": y\n# h\n2.5: z\n",
+        ),
+        ("(.[] | key) |= . + 1", "&k 1: x\n", "&k 2: x\n"),
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, input, &[])?;
+        assert_eq!((stdout.as_str(), code), (want, 0), "{filter} on {input:?}");
+    }
+    Ok(())
+}
