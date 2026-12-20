@@ -584,8 +584,8 @@ use super::value::{
     assert_value_tree_depth, check_value_tree_depth, cmp_f64, document_number_f64,
     infinite_float_preview_text, int_to_f64, jq_identical, jq_literal_int_to_f64, jq_numeric_cmp,
     numeric_repr_cmp, owned_value_eq, owned_value_eq_at_depth_generic, subarray_indices,
-    subarray_positions, window_matches, ArrayVec, KeyNote, NodeSource, NumberRepr, ObjectMap,
-    ObjectMapEntry, ObjectMapOf, OwnedValue, ReindexBudget, ScalarKind,
+    subarray_positions, window_matches, ArrayVec, KeyNote, KeyNotes, NodeSource, NumberRepr,
+    ObjectMap, ObjectMapEntry, ObjectMapOf, OwnedValue, ReindexBudget, ScalarKind,
 };
 
 // #7483: a call, a pipe a call leads and an `if` over an owned value, run on the tree.
@@ -1032,10 +1032,12 @@ fn yq_recursive_node_equal<S: EvalSemantics>(a: &OwnedValue, b: &OwnedValue, dep
                     .zip(b.iter())
                     .all(|(x, y)| yq_recursive_node_equal::<S>(x, y, depth + 1))
         }
+        // Two keys are one if their types agree as well (#6547), and a repeated key is looked up as
+        // its first entry.
         (OwnedValue::Object(a), OwnedValue::Object(b)) => {
-            a.len() == b.len()
-                && a.iter().all(|(k, v)| {
-                    b.get(k)
+            a.occurrence_len() == b.occurrence_len()
+                && all_noted_entries(a, |k, note, v| {
+                    first_same_key(b, k, note)
                         .is_some_and(|bv| yq_recursive_node_equal::<S>(v, bv, depth + 1))
                 })
         }
@@ -12569,7 +12571,9 @@ pub(crate) fn yq_dedup_key<S: EvalSemantics>(value: Option<&OwnedValue>, groupin
         Some(OwnedValue::Array(_) | OwnedValue::Object(_)) if grouping => String::new(),
         // A container's encoding starts with U+0001 ...
         Some(v @ (OwnedValue::Array(_) | OwnedValue::Object(_))) => {
-            format!("\u{1}{}", owned_to_string::<S>(v))
+            let mut key = format!("\u{1}{}", owned_to_string::<S>(v));
+            push_key_types(v, &mut key);
+            key
         }
         Some(v) => {
             let text = owned_to_string::<S>(v);
@@ -12581,6 +12585,39 @@ pub(crate) fn yq_dedup_key<S: EvalSemantics>(value: Option<&OwnedValue>, groupin
             } else {
                 text
             }
+        }
+    }
+}
+
+/// Adds what the keys of `value`'s mappings are beyond their text to its key for `unique` (#6547):
+/// yq's is the node's YAML, which spells `1`, `"1"` and `!t 1` apart. A key that its text describes
+/// adds nothing, and nor does the string `"true"` or `"1.5"`: the same key may be noted as one that
+/// is either ([`KeyNote::Text`]), and a key made of text cannot say that it equals both.
+fn push_key_types(value: &OwnedValue, out: &mut String) {
+    use core::fmt::Write;
+    let (mut left, mut entries) = (vec![value], 0usize);
+    while let Some(value) = left.pop() {
+        match value {
+            OwnedValue::Array(items) => left.extend(items.iter()),
+            OwnedValue::Object(map) => {
+                let notes = map.occurrence_notes().into_iter();
+                for (at, (note, (key, _))) in notes.zip(map.occurrences()).enumerate() {
+                    let says = |note: &&KeyNote| match note {
+                        KeyNote::Plain | KeyNote::Text => false,
+                        KeyNote::Str => {
+                            key == "<<" || super::eval_generic::is_integer_key_text(key)
+                        }
+                        KeyNote::Tagged(_) | KeyNote::Alias | KeyNote::Merge => true,
+                    };
+                    if let Some(note) = note.filter(says) {
+                        // Writing to a `String` does not fail.
+                        let _ = write!(out, "\u{1}{}:{note:?}", entries + at);
+                    }
+                }
+                entries += map.occurrence_len();
+                left.extend(map.occurrences().map(|(_, value)| value));
+            }
+            _ => {}
         }
     }
 }
@@ -34751,6 +34788,69 @@ fn jq_checked_int_arith(
     }
 }
 
+/// Whether `a + b` has to compare the types of keys that share a text (#6547).
+fn keys_differ_by_type(a: &ObjectMap, b: &ObjectMap) -> bool {
+    (a.key_notes().is_some() || b.key_notes().is_some())
+        && (b.has_shadows()
+            || b.keys().any(|key| {
+                a.contains_key(key) && !same_noted_key(key, a.key_note(key), b.key_note(key))
+            }))
+}
+
+/// yq's `a + b` entry by entry: each entry of `b` overwrites the *first* entry of the same key
+/// (`{a: 1, a: 2} + {a: 9}` is `{a: 9, a: 2}`) and is appended where there is none (ADR-0027,
+/// #1344). A key of another type is another key, so `{1: x} + {"1": y}` keeps both (#6547).
+#[cold]
+#[inline(never)]
+fn add_by_key_type(a: ObjectMap, b: ObjectMap) -> ObjectMap {
+    if b.is_empty() {
+        return a;
+    }
+    let copied_merge = if b.contains_key("<<") {
+        b.has_copied_merge()
+    } else {
+        a.has_copied_merge()
+    };
+    let noted_entries = |map: ObjectMap| {
+        let mut notes: Vec<Option<KeyNote>> = map
+            .occurrence_notes()
+            .into_iter()
+            .map(|n| n.cloned())
+            .collect();
+        notes.resize(map.occurrence_len(), None);
+        map.into_occurrences().into_iter().zip(notes)
+    };
+    let mut entries: Vec<_> = noted_entries(a).collect();
+    let mut by_text: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (at, ((key, _), _)) in entries.iter().enumerate() {
+        by_text.entry(key.clone()).or_default().push(at);
+    }
+    for ((key, value), note) in noted_entries(b) {
+        let held = by_text.entry(key.clone()).or_default();
+        let first = held
+            .iter()
+            .find(|at| same_noted_key(&key, entries[**at].1.as_ref(), note.as_ref()));
+        match first {
+            Some(&at) => entries[at].0 .1 = value,
+            None => {
+                held.push(entries.len());
+                entries.push(((key, value), note));
+            }
+        }
+    }
+    let mut sum = ObjectMap::with_capacity(by_text.len());
+    let mut notes = KeyNotes::new();
+    for ((key, value), note) in entries {
+        notes.push(&key, note);
+        sum.push_occurrence(key, value);
+    }
+    sum.set_key_notes(notes);
+    if copied_merge {
+        sum.set_copied_merge(true);
+    }
+    sum
+}
+
 /// Add two values (numbers, strings, arrays, objects).
 pub(crate) fn arith_add<S: EvalSemantics>(
     left: OwnedValue,
@@ -34789,31 +34889,8 @@ pub(crate) fn arith_add<S: EvalSemantics>(
         // `jv_object_merge` iterates the right operand, so `. + {}` hands
         // the left object back unchanged.
         (OwnedValue::Object(mut a), OwnedValue::Object(b)) => {
-            if S::TAG == EvalTag::Yq && a.has_shadows() {
-                // yq overwrites the *first* entry of a repeated key (`{a: 1, a: 2} + {a: 9}` is
-                // `{a: 9, a: 2}`) and appends a key the left lacks (ADR-0027, #1344).
-                let b_copied_merge = b.has_copied_merge();
-                let b_notes = b.key_notes().cloned();
-                for (key, value) in b {
-                    if key == "<<" && !b_copied_merge {
-                        a.clear_copied_merge();
-                    }
-                    match a.first_occurrence_mut(key.as_str()) {
-                        Some(slot) => *slot = value,
-                        None => {
-                            let note = b_notes.as_ref().and_then(|notes| notes.live(&key));
-                            match note {
-                                Some(note) => {
-                                    a.insert(key.clone(), value);
-                                    a.set_key_note(&key, Some(note.clone()));
-                                }
-                                None => {
-                                    a.insert(key, value);
-                                }
-                            }
-                        }
-                    }
-                }
+            if S::TAG == EvalTag::Yq && (a.has_shadows() || keys_differ_by_type(&a, &b)) {
+                return Ok(OwnedValue::Object(add_by_key_type(a, b)));
             } else if !b.is_empty() {
                 a.extend_from_map(b);
             }
@@ -41809,15 +41886,19 @@ fn owned_contains_at_depth<S: EvalSemantics>(a: &OwnedValue, b: &OwnedValue, dep
         }
         // Object contains: all keys in b must exist in a with matching values
         // yq reads a repeated key's *earliest* entry (#5426, captured against v4.53.3:
-        // `a: 1 / a: 2` is `contains({"a":1})` = true and `contains({"a":2})` = false);
+        // `a: 1 / a: 2` is `contains({"a":1})` = true and `contains({"a":2})` = false), and a key
+        // of another type is another key (#6547);
         // jq has no repeated keys, so its collapsed view is the whole object.
+        (OwnedValue::Object(a_obj), OwnedValue::Object(b_obj)) if S::TAG == EvalTag::Yq => {
+            all_noted_entries(b_obj, |k, note, b_val| {
+                first_same_key(a_obj, k, note)
+                    .is_some_and(|a_val| owned_contains_at_depth::<S>(a_val, b_val, depth + 1))
+            })
+        }
         (OwnedValue::Object(a_obj), OwnedValue::Object(b_obj)) => b_obj.iter().all(|(k, b_val)| {
-            let a_val = if S::TAG == EvalTag::Yq {
-                a_obj.first_occurrence(k)
-            } else {
-                a_obj.get(k)
-            };
-            a_val.is_some_and(|a_val| owned_contains_at_depth::<S>(a_val, b_val, depth + 1))
+            a_obj
+                .get(k)
+                .is_some_and(|a_val| owned_contains_at_depth::<S>(a_val, b_val, depth + 1))
         }),
         // yq looks inside an array on its left for a right-hand side that is not an array
         // (#4899, captured against v4.53.3): `[[1]] | contains([1])`, `[[{"a":1}]] |
@@ -153247,17 +153328,82 @@ impl<'a> RecordedKeyIndex<'a> {
             recorded = nodes.get(*slot);
             *slot += 1;
         }
-        let (tag, plain) = match (note, recorded) {
-            (Some(Some(KeyNote::Str | KeyNote::Text)), _) => (None, false),
-            (Some(Some(KeyNote::Plain | KeyNote::Merge)), _) => (None, true),
-            (Some(Some(KeyNote::Tagged(tag))), _) => (Some(&**tag), false),
-            (Some(Some(KeyNote::Alias)), _) => return YqMatchNode::Alias,
+        let node = match (note, recorded) {
+            (Some(Some(note)), _) => noted_key_node(display, Some(note)),
             (_, Some(node)) => return (*node).clone(),
-            // The text of a key that was carried without a note says what it is.
-            (carried, None) => (None, carried.is_some()),
+            (Some(None), None) => noted_key_node(display, None),
+            (None, None) => Some(YqScalarNode::of_document(display, None, false)),
         };
-        YqMatchNode::Scalar(YqScalarNode::of_document(display, tag, plain).into_owned())
+        node.map_or(YqMatchNode::Alias, |node| {
+            YqMatchNode::Scalar(node.into_owned())
+        })
     }
+}
+
+/// The node of a built mapping's key `text` (ADR-0034, #6547): what its note says it is, and
+/// without one what its text reads as. `None` for an alias, which matches nothing in yq.
+fn noted_key_node<'a>(text: &'a str, note: Option<&KeyNote>) -> Option<YqScalarNode<'a>> {
+    let (tag, plain) = match note {
+        Some(KeyNote::Str | KeyNote::Text) => (None, false),
+        None | Some(KeyNote::Plain | KeyNote::Merge) => (None, true),
+        Some(KeyNote::Tagged(tag)) => (Some(&**tag), false),
+        Some(KeyNote::Alias) => return None,
+    };
+    Some(YqScalarNode::of_document(text, tag, plain))
+}
+
+/// Whether two mapping keys spelled `text` are the same key to yq, which compares their types as
+/// well (`recursiveNodeEqual`, #6547): the integer `1` is not the string `"1"`. A key that may be
+/// the string or the typed key ([`KeyNote::Text`]) is compared by its text, as all were before: to
+/// call it another key would write it twice.
+fn same_noted_key(text: &str, a: Option<&KeyNote>, b: Option<&KeyNote>) -> bool {
+    if a.is_none() && b.is_none() {
+        return true;
+    }
+    let by_text =
+        |note: Option<&KeyNote>| !matches!(note, Some(KeyNote::Tagged(_) | KeyNote::Alias));
+    if [a, b].contains(&Some(&KeyNote::Text)) && by_text(a) && by_text(b) {
+        return true;
+    }
+    match (noted_key_node(text, a), noted_key_node(text, b)) {
+        (Some(x), Some(y)) => a == b || x.matches(&y),
+        _ => false,
+    }
+}
+
+/// The value of the first entry of `map` whose key is the same as `key` with `note`, as yq's
+/// `findKeyInMap` finds it.
+fn first_same_key<'a>(
+    map: &'a ObjectMap,
+    key: &str,
+    note: Option<&KeyNote>,
+) -> Option<&'a OwnedValue> {
+    if !map.has_shadows() {
+        return map
+            .get(key)
+            .filter(|_| same_noted_key(key, map.key_note(key), note));
+    }
+    if map.key_notes().is_none() && note.is_none() {
+        return map.first_occurrence(key);
+    }
+    let notes = map.occurrence_notes();
+    map.occurrences()
+        .enumerate()
+        .find(|(at, (held, _))| {
+            *held == key && same_noted_key(key, notes.get(*at).copied().flatten(), note)
+        })
+        .map(|(_, (_, value))| value)
+}
+
+/// Whether `test` holds for each entry of `map`, called with its key, note and value.
+fn all_noted_entries<'a>(
+    map: &'a ObjectMap,
+    mut test: impl FnMut(&'a str, Option<&'a KeyNote>, &'a OwnedValue) -> bool,
+) -> bool {
+    let notes = map.occurrence_notes();
+    map.occurrences()
+        .enumerate()
+        .all(|(at, (key, value))| test(key, notes.get(at).copied().flatten(), value))
 }
 
 /// Pre-indexed `omit` argument set for O((N + K) log K) key matching (#8262).

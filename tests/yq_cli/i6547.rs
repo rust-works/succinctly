@@ -1,5 +1,5 @@
-//! #6547: `del`, `delpaths`, `pick`, `omit`, `keys`, `key`, `to_entries` and `with_entries` read the
-//! type of each key from the mapping itself, so that the rules of #8726 (yq never deletes a key that
+//! #6547: `del`, `delpaths`, `pick`, `omit`, `keys`, `key`, `to_entries`, `with_entries`, `+`, the
+//! `-` of arrays, `contains` and `unique` read the type of each key from the mapping itself, so that the rules of #8726 (yq never deletes a key that
 //! is an integer) and #8262 (`pick` and `omit` compare key nodes) also hold on a mapping that a
 //! filter built. Expected values are yq v4.53.3's.
 
@@ -135,4 +135,103 @@ fn an_oddly_spelled_number_key_keeps_its_comments_6547() -> Result<()> {
         assert_eq!((out.as_str(), code), (entries, 0), "{filter}");
     }
     Ok(())
+}
+
+/// `+` takes a key of another type for another key, and overwrites the first entry of the same one.
+#[test]
+#[rustfmt::skip]
+fn adding_mappings_compares_the_type_of_their_keys_6547() -> Result<()> {
+    let doc = "a: {1: x, k: p}\nb: {\"1\": y, k: q}\nc: {1: u, \"1\": v}\nd: {\"1\": s, 1: t, 1: r}\n";
+    let alias = "x: &k 1\na: {*k : 1}\nb: {*k : 1}\n";
+    check(&[
+        (doc, ".a + .b", r#"{"1":"x","k":"q","1":"y"}"#),
+        (doc, ".b + .a", r#"{"1":"y","k":"p","1":"x"}"#),
+        (doc, ".a + .b + .b", r#"{"1":"x","k":"q","1":"y"}"#),
+        (doc, ".a + .b + .a", r#"{"1":"x","k":"p","1":"y"}"#),
+        (doc, "{} + (.a + .b)", r#"{"1":"x","k":"q","1":"y"}"#),
+        (doc, ".c + .a", r#"{"1":"x","1":"v","k":"p"}"#),
+        (doc, ".a + .c", r#"{"1":"u","k":"p","1":"v"}"#),
+        (doc, ".c + .d", r#"{"1":"r","1":"s"}"#),
+        (doc, ".d + .c", r#"{"1":"v","1":"u","1":"r"}"#),
+        (doc, ".a += .b | .a", r#"{"1":"x","k":"q","1":"y"}"#),
+        (doc, "(.a + .b) | keys", r#"[1,"k","1"]"#),
+        (doc, "(.a + .b) | length", "3"),
+        (doc, "(.a + .b) | omit([1])", r#"{"k":"q","1":"y"}"#),
+        // `*` finds a key by its text alone.
+        (doc, ".a * .b", r#"{"1":"y","k":"q"}"#),
+        // An alias is no other key, not even itself.
+        (alias, ".a + .b", r#"{"1":1,"1":1}"#),
+        ("a: {a: 2, a: 1}\nb: {a: 1, a: 2}\n", ".a + .b", r#"{"a":2,"a":1}"#),
+    ])
+}
+
+/// Array `-`, `contains` and `unique` too.
+#[test]
+#[rustfmt::skip]
+fn comparing_mappings_compares_the_type_of_their_keys_6547() -> Result<()> {
+    let same = [
+        "a: {1: x}\nb: {1: x}\n",
+        "a: {\"1\": x}\nb: {'1': x}\n",
+        "a: {1: x}\nb: {!!int \"1\": x}\n",
+        "a: {!t 1: x}\nb: {1: x}\n",
+        "a: {1: x, b: y}\nb: {b: y, 1: x}\n",
+        "a: {1: x, \"1\": y}\nb: {1: x, \"1\": y}\n",
+        "a: {true: x}\nb: {true: x}\n",
+        "{\"a\": {\"1\": \"x\"}, \"b\": {\"1\": \"x\"}}",
+    ];
+    let other = [
+        ("a: {1: x}\nb: {\"1\": x}\n", r#"[{"1":"x"}]"#),
+        ("a: {!t 1: x}\nb: {\"1\": x}\n", r#"[{"1":"x"}]"#),
+        ("a: {true: x}\nb: {\"true\": x}\n", r#"[{"true":"x"}]"#),
+        ("a: {null: x}\nb: {\"null\": x}\n", r#"[{"null":"x"}]"#),
+        ("a: {k: {1: x}}\nb: {k: {\"1\": x}}\n", r#"[{"k":{"1":"x"}}]"#),
+        ("a: {1: x, \"1\": y}\nb: {\"1\": x, 1: y}\n", r#"[{"1":"x","1":"y"}]"#),
+        ("a: {a: 2, a: 1}\nb: {a: 2, a: 1}\n", r#"[{"a":2,"a":1}]"#),
+    ];
+    let contains = ".b as $y | .a | contains($y)";
+    for doc in same {
+        check(&[(doc, "[.a] - [.b]", "[]"), (doc, contains, "true")])?;
+    }
+    for (doc, left) in other {
+        check(&[(doc, "[.a] - [.b]", left), (doc, contains, "false")])?;
+    }
+    let doc = "a: {1: x}\nb: {\"1\": x}\nc: {1: x}\n";
+    check(&[
+        (doc, "[.a, .b, .c] | unique", r#"[{"1":"x"},{"1":"x"}]"#),
+        (doc, "[.a + {}, .b + {}, .c + {}] | unique | length", "2"),
+        (doc, "[{\"k\": .a}, {\"k\": .b}] | unique | length", "2"),
+        (doc, ".a | contains({\"1\": \"x\"})", "false"),
+        (doc, ".b | contains({\"1\": \"x\"})", "true"),
+        (doc, "[.a] | contains([{(1): \"x\"}])", "true"),
+        (doc, "[.a] - [{\"1\": \"x\"}]", r#"[{"1":"x"}]"#),
+        (doc, "[.b] - [{\"1\": \"x\"}]", "[]"),
+    ])
+}
+
+/// A key that the filter has as a string without knowing whether it is one is the same key as the
+/// typed one and as the string (#2802): taken for another, `+` would write it twice.
+#[test]
+#[rustfmt::skip]
+fn a_key_of_a_type_that_is_not_known_is_compared_by_its_text_6547() -> Result<()> {
+    let typed = "m: {true: a, ~: b, 2020-01-01: c, 1.5: d, 0x1: e, 01: f, 1: g}\n";
+    let quoted = "m: {\"true\": a, \"~\": b, \"2020-01-01\": c, \"1.5\": d, \"0x1\": e, \"01\": f, \"1\": g}\n";
+    for doc in [typed, quoted] {
+        check(&[
+            (doc, ".m += (.m | with_entries(.value = 1)) | .m",
+                r#"{"true":1,"~":1,"2020-01-01":1,"1.5":1,"0x1":1,"01":1,"1":1}"#),
+            (doc, ".m += (.m | to_entries | from_entries) | .m | length", "7"),
+            (doc, "[.m] - [.m | with_entries(.)]", "[]"),
+            (doc, "[.m, (.m | with_entries(.))] | unique | length", "1"),
+            (doc, "(.m | with_entries(.)) as $x | .m | contains($x)", "true"),
+        ])?;
+    }
+    let both = "m: {}\nn: {true: 1, ~: 2, 0x1: 3, 1.5: 4}\n";
+    check(&[
+        (both, ".m[true] = 9 | .m += .n | .m", r#"{"true":1,"~":2,"0x1":3,"1.5":4}"#),
+        (both, ".m[~] = 9 | .m += .n | .m", r#"{"~":2,"true":1,"0x1":3,"1.5":4}"#),
+        (both, ".m[1.5] = 9 | .m += .n | .m | length", "4"),
+        // A string that the filter spells is one.
+        ("m: {true: a}\n", ".m + {\"true\": 9}", r#"{"true":"a","true":9}"#),
+        ("m: {true: a}\n", ".m + {(true): 9}", r#"{"true":9}"#),
+    ])
 }
