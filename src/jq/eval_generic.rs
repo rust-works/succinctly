@@ -105722,6 +105722,42 @@ mod direct_select_and_object_fastpath_tests {
         assert_eq!(notes(&back), None, "a lost note is not a string's");
     }
 
+    /// #6547: the keys of a mapping without notes stay without one over the bridge where they lie
+    /// between the keys of noted mappings, and the other way round.
+    #[test]
+    fn a_key_between_noted_mappings_gets_no_note_over_the_bridge_6547() {
+        let object = |members: Vec<(&str, OwnedValue)>, note: Option<&KeyNote>| {
+            let mut map = crate::jq::ObjectMap::new();
+            for (key, value) in members {
+                map.insert(key.into(), value);
+                map.set_key_note(key, note.cloned());
+            }
+            OwnedValue::Object(map)
+        };
+        fn all_notes(value: &OwnedValue, out: &mut Vec<(String, Option<KeyNote>)>) {
+            if let OwnedValue::Object(map) = value {
+                for (key, value) in map.iter() {
+                    out.push((key.to_owned(), map.key_note(key).cloned()));
+                    all_notes(value, out);
+                }
+            }
+        }
+        let notes = [None, Some(&KeyNote::Plain), Some(&KeyNote::Str)];
+        for outer in notes {
+            for inner in notes {
+                let of = |key| object(vec![(key, OwnedValue::Null)], inner);
+                let value = object(vec![("1", of("7")), ("2", of("8")), ("3", of("9"))], outer);
+                let doc = value.reindexed::<YqSemantics>().unwrap();
+                let back = to_owned_cursor::<YqSemantics, _>(&doc.root()).unwrap();
+                let (mut want, mut got) = (Vec::new(), Vec::new());
+                all_notes(&value, &mut want);
+                all_notes(&back, &mut got);
+                assert_eq!(got, want, "{outer:?} over {inner:?}");
+                assert_eq!(got.len(), 6);
+            }
+        }
+    }
+
     /// #6547 (ADR-0034): the stages that rebuild a mapping from its members note the same keys the
     /// document has, over the document and over a copy of it alike.
     #[test]

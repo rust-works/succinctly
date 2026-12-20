@@ -7345,9 +7345,6 @@ impl OwnedValue {
                     Some(_) if obj.has_shadows() => obj.occurrence_notes(),
                     _ => Vec::new(),
                 };
-                if notes.is_none() {
-                    facts.key_notes.interrupt();
-                }
                 for (i, (k, v)) in obj.occurrences().enumerate() {
                     if i > 0 {
                         out.push(',');
@@ -7358,6 +7355,9 @@ impl OwnedValue {
                             None => notes.live(k),
                         };
                         facts.key_notes.push(out.len(), k, note);
+                    } else {
+                        // At each member: the value of the one before may have noted keys.
+                        facts.key_notes.interrupt();
                     }
                     out.push('"');
                     let _ = write_json_body_jq(out, k);

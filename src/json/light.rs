@@ -192,7 +192,7 @@ impl BridgedKeyNotes {
         });
     }
 
-    /// Records that keys without a note follow, which are not pushed.
+    /// Records that the next key of the text is one of a mapping without notes, which is not pushed.
     #[inline]
     pub(crate) fn interrupt(&mut self) {
         self.open = false;
