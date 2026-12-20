@@ -13293,7 +13293,7 @@ fn to_owned_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
                     &mut guard,
                     is_first,
                 )?;
-                map.note_key::<S, _>(&key, &key_cursor);
+                map.note_key_value_read::<S, _>(&key, &key_cursor, Some(&key_value));
                 map.push_shared::<S>(
                     key,
                     to_owned_at_depth::<S, W>(&field_value, Some(&value_cursor), depth + 1)?,

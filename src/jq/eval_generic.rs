@@ -839,7 +839,7 @@ fn to_owned_checked_at_depth<S: EvalSemantics, V: DocumentValue>(
                 &mut guard,
                 is_first,
             )?;
-            map.note_key::<S, _>(&key, &key_cursor);
+            map.note_key_value_read::<S, _>(&key, &key_cursor, Some(&key_value));
             map.push_shared::<S>(
                 key,
                 to_owned_checked_at_depth::<S, _>(&field_value, depth + 1)?,
@@ -1098,7 +1098,7 @@ fn to_owned_at_depth<S: EvalSemantics, V: DocumentValue>(
                 &mut guard,
                 is_first,
             )?;
-            map.note_key::<S, _>(&key, &key_cursor);
+            map.note_key_value_read::<S, _>(&key, &key_cursor, Some(&key_value));
             map.push_shared::<S>(
                 key,
                 to_owned_at_depth::<S, _>(&field_value, Some(&value_cursor), depth + 1)?,
@@ -1960,7 +1960,22 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
     #[inline]
     pub fn note_key<S: EvalSemantics, C: DocumentCursor>(&mut self, key: &str, key_cursor: &C) {
         if S::TAG == EvalTag::Yq {
-            let note = key_note_of_cursor(key, key_cursor);
+            self.note_key_value_read::<S, C>(key, key_cursor, None);
+        }
+    }
+
+    /// [`note_key`](Self::note_key) for a walk that has already read the key: reading it again
+    /// from its cursor decodes it twice and takes the position lookups off their sequential path,
+    /// which was a fifth of a write to a mapping of integer keys.
+    #[inline]
+    pub(crate) fn note_key_value_read<S: EvalSemantics, C: DocumentCursor>(
+        &mut self,
+        key: &str,
+        key_cursor: &C,
+        key_value: Option<&C::Value>,
+    ) {
+        if S::TAG == EvalTag::Yq {
+            let note = key_note_of_cursor(key, key_cursor, key_value);
             if note.is_some() || self.notes.is_some() {
                 self.notes.get_or_insert_with(Box::default).push(key, note);
             }
@@ -2037,7 +2052,13 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
 ///
 /// A key of the reindex bridge is what the bridge carried for it. One that lost its note stays
 /// without one: its text is all there is, and calling it a string would be a guess.
-fn key_note_of_cursor<C: DocumentCursor>(key: &str, key_cursor: &C) -> Option<KeyNote> {
+///
+/// `key_value` is the cursor's value where the caller has it.
+fn key_note_of_cursor<C: DocumentCursor>(
+    key: &str,
+    key_cursor: &C,
+    key_value: Option<&C::Value>,
+) -> Option<KeyNote> {
     if let Some(carried) = key_cursor.bridged_key_note() {
         return carried.cloned();
     }
@@ -2054,11 +2075,18 @@ fn key_note_of_cursor<C: DocumentCursor>(key: &str, key_cursor: &C) -> Option<Ke
     if !key_text_may_mislead(key) {
         return None;
     }
-    let value = key_cursor.value();
+    let read;
+    let value = match key_value {
+        Some(value) => value,
+        None => {
+            read = key_cursor.value();
+            &read
+        }
+    };
     if value.as_object().is_some() || value.as_array().is_some() {
         return None;
     }
-    Some(match key_cursor.plain_scalar_source(&value) {
+    Some(match key_cursor.plain_scalar_source(value) {
         None => KeyNote::Str,
         Some(_) if key == "<<" => KeyNote::Merge,
         Some(_) => KeyNote::Plain,
@@ -2521,8 +2549,9 @@ fn to_owned_cursor_at_depth_holed<
             // key cursor only for the key's note (#6547): the same key rule
             // (`resolve_display_key`, the half of `checked_key` that is not
             // a delimiter check) on a slimmer member (#2664).
-            f.try_for_each_member(|key, member_value, key_cursor, value_cursor| {
-                let key = checked_member_key_shared::<S, _, _>(&key, &f, map.map(), &mut guard)?;
+            f.try_for_each_member(|key_value, member_value, key_cursor, value_cursor| {
+                let key =
+                    checked_member_key_shared::<S, _, _>(&key_value, &f, map.map(), &mut guard)?;
                 let child = walk_child::<S, _, B>(
                     &value_cursor,
                     Some(member_value),
@@ -2532,7 +2561,7 @@ fn to_owned_cursor_at_depth_holed<
                     scalar_override,
                     nested,
                 )?;
-                map.note_key::<S, _>(&key, &key_cursor);
+                map.note_key_value_read::<S, _>(&key, &key_cursor, Some(&key_value));
                 map.push_shared::<S>(key, child);
                 Ok(())
             })?;
@@ -2610,7 +2639,7 @@ fn to_owned_cursor_at_depth_holed<
                 }
             }
             if B::KEEPS_MEMBERS {
-                map.note_key::<S, _>(&key, &key_cursor);
+                map.note_key_value_read::<S, _>(&key, &key_cursor, Some(&key_value));
                 map.push_shared::<S>(key, child);
             }
             last_field = Some(value_cursor);
@@ -5895,7 +5924,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             if silent == SilentSubtrees::Collapse {
                 c.collapse_if_silent();
             }
-            map.note_key::<S, _>(&key, &key_cursor);
+            map.note_key_value_read::<S, _>(&key, &key_cursor, Some(&key_value));
             map.push::<S>(key.clone(), v);
             // #6335: the entry this one replaces in the by-key tree is a shadow, whose own
             // spelling (`a:`, `~`) would otherwise be lost.
