@@ -32105,7 +32105,7 @@ fn owned_assign_step<S: EvalSemantics>(
             }
             let new_value = owned_assign_new_value::<S>(expr, rhs, old, yq_shape)?;
             Some(match key {
-                StepKey::Field(name) => set_field(state, name.into_owned(), new_value)
+                StepKey::Field(name) => set_field::<S>(state, name.into_owned(), new_value)
                     .map_err(|_| unreachable_owned_assign_write()),
                 StepKey::Index(idx) => set_index(state, idx, new_value, S::TAG == EvalTag::Yq)
                     .unwrap_or_else(|| Err(unreachable_owned_assign_write())),
@@ -32158,7 +32158,7 @@ fn owned_assign_step<S: EvalSemantics>(
                     slot = owned_slot_mut(step, slot)?;
                 }
                 return Some(match last {
-                    StepKey::Field(name) => set_field(slot, name.to_string(), new_value)
+                    StepKey::Field(name) => set_field::<S>(slot, name.to_string(), new_value)
                         .map_err(|_| unreachable_owned_assign_write()),
                     StepKey::Index(idx) => set_index(slot, *idx, new_value, true)
                         .unwrap_or_else(|| Err(unreachable_owned_assign_write())),
@@ -69471,7 +69471,7 @@ fn yq_mapping_index_steps<S: EvalSemantics>(
     root: &OwnedValue,
     path_expr: &Expr,
     rewrite_null_float: bool,
-) -> Option<Expr> {
+) -> Option<MappingIndexSteps> {
     if S::TAG != EvalTag::Yq {
         return None;
     }
@@ -69488,6 +69488,7 @@ fn yq_mapping_index_steps<S: EvalSemantics>(
     }
     let mut at = Some(root);
     let mut rewritten: Option<Vec<Expr>> = None;
+    let mut created = Vec::new();
     for (i, step) in steps.iter().enumerate() {
         match step {
             Expr::Field(name) => {
@@ -69506,6 +69507,9 @@ fn yq_mapping_index_steps<S: EvalSemantics>(
                     let text = yq_scalar_text::<S>(&index_component_value(*idx, key.as_ref()))
                         .map(Cow::into_owned)?;
                     at = map.get(text.as_str());
+                    if at.is_none() {
+                        created.push(i);
+                    }
                     rewritten.get_or_insert_with(|| steps.to_vec())[i] = Expr::Field(text);
                 }
                 Some(OwnedValue::Array(items)) => {
@@ -69517,6 +69521,7 @@ fn yq_mapping_index_steps<S: EvalSemantics>(
                     let text = yq_scalar_text::<S>(&index_component_value(*idx, key.as_ref()))
                         .map(Cow::into_owned)?;
                     at = None;
+                    created.push(i);
                     rewritten.get_or_insert_with(|| steps.to_vec())[i] = Expr::Field(text);
                 }
                 _ => at = None,
@@ -69524,10 +69529,54 @@ fn yq_mapping_index_steps<S: EvalSemantics>(
             _ => break,
         }
     }
-    rewritten.map(|steps| match path_expr {
-        Expr::Pipe(_) => Expr::Pipe(steps.into()),
-        _ => steps.into_iter().next().unwrap_or(Expr::Identity),
+    rewritten.map(|steps| MappingIndexSteps {
+        path: match path_expr {
+            Expr::Pipe(_) => Expr::Pipe(steps.into()),
+            _ => steps.into_iter().next().unwrap_or(Expr::Identity),
+        },
+        created,
     })
+}
+
+/// A path [`yq_mapping_index_steps`] rewrote.
+struct MappingIndexSteps {
+    path: Expr,
+    /// The steps that were an index and are now the field of a key the document does not have.
+    created: Vec<usize>,
+}
+
+impl MappingIndexSteps {
+    /// After a write along the path: a key it created is the number the index was, not the string
+    /// [`insert_field`] noted for a field of that text (#6547). A number needs no note.
+    fn forget_created_notes(&self, root: &mut OwnedValue) {
+        if !self.created.is_empty() {
+            self.forget_created_notes_cold(root);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn forget_created_notes_cold(&self, root: &mut OwnedValue) {
+        let steps: &[Expr] = match &self.path {
+            Expr::Pipe(steps) => steps,
+            single => core::slice::from_ref(single),
+        };
+        for &at in &self.created {
+            let parent =
+                steps[..at]
+                    .iter()
+                    .try_fold(&mut *root, |value, step| match (value, step) {
+                        (OwnedValue::Object(map), Expr::Field(name)) => map.get_mut(name.as_str()),
+                        (OwnedValue::Array(items), Expr::Index { idx, .. }) => {
+                            array_slot(items.len(), *idx).and_then(|slot| items.get_mut(slot))
+                        }
+                        _ => None,
+                    });
+            if let (Some(OwnedValue::Object(map)), Expr::Field(name)) = (parent, &steps[at]) {
+                map.set_key_note(name, None);
+            }
+        }
+    }
 }
 
 /// [`set_path`]'s one-field write: vivify a `null` root into an object and
@@ -69535,15 +69584,44 @@ fn yq_mapping_index_steps<S: EvalSemantics>(
 /// is not an object for the caller to diagnose. Shared with
 /// [`owned_assign_step`]'s single-step write (#3138), so there is one
 /// definition of what writing a field does.
-fn set_field(root: &mut OwnedValue, name: String, new_value: OwnedValue) -> Result<(), OwnedValue> {
+fn set_field<S: EvalSemantics>(
+    root: &mut OwnedValue,
+    name: String,
+    new_value: OwnedValue,
+) -> Result<(), OwnedValue> {
     autovivify_object(root);
     match root {
         OwnedValue::Object(map) => {
-            map.insert(name, new_value);
+            insert_field::<S>(map, name, new_value);
             Ok(())
         }
         _ => Err(new_value),
     }
+}
+
+/// Writes `value` under the field name `name`. In yq mode a key that this creates is a string, so
+/// one that spells an integer (`.a["1"] = 5`) is noted as such (#6547); a key the object already
+/// has stays what it is. An index step on a mapping gets here as the field of its text, and
+/// [`MappingIndexSteps::forget_created_notes`] takes the note back.
+///
+/// A key that spells a boolean, `null` or a float gets no note: `.a[true]` and `.a["true"]` are
+/// the same field step by the time they get here.
+fn insert_field<S: EvalSemantics>(map: &mut ObjectMap, name: String, value: OwnedValue) {
+    if yq_field_name_as_index::<S>(&name).is_some() && !map.contains_key(name.as_str()) {
+        let note = super::eval_generic::string_key_note(&name);
+        map.insert(name.clone(), value);
+        map.set_key_note(&name, note);
+    } else {
+        map.insert(name, value);
+    }
+}
+
+/// The slot of the field `name`, created as `null` when the object has none ([`insert_field`]).
+fn field_slot<'m, S: EvalSemantics>(map: &'m mut ObjectMap, name: &str) -> &'m mut OwnedValue {
+    if yq_field_name_as_index::<S>(name).is_some() && !map.contains_key(name) {
+        insert_field::<S>(map, name.to_string(), OwnedValue::Null);
+    }
+    map.entry(name.to_string()).or_insert(OwnedValue::Null)
 }
 
 /// [`set_path`]'s one-index write, the sibling of [`set_field`]: vivify a
@@ -69829,7 +69907,15 @@ fn set_path<S: EvalSemantics>(
     // #4079: an `Index` step on a mapping (or a float `NumberKey` on `null`) is the `Field` of its
     // text in yq.
     if let Some(rewritten) = yq_mapping_index_steps::<S>(root, path_expr, true) {
-        return set_path::<S>(root, &rewritten, new_value, scalar_noop, container_noop);
+        set_path::<S>(
+            root,
+            &rewritten.path,
+            new_value,
+            scalar_noop,
+            container_noop,
+        )?;
+        rewritten.forget_created_notes(root);
+        return Ok(());
     }
     // #8462: a slice of an alias in yq evaluates on a detached empty sequence without touching
     // the alias or its anchor.
@@ -69851,7 +69937,7 @@ fn set_path<S: EvalSemantics>(
             *root = new_value;
             Ok(())
         }
-        Expr::Field(name) => match set_field(root, name.clone(), new_value) {
+        Expr::Field(name) => match set_field::<S>(root, name.clone(), new_value) {
             Ok(()) => Ok(()),
             Err(_) if scalar_noop.field() && is_yq_field_index_noop_scalar(root) => Ok(()),
             Err(_) => Err(EvalError::cannot_index_with_field(
@@ -70348,7 +70434,7 @@ fn set_path_steps<S: EvalSemantics>(
                     if S::TAG == EvalTag::Yq && name == "<<" && rest_is_identity_only(rest) {
                         map.clear_copied_merge();
                     }
-                    map.entry(name.clone()).or_insert(OwnedValue::Null)
+                    field_slot::<S>(map, name)
                 } else if optional || noop_here {
                     return Ok(());
                 } else {
@@ -70437,7 +70523,7 @@ fn set_path_steps<S: EvalSemantics>(
                 }
                 let created = !map.contains_key(name);
                 let (result, stranded) = {
-                    let current = map.entry(name.clone()).or_insert(OwnedValue::Null);
+                    let current = field_slot::<S>(map, name);
                     let result = set_path_steps::<S>(
                         current,
                         rest,
@@ -72313,15 +72399,17 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
     // #4079: an `Index` step on a mapping (or a float `NumberKey` on `null`) is the `Field` of its
     // text in yq.
     if let Some(rewritten) = yq_mapping_index_steps::<S>(root, path_expr, true) {
-        return update_path_with_deletes_step::<S>(
+        let step = update_path_with_deletes_step::<S>(
             root,
-            &rewritten,
+            &rewritten.path,
             filter_expr,
             optional,
             scalar_noop,
             pos,
             deletes,
-        );
+        )?;
+        rewritten.forget_created_notes(root);
+        return Ok(step);
     }
     // #8462: a slice of an alias in yq runs on a detached empty sequence, keeping the alias slot.
     if let Some((prefix, tail)) = yq_alias_slice_split::<S>(root, path_expr) {
@@ -72450,7 +72538,7 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
             if let OwnedValue::Object(map) = root {
                 let child = pos.map(|pos| pos.child(OwnedValue::String(name.clone().into())));
                 let existed = map.contains_key(name);
-                let current = map.entry(name.clone()).or_insert(OwnedValue::Null);
+                let current = field_slot::<S>(map, name);
                 if let Some(deletes) = deletes.as_mut().and_then(UpdateDeletes::jq) {
                     deletes.enter(OwnedValue::String(name.clone().into()));
                 }
@@ -73292,11 +73380,11 @@ fn update_path_steps_impl<S: EvalSemantics>(
                     if fresh.len() == 1 {
                         return Ok(UpdateStep::RemovedChild);
                     }
-                    let value = wrap_fresh_self_deleted(&fresh[1..], true)?;
+                    let value = wrap_fresh_self_deleted::<S>(&fresh[1..])?;
                     let OwnedValue::Object(map) = root else {
                         unreachable!("already_exists only set false for an Object root")
                     };
-                    map.insert(name.clone(), value);
+                    insert_field::<S>(map, name.clone(), value);
                     return Ok(UpdateStep::RemovedChild);
                 }
                 let wrote = step.wrote();
@@ -73319,11 +73407,11 @@ fn update_path_steps_impl<S: EvalSemantics>(
                     }
                     return Ok(step);
                 }
-                let value = wrap_fresh(&fresh[1..], scratch, S::TAG == EvalTag::Yq)?;
+                let value = wrap_fresh::<S>(&fresh[1..], scratch)?;
                 let OwnedValue::Object(map) = root else {
                     unreachable!("already_exists only set false for an Object root")
                 };
-                map.insert(name.clone(), value);
+                insert_field::<S>(map, name.clone(), value);
                 return Ok(step);
             }
             Expr::Index { idx, .. } => {
@@ -73469,7 +73557,7 @@ fn update_path_steps_impl<S: EvalSemantics>(
                         arr.make_vec().remove(slot);
                         return Ok(UpdateStep::RemovedChild);
                     }
-                    let value = wrap_fresh_self_deleted(&fresh[1..], true)?;
+                    let value = wrap_fresh_self_deleted::<S>(&fresh[1..])?;
                     let OwnedValue::Array(arr) = root else {
                         unreachable!("actual_idx was only resolved for an Array root")
                     };
@@ -73491,7 +73579,7 @@ fn update_path_steps_impl<S: EvalSemantics>(
                     }
                     return Ok(step);
                 }
-                let value = wrap_fresh(&fresh[1..], scratch, S::TAG == EvalTag::Yq)?;
+                let value = wrap_fresh::<S>(&fresh[1..], scratch)?;
                 let OwnedValue::Array(arr) = root else {
                     unreachable!("actual_idx was only resolved for an Array root")
                 };
@@ -73799,7 +73887,7 @@ fn update_path_steps_impl<S: EvalSemantics>(
 /// Build the vivified container for a yq fresh `Field`/`Index` run whose last slot was deleted
 /// by a self-deleting update filter (`with(.m.z; del(.[1:]))` -> `m: {}`,
 /// `with(.m[2]; del(.[1:]))` -> `m: [null, null]`, #8462).
-fn wrap_fresh_self_deleted(steps: &[Expr], yq_mode: bool) -> Result<OwnedValue, EvalError> {
+fn wrap_fresh_self_deleted<S: EvalSemantics>(steps: &[Expr]) -> Result<OwnedValue, EvalError> {
     let (last, mid) = steps
         .split_last()
         .expect("wrap_fresh_self_deleted requires at least one step");
@@ -73808,13 +73896,13 @@ fn wrap_fresh_self_deleted(steps: &[Expr], yq_mode: bool) -> Result<OwnedValue, 
         Expr::Field(_) => OwnedValue::object(),
         Expr::Index { idx, .. } => {
             let mut arr = ArrayVec::new();
-            let slot = write_index_slot(&mut arr, *idx, yq_mode)?;
+            let slot = write_index_slot(&mut arr, *idx, S::TAG == EvalTag::Yq)?;
             arr.make_vec().remove(slot);
             OwnedValue::Array(arr)
         }
         _ => unreachable!("wrap_fresh_self_deleted only ever walks a fresh Field/Index run"),
     };
-    wrap_fresh(mid, inner, yq_mode)
+    wrap_fresh::<S>(mid, inner)
 }
 
 /// How many of `steps`' leading components are `Field`/`Index` (through any
@@ -73873,19 +73961,22 @@ fn fresh_run_len(steps: &[Expr]) -> usize {
 /// shapes defer the same way today -- see
 /// `test_negative_out_of_range_middle_index_defers_like_positive_3388` in
 /// `tests/jq_cli_tests.rs`.
-fn wrap_fresh(steps: &[Expr], value: OwnedValue, yq_mode: bool) -> Result<OwnedValue, EvalError> {
+fn wrap_fresh<S: EvalSemantics>(
+    steps: &[Expr],
+    value: OwnedValue,
+) -> Result<OwnedValue, EvalError> {
     let mut value = value;
     for step in steps.iter().rev() {
         let (component, _optional) = unwrap_path_component(step);
         value = match component {
             Expr::Field(name) => {
-                let mut map = FieldMap::new();
-                map.insert(name.clone(), value);
-                OwnedValue::Object(map.into())
+                let mut map = ObjectMap::new();
+                insert_field::<S>(&mut map, name.clone(), value);
+                OwnedValue::Object(map)
             }
             Expr::Index { idx, .. } => {
                 let mut arr = ArrayVec::new();
-                *write_index(&mut arr, *idx, yq_mode)? = value;
+                *write_index(&mut arr, *idx, S::TAG == EvalTag::Yq)? = value;
                 OwnedValue::Array(arr)
             }
             // `fresh_run_len` only ever collects `Field`/`Index` components.
@@ -76285,16 +76376,21 @@ fn subarray_search_applies<S: EvalSemantics>(container: &OwnedValue) -> bool {
 /// key -- stays `5`, not an error, unlike the same key against an array
 /// target). `set_path`'s no-op check fires before this placeholder's
 /// index value is ever read back out, so its exact value doesn't matter.
+///
+/// `for_write` is whether the component is a step of a yq write target: an integer then stays an
+/// index where the write creates the key, which is an integer too and not the string of that text
+/// (#6547). `path(.m[$k])` keeps answering the text.
 fn key_to_path_component<S: EvalSemantics>(
     key: &OwnedValue,
     container: &OwnedValue,
     scalar_noop: bool,
+    for_write: bool,
 ) -> Result<Expr, EvalError> {
     // #4079: yq finds a mapping's member by the text of a numeric, boolean or `null` key. The
     // helper answers `None` for every other key and outside yq mode, so this is ahead of the
     // dispatch below without reordering any of its arms.
-    if let (OwnedValue::Object(_), Some(text)) = (container, yq_mapping_index_text::<S>(key)) {
-        if int_mapping_keys::has_scope() {
+    if let (OwnedValue::Object(map), Some(text)) = (container, yq_mapping_index_text::<S>(key)) {
+        if int_mapping_keys::has_scope() || (for_write && !map.contains_key(text.as_str())) {
             match key {
                 OwnedValue::Int(idx) => {
                     return Ok(Expr::Index {
@@ -76328,7 +76424,7 @@ fn key_to_path_component<S: EvalSemantics>(
     // #4404: yq reads a string key against an array as the integer it spells, in a write as in a
     // read (#4274).
     if let (OwnedValue::Array(_), Some(index)) = (container, yq_array_string_key_index::<S>(key)) {
-        return key_to_path_component::<S>(&index, container, scalar_noop);
+        return key_to_path_component::<S>(&index, container, scalar_noop, for_write);
     }
     match key {
         OwnedValue::String(s) => Ok(Expr::Field(s.to_string())),
@@ -83957,13 +84053,14 @@ fn resolve_node_eager<'a, S: EvalSemantics>(
                         // no-op behavior to match here -- unlike the `.foo`/
                         // `.[key]` shapes `resolve_index_expr` handles below,
                         // which do (#1181).
-                        let component = match key_to_path_component::<S>(key, &current, false) {
-                            Ok(component) => component,
-                            Err(e) => {
-                                arg_escape = Some(e.into());
-                                break 'outputs;
-                            }
-                        };
+                        let component =
+                            match key_to_path_component::<S>(key, &current, false, false) {
+                                Ok(component) => component,
+                                Err(e) => {
+                                    arg_escape = Some(e.into());
+                                    break 'outputs;
+                                }
+                            };
                         let indexed = match index_one_owned::<S>(&current, key, false) {
                             Ok(indexed) => indexed,
                             Err(e) => {
@@ -108320,11 +108417,13 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
                 escape!(EvalError::nan_index().into());
             }
             let scalar_noop = S::TAG == EvalTag::Yq && is_yq_field_index_noop_scalar(target_value);
-            let component = match key_to_path_component::<S>(k, target_value, scalar_noop) {
-                Ok(component) => component,
-                Err(_) if optional => continue,
-                Err(e) => escape!(e.into()),
-            };
+            let for_write = frame.yq_write_target.is_write();
+            let component =
+                match key_to_path_component::<S>(k, target_value, scalar_noop, for_write) {
+                    Ok(component) => component,
+                    Err(_) if optional => continue,
+                    Err(e) => escape!(e.into()),
+                };
             // yq's scalar-target no-op (#1181): `key_to_path_component` above
             // already turned this into a placeholder write that no-ops at
             // `set_path`, so the real index-and-read below must not run at
@@ -114304,7 +114403,7 @@ fn yq_vivify_parent_tail<S: EvalSemantics>(
             }
             match val {
                 OwnedValue::Object(map) => {
-                    let entry = map.entry(name.clone()).or_insert(OwnedValue::Null);
+                    let entry = field_slot::<S>(map, name);
                     yq_vivify_parent_tail::<S>(entry, rest)
                 }
                 OwnedValue::Array(items) => {
@@ -142188,7 +142287,12 @@ fn delete_at_path_tracked(
     if yq_mode {
         if let Some(rewritten) = yq_mapping_index_steps::<YqSemantics>(root, path_expr, false) {
             return delete_at_path_tracked(
-                root, &rewritten, optional, yq_mode, real_slot, cur_path,
+                root,
+                &rewritten.path,
+                optional,
+                yq_mode,
+                real_slot,
+                cur_path,
             );
         }
     }

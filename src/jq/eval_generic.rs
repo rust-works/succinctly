@@ -105731,6 +105731,36 @@ mod direct_select_and_object_fastpath_tests {
             check(filter, &made(filter), expected);
         }
 
+        // A path write makes a string of a field step and the index's own type of an index step (a
+        // number needs no note). A key that is there already stays what it is.
+        let path_writes = [
+            (r#"{"a": {}} | .a["1"] = 5 | .a"#, &[("1", str)][..]),
+            (r#"{"a": {}} | .a["1"] |= 5 | .a"#, &[("1", str)]),
+            (r#"{"a": {}} | .a["1"] += 5 | .a"#, &[("1", str)]),
+            (r#"{"a": {}} | .a[1] = 5 | .a"#, &[("1", None)]),
+            (r#"{"a": {}} | .a[1] |= 5 | .a"#, &[("1", None)]),
+            (r#"{"a": {}} | .a[1] += 5 | .a"#, &[("1", None)]),
+            (r#"{"a": {}, "n": 1} | .a[.n] = 5 | .a"#, &[("1", None)]),
+            (r#"{"a": {}, "n": "1"} | .a[.n] = 5 | .a"#, &[("1", str)]),
+            (r#"{"a": {}} | .a["x"] = 5 | .a"#, &[("x", None)]),
+            (r#"{"a": {(1): 0}} | .a["1"] = 5 | .a"#, &[("1", plain)]),
+            (r#"{"a": {"1": 0}} | .a[1] = 5 | .a"#, &[("1", str)]),
+            // Every level of the path that the write creates.
+            (r#"{} | .a["1"].["2"] = 5 | .a"#, &[("1", str)]),
+            (r#"{} | .a["1"].["2"] = 5 | .a["1"]"#, &[("2", str)]),
+            (r#"{"a": {}} | .a[1].["2"] = 5 | .a"#, &[("1", None)]),
+            (r#"{"a": {}} | .a[1].["2"] = 5 | .a[1]"#, &[("2", str)]),
+            (r#"{"a": [{}]} | .a[0][3] = 5 | .a[0]"#, &[("3", None)]),
+            (r#"{"a": [{}]} | .a[]["3"] = 5 | .a[0]"#, &[("3", str)]),
+            (
+                r#"{"a": {}} | (.a[1], .a["2"]) = 5 | .a"#,
+                &[("1", None), ("2", str)],
+            ),
+        ];
+        for (filter, expected) in path_writes {
+            check(filter, &made(filter), expected);
+        }
+
         // `from_entries` makes each key of the value it is given.
         let entry = |key: OwnedValue| OwnedValue::entry(key, OwnedValue::Null);
         let made = || {
