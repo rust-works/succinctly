@@ -7157,36 +7157,36 @@ impl OwnedValue {
     /// pre-flight walk.
     pub fn to_json_for_reindex<S: EvalSemantics>(&self) -> Result<String, EvalError> {
         let mut out = String::new();
-        let mut copied_merges = Vec::new();
+        let mut facts = BridgeFacts::default();
         self.write_json_for_reindex::<S, false>(
             &mut out,
             0,
             &mut ReindexBudget::unlimited(),
-            &mut copied_merges,
+            &mut facts,
         )
         .map_err(WriteHalt::into_error)?;
         Ok(out)
     }
 
-    /// [`to_json_for_reindex`](Self::to_json_for_reindex) plus the sorted byte offsets of every
-    /// `{` whose source [`ObjectMap`] carried `copied_merge == true` (#8766).
+    /// [`to_json_for_reindex`](Self::to_json_for_reindex) plus what its mappings hold beyond that
+    /// text ([`BridgeFacts`]).
     ///
     /// When `FORCE_TRACK` is `false`, tracking is compile-time gated on `S::TAG == EvalTag::Yq` so
     /// `jq` mode pays zero overhead; `reindexed_without_provenance` sets `FORCE_TRACK = true`
     /// because `yq_runner` invokes it with `S = JqSemantics`.
-    fn to_json_for_reindex_with_merges<S: EvalSemantics, const FORCE_TRACK: bool>(
+    fn to_json_for_reindex_with_facts<S: EvalSemantics, const FORCE_TRACK: bool>(
         &self,
-    ) -> Result<(String, Vec<usize>), EvalError> {
+    ) -> Result<(String, BridgeFacts), EvalError> {
         let mut out = String::new();
-        let mut copied_merges = Vec::new();
+        let mut facts = BridgeFacts::default();
         self.write_json_for_reindex::<S, FORCE_TRACK>(
             &mut out,
             0,
             &mut ReindexBudget::unlimited(),
-            &mut copied_merges,
+            &mut facts,
         )
         .map_err(WriteHalt::into_error)?;
-        Ok((out, copied_merges))
+        Ok((out, facts))
     }
 
     /// [`to_json_for_reindex`](Self::to_json_for_reindex) within `budget` (#7946): `Ok(None)`
@@ -7195,11 +7195,11 @@ impl OwnedValue {
     fn to_json_for_reindex_within<S: EvalSemantics>(
         &self,
         budget: &mut ReindexBudget<'_>,
-    ) -> Result<Option<(String, Vec<usize>)>, EvalError> {
+    ) -> Result<Option<(String, BridgeFacts)>, EvalError> {
         let mut out = String::new();
-        let mut copied_merges = Vec::new();
-        match self.write_json_for_reindex::<S, false>(&mut out, 0, budget, &mut copied_merges) {
-            Ok(()) => Ok(Some((out, copied_merges))),
+        let mut facts = BridgeFacts::default();
+        match self.write_json_for_reindex::<S, false>(&mut out, 0, budget, &mut facts) {
+            Ok(()) => Ok(Some((out, facts))),
             Err(WriteHalt::Budget) => Ok(None),
             Err(WriteHalt::Error(error)) => Err(error),
         }
@@ -7222,7 +7222,7 @@ impl OwnedValue {
         out: &mut String,
         depth: usize,
         budget: &mut ReindexBudget<'_>,
-        copied_merges: &mut Vec<usize>,
+        facts: &mut BridgeFacts,
     ) -> Result<(), WriteHalt> {
         use core::fmt::Write;
         check_value_tree_depth(depth)?;
@@ -7317,12 +7317,7 @@ impl OwnedValue {
                     if i > 0 {
                         out.push(',');
                     }
-                    v.write_json_for_reindex::<S, FORCE_TRACK>(
-                        out,
-                        depth + 1,
-                        budget,
-                        copied_merges,
-                    )?;
+                    v.write_json_for_reindex::<S, FORCE_TRACK>(out, depth + 1, budget, facts)?;
                 }
                 out.push(']');
             }
@@ -7331,22 +7326,25 @@ impl OwnedValue {
                     budget.passed(out.len())?;
                 }
                 if (S::TAG == EvalTag::Yq || FORCE_TRACK) && obj.has_copied_merge() {
-                    copied_merges.push(out.len());
+                    facts.copied_merges.push(out.len());
                 }
                 out.push('{');
+                let notes = if S::TAG == EvalTag::Yq || FORCE_TRACK {
+                    obj.occurrence_notes()
+                } else {
+                    Vec::new()
+                };
                 for (i, (k, v)) in obj.occurrences().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
+                    if let Some(Some(note)) = notes.get(i) {
+                        facts.key_notes.push((out.len(), (*note).clone()));
+                    }
                     out.push('"');
                     let _ = write_json_body_jq(out, k);
                     out.push_str("\":");
-                    v.write_json_for_reindex::<S, FORCE_TRACK>(
-                        out,
-                        depth + 1,
-                        budget,
-                        copied_merges,
-                    )?;
+                    v.write_json_for_reindex::<S, FORCE_TRACK>(out, depth + 1, budget, facts)?;
                 }
                 out.push('}');
             }
@@ -7470,12 +7468,12 @@ impl OwnedValue {
                 reindex_count::bump_container();
             }
         }
-        let (text, copied_merges) = self.to_json_for_reindex_with_merges::<S, false>()?;
+        let (text, facts) = self.to_json_for_reindex_with_facts::<S, false>()?;
         let mut doc = ReindexedDoc::new(
             text,
             S::REINDEX_BRIDGE_KEEPS_IDENTITY.then_some(self),
             self.is_scalar_root(),
-            copied_merges,
+            facts,
         )?;
         // ADR-0030 P2 (#5429): a built value crossing the bridge under the presentation gate keeps
         // its handles for the stage on the other side (`presentation_bridge`).
@@ -7503,14 +7501,14 @@ impl OwnedValue {
                 reindex_count::bump_container();
             }
         }
-        let Some((text, copied_merges)) = self.to_json_for_reindex_within::<S>(budget)? else {
+        let Some((text, facts)) = self.to_json_for_reindex_within::<S>(budget)? else {
             return Ok(None);
         };
         let mut doc = ReindexedDoc::new(
             text,
             S::REINDEX_BRIDGE_KEEPS_IDENTITY.then_some(self),
             self.is_scalar_root(),
-            copied_merges,
+            facts,
         )?;
         // #9420: a right side or an update body is re-indexed here.
         if S::TAG == EvalTag::Yq && crate::jq::node_text::active() {
@@ -7787,8 +7785,8 @@ impl OwnedValue {
     ) -> Result<ReindexedDoc, EvalError> {
         #[cfg(test)]
         reindex_count::bump();
-        let (text, copied_merges) = self.to_json_for_reindex_with_merges::<S, true>()?;
-        let mut doc = ReindexedDoc::new(text, None, self.is_scalar_root(), copied_merges)?;
+        let (text, facts) = self.to_json_for_reindex_with_facts::<S, true>()?;
+        let mut doc = ReindexedDoc::new(text, None, self.is_scalar_root(), facts)?;
         if matches!(self, Self::String(_)) {
             doc.root_string = Some(self.clone());
         }
@@ -7805,7 +7803,7 @@ impl OwnedValue {
             self.to_json_input_bridge(),
             None,
             self.is_scalar_root(),
-            Vec::new(),
+            BridgeFacts::default(),
         )
     }
 
@@ -7827,7 +7825,7 @@ impl OwnedValue {
             self.to_json_input_bridge(),
             None,
             self.is_scalar_root(),
-            Vec::new(),
+            BridgeFacts::default(),
         )
         .unwrap_or_else(|error| panic!("{}", error.message))
     }
@@ -8166,13 +8164,24 @@ impl From<EvalError> for WriteHalt {
     }
 }
 
+/// What the mappings of a reindexed value hold beyond their JSON text, by byte offset into that
+/// text and in its order, so that the index built from the text can answer for them. Both lists
+/// stay empty, and unallocated, in jq mode.
+#[derive(Default)]
+struct BridgeFacts {
+    /// The `{` of every mapping with a copied `<<` (#8766).
+    copied_merges: Vec<usize>,
+    /// The opening quote of every key with a note, and that note (ADR-0034, #6547).
+    key_notes: Vec<(usize, KeyNote)>,
+}
+
 impl ReindexedDoc {
     /// The document of `text`, or the bridge's refusal of a text no index holds (#7425, #7537).
     fn new(
         text: String,
         source: Option<&OwnedValue>,
         scalar_root: bool,
-        copied_merges: Vec<usize>,
+        facts: BridgeFacts,
     ) -> Result<Self, EvalError> {
         // #4154: a one-token document's index follows from its length alone,
         // so it skips the scanner and the directory build the general
@@ -8194,7 +8203,8 @@ impl ReindexedDoc {
             crate::json::JsonIndex::try_build_reindex(text.as_bytes())
                 .ok_or_else(|| EvalError::resource_limit(index_ceiling_message(text.len())))?
         };
-        index.set_copied_merges(copied_merges);
+        index.set_copied_merges(facts.copied_merges);
+        index.set_key_notes(facts.key_notes);
         // Only a container has storage to share. The key is the text's heap
         // buffer, which -- unlike the index's own address, the
         // `document_token` -- does not move when this struct is returned by

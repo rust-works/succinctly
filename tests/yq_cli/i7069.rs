@@ -268,31 +268,27 @@ fn a_metadata_assignment_inside_with_or_an_update_body_writes_at_the_path_7069()
     Ok(())
 }
 
-/// A body that is not stages of literals stays refused: a right side reads the node the body runs on,
-/// so it would read another one with `PATH` in front of it, and a `del` is not an assignment of this
-/// kind. yq answers these; they are listed in `limitations.md`.
+/// A body whose right side reads the node it runs on, or that deletes, was refused until #9337. yq's
+/// answers.
 #[test]
-fn a_body_that_reads_the_node_or_deletes_stays_refused_7069() -> Result<()> {
-    for (doc, filter) in [
+fn a_body_that_reads_the_node_or_deletes_is_stages_too_7069() -> Result<()> {
+    for (filter, expected) in [
         (
-            "a:\n  b: thing\n  c: something\n",
             "with(.a; .b line_comment = .c)",
+            "a:\n  b: thing # something\n  c: something\n",
         ),
+        (".a |= (. = .b | . style=\"double\")", "a: \"thing\"\n"),
         (
-            "a:\n  b: thing\n  c: something\n",
-            ".a |= (. = .b | . style=\"double\")",
-        ),
-        (
-            "a:\n  b: thing\n  c: something\n",
             "with(.a; del(.b) | . style=\"double\")",
+            "a:\n  c: something\n",
         ),
         (
-            "a:\n  b: thing\n  c: something\n",
             "with(.a; . style=\"double\" | .c = .b)",
+            "a:\n  b: thing\n  c: thing\n",
         ),
     ] {
-        let (out, code) = run_yq_stdin(filter, doc, &[])?;
-        assert_eq!((out.as_str(), code), ("", 1), "{filter}");
+        let (out, code) = run_yq_stdin(filter, "a:\n  b: thing\n  c: something\n", &[])?;
+        assert_eq!((out.as_str(), code), (expected, 0), "{filter}");
     }
     Ok(())
 }

@@ -595,6 +595,11 @@ mod owned_call;
 // an earlier write replaced lands in the detached copy.
 mod detached_targets;
 
+// #9395: what the right side of a yq `=` or `op=` reads, so that it can be read again where an
+// earlier target changed it. The write loops use it from the next change on.
+#[allow(dead_code)]
+mod rhs_reread;
+
 /// Which binary operator an operand that produced *zero outputs* is being
 /// combined under, for [`yq_empty_operand_output`].
 ///
@@ -2728,6 +2733,9 @@ pub mod alias_identity {
         /// Whether a write of the filter has run ([`mirror_after_write`]): a slice is collapsed
         /// only in the first (#8139).
         wrote: core::cell::Cell<bool>,
+        /// Whether an `explode` ran, which gives aliases nodes of their own that the table still links
+        /// to their anchors ([`note_explode`], #9322).
+        exploded: core::cell::Cell<bool>,
         /// Whether an earlier `del` or `delpaths` rebased the table's positions (#8762).
         rebased: bool,
         /// Whether a write dropped or regrouped an anchor it replaced ([`detach_replaced`],
@@ -2804,6 +2812,7 @@ pub mod alias_identity {
                 merged_prefixes: std::collections::HashSet::new(),
                 pristine: None,
                 wrote: core::cell::Cell::new(false),
+                exploded: core::cell::Cell::new(false),
                 rebased: false,
                 detached: false,
                 cleared_merges: Vec::new(),
@@ -2855,6 +2864,7 @@ pub mod alias_identity {
                 orig_defs: next.orig_defs,
                 pristine: self.pristine.clone(),
                 wrote: self.wrote.clone(),
+                exploded: self.exploded.clone(),
                 rebased: self.rebased,
                 detached: true,
                 cleared_merges: self.cleared_merges.clone(),
@@ -3065,6 +3075,7 @@ pub mod alias_identity {
             table.orig_defs = new_orig_defs;
             table.external_written = RefCell::new(new_external_written);
             table.wrote.set(true);
+            table.exploded.set(self.exploded.get());
             table.rebased = true;
             table.detached = self.detached;
             table.cleared_merges = new_cleared;
@@ -3584,6 +3595,7 @@ pub mod alias_identity {
                 .with_merged(new_merged)
                 .with_merged_mappings(new_mappings);
             table.wrote.set(self.wrote.get());
+            table.exploded.set(self.exploded.get());
             if let Some(pristine) = self
                 .pristine
                 .as_ref()
@@ -3730,6 +3742,20 @@ pub mod alias_identity {
     #[inline(always)]
     pub fn active() -> bool {
         HAS_TABLE.with(std::cell::Cell::get) && !in_update_body()
+    }
+
+    /// Records that an `explode` ran, in an update body too (#9322).
+    pub(crate) fn note_explode() {
+        TABLE.with(|t| {
+            if let Some(table) = t.borrow().as_ref() {
+                table.exploded.set(true);
+            }
+        });
+    }
+
+    /// Whether the installed table still says which positions share a node: no `explode` has run.
+    pub(crate) fn unexploded() -> bool {
+        with_table(|table| !table.exploded.get()).unwrap_or(false)
     }
 
     /// Whether the currently installed table has been rebased past a `del` or `delpaths` (#8762).
@@ -8109,6 +8135,28 @@ pub mod alias_identity {
         .unwrap_or(false)
     }
 
+    /// Whether a write at `below`, read from the node at `target`, replaces a node under which a
+    /// `<<` merge brings in members (#9371). A step that names no one slot answers `true` where a
+    /// member lies under what was named so far.
+    pub(crate) fn replaces_merged_members(target: &Expr, below: &Expr, doc: &OwnedValue) -> bool {
+        with_table(|table| {
+            let mut components = Vec::new();
+            push_path_components(&mut components, target);
+            push_path_components(&mut components, below);
+            let mut node = Some(doc);
+            let mut position: Vec<OwnedValue> = Vec::new();
+            for component in &components {
+                let Some(step) = resolve_step_for_container(component, node, true) else {
+                    break;
+                };
+                node = child(node, &step);
+                position.push(step);
+            }
+            table.has_merged_under(&position)
+        })
+        .unwrap_or(false)
+    }
+
     /// Whether a write at `below`, read from the node at `target`, may go on through an alias that
     /// lies under `target` (#9311): that write reaches the anchor's node, which the copy an update
     /// body runs on does not hold. `at_end` asks the same for a path that ends at an alias, which an
@@ -8145,6 +8193,41 @@ pub mod alias_identity {
                 node = child(node, &step);
             }
             at_end && components.len() > start && table.link_of(&key).is_some()
+        })
+        .unwrap_or(false)
+    }
+
+    /// Whether a write at `path` may change a node that has more than one position (#9322): an anchor
+    /// with aliases, one of those, or a merged member lies on the way to it, at it or below it.
+    /// Nothing lies below a list item that is not there.
+    pub(crate) fn touches_shared_node(path: &Expr, doc: &OwnedValue) -> bool {
+        with_table(|table| {
+            let mut components = Vec::new();
+            push_path_components(&mut components, path);
+            let (mut steps, mut node, mut below) = (Vec::new(), Some(doc), true);
+            for component in &components {
+                let Some(step) = resolve_step_for_container(component, node, true) else {
+                    below = !matches!(node, Some(OwnedValue::Array(_)))
+                        || !is_static_nav_stage(component);
+                    break;
+                };
+                node = child(node, &step);
+                steps.push(step);
+            }
+            let meets = |position: &Vec<OwnedValue>| {
+                (below || position.len() <= steps.len())
+                    && position.iter().zip(&steps).all(|(a, b)| a == b)
+            };
+            let (groups, external) = (&table.groups, &table.external_groups);
+            groups
+                .iter()
+                .any(|(anchor, aliases)| meets(anchor) || aliases.iter().any(meets))
+                || external.iter().flatten().any(meets)
+                || table.merged.iter().any(|merged| {
+                    [&merged.member, &merged.write_home, &merged.render_home]
+                        .into_iter()
+                        .any(meets)
+                })
         })
         .unwrap_or(false)
     }
@@ -9777,6 +9860,14 @@ pub mod alias_identity {
         false
     }
 
+    pub(crate) fn replaces_merged_members(
+        _target: &Expr,
+        _below: &Expr,
+        _doc: &OwnedValue,
+    ) -> bool {
+        false
+    }
+
     pub(crate) fn leaves_target_through_alias(
         _target: &Expr,
         _below: &Expr,
@@ -9793,6 +9884,8 @@ pub mod alias_identity {
     ) -> bool {
         false
     }
+
+    pub(crate) fn note_explode() {}
 
     pub(crate) fn writes_miss_reads(
         _doc: &OwnedValue,
@@ -12835,7 +12928,7 @@ pub(crate) fn json_spelled_to_owned<S: EvalSemantics>(
 /// ordinary deep `..`/`recurse` document navigation, which is why this
 /// needs the higher, separately-tuned ceiling rather than
 /// `eval_generic::MAX_NESTING_DEPTH`.
-fn to_owned_lossy<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
+pub(crate) fn to_owned_lossy<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
     value: &StandardJson<'_, W>,
 ) -> OwnedValue {
     to_owned_lossy_at_depth::<S, W>(value, 0)
@@ -12888,6 +12981,7 @@ fn to_owned_lossy_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
                 // Get the key as a string
                 if let StandardJson::String(key_str_val) = field.key() {
                     if let Ok(cow) = key_str_val.as_str() {
+                        map.note_key::<S, _>(&cow, &field.key_cursor());
                         map.push_shared::<S>(
                             super::value::SharableString::from(cow),
                             to_owned_lossy_at_depth::<S, W>(&field.value(), depth + 1),
@@ -13412,6 +13506,7 @@ fn to_owned_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
                     &mut guard,
                     is_first,
                 )?;
+                map.note_key_value_read::<S, _>(&key, &key_cursor, Some(&key_value));
                 map.push_shared::<S>(
                     key,
                     to_owned_at_depth::<S, W>(&field_value, Some(&value_cursor), depth + 1)?,
@@ -13618,7 +13713,7 @@ pub(crate) fn json_truthiness<W>(value: &StandardJson<'_, W>) -> Result<bool, Ev
 }
 
 /// Check if an expression contains PathNoArg, Parent, or Key builtins that need path context.
-pub(crate) fn needs_path_context(expr: &Expr) -> bool {
+pub fn needs_path_context(expr: &Expr) -> bool {
     path_context_reads(expr, true)
 }
 
@@ -31472,23 +31567,7 @@ fn static_pattern(pattern: &Pattern) -> bool {
 /// jq would, is observable only in the time it takes.
 pub(crate) fn has_no_effect(expr: &Expr) -> bool {
     !crate::jq::walk::any_subexpr(expr, &mut |e| match e {
-        Expr::Builtin(builtin) => matches!(
-            builtin,
-            Builtin::Input
-                | Builtin::Inputs
-                | Builtin::InputLineNumber
-                | Builtin::Debug
-                | Builtin::DebugMsg(_)
-                | Builtin::Stderr
-                | Builtin::Halt
-                | Builtin::HaltError
-                | Builtin::HaltErrorCode(_)
-                | Builtin::System(..)
-                | Builtin::EvalExpr(..)
-                | Builtin::Load(..)
-                | Builtin::ModuleMeta
-                | Builtin::Shuffle
-        ),
+        Expr::Builtin(builtin) => builtin_has_an_effect(builtin),
         Expr::TrackedVar(marker) => !marker.fold_share,
         // A `?//` chain anywhere: a consumer's stop runs its body again (#2180).
         Expr::AsPattern { patterns, .. } => patterns.len() > 1,
@@ -31500,6 +31579,27 @@ pub(crate) fn has_no_effect(expr: &Expr) -> bool {
         | Expr::DeferredVar(_) => true,
         _ => false,
     })
+}
+
+/// The builtins [`has_no_effect`] lists, each on its own account.
+fn builtin_has_an_effect(builtin: &Builtin) -> bool {
+    matches!(
+        builtin,
+        Builtin::Input
+            | Builtin::Inputs
+            | Builtin::InputLineNumber
+            | Builtin::Debug
+            | Builtin::DebugMsg(_)
+            | Builtin::Stderr
+            | Builtin::Halt
+            | Builtin::HaltError
+            | Builtin::HaltErrorCode(_)
+            | Builtin::System(..)
+            | Builtin::EvalExpr(..)
+            | Builtin::Load(..)
+            | Builtin::ModuleMeta
+            | Builtin::Shuffle
+    )
 }
 
 /// [`closed_expr_to_owned`], with a depth guard over the array/object
@@ -56585,6 +56685,9 @@ fn eval_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             each_index_expr::<W, S>(target, key, value, optional, sink)
         });
     }
+    if !by_name && yq_index_is_container_major::<S>(target, key) {
+        return eval_container_major_index::<W, S>(target, key, value, optional);
+    }
     let sum_or_merge = yq_sum_or_merge_read::<S>(target);
     // (3) Keys first: an empty key stream must not evaluate the target.
     //
@@ -57178,6 +57281,106 @@ fn eval_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// #4464), which would turn a no-op write into a failure.
 pub(crate) fn yq_empty_index_children(target: &Expr) -> Expr {
     Expr::Pipe(vec![target.clone(), Expr::Optional(Box::new(Expr::Iterate))].into())
+}
+
+/// Whether `E[K]` is read container by container (#9358): yq mode, where `E` may yield several
+/// containers and `K` several keys.
+///
+/// yq evaluates `E` and `K` once each and takes every key of the first container, then every key
+/// of the next, where jq's `K as $k | E | .[$k]` takes the first key of every container:
+/// `.m[][("n", "a")]` is `n`, `a` of the first member, then `n`, `a` of the second. With one
+/// container or one key the two orders are the same, and the key-outer loop stays. A wildcard key
+/// ([`Expr::is_yq_wildcard_key`]) is matched against the mapping it reads, so it is already read
+/// per container.
+pub(crate) fn yq_index_is_container_major<S: EvalSemantics>(target: &Expr, key: &Expr) -> bool {
+    S::TAG == EvalTag::Yq
+        && !yields_at_most_one_value(key)
+        && !yields_at_most_one_value(target)
+        && !key.is_yq_wildcard_key()
+}
+
+/// The read [`yq_index_is_container_major`] describes, over the keys `K` yielded (#9358).
+///
+/// Several keys are read off each output of `target` in turn, `E | .[k1, k2]`. One key keeps the
+/// target in place, and none is every child ([`yq_empty_index_children`]). After a `+` or `*` an
+/// absent key answers nothing ([`yq_sum_or_merge_read`]); `null + .` keeps that and is each output
+/// unchanged (`. + null` raises over a mapping).
+pub(crate) fn yq_container_major_index<S: EvalSemantics>(
+    target: &Expr,
+    keys: Vec<OwnedValue>,
+    optional: bool,
+) -> Expr {
+    let wrap = |read: Expr| if optional { read.optional() } else { read };
+    let mut keys: Vec<Expr> = keys.into_iter().map(Expr::tracked_value).collect();
+    match keys.len() {
+        0 => yq_empty_index_children(target),
+        1 => wrap(Expr::index_by(target.clone(), keys.remove(0))),
+        _ => {
+            let container = if yq_sum_or_merge_read::<S>(target) {
+                Expr::arithmetic(ArithOp::Add, Expr::Literal(Literal::Null), Expr::Identity)
+            } else {
+                Expr::Identity
+            };
+            Expr::Pipe(
+                vec![
+                    target.clone(),
+                    wrap(Expr::index_by(container, Expr::Comma(keys))),
+                ]
+                .into(),
+            )
+        }
+    }
+}
+
+/// [`eval_index_expr`] for a read [`yq_index_is_container_major`] flagged (#9358). Out of line, so
+/// its locals stay out of the frame of a function that recurses once per nesting level.
+#[inline(never)]
+fn eval_container_major_index<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    target: &Expr,
+    key: &Expr,
+    value: StandardJson<'a, W>,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    let mut keys = Vec::new();
+    let mut undecodable = None;
+    let read = super::eval_generic::yq_key_read::<S, _>(target, key, &value);
+    let mut sink = |item: Item<'a, W>| {
+        let k = match item {
+            // STYLE-0012: the key generator's output; `?` covers the index step alone, as in
+            // `eval_index_expr`.
+            Item::Borrowed(v) => match to_owned_index_key::<_, S>(&v) {
+                Ok(k) => k,
+                Err(e) => return stop_with_escape(&mut undecodable, Control::Error(e)),
+            },
+            Item::Owned(k) => k,
+        };
+        keys.push(k);
+        Demand::Continue
+    };
+    let flow = each_yq_index_key::<S, _, _>(&mut sink, |sink| match &read {
+        YqKeyRead::AsIs => eval_each::<W, S>(key, value.clone(), false, sink),
+        YqKeyRead::Rewritten(rewritten) => eval_each::<W, S>(rewritten, value.clone(), false, sink),
+        YqKeyRead::Created(context) => {
+            super::eval_generic::yq_each_created_key::<S>(key, context, &mut |v| {
+                sink(Item::Owned(v))
+            })
+        }
+    });
+    let ended = match resume_from_escape(undecodable, flow) {
+        Flow::Exhausted | Flow::Stopped { .. } => None,
+        // yq discards what a failing key stream produced (#2326); a halt still owes it (#791).
+        Flow::Escaped(control @ Control::Halt(_)) if !keys.is_empty() => Some(control),
+        Flow::Escaped(control) => return partial(Vec::new(), control),
+    };
+    let read = yq_container_major_index::<S>(target, keys, optional);
+    let result = eval_single::<W, S>(&read, value, false);
+    let Some(control) = ended else {
+        return result;
+    };
+    collect_depth_first::<W, S>(|sink| match drain_result(result, sink) {
+        Flow::Exhausted => Flow::Escaped(control),
+        ended => ended,
+    })
 }
 
 /// Evaluate `E[S:T]` — slicing by computed bounds.
@@ -61282,6 +61485,34 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
     scalar_slice_noop: bool,
 ) -> QueryResult<'a, W> {
+    #[cfg(feature = "std")]
+    if S::TAG == EvalTag::Yq && alias_identity::unexploded() {
+        if let Some((written, writes, value)) = split_body_write(path_expr, filter_expr) {
+            let doc = match to_owned::<S, _>(&input) {
+                Ok(doc) => doc,
+                Err(e) => return suppress_or_raise(e, optional),
+            };
+            // Writes that change only the target's own nodes need no split.
+            if writes.iter().any(|write| {
+                written_path(write).is_some_and(|path| {
+                    alias_identity::touches_shared_node(&path_below(&written, path), &doc)
+                })
+            }) {
+                let write = Expr::Update {
+                    path: Box::new(written),
+                    filter: Box::new(Expr::Pipe(writes.into())),
+                };
+                return match eval_owned_multi::<S>(&Expr::Pipe(vec![write, value].into()), &doc) {
+                    Ok(outputs) => match outputs.into_iter().last() {
+                        Some(out) => QueryResult::Owned(out),
+                        None => QueryResult::None,
+                    },
+                    Err(EvalEscape::Error(e)) => suppress_or_raise(e, optional),
+                    Err(escape) => escape.into(),
+                };
+            }
+        }
+    }
     eval_update_impl::<W, S>(
         path_expr,
         filter_expr,
@@ -61290,6 +61521,64 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         scalar_slice_noop,
         false,
     )
+}
+
+/// `target |= body` as two updates, for a body that writes below its target and then answers another
+/// value (#9322): yq makes `.m |= (.e.p = 9 | .n)` as `.m.e.p = 9 | .m |= .n`, so the write reaches
+/// the node an alias names, and `.m |= (.e | .p = 3)` as `.m.e.p = 3 | .m |= .e`. Answers the node
+/// written at, its writes, and the update that gives the target its value. `None` for any other body,
+/// where the target is not one fixed place, and where a `?` guards a way with an index in it: the
+/// longer path may fail past the `?`.
+#[cfg(feature = "std")]
+fn split_body_write(target: &Expr, body: &Expr) -> Option<(Expr, Vec<Expr>, Expr)> {
+    fn flatten<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match body {
+            Expr::Paren(inner) => flatten(inner, out),
+            Expr::Pipe(stages) => stages.iter().for_each(|stage| flatten(stage, out)),
+            // A leading `.` is the target itself.
+            Expr::Identity if out.is_empty() => {}
+            stage => out.push(stage),
+        }
+    }
+    let is_write = |stage: &Expr| written_path(stage).is_some() && body_runs_on_document(stage);
+    if is_root_path(target) || !alias_identity::is_static_nav_stage(target) {
+        return None;
+    }
+    let mut stages = Vec::new();
+    flatten(body, &mut stages);
+    let nav = stages
+        .iter()
+        .take_while(|stage| alias_identity::is_static_nav_stage(stage))
+        .count();
+    let writes = stages[nav..].iter().take_while(|s| is_write(s)).count();
+    let (head, rest) = stages.split_at(nav + writes);
+    let (nav, writes) = head.split_at(nav);
+    if writes.is_empty()
+        || (nav.is_empty() && rest.is_empty())
+        || rest.iter().any(|stage| {
+            alias_identity::stages_may_write_alias(core::slice::from_ref(*stage))
+                || needs_path_context(stage)
+        })
+    {
+        return None;
+    }
+    let pipe = |stages: Vec<&Expr>| Expr::Pipe(stages.into_iter().cloned().collect());
+    let mut written = target.clone();
+    for step in nav {
+        written = path_below(&written, step);
+    }
+    let has = |is: fn(&Expr) -> bool| any_subexpr(&written, &mut |e| is(e));
+    if has(|e| matches!(e, Expr::Optional(_))) && has(|e| matches!(e, Expr::Index { .. })) {
+        return None;
+    }
+    Some((
+        written,
+        writes.iter().map(|write| (*write).clone()).collect(),
+        Expr::Update {
+            path: Box::new(target.clone()),
+            filter: Box::new(pipe(nav.iter().chain(rest).copied().collect())),
+        },
+    ))
 }
 
 /// #2855: `sort_keys(f)` is the one caller that must *not* vivify an absent
@@ -61873,8 +62162,11 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             core::cmp::Reverse(steps.len())
         });
     }
+    let replaces_members = body_on_document
+        && update_replaces_merged_members(path_expr, &targeted, filter_expr, &result);
     let body_on_document = body_on_document
         && (reads_on_document
+            || replaces_members
             || targeted.iter().any(|(target, alias)| {
                 body_needs_document(target, alias.is_some(), filter_expr, &result)
             }));
@@ -62082,7 +62374,10 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     for idx in 0..paths.len() {
         if body_on_document {
             let on_document = reads_on_document
-                || body_needs_document(&paths[idx], target_was_alias[idx], filter_expr, &result);
+                || body_needs_document(&paths[idx], target_was_alias[idx], filter_expr, &result)
+                || (replaces_members
+                    && !is_root_path(&paths[idx])
+                    && body_replaces_merged_members(&paths[idx], filter_expr, &result, true));
             match eval_update_body_for_one::<S>(
                 &mut result,
                 &mut pre,
@@ -62810,6 +63105,81 @@ fn body_is_write_chain(body: &Expr, at_target: bool) -> bool {
     }
 }
 
+/// Whether a write of `body` replaces a node at or below `target` that holds merged members
+/// (#9371). The body's own run over a copy of the target cannot tell that write from one through
+/// a member, and so wrote the member's source; as a write to the document it leaves it alone. A
+/// `?` merge writes only keys the node has of its own, and leaves merged ones out only over the
+/// document as read, so it counts only as the body's one write (`lone`).
+fn body_replaces_merged_members(target: &Expr, body: &Expr, doc: &OwnedValue, lone: bool) -> bool {
+    let replaces = |path: &Expr| alias_identity::replaces_merged_members(target, path, doc);
+    match body {
+        Expr::Paren(inner) => body_replaces_merged_members(target, inner, doc, lone),
+        Expr::Pipe(stages) => stages
+            .iter()
+            .any(|stage| body_replaces_merged_members(target, stage, doc, false)),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            body_replaces_merged_members(target, then_branch, doc, lone)
+                || body_replaces_merged_members(target, else_branch, doc, lone)
+        }
+        Expr::Update { path, filter } => {
+            if is_alias_sensitive_assign(filter) && !assigns_to_its_own_target(filter) {
+                body_runs_on_document(filter)
+                    && body_replaces_merged_members(&path_below(target, path), filter, doc, lone)
+            } else {
+                replaces(path)
+            }
+        }
+        Expr::CompoundAssign {
+            op: AssignOp::Mul(flags),
+            path,
+            ..
+        } if flags.only_existing => lone && replaces(path),
+        Expr::Assign { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. } => replaces(path),
+        _ => false,
+    }
+}
+
+/// The most targets [`update_replaces_merged_members`] runs one at a time.
+const MEMBER_REWRITE_TARGETS: usize = 16;
+
+/// Whether an update has to run its body as writes to the document for
+/// [`body_replaces_merged_members`]. Not where its path, a target or the body goes through a
+/// slice: yq discards a write through one (#1101), so a later write of the body would read the
+/// document as it was, and go through the merge the first had replaced. A target at a time reads the whole document for each, so more
+/// than [`MEMBER_REWRITE_TARGETS`] only where the body runs at all of them in one pass.
+fn update_replaces_merged_members(
+    path_expr: &Expr,
+    targets: &[(Expr, Option<Expr>)],
+    body: &Expr,
+    doc: &OwnedValue,
+) -> bool {
+    let sliced = |expr: &Expr| {
+        any_subexpr(expr, &mut |e| {
+            matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+        })
+    };
+    if sliced(path_expr) || sliced(body) || targets.iter().any(|(target, _)| sliced(target)) {
+        return false;
+    }
+    let any = targets.iter().any(|(target, _)| {
+        !is_root_path(target) && body_replaces_merged_members(target, body, doc, true)
+    });
+    if !any || targets.len() <= MEMBER_REWRITE_TARGETS {
+        return any;
+    }
+    let paths: Vec<Expr> = targets.iter().map(|(target, _)| target.clone()).collect();
+    let (mut selects, mut stages) = (Vec::new(), Vec::new());
+    push_body_writes(body, &mut selects, &mut stages)
+        && selects.is_empty()
+        && body_writes_commute(doc, &paths, &stages)
+}
+
 /// Whether an update body asks a condition of the node it stands on.
 fn body_has_condition(body: &Expr) -> bool {
     any_subexpr(body, &mut |e| {
@@ -63357,14 +63727,10 @@ fn targets_that_pass<S: EvalSemantics>(
     }
     let mut written = vec_with_capacity(stages.len());
     for stage in stages {
-        written.push(match stage {
-            Expr::Assign { path, .. }
-            | Expr::Update { path, .. }
-            | Expr::CompoundAssign { path, .. }
-            | Expr::AlternativeAssign { path, .. }
-            | Expr::Builtin(Builtin::Del(path)) => &**path,
-            _ => return Ok(None),
-        });
+        let Some(path) = written_path(stage) else {
+            return Ok(None);
+        };
+        written.push(path);
     }
     let mut passing = vec_with_capacity(targets.len());
     for target in targets {
@@ -63400,6 +63766,18 @@ fn targets_that_pass<S: EvalSemantics>(
     }
     let apart = alias_identity::writes_miss_reads(doc, (targets, &reads), (&passing, &written));
     Ok(apart.then_some(passing))
+}
+
+/// The path that the write `stage` of an update body writes to, read from its target.
+fn written_path(stage: &Expr) -> Option<&Expr> {
+    match stage {
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. }
+        | Expr::Builtin(Builtin::Del(path)) => Some(path),
+        _ => None,
+    }
 }
 
 /// The paths that the condition `cond` of a `select` reads (#9326). `false` where it is more than
@@ -69575,6 +69953,9 @@ fn eval_meta_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         | MetaSlot::FootComment
         | MetaSlot::Comments
         | MetaSlot::Tag => {
+            if slot == MetaSlot::Explode {
+                alias_identity::note_explode();
+            }
             let identity = Expr::Identity;
             let target = meta_write_value_target(target);
             eval_update::<W, S>(&target, &identity, input, optional, true)
@@ -108189,6 +108570,69 @@ fn index_key_trailing(flow: Flow) -> Option<EvalEscape> {
         Flow::Escaped(control) => Some(EvalEscape::from(control)),
     }
 }
+/// The targets of a write through a path [`yq_index_is_container_major`] flags, every key of one
+/// container before the next, as yq visits them (#9395): the order shows where the right side reads
+/// a node an earlier target changed.
+///
+/// `None` where the targets are not one per container and key, or resolving them escapes: the
+/// caller's own loop then answers.
+#[allow(clippy::too_many_arguments)] // STYLE-0004: `resolve_index_expr_sink`'s own parameters.
+#[inline(never)]
+fn container_major_targets<'a, S: EvalSemantics>(
+    target: &Expr,
+    key: &Expr,
+    value: &'a OwnedValue,
+    optional: bool,
+    trackable: bool,
+    snapshot: &Snapshot,
+    frame: &Frame,
+    keep: Keep,
+) -> Option<Vec<PathBranch<'a>>> {
+    // Both are resolved here and, where this answers `None`, again by the caller.
+    if !has_no_effect(target) || !has_no_effect(key) {
+        return None;
+    }
+    let mut keys = Vec::new();
+    let flow = drive_index_key::<S>(target, key, value, trackable, &mut |k| {
+        keys.push(k);
+        Demand::Continue
+    });
+    if keys.len() < 2 || !matches!(flow, Flow::Exhausted) {
+        return None;
+    }
+    let mut per_key = vec_with_capacity(keys.len());
+    for k in keys {
+        let mut branches = Vec::new();
+        let flow = resolve_index_expr_sink::<S>(
+            target,
+            &Expr::tracked_value(k),
+            value,
+            optional,
+            trackable,
+            snapshot,
+            frame,
+            keep,
+            &mut |branch| {
+                branches.push(branch);
+                Demand::Continue
+            },
+        );
+        if !matches!(flow, ResolveFlow::Exhausted) {
+            return None;
+        }
+        per_key.push(branches.into_iter());
+    }
+    let containers = per_key.first()?.len();
+    if per_key.iter().any(|branches| branches.len() != containers) {
+        return None;
+    }
+    let mut ordered = vec_with_capacity(per_key.iter().map(ExactSizeIterator::len).sum());
+    for _ in 0..containers {
+        ordered.extend(per_key.iter_mut().filter_map(Iterator::next));
+    }
+    Some(ordered)
+}
+
 /// Resolve `E[K]` in path context, with or without a trailing `?`.
 ///
 /// The two spellings differ in one thing only: what happens when the resolved
@@ -108235,6 +108679,19 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
     keep: Keep,
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> ResolveFlow {
+    if frame.yq_write_target.is_write() && yq_index_is_container_major::<S>(target, key) {
+        let branches = container_major_targets::<S>(
+            target, key, value, optional, trackable, snapshot, frame, keep,
+        );
+        if let Some(branches) = branches {
+            for branch in branches {
+                if sink(branch) == Demand::Stop {
+                    return ResolveFlow::Stopped;
+                }
+            }
+            return ResolveFlow::Exhausted;
+        }
+    }
     // Keeps `key`'s partial prefix (not `eval_owned_multi`'s all-or-nothing)
     // for the same reason as `Select`/`If`/`GetPath`'s argument — #842/#854's
     // precedent, independently live here too (#896). Confirmed against jq
@@ -126699,7 +127156,9 @@ pub(crate) fn drive_source_against_null<S: EvalSemantics>(
 /// input (`None` for one that raised). Jq mode only runs `drive`.
 ///
 /// Where the parser wrapped SOURCE to read the loop variable's node (`patterns`, #6088), the rule
-/// is asked of the source as written: the wrapper's `[...]` stage is not one the program has.
+/// is asked of the source as written: the wrapper's `[...]` stage is not one the program has. So that
+/// stage does not re-emit either (#9391): over a source with no node the fold has nothing to fold,
+/// and answers INIT (`.zz[] as $z ireduce (0; $z | tag)` is `0`).
 pub(crate) fn drive_yq_reemitting_source<S: EvalSemantics>(
     source: &Expr,
     patterns: &[Pattern],
@@ -126709,7 +127168,17 @@ pub(crate) fn drive_yq_reemitting_source<S: EvalSemantics>(
 ) -> Flow {
     let node_reads = super::eval_generic::ireduce_node_read_tuple(source, patterns);
     let written = node_reads.map_or(source, |(written, _)| written);
-    if S::TAG != EvalTag::Yq || !yq_pipe_may_reemit(written) {
+    if S::TAG != EvalTag::Yq {
+        return drive(per_item);
+    }
+    let decline_wrapper = |wrapped: &Expr| match wrapped {
+        Expr::Pipe(stages) if node_reads.is_some() => {
+            super::eval_generic::ReemitDeclined::carry(stages)
+        }
+        _ => None,
+    };
+    let _declined = decline_wrapper(source);
+    if !yq_pipe_may_reemit(written) {
         return drive(per_item);
     }
     let mut produced = false;
@@ -126721,18 +127190,46 @@ pub(crate) fn drive_yq_reemitting_source<S: EvalSemantics>(
         return flow;
     }
     // A stage that holds a value read elsewhere (a positioned filter's `key`, a variable) may
-    // stand for a read that yields nothing here, so it is left out.
-    let holds_a_read = |e: &Expr| matches!(e, Expr::TrackedVar(_) | Expr::DeferredVar(_));
-    match yq_reemit_after_empty_stage(written, prefix_yields) {
-        Some(reemitted) if !super::walk::any_subexpr(&reemitted, &mut |e| holds_a_read(e)) => {
-            let reemitted = match node_reads {
-                Some((_, tuple)) => Expr::pipe(vec![reemitted, tuple.clone()]),
-                None => reemitted,
-            };
+    // stand for a read that yields nothing here, so it is left out. Where the wrapper's own pipe
+    // used to answer the rule, a variable bound outside the source keeps the value it had there.
+    let holds_a_read = |e: &Expr| {
+        matches!(e, Expr::TrackedVar(_) | Expr::DeferredVar(_))
+            && !(node_reads.is_some() && reemit_outer_value(e))
+    };
+    let mut next = yq_reemit_after_empty_stage(written, prefix_yields);
+    loop {
+        let Some(reemitted) = next
+            .take()
+            .filter(|e| !super::walk::any_subexpr(e, &mut |e| holds_a_read(e)))
+        else {
+            return flow;
+        };
+        let Some((_, tuple)) = node_reads else {
             let _reemit = yq_empty_reemit::enter();
-            drive_source_against_null::<S>(&reemitted, false, per_item)
+            return drive_source_against_null::<S>(&reemitted, false, per_item);
+        };
+        // Declined, the wrapped pipe leaves out the re-emits of the stages the program has too, so
+        // one that comes out empty is asked for its own next one: `1 | select(false) | 2` is `2`.
+        let wrapped = Expr::pipe(vec![reemitted.clone(), tuple.clone()]);
+        let flow = {
+            let _declined = decline_wrapper(&wrapped);
+            let _reemit = yq_empty_reemit::enter();
+            drive_source_against_null::<S>(&wrapped, false, &mut |value| {
+                produced = true;
+                per_item(value)
+            })
+        };
+        if produced || !matches!(flow, Flow::Exhausted) {
+            return flow;
         }
-        _ => flow,
+        next = yq_reemit_after_empty_stage(&reemitted, &mut |prefix| {
+            let mut yields = false;
+            let flow = drive_source_against_null::<S>(prefix, false, &mut |_| {
+                yields = true;
+                Demand::Stop
+            });
+            (!matches!(flow, Flow::Escaped(_))).then_some(yields)
+        });
     }
 }
 

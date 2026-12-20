@@ -382,7 +382,7 @@ fn source_errors_are_raised_8210() -> Result<()> {
     Ok(())
 }
 
-/// In place, the write's right side is left as it was (#8023; yq writes six keys).
+/// In place, the write's right side reads the six keys, as in yq (#9401).
 #[test]
 fn in_place_8210() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -397,7 +397,7 @@ fn in_place_8210() -> Result<()> {
     assert!(status.success());
     assert_eq!(
         std::fs::read_to_string(&file)?,
-        "x: [[1, 2, 3]]\ny:\n  - []\n"
+        "x: [[1, 2, 3]]\ny:\n  - - 0\n    - 1\n    - 2\n    - 0\n    - 1\n    - 2\n"
     );
     Ok(())
 }
