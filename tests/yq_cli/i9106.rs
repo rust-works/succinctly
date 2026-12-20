@@ -105,3 +105,30 @@ fn an_alias_key_to_a_spelled_null_survives_a_write_9106() -> Result<()> {
     }
     Ok(())
 }
+
+/// A spelled null still equals the mapping key an alias names, so a write keeps the alias, and
+/// `alias` on a rebuilt null answers its text.
+#[test]
+fn an_alias_to_a_spelled_null_key_survives_a_write_9106() -> Result<()> {
+    for (doc, filter, want) in [
+        ("&k ~: 1\nb: *k\nc: 2\n", ".c = 3", "&k ~: 1\nb: *k\nc: 3\n"),
+        (
+            "&k Null: 1\nb: *k\nc: 2\n",
+            ".c |= . + 1",
+            "&k Null: 1\nb: *k\nc: 3\n",
+        ),
+        ("&k ~: 1\nb: *k\nc: 2\n", "del(.c)", "&k ~: 1\nb: *k\n"),
+        // A null of another spelling is not the key's node, so it is written as itself.
+        (
+            "&k ~: 1\nb: *k\nc: Null\n",
+            ".b = .c",
+            "&k ~: 1\nb: Null\nc: Null\n",
+        ),
+        ("a: ~\n", "eval(\".a\") | alias", "~\n"),
+        ("l: [~, 1]\n", ".l |= map(alias)", "l: [\"~\", \"1\"]\n"),
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!((stdout.as_str(), code), (want, 0), "{filter} over {doc:?}");
+    }
+    Ok(())
+}
