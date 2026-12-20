@@ -39,6 +39,30 @@ const READS: &[(&str, &str)] = &[
     (".l[1:][(0, 1)]", "[3,4]\nnull\n"),
 ];
 
+/// The same over computed values, in a write's right side and as a fold's source.
+#[rustfmt::skip]
+const COMPUTED: &[(&str, &str)] = &[
+    ("[.m.aa, .m.ab] | .[][(\"n\", \"a1\")]", "1\n2\n3\n4\n"),
+    ("[.m.aa, .m.ab] | (.[])[(\"a1\", \"n\")] | . + 1", "3\n2\n5\n4\n"),
+    ("[.m.aa, .m.ab] | [.[][(\"n\", \"a1\")]?]", "[1,2,3,4]\n"),
+    ("[.m.aa, .m.ab] | .[][(\"zz\", \"n\")]", "null\n1\nnull\n3\n"),
+    ("[.m.aa, .m.ab] | .[][(select(false), \"n\")]", "1\n3\n"),
+    ("[.m.aa, .m.ab] | .[][(.[0] | keys | .[])]", "1\n2\n3\n4\n"),
+    ("{\"c\": .m.aa, \"d\": .m.ab, \"k\": .k} | (.c, .d)[.k[]]", "1\n2\n3\n4\n"),
+    ("{\"c\": .m.aa, \"d\": .m.ab, \"k\": .k} | (.c, .d)[(.k[0], .k[1])]", "1\n2\n3\n4\n"),
+    (".l + [] | .[][(1, 0)]", "2\n1\n4\n3\n"),
+    (".m.aa * {} | [., .] | (.[0], .[1])[(\"n\", \"a1\")]", "1\n2\nnull\nnull\n"),
+    (".k = [(.m.aa, .m.ab)[(\"n\", \"a1\")]] | .k", "[1,2,3,4]\n"),
+    (".k = ([.m.aa, .m.ab] | [.[][(\"n\", \"a1\")]]) | .k", "[1,2,3,4]\n"),
+    (".k |= ([\"n\", \"a1\"] as $k | [{\"n\": 1, \"a1\": 2}, {\"n\": 3, \"a1\": 4}] | [.[][$k[]]]) | .k", "[1,2,3,4]\n"),
+    ("(.l[][(0, 1)]) as $x ireduce (0; . * 10 + $x)", "0\n"),
+    ("([.l[0], .l[1]] | .[][(0, 1)]) as $x ireduce (0; . * 10 + $x)", "0\n"),
+    (".m[][(\"n\", \"a1\")] // 9", "1\n2\n3\n4\n"),
+    ("[.m[][(\"n\", \"a1\")] | select(. > 1)]", "[2,3,4]\n"),
+    ("(.zz, .m.aa)[(\"n\", \"a1\")]", "null\nnull\n1\n2\n"),
+    (".m | (.aa, .ab)[(.aa | keys | .[])]", "1\n2\n3\n4\n"),
+];
+
 /// Writes reach every target, whatever the order.
 #[rustfmt::skip]
 const WRITES: &[(&str, &str)] = &[
@@ -84,4 +108,43 @@ fn writes_reach_every_key_of_every_container_9358() -> Result<()> {
 #[test]
 fn an_alias_is_a_container_like_any_other_9358() -> Result<()> {
     check(ALIASED, ALIASED_ROWS)
+}
+
+#[test]
+fn a_computed_container_is_read_in_the_same_order_9358() -> Result<()> {
+    check(DOC, COMPUTED)
+}
+
+/// An error in the key list discards the keys before it, as in yq.
+#[test]
+fn an_error_in_the_key_list_prints_nothing_9358() -> Result<()> {
+    for filter in [
+        ".m[][(\"n\", error(\"boom\"))]",
+        "[.m.aa, .m.ab] | .[][(\"n\", error(\"boom\"))]",
+        "(.m[][(\"n\", error(\"boom\"))]) as $x ireduce (0; . + $x)",
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            ("", "Error: boom", 1),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// `halt` is not in yq. The keys before it are still read, of every container.
+#[test]
+fn a_halt_in_the_key_list_keeps_the_keys_before_it_9358() -> Result<()> {
+    for (filter, expected) in [
+        (".m[][(\"n\", halt)]", "1\n3\n"),
+        ("[.m.aa, .m.ab] | .[][(\"n\", halt)]", "1\n3\n"),
+        (".m[][(halt, \"n\")]", ""),
+        ("(.m[][(\"n\", halt)]) as $x ireduce (0; . + $x)", ""),
+    ] {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(filter, DOC, &["--jq-extensions", "-o=json", "-I=0"])?;
+        assert_eq!((stdout.as_str(), code), (expected, 0), "{filter}\n{stderr}");
+    }
+    Ok(())
 }
