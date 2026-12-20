@@ -6479,7 +6479,7 @@ pub mod alias_identity {
             for path in &input {
                 let mut components = Vec::new();
                 push_path_components(&mut components, path);
-                redirect_components(components, doc, table, opts, 0, false, &mut out);
+                redirect_components(components, doc, table, opts, 0, None, &mut out);
             }
             out
         }) else {
@@ -6489,13 +6489,14 @@ pub mod alias_identity {
         *paths = redirected.into_iter().map(|(path, _)| path).collect();
     }
 
-    /// Like [`redirect_paths`], also recording for each resulting path whether its terminal
-    /// position before any `through_terminal` redirect was an active alias node (#8462).
+    /// Like [`redirect_paths`], also giving for each resulting path the alias node it ended at
+    /// before any `through_terminal` redirect, if it did (#8462): yq's `key` and `path` there are
+    /// the alias's own and not the anchor's (#9320).
     pub(crate) fn redirect_paths_marked(
         paths: Vec<Expr>,
         doc: &OwnedValue,
         opts: Redirect,
-    ) -> Vec<(Expr, bool)> {
+    ) -> Vec<(Expr, Option<Expr>)> {
         if let Some(marked) = with_table(|table| {
             if !in_update_body() && !table.external_groups.is_empty() {
                 table.external_written.borrow_mut().clear();
@@ -6504,13 +6505,13 @@ pub mod alias_identity {
             for path in &paths {
                 let mut components = Vec::new();
                 push_path_components(&mut components, path);
-                redirect_components(components, doc, table, opts, 0, false, &mut out);
+                redirect_components(components, doc, table, opts, 0, None, &mut out);
             }
             out
         }) {
             return marked;
         }
-        paths.into_iter().map(|path| (path, false)).collect()
+        paths.into_iter().map(|path| (path, None)).collect()
     }
 
     /// Whether `components` (a path from the document root) currently stands at an active alias
@@ -6687,8 +6688,8 @@ pub mod alias_identity {
         table: &AliasTable,
         opts: Redirect,
         hops: usize,
-        mut terminal_alias: bool,
-        out: &mut Vec<(Expr, bool)>,
+        mut terminal_alias: Option<Expr>,
+        out: &mut Vec<(Expr, Option<Expr>)>,
     ) {
         let mut prefix: Vec<OwnedValue> = Vec::new();
         let mut i = 0;
@@ -6744,7 +6745,7 @@ pub mod alias_identity {
                                     table,
                                     opts,
                                     hops,
-                                    terminal_alias,
+                                    terminal_alias.clone(),
                                     out,
                                 );
                             }
@@ -6767,11 +6768,11 @@ pub mod alias_identity {
                                     table,
                                     opts,
                                     hops,
-                                    terminal_alias,
+                                    terminal_alias.clone(),
                                     out,
                                 );
                             } else {
-                                out.push((rebuild(path), terminal_alias));
+                                out.push((rebuild(path), terminal_alias.clone()));
                             }
                         }
                         return;
@@ -6816,10 +6817,10 @@ pub mod alias_identity {
             if i == components.len() {
                 if let Some(def) = table.anchor_for(&prefix) {
                     if same_node(doc, &prefix, def) {
-                        terminal_alias = true;
+                        terminal_alias.get_or_insert_with(|| rebuild(components.clone()));
                     }
                 } else if table.external_canon_for(doc, &prefix).is_some() {
-                    terminal_alias = true;
+                    terminal_alias.get_or_insert_with(|| rebuild(components.clone()));
                 }
             }
             if !next_is_slice
@@ -9536,8 +9537,8 @@ pub mod alias_identity {
         paths: Vec<Expr>,
         _doc: &OwnedValue,
         _opts: Redirect,
-    ) -> Vec<(Expr, bool)> {
-        paths.into_iter().map(|path| (path, false)).collect()
+    ) -> Vec<(Expr, Option<Expr>)> {
+        paths.into_iter().map(|path| (path, None)).collect()
     }
 
     /// No anchor is known without a table, so nothing splits.
@@ -11941,6 +11942,12 @@ fn contains_assign_scoped<'e>(expr: &'e Expr, scope: &mut DefScope<'e>) -> bool 
     }
 }
 
+/// Whether `expr` is a stage of a `with` body that is evaluated only for the error it may raise
+/// ([`super::parser::discarded_stage`]).
+fn is_discarded_stage(expr: &Expr) -> bool {
+    super::parser::discarded_stage(expr).is_some()
+}
+
 /// Whether `expr` is a shape-preserving write: "rewrite the document at
 /// specific paths, leaving everything else identical".
 ///
@@ -11990,6 +11997,7 @@ pub fn is_alias_sensitive_assign(expr: &Expr) -> bool {
                 | Builtin::Debug
                 | Builtin::DebugMsg(_),
             ) => true,
+            stage if is_discarded_stage(stage) => true,
             Expr::Paren(inner) | Expr::Optional(inner) => is_shape_preserving(inner, scope),
             Expr::Shared(inner) => is_shape_preserving(inner, scope),
             Expr::Pipe(stages) => stages.iter().all(|stage| is_shape_preserving(stage, scope)),
@@ -61554,7 +61562,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // does a condition asked of a missing or `null` target: yq creates the target before it
     // asks, and a body that then passes nothing on leaves it `null`.
     let reads_on_document = reads_on_document
-        && !targeted.iter().any(|(_, was_alias)| *was_alias)
+        && !targeted.iter().any(|(_, alias)| alias.is_some())
         && (!body_has_condition(filter_expr)
             || targeted.iter().all(|(target, _)| {
                 alias_identity::concrete_steps(target, &result)
@@ -61563,8 +61571,8 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             }));
     let body_on_document = body_on_document
         && (reads_on_document
-            || targeted.iter().any(|(target, was_alias)| {
-                body_needs_document(target, *was_alias, filter_expr, &result)
+            || targeted.iter().any(|(target, alias)| {
+                body_needs_document(target, alias.is_some(), filter_expr, &result)
             }));
     // yq runs an update's targets from the last to the first and a `with`'s from the first to the
     // last (#8209), which shows once two of them write one node. The parser keeps the group a
@@ -61572,7 +61580,8 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if body_on_document && !descends && matches!(filter_expr, Expr::Paren(_)) {
         targeted.reverse();
     }
-    let (mut paths, target_was_alias): (Vec<Expr>, Vec<bool>) = targeted.into_iter().unzip();
+    let (mut paths, target_aliases): (Vec<Expr>, Vec<Option<Expr>>) = targeted.into_iter().unzip();
+    let target_was_alias: Vec<bool> = target_aliases.iter().map(Option::is_some).collect();
 
     // yq's slice-assignment no-op (#1101, generalized to any chain depth by
     // #1116) — `update_path` itself now no-ops the *write* whenever it
@@ -61775,6 +61784,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 &mut pre,
                 &paths[last_rebased_idx..=idx],
                 on_document,
+                target_aliases[idx].as_ref(),
                 filter_expr,
                 first_write,
             ) {
@@ -61784,6 +61794,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     last_rebased_idx = idx + 1;
                     continue;
                 }
+                Err(EvalEscape::Error(_)) if optional => return QueryResult::None,
                 Err(escape) => return escape.into(),
             }
         }
@@ -62457,20 +62468,21 @@ fn flush_alias_update_range(
 
 /// Whether an update body is a chain of writes, each to a path below its target, that can run as
 /// writes to the document with the target's path in front (#9311): `.m |= (.x.p = 9 | del(.y))` is
-/// `.m.x.p = 9 | del(.m.y)`. A `select` or an `if` may stand between them. Anything that reads where
-/// it stands by climbing, whose order can be observed, or whose path starts at a variable or a slice
-/// is left to the body's own run over the target's value.
+/// `.m.x.p = 9 | del(.m.y)`. A `select`, an `if` or a discarded stage may stand between them.
+/// Anything that reads where it stands by climbing, whose order can be observed, or whose path starts
+/// at a variable or a slice is left to the body's own run over the target's value.
 fn body_runs_on_document(body: &Expr) -> bool {
     body_is_write_chain(body, false)
         && !reads_parent_or_eval(body)
         && !super::eval_generic::update_order_is_seen(body)
 }
 
-/// Whether `body` is writes, `select`s and `if`s of them, each write to a path below the target,
-/// or to the target itself where `at_target` allows it.
+/// Whether `body` is writes, `select`s, `if`s and discarded stages of them, each write to a path
+/// below the target, or to the target itself where `at_target` allows it.
 fn body_is_write_chain(body: &Expr, at_target: bool) -> bool {
     match body {
         Expr::Identity | Expr::Builtin(Builtin::Select(_)) => true,
+        stage if is_discarded_stage(stage) => true,
         Expr::Paren(inner) => body_is_write_chain(inner, at_target),
         Expr::Pipe(stages) => stages
             .iter()
@@ -62753,10 +62765,11 @@ fn body_copies_a_node_into_itself(targets: &[Expr], body: &Expr, doc: &OwnedValu
 
 /// Whether the update at `target` has to run as writes to the document (#9311): its body, which
 /// [`body_runs_on_document`], goes through an alias below the target, or asks a condition of a
-/// target that is an alias itself (`was_alias`; `target` is the anchor's node by then).
+/// target that is an alias itself (`was_alias`; `target` is the anchor's node by then), or reads the
+/// position of one, which is not the anchor's (#9320).
 fn body_needs_document(target: &Expr, was_alias: bool, body: &Expr, doc: &OwnedValue) -> bool {
     !is_root_path(target)
-        && ((was_alias && !is_alias_sensitive_assign(body))
+        && ((was_alias && (!is_alias_sensitive_assign(body) || needs_path_context(body)))
             || body_reaches_through_alias(target, body, doc))
 }
 
@@ -62768,8 +62781,9 @@ fn path_below(target: &Expr, path: &Expr) -> Expr {
 }
 
 /// The write `stage` of an update body as a write to the document at `targets`, or `None` for a
-/// stage that writes nothing (#9311).
-fn stage_on_document(targets: &[Expr], stage: &Expr) -> Option<Expr> {
+/// stage that writes nothing (#9311). `alias`: the alias node a lone target was named by, where its
+/// values are read (#9320).
+fn stage_on_document(targets: &[Expr], alias: Option<&Expr>, stage: &Expr) -> Option<Expr> {
     let at = |path: &Expr| {
         let mut paths: Vec<Expr> = targets.iter().map(|t| path_below(t, path)).collect();
         Box::new(match paths.len() {
@@ -62782,7 +62796,7 @@ fn stage_on_document(targets: &[Expr], stage: &Expr) -> Option<Expr> {
     let value_at = |value: &Expr| {
         Box::new(match targets {
             [target] if !reads_no_input(value) => {
-                Expr::Pipe(vec![target.clone(), value.clone()].into())
+                Expr::Pipe(vec![alias.unwrap_or(target).clone(), value.clone()].into())
             }
             _ => value.clone(),
         })
@@ -62810,30 +62824,55 @@ fn stage_on_document(targets: &[Expr], stage: &Expr) -> Option<Expr> {
     })
 }
 
+/// The error that the discarded stage `stage` of an update body raises over `node`, if any (#9320).
+/// An `error` after a stage that answered nothing raises too (`.e[] | error("g")` over `e: []`).
+fn raise_from_discarded_stage<S: EvalSemantics>(
+    stage: &Expr,
+    node: &OwnedValue,
+) -> Result<(), EvalEscape> {
+    let flow = eval_each_owned_reemitting::<S>(stage, node, false, Reentry::REBUILT, &mut |_| {
+        Demand::Continue
+    });
+    match flow {
+        Flow::Escaped(control) => Err(control.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Runs an update body at `target` as writes to the document (#9311). `false` once a `select` has
-/// passed nothing on.
+/// passed nothing on. `alias`: the alias node the target was named by, if it was. The writes go to the
+/// anchor's node at `target`, and what the body reads is the alias: its slice is empty, `pick` refuses
+/// it (#8462), and its `key` and `path` are its own (#9320).
 fn run_body_on_document<S: EvalSemantics>(
     doc: &mut OwnedValue,
     target: &Expr,
+    alias: Option<&Expr>,
     body: &Expr,
 ) -> Result<bool, EvalEscape> {
     let read = |doc: &OwnedValue, expr: &Expr| -> Result<Vec<OwnedValue>, EvalEscape> {
+        let _target_alias = yq_update_target_is_alias::enter(alias.is_some());
         let _iso = alias_identity::isolate_subexpr::<S>();
+        let discarded = super::parser::discarded_stage(expr);
+        let expr = discarded.unwrap_or(expr);
+        let eval = |expr: &Expr, node: &OwnedValue| match discarded {
+            Some(_) => raise_from_discarded_stage::<S>(expr, node).map(|()| Vec::new()),
+            None => eval_owned_multi::<S>(expr, node),
+        };
         if needs_path_context(expr) {
-            let at_target = Expr::Pipe(vec![target.clone(), expr.clone()].into());
-            eval_owned_multi::<S>(&at_target, doc)
+            let at = alias.unwrap_or(target).clone();
+            eval(&Expr::Pipe(vec![at, expr.clone()].into()), doc)
         } else {
             let mut steps = Vec::new();
             push_path_components(&mut steps, target);
             let node = eval_slice_target_value::<S>(doc, &steps)?.unwrap_or(OwnedValue::Null);
-            eval_owned_multi::<S>(expr, &node)
+            eval(expr, &node)
         }
     };
     match body {
-        Expr::Paren(inner) => run_body_on_document::<S>(doc, target, inner),
+        Expr::Paren(inner) => run_body_on_document::<S>(doc, target, alias, inner),
         Expr::Pipe(stages) => {
             for stage in stages {
-                if !run_body_on_document::<S>(doc, target, stage)? {
+                if !run_body_on_document::<S>(doc, target, alias, stage)? {
                     return Ok(false);
                 }
             }
@@ -62841,6 +62880,8 @@ fn run_body_on_document<S: EvalSemantics>(
         }
         // The `select` itself, whose condition reads a missing key as nothing (`.zz | not`).
         Expr::Builtin(Builtin::Select(_)) => Ok(!read(doc, body)?.is_empty()),
+        // #9320: only for the error it may raise.
+        stage if is_discarded_stage(stage) => read(doc, stage).map(|_| true),
         Expr::If {
             cond,
             then_branch,
@@ -62851,10 +62892,10 @@ fn run_body_on_document<S: EvalSemantics>(
             } else {
                 else_branch
             };
-            run_body_on_document::<S>(doc, target, branch)
+            run_body_on_document::<S>(doc, target, alias, branch)
         }
         stage => {
-            if let Some(write) = stage_on_document(core::slice::from_ref(target), stage) {
+            if let Some(write) = stage_on_document(core::slice::from_ref(target), alias, stage) {
                 eval_doc_write::<S>(doc, &write, false)?;
             }
             Ok(true)
@@ -62866,13 +62907,15 @@ fn run_body_on_document<S: EvalSemantics>(
 /// an alias below that target (#9311): the body's copy of the target holds only a copy of the
 /// anchor's node. `targets` starts with the ones written since `pre` was taken, whose own writes
 /// are flushed first. `false`, with nothing written, where the body has no such write or raises: the
-/// run over the target's value then gives its error.
+/// run over the target's value then gives its error. That run reads the position of an alias target as
+/// the anchor's, so a body that asks for it raises here (#9320).
 #[inline(never)]
 fn eval_update_body_for_one<S: EvalSemantics>(
     result: &mut OwnedValue,
     pre: &mut Option<OwnedValue>,
     targets: &[Expr],
     on_document: bool,
+    alias: Option<&Expr>,
     filter_expr: &Expr,
     first_write: (bool, u32),
 ) -> Result<bool, EvalEscape> {
@@ -62896,7 +62939,7 @@ fn eval_update_body_for_one<S: EvalSemantics>(
     }
     let table = alias_identity::checkpoint();
     let mut doc = result.clone();
-    match run_body_on_document::<S>(&mut doc, target, filter_expr) {
+    match run_body_on_document::<S>(&mut doc, target, alias, filter_expr) {
         Ok(_) => {
             if let Some(prev) = pre.as_mut() {
                 *prev = doc.clone();
@@ -62904,11 +62947,14 @@ fn eval_update_body_for_one<S: EvalSemantics>(
             *result = doc;
             Ok(true)
         }
-        Err(EvalEscape::Error(_)) => {
+        Err(EvalEscape::Error(_)) if alias.is_none() || !needs_path_context(filter_expr) => {
             alias_identity::restore_checkpoint(&table);
             Ok(false)
         }
-        Err(escape) => Err(escape),
+        Err(escape) => {
+            alias_identity::restore_checkpoint(&table);
+            Err(escape)
+        }
     }
 }
 /// [`eval_update_body_for_one`] for every target at once, a write of the body at a time, so that a
@@ -62930,7 +62976,7 @@ fn eval_update_body_for_all<S: EvalSemantics>(
     let table = alias_identity::checkpoint();
     let mut out = doc.clone();
     for stage in stages {
-        let Some(write) = stage_on_document(targets, stage) else {
+        let Some(write) = stage_on_document(targets, None, stage) else {
             continue;
         };
         match eval_doc_write::<S>(&mut out, &write, false) {
@@ -62952,6 +62998,7 @@ fn push_body_writes<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
         Expr::Paren(inner) => push_body_writes(inner, out),
         Expr::Pipe(stages) => stages.iter().all(|stage| push_body_writes(stage, out)),
         Expr::If { .. } | Expr::Builtin(Builtin::Select(_)) => false,
+        stage if is_discarded_stage(stage) => false,
         write => {
             out.push(write);
             true

@@ -39,8 +39,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::del_place::settle_dels;
 use super::eval::{
     apply_compare_op, arith_combine, contains_retrying_pattern_bind, is_pure_navigation,
-    pattern_alternatives_var_names, try_compare_op, yields_at_most_one_value, yq_parse_int64,
-    EvalError, EvalSemantics, JqSemantics, YqSemantics,
+    needs_path_context, pattern_alternatives_var_names, try_compare_op, yields_at_most_one_value,
+    yq_parse_int64, EvalError, EvalSemantics, JqSemantics, YqSemantics,
 };
 use super::eval_generic::{yq_has_flat_built_once_stage, yq_once_wrapper_body};
 use super::expr::{
@@ -2661,8 +2661,49 @@ fn with_discarded_stage(stage: &Expr) -> Expr {
     }
 }
 
-/// [`with_update_effect_in`] for the stages of a pipe: the first decides what the rest runs on.
+/// The `STAGE` of a [`with_discarded_stage`].
+pub(crate) fn discarded_stage(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Reduce {
+            input,
+            init,
+            update,
+            ..
+        } if matches!((&**init, &**update), (Expr::Identity, Expr::Identity)) => Some(input),
+        _ => None,
+    }
+}
+
+/// [`with_update_effect_in`] for the stages of a pipe. Where running them stage by stage loses an
+/// error ([`stages_lose_an_error`]), the pipe is first evaluated whole for it.
 fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
+    let effect = with_update_stages_effect(stages, setpath_writes);
+    if !stages_lose_an_error(stages) {
+        return effect;
+    }
+    let whole = with_discarded_pipe(stages);
+    if leaves_the_node_alone(&effect) {
+        return whole;
+    }
+    Expr::pipe(vec![whole, effect])
+}
+
+/// Whether an effect built by [`with_update_stages_effect`] can only raise: it writes nothing, and
+/// has no navigation that would create a key it reads.
+fn leaves_the_node_alone(effect: &Expr) -> bool {
+    match effect {
+        Expr::Identity => true,
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => leaves_the_node_alone(then_branch) && leaves_the_node_alone(else_branch),
+        effect => discarded_stage(effect).is_some(),
+    }
+}
+
+/// The stages of a pipe one by one: the first decides what the rest runs on.
+fn with_update_stages_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
     let Some((head, rest)) = stages.split_first() else {
         return Expr::Identity; // patchcov: coverage tolerate-line reason="unreachable: a parsed Pipe always has at least two stages (#4206)"
     };
@@ -2670,13 +2711,19 @@ fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
         return with_update_effect_in(head, setpath_writes);
     }
     match head {
+        // #9320: `.` passes its node on (`with(.a; . | .b = 2)` writes `b`).
+        Expr::Identity => with_update_pipe_effect(rest, setpath_writes),
         Expr::Builtin(Builtin::Select(condition)) => Expr::If {
             cond: condition.clone(),
             then_branch: Box::new(with_update_pipe_effect(rest, setpath_writes)),
             else_branch: Box::new(Expr::Identity),
         },
+        // A group's own stages come first, each read as it is outside a group (#9320).
         Expr::Paren(inner) if !matches!(**inner, Expr::Comma(_)) => {
-            let mut stages = vec![(**inner).clone()];
+            let mut stages = match &**inner {
+                Expr::Pipe(grouped) => grouped.to_vec(),
+                inner => vec![inner.clone()],
+            };
             stages.extend_from_slice(rest);
             with_update_pipe_effect(&stages, setpath_writes)
         }
@@ -2692,10 +2739,51 @@ fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
                 setpath_writes && is_single_static_path(head),
             )),
         },
-        // A value-producing head: yq discards its value and still evaluates it; the stages
-        // after it run on its (discarded) output, so they are not evaluated here.
-        head => with_discarded_stage(head),
+        _ => with_discarded_pipe(stages),
     }
+}
+
+/// The stages of a pipe whose first one makes a value: the rest run on that value, which yq discards
+/// with whatever they write to it, so only an error any of them raises counts (#9331). When a later
+/// stage reads a position (`5 | key`), the first alone is evaluated: the others would make the whole
+/// body track one.
+fn with_discarded_pipe(stages: &[Expr]) -> Expr {
+    match stages {
+        [head, rest @ ..] if rest.iter().any(needs_path_context) => with_discarded_stage(head),
+        _ => with_discarded_stage(&Expr::pipe(stages.to_vec())),
+    }
+}
+
+/// Whether [`with_update_stages_effect`] may leave out an error that yq raises for the pipe `stages`:
+///
+/// - yq's `error` raises even after a stage that answered nothing (`.e[] | error("g")` over
+///   `e: []`, `select(false) | error("g")`), where an update of no node does not run;
+/// - in a group, a stage after a value that has its position read (`(key | path | error("p"))`) is
+///   left out ([`with_discarded_pipe`]). Evaluated whole, the group tracks that position itself.
+fn stages_lose_an_error(stages: &[Expr]) -> bool {
+    fn flatten<'e>(stages: &'e [Expr], out: &mut Vec<&'e Expr>) {
+        for stage in stages {
+            match stage {
+                Expr::Paren(inner) if !matches!(**inner, Expr::Comma(_)) => {
+                    flatten(core::slice::from_ref(&**inner), out);
+                }
+                Expr::Pipe(stages) => flatten(stages, out),
+                stage => out.push(stage),
+            }
+        }
+    }
+    let Some((head, rest)) = stages.split_first() else {
+        return false; // patchcov: coverage tolerate-line reason="unreachable: a parsed Pipe always has at least two stages (#4206)"
+    };
+    let group = matches!(head, Expr::Paren(_));
+    if !group && rest.iter().any(needs_path_context) {
+        return false;
+    }
+    let mut flat = Vec::new();
+    flatten(stages, &mut flat);
+    flat.iter()
+        .any(|stage| matches!(stage, Expr::Error(Some(_))))
+        || (group && needs_path_context(head))
 }
 
 /// Whether `expr` names one node by fixed steps (`.a`, `.a.b`, `.l[3]`, an optional `.a?`, in
