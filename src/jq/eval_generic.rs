@@ -40800,7 +40800,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
             .ok()
         };
         let _installed = match (&outputs, &list_error) {
-            (Some(outputs), _) => Some(yq_together_rhs::enter(outputs.clone())),
+            (Some(outputs), _) => Some(yq_together_rhs::enter(outputs.clone(), context.len() > 1)),
             (None, Some(list_error)) => Some(yq_together_rhs::enter_error(list_error.clone())),
             // A key rename or a metadata write whose right side answered over the list (#8148).
             (None, None) => None,

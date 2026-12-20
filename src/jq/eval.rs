@@ -595,9 +595,7 @@ mod owned_call;
 // an earlier write replaced lands in the detached copy.
 mod detached_targets;
 
-// #9395: what the right side of a yq `=` or `op=` reads, so that it can be read again where an
-// earlier target changed it. The write loops use it from the next change on.
-#[allow(dead_code)]
+// #9395: the right side of a yq `=` or `op=`, read again where an earlier target changed it.
 mod rhs_reread;
 
 /// Which binary operator an operand that produced *zero outputs* is being
@@ -2104,9 +2102,9 @@ mod yq_tail_rhs {
 /// The right side of a yq assignment, already evaluated over the whole `--eval-all` document list
 /// (#7137).
 ///
-/// Real yq's `assignUpdateOperator` runs a plain `=`'s right side **once**, against the context the
+/// Real yq's `assignUpdateOperator` runs a plain `=`'s right side against the context the
 /// assignment received, and applies its last output to the left side of every node of that
-/// context. Under `ea` that context is the list of every document of every file, so
+/// context. (It runs it again for every target; the walk here runs it once, #9395.) Under `ea` that context is the list of every document of every file, so
 /// `.k = fi` writes the last file's index into every document and `.k = .k` writes the last
 /// document's own `k` into all of them. The `+=`, `-=`, `*=`, `/=` and `%=` forms read their right
 /// side the same way (`.k += fi` adds the last file's index to each document's `k`); `|=` does not
@@ -2126,27 +2124,35 @@ mod yq_tail_rhs {
 #[cfg(feature = "std")]
 pub(crate) mod yq_together_rhs {
     use super::{Control, OwnedValue};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     thread_local! {
         static SLOT: RefCell<Option<Result<Vec<OwnedValue>, Control>>> = const { RefCell::new(None) };
+        static SEVERAL: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Puts the previous slot back on drop, so a call that has returned never leaks its outputs
     /// into a sibling evaluation.
     #[must_use]
-    pub(crate) struct Guard(Option<Result<Vec<OwnedValue>, Control>>);
+    pub(crate) struct Guard(Option<Result<Vec<OwnedValue>, Control>>, bool);
 
     /// Install `outputs` as what the next assignment's right side yields, for the caller's scope.
-    pub(crate) fn enter(outputs: Vec<OwnedValue>) -> Guard {
-        Guard(SLOT.with(|slot| slot.borrow_mut().replace(Ok(outputs))))
+    /// `several`: they were read over more than one document.
+    pub(crate) fn enter(outputs: Vec<OwnedValue>, several: bool) -> Guard {
+        Guard(
+            SLOT.with(|slot| slot.borrow_mut().replace(Ok(outputs))),
+            SEVERAL.with(|flag| flag.replace(several)),
+        )
     }
 
     /// Install `raised` as what the next assignment's right side raises, for the caller's scope:
     /// the right side failed over the whole list, and a document whose write reads it raises that
     /// (#8116).
     pub(crate) fn enter_error(raised: Control) -> Guard {
-        Guard(SLOT.with(|slot| slot.borrow_mut().replace(Err(raised))))
+        Guard(
+            SLOT.with(|slot| slot.borrow_mut().replace(Err(raised))),
+            SEVERAL.with(Cell::get),
+        )
     }
 
     /// The installed outputs, or the installed error; taking them empties the slot.
@@ -2159,9 +2165,16 @@ pub(crate) mod yq_together_rhs {
         SLOT.with(|slot| slot.borrow().is_some())
     }
 
+    /// Whether outputs read over several documents are installed and not yet taken: one document
+    /// cannot be asked for them again (#9395).
+    pub(crate) fn from_several_documents() -> bool {
+        installed() && SEVERAL.with(Cell::get)
+    }
+
     impl Drop for Guard {
         fn drop(&mut self) {
             SLOT.with(|slot| *slot.borrow_mut() = self.0.take());
+            SEVERAL.with(|flag| flag.set(self.1));
         }
     }
 }
@@ -2173,8 +2186,12 @@ pub(crate) mod yq_together_rhs {
 
     pub(crate) struct Guard;
 
-    pub(crate) fn enter(_outputs: Vec<OwnedValue>) -> Guard {
+    pub(crate) fn enter(_outputs: Vec<OwnedValue>, _several: bool) -> Guard {
         Guard
+    }
+
+    pub(crate) fn from_several_documents() -> bool {
+        false
     }
 
     pub(crate) fn enter_error(_raised: super::Control) -> Guard {
@@ -61422,6 +61439,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     };
     drop(noop);
 
+    let of_the_list = yq_together_rhs::from_several_documents();
     // Evaluate the RHS once, keeping every output instead of collapsing to
     // the first (#392) -- shared with `eval_compound_assign`/
     // `eval_alternative_assign` (#1778/#1844).
@@ -61475,7 +61493,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // reuse rides through `yq_prepare_assign_targets`, which also owns the
     // dynamic-path resolution in yq mode (real yq resolves its left side
     // first, #1412). jq mode resolves per RHS output in `assign_one` (#3448).
-    let (pristine, paths, original) = match yq_targets {
+    let (pristine, mut paths, original) = match yq_targets {
         // yq mode: `yq_prepare_assign_targets` already resolved the paths
         // and vivified them; its working copy *is* yq's document, so the
         // writes below splice into that rather than into the untouched
@@ -61518,6 +61536,19 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         .then(|| int_mapping_keys::prepare_subtree_assign(&pristine, &paths, value_expr))
         .flatten();
     let reread = |doc: &OwnedValue| yq_reread_rhs::<W, S>(value_expr, &input, doc, optional);
+    let again = if of_the_list {
+        None
+    } else {
+        yq_rhs_reread(
+            value_expr,
+            &mut paths,
+            &pristine,
+            &rhs_values,
+            terminal.as_ref(),
+            true,
+            &reread,
+        )
+    };
     let out = fork_rhs_over_paths::<W, _>(
         pristine,
         &paths,
@@ -61526,6 +61557,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         optional,
         original.as_ref(),
         yq_assign_detach(value_expr, &reread),
+        again,
         edits_no_node(value_expr),
         RebuiltPaths::Track,
         Some((alias_identity::Rebind::Assign(value_expr), first_write)),
@@ -68564,6 +68596,23 @@ fn yq_assign_detach<'r>(
     }
 }
 
+/// The plan for reading a yq `=`/`op=`'s right side again per target (#9395). A right side that
+/// ended in an error, a `break` or a `halt` writes nothing more than it did.
+fn yq_rhs_reread<'r>(
+    value_expr: &Expr,
+    paths: &mut Vec<Expr>,
+    doc: &OwnedValue,
+    rhs_values: &[OwnedValue],
+    terminal: Option<&Control>,
+    plain_assign: bool,
+    read: &'r rhs_reread::ReadRhs<'r>,
+) -> Option<rhs_reread::RhsReread<'r>> {
+    let ([first], None) = (rhs_values, terminal) else {
+        return None;
+    };
+    rhs_reread::RhsReread::new(value_expr, paths, doc, first, plain_assign, read)
+}
+
 /// Per-path write callback used by [`fork_write_paths_with_alias_detach`] (#9014).
 type ForkPathWriter<'a, State> =
     dyn FnMut(&mut OwnedValue, &Expr, &mut State, bool) -> Result<(), EvalEscape> + 'a;
@@ -68572,6 +68621,7 @@ type ForkPathWriter<'a, State> =
 ///
 /// Kept `#[inline(never)]` so its locals do not enlarge `fork_rhs_over_paths`'s stack frame
 /// (ADR-0025).
+#[allow(clippy::too_many_arguments)] // STYLE-0004: the write loop's own state, threaded through.
 #[inline(never)]
 fn fork_write_paths_with_alias_detach<State>(
     result: &mut OwnedValue,
@@ -68580,6 +68630,8 @@ fn fork_write_paths_with_alias_detach<State>(
     rebind: Option<(alias_identity::Rebind<'_>, (bool, u32))>,
     state: &mut State,
     write_one: &mut ForkPathWriter<'_, State>,
+    reread: Option<&mut rhs_reread::RhsReread<'_>>,
+    prepare: &mut dyn FnMut(OwnedValue) -> State,
 ) -> Result<(), EvalEscape> {
     let saved_table = alias_identity::checkpoint();
     let run = fork_write_paths_with_alias_detach_inner(
@@ -68589,6 +68641,8 @@ fn fork_write_paths_with_alias_detach<State>(
         rebind,
         state,
         write_one,
+        reread,
+        prepare,
     );
     if run.is_err() {
         alias_identity::restore_checkpoint(&saved_table);
@@ -68596,6 +68650,7 @@ fn fork_write_paths_with_alias_detach<State>(
     run
 }
 
+#[allow(clippy::too_many_arguments)] // STYLE-0004: the write loop's own state, threaded through.
 fn fork_write_paths_with_alias_detach_inner<State>(
     result: &mut OwnedValue,
     initial_pre: &OwnedValue,
@@ -68603,11 +68658,22 @@ fn fork_write_paths_with_alias_detach_inner<State>(
     rebind: Option<(alias_identity::Rebind<'_>, (bool, u32))>,
     state: &mut State,
     write_one: &mut ForkPathWriter<'_, State>,
+    mut reread: Option<&mut rhs_reread::RhsReread<'_>>,
+    prepare: &mut dyn FnMut(OwnedValue) -> State,
 ) -> Result<(), EvalEscape> {
     let last_path = paths.len().saturating_sub(1);
     let mut rehome = alias_identity::RehomeMap::default();
     for (i, path) in paths.iter().enumerate() {
         let is_last = i == last_path;
+        if let Some(plan) = reread.as_deref_mut() {
+            // Each step below brings the aliases up to date itself.
+            match plan.next(result, None)? {
+                rhs_reread::Reread::Same => {}
+                rhs_reread::Reread::Value(value) => *state = prepare(value),
+                rhs_reread::Reread::Nothing => continue,
+            }
+            plan.wrote(path);
+        }
         let step_pre = result.clone();
         match rehome.resolve(path, initial_pre, result, alias_identity::Redirect::THROUGH) {
             alias_identity::RehomeOutcome::Unchanged => {
@@ -68710,6 +68776,8 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
     optional: bool,
     original: Option<&OwnedValue>,
     detach: Detach<'_>,
+    // #9395: the right side read again for a target an earlier write may have changed it for.
+    mut reread: Option<rhs_reread::RhsReread<'_>>,
     // Whether the right side edits no node it reads ([`edits_no_node`], #9000).
     replaces: bool,
     rebuilt: RebuiltPaths,
@@ -68756,6 +68824,8 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
                 rebind,
                 &mut state,
                 &mut write_one,
+                reread.as_mut(),
+                &mut prepare,
             ) {
                 return match escape {
                     EvalEscape::Error(_) if optional => owned_vec_to_result(docs),
@@ -68774,8 +68844,25 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
         // The right side read again over the document as it stands, kept until a write changes
         // the document: a write to a detached copy does not, so a run of them reads it once.
         let mut reread_value: Option<Option<OwnedValue>> = None;
+        let mut lost_copy: Option<OwnedValue> = None;
         for (i, path) in paths.iter().enumerate() {
             let is_last = i == last_path;
+            let mut lost = false;
+            if let Some(plan) = reread.as_mut() {
+                match plan.next(&result, pre.as_ref()) {
+                    Ok(rhs_reread::Reread::Same) => {}
+                    Ok(rhs_reread::Reread::Value(value)) => state = prepare(value),
+                    Ok(rhs_reread::Reread::Nothing) => continue,
+                    Err(EvalEscape::Error(_)) if optional => return owned_vec_to_result(docs),
+                    Err(escape) => return partial(docs, escape.into()),
+                }
+                // A node an alias names stays in the document when its place is replaced.
+                lost = pre.is_none() && plan.is_detached(path);
+                if lost && detached.is_none() {
+                    continue;
+                }
+                plan.wrote(path);
+            }
             let written = match detached.as_mut() {
                 None => write_one(&mut result, path, &mut state, is_last),
                 Some(plan) => match (plan.detached_copy(i), &detach) {
@@ -68799,6 +68886,11 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
                         }
                     }
                     (Some((copy, rest)), _) => write_one(copy, &rest, &mut state, is_last),
+                    // Replaced by an equal value: only what this write raises is seen.
+                    (None, _) if lost => {
+                        let copy = lost_copy.get_or_insert_with(|| result.clone());
+                        write_one(copy, path, &mut state, is_last)
+                    }
                     (None, _) => {
                         reread_value = None;
                         let before = plan.before_write(i, &result);
@@ -68870,7 +68962,9 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     rhs_values: Vec<OwnedValue>,
     terminal: Option<Control>,
     yq_targets: Option<YqAssignTargets>,
-    detach: Detach<'_>,
+    value_expr: &Expr,
+    of_the_list: bool,
+    reread: &rhs_reread::ReadRhs<'_>,
     only_existing_merge: Option<MergeFlags>,
     replaces: bool,
     mut build_filter: impl FnMut(OwnedValue) -> Expr,
@@ -68909,6 +69003,19 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // copies an earlier target's write made, which positions cannot follow.
     let only_existing_merge =
         only_existing_merge.filter(|_| paths.len() == 1 && alias_identity::active());
+    let again = if of_the_list {
+        None
+    } else {
+        yq_rhs_reread(
+            value_expr,
+            &mut paths,
+            &pristine,
+            &rhs_values,
+            terminal.as_ref(),
+            false,
+            reread,
+        )
+    };
 
     fork_rhs_over_paths::<W, _>(
         pristine,
@@ -68917,7 +69024,8 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         terminal,
         optional,
         original.as_ref(),
-        detach,
+        yq_assign_detach(value_expr, reread),
+        again,
         replaces,
         RebuiltPaths::Track,
         None,
@@ -69018,6 +69126,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     };
     drop(noop);
 
+    let of_the_list = yq_together_rhs::from_several_documents();
     let (rhs_values, terminal) = match collect_rhs_outputs::<W, S>(
         value_expr,
         &input,
@@ -69079,7 +69188,9 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         rhs_values,
         terminal,
         yq_targets,
-        yq_assign_detach(value_expr, &reread),
+        value_expr,
+        of_the_list,
+        &reread,
         only_existing_merge,
         edits_no_node(value_expr),
         move |rhs_value| Expr::Arithmetic {
@@ -69136,6 +69247,7 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err(early_return) => return early_return,
     };
 
+    let of_the_list = yq_together_rhs::from_several_documents();
     let (rhs_values, terminal) = match collect_rhs_outputs::<W, S>(
         value_expr,
         &input,
@@ -69165,7 +69277,9 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         rhs_values,
         terminal,
         yq_targets,
-        yq_assign_detach(value_expr, &reread),
+        value_expr,
+        of_the_list,
+        &reread,
         None,
         edits_no_node(value_expr),
         |rhs_value| {
@@ -69958,6 +70072,7 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         optional,
         None,
         Detach::Off,
+        None,
         false,
         RebuiltPaths::Skip,
         None,

@@ -1581,7 +1581,7 @@ Since [#8497](https://github.com/rust-works/succinctly/issues/8497) (`as_togethe
 
 ### `=` and `+=` read their right side once over the whole document list under `--eval-all` ([#7137](https://github.com/rust-works/succinctly/issues/7137))
 
-Real yq's `assignUpdateOperator` creates the left side's targets, evaluates the right side **once** against the context it was given, and applies that side's last output to every node.
+Real yq's `assignUpdateOperator` creates the left side's targets, evaluates the right side against the context it was given, again for every target, and applies that side's last output to the node.
 Under `ea` the context is every document of every file, so the right side sees the list: `yq ea '.k = fi' a1.yaml a2.yaml a3.yaml` is `k: 2` in all three documents (the last file's index), `.k = .k` writes the last document's own `k` into each, and `.k = [fi]` is `[0, 1, 2]` in each.
 `+=`, `-=`, `*=` read their right side the same way (`.k += fi` adds the last file's index to each `k`), while `|=` runs its filter once per node and is per document (`.k |= fi` is `0`, `1`, `2`).
 A right side that is a literal, or a mapping of literals, is the same either way and stays on the per-document route.
@@ -2977,6 +2977,24 @@ Still different:
 - a comma of nested paths, which is not a descent: `(.a, .a.b) |= {"w": .}` over `a: {b: 1}` is `a: {w: {b: 1}, b: {w: null}}` here and `a: {w: {b: {w: 1}}}` in yq, and the reverse order, `(.a.b, .a) |= {"w": .}`, differs from yq the other way (`tests/yq_cli/i6087.rs`);
 - a descent reached through a user `def` or a builtin other than `..`, `recurse` and `recurse(f)`, which keeps document order;
 - jq mode keeps document order: jq's `_modify` resolves its paths first and updates in order, so the same program answers differently there by design.
+
+### `=` and `op=` read the right side again for each target (#9395)
+
+yq evaluates the right side of `=` and `op=` inside its loop over the targets, so a right side that reads a node an earlier target changed sees the new value: `.l[] = .l[0] + 1` over `l: [1, 2, 3]` writes `[2, 3, 3]`.
+`succinctly yq` does the same since [#9395](https://github.com/rust-works/succinctly/issues/9395), and reads the right side again only after a write to something it reads.
+A target under one written before it (`(.m, ., .m) = (. + {})`) is no longer in the document, so its write is lost, as in yq.
+Still read once, so later targets get the first target's value:
+
+- a plain path to a node that holds a target, under `=` (`.l[] = .l`, `.m[].n = .m`): yq puts the live node inside itself and prints a copy with parts of it emptied, and runs out of memory on a list of 12 numbers;
+- a right side that reads a node's position or presentation (`line`, `style`, `line_comment`), which the document being written does not carry;
+- a right side with an effect (`system`, `load`, a call to a `def`);
+- a right side read over several documents under `--eval-all`: yq reads the whole list again for each target of each document.
+
+A right side with several outputs writes its last one, as it stood before the write.
+yq writes each output in turn, so an output that names the target reads what the one before it left: `(.b, .a) = (.a, .b)` over `a: 1` / `b: 3` is `1` twice in yq and `3` twice here.
+
+A right side that copies the targets themselves (`.l[] = [.l[]]`, `.l[] = ([.l[]] | join("-"))`) doubles at every target, and yq runs out of memory on a few dozen.
+Here it is refused once it holds more than about four million nodes and bytes (`the right side of the assignment reads what the assignment writes, and has grown to ... nodes and bytes`), and the document is not written ([ADR-0018](../../adrs/adr-0018.md)).
 
 ### `=` and `op=` resolve every target before they write (#8142)
 
