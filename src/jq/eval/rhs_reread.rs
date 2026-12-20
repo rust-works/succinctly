@@ -13,10 +13,15 @@
 //! for `=`, a plain path to a node that holds a target (`.l[] = .l`), where yq puts the live node
 //! inside itself and prints a partly emptied copy.
 
+use alloc::collections::BTreeSet;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use super::{unwrap_path_component, Builtin, Expr, ObjectKey, OwnedValue, StringPart, YqSemantics};
+use super::{
+    alias_identity, unwrap_paren, unwrap_path_component, Builtin, EvalError, EvalEscape, Expr,
+    ObjectKey, OwnedValue, StringPart, YqSemantics,
+};
 
 /// A value the right side builds from its own earlier answers may double at every target, and yq
 /// runs out of memory there. A re-read value past this many nodes and bytes, and past
@@ -26,7 +31,7 @@ const MAX_GROWN_SIZE: usize = 1 << 22;
 const MAX_GROWTH: usize = 1 << 10;
 
 /// One step of a position in the document, as far as its spelling tells.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Step {
     /// A member key, or an array position counted from the front by its text.
     Key(String),
@@ -93,6 +98,16 @@ impl Spot {
         }
     }
 
+    /// Which children the node has is read.
+    fn read_shape(&self, out: &mut Vec<Region>) {
+        if let Self::Node(steps) = self {
+            out.push(Region {
+                steps: steps.clone(),
+                shape: true,
+            });
+        }
+    }
+
     /// The whole node is read.
     fn consume(self, out: &mut Vec<Region>) -> Self {
         if let Self::Node(steps) = self {
@@ -118,26 +133,31 @@ fn collect(expr: &Expr, at: &Spot, out: &mut Vec<Region>) -> Spot {
         // Bound before the write: the node as it was.
         Expr::Var(_) | Expr::TrackedVar(_) | Expr::DeferredVar(_) => Spot::Value,
         Expr::Field(_) | Expr::Index { key: None, .. } => at.below(Step::of(expr)),
-        Expr::Iterate => at.below(Step::Any),
+        // How many children there are counts even where none is used (`[.l[] | "q"] | length`).
+        Expr::Iterate => {
+            at.read_shape(out);
+            at.below(Step::Any)
+        }
         Expr::Paren(inner) | Expr::Optional(inner) => collect(inner, at, out),
-        Expr::Pipe(stages) => stages
-            .iter()
-            .fold(at.clone(), |at, stage| collect(stage, &at, out)),
+        Expr::Pipe(stages) => stages.iter().fold(at.clone(), |at, stage| {
+            let next = collect(stage, &at, out);
+            // A stage that drops the node runs only where there is one (`.a.b | "q"`).
+            if matches!(next, Spot::Value) {
+                at.read_shape(out);
+            }
+            next
+        }),
         Expr::Builtin(Builtin::Select(cond)) => {
             read(cond);
             at.clone()
         }
         Expr::Builtin(Builtin::Map(body)) => {
+            at.read_shape(out);
             collect(body, &at.below(Step::Any), out).consume(out);
             Spot::Value
         }
         Expr::Builtin(Builtin::Length | Builtin::Keys | Builtin::KeysUnsorted) => {
-            if let Spot::Node(steps) = at {
-                out.push(Region {
-                    steps: steps.clone(),
-                    shape: true,
-                });
-            }
+            at.read_shape(out);
             Spot::Value
         }
         Expr::Comma(items) => {
@@ -305,6 +325,179 @@ fn size(value: &OwnedValue) -> usize {
     }
 }
 
+/// Evaluates the right side over a document: its last output, `None` for none.
+pub(super) type ReadRhs<'r> = dyn Fn(&OwnedValue) -> Result<Option<OwnedValue>, EvalEscape> + 'r;
+
+/// The right side of one write, read again where an earlier target's write may have changed it.
+pub(super) struct RhsReread<'r> {
+    read: &'r ReadRhs<'r>,
+    regions: Vec<Region>,
+    /// Whether a position read is, or stands above or under, one an alias or a merge fills: then
+    /// any write may change it.
+    through_alias: bool,
+    /// Whether a position read is, or stands above or under, one other positions follow (an
+    /// anchor): then a write that passes through an alias may change it.
+    followed: bool,
+    stale: bool,
+    /// The right side yields nothing over the document as it stands: the target keeps its value.
+    empty: bool,
+    first_size: usize,
+    /// The targets written so far, kept only where one target may stand under another.
+    written: Option<BTreeSet<Vec<Step>>>,
+}
+
+/// What [`RhsReread::next`] found for a target.
+pub(super) enum Reread {
+    /// Nothing the right side reads has changed.
+    Same,
+    Value(OwnedValue),
+    /// The right side yields nothing, so the target is not written.
+    Nothing,
+}
+
+impl<'r> RhsReread<'r> {
+    /// The plan for writing `value_expr`, already read as `first`, to `paths` in `doc`, or `None`
+    /// where one read serves every target. `plain_assign` is `=`.
+    ///
+    /// With a plan, a `.[]` left in `paths` (a path with nothing to compute is written as one) is
+    /// replaced by the children it stands for, so that each is a target of its own.
+    pub(super) fn new(
+        value_expr: &Expr,
+        paths: &mut Vec<Expr>,
+        doc: &OwnedValue,
+        first: &OwnedValue,
+        plain_assign: bool,
+        read: &'r ReadRhs<'r>,
+    ) -> Option<Self> {
+        if (paths.len() < 2 && !paths.iter().any(fans_out))
+            || super::input_free_operand(value_expr)
+            || super::super::eval_generic::expr_reads_any_node_metadata(value_expr)
+            || has_an_effect(value_expr)
+        {
+            return None;
+        }
+        let regions = regions(value_expr);
+        let through_alias = alias_identity::any_mirrored_position(&mut |position| {
+            let position: Vec<Step> = position.iter().map(step_of_key).collect();
+            regions.iter().any(|read| overlap(&read.steps, &position))
+        });
+        let followed = !through_alias
+            && alias_identity::any_followed_position(&mut |position| {
+                let position: Vec<Step> = position.iter().map(step_of_key).collect();
+                regions.iter().any(|read| overlap(&read.steps, &position))
+            });
+        let targets: Vec<Vec<Step>> = paths.iter().map(target_steps).collect();
+        // What the last target writes, no other reads.
+        let seen = match paths.last() {
+            Some(last) if !fans_out(last) => &targets[..targets.len() - 1],
+            _ => &targets[..],
+        };
+        if !through_alias
+            && !seen
+                .iter()
+                .any(|target| regions.iter().any(|read| read.changed_by(target)))
+            && !(followed
+                && paths[..seen.len()]
+                    .iter()
+                    .any(alias_identity::may_write_through_alias))
+        {
+            return None;
+        }
+        if plain_assign
+            && plain_path(unwrap_paren(value_expr)).is_some_and(|node| {
+                targets
+                    .iter()
+                    .any(|target| target.len() > node.len() && overlap(&node, target))
+            })
+        {
+            return None;
+        }
+        if paths.iter().any(fans_out) {
+            *paths = paths
+                .iter()
+                .flat_map(|path| each_child(path, doc))
+                .collect();
+        }
+        Some(Self {
+            read,
+            regions,
+            through_alias,
+            followed,
+            stale: false,
+            empty: false,
+            first_size: size(first),
+            written: may_nest(paths).then(BTreeSet::new),
+        })
+    }
+
+    /// Whether `path` stands under a target written before it. yq found every target before it
+    /// wrote any, and a write replaces all a node holds, so such a target is in the document no
+    /// more and its write reaches nothing (#8142).
+    pub(super) fn is_detached(&self, path: &Expr) -> bool {
+        self.written.as_ref().is_some_and(|written| {
+            let steps = target_steps(path);
+            (0..steps.len()).any(|len| {
+                let above = &steps[..len];
+                !above.contains(&Step::Any) && written.contains(above)
+            })
+        })
+    }
+
+    /// A target at `path` was written.
+    pub(super) fn wrote(&mut self, path: &Expr) {
+        if let Some(written) = &mut self.written {
+            written.insert(target_steps(path));
+        }
+        if !self.stale {
+            let written = target_steps(path);
+            self.stale = self.through_alias
+                || self.regions.iter().any(|read| read.changed_by(&written))
+                || (self.followed && alias_identity::may_write_through_alias(path));
+        }
+    }
+
+    /// The right side for the next target, over `doc` as the writes before it left it. `mirror` is
+    /// the document those writes started from where its aliases are still to be brought up to date.
+    #[inline(never)]
+    pub(super) fn next(
+        &mut self,
+        doc: &OwnedValue,
+        mirror: Option<&OwnedValue>,
+    ) -> Result<Reread, EvalEscape> {
+        if !core::mem::take(&mut self.stale) {
+            return Ok(if self.empty {
+                Reread::Nothing
+            } else {
+                Reread::Same
+            });
+        }
+        let value = match mirror {
+            None => (self.read)(doc)?,
+            Some(pre) => {
+                let table = alias_identity::checkpoint();
+                let mut view = doc.clone();
+                alias_identity::mirror_after_write(pre, &mut view);
+                let value = (self.read)(&view);
+                alias_identity::restore_checkpoint(&table);
+                value?
+            }
+        };
+        self.empty = value.is_none();
+        let Some(value) = value else {
+            return Ok(Reread::Nothing);
+        };
+        let grown = size(&value);
+        if grown > MAX_GROWN_SIZE && grown / MAX_GROWTH > self.first_size {
+            return Err(EvalError::new(format!(
+                "the right side of the assignment reads what the assignment writes, and has grown \
+                 to {grown} nodes and bytes"
+            ))
+            .into());
+        }
+        Ok(Reread::Value(value))
+    }
+}
+
 /// Whether running `expr` again does more than read: the document's other inputs, a command, a
 /// message. A call is taken to.
 fn has_an_effect(expr: &Expr) -> bool {
@@ -317,6 +510,15 @@ fn has_an_effect(expr: &Expr) -> bool {
         Expr::Builtin(builtin) => super::builtin_has_an_effect(builtin),
         _ => false,
     })
+}
+
+/// A concrete path step of the alias table.
+fn step_of_key(step: &OwnedValue) -> Step {
+    match step {
+        OwnedValue::String(name) => Step::Key(name.to_string()),
+        OwnedValue::Int(index) if *index >= 0 => Step::Key(index.to_string()),
+        _ => Step::Any,
+    }
 }
 
 #[cfg(test)]
@@ -352,6 +554,9 @@ mod tests {
             ("(.a | select(. == 1)) // 5", ".b"),
             ("strenv(HOME)", ".a"),
             (".a | test(\"x\")", ".b"),
+            ("[.l[] | \"q\"] | length", ".l[0]"),
+            (".l | map(1)", ".l[0]"),
+            (".a.b | \"q\"", ".a.c"),
         ] {
             assert!(!changed(filter, path), "{filter} after {path}");
         }
@@ -375,6 +580,9 @@ mod tests {
             ("length", "."),
             ("to_entries", ".a"),
             (".a | parent", ".b"),
+            ("[.l[] | \"q\"] | length", ".l"),
+            (".l | map(1)", ".l"),
+            (".a.b | \"q\"", ".a"),
         ] {
             assert!(changed(filter, path), "{filter} after {path}");
         }
