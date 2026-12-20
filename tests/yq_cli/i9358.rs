@@ -71,7 +71,7 @@ const WRITES: &[(&str, &str)] = &[
     (".m[][(select(false), \"n\")] = 9", "{\"m\":{\"aa\":{\"n\":9,\"a1\":2},\"ab\":{\"n\":9,\"a1\":4}},\"l\":[[1,2],[3,4]],\"k\":[\"n\",\"a1\"],\"i\":[0,1],\"p\":\"a*\"}\n"),
 ];
 
-/// The containers stand below a slice, which is read as a stream.
+/// The containers stand below a slice.
 #[rustfmt::skip]
 const SLICED: &[(&str, &str)] = &[
     (".l[0:][][(1, 0)]", "2\n1\n4\n3\n"),
@@ -86,6 +86,18 @@ const SLICED: &[(&str, &str)] = &[
     ("[.l[0:][][(1, 0)] | select(. > 1)]", "[2,4,3]\n"),
     (".l[0:][][(1, 0)]?", "2\n1\n4\n3\n"),
     ("[.l[0], .l[1]] | .[0:][][(1, 0)]", "2\n1\n4\n3\n"),
+];
+
+/// Below a slice, in a filter that reads which document or file a value is from: these run on the
+/// streaming evaluator's own route (`yq_each_index_expr_generic`).
+#[rustfmt::skip]
+const STREAMED: &[(&str, &str)] = &[
+    (".l[0:][][(.l[0:][][(1, 0)] - 1)] | [., fi]", "[2,0]\n[1,0]\n[null,0]\n[null,0]\n[4,0]\n[3,0]\n[null,0]\n[null,0]\n"),
+    (".l[0:][][(1, 0)] | di", "0\n0\n0\n0\n"),
+    (".l[0:][][(1, 0)]? | di", "0\n0\n0\n0\n"),
+    (".l[0:][][(1, 5)] | di", "0\n0\n0\n0\n"),
+    (".l[0:][][(select(false), 1)] | di", "0\n0\n"),
+    (".l[0:][][(.l[][(1, 0)] - 1)] | di", "0\n0\n0\n0\n0\n0\n0\n0\n"),
 ];
 
 /// `m.aa` is an alias of `b`.
@@ -119,7 +131,8 @@ fn every_key_of_one_container_comes_before_the_next_9358() -> Result<()> {
 
 #[test]
 fn a_container_below_a_slice_is_read_in_the_same_order_9358() -> Result<()> {
-    check(DOC, SLICED)
+    check(DOC, SLICED)?;
+    check(DOC, STREAMED)
 }
 
 #[test]
@@ -144,6 +157,7 @@ fn an_error_in_the_key_list_prints_nothing_9358() -> Result<()> {
         ".m[][(\"n\", error(\"boom\"))]",
         "[.m.aa, .m.ab] | .[][(\"n\", error(\"boom\"))]",
         ".l[0:][][(1, error(\"boom\"))]",
+        ".l[0:][][(1, error(\"boom\"))] | di",
         "(.m[][(\"n\", error(\"boom\"))]) as $x ireduce (0; . + $x)",
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &["-o=json", "-I=0"])?;
@@ -163,6 +177,8 @@ fn a_halt_in_the_key_list_keeps_the_keys_before_it_9358() -> Result<()> {
         (".m[][(\"n\", halt)]", "1\n3\n"),
         ("[.m.aa, .m.ab] | .[][(\"n\", halt)]", "1\n3\n"),
         (".l[0:][][(1, halt)]", "2\n4\n"),
+        (".l[0:][][(1, halt)] | di", "0\n0\n"),
+        (".l[0:][][(halt, 1)] | di", ""),
         (".m[][(halt, \"n\")]", ""),
         ("(.m[][(\"n\", halt)]) as $x ireduce (0; . + $x)", ""),
     ] {
