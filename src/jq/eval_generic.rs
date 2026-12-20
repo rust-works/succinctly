@@ -62818,7 +62818,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             let escaped_before = at.prefetch_escaped.is_some_and(|escaped| escaped());
             // #9353: a yq fold source re-emits after a stage that matched nothing, so a `key` in
             // one stays a read.
-            let input = if S::TAG == EvalTag::Yq && at.prefetch.is_none() {
+            let input = if S::TAG == EvalTag::Yq {
                 let source_at = PathContextAt {
                     tracked_key: true,
                     ..*at

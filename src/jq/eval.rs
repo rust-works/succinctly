@@ -126367,12 +126367,15 @@ pub(crate) fn drive_yq_reemitting_source<S: EvalSemantics>(
     if produced || !matches!(flow, Flow::Exhausted) {
         return flow;
     }
+    // A stage that holds a value read elsewhere (a positioned filter's `key`, a variable) may
+    // stand for a read that yields nothing here, so it is left out.
+    let holds_a_read = |e: &Expr| matches!(e, Expr::TrackedVar(_) | Expr::DeferredVar(_));
     match yq_reemit_after_empty_stage(source, prefix_yields) {
-        Some(reemitted) => {
+        Some(reemitted) if !super::walk::any_subexpr(&reemitted, &mut |e| holds_a_read(e)) => {
             let _reemit = yq_empty_reemit::enter();
             drive_source_against_null::<S>(&reemitted, false, per_item)
         }
-        None => flow,
+        _ => flow,
     }
 }
 
