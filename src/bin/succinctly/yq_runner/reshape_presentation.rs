@@ -9,6 +9,7 @@ use super::{
     go_yaml_resolved_tag, is_closed_literal, is_custom_tag, reconcile_presentation, CommentTree,
     Expr, IndexMap, KeyCounts, NodeMeta, NumberRepr, ObjectMap, OwnedValue, ResultWithComments,
 };
+use indexmap::IndexSet;
 use succinctly::jq::document::{
     empty_elements_tail_gap_ok, empty_fields_tail_gap_ok, DistinctKeyCursors, DocumentCursor,
     DocumentElements, DocumentFields, DocumentValue,
@@ -21,8 +22,8 @@ use succinctly::jq::{
     yq_lower_omit_keys_meta, yq_omit_sequence_index, EvalSemantics, YqScalarNode, YqSemantics,
 };
 use succinctly::jq::{
-    ArithOp, AssignOp, Builtin, EvalError, Literal, LoadKind, MergeFlags, MetaSlot, ObjectKey,
-    MAX_VALUE_TREE_DEPTH,
+    ArithOp, AssignOp, Builtin, EvalError, Literal, LoadKind, MergeFlags, MetaSlot, ObjectEntry,
+    ObjectKey, MAX_VALUE_TREE_DEPTH,
 };
 
 /// Whether yq's key listing folds a repeated key into one (it does not: both are listed).
@@ -393,12 +394,80 @@ pub(super) fn scalar_arithmetic_pair(
     Some((result, CommentTree::leaf(meta)))
 }
 
-/// A closed literal's value, with no node of its own.
+/// A closed literal's value, with no node of its own: [`built_tree`].
 pub(super) fn closed_literal_pair(expr: &Expr) -> Option<ResultWithComments> {
     is_closed_literal(expr)
         .then(|| evaluated(expr, &OwnedValue::Null))
         .flatten()
-        .map(|value| (value, CommentTree::empty()))
+        .map(|value| {
+            let tree = built_tree(&value, &non_string_keys(expr), 0);
+            (value, tree)
+        })
+}
+
+/// The texts of the keys `expr` spells as a number, a boolean or null (`{1: 4}`, `{(1+1): 4}`),
+/// which yq writes bare where it quotes `{"1": 4}`. The value holds only the text of either.
+fn non_string_keys(expr: &Expr) -> IndexSet<String> {
+    let mut texts = IndexSet::new();
+    succinctly::jq::walk::any_subexpr(expr, &mut |e| {
+        if let Expr::Object(entries) = e {
+            for entry in entries {
+                let ObjectKey::Expr(key) = &entry.key else {
+                    continue;
+                };
+                if let Some(value) = evaluated(key, &OwnedValue::Null)
+                    .filter(|value| !matches!(value, OwnedValue::String(_)))
+                {
+                    let alone = Expr::Object(vec![ObjectEntry {
+                        key: ObjectKey::Expr(Box::new(Expr::tracked_value(value))),
+                        value: Expr::Literal(Literal::Null),
+                    }]);
+                    if let Some(OwnedValue::Object(map)) = evaluated(&alone, &OwnedValue::Null) {
+                        texts.extend(map.keys().map(str::to_string));
+                    }
+                }
+            }
+        }
+        false
+    });
+    texts
+}
+
+/// The tree of a value the filter built: no comments or styles, and every mapping key outside
+/// `bare` marked as the string it is, so that a merge which takes the key writes `"1"` and not `1`
+/// (#9303).
+fn built_tree(value: &OwnedValue, bare: &IndexSet<String>, depth: usize) -> CommentTree {
+    if depth >= MAX_VALUE_TREE_DEPTH {
+        return CommentTree::empty();
+    }
+    match value {
+        OwnedValue::Array(items) => CommentTree::array(
+            NodeMeta::empty(),
+            items
+                .iter()
+                .map(|v| built_tree(v, bare, depth + 1))
+                .collect(),
+        ),
+        OwnedValue::Object(map) => {
+            let mut fields = IndexMap::new();
+            let mut keys = IndexMap::new();
+            for (key, v) in map {
+                fields.insert(key.to_owned(), built_tree(v, bare, depth + 1));
+                if !bare.contains(key) {
+                    mark_string_key(&mut keys, key);
+                }
+            }
+            CommentTree::object(NodeMeta::empty(), fields, keys)
+        }
+        _ => CommentTree::empty(),
+    }
+}
+
+/// Mark `key` as a string the filter built, quoted where it would read back as another type.
+fn mark_string_key(keys: &mut IndexMap<String, KeyMeta>, key: &str) {
+    if let Some(meta) = KeyMeta::new(None, false, KEY_STYLE_STRING) {
+        keys.insert(key.to_owned(), meta);
+    }
 }
 
 /// The arithmetic a compound assignment writes back (`+=` is `+`, `*=` is `*` with its flags): the two
@@ -1900,10 +1969,7 @@ fn entry_pair_opt<C: DocumentCursor>(
         }
         Expr::Builtin(Builtin::KeysUnsorted) => Some((node_keys_pair(root)?, false)),
         Expr::Builtin(Builtin::ToEntries) => Some((node_entries_pair(root, &[], depth)?, false)),
-        _ if is_closed_literal(e) => Some((
-            (evaluated(e, &OwnedValue::Null)?, CommentTree::empty()),
-            false,
-        )),
+        _ if is_closed_literal(e) => Some((closed_literal_pair(e)?, false)),
         _ if static_path(e) => {
             let at = land(e, start())?;
             let absent = at.node.is_none() && !at.element;
@@ -1937,6 +2003,7 @@ fn construct<C: DocumentCursor>(expr: &Expr, root: &C, depth: usize) -> Option<R
         Expr::Object(entries) => {
             let mut values = IndexMap::new();
             let mut trees = IndexMap::new();
+            let mut keys = IndexMap::new();
             for (position, e) in entries.iter().enumerate() {
                 let ObjectKey::Literal(key) = &e.key else {
                     return None;
@@ -1948,10 +2015,11 @@ fn construct<C: DocumentCursor>(expr: &Expr, root: &C, depth: usize) -> Option<R
                 as_mapping_entry(position, &v, &mut t);
                 values.insert(key.clone(), v);
                 trees.insert(key.clone(), t);
+                mark_string_key(&mut keys, key);
             }
             Some((
                 OwnedValue::Object(values.into()),
-                CommentTree::object(NodeMeta::empty(), trees, IndexMap::new()),
+                CommentTree::object(NodeMeta::empty(), trees, keys),
             ))
         }
         Expr::Slice { start, end, .. } => {
@@ -2380,7 +2448,7 @@ fn eval_all_pair(expr: &Expr, docs: &[EaDocument], depth: usize) -> Option<Resul
             {
                 return None;
             }
-            let mut acc = (evaluated(init, &OwnedValue::Null)?, CommentTree::empty());
+            let mut acc = closed_literal_pair(init)?;
             // A `null` document gives the merge none of its comments (#8127: the first file's
             // header over one is gone in yq's result).
             let null = (OwnedValue::Null, CommentTree::empty());
@@ -3235,7 +3303,7 @@ fn trace_at_depth(
             let tree = renamed_tree(value, &result, tree, &is_string, depth + 1)?;
             Some((result, tree))
         }
-        _ if is_closed_literal(expr) => Some((evaluated(expr, value)?, CommentTree::empty())),
+        _ if is_closed_literal(expr) => closed_literal_pair(expr),
         _ => None,
     }
 }
@@ -4122,6 +4190,21 @@ fn merge_tree(
                     !(merge_dropped && (*tag == "!!merge" || *tag == "tag:yaml.org,2002:merge"))
                 })
                 .map(str::to_string);
+            // A string key the filter built under a value taken from a plain `1:` keeps that
+            // spelling, as yq's `*` writes the right key (#9303).
+            let key_style = if key_style == KEY_STYLE_STRING
+                && !flags.only_new
+                && lvalue.is_some()
+                && rvalue.is_some()
+                && matches!(rt, CommentTree::Object(..))
+                && rt.key_style(key).is_empty()
+                && rt.key_tag(key).is_none()
+                && go_yaml_resolved_tag(key) != "!!str"
+            {
+                ""
+            } else {
+                key_style
+            };
             let (key_style, key_tag, key_anchor) = match copied_key {
                 Some(copied) => copied,
                 None => (
