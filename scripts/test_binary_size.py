@@ -469,10 +469,13 @@ class WhereTheBudgetIsEnforcedTests(unittest.TestCase):
         # Every archive a build makes is attached, and under the artifact pattern the job downloads.
         archives = re.findall(r"\n\s+archive-name: (\S+)\n", build)
         self.assertEqual(len(archives), 4)
+        pattern = re.search(r"\n\s+pattern: (\S+)\*\n", create)
+        self.assertIsNotNone(pattern)
+        self.assertIn("\n        overwrite: true ", build)  # or re-running every job stops at the upload
         attached = commands(create, "gh release create")[0]
         for archive in archives:
             with self.subTest(archive=archive):
-                self.assertTrue(archive.startswith("succinctly-"))
+                self.assertTrue(archive.startswith(pattern.group(1)))
                 self.assertIn(f" {archive}", attached)
 
     def test_the_scheduled_job_tracks_each_perf_guard_leg_from_its_artifact(self):

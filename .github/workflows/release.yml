@@ -132,6 +132,7 @@ jobs:
       with:
         name: ${{ matrix.archive-name }}
         path: archive/${{ matrix.archive-name }}
+        overwrite: true           # a re-run of this job stays in the same run id
         if-no-files-found: error
 
   # After every build, so a failure in one (the size budget, a stale link order, a platform that does

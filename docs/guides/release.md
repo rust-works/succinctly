@@ -297,7 +297,9 @@ script, and never raise it to within 1 MiB of the limit.
    - **Build failure**, the size budget included: no GitHub release was created. Fix the issue, delete the tag, and
      re-release
    - **crates.io publish failed**: Check `CARGO_REGISTRY_TOKEN` is valid
-   - **Creating the release failed**: look for a leftover draft on the Releases page, delete it, and re-run the job
+   - **Creating the release failed**: look for a leftover draft on the Releases page, delete it, and re-run the job.
+     If the release was published and the job still failed, the re-run stops at `a release with the same tag name already
+     exists` and the crate is never published: delete the release, keep the tag, and re-run
 
 ### Deleting a failed release
 
