@@ -61346,8 +61346,14 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     // #2522: whether the filter reads its target's position, and the prefix
     // it stands under -- see the eager loop below.
+    // In yq a write passes its node on, so a `key` or `path` read after one is still the
+    // target's (#9335).
     let positioned = needs_path_context(filter_expr)
-        && super::eval_generic::path_context_at_resolvable(filter_expr);
+        && if S::TAG == EvalTag::Yq {
+            super::eval_generic::path_context_at_resolvable_past_writes(filter_expr)
+        } else {
+            super::eval_generic::path_context_at_resolvable(filter_expr)
+        };
 
     // #2974: jq's `|=` is `_modify(paths; f)`, a `reduce path(paths) as $p`
     // that updates one path before asking for the next, so a filter that
@@ -61629,10 +61635,34 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // is itself a shape-preserving write (`.b |= (.p = 9)` mutates the shared
     // node in yq; `.b |= 5` rebinds the position) -- see `alias_identity`.
     // #9311: a body of writes runs as writes to the document where it goes through an alias.
+    // #9335: and so does one whose position reads the filter rewrite cannot answer.
+    // One concrete target only: each write of that route reads the whole document, and a
+    // fan-out (`.l[]`) left unexpanded would give every member the last one's position.
+    // A target that is itself an alias stays with the alias rules (`body_needs_document`). So
+    // does a condition asked of a missing or `null` target: yq creates the target before it
+    // asks, and a body that then passes nothing on leaves it `null`.
+    // Decided before the redirect below, which a `true` here switches on for an alias target.
+    let reads_on_document = S::TAG == EvalTag::Yq
+        && !positioned
+        && paths.len() == 1
+        && needs_path_context(filter_expr)
+        && body_reads_position_on_document(filter_expr)
+        && !any_subexpr(&paths[0], &mut |e| {
+            matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+        })
+        && alias_identity::concrete_steps(&paths[0], &result).is_some_and(|steps| {
+            let mut components = Vec::new();
+            push_path_components(&mut components, &paths[0]);
+            !alias_identity::is_alias_at(&result, &components)
+                && (!body_has_condition(filter_expr)
+                    || get_value_at_path(&result, &steps)
+                        .is_some_and(|value| !matches!(value, OwnedValue::Null)))
+        });
     let body_on_document = S::TAG == EvalTag::Yq
-        && alias_identity::active()
-        && body_runs_on_document(filter_expr)
-        && !body_copies_a_node_into_itself(&paths, filter_expr, &result);
+        && (reads_on_document || (alias_identity::active() && body_runs_on_document(filter_expr)))
+        // Only aliases can make a node hold itself; without one, `.m = parent` copies a value.
+        && !(alias_identity::active()
+            && body_copies_a_node_into_itself(&paths, filter_expr, &result));
     let update_redirect = alias_identity::Redirect {
         through_terminal: body_on_document
             || (is_alias_sensitive_assign(filter_expr) && !assigns_to_its_own_target(filter_expr)),
@@ -61667,9 +61697,10 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         });
     }
     let body_on_document = body_on_document
-        && targeted.iter().any(|(target, alias)| {
-            body_needs_document(target, alias.is_some(), filter_expr, &result)
-        });
+        && (reads_on_document
+            || targeted.iter().any(|(target, alias)| {
+                body_needs_document(target, alias.is_some(), filter_expr, &result)
+            }));
     // yq runs an update's targets from the last to the first and a `with`'s from the first to the
     // last (#8209), which shows once two of them write one node. The parser keeps the group a
     // `|=` needs around a body of writes and drops it from a `with`'s (`with_update_effect`).
@@ -61873,10 +61904,13 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
     for idx in 0..paths.len() {
         if body_on_document {
+            let on_document = reads_on_document
+                || body_needs_document(&paths[idx], target_was_alias[idx], filter_expr, &result);
             match eval_update_body_for_one::<S>(
                 &mut result,
                 &mut pre,
                 &paths[last_rebased_idx..=idx],
+                on_document,
                 target_aliases[idx].as_ref(),
                 filter_expr,
                 first_write,
@@ -62565,33 +62599,78 @@ fn flush_alias_update_range(
 /// Anything that reads where it stands by climbing, whose order can be observed, or whose path starts
 /// at a variable or a slice is left to the body's own run over the target's value.
 fn body_runs_on_document(body: &Expr) -> bool {
-    fn below(path: &Expr) -> bool {
-        !is_root_path(path)
-            && !path_starts_with_slice(path)
-            && !any_subexpr(path, &mut |e| {
-                matches!(e, Expr::Var(_) | Expr::TrackedVar(_))
-            })
-    }
-    fn chain(body: &Expr) -> bool {
-        match body {
-            Expr::Identity | Expr::Builtin(Builtin::Select(_)) => true,
-            stage if is_discarded_stage(stage) => true,
-            Expr::Paren(inner) => chain(inner),
-            Expr::Pipe(stages) => stages.iter().all(chain),
-            Expr::If {
-                then_branch,
-                else_branch,
-                ..
-            } => chain(then_branch) && chain(else_branch),
-            Expr::Assign { path, .. }
-            | Expr::Update { path, .. }
-            | Expr::CompoundAssign { path, .. }
-            | Expr::AlternativeAssign { path, .. }
-            | Expr::Builtin(Builtin::Del(path)) => below(path),
-            _ => false,
+    body_is_write_chain(body, false)
+        && !reads_parent_or_eval(body)
+        && !super::eval_generic::update_order_is_seen(body)
+}
+
+/// Whether `body` is writes, `select`s, `if`s and discarded stages of them, each write to a path
+/// below the target, or to the target itself where `at_target` allows it.
+fn body_is_write_chain(body: &Expr, at_target: bool) -> bool {
+    match body {
+        Expr::Identity | Expr::Builtin(Builtin::Select(_)) => true,
+        stage if is_discarded_stage(stage) => true,
+        Expr::Paren(inner) => body_is_write_chain(inner, at_target),
+        Expr::Pipe(stages) => stages
+            .iter()
+            .all(|stage| body_is_write_chain(stage, at_target)),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            body_is_write_chain(then_branch, at_target)
+                && body_is_write_chain(else_branch, at_target)
         }
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. } => {
+            (at_target || !is_root_path(path)) && !path_leaves_the_target(path)
+        }
+        Expr::Builtin(Builtin::Del(path)) => !is_root_path(path) && !path_leaves_the_target(path),
+        _ => false,
     }
-    chain(body) && !reads_parent_or_eval(body) && !super::eval_generic::update_order_is_seen(body)
+}
+
+/// Whether an update body asks a condition of the node it stands on.
+fn body_has_condition(body: &Expr) -> bool {
+    any_subexpr(body, &mut |e| {
+        matches!(e, Expr::Builtin(Builtin::Select(_)) | Expr::If { .. })
+    })
+}
+
+/// Whether a write path of an update body cannot be spelled below its target (#9311): it starts
+/// at a slice or a variable.
+fn path_leaves_the_target(path: &Expr) -> bool {
+    path_starts_with_slice(path)
+        || any_subexpr(path, &mut |e| {
+            matches!(e, Expr::Var(_) | Expr::TrackedVar(_))
+        })
+}
+
+/// Whether an update body that reads where it stands, in a way the constants of a positioned
+/// filter cannot answer, can run as writes to the document instead (#9335): a `parent` after a
+/// write holds what the writes so far have left (`.a |= (.n = 9 | .m = (parent | .a.n))` writes
+/// `m: 9`), and a condition may navigate before it reads (`select(.l | key == "l")`). A write to the
+/// target itself (`. = . + 1`) is one of them only where the document has no alias to rebind.
+/// A body with no write keeps the run over the target's value.
+fn body_reads_position_on_document(body: &Expr) -> bool {
+    body_is_write_chain(body, !alias_identity::active())
+        && any_subexpr(body, &mut |e| {
+            matches!(
+                e,
+                Expr::Assign { .. }
+                    | Expr::Update { .. }
+                    | Expr::CompoundAssign { .. }
+                    | Expr::AlternativeAssign { .. }
+                    | Expr::Builtin(Builtin::Del(_))
+            )
+        })
+        && !any_subexpr(body, &mut |e| {
+            matches!(e, Expr::Builtin(Builtin::EvalExpr(..)))
+        })
+        && !super::eval_generic::update_order_is_seen(body)
 }
 
 /// Whether a write of `body` (which [`body_runs_on_document`]) at `target` goes through an alias
@@ -62962,17 +63041,19 @@ fn eval_update_body_for_one<S: EvalSemantics>(
     result: &mut OwnedValue,
     pre: &mut Option<OwnedValue>,
     targets: &[Expr],
+    on_document: bool,
     alias: Option<&Expr>,
     filter_expr: &Expr,
     first_write: (bool, u32),
 ) -> Result<bool, EvalEscape> {
-    let (Some((target, written)), Some(prev)) = (targets.split_last(), pre.as_mut()) else {
+    let Some((target, written)) = targets.split_last() else {
         return Ok(false);
     };
-    if !body_needs_document(target, alias.is_some(), filter_expr, result) {
+    if !on_document {
         return Ok(false);
     }
-    if !written.is_empty() {
+    // No snapshot, no alias: nothing to flush.
+    if let Some(prev) = pre.as_mut().filter(|_| !written.is_empty()) {
         flush_alias_update_range(
             prev,
             result,
@@ -62987,7 +63068,9 @@ fn eval_update_body_for_one<S: EvalSemantics>(
     let mut doc = result.clone();
     match run_body_on_document::<S>(&mut doc, target, alias, filter_expr) {
         Ok(_) => {
-            *prev = doc.clone();
+            if let Some(prev) = pre.as_mut() {
+                *prev = doc.clone();
+            }
             *result = doc;
             Ok(true)
         }
