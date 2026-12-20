@@ -31112,13 +31112,9 @@ fn identity_from_origin<V: DocumentValue>(
     jq_mode: bool,
 ) -> Option<OwnedIdentity<V>> {
     match origin {
-        // The copy a variable holds has no placed items (#9408): `.s as $x | $x[1] | key + 1 | path`
-        // is `[]` in yq.
-        BindOrigin::Node { .. } => bind_origin_cursor(&Some(origin.clone()), anchor?).map(|c| {
-            let mut id = OwnedIdentity::kept(c);
-            id.placed_items = false;
-            id
-        }),
+        BindOrigin::Node { .. } => {
+            bind_origin_cursor(&Some(origin.clone()), anchor?).map(OwnedIdentity::kept)
+        }
         BindOrigin::Constructed(_) => None,
         BindOrigin::Owned {
             base: None,
