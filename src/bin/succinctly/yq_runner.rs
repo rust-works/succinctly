@@ -3861,6 +3861,7 @@ fn to_owned_canonicalizing_numbers_at_depth<V: DocumentValue>(
                 &mut guard,
                 is_first,
             )?;
+            map.note_key::<YqSemantics, _>(&key, &key_cursor);
             // yq keeps a repeated mapping key's earlier entry (ADR-0027, #1344).
             map.push::<YqSemantics>(
                 key,

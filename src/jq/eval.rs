@@ -12893,7 +12893,7 @@ pub(crate) fn json_spelled_to_owned<S: EvalSemantics>(
 /// ordinary deep `..`/`recurse` document navigation, which is why this
 /// needs the higher, separately-tuned ceiling rather than
 /// `eval_generic::MAX_NESTING_DEPTH`.
-fn to_owned_lossy<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
+pub(crate) fn to_owned_lossy<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
     value: &StandardJson<'_, W>,
 ) -> OwnedValue {
     to_owned_lossy_at_depth::<S, W>(value, 0)
@@ -12946,6 +12946,7 @@ fn to_owned_lossy_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
                 // Get the key as a string
                 if let StandardJson::String(key_str_val) = field.key() {
                     if let Ok(cow) = key_str_val.as_str() {
+                        map.note_key::<S, _>(&cow, &field.key_cursor());
                         map.push_shared::<S>(
                             super::value::SharableString::from(cow),
                             to_owned_lossy_at_depth::<S, W>(&field.value(), depth + 1),
@@ -13470,6 +13471,7 @@ fn to_owned_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
                     &mut guard,
                     is_first,
                 )?;
+                map.note_key_value_read::<S, _>(&key, &key_cursor, Some(&key_value));
                 map.push_shared::<S>(
                     key,
                     to_owned_at_depth::<S, W>(&field_value, Some(&value_cursor), depth + 1)?,

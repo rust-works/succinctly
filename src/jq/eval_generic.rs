@@ -136,8 +136,8 @@ use super::tail_call::{
 };
 use super::value::FieldMap;
 use super::value::{
-    jq_literal_int_to_f64, owned_value_eq, subarray_indices, NodeSource, NumberRepr, ObjectMapOf,
-    OwnedValue, SharableString, SrcRef, Teardown,
+    jq_literal_int_to_f64, owned_value_eq, subarray_indices, KeyNote, KeyNotes, NodeSource,
+    NumberRepr, ObjectMapOf, OwnedValue, SharableString, SrcRef, Teardown,
 };
 use super::walk::any_subexpr;
 
@@ -839,6 +839,7 @@ fn to_owned_checked_at_depth<S: EvalSemantics, V: DocumentValue>(
                 &mut guard,
                 is_first,
             )?;
+            map.note_key_value_read::<S, _>(&key, &key_cursor, Some(&key_value));
             map.push_shared::<S>(
                 key,
                 to_owned_checked_at_depth::<S, _>(&field_value, depth + 1)?,
@@ -1097,6 +1098,7 @@ fn to_owned_at_depth<S: EvalSemantics, V: DocumentValue>(
                 &mut guard,
                 is_first,
             )?;
+            map.note_key_value_read::<S, _>(&key, &key_cursor, Some(&key_value));
             map.push_shared::<S>(
                 key,
                 to_owned_at_depth::<S, _>(&field_value, Some(&value_cursor), depth + 1)?,
@@ -1926,6 +1928,8 @@ pub struct ObjectBuilder<V: Teardown> {
     plain: FieldMap<V>,
     shadowed: Option<ObjectMapOf<V>>,
     copied_merge: bool,
+    /// The members' key notes (ADR-0034, #6547), `None` until one has one.
+    notes: Option<Box<KeyNotes>>,
 }
 
 impl<V: Clone + Teardown> Default for ObjectBuilder<V> {
@@ -1947,6 +1951,34 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
             plain: FieldMap::with_capacity(capacity),
             shadowed: None,
             copied_merge: false,
+            notes: None,
+        }
+    }
+
+    /// Records what the key at `key_cursor`, whose text is `key`, is beyond that text (#6547). A
+    /// walk over a document calls it once per member, beside its push. Nothing in jq mode.
+    #[inline]
+    pub fn note_key<S: EvalSemantics, C: DocumentCursor>(&mut self, key: &str, key_cursor: &C) {
+        if S::TAG == EvalTag::Yq {
+            self.note_key_value_read::<S, C>(key, key_cursor, None);
+        }
+    }
+
+    /// [`note_key`](Self::note_key) for a walk that has already read the key: reading it again
+    /// from its cursor decodes it twice and takes the position lookups off their sequential path,
+    /// which was a fifth of a write to a mapping of integer keys.
+    #[inline]
+    pub(crate) fn note_key_value_read<S: EvalSemantics, C: DocumentCursor>(
+        &mut self,
+        key: &str,
+        key_cursor: &C,
+        key_value: Option<&C::Value>,
+    ) {
+        if S::TAG == EvalTag::Yq {
+            let note = key_note_of_cursor(key, key_cursor, key_value);
+            if note.is_some() || self.notes.is_some() {
+                self.notes.get_or_insert_with(Box::default).push(key, note);
+            }
         }
     }
 
@@ -2008,8 +2040,64 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
         if self.copied_merge {
             out.set_copied_merge(true);
         }
+        if let Some(notes) = self.notes {
+            out.set_key_notes(*notes);
+        }
         out
     }
+}
+
+/// What the mapping key at `key_cursor`, whose text is `key`, is beyond that text (ADR-0034,
+/// #6547); `None` when the text says it all, and for a collection key (step 5 of the ADR).
+///
+/// A key of the reindex bridge is what the bridge carried for it. One that lost its note stays
+/// without one: its text is all there is, and calling it a string would be a guess.
+///
+/// `key_value` is the cursor's value where the caller has it.
+fn key_note_of_cursor<C: DocumentCursor>(
+    key: &str,
+    key_cursor: &C,
+    key_value: Option<&C::Value>,
+) -> Option<KeyNote> {
+    if let Some(carried) = key_cursor.bridged_key_note() {
+        return carried.cloned();
+    }
+    if key_cursor.document_has_aliases() && key_cursor.is_alias() {
+        return Some(KeyNote::Alias);
+    }
+    if let Some(tag) = key_cursor.explicit_tag_of_non_alias() {
+        let tag = crate::yaml::reported_tag(tag);
+        if tag != "!!str" {
+            return Some(KeyNote::Tagged(tag.into()));
+        }
+        return key_text_may_mislead(key).then_some(KeyNote::Str);
+    }
+    if !key_text_may_mislead(key) {
+        return None;
+    }
+    let read;
+    let value = match key_value {
+        Some(value) => value,
+        None => {
+            read = key_cursor.value();
+            &read
+        }
+    };
+    if value.as_object().is_some() || value.as_array().is_some() {
+        return None;
+    }
+    Some(match key_cursor.plain_scalar_source(value) {
+        None => KeyNote::Str,
+        Some(_) if key == "<<" => KeyNote::Merge,
+        Some(_) => KeyNote::Plain,
+    })
+}
+
+/// Whether a plain key spelled `key` is something other than a string, so that the text alone does
+/// not say which of the two a key is.
+fn key_text_may_mislead(key: &str) -> bool {
+    (key == "<<" || key_spelling_may_retype(key))
+        && crate::yaml::go_yaml_resolved_tag(key) != "!!str"
 }
 
 /// The most members an array element's object pre-sizes its map for from the
@@ -2457,12 +2545,13 @@ fn to_owned_cursor_at_depth_holed<
             && !H::ACTIVE
         {
             // A format that holds each member's value and checks no member
-            // delimiters needs neither the key cursor nor the whole
-            // `DocumentField`: the same key rule (`resolve_display_key`, the
-            // half of `checked_key` that is not a delimiter check) on a
-            // slimmer member (#2664).
-            f.try_for_each_member(|key, member_value, value_cursor| {
-                let key = checked_member_key_shared::<S, _, _>(&key, &f, map.map(), &mut guard)?;
+            // delimiters does not need the whole `DocumentField`, and the
+            // key cursor only for the key's note (#6547): the same key rule
+            // (`resolve_display_key`, the half of `checked_key` that is not
+            // a delimiter check) on a slimmer member (#2664).
+            f.try_for_each_member(|key_value, member_value, key_cursor, value_cursor| {
+                let key =
+                    checked_member_key_shared::<S, _, _>(&key_value, &f, map.map(), &mut guard)?;
                 let child = walk_child::<S, _, B>(
                     &value_cursor,
                     Some(member_value),
@@ -2472,6 +2561,7 @@ fn to_owned_cursor_at_depth_holed<
                     scalar_override,
                     nested,
                 )?;
+                map.note_key_value_read::<S, _>(&key, &key_cursor, Some(&key_value));
                 map.push_shared::<S>(key, child);
                 Ok(())
             })?;
@@ -2549,6 +2639,7 @@ fn to_owned_cursor_at_depth_holed<
                 }
             }
             if B::KEEPS_MEMBERS {
+                map.note_key_value_read::<S, _>(&key, &key_cursor, Some(&key_value));
                 map.push_shared::<S>(key, child);
             }
             last_field = Some(value_cursor);
@@ -5833,6 +5924,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             if silent == SilentSubtrees::Collapse {
                 c.collapse_if_silent();
             }
+            map.note_key_value_read::<S, _>(&key, &key_cursor, Some(&key_value));
             map.push::<S>(key.clone(), v);
             // #6335: the entry this one replaces in the by-key tree is a shadow, whose own
             // spelling (`a:`, `~`) would otherwise be lost.
@@ -7893,6 +7985,7 @@ fn owned_from_standard_json_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
                     None => return Err(EvalError::malformed_json_text(field.key_cursor().text())),
                 };
                 let value = owned_from_standard_json_at_depth::<S, W>(&field.value(), depth + 1)?;
+                map.note_key::<S, _>(&key, &field.key_cursor());
                 map.push::<S>(key, value);
                 remaining = rest;
             }
@@ -95174,7 +95267,7 @@ mod tests {
         let fields = index.root(json).value().as_object().expect("an object");
         let mut seen = Vec::new();
         fields
-            .try_for_each_member(|key, _value, cursor| {
+            .try_for_each_member(|key, _value, _key_cursor, cursor| {
                 seen.push((
                     key.as_str().map(|k| k.to_string()),
                     to_owned_cursor::<JqSemantics, _>(&cursor)
@@ -95194,7 +95287,7 @@ mod tests {
         );
 
         let mut visited = 0;
-        let stopped = fields.try_for_each_member(|_, _, _| {
+        let stopped = fields.try_for_each_member(|_, _, _, _| {
             visited += 1;
             Err(EvalError::new("stop"))
         });
@@ -95206,7 +95299,7 @@ mod tests {
         let index = JsonIndex::build(unpaired);
         let fields = index.root(unpaired).value().as_object().expect("an object");
         let mut visited = 0;
-        let result = fields.try_for_each_member(|_, _, _| {
+        let result = fields.try_for_each_member(|_, _, _, _| {
             visited += 1;
             Ok(())
         });
@@ -105967,6 +106060,107 @@ mod direct_select_and_object_fastpath_tests {
             run_yaml("a: ~\nb: True\nc: 0x10\n", r#""\(.a)-\(.b)-\(.c)""#).unwrap(),
             vec![OwnedValue::String("null-true-16".into())]
         );
+    }
+
+    /// #6547 (ADR-0034): every walk that copies a yq document's mapping notes the same keys, each
+    /// repeated key's entries apart, and the reindex bridge carries the notes.
+    #[test]
+    fn copying_a_mapping_notes_its_keys_and_the_bridge_carries_them_6547() {
+        use crate::yaml::YamlIndex;
+
+        let yaml =
+            b"x: &k 5\nm:\n  \"200\": a\n  200: b\n  !!str 7: c\n  !t 8: d\n  !t name: e\n  \
+            ~: f\n  \"~\": g\n  true: h\n  *k : i\n  type: j\n  \"<<\": k\n  200: l\n";
+        let index = YamlIndex::build_yq(yaml).unwrap();
+        let top = index.root(yaml).first_child().expect("document root");
+        let cursor = top.value().as_object().unwrap().find_cursor("m").unwrap();
+        let check = |route: &str, copied: &OwnedValue| {
+            let OwnedValue::Object(map) = copied else {
+                panic!("{route}: expected an object, got {copied:?}");
+            };
+            let tagged = KeyNote::Tagged("!t".into());
+            let expected = [
+                ("200", Some(&KeyNote::Str)),
+                ("200", Some(&KeyNote::Plain)),
+                ("7", Some(&KeyNote::Str)),
+                ("8", Some(&tagged)),
+                ("name", Some(&tagged)),
+                ("~", Some(&KeyNote::Plain)),
+                ("~", Some(&KeyNote::Str)),
+                ("true", Some(&KeyNote::Plain)),
+                ("5", Some(&KeyNote::Alias)),
+                ("type", None),
+                ("<<", Some(&KeyNote::Str)),
+                ("200", Some(&KeyNote::Plain)),
+            ];
+            let keys = map.occurrences().map(|(key, _)| key);
+            let noted: Vec<_> = keys.zip(map.occurrence_notes()).collect();
+            assert_eq!(noted, expected, "{route}");
+        };
+        let copied = to_owned_cursor::<YqSemantics, _>(&cursor).unwrap();
+        check("cursor walk", &copied);
+        check(
+            "value walk",
+            &to_owned::<YqSemantics, _>(&cursor.value()).unwrap(),
+        );
+        check(
+            "checked value walk",
+            &to_owned_checked::<YqSemantics, _>(&cursor.value()).unwrap(),
+        );
+
+        let doc = copied.reindexed::<YqSemantics>().unwrap();
+        let root = doc.root();
+        check(
+            "bridge, cursor walk",
+            &to_owned_cursor::<YqSemantics, _>(&root).unwrap(),
+        );
+        check(
+            "bridge, value walk",
+            &to_owned::<YqSemantics, _>(&root.value()).unwrap(),
+        );
+        check(
+            "bridge, StandardJson walk",
+            &owned_from_standard_json::<YqSemantics, _>(&root.value()).unwrap(),
+        );
+        check(
+            "bridge, eval.rs walk",
+            &crate::jq::eval::to_owned::<YqSemantics, _>(&root.value()).unwrap(),
+        );
+        check(
+            "bridge, lossy walk",
+            &crate::jq::eval::to_owned_lossy::<YqSemantics, _>(&root.value()),
+        );
+        // The notes are yq's alone, whatever document they are asked of.
+        let jq = to_owned_cursor::<JqSemantics, _>(&root).unwrap();
+        assert!(matches!(&jq, OwnedValue::Object(map) if map.key_notes().is_none()));
+    }
+
+    /// #6547: a key is noted only when its text is not enough. A JSON document's keys are strings,
+    /// and a bridge key that lost its note stays without one.
+    #[test]
+    fn a_key_is_noted_only_when_its_text_is_not_enough_6547() {
+        use crate::json::JsonIndex;
+
+        let notes = |value: &OwnedValue| match value {
+            OwnedValue::Object(map) => map.key_notes().cloned(),
+            other => panic!("expected an object, got {other:?}"),
+        };
+        let text = br#"{"name":1,"type":2,"off":3,"1st":4}"#;
+        let index = JsonIndex::build(text);
+        let plain = to_owned_cursor::<YqSemantics, _>(&index.root(text)).unwrap();
+        assert_eq!(notes(&plain), None);
+
+        let text = br#"{"200":1}"#;
+        let index = JsonIndex::build(text);
+        let root = index.root(text);
+        let held = notes(&to_owned_cursor::<YqSemantics, _>(&root).unwrap()).unwrap();
+        assert_eq!(held.live("200"), Some(&KeyNote::Str));
+        let jq = to_owned_cursor::<JqSemantics, _>(&root).unwrap();
+        assert_eq!(notes(&jq), None);
+
+        let doc = jq.reindexed::<YqSemantics>().unwrap();
+        let back = to_owned_cursor::<YqSemantics, _>(&doc.root()).unwrap();
+        assert_eq!(notes(&back), None, "a lost note is not a string's");
     }
 
     /// #8766: `copied_merge` survives a `ReindexedDoc` crossing (`(.a[0] | .z = 9) | select(.z == 9)`)
