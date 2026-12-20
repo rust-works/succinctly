@@ -214,7 +214,7 @@ All Unix binaries are stripped for smaller size.
 
 The stripped Linux x64 and ARM64 binaries have a size budget, `tests/data/binary-size-budget.json` (#7390). CI's
 `Perf Regression Guard` legs build this workflow's command and strip a copy (`scripts/binary_size.py`). A pull request
-fails when its stripped binary is more than `max_pr_growth` (1%) larger than its base's, the binary the perf guard
+fails when its stripped binary is more than `max_pr_growth` (0.5%) larger than its base's, the binary the perf guard
 compares with; a line `[size-growth: ok #N]` in a commit message or the PR body waives that for intended growth
 (#7959). The budget is only a report on a pull request and on a push to main, because the drift of many small merges
 is what uses it up, and failing every push to main would leave main red with no owner. Two places catch that drift:
