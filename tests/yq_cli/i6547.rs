@@ -109,3 +109,18 @@ fn key_of_a_built_mappings_member_is_typed_6547() -> Result<()> {
         (doc, ".m |= sort_keys(.) | [.m[] | key]", r#"[1,"2"]"#),
     ])
 }
+
+/// What a mapping's keys have in common says nothing of a key it lacks: `.["3"]` is a string step.
+#[test]
+#[rustfmt::skip]
+fn key_of_an_absent_member_of_a_built_mapping_6547() -> Result<()> {
+    let doc = "m: {1: a, \"2\": b, k: c}\n";
+    check(&[
+        (doc, ".m + {} | .[\"3\"] | key", r#""3""#),
+        (doc, ".m + {} | .[\"4\"] | key | tag", r#""!!str""#),
+        (doc, ".m + {} | .[\"1.5\"] | key", r#""1.5""#),
+        (doc, "{\"z\": .m} | .z[\"3\"] | key", r#""3""#),
+        (doc, ".m | .q = 1 | .[\"3\"] | key", r#""3""#),
+        (doc, ".m + {} | .[\"1\"] | key", "1"),
+    ])
+}

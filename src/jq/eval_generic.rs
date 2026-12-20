@@ -2225,6 +2225,12 @@ pub(crate) fn bridged_key_value<C: DocumentCursor>(key: &str, cursor: &C) -> Opt
     noted_key_value(key, cursor.bridged_key_note(key)?)
 }
 
+/// [`noted_key_value`] for the key `key` of `map`. `None` where the mapping lacks it: the note that
+/// the keys of a mapping share says nothing of a key that is not there.
+pub(crate) fn held_key_value(map: &super::value::ObjectMap, key: &str) -> Option<OwnedValue> {
+    noted_key_value(key, map.key_note(key)).filter(|_| map.contains_key(key))
+}
+
 /// The key `component` of the built mapping `parent`, where its note says that it is no string
 /// (#6547). `None` in jq mode, and for an element of an array.
 fn noted_member_key<S: EvalSemantics>(
@@ -2237,7 +2243,7 @@ fn noted_member_key<S: EvalSemantics>(
     let (OwnedValue::Object(members), OwnedValue::String(key)) = (parent, component) else {
         return None;
     };
-    noted_key_value(key, members.key_note(key))
+    held_key_value(members, key)
 }
 
 /// What an element of `keys` is when it is not the key's own cursor: the text the reader put in
