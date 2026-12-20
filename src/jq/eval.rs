@@ -61136,6 +61136,7 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
     scalar_slice_noop: bool,
 ) -> QueryResult<'a, W> {
+    #[cfg(feature = "std")]
     if S::TAG == EvalTag::Yq && alias_identity::active() {
         if let Some([write, value]) = split_body_write(path_expr, filter_expr) {
             let doc = match to_owned::<S, _>(&input) {
@@ -61166,6 +61167,7 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// value (#9322): yq makes `.m |= (.e.p = 9 | .n)` as `.m.e.p = 9 | .m |= .n`, so the write reaches
 /// the node an alias names, and `.m |= (.e | .p = 3)` as `.m.e.p = 3 | .m |= .e`. `None` for any
 /// other body, and where the target is not one fixed place.
+#[cfg(feature = "std")]
 fn split_body_write(target: &Expr, body: &Expr) -> Option<[Expr; 2]> {
     fn flatten<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) {
         match body {
