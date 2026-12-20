@@ -12,6 +12,8 @@
 //! - a write that replaces, removes or shifts the target (`.m.a = (.m = {} | 2)`), or under `op=` one
 //!   that changes the value the operator reads (`.n += (.n = 8 | 1)`);
 //! - two writes that may meet in one node through an alias;
+//! - a removal from a list that holds an anchor or an alias: the marks of the items after it are moved
+//!   by the stages of the filter, which do not show this one;
 //! - a target of many nodes, unless the writes give the same document when repeated: yq evaluates the
 //!   right side once for each node;
 //! - a target past the end of a list, where the right side has a negative index: yq pads the list
@@ -24,9 +26,9 @@ use alloc::vec::Vec;
 
 use super::alias_identity::touches_shared_node;
 use super::{
-    any_subexpr, array_slot, contains_assign, flatten_stages, path_below, push_path_components,
-    reads_no_input, unwrap_path_component, vec_with_capacity, written_path, yq_assign_rhs_unused,
-    Builtin, EvalSemantics, Expr, OwnedValue,
+    any_subexpr, array_slot, contains_assign, flatten_components, flatten_stages, path_below,
+    push_path_components, reads_no_input, unwrap_path_component, vec_with_capacity, written_path,
+    yq_assign_rhs_unused, Builtin, EvalSemantics, Expr, OwnedValue,
 };
 
 /// One step of a path, as the document resolves it.
@@ -147,6 +149,19 @@ fn keeps(stage: &Expr, at: &Place, other: &Place, doc: &OwnedValue) -> bool {
         }
 }
 
+/// Whether the write `stage` takes an item out of a list that has a shared node in it.
+fn shifts_a_shared_node(stage: &Expr, at: &Place, doc: &OwnedValue) -> bool {
+    if !matches!(stage, Expr::Builtin(Builtin::Del(_)))
+        || matches!(at.steps.last(), Some(Step::Key(_)))
+    {
+        return false;
+    }
+    let mut list = Vec::new();
+    push_path_components(&mut list, &at.path);
+    list.pop();
+    touches_shared_node(&flatten_components(list), doc)
+}
+
 /// Whether the write `stage` gives the same document when it runs again.
 fn repeats(stage: &Expr, at: &Place) -> bool {
     match stage {
@@ -178,6 +193,7 @@ pub(super) fn split<S: EvalSemantics>(write: &Expr, doc: &OwnedValue) -> Option<
             || !keeps(stage, &at, &target, doc)
             || (operator && at.overlaps(&target))
             || (many && !repeats(stage, &at))
+            || shifts_a_shared_node(stage, &at, doc)
             || places
                 .iter()
                 .any(|(stage, earlier)| !keeps(stage, earlier, &at, doc))
