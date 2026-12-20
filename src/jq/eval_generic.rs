@@ -34174,9 +34174,9 @@ fn eval_each_pipe_generic<S: EvalSemantics, V: DocumentValue>(
 /// runs yq's once-over-an-empty-list stages. A pipe with an output is left as it is, since the flat
 /// spelling spells an integer key in `path` as a string.
 ///
-/// The flat pipe answers a node built over an empty list with the position it was run from, where
-/// yq answers nothing or an empty path. At a document's root those are the same; below one, the
-/// flat run contributes only its errors.
+/// Only at a document's root: the flat pipe answers a node built over an empty list with the
+/// position it was run from, where yq answers nothing or an empty path. Those are the same at the
+/// root and nowhere else, where the wrong position is printed, or raises (`parent | .a`).
 #[inline(never)]
 fn eval_yq_nested_reemit_pipe<S: EvalSemantics, V: DocumentValue>(
     tail: RestTail<'_>,
@@ -34186,6 +34186,11 @@ fn eval_yq_nested_reemit_pipe<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    if !cursor.is_some_and(|c| c.document_parent().is_none()) {
+        return eval_each_pipe_generic_stages::<S, V>(
+            tail, needs_path, value, optional, cursor, sink,
+        );
+    }
     let exprs = tail.stages();
     let mut produced = false;
     let flow = {
@@ -34206,11 +34211,7 @@ fn eval_yq_nested_reemit_pipe<S: EvalSemantics, V: DocumentValue>(
     if produced || !matches!(flow, Flow::Exhausted) {
         return flow;
     }
-    if cursor.is_some_and(|c| c.document_parent().is_none()) {
-        return eval_each_pipe_reemit_flat::<S, V>(exprs, value, optional, cursor, sink);
-    }
-    let mut discard = |_item: GenericItem<V>| -> Demand { Demand::Continue };
-    eval_each_pipe_reemit_flat::<S, V>(exprs, value, optional, cursor, &mut discard)
+    eval_each_pipe_reemit_flat::<S, V>(exprs, value, optional, cursor, sink)
 }
 
 /// [`eval_each_pipe_generic`] over `exprs` flattened (#9349). Out of line so `Vec<Expr>` stays off

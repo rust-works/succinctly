@@ -61,13 +61,18 @@ fn a_parenthesised_pipe_keeps_its_own_key_and_path_9349() -> Result<()> {
     Ok(())
 }
 
-/// Below the root, the flat run is still what raises.
+/// Below the root the pipe runs as written: the flat one would answer `parent` with the enclosing
+/// list, and `.a` would raise on it.
 #[test]
-fn an_error_below_the_root_is_raised_under_path_9349() -> Result<()> {
-    let filter = ".x | ((.zz[] | error(\"e\")) | path)";
-    let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &["-o=json", "-I=0"])?;
-    assert_eq!((stdout.as_str(), code), ("", 1), "{filter}: {stderr}");
-    assert!(stderr.contains("Error: e"), "{filter}: {stderr}");
+fn nothing_is_raised_for_the_position_of_an_empty_nested_pipe_9349() -> Result<()> {
+    let input = "l: [1, {a: 1}]\n";
+    for (filter, expected) in [
+        (".l[1] | [(.zz[] | [.]) | parent | .a]", "[]\n"),
+        (".l[1] | select((.zz[] | [.]) | parent | .a)", ""),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &["-o=json", "-I=0"])?;
+        assert_eq!((stdout.as_str(), code), (expected, 0), "{filter}: {stderr}");
+    }
     Ok(())
 }
 
