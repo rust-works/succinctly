@@ -2095,7 +2095,12 @@ pub fn reads_ambient_value(expr: &Expr) -> bool {
 /// measured 2.7-4.2x slower than the single walk it replaced, on a predicate
 /// that runs per evaluation.
 fn stage_escapes_own_input(expr: &Expr) -> bool {
-    any_subexpr(expr, &mut |e| match e {
+    any_subexpr(expr, &mut node_escapes_own_input)
+}
+
+/// One node's own answer for [`stage_escapes_own_input`], ignoring its children.
+pub(crate) fn node_escapes_own_input(e: &Expr) -> bool {
+    match e {
         // An unresolved call carries no body to inspect. Resolved DefCall
         // bodies are visited by the shared traversal instead.
         Expr::FuncCall { .. } | Expr::NamespacedCall { .. } => true,
@@ -2410,7 +2415,7 @@ fn stage_escapes_own_input(expr: &Expr) -> bool {
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
         | Expr::MetaAssign { .. } => false,
-    })
+    }
 }
 
 /// One node's own answer for [`reads_ambient_value`], ignoring its children —
