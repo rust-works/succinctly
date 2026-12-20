@@ -257,6 +257,28 @@ fn a_condition_decides_per_target_9311() -> Result<()> {
         (".refs[] |= (select(.e.p | . == 1) | .e.new = 9)", r#"{"x":{"p":1,"new":9},"refs":[{"e":{"p":1,"new":9},"n":1},{"e":{"p":1,"new":9},"n":2},{"e":{"p":1,"new":9},"f":{"p":1,"new":9},"n":3}],"z":{"p":1,"new":9}}"#),
         (r#".refs[] |= (select(.zz | key == "zz") | .e.new = 9)"#, r#"{"x":{"p":1},"refs":[{"e":{"p":1},"n":1},{"e":{"p":1},"n":2},{"e":{"p":1},"f":{"p":1},"n":3}],"z":{"p":1}}"#),
         (".refs[] |= (.n = 5 | select(.e.zz | not) | .e.new = 9)", r#"{"x":{"p":1},"refs":[{"e":{"p":1},"n":5},{"e":{"p":1},"n":5},{"e":{"p":1},"f":{"p":1},"n":5}],"z":{"p":1}}"#),
+        ("with(.refs[]; select(.zz | not or .n == 1) | .e.new = 9)", r#"{"x":{"p":1,"new":9},"refs":[{"e":{"p":1,"new":9},"n":1},{"e":{"p":1,"new":9},"n":2},{"e":{"p":1,"new":9},"f":{"p":1,"new":9},"n":3}],"z":{"p":1,"new":9}}"#),
+        ("with(.refs[]; select((.e.zz | not) or (.n == 1)) | .e.new = 9)", r#"{"x":{"p":1,"new":9},"refs":[{"e":{"p":1,"new":9},"n":1},{"e":{"p":1,"new":9},"n":2},{"e":{"p":1,"new":9},"f":{"p":1,"new":9},"n":3}],"z":{"p":1,"new":9}}"#),
+        ("with(.refs[]; select((.e.zz | not) and (.n == 1)) | .e.new = 9)", r#"{"x":{"p":1},"refs":[{"e":{"p":1},"n":1},{"e":{"p":1},"n":2},{"e":{"p":1},"f":{"p":1},"n":3}],"z":{"p":1}}"#),
+        ("with(.refs[]; select((.e.p | not) or (.n == 1)) | .e.new = 9)", r#"{"x":{"p":1,"new":9},"refs":[{"e":{"p":1,"new":9},"n":1},{"e":{"p":1,"new":9},"n":2},{"e":{"p":1,"new":9},"f":{"p":1,"new":9},"n":3}],"z":{"p":1,"new":9}}"#),
+    ];
+    check(
+        "x: &x {p: 1}\nrefs: [{e: *x, n: 1}, {e: *x, n: 2}, {e: *x, f: *x, n: 3}]\nz: *x\n",
+        rows,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn a_stage_after_an_absent_key_gives_an_operand_nothing_9311() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (".refs[0] |= (.zz | not or .n == 2)", r#"{"x":{"p":1},"refs":[false,{"e":{"p":1},"n":2},{"e":{"p":1},"f":{"p":1},"n":3}],"z":{"p":1}}"#),
+        (".refs[0] |= ((.zz | not) or false)", r#"{"x":{"p":1},"refs":[false,{"e":{"p":1},"n":2},{"e":{"p":1},"f":{"p":1},"n":3}],"z":{"p":1}}"#),
+        (".refs[0] |= ((.zz | not) and true)", r#"{"x":{"p":1},"refs":[false,{"e":{"p":1},"n":2},{"e":{"p":1},"f":{"p":1},"n":3}],"z":{"p":1}}"#),
+        (".refs[0] |= ((.zz | not) == true)", r#"{"x":{"p":1},"refs":[true,{"e":{"p":1},"n":2},{"e":{"p":1},"f":{"p":1},"n":3}],"z":{"p":1}}"#),
+        (".refs[0] |= ((.n | not) or false)", r#"{"x":{"p":1},"refs":[false,{"e":{"p":1},"n":2},{"e":{"p":1},"f":{"p":1},"n":3}],"z":{"p":1}}"#),
+        (".refs[0] |= ((.n | . == 1) or false)", r#"{"x":{"p":1},"refs":[true,{"e":{"p":1},"n":2},{"e":{"p":1},"f":{"p":1},"n":3}],"z":{"p":1}}"#),
     ];
     check(
         "x: &x {p: 1}\nrefs: [{e: *x, n: 1}, {e: *x, n: 2}, {e: *x, f: *x, n: 3}]\nz: *x\n",

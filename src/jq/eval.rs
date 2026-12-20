@@ -120193,6 +120193,16 @@ fn eval_owned_pure_in<S: EvalSemantics>(
                         Err(e) => return Some(Err(e)),
                     },
                 );
+                // #9311: yq reads an operand of `and` or `or` with nothing for a key that is absent,
+                // so the stages after it never run (`(.zz | not) or false` is `false`). This grammar
+                // has one value per stage, and a `null` says neither whether the key was there nor
+                // which operator reads it, so the evaluator, which knows both, answers.
+                if S::READ_ONLY_ABSENT_KEY_IS_EMPTY
+                    && position == ResultPosition::Operand
+                    && matches!(current, Some(OwnedValue::Null))
+                {
+                    return None;
+                }
             }
             eval_owned_pure_in::<S>(last, current.as_ref().unwrap_or(input), position, door)
         }
@@ -173001,6 +173011,15 @@ mod tests {
             ".a | type",
             ".a | .b == 2",
             "(.a) == (1)",
+            // #9311: a stage after a key that may be absent, as an operand. yq's `and` and `or`
+            // give such an operand nothing, a comparison gives it `null`.
+            "(.a | not) or false",
+            "(.a.b | not) and true",
+            "(.zz | not) or .b",
+            ".b or (.zz | . == null)",
+            "(.zz | not) == true",
+            "((.zz | not) == true) or false",
+            "(.a | type) == \"null\"",
         ]
     }
 
