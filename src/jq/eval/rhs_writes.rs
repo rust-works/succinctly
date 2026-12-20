@@ -23,8 +23,8 @@ use alloc::vec::Vec;
 use super::alias_identity::touches_shared_node;
 use super::{
     array_slot, contains_assign, flatten_stages, path_below, push_path_components, reads_no_input,
-    unwrap_path_component, written_path, yq_assign_rhs_unused, Builtin, EvalSemantics, Expr,
-    OwnedValue,
+    unwrap_path_component, vec_with_capacity, written_path, yq_assign_rhs_unused, Builtin,
+    EvalSemantics, Expr, OwnedValue,
 };
 
 /// One step of a path, as the document resolves it.
@@ -45,7 +45,7 @@ impl Place {
         let mut components = Vec::new();
         push_path_components(&mut components, &path);
         let mut node = Some(doc);
-        let mut steps = Vec::with_capacity(components.len());
+        let mut steps = vec_with_capacity(components.len());
         for component in &components {
             let (step, next) = match (unwrap_path_component(component), node) {
                 ((Expr::Field(name), false), Some(OwnedValue::Object(map))) => {
@@ -148,7 +148,7 @@ pub(super) fn split<S: EvalSemantics>(write: &Expr, doc: &OwnedValue) -> Option<
     let nav = Expr::Pipe(nav.into_iter().cloned().collect());
     let many = target.steps.contains(&Step::Each);
     let operator = matches!(write, Expr::CompoundAssign { .. });
-    let mut places: Vec<(&Expr, Place)> = Vec::with_capacity(writes.len());
+    let mut places: Vec<(&Expr, Place)> = vec_with_capacity(writes.len());
     for stage in writes {
         let at = Place::new(path_below(&nav, written_path(stage)?), doc)?;
         if !at.lands(doc)

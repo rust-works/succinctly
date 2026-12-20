@@ -61423,7 +61423,11 @@ fn eval_write_with_writing_rhs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 fn flatten_stages<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) {
     match body {
         Expr::Paren(inner) => flatten_stages(inner, out),
-        Expr::Pipe(stages) => stages.iter().for_each(|stage| flatten_stages(stage, out)),
+        Expr::Pipe(stages) => {
+            for stage in stages {
+                flatten_stages(stage, out);
+            }
+        }
         Expr::Identity if out.is_empty() => {}
         stage => out.push(stage),
     }
