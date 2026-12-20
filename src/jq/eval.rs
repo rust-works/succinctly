@@ -15281,8 +15281,13 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                 let Some(head) = yq_empty_context_reemit_in(stage, scope) else {
                     continue;
                 };
-                // #8053: a splat that answers nothing leaves the next candidate to re-emit.
-                if scope.input_empty && yq_dotless_splat_is_empty(&head, &stages[i + 1..]) {
+                // #8053: a splat that answers nothing leaves the next candidate to re-emit, as a
+                // path-reading one does on a write's right side too (#9373).
+                if scope.input_empty
+                    && (yq_dotless_splat_is_empty(&head, &stages[i + 1..])
+                        || needs_path_context_outside_errors(stage)
+                            && yq_splat_holds_nothing(&head, &stages[i + 1..]))
+                {
                     continue;
                 }
                 found = Some((i, head));
@@ -15294,12 +15299,15 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
             // (`select(false) | (. as $y | [key][0])` is nothing in yq), as
             // [`yq_reemit_after_empty_stage_as`] declines it among a body's own stages. A dotless
             // bracket (#8053) counts too: the decline keeps main's answer, which matches yq on a
-            // position (`.c | map(. = (select(false) | {"k": key}[0]))` is `[2,7]` in yq).
-            if needs_path_context_outside_errors(&stages[at])
-                && stages[at + 1..]
+            // position (`.c | map(. = (select(false) | {"k": key}[0]))` is `[2,7]` in yq). Over an
+            // empty input an explicit `| .[0]` is no part of the term and runs as written (#9373).
+            let navigates = || match scope.input_empty {
+                true => yq_dotless_splat_follows(&stages[at + 1..]),
+                false => stages[at + 1..]
                     .iter()
-                    .any(yq_stage_navigates_through_marks)
-            {
+                    .any(yq_stage_navigates_through_marks),
+            };
+            if needs_path_context_outside_errors(&stages[at]) && navigates() {
                 return None;
             }
             // #8053: a dotless bracket after the candidate reads its keys over the candidate's
@@ -15704,26 +15712,27 @@ fn yq_reemit_after_empty_stage_as(
             return None;
         }
         // A postfix index is part of the term in yq, so `select(false) | [key][0]` is nothing there
-        // and not `[] | .[0]`; a candidate that reads path context declines when a navigation
-        // follows it, as it did before #8034 (an explicit `[key] | .[0]`, which yq answers `null`,
-        // declines with it). A dotless bracket the parser marked (#8053) counts as one here, so
-        // such a candidate keeps main's answer, which is yq's on a position.
-        if needs_path_context_outside_errors(&written_flat[at])
-            && written_flat[at + 1..]
-                .iter()
-                .any(yq_stage_navigates_through_marks)
-        {
+        // and not `[] | .[0]`: a candidate that reads path context, and any in a positioned filter,
+        // leaves the next one to re-emit where the splat is empty, on a write's right side too, and
+        // the first kind declines where it may not be. An explicit `[key] | .[0]`, which the parser
+        // does not mark (#8053), is `null` (#9373).
+        let after = &written_flat[at + 1..];
+        let reads_position = needs_path_context_outside_errors(&written_flat[at]);
+        if (reads_position || as_written.is_some()) && yq_splat_holds_nothing(&head, after) {
+            continue;
+        }
+        if reads_position && yq_dotless_splat_follows(after) {
             return None;
         }
         // #8053: a splat that answers nothing leaves the next candidate to re-emit
         // (`select(false) | [1][0] | 3` is `3`).
-        if yq_dotless_splat_is_empty(&head, &written_flat[at + 1..]) {
+        if yq_dotless_splat_is_empty(&head, after) {
             continue;
         }
         if prefix_matched(&Expr::pipe(flat[..at].to_vec()))? {
             continue;
         }
-        return Some(Expr::pipe(yq_reemit_rest(head, &written_flat[at + 1..])));
+        return Some(Expr::pipe(yq_reemit_rest(head, after)));
     }
     None
 }
@@ -15811,9 +15820,20 @@ fn dotless_bracket_slices(bracket: &Expr) -> bool {
 /// nothing, or a union or a binding that answers only such. Any other head may hold members
 /// (`{"a": 1}`, `[5, 6] as $v | $v`).
 fn yq_dotless_splat_is_empty(head: &Expr, after: &[Expr]) -> bool {
-    if yq_write_rhs::active() {
-        return false;
-    }
+    !yq_write_rhs::active() && yq_splat_holds_nothing(head, after)
+}
+
+/// Whether the first of the stages `after` a candidate is a dotless bracket that splats it, so any
+/// but a slice (#8053).
+fn yq_dotless_splat_follows(after: &[Expr]) -> bool {
+    after
+        .first()
+        .and_then(Expr::yq_dotless_bracket)
+        .is_some_and(|bracket| !dotless_bracket_slices(bracket))
+}
+
+/// [`yq_dotless_splat_is_empty`] on a write's right side too.
+fn yq_splat_holds_nothing(head: &Expr, after: &[Expr]) -> bool {
     fn holds_nothing(head: &Expr) -> bool {
         match unwrap_paren(head) {
             Expr::Array(body) => matches!(&**body, Expr::Comma(branches) if branches.is_empty()),
@@ -15832,11 +15852,7 @@ fn yq_dotless_splat_is_empty(head: &Expr, after: &[Expr]) -> bool {
             _ => false,
         }
     }
-    let splats = after
-        .first()
-        .and_then(Expr::yq_dotless_bracket)
-        .is_some_and(|bracket| !dotless_bracket_slices(bracket));
-    if splats && holds_nothing(head) {
+    if yq_dotless_splat_follows(after) && holds_nothing(head) {
         return true;
     }
     // #8933: a computed-key dotless splat (`[1, 2][$i]`, `$empty[$i]`) rewrites to
@@ -15863,7 +15879,7 @@ fn yq_stage_navigates_through_marks(stage: &Expr) -> bool {
 }
 
 /// Whether `stage` is a navigation the parser may have split off a postfix term (`[key][0]`,
-/// `[key].a`, `[key][]`, `[key][0]?`), for [`yq_reemit_after_empty_stage_as`]. Not a slice: yq
+/// `[key].a`, `[key][]`, `[key][0]?`), for [`yq_empty_context_reemit_in`]. Not a slice: yq
 /// answers `select(false) | [key][1:]` with `[]`, the re-emitted collect sliced.
 fn yq_stage_navigates(stage: &Expr) -> bool {
     match unwrap_paren(stage) {
@@ -16208,6 +16224,38 @@ fn eval_comma<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 }
 
+/// What the collect `[inner]`, whose body answered nothing over `context`, collects instead under
+/// yq's empty-stage rule ([`yq_reemit_over_values`]).
+///
+/// In a positioned filter a `key` in the body is a literal, so the body is decided as it was
+/// written (#9373): `.a |= ([select(false) | key], 2)` writes `[]`. An `error` over such a read,
+/// which a write's right side declines as written ([`yq_write_rhs`]), raises as positioned:
+/// `.a |= [select(false) | error(key)]` raises in yq too.
+fn yq_collect_reemit<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    inner: &Expr,
+    context: &[StandardJson<'_, W>],
+    optional: bool,
+) -> Option<Expr> {
+    let Expr::Pipe(stages) = unwrap_paren(inner) else {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: the caller keeps a context only for a pipe (`yq_pipe_may_reemit`)"
+    };
+    let over = |as_written: Option<&Expr>| {
+        yq_reemit_over_values::<W, S>(inner, as_written, context, optional)
+    };
+    let Ok(Some(written)) = yq_rhs_reemit::as_written(stages) else {
+        return over(None);
+    };
+    over(Some(&written)).or_else(|| {
+        over(None).filter(|reemit| {
+            let head = match reemit {
+                Expr::Pipe(stages) => stages.first(),
+                other => Some(other),
+            };
+            matches!(head, Some(Expr::Error(_)))
+        })
+    })
+}
+
 /// Evaluate array construction.
 fn eval_array_construction<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     inner: &Expr,
@@ -16222,15 +16270,7 @@ fn eval_array_construction<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let context = (S::TAG == EvalTag::Yq && yq_pipe_may_reemit(inner)).then(|| [value.clone()]);
     match collect_array_items::<W, S>(inner, value, optional) {
         Ok(items) if items.is_empty() => {
-            // #9373: in a positioned filter a `key` in the body is a literal, so the body is
-            // decided as it was written: `.a |= ([select(false) | key], 2)` writes `[]`.
-            let as_written = context.as_ref().and_then(|_| match unwrap_paren(inner) {
-                Expr::Pipe(stages) => yq_rhs_reemit::as_written(stages).ok().flatten(),
-                _ => None, // patchcov: coverage tolerate-line reason="unreachable: `context` is only kept for a pipe (`yq_pipe_may_reemit`)"
-            });
-            match context.and_then(|context| {
-                yq_reemit_over_values::<W, S>(inner, as_written.as_deref(), &context, optional)
-            }) {
+            match context.and_then(|context| yq_collect_reemit::<W, S>(inner, &context, optional)) {
                 Some(reemitted) => {
                     eval_array_construction::<W, S>(&reemitted, StandardJson::Null, optional)
                 }
@@ -23442,8 +23482,8 @@ mod yq_rhs_reemit {
         }
     }
 
-    /// Each pipe of `positioned` that may re-emit as written, with that written pipe. A filter
-    /// inside another positioned one was written as the outer one was.
+    /// Each pipe of `positioned` that may re-emit, with the pipe it was written as. A filter inside
+    /// another positioned one was written as the outer one was.
     #[cfg(feature = "std")]
     fn pair_pipes(positioned: &Expr, written: &Expr) -> Vec<(PipeAt, Rc<Expr>)> {
         // A dotless bracket is a pipe of one stage, whose mark positioning may drop.
@@ -23453,7 +23493,8 @@ mod yq_rhs_reemit {
                 _ => None,
             }
         }
-        if !super::super::walk::any_subexpr(written, &mut |sub| {
+        // Positioning only puts literals in, so no pipe here that may not re-emit did as written.
+        if !super::super::walk::any_subexpr(positioned, &mut |sub| {
             stages(sub).is_some() && super::yq_pipe_may_reemit(sub)
         }) {
             return Vec::new();
@@ -23462,7 +23503,6 @@ mod yq_rhs_reemit {
         super::super::walk::any_subexpr(written, &mut |sub| {
             if let Some(stages) = stages(sub) {
                 let as_written = match as_written(stages) {
-                    _ if !super::yq_pipe_may_reemit(sub) => None,
                     Ok(None) => Some(Rc::new(sub.clone())),
                     Ok(outer) => outer,
                     Err(Unknown) => None,
@@ -23482,11 +23522,10 @@ mod yq_rhs_reemit {
             let Some((len, as_written)) = pair else {
                 return true;
             };
-            pairs.extend(
-                as_written
-                    .take()
-                    .map(|pipe| ((stages.as_ptr() as usize, *len), pipe)),
-            );
+            if super::yq_pipe_may_reemit(sub) {
+                let at = (stages.as_ptr() as usize, *len);
+                pairs.extend(as_written.take().map(|pipe| (at, pipe)));
+            }
             false
         });
         if differs || at != known.len() {
@@ -72026,6 +72065,15 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     let filter_expr = names_target.as_ref().unwrap_or(filter_expr);
     let _in_body = (S::TAG == EvalTag::Yq).then(|| yq_update_self_delete::enter_slot(false));
     let positioned = position_update_filter::<S>(filter_expr, pos)?;
+    // What the evaluation below does first to the snapshots a `path` or `parent` became. It copies
+    // the filter, so it runs before the pipes of the filter are noted (#9373).
+    let positioned =
+        positioned.map(
+            |filter| match reentry.witnessed_by::<S>(root).reroot::<S>(&filter) {
+                Cow::Owned(rerooted) if S::TAG == EvalTag::Yq => rerooted,
+                _ => filter,
+            },
+        );
     // #9089: a positioned filter's `key` reads are literals here, which would re-emit after an
     // empty stage where the read as written yields nothing; its pipes are decided as written
     // (#9373).
