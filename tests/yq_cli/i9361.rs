@@ -6,7 +6,7 @@ use anyhow::Result;
 
 use crate::run_yq_stdin_with_stderr;
 
-const DOC: &str = r#"d: &d {a: 1, ac: 2}
+const DOC: &str = "d: &d {a: 1, ac: 2}
 e: &e {a: 10, ae: 3}
 f: &f {a: 20, af: 4}
 n: &n [*d]
@@ -36,7 +36,7 @@ m19: {<<: [5], own: 7}
 m20: {<<: [5, *e], <<: *d, own: 7}
 m21: {<<: [[*d], *e, *f], own: 7}
 m22: {<<: [{<<: [5, *e], k: 1}, *f], own: 7}
-"#;
+";
 
 #[rustfmt::skip]
 const ROWS: &[(&str, &str)] = &[
