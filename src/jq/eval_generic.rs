@@ -62799,7 +62799,12 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         Expr::Builtin(Builtin::LastStream(inner)) => {
             Expr::Builtin(Builtin::LastStream(boxed(inner)?))
         }
-        Expr::Builtin(Builtin::Select(cond)) => Expr::Builtin(Builtin::Select(boxed(cond)?)),
+        // #9437: yq reads a `select`'s condition read-only, where a key that is not there gives no
+        // node to read the place of, so a read taken ahead of the condition is taken there too.
+        Expr::Builtin(Builtin::Select(cond)) => {
+            let _read_only = super::eval::yq_as_source_scope::<S>();
+            Expr::Builtin(Builtin::Select(boxed(cond)?))
+        }
         Expr::Comma(exprs) => Expr::Comma(
             exprs
                 .iter()
