@@ -5200,7 +5200,61 @@ impl Expr {
 
     fn yq_wildcard_keys_as(pattern: &str, map: &str) -> Self {
         const KEY: &str = "yq wildcard key";
+        const SOURCE: &str = "yq wildcard source";
         let pat = || Self::Literal(Literal::String(pattern.into()));
+        let type_is = |tag: &str| Self::Compare {
+            op: CompareOp::Eq,
+            left: Box::new(Self::Builtin(Builtin::Type)),
+            right: Box::new(Self::Literal(Literal::String(tag.into()))),
+        };
+        let is_found = Self::As {
+            expr: Box::new(Self::Builtin(Builtin::ToString)),
+            var: KEY.into(),
+            body: Box::new(Self::pipe(vec![
+                Self::Var(map.into()),
+                Self::Builtin(Builtin::Has(Box::new(Self::Var(KEY.into())))),
+            ])),
+        };
+        let spellings = |of: [&str; 3]| {
+            Self::Comma(
+                of.iter()
+                    .map(|text| Self::Literal(Literal::String((*text).into())))
+                    .collect(),
+            )
+        };
+        // `keys` gives a boolean key as `true` however it is spelled, and yq matches the
+        // spelling (#9307): where there is one, the keys are read from `to_entries`, which
+        // keeps it.
+        let own_keys = || Self::As {
+            expr: Box::new(Self::Identity),
+            var: SOURCE.into(),
+            body: Box::new(Self::pipe(vec![
+                Self::Array(Box::new(Self::pipe(vec![
+                    Self::Builtin(Builtin::KeysUnsorted),
+                    Self::Iterate,
+                ]))),
+                Self::If {
+                    cond: Box::new(Self::Compare {
+                        op: CompareOp::Eq,
+                        left: Box::new(Self::pipe(vec![
+                            Self::Array(Box::new(Self::pipe(vec![
+                                Self::Iterate,
+                                Self::Builtin(Builtin::Select(Box::new(type_is("!!bool")))),
+                            ]))),
+                            Self::Builtin(Builtin::Length),
+                        ])),
+                        right: Box::new(Self::Literal(Literal::Int(0))),
+                    }),
+                    then_branch: Box::new(Self::Iterate),
+                    else_branch: Box::new(Self::pipe(vec![
+                        Self::Var(SOURCE.into()),
+                        Self::Builtin(Builtin::ToEntries),
+                        Self::Iterate,
+                        Self::Field("key".into()),
+                    ])),
+                },
+            ])),
+        };
         // A mapping's keys as the traversal visits them: `keys` lists a `<<` merge key, where
         // `.[]` looks through it to the members it merges (#9278).
         let listed_keys = || {
@@ -5216,11 +5270,25 @@ impl Expr {
             );
             Self::If {
                 cond: Box::new(has_merge_key),
-                then_branch: Box::new(Self::pipe(vec![Self::Iterate, Self::Builtin(Builtin::Key)])),
-                else_branch: Box::new(Self::pipe(vec![
-                    Self::Builtin(Builtin::KeysUnsorted),
+                // Through a merge map there is no `to_entries` to read a boolean key's
+                // spelling from: each spelling of it that finds a member stands for it.
+                then_branch: Box::new(Self::pipe(vec![
                     Self::Iterate,
+                    Self::Builtin(Builtin::Key),
+                    Self::If {
+                        cond: Box::new(type_is("!!bool")),
+                        then_branch: Box::new(Self::pipe(vec![
+                            Self::If {
+                                cond: Box::new(Self::Identity),
+                                then_branch: Box::new(spellings(["true", "True", "TRUE"])),
+                                else_branch: Box::new(spellings(["false", "False", "FALSE"])),
+                            },
+                            Self::Builtin(Builtin::Select(Box::new(is_found.clone()))),
+                        ])),
+                        else_branch: Box::new(Self::Identity),
+                    },
                 ])),
+                else_branch: Box::new(own_keys()),
             }
         };
         // `keys` refuses an alias node, as yq's does, where the traversal follows it (#9267):
@@ -5245,30 +5313,24 @@ impl Expr {
             left: Box::new(Self::Identity),
             right: Box::new(pat()),
         };
-        let is_string = Self::Compare {
-            op: CompareOp::Eq,
-            left: Box::new(Self::Builtin(Builtin::Type)),
-            right: Box::new(Self::Literal(Literal::String("!!str".into()))),
-        };
-        let is_found = Self::As {
-            expr: Box::new(Self::Builtin(Builtin::ToString)),
-            var: KEY.into(),
-            body: Box::new(Self::pipe(vec![
-                Self::Var(map.into()),
-                Self::Builtin(Builtin::Has(Box::new(Self::Var(KEY.into())))),
-            ])),
-        };
         // The keys are collected before they are filtered: a `select` straight after the
         // `try` reads a merge map as an owned value, whose members are in another order.
         let matches = Self::Array(Box::new(Self::pipe(vec![
             Self::Array(Box::new(keys)),
             Self::Iterate,
-            Self::Builtin(Builtin::Select(Box::new(is_matching))),
-            Self::Builtin(Builtin::Select(Box::new(Self::Or(
-                Box::new(is_string),
-                Box::new(is_found),
-            )))),
-            Self::Builtin(Builtin::ToString),
+            // yq matches a key by its text, so one that reads as null, a boolean or a
+            // number is matched as it is spelled (#9307), and kept where that text finds it.
+            Self::If {
+                cond: Box::new(type_is("!!str")),
+                then_branch: Box::new(Self::Builtin(Builtin::Select(Box::new(
+                    is_matching.clone(),
+                )))),
+                else_branch: Box::new(Self::pipe(vec![
+                    Self::Builtin(Builtin::ToString),
+                    Self::Builtin(Builtin::Select(Box::new(is_matching))),
+                    Self::Builtin(Builtin::Select(Box::new(is_found))),
+                ])),
+            },
         ])));
         let none_matched = Self::Compare {
             op: CompareOp::Eq,

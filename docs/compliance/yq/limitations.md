@@ -7202,9 +7202,7 @@ Three residuals, each captured live from v4.53.3:
   `.ab*`, `.*`, `.1`, `has(1)`, `.[1]`, `.[true]` and `.[null]` find the `ab*`-matching members and
   the `1:`, `true:` and `null:` members, and so do `.["ab*"]` and `.["1"]`; a pattern also finds a
   typed key (`*` matches `1: y`, `true: t`, `1.5: w`), and `.[1] = "z"` updates or creates the member.
-  What remains: a mapping key whose spelling the owned value has lost (`~` and `null:` are `null`,
-  `0x10` is the number 16, so a pattern cannot rebuild the text yq matches; such a key is left out of
-  a `.*` rather than answered with a `null`), a literal index's own spelling (`.[01]`, above),
+  What remains: a literal index's own spelling (`.[01]`, above),
   and yq's own quirks, recorded rather than copied: `del(.["1"])` and `del(.[1])` on an int-spelled
   key are no-ops in yq (succinctly deletes), and `pick(.["ab*"])` is `{}` there. Not a key-node
   question, but the same `matchKey`.
@@ -8118,6 +8116,8 @@ and `del()` all follow the matching keys.
 A key that is an alias differs: yq looks up the alias's name (`.m[.s]` over `r: &r a*` / `s: *r` reads `r`), where succinctly looks up the value the alias names, so here `a*` is matched as a pattern.
 Writes differ with it: `.m[.s] = 9` and `del(.m[.s])` change every member `a*` matches, where yq changes none of them (it writes or deletes `r`).
 **Resolved ([#9284](https://github.com/rust-works/succinctly/issues/9284)):** a write through a pattern to a value the filter built (`{"a": 1}.a* = 9`) leaves the document unchanged, and `del(select(.m["a*"] == 1))` over `m: ~` writes `{}`.
+**Resolved ([#9307](https://github.com/rust-works/succinctly/issues/9307)):** a wildcard matches a key that reads as a null or a boolean by its spelling (`~`, `Null`, `True`, `FALSE`), where it passed over them.
+A list inside a merge list (`<<: [[*d], *e]`) is still merged by reads here, where yq's merge nothing from it ([#9361](https://github.com/rust-works/succinctly/issues/9361)).
 **Resolved ([#2800](https://github.com/rust-works/succinctly/issues/2800)):** an
 *unquoted* `*` is part of the name too (`.ab*`, `.*`, `.*c`, `.a**`, `.a*b`), as is a leading digit
 (`.1`), because yq's unquoted field is any run of name bytes; so `.a*2` is the key `a*2`
