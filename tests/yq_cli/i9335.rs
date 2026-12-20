@@ -124,8 +124,8 @@ fn each_member_of_a_fan_out_target_reads_its_own_position() {
                 r#"{"l":[{"q":1,"n":9,"m":["l",0]},{"q":2,"n":9,"m":["l",1]}]}"#,
             ),
             (
-                ".l[] |= (.n = 9 | select(key > 0) | .m = key)",
-                r#"{"l":[{"q":1,"n":9},{"q":2,"n":9,"m":1}]}"#,
+                ".l[] |= (.n = 9 | select(key >= 0) | .m = key)",
+                r#"{"l":[{"q":1,"n":9,"m":0},{"q":2,"n":9,"m":1}]}"#,
             ),
         ],
     );
