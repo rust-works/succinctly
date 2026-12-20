@@ -62673,9 +62673,9 @@ fn body_copies_a_node_into_itself(targets: &[Expr], body: &Expr, doc: &OwnedValu
                         if at == by || takes(at, by, false) {
                             return true;
                         }
-                        for source in 0..copies.len() {
-                            if !seen[source] && takes(at, source, false) {
-                                seen[source] = true;
+                        for (source, seen) in seen.iter_mut().enumerate() {
+                            if !*seen && takes(at, source, false) {
+                                *seen = true;
                                 next.push(source);
                             }
                         }
