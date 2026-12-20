@@ -11,6 +11,12 @@ use crate::{run_yq_stdin, run_yq_stdin_with_stderr};
 
 /// `(document, filter, output)`.
 const ROWS: &[(&str, &str, &str)] = &[
+    // #9290: a comma's other target no longer makes it raise.
+    (
+        "kind: Service\nspec:\n  type: x\n",
+        "(.zz[] | select(.n == 1), .kind).x = 5",
+        "kind: Service\nspec:\n  type: x\nzz: []\n",
+    ),
     (
         "kind: Service\nspec:\n  type: x\n  ports:\n    - port: 80\n",
         "(.zz[] | select(.n == 1)).x = 5",
@@ -143,19 +149,13 @@ fn test_write_through_select_over_a_missing_path_creates_it_6902() -> Result<()>
     Ok(())
 }
 
-/// What still raises, pinned so a change to it is a decision: a comma among the targets (the `null`
-/// a missing key reads as can stand for a sibling's write), an iteration after the select (`.x[]`,
+/// What still raises, pinned so a change to it is a decision: an iteration after the select (`.x[]`,
 /// where yq creates `x: []` under each node the select passed), a document with an anchor, and
 /// `sort_keys(f)`. Each row is `(document, filter, yq's stdout)`.
 #[test]
-fn test_the_comma_and_iterate_after_select_forms_stay_recorded_6902() -> Result<()> {
+fn test_the_iterate_after_select_forms_stay_recorded_6902() -> Result<()> {
     let svc = "kind: Service\nspec:\n  type: x\n";
     let rows: &[(&str, &str, &str)] = &[
-        (
-            svc,
-            "(.zz[] | select(.n == 1), .kind).x = 5",
-            "kind: Service\nspec:\n  type: x\nzz: []\n",
-        ),
         (
             svc,
             "(.zz[] | select(.n == 1)).x[] = 5",
