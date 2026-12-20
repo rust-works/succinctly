@@ -16794,6 +16794,18 @@ fn yq_hoist_binding(flat: &mut Vec<Expr>) {
     }
 }
 
+/// (#9349) Whether a pipe nested as a stage may re-emit over an empty context and a stage reads
+/// the position. The walk runs the nested pipe for its nodes, which are none, so yq's one run over
+/// the empty list was lost: `(.x.* | select(. == "zz") | error("e")) | path` printed nothing. The
+/// flat pipe asks it.
+fn yq_nested_reemit_under_position<S: EvalSemantics>(exprs: &[Expr]) -> bool {
+    S::TAG == EvalTag::Yq
+        && exprs
+            .iter()
+            .any(|stage| yq_nested_pipe_may_reemit::<S>(stage))
+        && exprs.iter().any(expr_reads_structural_path)
+}
+
 /// Whether `expr` reads a structural path position (`key`, `path`, `parent`, `parent(n)`), as
 /// opposed to file/origin metadata (`file_index`, `filename`) which reads `node_origin` directly
 /// when no `file_origin` table is active (#8495).
@@ -25026,6 +25038,7 @@ fn eval_single_pipe<S: EvalSemantics, V: DocumentValue>(
                 .iter()
                 .any(|stage| yq_stage_can_reemit_in(stage, false))
         }) || (nested && !REEMIT_DECLINE_HANDS_OFF)
+            || yq_nested_reemit_under_position::<S>(exprs)
         {
             return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
         }
@@ -34145,8 +34158,51 @@ fn eval_each_pipe_generic<S: EvalSemantics, V: DocumentValue>(
                 tail, needs_path, at, value, optional, cursor, sink,
             );
         }
+        if yq_nested_reemit_under_position::<S>(tail.stages()) && !reemit_declined(tail.stages()) {
+            return eval_each_pipe_reemit_flat::<S, V>(
+                tail.stages(),
+                value,
+                optional,
+                cursor,
+                sink,
+            );
+        }
     }
     eval_each_pipe_generic_stages::<S, V>(tail, needs_path, value, optional, cursor, sink)
+}
+
+/// [`eval_each_pipe_generic`] over `exprs` flattened, for the pipe whose only stage that may
+/// re-emit is nested in one of its own (#9349). Out of line so `Vec<Expr>` stays off the frames of
+/// the pipes that have none (ADR-0025).
+#[inline(never)]
+fn eval_each_pipe_reemit_flat<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let mut flat: Vec<Expr> = Vec::new();
+    super::eval::yq_flatten_keeping_dotless(exprs, &mut flat);
+    match yq_reemit_stage::<S>(&flat) {
+        Some(at) => eval_yq_empty_context_pipe::<S, V>(
+            RestTail::unowned(&flat),
+            None,
+            at,
+            value,
+            optional,
+            cursor,
+            sink,
+        ),
+        None => eval_each_pipe_generic_stages::<S, V>(
+            RestTail::unowned(&flat),
+            None,
+            value,
+            optional,
+            cursor,
+            sink,
+        ),
+    }
 }
 
 #[cfg(feature = "std")]
