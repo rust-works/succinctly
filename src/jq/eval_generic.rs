@@ -15482,18 +15482,6 @@ pub(crate) fn path_context_at_resolvable_past_writes(expr: &Expr) -> bool {
     path_context_resolvable(expr, ResolveAdmits::YQ_UPDATE_TARGET)
 }
 
-/// Whether [`path_context_at_resolvable_past_writes`] admits `expr` only by climbing with
-/// `parent` (#9343).
-pub(crate) fn path_context_resolves_by_climbing(expr: &Expr) -> bool {
-    !path_context_resolvable(
-        expr,
-        ResolveAdmits {
-            climbs: false,
-            ..ResolveAdmits::YQ_UPDATE_TARGET
-        },
-    )
-}
-
 /// Whether `stage` gives the node it stands on: a write, or stages that keep the position.
 fn stage_passes_its_node(stage: &Expr) -> bool {
     match stage {
@@ -24412,16 +24400,18 @@ pub(crate) fn update_body_can_be_placed(body: &Expr) -> bool {
 /// Run the body of a yq update over `input`, its target's value, from where the target stands:
 /// below `ancestors`, each a node and the component taken from it. `path`, `key` and `parent` then
 /// answer after a navigation as they do in the document (`.a |= (.k | path)` is `["a", "k"]`).
+/// `alias_home`: where the target is an alias, the same for its anchor.
 #[inline(never)]
 pub(crate) fn eval_placed_update_body<S: EvalSemantics>(
     body: &Expr,
     input: &OwnedValue,
-    ancestors: &[(Rc<OwnedValue>, OwnedValue)],
+    (ancestors, alias_home): &(AncestorChain, Option<Rc<AncestorChain>>),
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
     type Doc = crate::json::light::StandardJson<'static, Vec<u64>>;
     let mut id = OwnedIdentity::<Doc>::detached();
-    id.ancestors = ancestors.to_vec();
+    id.ancestors.clone_from(ancestors);
+    id.alias_home.clone_from(alias_home);
     run_owned_identity_over::<S>(owned_identity_body_stages(body), input, id, false, sink)
 }
 
@@ -31184,6 +31174,7 @@ fn identity_from_origin<V: DocumentValue>(
                 origin_detached: *unplaced || ambient_origin_detached(),
                 origin_at_root: chain.is_empty(),
                 origin_src: None,
+                alias_home: None,
             })
         }
         BindOrigin::Owned {
@@ -31248,6 +31239,7 @@ fn identity_from_origin<V: DocumentValue>(
                 origin_detached: *unplaced || ambient_origin_detached(),
                 origin_at_root: chain.is_empty() && base_c.document_parent().is_none(),
                 origin_src: None,
+                alias_home: None,
             })
         }
     }
@@ -70065,7 +70057,13 @@ struct OwnedIdentity<V: DocumentValue> {
     /// Explicit per-node document/file origin (`NodeSource`) overriding the ambient scope
     /// (e.g. from a `TrackedVar` bound in another file/document, ADR-0030 P3).
     origin_src: Option<Rc<NodeSource>>,
+    /// For a value that stands at an alias, the chain to its anchor: yq reads the alias's own
+    /// position there and the anchor's below it (#9352).
+    alias_home: Option<Rc<AncestorChain>>,
 }
+
+/// Each node above a value, with the component taken from it.
+pub(crate) type AncestorChain = Vec<(Rc<OwnedValue>, OwnedValue)>;
 
 /// What a stage's input was, as far as yq's style and anchor resets care (#4711).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70150,6 +70148,7 @@ impl<V: DocumentValue> Clone for OwnedIdentity<V> {
             origin_detached: self.origin_detached,
             origin_at_root: self.origin_at_root,
             origin_src: self.origin_src.clone(),
+            alias_home: self.alias_home.clone(),
         }
     }
 }
@@ -70179,6 +70178,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_detached: ambient_origin_detached(),
             origin_at_root: base.document_parent().is_none(),
             origin_src: None,
+            alias_home: None,
         }
     }
 
@@ -70247,6 +70247,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_detached: ambient_origin_detached(),
             origin_at_root: crate::jq::eval::yq_owned_at_doc_root::active(),
             origin_src: None,
+            alias_home: None,
         }
     }
 
@@ -70338,6 +70339,12 @@ impl<V: DocumentValue> OwnedIdentity<V> {
 
     /// The identity of `component` inside `parent`, whose identity is `self`.
     fn child(&self, parent: &Rc<OwnedValue>, component: OwnedValue) -> Self {
+        if let Some(home) = &self.alias_home {
+            let mut at_anchor = self.clone();
+            at_anchor.ancestors = (**home).clone();
+            at_anchor.alias_home = None;
+            return at_anchor.child(parent, component);
+        }
         let root = owned_child_token(self.root, &component);
         let ancestor_slice_meta = if self.ancestor_slice_meta.is_some()
             || self.slice_members.is_some()
@@ -70394,6 +70401,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_detached: self.origin_detached,
             origin_at_root: false,
             origin_src: self.origin_src.clone(),
+            alias_home: None,
         }
     }
 
@@ -70575,6 +70583,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
     fn parent_in<S: EvalSemantics>(mut self) -> Option<OwnedParent<V>> {
         // Climbing out of a key node lands on an ordinary node.
         self.key_node = false;
+        self.alias_home = None;
         let had_meta_cursor = self.meta_cursor.take().is_some();
         self.exact_meta_cursor = false;
         self.slice_members = None;

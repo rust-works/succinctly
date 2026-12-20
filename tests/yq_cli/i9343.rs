@@ -93,20 +93,16 @@ fn a_climbed_key_behind_an_empty_select_yields_nothing() {
     );
 }
 
-/// A known divergence, #9364: an alias target redirected to its anchor is not
-/// positioned for a filter that climbs. yq writes `[0,1]` and `x: ["l"]`.
+/// An alias target climbs from the alias's own position (#9364).
 #[test]
-fn an_alias_target_is_not_positioned_for_a_climb() {
+fn an_alias_target_climbs_from_its_own_position() {
     check(
         "x: &x {n: 1}\nl: [5, *x]\n",
         &[
-            (
-                ".l[] |= (parent(0) | key)",
-                r#"{"x":{"n":1},"l":[0,{"n":1}]}"#,
-            ),
+            (".l[] |= (parent(0) | key)", r#"{"x":{"n":1},"l":[0,1]}"#),
             (
                 "with(.l[1]; .x = (parent | path))",
-                r#"{"x":{"n":1,"x":null},"l":[5,{"n":1,"x":null}]}"#,
+                r#"{"x":{"n":1,"x":["l"]},"l":[5,{"n":1,"x":["l"]}]}"#,
             ),
         ],
     );
