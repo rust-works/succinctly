@@ -2661,8 +2661,22 @@ fn with_discarded_stage(stage: &Expr) -> Expr {
     }
 }
 
-/// [`with_update_effect_in`] for the stages of a pipe: the first decides what the rest runs on.
+/// [`with_update_effect_in`] for the stages of a pipe. Where running them stage by stage loses an
+/// error ([`stages_lose_an_error`]), the pipe is first evaluated whole for it.
 fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
+    let effect = with_update_stages_effect(stages, setpath_writes);
+    if !stages_lose_an_error(stages) {
+        return effect;
+    }
+    let whole = with_discarded_pipe(stages);
+    if whole == effect {
+        return effect;
+    }
+    Expr::pipe(vec![whole, effect])
+}
+
+/// The stages of a pipe one by one: the first decides what the rest runs on.
+fn with_update_stages_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
     let Some((head, rest)) = stages.split_first() else {
         return Expr::Identity; // patchcov: coverage tolerate-line reason="unreachable: a parsed Pipe always has at least two stages (#4206)"
     };
@@ -2677,12 +2691,6 @@ fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
             then_branch: Box::new(with_update_pipe_effect(rest, setpath_writes)),
             else_branch: Box::new(Expr::Identity),
         },
-        // A group that makes a value and writes nothing first stays one stage, read only for its
-        // error: spliced, a stage that reads a position (`(key | path | error("p"))`) would be left
-        // out, and one after an empty `.l[]` would not run, where yq raises its error.
-        Expr::Paren(_) if group_only_makes_a_value(head, setpath_writes) => {
-            with_discarded_pipe(stages)
-        }
         // A group's own stages come first, each read as it is outside a group (#9320).
         Expr::Paren(inner) if !matches!(**inner, Expr::Comma(_)) => {
             let mut stages = match &**inner {
@@ -2719,25 +2727,36 @@ fn with_discarded_pipe(stages: &[Expr]) -> Expr {
     }
 }
 
-/// Whether the group `group` makes a new value (`(.o | length)`) with no in-place write before it.
-/// A group that passes nodes on (`.`, `select`, navigation) to its end makes none.
-fn group_only_makes_a_value(group: &Expr, setpath_writes: bool) -> bool {
-    fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
-        match expr {
-            Expr::Paren(inner) if !matches!(**inner, Expr::Comma(_)) => flatten(inner, out),
-            Expr::Pipe(stages) => stages.iter().for_each(|stage| flatten(stage, out)),
-            stage => out.push(stage),
+/// Whether [`with_update_stages_effect`] may leave out an error that yq raises for the pipe `stages`:
+///
+/// - yq's `error` raises even after a stage that answered nothing (`.e[] | error("g")` over
+///   `e: []`, `select(false) | error("g")`), where an update of no node does not run;
+/// - in a group, a stage after a value that has its position read (`(key | path | error("p"))`) is
+///   left out ([`with_discarded_pipe`]). Evaluated whole, the group tracks that position itself.
+fn stages_lose_an_error(stages: &[Expr]) -> bool {
+    fn flatten<'e>(stages: &'e [Expr], out: &mut Vec<&'e Expr>) {
+        for stage in stages {
+            match stage {
+                Expr::Paren(inner) if !matches!(**inner, Expr::Comma(_)) => {
+                    flatten(core::slice::from_ref(&**inner), out);
+                }
+                Expr::Pipe(stages) => flatten(stages, out),
+                stage => out.push(stage),
+            }
         }
     }
-    let mut stages = Vec::new();
-    flatten(group, &mut stages);
-    stages
-        .iter()
-        .find(|stage| {
-            !matches!(stage, Expr::Identity | Expr::Builtin(Builtin::Select(_)))
-                && !is_navigation_expr(stage)
-        })
-        .is_some_and(|stage| !is_with_write_expr_in(stage, setpath_writes))
+    let Some((head, rest)) = stages.split_first() else {
+        return false; // patchcov: coverage tolerate-line reason="unreachable: a parsed Pipe always has at least two stages (#4206)"
+    };
+    let group = matches!(head, Expr::Paren(_));
+    if !group && rest.iter().any(needs_path_context) {
+        return false;
+    }
+    let mut flat = Vec::new();
+    flatten(stages, &mut flat);
+    flat.iter()
+        .any(|stage| matches!(stage, Expr::Error(Some(_))))
+        || (group && needs_path_context(head))
 }
 
 /// Whether `expr` names one node by fixed steps (`.a`, `.a.b`, `.l[3]`, an optional `.a?`, in

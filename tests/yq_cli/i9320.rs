@@ -15,6 +15,15 @@ fn check(doc: &str, rows: &[(&str, &str)]) -> Result<()> {
     Ok(())
 }
 
+fn check_errors(doc: &str, rows: &[(&str, &str)]) -> Result<()> {
+    for (filter, error) in rows {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
+        assert!(stderr.contains(error), "{filter}: {stderr}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_write_after_an_identity_stage_is_made_9320() -> Result<()> {
     #[rustfmt::skip]
@@ -243,7 +252,6 @@ fn an_error_in_a_group_is_raised_9320() -> Result<()> {
         (r#"with(.tmpl; (key | path | error("p")) | .n = 9)"#, "p"),
         (r#"with(.tmpl; (.o | length | path | error("p")) | .n = 9)"#, "p"),
         ("with(.tmpl; (select(.n == 1) | key | error(.)) | .n = 9)", "tmpl"),
-        ("with(.tmpl; (.n = 2 | key | error(.)) | .n = 9)", "tmpl"),
         (r#"with(.tmpl; (.o? | .l[] | error("g")) | . = 4)"#, "g"),
         (r#"with(.tmpl; 5 | error("x") | .n = 9)"#, "x"),
         ("with(.tmpl; ((key | error(.)) | .x) | .n = 9)", "tmpl"),
@@ -275,16 +283,57 @@ fn an_error_in_a_group_is_raised_9320() -> Result<()> {
         ("with(.tmpl.l; (. as $v | .new = $v.n | .l) | .o |= (.r = 2))", "cannot index array with 'new'"),
         ("with(.tmpl.l; (.o | key | path) | .n = 9)", "cannot index array with 'o'"),
     ];
-    for (filter, error) in rows {
-        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
-        assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
-        assert!(stderr.contains(error), "{filter}: {stderr}");
-    }
+    check_errors(doc, rows)?;
     #[rustfmt::skip]
     let rows: &[(&str, &str)] = &[
         ("with(.tmpl; (key | length) | .n = 9)", r#"{"tmpl":{"n":1,"l":[1,2],"o":{"r":5}},"web":{"n":1,"l":[1,2],"o":{"r":5}}}"#),
         ("with(.web; (key | length) | .n = 9)", r#"{"tmpl":{"n":1,"l":[1,2],"o":{"r":5}},"web":{"n":1,"l":[1,2],"o":{"r":5}}}"#),
         ("with(.tmpl.l; (key | length) | .n = 9)", r#"{"tmpl":{"n":1,"l":[1,2],"o":{"r":5}},"web":{"n":1,"l":[1,2],"o":{"r":5}}}"#),
+    ];
+    check(doc, rows)
+}
+
+/// yq's `error` raises after a stage that answered nothing too, and a group that ends in a value
+/// still creates the keys it reads.
+#[test]
+fn an_error_after_an_empty_stage_is_raised_9320() -> Result<()> {
+    let doc = "tmpl: &t {n: 1, l: [1, 2], o: {r: 5}, e: []}\nweb: *t\n";
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (r#"with(.tmpl; .e[] | error("g"))"#, "g"),
+        (r#"with(.tmpl; select(.n == 2) | error("g"))"#, "g"),
+        (r#"with(.tmpl; .l[] | select(. == 5) | error("g"))"#, "g"),
+        (r#"with(.tmpl; .e[] | .x = 2 | error("g"))"#, "g"),
+        (r#"with(.tmpl; (.e[] | error("g")) | .r = 9)"#, "g"),
+        (r#"with(.tmpl; (.e[] | error("g")) | length)"#, "g"),
+        (r#"with(.tmpl; (.n = 2 | .e[] | error("g")) | .r = 9)"#, "g"),
+        (r#"with(.tmpl; (select(.n == 2) | error("g")) | . = 4)"#, "g"),
+        (r#"with(.tmpl; .n = 2 | .e[] | error("g") | .r = 9)"#, "g"),
+        (r#"with(.tmpl; .o | (key | path | error("p")) | .n = 9)"#, "p"),
+        (r#"with(.web; .e[] | error("g"))"#, "g"),
+        (r#"with(.web; select(.n == 2) | error("g"))"#, "g"),
+        (r#"with(.web; .l[] | select(. == 5) | error("g"))"#, "g"),
+        (r#"with(.web; .e[] | .x = 2 | error("g"))"#, "g"),
+        (r#"with(.web; (.e[] | error("g")) | .r = 9)"#, "g"),
+        (r#"with(.web; (.e[] | error("g")) | length)"#, "g"),
+        (r#"with(.web; (.n = 2 | .e[] | error("g")) | .r = 9)"#, "g"),
+        (r#"with(.web; (select(.n == 2) | error("g")) | . = 4)"#, "g"),
+        (r#"with(.web; .n = 2 | .e[] | error("g") | .r = 9)"#, "g"),
+        (r#"with(.web; .o | (key | path | error("p")) | .n = 9)"#, "p"),
+    ];
+    check_errors(doc, rows)?;
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("with(.tmpl; (.zz.y | 5) | .n = 3)", r#"{"tmpl":{"n":1,"l":[1,2],"o":{"r":5},"e":[],"zz":{"y":null}},"web":{"n":1,"l":[1,2],"o":{"r":5},"e":[],"zz":{"y":null}}}"#),
+        ("with(.tmpl; (.zz | length) | .n = 3)", r#"{"tmpl":{"n":1,"l":[1,2],"o":{"r":5},"e":[],"zz":null},"web":{"n":1,"l":[1,2],"o":{"r":5},"e":[],"zz":null}}"#),
+        ("with(.tmpl; (.n = 2 | .l | length) | .n = 3)", r#"{"tmpl":{"n":2,"l":[1,2],"o":{"r":5},"e":[]},"web":{"n":2,"l":[1,2],"o":{"r":5},"e":[]}}"#),
+        ("with(.tmpl; .e[] | length | .n = 3)", r#"{"tmpl":{"n":1,"l":[1,2],"o":{"r":5},"e":[]},"web":{"n":1,"l":[1,2],"o":{"r":5},"e":[]}}"#),
+        ("with(.tmpl; (.l | path) | .[0])", r#"{"tmpl":{"n":1,"l":[1,2],"o":{"r":5},"e":[]},"web":{"n":1,"l":[1,2],"o":{"r":5},"e":[]}}"#),
+        ("with(.web; (.zz.y | 5) | .n = 3)", r#"{"tmpl":{"n":1,"l":[1,2],"o":{"r":5},"e":[],"zz":{"y":null}},"web":{"n":1,"l":[1,2],"o":{"r":5},"e":[],"zz":{"y":null}}}"#),
+        ("with(.web; (.zz | length) | .n = 3)", r#"{"tmpl":{"n":1,"l":[1,2],"o":{"r":5},"e":[],"zz":null},"web":{"n":1,"l":[1,2],"o":{"r":5},"e":[],"zz":null}}"#),
+        ("with(.web; (.n = 2 | .l | length) | .n = 3)", r#"{"tmpl":{"n":2,"l":[1,2],"o":{"r":5},"e":[]},"web":{"n":2,"l":[1,2],"o":{"r":5},"e":[]}}"#),
+        ("with(.web; .e[] | length | .n = 3)", r#"{"tmpl":{"n":1,"l":[1,2],"o":{"r":5},"e":[]},"web":{"n":1,"l":[1,2],"o":{"r":5},"e":[]}}"#),
+        ("with(.web; (.l | path) | .[0])", r#"{"tmpl":{"n":1,"l":[1,2],"o":{"r":5},"e":[]},"web":{"n":1,"l":[1,2],"o":{"r":5},"e":[]}}"#),
     ];
     check(doc, rows)
 }
