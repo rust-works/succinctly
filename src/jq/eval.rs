@@ -3418,7 +3418,26 @@ pub mod alias_identity {
                 }
             }
             let member = &self.merged[*self.merged_by_member.get(&position_key(prefix)?)?];
-            same_node(doc, prefix, &member.render_home).then_some(member)
+            (same_node(doc, prefix, &member.render_home)
+                || unlisted_member(doc, prefix, &member.render_home))
+            .then_some(member)
+        }
+
+        /// The members that a read of the mapping at `prefix` finds and its value does not list
+        /// ([`unlisted_member`]).
+        fn unlisted_members(&self, doc: &OwnedValue, prefix: &[OwnedValue]) -> Vec<String> {
+            self.merged
+                .iter()
+                .filter_map(|found| match found.member.split_last() {
+                    Some((OwnedValue::String(name), mapping))
+                        if mapping == prefix
+                            && unlisted_member(doc, &found.member, &found.render_home) =>
+                    {
+                        Some(name.to_string())
+                    }
+                    _ => None,
+                })
+                .collect()
         }
 
         /// Whether any merged member lies strictly below `prefix`.
@@ -6623,6 +6642,18 @@ pub mod alias_identity {
         )
     }
 
+    /// Whether `member` is one a read finds and its mapping's value does not list: a `<<` that names
+    /// a list through an alias stays in the value as a key (#9361). No write has made it the
+    /// mapping's own, or the value would hold it; `home` still holds it.
+    fn unlisted_member(doc: &OwnedValue, member: &[OwnedValue], home: &[OwnedValue]) -> bool {
+        let Some((OwnedValue::String(name), mapping)) = member.split_last() else {
+            return false;
+        };
+        matches!(get_value_at_path(doc, mapping), Some(OwnedValue::Object(fields))
+            if fields.contains_key("<<") && !fields.contains_key(name.as_str()))
+            && get_value_at_path(doc, home).is_some()
+    }
+
     /// Rewrite every path in `paths` per the rules above, against `doc` (the
     /// document the paths were resolved on, before any write). A path may
     /// fan out into several when an `Iterate` over a container holding
@@ -6901,10 +6932,15 @@ pub mod alias_identity {
                             }
                         };
                         let elements: Vec<Expr> = match get_value_at_path(doc, &prefix) {
-                            Some(OwnedValue::Object(map)) => map
-                                .keys()
-                                .map(|k| wrap(Expr::Field(k.to_owned())))
-                                .collect(),
+                            Some(OwnedValue::Object(map)) => {
+                                // #9361: a `<<` left in the value stands for the members read
+                                // through it.
+                                let merged = table.unlisted_members(doc, &prefix);
+                                let slot = !merged.is_empty();
+                                let own = map.keys().filter(|k| !(slot && *k == "<<"));
+                                let names = merged.iter().map(String::as_str).chain(own);
+                                names.map(|k| wrap(Expr::Field(k.to_owned()))).collect()
+                            }
                             Some(OwnedValue::Array(arr)) => (0..arr.len() as i64)
                                 .map(|idx| wrap(Expr::Index { idx, key: None }))
                                 .collect(),
@@ -8937,25 +8973,53 @@ pub mod alias_identity {
         removals
     }
 
+    /// The node `path` stands for in `doc`: `path` itself, or the anchor it aliases.
+    fn through_aliases(
+        table: &AliasTable,
+        doc: &OwnedValue,
+        path: &[OwnedValue],
+    ) -> Vec<OwnedValue> {
+        let mut cur = path.to_vec();
+        for _ in 0..table.hop_bound() {
+            let Some(anchor) = table.anchor_for(&cur) else {
+                break;
+            };
+            if !same_node(doc, &cur, anchor) {
+                break;
+            }
+            cur = anchor.to_vec();
+        }
+        cur
+    }
+
     /// Whether `path` (or the anchor it aliases) names a live merging mapping in `doc` (#8721).
     pub(crate) fn has_live_merge_at(doc: &OwnedValue, path: &[OwnedValue]) -> bool {
         with_table(|table| {
             if table.merged_mappings.is_empty() {
                 return false;
             }
-            let mut cur = path.to_vec();
-            for _ in 0..table.hop_bound() {
-                let Some(anchor) = table.anchor_for(&cur) else {
-                    break;
-                };
-                if !same_node(doc, &cur, anchor) {
-                    break;
-                }
-                cur = anchor.to_vec();
-            }
+            let cur = through_aliases(table, doc, path);
             table.merged_mappings.iter().any(|mm| mm.mapping == cur)
         })
         .unwrap_or(false)
+    }
+
+    /// Where the member `name` of the mapping at `path` lives, when a read finds it there and the
+    /// mapping's value does not list it ([`unlisted_member`]).
+    pub(crate) fn unlisted_member_home(
+        doc: &OwnedValue,
+        path: &[OwnedValue],
+        name: &str,
+    ) -> Option<Vec<OwnedValue>> {
+        with_table(|table| {
+            if table.merged.is_empty() {
+                return None;
+            }
+            let mut member = through_aliases(table, doc, path);
+            member.push(OwnedValue::string(name));
+            let found = table.merged_at(doc, &member)?;
+            unlisted_member(doc, &member, &found.render_home).then(|| found.write_home.clone())
+        })?
     }
 
     /// If `container` is a live merging mapping in `doc`, returns the non-own merged keys that
@@ -10090,6 +10154,14 @@ pub mod alias_identity {
 
     pub(crate) fn has_live_merge_at(_doc: &OwnedValue, _path: &[OwnedValue]) -> bool {
         false
+    }
+
+    pub(crate) fn unlisted_member_home(
+        _doc: &OwnedValue,
+        _path: &[OwnedValue],
+        _name: &str,
+    ) -> Option<Vec<OwnedValue>> {
+        None
     }
 
     pub(crate) fn merge_key_delete_targets(
@@ -63591,6 +63663,7 @@ fn body_reads_position_on_document(body: &Expr) -> bool {
 fn body_reaches_through_alias(target: &Expr, body: &Expr, doc: &OwnedValue) -> bool {
     let leaves = |path: &Expr, at_end| {
         alias_identity::leaves_target_through_alias(target, path, at_end, doc)
+            || passes_an_unlisted_member(target, path, doc)
     };
     match body {
         Expr::Paren(inner) => body_reaches_through_alias(target, inner, doc),
@@ -63618,6 +63691,19 @@ fn body_reaches_through_alias(target: &Expr, body: &Expr, doc: &OwnedValue) -> b
         | Expr::Builtin(Builtin::Del(path)) => leaves(path, false),
         _ => false,
     }
+}
+
+/// Whether `below`, read from the node at `target`, passes a member that the mapping there finds
+/// through an alias to a merge list (#9361). The target's own value does not hold that member.
+fn passes_an_unlisted_member(target: &Expr, below: &Expr, doc: &OwnedValue) -> bool {
+    let mut above = Vec::new();
+    push_path_components(&mut above, target);
+    alias_identity::concrete_steps(&path_below(target, below), doc).is_some_and(|steps| {
+        (above.len()..steps.len()).any(|at| {
+            matches!(&steps[at], OwnedValue::String(name)
+                if alias_identity::unlisted_member_home(doc, &steps[..at], name).is_some())
+        })
+    })
 }
 
 /// The assignments of `body` that copy what they read (#9311): the path each writes, and the paths its
@@ -140633,6 +140719,33 @@ fn yq_del_step_index(
     }
 }
 
+/// [`alias_identity::unlisted_member_home`] for the member `name` of the live mapping `node`.
+fn yq_del_unlisted_member_home(
+    node: &YqDelNode,
+    name: &str,
+    doc: &OwnedValue,
+) -> Option<Vec<YqDelPathStep>> {
+    let YqDelNode::Live {
+        path,
+        value_override: None,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    if !alias_identity::active() {
+        return None;
+    }
+    alias_identity::unlisted_member_home(doc, &yq_del_steps_to_owned(path)?, name)?
+        .iter()
+        .map(|step| match step {
+            OwnedValue::String(key) => Some(YqDelPathStep::Field(key.to_string())),
+            OwnedValue::Int(slot) => usize::try_from(*slot).ok().map(YqDelPathStep::Index),
+            _ => None,
+        })
+        .collect()
+}
+
 fn yq_del_step_field(
     node: YqDelNode,
     name: &str,
@@ -140672,6 +140785,17 @@ fn yq_del_step_field(
         }
         _ => return Ok(None),
     };
+    // #9361: a member read through an alias to a merge list is the source's node.
+    if target_kind == Some(false) {
+        if let Some(path) = yq_del_unlisted_member_home(&node, name, doc) {
+            return Ok(Some(YqDelNode::Live {
+                path,
+                value_override: None,
+                slice_source: None,
+                key_state: YqDelKeyState::Normal,
+            }));
+        }
+    }
     match target_kind {
         Some(false) => Ok(absent_field_is_null.then(|| YqDelNode::parentless(OwnedValue::Null))),
         Some(true) => match node {

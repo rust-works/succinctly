@@ -7162,7 +7162,7 @@ impl<'a, W: AsRef<[u64]>> YamlFields<'a, W> {
         for field in YamlFields::raw(first_key) {
             let key = field.key();
             if is_spec_merge_key(&field.key_cursor, &key) {
-                for source in merge_sources(field.value_cursor) {
+                for source in traversal_sources(field.value_cursor) {
                     let answer = match seen.get(&source.bp_pos) {
                         Some(answer) => *answer,
                         None => {
@@ -7811,16 +7811,19 @@ fn merge_field_into<'a, W: AsRef<[u64]>>(
     let mut views_differ =
         tagged.len() > 1 || (aliases_only && tagged.iter().any(|(_, alias)| !alias));
     let drop_inline = aliases_only && view == MergeView::JsonRendering;
-    let mut sources: Vec<_> = tagged
-        .into_iter()
-        .filter(|(_, alias)| *alias || !drop_inline)
-        .map(|(source, _)| source)
-        .collect();
-    match view {
-        MergeView::Rendering | MergeView::JsonRendering => sources.reverse(),
-        // #4983: in listed order, each field upserting, as yq's iteration walks them.
-        MergeView::Iteration => {}
-    }
+    // #4983: in listed order, each field upserting, as yq's iteration walks them. #9361: that walk
+    // may end before the last mapping listed, and follows an alias to a list.
+    let walked: Vec<_> = traversal_sources(value_cursor).collect();
+    views_differ |= walked.len() != tagged.len();
+    let sources: Vec<_> = match view {
+        MergeView::Rendering | MergeView::JsonRendering => tagged
+            .into_iter()
+            .rev()
+            .filter(|(_, alias)| *alias || !drop_inline)
+            .map(|(source, _)| source)
+            .collect(),
+        MergeView::Iteration => walked,
+    };
     let mut contributed = false;
     let source_count = sources.len();
     for (src_idx, source) in sources.into_iter().enumerate() {
@@ -7979,11 +7982,11 @@ fn classify_merge_node<W: AsRef<[u64]>>(cursor: YamlCursor<'_, W>) -> MergeNode<
     }
 }
 
-/// A `<<` value's sources in listed order, as yq's traversal under `--yaml-fix-merge-anchor-to-spec`
-/// reads them (`traverseMergeAnchor`): a mapping, an alias to one, or a sequence of those. `None` marks
-/// a sequence element that is not a mapping, which ends the walk when it is reached from the back
-/// (yq's `return nil`), so the sources listed after it still contribute and those before it do not.
-/// Any other value names no source.
+/// A `<<` value's sources in listed order, as yq's traversal reads them (`traverseMergeAnchor`): a
+/// mapping, an alias to one, or a sequence of those. `None` marks a sequence element that is not a
+/// mapping, which ends the walk where it is reached (yq's `return nil`): under
+/// `--yaml-fix-merge-anchor-to-spec` that walk starts from the back, so the sources listed after the
+/// element still contribute and those before it do not. Any other value names no source.
 fn spec_merge_sources<W: AsRef<[u64]>>(
     value_cursor: YamlCursor<'_, W>,
 ) -> Vec<Option<YamlCursor<'_, W>>> {
@@ -8026,6 +8029,18 @@ fn spec_merge_sources<W: AsRef<[u64]>>(
         MergeNode::Other => {}
     }
     sources
+}
+
+/// The sources of one `<<` yq's traversal (`.[]`, `.a`, `.a*`) reads, in the order it walks them: as
+/// listed, up to the first element that is not a mapping, where yq's `traverseMergeAnchor` returns
+/// (#9361). An alias to a list is followed. Rendering ([`merge_sources`]) goes on past such an
+/// element, and does not follow such an alias.
+fn traversal_sources<W: AsRef<[u64]>>(
+    value_cursor: YamlCursor<'_, W>,
+) -> impl Iterator<Item = YamlCursor<'_, W>> {
+    spec_merge_sources(value_cursor)
+        .into_iter()
+        .map_while(|source| source)
 }
 
 /// The sources of one `<<` in the order yq's traversal walks them under
@@ -9099,7 +9114,8 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
         .filter_map(|p| {
             let write_home = homes.get(&p.write_node)?.clone();
             // The rendering lists every key the iteration does, so the first holder is found; the
-            // write home stands in for the one source that is not a node of its own.
+            // write home stands in for the one source that is not a node of its own, and for a
+            // member read through an alias to a list, which the rendering does not expand (#9361).
             let render_home = p
                 .render_node
                 .and_then(|node| homes.get(&node))

@@ -8151,7 +8151,12 @@ A key that is an alias differs: yq looks up the alias's name (`.m[.s]` over `r: 
 Writes differ with it: `.m[.s] = 9` and `del(.m[.s])` change every member `a*` matches, where yq changes none of them (it writes or deletes `r`).
 **Resolved ([#9284](https://github.com/rust-works/succinctly/issues/9284)):** a write through a pattern to a value the filter built (`{"a": 1}.a* = 9`) leaves the document unchanged, and `del(select(.m["a*"] == 1))` over `m: ~` writes `{}`.
 **Resolved ([#9307](https://github.com/rust-works/succinctly/issues/9307)):** a wildcard matches a key that reads as a null or a boolean by its spelling (`~`, `Null`, `True`, `FALSE`), where it passed over them.
-A list inside a merge list (`<<: [[*d], *e]`) is still merged by reads here, where yq's merge nothing from it ([#9361](https://github.com/rust-works/succinctly/issues/9361)).
+**Resolved ([#9361](https://github.com/rust-works/succinctly/issues/9361)):** reads of a merge list stop at its first element that is not a mapping (`<<: [[*d], *e]` gives `.m.a` nothing, `<<: [*d, 5, *e]` only `*d`'s members), and follow an alias to a list (`<<: *n`), while output still merges every mapping listed, as in yq.
+A filter that reads such a mapping as a value (`map_values`, `with_entries`) sees the merged output instead, and an update of it changes the members yq's walk does not reach.
+A write to a member found through an alias to a list reaches the source (`.m.a = 5`), but a later stage of the same filter does not find the member there (`.m.a = 5 | .m.a` is `null`, yq `5`).
+A target that selects among such members, or iterates a union, does not reach them either: `(.m[] | select(. == 2)) = 8` and `(.m, .o)[] |= . + 1` change nothing there, where yq changes the source.
+`del(.m[])`, a pattern (`.m.a* = 5`) and any write under `--eval-all` do not reach the source either ([#9458](https://github.com/rust-works/succinctly/issues/9458)).
+A write after a stage that changed the list goes to the member that the list had at the start: `del(.n[0]) | .m.ac = 4` over `n: &n [*d, *e]` changes `d`, where yq adds `ac` to `m` (also #9458).
 **Resolved ([#2800](https://github.com/rust-works/succinctly/issues/2800)):** an
 *unquoted* `*` is part of the name too (`.ab*`, `.*`, `.*c`, `.a**`, `.a*b`), as is a leading digit
 (`.1`), because yq's unquoted field is any run of name bytes; so `.a*2` is the key `a*2`
