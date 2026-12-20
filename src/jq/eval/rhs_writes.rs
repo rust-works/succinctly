@@ -14,6 +14,8 @@
 //! - two writes that may meet in one node through an alias;
 //! - a target of many nodes, unless the writes give the same document when repeated: yq evaluates the
 //!   right side once for each node;
+//! - a target past the end of a list, where the right side has a negative index: yq pads the list
+//!   first, so `.s[-1]` is then the target itself;
 //! - a target whose right side yq never evaluates.
 
 use alloc::boxed::Box;
@@ -22,9 +24,9 @@ use alloc::vec::Vec;
 
 use super::alias_identity::touches_shared_node;
 use super::{
-    array_slot, contains_assign, flatten_stages, path_below, push_path_components, reads_no_input,
-    unwrap_path_component, vec_with_capacity, written_path, yq_assign_rhs_unused, Builtin,
-    EvalSemantics, Expr, OwnedValue,
+    any_subexpr, array_slot, contains_assign, flatten_stages, path_below, push_path_components,
+    reads_no_input, unwrap_path_component, vec_with_capacity, written_path, yq_assign_rhs_unused,
+    Builtin, EvalSemantics, Expr, OwnedValue,
 };
 
 /// One step of a path, as the document resolves it.
@@ -94,6 +96,23 @@ impl Place {
         lands(doc, &self.steps)
     }
 
+    /// Whether a write here pads a list first.
+    fn pads(&self, doc: &OwnedValue) -> bool {
+        let mut node = Some(doc);
+        for step in &self.steps {
+            node = match (step, node) {
+                (Step::Key(name), Some(OwnedValue::Object(map))) => map.get(name.as_str()),
+                (Step::At(at), Some(OwnedValue::Array(items))) if *at >= items.len() => {
+                    return true
+                }
+                (Step::At(at), Some(OwnedValue::Array(items))) => items.get(*at),
+                (Step::Each, _) => return true,
+                _ => None,
+            };
+        }
+        false
+    }
+
     /// Whether one of the two places may be the other, or hold it.
     fn overlaps(&self, other: &Self) -> bool {
         meet(&self.steps, &other.steps)
@@ -146,6 +165,10 @@ pub(super) fn split<S: EvalSemantics>(write: &Expr, doc: &OwnedValue) -> Option<
     let (nav, writes, rest) = leading_writes(value)?;
     let target = Place::new((**path).clone(), doc)?;
     let nav = Expr::Pipe(nav.into_iter().cloned().collect());
+    let from_the_end = |e: &Expr| matches!(e, Expr::Index { idx, .. } if *idx < 0);
+    if any_subexpr(value, &mut |e| from_the_end(e)) && target.pads(doc) {
+        return None;
+    }
     let many = target.steps.contains(&Step::Each);
     let operator = matches!(write, Expr::CompoundAssign { .. });
     let mut places: Vec<(&Expr, Place)> = vec_with_capacity(writes.len());
