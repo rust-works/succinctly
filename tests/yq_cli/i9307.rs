@@ -61,3 +61,27 @@ fn a_wildcard_matches_a_boolean_key_under_a_merge_map_9307() {
         ],
     );
 }
+
+#[test]
+fn a_wildcard_answers_each_member_once_among_spellings_of_one_boolean_9307() {
+    check(
+        "m: {<<: &d {true: 1}, True: 5, TRUE: 6, false: 7}\n",
+        &[("[.m.*]", "[1,5,6,7]\n"), ("[.m[\"T*\"]]", "[5,6]\n")],
+    );
+    check(
+        "m:\n  True: 5\n  <<: {z: 1, TRUE: 2}\n  true: 3\n",
+        &[("[.m.*]", "[5,1,2,3]\n")],
+    );
+}
+
+#[test]
+fn a_wildcard_matches_a_null_or_boolean_key_two_merges_deep_9307() {
+    check(
+        "e: &e {~: n, True: t}\nf: &f {<<: *e, FALSE: f}\nm: {<<: *f, b: 2}\n",
+        &[
+            ("[.m.*]", "[\"n\",\"t\",\"f\",2]\n"),
+            ("[.m[\"T*\"]]", "[\"t\"]\n"),
+            ("[.m[\"F*\"]]", "[\"f\"]\n"),
+        ],
+    );
+}
