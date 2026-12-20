@@ -62813,15 +62813,19 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         Expr::Pipe(exprs)
             if (S::TAG == EvalTag::Jq && at.prefetch.is_some())
                 // The same rule the gate used: a yq update body's writes pass their node on,
-                // and only that route rewrites with no prefetch.
-                || !path_context_stages_resolvable(
+                // and only that route rewrites with no prefetch. A pipe the gate admitted stage by
+                // stage, which the identity pipe cannot run whole, is rewritten that way too
+                // (#9403).
+                || (!path_context_stages_resolvable(
                     exprs,
                     if S::TAG == EvalTag::Yq && at.prefetch.is_none() {
                         ResolveAdmits::YQ_UPDATE_TARGET
                     } else {
                         ResolveAdmits::UPDATE_TARGET
                     },
-                )
+                ) && (at.prefetch.is_none()
+                    || owned_identity_pipe_supported(exprs)
+                    || !path_context_stages_resolvable(exprs, ResolveAdmits::IDENTITY)))
                 || (S::TAG == EvalTag::Yq
                     && at.jq_meta.is_some()
                     && at.prefetch.is_some()
