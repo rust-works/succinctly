@@ -58,8 +58,7 @@ fn an_alternative_slot_keeps_the_nodes_style() -> Result<()> {
     Ok(())
 }
 
-/// A write's right side is read from a copy of the document, which keeps the style of its nodes since
-/// #9420.
+/// The style is kept in a write's right side too (#9420).
 #[test]
 fn a_write_right_hand_side_interpolates_a_flow_container_as_flow_6092() -> Result<()> {
     let (out, code) = run_yq_stdin(r#".x = "got \(.m)" | .x"#, DOC, &["-o=json"])?;
