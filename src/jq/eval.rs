@@ -3252,7 +3252,7 @@ pub mod alias_identity {
         /// names, since the write put that group's alias node there. A group left with no alias is
         /// dropped. An external-anchor group keeps its place with fewer members, because
         /// [`Self::external_written`] names groups by index.
-        fn relinked(&self, cut: &HashSet<Vec<u8>>, link: &[(AliasLink, Vec<OwnedValue>)]) -> Self {
+        fn relinked(&self, cut: &HashSet<Vec<u8>>, link: &[LinkedPosition]) -> Self {
             let kept = |members: &Vec<Vec<OwnedValue>>| -> Vec<Vec<OwnedValue>> {
                 members
                     .iter()
@@ -3313,12 +3313,12 @@ pub mod alias_identity {
         fn exploded_links(
             &self,
             exploded: impl Fn(&[OwnedValue]) -> bool,
-        ) -> (HashSet<Vec<u8>>, Vec<(AliasLink, Vec<OwnedValue>)>) {
+        ) -> (HashSet<Vec<u8>>, Vec<LinkedPosition>) {
             let external = self.external_groups.iter().enumerate();
             let groups = self.groups.iter().enumerate();
             // Every node with aliases: where the aliases inside it are listed (its anchor, or the
             // first position of one no anchor declares), and its positions.
-            let nodes: Vec<(AliasLink, &Vec<OwnedValue>, &Vec<Vec<OwnedValue>>)> = groups
+            let nodes: Vec<SharedNode<'_>> = groups
                 .map(|(idx, (anchor, aliases))| (AliasLink::Group(idx), anchor, aliases))
                 .chain(external.filter_map(|(idx, members)| {
                     Some((AliasLink::External(idx), members.first()?, members))
@@ -7600,6 +7600,12 @@ pub mod alias_identity {
         Group(usize),
         External(usize),
     }
+
+    /// A position that shares the node of an alias group.
+    type LinkedPosition = (AliasLink, Vec<OwnedValue>);
+
+    /// A node with aliases: its group, its anchor (or first position) and its alias positions.
+    type SharedNode<'t> = (AliasLink, &'t Vec<OwnedValue>, &'t Vec<Vec<OwnedValue>>);
 
     /// Where a written value's node comes from, as far as the filter spells it.
     enum ValueSource {
