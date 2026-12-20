@@ -42780,19 +42780,74 @@ pub(crate) fn by_key_scope<S: EvalSemantics>() -> Option<yq_read_only_context::G
 /// read-only ([`yq_absent_key_read_is_empty`]). The target is evaluated as written: `.zz[.k]`
 /// still reads `.zz` as `null`, unless the key may read the field it creates
 /// ([`super::eval_generic::yq_key_read`]). jq mode runs `each` with `sink` as it is.
-pub(crate) fn each_yq_index_key<S: EvalSemantics, I, R>(
+///
+/// A `key` that gave nothing is asked once more for what its stages emit over the empty list
+/// ([`yq_empty_context_reemit`], #9426) before a caller may take it for no key: `.a[(.zz | "k")]`
+/// is `.a["k"]`, and a write that splatted `.a` there changed every member of it. `own` makes one
+/// of those values an item of the caller's kind.
+pub(crate) fn each_yq_index_key<S: EvalSemantics, I>(
+    key: &Expr,
+    own: fn(OwnedValue) -> I,
     sink: &mut dyn FnMut(I) -> Demand,
-    each: impl FnOnce(&mut dyn FnMut(I) -> Demand) -> R,
-) -> R {
+    each: impl FnOnce(&mut dyn FnMut(I) -> Demand) -> Flow,
+) -> Flow {
     if !S::READ_ONLY_ABSENT_KEY_IS_EMPTY {
         return each(sink);
     }
     let previous = yq_read_only_context::active();
     let _scope = yq_read_only_context::enter();
-    each(&mut |item| {
+    let mut seen = false;
+    let mut restored = |item| {
+        seen = true;
         let _restored = yq_read_only_context::restore(previous);
         sink(item)
+    };
+    let flow = each(&mut restored);
+    if seen || !matches!(flow, Flow::Exhausted) {
+        return flow;
+    }
+    yq_reemitted_index_keys::<S>(key, &mut |value| {
+        let _restored = yq_read_only_context::restore(previous);
+        sink(own(value))
     })
+}
+
+/// What the stages of `key`, a yq index key that gave nothing, emit over the empty list (#9426).
+pub(crate) fn yq_reemitted_index_keys<S: EvalSemantics>(
+    key: &Expr,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
+    let mut stages = Vec::new();
+    super::eval_generic::yq_flatten_pipe_stages(core::slice::from_ref(key), &mut stages);
+    let seen = core::cell::Cell::new(false);
+    let mut sink = |value| {
+        seen.set(true);
+        sink(value)
+    };
+    // The first stage that emits may be followed by one that drops the value, and then a later
+    // stage is the one that emits: the node the parser puts in front of the key of `.[K]`
+    // (`yq_first_node_key`) is such a first stage (`.[] | .[(.zz | "k")]`).
+    for start in 0..stages.len() {
+        let rest = match &stages[start..] {
+            [one] => Cow::Borrowed(one),
+            many => Cow::Owned(Expr::pipe(many.to_vec())),
+        };
+        let Some(reemit) = yq_empty_context_reemit(&rest) else {
+            break;
+        };
+        // Context-free by construction, so what it is run over is never read.
+        let flow = eval_each_owned::<S>(
+            &reemit,
+            &OwnedValue::Null,
+            false,
+            Reentry::REBUILT,
+            &mut sink,
+        );
+        if seen.get() || !matches!(flow, Flow::Exhausted) {
+            return flow;
+        }
+    }
+    Flow::Exhausted
 }
 
 /// Builtin: group_by(f) - group by key function
@@ -57471,7 +57526,7 @@ fn eval_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #8439: yq reads the key read-only, so a key lookup that finds nothing is no key, over the
     // context its target's read may have added a field to.
     let read = super::eval_generic::yq_key_read::<S, _>(target, key, &value);
-    let flow = each_yq_index_key::<S, _, _>(&mut sink, |sink| match &read {
+    let flow = each_yq_index_key::<S, _>(key, Item::Owned, &mut sink, |sink| match &read {
         YqKeyRead::AsIs => eval_each::<W, S>(key, value.clone(), false, sink),
         YqKeyRead::Rewritten(rewritten) => eval_each::<W, S>(rewritten, value.clone(), false, sink),
         YqKeyRead::Created(context) => {
@@ -57650,7 +57705,7 @@ fn eval_container_major_index<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         keys.push(k);
         Demand::Continue
     };
-    let flow = each_yq_index_key::<S, _, _>(&mut sink, |sink| match &read {
+    let flow = each_yq_index_key::<S, _>(key, Item::Owned, &mut sink, |sink| match &read {
         YqKeyRead::AsIs => eval_each::<W, S>(key, value.clone(), false, sink),
         YqKeyRead::Rewritten(rewritten) => eval_each::<W, S>(rewritten, value.clone(), false, sink),
         YqKeyRead::Created(context) => {
@@ -108841,21 +108896,26 @@ fn drive_index_key<S: EvalSemantics>(
             .map_or(YqKeyRead::AsIs, YqKeyRead::Created),
         other => other,
     };
-    each_yq_index_key::<S, _, _>(sink, |sink| match &read {
-        YqKeyRead::AsIs => {
-            eval_each_owned::<S>(key, value, false, Reentry::at_register(trackable), sink)
-        }
-        YqKeyRead::Rewritten(rewritten) => eval_each_owned::<S>(
-            rewritten,
-            value,
-            false,
-            Reentry::at_register(trackable),
-            sink,
-        ),
-        YqKeyRead::Created(context) => {
-            super::eval_generic::yq_each_created_key::<S>(key, context, sink)
-        }
-    })
+    each_yq_index_key::<S, _>(
+        key,
+        |k| k,
+        sink,
+        |sink| match &read {
+            YqKeyRead::AsIs => {
+                eval_each_owned::<S>(key, value, false, Reentry::at_register(trackable), sink)
+            }
+            YqKeyRead::Rewritten(rewritten) => eval_each_owned::<S>(
+                rewritten,
+                value,
+                false,
+                Reentry::at_register(trackable),
+                sink,
+            ),
+            YqKeyRead::Created(context) => {
+                super::eval_generic::yq_each_created_key::<S>(key, context, sink)
+            }
+        },
+    )
 }
 
 /// When `target` in yq `E[K]` is a chained field-headed path (`.zz[0]`, `.zz[(.zz | length)]`)
