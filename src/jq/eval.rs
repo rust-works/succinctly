@@ -1033,13 +1033,21 @@ fn yq_recursive_node_equal<S: EvalSemantics>(a: &OwnedValue, b: &OwnedValue, dep
                     .all(|(x, y)| yq_recursive_node_equal::<S>(x, y, depth + 1))
         }
         // Two keys are one if their types agree as well (#6547), and a repeated key is looked up as
-        // its first entry.
+        // its first entry. Where a key's type is not known, the entries of its text may pair
+        // otherwise (see [`same_key_holds`]), so each side has to find the other's entries.
         (OwnedValue::Object(a), OwnedValue::Object(b)) => {
-            a.occurrence_len() == b.occurrence_len()
-                && all_noted_entries(a, |k, note, nth, v| {
-                    first_same_key(b, k, note, nth)
-                        .is_some_and(|bv| yq_recursive_node_equal::<S>(v, bv, depth + 1))
+            let covers = |x: &ObjectMap, y: &ObjectMap| {
+                all_noted_entries(x, |k, note, nth, v| {
+                    same_key_holds(y, k, note, nth, |w| {
+                        yq_recursive_node_equal::<S>(v, w, depth + 1)
+                    })
                 })
+            };
+            a.occurrence_len() == b.occurrence_len()
+                && covers(a, b)
+                && (!((a.has_shadows() || b.has_shadows())
+                    && (has_unknown_key(a) || has_unknown_key(b)))
+                    || covers(b, a))
         }
         // A null is a null however it was spelled (#2802).
         (a, b) if a.is_null() && b.is_null() => true,
@@ -41904,8 +41912,9 @@ fn owned_contains_at_depth<S: EvalSemantics>(a: &OwnedValue, b: &OwnedValue, dep
         // jq has no repeated keys, so its collapsed view is the whole object.
         (OwnedValue::Object(a_obj), OwnedValue::Object(b_obj)) if S::TAG == EvalTag::Yq => {
             all_noted_entries(b_obj, |k, note, nth, b_val| {
-                first_same_key(a_obj, k, note, nth)
-                    .is_some_and(|a_val| owned_contains_at_depth::<S>(a_val, b_val, depth + 1))
+                same_key_holds(a_obj, k, note, nth, |a_val| {
+                    owned_contains_at_depth::<S>(a_val, b_val, depth + 1)
+                })
             })
         }
         (OwnedValue::Object(a_obj), OwnedValue::Object(b_obj)) => b_obj.iter().all(|(k, b_val)| {
@@ -153384,26 +153393,31 @@ fn same_noted_key(text: &str, a: Option<&KeyNote>, b: Option<&KeyNote>) -> bool 
     }
 }
 
-/// The value of the first entry of `map` whose key is the same as `key` with `note`, as yq's
-/// `findKeyInMap` finds it. `nth` counts the entries of `key` before this one on the other side.
+/// Whether `test` holds for the value of the first entry of `map` whose key is the same as `key`
+/// with `note`, as yq's `findKeyInMap` finds it. `nth` counts the entries of `key` before this one
+/// on the other side.
 ///
 /// A key whose type is not known ([`KeyNote::Text`]) is the same as the string and the typed key
-/// of its text, so where `map` has both, the first one would answer for each of them. Filters keep
-/// the order of entries, so there the `nth` entry of `key` answers instead (#6547):
-/// `[.m | with_entries(.)] - [.m]` over `{true: a, "true": b}` is `[]`, as in yq.
-fn first_same_key<'a>(
-    map: &'a ObjectMap,
+/// of its text, so where `map` has both, the first one would answer for each of them. There the
+/// `nth` entry of `key` is tried first, since filters keep the order of entries, and then any other
+/// entry of the same key, since a filter may also reorder them (#6547):
+/// `[.m | with_entries(.)] - [.m]` and `[.m | to_entries | reverse | from_entries] - [.m]` over
+/// `{true: a, "true": b}` are both `[]`, as in yq.
+fn same_key_holds(
+    map: &ObjectMap,
     key: &str,
     note: Option<&KeyNote>,
     nth: usize,
-) -> Option<&'a OwnedValue> {
+    mut test: impl FnMut(&OwnedValue) -> bool,
+) -> bool {
     if !map.has_shadows() {
         return map
             .get(key)
-            .filter(|_| same_noted_key(key, map.key_note(key), note));
+            .filter(|_| same_noted_key(key, map.key_note(key), note))
+            .is_some_and(test);
     }
     if map.key_notes().is_none() && note.is_none() {
-        return map.first_occurrence(key);
+        return map.first_occurrence(key).is_some_and(test);
     }
     let notes = map.occurrence_notes();
     let same: Vec<(Option<&KeyNote>, &OwnedValue)> = map
@@ -153415,14 +153429,23 @@ fn first_same_key<'a>(
     let unknown = |held: Option<&KeyNote>| held == Some(&KeyNote::Text);
     if unknown(note) || same.iter().any(|(held, _)| unknown(*held)) {
         if let Some((held, value)) = same.get(nth) {
-            if same_noted_key(key, *held, note) {
-                return Some(value);
+            if same_noted_key(key, *held, note) && test(value) {
+                return true;
             }
         }
+        return same.iter().enumerate().any(|(at, (held, value))| {
+            at != nth && same_noted_key(key, *held, note) && test(value)
+        });
     }
     same.into_iter()
         .find(|(held, _)| same_noted_key(key, *held, note))
-        .map(|(_, value)| value)
+        .is_some_and(|(_, value)| test(value))
+}
+
+/// Whether a key of `map` has a type that is not known ([`KeyNote::Text`]), so that
+/// [`same_key_holds`] may pair its entries by value where the other side repeats a text.
+fn has_unknown_key(map: &ObjectMap) -> bool {
+    map.occurrence_notes().contains(&Some(&KeyNote::Text))
 }
 
 /// Whether `test` holds for each entry of `map`, called with its key, note, the number of entries

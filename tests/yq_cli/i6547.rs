@@ -248,7 +248,23 @@ fn a_key_of_a_type_that_is_not_known_is_compared_by_its_text_6547() -> Result<()
         (both, "[.m] - [.m | with_entries(.)]", "[]"),
         (both, "(.m | with_entries(.)) as $x | .m | contains($x)", "true"),
         (both, ".m as $m | .m | with_entries(.) | contains($m)", "true"),
-    ])
+    ])?;
+    // A filter may also reorder them, and each entry then finds its partner wherever it is.
+    let reversed = "(.m | to_entries | reverse | from_entries)";
+    for doc in [both, "m: {\"true\": b, true: a, k: 1}\n"] {
+        check(&[
+            (doc, format!(".m as $m | {reversed} | contains($m)").as_str(), "true"),
+            (doc, format!("{reversed} as $x | .m | contains($x)").as_str(), "true"),
+            (doc, format!("[{reversed}] - [.m]").as_str(), "[]"),
+            (doc, format!("[.m] - [{reversed}]").as_str(), "[]"),
+        ])?;
+    }
+    // Still, each entry needs a partner of its own value.
+    check(&[(
+        "m: {true: a, \"true\": b}\n",
+        "[{\"true\": \"a\", \"x\": 1} | with_entries(.key |= \"true\")] - [.m]",
+        r#"[{"true":"a","true":1}]"#,
+    )])
 }
 
 /// Two keys of one text are written apart, so that both read back as what they are.
