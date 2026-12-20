@@ -3807,20 +3807,24 @@ pub mod alias_identity {
         HAS_TABLE.with(std::cell::Cell::get) && !in_update_body()
     }
 
-    /// Records that an `explode` ran whose targets are not known, in an update body too (#9322).
-    pub(crate) fn note_explode() {
+    /// Records that an `explode` runs, whatever its targets, in an update body too (#9322). Answers
+    /// whether one was recorded before, which [`explode_at`] puts back.
+    pub(crate) fn note_explode() -> bool {
         TABLE.with(|t| {
-            if let Some(table) = t.borrow().as_ref() {
-                table.exploded.set(true);
-            }
-        });
+            t.borrow()
+                .as_ref()
+                .is_some_and(|table| table.exploded.replace(true))
+        })
     }
 
     /// Takes the aliases and merged members at `paths` or below them out of the table, after an
     /// `explode` of `paths` gave each a node of its own (#9357). An anchor there keeps its other
-    /// aliases. A path that goes through an alias explodes the anchor's node, as yq does. `false`,
-    /// with the table as it was, inside an update body, where `paths` are not the document's.
-    pub(crate) fn explode_at(mut paths: Vec<Expr>, doc: &OwnedValue) -> bool {
+    /// aliases. A path that goes through an alias explodes the anchor's node, as yq does.
+    ///
+    /// The new table answers `noted`, what [`note_explode`] did before the `explode` ran. The table it
+    /// replaces keeps the note, for a scope that isolates a subexpression puts that one back. Nothing
+    /// happens inside an update body, where `paths` are not the document's.
+    pub(crate) fn explode_at(mut paths: Vec<Expr>, doc: &OwnedValue, noted: bool) {
         redirect_paths_preserving_external(&mut paths, doc, Redirect::SINGLE);
         let next = with_table(|table| {
             let at: HashSet<Vec<u8>> = paths
@@ -3843,16 +3847,12 @@ pub mod alias_identity {
                 next.merged_prefixes.clear();
                 next = next.with_merged(merged);
             }
-            // A scope that isolates a subexpression puts this table back, and it does not record the
-            // `explode`. `next` has its own copy of the flag.
-            table.exploded.set(true);
+            next.exploded.set(noted);
             next
         });
-        let Some(next) = next else {
-            return false;
-        };
-        TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(next)));
-        true
+        if let Some(next) = next {
+            TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(next)));
+        }
     }
 
     /// Whether the installed table still says which positions share a node: every `explode` that has
@@ -9970,11 +9970,11 @@ pub mod alias_identity {
         false
     }
 
-    pub(crate) fn note_explode() {}
-
-    pub(crate) fn explode_at(_paths: Vec<Expr>, _doc: &OwnedValue) -> bool {
+    pub(crate) fn note_explode() -> bool {
         false
     }
+
+    pub(crate) fn explode_at(_paths: Vec<Expr>, _doc: &OwnedValue, _noted: bool) {}
 
     pub(crate) fn writes_miss_reads(
         _doc: &OwnedValue,
@@ -69637,9 +69637,11 @@ fn eval_meta_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         | MetaSlot::Tag => {
             let identity = Expr::Identity;
             let target = meta_write_value_target(target);
+            let noted = (S::TAG == EvalTag::Yq && slot == MetaSlot::Explode)
+                .then(alias_identity::note_explode);
             let out = eval_update::<W, S>(&target, &identity, input, optional, true);
-            if S::TAG == EvalTag::Yq && slot == MetaSlot::Explode {
-                record_explode::<S, W>(&target, &out);
+            if let Some(noted) = noted {
+                record_explode::<S, W>(&target, &out, noted);
             }
             out
         }
@@ -69649,23 +69651,26 @@ fn eval_meta_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 }
 
-/// Records in the alias table that an `explode` of `target`, which gave `out`, ran (#9357).
+/// Records in the alias table what an `explode` of `target`, which gave `out`, separated (#9357).
+/// `noted` is what [`alias_identity::note_explode`] answered before it ran: where the paths are not
+/// known, its note stays.
 fn record_explode<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
     target: &Expr,
     out: &QueryResult<'_, W>,
+    noted: bool,
 ) {
-    let recorded = match out {
-        QueryResult::Owned(doc) if alias_identity::active() => {
-            let paths = {
-                let _iso = alias_identity::isolate_subexpr::<S>();
-                concrete_update_paths::<S>(target, doc)
-            };
-            paths.is_some_and(|paths| alias_identity::explode_at(paths, doc))
-        }
-        _ => false,
+    let QueryResult::Owned(doc) = out else {
+        return;
     };
-    if !recorded {
-        alias_identity::note_explode();
+    if !alias_identity::active() {
+        return;
+    }
+    let paths = {
+        let _iso = alias_identity::isolate_subexpr::<S>();
+        concrete_update_paths::<S>(target, doc)
+    };
+    if let Some(paths) = paths {
+        alias_identity::explode_at(paths, doc, noted);
     }
 }
 
