@@ -33604,8 +33604,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // path already does, so M2 no longer needs to be disabled for JSON
     // input at all: it now gets *both* correct numbers and duplicate-key
     // preservation, matching real yq on both counts.
-    // #9447: a write inside a `select` condition (`select(.n == (.s[0] = 9 | 5)) | .s`) changes the
-    // document the rest reads, which the streamed cursors cannot show: the cursor route makes it first.
+    // #9447: a write inside `select(..)` changes the document that the streamed cursors cannot show.
     let writes_inside = jq::yq_writes_inside::<YqSemantics>(&program.expr);
     let is_m2_streamable = !writes_inside && can_use_m2_streaming_yq(&program.expr);
     // #3475: an array of the document's own nodes (`[.users[] | select(.age > 30)]`) streams from
@@ -33613,15 +33612,13 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // and a comment tree first. `--inplace` and `--slurp` keep their own gates. `--sort-keys`
     // keeps the DOM route for every document: the two routes have not been compared under it
     // since the DOM route began sorting flow mappings (#9145).
-    let streams_array_of_nodes =
-        !writes_inside && !args.sort_keys && is_array_of_nodes(&program.expr);
+    let streams_array_of_nodes = !args.sort_keys && is_array_of_nodes(&program.expr);
     // #8444: a slice alone (`.a[1:]`) streams as the sequence of the element nodes it covers, to
     // stdout, under the same conditions: the DOM route copied the slice and replayed its
     // elements' presentation. Each node is checked before the first byte, as for an array of
     // nodes, so the flag that asks for that check covers both.
-    let streams_slice_of_nodes =
-        !writes_inside && !args.sort_keys && is_slice_of_nodes(&program.expr);
-    let streams_nodes = streams_array_of_nodes || streams_slice_of_nodes;
+    let streams_slice_of_nodes = !args.sort_keys && is_slice_of_nodes(&program.expr);
+    let streams_nodes = !writes_inside && (streams_array_of_nodes || streams_slice_of_nodes);
     // #5283: a query that is itself a `,` of M2-streamable branches streams too. The evaluator
     // already answers one as the nodes its branches name (`eval_comma_generic`, #1361), and the
     // DOM route they used to take rebuilt each as an `IndexMap`, collapsing a duplicate mapping

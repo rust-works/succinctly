@@ -260,7 +260,7 @@ pub(super) fn leading_writes(
 }
 
 /// Whether `stage` is a write whose own operands write nothing.
-pub(super) fn is_plain_write(stage: &Expr) -> bool {
+fn is_plain_write(stage: &Expr) -> bool {
     match stage {
         Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } => !contains_assign(value),
         Expr::Update { .. } | Expr::Builtin(Builtin::Del(_)) => true,

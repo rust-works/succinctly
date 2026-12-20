@@ -1,21 +1,14 @@
-//! A write inside an operand, a collection, a comma or a binding's source stays in the document
-//! (#9447).
-//!
-//! yq evaluates those over the document's own nodes, so `(.s[0] = 9 | 1) as $x | .` prints the changed
-//! document. Here each of them answers a value and what it wrote is dropped. [`hoist`] moves such a
-//! write in front of the stage that holds it: `.s[0] = 9 | 1 as $x | .`.
-//!
-//! That is the same filter where what is evaluated before the write answers the same after it. yq
-//! keeps a path as the node it found, so `.n + (.n = 9 | 1)` is 10, and everything else as a copy:
-//! `{"a": .n, "b": (.n = 9 | 1)}` has 5 at `a`. The filter is left as it was where an earlier part is a
-//! copy of something the write changes or a node that it replaces, and for the writes that
-//! [`rhs_writes`](super::rhs_writes) leaves alone too, such as one to a key that is not there.
+//! A write inside an operand, a collection, a comma or a binding's source stays in the document, as
+//! in yq (#9447): [`hoist`] moves it in front, `(.s[0] = 9 | 1) as $x | .` to
+//! `.s[0] = 9 | 1 as $x | .`. yq keeps a path read before the write as its node (`.n + (.n = 9 | 1)`
+//! is 10) and anything else as a copy (`{"a": .n, "b": (.n = 9 | 1)}` has 5 at `a`), so a filter
+//! whose earlier part is a copy of what the write changes, or names a node it replaces, is left alone.
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::rhs_writes::{is_plain_write, keeps, leading_writes, shifts_a_shared_node, Place};
+use super::rhs_writes::{keeps, leading_writes, shifts_a_shared_node, Place};
 use super::{
     any_subexpr, eval_owned_multi, flatten_components, flatten_stages, path_below, reads_no_input,
     reads_parent, unwrap_paren, vec_with_capacity, written_path, Builtin, EvalSemantics, Expr,
@@ -44,12 +37,9 @@ fn run<S: EvalSemantics>(expr: &Expr, at: &Expr, doc: Option<&OwnedValue>) -> Op
     let (mut done, mut lifted) = (Vec::new(), false);
     loop {
         // The writes the filter makes itself are made first.
-        let mut own = None;
-        if let Some((nav, writes, rest)) = leading_writes(&expr, is_step) {
-            if !rest.is_empty() {
-                own = Some((under(&nav, cloned(&writes)), joined(&nav, rest)));
-            }
-        }
+        let own = leading_writes(&expr, is_step)
+            .filter(|(_, _, rest)| !rest.is_empty())
+            .map(|(nav, writes, rest)| (under(&nav, cloned(&writes)), joined(&nav, rest)));
         let (writes, rest) = match own {
             Some(own) => own,
             None => {
@@ -67,26 +57,22 @@ fn run<S: EvalSemantics>(expr: &Expr, at: &Expr, doc: Option<&OwnedValue>) -> Op
         };
         // The rest is looked at again only where it may have more.
         let more = any_subexpr(&rest, &mut |e| written_path(e).is_some());
-        if let (true, Some(now)) = (more && !writes.is_empty(), doc.as_deref()) {
-            let write = Expr::Update {
-                path: Box::new(at.clone()),
-                filter: Box::new(Expr::Pipe(writes.clone().into())),
-            };
-            match eval_owned_multi::<S>(&write, now)
-                .ok()
-                .and_then(|mut out| out.pop())
-            {
-                Some(next) => doc = Some(Cow::Owned(next)),
-                None => {
-                    done.extend(writes);
-                    expr = Cow::Owned(rest);
-                    break;
-                }
+        let advanced = match doc.as_deref() {
+            Some(now) if more && !writes.is_empty() => {
+                let write = Expr::Update {
+                    path: Box::new(at.clone()),
+                    filter: Box::new(Expr::Pipe(writes.clone().into())),
+                };
+                let next = eval_owned_multi::<S>(&write, now)
+                    .ok()
+                    .and_then(|mut out| out.pop());
+                next.map(|next| doc = Some(Cow::Owned(next))).is_some()
             }
-        }
+            _ => true,
+        };
         done.extend(writes);
         expr = Cow::Owned(rest);
-        if !more {
+        if !(more && advanced) {
             break;
         }
     }
@@ -116,7 +102,7 @@ impl Scope<'_> {
     fn lift<S: EvalSemantics>(&mut self, expr: &Expr, seen: bool) -> Option<Lifted> {
         let mut out = expr.clone();
         let writes = match &mut out {
-            Expr::Paren(inner) => {
+            Expr::Paren(inner) | Expr::Array(inner) => {
                 let (writes, rest) = self.lift::<S>(inner, seen)?;
                 **inner = rest;
                 writes
@@ -153,24 +139,14 @@ impl Scope<'_> {
                 **left = rest;
                 writes
             }
-            Expr::Builtin(Builtin::Select(cond)) => {
-                let (writes, rest) = self.lift::<S>(cond, true)?;
-                **cond = rest;
+            Expr::Builtin(Builtin::Select(inner)) | Expr::Reduce { input: inner, .. } => {
+                let (writes, rest) = self.lift::<S>(inner, true)?;
+                **inner = rest;
                 writes
             }
             Expr::Builtin(Builtin::Map(body)) => {
                 **body = run::<S>(body, &path_below(&self.at, &Expr::Iterate), self.doc)?;
                 Vec::new()
-            }
-            Expr::Reduce { input, .. } => {
-                let (writes, rest) = self.lift::<S>(input, true)?;
-                **input = rest;
-                writes
-            }
-            Expr::Array(inner) => {
-                let (writes, rest) = self.lift::<S>(inner, seen)?;
-                **inner = rest;
-                writes
             }
             Expr::Comma(items) => {
                 let seen = seen || items.iter().filter(|e| !reads_no_input(e)).nth(1).is_some();
@@ -262,10 +238,10 @@ impl Scope<'_> {
                     || places
                         .iter()
                         .any(|(stage, first)| !keeps(stage, first, &at, doc))
-                    || !self
-                        .earlier
-                        .iter()
-                        .all(|read| read.survives(stage, &at, doc))
+                    || !self.earlier.iter().all(|read| {
+                        keeps(stage, &at, &read.place, doc)
+                            && (read.live || !at.overlaps(&read.place))
+                    })
                 {
                     return None;
                 }
@@ -323,13 +299,6 @@ impl Scope<'_> {
             }
             _ => None,
         }
-    }
-}
-
-impl Earlier {
-    /// Whether this read answers the same once the write `stage` has run at `at`.
-    fn survives(&self, stage: &Expr, at: &Place, doc: &OwnedValue) -> bool {
-        keeps(stage, at, &self.place, doc) && (self.live || !at.overlaps(&self.place))
     }
 }
 
