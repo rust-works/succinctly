@@ -31769,6 +31769,38 @@ fn yq_source_head_nodes<S: EvalSemantics, V: DocumentValue>(
     (on_nodes && matches!(flow, Flow::Exhausted) && !nodes.is_empty()).then_some(nodes)
 }
 
+/// Whether `stage`, the first of a yq `as` source, builds a value without reading its input (#9409):
+/// `[]`, which is also what is left of `.zz | [.] | .` where `.zz` finds nothing and the rest of
+/// the source runs again over no node at all ([`each_as_empty_source_generic`], the operands of an
+/// operator). yq gives that value no position, so the bind is left as it was. A literal and an
+/// object stand nowhere either way, and a step into the object has a path of its own.
+fn yq_source_head_reads_nothing(stage: &Expr) -> bool {
+    !matches!(unwrap_paren(stage), Expr::Literal(_) | Expr::Object(_))
+        && yq_key_reads_no_input(stage)
+}
+
+/// Whether a yq `as` source holds a stage [`yq_each_as_over_stages`] would place wrongly (#9409): a
+/// `..`, which stops at an alias in yq and runs into the copy it stands for here, and an
+/// assignment, which gives the key it adds no position in yq (`(.k = 1 | .k) as $v`).
+fn yq_source_stays_unplaced(stages: &[Expr]) -> bool {
+    stages.iter().any(|stage| {
+        crate::jq::walk::any_subexpr(stage, &mut |e| {
+            crate::jq::eval::is_assignment_expr(e)
+                || matches!(
+                    e,
+                    Expr::RecursiveDescent
+                        | Expr::RecursiveDescentWithKeys
+                        | Expr::Builtin(
+                            Builtin::Recurse
+                                | Builtin::RecurseF(_)
+                                | Builtin::RecurseCond(..)
+                                | Builtin::RecurseDown
+                        )
+                )
+        })
+    })
+}
+
 /// [`yq_each_as_over_list`] for a source that computes its value in any other stages (#9409):
 /// `([.] | .) as $v | $v | key`, `({"k": .} | .k) as $v`, `([.] | .[0]) as $v`.
 ///
@@ -31808,6 +31840,8 @@ fn yq_each_as_over_stages<S: EvalSemantics, V: DocumentValue>(
     if stages.is_empty()
         || stages.iter().any(yq_pipe_generates_unbounded)
         || update_order_is_seen(source)
+        || (head.is_empty() && yq_source_head_reads_nothing(&stages[0]))
+        || yq_source_stays_unplaced(stages)
         || !owned_identity_pipe_supported(stages)
     {
         return None;

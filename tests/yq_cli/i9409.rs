@@ -74,10 +74,46 @@ const NESTED: &[(&str, &str)] = &[
     ("[(.x[1] | to_entries | .[] | (., .value)) as $v | $v | path]", "[[\"x\",1,0],[\"x\",1,0,\"value\"]]\n"),
     (".x[] | [(.[] | with_dtf(\"2006\"; ., . + 1)) as $v | $v | parent]", "[[1,2],[1,2],[1,2],[1,2]]\n[[3],[3]]\n"),
     ("[(.x[0] | (tostring, 0)) as $v | $v | path]", "[[\"x\",0],[]]\n"),
+    ("((.zz | [.] | .) as $v | $v | parent | length) + 1", "1\n"),
+    ("1 + ((.zz | [.] | .) as $v | $v | path | length)", "1\n"),
+    ("((.zz | [.] | (., .)) as $v | $v | parent) + 1", "1\n"),
+    ("((.zz | [.] | .) as $v | $v | path | length) == 0", "true\n"),
+    ("select((.k = 1 | .k) as $v | ($v | key), ($v | path))", ""),
+    (".x[0] | [({\"a\": 1} | .a) as $v | $v | path]", "[[\"a\"]]\n"),
     (".x[] | [(.[] | . + 1 | [.]) as $v | $v | (key, path)]", "[0,[\"x\",0,0],1,[\"x\",0,1]]\n[0,[\"x\",1,0]]\n"),
 ];
 
 #[test]
 fn a_source_over_several_nodes_places_each_value_9409() -> Result<()> {
     check("x: [[1, 2], [3]]\n", NESTED)
+}
+
+/// Over an empty list the stages after it still run once, and what they build stands nowhere.
+#[test]
+fn a_value_made_from_no_element_has_no_position_9409() -> Result<()> {
+    check(
+        "[]\n",
+        &[
+            (".[] | (([.] | .[0] | parent) as $v | $v | key | . + 1)", ""),
+            (
+                ".[] | {\"a\": (([.] | map(. + 1)) as $v | $v | path | length)}",
+                "{\"a\":0}\n",
+            ),
+        ],
+    )
+}
+
+/// `..` stops at an alias.
+#[test]
+fn a_descent_does_not_enter_an_alias_9409() -> Result<()> {
+    check(
+        "a: &x {n: 1}\nb: *x\nx: [*x, 5]\n",
+        &[
+            (
+                "[(.. | .) as $v | $v | key]",
+                "[\"a\",\"n\",\"b\",\"x\",0,1]\n",
+            ),
+            ("[(.b | [.] | .) as $v | $v | path]", "[[\"b\"]]\n"),
+        ],
+    )
 }
