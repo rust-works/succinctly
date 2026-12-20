@@ -19206,6 +19206,31 @@ fn iterates_no_null<W: AsRef<[u64]> + Clone>(cursor: YamlCursor<'_, W>, prefix: 
     cursor_answers(cursor, prefix, Builtin::Tag).is_some_and(|tags| !tags.iter().any(is_null))
 }
 
+/// Whether a path names each key of the mappings the wildcard `stage` steps into after `prefix`.
+/// Only strings and positive decimal integers are taken to be: the wildcard passes over `null`,
+/// `True` and collection keys that yq writes under, and a path writes `0x1F` as `31` (#9330).
+fn names_every_key<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    prefix: &[&Expr],
+    stage: &Expr,
+) -> bool {
+    let stepped = jq::walk::without_yq_wildcard_keys(stage);
+    let key = Expr::Builtin(Builtin::Key);
+    let mut keys = prefix.to_vec();
+    keys.extend([&*stepped, &key]);
+    let tags = cursor_answers(cursor, &keys, Builtin::Tag);
+    let texts = cursor_answers(cursor, &keys, Builtin::ToString);
+    tags.zip(texts).is_some_and(|(tags, texts)| {
+        tags.iter().zip(&texts).all(|pair| match pair {
+            (OwnedValue::String(tag), _) if tag.as_str() == "!!str" => true,
+            (OwnedValue::String(tag), OwnedValue::String(text)) if tag.as_str() == "!!int" => {
+                !text.starts_with('0') && text.bytes().all(|byte| byte.is_ascii_digit())
+            }
+            _ => false,
+        })
+    })
+}
+
 /// Whether every node the steps of `way` pass after `from` is there: no missing key or index, and
 /// no null iterated, which yq's traversal creates and a write by paths does not. A `way` that does
 /// more than step and select answers `false`.
@@ -19595,25 +19620,28 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     if effectful {
         return None;
     }
-    // #9330: a wildcard that matches nothing names its pattern as a key, and a step after one can
-    // name a missing node; yq's traversal creates both and a write by paths does not. A `del()`
-    // creates only under a bracket wildcard, which turns the `null` it indexes into a mapping.
+    // #9330: what paths cannot write of a wildcard. One that matches nothing names its pattern as
+    // a key, and a step after one can name a missing node; yq's traversal creates both. A `del()`
+    // creates only under a bracket wildcard, which turns the `null` it indexes into a mapping. Nor
+    // can every key a wildcard steps over be named by a path ([`names_every_key`]).
     let holds_wildcard =
         |stage: &Expr| jq::walk::any_subexpr(stage, &mut |e| e.is_yq_wildcard_key());
     let creates = !deleting
         || navigation
             .iter()
             .any(|stage| jq::walk::any_subexpr(stage, &mut |e| e.is_yq_bracket_wildcard_key()));
-    let wildcard_misses = filters
-        && creates
+    let wildcard_unwritable = filters
         && navigation
             .iter()
             .position(|stage| holds_wildcard(stage))
             .is_some_and(|first| {
                 (first..navigation.len()).any(|at| {
-                    cursor_answers(cursor, &navigation[..=at], Builtin::Line).is_none_or(|lines| {
-                        lines.iter().any(|line| matches!(line, OwnedValue::Int(0)))
-                    })
+                    let stage = navigation[at];
+                    (holds_wildcard(stage) && !names_every_key(cursor, &navigation[..at], stage))
+                        || creates
+                            && cursor_answers(cursor, &navigation[..=at], Builtin::Line).is_none_or(
+                                |lines| lines.iter().any(|line| matches!(line, OwnedValue::Int(0))),
+                            )
                 })
             });
     // Where only a timestamp asks for the cursor, a target that passes a `null` or missing node
@@ -19640,7 +19668,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
             };
             paths.is_none_or(|paths| holds_one_another(&paths))
         };
-        if !reaches || moves_paths || wildcard_misses {
+        if !reaches || moves_paths || wildcard_unwritable {
             return None;
         }
     }
@@ -19703,7 +19731,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     // Nor can a wildcard's members be written by path over merge keys, which it lists otherwise
     // than the paths name them (#9330).
     if !navigates_and_filters_only(&navigation_expr)
-        || wildcard_misses
+        || wildcard_unwritable
         || (has_merge_keys && navigation.iter().any(|stage| holds_wildcard(stage)))
     {
         return refusal("a target that selects by node metadata must navigate and filter only");

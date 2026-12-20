@@ -8666,7 +8666,8 @@ A key that is not there after a selection is created, as in yq ([#8621](https://
 Where the selected node itself is not there (`(.nokey | select(style == "")) = 9`), the write is refused where yq creates the key, and a `del()` removes only the keys whose paths are known (a comma of keys after a selection, such as `(select(line == 1) | (.hit, .m)) = 9`, creates missing keys as yq does since [#4931](https://github.com/rust-works/succinctly/issues/4931)).
 A key missing after `..` or `.[]` and a selection that reads node metadata, in a document with merge keys, refuses the write and the `del()` alike.
 A wildcard step (`.x.*`, `.a*`) is resolved the same way ([#9330](https://github.com/rust-works/succinctly/issues/9330)).
-It is refused where the wildcard matches nothing or a step after it names a missing node (`(.*.zz | select(kind == "scalar")) = 1`), where yq creates the key, and in a document with merge keys.
+It is not resolved where the wildcard matches nothing or a step after it names a missing node (`(.*.zz | select(kind == "scalar")) = 1`), where yq creates the key; where a mapping it steps into has a key that is neither a string nor a positive decimal integer (`~`, `True`, `0x1F`, a collection); or in a document with merge keys.
+There a `style`, `line` or `kind` selection is refused, and a `tag` selection runs on values, where a plain timestamp is `!!str` (`((.x.*, .zz) | select(tag == "!!str")) = "W"` overwrites a date yq leaves).
 A selection that reads none (`select(kind == "map")`, #8623) writes as the same filter without it does, which expands a merge key where yq keeps it.
 A comma that names both the document and a missing node (`((., .nokey) | select(line == 1)) = 1`) is refused too, and its `del()` leaves the document, where yq writes or deletes the document; so is a comma with more than 32 ways through it that answers the root.
 `--eval-all` and `--slurp` evaluate through the owned-value route and are unchanged.

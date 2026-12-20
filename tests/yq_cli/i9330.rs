@@ -23,13 +23,40 @@ const ROWS: &[(&str, &str)] = &[
     ("del(.*.a | select(kind == \"scalar\"))", "{\"x\":{\"b\":\"q\",\"c\":\"s\"}}\n"),
 ];
 
-/// Targets yq writes by creating a key, or over merge keys, which paths cannot: refused.
+/// Targets yq writes by creating a key, over merge keys or under a key a path cannot name, which\n/// paths cannot express: refused.
 #[rustfmt::skip]
 const REFUSED: &[(&str, &str)] = &[
     (DOC, "(.x.zz* | select(style == \"\")) = \"n\""),
     (DOC, "(.*.zz | select(kind == \"scalar\")) = \"n\""),
     ("x: {<<: {m: 2020-01-01}, b: s}\n", "del(.x.* | select(style == \"\"))"),
+    ("x: {~: n, b: s}\n", "(.x.* | select(style == \"\")) = \"W\""),
 ];
+
+/// A key a path cannot name (`~`, `True`, `0x1F`, `-0`, a collection): a `tag` selection runs as it
+/// did before, on values, which writes what yq writes here.
+#[rustfmt::skip]
+const UNNAMEABLE: &[(&str, &str, &str)] = &[
+    ("x: {~: n, b: s}\nd: 2020-01-01\n", "(.x.* | select(tag == \"!!str\")) = \"W\"", "{\"x\":{\"~\":\"W\",\"b\":\"W\"},\"d\":\"2020-01-01\"}\n"),
+    ("x: {~: n, b: s}\nd: 2020-01-01\n", "del(.x.* | select(tag == \"!!str\"))", "{\"x\":{},\"d\":\"2020-01-01\"}\n"),
+    ("x: {True: n, b: s}\nd: 2020-01-01\n", "(.x.* | select(tag == \"!!str\")) = \"W\"", "{\"x\":{\"True\":\"W\",\"b\":\"W\"},\"d\":\"2020-01-01\"}\n"),
+    ("x: {0x1F: n, b: s}\nd: 2020-01-01\n", "(.x.* | select(tag == \"!!str\")) = \"W\"", "{\"x\":{\"0x1F\":\"W\",\"b\":\"W\"},\"d\":\"2020-01-01\"}\n"),
+    ("x: {-0: n, b: s}\nd: 2020-01-01\n", "(.x.* | select(tag == \"!!str\")) = \"W\"", "{\"x\":{\"-0\":\"W\",\"b\":\"W\"},\"d\":\"2020-01-01\"}\n"),
+    ("x:\n  ? [p]\n  : n\n  b: s\nd: 2020-01-01\n", "(.x.* | select(tag == \"!!str\")) = \"W\"", "{\"x\":{\"\":\"W\",\"b\":\"W\"},\"d\":\"2020-01-01\"}\n"),
+    ("x: {80: n, b: s}\nd: 2020-01-01\n", "(.x.* | select(style == \"\")) = \"W\"", "{\"x\":{\"80\":\"W\",\"b\":\"W\"},\"d\":\"2020-01-01\"}\n"),
+];
+
+#[test]
+fn a_wildcard_write_keeps_the_keys_a_path_cannot_name_9330() -> Result<()> {
+    for (input, filter, expected) in UNNAMEABLE {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (*expected, 0),
+            "{filter} on {input}: {stderr}"
+        );
+    }
+    Ok(())
+}
 
 #[test]
 fn a_wildcard_write_selects_by_the_nodes_metadata_9330() -> Result<()> {
