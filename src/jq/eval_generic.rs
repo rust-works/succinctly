@@ -2195,17 +2195,64 @@ pub(crate) fn string_key_note(key: &str) -> Option<KeyNote> {
 /// not say which of the two a key is.
 #[inline]
 pub(crate) fn key_text_may_mislead(key: &str) -> bool {
+    // A copy asks this of every key, and most keys are words, so one look at the first character
+    // and the length settles nearly all of them.
+    match key.as_bytes().first() {
+        Some(&first) => match TYPED_KEY_LEN[usize::from(first)] {
+            ANY_LEN => number_key_text_misleads(key),
+            len => usize::from(len) == key.len() && word_key_text_misleads(key),
+        },
+        None => true,
+    }
+}
+
+/// The length of the keywords that start with each byte, in any case: `~`, `<<`, `true`, `null`
+/// and `false`. [`ANY_LEN`] for what a number starts with, 0 for a byte that nothing typed does.
+static TYPED_KEY_LEN: [u8; 256] = {
+    let mut table = [0; 256];
+    table[b'~' as usize] = 1;
+    table[b'<' as usize] = 2;
+    table[b't' as usize] = 4;
+    table[b'T' as usize] = 4;
+    table[b'n' as usize] = 4;
+    table[b'N' as usize] = 4;
+    table[b'f' as usize] = 5;
+    table[b'F' as usize] = 5;
+    table[b'+' as usize] = ANY_LEN;
+    table[b'-' as usize] = ANY_LEN;
+    table[b'.' as usize] = ANY_LEN;
+    let mut digit = b'0';
+    while digit <= b'9' {
+        table[digit as usize] = ANY_LEN;
+        digit += 1;
+    }
+    table
+};
+
+const ANY_LEN: u8 = u8::MAX;
+
+/// [`key_text_may_mislead`] of a text that starts as a number does.
+fn number_key_text_misleads(key: &str) -> bool {
     // The usual such key is a short decimal number, which needs no resolver: it has no second
     // reading (a leading zero, a date), and is in range.
     let digits = key.as_bytes();
-    if matches!(digits, [b'0'] | [b'1'..=b'9', ..])
+    (matches!(digits, [b'0'] | [b'1'..=b'9', ..])
         && digits.len() <= 18
-        && digits.iter().all(u8::is_ascii_digit)
-    {
-        return true;
-    }
-    (key == "<<" || key_spelling_may_retype(key))
-        && crate::yaml::go_yaml_resolved_tag(key) != "!!str"
+        && digits.iter().all(u8::is_ascii_digit))
+        || crate::yaml::go_yaml_resolved_tag(key) != "!!str"
+}
+
+/// [`key_text_may_mislead`] of a text with the first character and the length of a keyword. The
+/// resolver compares it with all of them, and `name` and `type` are far more usual keys than
+/// `null` and `true`, so the second character comes first.
+fn word_key_text_misleads(key: &str) -> bool {
+    matches!(
+        key.as_bytes(),
+        b"~" | b"<<"
+            | [b't' | b'T', b'r' | b'R', ..]
+            | [b'n' | b'N', b'u' | b'U', ..]
+            | [b'f' | b'F', b'a' | b'A', ..]
+    ) && crate::yaml::go_yaml_resolved_tag(key) != "!!str"
 }
 
 /// The most members an array element's object pre-sizes its map for from the
@@ -105720,6 +105767,93 @@ mod direct_select_and_object_fastpath_tests {
         let doc = jq.reindexed::<YqSemantics>().unwrap();
         let back = to_owned_cursor::<YqSemantics, _>(&doc.root()).unwrap();
         assert_eq!(notes(&back), None, "a lost note is not a string's");
+    }
+
+    /// #6547: the shortcuts of `key_text_may_mislead` never differ from the resolver they spare:
+    /// over every text of up to two ASCII characters, and every keyword in every case, whole, with
+    /// one character replaced, left out or added.
+    #[test]
+    fn key_text_may_mislead_agrees_with_the_resolver_6547() {
+        let check = |key: &str| {
+            let typed = crate::yaml::go_yaml_resolved_tag(key) != "!!str";
+            assert_eq!(key_text_may_mislead(key), typed, "{key:?}");
+            typed
+        };
+        let ascii = || (0..128u8).map(char::from);
+        check("");
+        for a in ascii() {
+            check(&a.to_string());
+            for b in ascii() {
+                check(&[a, b].iter().collect::<String>());
+            }
+        }
+        let mut typed = 0;
+        for word in [
+            "null",
+            "true",
+            "false",
+            "yes",
+            "no",
+            "on",
+            "off",
+            "~",
+            "<<",
+            ".nan",
+            ".inf",
+            "+.inf",
+            "-.inf",
+            "name",
+            "type",
+            "0x1f",
+            "1.5e3",
+            "1_000",
+            "007",
+            "2024-01-02",
+        ] {
+            for cases in 0..1u32 << word.len() {
+                let key: Vec<char> = word
+                    .chars()
+                    .enumerate()
+                    .map(|(at, c)| {
+                        if cases >> at & 1 == 1 {
+                            c.to_ascii_uppercase()
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                typed += usize::from(check(&key.iter().collect::<String>()));
+                // The near misses of each case that the keywords are written in, and of one more.
+                if ![0, 1, 2, (1 << word.len()) - 1].contains(&cases) {
+                    continue;
+                }
+                for at in 0..=key.len() {
+                    let (head, tail) = key.split_at(at);
+                    for c in ascii() {
+                        check(&head.iter().chain([&c]).chain(tail).collect::<String>());
+                        if let [_, rest @ ..] = tail {
+                            check(&head.iter().chain([&c]).chain(rest).collect::<String>());
+                        }
+                    }
+                    if let [_, rest @ ..] = tail {
+                        check(&head.iter().chain(rest).collect::<String>());
+                    }
+                }
+            }
+        }
+        assert!(
+            typed >= 9,
+            "{typed}: the keywords themselves are among the texts"
+        );
+        for key in [
+            "123456789012345678",
+            "1234567890123456789",
+            "99999999999999999999",
+            "é",
+            "né",
+        ] {
+            check(key);
+        }
     }
 
     /// #6547: the keys of a mapping without notes stay without one over the bridge where they lie
