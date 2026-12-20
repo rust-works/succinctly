@@ -70341,7 +70341,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
     fn child(&self, parent: &Rc<OwnedValue>, component: OwnedValue) -> Self {
         if let Some(home) = &self.alias_home {
             let mut at_anchor = self.clone();
-            at_anchor.ancestors = (**home).clone();
+            at_anchor.ancestors.clone_from(home);
             at_anchor.alias_home = None;
             return at_anchor.child(parent, component);
         }
