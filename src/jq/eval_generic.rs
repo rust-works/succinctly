@@ -66538,9 +66538,12 @@ fn yq_omit_pick_of_document_object<V: DocumentValue>(
     cursor: Option<&V::Cursor>,
 ) -> Option<GenericResult<V>> {
     let cursor = cursor?;
-    // Under `--eval-all` (reindexed JSON cursor) or any JSON-backed cursor with recorded YAML key
-    // nodes in `int_mapping_keys`, let `eval.rs` match using those recorded key nodes (#8262).
-    if cursor.kind().is_none() && crate::jq::eval::int_mapping_keys::has_key_nodes() {
+    // A mapping that came over the reindex bridge carries what its keys are (#6547), and
+    // `int_mapping_keys` may have recorded key nodes for a JSON-backed cursor (#8262): `eval.rs`
+    // matches by both.
+    if cursor.bridged_key_note().is_some()
+        || (cursor.kind().is_none() && crate::jq::eval::int_mapping_keys::has_key_nodes())
+    {
         return None;
     }
     // For `pick` on an unexploded alias node (`.r | pick([0x0])`), yq raises after evaluating keys.
