@@ -15482,6 +15482,18 @@ pub(crate) fn path_context_at_resolvable_past_writes(expr: &Expr) -> bool {
     path_context_resolvable(expr, ResolveAdmits::YQ_UPDATE_TARGET)
 }
 
+/// Whether [`path_context_at_resolvable_past_writes`] admits `expr` only by climbing with
+/// `parent` (#9343).
+pub(crate) fn path_context_resolves_by_climbing(expr: &Expr) -> bool {
+    !path_context_resolvable(
+        expr,
+        ResolveAdmits {
+            climbs: false,
+            ..ResolveAdmits::YQ_UPDATE_TARGET
+        },
+    )
+}
+
 /// Whether `stage` gives the node it stands on: a write, or stages that keep the position.
 fn stage_passes_its_node(stage: &Expr) -> bool {
     match stage {
@@ -62236,6 +62248,13 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             Expr::Builtin(Builtin::SetPath(boxed(p)?, boxed(v)?))
         }
         Expr::Builtin(Builtin::Key) => match key {
+            // #9343: a yq update filter's `key` is a read of the node, like `path` below, so
+            // behind a `select` that matched nothing it gives nothing where a literal re-emits.
+            Some(component)
+                if S::TAG == EvalTag::Yq && at.prefetch.is_none() && at.parent_of.is_some() =>
+            {
+                Expr::tracked_value(component.clone())
+            }
             Some(component) => path_component_literal(component),
             None => Expr::Builtin(Builtin::Empty),
         },

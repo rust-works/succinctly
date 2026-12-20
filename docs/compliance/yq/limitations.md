@@ -4884,6 +4884,8 @@ An `ireduce` over a source that yields nothing answers INIT, which has no positi
 Both are pinned in `tests/yq_cli/i8039.rs` with the read rows, so a fix to the rule changes them together.
 Other shapes still differ, as before #8039.
 A read of `key` or `path` after a write in the update's own filter is the target's, as in yq (#9335): `.b |= (.x = 1 | key)` writes `"b"`.
+A read after `parent` answers at the ancestor, as in yq (#9343): `.m.n |= (parent | key)` writes `"m"`.
+A navigation after the climb is not followed, and neither is a climb over an alias target ([#9364](https://github.com/rust-works/succinctly/issues/9364)): `.m.n |= (parent | .o | key)` leaves `m.n` as it was, where yq writes `"o"`.
 A `parent` after a write is read from the document, for one target only: over a fan-out (`.l[] |= (.n = 9 | .m = (parent | length))`) it reads nothing.
 So it does on a document with aliases, where the written value could put a node inside itself: `.a |= (.n = 9 | .m = (parent | length))` writes `null` there.
 A `parent` read in an update body whose target is an alias reads nothing either, written before or not (`with(.svcs.web; .m = (.n | parent | key))`, [#9352](https://github.com/rust-works/succinctly/issues/9352)).

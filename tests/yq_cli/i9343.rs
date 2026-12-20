@@ -68,3 +68,41 @@ fn a_climb_answers_in_a_sequence_and_runs_out_above_the_root() {
         ],
     );
 }
+
+/// A `key` after a `select` that lets nothing through yields nothing, rather
+/// than the stage's own component.
+#[test]
+fn a_key_read_after_an_empty_select_yields_nothing() {
+    check(
+        DOC,
+        &[
+            (
+                ".l[] |= [select(key == 9) | key]",
+                r#"{"m":{"n":3,"o":4},"k":1,"l":[[],[]]}"#,
+            ),
+            (
+                r#"with(.zz; .x = (select(key == "m") | key))"#,
+                r#"{"m":{"n":3,"o":4},"k":1,"l":[5,{"n":6}],"zz":{"x":null}}"#,
+            ),
+        ],
+    );
+}
+
+/// A known divergence, #9364: an alias target redirected to its anchor is not
+/// positioned for a filter that climbs. yq writes `[0,1]` and `x: ["l"]`.
+#[test]
+fn an_alias_target_is_not_positioned_for_a_climb() {
+    check(
+        "x: &x {n: 1}\nl: [5, *x]\n",
+        &[
+            (
+                ".l[] |= (parent(0) | key)",
+                r#"{"x":{"n":1},"l":[0,{"n":1}]}"#,
+            ),
+            (
+                "with(.l[1]; .x = (parent | path))",
+                r#"{"x":{"n":1,"x":null},"l":[5,{"n":1,"x":null}]}"#,
+            ),
+        ],
+    );
+}
