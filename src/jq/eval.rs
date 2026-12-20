@@ -61403,6 +61403,11 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         } else {
             super::eval_generic::path_context_at_resolvable(filter_expr)
         };
+    // #9343: an alias target climbs from the alias's own position, and a redirected one stands at
+    // the anchor's, so such a target keeps the route it had before the filter could climb.
+    let climbing = S::TAG == EvalTag::Yq
+        && positioned
+        && super::eval_generic::path_context_resolves_by_climbing(filter_expr);
 
     // #2974: jq's `|=` is `_modify(paths; f)`, a `reduce path(paths) as $p`
     // that updates one path before asking for the next, so a filter that
@@ -61974,7 +61979,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Err(escape) => return escape.into(),
             }
         }
-        let pos = positioned.then(|| UpdatePos {
+        let pos = (positioned && !(climbing && target_was_alias[idx])).then(|| UpdatePos {
             path: base.clone(),
             base_len: base.len(),
             pre: pre_update.as_ref(),
