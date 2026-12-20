@@ -32,7 +32,7 @@ const YAML: &[(&str, &str, &str)] = &[
     (X, ".a.n = 9 | .a.n line_comment = \"c\"", "x: &x {k: 1, n: 9, # c\n}\na: *x\nb: *x\n"),
     (X, ".a = {\"n\": 1} | .a.n line_comment = \"c\"", "x: &x {k: 1, n: 2}\na:\n  n: 1 # c\nb: *x\n"),
     (X, "del(.b) | .a.n tag = \"!!str\"", "x: &x {k: 1, n: \"2\"}\na: *x\n"),
-    (X, "explode(.a) | .a.n line_comment = \"c\"", "x: &x {k: 1, n: 2}\na: {k: 1, n: 2, # c\n}\nb: *x\n"),
+    (B, "explode(.a) | .a.n line_comment = \"c\"", "x: &x\n  k: 1\n  n: 2\n  d:\n    e: 5\na:\n  k: 1\n  n: 2 # c\n  d:\n    e: 5\nb: *x\nz: 1\n"),
     (X, "select(.a) | .a.n line_comment = \"c\"", "x: &x {k: 1, n: 2, # c\n}\na: *x\nb: *x\n"),
     (B, ".a.n head_comment = \"h\"", "x: &x\n  k: 1\n  n: 2\n  # h\n  d:\n    e: 5\na: *x\nb: *x\nz: 1\n"),
     (B, "explode(.a) | .a.n tag = \"!!str\"", "x: &x\n  k: 1\n  n: 2\n  d:\n    e: 5\na:\n  k: 1\n  n: \"2\"\n  d:\n    e: 5\nb: *x\nz: 1\n"),
