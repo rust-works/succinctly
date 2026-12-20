@@ -72144,7 +72144,14 @@ fn owned_identity_index_read<S: EvalSemantics>(
     target: &Expr,
     target_value: &OwnedValue,
     k: &OwnedValue,
+    by_name: bool,
 ) -> Expr {
+    // #9283: a name a wildcard step matched is read as it is, not matched again.
+    if let OwnedValue::String(name) = k {
+        if by_name && Expr::is_yq_key_pattern(name) {
+            return Expr::pipe(vec![target.clone(), Expr::Field(name.to_string())]);
+        }
+    }
     if S::TAG == EvalTag::Yq
         && matches!(unwrap_paren(target), Expr::Identity)
         && matches!(target_value, OwnedValue::Array(_))
@@ -72295,8 +72302,33 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                     Ok(None) => return Demand::Continue,
                     Err(e) => return walk_error.stop(Control::Error(e.clone())),
                 };
+                // #9283: a computed pattern is stepped as its written form, which names each
+                // member it matches.
+                if let Some(read) = crate::jq::eval::yq_computed_pattern_read::<S>(
+                    &Expr::Identity,
+                    key,
+                    &k,
+                    bracket_optional,
+                ) {
+                    return match owned_identity_step::<S, V>(
+                        &read,
+                        target_value,
+                        target_id,
+                        optional,
+                        out,
+                    ) {
+                        Ok(()) => Demand::Continue,
+                        Err(control) => walk_error.stop(control),
+                    };
+                }
+                let by_name = key.is_yq_wildcard_key();
                 let (values, control) = owned_identity_values::<S>(
-                    &wrap(owned_identity_index_read::<S>(target, target_value, &k)),
+                    &wrap(owned_identity_index_read::<S>(
+                        target,
+                        target_value,
+                        &k,
+                        by_name,
+                    )),
                     value,
                     optional,
                     &id.root_witness(),

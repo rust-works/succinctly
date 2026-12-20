@@ -108,3 +108,34 @@ fn a_computed_pattern_is_matched_in_each_target_9283() {
         ],
     );
 }
+
+#[test]
+fn a_matched_name_is_not_matched_again_9283() {
+    // A target the position walk declines, so `key` and `path` take the identity route.
+    let input = "m: {a: 1, ab: 2, b: 3, \"a*\": 7}\nn: ~\n";
+    check_over(
+        input,
+        &[
+            ("(.m // .n)[\"a*\"] | key", "\"a\"\n\"ab\"\n\"a*\"\n"),
+            (
+                "(.m // .n).a* | path",
+                "[\"m\",\"a\"]\n[\"m\",\"ab\"]\n[\"m\",\"a*\"]\n",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn key_sees_the_matched_members_under_eval_all_9283() {
+    for filter in [
+        ".p as $p | .m[$p] | key",
+        ".p as $p | .m | .[$p] | key",
+        ".m[.p] | key",
+    ] {
+        assert_eq!(
+            run_yq_stdin(filter, DOC, &["ea", "-o=json", "-I=0"]).unwrap(),
+            ("\"a\"\n\"ab\"\n\"a*\"\n".to_string(), 0),
+            "`ea {filter}`"
+        );
+    }
+}
