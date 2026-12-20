@@ -1987,10 +1987,37 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
         }
     }
 
+    #[inline]
     fn push_key_note(&mut self, key: &str, note: Option<KeyNote>) {
-        if note.is_some() || self.notes.is_some() {
-            self.notes.get_or_insert_with(Box::default).push(key, note);
+        match &mut self.notes {
+            Some(notes) => notes.push(key, note),
+            None => {
+                if let Some(note) = note {
+                    self.push_first_key_note(key, note);
+                }
+            }
         }
+    }
+
+    /// The first note is the one of the rest of the keys too, unless a key before it has none
+    /// where it should: that one must not get this note.
+    #[cold]
+    #[inline(never)]
+    fn push_first_key_note(&mut self, key: &str, note: KeyNote) {
+        let of_the_rest = matches!(note, KeyNote::Str | KeyNote::Plain)
+            && self.shadowed.is_none()
+            && !self
+                .plain
+                .keys()
+                .any(|held| held != key && key_text_may_mislead(held));
+        let notes = if of_the_rest {
+            KeyNotes::with_rest(note)
+        } else {
+            let mut notes = KeyNotes::new();
+            notes.push(key, Some(note));
+            notes
+        };
+        self.notes = Some(Box::new(notes));
     }
 
     /// Mark that this object holds a copied YAML merge key (`<<`, #8766).
@@ -2121,7 +2148,7 @@ pub(crate) fn string_key_note(key: &str) -> Option<KeyNote> {
 
 /// Whether a plain key spelled `key` is something other than a string, so that the text alone does
 /// not say which of the two a key is.
-fn key_text_may_mislead(key: &str) -> bool {
+pub(crate) fn key_text_may_mislead(key: &str) -> bool {
     (key == "<<" || key_spelling_may_retype(key))
         && crate::yaml::go_yaml_resolved_tag(key) != "!!str"
 }
