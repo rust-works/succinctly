@@ -868,6 +868,28 @@ impl<V: Teardown> ObjectMapOf<V> {
         self.key_notes()?.live(key)
     }
 
+    /// Whether `key`'s live entry has a key that yq's `del` never removes (#8726): no string, and
+    /// its text reads as an integer. A plain `_3` goes, which YAML reads as a string; `!!int _3`
+    /// stays, and so does an alias key that reads as an integer when a path names it.
+    /// [`del_keeps_listed_key`](Self::del_keeps_listed_key) is the question for `.[]`.
+    #[doc(hidden)]
+    pub fn del_keeps_key(&self, key: &str) -> bool {
+        let digits = match (self.key_note(key), key.as_bytes().first()) {
+            (Some(KeyNote::Str | KeyNote::Text), _) => false,
+            (_, Some(b'0'..=b'9' | b'-' | b'+')) => true,
+            (note, Some(b'_')) => matches!(note, Some(KeyNote::Tagged(_))),
+            _ => false,
+        };
+        digits && crate::jq::eval::yq_parse_int64(key).is_some()
+    }
+
+    /// [`del_keeps_key`](Self::del_keeps_key) for a key that `.[]` reached, which takes an alias
+    /// key along whatever it stands for.
+    #[doc(hidden)]
+    pub fn del_keeps_listed_key(&self, key: &str) -> bool {
+        self.del_keeps_key(key) && !matches!(self.key_note(key), Some(KeyNote::Alias))
+    }
+
     /// The note of each entry of [`occurrences`](Self::occurrences), in that order. Empty,
     /// without an allocation, when no key has one.
     #[doc(hidden)]

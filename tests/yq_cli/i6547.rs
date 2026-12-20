@@ -17,6 +17,78 @@ fn check(rows: &[(&str, &str, &str)]) -> Result<()> {
     Ok(())
 }
 
+/// Which keys count as integers, on the document's own mapping.
+#[test]
+#[rustfmt::skip]
+fn a_key_is_an_integer_by_its_type_6547() -> Result<()> {
+    check(&[
+        ("1: a\n\"2\": b\n_3: c\n\"_4\": d\n", "del(.[])", r#"{"1":"a"}"#),
+        ("!!int _3: a\n!t _4: b\n_5: c\n\"_6\": d\n", "del(.[])", r#"{"_3":"a","_4":"b"}"#),
+        ("08: a\n1_0: b\n+5: c\n-6: d\n1__0: e\n-_7: f\n", "del(.[])",
+            r#"{"08":"a","1_0":"b","+5":"c","-6":"d","1__0":"e","-_7":"f"}"#),
+        ("_3: a\nb: 1\n", "del(.[\"_3\"])", r#"{"b":1}"#),
+        ("_3: a\nb: 1\n", "delpaths([[\"_3\"]])", r#"{"b":1}"#),
+        ("!!int _3: a\nb: 1\n", "del(.[\"_3\"])", r#"{"_3":"a","b":1}"#),
+        ("!!int _3: a\nb: 1\n", "delpaths([[\"_3\"]])", r#"{"_3":"a","b":1}"#),
+        ("m: {0x1: a, \"0x2\": b}\n", "del(.m[])", r#"{"m":{"0x1":"a"}}"#),
+        ("m: {1: a, \"2\": b, c: d}\n", "del(.m[1], .m[\"2\"])", r#"{"m":{"1":"a","c":"d"}}"#),
+        ("m: {1: a, \"2\": b, c: d}\n", "delpaths([[\"m\",1],[\"m\",\"2\"],[\"m\",\"c\"]])",
+            r#"{"m":{"1":"a"}}"#),
+        ("m: {1: {p: 1}, \"2\": b}\n", "del(.m[1].p)", r#"{"m":{"1":{},"2":"b"}}"#),
+        ("m: {1: abc, \"2\": abc}\n", "del(.m[][0:1])", r#"{"m":{"1":"abc"}}"#),
+        ("m: {1: a, \"2\": b}\n", "del(.m[] | select(. == \"a\" or . == \"b\"))",
+            r#"{"m":{"1":"a"}}"#),
+        ("{\"1\": 0, \"a\": 1}", "del(.[\"1\"])", r#"{"a":1}"#),
+    ])
+}
+
+/// A path leaves an alias key that stands for an integer, and `.[]` takes every alias key along.
+#[test]
+#[rustfmt::skip]
+fn del_of_an_alias_key_6547() -> Result<()> {
+    let int = "k: &k 0\nm: {*k : 1}\n";
+    let word = "k: &k z\nm: {*k : 1, q: 2}\n";
+    check(&[
+        (int, "del(.m[0])", r#"{"k":0,"m":{"0":1}}"#),
+        (int, "del(.m[\"0\"])", r#"{"k":0,"m":{"0":1}}"#),
+        (int, "delpaths([[\"m\",0]])", r#"{"k":0,"m":{"0":1}}"#),
+        (int, ".m + {} | del(.[0])", r#"{"0":1}"#),
+        (int, "del(.m[])", r#"{"k":0,"m":{}}"#),
+        (int, ".m | del(.[])", "{}"),
+        (int, ".m + {} | del(.[])", "{}"),
+        (int, "del(.m[] | select(. == 1))", r#"{"k":0,"m":{}}"#),
+        (int, "del(.m[] | select(. == 2)) | del(.m[0])", r#"{"k":0,"m":{"0":1}}"#),
+        (word, "del(.m[])", r#"{"k":"z","m":{}}"#),
+        (word, "del(.m[] | select(. == 1))", r#"{"k":"z","m":{"q":2}}"#),
+        ("k: &k k\nm: {*k : 1, q: 2}\n", "del(.m.k)", r#"{"k":"k","m":{"q":2}}"#),
+    ])
+}
+
+/// The type goes along into the mappings that a filter builds.
+#[test]
+#[rustfmt::skip]
+fn a_built_mapping_keeps_its_integer_keys_6547() -> Result<()> {
+    let doc = "m: {1: a, \"2\": b}\n";
+    check(&[
+        ("{}", "{(1):0,\"a\":1} | del(.[1])", r#"{"1":0,"a":1}"#),
+        ("{}", "{(1):0,\"a\":1} | del(.[\"1\"])", r#"{"1":0,"a":1}"#),
+        ("{}", "{\"1\":0} | del(.[1])", "{}"),
+        ("{}", "{(1):0,\"2\":0} | del(.[])", r#"{"1":0}"#),
+        (doc, ".m + {\"z\":1} | del(.[])", r#"{"1":"a"}"#),
+        (doc, "{\"k\":.m} | del(.k[])", r#"{"k":{"1":"a"}}"#),
+        (doc, "[.m] | del(.[0][])", r#"[{"1":"a"}]"#),
+        (doc, ".m |= with_entries(.value = 1) | del(.m[])", r#"{"m":{"1":1}}"#),
+        (doc, ".m as $x | $x | del(.[])", r#"{"1":"a"}"#),
+        (doc, ".m | sort_keys(.) | del(.[])", r#"{"1":"a"}"#),
+        (doc, ".m | omit([\"9\"]) | del(.[])", r#"{"1":"a"}"#),
+        (doc, ".m[3] = 5 | .m[\"4\"] = 6 | del(.m[])", r#"{"m":{"1":"a","3":5}}"#),
+        ("m: {1: a, \"2\": b}\nn: {3: c}\n", ".m * .n | del(.[])", r#"{"1":"a","3":"c"}"#),
+        ("m: {1: a}\n", ".n = .m | del(.n[1]) | del(.m[])", r#"{"m":{"1":"a"},"n":{"1":"a"}}"#),
+        (doc, ".m += {3: \"c\"} | del(.m[])", r#"{"m":{"1":"a","3":"c"}}"#),
+        (doc, ".m *= {3: {4: 0}} | del(.m[3][]) | del(.m[])", r#"{"m":{"1":"a","3":{"4":0}}}"#),
+    ])
+}
+
 /// `pick` and `omit` compare a key by its type and text, on a mapping that a filter built as well.
 #[test]
 #[rustfmt::skip]

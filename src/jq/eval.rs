@@ -11137,8 +11137,9 @@ pub mod int_mapping_keys {
         });
     }
 
-    /// Whether `(container, key)` names an int-keyed mapping entry (undeletable in yq).
-    #[inline(always)]
+    /// Whether `(container, key)` names an int-keyed mapping entry. `del` asks
+    /// [`del_keeps_key`](super::value::ObjectMap) instead; this is left for the table's own tests.
+    #[cfg(test)]
     pub(crate) fn is_int_key(container: &[OwnedValue], key: &str) -> bool {
         if !has_entries() {
             return false;
@@ -11146,8 +11147,7 @@ pub mod int_mapping_keys {
         is_int_key_slow(container, key)
     }
 
-    #[cold]
-    #[inline(never)]
+    #[cfg(test)]
     fn is_int_key_slow(container: &[OwnedValue], key: &str) -> bool {
         let mut encoded = Vec::new();
         for step in container {
@@ -11661,11 +11661,6 @@ pub mod int_mapping_keys {
     }
 
     pub(crate) fn commit_root_update(_filter_expr: &Expr, _pre_doc: &OwnedValue) {}
-
-    #[inline(always)]
-    pub(crate) fn is_int_key(_container: &[OwnedValue], _key: &str) -> bool {
-        false
-    }
 
     pub(crate) fn rebase(_ops: &[RemovalOp]) {}
 
@@ -56136,23 +56131,18 @@ enum YqDelpathPrep {
 /// land on an array and spell an integer into `Int`, converts integer components that land on an
 /// object into `String`, and skips a terminal mapping deletion whose document key is int-keyed.
 fn yq_delpath_prepare(root: &OwnedValue, path: &[OwnedValue]) -> YqDelpathPrep {
-    let check_int_keys = int_mapping_keys::has_entries();
-    let needs_walk = check_int_keys
-        || path.iter().any(|component| match component {
-            OwnedValue::String(name) => yq_field_name_as_index::<YqSemantics>(name).is_some(),
-            OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _) => true,
-            _ => false,
-        });
+    let needs_walk = path.iter().any(|component| match component {
+        OwnedValue::String(name) => {
+            name.starts_with('_') || yq_field_name_as_index::<YqSemantics>(name).is_some()
+        }
+        OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _) => true,
+        _ => false,
+    });
     if !needs_walk {
         return YqDelpathPrep::Keep;
     }
     let mut at = Some(root);
     let mut out: Option<Vec<OwnedValue>> = None;
-    let mut container_path: Vec<OwnedValue> = if check_int_keys {
-        vec_with_capacity(path.len())
-    } else {
-        Vec::new()
-    };
     for (i, component) in path.iter().enumerate() {
         let is_last = i + 1 == path.len();
         at = match (at, component) {
@@ -56161,12 +56151,7 @@ fn yq_delpath_prepare(root: &OwnedValue, path: &[OwnedValue]) -> YqDelpathPrep {
                     Some(idx) => {
                         out.get_or_insert_with(|| path.to_vec())[i] = OwnedValue::Int(idx);
                         match array_slot(items.len(), idx) {
-                            Some(slot) => {
-                                if check_int_keys {
-                                    container_path.push(OwnedValue::Int(slot as i64));
-                                }
-                                items.get(slot)
-                            }
+                            Some(slot) => items.get(slot),
                             None => None,
                         }
                     }
@@ -56175,40 +56160,23 @@ fn yq_delpath_prepare(root: &OwnedValue, path: &[OwnedValue]) -> YqDelpathPrep {
             }
             (Some(OwnedValue::Array(items)), step) => {
                 match step.as_i64().and_then(|idx| array_slot(items.len(), idx)) {
-                    Some(slot) => {
-                        if check_int_keys {
-                            container_path.push(OwnedValue::Int(slot as i64));
-                        }
-                        items.get(slot)
-                    }
+                    Some(slot) => items.get(slot),
                     None => None,
                 }
             }
             (Some(OwnedValue::Object(map)), OwnedValue::String(name)) => {
-                if is_last
-                    && check_int_keys
-                    && int_mapping_keys::is_int_key(&container_path, name.as_str())
-                {
+                if is_last && map.del_keeps_key(name.as_str()) {
                     return YqDelpathPrep::SkipIntKey;
-                }
-                if check_int_keys {
-                    container_path.push(OwnedValue::String(name.clone()));
                 }
                 map.get(name.as_str())
             }
             (Some(OwnedValue::Object(map)), step) => match yq_integer_component_text(step) {
                 Some(text) => {
-                    if is_last
-                        && check_int_keys
-                        && int_mapping_keys::is_int_key(&container_path, text.as_str())
-                    {
+                    if is_last && map.del_keeps_key(text.as_str()) {
                         return YqDelpathPrep::SkipIntKey;
                     }
                     out.get_or_insert_with(|| path.to_vec())[i] =
                         OwnedValue::String(text.clone().into());
-                    if check_int_keys {
-                        container_path.push(OwnedValue::String(text.clone().into()));
-                    }
                     map.get(text.as_str())
                 }
                 None => None,
@@ -134451,15 +134419,11 @@ fn delete_keys_recording(
             // key and assigns a new field (`{"a":1,"5":9}`) -- a different
             // mechanism (`eval_assign`/`set_path_steps`) this issue's own
             // scope doesn't cover.
-            let cur_path = log.as_deref().map(|l| l.path.as_slice());
             let mut doomed: BTreeSet<&str> = BTreeSet::new();
             for key in keys {
                 match key {
                     OwnedValue::String(name) => {
-                        if !(yq_mode
-                            && cur_path
-                                .is_some_and(|p| int_mapping_keys::is_int_key(p, name.as_str())))
-                        {
+                        if !(yq_mode && entries.del_keeps_key(name.as_str())) {
                             doomed.insert(name.as_str());
                         }
                     }
@@ -134720,7 +134684,7 @@ fn delete_at_path_through_absent(
     yq_mode: bool,
 ) -> Result<(), EvalError> {
     let mut absent = OwnedValue::Null;
-    delete_path_steps(&mut absent, rest, optional, yq_mode, false, None)
+    delete_path_steps(&mut absent, rest, optional, yq_mode, false)
 }
 
 /// One array-level step of a `del` path: a bare index, or a slice.
@@ -137795,6 +137759,8 @@ impl YqDelWalkMode {
 enum YqDelKeyState {
     /// Regular document value or non-retargeted slot.
     Normal,
+    /// Mapping entry that `.[]` reached: deleting it takes an alias key along (#6547).
+    Listed,
     /// Mapping-key scalar emitted by `...` (`IsMapKey` in yq). Arithmetic operators retarget the
     /// last mapping key step and set `own_only: true` so deletion never redirects through `<<: *m`
     /// to a merged anchor's key.
@@ -137811,10 +137777,10 @@ impl YqDelKeyState {
     }
 
     const fn after_replace(self) -> Self {
-        if self.is_own_only() {
-            Self::OwnKeyOnly
-        } else {
-            Self::Normal
+        match self {
+            Self::MapKey { own_only: true } | Self::OwnKeyOnly => Self::OwnKeyOnly,
+            Self::Listed => Self::Listed,
+            Self::MapKey { own_only: false } | Self::Normal => Self::Normal,
         }
     }
 }
@@ -138068,6 +138034,23 @@ fn yq_del_lookup_doc_mut<'a>(
         };
     }
     Some(current)
+}
+
+/// Forgets that the key at `path`, which is about to be deleted, is an alias.
+fn yq_del_release_alias_key(doc: &mut OwnedValue, path: &[YqDelPathStep]) {
+    let Some((YqDelPathStep::Field(name), parent)) = path.split_last() else {
+        return;
+    };
+    let is_alias = matches!(
+        yq_del_lookup_doc(doc, parent),
+        Some(OwnedValue::Object(map)) if matches!(map.key_note(name), Some(super::value::KeyNote::Alias))
+    );
+    if !is_alias {
+        return;
+    }
+    if let Some(OwnedValue::Object(map)) = yq_del_lookup_doc_mut(doc, parent) {
+        map.set_key_note(name, Some(super::value::KeyNote::Str));
+    }
 }
 
 fn yq_del_steps_to_expr(steps: &[YqDelPathStep]) -> Expr {
@@ -140710,7 +140693,7 @@ fn yq_del_walk_expr_inner(
                                         path: p,
                                         value_override: None,
                                         slice_source: None,
-                                        key_state: YqDelKeyState::Normal,
+                                        key_state: YqDelKeyState::Listed,
                                     });
                                 }
                             }
@@ -141541,6 +141524,17 @@ fn yq_del_walk_on_owned<'a, W: Clone + AsRef<[u64]>>(
             Err(escape) => return escape.into(),
         }
     };
+    // The paths below name each entry, and an integer alias key that a path names stays.
+    for target in &targets {
+        if let YqDelNode::Live {
+            path,
+            key_state: YqDelKeyState::Listed,
+            ..
+        } = target
+        {
+            yq_del_release_alias_key(&mut result, path);
+        }
+    }
     let keep_live_path = |path: &[YqDelPathStep], key_state: YqDelKeyState| -> bool {
         if !key_state.is_own_only() || !alias_identity::active() {
             return true;
@@ -142257,17 +142251,14 @@ fn collect_single_del_removals(pre: &OwnedValue, path_expr: &Expr, out: &mut Vec
     let (last, _) = unwrap_path_component(last);
     match (last, cur) {
         (Expr::Field(name), OwnedValue::Object(map))
-            if map.contains_key(name.as_str())
-                && !int_mapping_keys::is_int_key(&container_path, name.as_str()) =>
+            if map.contains_key(name.as_str()) && !map.del_keeps_key(name.as_str()) =>
         {
             out.push(RemovalOp::ObjectKeys(container_path, vec![name.clone()]));
         }
         (Expr::Index { idx, key }, OwnedValue::Object(map)) => {
             let val = index_component_value(*idx, key.as_ref());
             if let Some(text) = yq_scalar_text::<YqSemantics>(&val) {
-                if map.contains_key(text.as_ref())
-                    && !int_mapping_keys::is_int_key(&container_path, text.as_ref())
-                {
+                if map.contains_key(text.as_ref()) && !map.del_keeps_key(text.as_ref()) {
                     out.push(RemovalOp::ObjectKeys(
                         container_path,
                         vec![text.into_owned()],
@@ -142298,7 +142289,7 @@ fn collect_single_del_removals(pre: &OwnedValue, path_expr: &Expr, out: &mut Vec
         (Expr::Iterate, OwnedValue::Object(map)) if !map.is_empty() => {
             let removed: Vec<String> = map
                 .keys()
-                .filter(|k| !int_mapping_keys::is_int_key(&container_path, k))
+                .filter(|k| !map.del_keeps_listed_key(k))
                 .map(str::to_owned)
                 .collect();
             if !removed.is_empty() {
@@ -142364,8 +142355,7 @@ fn collect_delpath_removals(pre: &OwnedValue, path: &[OwnedValue], out: &mut Vec
     }
     match (last, cur) {
         (OwnedValue::String(name), OwnedValue::Object(map))
-            if map.contains_key(name.as_str())
-                && !int_mapping_keys::is_int_key(&container_path, name.as_str()) =>
+            if map.contains_key(name.as_str()) && !map.del_keeps_key(name.as_str()) =>
         {
             out.push(RemovalOp::ObjectKeys(
                 container_path,
@@ -142375,9 +142365,7 @@ fn collect_delpath_removals(pre: &OwnedValue, path: &[OwnedValue], out: &mut Vec
         (OwnedValue::Object(_) | OwnedValue::Array(_), OwnedValue::Object(_)) => {}
         (step, OwnedValue::Object(map)) => {
             if let Some(text) = yq_integer_component_text(step) {
-                if map.contains_key(text.as_str())
-                    && !int_mapping_keys::is_int_key(&container_path, text.as_str())
-                {
+                if map.contains_key(text.as_str()) && !map.del_keeps_key(text.as_str()) {
                     out.push(RemovalOp::ObjectKeys(container_path, vec![text]));
                 }
             }
@@ -142459,24 +142447,6 @@ fn delete_at_path(
     path_expr: &Expr,
     optional: bool,
     yq_mode: bool,
-    real_slot: bool,
-) -> Result<(), EvalError> {
-    let mut cur_path = (yq_mode && int_mapping_keys::has_entries()).then(Vec::new);
-    delete_at_path_tracked(
-        root,
-        path_expr,
-        optional,
-        yq_mode,
-        real_slot,
-        cur_path.as_mut(),
-    )
-}
-
-fn delete_at_path_tracked(
-    root: &mut OwnedValue,
-    path_expr: &Expr,
-    optional: bool,
-    yq_mode: bool,
     // #2323: whether `root` is a genuinely resolved slot (the document
     // itself, a found object key, an in-range/#2314-padded array element) as
     // opposed to a `null` reached by *tolerating* a step against one (a
@@ -142487,20 +142457,12 @@ fn delete_at_path_tracked(
     // (`{"x":null} | del(.x[2])` vivifies; `[1,2] | del(.[5].missing[2])`
     // does not, even though both reach an `Index` step against a `null`).
     real_slot: bool,
-    cur_path: Option<&mut Vec<OwnedValue>>,
 ) -> Result<(), EvalError> {
     // #4404, #8726: read each step according to the container it lands on; int-keyed mapping
-    // entries (`tag != !!str` and parseable as `i64`) are skipped via `int_mapping_keys`.
+    // entries (`tag != !!str` and parseable as `i64`) are skipped (`ObjectMapOf::del_keeps_key`).
     if yq_mode {
         if let Some(rewritten) = yq_mapping_index_steps::<YqSemantics>(root, path_expr, false) {
-            return delete_at_path_tracked(
-                root,
-                &rewritten.path,
-                optional,
-                yq_mode,
-                real_slot,
-                cur_path,
-            );
+            return delete_at_path(root, &rewritten.path, optional, yq_mode, real_slot);
         }
     }
     match path_expr {
@@ -142511,10 +142473,7 @@ fn delete_at_path_tracked(
         }
         Expr::Field(name) => match root {
             OwnedValue::Object(map) => {
-                if !cur_path
-                    .as_deref()
-                    .is_some_and(|p| int_mapping_keys::is_int_key(p, name.as_str()))
-                {
+                if !(yq_mode && map.del_keeps_key(name)) {
                     map.shift_remove(name);
                 }
                 Ok(())
@@ -142610,10 +142569,7 @@ fn delete_at_path_tracked(
                     if let Some(text) =
                         yq_literal_index_text::<YqSemantics>(*idx, number_key.as_ref())
                     {
-                        if !cur_path
-                            .as_deref()
-                            .is_some_and(|p| int_mapping_keys::is_int_key(p, text.as_str()))
-                        {
+                        if !map.del_keeps_key(text.as_str()) {
                             map.shift_remove(text.as_str());
                         }
                     }
@@ -142644,8 +142600,13 @@ fn delete_at_path_tracked(
                     Ok(())
                 }
                 OwnedValue::Object(map) => {
-                    if let Some(p) = cur_path.as_deref() {
-                        map.retain(|k, _| int_mapping_keys::is_int_key(p, k));
+                    let stays: Vec<bool> = map
+                        .keys()
+                        .map(|key| yq_mode && map.del_keeps_listed_key(key))
+                        .collect();
+                    if stays.contains(&true) {
+                        let mut stays = stays.into_iter();
+                        map.retain(|_, _| stays.next() == Some(true));
                     } else {
                         map.clear();
                     }
@@ -142713,11 +142674,9 @@ fn delete_at_path_tracked(
             )),
         },
         Expr::Pipe(exprs) if !exprs.is_empty() => {
-            delete_path_steps(root, exprs, optional, yq_mode, real_slot, cur_path)
+            delete_path_steps(root, exprs, optional, yq_mode, real_slot)
         }
-        Expr::Optional(inner) => {
-            delete_at_path_tracked(root, inner, true, yq_mode, real_slot, cur_path)
-        }
+        Expr::Optional(inner) => delete_at_path(root, inner, true, yq_mode, real_slot),
         // `(EXPR)` at the top of a resolved delete target (e.g.
         // `del((.a))`) -- mirrors `update_path`'s identical `Expr::Paren`
         // arm (#1116; passes `optional` through unchanged, unlike the
@@ -142725,9 +142684,7 @@ fn delete_at_path_tracked(
         // `delete_at_path` was missing entirely until now (#1153): any
         // parenthesized `del()` target failed with "cannot use expression
         // as delete target", whether or not a slice was involved.
-        Expr::Paren(inner) => {
-            delete_at_path_tracked(root, inner, optional, yq_mode, real_slot, cur_path)
-        }
+        Expr::Paren(inner) => delete_at_path(root, inner, optional, yq_mode, real_slot),
         // Unreachable: `resolve_dynamic_indexes` rewrites every computed key
         // into a static component before this runs. Explicit rather than left
         // to the catch-all so a missed install point fails loudly here instead
@@ -142825,29 +142782,6 @@ fn delete_path_steps(
     steps: &[Expr],
     optional: bool,
     yq_mode: bool,
-    real_slot: bool,
-    mut cur_path: Option<&mut Vec<OwnedValue>>,
-) -> Result<(), EvalError> {
-    let base_len = cur_path.as_deref().map_or(0, Vec::len);
-    let out = delete_path_steps_inner(
-        root,
-        steps,
-        optional,
-        yq_mode,
-        real_slot,
-        cur_path.as_deref_mut(),
-    );
-    if let Some(p) = cur_path {
-        p.truncate(base_len);
-    }
-    out
-}
-
-fn delete_path_steps_inner(
-    root: &mut OwnedValue,
-    steps: &[Expr],
-    optional: bool,
-    yq_mode: bool,
     // #2323: tracks whether `root` is currently a genuinely resolved slot,
     // as opposed to a `null` reached only by *tolerating* a step against one
     // (`Field`/`Slice` on `null`, #476/#527's established null-tolerance).
@@ -142868,7 +142802,6 @@ fn delete_path_steps_inner(
     // tolerates it again) until #2323's own vivify -- gated on this flag --
     // turns it back into a real (if empty) array.
     real_slot: bool,
-    mut cur_path: Option<&mut Vec<OwnedValue>>,
 ) -> Result<(), EvalError> {
     let mut root = root;
     let mut steps = steps;
@@ -142885,7 +142818,7 @@ fn delete_path_steps_inner(
                 return Ok(());
             }
             [last] => {
-                return delete_at_path_tracked(root, last, optional, yq_mode, real_slot, cur_path);
+                return delete_at_path(root, last, optional, yq_mode, real_slot);
             }
             [first, rest @ ..] => (first, rest),
         };
@@ -142929,7 +142862,7 @@ fn delete_path_steps_inner(
             Expr::Field(_) | Expr::Index { .. } | Expr::Iterate | Expr::Slice { .. }
         ) && trailing_identity_optional(rest, false).is_some()
         {
-            return delete_at_path_tracked(root, component, here, yq_mode, real_slot, cur_path);
+            return delete_at_path(root, component, here, yq_mode, real_slot);
         }
 
         match component {
@@ -142940,9 +142873,6 @@ fn delete_path_steps_inner(
                     // found key, so #2323's own vivify stays eligible for
                     // whatever comes next.
                     if let Some(current) = map.get_mut(name) {
-                        if let Some(p) = cur_path.as_deref_mut() {
-                            p.push(OwnedValue::String(name.clone().into()));
-                        }
                         root = current;
                         steps = rest;
                         real_slot = true;
@@ -143017,9 +142947,6 @@ fn delete_path_steps_inner(
                         .as_object_mut()
                         .and_then(|map| map.get_mut(text.as_str()))
                     {
-                        if let Some(p) = cur_path.as_deref_mut() {
-                            p.push(OwnedValue::String(text.into()));
-                        }
                         root = current;
                         steps = rest;
                         real_slot = true;
@@ -143039,9 +142966,6 @@ fn delete_path_steps_inner(
                     }
                     match resolve_delete_index(&key, arr.len()) {
                         DeleteIndexResolution::InRange(actual_idx) => {
-                            if let Some(p) = cur_path.as_deref_mut() {
-                                p.push(OwnedValue::Int(actual_idx as i64));
-                            }
                             root = &mut arr[actual_idx];
                             steps = rest;
                             real_slot = true;
@@ -143057,9 +142981,6 @@ fn delete_path_steps_inner(
                         // del(.[5].a)` is `[1,2,null,null,null,null]`.
                         DeleteIndexResolution::PositiveOutOfRange(index) if yq_mode => {
                             pad_with_nulls(&mut arr.make_vec(), index, true)?;
-                            if let Some(p) = cur_path.as_deref_mut() {
-                                p.push(OwnedValue::Int(index as i64));
-                            }
                             // The freshly padded slot is `null`; whatever
                             // `rest` does with it next (including `.[]`
                             // vivifying it to `[]`, #2323) is handled
@@ -143202,38 +143123,20 @@ fn delete_path_steps_inner(
                                 Some(rp) => yq_del_slice_outcome(rp, elem, true),
                                 None => YqDelSliceOutcome::NotApplicable,
                             };
-                            if let Some(p) = cur_path.as_deref_mut() {
-                                p.push(OwnedValue::Int(i as i64));
-                            }
                             let step_res = match outcome {
                                 YqDelSliceOutcome::DropParent(Expr::Identity) => {
                                     remove_indices.push(i);
                                     Ok(())
                                 }
                                 YqDelSliceOutcome::DropParent(ref target) => {
-                                    delete_at_path_tracked(
-                                        elem,
-                                        target,
-                                        optional,
-                                        yq_mode,
-                                        true,
-                                        cur_path.as_deref_mut(),
-                                    )
+                                    delete_at_path(elem, target, optional, yq_mode, true)
                                 }
                                 YqDelSliceOutcome::Noop => Ok(()),
-                                YqDelSliceOutcome::NotApplicable => delete_path_steps(
-                                    elem,
-                                    rest,
-                                    optional,
-                                    yq_mode,
-                                    true,
-                                    cur_path.as_deref_mut(),
-                                ),
+                                YqDelSliceOutcome::NotApplicable => {
+                                    delete_path_steps(elem, rest, optional, yq_mode, true)
+                                }
                                 YqDelSliceOutcome::Error(e) => Err(e),
                             };
-                            if let Some(p) = cur_path.as_deref_mut() {
-                                p.pop();
-                            }
                             step_res?;
                         }
                         for i in remove_indices.into_iter().rev() {
@@ -143250,45 +143153,24 @@ fn delete_path_steps_inner(
                                 Some(rp) => yq_del_slice_outcome(rp, value, true),
                                 None => YqDelSliceOutcome::NotApplicable,
                             };
-                            if let Some(p) = cur_path.as_deref_mut() {
-                                p.push(OwnedValue::String(key.into()));
-                            }
                             let step_res = match outcome {
                                 YqDelSliceOutcome::DropParent(Expr::Identity) => {
                                     remove_keys.push(key.to_owned());
                                     Ok(())
                                 }
                                 YqDelSliceOutcome::DropParent(ref target) => {
-                                    delete_at_path_tracked(
-                                        value,
-                                        target,
-                                        optional,
-                                        yq_mode,
-                                        true,
-                                        cur_path.as_deref_mut(),
-                                    )
+                                    delete_at_path(value, target, optional, yq_mode, true)
                                 }
                                 YqDelSliceOutcome::Noop => Ok(()),
-                                YqDelSliceOutcome::NotApplicable => delete_path_steps(
-                                    value,
-                                    rest,
-                                    optional,
-                                    yq_mode,
-                                    true,
-                                    cur_path.as_deref_mut(),
-                                ),
+                                YqDelSliceOutcome::NotApplicable => {
+                                    delete_path_steps(value, rest, optional, yq_mode, true)
+                                }
                                 YqDelSliceOutcome::Error(e) => Err(e),
                             };
-                            if let Some(p) = cur_path.as_deref_mut() {
-                                p.pop();
-                            }
                             step_res?;
                         }
                         for key in remove_keys {
-                            if !cur_path
-                                .as_deref()
-                                .is_some_and(|p| int_mapping_keys::is_int_key(p, key.as_str()))
-                            {
+                            if !(yq_mode && map.del_keeps_listed_key(key.as_str())) {
                                 map.shift_remove(&key);
                             }
                         }
@@ -143327,7 +143209,7 @@ fn delete_path_steps_inner(
             // `optional`, not `here`, as the baseline (#1294).
             Expr::Pipe(inner) => {
                 let spliced = splice_optional_group(inner, rest, here);
-                return delete_path_steps(root, &spliced, optional, yq_mode, real_slot, cur_path);
+                return delete_path_steps(root, &spliced, optional, yq_mode, real_slot);
             }
             // The chain continues *inside* the slice, so the delete happens
             // in the sub-array and the remainder is spliced back:
@@ -143380,7 +143262,7 @@ fn delete_path_steps_inner(
                             end_key.as_ref(),
                         ),
                     },
-                    |sub| always_wrote(delete_path_steps(sub, rest, optional, yq_mode, true, None)),
+                    |sub| always_wrote(delete_path_steps(sub, rest, optional, yq_mode, true)),
                 )
                 .map(|_| ());
             }
@@ -143416,7 +143298,7 @@ fn delete_path_steps_inner(
                     EvalError::cannot_update_field_at_array_index_of_array()
                 });
             }
-            _ => return delete_at_path_tracked(root, first, here, yq_mode, real_slot, cur_path),
+            _ => return delete_at_path(root, first, here, yq_mode, real_slot),
         }
     }
 }
@@ -223604,7 +223486,19 @@ mod tests {
 
         #[test]
         fn collect_single_del_and_delpath_removals_edge_cases_8762() {
-            let doc = json(r#"{"a":1,"m":{"0":{"k":2}},"s":[[10,20],30]}"#);
+            let mut doc = json(r#"{"a":1,"m":{"0":{"k":2}},"s":[[10,20],30]}"#);
+            // A key that reads as an integer stays (#8726), so deleting all of `m` removes nothing.
+            let all_of_m = Expr::Pipe(vec![Expr::Field("m".into()), Expr::Iterate].into());
+            let mut kept = Vec::new();
+            collect_single_del_removals(&doc, &all_of_m, &mut kept);
+            assert!(kept.is_empty());
+            let OwnedValue::Object(top) = &mut doc else {
+                unreachable!("an object was parsed");
+            };
+            let Some(OwnedValue::Object(m)) = top.get_mut("m") else {
+                unreachable!("`m` is an object");
+            };
+            m.set_key_note("0", Some(crate::jq::value::KeyNote::Str));
             let mut ops = Vec::new();
             // Empty / missing / non-matching shapes record nothing.
             collect_single_del_removals(&doc, &Expr::Identity, &mut ops);
@@ -223622,11 +223516,7 @@ mod tests {
                 &Expr::Pipe(vec![Expr::Field("s".into()), Expr::Iterate].into()),
                 &mut ops,
             );
-            collect_single_del_removals(
-                &doc,
-                &Expr::Pipe(vec![Expr::Field("m".into()), Expr::Iterate].into()),
-                &mut ops,
-            );
+            collect_single_del_removals(&doc, &all_of_m, &mut ops);
             collect_single_del_removals(
                 &doc,
                 &Expr::Pipe(vec![Expr::Field("s".into()), Expr::slice(Some(0), Some(1))].into()),
