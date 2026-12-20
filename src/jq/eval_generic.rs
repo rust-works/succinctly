@@ -24358,6 +24358,24 @@ pub(crate) fn owned_identity_bind_door<S: EvalSemantics>(
     if !owned_identity_bind_door_applies(stages) {
         return None;
     }
+    Some(run_owned_identity_over::<S>(
+        stages,
+        input,
+        OwnedIdentity::detached(),
+        optional,
+        sink,
+    ))
+}
+
+/// Run the owned identity pipe over a computed value that stands at `id`, every output
+/// materialized.
+fn run_owned_identity_over<S: EvalSemantics>(
+    stages: &[Expr],
+    input: &OwnedValue,
+    id: OwnedIdentity<crate::json::light::StandardJson<'static, Vec<u64>>>,
+    optional: bool,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
     type Doc = crate::json::light::StandardJson<'static, Vec<u64>>;
     let mut escaped: Option<Control> = None;
     let mut forward = |item: GenericItem<Doc>| -> Demand {
@@ -24369,14 +24387,42 @@ pub(crate) fn owned_identity_bind_door<S: EvalSemantics>(
     let flow = eval_owned_identity_pipe::<S, Doc>(
         stages,
         Cow::Borrowed(input),
-        OwnedIdentity::detached(),
+        id,
         optional,
         &mut forward,
     );
-    Some(match escaped {
+    match escaped {
         Some(control) => Flow::Escaped(control),
         None => flow,
-    })
+    }
+}
+
+/// Whether the body of a yq update can run from its target's position
+/// ([`eval_placed_update_body`], #9342). One that reads the node's layout or metadata cannot: a
+/// position in a computed value has none. Nor can one with a `splitDoc`, whose output has a path in
+/// yq and no parent.
+pub(crate) fn update_body_can_be_placed(body: &Expr) -> bool {
+    !expr_reads_any_yq_node_getter(body)
+        && !crate::jq::walk::any_subexpr(body, &mut |e| {
+            matches!(e, Expr::Builtin(Builtin::SplitDoc))
+        })
+        && owned_identity_pipe_supported(owned_identity_body_stages(body))
+}
+
+/// Run the body of a yq update over `input`, its target's value, from where the target stands:
+/// below `ancestors`, each a node and the component taken from it. `path`, `key` and `parent` then
+/// answer after a navigation as they do in the document (`.a |= (.k | path)` is `["a", "k"]`).
+#[inline(never)]
+pub(crate) fn eval_placed_update_body<S: EvalSemantics>(
+    body: &Expr,
+    input: &OwnedValue,
+    ancestors: &[(Rc<OwnedValue>, OwnedValue)],
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
+    type Doc = crate::json::light::StandardJson<'static, Vec<u64>>;
+    let mut id = OwnedIdentity::<Doc>::detached();
+    id.ancestors = ancestors.to_vec();
+    run_owned_identity_over::<S>(owned_identity_body_stages(body), input, id, false, sink)
 }
 
 /// [`owned_identity_bind_door`] for the eager re-entries: every output
