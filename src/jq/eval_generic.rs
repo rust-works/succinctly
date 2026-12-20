@@ -51358,6 +51358,44 @@ fn group_by_array_generic<S: EvalSemantics, V: DocumentValue>(
     GenericResult::LazySeq(Box::new(LazySeq::from_groups::<S>(sorted, ends)))
 }
 
+/// yq's `group_by(f)` over a list of the document, for an `f` that reads where an element stands or
+/// its metadata (#9423): the key is read at the element's own node, as `unique_by` reads it. The
+/// groups are `eval::builtin_group_by`'s: an ordered map on the text of the first key, of copies of
+/// the elements, so an alias-bearing document has no mark to get wrong
+/// (see [`reordering_may_keep_cursors`]).
+#[cold]
+#[inline(never)]
+fn yq_group_by_position<S: EvalSemantics, V: DocumentValue>(
+    f: &Expr,
+    value: &V,
+    cursor: Option<&V::Cursor>,
+    optional: bool,
+) -> GenericResult<V> {
+    let Some(elements) = value.as_array() else {
+        return GenericResult::None;
+    };
+    if let Err(err) = empty_elements_tail_gap_ok(&elements, cursor) {
+        return GenericResult::Error(err);
+    }
+    let cursors = owned_or_suppress!(elements.collect_cursors_checked(), optional);
+    let _scope = by_key_scope::<S>();
+    let mut keyed: Vec<(String, OwnedValue)> = vec_with_capacity(cursors.len());
+    for cursor in cursors {
+        let key = match sort_key_generic::<S, V>(f, &cursor, optional) {
+            Ok(key) => yq_dedup_key::<S>(key.as_key_slice().first(), true),
+            Err(control) => return sort_family_control(control),
+        };
+        keyed.push((
+            key,
+            owned_or_suppress!(to_owned_cursor::<S, _>(&cursor), optional),
+        ));
+    }
+    let groups = crate::jq::eval::yq_group_in_order(keyed.into_iter());
+    GenericResult::Owned(OwnedValue::array_from(
+        groups.into_iter().map(OwnedValue::array_from).collect(),
+    ))
+}
+
 /// `sort`/`sort_by`'s ordering step, shared with `unique`/`unique_by`, which
 /// jq defines as a sort followed by a dedup.
 ///
@@ -68953,6 +68991,18 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 }
             }
             group_by_array_generic::<S, V>(f, cursors, optional)
+        }
+
+        // #9423: in yq mode the bridge below hands `f` copies of the elements, which stand nowhere, so
+        // a key that reads a position or a node's metadata had none to read. Any other key answers the
+        // same from a copy and keeps the bridge, as does an input that is no array, for its wording.
+        Builtin::GroupBy(f)
+            if S::TAG == EvalTag::Yq
+                && cursor.is_some()
+                && (needs_path_context(f) || expr_reads_any_yq_node_getter(f))
+                && value.as_array().is_some() =>
+        {
+            yq_group_by_position::<S, V>(f, &value, cursor.as_ref(), optional)
         }
 
         // #5595: `add` over an array, element by element from the document's own cursor. Without
