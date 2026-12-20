@@ -20250,6 +20250,9 @@ fn resolve_meta_assign_writes(
     // Whether the document holds an alias, an explicit tag or a merge key, which `root_value` does
     // not hold as the document's nodes do (#8141); asked only when `expr` holds a metadata write.
     shares_nodes: impl FnOnce() -> bool,
+    // The document's presentation tree beside `root_value`, which says where its aliases are
+    // (#9313).
+    aliases: Option<&CommentTree>,
     sink: &mut ErrorSink,
 ) -> Option<Vec<ResolvedMetaWrite>> {
     let total = count_meta_assigns(expr);
@@ -20307,17 +20310,11 @@ fn resolve_meta_assign_writes(
         return None;
     }
     let mut out = Vec::new();
-    let shares_nodes = shares_nodes();
-    resolve_pipeline_writes(
-        &stages,
-        root_value,
-        true,
-        true,
-        shares_nodes,
-        sink,
-        &mut out,
-    )
-    .then_some(out)
+    let nodes = DocNodes {
+        shared: shares_nodes(),
+        aliases,
+    };
+    resolve_pipeline_writes(&stages, root_value, true, true, nodes, sink, &mut out).then_some(out)
 }
 
 /// Whether `expr` asks which document or file it is on.
@@ -20388,7 +20385,7 @@ fn resolve_as_meta_writes(
     outer: Option<&Expr>,
     current: &OwnedValue,
     exact: bool,
-    shares_nodes: bool,
+    nodes: DocNodes<'_>,
     sink: &mut ErrorSink,
     out: &mut Vec<ResolvedMetaWrite>,
 ) -> Option<bool> {
@@ -20411,20 +20408,14 @@ fn resolve_as_meta_writes(
         let mut inner = Vec::new();
         flatten_pipe_stages(&body, &mut inner);
         return Some(resolve_pipeline_writes(
-            &inner,
-            current,
-            exact,
-            false,
-            shares_nodes,
-            sink,
-            out,
+            &inner, current, exact, false, nodes, sink, out,
         ));
     }
     for value in &bound {
         let body = jq::substitute_vars_yq(body, [(var, value)]);
         let mut inner = Vec::new();
         flatten_pipe_stages(&body, &mut inner);
-        if !resolve_pipeline_writes(&inner, current, exact, false, shares_nodes, sink, out) {
+        if !resolve_pipeline_writes(&inner, current, exact, false, nodes, sink, out) {
             return Some(false);
         }
     }
@@ -20442,7 +20433,7 @@ fn resolve_pipeline_writes(
     // Whether no stage ahead of `stages` was run by this pass at all: inside a binding's body the
     // stages before the binding were (#8180).
     top: bool,
-    shares_nodes: bool,
+    mut nodes: DocNodes<'_>,
     sink: &mut ErrorSink,
     out: &mut Vec<ResolvedMetaWrite>,
 ) -> bool {
@@ -20463,7 +20454,8 @@ fn resolve_pipeline_writes(
                 // alias, explicit tag or merge key that it reads otherwise.
                 let form = MetaWriteForm {
                     update: *is_update,
-                    own_nodes: !shares_nodes,
+                    own_nodes: !nodes.shared,
+                    aliases: nodes.aliases,
                 };
                 if !resolve_one_meta_assign(target, *slot, value, form, &current, sink, out) {
                     return false;
@@ -20471,15 +20463,7 @@ fn resolve_pipeline_writes(
             }
             Expr::As { expr, var, body } if reachable_meta_assigns(&[*stage]) > 0 => {
                 match resolve_as_meta_writes(
-                    expr,
-                    var,
-                    body,
-                    None,
-                    &current,
-                    exact,
-                    shares_nodes,
-                    sink,
-                    out,
+                    expr, var, body, None, &current, exact, nodes, sink, out,
                 ) {
                     Some(true) => {}
                     Some(false) => return false,
@@ -20494,7 +20478,7 @@ fn resolve_pipeline_writes(
                     Some(&b.outer),
                     &current,
                     exact,
-                    shares_nodes,
+                    nodes,
                     sink,
                     out,
                 ) {
@@ -20519,7 +20503,7 @@ fn resolve_pipeline_writes(
                         // #8180: whether the stages up to this one answer here as they do with
                         // the document's own nodes, metadata and variables.
                         let faithful = top
-                            && !shares_nodes
+                            && !nodes.shared
                             && stages[..=i].iter().copied().all(jq::yq_keeps_empty_list);
                         return !raise_meta_writes_over_empty_list(
                             &stages[i + 1..],
@@ -20532,6 +20516,11 @@ fn resolve_pipeline_writes(
                 Some(mut next) => {
                     exact &= next.len() == 1;
                     current = std::borrow::Cow::Owned(next.swap_remove(0));
+                    // Where an alias is after a stage other than a `select`, which passes its
+                    // input on, the document's tree no longer says.
+                    if !matches!(stage, Expr::Builtin(Builtin::Select(_))) {
+                        nodes.aliases = None;
+                    }
                 }
                 None => break,
             }
@@ -20680,8 +20669,13 @@ fn is_small_scalar(expr: &Expr) -> bool {
 /// container and an empty output alike (`a: 1 # old` with `.a line_comment = .zz` prints `a: 1`),
 /// where a write that did nothing would leave it. `None` when evaluating it failed, after
 /// reporting.
-fn meta_rhs_text(input: &OwnedValue, value: &Expr, sink: &mut ErrorSink) -> Option<String> {
-    meta_rhs_answer(input, value, sink).map(|answer| match answer {
+fn meta_rhs_text(
+    input: &OwnedValue,
+    value: &Expr,
+    at: AliasRead<'_>,
+    sink: &mut ErrorSink,
+) -> Option<String> {
+    meta_rhs_answer(input, value, at, sink).map(|answer| match answer {
         MetaRhsAnswer::Text(s) => s,
         MetaRhsAnswer::NoNode => String::new(),
     })
@@ -20700,10 +20694,11 @@ enum MetaRhsAnswer {
 fn meta_rhs_answer(
     input: &OwnedValue,
     value: &Expr,
+    at: AliasRead<'_>,
     sink: &mut ErrorSink,
 ) -> Option<MetaRhsAnswer> {
     let reports_before = sink.report_count();
-    let (nodes, answered) = meta_rhs_nodes(input, value, sink);
+    let (nodes, answered) = meta_rhs_nodes(input, value, at, sink);
     if sink.report_count() != reports_before {
         return None;
     }
@@ -20786,6 +20781,7 @@ fn meta_rhs_reads_a_tag(value: &Expr) -> bool {
 fn meta_rhs_nodes(
     current: &OwnedValue,
     value: &Expr,
+    at: AliasRead<'_>,
     sink: &mut ErrorSink,
 ) -> (Vec<OwnedValue>, bool) {
     fn members<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
@@ -20806,11 +20802,23 @@ fn meta_rhs_nodes(
             &Expr::Builtin(Builtin::Path(Box::new(member.clone()))),
         )
         .filter(|paths| paths.len() == outputs.len());
-        for (at, output) in outputs.into_iter().enumerate() {
-            let present = paths.as_ref().is_none_or(|paths| {
-                meta_path_from_value(&paths[at], current)
-                    .is_none_or(|path| owned_value_at(current, &path).is_some())
-            });
+        for (nth, output) in outputs.into_iter().enumerate() {
+            let landed = paths
+                .as_ref()
+                .and_then(|paths| meta_path_from_value(&paths[nth], current));
+            let present = landed
+                .as_ref()
+                .is_none_or(|path| owned_value_at(current, path).is_some());
+            // #9313: an alias node is its own name, whatever its anchor holds.
+            let alias = landed
+                .as_ref()
+                .filter(|_| present && lands_on_a_node(member))
+                .and_then(|path| at.name_at(path));
+            if let Some(name) = alias {
+                answered = true;
+                nodes.push(OwnedValue::String(name.into()));
+                continue;
+            }
             // An empty mapping the expression builds (`{}`, `{} | .`, `{} + {}`) is a node whose
             // text is `{}`; one read from the document, and every other container, is not.
             let built_empty_mapping =
@@ -20842,7 +20850,7 @@ fn raise_meta_assign_without_target(
     if !jq::reads_no_input_and_has_no_effect(value) {
         return false;
     }
-    let Some(s) = meta_rhs_text(current, value, sink) else {
+    let Some(s) = meta_rhs_text(current, value, AliasRead::default(), sink) else {
         return true;
     };
     if matches!(slot, WritableSlot::Style) && validate_style(&s).is_none() {
@@ -20866,9 +20874,56 @@ fn union_branches(expr: &Expr) -> Vec<&Expr> {
     }
 }
 
+/// What the document a metadata write is resolved over holds that the plain value does not.
+#[derive(Clone, Copy)]
+struct DocNodes<'t> {
+    /// It holds an alias, an explicit tag or a merge key (#8141).
+    shared: bool,
+    /// Its presentation tree, while it still is the value being resolved over (#9313).
+    aliases: Option<&'t CommentTree>,
+}
+
+/// Where a metadata right side reads from, for the alias nodes on the way (#9313): yq reads an
+/// alias node it lands on as the alias's name, where the value holds the anchor's.
+#[derive(Clone, Copy, Default)]
+struct AliasRead<'a> {
+    tree: Option<&'a CommentTree>,
+    /// The path of the right side's input in that document.
+    base: &'a [MetaPathStep],
+}
+
+impl<'a> AliasRead<'a> {
+    /// The alias name of the node at `base` and then `path`, where it is an alias node.
+    fn name_at(self, path: &[MetaPathStep]) -> Option<&'a str> {
+        let mut node = self.tree?;
+        for step in self.base.iter().chain(path) {
+            node = match (node, step) {
+                (CommentTree::Object(_, fields, _), MetaPathStep::Key(k)) => {
+                    fields.get(k.as_str())?
+                }
+                (CommentTree::Array(_, items), MetaPathStep::Index(i)) => items.get(*i)?,
+                _ => return None,
+            };
+        }
+        node.alias_name()
+    }
+}
+
+/// Whether `expr` only navigates, so that what it gives is the node it lands on.
+fn lands_on_a_node(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+        Expr::Paren(inner) | Expr::Optional(inner) => lands_on_a_node(inner),
+        Expr::Pipe(stages) => stages.iter().all(lands_on_a_node),
+        _ => false,
+    }
+}
+
 /// How a metadata write is spelled, and what its document holds (#8141).
 #[derive(Clone, Copy)]
-struct MetaWriteForm {
+struct MetaWriteForm<'t> {
+    /// The document's presentation tree (#9313).
+    aliases: Option<&'t CommentTree>,
     /// `|=` rather than `=`.
     update: bool,
     /// The document holds no alias, explicit tag or merge key, so the value this pass evaluates
@@ -20886,7 +20941,7 @@ fn resolve_one_meta_assign(
     target: &Expr,
     slot: MetaSlot,
     value: &Expr,
-    form: MetaWriteForm,
+    form: MetaWriteForm<'_>,
     current: &OwnedValue,
     sink: &mut ErrorSink,
     out: &mut Vec<ResolvedMetaWrite>,
@@ -21050,7 +21105,12 @@ fn resolve_one_meta_assign(
                     .cloned()
                     .unwrap_or(OwnedValue::Null),
             };
-            let Some(answer) = meta_rhs_answer(&candidate, value, sink) else {
+            let at = AliasRead {
+                // A key is no alias node, whatever its member's value is.
+                tree: form.aliases.filter(|_| !on_key),
+                base: &path,
+            };
+            let Some(answer) = meta_rhs_answer(&candidate, value, at, sink) else {
                 return false;
             };
             if sink.report_count() != reports_before {
@@ -21071,7 +21131,11 @@ fn resolve_one_meta_assign(
         // `=` evaluates its right-hand side once, against the stage's own
         // input; a multi-output right-hand side keeps its first output
         // (`.a line_comment = ("x","y")` => `# x`, live-verified).
-        let Some(s) = meta_rhs_text(current, value, sink) else {
+        let at = AliasRead {
+            tree: form.aliases,
+            base: &[],
+        };
+        let Some(s) = meta_rhs_text(current, value, at, sink) else {
             return false;
         };
         if sink.report_count() != reports_before {
@@ -21094,6 +21158,10 @@ fn resolve_one_meta_assign(
     // refused.
     let only_keys = texts.iter().all(|(_, on_key, _)| *on_key);
     let batch = out.len();
+    let document = AliasRead {
+        tree: form.aliases,
+        base: &[],
+    };
     for (path, on_key, s) in texts {
         // A key node's trailing comment is the key line's own, not the value's: only the
         // clearing form reaches it (#2796), through the same effect the other slots clear with.
@@ -21251,6 +21319,9 @@ fn resolve_one_meta_assign(
             },
             WritableSlot::LineComment => MetaEffect::LineComment(meta_comment_text(&s)),
             WritableSlot::Tag => MetaEffect::Tag(s.clone()),
+            // #9313: yq's alias node takes no anchor. The right side has run by here, so its
+            // errors are raised; the name is not checked.
+            WritableSlot::Anchor if document.name_at(&path).is_some() => continue,
             WritableSlot::Anchor => match meta_anchor_name(&s) {
                 Ok(name) => MetaEffect::Anchor(name),
                 Err(e) => {
@@ -24930,6 +25001,7 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
                         || cursor.index().has_explicit_tags()
                         || succinctly::yaml::may_hold_merge_keys(cursor)
                 },
+                Some(&seq_tree),
                 sink,
             ) {
                 Some(writes) => writes,
@@ -26400,6 +26472,7 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
                         || cursor.index().has_explicit_tags()
                         || succinctly::yaml::may_hold_merge_keys(cursor)
                 },
+                Some(&tree),
                 sink,
             ) else {
                 return Ok(Vec::new());
@@ -27162,7 +27235,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // function already do, matching real yq's own "error, no document
     // printed" contract for this case.
     let resolved_meta_writes = match presentation_sync_ctx.as_ref() {
-        Some((pristine, _)) if need_comments || writes_tag(expr) || writes_explode(expr) => {
+        Some((pristine, pristine_tree))
+            if need_comments || writes_tag(expr) || writes_explode(expr) =>
+        {
             match resolve_meta_assign_writes(
                 expr,
                 pristine,
@@ -27171,6 +27246,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                         || cursor.index().has_explicit_tags()
                         || succinctly::yaml::may_hold_merge_keys(cursor)
                 },
+                Some(pristine_tree),
                 sink,
             ) {
                 Some(writes) => writes,
@@ -40756,7 +40832,7 @@ mod tests {
             let mut sink = ErrorSink::default();
             let root = OwnedValue::Null;
             assert!(
-                resolve_meta_assign_writes(&expr, &root, || false, &mut sink).is_none(),
+                resolve_meta_assign_writes(&expr, &root, || false, None, &mut sink).is_none(),
                 "{filter}"
             );
             assert_eq!(sink.report_count(), 1, "{filter}");
@@ -40772,6 +40848,7 @@ mod tests {
                     &expr,
                     &OwnedValue::Null,
                     || false,
+                    None,
                     &mut ErrorSink::default()
                 )
                 .is_some(),
@@ -40887,6 +40964,7 @@ mod tests {
             &expr,
             &OwnedValue::Null,
             || false,
+            None,
             &mut ErrorSink::default()
         )
         .is_some());
