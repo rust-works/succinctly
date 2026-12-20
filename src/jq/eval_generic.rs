@@ -34186,7 +34186,7 @@ fn eval_yq_nested_reemit_pipe<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    if !cursor.is_some_and(|c| c.document_parent().is_none()) {
+    if cursor.is_none_or(|c| c.document_parent().is_some()) {
         return eval_each_pipe_generic_stages::<S, V>(
             tail, needs_path, value, optional, cursor, sink,
         );
