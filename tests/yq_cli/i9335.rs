@@ -182,3 +182,38 @@ fn a_condition_after_a_write_creates_a_missing_or_null_target() {
         ],
     );
 }
+
+/// A `with` body whose later stage reads a position is evaluated whole for its errors too, as
+/// every body is: the guard #9320 needed for this is gone.
+#[test]
+fn a_with_body_keeps_its_errors_beside_a_later_position_read() {
+    let doc = "a: {n: 1, l: [1, 2], o: {r: 5}}\n";
+    let (_, code) = run_yq_stdin(
+        "with(.a; (.k = key | length | . + {}) | .z = key)",
+        doc,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(code, 1);
+    let unchanged = r#"{"a":{"n":1,"l":[1,2],"o":{"r":5}}}"#;
+    check(
+        doc,
+        &[
+            (
+                r#"with(.a; (select(key != "a") | .k = 1) | .z = key)"#,
+                unchanged,
+            ),
+            (
+                r#"with(.a; (select(key != "a") | .k = 1) | select(key == "a") | .z = 1)"#,
+                unchanged,
+            ),
+        ],
+    );
+    check(
+        "tmpl: &t {n: 1}\nsvcs: {web: *t}\n",
+        &[(
+            r#"with((.svcs.web, .tmpl); .k = key | select(key == "tmpl") | .z = 1)"#,
+            r#"{"tmpl":{"n":1,"k":"tmpl","z":1},"svcs":{"web":{"n":1,"k":"tmpl","z":1}}}"#,
+        )],
+    );
+}
