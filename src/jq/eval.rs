@@ -8175,154 +8175,193 @@ pub mod alias_identity {
         })
     }
 
-    /// Which positions hold a shared node, to ask whether one node lies inside another (#9311).
-    pub(crate) struct Holders {
-        /// The shared node at a position: an anchor's, a merge source's, or that of a group of
-        /// aliases whose anchor lies outside the document, at each of its members.
-        shared_at: std::collections::HashMap<Vec<u8>, usize>,
-        /// Where else each shared node shows: its aliases, and the mappings that merge it.
-        slots: Vec<Vec<Vec<OwnedValue>>>,
-        /// For a shared node asked about before, every position at or above one of its slots,
-        /// through any number of aliases.
-        holding: std::collections::HashMap<usize, std::collections::HashSet<Vec<u8>>>,
+    /// Whose value the value of each node holds, to ask whether the copies an update body makes go
+    /// round (#9311). A node is a position with every alias on the way read as its anchor's node.
+    pub(crate) struct CopyGraph {
+        nodes: std::collections::HashMap<Vec<u8>, usize>,
+        /// What each node holds: a node inside it (`true`), or one whose value it has (`false`), for
+        /// an alias, a mapping that merges another, and a copy.
+        holds: Vec<Vec<(usize, bool)>>,
+        /// What the writes put at a node.
+        sources: std::collections::HashMap<usize, Vec<usize>>,
+        /// Each node read by a write, with the nodes above it.
+        read: std::collections::HashMap<usize, Vec<usize>>,
     }
 
-    impl Holders {
+    impl CopyGraph {
         pub(crate) fn new() -> Self {
-            let mut holders = Self {
-                shared_at: std::collections::HashMap::new(),
-                slots: Vec::new(),
-                holding: std::collections::HashMap::new(),
+            let mut graph = Self {
+                nodes: std::collections::HashMap::new(),
+                holds: Vec::new(),
+                sources: std::collections::HashMap::new(),
+                read: std::collections::HashMap::new(),
             };
             with_table(|table| {
                 for (anchor, aliases) in &table.groups {
-                    let shared = holders.shared(anchor);
-                    holders.slots[shared].extend(aliases.iter().cloned());
+                    let anchor = graph.at(anchor);
+                    for alias in aliases {
+                        let alias = graph.at(alias);
+                        graph.holds[alias].push((anchor, false));
+                    }
                 }
+                // Aliases whose anchor lies outside the document are one node at several positions.
                 for members in &table.external_groups {
-                    let shared = holders.slots.len();
-                    holders.slots.push(members.clone());
-                    let keys = members.iter().filter_map(|member| position_key(member));
-                    holders.shared_at.extend(keys.map(|key| (key, shared)));
+                    let members: Vec<usize> = members.iter().map(|m| graph.at(m)).collect();
+                    for pair in members.windows(2) {
+                        graph.holds[pair[0]].push((pair[1], false));
+                        graph.holds[pair[1]].push((pair[0], false));
+                    }
                 }
                 for merged in &table.merged {
                     let Some((_, mapping)) = merged.member.split_last() else {
                         continue;
                     };
+                    let mapping = graph.at(mapping);
                     for home in [&merged.write_home, &merged.render_home] {
-                        if let Some((_, source)) = home.split_last() {
-                            let shared = holders.shared(source);
-                            if holders.slots[shared].last().map(Vec::as_slice) != Some(mapping) {
-                                holders.slots[shared].push(mapping.to_vec());
-                            }
+                        let home = graph.at(home);
+                        if graph.holds[mapping].last() != Some(&(home, true)) {
+                            graph.holds[mapping].push((home, true));
                         }
                     }
                 }
             });
-            holders
+            graph
         }
 
-        /// The shared node at `position`, entered if it is new.
-        fn shared(&mut self, position: &[OwnedValue]) -> usize {
-            let next = self.slots.len();
-            let shared = position_key(position)
-                .map_or(next, |key| *self.shared_at.entry(key).or_insert(next));
-            if shared == next {
-                self.slots.push(Vec::new());
+        /// The node at `position`, entered with the ones above it.
+        fn at(&mut self, position: &[OwnedValue]) -> usize {
+            *self.way_to(position).last().expect("starts at the root")
+        }
+
+        /// The nodes from the root to `position`.
+        fn way_to(&mut self, position: &[OwnedValue]) -> Vec<usize> {
+            let mut key = Vec::new();
+            let mut way = vec![self.node(&key, None)];
+            for step in position {
+                if push_step_key(&mut key, step).is_none() {
+                    break;
+                }
+                way.push(self.node(&key, way.last().copied()));
             }
-            shared
+            way
         }
 
-        fn holding(&mut self, shared: usize) -> &std::collections::HashSet<Vec<u8>> {
-            let Self {
-                shared_at,
-                slots,
-                holding,
-            } = self;
-            holding.entry(shared).or_insert_with(|| {
-                let mut above = std::collections::HashSet::new();
-                let mut seen = std::collections::HashSet::from([shared]);
-                let mut next = vec![shared];
-                while let Some(shared) = next.pop() {
-                    for slot in &slots[shared] {
-                        let mut key = Vec::new();
-                        for step in slot.iter().map(Some).chain([None]) {
-                            if above.insert(key.clone()) {
-                                next.extend(
-                                    shared_at
-                                        .get(&key)
-                                        .copied()
-                                        .filter(|&outer| seen.insert(outer)),
-                                );
+        fn node(&mut self, key: &[u8], above: Option<usize>) -> usize {
+            if let Some(node) = self.nodes.get(key) {
+                return *node;
+            }
+            let node = self.holds.len();
+            self.nodes.insert(key.to_vec(), node);
+            self.holds.push(Vec::new());
+            if let Some(above) = above {
+                self.holds[above].push((node, true));
+            }
+            node
+        }
+
+        /// The nodes from the root to the one `path` names, and whether it names one: otherwise they
+        /// end at the last that every slot it may name lies in.
+        fn way_along(
+            &mut self,
+            path: &Expr,
+            through_terminal: bool,
+            doc: &OwnedValue,
+        ) -> (Vec<usize>, bool) {
+            let mut paths = vec![path.clone()];
+            let redirect = Redirect {
+                through_terminal,
+                ..Redirect::SINGLE
+            };
+            redirect_paths_preserving_external(&mut paths, doc, redirect);
+            let (steps, whole) = match paths.as_slice() {
+                [path] => leading_steps(path, doc),
+                _ => (Vec::new(), false),
+            };
+            (self.way_to(&steps), whole)
+        }
+
+        /// The key of a slot below `node` that a path does not name, which no position has.
+        fn some_slot(node: usize) -> Vec<u8> {
+            let mut key = vec![b'*'];
+            key.extend_from_slice(&node.to_le_bytes());
+            key
+        }
+
+        /// Adds a write at `written` of a value that may be, or hold, the nodes at `held`.
+        pub(crate) fn copy(&mut self, written: &Expr, held: &[Expr], doc: &OwnedValue) {
+            let (way, whole) = self.way_along(written, false, doc);
+            let mut to = way[way.len() - 1];
+            if !whole {
+                // Some slot in there, a node of its own.
+                to = self.node(&Self::some_slot(to), Some(to));
+            }
+            for path in held {
+                let (mut above, _) = self.way_along(path, true, doc);
+                let from = above.pop().expect("starts at the root");
+                self.holds[to].push((from, false));
+                self.sources.entry(to).or_default().push(from);
+                self.read.entry(from).or_insert(above);
+            }
+        }
+
+        /// Whether some node comes to hold a copy of a node that holds it: a circle of `holds` that
+        /// goes into a node on its way.
+        pub(crate) fn goes_round(mut self) -> bool {
+            // A node read from inside a written one has its value from what was written there.
+            for (node, above) in &self.read {
+                for above in above {
+                    let written = [Some(above), self.nodes.get(&Self::some_slot(*above))];
+                    for from in written.into_iter().flatten() {
+                        let from = self.sources.get(from).into_iter().flatten();
+                        self.holds[*node].extend(from.map(|from| (*from, false)));
+                    }
+                }
+            }
+            // The nodes in the order their walk ends, then each circle from the last of them back
+            // (Kosaraju).
+            let nodes = self.holds.len();
+            let (mut seen, mut ended) = (vec![false; nodes], Vec::new());
+            for start in 0..nodes {
+                if core::mem::replace(&mut seen[start], true) {
+                    continue;
+                }
+                let mut walk = vec![(start, 0)];
+                while let Some((node, next)) = walk.last_mut() {
+                    match self.holds[*node].get(*next) {
+                        Some((held, _)) => {
+                            *next += 1;
+                            if !core::mem::replace(&mut seen[*held], true) {
+                                walk.push((*held, 0));
                             }
-                            if step.is_none_or(|step| push_step_key(&mut key, step).is_none()) {
-                                break;
-                            }
+                        }
+                        None => {
+                            ended.push(*node);
+                            walk.pop();
                         }
                     }
                 }
-                above
+            }
+            let mut held_by = vec![Vec::new(); nodes];
+            for (node, holds) in self.holds.iter().enumerate() {
+                for (held, _) in holds {
+                    held_by[*held].push(node);
+                }
+            }
+            let mut circle = vec![usize::MAX; nodes];
+            for start in ended.into_iter().rev() {
+                let mut walk = vec![start];
+                while let Some(node) = walk.pop() {
+                    if circle[node] == usize::MAX {
+                        circle[node] = start;
+                        walk.extend(&held_by[node]);
+                    }
+                }
+            }
+            self.holds.iter().enumerate().any(|(node, holds)| {
+                holds
+                    .iter()
+                    .any(|(held, inside)| *inside && circle[*held] == circle[node])
             })
-        }
-
-        /// Whether the node at `held` holds the node a write at `written` replaces, every alias read
-        /// as its anchor's node. `strictly` asks for a node above it; otherwise the same node, or one
-        /// inside it, counts too. A path that names no one slot answers for every slot it may name.
-        pub(crate) fn holds(
-            &mut self,
-            held: &Expr,
-            written: &Expr,
-            strictly: bool,
-            doc: &OwnedValue,
-        ) -> bool {
-            let steps = |path: &Expr, through_terminal| {
-                let mut paths = vec![path.clone()];
-                let redirect = Redirect {
-                    through_terminal,
-                    ..Redirect::SINGLE
-                };
-                redirect_paths_preserving_external(&mut paths, doc, redirect);
-                match paths.as_slice() {
-                    [path] => leading_steps(path, doc),
-                    _ => (Vec::new(), false),
-                }
-            };
-            let (held, held_whole) = steps(held, true);
-            let (written, written_whole) = steps(written, false);
-            let shared = held
-                .iter()
-                .zip(&written)
-                .take_while(|(a, b)| a == b)
-                .count();
-            if shared == held.len() && shared < written.len()
-                || shared == written.len() && !(strictly && written_whole)
-            {
-                return true;
-            }
-            if held_whole
-                && super::get_value_at_path(doc, &held).is_some_and(|node| {
-                    !matches!(
-                        node,
-                        OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::Null
-                    )
-                })
-            {
-                return false;
-            }
-            let Some(held) = position_key(&held) else {
-                return true;
-            };
-            let mut key = Vec::new();
-            for step in written.iter().map(Some).chain([None]) {
-                let shared = self.shared_at.get(&key).copied();
-                if shared.is_some_and(|shared| self.holding(shared).contains(&held)) {
-                    return true;
-                }
-                if step.is_none_or(|step| push_step_key(&mut key, step).is_none()) {
-                    break;
-                }
-            }
-            false
         }
     }
 
@@ -9646,20 +9685,16 @@ pub mod alias_identity {
         None
     }
 
-    pub(crate) struct Holders;
+    pub(crate) struct CopyGraph;
 
-    impl Holders {
+    impl CopyGraph {
         pub(crate) fn new() -> Self {
             Self
         }
 
-        pub(crate) fn holds(
-            &mut self,
-            _held: &Expr,
-            _written: &Expr,
-            _strictly: bool,
-            _doc: &OwnedValue,
-        ) -> bool {
+        pub(crate) fn copy(&mut self, _written: &Expr, _held: &[Expr], _doc: &OwnedValue) {}
+
+        pub(crate) fn goes_round(self) -> bool {
             false
         }
     }
@@ -62447,17 +62482,10 @@ fn body_reaches_through_alias(target: &Expr, body: &Expr, doc: &OwnedValue) -> b
     }
 }
 
-/// A write of an update body that copies what it reads (#9311), every path from the body's target.
-struct BodyCopy {
-    written: Expr,
-    /// Where its value is read from ([`push_held_paths`]).
-    held: Vec<Expr>,
-    /// Whether it is an assignment. An update reads nothing but the node it writes.
-    assigns: bool,
-}
-
-/// The writes of `body`, whose paths start at `at`, that copy what they read (#9311).
-fn push_body_copies(at: &Expr, body: &Expr, out: &mut Vec<BodyCopy>) {
+/// The assignments of `body` that copy what they read (#9311): the path each writes, and the paths its
+/// value is read from ([`push_held_paths`]), all of them starting at `at`. An update is none: it reads
+/// nothing but the node it writes.
+fn push_body_copies(at: &Expr, body: &Expr, out: &mut Vec<(Expr, Vec<Expr>)>) {
     match body {
         Expr::Paren(inner) => push_body_copies(at, inner, out),
         Expr::Pipe(stages) => {
@@ -62480,30 +62508,14 @@ fn push_body_copies(at: &Expr, body: &Expr, out: &mut Vec<BodyCopy>) {
             push_held_paths(at, value, &mut held);
             if !held.is_empty() {
                 compose_rebuilt_path(at, path, &mut written);
-                out.extend(written.into_iter().map(|written| BodyCopy {
-                    written,
-                    held: held.clone(),
-                    assigns: true,
-                }));
+                out.extend(written.into_iter().map(|path| (path, held.clone())));
             }
         }
-        Expr::Update { path, filter } => {
+        Expr::Update { path, filter } if body_runs_on_document(filter) => {
             let mut written = Vec::new();
             compose_rebuilt_path(at, path, &mut written);
-            for path in written {
-                if body_runs_on_document(filter) {
-                    push_body_copies(&path, filter, out);
-                    continue;
-                }
-                let mut held = Vec::new();
-                push_held_paths(&path, filter, &mut held);
-                if !held.is_empty() {
-                    out.push(BodyCopy {
-                        written: path,
-                        held,
-                        assigns: false,
-                    });
-                }
+            for path in &written {
+                push_body_copies(path, filter, out);
             }
         }
         _ => {}
@@ -62627,63 +62639,30 @@ fn push_held_paths(at: &Expr, value: &Expr, out: &mut Vec<Expr>) {
     }
 }
 
-/// Whether an update body copies a node into itself at one of `targets` (#9311): `.e.prev = .e`, or
-/// `.f = .e | .e.prev = .f` in two writes. Where such a write goes through an alias, each target that
-/// shares the node would add a level to what the one before it wrote, and every level is copied to
-/// every alias, so the body runs on the target's value instead, as it did before. (yq writes an alias
-/// there.) A body that copies a value inside a new one (`.e.p = {"k": .e.p}`) is none: yq adds a level
-/// per target too.
+/// Whether an update body copies a node into itself (#9311): `.e.prev = .e`, `.f = .e | .e.prev = .f` in
+/// two writes, or `.e.prev = .f` where another of `targets` has the nodes of `e` and `f` the other way
+/// round. Where such a write goes through an alias, each target that shares the node would add a level
+/// to what the ones before it wrote, and every level is copied to every alias, so the body runs on the
+/// target's value instead, as it did before. (yq writes an alias there.) A body that copies a value
+/// inside a new one (`.e.p = {"k": .e.p}`) is none: yq adds a level per target too.
 fn body_copies_a_node_into_itself(targets: &[Expr], body: &Expr, doc: &OwnedValue) -> bool {
     let mut copies = Vec::new();
     push_body_copies(&Expr::Identity, body, &mut copies);
     if copies.is_empty() {
         return false;
     }
-    let targets = alias_identity::redirect_paths_marked(
+    let mut graph = alias_identity::CopyGraph::new();
+    for (target, _) in alias_identity::redirect_paths_marked(
         targets.to_vec(),
         doc,
         alias_identity::Redirect::THROUGH,
-    );
-    let mut holders = alias_identity::Holders::new();
-    targets.iter().any(|(target, _)| {
-        let copies: Vec<BodyCopy> = copies
-            .iter()
-            .map(|copy| BodyCopy {
-                written: path_below(target, &copy.written),
-                held: copy.held.iter().map(|p| path_below(target, p)).collect(),
-                assigns: copy.assigns,
-            })
-            .collect();
-        let mut takes = |by: usize, from: usize, strictly: bool| {
-            let (written, held) = (&copies[from].written, &copies[by].held);
-            held.iter()
-                .any(|held| holders.holds(held, written, strictly, doc))
-        };
-        // A node above what `from` writes goes into what `by` writes: a circle where that, on its way
-        // through the other writes, goes into what `from` writes. An update leaves the node above
-        // where it was, so a circle has an assignment at `by`.
-        (0..copies.len()).any(|by| {
-            copies[by].assigns
-                && (0..copies.len()).any(|from| {
-                    if !takes(by, from, true) {
-                        return false;
-                    }
-                    let (mut seen, mut next) = (vec![false; copies.len()], vec![from]);
-                    while let Some(at) = next.pop() {
-                        if at == by || takes(at, by, false) {
-                            return true;
-                        }
-                        for (source, seen) in seen.iter_mut().enumerate() {
-                            if !*seen && takes(at, source, false) {
-                                *seen = true;
-                                next.push(source);
-                            }
-                        }
-                    }
-                    false
-                })
-        })
-    })
+    ) {
+        for (written, held) in &copies {
+            let held: Vec<Expr> = held.iter().map(|path| path_below(&target, path)).collect();
+            graph.copy(&path_below(&target, written), &held, doc);
+        }
+    }
+    graph.goes_round()
 }
 
 /// Whether the update at `target` has to run as writes to the document (#9311): its body, which
@@ -62752,19 +62731,17 @@ fn run_body_on_document<S: EvalSemantics>(
     target: &Expr,
     body: &Expr,
 ) -> Result<bool, EvalEscape> {
-    // yq's `select` passes a node on once, whichever of its condition's answers is true.
-    let passes = |doc: &OwnedValue, cond: &Expr| -> Result<bool, EvalEscape> {
+    let read = |doc: &OwnedValue, expr: &Expr| -> Result<Vec<OwnedValue>, EvalEscape> {
         let _iso = alias_identity::isolate_subexpr::<S>();
-        let answers = if needs_path_context(cond) {
-            let at_target = Expr::Pipe(vec![target.clone(), cond.clone()].into());
-            eval_owned_multi::<S>(&at_target, doc)?
+        if needs_path_context(expr) {
+            let at_target = Expr::Pipe(vec![target.clone(), expr.clone()].into());
+            eval_owned_multi::<S>(&at_target, doc)
         } else {
             let mut steps = Vec::new();
             push_path_components(&mut steps, target);
             let node = eval_slice_target_value::<S>(doc, &steps)?.unwrap_or(OwnedValue::Null);
-            eval_owned_multi::<S>(cond, &node)?
-        };
-        Ok(answers.iter().any(OwnedValue::is_truthy))
+            eval_owned_multi::<S>(expr, &node)
+        }
     };
     match body {
         Expr::Paren(inner) => run_body_on_document::<S>(doc, target, inner),
@@ -62776,13 +62753,14 @@ fn run_body_on_document<S: EvalSemantics>(
             }
             Ok(true)
         }
-        Expr::Builtin(Builtin::Select(cond)) => passes(doc, cond),
+        // The `select` itself, whose condition reads a missing key as nothing (`.zz | not`).
+        Expr::Builtin(Builtin::Select(_)) => Ok(!read(doc, body)?.is_empty()),
         Expr::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            let branch = if passes(doc, cond)? {
+            let branch = if read(doc, cond)?.iter().any(OwnedValue::is_truthy) {
                 then_branch
             } else {
                 else_branch

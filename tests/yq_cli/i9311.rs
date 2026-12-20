@@ -244,6 +244,24 @@ fn a_condition_decides_per_target_9311() -> Result<()> {
         (r#"with(.svcs[0]; select(.n == "no") | .env.X = 4)"#, r#"{"common":{"X":1,"l":[1,2,3]},"svcs":[{"n":"one","env":{"X":1,"l":[1,2,3]}},{"n":"two","env":{"X":1,"l":[1,2,3]}},{"n":"three","env":{"X":5,"l":[7,8]}}],"z":{"X":1,"l":[1,2,3]}}"#),
     ];
     check(SVCS, rows)?;
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (".refs[] |= (select(.e.zz | not) | .e.new = 9)", r#"{"x":{"p":1},"refs":[{"e":{"p":1},"n":1},{"e":{"p":1},"n":2},{"e":{"p":1},"f":{"p":1},"n":3}],"z":{"p":1}}"#),
+        (".refs[] |= (select(.e.zz | . == null) | .e.new = 9)", r#"{"x":{"p":1},"refs":[{"e":{"p":1},"n":1},{"e":{"p":1},"n":2},{"e":{"p":1},"f":{"p":1},"n":3}],"z":{"p":1}}"#),
+        (r#".refs[] |= (select(.e.zz | tag == "!!null") | .e.new = 9)"#, r#"{"x":{"p":1},"refs":[{"e":{"p":1},"n":1},{"e":{"p":1},"n":2},{"e":{"p":1},"f":{"p":1},"n":3}],"z":{"p":1}}"#),
+        (".refs[] |= (select(.e.zz | . != 1) | .e.new = 9)", r#"{"x":{"p":1},"refs":[{"e":{"p":1},"n":1},{"e":{"p":1},"n":2},{"e":{"p":1},"f":{"p":1},"n":3}],"z":{"p":1}}"#),
+        (".refs[] |= (select(.zz | not) | .e.new = 9)", r#"{"x":{"p":1},"refs":[{"e":{"p":1},"n":1},{"e":{"p":1},"n":2},{"e":{"p":1},"f":{"p":1},"n":3}],"z":{"p":1}}"#),
+        (".refs[] |= (select(.e.zz.y | . == null) | .e.new = 9)", r#"{"x":{"p":1},"refs":[{"e":{"p":1},"n":1},{"e":{"p":1},"n":2},{"e":{"p":1},"f":{"p":1},"n":3}],"z":{"p":1}}"#),
+        (".refs[] |= (select(.e | .zz | . == null) | .e.new = 9)", r#"{"x":{"p":1},"refs":[{"e":{"p":1},"n":1},{"e":{"p":1},"n":2},{"e":{"p":1},"f":{"p":1},"n":3}],"z":{"p":1}}"#),
+        (".refs[] |= (select(.e.zz == null) | .e.new = 9)", r#"{"x":{"p":1,"new":9},"refs":[{"e":{"p":1,"new":9},"n":1},{"e":{"p":1,"new":9},"n":2},{"e":{"p":1,"new":9},"f":{"p":1,"new":9},"n":3}],"z":{"p":1,"new":9}}"#),
+        (".refs[] |= (select(.e.p | . == 1) | .e.new = 9)", r#"{"x":{"p":1,"new":9},"refs":[{"e":{"p":1,"new":9},"n":1},{"e":{"p":1,"new":9},"n":2},{"e":{"p":1,"new":9},"f":{"p":1,"new":9},"n":3}],"z":{"p":1,"new":9}}"#),
+        (r#".refs[] |= (select(.zz | key == "zz") | .e.new = 9)"#, r#"{"x":{"p":1},"refs":[{"e":{"p":1},"n":1},{"e":{"p":1},"n":2},{"e":{"p":1},"f":{"p":1},"n":3}],"z":{"p":1}}"#),
+        (".refs[] |= (.n = 5 | select(.e.zz | not) | .e.new = 9)", r#"{"x":{"p":1},"refs":[{"e":{"p":1},"n":5},{"e":{"p":1},"n":5},{"e":{"p":1},"f":{"p":1},"n":5}],"z":{"p":1}}"#),
+    ];
+    check(
+        "x: &x {p: 1}\nrefs: [{e: *x, n: 1}, {e: *x, n: 2}, {e: *x, f: *x, n: 3}]\nz: *x\n",
+        rows,
+    )?;
     Ok(())
 }
 
@@ -334,6 +352,38 @@ fn a_body_that_copies_a_node_into_itself_adds_one_level_9311() -> Result<()> {
             "{filter}: {}",
             stdout.len()
         );
+    }
+    Ok(())
+}
+
+/// The same over two targets: each copies the node the next one writes into (#9311). Twelve items
+/// took 132 G instructions when the targets were looked at one by one.
+#[test]
+fn targets_that_copy_two_nodes_into_each_other_add_one_level_9311() -> Result<()> {
+    let refs = "{e: *x, f: *y}, {e: *y, f: *x}, ".repeat(150);
+    let doc = format!("x: &x {{p: 1}}\ny: &y {{p: 2}}\nrefs: [{refs}]\n");
+    for body in [
+        ".e.prev = .f",
+        ".e.a = .f | .e.b = .f",
+        ".e.a = [.f] | .e.b = {\"k\": .f}",
+        ".g = .f | .e.prev = .g",
+        "(.e, .f) |= (.q = 1) | .e.a.b = .f",
+    ] {
+        for filter in [
+            format!(".refs[] |= ({body})"),
+            format!("with(.refs[]; {body})"),
+        ] {
+            let (stdout, code) = run_yq_stdin(&filter, &doc, &["-o=json", "-I=0"])?;
+            assert!(
+                stdout.starts_with("{\"x\":{\"p\":1},"),
+                "{filter}: {stdout:.200}"
+            );
+            assert!(
+                code == 0 && stdout.len() < 300 * 300,
+                "{filter}: {}",
+                stdout.len()
+            );
+        }
     }
     Ok(())
 }
