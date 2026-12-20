@@ -102,23 +102,6 @@ impl Place {
         false
     }
 
-    /// Whether a write here grows a list that `other` walks with `[]` (`.s[3] = 1` under `.s[]`).
-    fn grows(&self, other: &Self, doc: &OwnedValue) -> bool {
-        let mut node = Some(doc);
-        for (depth, step) in self.steps.iter().enumerate() {
-            node = match (step, node) {
-                (Step::Key(name), Some(OwnedValue::Object(map))) => map.get(name.as_str()),
-                (Step::At(at), Some(OwnedValue::Array(items))) if *at >= items.len() => {
-                    return other.steps.get(depth) == Some(&Step::Each)
-                        && meet(&self.steps[..depth], &other.steps[..depth]);
-                }
-                (Step::At(at), Some(OwnedValue::Array(items))) => items.get(*at),
-                _ => return false,
-            };
-        }
-        false
-    }
-
     /// Whether one of the two places may be the other, or hold it.
     fn overlaps(&self, other: &Self) -> bool {
         meet(&self.steps, &other.steps)
@@ -139,7 +122,7 @@ fn keeps(stage: &Expr, at: &Place, other: &Place, doc: &OwnedValue) -> bool {
     }
     let (written, steps) = (&at.steps, &other.steps);
     if !matches!(stage, Expr::Builtin(Builtin::Del(_))) {
-        return !at.grows(other, doc) && (written.len() >= steps.len() || !meet(written, steps));
+        return written.len() >= steps.len() || !meet(written, steps);
     }
     let Some((gone, list)) = written.split_last() else {
         return false;
@@ -198,6 +181,7 @@ pub(super) fn split<S: EvalSemantics>(write: &Expr, doc: &OwnedValue) -> Option<
             || (operator && at.overlaps(&target))
             || (many && !repeats(stage, &at))
             || shifts_a_shared_node(stage, &at, doc)
+            || ((many || any_subexpr(path, &mut |e| from_the_end(e))) && at.pads(doc))
             || places
                 .iter()
                 .any(|(stage, earlier)| !keeps(stage, earlier, &at, doc))

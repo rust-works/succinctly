@@ -73,7 +73,7 @@ fn a_write_in_a_right_side_stays_in_the_document_9407() -> Result<()> {
 }
 
 /// `op=` reads its target first; a right side creates no key and is not run with no target. A
-/// write growing the list a `[]` target walks is still dropped here (yq keeps it: limitations.md).
+/// write growing a list the target walks with `[]` or counts from its end is still dropped here.
 #[test]
 fn a_write_in_a_right_side_that_yq_does_not_make_is_not_made_9407() -> Result<()> {
     #[rustfmt::skip]
@@ -88,6 +88,7 @@ fn a_write_in_a_right_side_that_yq_does_not_make_is_not_made_9407() -> Result<()
         (".n.q = (.s[0] = 9 | 1)", r#"{"x":{"p":1},"a":{"p":1},"n":5,"s":[4,6],"m":{"a":1,"c":{"d":3}}}"#),
         (".a.p += (.x.p = 9 | 1)", r#"{"x":{"p":2},"a":{"p":2},"n":5,"s":[4,6],"m":{"a":1,"c":{"d":3}}}"#),
         (".s[] = (.s[3] = 1 | 7)", r#"{"x":{"p":1},"a":{"p":1},"n":5,"s":[7,7],"m":{"a":1,"c":{"d":3}}}"#),
+        (".s[-1] = (.s[2] = 1 | 7)", r#"{"x":{"p":1},"a":{"p":1},"n":5,"s":[4,7],"m":{"a":1,"c":{"d":3}}}"#),
     ];
     check(rows)
 }
