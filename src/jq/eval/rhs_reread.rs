@@ -141,9 +141,12 @@ fn collect(expr: &Expr, at: &Spot, out: &mut Vec<Region>) -> Spot {
         Expr::Paren(inner) | Expr::Optional(inner) => collect(inner, at, out),
         Expr::Pipe(stages) => stages.iter().fold(at.clone(), |at, stage| {
             let next = collect(stage, &at, out);
-            // A stage that drops the node runs only where there is one (`.a.b | "q"`).
-            if matches!(next, Spot::Value) {
-                at.read_shape(out);
+            // A stage that drops the node runs only where there is one (`.a.b | "q"`), which the
+            // children of the node above it tell.
+            if let (Spot::Value, Spot::Node(steps)) = (&next, &at) {
+                if let Some((_, above)) = steps.split_last() {
+                    Spot::Node(above.to_vec()).read_shape(out);
+                }
             }
             next
         }),
@@ -557,6 +560,7 @@ mod tests {
             ("[.l[] | \"q\"] | length", ".l[0]"),
             (".l | map(1)", ".l[0]"),
             (".a.b | \"q\"", ".a.c"),
+            (".a.b | \"q\"", ".a.b"),
         ] {
             assert!(!changed(filter, path), "{filter} after {path}");
         }
