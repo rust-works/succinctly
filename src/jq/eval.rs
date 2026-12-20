@@ -8213,6 +8213,81 @@ pub mod alias_identity {
         })
     }
 
+    /// Whether no write of `writes` below `written` can change what `reads` below `targets` read, every
+    /// alias on the way read as its anchor's node (#9326): each reads a scalar, or nothing, at a fixed
+    /// place, and no write ends at it, above it or below it. Not asked of a document that merges
+    /// mappings or whose anchors stand outside it: a node has more than one place there.
+    pub(crate) fn writes_miss_reads(
+        doc: &OwnedValue,
+        (targets, reads): (&[Expr], &[Expr]),
+        (written, writes): (&[Expr], &[&Expr]),
+    ) -> bool {
+        let one_place = with_table(|table| {
+            table.external_groups.is_empty()
+                && table.merged.is_empty()
+                && table.merged_mappings.is_empty()
+        });
+        if one_place != Some(true) {
+            return false;
+        }
+        let place = |target: &Expr, path: &Expr, redirect: Redirect| {
+            let mut paths = vec![super::path_below(target, path)];
+            redirect_paths_preserving_external(&mut paths, doc, redirect);
+            match paths.as_slice() {
+                [path] => concrete_steps(path, doc),
+                _ => None,
+            }
+        };
+        let (mut ends, mut above) = (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        );
+        for path in writes {
+            for target in written {
+                let Some(steps) = place(target, path, Redirect::SINGLE) else {
+                    return false;
+                };
+                let mut key = Vec::new();
+                for step in &steps {
+                    if !above.contains(&key) {
+                        above.insert(key.clone());
+                    }
+                    if push_step_key(&mut key, step).is_none() {
+                        return false;
+                    }
+                }
+                // A write that ends at an alias puts another node there.
+                if with_table(|table| table.link_of(&key).is_some()).unwrap_or(true) {
+                    return false;
+                }
+                ends.insert(key);
+            }
+        }
+        // A read that ends at an alias reads its anchor's node.
+        let read = Redirect {
+            through_terminal: true,
+            ..Redirect::SINGLE
+        };
+        reads.iter().all(|path| {
+            targets.iter().all(|target| {
+                let Some(steps) = place(target, path, read) else {
+                    return false;
+                };
+                let mut key = Vec::new();
+                let mut node = Some(doc);
+                for step in &steps {
+                    if ends.contains(&key) || push_step_key(&mut key, step).is_none() {
+                        return false;
+                    }
+                    node = child(node, step);
+                }
+                !ends.contains(&key)
+                    && !above.contains(&key)
+                    && !matches!(node, Some(OwnedValue::Array(_) | OwnedValue::Object(_)))
+            })
+        })
+    }
+
     /// Whose value the value of each node holds, to ask whether the copies an update body makes go
     /// round (#9311). A node is a position with every alias on the way read as its anchor's node.
     pub(crate) struct CopyGraph {
@@ -9715,6 +9790,14 @@ pub mod alias_identity {
         _doc: &OwnedValue,
         _targets: &[Expr],
         _stages: &[&Expr],
+    ) -> bool {
+        false
+    }
+
+    pub(crate) fn writes_miss_reads(
+        _doc: &OwnedValue,
+        _read: (&[Expr], &[Expr]),
+        _written: (&[Expr], &[&Expr]),
     ) -> bool {
         false
     }
@@ -63177,7 +63260,8 @@ fn eval_update_body_for_one<S: EvalSemantics>(
 }
 /// [`eval_update_body_for_one`] for every target at once, a write of the body at a time, so that a
 /// fan-out mirrors the document once per write and not once per target (#9311). `None` where running
-/// the targets one after another could differ ([`body_writes_commute`]).
+/// the targets one after another could differ ([`body_writes_commute`]). The `select`s a body starts
+/// with are asked of every target first, where no write can change an answer (#9326).
 #[inline(never)]
 fn eval_update_body_for_all<S: EvalSemantics>(
     doc: &OwnedValue,
@@ -63187,8 +63271,23 @@ fn eval_update_body_for_all<S: EvalSemantics>(
     if targets.len() < 2 {
         return Ok(None);
     }
-    let mut stages = Vec::new();
-    if !push_body_writes(filter_expr, &mut stages) || !body_writes_commute(doc, targets, &stages) {
+    let (mut selects, mut stages) = (Vec::new(), Vec::new());
+    if !push_body_writes(filter_expr, &mut selects, &mut stages) {
+        return Ok(None);
+    }
+    let passing = if selects.is_empty() {
+        Cow::Borrowed(targets)
+    } else {
+        match targets_that_pass::<S>(doc, targets, &selects, &stages)? {
+            Some(passing) => Cow::Owned(passing),
+            None => return Ok(None),
+        }
+    };
+    let targets = &*passing;
+    if targets.is_empty() {
+        return Ok(Some(doc.clone()));
+    }
+    if !body_writes_commute(doc, targets, &stages) {
         return Ok(None);
     }
     let table = alias_identity::checkpoint();
@@ -63209,18 +63308,130 @@ fn eval_update_body_for_all<S: EvalSemantics>(
     Ok(Some(out))
 }
 
-/// The writes of a body that is nothing but writes, in order. `false` for one with a condition.
-fn push_body_writes<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
+/// The `select`s that `body` starts with and the writes after them, in order. `false` for a body with
+/// any other condition, or one after a write.
+fn push_body_writes<'e>(
+    body: &'e Expr,
+    selects: &mut Vec<&'e Expr>,
+    out: &mut Vec<&'e Expr>,
+) -> bool {
     match body {
         Expr::Identity => true,
-        Expr::Paren(inner) => push_body_writes(inner, out),
-        Expr::Pipe(stages) => stages.iter().all(|stage| push_body_writes(stage, out)),
+        Expr::Paren(inner) => push_body_writes(inner, selects, out),
+        Expr::Pipe(stages) => stages
+            .iter()
+            .all(|stage| push_body_writes(stage, selects, out)),
+        Expr::Builtin(Builtin::Select(_)) if out.is_empty() => {
+            selects.push(body);
+            true
+        }
         Expr::If { .. } | Expr::Builtin(Builtin::Select(_)) => false,
         stage if is_discarded_stage(stage) => false,
         write => {
             out.push(write);
             true
         }
+    }
+}
+
+/// The `targets` that every one of `selects` passes, asked of `doc` before any write (#9326). `None`
+/// where a write of `stages` could change an answer ([`alias_identity::writes_miss_reads`]), or
+/// where an answer is an error, which a target at a time reports.
+fn targets_that_pass<S: EvalSemantics>(
+    doc: &OwnedValue,
+    targets: &[Expr],
+    selects: &[&Expr],
+    stages: &[&Expr],
+) -> Result<Option<Vec<Expr>>, EvalEscape> {
+    let mut reads = Vec::new();
+    for select in selects {
+        let Expr::Builtin(Builtin::Select(cond)) = select else {
+            return Ok(None);
+        };
+        if !push_condition_reads(cond, &mut reads) {
+            return Ok(None);
+        }
+    }
+    let mut written = vec_with_capacity(stages.len());
+    for stage in stages {
+        written.push(match stage {
+            Expr::Assign { path, .. }
+            | Expr::Update { path, .. }
+            | Expr::CompoundAssign { path, .. }
+            | Expr::AlternativeAssign { path, .. }
+            | Expr::Builtin(Builtin::Del(path)) => &**path,
+            _ => return Ok(None),
+        });
+    }
+    let mut passing = vec_with_capacity(targets.len());
+    for target in targets {
+        // Not around the checks, which ask the alias table.
+        let iso = alias_identity::isolate_subexpr::<S>();
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, target);
+        let Some(node) = eval_slice_target_value::<S>(doc, &steps)? else {
+            return Ok(None);
+        };
+        let mut passes = true;
+        for select in selects {
+            match eval_owned_multi::<S>(select, &node) {
+                Ok(out) => passes = !out.is_empty(),
+                Err(EvalEscape::Error(_)) => return Ok(None),
+                Err(escape) => return Err(escape),
+            }
+            if !passes {
+                break;
+            }
+        }
+        drop(iso);
+        if passes {
+            // A target whose own writes change what it reads declines before the rest are asked.
+            let one = core::slice::from_ref(target);
+            if passing.is_empty()
+                && !alias_identity::writes_miss_reads(doc, (one, &reads), (one, &written))
+            {
+                return Ok(None);
+            }
+            passing.push(target.clone());
+        }
+    }
+    let apart = alias_identity::writes_miss_reads(doc, (targets, &reads), (&passing, &written));
+    Ok(apart.then_some(passing))
+}
+
+/// The paths that the condition `cond` of a `select` reads (#9326). `false` where it is more than
+/// comparisons of constants and of nodes at fixed keys.
+fn push_condition_reads(cond: &Expr, out: &mut Vec<Expr>) -> bool {
+    fn fixed(path: &Expr) -> bool {
+        match path {
+            Expr::Field(_) => true,
+            Expr::Index { idx, key } => *idx >= 0 && key.is_none(),
+            Expr::Paren(inner) => fixed(inner),
+            Expr::Pipe(stages) => stages.iter().all(fixed),
+            _ => false,
+        }
+    }
+    match cond {
+        path if fixed(path) => {
+            out.push(path.clone());
+            true
+        }
+        Expr::Literal(_) => true,
+        Expr::Paren(inner) => push_condition_reads(inner, out),
+        Expr::Compare { left, right, .. } | Expr::And(left, right) | Expr::Or(left, right) => {
+            push_condition_reads(left, out) && push_condition_reads(right, out)
+        }
+        // `.done | not`
+        Expr::Pipe(stages) => match &stages[..] {
+            [head @ .., Expr::Not] if !head.is_empty() => {
+                head.iter().all(fixed) && {
+                    out.push(Expr::Pipe(head.to_vec().into()));
+                    true
+                }
+            }
+            _ => false,
+        },
+        _ => false,
     }
 }
 
