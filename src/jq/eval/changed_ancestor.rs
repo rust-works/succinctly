@@ -205,7 +205,7 @@ fn walk(expr: &Expr, at: Level, written: &mut Written) -> Result<Level, Changed>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jq::{parse_with_mode, ParserMode};
+    use crate::jq::{parse_program_with_mode_and_extensions, ParserMode};
 
     #[test]
     fn only_a_climb_to_a_changed_node_is_found_9342() {
@@ -252,7 +252,12 @@ mod tests {
             (".c", "if .n then .n = 9 else . end | parent | .c.n", true),
             (".c", "if .n then . else .n = 9 end | parent | .c.n", true),
         ] {
-            let parsed = |text: &str| parse_with_mode(text, ParserMode::Yq).expect(text);
+            // `if` is how a `with` body's `select` is rewritten; as text it needs the extensions.
+            let parsed = |text: &str| {
+                parse_program_with_mode_and_extensions(text, ParserMode::Yq, true)
+                    .expect(text)
+                    .expr
+            };
             let found = reads_changed_ancestor(&parsed(target), &parsed(filter));
             assert_eq!(found, changed, "{target} |= ({filter})");
         }
