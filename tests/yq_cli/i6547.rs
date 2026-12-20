@@ -240,6 +240,14 @@ fn a_key_of_a_type_that_is_not_known_is_compared_by_its_text_6547() -> Result<()
         ("m: {true: a, 1: b}\n", "\"x\" as $x | .m + (select(false) | {(true): 9, (1): 8})", r#"{"true":9,"1":8}"#),
         ("m: {true: a}\n", ".m += {\"true\": 9} | .m", r#"{"true":"a","true":9}"#),
         ("m: {true: a}\n", ".m.z = 5 | .m += {\"true\": 9} | .m", r#"{"true":"a","z":5,"true":9}"#),
+    ])?;
+    // Beside a string of the same text, the entries of a key whose type is not known pair up in order.
+    let both = "m: {true: a, \"true\": b, null: c, \"null\": d, 1.5: e, \"1.5\": f}\n";
+    check(&[
+        (both, "[.m | with_entries(.)] - [.m]", "[]"),
+        (both, "[.m] - [.m | with_entries(.)]", "[]"),
+        (both, "(.m | with_entries(.)) as $x | .m | contains($x)", "true"),
+        (both, ".m as $m | .m | with_entries(.) | contains($m)", "true"),
     ])
 }
 

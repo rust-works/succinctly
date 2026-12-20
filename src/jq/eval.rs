@@ -1036,8 +1036,8 @@ fn yq_recursive_node_equal<S: EvalSemantics>(a: &OwnedValue, b: &OwnedValue, dep
         // its first entry.
         (OwnedValue::Object(a), OwnedValue::Object(b)) => {
             a.occurrence_len() == b.occurrence_len()
-                && all_noted_entries(a, |k, note, v| {
-                    first_same_key(b, k, note)
+                && all_noted_entries(a, |k, note, nth, v| {
+                    first_same_key(b, k, note, nth)
                         .is_some_and(|bv| yq_recursive_node_equal::<S>(v, bv, depth + 1))
                 })
         }
@@ -41903,8 +41903,8 @@ fn owned_contains_at_depth<S: EvalSemantics>(a: &OwnedValue, b: &OwnedValue, dep
         // of another type is another key (#6547);
         // jq has no repeated keys, so its collapsed view is the whole object.
         (OwnedValue::Object(a_obj), OwnedValue::Object(b_obj)) if S::TAG == EvalTag::Yq => {
-            all_noted_entries(b_obj, |k, note, b_val| {
-                first_same_key(a_obj, k, note)
+            all_noted_entries(b_obj, |k, note, nth, b_val| {
+                first_same_key(a_obj, k, note, nth)
                     .is_some_and(|a_val| owned_contains_at_depth::<S>(a_val, b_val, depth + 1))
             })
         }
@@ -153385,11 +153385,17 @@ fn same_noted_key(text: &str, a: Option<&KeyNote>, b: Option<&KeyNote>) -> bool 
 }
 
 /// The value of the first entry of `map` whose key is the same as `key` with `note`, as yq's
-/// `findKeyInMap` finds it.
+/// `findKeyInMap` finds it. `nth` counts the entries of `key` before this one on the other side.
+///
+/// A key whose type is not known ([`KeyNote::Text`]) is the same as the string and the typed key
+/// of its text, so where `map` has both, the first one would answer for each of them. Filters keep
+/// the order of entries, so there the `nth` entry of `key` answers instead (#6547):
+/// `[.m | with_entries(.)] - [.m]` over `{true: a, "true": b}` is `[]`, as in yq.
 fn first_same_key<'a>(
     map: &'a ObjectMap,
     key: &str,
     note: Option<&KeyNote>,
+    nth: usize,
 ) -> Option<&'a OwnedValue> {
     if !map.has_shadows() {
         return map
@@ -153400,23 +153406,44 @@ fn first_same_key<'a>(
         return map.first_occurrence(key);
     }
     let notes = map.occurrence_notes();
-    map.occurrences()
+    let same: Vec<(Option<&KeyNote>, &OwnedValue)> = map
+        .occurrences()
         .enumerate()
-        .find(|(at, (held, _))| {
-            *held == key && same_noted_key(key, notes.get(*at).copied().flatten(), note)
-        })
-        .map(|(_, (_, value))| value)
+        .filter(|(_, (held, _))| *held == key)
+        .map(|(at, (_, value))| (notes.get(at).copied().flatten(), value))
+        .collect();
+    let unknown = |held: Option<&KeyNote>| held == Some(&KeyNote::Text);
+    if unknown(note) || same.iter().any(|(held, _)| unknown(*held)) {
+        if let Some((held, value)) = same.get(nth) {
+            if same_noted_key(key, *held, note) {
+                return Some(value);
+            }
+        }
+    }
+    same.into_iter()
+        .find(|(held, _)| same_noted_key(key, *held, note))
+        .map(|(_, value)| value)
 }
 
-/// Whether `test` holds for each entry of `map`, called with its key, note and value.
+/// Whether `test` holds for each entry of `map`, called with its key, note, the number of entries
+/// of its key before it, and value.
 fn all_noted_entries<'a>(
     map: &'a ObjectMap,
-    mut test: impl FnMut(&'a str, Option<&'a KeyNote>, &'a OwnedValue) -> bool,
+    mut test: impl FnMut(&'a str, Option<&'a KeyNote>, usize, &'a OwnedValue) -> bool,
 ) -> bool {
     let notes = map.occurrence_notes();
-    map.occurrences()
-        .enumerate()
-        .all(|(at, (key, value))| test(key, notes.get(at).copied().flatten(), value))
+    let mut seen: BTreeMap<&'a str, usize> = BTreeMap::new();
+    let repeats = map.has_shadows();
+    map.occurrences().enumerate().all(|(at, (key, value))| {
+        let nth = if repeats {
+            let count = seen.entry(key).or_insert(0);
+            *count += 1;
+            *count - 1
+        } else {
+            0
+        };
+        test(key, notes.get(at).copied().flatten(), nth, value)
+    })
 }
 
 /// Pre-indexed `omit` argument set for O((N + K) log K) key matching (#8262).
