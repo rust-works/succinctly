@@ -15281,13 +15281,18 @@ mod path_base {
     /// Installs `base` for `f`'s dynamic extent, restoring the previous
     /// value on the way out -- including when `f` escapes with a control.
     pub(crate) fn with<R>(base: Rc<Vec<OwnedValue>>, f: impl FnOnce() -> R) -> R {
+        with_option(Some(base), f)
+    }
+
+    /// [`with`], where `None` is "no prefix installed".
+    pub(crate) fn with_option<R>(base: Option<Rc<Vec<OwnedValue>>>, f: impl FnOnce() -> R) -> R {
         struct Restore(Option<Rc<Vec<OwnedValue>>>);
         impl Drop for Restore {
             fn drop(&mut self) {
                 CURRENT.with(|c| *c.borrow_mut() = self.0.take());
             }
         }
-        let _restore = Restore(CURRENT.with(|c| c.borrow_mut().replace(base)));
+        let _restore = Restore(CURRENT.with(|c| core::mem::replace(&mut *c.borrow_mut(), base)));
         f()
     }
 
@@ -15348,6 +15353,10 @@ mod path_base {
         f()
     }
 
+    pub(crate) fn with_option<R>(_base: Option<Rc<Vec<OwnedValue>>>, f: impl FnOnce() -> R) -> R {
+        f()
+    }
+
     pub(crate) fn ancestry() -> Option<Rc<UpdateAncestry>> {
         None
     }
@@ -15389,6 +15398,35 @@ pub(crate) fn with_unplaced_update_base<R>(path: Vec<OwnedValue>, f: impl FnOnce
     path_base::with(Rc::new(path), || {
         path_base::with_ancestry(None, || path_base::with_stale(0, f))
     })
+}
+
+/// The ambient update base (prefix, ancestry and stale length) as it is when this is taken.
+///
+/// An update stage runs under a prefix that names its own input, and a streaming route runs the
+/// stages after it from inside the stage's sink. Those stand elsewhere, so they run under the base
+/// the stage itself found (#9342): `.n |= 8 | . |= path` wrote the prefix twice.
+struct AmbientUpdateBase {
+    base: Option<Rc<Vec<OwnedValue>>>,
+    ancestry: Option<Rc<UpdateAncestry>>,
+    stale: usize,
+}
+
+impl AmbientUpdateBase {
+    fn capture() -> Self {
+        Self {
+            base: path_base::current(),
+            ancestry: path_base::ancestry(),
+            stale: path_base::stale_len(),
+        }
+    }
+
+    fn restored<R>(&self, f: impl FnOnce() -> R) -> R {
+        path_base::with_option(self.base.clone(), || {
+            path_base::with_ancestry(self.ancestry.clone(), || {
+                path_base::with_stale(self.stale, f)
+            })
+        })
+    }
 }
 
 /// Run the filter of an update that names no position for it (#8039): the prefix stays as the
@@ -77250,6 +77288,8 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                             emit,
                         )
                     };
+                    let outer = AmbientUpdateBase::capture();
+                    let mut emit = |value: OwnedValue| outer.restored(|| emit(value));
                     // #8039: a value yq builds with no position (`5 | . |= path` is `[]`), or a
                     // node inside one, stands at its own path, not under the ambient prefix an
                     // enclosing update installed.

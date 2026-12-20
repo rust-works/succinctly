@@ -76217,7 +76217,19 @@ fn eval_placed_multi_first<S: EvalSemantics>(
         });
     match flow {
         Flow::Escaped(control) => Err(control.into()),
-        Flow::Exhausted if first.is_none() => yq_reemitted_first::<S>(expr, None, input, reentry),
+        Flow::Exhausted if first.is_none() => {
+            let reemitted = yq_reemitted_first::<S>(expr, None, input, reentry)?;
+            if reemitted.is_some() || !has_no_effect(expr) {
+                return Ok(reemitted);
+            }
+            // That declines where a later stage reads a position, such as a nested update's. The
+            // run over the value applies the rule as it goes: a stage that nothing reached has no
+            // position to get wrong (`.k | select(false) | [4] | . |= path` is `[]`).
+            match yq_empty_reemit::track(|| eval_owned_multi_first::<S>(expr, input, reentry)) {
+                (ruled, true) => ruled,
+                _ => Ok(None),
+            }
+        }
         _ => Ok(first),
     }
 }

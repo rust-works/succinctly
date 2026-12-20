@@ -45,6 +45,31 @@ const CHANGED: &[(&str, &str, &str)] = &[
     (".l[] |= (.n | parent | parent | .[1].n)", "{\"a\":{\"n\":5,\"k\":[1,2]},\"b\":{\"n\":1,\"k\":[3]},\"l\":[{\"n\":1,\"k\":[7]},2]}\n", "{\"a\":{\"n\":5,\"k\":[1,2]},\"b\":{\"n\":1,\"k\":[3]},\"l\":[{\"n\":1,\"k\":[7]},{\"n\":2,\"k\":[8,9]}]}\n"),
 ];
 
+const SMALL: &str = "a: {n: 5, k: [1, 2]}\n";
+
+#[rustfmt::skip]
+const EMPTY_STAGE: &[(&str, &str)] = &[
+    (".a |= (.k | select(false) | [4] | . |= path)", "{\"a\":[]}\n"),
+    (".a |= (.k | select(false) | 3 | . |= key)", "{\"a\":3}\n"),
+    (".a |= (.k[] | select(. > 5) | {\"w\": 1} | .w |= path)", "{\"a\":{\"w\":[\"w\"]}}\n"),
+    (".a |= (.q[] | 3 | . |= path)", "{\"a\":[]}\n"),
+    (".a.n |= (.n | (.[] as $i ireduce (0; $i)) | path)", "{\"a\":{\"n\":[],\"k\":[1,2]}}\n"),
+    (".a |= (.k | select(key == \"k\") | [.] | . |= path)", "{\"a\":[\"a\",\"k\"]}\n"),
+    (".a |= (.k | select(path | length == 2) | \"y\")", "{\"a\":\"y\"}\n"),
+];
+
+#[rustfmt::skip]
+const AFTER_AN_UPDATE: &[(&str, &str)] = &[
+    (".a |= (.n |= 8 | .k | . |= path)", "{\"a\":[\"a\",\"k\"]}\n"),
+    (".a |= (.n += 1 | [.k] | . |= path)", "{\"a\":[\"a\"]}\n"),
+    (".a |= (.n |= 8 | .n |= 9 | [.] | . |= path)", "{\"a\":[\"a\"]}\n"),
+    (".a |= (with(.k; .[0] = 9) | .k | .[1] |= path)", "{\"a\":[9,[\"a\",\"k\",1]]}\n"),
+    (".a |= (.n |= 8 | .k | .[0] |= 3 | .[1] |= (path | length))", "{\"a\":[3,3]}\n"),
+    ("(.a + {}) | .n |= 8 | . |= path", "[\"a\"]\n"),
+    ("(.a + {}) | .n |= 8 | .k |= path | .n |= path", "{\"n\":[\"a\",\"n\"],\"k\":[\"a\",\"k\"]}\n"),
+    (".a | (.n + 1) | . |= 3 | . |= path", "[\"a\",\"n\"]\n"),
+];
+
 fn check(doc: &str, rows: &[(&str, &str)]) -> Result<()> {
     let mut wrong = Vec::new();
     for (filter, expected) in rows {
@@ -68,4 +93,16 @@ fn a_read_after_a_navigation_counts_from_the_root_9342() -> Result<()> {
 fn a_climb_to_a_changed_node_reads_nothing_9342() -> Result<()> {
     let ours: Vec<(&str, &str)> = CHANGED.iter().map(|row| (row.0, row.2)).collect();
     check(DOC, &ours)
+}
+
+/// A stage after an empty one still gives its value, also when a later update reads a position.
+#[test]
+fn a_value_after_an_empty_stage_is_written_9342() -> Result<()> {
+    check(SMALL, EMPTY_STAGE)
+}
+
+/// What follows a nested update stands where its own input does, not below that update's prefix.
+#[test]
+fn a_stage_after_a_nested_update_has_its_own_position_9342() -> Result<()> {
+    check(SMALL, AFTER_AN_UPDATE)
 }
