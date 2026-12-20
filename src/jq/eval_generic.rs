@@ -15504,6 +15504,15 @@ fn stage_passes_its_node(stage: &Expr) -> bool {
     }
 }
 
+/// Whether `stage` is `parent`, or `parent(n)` with a literal `n`.
+fn is_literal_climb(stage: &Expr) -> bool {
+    match strip_parens(stage) {
+        Expr::Builtin(Builtin::Parent) => true,
+        Expr::Builtin(Builtin::ParentN(n)) => matches!(**n, Expr::Literal(_)),
+        _ => false,
+    }
+}
+
 fn stage_reads_parent(stage: &Expr) -> bool {
     crate::jq::walk::any_subexpr(stage, &mut |e| {
         matches!(e, Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)))
@@ -61144,6 +61153,9 @@ struct ResolveAdmits {
     /// A stage that writes passes its node on (yq, #9335): a `key` or `path` after it is
     /// still the position's. A `parent` after it is not, holding what the write left.
     writes: bool,
+    /// `parent`/`parent(n)` with a literal `n` moves to an ancestor the position already names,
+    /// so a later `key`, `path` or `parent` reads there (yq, #9343).
+    climbs: bool,
 }
 
 impl ResolveAdmits {
@@ -61153,6 +61165,7 @@ impl ResolveAdmits {
         update: false,
         prefetch: false,
         writes: false,
+        climbs: false,
     };
     /// The owned identity pipe, which carries the ancestors `parent` needs
     /// and installs its position for a `|=`.
@@ -61161,6 +61174,7 @@ impl ResolveAdmits {
         update: true,
         prefetch: true,
         writes: false,
+        climbs: false,
     };
     /// A computed navigation component (`.[K]`, `.[S:T]`, `getpath(P)`, `nth(N)`): admits
     /// `parent` and moved path-context reads (e.g. `.zz[(.a | key)]`, #8457) without admitting
@@ -61170,6 +61184,7 @@ impl ResolveAdmits {
         update: false,
         prefetch: true,
         writes: false,
+        climbs: false,
     };
     /// `eval::update_path`'s filter (#2522): the position is a named point in
     /// a value the caller holds, so `parent` is answerable, and the filter is
@@ -61179,10 +61194,12 @@ impl ResolveAdmits {
         update: true,
         prefetch: false,
         writes: false,
+        climbs: false,
     };
-    /// [`Self::UPDATE_TARGET`] in yq mode (#9335).
+    /// [`Self::UPDATE_TARGET`] in yq mode (#9335, #9343).
     const YQ_UPDATE_TARGET: Self = Self {
         writes: true,
+        climbs: true,
         ..Self::UPDATE_TARGET
     };
 }
@@ -61468,6 +61485,8 @@ fn path_context_absent_stages_resolvable(stages: &[Expr]) -> bool {
 fn path_context_stages_resolvable(stages: &[Expr], admits: ResolveAdmits) -> bool {
     let mut moved = false;
     let mut written = false;
+    // A `parent` after `key` climbs from the key node, which the rewrite does not do.
+    let mut keyed = false;
     for stage in stages {
         if needs_path_context(stage)
             && (moved
@@ -61477,15 +61496,19 @@ fn path_context_stages_resolvable(stages: &[Expr], admits: ResolveAdmits) -> boo
             return false;
         }
         written = written || (admits.writes && stage_may_write(stage));
+        let climbs = admits.climbs && !keyed && is_literal_climb(stage);
+        let reads_key = matches!(
+            strip_parens(stage),
+            Expr::Builtin(Builtin::Key | Builtin::IsKey)
+        );
+        keyed = keyed || reads_key;
         // #8585: `key` and `is_key` keep the same path while toggling key-node status
         // (`path_context_resolve_constants`'s `Pipe` arm updates `(key, at_key)` across them).
         moved = moved
             || !(path_context_absent_keeps_position(stage)
                 || (admits.writes && stage_passes_its_node(stage))
-                || matches!(
-                    strip_parens(stage),
-                    Expr::Builtin(Builtin::Key | Builtin::IsKey)
-                ));
+                || climbs
+                || reads_key);
     }
     true
 }
@@ -62448,37 +62471,58 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             // is `[2,7]` in yq).
             let mut after_read = false;
             let mut moved_pos = false;
-            let mut cur_key = at.key;
+            let mut key_read = false;
             let mut cur_at_key = at.at_key;
+            // #9343: how many levels the `parent` stages so far have climbed. A route with a
+            // prefetch evaluates a climbing pipe whole instead, and keeps the position.
+            let climbs = S::TAG == EvalTag::Yq && at.prefetch.is_none();
+            let mut climbed = 0usize;
             let mut rewritten = vec_with_capacity(exprs.len());
             for e in &exprs[..] {
                 match e.yq_dotless_bracket() {
                     Some(bracket) if after_read => rewritten.push(bracket.clone()),
                     _ => {
                         after_read = super::eval::needs_path_context_outside_errors(e);
-                        let stage_at = PathContextAt {
-                            key: cur_key,
-                            at_key: cur_at_key,
-                            jq_meta: if moved_pos && S::TAG == EvalTag::Yq {
-                                None
-                            } else {
-                                at.jq_meta
-                            },
-                            ..*at
-                        };
-                        rewritten.push(path_context_resolve_constants::<S>(e, &stage_at)?);
+                        rewritten.push(if climbed == 0 {
+                            let stage_at = PathContextAt {
+                                key: if key_read { None } else { at.key },
+                                at_key: cur_at_key,
+                                jq_meta: if moved_pos && S::TAG == EvalTag::Yq {
+                                    None
+                                } else {
+                                    at.jq_meta
+                                },
+                                ..*at
+                            };
+                            path_context_resolve_constants::<S>(e, &stage_at)?
+                        } else {
+                            path_context_resolve_climbed::<S>(e, at, climbed, key_read, cur_at_key)?
+                        });
                         match strip_parens(e) {
                             Expr::Builtin(Builtin::Key) => {
-                                cur_key = None;
+                                key_read = true;
                                 cur_at_key = true;
                                 moved_pos = true;
                             }
                             Expr::Builtin(Builtin::IsKey) => {
-                                cur_key = at.key;
+                                key_read = false;
                                 cur_at_key = false;
                                 moved_pos = true;
                             }
                             Expr::Identity | Expr::Builtin(Builtin::Select(_)) => {}
+                            Expr::Builtin(Builtin::Parent) if climbs => {
+                                climbed = climbed.saturating_add(1);
+                                moved_pos = true;
+                            }
+                            Expr::Builtin(Builtin::ParentN(n)) if climbs => {
+                                if let Expr::Literal(lit) = &**n {
+                                    let depth = path().len().saturating_sub(climbed);
+                                    let levels =
+                                        classify_parent_n::<S>(&literal_to_owned(lit), depth)?;
+                                    climbed = climbed.saturating_add(levels);
+                                }
+                                moved_pos = true;
+                            }
                             _ => moved_pos = true,
                         }
                     }
@@ -62899,6 +62943,37 @@ fn prefetched_literal(values: Vec<OwnedValue>) -> Expr {
         1 => values.pop().expect("len checked"),
         _ => Expr::Comma(values),
     }
+}
+
+/// A stage of a yq pipe `climbed` levels above the position `at` names, after that many
+/// `parent` hops (#9343). Only a route without a prefetch climbs, so it has no node getter,
+/// escape or break to hand on. `key_read` is set behind a `key` stage.
+fn path_context_resolve_climbed<S: EvalSemantics>(
+    expr: &Expr,
+    at: &PathContextAt<'_>,
+    climbed: usize,
+    key_read: bool,
+    at_key: bool,
+) -> Result<Expr, EvalError> {
+    let above_path = {
+        let full = (at.path)();
+        full[..full.len().saturating_sub(climbed)].to_vec()
+    };
+    let stage_at = PathContextAt {
+        key: if key_read { None } else { above_path.last() },
+        path: &|| Cow::Borrowed(above_path.as_slice()),
+        at_key,
+        parent_of: Some(&|n| match at.parent_of {
+            Some(parent_of) => parent_of(climbed.saturating_add(n)),
+            None => Ok(None),
+        }),
+        prefetch: None,
+        prefetch_escaped: None,
+        prefetch_catch_break: None,
+        jq_meta: None,
+        resolving: at.resolving,
+    };
+    path_context_resolve_constants::<S>(expr, &stage_at)
 }
 
 /// The literal `parent(n)` answers with at `at`, for
