@@ -57715,9 +57715,10 @@ fn path_context_walk_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> {
     Some((walked, rest))
 }
 
-/// (#9341) A navigational prefix that climbs with `parent`, ahead of stages that read no
-/// position, for a pipe no other route takes. The stage-by-stage fold has no position to climb
-/// from, so `(.a, .b)[.k] | parent | keys` printed nothing.
+/// (#9341) A navigational prefix that climbs with `parent` from a computed key over a comma,
+/// ahead of stages that read no position. The stage-by-stage fold has no position to climb from
+/// there, so `(.a, .b)[.k] | parent | keys` printed nothing. Every other pipe keeps the route it
+/// has: the fold answers most of them, key quoting included.
 fn yq_parent_prefix_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> {
     let len = exprs.iter().rposition(needs_path_context)? + 1;
     let (walked, rest) = exprs.split_at(len);
@@ -57730,42 +57731,27 @@ fn yq_parent_prefix_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> {
     (climbs
         && !rest.is_empty()
         && path_context_pipe_is_walkable(walked)
-        && walk_keeps_climbed_levels(walked))
+        && walks_a_key_over_a_comma(walked))
     .then_some((walked, rest))
 }
 
-/// Whether the walk can climb as far as `walked` asks. A computed key or slice over a target it
-/// cannot step (`(.a // .b)[.k]`, `(.a as $v | $v)[.k]`) walks a detached copy, which knows the
-/// node the bracket indexed and nothing above it, so only one `parent` is answerable there.
-fn walk_keeps_climbed_levels(walked: &[Expr]) -> bool {
-    let detaches = walked.iter().any(|stage| {
-        any_subexpr(stage, &mut |e| {
-            matches!(e, Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. }
-                if !path_context_is_navigational(target))
-        })
-    });
-    let (mut climbs, mut further) = (0, false);
+/// Whether `walked` has a computed key over a comma and nothing that sends the walk onto a
+/// detached copy: a computed key or slice over a target it cannot step (`(.a // .b)[.k]`,
+/// `(.a as $v | $v)[.k]`). Such a copy has no line, anchor, style or ancestry of its own.
+fn walks_a_key_over_a_comma(walked: &[Expr]) -> bool {
+    let (mut over_comma, mut detaches) = (false, false);
     for stage in walked {
         any_subexpr(stage, &mut |e| {
-            match e {
-                Expr::Builtin(Builtin::Parent) => climbs += 1,
-                Expr::Builtin(Builtin::ParentN(n)) => {
-                    climbs += 1;
-                    let one = matches!(
-                        **n,
-                        Expr::Literal(
-                            Literal::Int(1)
-                                | Literal::NumberLiteral(super::value::NumberRepr::Int(1), _)
-                        )
-                    );
-                    further |= !one;
-                }
-                _ => {}
+            if let Expr::IndexExpr { target, .. } = e {
+                over_comma |= any_subexpr(target, &mut |t| matches!(t, Expr::Comma(_)));
+            }
+            if let Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } = e {
+                detaches |= !path_context_is_navigational(target);
             }
             false
         });
     }
-    !detaches || (climbs == 1 && !further)
+    over_comma && !detaches
 }
 
 /// (#8080) The length of a navigational prefix ending on an `error` whose
