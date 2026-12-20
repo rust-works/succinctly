@@ -76413,7 +76413,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 Err(e) => Flow::Escaped(Control::Error(e)),
             }
         }
-        Expr::Builtin(Builtin::PathNoArg) => match id.path() {
+        Expr::Builtin(Builtin::PathNoArg) => match id.path_of::<S>(&value) {
             Ok(path) => {
                 let mut next = id.rebuilt().without_meta().with_key_node(false);
                 if S::TAG == EvalTag::Yq {
