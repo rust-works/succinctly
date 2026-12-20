@@ -26968,7 +26968,7 @@ fn reaches_containers<W: AsRef<[u64]> + Clone>(nav: &Expr, cursor: YamlCursor<'_
         };
         all
     });
-    ran.is_ok() && any && all
+    ran.is_none() && any && all
 }
 
 /// Whether writing out every alias of the document stays within a few times its own size, or
