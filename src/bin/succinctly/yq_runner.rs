@@ -2316,6 +2316,11 @@ static TSV_AUTO_PARSE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// where yq's TOML encoder reads it (#7170).
 static TOML_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the run writes YAML (not JSON, props, ...): only there is a quoted scalar whose tag a write
+/// cleared printed as the string it was written as, `"0"`, where yq's other encoders read the text
+/// back as what it resolves to (`-o=json` prints `0`, #9441).
+static YAML_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// `--ini-preserve-quotes`, which `-p ini` reads (#6925).
 static INI_PRESERVE_QUOTES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -21766,6 +21771,8 @@ fn apply_tag(tag: &str, value: &mut OwnedValue, node: &mut CommentTree) {
     // so a scalar whose value does not hold its text (`!!float 0x1F`, `!!bool maybe`, `!!int -0`)
     // becomes that text again, and the tag below types it, where the value alone would print as `31`.
     // A quoted scalar that loses its tag is the string it was written as (`!!int "0"` is `"0"`).
+    let keeps_quotes_cleared = is_quoted_string_style(current.style)
+        && YAML_OUTPUT.load(std::sync::atomic::Ordering::SeqCst);
     if source_tagged && !matches!(&*value, OwnedValue::Object(_) | OwnedValue::Array(_)) {
         let text = match &*value {
             OwnedValue::String(_) => None,
@@ -21773,7 +21780,7 @@ fn apply_tag(tag: &str, value: &mut OwnedValue, node: &mut CommentTree) {
                 .filter(|spelling| !spelling_names_value(spelling, scalar))
                 .map(str::to_string)
                 .or_else(|| {
-                    (tag.is_empty() && is_quoted_string_style(current.style))
+                    (tag.is_empty() && keeps_quotes_cleared)
                         .then(|| {
                             current
                                 .spelling()
@@ -21789,9 +21796,10 @@ fn apply_tag(tag: &str, value: &mut OwnedValue, node: &mut CommentTree) {
         }
     }
     if tag.is_empty() {
-        // A quoted scalar is the string it was written as; a plain one reads as its text again, and
-        // a whole `!!float 0` (written without a point) is the integer `0` (#9441).
-        if source_tagged && !is_quoted_string_style(current.style) {
+        // In YAML a quoted scalar is the string it was written as; a plain one (or any, for another
+        // encoder) reads as its text again, and a whole `!!float 0` (written without a point) is the
+        // integer `0` (#9441).
+        if source_tagged && !keeps_quotes_cleared {
             if let Some(typed) = match &*value {
                 OwnedValue::String(text) => retype_from_text(text),
                 OwnedValue::Float(f)
@@ -32734,6 +32742,10 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     );
     TOML_OUTPUT.store(
         args.output_format == OutputFormat::Toml,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    YAML_OUTPUT.store(
+        args.output_format == OutputFormat::Yaml,
         std::sync::atomic::Ordering::SeqCst,
     );
     *XML_INPUT_OPTIONS
