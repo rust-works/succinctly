@@ -2364,9 +2364,9 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
     // The writes of a comma that ends the body are made in turn, as a pipe of them is.
     if let Some(Expr::Comma(writes)) = stages.last().copied() {
         let mut in_turn = Vec::new();
-        writes
-            .iter()
-            .for_each(|write| stages_of(write, &mut in_turn));
+        for write in writes {
+            stages_of(write, &mut in_turn);
+        }
         if in_turn
             .iter()
             .all(|stage| metadata_slot(stage).is_some() || answers_the_node(stage, false))
@@ -2540,9 +2540,10 @@ fn meta_value_at(at: &Expr, target: &Expr, value: &Expr) -> Option<(Expr, bool)>
     }
     let climb = vec![Expr::Builtin(Builtin::Parent); levels(target)?];
     Some((
-        match climb.is_empty() {
-            true => value.clone(),
-            false => each(&Expr::Pipe(climb.into()), value),
+        if climb.is_empty() {
+            value.clone()
+        } else {
+            each(&Expr::Pipe(climb.into()), value)
         },
         true,
     ))
