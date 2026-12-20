@@ -6970,6 +6970,8 @@ untouched. The key is `tostring`'s text, so `==` and `unique` agree about a numb
   An array the filter builds or copies keeps them apart too since ADR-0028 P2 (`map(.) | unique | length`, `. + [] | unique | length`, `group_by(.) | length` and `unique_by(.a) | length` over `~` and `null` are 2, as in yq).
   A route that rebuilds the value through JSON text still makes `~` and `null` one key.
   An alias of an anchored `null` is still merged with its anchor (`- &a ~`, `- *a`, `- null` has 2 elements here and 3 in yq).
+- A `group_by` key that reads where an element stands or its metadata (`key`, `path`, `line`, `style`) is read at the element's own node for a list of the document since [#9423](https://github.com/rust-works/succinctly/issues/9423): `group_by(key)` over `[4, 6]` is `[[4],[6]]` in both.
+  In a list the filter built (`[.l[]]`, `map(.)`, a slice, an update body) the elements have no position, so `group_by(key)` gives one group and `unique_by(key)` keeps one element, where yq numbers them ([#9446](https://github.com/rust-works/succinctly/issues/9446)).
 - **`pivot`'s padding** ([#6102](https://github.com/rust-works/succinctly/issues/6102)): yq pads a row that is too short with an empty node, which prints as nothing (`-` with no value, `key:` bare) and as `null` in JSON.
   `succinctly yq 'pivot'` as the whole filter does the same, and moves every other cell with its comment, quoting, anchor, alias and tag, with the keys of a mapping new strings that stay quoted when they read as another type.
   Where the `pivot` is part of a larger filter, the padding is a `null` that prints as `null`: `[pivot]` and `.x |= pivot` print `null` where yq prints nothing, and `pivot | .[1][1]` prints `null` where yq prints an empty line.
