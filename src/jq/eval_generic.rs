@@ -15570,6 +15570,7 @@ pub(crate) fn resolve_path_context_at<S: EvalSemantics>(
             prefetch_catch_break: None,
             jq_meta: None,
             resolving: None,
+            climbed: false,
         },
     )
 }
@@ -61907,6 +61908,7 @@ fn path_context_resolve_absent<S: EvalSemantics, V: DocumentValue>(
                 None
             },
             resolving: None,
+            climbed: false,
         },
     )
 }
@@ -61961,6 +61963,8 @@ struct PathContextAt<'a> {
     /// The top-level stage currently being resolved by [`owned_identity_resolve_at`]: `other =>`
     /// never re-enters `prefetch` on the same pointer, preventing infinite recursion (#8611).
     resolving: Option<*const Expr>,
+    /// The position is an ancestor a `parent` stage climbed to (yq, #9343).
+    climbed: bool,
 }
 
 /// Memoized jq-mode position-extension check over a [`RestTail`] (#8611): reads
@@ -62248,13 +62252,9 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             Expr::Builtin(Builtin::SetPath(boxed(p)?, boxed(v)?))
         }
         Expr::Builtin(Builtin::Key) => match key {
-            // #9343: a yq update filter's `key` is a read of the node, like `path` below, so
-            // behind a `select` that matched nothing it gives nothing where a literal re-emits.
-            Some(component)
-                if S::TAG == EvalTag::Yq && at.prefetch.is_none() && at.parent_of.is_some() =>
-            {
-                Expr::tracked_value(component.clone())
-            }
+            // #9343: a climbed `key` is a read of the ancestor, like `path` below, so behind a
+            // `select` that matched nothing it gives nothing where a literal would re-emit.
+            Some(component) if at.climbed => Expr::tracked_value(component.clone()),
             Some(component) => path_component_literal(component),
             None => Expr::Builtin(Builtin::Empty),
         },
@@ -62492,17 +62492,20 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             let mut moved_pos = false;
             let mut key_read = false;
             let mut cur_at_key = at.at_key;
-            // #9343: how many levels the `parent` stages so far have climbed. A route with a
-            // prefetch evaluates a climbing pipe whole instead, and keeps the position.
+            // #9343: how many levels the `parent` stages so far have climbed, `None` before the
+            // first of them (`parent(0)` climbs none). A route with a prefetch evaluates a
+            // climbing pipe whole instead, and keeps the position.
             let climbs = S::TAG == EvalTag::Yq && at.prefetch.is_none();
-            let mut climbed = 0usize;
+            let mut climbed: Option<usize> = None;
             let mut rewritten = vec_with_capacity(exprs.len());
             for e in &exprs[..] {
                 match e.yq_dotless_bracket() {
                     Some(bracket) if after_read => rewritten.push(bracket.clone()),
                     _ => {
                         after_read = super::eval::needs_path_context_outside_errors(e);
-                        rewritten.push(if climbed == 0 {
+                        rewritten.push(if let Some(levels) = climbed {
+                            path_context_resolve_climbed::<S>(e, at, levels, key_read, cur_at_key)?
+                        } else {
                             let stage_at = PathContextAt {
                                 key: if key_read { None } else { at.key },
                                 at_key: cur_at_key,
@@ -62514,8 +62517,6 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                                 ..*at
                             };
                             path_context_resolve_constants::<S>(e, &stage_at)?
-                        } else {
-                            path_context_resolve_climbed::<S>(e, at, climbed, key_read, cur_at_key)?
                         });
                         match strip_parens(e) {
                             Expr::Builtin(Builtin::Key) => {
@@ -62530,15 +62531,16 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                             }
                             Expr::Identity | Expr::Builtin(Builtin::Select(_)) => {}
                             Expr::Builtin(Builtin::Parent) if climbs => {
-                                climbed = climbed.saturating_add(1);
+                                climbed = Some(climbed.unwrap_or(0).saturating_add(1));
                                 moved_pos = true;
                             }
                             Expr::Builtin(Builtin::ParentN(n)) if climbs => {
                                 if let Expr::Literal(lit) = &**n {
-                                    let depth = path().len().saturating_sub(climbed);
+                                    let below = climbed.unwrap_or(0);
+                                    let depth = path().len().saturating_sub(below);
                                     let levels =
                                         classify_parent_n::<S>(&literal_to_owned(lit), depth)?;
-                                    climbed = climbed.saturating_add(levels);
+                                    climbed = Some(below.saturating_add(levels));
                                 }
                                 moved_pos = true;
                             }
@@ -62661,6 +62663,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                     at.jq_meta
                 },
                 resolving: at.resolving,
+                climbed: at.climbed,
             };
             Expr::Try {
                 expr: boxed(expr)?,
@@ -62991,6 +62994,7 @@ fn path_context_resolve_climbed<S: EvalSemantics>(
         prefetch_catch_break: None,
         jq_meta: None,
         resolving: at.resolving,
+        climbed: true,
     };
     path_context_resolve_constants::<S>(expr, &stage_at)
 }
@@ -72307,6 +72311,7 @@ fn owned_identity_resolve_component<S: EvalSemantics, V: DocumentValue>(
             prefetch_catch_break: None,
             jq_meta: Some(&node_meta),
             resolving: None,
+            climbed: false,
         },
     )
 }
@@ -75354,6 +75359,7 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
             prefetch_catch_break: Some(&prefetch_catch_break),
             jq_meta: Some(&node_meta),
             resolving: Some(core::ptr::from_ref::<Expr>(stage)),
+            climbed: false,
         },
     )
 }
@@ -81072,6 +81078,7 @@ mod tests {
                     prefetch_escaped: None,
                     prefetch_catch_break: None,
                     resolving: None,
+                    climbed: false,
                 },
             )
             .unwrap()

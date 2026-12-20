@@ -69,20 +69,25 @@ fn a_climb_answers_in_a_sequence_and_runs_out_above_the_root() {
     );
 }
 
-/// A `key` after a `select` that lets nothing through yields nothing, rather
-/// than the stage's own component.
+/// A `key` read after a climb and behind a `select` that lets nothing through
+/// yields nothing, rather than the ancestor's component.
 #[test]
-fn a_key_read_after_an_empty_select_yields_nothing() {
+fn a_climbed_key_behind_an_empty_select_yields_nothing() {
     check(
         DOC,
         &[
             (
-                ".l[] |= [select(key == 9) | key]",
-                r#"{"m":{"n":3,"o":4},"k":1,"l":[[],[]]}"#,
+                ".l[1].n |= [parent | select(key == 9) | key]",
+                r#"{"m":{"n":3,"o":4},"k":1,"l":[5,{"n":[]}]}"#,
+            ),
+            // `parent(0)` climbs no level and is a climb all the same.
+            (
+                r#"with(.zz; .x = (parent(0) | select(key == "m") | key))"#,
+                r#"{"m":{"n":3,"o":4},"k":1,"l":[5,{"n":6}],"zz":{"x":null}}"#,
             ),
             (
-                r#"with(.zz; .x = (select(key == "m") | key))"#,
-                r#"{"m":{"n":3,"o":4},"k":1,"l":[5,{"n":6}],"zz":{"x":null}}"#,
+                r#"with(.l[1]; . = (parent(0) | select(key == "m") | key))"#,
+                r#"{"m":{"n":3,"o":4},"k":1,"l":[5,{"n":6}]}"#,
             ),
         ],
     );
