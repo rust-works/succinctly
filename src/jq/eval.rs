@@ -595,6 +595,12 @@ mod owned_call;
 #[cfg(feature = "std")]
 mod rhs_writes;
 
+// #9447: the writes inside a yq filter's operands stay in the document.
+#[cfg(feature = "std")]
+mod inner_writes;
+#[cfg(feature = "std")]
+pub use inner_writes::{hoist as yq_hoist_inner_writes, writes_inside as yq_writes_inside};
+
 // #8142: the targets of a yq `=` or `op=` are nodes resolved before any write; a write under a node
 // an earlier write replaced lands in the detached copy.
 mod detached_targets;

@@ -24,7 +24,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::alias_identity::touches_shared_node;
+use super::alias_identity::{is_static_nav_stage, touches_shared_node};
 use super::{
     any_subexpr, array_slot, contains_assign, flatten_components, flatten_stages, path_below,
     push_path_components, reads_no_input, unwrap_path_component, vec_with_capacity, written_path,
@@ -39,13 +39,13 @@ enum Step {
     Each,
 }
 
-struct Place {
+pub(super) struct Place {
     path: Expr,
     steps: Vec<Step>,
 }
 
 impl Place {
-    fn new(path: Expr, doc: &OwnedValue) -> Option<Self> {
+    pub(super) fn new(path: Expr, doc: &OwnedValue) -> Option<Self> {
         let mut components = Vec::new();
         push_path_components(&mut components, &path);
         let mut node = Some(doc);
@@ -77,7 +77,7 @@ impl Place {
     }
 
     /// Whether a write here changes a node of `doc`, or pads a list, and creates no key.
-    fn lands(&self, doc: &OwnedValue) -> bool {
+    pub(super) fn lands(&self, doc: &OwnedValue) -> bool {
         fn lands(node: &OwnedValue, steps: &[Step]) -> bool {
             let Some((step, rest)) = steps.split_first() else {
                 return true;
@@ -116,7 +116,7 @@ impl Place {
     }
 
     /// Whether one of the two places may be the other, or hold it.
-    fn overlaps(&self, other: &Self) -> bool {
+    pub(super) fn overlaps(&self, other: &Self) -> bool {
         meet(&self.steps, &other.steps)
     }
 }
@@ -129,7 +129,7 @@ fn meet(a: &[Step], b: &[Step]) -> bool {
 
 /// Whether the node at `other`, found before the write `stage` ran at `at`, is still the one that
 /// its path names.
-fn keeps(stage: &Expr, at: &Place, other: &Place, doc: &OwnedValue) -> bool {
+pub(super) fn keeps(stage: &Expr, at: &Place, other: &Place, doc: &OwnedValue) -> bool {
     if touches_shared_node(&at.path, doc) && touches_shared_node(&other.path, doc) {
         return false;
     }
@@ -150,7 +150,7 @@ fn keeps(stage: &Expr, at: &Place, other: &Place, doc: &OwnedValue) -> bool {
 }
 
 /// Whether the write `stage` takes an item out of a list that has a shared node in it.
-fn shifts_a_shared_node(stage: &Expr, at: &Place, doc: &OwnedValue) -> bool {
+pub(super) fn shifts_a_shared_node(stage: &Expr, at: &Place, doc: &OwnedValue) -> bool {
     if !matches!(stage, Expr::Builtin(Builtin::Del(_)))
         || matches!(at.steps.last(), Some(Step::Key(_)))
     {
@@ -177,7 +177,7 @@ pub(super) fn split<S: EvalSemantics>(write: &Expr, doc: &OwnedValue) -> Option<
     let (Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. }) = write else {
         return None;
     };
-    let (nav, writes, rest) = leading_writes(value)?;
+    let (nav, writes, rest) = leading_writes(value, is_static_nav_stage)?;
     let target = Place::new((**path).clone(), doc)?;
     let nav = Expr::Pipe(nav.into_iter().cloned().collect());
     let from_the_end = |e: &Expr| matches!(e, Expr::Index { idx, .. } if *idx < 0);
@@ -234,21 +234,22 @@ pub(super) fn split<S: EvalSemantics>(write: &Expr, doc: &OwnedValue) -> Option<
 
 /// Whether the right side `value` writes before it answers, without asking where.
 pub(super) fn may_split(value: &Expr) -> bool {
-    leading_writes(value).is_some()
+    leading_writes(value, is_static_nav_stage).is_some()
 }
 
-/// The keys and indexes that a right side walks before its first write, those writes, and the stages
-/// after them. `None` for a right side that does not write first.
-fn leading_writes(value: &Expr) -> Option<(Vec<&Expr>, Vec<&Expr>, Vec<&Expr>)> {
+/// The stages that `value` walks before its first write, each one a `step`, those writes, and the
+/// stages after them. `None` for a value that does not write first.
+#[allow(clippy::type_complexity)]
+pub(super) fn leading_writes(
+    value: &Expr,
+    step: fn(&Expr) -> bool,
+) -> Option<(Vec<&Expr>, Vec<&Expr>, Vec<&Expr>)> {
     if !matches!(value, Expr::Paren(_) | Expr::Pipe(_)) && written_path(value).is_none() {
         return None;
     }
     let mut nav = Vec::new();
     flatten_stages(value, &mut nav);
-    let walked = nav
-        .iter()
-        .take_while(|stage| super::alias_identity::is_static_nav_stage(stage))
-        .count();
+    let walked = nav.iter().take_while(|stage| step(stage)).count();
     let mut writes = nav.split_off(walked);
     let written = writes
         .iter()
@@ -259,7 +260,7 @@ fn leading_writes(value: &Expr) -> Option<(Vec<&Expr>, Vec<&Expr>, Vec<&Expr>)> 
 }
 
 /// Whether `stage` is a write whose own operands write nothing.
-fn is_plain_write(stage: &Expr) -> bool {
+pub(super) fn is_plain_write(stage: &Expr) -> bool {
     match stage {
         Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } => !contains_assign(value),
         Expr::Update { .. } | Expr::Builtin(Builtin::Del(_)) => true,

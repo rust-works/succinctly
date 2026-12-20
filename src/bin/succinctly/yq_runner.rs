@@ -26054,6 +26054,8 @@ fn evaluate_yaml_cursor<W: AsRef<[u64]> + Clone>(
     strip_style: bool,
     sort_keys: bool,
 ) -> Result<Vec<ResultWithComments>> {
+    let hoisted = hoist_inner_writes(cursor, expr);
+    let expr = hoisted.as_ref().unwrap_or(expr);
     // #6950: a write materializes the document, and the cursor that answers `document_index` is
     // gone with it; yq stamps the number on the node, so it is carried as the ambient origin's.
     // Only a filter that reads it pays for the number: finding it builds the stream's table of
@@ -26090,6 +26092,32 @@ fn evaluate_yaml_cursor<W: AsRef<[u64]> + Clone>(
             && !tags_a_merge_key(cursor.text())
     });
     evaluate_yaml_cursor_in_document(cursor, expr, sink, need_comments, strip_style, sort_keys)
+}
+
+/// `expr` with the writes inside its operands moved to the front, so that the document keeps them
+/// (#9447). `None` where it has none, or where that would be another filter.
+fn hoist_inner_writes<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+) -> Option<Expr> {
+    if !jq::yq_writes_inside::<YqSemantics>(expr) {
+        return None;
+    }
+    let shared = cursor.index().has_aliases() || succinctly::yaml::may_hold_merge_keys(cursor);
+    if shared && !aliases_expand_within_bounds(&cursor) {
+        return None;
+    }
+    let doc = generic_to_owned_cursor::<YqSemantics, _>(&cursor).ok()?;
+    let _shared_nodes = shared.then(|| {
+        let (merged, merged_mappings) = succinctly::yaml::collect_merge_info(cursor);
+        alias_identity::enter(
+            alias_identity::AliasTable::from_groups(collect_alias_groups(cursor))
+                .with_merged(merged)
+                .with_merged_mappings(merged_mappings)
+                .with_pristine(doc.clone()),
+        )
+    });
+    jq::yq_hoist_inner_writes::<YqSemantics>(expr, &doc)
 }
 
 /// Whether `expr` calls `map_values` (#8233).
