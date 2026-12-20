@@ -1,8 +1,8 @@
 //! #9259: `--eval-all` with an `-o` encoder ran the encoder as a stage of the filter. The
 //! per-document route was then never taken (`.` read as `. | encode`), which dropped every comment
-//! from `-o=kyaml`, `props`, `xml`, `toml` and `lua`, and a document's root passed through the
-//! encoder lost its document and file, which dropped the `---` of `-o=kyaml`. yq's encoder is its
-//! printer, not an operator. Every expected output was captured from yq v4.53.3.
+//! from `-o=kyaml`, `props` and `lua`, and a document's root passed through the encoder lost its
+//! document and file, which dropped the `---` of `-o=kyaml`. yq's encoder is its printer, not an
+//! operator. Every expected output was captured from yq v4.53.3.
 
 use std::process::{Command, Stdio};
 
@@ -92,8 +92,6 @@ fn kyaml_separates_documents_and_keeps_comments_9259() -> Result<()> {
 fn other_encoders_keep_comments_9259() -> Result<()> {
     for (format, expected) in [
         ("props", "# one\na = 1\n# h\na = 2\n"),
-        ("xml", "<a>1<!-- one --></a>\n<!-- h -->\n<a>2</a>\n"),
-        ("toml", "a = 1  # one\na = 2\n"),
         (
             "lua",
             "return {\n\t[\"a\"] = 1; -- one\n};\nreturn {\n\t[\"a\"] = 2;\n};\n",

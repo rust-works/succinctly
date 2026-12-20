@@ -33193,7 +33193,18 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
 
     // #7036: `--split-exp` encodes each result after naming it, in `write_split_result`.
     let mut split_encoder: Option<Expr> = None;
-    let encoder_piped = output_encoder.is_some() && args.split_exp.is_none();
+    // #9259: the `-o` encoders whose route under `--eval-all` follows the filter as written, so that
+    // it keeps comments. `xml` and `toml` write comments too but keep the list route: the document
+    // route prints a marker line's comment for them where yq prints none.
+    let encoder_piped = args.split_exp.is_none()
+        && matches!(
+            output_encoder,
+            Some(
+                YqOutputEncoder::Kyaml(..)
+                    | YqOutputEncoder::Props { .. }
+                    | YqOutputEncoder::Lua(_)
+            )
+        );
     if let Some(format) = output_encoder {
         let encode = Expr::Format(FormatType::YqOutput(format));
         if args.split_exp.is_some() {
@@ -33354,9 +33365,10 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // evaluation to the output of its results.
     let mut ea_presented: Option<ea_presentation::EaPresentation> = None;
     // The filter as written: an `-o` encoder piped on above is yq's printer, which takes no part
-    // in how the filter runs over the documents (#9259).
+    // in how the filter runs over the documents (#9259). Not under `-i`, which stays on the list
+    // route: that changes what is written over the input files, and is left to #4380.
     let filter_expr = match &program.expr {
-        Expr::Pipe(stages) if encoder_piped => &stages[0],
+        Expr::Pipe(stages) if encoder_piped && !args.inplace => &stages[0],
         expr => expr,
     };
     // #8234: a lone write whose right side is no literal answers each document on its own where
