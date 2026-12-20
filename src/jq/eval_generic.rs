@@ -70540,6 +70540,59 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         Ok(path)
     }
 
+    /// The entry that the key node here, whose value is `value`, names in its mapping or list, where
+    /// arithmetic changed that name and `placed` stands at the same node (#9408): the container, where
+    /// it is a node of the document, and the name.
+    #[allow(clippy::type_complexity)]
+    fn copied_key_name<S: EvalSemantics>(
+        &self,
+        value: &OwnedValue,
+        placed: &Self,
+    ) -> Result<Option<(Option<(V::Cursor, OwnedValue)>, OwnedValue)>, EvalError> {
+        let Some(text) = crate::jq::eval::yq_scalar_text::<S>(value) else {
+            return Ok(None);
+        };
+        let path = self.path()?;
+        let was = path.last().and_then(crate::jq::eval::yq_scalar_text::<S>);
+        if matches!(value, OwnedValue::Null)
+            || was.is_none_or(|was| was == text)
+            || placed.path()? != path
+        {
+            return Ok(None);
+        }
+        let name = match value {
+            OwnedValue::Int(_) => value.clone(),
+            _ => OwnedValue::String(text.into()),
+        };
+        if !self.ancestors.is_empty() {
+            return Ok(Some((None, name)));
+        }
+        let Some(parent) = self.base.and_then(|c| c.document_parent()) else {
+            return Ok(None);
+        };
+        // STYLE-0012: raised to the stage loop, which applies `optional`.
+        let container = to_owned_cursor::<S, _>(&parent)?;
+        Ok(Some((Some((parent, container)), name)))
+    }
+
+    /// The identity at the entry `name` ([`Self::copied_key_name`]), which is no node of the document.
+    fn standing_at(mut self, parent: Option<(V::Cursor, OwnedValue)>, name: OwnedValue) -> Self {
+        match (parent, self.ancestors.last_mut()) {
+            (Some((parent, container)), _) => {
+                self.base = Some(parent);
+                self.ancestors = vec![(Rc::new(container), name)];
+                self.ancestor_slice_meta = Some(vec![AncestorSliceMeta {
+                    slice_members: None,
+                    meta_cursor: Some(parent),
+                    exact_meta_cursor: true,
+                }]);
+            }
+            (None, Some((_, component))) => *component = name,
+            (None, None) => {}
+        }
+        self.without_node_meta()
+    }
+
     /// `path`: the base node's path, then every component taken.
     fn path(&self) -> Result<Vec<OwnedValue>, EvalError> {
         let mut path = match self.base {
@@ -73427,6 +73480,14 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
         }
         _ => false,
     };
+    // What any other stage builds over such a copy stands at the entry that the copy names:
+    // `.m.a | key + "z" | length | key` is `"az"`.
+    let renamed = match &placed {
+        Some((placed, _)) if !copied_key && id.key_node && !id.exact => {
+            id.copied_key_name::<S>(value, placed)?
+        }
+        _ => None,
+    };
     Ok(placed.map(|(placed, input_shape)| match rule {
         // #2072: a bound variable stands at the node it was bound from, key
         // node or not -- the flag is the bound identity's own, not this
@@ -73442,6 +73503,9 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
                 .with_key_node(rule == OwnedIdentityRule::KeyNode);
             // Set here: `with_key_node(true)` drops the key's line, style and comments.
             out_id.key_node |= copied_key;
+            if let Some((parent, name)) = renamed {
+                out_id = out_id.standing_at(parent, name);
+            }
             if matches!(strip_parens(stage), Expr::Builtin(Builtin::ToEntries)) {
                 if let Some(source) = owned_identity_slice_source::<S, V>(id, value) {
                     if output.as_array().map(<[OwnedValue]>::len) == Some(source.len()) {
@@ -73729,14 +73793,13 @@ fn owned_identity_placed_by<S: EvalSemantics, V: DocumentValue>(
                         // yq has no unary minus.
                         Expr::Negate(_) => None,
                         Expr::Arithmetic { .. } => {
-                            let mut kid = id.clone().with_key_node(true);
-                            if let Some(c) = id.base {
-                                kid.meta_cursor = owned_identity_key_cursor::<S, V>(c)?;
-                            }
-                            if kid.meta_cursor.is_some() {
+                            let mut kid = id.clone();
+                            let key = kid.base.map(owned_identity_key_cursor::<S, V>);
+                            if let Some(key) = key.transpose()?.flatten() {
+                                kid.base = Some(key);
                                 kid.meta |= META_ALL;
                             }
-                            Some((kid, default_shape))
+                            Some((kid.with_key_node(true), default_shape))
                         }
                         _ => Some((id.clone(), default_shape)),
                     }
