@@ -2734,6 +2734,9 @@ pub struct NodeSource {
     /// sliced: a window of another length (one a write grew without clearing the source) reads
     /// no handle ([`elem_refs`](Self::elem_refs)).
     pub elems_len: u32,
+    /// What the container's node was written as, for a write that encodes it (#9420,
+    /// `node_text`).
+    pub(crate) text: Option<alloc::rc::Rc<super::node_text::NodeText>>,
 }
 
 impl NodeSource {
@@ -2748,6 +2751,7 @@ impl NodeSource {
             elems: None,
             elems_start: 0,
             elems_len: 0,
+            text: None,
         }
     }
 
@@ -2796,6 +2800,7 @@ impl NodeSource {
             elems: Some(alloc::rc::Rc::clone(elems)),
             elems_start: u32::try_from(self.elems_start as usize + from).ok()?,
             elems_len: u32::try_from(len).ok()?,
+            text: None,
         })
     }
 }
@@ -7474,7 +7479,9 @@ impl OwnedValue {
         )?;
         // ADR-0030 P2 (#5429): a built value crossing the bridge under the presentation gate keeps
         // its handles for the stage on the other side (`presentation_bridge`).
-        if S::TAG == EvalTag::Yq && crate::jq::presentation_src::stamped() {
+        if S::TAG == EvalTag::Yq
+            && (crate::jq::presentation_src::stamped() || crate::jq::node_text::active())
+        {
             doc.register_presentation(self);
         }
         Ok(doc)
@@ -8228,7 +8235,8 @@ impl ReindexedDoc {
     fn register_presentation(&mut self, source: &OwnedValue) {
         if !self.presented
             && matches!(source, OwnedValue::Array(_) | OwnedValue::Object(_))
-            && crate::jq::presentation_bridge::carries_handles(source)
+            && (crate::jq::presentation_bridge::carries_handles(source)
+                || crate::jq::node_text::carried_by(source))
         {
             crate::jq::presentation_bridge::register(self.text.as_ptr() as usize, source.clone());
             self.presented = true;

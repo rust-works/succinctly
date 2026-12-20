@@ -139,6 +139,7 @@ mod lazy;
 mod local_zone;
 mod locale_time;
 mod math;
+mod node_text;
 #[cfg(feature = "regex")]
 mod onig_ffi;
 mod parse_message;
