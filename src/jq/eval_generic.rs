@@ -16704,6 +16704,96 @@ fn yq_nested_metadata_read_under_position(exprs: &[Expr]) -> bool {
         })
 }
 
+/// Whether `stage` is an `as` binding, or a pipe holding one, through any parentheses.
+fn yq_stage_nests_binding(stage: &Expr) -> bool {
+    match unwrap_paren(stage) {
+        Expr::As { .. } => true,
+        Expr::Pipe(inner) => inner.iter().any(yq_stage_nests_binding),
+        _ => false,
+    }
+}
+
+/// Whether `stage` hands on what it makes of each node on its own, so it answers the same run once
+/// over every result of a binding or once per bound value. A collect, a comma, `//`, an
+/// interpolation or a fold does not: after `(("a","b") as $k | .x[$k])` it sees both members.
+fn yq_stage_runs_per_node(stage: &Expr) -> bool {
+    match stage {
+        Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+        Expr::Builtin(
+            Builtin::Select(_)
+            | Builtin::Key
+            | Builtin::IsKey
+            | Builtin::PathNoArg
+            | Builtin::Parent
+            | Builtin::ParentN(_),
+        ) => true,
+        Expr::Paren(inner) | Expr::Optional(inner) => yq_stage_runs_per_node(inner),
+        Expr::Pipe(inner) => inner.iter().all(yq_stage_runs_per_node),
+        _ => false,
+    }
+}
+
+/// Whether a stage reads a node's metadata.
+fn yq_stage_reads_metadata(stage: &Expr) -> bool {
+    any_subexpr(stage, &mut |e| {
+        // `tag` too: a plain timestamp is `!!str` on the value.
+        node_metadata_getter(e).is_some() || matches!(e, Expr::Builtin(Builtin::Tag))
+    })
+}
+
+/// Where among the flat stages a parenthesised `as` binding sits that has to take the later stages
+/// into its body (#9350): one of them reads the position, the binding or a later stage reads a
+/// node's metadata, and none reads the bound variable. The walk runs a binding's body on values, so
+/// `("a" as $k | .x.*) | select(line == 1) | key` had no line to test. The later stages may move
+/// only where that keeps what they see, so each has to run per node: a binding that comes first
+/// here may still be run once for each of several nodes flowing in.
+fn yq_binding_to_hoist(flat: &[Expr]) -> Option<usize> {
+    let at = flat.iter().position(|s| matches!(s, Expr::As { .. }))?;
+    let Expr::As { var, .. } = &flat[at] else {
+        return None;
+    };
+    let rest = &flat[at + 1..];
+    (rest.iter().any(expr_reads_structural_path)
+        && rest.iter().all(yq_stage_runs_per_node)
+        && !crate::jq::parser::is_yq_key_context_var(var)
+        && !crate::jq::parser::is_value_arg_var(var)
+        && !rest
+            .iter()
+            .any(|s| crate::jq::deferred_bind::mentions_var(s, var))
+        && flat[at..].iter().any(yq_stage_reads_metadata))
+    .then_some(at)
+}
+
+/// Whether [`yq_hoist_binding`] would rewrite this pipe.
+#[inline(never)]
+fn yq_pipe_binding_under_position(exprs: &[Expr]) -> bool {
+    // The borrowed stages first: a pipe that runs per element would copy them each time.
+    if !(exprs.iter().any(yq_stage_nests_binding)
+        && exprs.iter().any(expr_reads_structural_path)
+        && exprs.iter().any(yq_stage_reads_metadata))
+    {
+        return false;
+    }
+    let mut flat: Vec<Expr> = Vec::new();
+    super::eval::yq_flatten_keeping_dotless(exprs, &mut flat);
+    yq_binding_to_hoist(&flat).is_some()
+}
+
+/// Rewrite `(E as $k | A) | B` as `E as $k | (A | B)` on flat stages, the unparenthesised form,
+/// which the walk already runs with each node's position (#9350).
+fn yq_hoist_binding(flat: &mut Vec<Expr>) {
+    let Some(at) = yq_binding_to_hoist(flat) else {
+        return;
+    };
+    let rest = flat.split_off(at + 1);
+    if let Some(Expr::As { body, .. }) = flat.last_mut() {
+        let mut stages: Vec<Expr> = Vec::new();
+        super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(&**body), &mut stages);
+        stages.extend(rest);
+        **body = Expr::Pipe(stages.into());
+    }
+}
+
 /// Whether `expr` reads a structural path position (`key`, `path`, `parent`, `parent(n)`), as
 /// opposed to file/origin metadata (`file_index`, `filename`) which reads `node_origin` directly
 /// when no `file_origin` table is active (#8495).
@@ -25025,10 +25115,11 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     // cursors.
     if S::TAG == EvalTag::Yq
         && exprs.len() > 1
-        && yq_pipe_has_flattenable_stage(exprs)
-        && (ambient_origin_detached()
-            || exprs.iter().any(expr_has_slice)
-            || yq_nested_metadata_read_under_position(exprs))
+        && ((yq_pipe_has_flattenable_stage(exprs)
+            && (ambient_origin_detached()
+                || exprs.iter().any(expr_has_slice)
+                || yq_nested_metadata_read_under_position(exprs)))
+            || yq_pipe_binding_under_position(exprs))
     {
         return eval_single_pipe_flattened_yq::<S, V>(exprs, value, optional, cursor);
     }
@@ -34356,10 +34447,11 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     // navigation chain and preserve live alias cursors.
     if S::TAG == EvalTag::Yq
         && exprs.len() > 1
-        && yq_pipe_has_flattenable_stage(exprs)
-        && (ambient_origin_detached()
-            || exprs.iter().any(expr_has_slice)
-            || yq_nested_metadata_read_under_position(exprs))
+        && ((yq_pipe_has_flattenable_stage(exprs)
+            && (ambient_origin_detached()
+                || exprs.iter().any(expr_has_slice)
+                || yq_nested_metadata_read_under_position(exprs)))
+            || yq_pipe_binding_under_position(exprs))
     {
         return eval_each_pipe_flattened_yq::<S, V>(exprs, value, optional, cursor, sink);
     }
@@ -49015,6 +49107,11 @@ fn eval_single_pipe_flattened_yq<S: EvalSemantics, V: DocumentValue>(
 ) -> GenericResult<V> {
     let mut flat: Vec<Expr> = Vec::new();
     super::eval::yq_flatten_keeping_dotless(exprs, &mut flat);
+    yq_hoist_binding(&mut flat);
+    // A lone binding is no pipe: one has its path bridged on values.
+    if let [only] = flat.as_slice() {
+        return eval_single::<S, V>(only, value, optional, cursor);
+    }
     eval_single_pipe_stages::<S, V>(&flat, &PipeWhole::rebuilt(), value, optional, cursor)
 }
 
@@ -49030,6 +49127,10 @@ fn eval_each_pipe_flattened_yq<S: EvalSemantics, V: DocumentValue>(
 ) -> Flow {
     let mut flat: Vec<Expr> = Vec::new();
     super::eval::yq_flatten_keeping_dotless(exprs, &mut flat);
+    yq_hoist_binding(&mut flat);
+    if let [only] = flat.as_slice() {
+        return eval_each_generic::<S, V>(only, value, optional, cursor, sink);
+    }
     eval_each_pipe_generic_stages::<S, V>(
         RestTail::unowned(&flat),
         None,
