@@ -122,9 +122,33 @@ fn walk(expr: &Expr, at: Level, written: &mut Written) -> Result<Level, Changed>
             value(cond, at, written)?;
             return Ok(at);
         }
+        // A `with` body's `select(COND) | REST` is an `if` too (`with_update_effect`).
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            value(cond, at, written)?;
+            let before = *written;
+            let then_at = walk(then_branch, at, written)?;
+            let mut other = before;
+            let else_at = walk(else_branch, at, &mut other)?;
+            *written = (*written).max(other);
+            return Ok(if then_at == else_at { then_at } else { None });
+        }
         Expr::Update { path, filter } => {
             let below = walk(path, at, written)?;
             value(filter, below, written)?;
+        }
+        Expr::As {
+            expr: source, body, ..
+        } => {
+            value(source, at, written)?;
+            return walk(body, at, written);
+        }
+        Expr::YqAsWithOuter(bind) => {
+            value(&bind.expr, at, written)?;
+            return walk(&bind.body, at, written);
         }
         // Once more for what the run over an earlier member wrote.
         Expr::Builtin(Builtin::Map(f) | Builtin::WithEntries(f)) => {
@@ -180,10 +204,24 @@ mod tests {
             (".c", "with_entries(.value = (parent | .[0]))", true),
             (".c", "with_entries(.value = (parent | path))", false),
             (".l[]", ".k // 3 | parent | parent | keys", false),
+            (".l[]", ".k as $k | $k | parent | path", false),
+            (".l[]", ".k as $k | $k | parent | parent | .[0]", true),
             (".a | select(.n == 5)", ".n | parent | parent | .a", false),
             (".c", ".n = 9 | .k | parent | .n", false),
             (".c", ".n = 9 | parent | [key, path]", false),
             (".l[]", ".n = 9 | .m = (parent | length)", false),
+            (
+                ".c",
+                ".n = 9 | if (.n | parent | key) == \"c\" then .n = 8 else . end",
+                false,
+            ),
+            (
+                ".c",
+                ".n = 9 | if (.n | parent | parent | .c.n) == 9 then 1 else . end",
+                true,
+            ),
+            (".c", "if .n then .n = 9 else . end | parent | .c.n", true),
+            (".c", "if .n then . else .n = 9 end | parent | .c.n", true),
         ] {
             let parsed = |text: &str| parse_with_mode(text, ParserMode::Yq).expect(text);
             let found = reads_changed_ancestor(&parsed(target), &parsed(filter));

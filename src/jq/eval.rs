@@ -61762,8 +61762,12 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // Only aliases can make a node hold itself; without one, `.m = parent` copies a value.
         && !(alias_identity::active()
             && body_copies_a_node_into_itself(&paths, filter_expr, &result));
+    // #9352: a body of writes that runs from the target's position writes the shared node too.
+    let writes_in_place =
+        S::TAG == EvalTag::Yq && positioned && body_is_write_chain(filter_expr, false);
     let update_redirect = alias_identity::Redirect {
         through_terminal: body_on_document
+            || writes_in_place
             || (is_alias_sensitive_assign(filter_expr) && !assigns_to_its_own_target(filter_expr)),
         fan_out_iterate: true,
         collapse_slices: true,
@@ -61798,7 +61802,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let body_on_document = body_on_document
         && (reads_on_document
             || targeted.iter().any(|(target, alias)| {
-                body_needs_document(target, alias.is_some(), filter_expr, &result)
+                body_needs_document(target, alias.is_some(), positioned, filter_expr, &result)
             }));
     // yq runs an update's targets from the last to the first and a `with`'s from the first to the
     // last (#8209), which shows once two of them write one node. The parser keeps the group a
@@ -62007,7 +62011,13 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     for idx in 0..paths.len() {
         if body_on_document {
             let on_document = reads_on_document
-                || body_needs_document(&paths[idx], target_was_alias[idx], filter_expr, &result);
+                || body_needs_document(
+                    &paths[idx],
+                    target_was_alias[idx],
+                    positioned,
+                    filter_expr,
+                    &result,
+                );
             match eval_update_body_for_one::<S>(
                 &mut result,
                 &mut pre,
@@ -63001,10 +63011,18 @@ fn body_copies_a_node_into_itself(targets: &[Expr], body: &Expr, doc: &OwnedValu
 /// Whether the update at `target` has to run as writes to the document (#9311): its body, which
 /// [`body_runs_on_document`], goes through an alias below the target, or asks a condition of a
 /// target that is an alias itself (`was_alias`; `target` is the anchor's node by then), or reads the
-/// position of one, which is not the anchor's (#9320).
-fn body_needs_document(target: &Expr, was_alias: bool, body: &Expr, doc: &OwnedValue) -> bool {
+/// position of one, which is not the anchor's (#9320) and which a `positioned` body is given.
+fn body_needs_document(
+    target: &Expr,
+    was_alias: bool,
+    positioned: bool,
+    body: &Expr,
+    doc: &OwnedValue,
+) -> bool {
     !is_root_path(target)
-        && ((was_alias && (!is_alias_sensitive_assign(body) || needs_path_context(body)))
+        && ((was_alias
+            && !positioned
+            && (!is_alias_sensitive_assign(body) || needs_path_context(body)))
             || body_reaches_through_alias(target, body, doc))
 }
 
@@ -69745,7 +69763,7 @@ fn rebase_remaining_update_paths(remaining: &mut [Expr], ops: &[RemovalOp]) {
 /// `Null` as an error -- but once that arm learned to no-op for a genuine
 /// read-through, the hardcoded `false` started swallowing the real error for
 /// `null | (.a[0:1]|.) |= null`, which jq raises.
-fn is_effectively_identity(expr: &Expr) -> bool {
+pub(crate) fn is_effectively_identity(expr: &Expr) -> bool {
     match unwrap_path_component(expr).0 {
         Expr::Identity => true,
         Expr::Pipe(inner) => inner.iter().all(is_effectively_identity),
@@ -71503,6 +71521,14 @@ fn nests_parent_reading_update(filter: &Expr) -> bool {
     )
 }
 
+/// Whether an update nested in `filter` writes the very node it is given (`. |= f`).
+fn updates_its_own_input(filter: &Expr) -> bool {
+    any_subexpr(
+        filter,
+        &mut |e| matches!(e, Expr::Update { path, .. } if is_root_path(path)),
+    )
+}
+
 /// One step into an owned container by a path component, or `None` where
 /// there is nothing there. [`UpdatePos::ancestor`]'s walk.
 fn owned_component<'a>(value: &'a OwnedValue, component: &OwnedValue) -> Option<&'a OwnedValue> {
@@ -72069,10 +72095,11 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     let output = match pos {
         Some(pos) => super::eval_generic::with_absolute_update_base(
             // A placed filter's own positions are absolute, and its nested updates extend those.
-            if pos.placed {
-                Vec::new()
-            } else {
-                pos.path.clone()
+            match pos.alias {
+                _ if pos.placed => Vec::new(),
+                // #9352: an update below an alias stands where the anchor does.
+                Some(target) if !updates_its_own_input(filter_expr) => pos.at(&target.anchor).path,
+                _ => pos.path.clone(),
             },
             pos.pre
                 .filter(|_| pos.shares_pre)

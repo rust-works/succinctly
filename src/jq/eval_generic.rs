@@ -70576,6 +70576,22 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         Ok(path)
     }
 
+    /// Where the targets of `update`, run on this value, are counted from: [`path`](Self::path), and
+    /// the anchor's for a target below an alias (#9352).
+    fn update_base(&self, update: &Expr) -> Result<Vec<OwnedValue>, EvalError> {
+        match (&self.alias_home, strip_parens(update)) {
+            (
+                Some(home),
+                Expr::Update { path, .. }
+                | Expr::CompoundAssign { path, .. }
+                | Expr::AlternativeAssign { path, .. },
+            ) if !crate::jq::eval::is_effectively_identity(path) => {
+                Ok(home.iter().map(|(_, step)| step.clone()).collect())
+            }
+            _ => self.path(),
+        }
+    }
+
     /// `parent`: the last ancestor inside the owned tree, else the document
     /// node above the base (nothing above a detached root or the document
     /// root). Under jq Decision D2-b (#8611), popping the final ancestor above
@@ -77262,7 +77278,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                     // #8039: a value yq builds with no position (`5 | . |= path` is `[]`), or a
                     // node inside one, stands at its own path, not under the ambient prefix an
                     // enclosing update installed.
-                    match id.path() {
+                    match id.update_base(stage) {
                         Ok(path) if S::TAG == EvalTag::Yq && id.is_unplaced() => {
                             with_unplaced_update_base(path, || run(&mut emit))
                         }
