@@ -6159,7 +6159,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
 /// Only a plain scalar has one worth keeping (a quoted one is a string, which already
 /// travels verbatim), and only a value that resolved to null, a bool or a number. The quoted
 /// scalars kept are those whose value does not hold their text: a `!!bool` or `!!null` one
-/// (#8524), `!!int "-0"` and a `!!float` spelled as an integer (#9286).
+/// (#8524), `!!int "-0"`, `!!float "-0"` and a `!!float` spelled as an integer (#9286, #9441).
 fn source_spelling<C: DocumentCursor>(
     cursor: &C,
     raw: &C::Value,
@@ -6188,10 +6188,14 @@ fn source_spelling<C: DocumentCursor>(
             let text = raw.as_str().filter(|text| !text.contains('\n'))?;
             let lost = match tag {
                 "!!int" => text == "-0",
-                "!!float" => matches!(
-                    crate::yaml::resolve_plain_yq(&text),
-                    crate::yaml::ResolvedScalar::Int(_)
-                ),
+                // `-0` is a float that prints as `0`: its sign is the text the value loses.
+                "!!float" => {
+                    text == "-0"
+                        || matches!(
+                            crate::yaml::resolve_plain_yq(&text),
+                            crate::yaml::ResolvedScalar::Int(_)
+                        )
+                }
                 _ => true,
             };
             if !lost {

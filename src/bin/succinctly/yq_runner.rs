@@ -17594,7 +17594,7 @@ fn node_has_mistagged_spelling(meta: &NodeMeta) -> bool {
             "!!bool" => !matches!(resolved, ResolvedScalar::Bool(_)),
             "!!null" => !matches!(resolved, ResolvedScalar::Null),
             "!!int" => !matches!(resolved, ResolvedScalar::Int(_)),
-            "!!float" => matches!(resolved, ResolvedScalar::Int(_)),
+            "!!float" => matches!(resolved, ResolvedScalar::Int(_)) || spelling == "-0",
             _ => false,
         }
     })
@@ -21762,10 +21762,47 @@ fn apply_tag(tag: &str, value: &mut OwnedValue, node: &mut CommentTree) {
             format!("!<{tag}>")
         }
     };
+    // A tag write leaves the node's text alone (#9441): yq reads the new tag over what was written,
+    // so a scalar whose value does not hold its text (`!!float 0x1F`, `!!bool maybe`, `!!int -0`)
+    // becomes that text again, and the tag below types it, where the value alone would print as `31`.
+    // A quoted scalar that loses its tag is the string it was written as (`!!int "0"` is `"0"`).
+    if source_tagged && !matches!(&*value, OwnedValue::Object(_) | OwnedValue::Array(_)) {
+        let text = match &*value {
+            OwnedValue::String(_) => None,
+            scalar => tagged_spelling(&current, scalar)
+                .filter(|spelling| !spelling_names_value(spelling, scalar))
+                .map(str::to_string)
+                .or_else(|| {
+                    (tag.is_empty() && is_quoted_string_style(current.style))
+                        .then(|| {
+                            current
+                                .spelling()
+                                .filter(|spelling| spelling_names_value(spelling, scalar))
+                                .map(str::to_string)
+                                .or_else(|| plain_scalar_text(scalar))
+                        })
+                        .flatten()
+                }),
+        };
+        if let Some(text) = text {
+            *value = OwnedValue::String(text.into());
+        }
+    }
     if tag.is_empty() {
-        if source_tagged {
+        // A quoted scalar is the string it was written as; a plain one reads as its text again, and
+        // a whole `!!float 0` (written without a point) is the integer `0` (#9441).
+        if source_tagged && !is_quoted_string_style(current.style) {
             if let Some(typed) = match &*value {
                 OwnedValue::String(text) => retype_from_text(text),
+                OwnedValue::Float(f)
+                    if current.tag() == Some("!!float")
+                        && current.spelling().is_none()
+                        && f.fract() == 0.0
+                        && f.abs() < 9e15
+                        && !(*f == 0.0 && f.is_sign_negative()) =>
+                {
+                    Some(OwnedValue::Int(*f as i64))
+                }
                 _ => None,
             } {
                 *value = typed;
@@ -30772,7 +30809,13 @@ fn emit_tagged_scalar(
         return None;
     }
     if let Some(tag) = comments.meta().tag() {
-        let written = tagged_spelling(comments.meta(), value);
+        // The text a tag write left on a scalar whose value it still names (`!!int True`, #9441).
+        let written = tagged_spelling(comments.meta(), value).or_else(|| {
+            comments
+                .meta()
+                .spelling()
+                .filter(|spelling| spelling_names_value(spelling, value))
+        });
         let quoted = |q: fn(&str) -> String| {
             written
                 .map(str::to_string)
@@ -30951,7 +30994,9 @@ fn tagged_spelling<'m>(meta: &'m NodeMeta, value: &OwnedValue) -> Option<&'m str
             true
         }
         ("!!float", OwnedValue::Float(f) | OwnedValue::NumberLiteral(NumberRepr::Float(f), _)) => {
-            matches!(resolve_plain_yq(spelling), ResolvedScalar::Int(n) if n as f64 == *f)
+            // `-0` is a float that prints as `0` (#9441).
+            (spelling == "-0" && *f == 0.0)
+                || matches!(resolve_plain_yq(spelling), ResolvedScalar::Int(n) if n as f64 == *f)
         }
         _ => false,
     };
