@@ -2704,8 +2704,12 @@ fn with_update_pipe_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
             then_branch: Box::new(with_update_pipe_effect(rest, setpath_writes)),
             else_branch: Box::new(Expr::Identity),
         },
+        // A group's own stages come first, each read as it is outside a group (#9320).
         Expr::Paren(inner) if !matches!(**inner, Expr::Comma(_)) => {
-            let mut stages = vec![(**inner).clone()];
+            let mut stages = match &**inner {
+                Expr::Pipe(grouped) => grouped.to_vec(),
+                inner => vec![inner.clone()],
+            };
             stages.extend_from_slice(rest);
             with_update_pipe_effect(&stages, setpath_writes)
         }

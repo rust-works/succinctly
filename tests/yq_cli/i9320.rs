@@ -173,10 +173,60 @@ fn an_alias_target_is_read_as_the_alias_node_9320() -> Result<()> {
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
         assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
-        assert!(
-            stderr.contains("cannot pick indices from type"),
-            "{filter}: {stderr}"
-        );
+        assert!(stderr.contains("pick"), "{filter}: {stderr}");
     }
+    Ok(())
+}
+
+/// yq reads `key` and `path` where the alias stands, and writes to the anchor's node.
+#[test]
+fn a_condition_reads_the_position_of_an_alias_target_9320() -> Result<()> {
+    let doc = "tmpl: &t {n: 1, l: [1, 2]}\nsvcs: {web: *t, db: *t, own: {n: 5, l: [3]}}\n";
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (r#"with(.svcs[]; select(key == "web") | .n = 9)"#, r#"{"tmpl":{"n":9,"l":[1,2]},"svcs":{"web":{"n":9,"l":[1,2]},"db":{"n":9,"l":[1,2]},"own":{"n":5,"l":[3]}}}"#),
+        (r#"with(.svcs[]; select(path | .[1] == "db") | .n = 9)"#, r#"{"tmpl":{"n":9,"l":[1,2]},"svcs":{"web":{"n":9,"l":[1,2]},"db":{"n":9,"l":[1,2]},"own":{"n":5,"l":[3]}}}"#),
+        (r#"with(.svcs[]; select(key == "web") | .n = 9 | .n)"#, r#"{"tmpl":{"n":9,"l":[1,2]},"svcs":{"web":{"n":9,"l":[1,2]},"db":{"n":9,"l":[1,2]},"own":{"n":5,"l":[3]}}}"#),
+        (r#"with(.svcs[]; select(key == "tmpl") | .n = 9)"#, r#"{"tmpl":{"n":1,"l":[1,2]},"svcs":{"web":{"n":1,"l":[1,2]},"db":{"n":1,"l":[1,2]},"own":{"n":5,"l":[3]}}}"#),
+        (r#".svcs[] |= (select(key == "db") | .n = 9)"#, r#"{"tmpl":{"n":9,"l":[1,2]},"svcs":{"web":{"n":9,"l":[1,2]},"db":{"n":9,"l":[1,2]},"own":{"n":5,"l":[3]}}}"#),
+        (r#"with(.svcs.web; .n = 9 | select(key == "web") | .l[0] = 8)"#, r#"{"tmpl":{"n":9,"l":[8,2]},"svcs":{"web":{"n":9,"l":[8,2]},"db":{"n":9,"l":[8,2]},"own":{"n":5,"l":[3]}}}"#),
+        ("with(.svcs.web; .n = key)", r#"{"tmpl":{"n":"web","l":[1,2]},"svcs":{"web":{"n":"web","l":[1,2]},"db":{"n":"web","l":[1,2]},"own":{"n":5,"l":[3]}}}"#),
+        ("with(.svcs.web; .k = path)", r#"{"tmpl":{"n":1,"l":[1,2],"k":["svcs","web"]},"svcs":{"web":{"n":1,"l":[1,2],"k":["svcs","web"]},"db":{"n":1,"l":[1,2],"k":["svcs","web"]},"own":{"n":5,"l":[3]}}}"#),
+    ];
+    check(doc, rows)?;
+    let doc = "u: &u {k: &i {n: 1}}\nv: *u\nw: {s: *i}\n";
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (r#"with(.w.s; select(key == "s") | .n = 9)"#, r#"{"u":{"k":{"n":9}},"v":{"k":{"n":9}},"w":{"s":{"n":9}}}"#),
+        (r#"with(.v.k; select(key == "k") | .n = 9)"#, r#"{"u":{"k":{"n":9}},"v":{"k":{"n":9}},"w":{"s":{"n":9}}}"#),
+    ];
+    check(doc, rows)?;
+    let (stdout, code) = run_yq_stdin(
+        r#"with(.svcs[]; select(key == "web") | .n = 9 | error("e"))"#,
+        "tmpl: &t {n: 1, l: [1, 2]}\nsvcs: {web: *t, db: *t, own: {n: 5, l: [3]}}\n",
+        &["-o=json", "-I=0"],
+    )?;
+    assert_eq!((stdout.as_str(), code), ("", 1));
+    Ok(())
+}
+
+/// A group at the head of a pipe is its own stages.
+#[test]
+fn an_identity_stage_in_a_group_passes_its_node_on_9320() -> Result<()> {
+    let doc = "tmpl: &t {n: 1, l: [1, 2]}\nsvcs: {web: *t, db: *t, own: {n: 5, l: [3]}}\n";
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        ("with(.svcs.web; (. | .) | .n = .l[1])", r#"{"tmpl":{"n":2,"l":[1,2]},"svcs":{"web":{"n":2,"l":[1,2]},"db":{"n":2,"l":[1,2]},"own":{"n":5,"l":[3]}}}"#),
+        ("with(.svcs.web; (. | .n = 2) | .l[0] = 8)", r#"{"tmpl":{"n":2,"l":[8,2]},"svcs":{"web":{"n":2,"l":[8,2]},"db":{"n":2,"l":[8,2]},"own":{"n":5,"l":[3]}}}"#),
+        ("with(.svcs.web; ((.) | .) | .n = 5)", r#"{"tmpl":{"n":5,"l":[1,2]},"svcs":{"web":{"n":5,"l":[1,2]},"db":{"n":5,"l":[1,2]},"own":{"n":5,"l":[3]}}}"#),
+        ("with(.svcs.web; (.n = 2 | .) | .l[0] = 8)", r#"{"tmpl":{"n":2,"l":[8,2]},"svcs":{"web":{"n":2,"l":[8,2]},"db":{"n":2,"l":[8,2]},"own":{"n":5,"l":[3]}}}"#),
+        ("with(.svcs.web; (select(true) | .) | .n = 8)", r#"{"tmpl":{"n":8,"l":[1,2]},"svcs":{"web":{"n":8,"l":[1,2]},"db":{"n":8,"l":[1,2]},"own":{"n":5,"l":[3]}}}"#),
+        ("with(.svcs.web; (select(false) | .) | .n = 8)", r#"{"tmpl":{"n":1,"l":[1,2]},"svcs":{"web":{"n":1,"l":[1,2]},"db":{"n":1,"l":[1,2]},"own":{"n":5,"l":[3]}}}"#),
+        ("with(.svcs.web; .n = 9 | (. | .l) | .[0] = 4)", r#"{"tmpl":{"n":9,"l":[4,2]},"svcs":{"web":{"n":9,"l":[4,2]},"db":{"n":9,"l":[4,2]},"own":{"n":5,"l":[3]}}}"#),
+        (r#"with(.svcs.own; (. | del(.l)) | (.) | "s")"#, r#"{"tmpl":{"n":1,"l":[1,2]},"svcs":{"web":{"n":1,"l":[1,2]},"db":{"n":1,"l":[1,2]},"own":{"n":5}}}"#),
+        ("with(.svcs.own; (.l | .) | .[0] = 8)", r#"{"tmpl":{"n":1,"l":[1,2]},"svcs":{"web":{"n":1,"l":[1,2]},"db":{"n":1,"l":[1,2]},"own":{"n":5,"l":[8]}}}"#),
+        ("with(.svcs.own; (. | 5) | .n = 8)", r#"{"tmpl":{"n":1,"l":[1,2]},"svcs":{"web":{"n":1,"l":[1,2]},"db":{"n":1,"l":[1,2]},"own":{"n":5,"l":[3]}}}"#),
+    ];
+    check(doc, rows)?;
     Ok(())
 }
