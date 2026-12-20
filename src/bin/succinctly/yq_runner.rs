@@ -2312,8 +2312,8 @@ static NO_DOC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 static CSV_AUTO_PARSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static TSV_AUTO_PARSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Whether the run writes TOML (`-o toml`, or `-i` on a `*.toml` file): `-p toml` then places each comment
-/// where yq's TOML encoder reads it (#7170).
+/// Whether the run writes TOML (`-o toml`, or `-i` on a `*.toml` file) or properties: `-p toml` then places
+/// each comment where yq's encoder for that format reads it (#7170, #9406).
 static TOML_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// `--ini-preserve-quotes`, which `-p ini` reads (#6925).
@@ -32666,7 +32666,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         std::sync::atomic::Ordering::SeqCst,
     );
     TOML_OUTPUT.store(
-        args.output_format == OutputFormat::Toml,
+        matches!(args.output_format, OutputFormat::Toml | OutputFormat::Props),
         std::sync::atomic::Ordering::SeqCst,
     );
     *XML_INPUT_OPTIONS
@@ -32753,6 +32753,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         properties_array_brackets: args.properties_array_brackets,
         csv_separator,
         unwrap_scalar,
+        reads_toml: string_format == Some(TranscodedInput::Toml),
         indent: encoder_indent,
         // `to_xml` indents by two whatever `-I` says, as yq's does.
         xml: XmlOptions {
