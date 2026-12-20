@@ -72067,13 +72067,13 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     let positioned = position_update_filter::<S>(filter_expr, pos)?;
     // What the evaluation below does first to the snapshots a `path` or `parent` became. It copies
     // the filter, so it runs before the pipes of the filter are noted (#9373).
-    let positioned =
-        positioned.map(
-            |filter| match reentry.witnessed_by::<S>(root).reroot::<S>(&filter) {
-                Cow::Owned(rerooted) if S::TAG == EvalTag::Yq => rerooted,
-                _ => filter,
-            },
-        );
+    let positioned = positioned.map(|filter| {
+        let copied = match reentry.witnessed_by::<S>(root).reroot::<S>(&filter) {
+            Cow::Owned(copy) if S::TAG == EvalTag::Yq => Some(copy),
+            _ => None,
+        };
+        copied.unwrap_or(filter)
+    });
     // #9089: a positioned filter's `key` reads are literals here, which would re-emit after an
     // empty stage where the read as written yields nothing; its pipes are decided as written
     // (#9373).
