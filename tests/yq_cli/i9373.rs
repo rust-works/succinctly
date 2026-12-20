@@ -10,55 +10,55 @@ const DOC: &str = r#"{"a":{"n":1,"o":{"p":2}},"l":[3,4]}"#;
 
 #[rustfmt::skip]
 const UNION: &[(&str, &str)] = &[
-    (r#".a.n |= ((select(false) | [key]), key)"#, r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= ((select(false) | [path]), 2)"#, r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= ((select(false) | [1]), key)"#, r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= ((select(false) | [.]), key)"#, r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= ((select(false) | [key]), key)", r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= ((select(false) | [path]), 2)", r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= ((select(false) | [1]), key)", r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= ((select(false) | [.]), key)", r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
     (r#".a.n |= ((select(false) | {"k": 1}), key)"#, r#"{"a":{"n":{"k":1},"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= ((select(false) | 5), key)"#, r#"{"a":{"n":5,"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= ((select(false) | 1 + 2), path)"#, r#"{"a":{"n":3,"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= ((select(false) | [1] | length), key)"#, r#"{"a":{"n":0,"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= ((select(false) | (key, 3)), key)"#, r#"{"a":{"n":3,"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= ((parent | parent | [key]), key)"#, r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
-    (r#".l[] |= ((select(. == 9) | [key]), key)"#, r#"{"a":{"n":1,"o":{"p":2}},"l":[[],[]]}"#),
+    (".a.n |= ((select(false) | 5), key)", r#"{"a":{"n":5,"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= ((select(false) | 1 + 2), path)", r#"{"a":{"n":3,"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= ((select(false) | [1] | length), key)", r#"{"a":{"n":0,"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= ((select(false) | (key, 3)), key)", r#"{"a":{"n":3,"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= ((parent | parent | [key]), key)", r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
+    (".l[] |= ((select(. == 9) | [key]), key)", r#"{"a":{"n":1,"o":{"p":2}},"l":[[],[]]}"#),
 ];
 
 #[rustfmt::skip]
 const NESTED: &[(&str, &str)] = &[
-    (r#".a.n |= ((select(false) | [1]) // key)"#, r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= [(select(false) | [1]), key]"#, r#"{"a":{"n":[[],"n"],"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= ((select(false) | [1]) // key)", r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= [(select(false) | [1]), key]", r#"{"a":{"n":[[],"n"],"o":{"p":2}},"l":[3,4]}"#),
     (r#".a.n |= {"m": (select(false) | 5), "o": key}"#, r#"{"a":{"n":{"m":5,"o":"n"},"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= ([select(false) | key], 2)"#, r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
-    (r#"with(.a.n; . = ((select(false) | [1]), key))"#, r#"{"a":{"n":"n","o":{"p":2}},"l":[3,4]}"#),
-    (r#"with(.a.n; . = ((select(false) | 5) // key))"#, r#"{"a":{"n":5,"o":{"p":2}},"l":[3,4]}"#),
-    (r#"with(.a; .j = ((.zz[]? | [key]), key))"#, r#"{"a":{"n":1,"o":{"p":2},"j":"a"},"l":[3,4]}"#),
-    (r#".a |= (.n |= ((select(false) | [key]), key))"#, r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= (select(true) | ((select(false) | 5), key))"#, r#"{"a":{"n":5,"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= ([select(false) | key], 2)", r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
+    ("with(.a.n; . = ((select(false) | [1]), key))", r#"{"a":{"n":"n","o":{"p":2}},"l":[3,4]}"#),
+    ("with(.a.n; . = ((select(false) | 5) // key))", r#"{"a":{"n":5,"o":{"p":2}},"l":[3,4]}"#),
+    ("with(.a; .j = ((.zz[]? | [key]), key))", r#"{"a":{"n":1,"o":{"p":2},"j":"a"},"l":[3,4]}"#),
+    (".a |= (.n |= ((select(false) | [key]), key))", r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= (select(true) | ((select(false) | 5), key))", r#"{"a":{"n":5,"o":{"p":2}},"l":[3,4]}"#),
 ];
 
 #[rustfmt::skip]
 const READS: &[(&str, &str)] = &[
-    (r#".a.n |= ((select(false) | key), 2)"#, r#"{"a":{"n":2,"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= ((select(false) | path), 2)"#, r#"{"a":{"n":2,"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= ((select(false) | 3 | key), 2)"#, r#"{"a":{"n":2,"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= ((select(false) | key), 2)", r#"{"a":{"n":2,"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= ((select(false) | path), 2)", r#"{"a":{"n":2,"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= ((select(false) | 3 | key), 2)", r#"{"a":{"n":2,"o":{"p":2}},"l":[3,4]}"#),
     (r#".a.n |= ((select(false) | {"k": key}), 2)"#, r#"{"a":{"n":2,"o":{"p":2}},"l":[3,4]}"#),
     (r#".a.n |= ((select(false) | key + "x"), 2)"#, r#"{"a":{"n":2,"o":{"p":2}},"l":[3,4]}"#),
-    (r#"with(.a.n; . = ((select(false) | key) // 7))"#, r#"{"a":{"n":7,"o":{"p":2}},"l":[3,4]}"#),
-    (r#"with(.a.n; . = (select(false) | key | [1][0]))"#, r#"{"a":{"n":1,"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= ([select(false) | [key][0]], 2)"#, r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
+    ("with(.a.n; . = ((select(false) | key) // 7))", r#"{"a":{"n":7,"o":{"p":2}},"l":[3,4]}"#),
+    ("with(.a.n; . = (select(false) | key | [1][0]))", r#"{"a":{"n":1,"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= ([select(false) | [key][0]], 2)", r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
     (r#".a.n |= ([select(false) | {"a": key} | .a], 2)"#, r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
-    (r#"with(.a.n; . = (.zz // (select(false) | key)))"#, r#"{"a":{"n":1,"o":{"p":2}},"l":[3,4]}"#),
+    ("with(.a.n; . = (.zz // (select(false) | key)))", r#"{"a":{"n":1,"o":{"p":2}},"l":[3,4]}"#),
 ];
 
 /// An index after a `|` is a stage of its own: over the `[]` a collect answers there, it is `null`.
 #[rustfmt::skip]
 const INDEXED: &[(&str, &str)] = &[
-    (r#".a.n |= ([select(false) | [key] | .[0]], key)"#, r#"{"a":{"n":[null],"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= (select(false) | [key] | .[0])"#, r#"{"a":{"n":null,"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= ((select(false) | [key] | .[0] | 3), key)"#, r#"{"a":{"n":3,"o":{"p":2}},"l":[3,4]}"#),
-    (r#".a.n |= ((select(false) | [key][0] | 3), key)"#, r#"{"a":{"n":3,"o":{"p":2}},"l":[3,4]}"#),
-    (r#".l[] |= ([select(key == 5) | [key] | .[0]], key)"#, r#"{"a":{"n":1,"o":{"p":2}},"l":[[null],[null]]}"#),
-    (r#".l | map(select(key == 5) | [key] | .[0])"#, r#"[null]"#),
+    (".a.n |= ([select(false) | [key] | .[0]], key)", r#"{"a":{"n":[null],"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= (select(false) | [key] | .[0])", r#"{"a":{"n":null,"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= ((select(false) | [key] | .[0] | 3), key)", r#"{"a":{"n":3,"o":{"p":2}},"l":[3,4]}"#),
+    (".a.n |= ((select(false) | [key][0] | 3), key)", r#"{"a":{"n":3,"o":{"p":2}},"l":[3,4]}"#),
+    (".l[] |= ([select(key == 5) | [key] | .[0]], key)", r#"{"a":{"n":1,"o":{"p":2}},"l":[[null],[null]]}"#),
+    (".l | map(select(key == 5) | [key] | .[0])", "[null]"),
 ];
 
 fn check(rows: &[(&str, &str)]) -> Result<()> {
