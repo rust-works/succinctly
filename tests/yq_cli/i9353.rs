@@ -96,3 +96,22 @@ fn a_key_read_after_a_write_is_not_re_emitted_by_a_fold() {
         "[]",
     );
 }
+
+/// Where the update reads the loop variable's node, the rule is asked of the source as written, so
+/// an empty source that is not itself a pipe with such a stage folds nothing.
+#[test]
+fn a_fold_that_reads_its_variables_node_folds_nothing_over_an_empty_source() {
+    check(r#"{"x": []} | (.x[] as $z ireduce (0; $z | tag))"#, "0");
+    check(
+        r#"{"x": 1} | (key as $z ireduce (0; [$z | path, $z]))"#,
+        "0",
+    );
+    check(
+        r#"{"x": 1} | ((select(false) | 3) as $z ireduce (0; $z | tag))"#,
+        r#""!!int""#,
+    );
+    check(
+        r#"{"x": 1} | ((select(false) | "k") as $z ireduce (0; [$z, $z | path]))"#,
+        r#"["k",[]]"#,
+    );
+}

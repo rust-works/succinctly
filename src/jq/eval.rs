@@ -118309,6 +118309,7 @@ fn eval_reduce<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let mut lazy_drive = |source_input: SourceInput, per_element: ForeachElementSink<'_>| -> Flow {
         drive_reduce_source::<W, S>(
             input,
+            patterns,
             source_value(&value, source_input),
             optional,
             per_element,
@@ -118319,6 +118320,7 @@ fn eval_reduce<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         |source_input: SourceInput, per_element: ForeachElementSink<'_>| -> Flow {
             drive_reduce_source::<W, S>(
                 input,
+                patterns,
                 source_value(&value, source_input),
                 optional,
                 per_element,
@@ -126444,13 +126446,19 @@ pub(crate) fn drive_source_against_null<S: EvalSemantics>(
 /// whose literal or `error` stage had an empty input still hands that to the fold, as a plain pipe
 /// does. `drive` runs the source as written, `prefix_yields` one of its prefixes over the source's
 /// input (`None` for one that raised). Jq mode only runs `drive`.
+///
+/// Where the parser wrapped SOURCE to read the loop variable's node (`patterns`, #6088), the rule
+/// is asked of the source as written: the wrapper's `[...]` stage is not one the program has.
 pub(crate) fn drive_yq_reemitting_source<S: EvalSemantics>(
     source: &Expr,
+    patterns: &[Pattern],
     per_item: ForeachElementSink<'_>,
     drive: impl FnOnce(ForeachElementSink<'_>) -> Flow,
     prefix_yields: &mut dyn FnMut(&Expr) -> Option<bool>,
 ) -> Flow {
-    if S::TAG != EvalTag::Yq || !yq_pipe_may_reemit(source) {
+    let node_reads = super::eval_generic::ireduce_node_read_tuple(source, patterns);
+    let written = node_reads.map_or(source, |(written, _)| written);
+    if S::TAG != EvalTag::Yq || !yq_pipe_may_reemit(written) {
         return drive(per_item);
     }
     let mut produced = false;
@@ -126464,8 +126472,12 @@ pub(crate) fn drive_yq_reemitting_source<S: EvalSemantics>(
     // A stage that holds a value read elsewhere (a positioned filter's `key`, a variable) may
     // stand for a read that yields nothing here, so it is left out.
     let holds_a_read = |e: &Expr| matches!(e, Expr::TrackedVar(_) | Expr::DeferredVar(_));
-    match yq_reemit_after_empty_stage(source, prefix_yields) {
+    match yq_reemit_after_empty_stage(written, prefix_yields) {
         Some(reemitted) if !super::walk::any_subexpr(&reemitted, &mut |e| holds_a_read(e)) => {
+            let reemitted = match node_reads {
+                Some((_, tuple)) => Expr::pipe(vec![reemitted, tuple.clone()]),
+                None => reemitted,
+            };
             let _reemit = yq_empty_reemit::enter();
             drive_source_against_null::<S>(&reemitted, false, per_item)
         }
@@ -126476,6 +126488,7 @@ pub(crate) fn drive_yq_reemitting_source<S: EvalSemantics>(
 /// [`drive_yq_reemitting_source`] for a source run over a cursor value.
 fn drive_reduce_source<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     source: &Expr,
+    patterns: &[Pattern],
     value: StandardJson<'_, W>,
     optional: bool,
     per_item: ForeachElementSink<'_>,
@@ -126483,6 +126496,7 @@ fn drive_reduce_source<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ) -> Flow {
     drive_yq_reemitting_source::<S>(
         source,
+        patterns,
         per_item,
         |sink| drive(source, value.clone(), optional, sink),
         &mut |prefix| query_result_yields(&eval_single::<W, S>(prefix, value.clone(), optional)),
@@ -127228,6 +127242,7 @@ fn each_reduce<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let mut drive = |source_input: SourceInput, per_element: ForeachElementSink<'_>| -> Flow {
         drive_reduce_source::<W, S>(
             input,
+            patterns,
             source_value(&value, source_input),
             optional,
             per_element,

@@ -26553,6 +26553,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                 &mut |source_input, per_element| {
                     drive_fold_source_generic::<S, V>(
                         input,
+                        patterns,
                         source_input,
                         &value,
                         optional,
@@ -26640,6 +26641,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                 &mut |source_input, per_element| {
                     drive_fold_source_generic::<S, V>(
                         input,
+                        patterns,
                         source_input,
                         &value,
                         optional,
@@ -28835,6 +28837,7 @@ fn drive_foreach_expr_generic<S: EvalSemantics, V: DocumentValue>(
 /// ([`crate::jq::eval::drive_source_against_null`]).
 fn drive_fold_source_generic<S: EvalSemantics, V: DocumentValue>(
     source: &Expr,
+    patterns: &[Pattern],
     source_input: crate::jq::eval::SourceInput,
     value: &V,
     optional: bool,
@@ -28846,6 +28849,7 @@ fn drive_fold_source_generic<S: EvalSemantics, V: DocumentValue>(
         // #9353: a yq fold source runs under the empty-stage rule, as a plain pipe does.
         crate::jq::eval::SourceInput::Real => crate::jq::eval::drive_yq_reemitting_source::<S>(
             source,
+            patterns,
             per_item,
             |sink| {
                 drive_foreach_expr_generic::<S, V>(
@@ -28915,6 +28919,7 @@ fn each_reduce_generic<S: EvalSemantics, V: DocumentValue>(
         &mut |source_input, per_element| {
             drive_fold_source_generic::<S, V>(
                 input,
+                patterns,
                 source_input,
                 &value,
                 optional,
@@ -28988,6 +28993,7 @@ fn each_foreach_generic<S: EvalSemantics, V: DocumentValue>(
         &mut |source_input, per_element| {
             drive_fold_source_generic::<S, V>(
                 input,
+                patterns,
                 source_input,
                 &value,
                 optional,
@@ -41525,7 +41531,7 @@ fn fold_together<S: EvalSemantics, V: DocumentValue>(
 /// (#6088): `(SRC) | [., [READ], ...]` bound by a destructuring pattern whose
 /// read variables carry a `\u{1}` no program can spell. Answers `SRC` and the
 /// tuple, or `None` for any other source.
-fn ireduce_node_read_tuple<'a>(
+pub(crate) fn ireduce_node_read_tuple<'a>(
     input: &'a Expr,
     patterns: &[Pattern],
 ) -> Option<(&'a Expr, &'a Expr)> {
