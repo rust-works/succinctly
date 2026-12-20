@@ -153174,7 +153174,7 @@ impl<'a> RecordedKeyIndex<'a> {
     }
 
     fn next_for<C: DocumentCursor>(&mut self, display: &str, cursor: &C) -> YqMatchNode<'static> {
-        self.next(display, cursor.bridged_key_note())
+        self.next(display, cursor.bridged_key_note(display))
     }
 
     /// `note` is [`DocumentCursor::bridged_key_note`]'s answer for the key.

@@ -66541,7 +66541,7 @@ fn yq_omit_pick_of_document_object<V: DocumentValue>(
     // A mapping that came over the reindex bridge carries what its keys are (#6547), and
     // `int_mapping_keys` may have recorded key nodes for a JSON-backed cursor (#8262): `eval.rs`
     // matches by both.
-    if cursor.bridged_key_note().is_some()
+    if cursor.bridged_key_note("").is_some()
         || (cursor.kind().is_none() && crate::jq::eval::int_mapping_keys::has_key_nodes())
     {
         return None;
