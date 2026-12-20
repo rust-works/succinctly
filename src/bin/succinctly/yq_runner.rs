@@ -39,8 +39,8 @@ use succinctly::jq::{
     self, alias_identity, assert_value_tree_depth, is_alias_sensitive_assign,
     nesting_depth_exceeded_message, nonfinite_display_string, nonfinite_literal_display,
     sync_aliased_paths, sync_merged_members, ArithOp, AssignOp, Builtin, DefScope, EvalError, Expr,
-    FormatType, KeyNote, Literal, LuaOptions, MergeFlags, MetaSlot, NumberRepr, ObjectKey,
-    ObjectMap, OwnedValue, QueryResult, TomlCommentSource, XmlOptions, YqOutputEncoder,
+    FormatType, KeyNote, KeyNotes, Literal, LuaOptions, MergeFlags, MetaSlot, NumberRepr,
+    ObjectKey, ObjectMap, OwnedValue, QueryResult, TomlCommentSource, XmlOptions, YqOutputEncoder,
     YqSemantics,
 };
 use succinctly::json::light::JsonCursor;
@@ -29490,16 +29490,18 @@ fn join_block_entries(entries: Vec<(String, bool)>) -> String {
 /// always did; only the other cases collect. Kept as one small enum so the iterator's state stays
 /// out of `emit_yaml_value_at_depth`'s frame, which the nesting-depth guard is sized against (#1017).
 enum ObjectEntries<'a> {
-    Plain(succinctly::jq::field_map::Iter<'a, OwnedValue>),
+    Plain(
+        succinctly::jq::field_map::Iter<'a, OwnedValue>,
+        Option<&'a KeyNotes>,
+    ),
     Listed(std::vec::IntoIter<ObjectEntry<'a>>),
 }
 
 /// One entry of a mapping: its key, its value, whether it wears the record the tree keeps for the
 /// live (last) entry of its key, and, for a shadow, its position among that key's earlier entries
 /// (0 for the first), which is how [`field_comments_of`] finds the spelling the tree kept for it
-/// (#6335). Last, whether its key is a string that nothing in the tree says to quote
-/// ([`records_by_key_type`]).
-type ObjectEntry<'a> = (&'a str, &'a OwnedValue, bool, usize, bool);
+/// (#6335). Last, what the mapping notes of its key, where that is more than its text (#6547).
+type ObjectEntry<'a> = (&'a str, &'a OwnedValue, bool, usize, Option<&'a KeyNote>);
 
 /// Counts the entries seen per key: the one definition of "the n-th earlier entry of this key"
 /// that the writer ([`ObjectEntries`]) and the `to_entries` trace
@@ -29526,7 +29528,7 @@ impl<'a> KeyCounts<'a> {
 impl<'a> ObjectEntries<'a> {
     fn of(obj: &'a ObjectMap, comments: &CommentTree, sort_keys: bool) -> Self {
         if !sort_keys && !obj.has_shadows() {
-            return Self::Plain(obj.iter());
+            return Self::Plain(obj.iter(), obj.key_notes());
         }
         Self::Listed(Self::listed(obj, comments, sort_keys).into_iter())
     }
@@ -29536,7 +29538,7 @@ impl<'a> ObjectEntries<'a> {
         let mut entries: Vec<_> = obj
             .occurrences()
             .flagged()
-            .map(|(k, v, live)| (k, v, live, 0, false))
+            .map(|(k, v, live)| (k, v, live, 0, None))
             .collect();
         // Only a tree that kept a shadow leaf (its spelling, comment, tag or quoting) has anything
         // to find by ordinal; the rest print plain, so no entry is numbered.
@@ -29564,8 +29566,12 @@ impl<'a> ObjectEntries<'a> {
                 }
             }
         }
-        if obj.has_shadows() && obj.key_notes().is_some() {
-            records_by_key_type(&mut entries, &obj.occurrence_notes(), comments);
+        let notes = obj.occurrence_notes();
+        for (entry, note) in entries.iter_mut().zip(&notes) {
+            entry.4 = written_note(entry.0, *note);
+        }
+        if obj.has_shadows() && !notes.is_empty() {
+            records_by_key_type(&mut entries, &notes, comments);
         }
         // Sorting is stable, so a key's entries keep their document order.
         if sort_keys {
@@ -29581,7 +29587,10 @@ impl<'a> Iterator for ObjectEntries<'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Plain(iter) => iter.next().map(|(k, v)| (k, v, true, 0, false)),
+            Self::Plain(iter, notes) => iter.next().map(|(k, v)| {
+                let note = notes.and_then(|notes| notes.live(k));
+                (k, v, true, 0, written_note(k, note))
+            }),
             Self::Listed(iter) => iter.next(),
         }
     }
@@ -29589,15 +29598,12 @@ impl<'a> Iterator for ObjectEntries<'a> {
 
 /// Give each of the entries that share a key's text the tree record that is of its own type, where
 /// a filter put them together (#6547). The tree finds a record by the text, so `.m += {"1": 9}`
-/// over `1: a # c` left the integer key's comment on the new string entry, and both keys bare.
-///
-/// `notes` has the note of each entry. An entry whose key is a string with no quoted record is
-/// flagged, so that it is not written as the other type.
+/// over `1: a # c` left the integer key's comment on the new string entry.
 #[cold]
 #[inline(never)]
-fn records_by_key_type(
-    entries: &mut [ObjectEntry<'_>],
-    notes: &[Option<&KeyNote>],
+fn records_by_key_type<'a>(
+    entries: &mut [ObjectEntry<'a>],
+    notes: &[Option<&'a KeyNote>],
     comments: &CommentTree,
 ) {
     let mut by_text: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
@@ -29605,22 +29611,20 @@ fn records_by_key_type(
         by_text.entry(*key).or_default().push(at);
     }
     for (key, places) in by_text.into_iter().filter(|(_, places)| places.len() > 1) {
-        let note_of = |at: usize| notes.get(at).copied().flatten();
         let live = places[places.len() - 1];
-        let held: Vec<_> = places.iter().map(|at| note_of(*at)).collect();
+        let held: Vec<_> = places.iter().map(|at| notes[*at]).collect();
+        // The types differ, so a string is one whatever its text.
+        if held.iter().any(|note| *note != held[0]) {
+            for &at in &places {
+                entries[at].4 = notes[at];
+            }
+        }
         let wearer = record_wearer(comments, key, &held).map(|nth| places[nth]);
         if wearer != Some(live) {
             (entries[live].2, entries[live].3) = (false, usize::MAX);
             if let Some(at) = wearer {
                 (entries[at].2, entries[at].3) = (true, 0);
             }
-        }
-        for at in places {
-            let (_, _, wears_live, ordinal, unquoted_string) = &mut entries[at];
-            let record = key_comments_of(comments, key, *wears_live, *ordinal);
-            *unquoted_string = note_of(at) == Some(&KeyNote::Str)
-                && record.key_style(key).is_empty()
-                && record.key_tag(key).is_none();
         }
     }
 }
@@ -30089,12 +30093,12 @@ fn emit_yaml_value_at_depth(
                 // Flow style for nested in flow context
                 let ci = flow_continuation(indent, &config.indent_str);
                 let child_indent = flow_child_indent(&ci, &config.indent_str);
-                let render_flow_field = |(k, v, live, ordinal, string): ObjectEntry<'_>| {
+                let render_flow_field = |(k, v, live, ordinal, note): ObjectEntry<'_>| {
                     let kc = key_comments_of(comments, k, live, ordinal);
                     let key = with_key_anchor(
                         kc,
                         k,
-                        emit_quoted_key(kc, k, true, config.json_sourced_floats, string),
+                        emit_quoted_key(kc, k, true, config.json_sourced_floats, note),
                         true,
                     );
                     let field_comments = field_comments_of(comments, k, live, ordinal);
@@ -30117,7 +30121,7 @@ fn emit_yaml_value_at_depth(
                         .map(|item| match item {
                             MappedEmitItem::Merge(entry) => render_flow_merge_entry(entry),
                             MappedEmitItem::Local(k, v) => {
-                                render_flow_field((k, v, true, 0, false))
+                                render_flow_field((k, v, true, 0, written_note(k, obj.key_note(k))))
                             }
                         })
                         .collect(),
@@ -30137,7 +30141,7 @@ fn emit_yaml_value_at_depth(
                 with_container_tag(value, comments, rendered)
             } else {
                 // Block style mapping
-                let render_block_field = |(k, v, live, ordinal, string): ObjectEntry<'_>,
+                let render_block_field = |(k, v, live, ordinal, note): ObjectEntry<'_>,
                                           next_has_head: bool|
                  -> (String, bool) {
                     let kc = key_comments_of(comments, k, live, ordinal);
@@ -30197,7 +30201,7 @@ fn emit_yaml_value_at_depth(
                         Some(with_key_anchor(
                             kc,
                             k,
-                            emit_quoted_key(kc, k, false, config.json_sourced_floats, string),
+                            emit_quoted_key(kc, k, false, config.json_sourced_floats, note),
                             false,
                         ))
                     }
@@ -30218,7 +30222,7 @@ fn emit_yaml_value_at_depth(
                         with_key_anchor(
                             kc,
                             k,
-                            emit_quoted_key(kc, k, false, config.json_sourced_floats, string),
+                            emit_quoted_key(kc, k, false, config.json_sourced_floats, note),
                             false,
                         )
                     });
@@ -30416,7 +30420,10 @@ fn emit_yaml_value_at_depth(
                                             }
                                         },
                                     );
-                                    render_block_field((k, v, true, 0, false), next_has_head)
+                                    render_block_field(
+                                        (k, v, true, 0, written_note(k, obj.key_note(k))),
+                                        next_has_head,
+                                    )
                                 }
                             })
                             .collect()
@@ -31179,20 +31186,33 @@ fn yaml_quote_string_with_style(s: &str, style: &str, in_flow: bool, json_source
     }
 }
 
+/// The note `key` is written by: that it is a string counts only where its text is an integer as a
+/// number prints one. Any other such key is written as the presentation says, and bare without one:
+/// under `--jq-extensions` the bare key of `{true: 5}`, which yq writes plain, is noted as a string.
+fn written_note<'a>(key: &str, note: Option<&'a KeyNote>) -> Option<&'a KeyNote> {
+    let integer = || key.parse::<i64>().is_ok_and(|n| n.to_string() == key);
+    note.filter(|note| **note != KeyNote::Str || integer())
+}
+
 /// Quote a mapping key for YAML emission, keeping an explicitly tagged plain `<<` (`!!str <<`,
 /// `!!merge <<`, `!custom <<`) unquoted behind its tag while quoting any untagged string `"<<"`
-/// key (#8740). `string` says that the key is a string though it has no style
-/// ([`records_by_key_type`]).
+/// key (#8740). An untagged key is written as the type `note` says it has, where the tree's record
+/// is of another or has none: a key a filter added, or took from another mapping (#6547).
 fn emit_quoted_key(
     kc: &CommentTree,
     k: &str,
     flow: bool,
     json_sourced: bool,
-    string: bool,
+    note: Option<&KeyNote>,
 ) -> String {
-    let style = match kc.key_style(k) {
-        "" if string => KEY_STYLE_STRING,
-        style => style,
+    let style = match (kc.key_style(k), note) {
+        ("", Some(KeyNote::Str)) if kc.key_tag(k).is_none() => KEY_STYLE_STRING,
+        ("single" | "double" | KEY_STYLE_STRING, Some(KeyNote::Plain))
+            if kc.key_tag(k).is_none() =>
+        {
+            ""
+        }
+        (style, _) => style,
     };
     if k == "<<" && style.is_empty() && kc.key_tag(k).is_some() {
         return String::from("<<");

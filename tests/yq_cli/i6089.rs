@@ -436,12 +436,6 @@ const GAPS: &[(&str, &str, &str, &str)] = &[
         "- true\n",
     ),
     // A name computed by a filter the presentation replay does not read is a plain key.
-    (
-        "a:\n  x: 3\n  y: 4\n",
-        "(.a.x | key) = (.a.y | tostring)",
-        "a:\n  4: 3\n  y: 4\n",
-        "a:\n  \"4\": 3\n  y: 4\n",
-    ),
 ];
 
 #[test]

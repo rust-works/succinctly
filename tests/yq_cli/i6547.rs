@@ -434,3 +434,62 @@ fn a_rename_reads_the_typed_key_6547() -> Result<()> {
     }
     Ok(())
 }
+
+/// A key is written as the type its mapping notes, whatever spelling the tree kept for its text: one
+/// that came from another mapping, or that a filter made (#6547).
+#[test]
+fn a_lone_key_is_written_by_its_type_6547() -> Result<()> {
+    for (doc, filter, want) in [
+        (
+            "m: {k: a}\nn: {\"2\": z}\n",
+            ".m += .n | .m",
+            "{k: a, \"2\": z}\n",
+        ),
+        (
+            "m: {\"2\": b}\nn: {2: z}\n",
+            ".m *= .n | del(.m[]) | .m",
+            "{2: z}\n",
+        ),
+        (
+            "l: [{1: x}, {\"1\": x}, {1: x}]\n",
+            ".l -= [{\"1\": \"x\"}]",
+            "l: [{1: x}, {1: x}]\n",
+        ),
+        (
+            "a: {x: 3, y: 4}\n",
+            "(.a.x | key) = (.a.y | tostring)",
+            "a: {\"4\": 3, y: 4}\n",
+        ),
+        (
+            "m: {}\n",
+            ".m[\"1\"] = 5 | .m.z = 1",
+            "m:\n  \"1\": 5\n  z: 1\n",
+        ),
+        ("a: 1\n", "{\"1\": .a}", "\"1\": 1\n"),
+        (
+            "a: 1\n",
+            "select(false) | {(1): 2, (true): 3}",
+            "1: 2\ntrue: 3\n",
+        ),
+        ("a: 1\n", "1 as $k | select(false) | {$k: 2}", "1: 2\n"),
+        (
+            "a: 1\n",
+            "\"1\" as $k | select(false) | {$k: 2}",
+            "\"1\": 2\n",
+        ),
+        // Beside a key of the same text and another type, a string is quoted whatever its text.
+        (
+            "m: {true: a}\n",
+            ".m += {\"true\": 9}",
+            "m: {true: a, \"true\": 9}\n",
+        ),
+        // A null, a boolean and `0x1` are keys of their own type that a filter notes as strings.
+        ("m: {a: 1}\n", ".m[~] = 5", "m: {a: 1, ~: 5}\n"),
+        ("m: {a: 1}\n", ".m[true] = 5", "m: {a: 1, true: 5}\n"),
+        ("m: {a: 1}\n", ".m[0x1] = 5", "m: {a: 1, 0x1: 5}\n"),
+    ] {
+        let got = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!(got, (want.to_string(), 0), "{filter} on {doc:?}");
+    }
+    Ok(())
+}
