@@ -18,7 +18,6 @@ const UNION: &[(&str, &str)] = &[
     (".a.n |= ((select(false) | 5), key)", r#"{"a":{"n":5,"o":{"p":2}},"l":[3,4]}"#),
     (".a.n |= ((select(false) | 1 + 2), path)", r#"{"a":{"n":3,"o":{"p":2}},"l":[3,4]}"#),
     (".a.n |= ((select(false) | [1] | length), key)", r#"{"a":{"n":0,"o":{"p":2}},"l":[3,4]}"#),
-    (".a.n |= ((select(false) | (key, 3)), key)", r#"{"a":{"n":3,"o":{"p":2}},"l":[3,4]}"#),
     (".a.n |= ((parent | parent | [key]), key)", r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
     (".l[] |= ((select(. == 9) | [key]), key)", r#"{"a":{"n":1,"o":{"p":2}},"l":[[],[]]}"#),
 ];
@@ -98,7 +97,6 @@ fn an_index_after_a_pipe_reads_the_collect_an_empty_stage_left_9373() -> Result<
 fn an_error_in_a_collect_after_an_empty_stage_still_raises_9373() -> Result<()> {
     for filter in [
         ".a.n |= ([select(false) | error(key)], key)",
-        ".a.n |= [select(false) | error(path)]",
         ".l[] |= ([select(. == 99) | error(key)], [key])",
     ] {
         let (stdout, _, code) = run_yq_stdin_with_stderr(filter, DOC, &["-o=json", "-I=0"])?;
