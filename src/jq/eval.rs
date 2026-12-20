@@ -8130,6 +8130,28 @@ pub mod alias_identity {
         .unwrap_or(false)
     }
 
+    /// Whether a write at `below`, read from the node at `target`, replaces a node under which a
+    /// `<<` merge brings in members (#9371). A step that names no one slot answers `true` where a
+    /// member lies under what was named so far.
+    pub(crate) fn replaces_merged_members(target: &Expr, below: &Expr, doc: &OwnedValue) -> bool {
+        with_table(|table| {
+            let mut components = Vec::new();
+            push_path_components(&mut components, target);
+            push_path_components(&mut components, below);
+            let mut node = Some(doc);
+            let mut position: Vec<OwnedValue> = Vec::new();
+            for component in &components {
+                let Some(step) = resolve_step_for_container(component, node, true) else {
+                    break;
+                };
+                node = child(node, &step);
+                position.push(step);
+            }
+            table.has_merged_under(&position)
+        })
+        .unwrap_or(false)
+    }
+
     /// Whether a write at `below`, read from the node at `target`, may go on through an alias that
     /// lies under `target` (#9311): that write reaches the anchor's node, which the copy an update
     /// body runs on does not hold. `at_end` asks the same for a path that ends at an alias, which an
@@ -9830,6 +9852,14 @@ pub mod alias_identity {
     }
 
     pub(crate) fn slice_members_may_leave_copy(_path: &Expr, _doc: &OwnedValue) -> bool {
+        false
+    }
+
+    pub(crate) fn replaces_merged_members(
+        _target: &Expr,
+        _below: &Expr,
+        _doc: &OwnedValue,
+    ) -> bool {
         false
     }
 
@@ -62119,8 +62149,11 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             core::cmp::Reverse(steps.len())
         });
     }
+    let replaces_members = body_on_document
+        && update_replaces_merged_members(path_expr, &targeted, filter_expr, &result);
     let body_on_document = body_on_document
         && (reads_on_document
+            || replaces_members
             || targeted.iter().any(|(target, alias)| {
                 body_needs_document(target, alias.is_some(), filter_expr, &result)
             }));
@@ -62328,7 +62361,10 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     for idx in 0..paths.len() {
         if body_on_document {
             let on_document = reads_on_document
-                || body_needs_document(&paths[idx], target_was_alias[idx], filter_expr, &result);
+                || body_needs_document(&paths[idx], target_was_alias[idx], filter_expr, &result)
+                || (replaces_members
+                    && !is_root_path(&paths[idx])
+                    && body_replaces_merged_members(&paths[idx], filter_expr, &result, true));
             match eval_update_body_for_one::<S>(
                 &mut result,
                 &mut pre,
@@ -63054,6 +63090,81 @@ fn body_is_write_chain(body: &Expr, at_target: bool) -> bool {
         Expr::Builtin(Builtin::Del(path)) => !is_root_path(path) && !path_leaves_the_target(path),
         _ => false,
     }
+}
+
+/// Whether a write of `body` replaces a node at or below `target` that holds merged members
+/// (#9371). The body's own run over a copy of the target cannot tell that write from one through
+/// a member, and so wrote the member's source; as a write to the document it leaves it alone. A
+/// `?` merge writes only keys the node has of its own, and leaves merged ones out only over the
+/// document as read, so it counts only as the body's one write (`lone`).
+fn body_replaces_merged_members(target: &Expr, body: &Expr, doc: &OwnedValue, lone: bool) -> bool {
+    let replaces = |path: &Expr| alias_identity::replaces_merged_members(target, path, doc);
+    match body {
+        Expr::Paren(inner) => body_replaces_merged_members(target, inner, doc, lone),
+        Expr::Pipe(stages) => stages
+            .iter()
+            .any(|stage| body_replaces_merged_members(target, stage, doc, false)),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            body_replaces_merged_members(target, then_branch, doc, lone)
+                || body_replaces_merged_members(target, else_branch, doc, lone)
+        }
+        Expr::Update { path, filter } => {
+            if is_alias_sensitive_assign(filter) && !assigns_to_its_own_target(filter) {
+                body_runs_on_document(filter)
+                    && body_replaces_merged_members(&path_below(target, path), filter, doc, lone)
+            } else {
+                replaces(path)
+            }
+        }
+        Expr::CompoundAssign {
+            op: AssignOp::Mul(flags),
+            path,
+            ..
+        } if flags.only_existing => lone && replaces(path),
+        Expr::Assign { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. } => replaces(path),
+        _ => false,
+    }
+}
+
+/// The most targets [`update_replaces_merged_members`] runs one at a time.
+const MEMBER_REWRITE_TARGETS: usize = 16;
+
+/// Whether an update has to run its body as writes to the document for
+/// [`body_replaces_merged_members`]. Not where its path, a target or the body goes through a
+/// slice: yq discards a write through one (#1101), so a later write of the body would read the
+/// document as it was, and go through the merge the first had replaced. A target at a time reads the whole document for each, so more
+/// than [`MEMBER_REWRITE_TARGETS`] only where the body runs at all of them in one pass.
+fn update_replaces_merged_members(
+    path_expr: &Expr,
+    targets: &[(Expr, Option<Expr>)],
+    body: &Expr,
+    doc: &OwnedValue,
+) -> bool {
+    let sliced = |expr: &Expr| {
+        any_subexpr(expr, &mut |e| {
+            matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+        })
+    };
+    if sliced(path_expr) || sliced(body) || targets.iter().any(|(target, _)| sliced(target)) {
+        return false;
+    }
+    let any = targets.iter().any(|(target, _)| {
+        !is_root_path(target) && body_replaces_merged_members(target, body, doc, true)
+    });
+    if !any || targets.len() <= MEMBER_REWRITE_TARGETS {
+        return any;
+    }
+    let paths: Vec<Expr> = targets.iter().map(|(target, _)| target.clone()).collect();
+    let (mut selects, mut stages) = (Vec::new(), Vec::new());
+    push_body_writes(body, &mut selects, &mut stages)
+        && selects.is_empty()
+        && body_writes_commute(doc, &paths, &stages)
 }
 
 /// Whether an update body asks a condition of the node it stands on.

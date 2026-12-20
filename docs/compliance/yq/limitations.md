@@ -139,6 +139,7 @@ Whether the redirect applies is one answer per update, so a body that writes bel
 - `.b |= (del(.p) | . = {"p": 3})`, where yq empties the shared node (`a: &x {}`) and here it keeps `p: 1`.
 
 An update body that writes through an alias *below* its target (`.refs |= (.[0].p = 9)` over `refs: [*x]`, `.svcs[] |= del(.env.p)`, `with(.m; .x.p = 9)`) reaches the anchor's node too ([#9311](https://github.com/rust-works/succinctly/issues/9311)).
+A body that replaces or merges into a mapping holding `<<: *x` writes that mapping and leaves `x` alone ([#9371](https://github.com/rust-works/succinctly/issues/9371)), except over a fan-out of more than 16 targets whose writes read the document (`.l[] |= (.e = .n)`), which runs on each target's copy as before and still writes a merged member's new value to `x`.
 Such a body runs as writes to the document with the target's path in front, as `.refs[0].p = 9` would.
 A write below a navigating stage (`.svcs | .a.env.X = 9`) reaches the other aliases in its result as well, unless the document with every alias written out is over eight times its own size and over half a million nodes: past that only the alias written through changes, because following the rest needs that much memory ([#9321](https://github.com/rust-works/succinctly/issues/9321)).
 Targets that share a node take turns on it in yq's order: an update runs them from the last to the first, a `with` from the first to the last.
