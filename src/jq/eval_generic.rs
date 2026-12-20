@@ -32326,6 +32326,86 @@ fn yq_each_as_slice<S: EvalSemantics, V: DocumentValue>(
     Some(Flow::Exhausted)
 }
 
+/// Whether a yq `as` source ends in a stage that makes a value from a node and stands it where the
+/// node stood (`.b + 1`, `.k | length`, #9443). Any other source binds a document node, which the
+/// cursor route names itself, or a value that stands nowhere.
+fn yq_bind_source_computes(source: &Expr) -> bool {
+    match strip_parens(source) {
+        Expr::Pipe(stages) => stages.last().is_some_and(yq_bind_source_computes),
+        stage => matches!(
+            owned_identity_rule(stage),
+            Some(
+                OwnedIdentityRule::Keeps
+                    | OwnedIdentityRule::LeftOperand
+                    | OwnedIdentityRule::DetachesContainer
+                    | OwnedIdentityRule::KeyNode
+            )
+        ),
+    }
+}
+
+/// [`each_as_generic`] in yq mode for a computed source whose value the body reads for where it
+/// stands (#9443): `(.b + 1) as $v | $v | path` is `["b"]`. After a stage of its own pipe such an
+/// `as` runs on the owned identity route, which knows the position. One at the start of a
+/// pipe, or alone in a collect or a right side, was bound on the cursor route, which names document
+/// nodes only, so the value stood nowhere. Only the source runs on the identity route here: the
+/// body stays on the cursor route, where it reads the document's own nodes.
+///
+/// `None` leaves the bind to [`each_as_generic`]: a body that reads no position, a source the
+/// identity route does not run, and one that yielded nothing, which has no effect to repeat.
+#[cold]
+#[inline(never)]
+fn yq_each_as_computed<S: EvalSemantics, V: DocumentValue>(
+    source: &Expr,
+    var: &str,
+    body: &Expr,
+    value: &V,
+    optional: bool,
+    root: V::Cursor,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    if !yq_bind_source_computes(source)
+        || !(needs_path_context(body) || expr_reads_any_yq_node_getter(body))
+        || !super::eval::as_body_reads_var_for::<S>(body, var).reads
+        || !owned_identity_pipe_supported_in::<S>(owned_identity_body_stages(source))
+        || super::eval::walk_body_may_have_effects(source)
+    {
+        return None;
+    }
+    let previous = node_origin::capture_as_scope::<S>();
+    let alias_scope = super::eval::alias_identity::Scope::<S>::enter();
+    let source_scope = super::eval::yq_as_source_scope::<S>();
+    // STYLE-0012: a document that does not decode is left to the cursor route, which raises it.
+    let input = to_owned_with_cursor::<_, S>(value, Some(root)).ok()?;
+    let id = OwnedIdentity::<V>::kept(root);
+    let ((bound, control), from_empty) = yq_empty_reemit::track(|| {
+        owned_identity_bind_values::<S, V>(source, &input, &id, optional)
+    });
+    drop(source_scope);
+    if from_empty || (bound.is_empty() && control.is_none()) {
+        return None;
+    }
+    for (val, origin, yq_origin) in bound {
+        let _body_alias = alias_scope.enter_body();
+        let slot = may_need_var_slot(body)
+            .then(|| yq_bind_slot_from_origin(source, origin.as_ref(), Some(&root)))
+            .flatten();
+        let substitute =
+            || substitute_bound_var_from_with_yq_slot::<S>(source, body, var, &val, origin, slot);
+        let substituted = match &yq_origin {
+            Some(from) => with_yq_bound_origin(from, substitute),
+            None => substitute(),
+        };
+        let _body_scope = node_origin::restore_as_scope::<S>(&previous);
+        let _suspend_reemit = yq_empty_reemit::suspend();
+        match eval_each_generic::<S, V>(&substituted, value.clone(), optional, Some(root), sink) {
+            Flow::Exhausted => {}
+            other => return Some(other),
+        }
+    }
+    Some(control.map_or(Flow::Exhausted, Flow::Escaped))
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn each_as_mode_ext<S: EvalSemantics, V: DocumentValue>(
@@ -32353,7 +32433,8 @@ fn each_as_mode_ext<S: EvalSemantics, V: DocumentValue>(
                 return Some(flow);
             }
         }
-        return yq_each_as_slice::<S, V>(expr, var, body, value, optional, root, sink);
+        return yq_each_as_slice::<S, V>(expr, var, body, value, optional, root, sink)
+            .or_else(|| yq_each_as_computed::<S, V>(expr, var, body, value, optional, root, sink));
     }
     if cursor.is_some() && matches!(strip_parens(expr), Expr::Literal(_)) {
         return None;
