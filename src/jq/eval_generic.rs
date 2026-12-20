@@ -16775,8 +16775,9 @@ fn yq_hoist_binding(flat: &mut Vec<Expr>) {
 /// Whether the pipe is one parenthesised pipe or binding that reads a node's metadata and does not
 /// end in that metadata. It runs at the cursor: the identity route holds a copy, whose members have
 /// no style, line or own tag (#9381). A group that ends in the metadata, or has a stage after it,
-/// stays on the identity route, which keeps the position of the computed value.
-fn yq_group_reads_node_metadata(exprs: &[Expr]) -> bool {
+/// stays on the identity route, which keeps the position of the computed value. So does a group that
+/// may re-emit over an empty context: yq does that once over every node, the cursor once per node.
+fn yq_group_reads_node_metadata<S: EvalSemantics>(exprs: &[Expr]) -> bool {
     let [stage] = exprs else {
         return false;
     };
@@ -16793,6 +16794,7 @@ fn yq_group_reads_node_metadata(exprs: &[Expr]) -> bool {
     }
     matches!(unwrap_paren(stage), Expr::Pipe(_) | Expr::As { .. })
         && !(node_metadata_getter(last).is_some() || matches!(last, Expr::Builtin(Builtin::Tag)))
+        && !yq_nested_pipe_may_reemit::<S>(stage)
         && yq_stage_reads_metadata(stage)
 }
 
@@ -34510,7 +34512,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
             // element-0 cursor (sequence), never an absent position — keep it on the cursor pipe
             // so `path`/`key`/`is_key`/collection keys/key metadata see the key node directly.
             let yq_stays_at_cursor = matches!(S::TAG, EvalTag::Yq)
-                && (starts_with_bare_first(&exprs[0]) || yq_group_reads_node_metadata(exprs));
+                && (starts_with_bare_first(&exprs[0]) || yq_group_reads_node_metadata::<S>(exprs));
             if !yq_stays_at_cursor && owned_identity_pipe_enters_at_first(exprs) {
                 // STYLE-0012: an undecodable node is the decode failure the
                 // whole query answers with (#1755), not something this
