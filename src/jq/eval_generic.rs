@@ -100,9 +100,9 @@ use super::eval::{
     yq_read_only_context, yq_scalar_text, yq_sort_by, yq_stage_can_reemit, yq_stage_can_reemit_in,
     yq_stage_keeps_doc_for_bind_slot, yq_together_rhs, yq_update_self_delete_is_armed,
     BinaryFanoutRules, ComputedSliceBound, Control, Demand, EmptyOperandOp, EvalError,
-    EvalSemantics, EvalTag, Flow, JqSemantics, LimitN, PathTrail, QueryResult, RangeEnd, RangeNum,
-    Reentry, RestPipe, RestTail, RootWitness, SliceTargetKind, StashedEscape, StashedVerdict,
-    YqSemantics, DEFERRED_BIND_UNRESOLVED, MAX_RANGE_TOTAL,
+    EvalSemantics, EvalTag, Flow, JqSemantics, LimitN, LitKey, PathTrail, QueryResult, RangeEnd,
+    RangeNum, Reentry, RestPipe, RestTail, RootWitness, SliceTargetKind, StashedEscape,
+    StashedVerdict, YqSemantics, DEFERRED_BIND_UNRESOLVED, MAX_RANGE_TOTAL,
 };
 use super::eval::{
     collect_tostream_events, share_path_component, yq_yaml_unwrapped_text, LoopAbort,
@@ -609,7 +609,7 @@ fn plain_number_answer<S: EvalSemantics>(expr: &Expr, number: &OwnedValue) -> Op
                 ));
             }
             let fields = crate::jq::eval::object_from_pairs::<S, _>(pairs).ok()?;
-            Some(OwnedValue::Object(fields.into()))
+            Some(OwnedValue::Object(fields))
         }
         Expr::As {
             expr: source,
@@ -2081,7 +2081,7 @@ fn key_note_of_cursor<C: DocumentCursor>(
         if tag != "!!str" {
             return Some(KeyNote::Tagged(tag.into()));
         }
-        return key_text_may_mislead(key).then_some(KeyNote::Str);
+        return string_key_note(key);
     }
     if !key_text_may_mislead(key) {
         return None;
@@ -2108,10 +2108,15 @@ fn key_note_of_cursor<C: DocumentCursor>(
 /// string whatever it reads as, and any other scalar is what a plain key of that text is.
 fn key_note_of_value(key: &str, value: &OwnedValue) -> Option<KeyNote> {
     match value {
-        OwnedValue::String(_) => key_text_may_mislead(key).then_some(KeyNote::Str),
+        OwnedValue::String(_) => string_key_note(key),
         OwnedValue::Array(_) | OwnedValue::Object(_) => None,
         _ => Some(KeyNote::Plain),
     }
+}
+
+/// The note of the string key `key`: needed only where a plain key of that text is no string.
+pub(crate) fn string_key_note(key: &str) -> Option<KeyNote> {
+    key_text_may_mislead(key).then_some(KeyNote::Str)
 }
 
 /// Whether a plain key spelled `key` is something other than a string, so that the text alone does
@@ -7610,14 +7615,14 @@ impl<const ON: bool> EntryStamps<ON> {
     #[inline]
     fn attach(
         &self,
-        pairs: &[(SharableString, OwnedValue)],
-        map: FieldMap<OwnedValue>,
+        pairs: &[(LitKey, OwnedValue)],
+        map: ObjectMapOf<OwnedValue>,
     ) -> ObjectMapOf<OwnedValue> {
         if ON && self.refs.iter().any(Option::is_some) {
             debug_assert_eq!(self.refs.len(), self.len);
             return entry_sources_cold(pairs, &self.refs, map);
         }
-        map.into()
+        map
     }
 
     /// Whether [`Self::attach`] reads the pairs, so that the `sole` leaf must not take them.
@@ -7656,9 +7661,9 @@ fn stamp_entry_cursor<C: DocumentCursor>(cursor: &C) -> Option<SrcRef> {
 #[cold]
 #[inline(never)]
 fn entry_sources_cold(
-    pairs: &[(SharableString, OwnedValue)],
+    pairs: &[(LitKey, OwnedValue)],
     refs: &[Option<SrcRef>],
-    map: FieldMap<OwnedValue>,
+    map: ObjectMapOf<OwnedValue>,
 ) -> ObjectMapOf<OwnedValue> {
     let table: Rc<[Option<SrcRef>]> = if pairs.len() == refs.len() && map.len() == refs.len() {
         // No key repeats, so the map holds the pairs in their order.
@@ -7677,13 +7682,12 @@ fn entry_sources_cold(
         }
         table.into()
     } else {
-        return map.into();
+        return map;
     };
-    let object: ObjectMapOf<OwnedValue> = map.into();
-    if object.has_shadows() || table.iter().all(Option::is_none) {
-        return object;
+    if map.has_shadows() || table.iter().all(Option::is_none) {
+        return map;
     }
-    object.with_source(Rc::new(NodeSource::origin(0, 0).with_elems(table)))
+    map.with_source(Rc::new(NodeSource::origin(0, 0).with_elems(table)))
 }
 
 /// An object construction whose values are still document nodes (#4044).
@@ -33873,7 +33877,7 @@ fn each_object_entries_generic<S: EvalSemantics, V: DocumentValue, const ON: boo
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
-    acc: &mut Vec<(SharableString, OwnedValue)>,
+    acc: &mut Vec<(LitKey, OwnedValue)>,
     stamps: &mut EntryStamps<ON>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
@@ -33961,7 +33965,7 @@ fn each_object_value_generic<S: EvalSemantics, V: DocumentValue, const ON: bool>
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
-    acc: &mut Vec<(SharableString, OwnedValue)>,
+    acc: &mut Vec<(LitKey, OwnedValue)>,
     stamps: &mut EntryStamps<ON>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
@@ -33978,11 +33982,11 @@ fn each_object_value_generic<S: EvalSemantics, V: DocumentValue, const ON: bool>
                 Err(control) => return escape.stop(control),
             };
             let key_str = match &key {
-                ObjectKeySlot::Literal(s) => SharableString::from(*s),
+                ObjectKeySlot::Literal(s) => LitKey::from(*s),
                 ObjectKeySlot::Computed(key_owned) => match key_owned {
-                    OwnedValue::String(s) => s.clone(),
+                    OwnedValue::String(s) => LitKey::from(s.clone()),
                     _ => match yq_construction_key::<S>(key_owned) {
-                        Some(s) => SharableString::from(s),
+                        Some(s) => LitKey::of_non_string(s),
                         None => {
                             if optional {
                                 return Demand::Continue;
@@ -50986,7 +50990,7 @@ fn group_construct<S: EvalSemantics, V: DocumentValue>(
                 ));
             }
             let fields = super::eval::object_from_pairs::<S, _>(pairs).ok()?;
-            Some(OwnedValue::Object(fields.into()))
+            Some(OwnedValue::Object(fields))
         }
         Expr::Array(inner) => {
             let elements = match unwrap_paren(inner) {
@@ -58210,7 +58214,7 @@ fn object_construction_generic<S: EvalSemantics, V: DocumentValue>(
         }
     }
     let mut objects = Vec::new();
-    let mut acc: Vec<(SharableString, OwnedValue)> = vec_with_capacity(entries.len());
+    let mut acc: Vec<(LitKey, OwnedValue)> = vec_with_capacity(entries.len());
     let built = build_object_entries_stamped::<S, V>(
         entries,
         &value,
@@ -58377,7 +58381,7 @@ fn build_object_entries_stamped<S: EvalSemantics, V: DocumentValue>(
     value: &V,
     optional: bool,
     cursor: Option<V::Cursor>,
-    acc: &mut Vec<(SharableString, OwnedValue)>,
+    acc: &mut Vec<(LitKey, OwnedValue)>,
     out: &mut Vec<OwnedValue>,
 ) -> Result<(), ObjectEscapeGeneric> {
     if entry_stamps_wanted::<S, V::Cursor>(cursor.as_ref()) {
@@ -58416,7 +58420,7 @@ fn each_object_entries_yq_generic<V: DocumentValue, const ON: bool>(
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
-    acc: &mut Vec<(SharableString, OwnedValue)>,
+    acc: &mut Vec<(LitKey, OwnedValue)>,
     stamps: &mut EntryStamps<ON>,
     outer: &node_origin::OriginSnapshot,
     sink: &mut dyn Sink<V>,
@@ -58493,7 +58497,7 @@ fn each_object_value_yq_generic<V: DocumentValue, const ON: bool>(
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
-    acc: &mut Vec<(SharableString, OwnedValue)>,
+    acc: &mut Vec<(LitKey, OwnedValue)>,
     stamps: &mut EntryStamps<ON>,
     outer: &node_origin::OriginSnapshot,
     sink: &mut dyn Sink<V>,
@@ -58512,11 +58516,11 @@ fn each_object_value_yq_generic<V: DocumentValue, const ON: bool>(
                 Err(control) => return escape.stop(control),
             };
             let key_str = match &key {
-                ObjectKeySlot::Literal(s) => SharableString::from(*s),
+                ObjectKeySlot::Literal(s) => LitKey::from(*s),
                 ObjectKeySlot::Computed(key_owned) => match key_owned {
-                    OwnedValue::String(s) => s.clone(),
+                    OwnedValue::String(s) => LitKey::from(s.clone()),
                     _ => match yq_construction_key::<YqSemantics>(key_owned) {
-                        Some(s) => SharableString::from(s),
+                        Some(s) => LitKey::of_non_string(s),
                         None => {
                             if optional {
                                 return Demand::Continue;
@@ -58726,7 +58730,7 @@ fn collect_object_generic<S: EvalSemantics, V: DocumentValue>(
             continue;
         }
         let mut maps = Vec::new();
-        let mut acc: Vec<(SharableString, OwnedValue)> = Vec::new();
+        let mut acc: Vec<(LitKey, OwnedValue)> = Vec::new();
         match build_object_entries_stamped::<S, V>(
             core::slice::from_ref(entry),
             value,
@@ -59069,7 +59073,7 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue, const ON: bo
     optional: bool,
     cursor: Option<V::Cursor>,
     sole: bool,
-    acc: &mut Vec<(SharableString, OwnedValue)>,
+    acc: &mut Vec<(LitKey, OwnedValue)>,
     stamps: &mut EntryStamps<ON>,
     out: &mut Vec<OwnedValue>,
 ) -> Result<(), ObjectEscapeGeneric> {
@@ -59093,7 +59097,7 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue, const ON: bo
         let eval_res = eval_single::<S, V>(&entry.value, value.clone(), optional, cursor);
         match eval_res {
             GenericResult::Owned(val) => {
-                acc.push((SharableString::from(name.as_str()), val));
+                acc.push((LitKey::from(name.as_str()), val));
                 stamps.push::<V::Cursor>(None);
                 let result = build_object_entries_generic::<S, V, ON>(
                     rest, value, optional, cursor, sole, acc, stamps, out,
@@ -59107,7 +59111,7 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue, const ON: bo
                 // decode errors regardless of `optional`, matching `push_generic_owned_values`.
                 let val = to_owned_cursor::<S, _>(&c)
                     .map_err(|e| ObjectEscapeGeneric::Control(Control::Error(e)))?;
-                acc.push((SharableString::from(name.as_str()), val));
+                acc.push((LitKey::from(name.as_str()), val));
                 stamps.push(Some(&c));
                 let result = build_object_entries_generic::<S, V, ON>(
                     rest, value, optional, cursor, sole, acc, stamps, out,
@@ -59120,7 +59124,7 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue, const ON: bo
                 // STYLE-0012: see the `OneCursor` arm above.
                 let val = to_owned::<S, _>(&v)
                     .map_err(|e| ObjectEscapeGeneric::Control(Control::Error(e)))?;
-                acc.push((SharableString::from(name.as_str()), val));
+                acc.push((LitKey::from(name.as_str()), val));
                 stamps.push::<V::Cursor>(None);
                 let result = build_object_entries_generic::<S, V, ON>(
                     rest, value, optional, cursor, sole, acc, stamps, out,
@@ -59144,7 +59148,7 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue, const ON: bo
                 let val_trailing = EntryStamps::<ON>::fold_values::<V, S>(other, &mut vals);
                 let sole = sole && vals.len() == 1;
                 for (val, src) in vals {
-                    acc.push((SharableString::from(name.as_str()), val));
+                    acc.push((LitKey::from(name.as_str()), val));
                     stamps.push_src(src);
                     let result = build_object_entries_generic::<S, V, ON>(
                         rest, value, optional, cursor, sole, acc, stamps, out,
@@ -59187,9 +59191,9 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue, const ON: bo
             // #2508 (yq mode): same rule as `eval::build_object_entries`'s
             // own arm -- see `eval::yq_construction_key`'s doc comment.
             let key_str = match &key {
-                OwnedValue::String(s) => s.clone(),
+                OwnedValue::String(s) => LitKey::from(s.clone()),
                 _ => match yq_construction_key::<S>(&key) {
-                    Some(s) => SharableString::from(s),
+                    Some(s) => LitKey::of_non_string(s),
                     None => {
                         return Err(if optional {
                             ObjectEscapeGeneric::Suppressed
@@ -105679,6 +105683,25 @@ mod direct_select_and_object_fastpath_tests {
             let copied = eval_with_cursor_using::<YqSemantics, _>(&expr, bridge.root());
             let copied = one(copied.into_owned::<YqSemantics>());
             check(&format!("{filter} over a copy"), &copied, expected);
+        }
+
+        // A construction's keys are what the filter wrote or computed, the last one of a repeat.
+        let made = |filter: &str| {
+            let expr = parse_with_mode(filter, ParserMode::Yq).unwrap();
+            let result = eval_with_cursor_using::<YqSemantics, _>(&expr, top);
+            result.into_owned::<YqSemantics>().unwrap().expect("one")
+        };
+        for (filter, expected) in [
+            (r#"{"1": 0, "a": 0}"#, &[("1", str), ("a", None)][..]),
+            (
+                r#"{(1): 0, "a": 0, (true): 0}"#,
+                &[("1", plain), ("a", None), ("true", plain)],
+            ),
+            (r#"{(1): 0, "1": 0}"#, &[("1", str)]),
+            (r#"{"1": 0, (1): 0}"#, &[("1", plain)]),
+            (r#"{"a": .z, (.z): .z}"#, &[("a", None), ("1", plain)]),
+        ] {
+            check(filter, &made(filter), expected);
         }
 
         // `from_entries` makes each key of the value it is given.

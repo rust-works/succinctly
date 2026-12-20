@@ -16493,7 +16493,7 @@ fn build_object_entries<S: EvalSemantics>(
     eval_operand: &mut ObjectSlotEvaluator<'_>,
     optional: bool,
     sole: bool,
-    acc: &mut Vec<(SharableString, OwnedValue)>,
+    acc: &mut Vec<(LitKey, OwnedValue)>,
     out: &mut Vec<OwnedValue>,
 ) -> Result<(), ObjectEscape> {
     let Some((entry, rest)) = entries.split_first() else {
@@ -16505,9 +16505,7 @@ fn build_object_entries<S: EvalSemantics>(
         } else {
             object_from_pairs::<S, _>(acc.iter().cloned())
         };
-        out.push(OwnedValue::Object(
-            object.map_err(ObjectEscape::Error)?.into(),
-        ));
+        out.push(OwnedValue::Object(object.map_err(ObjectEscape::Error)?));
         return Ok(());
     };
 
@@ -16536,9 +16534,9 @@ fn build_object_entries<S: EvalSemantics>(
             // (#8125). `None` here covers jq mode and a container key it
             // does not stringify, both of which keep the original error.
             let key_str = match &key {
-                OwnedValue::String(s) => s.clone(),
+                OwnedValue::String(s) => LitKey::from(s.clone()),
                 _ => match yq_construction_key::<S>(&key) {
-                    Some(s) => SharableString::from(s),
+                    Some(s) => LitKey::of_non_string(s),
                     None => {
                         // A single non-string key is jq's `Cannot use <t>
                         // (<v>) as object key` — the same sentence
@@ -16790,19 +16788,30 @@ fn is_plain_navigation(expr: &Expr) -> bool {
 /// This is the one place a construction's pairs become an object, which is why
 /// the fan-out needs no per-construction flag: a computed key that repeats is
 /// only visible here. jq mode collects straight into the map, as it always did.
-pub(crate) fn object_from_pairs<S: EvalSemantics, K: Into<SharableString>>(
+///
+/// yq matches the keys by their text and keeps the last one's node, so that is the note an entry
+/// gets (#6547): `{(1): 0, "1": 0}` has a string key.
+pub(crate) fn object_from_pairs<S: EvalSemantics, K: Into<LitKey>>(
     pairs: impl IntoIterator<Item = (K, OwnedValue)>,
-) -> Result<FieldMap<OwnedValue>, EvalError> {
+) -> Result<ObjectMapOf<OwnedValue>, EvalError> {
     if S::TAG != EvalTag::Yq {
         return Ok(pairs
             .into_iter()
-            .map(|(k, v)| (k.into(), v))
-            .collect::<FieldMap<OwnedValue>>());
+            .map(|(k, v)| (k.into().text, v))
+            .collect::<FieldMap<OwnedValue>>()
+            .into());
     }
     let pairs = pairs.into_iter();
     let mut map = FieldMap::with_capacity(pairs.size_hint().0);
+    // Every key from the first noted one on, with its note.
+    let mut noted: Vec<(SharableString, Option<super::value::KeyNote>)> = Vec::new();
     for (key, value) in pairs {
-        match map.entry_shared(key.into()) {
+        let key: LitKey = key.into();
+        let note = key.note();
+        if note.is_some() || !noted.is_empty() {
+            noted.push((key.text.clone(), note));
+        }
+        match map.entry_shared(key.text) {
             super::value::field_map::Entry::Vacant(slot) => {
                 slot.insert(value);
             }
@@ -16820,7 +16829,53 @@ pub(crate) fn object_from_pairs<S: EvalSemantics, K: Into<SharableString>>(
             }
         }
     }
+    let mut map = ObjectMapOf::from(map);
+    for (key, note) in noted {
+        map.set_key_note(&key, note);
+    }
     Ok(map)
+}
+
+/// A key of an object construction: its text, and whether it was a string (#6547).
+#[derive(Clone)]
+pub(crate) struct LitKey {
+    text: SharableString,
+    non_string: bool,
+}
+
+impl LitKey {
+    /// The key a value that is no string makes, which reads as `text`.
+    pub(crate) fn of_non_string(text: String) -> Self {
+        Self {
+            text: text.into(),
+            non_string: true,
+        }
+    }
+
+    /// The key's text.
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+
+    /// What the key is beyond its text. The empty key of a container
+    /// ([`yq_construction_key`]) has no scalar to be.
+    fn note(&self) -> Option<super::value::KeyNote> {
+        if self.non_string {
+            return (!self.text.is_empty()).then_some(super::value::KeyNote::Plain);
+        }
+        super::eval_generic::string_key_note(&self.text)
+    }
+}
+
+impl<T: Into<SharableString>> From<T> for LitKey {
+    #[inline]
+    fn from(text: T) -> Self {
+        Self {
+            text: text.into(),
+            non_string: false,
+        }
+    }
 }
 
 /// Object construction holding a bare entry, or a pair that may yield nothing, as yq's
@@ -20325,7 +20380,7 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
     entries: &[super::expr::ObjectEntry],
     value: StandardJson<'a, W>,
     optional: bool,
-    acc: &mut Vec<(SharableString, OwnedValue)>,
+    acc: &mut Vec<(LitKey, OwnedValue)>,
     outer: &super::eval_generic::node_origin::OriginSnapshot,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
@@ -20334,7 +20389,7 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
             Ok(object) => object,
             Err(e) => return Flow::Escaped(Control::Error(e)),
         };
-        return match sink(Item::Owned(OwnedValue::Object(object.into()))) {
+        return match sink(Item::Owned(OwnedValue::Object(object))) {
             Demand::Continue => Flow::Exhausted,
             Demand::Stop => Flow::Stopped { pending: None },
         };
@@ -20342,7 +20397,7 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
 
     match &entry.key {
         ObjectKey::Literal(name) => each_object_value_yq::<W>(
-            Ok(SharableString::from(name.as_str())),
+            Ok(LitKey::from(name.as_str())),
             &entry.value,
             rest,
             value,
@@ -20362,9 +20417,9 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
                         Err(e) => return escape.stop(Control::Error(e)),
                     };
                     let key_str = match key_owned {
-                        OwnedValue::String(s) => Ok(s),
+                        OwnedValue::String(s) => Ok(LitKey::from(s)),
                         other => yq_construction_key::<YqSemantics>(&other)
-                            .map(SharableString::from)
+                            .map(LitKey::of_non_string)
                             .ok_or(other),
                     };
                     let _outer = outer.enter();
@@ -20390,12 +20445,12 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
 
 #[allow(clippy::too_many_arguments)]
 fn each_object_value_yq<'a, W: Clone + AsRef<[u64]>>(
-    key: Result<SharableString, OwnedValue>,
+    key: Result<LitKey, OwnedValue>,
     value_expr: &Expr,
     rest: &[super::expr::ObjectEntry],
     value: StandardJson<'a, W>,
     optional: bool,
-    acc: &mut Vec<(SharableString, OwnedValue)>,
+    acc: &mut Vec<(LitKey, OwnedValue)>,
     outer: &super::eval_generic::node_origin::OriginSnapshot,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
@@ -22722,7 +22777,7 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     entries: &[super::expr::ObjectEntry],
     value: StandardJson<'a, W>,
     optional: bool,
-    acc: &mut Vec<(SharableString, OwnedValue)>,
+    acc: &mut Vec<(LitKey, OwnedValue)>,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
     let Some((entry, rest)) = entries.split_first() else {
@@ -22730,7 +22785,7 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Ok(object) => object,
             Err(e) => return Flow::Escaped(Control::Error(e)),
         };
-        return match sink(Item::Owned(OwnedValue::Object(object.into()))) {
+        return match sink(Item::Owned(OwnedValue::Object(object))) {
             Demand::Continue => Flow::Exhausted,
             Demand::Stop => Flow::Stopped { pending: None },
         };
@@ -22738,7 +22793,7 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     match &entry.key {
         ObjectKey::Literal(name) => each_object_value::<W, S>(
-            Ok(SharableString::from(name.as_str())),
+            Ok(LitKey::from(name.as_str())),
             &entry.value,
             rest,
             value,
@@ -22765,9 +22820,9 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 // #5915: a key that is no string (and that yq does not stringify) is kept as it is
                 // and raised by `each_object_value` once the entry's value yields one.
                 let key_str = match key_owned {
-                    OwnedValue::String(s) => Ok(s),
+                    OwnedValue::String(s) => Ok(LitKey::from(s)),
                     other => yq_construction_key::<S>(&other)
-                        .map(SharableString::from)
+                        .map(LitKey::of_non_string)
                         .ok_or(other),
                 };
                 match each_object_value::<W, S>(
@@ -22798,12 +22853,12 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                                      // threaded straight through the recursion, a struct
                                      // would just rename the same fields.
 fn each_object_value<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    key: Result<SharableString, OwnedValue>,
+    key: Result<LitKey, OwnedValue>,
     value_expr: &Expr,
     rest: &[super::expr::ObjectEntry],
     value: StandardJson<'a, W>,
     optional: bool,
-    acc: &mut Vec<(SharableString, OwnedValue)>,
+    acc: &mut Vec<(LitKey, OwnedValue)>,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
     let escape = StashedEscape::new();
@@ -24554,7 +24609,7 @@ fn string_door_object<S: EvalSemantics>(
         ));
     }
     let fields = object_from_pairs::<S, _>(pairs).ok()?;
-    Some(OwnedValue::Object(fields.into()))
+    Some(OwnedValue::Object(fields))
 }
 
 #[inline(never)]
@@ -26409,7 +26464,7 @@ fn construct_object<S: EvalSemantics>(
         ));
     }
     let fields = object_from_pairs::<S, _>(pairs).map_err(|_| ConstructStop::Bridge)?;
-    Ok(OwnedValue::Object(fields.into()))
+    Ok(OwnedValue::Object(fields))
 }
 
 #[inline(never)]
@@ -31726,9 +31781,7 @@ fn closed_expr_to_owned_node<S: EvalSemantics>(
                     closed_expr_to_owned_at_depth::<S>(&entry.value, depth + 1, escaped)?,
                 ));
             }
-            Some(OwnedValue::Object(
-                object_from_pairs::<S, _>(out).ok()?.into(),
-            ))
+            Some(OwnedValue::Object(object_from_pairs::<S, _>(out).ok()?))
         }
         _ => None,
     }
@@ -227275,7 +227328,7 @@ mod touched_edge_cases_2999 {
                 .map(|(k, v)| ((*k).to_string(), value(v)))
                 .collect::<Vec<_>>()
         };
-        let render = |map: FieldMap<OwnedValue>| OwnedValue::Object(map.into()).to_json();
+        let render = |map: ObjectMapOf<OwnedValue>| OwnedValue::Object(map).to_json();
         for (rows, jq, yq) in [
             (
                 &[("a", r#"{"x":1}"#), ("a", r#"{"y":2}"#)][..],
