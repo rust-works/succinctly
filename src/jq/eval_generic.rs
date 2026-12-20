@@ -16812,8 +16812,10 @@ fn yq_group_reads_node_metadata<S: EvalSemantics>(exprs: &[Expr]) -> bool {
             _ => break,
         };
     }
+    if node_metadata_getter(last).is_some() || matches!(last, Expr::Builtin(Builtin::Tag)) {
+        return false;
+    }
     matches!(unwrap_paren(stage), Expr::Pipe(_) | Expr::As { .. })
-        && !(node_metadata_getter(last).is_some() || matches!(last, Expr::Builtin(Builtin::Tag)))
         && !yq_nested_pipe_may_reemit::<S>(stage)
         && !yq_group_holds_an_inner_group_before_a_stage(stage)
         && yq_stage_reads_metadata(stage)
