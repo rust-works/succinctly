@@ -25139,6 +25139,10 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     if reads_position && owned_identity_pipe_applies(exprs) {
         return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
     }
+    // #9341: the streaming driver walks a `parent` prefix the fold below would lose.
+    if S::TAG == EvalTag::Yq && needs_path && !optional && yq_parent_prefix_split(exprs).is_some() {
+        return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
+    }
 
     // yq's `//` decides per left output (#2817), so what it hands the next stage can mix a
     // document node with a value computed by the right operand (`.a[] // 9`). The collected
@@ -34411,6 +34415,14 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                     optional,
                     sink,
                 );
+            }
+        }
+        if S::TAG == EvalTag::Yq && !optional {
+            if let (Some(root), Some((walked, rest))) = (cursor, yq_parent_prefix_split(exprs)) {
+                return match path_context_root_for::<S, V>(root) {
+                    Ok(pos) => eval_path_context_walk_and_rest::<S, V>(walked, rest, &pos, sink),
+                    Err(control) => Flow::Escaped(control),
+                };
             }
         }
         // spine 2416 (identity pass): a value with no position of its own
@@ -57748,6 +57760,45 @@ fn path_context_walk_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> {
         (&exprs[..len], &exprs[len..])
     };
     Some((walked, rest))
+}
+
+/// (#9341) A navigational prefix that climbs with `parent` from a computed key over a comma,
+/// ahead of stages that read no position. The stage-by-stage fold has no position to climb from
+/// there, so `(.a, .b)[.k] | parent | keys` printed nothing. Every other pipe keeps the route it
+/// has: the fold answers most of them, key quoting included.
+fn yq_parent_prefix_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> {
+    let len = exprs.iter().rposition(needs_path_context)? + 1;
+    let (walked, rest) = exprs.split_at(len);
+    let climbs = walked.iter().any(|stage| {
+        matches!(
+            strip_parens(stage),
+            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))
+        )
+    });
+    (climbs
+        && !rest.is_empty()
+        && path_context_pipe_is_walkable(walked)
+        && walks_a_key_over_a_comma(walked))
+    .then_some((walked, rest))
+}
+
+/// Whether `walked` has a computed key over a comma and nothing that sends the walk onto a
+/// detached copy: a computed key or slice over a target it cannot step (`(.a // .b)[.k]`,
+/// `(.a as $v | $v)[.k]`). Such a copy has no line, anchor, style or ancestry of its own.
+fn walks_a_key_over_a_comma(walked: &[Expr]) -> bool {
+    let (mut over_comma, mut detaches) = (false, false);
+    for stage in walked {
+        any_subexpr(stage, &mut |e| {
+            if let Expr::IndexExpr { target, .. } = e {
+                over_comma |= any_subexpr(target, &mut |t| matches!(t, Expr::Comma(_)));
+            }
+            if let Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } = e {
+                detaches |= !path_context_is_navigational(target);
+            }
+            false
+        });
+    }
+    over_comma && !detaches
 }
 
 /// (#8080) The length of a navigational prefix ending on an `error` whose
