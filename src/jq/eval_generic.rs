@@ -41864,39 +41864,18 @@ fn fold_placed<S: EvalSemantics, V: DocumentValue>(
     let [Pattern::Var(name), read_vars @ ..] = vars else {
         unreachable!("yq_fold_keeps_places admits a variable only") // patchcov: coverage tolerate-line reason="unreachable: yq_fold_keeps_places admits one variable, or the tuple whose first pattern is one (#9398)"
     };
+    // `$x` stands where its node stands here, so each of the parser's reads goes back to the
+    // `$x | READ` it was written as and is taken of that node, in place: `$z | parent` stands at
+    // the parent, where the read's copy stood nowhere.
+    let body = match reads {
+        Some(tuple) => Cow::Owned(restore_ireduce_node_reads(update, name, tuple, read_vars)),
+        None => Cow::Borrowed(&**update),
+    };
     let nodes = over(source, context)?;
     let mut accumulators = over(init, context)?;
     // What a step adds to the list is charged, as the ordinary fold charges it.
     let mut extra_budget = super::eval::REDUCE_FOREACH_MAX_STEPS;
     for node in nodes {
-        let mut body = Cow::Borrowed(&**update);
-        if let Some(tuple) = reads {
-            let read = collect_yq_context::<S, V>(
-                core::slice::from_ref(tuple),
-                core::slice::from_ref(&node),
-                optional,
-                cur,
-            )
-            .map_err(Flow::Escaped)?;
-            for item in read {
-                let value = generic_item_into_owned::<_, S>(item.to_generic_item())
-                    .map_err(Flow::Escaped)?;
-                let OwnedValue::Array(values) = value else {
-                    continue; // patchcov: coverage tolerate-line reason="unreachable: the tuple is an array construction (#6088)"
-                };
-                for (var, value) in read_vars.iter().zip(values.iter().skip(1)) {
-                    if let Pattern::Var(read_name) = var {
-                        body = Cow::Owned(substitute_bound_var_from::<S>(
-                            tuple,
-                            &body,
-                            read_name,
-                            value,
-                            Some(unplaced_bind_origin()),
-                        ));
-                    }
-                }
-            }
-        }
         accumulators = bind_items_together::<S, V>(
             vec![node],
             false,
@@ -41917,6 +41896,43 @@ fn fold_placed<S: EvalSemantics, V: DocumentValue>(
         extra_budget -= extra;
     }
     Ok(accumulators)
+}
+
+/// The UPDATE of an `ireduce` as written, before the parser bound each `$x | READ` to a variable of
+/// its own (#6088): every `$x\u{1}k | .[]` the rewrite made goes back to `$x | READ` (#9398).
+fn restore_ireduce_node_reads(
+    update: &Expr,
+    name: &str,
+    tuple: &Expr,
+    read_vars: &[Pattern],
+) -> Expr {
+    let Expr::Array(items) = tuple else {
+        return update.clone(); // patchcov: coverage tolerate-line reason="unreachable: ireduce_node_read_tuple answers the rewrite's array construction only (#6088)"
+    };
+    let Expr::Comma(items) = &**items else {
+        return update.clone(); // patchcov: coverage tolerate-line reason="unreachable: the rewrite's tuple holds `.` and at least one read, a comma (#6088)"
+    };
+    let reads: Vec<(&str, &Expr)> = read_vars
+        .iter()
+        .zip(items.iter().skip(1))
+        .filter_map(|(var, read)| match (var, read) {
+            (Pattern::Var(bound), Expr::Array(read)) => Some((bound.as_str(), &**read)),
+            _ => None, // patchcov: coverage tolerate-line reason="unreachable: each read is bound to a variable and collected as `[READ]` (#6088)"
+        })
+        .collect();
+    fn restore(expr: &Expr, name: &str, reads: &[(&str, &Expr)]) -> Expr {
+        if let Expr::Pipe(stages) = expr {
+            if let [Expr::Var(bound), Expr::Iterate, rest @ ..] = stages.as_slice() {
+                if let Some((_, read)) = reads.iter().find(|(seen, _)| seen == bound) {
+                    let mut out = vec![Expr::Var(name.to_string()), (*read).clone()];
+                    out.extend(rest.iter().map(|stage| restore(stage, name, reads)));
+                    return Expr::pipe(out);
+                }
+            }
+        }
+        super::walk::map_subexprs(expr, &mut |child| restore(child, name, reads))
+    }
+    restore(update, name, &reads)
 }
 
 /// The source of an `ireduce` the parser rewrote to read its loop variable's node
