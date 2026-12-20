@@ -24519,7 +24519,8 @@ pub(crate) fn eval_owned_length(expr: &Expr, input: &OwnedValue) -> Option<Owned
         },
         Expr::Builtin(Builtin::Length) => match input {
             OwnedValue::Array(items) => Some(OwnedValue::Int(items.len() as i64)),
-            OwnedValue::Object(fields) => Some(OwnedValue::Int(fields.len() as i64)),
+            // yq counts a repeated key once per entry; jq mode has none.
+            OwnedValue::Object(fields) => Some(OwnedValue::Int(fields.occurrence_len() as i64)),
             _ => None,
         },
         _ => None,
@@ -34788,12 +34789,18 @@ fn jq_checked_int_arith(
     }
 }
 
+/// Whether `+` takes two keys spelled `text` for the same key. A `<<` is found by its text: what a
+/// copied merge is beside a string `"<<"` is not settled here (#9250, ADR-0035).
+fn same_added_key(text: &str, a: Option<&KeyNote>, b: Option<&KeyNote>) -> bool {
+    text == "<<" || same_noted_key(text, a, b)
+}
+
 /// Whether `a + b` has to compare the types of keys that share a text (#6547).
 fn keys_differ_by_type(a: &ObjectMap, b: &ObjectMap) -> bool {
     (a.key_notes().is_some() || b.key_notes().is_some())
         && (b.has_shadows()
             || b.keys().any(|key| {
-                a.contains_key(key) && !same_noted_key(key, a.key_note(key), b.key_note(key))
+                a.contains_key(key) && !same_added_key(key, a.key_note(key), b.key_note(key))
             }))
 }
 
@@ -34812,12 +34819,13 @@ fn add_by_key_type(a: ObjectMap, b: ObjectMap) -> ObjectMap {
         a.has_copied_merge()
     };
     let noted_entries = |map: ObjectMap| {
-        let mut notes: Vec<Option<KeyNote>> = map
+        // No notes at all where no key has one.
+        let notes: Vec<Option<KeyNote>> = map
             .occurrence_notes()
             .into_iter()
-            .map(|n| n.cloned())
+            .map(Option::<&KeyNote>::cloned)
             .collect();
-        notes.resize(map.occurrence_len(), None);
+        let notes = notes.into_iter().chain(core::iter::repeat(None));
         map.into_occurrences().into_iter().zip(notes)
     };
     let mut entries: Vec<_> = noted_entries(a).collect();
@@ -34829,9 +34837,14 @@ fn add_by_key_type(a: ObjectMap, b: ObjectMap) -> ObjectMap {
         let held = by_text.entry(key.clone()).or_default();
         let first = held
             .iter()
-            .find(|at| same_noted_key(&key, entries[**at].1.as_ref(), note.as_ref()));
+            .find(|at| same_added_key(&key, entries[**at].1.as_ref(), note.as_ref()));
         match first {
-            Some(&at) => entries[at].0 .1 = value,
+            Some(&at) => {
+                entries[at].0 .1 = value;
+                if key == "<<" {
+                    entries[at].1 = note;
+                }
+            }
             None => {
                 held.push(entries.len());
                 entries.push(((key, value), note));

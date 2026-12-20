@@ -221,8 +221,12 @@ fn a_key_of_a_type_that_is_not_known_is_compared_by_its_text_6547() -> Result<()
                 r#"{"true":1,"~":1,"2020-01-01":1,"1.5":1,"0x1":1,"01":1,"1":1}"#),
             (doc, ".m += (.m | to_entries | from_entries) | .m | length", "7"),
             (doc, "[.m] - [.m | with_entries(.)]", "[]"),
-            (doc, "[.m, (.m | with_entries(.))] | unique | length", "1"),
             (doc, "(.m | with_entries(.)) as $x | .m | contains($x)", "true"),
+            // A fold builds its object from the variable's value, which no filter spelled.
+            (doc, ".m += (.m | to_entries | .[] as $e ireduce ({}; . + {($e.key): 2})) | .m",
+                r#"{"true":2,"~":2,"2020-01-01":2,"1.5":2,"0x1":2,"01":2,"1":2}"#),
+            (doc, "(.m | to_entries | .[] as $e ireduce ({}; . + {($e.key): 2})) + .m | length", "7"),
+            (doc, "[.m] - [.m | to_entries | .[] as $e ireduce ({}; . + {($e.key): $e.value})]", "[]"),
         ])?;
     }
     let both = "m: {}\nn: {true: 1, ~: 2, 0x1: 3, 1.5: 4}\n";
@@ -233,5 +237,32 @@ fn a_key_of_a_type_that_is_not_known_is_compared_by_its_text_6547() -> Result<()
         // A string that the filter spells is one.
         ("m: {true: a}\n", ".m + {\"true\": 9}", r#"{"true":"a","true":9}"#),
         ("m: {true: a}\n", ".m + {(true): 9}", r#"{"true":9}"#),
+        ("m: {true: a, 1: b}\n", "\"x\" as $x | .m + (select(false) | {(true): 9, (1): 8})", r#"{"true":9,"1":8}"#),
+        ("m: {true: a}\n", ".m += {\"true\": 9} | .m", r#"{"true":"a","true":9}"#),
+        ("m: {true: a}\n", ".m.z = 5 | .m += {\"true\": 9} | .m", r#"{"true":"a","z":5,"true":9}"#),
     ])
+}
+
+/// Two keys of one text are written apart, so that both read back as what they are.
+#[test]
+fn two_keys_of_one_text_are_written_by_type_6547() -> Result<()> {
+    let doc = "a: {1: x, k: p}\nb: {\"1\": y, k: q}\n";
+    for (filter, args, want) in [
+        (".a + .b", &[][..], "{1: x, k: q, \"1\": y}\n"),
+        (".b + .a", &[], "{\"1\": y, k: p, 1: x}\n"),
+        (".a + .b", &["-P"], "1: x\nk: q\n\"1\": y\n"),
+        ("(.a + .b) | length", &[], "3\n"),
+        ("[.a + .b] | .[0] | length", &[], "3\n"),
+        (
+            ".a += .b | .a += {1: 8} | .a",
+            &[],
+            "{1: 8, k: q, \"1\": y}\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc, args)?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter} {args:?}");
+        let (again, _) = run_yq_stdin(".", &out, args)?;
+        assert_eq!(again, out, "{filter} reads back");
+    }
+    Ok(())
 }

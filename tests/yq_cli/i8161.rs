@@ -23,6 +23,12 @@ const MERGE_ROWS: &[(&str, &str, &str)] = &[
         "m: {1: a, 2: b}\n",
         "m: {\"1\": 9, 2: b}\n",
     ),
+    // #6547: of two entries with one text, the last takes the string key.
+    (
+        ".m *= {\"1\": 9}",
+        "m:\n  1: a\n  1: b\n",
+        "m:\n  1: a\n  \"1\": 9\n",
+    ),
     (".m *=? {\"1\": 9}", "m: {1: a}\n", "m: {\"1\": 9}\n"),
     (".m *=+ {\"1\": 9}", "m: {1: a}\n", "m: {\"1\": 9}\n"),
     (".m *=d {\"1\": 9}", "m: {1: a}\n", "m: {\"1\": 9}\n"),
@@ -102,6 +108,18 @@ const ADD_ROWS: &[(&str, &str, &str)] = &[
         ". += {\"m\": {\"a\": {\"1\": 9}}}",
         "m:\n  a: x\n",
         "m:\n  a:\n    \"1\": 9\n",
+    ),
+    // #6547: the string key is not the integer beside it, whose comment stays with it.
+    (".m += {\"1\": 9}", "m: {1: a}\n", "m: {1: a, \"1\": 9}\n"),
+    (
+        ".m += {\"1\": 9}",
+        "m:\n  1: a # c\n",
+        "m:\n  1: a # c\n  \"1\": 9\n",
+    ),
+    (
+        ".m += {1: 9}",
+        "m:\n  \"1\": a # c\n",
+        "m:\n  \"1\": a # c\n  1: 9\n",
     ),
     (".m += {\"1\": 5}", "m: [1]\n", "m: [1, {\"1\": 5}]\n"),
     (
@@ -373,9 +391,9 @@ const ALIAS_ROWS: &[(&str, &str, &str)] = &[
 ];
 
 /// `(filter, input, output here)`: rows still left as before, where yq differs (the gap
-/// `limitations.md` records): a key beside which yq adds a second one of the same text, an anchored,
-/// tagged held key (an anchor is also kept, where only the new key is at issue), a document that
-/// writes a key twice, a sequence construction, and an integer key `setpath` creates.
+/// `limitations.md` records): below a key that `+=` adds beside one of the same text, an anchored,
+/// tagged held key (an anchor is also kept, where only the new key is at issue), a sequence
+/// construction, and an integer key `setpath` creates.
 const LEFT_ROWS: &[(&str, &str, &str)] = &[
     (
         ".m *= {\"a\": {\"1\": 9}}",
@@ -387,19 +405,13 @@ const LEFT_ROWS: &[(&str, &str, &str)] = &[
         "m:\n  a: 1\n  a: {1: x}\n",
         "m:\n  a:\n    1: 9\n  a: {1: x}\n",
     ),
-    (
-        ".m *= {\"1\": 9}",
-        "m:\n  1: a\n  1: b\n",
-        "m:\n  1: a\n  1: 9\n",
-    ),
-    (".m += {\"1\": 9}", "m: {1: a}\n", "m: {1: 9}\n"),
     (".m *= {\"1\": 9}", "m: {&k 1: a}\n", "m: {&k 1: 9}\n"),
     (".m *= {\"1\": 9}", "m: {!!int 1: a}\n", "m: {!!int 1: 9}\n"),
     (".m += [{\"1\": 5}]", "m: [1]\n", "m: [1, {1: 5}]\n"),
     (
         ".m += {\"1\": {\"2\": 9}}",
         "m: {1: {x: 1}}\n",
-        "m: {1: {2: 9}}\n",
+        "m: {1: {x: 1}, \"1\": {2: 9}}\n",
     ),
     (
         "setpath([\"m\", 1, \"1\"]; 5)",
