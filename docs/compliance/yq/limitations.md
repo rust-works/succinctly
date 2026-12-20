@@ -3017,6 +3017,8 @@ It is made before the whole expression, under the same limits, and where the par
 So it is still dropped after a part that yq keeps as a copy of what the write changes (`{"a": .n, "b": (.n = 9 | 1)} as $x | .`), after a computed part other than arithmetic, a comparison or a construction (`(.s | length) + (.n = 9 | 1) | parent`), and where the write removes a node an earlier part named (`.n, (del(.n) | 1), .`).
 It is also dropped in the second operand of `and`, `or` and `//`, in the argument of a builtin other than `select` and `map` (`has((.n = 9 | "n"))`), in an index (`.s[(.n = 0 | .n)]`), and under `--eval-all`.
 Over several nodes, each write is made before any of the expressions around them is evaluated: `.s[] | (. = 9 | 1) as $x | (parent | .[1] + 0)` over `s: [4, 6]` is `9`, `9` here and `6`, `9` in yq.
+A node read after the write has no line here, as after any write ([#9468](https://github.com/rust-works/succinctly/issues/9468)): `((.a | del(.b)), .a.c) | line` over `a: {b: 1, c: 2}` in block style reads 0 for `.a.c`, where yq reads 3.
+On a document with an alias, an object or array built around such a write (`{"a": (.y[0] = 9 | .x)}`) keeps the route that answered it before, with its anchors and style.
 
 ### String interpolation with a multi-valued `\(...)` slot — yq takes the first value only
 
@@ -7756,7 +7758,8 @@ Still different: a `sort_keys` that is not a stage of the update (`with(.a; sort
 Where the mapping has a `<<`, yq sorts the entries as written, with the merge first, and here the merged keys are sorted among the others: `with(.f; sort_keys(.))` over `f: {y: *q, <<: *q, a: 0}`, as `.f |= sort_keys(.)` and `sort_keys(.f)` already did.
 On an alias, yq leaves a `sort_keys` alone and here it sorts the anchor's mapping: `with(.s; sort_keys(.))` over `s: *a`, as `.s |= sort_keys(.)` already did.
 A `map_values` there (`with(.s; map_values(. + 1))`) changes the anchor's values in yq, and here gives `.s` its own changed copy.
-A write wrapped in `//` (`with(.a; del(.x) // 1)`, `with(.a; (.z = 1) // 2)`) is dropped here and applied in yq.
+A write wrapped in `//` (`with(.a; (.z = 1) // 2)`) is dropped here and applied in yq.
+A `del` wrapped so (`with(.a; del(.x) // 1)`) is applied, as in yq, since [#9447](https://github.com/rust-works/succinctly/issues/9447).
 
 `from_yaml` of text the semi-index does not reject still decodes where yq fails: `"--- \n..."` is
 `null` and `"a: !!int x"` is the string `x` (`"a: b: c"` used to be `{"a":"b"}` and is yq's

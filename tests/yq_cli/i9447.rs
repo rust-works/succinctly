@@ -80,6 +80,17 @@ fn a_part_evaluated_before_the_write_keeps_its_answer_9447() -> Result<()> {
 fn the_document_keeps_its_presentation_and_an_error_still_ends_the_run_9447() -> Result<()> {
     let (stdout, code) = run_yq_stdin("(.s[0] = 9 | 1) as $x | .", DOC, &[])?;
     assert_eq!((stdout, code), (DOC.replace("[4", "[9"), 0));
+    // A construction on a document with an alias keeps its anchor and style (#8717's route).
+    let (stdout, code) = run_yq_stdin(
+        r#"{"a": (.y[0] = 9 | .x)}"#,
+        "x: &a [1, 2, 3]\ny: *a\n",
+        &[],
+    )?;
+    assert_eq!((stdout.as_str(), code), ("a: &a [9, 2, 3]\n", 0));
+    // A node read after the write has no line, as after any write (#9468): yq reads 3.
+    let filter = "((.a | del(.b)), .a.c) | [., line]";
+    let (stdout, code) = run_yq_stdin(filter, "a:\n  b: 1\n  c: 2\n", &["-o=json", "-I=0"])?;
+    assert_eq!((stdout.as_str(), code), ("[{\"c\":2},2]\n[2,0]\n", 0));
     let filter = r#"(.s[0] = error("w") | 1) as $x | ."#;
     let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
     assert_eq!(

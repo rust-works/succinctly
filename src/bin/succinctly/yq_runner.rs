@@ -26107,11 +26107,21 @@ fn hoist_inner_writes<W: AsRef<[u64]> + Clone>(
     if shared && !aliases_expand_within_bounds(&cursor) {
         return None;
     }
+    let groups = collect_alias_groups(cursor);
+    // A construction on a document with aliases keeps its route, which answers it as yq does and
+    // keeps the anchors and the style that the document as values does not have (#8717).
+    let (_, inner) = peel_and_expand(expr);
+    if cursor.index().has_aliases()
+        && matches!(&*inner, Expr::Object(_) | Expr::Array(_))
+        && has_alias_write_remainder_shape(expr, &groups)
+    {
+        return None;
+    }
     let doc = generic_to_owned_cursor::<YqSemantics, _>(&cursor).ok()?;
     let _shared_nodes = shared.then(|| {
         let (merged, merged_mappings) = succinctly::yaml::collect_merge_info(cursor);
         alias_identity::enter(
-            alias_identity::AliasTable::from_groups(collect_alias_groups(cursor))
+            alias_identity::AliasTable::from_groups(groups)
                 .with_merged(merged)
                 .with_merged_mappings(merged_mappings)
                 .with_pristine(doc.clone()),
