@@ -192,13 +192,13 @@ fn unwrap_scalar_false_keeps_the_comment_under_a_later_marker_8154() -> Result<(
     check(flags, ".", &[A, "---\n\n# c\n"], "a: 1\n\n# c\n")
 }
 
-/// A known difference: `-i` writes the owned values of the one evaluation, where a document with
-/// no content is `null` (yq v4.53.3 writes an empty line for it). The later file is not written.
+/// `-i` writes an empty line for a document with no content, as yq does, since the owned values it
+/// writes keep an empty null's text (#9106). The later file is not written.
 #[test]
-fn inplace_writes_a_later_marker_document_as_null_8154() -> Result<()> {
+fn inplace_writes_a_later_marker_document_as_an_empty_line_8154() -> Result<()> {
     let files = [A, "# c\n---\n"];
-    check_inplace(&["ea", "-N", "-i"], ".", &files, "a: 1\nnull\n")?;
-    check_inplace(&["ea", "-i"], ".", &files, "a: 1\n---\nnull\n")
+    check_inplace(&["ea", "-N", "-i"], ".", &files, "a: 1\n\n")?;
+    check_inplace(&["ea", "-i"], ".", &files, "a: 1\n---\n\n")
 }
 
 /// A lone `\r` or a Unicode line break ends a comment, so what follows it is read: such a file is

@@ -6844,11 +6844,15 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   `True`/`yes`).
   The `True` already shows in `tostring`; a null or bool that a tag forces (`!!bool "yes"`, `!!null x`) prints its text there since [#8734](https://github.com/rust-works/succinctly/issues/8734).
   A document `null` written `~`, `Null`, `NULL` or as an empty value keeps that text since ADR-0028 P2 (`tostring`, interpolation, `@csv`, `@props`, an object key built from it, `unique`, `group_by(.)`, `min`, `max`, `to_entries` and YAML output agree with yq).
-  It is still lost by `eval`, by `from_yaml`/`from_json` of an empty value, by a `tostring` or other text read of an element a write put back (`.l | .[0] |= . | .[0] | tostring`), and wherever else a filter rebuilds the value through JSON text; those print `null` where yq prints the node's text.
+  It keeps the text too where a filter rebuilds the value through JSON text (`eval`, a read after a write, `--eval-all`), since [#9106](https://github.com/rust-works/succinctly/issues/9106) (`tests/yq_cli/i9106.rs`).
+  A null under an explicit `!!null` keeps its text only where it is printed: `tostring` of `!!null ~` is `null` here and `~` in yq.
+  `.a = null` over `a: !!null ~` writes `a: !!null null`, as in yq, but `(.a, .b) = null`, `.a += null` and `with(.a; . = null)` leave `a: !!null ~` there.
+  A null under a custom tag is a null to `*n` and to a path read inside an update, where yq takes it for no null: `. *n {"a": null}` and `.a |= .b` over `a: !t ~` write `a: !t null`, and yq leaves `a: !t ~`.
+  The filter literal `~` is the plain `null`, so `.a = ~` and `.a |= ~` write `a: null`, where yq writes `a: ~`.
   A mapping key written `~`, `Null` or as nothing is still a key string: `to_entries | .[0] | .key | tag` is `!!str` and `keys | join(",")` writes `~`, where yq reads a `null`.
-  `--eval-all` and `--slurp` lose a value's spelling once a filter builds from it (`ea '[.a]'` over `a: ~` is `- null`, yq `- ~`).
-  `sort` and `sort_by` order two nulls by their text, as yq does, but an update that sorts in place keeps their input order: `.l |= sort` over `l: [~, null, Null]` leaves `~`, `null`, `Null`, where yq writes `Null`, `null`, `~`.
-  A write whose new value is a `null` from elsewhere keeps the node's old spelling, because a `null` is also what a route that rebuilds the value through JSON text answers for an unchanged node: `.a |= .b` and `(.a, .b) = null` over `a: ~` and `b: null` leave `a: ~`, where yq writes `a: null` (`.a = .b` and `.a = null` write `null`, as in yq).
+  `sort` and `sort_by` order two nulls by their text, as yq does, in an update too.
+  A write whose new value is a `null` from elsewhere is spelled as that `null` was, as in yq ([#9239](https://github.com/rust-works/succinctly/issues/9239), `tests/yq_cli/i9239.rs`): `.a |= parent.c` over `a: ~` and `c: Null` writes `a: Null`, and `.a |= .b`, which reads `.b` inside the null, writes `a: null`.
+  Over an alias that is the rebinding recorded for aliases: `.a += null` on `a: *n` writes `a: null`, where yq leaves `a: *n`.
   An integer of a *document* written `0x1f`, `0o17`, `01`, `+5` or `007` keeps its spelling since the integer slice of #2802, so `==`, `tostring`, `join`, `sort`, `unique` and `split` by such a separator (#4263) read its text as yq does (`.a == 31` on `a: 0x1f` is `false`).
   A decimal filter literal with leading zeros (`01`, `007`, `-01`) keeps its spelling since #7999, as a document's does: `1 == 01` is `false` and `01 | tostring` is `"01"`, as in yq.
   A float literal does not: `01.5 | tostring` is `"1.5"` here and `"01.5"` in yq.
@@ -7605,7 +7609,7 @@ Residual divergences remain, all in cases yq itself reaches through its node mod
   yq's key is a null node and this one a string, so everywhere else the key stays `null`: `{(~): 1} | keys` is `["null"]` (yq `[null]`), `.x = {(~): 1}` writes a `null` key, and so does any filter holding a write, a builtin or an operator.
   A null that does not stand in the key as written keys `null` still, where yq keeps its spelling: `~ as $y | {($y): 1}`, `{((.m, ~)): 1}` and `[{"key": ~, "value": 1}] | from_entries`.
   A document's `~`, `Null` or empty value keys its own text since ADR-0028 P2 (`{(.a): 1}` over `a: ~` is `~: 1`, [#2802](https://github.com/rust-works/succinctly/issues/2802)).
-  An object that also has a key read at run time keeps `null` for its `~` too, apart from the `~` the run-time key reads: `{(~): 1, (.a): 2}` over `a: ~` is `{"null": 1, "~": 2}` (yq `{"~": 2}`).
+  An object that also has a key read at run time keeps `null` for its `~` too, apart from the `~` the run-time key reads: `{(~): 1, (.a): 2}` over `a: ~` is `{"null": 1, "~": 2}` (yq `{"~": 2}`), and so does `.q = {(~): 1, (.a): 2}`.
   A `"~"` string key written after it takes the value but not the quotes (`{(~): 1, "~": 2}` is `~: 2`, yq `"~": 2`), and `-p json -o yaml` quotes the key (`"~": 1`, yq `~: 1`).
 - **A `Null` or `NULL` key** ([#8182](https://github.com/rust-works/succinctly/issues/8182)). yq's lexer reads the null literal in any case, so `Null`, `NULL` and `nULL` are `null` too, where they raised `Null/0 is not defined`.
   As a key each follows the `~` key's rule above, keyed by its own text: `{(Null): 1}` is `{"Null": 1}` and `{(Null): 1, (null): 2}` has two entries, as in yq.
@@ -8307,21 +8311,19 @@ An input with no bytes at all reads no document in yq, and a run that read none 
 empty document (`printf '' | yq '.a'` is `null`, `.a = 1` is `a: 1`; `yq '.a' empty.yaml one.yaml` prints
 `1`; `yq '.a' e1.yaml e2.yaml`, both empty, prints `null` once with `file_index` 0). `succinctly yq` reads that
 document as an input of one line break, so it answers like yq wherever a line-break document
-does, and differs where one does not: `. as $x | [$x]` prints `- null` where yq prints a bare `-`, and `@yaml`, `to_yaml`,
-`. + .` prints `null` where yq prints nothing, and `-o=kyaml` prints a blank line ahead of the `null` yq prints.
+does, and differs where one does not: `-o=kyaml` prints a blank line ahead of the `null` yq prints.
 `line` and `column` are `0`, as in yq (#7052).
 `filename` is empty over it, as in yq ([#5721](https://github.com/rust-works/succinctly/issues/5721)).
 `-n` is this document too (#7052): `yq -n .` prints a blank line, and every row above differs under `-n` as it does for an empty input.
 An assignment to a literal target (`1 = 5`, `"a" |= 5`, `(1, 2) = 5`) selects no node and returns its context, so `yq -n '1 = 5'` is a blank line as in yq ([#5828](https://github.com/rust-works/succinctly/issues/5828)).
-Once that result is built into something it is a plain `null` here, where yq keeps the empty node.
-`[1 = 5]` and `(1 = 5) | [.]` print `- null` where yq prints a bare `-`, `{"a": (1 = 5)}` prints `a: null` where yq prints `a:`, and `(1 = 5), 7` and `(1 = 5) | tostring` print `null` where yq prints an empty line.
+It stays the empty node when it is built into something, as in yq: `[1 = 5]` is a bare `-` and `{"a": (1 = 5)}` is `a:` ([#9106](https://github.com/rust-works/succinctly/issues/9106)).
 `.a == (1 = 5)` is `true` here and `false` in yq, which tells its empty node from the `null` of an absent key.
 `-n -o=xml .` prints nothing in yq and `<!--` / `-->` / `null` here.
 A result that is a document with no content (`# c`, an empty input) is written once, with no blank line after it, by `select`, `(.)` and `..` as by `.`.
 Under `-0` the NUL replaces the line break the header ends in (`# c<NUL>`, and a lone NUL over an empty input), as in yq; with `--colors` a comment's span keeps its break, as yq's does.
 `--eval-all` over an empty input prints it as yq does too ([#5721](https://github.com/rust-works/succinctly/issues/5721)): `[.]` is `-`, `{"a": .}` is `a:`, `select(true)` is a blank line or the comment-only file's comments, and `.a, filename` writes no `---` between its results.
 yq evaluates a list of one document as that document alone, so a list that holds one null document takes the route a run without `--eval-all` takes.
-A list of several documents still prints an empty one among them as `null` (`yq ea '[.]'` over `a: 1` / `---` is `- a: 1` / `-`, and `succinctly yq` prints `- null` for the second), because the route that evaluates the list has no spelling for an empty node.
+A list of several documents prints an empty one among them as yq does too (`yq ea '[.]'` over `a: 1` / `---` is `- a: 1` / `-`).
 Not covered: without `--eval-all`, `-` cannot be known to be empty before it is read, so an
 empty stdin mixed with empty files reads nothing at all. A file holding only comments, `---` or a line
 break is a document and is read as one, except where `--eval-all` reads none
@@ -8669,6 +8671,9 @@ When the paths cannot be resolved on the cursor (the left side errors, or a path
 A key that is not there after a selection is created, as in yq ([#8621](https://github.com/rust-works/succinctly/issues/8621)): the paths of the left side as far as its last selection are asked for, and the key and index steps after it are appended as written.
 Where the selected node itself is not there (`(.nokey | select(style == "")) = 9`), the write is refused where yq creates the key, and a `del()` removes only the keys whose paths are known (a comma of keys after a selection, such as `(select(line == 1) | (.hit, .m)) = 9`, creates missing keys as yq does since [#4931](https://github.com/rust-works/succinctly/issues/4931)).
 A key missing after `..` or `.[]` and a selection that reads node metadata, in a document with merge keys, refuses the write and the `del()` alike.
+A wildcard step (`.x.*`, `.a*`) is resolved the same way ([#9330](https://github.com/rust-works/succinctly/issues/9330)).
+It is not resolved where the wildcard matches nothing or a step after it names a missing node (`(.*.zz | select(kind == "scalar")) = 1`), where yq creates the key; where a mapping it steps into has a key that is neither a string nor a positive decimal integer (`~`, `True`, `0x1F`, a collection); or in a document with merge keys.
+There a `style`, `line` or `kind` selection is refused, and a `tag` selection runs on values, where a plain timestamp is `!!str` (`((.x.*, .zz) | select(tag == "!!str")) = "W"` overwrites a date yq leaves).
 A selection that reads none (`select(kind == "map")`, #8623) writes as the same filter without it does, which expands a merge key where yq keeps it.
 A comma that names both the document and a missing node (`((., .nokey) | select(line == 1)) = 1`) is refused too, and its `del()` leaves the document, where yq writes or deletes the document; so is a comma with more than 32 ways through it that answers the root.
 `--eval-all` and `--slurp` evaluate through the owned-value route and are unchanged.
@@ -9159,10 +9164,9 @@ These rows differ:
   Under `--eval-all`, `-o props`, `-o ini` and `-o shell` print it as `null` where yq prints an empty line, and `line` and `column` answer `1` or `2` over it, where yq answers `0`.
 - **Some filters in a run that only prints answer further from yq than they did before that `null` was read** ([#8162](https://github.com/rust-works/succinctly/issues/8162)).
   In the rows below `a.xml` is `<a>1</a>`, `b.xml` is `<b><c>2</c></b>`, and `e.xml` and `e2.xml` are empty.
-  A filter that parses the `null` now fails: `from_xml e.xml a.xml` exits 1 with `invalid XML: Encountered chardata [null] outside of XML node`, where yq prints nothing.
   `ea 'del(.a | parent) | del(.)' a.xml b.xml` prints `<a>1</a>`, where yq prints nothing: `ea 'del(.a | parent)'` removes no document here, where yq removes `a.xml`'s, and deleting every document at the next `del(.)` hid that.
   A value made from the `null` is taken once for each document: `del(.) // "d"` over `e.xml e2.xml` prints `dd`.
-  For the same reason `from_json` prints `null` ahead of the `EOF` error yq raises with no output and `ea -o=yaml 'split_doc | [del(.)]' a.xml e.xml` prints `[]` twice.
+  For the same reason `ea -o=yaml 'split_doc | [del(.)]' a.xml e.xml` prints `[]` twice.
   A write form that is refused here is refused over the `null` too: `-o=csv '. head_comment="h"' e.xml e2.xml` exits 1, and so does `. tag="!!str", .,.` over them.
 - `--front-matter` with an explicit `-p xml` is refused (`--front-matter and --input-format xml are incompatible`), where yq decodes the front matter as XML.
 - yq's warning that `-o auto` defaults to YAML when `-p xml` is explicit is not written.

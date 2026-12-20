@@ -281,14 +281,8 @@ fn a_wrapped_del_of_the_root_prints_no_null_document_8162() -> Result<()> {
 #[test]
 fn printing_runs_that_answer_further_from_yq_8162() -> Result<()> {
     const BC: &str = "<b><c>2</c></b>\n";
-    // yq prints nothing and exits 0: its `from_xml` has no `null` text to parse.
-    let (dir, names) = write_files("xml", &["", A])?;
-    let (out, err, code) = run(&dir, &[], "from_xml", &names, "")?;
-    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
-    assert!(
-        err.contains("invalid XML: Encountered chardata [null] outside of XML node"),
-        "{err}"
-    );
+    // As yq since #9106: the empty file's node has no text for `from_xml` to parse.
+    expect(&[], "from_xml", &["", A], "")?;
     // #8728: `del(.a | parent)` now removes the first document as yq v4.53.3 does.
     expect(&["ea"], "del(.a | parent) | del(.)", &[A, BC], "")?;
     expect(

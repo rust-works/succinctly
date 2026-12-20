@@ -39,32 +39,31 @@ const ROWS: &[(&str, &str)] = &[
     ("(1 = 5) | to_json", "null\n\n"),
 ];
 
-/// `(filter, stdout here, stdout in yq)` of `yq -n FILTER` where the result of the assignment is built
-/// into something (a comma, an array, an object, a variable, a comparison, a string conversion): it is
-/// a plain `null` here, where yq keeps its empty node, so a blank line or a bare `-` becomes `null`
-/// and `.a == (1 = 5)` is `true` where yq's is `false`. Recorded in `docs/compliance/yq/limitations.md`.
-const BUILT_INTO: &[(&str, &str, &str)] = &[
-    ("[1 = 5]", "- null\n", "-\n"),
-    ("[(1,2) = 5]", "- null\n", "-\n"),
-    ("(1 = 5), 7", "null\n7\n", "\n7\n"),
-    ("{\"a\": (1 = 5)}", "a: null\n", "a:\n"),
+/// `(filter, stdout)` of `yq -n FILTER` where the result of the assignment is built into something (a
+/// comma, an array, an object, a variable, a string conversion): yq's empty node, kept since #9106.
+const BUILT_INTO: &[(&str, &str)] = &[
+    ("[1 = 5]", "-\n"),
+    ("[(1,2) = 5]", "-\n"),
+    ("(1 = 5), 7", "\n7\n"),
+    ("{\"a\": (1 = 5)}", "a:\n"),
+    ("(1 = 5) | tostring", "\n"),
+    ("(1 = 5) as $x | [$x]", "-\n"),
+    ("[(1 = 5), 2]", "-\n- 2\n"),
+    ("(1 = 5) | [.]", "-\n"),
+    ("{\"a\": (1 = 5), \"b\": 2}", "a:\nb: 2\n"),
+    ("[1 |= 5]", "-\n"),
+    ("[1 += 5]", "-\n"),
+    ("[\"a\" = 5]", "-\n"),
+    ("(1 = 5) | . as $x | $x", "\n"),
+    ("[(1 = 5) | .]", "-\n"),
+    ("(1 = 5) | @yaml", "\n\n"),
+];
+
+/// `(filter, stdout here, stdout in yq)`: a comparison with the `null` of an absent key does not tell
+/// the empty node apart. Recorded in `docs/compliance/yq/limitations.md`.
+const COMPARED: &[(&str, &str, &str)] = &[
     (".a == (1 = 5)", "true\n", "false\n"),
     ("(1 = 5) == .a", "true\n", "false\n"),
-    ("(1 = 5) | tostring", "null\n", "\n"),
-    ("(1 = 5) as $x | [$x]", "- null\n", "-\n"),
-    ("[(1 = 5), 2]", "- null\n- 2\n", "-\n- 2\n"),
-    ("(1 = 5) | [.]", "- null\n", "-\n"),
-    (
-        "{\"a\": (1 = 5), \"b\": 2}",
-        "a: null\nb: 2\n",
-        "a:\nb: 2\n",
-    ),
-    ("[1 |= 5]", "- null\n", "-\n"),
-    ("[1 += 5]", "- null\n", "-\n"),
-    ("[\"a\" = 5]", "- null\n", "-\n"),
-    ("(1 = 5) | . as $x | $x", "null\n", "\n"),
-    ("[(1 = 5) | .]", "- null\n", "-\n"),
-    ("(1 = 5) | @yaml", "null\n\n", "\n\n"),
 ];
 
 fn run(filter: &str) -> Result<(String, i32)> {
@@ -81,8 +80,12 @@ fn literal_target_assignment_returns_the_empty_node_5828() -> Result<()> {
 }
 
 #[test]
-fn literal_target_assignment_built_into_a_value_is_null_5828() -> Result<()> {
-    for &(filter, here, yq) in BUILT_INTO {
+fn literal_target_assignment_built_into_a_value_stays_empty_5828() -> Result<()> {
+    for &(filter, expected) in BUILT_INTO {
+        let (stdout, code) = run(filter)?;
+        assert_eq!((stdout.as_str(), code), (expected, 0), "yq -n {filter:?}");
+    }
+    for &(filter, here, yq) in COMPARED {
         assert_ne!(here, yq, "{filter:?} is a divergence row");
         let (stdout, code) = run(filter)?;
         assert_eq!((stdout.as_str(), code), (here, 0), "yq -n {filter:?}");

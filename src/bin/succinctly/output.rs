@@ -953,6 +953,11 @@ impl SkippedKind {
                 StandardJson::Object(_) => Self::Object,
                 // A cursor the writer cannot read is written as an error before this is reached.
                 StandardJson::Null | StandardJson::Error(_) => Self::Null,
+                StandardJson::Spelled(kind, _) => match kind.as_bool() {
+                    None => Self::Null,
+                    Some(false) => Self::False,
+                    Some(true) => Self::True,
+                },
             },
         }
     }

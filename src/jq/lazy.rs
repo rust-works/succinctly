@@ -324,7 +324,7 @@ impl<'a, W: Clone + AsRef<[u64]>> JqValue<'a, W> {
     pub fn is_null(&self) -> bool {
         match self {
             JqValue::Null => true,
-            JqValue::Cursor(c) => matches!(c.value(), StandardJson::Null),
+            JqValue::Cursor(c) => matches!(c.value(), json_null!()),
             _ => false,
         }
     }
@@ -337,9 +337,7 @@ impl<'a, W: Clone + AsRef<[u64]>> JqValue<'a, W> {
         match self {
             JqValue::Null => false,
             JqValue::Bool(false) => false,
-            JqValue::Cursor(c) => {
-                !matches!(c.value(), StandardJson::Null | StandardJson::Bool(false))
-            }
+            JqValue::Cursor(c) => c.value().is_truthy(),
             _ => true,
         }
     }
@@ -349,6 +347,7 @@ impl<'a, W: Clone + AsRef<[u64]>> JqValue<'a, W> {
         match self {
             JqValue::Cursor(c) => match c.value() {
                 StandardJson::Null => "null",
+                StandardJson::Spelled(kind, _) => kind.type_name(),
                 StandardJson::Bool(_) => "boolean",
                 StandardJson::Number(_) => "number",
                 StandardJson::String(_) => "string",
@@ -463,7 +462,7 @@ impl<'a, W: Clone + AsRef<[u64]>> JqValue<'a, W> {
             // `None` instead of `len` (#684).
             JqValue::LazyIndexRange(len) => Some(*len),
             JqValue::Cursor(c) => match c.value() {
-                StandardJson::Null => Some(0),
+                json_null!() => Some(0),
                 StandardJson::String(s) => s.as_str().ok().map(|s| s.chars().count()),
                 StandardJson::Array(elements) => Some(elements.count()),
                 StandardJson::Object(fields) => Some(fields.count()),

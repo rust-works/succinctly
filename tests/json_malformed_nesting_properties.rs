@@ -236,6 +236,9 @@ fn walk(value: StandardJson<'_>, out: &mut Vec<u8>, budget: &mut usize) {
                 }
                 StandardJson::Bool(b) => out.extend_from_slice(if b { b"true" } else { b"false" }),
                 StandardJson::Null => out.extend_from_slice(b"null"),
+                StandardJson::Spelled(..) => {
+                    panic!("only the evaluator's own index hands out a spelled scalar (#9106)")
+                }
                 StandardJson::Error(e) => {
                     out.extend_from_slice(b"<error:");
                     out.extend_from_slice(e.as_bytes());

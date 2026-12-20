@@ -10708,6 +10708,7 @@ pub mod int_mapping_keys {
                                         }
                                     }
                                     OwnedValue::Null => String::from("null"),
+                                    OwnedValue::SpelledScalar(_, text) => text.to_string(),
                                     _ => continue,
                                 };
                                 (key_text, node)
@@ -12493,6 +12494,7 @@ fn type_name<W>(value: &StandardJson<'_, W>) -> &'static str {
         StandardJson::Number(_) => "number",
         StandardJson::Bool(_) => "boolean",
         StandardJson::Null => "null",
+        StandardJson::Spelled(kind, _) => kind.type_name(),
         StandardJson::Error(_) => "error",
     }
 }
@@ -12585,8 +12587,8 @@ pub(crate) fn yq_dedup_key<S: EvalSemantics>(value: Option<&OwnedValue>, groupin
 
 /// yq mode only (ADR-0028, #2802): the builtins that hand a spelled null back -- `from_yaml`,
 /// `from_json` and `omit` of one, and `unique`, `group_by(.)`, `min` and `max` of an owned array
-/// holding one -- answered from the values. The reindex bridge writes a null as `null`, which
-/// would drop the text these keep. `None` for every other input, which takes the bridge.
+/// holding one -- answered from the values, without the reindex bridge (which carries the text too,
+/// #9106). `None` for every other input, which takes the bridge.
 pub(crate) fn yq_spelled_elements_builtin<S: EvalSemantics>(
     expr: &Expr,
     input: &OwnedValue,
@@ -12687,6 +12689,19 @@ pub(crate) fn key_arrays_eq<S: EvalSemantics>(a: &[OwnedValue], b: &[OwnedValue]
             .all(|(x, y)| owned_value_eq_at_depth_generic::<S>(x, y, 1))
 }
 
+/// A null or boolean the reindex bridge carried with its YAML spelling (#9106), as an owned value:
+/// yq mode keeps the text, jq mode (which never writes one) reads the canonical value.
+pub(crate) fn json_spelled_to_owned<S: EvalSemantics>(
+    kind: ScalarKind,
+    text: &'static str,
+) -> OwnedValue {
+    if S::TAG == EvalTag::Yq {
+        OwnedValue::SpelledScalar(kind, text.into())
+    } else {
+        kind.canonical()
+    }
+}
+
 /// Panics past [`MAX_VALUE_TREE_DEPTH`](super::value::MAX_VALUE_TREE_DEPTH)
 /// levels of nesting (#1005) — see that constant's own doc comment for why
 /// this uses a different ceiling than `eval_generic::to_owned`'s own guard
@@ -12728,6 +12743,7 @@ fn to_owned_lossy_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
     assert_value_tree_depth(depth);
     match value {
         StandardJson::Null => OwnedValue::Null,
+        StandardJson::Spelled(kind, text) => json_spelled_to_owned::<S>(*kind, text),
         StandardJson::Bool(b) => OwnedValue::Bool(*b),
         StandardJson::Number(n) => OwnedValue::from_json_number::<S>(n),
         StandardJson::String(s) => {
@@ -13196,6 +13212,7 @@ fn to_owned_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
     assert_value_tree_depth(depth);
     Ok(match value {
         StandardJson::Null => OwnedValue::Null,
+        StandardJson::Spelled(kind, text) => json_spelled_to_owned::<S>(*kind, text),
         StandardJson::Bool(b) => OwnedValue::Bool(*b),
         StandardJson::Number(n) => OwnedValue::from_json_number::<S>(n),
         StandardJson::String(s) => match s.as_str() {
@@ -13460,7 +13477,7 @@ pub(crate) fn bound_shape(type_name: &str) -> OwnedValue {
 /// `to_owned_lossy`'s `Error` -> `null` mapping and call it falsy, so
 /// `select(.)` dropped it here and kept it there.
 fn json_is_truthy<W>(value: &StandardJson<'_, W>) -> bool {
-    !matches!(value, StandardJson::Null | StandardJson::Bool(false))
+    value.is_truthy()
 }
 
 /// [`json_is_truthy`] for a filter that branches on the value (`not`, `if`,
@@ -13475,9 +13492,8 @@ fn json_is_truthy<W>(value: &StandardJson<'_, W>) -> bool {
 #[inline]
 pub(crate) fn json_truthiness<W>(value: &StandardJson<'_, W>) -> Result<bool, EvalError> {
     match value {
-        StandardJson::Null | StandardJson::Bool(false) => Ok(false),
         StandardJson::Error(message) => Err(EvalError::decode_failure(*message)),
-        _ => Ok(true),
+        value => Ok(value.is_truthy()),
     }
 }
 
@@ -14307,13 +14323,16 @@ pub(crate) fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // there is a silent no-op, not this rule (#1101) -- see
             // `is_yq_slice_empty_container_scalar`'s doc comment, which this
             // arm mirrors.
-            StandardJson::Null | StandardJson::Number(_) | StandardJson::Bool(_)
+            StandardJson::Null
+            | StandardJson::Spelled(..)
+            | StandardJson::Number(_)
+            | StandardJson::Bool(_)
                 if S::TAG == EvalTag::Yq =>
             {
                 QueryResult::Owned(OwnedValue::array())
             }
             // jq returns null for slice on null
-            StandardJson::Null => QueryResult::One(StandardJson::Null),
+            json_null!() => QueryResult::One(StandardJson::Null),
             // jq supports string slicing
             StandardJson::String(s) => {
                 let s_str = match s.as_str() {
@@ -32944,7 +32963,7 @@ fn owned_write_child<'v, S: EvalSemantics>(
             *idx = at as i64;
             items.get(at)
         }
-        OwnedValue::Array(_) | OwnedValue::Null
+        owned_null!(OwnedValue::Array(_))
             if usize::try_from(*idx).is_ok_and(|at| at < MAX_PADDED_ARRAY_LEN) =>
         {
             Some(&OwnedValue::Null)
@@ -34171,6 +34190,15 @@ pub(crate) fn arith_combine<S: EvalSemantics>(
     left: OwnedValue,
     right: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
+    if S::TAG == EvalTag::Yq {
+        // #9239: `null + x` and `x * null` are the other operand as it is, so a spelled null (`~`)
+        // keeps its text; the arms below see only what it resolves to.
+        match (op, &left, &right) {
+            (ArithOp::Add, owned_null!(), OwnedValue::SpelledScalar(..)) => return Ok(right),
+            (ArithOp::Mul(_), OwnedValue::SpelledScalar(..), owned_null!()) => return Ok(left),
+            _ => {}
+        }
+    }
     let (left, right) = computed_operands::<S>(left, right);
     if S::TAG == EvalTag::Yq {
         if let Some(error) = yq_non_finite_operand_error(&left, &right) {
@@ -34690,7 +34718,7 @@ pub(crate) fn arith_add<S: EvalSemantics>(
         // so the same `NumberLiteral`-spelling concern applies -- but
         // `String`/`Array` are never `NumberLiteral`, so this only matters
         // for the jq-mode (type-unrestricted) side of the condition.
-        (other, OwnedValue::Null)
+        (other, owned_null!())
             if !S::ADD_RIGHT_NULL_REQUIRES_CONCAT_TYPE
                 || matches!(other, OwnedValue::String(_) | OwnedValue::Array(_)) =>
         {
@@ -37762,6 +37790,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     return QueryResult::Error(EvalError::decode_failure("Invalid JSON text"));
                 }
                 StandardJson::Null => "null",
+                StandardJson::Spelled(kind, _) => kind.type_name(),
                 StandardJson::Bool(_) => "boolean",
                 StandardJson::Number(_) => "number",
                 StandardJson::String(_) => "string",
@@ -37770,12 +37799,8 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             };
             QueryResult::Owned(OwnedValue::String(type_name.into()))
         }
-        Builtin::IsNull => {
-            QueryResult::Owned(OwnedValue::Bool(matches!(value, StandardJson::Null)))
-        }
-        Builtin::IsBoolean => {
-            QueryResult::Owned(OwnedValue::Bool(matches!(value, StandardJson::Bool(_))))
-        }
+        Builtin::IsNull => QueryResult::Owned(OwnedValue::Bool(matches!(value, json_null!()))),
+        Builtin::IsBoolean => QueryResult::Owned(OwnedValue::Bool(type_name(&value) == "boolean")),
         Builtin::IsNumber => {
             QueryResult::Owned(OwnedValue::Bool(matches!(value, StandardJson::Number(_))))
         }
@@ -37793,7 +37818,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // These return the input unchanged if the type matches, or nothing otherwise
         Builtin::Values => {
             // values - select non-null values
-            if matches!(value, StandardJson::Null) {
+            if matches!(value, json_null!()) {
                 QueryResult::None
             } else {
                 QueryResult::One(value)
@@ -37801,7 +37826,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
         Builtin::Nulls => {
             // nulls - select only null values
-            if matches!(value, StandardJson::Null) {
+            if matches!(value, json_null!()) {
                 QueryResult::One(value)
             } else {
                 QueryResult::None
@@ -37809,7 +37834,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
         Builtin::Booleans => {
             // booleans - select only boolean values
-            if matches!(value, StandardJson::Bool(_)) {
+            if type_name(&value) == "boolean" {
                 QueryResult::One(value)
             } else {
                 QueryResult::None
@@ -37860,6 +37885,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             if matches!(
                 value,
                 StandardJson::Null
+                    | StandardJson::Spelled(..)
                     | StandardJson::Bool(_)
                     | StandardJson::Number(_)
                     | StandardJson::String(_)
@@ -38393,7 +38419,7 @@ fn builtin_length<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
 ) -> QueryResult<'_, W> {
     match &value {
-        StandardJson::Null => QueryResult::Owned(OwnedValue::Int(0)),
+        json_null!() => QueryResult::Owned(OwnedValue::Int(0)),
         // #1620/#1660: an undecodable string must raise, not silently
         // substitute a length of 0.
         StandardJson::String(s) => match s.as_str() {
@@ -38655,7 +38681,7 @@ fn has_one_key<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
     match (value, &key_owned) {
         // jq: null | has("key") => false
-        (StandardJson::Null, _) => QueryResult::Owned(OwnedValue::Bool(false)),
+        (json_null!(), _) => QueryResult::Owned(OwnedValue::Bool(false)),
         // Object has string key
         // #2293: `contains_checked`, not a raw `.any()` walk -- the same
         // #1194/#1677/#2261 gap checks `eval_generic.rs`'s own
@@ -39234,7 +39260,7 @@ fn builtin_map<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // unchanged, so no decode-check is needed here at all -- nothing
         // ever reads its content (the "uniform fix regressed content-
         // independent ops" lesson, #1820's own review).
-        StandardJson::Null if S::TAG == EvalTag::Yq => QueryResult::Owned(OwnedValue::array()),
+        json_null!() if S::TAG == EvalTag::Yq => QueryResult::Owned(OwnedValue::array()),
         _ if S::TAG == EvalTag::Yq => QueryResult::One(value),
         _ => {
             // #1820: sibling `map_over`'s own per-element path is already
@@ -39573,7 +39599,7 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // see `builtin_map`'s identical arm above for the full rationale
         // (confirmed live for `map_values` too, v4.53.3: `5 |
         // map_values(error("boom"))` succeeds silently, `5`).
-        StandardJson::Null if S::TAG == EvalTag::Yq => QueryResult::Owned(OwnedValue::array()),
+        json_null!() if S::TAG == EvalTag::Yq => QueryResult::Owned(OwnedValue::array()),
         _ if S::TAG == EvalTag::Yq => QueryResult::One(value),
         // #1820: scalar_decode_failure first -- same gap as builtin_map's
         // sibling fallback above.
@@ -41000,7 +41026,7 @@ fn builtin_split<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         ArgFanout::yq_text_arg::<S>(),
         |sep_owned| {
             // #4236 (yq): `null | split(..)` is nothing whatever the separator is.
-            if S::NULL_ENTRIES_AND_SPLIT_YIELD_NOTHING && matches!(value, StandardJson::Null) {
+            if S::NULL_ENTRIES_AND_SPLIT_YIELD_NOTHING && matches!(value, json_null!()) {
                 return QueryResult::None;
             }
             // #4263 (yq): the separator is its node's text whatever its tag -- `null` is
@@ -41709,7 +41735,7 @@ fn builtin_first<W: Clone + AsRef<[u64]>>(
             }
         }
         // jq: null | first => null
-        StandardJson::Null => QueryResult::Owned(OwnedValue::Null),
+        json_null!() => QueryResult::Owned(OwnedValue::Null),
         // #1755: a decode failure on the scalar itself must raise
         // unconditionally, checked ahead of `optional` -- see
         // `scalar_decode_failure`. Found alongside `last`'s identical
@@ -41771,7 +41797,7 @@ fn builtin_last<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             }
         }
         // jq: null | last => null
-        StandardJson::Null => QueryResult::Owned(OwnedValue::Null),
+        json_null!() => QueryResult::Owned(OwnedValue::Null),
         // #1755: a decode failure on the scalar itself must raise
         // unconditionally, checked ahead of `optional` -- see
         // `scalar_decode_failure`.
@@ -42854,7 +42880,7 @@ fn builtin_to_entries<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             QueryResult::Owned(OwnedValue::array_from(entries))
         }
         // #4236 (yq): `null` has no entries and yields none. `with_entries` composes this.
-        StandardJson::Null if S::NULL_ENTRIES_AND_SPLIT_YIELD_NOTHING => QueryResult::None,
+        json_null!() if S::NULL_ENTRIES_AND_SPLIT_YIELD_NOTHING => QueryResult::None,
         _ => {
             // #1820: the Array/Object arms are already checked (this is
             // `to_owned`'s own "primary" call site); the residual
@@ -49371,7 +49397,7 @@ fn unsearchable_input<'a, W: Clone + AsRef<[u64]>>(
     optional: bool,
     occurrence: SearchOccurrence,
 ) -> QueryResult<'a, W> {
-    if !matches!(value, StandardJson::Null | StandardJson::Object(_)) {
+    if !matches!(value, json_null!(StandardJson::Object(_))) {
         return suppress_or_raise(EvalError::cannot_index(type_name(value), pattern), optional);
     }
     // jq's rules, whichever mode asked: `indices` is jq surface even where yq reaches it
@@ -55164,8 +55190,8 @@ fn index_object_by_name<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Err(e) => QueryResult::Error(e),
         },
         // jq returns null for field access on null
-        StandardJson::Null if absent_is_empty => QueryResult::None,
-        StandardJson::Null => QueryResult::One(StandardJson::Null),
+        json_null!() if absent_is_empty => QueryResult::None,
+        json_null!() => QueryResult::One(StandardJson::Null),
         // #4274 (yq): a name an array reads as the integer it spells.
         StandardJson::Array(_) if S::TAG == EvalTag::Yq && yq_parse_int64(name).is_some() => {
             let index = yq_parse_int64(name).unwrap_or_default();
@@ -55174,7 +55200,10 @@ fn index_object_by_name<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // #2482 (yq mode): a scalar (string/number/boolean) has no fields at
         // all in real yq's model, but that reads as an *empty* result, not
         // jq's structural error -- see `yq_field_index_on_scalar_is_empty`.
-        StandardJson::String(_) | StandardJson::Number(_) | StandardJson::Bool(_)
+        StandardJson::String(_)
+        | StandardJson::Number(_)
+        | StandardJson::Bool(_)
+        | StandardJson::Spelled(ScalarKind::True | ScalarKind::False, _)
             if yq_field_index_on_scalar_is_empty::<S>() =>
         {
             QueryResult::None
@@ -55228,7 +55257,7 @@ fn index_array_by_position<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         },
         // jq returns null for index on null. #4275 (yq): `null` is an empty array for a
         // negative index, so `null | .[-1]` raises what `[] | .[-1]` does.
-        StandardJson::Null => match yq_negative_index_check::<S>(idx, idx, 0) {
+        json_null!() => match yq_negative_index_check::<S>(idx, idx, 0) {
             Some(e) => QueryResult::Error(e),
             None => QueryResult::One(StandardJson::Null),
         },
@@ -55245,7 +55274,10 @@ fn index_array_by_position<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // #2482 (yq mode): `.s[0]` on a scalar `s` -- same empty-not-error
         // rule as the field-name sibling in `index_object_by_name`, see
         // `yq_field_index_on_scalar_is_empty`.
-        StandardJson::String(_) | StandardJson::Number(_) | StandardJson::Bool(_)
+        StandardJson::String(_)
+        | StandardJson::Number(_)
+        | StandardJson::Bool(_)
+        | StandardJson::Spelled(ScalarKind::True | ScalarKind::False, _)
             if yq_field_index_on_scalar_is_empty::<S>() =>
         {
             QueryResult::None
@@ -55527,11 +55559,11 @@ fn index_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             QueryResult::Error(yq_array_number_key_error())
         };
     }
-    let indexable_by_string = matches!(target, StandardJson::Object(_) | StandardJson::Null);
+    let indexable_by_string = matches!(target, json_null!(StandardJson::Object(_)));
     // #2459: yq mode also indexes a mapping by number (into `null`, via
     // `index_array_by_position`'s own `Object` arm) -- see
     // `yq_numeric_index_on_object_is_null`.
-    let indexable_by_number = matches!(target, StandardJson::Array(_) | StandardJson::Null)
+    let indexable_by_number = matches!(target, json_null!(StandardJson::Array(_)))
         || (matches!(target, StandardJson::Object(_)) && yq_numeric_index_on_object_is_null::<S>());
 
     match key {
@@ -55585,14 +55617,17 @@ fn index_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // siblings above -- see `yq_field_index_on_scalar_is_empty`.
         _ if matches!(
             target,
-            StandardJson::String(_) | StandardJson::Number(_) | StandardJson::Bool(_)
+            StandardJson::String(_)
+                | StandardJson::Number(_)
+                | StandardJson::Bool(_)
+                | StandardJson::Spelled(ScalarKind::True | ScalarKind::False, _)
         ) && yq_field_index_on_scalar_is_empty::<S>() =>
         {
             QueryResult::None
         }
         // #4087/#8490: yq reads a boolean, `null`, array, or object key on `null` as `null`
         // (or nothing in a read-only context).
-        _ if matches!(target, StandardJson::Null)
+        _ if matches!(target, json_null!())
             && yq_non_numeric_mapping_key_text::<S>(key).is_some() =>
         {
             if yq_absent_key_read_is_empty::<S>() {
@@ -55770,7 +55805,7 @@ pub(crate) fn index_one_owned<S: EvalSemantics>(
         }
         (
             OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..),
-            OwnedValue::Null,
+            owned_null!(),
         ) => Ok(Some(OwnedValue::Null)),
         // jq's `jv_get` reads `null` as `null` for a string, number *or
         // object* (slice-shaped) key, and raises for any other kind -- so
@@ -71689,7 +71724,18 @@ fn update_root_with_filter_step<S: EvalSemantics>(
         _ => None,
     };
     let filter_expr = positioned.as_ref().unwrap_or(filter_expr);
-    let run = || eval_owned_multi_first_as::<S>(filter_expr, as_written, root, reentry);
+    let run = || {
+        let output = eval_owned_multi_first_as::<S>(filter_expr, as_written, root, reentry)?;
+        if S::TAG == EvalTag::Yq && output.is_none() && may_have_written(filter_expr) {
+            // #9334: yq changes the node as each stage runs, so what the body wrote stays when a
+            // later stage gives nothing: its in-place effect, the one `with` keeps of it. Run here,
+            // so that it reads positions from the same base as the run above.
+            // Each level of a nested body that gives nothing runs twice; the nesting limit caps it.
+            let effect = super::parser::with_update_effect(filter_expr);
+            return eval_owned_multi_first::<S>(&effect, root, reentry);
+        }
+        Ok(output)
+    };
     let output = match pos {
         Some(pos) => super::eval_generic::with_absolute_update_base(
             pos.path.clone(),
@@ -71722,6 +71768,35 @@ fn update_root_with_filter_step<S: EvalSemantics>(
         *root = output.unwrap_or(OwnedValue::Null);
     }
     Ok(UpdateStep::from_wrote(wrote))
+}
+
+/// Whether an update body that gave nothing may have written first (#9334).
+#[inline(never)]
+fn may_have_written(body: &Expr) -> bool {
+    fn push_stages<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match body {
+            Expr::Paren(inner) => push_stages(inner, out),
+            Expr::Pipe(stages) => stages.iter().for_each(|stage| push_stages(stage, out)),
+            stage => out.push(stage),
+        }
+    }
+    let mut stages = Vec::new();
+    push_stages(body, &mut stages);
+    let after_the_reads = stages
+        .iter()
+        .position(|stage| !matches!(stage, Expr::Identity | Expr::Builtin(Builtin::Select(_))))
+        .map_or(&[][..], |first| &stages[first..]);
+    // A write that is all that follows the `select`s is the body's own output, so it did not run.
+    let only_the_output = matches!(
+        after_the_reads,
+        [Expr::Assign { .. }
+            | Expr::Update { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. }
+            | Expr::Builtin(Builtin::Del(_))]
+    );
+    // A body that calls `input` would take another one on a second run.
+    !only_the_output && super::parser::holds_a_write(body) && !super::walk::pulls_inputs(body)
 }
 
 /// jq's `_modify` carries the paths whose update emitted nothing until its
@@ -108024,10 +108099,7 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
             // path component (#5245), refused where a write reaches it instead.
             if S::TAG == EvalTag::Yq
                 && is_nan_index_key(k)
-                && matches!(
-                    target_value.as_ref(),
-                    OwnedValue::Array(_) | OwnedValue::Null
-                )
+                && matches!(target_value.as_ref(), owned_null!(OwnedValue::Array(_)))
             {
                 escape!(EvalError::nan_index().into());
             }
@@ -117122,9 +117194,12 @@ fn assert_operand_tree_depth(value: &OwnedValue, depth: usize) {
 fn owned_to_expr_at_depth(value: &OwnedValue, depth: usize) -> Expr {
     assert_value_tree_depth(depth);
     match value {
-        owned_null!() => Expr::Literal(Literal::Null),
+        // #9239: no literal holds a spelled null's text, which a write may store (`. += {"a": .b}`
+        // over `b: Null`) and an arithmetic result may keep (`.k as $v | [$v * null]`), so it stays
+        // a frozen value.
+        OwnedValue::SpelledScalar(..) => Expr::tracked_value(value.clone()),
+        OwnedValue::Null => Expr::Literal(Literal::Null),
         OwnedValue::Bool(b) => Expr::Literal(Literal::Bool(*b)),
-        OwnedValue::SpelledScalar(kind, _) => owned_to_expr_at_depth(&kind.canonical(), depth),
         OwnedValue::Int(i) => Expr::Literal(Literal::Int(*i)),
         OwnedValue::Float(f) => Expr::Literal(Literal::Float(*f)),
         // #1035: `Literal::NumberLiteral` now has a source-text slot too,
@@ -140268,10 +140343,7 @@ fn yq_del_walk_expr_inner(
                                     ..
                                 } = tnode
                                 {
-                                    if matches!(
-                                        yq_del_lookup_doc(doc, path),
-                                        Some(OwnedValue::Null)
-                                    ) {
+                                    if matches!(yq_del_lookup_doc(doc, path), Some(owned_null!())) {
                                         if !field_wildcard {
                                             yq_del_vivify_doc_null_to_object(doc, path);
                                         }
@@ -140289,10 +140361,8 @@ fn yq_del_walk_expr_inner(
                                 }
                             }
                             k if yq_index_key_is_numeric(k) => {
-                                let on_arr_or_null = matches!(
-                                    tnode.value(doc),
-                                    OwnedValue::Array(_) | OwnedValue::Null
-                                );
+                                let on_arr_or_null =
+                                    matches!(tnode.value(doc), owned_null!(OwnedValue::Array(_)));
                                 if on_arr_or_null {
                                     if matches!(tnode.value(doc), OwnedValue::Array(_))
                                         && yq_array_number_key_refused::<YqSemantics>(k)
@@ -147417,7 +147487,7 @@ fn builtin_system<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 for item in &items {
                     if matches!(
                         item,
-                        OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::Null
+                        owned_null!(OwnedValue::Array(_) | OwnedValue::Object(_))
                     ) {
                         return QueryResult::Error(EvalError::new(format!(
                             "system operator: argument must be a non-null scalar; got {}",
@@ -147862,7 +147932,7 @@ fn empty_length_or_index_error<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: &StandardJson<'_, W>,
 ) -> Result<(), EvalError> {
     let zero = match value {
-        StandardJson::Null => true,
+        json_null!() => true,
         StandardJson::Bool(b) => return Err(EvalError::has_no_length(&OwnedValue::Bool(*b))),
         StandardJson::Object(fields) => fields.is_empty(),
         other => {
@@ -153355,7 +153425,8 @@ fn builtin_omit<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// array" error wording (#1041), rather than each re-deriving it (#106).
 fn yaml_type_tag<W: Clone + AsRef<[u64]>>(value: &StandardJson<'_, W>) -> &'static str {
     match value {
-        StandardJson::Null => "!!null",
+        json_null!() => "!!null",
+        StandardJson::Spelled(ScalarKind::True | ScalarKind::False, _) => "!!bool",
         StandardJson::Bool(_) => "!!bool",
         StandardJson::Number(n) => {
             // Distinguish int from float
@@ -153417,6 +153488,7 @@ fn builtin_alias<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
         StandardJson::Bool(b) => Some(b.to_string()),
         StandardJson::Null => Some(String::from("null")),
+        StandardJson::Spelled(_, text) => Some(String::from(*text)),
         // A number the filter computed and the bridge re-indexed holds a token, not its text
         // (#8560); `tostring` renders it.
         StandardJson::Number(_) => to_owned::<S, _>(&value)

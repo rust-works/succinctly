@@ -308,7 +308,8 @@ fn test_line_and_style_of_a_kept_node_are_its_own_5429() -> Result<()> {
 
 /// Rows a bound operand leaves plain, recorded in `docs/compliance/yq/limitations.md`. yq's
 /// `null + x` and `null - x` copy the right node's presentation to the left operand's position,
-/// which no one cursor holds (yq: `- 5 # n`, `- null # w`, `- hi # s`, `- ~ # k`); and a `!!binary`
+/// which no one cursor holds (yq: `- 5 # n`, `- null # w`, `- hi # s`, `- ~ # k`, whose `~` is the
+/// value's own since #9106); and a `!!binary`
 /// or `!!merge` string through `+ ""` is retagged `!!str` with its comment kept (yq:
 /// `- !!str aGk= # b`).
 #[test]
@@ -322,7 +323,7 @@ fn test_rows_the_scalars_slice_leaves_plain_5429() -> Result<()> {
             (".z as $v | [$v - .n]", "- 5\n"),
             (".z as $v | [$v + .s]", "- hi\n"),
             (".z as $v | [$v + (.n, .s)]", "- 5\n- hi\n"),
-            (".z as $v | [$v + .k]", "- null\n"),
+            (".z as $v | [$v + .k]", "- ~\n"),
             (".n as $u | [null + $u]", "- 5\n"),
         ],
     )?;

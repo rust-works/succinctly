@@ -31,7 +31,7 @@ const ROWS: &[(&str, &str, &str)] = &[
     (
         "a: &a {b: }\nc: *a\n",
         "explode(.)",
-        "a: {b: null}\nc:\n  b: null\n",
+        "a: {b: null}\nc:\n  b:\n",
     ),
     ("a: {b: }\nz: ''\n", ".", "a: {b: null}\nz: ''\n"),
     (
