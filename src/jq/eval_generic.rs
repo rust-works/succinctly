@@ -105736,7 +105736,7 @@ mod direct_select_and_object_fastpath_tests {
         };
         fn all_notes(value: &OwnedValue, out: &mut Vec<(String, Option<KeyNote>)>) {
             if let OwnedValue::Object(map) = value {
-                for (key, value) in map.iter() {
+                for (key, value) in map {
                     out.push((key.to_owned(), map.key_note(key).cloned()));
                     all_notes(value, out);
                 }
