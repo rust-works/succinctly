@@ -6251,18 +6251,19 @@ pub mod alias_identity {
     ///
     /// Such a result is not the document, so nothing may compare the two path by path, but its
     /// aliases still share their nodes: the table descends with each navigating stage
-    /// ([`descend_table_for_stage`]).
-    pub fn is_navigated_alias_write(expr: &Expr) -> bool {
+    /// (`descend_table_for_stage`).
+    ///
+    /// Answers the navigating stage.
+    pub fn navigated_alias_write(expr: &Expr) -> Option<&Expr> {
         match unwrap_paren(expr) {
-            Expr::Shared(shared) => is_navigated_alias_write(shared.expr()),
+            Expr::Shared(shared) => navigated_alias_write(shared.expr()),
             Expr::Pipe(stages) => {
-                let Some(nav) = stages.iter().position(is_static_nav_stage) else {
-                    return false;
-                };
-                stages[..nav].iter().all(stage_keeps_alias_root)
-                    && stages_may_write_alias(&stages[nav + 1..])
+                let nav = stages.iter().position(is_static_nav_stage)?;
+                let (before, rest) = stages.split_at(nav);
+                (before.iter().all(stage_keeps_alias_root) && stages_may_write_alias(&rest[1..]))
+                    .then_some(&rest[0])
             }
-            _ => false,
+            _ => None,
         }
     }
 

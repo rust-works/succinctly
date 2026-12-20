@@ -100,11 +100,11 @@ fn nav_then_write_or_reshape_reads_back_whole_8766() -> Result<()> {
         assert_eq!(yq(&out, ".", JSON)?.trim_end(), updated);
     }
 
-    // `del(.["<<"])` explicitly removes the copied `<<`, leaving only `r` and `z`.
+    // `del(.["<<"])` removes the merge, and everything it brought in with it, as yq does (#9321).
     for args in [&[][..], &["-P"][..]] {
         let out = yq(CHAIN, r#".a[0] | del(.["<<"])"#, args)?;
         assert!(!out.contains("<<"), "del(<<) {args:?}: {out}");
-        assert_eq!(yq(&out, ".", JSON)?.trim_end(), r#"{"r":3,"z":3}"#);
+        assert_eq!(yq(&out, ".", JSON)?.trim_end(), r#"{"z":3}"#);
     }
 
     // `pick(["p", "z"])` and `pick(["z", "<<"])` match pinned yq v4.53.3 (`{"z":3}`): plain

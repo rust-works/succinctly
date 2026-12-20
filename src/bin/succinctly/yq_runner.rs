@@ -26784,6 +26784,43 @@ fn navigated_nodes<'a, W: AsRef<[u64]> + Clone>(
         .then_some(nodes)
 }
 
+/// Whether `expr` writes below a node it navigates to first, and that node holds an alias, so that
+/// the write can reach a node the result shows more than once (#9321). An answer that is no node of
+/// the document says nothing about its aliases, and counts as holding one.
+fn navigated_write_may_share<W: AsRef<[u64]> + Clone>(
+    expr: &Expr,
+    cursor: YamlCursor<'_, W>,
+) -> bool {
+    let Some(nav) = alias_identity::navigated_alias_write(expr) else {
+        return false;
+    };
+    let mut shares = false;
+    // A navigation that raises answers nothing here, and raises again when the filter runs.
+    let _ = eval_each_with_cursor_using::<YqSemantics, _>(nav, cursor, &mut |result| {
+        shares |= match result {
+            GenericResult::OneCursor(node) => node
+                .resolve_alias_target_cursor()
+                .unwrap_or(node)
+                .holds_alias(),
+            _ => true,
+        };
+        !shares
+    });
+    shares
+}
+
+/// Whether writing out every alias of the document stays within a few times its own size, or
+/// within a size that is small anyway (#9321).
+///
+/// [`alias_identity`] needs the document as owned values, where each alias is a copy. The filters
+/// that ask here print only a part of it, which can be small where the whole is too large for
+/// memory (25 nodes that each name the last one twice), so past this they run without it.
+fn aliases_expand_within_bounds<W: AsRef<[u64]> + Clone>(cursor: &YamlCursor<'_, W>) -> bool {
+    const SMALL: usize = 1 << 20;
+    let index = cursor.index();
+    index.expanded_len() <= index.bp().len().saturating_mul(8).saturating_add(SMALL)
+}
+
 /// The branches of a query that is itself a `,`, flattened through parentheses and nested commas
 /// (`.x, (.y, .z)` is three), or `None` for any other query (#4856).
 ///
@@ -26971,7 +27008,8 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         && !alias_sensitive
         && !before_reads
         && (alias_identity::is_branching_alias_write(expr)
-            || alias_identity::is_navigated_alias_write(expr));
+            || navigated_write_may_share(expr, cursor))
+        && aliases_expand_within_bounds(&cursor);
     let alias_ctx = match (has_aliases
         && (alias_sensitive || before_reads || branching_alias_write))
         .then(|| generic_to_owned_cursor::<YqSemantics, _>(&cursor))
