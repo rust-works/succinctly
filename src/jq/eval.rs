@@ -10318,6 +10318,10 @@ pub mod alias_identity {
         None
     }
 
+    pub(super) fn position_key(_position: &[OwnedValue]) -> Option<Vec<u8>> {
+        None
+    }
+
     pub(crate) struct CopyGraph;
 
     impl CopyGraph {
@@ -63090,14 +63094,20 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 body_needs_document(target, alias.is_some(), positioned, filter_expr, &result)
             }));
     // yq runs an update's targets from the last to the first and a `with`'s from the first to the
-    // last (#8209), which shows once two of them write one node. The parser keeps the group a
-    // `|=` needs around a body of writes and drops it from a `with`'s (`with_update_effect`).
-    if body_on_document && !descends && matches!(filter_expr, Expr::Paren(_)) {
-        targeted.reverse();
-    }
-    let (mut paths, target_aliases): (Vec<Expr>, Vec<Option<Expr>>) = targeted.into_iter().unzip();
-    let target_was_alias: Vec<bool> = target_aliases.iter().map(Option::is_some).collect();
-    let alias_targets = alias_target_positions(positioned, &target_aliases, &result);
+    // last (#8209), which shows once two of them write one node. The parser keeps a group around
+    // a `|=` write body (`finish_update`) and drops it from a `with`'s (`with_update_effect`).
+    let reverse_targets = S::TAG == EvalTag::Yq
+        && !descends
+        && targeted.len() > 1
+        && matches!(filter_expr, Expr::Paren(_))
+        && (body_on_document
+            || (pre.is_some()
+                && update_redirect.through_terminal
+                && targets_share_concrete_path(&targeted, &result)));
+    let (mut paths, mut target_aliases): (Vec<Expr>, Vec<Option<Expr>>) =
+        targeted.into_iter().unzip();
+    let mut target_was_alias: Vec<bool> = target_aliases.iter().map(Option::is_some).collect();
+    let mut alias_targets = alias_target_positions(positioned, &target_aliases, &result);
 
     // yq's slice-assignment no-op (#1101, generalized to any chain depth by
     // #1116) — `update_path` itself now no-ops the *write* whenever it
@@ -63275,6 +63285,25 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 self_del_log,
             );
         }
+    }
+    if reverse_targets {
+        if !skip_absent_paths {
+            match vivify_absent_targets_in_order(&mut result, &paths, scalar_noop) {
+                Ok(true) => {
+                    if let Some(prev) = pre.as_mut() {
+                        alias_identity::mirror_after_write(prev, &mut result);
+                        prev.clone_from(&result);
+                    }
+                }
+                Ok(false) => {}
+                Err(EvalEscape::Error(e)) => return suppress_or_raise(e, optional),
+                Err(other) => return other.into(), // patchcov: coverage tolerate-line reason="unreachable: vivify_absent_targets_in_order runs Expr::Identity which never halts or breaks (#9506)"
+            }
+        }
+        paths.reverse();
+        target_aliases.reverse();
+        target_was_alias.reverse();
+        alias_targets.reverse();
     }
     if body_on_document {
         match eval_update_body_for_all::<S>(&result, &paths, filter_expr) {
@@ -63526,6 +63555,45 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 
     QueryResult::Owned(result)
+}
+
+/// Whether two targets in `targeted` resolve to the same concrete path in `doc` (#9506).
+#[inline(never)]
+fn targets_share_concrete_path(targeted: &[(Expr, Option<Expr>)], doc: &OwnedValue) -> bool {
+    let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for (target, _) in targeted {
+        let Some(key) = alias_identity::concrete_steps(target, doc)
+            .as_deref()
+            .and_then(alias_identity::position_key)
+        else {
+            continue;
+        };
+        if !seen.insert(key) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Creates absent concrete targets in source order before a reversed yq `|=` runs (#9506).
+#[inline(never)]
+fn vivify_absent_targets_in_order(
+    result: &mut OwnedValue,
+    paths: &[Expr],
+    scalar_noop: ScalarNoop,
+) -> Result<bool, EvalEscape> {
+    let mut vivified = false;
+    for path in paths {
+        let Some(steps) = alias_identity::concrete_steps(path, result) else {
+            continue;
+        };
+        if get_value_at_path(result, &steps).is_some() {
+            continue;
+        }
+        update_path::<YqSemantics>(result, path, &Expr::Identity, false, scalar_noop, None)?;
+        vivified = true;
+    }
+    Ok(vivified)
 }
 
 /// Borrowed configuration for [`eval_update_with_alias_detach`] (#9014).
