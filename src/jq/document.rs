@@ -1113,12 +1113,32 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         None
     }
 
-    /// What the reindex bridge carried beside its text for this mapping key (ADR-0034, #6547):
+    /// What the reindex bridge carried beside its text for this mapping key, whose decoded text
+    /// is `key` (ADR-0034, #6547):
     /// `None` for a cursor of any other document, whose key says itself what it is, and
     /// `Some(None)` for a bridge key that has no note, whose type is not known.
     #[allow(clippy::option_option)] // the two levels are the two facts above
-    fn bridged_key_note(&self) -> Option<Option<&super::value::KeyNote>> {
+    fn bridged_key_note(&self, _key: &str) -> Option<Option<&super::value::KeyNote>> {
         None
+    }
+
+    /// Whether a key of this document can have a note (ADR-0034, #6547) although its text reads as
+    /// a string: one with a tag, an alias, or one that the reindex bridge carried a note for. Asked
+    /// once per key, so that the keys of a document with none of those cost no more than their text.
+    #[inline]
+    fn word_keys_may_have_notes(&self) -> bool {
+        true
+    }
+
+    /// [`bridged_key_note`](Self::bridged_key_note) for a caller that holds this key's own decoded
+    /// `value`, which spares a JSON cursor the lookup of its position.
+    #[allow(clippy::option_option)] // see `bridged_key_note`
+    fn bridged_key_note_of_value(
+        &self,
+        key: &str,
+        _value: &Self::Value,
+    ) -> Option<Option<&super::value::KeyNote>> {
+        self.bridged_key_note(key)
     }
 
     /// [`Self::explicit_tag`] for a caller that already knows this node is not an

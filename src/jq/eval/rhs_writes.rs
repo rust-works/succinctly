@@ -4,21 +4,8 @@
 //! `.n = (.s[0] = 9 | .s[0])` changes `.s[0]` as well as `.n`. Here a right side answers a value and
 //! what it wrote is dropped. [`split`] runs such a write as two: `.s[0] = 9 | .n = .s[0]`.
 //!
-//! That is the same filter only where the writes leave the target as it was found, since yq resolves
-//! the target first. `None` keeps the write as it was, for:
-//!
-//! - a path that is more than keys, indexes and `[]`;
-//! - a write to a key that is not there, which yq does not create in a right side;
-//! - a write that replaces, removes or shifts the target (`.m.a = (.m = {} | 2)`), or under `op=` one
-//!   that changes the value the operator reads (`.n += (.n = 8 | 1)`);
-//! - two writes that may meet in one node through an alias;
-//! - a removal from a list that holds an anchor or an alias: the marks of the items after it are moved
-//!   by the stages of the filter, which do not show this one;
-//! - a target of many nodes, unless the writes give the same document when repeated: yq evaluates the
-//!   right side once for each node;
-//! - a target past the end of a list, where the right side has a negative index: yq pads the list
-//!   first, so `.s[-1]` is then the target itself;
-//! - a target whose right side yq never evaluates.
+//! That is the same filter only where the writes leave the target as yq found it, since yq resolves
+//! the target first; [`split`] answers `None` everywhere else, and `limitations.md` lists those cases.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -194,6 +181,7 @@ pub(super) fn split<S: EvalSemantics>(write: &Expr, doc: &OwnedValue) -> Option<
             || (operator && at.overlaps(&target))
             || (many && !repeats(stage, &at))
             || shifts_a_shared_node(stage, &at, doc)
+            || ((many || any_subexpr(path, &mut |e| from_the_end(e))) && at.pads(doc))
             || places
                 .iter()
                 .any(|(stage, earlier)| !keeps(stage, earlier, &at, doc))
