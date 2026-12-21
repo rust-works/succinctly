@@ -564,6 +564,16 @@ fn is_yq_deferred_cursor_nav(stage: &Expr, var: &str) -> bool {
     }
 }
 
+/// Whether every `key` in `expr` is a bare value read, so a yq variable copy may still defer (#9467).
+fn yq_key_reads_are_bare(expr: &Expr) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Builtin(Builtin::Key) => true,
+        Expr::Array(inner) => yq_key_reads_are_bare(inner),
+        Expr::Comma(items) => items.iter().all(yq_key_reads_are_bare),
+        other => !super::walk::contains_builtin(other, |b| matches!(b, Builtin::Key)),
+    }
+}
+
 /// [`walk`] over the stages of a pipe. A read of `$var` followed only by field
 /// reads is one read of that field chain (`$x.a.b`), which is what a repeated
 /// ambient admits; a bare `$var`, or any other stage after it, consumes the
@@ -585,6 +595,7 @@ fn walk_pipe(stages: &[Expr], var: &str, st: State, piped: bool) -> Option<State
                 .iter()
                 .all(|s| is_yq_deferred_cursor_nav(s, var))
                 || stages[last_pos..].iter().any(|s| mentions_var(s, var))
+                || !stages[last_pos..].iter().all(yq_key_reads_are_bare)
             {
                 return None;
             }

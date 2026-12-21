@@ -4963,8 +4963,6 @@ One whose target is an alias reads the alias's own position at the target and th
 Over several targets that alias one node, `|=` runs its targets from the last to the first and `with` from the first to the last, as in yq ([#9506](https://github.com/rust-works/succinctly/issues/9506)): `(.u, .v.w) |= (.m = path)` over `t: &t {k: 1}` / `u: *t` / `v: {w: *t}` leaves `.t.m` at `["u"]`, while `with((.u, .v.w); .m = path)` leaves it at `["v","w"]`.
 A body in an update behind a navigation does not run from its position either where its `parent` steps, counted without the steps down, could climb above that update's own input: `.m | .n |= (.n | parent | parent | keys)` leaves `n` as it was, where yq writes the keys of `m`.
 A sum whose left operand reads a key that is not there stands at its right operand's node in both reads (#9424) and placed update bodies ([#9462](https://github.com/rust-works/succinctly/issues/9462)): `.a |= (.zz + .n | path)` writes `["a","n"]`, `.zz |= (.zz + [1] | path)` writes `["zz"]`, `.e |= (.e + [1] | key)` writes `"e"`, and `.a.n as $x | .e |= (.zz + $x | path)` writes `["a","n"]`, as in yq.
-Arithmetic on the key of a list's item read through a variable stands at the item's entry here, where yq gives it no position ([#9467](https://github.com/rust-works/succinctly/issues/9467)): `.s as $x | $x | map(key + 1 | path)` is `[["s","1"],["s","2"]]` here and `[[],[]]` in yq.
-It is pinned in `tests/yq_cli/i9408.rs`.
 Other shapes still differ, as before #8039.
 A read of `key` or `path` after a write in the update's own filter is the target's, as in yq (#9335): `.b |= (.x = 1 | key)` writes `"b"`.
 A read after `parent` answers at the ancestor, as in yq (#9343): `.m.n |= (parent | key)` writes `"m"`.
