@@ -2250,8 +2250,11 @@ pub(crate) fn key_note_of_value(key: &str, value: &OwnedValue) -> Option<KeyNote
     match value {
         OwnedValue::String(_) => computed_key_note(key),
         // A list or mapping is a collection key, whose text is `""` (step 5 of ADR-0034).
-        OwnedValue::Array(_) | OwnedValue::Object(_) => crate::jq::YqMatchNode::of_owned(value)
-            .map(|node| collection_key_note(node.into_owned(), false)),
+        OwnedValue::Array(_) | OwnedValue::Object(_) => {
+            let flow = value.source().is_some_and(|src| src.flow);
+            crate::jq::YqMatchNode::of_owned(value)
+                .map(|node| collection_key_note(node.into_owned(), flow))
+        }
         _ => Some(KeyNote::Plain),
     }
 }
@@ -2263,6 +2266,16 @@ fn collection_key_note(node: crate::jq::YqMatchNode<'static>, flow: bool) -> Key
     KeyNote::Collection(Box::new(CollectionKey { node, flow }))
 }
 
+/// Marks a materialized collection key as flow-styled on its `NodeSource` so `to_entries`,
+/// `with_entries`, `from_entries` and `keys` keep its flow style (step 5d of ADR-0034, #6547).
+#[cold]
+#[inline(never)]
+fn mark_flow_container(value: &mut OwnedValue) {
+    value.set_source(Rc::new(NodeSource::origin(0, 0).with_flow(true)));
+    crate::jq::presentation_src::mark_flow();
+    crate::jq::presentation_src::mark_stamped();
+}
+
 /// The number that the key `key` is when its note calls it a plain scalar, as the document's own key
 /// of that text materializes ([`key_owned_value`], the canonical-spelling gate included). `None`
 /// for a key that is its text: a string, a tagged key, an alias, and a key without a note.
@@ -2270,7 +2283,11 @@ fn collection_key_note(node: crate::jq::YqMatchNode<'static>, flow: bool) -> Key
 /// A boolean or `null` key stays its text here too until #2802 gives the two their own spellings.
 pub(crate) fn noted_key_value(key: &str, note: Option<&KeyNote>) -> Option<OwnedValue> {
     if let Some(KeyNote::Collection(key)) = note {
-        return Some(collection_key_value(&key.node));
+        let mut value = collection_key_value(&key.node);
+        if key.flow {
+            mark_flow_container(&mut value);
+        }
+        return Some(value);
     }
     if note != Some(&KeyNote::Plain) || !key_text_may_mislead(key) {
         return None;
@@ -6924,7 +6941,7 @@ pub(crate) fn key_owned_value<V: DocumentValue, C: DocumentCursor, S: EvalSemant
     // note says.
     if display.is_empty() && S::TAG == EvalTag::Yq {
         if key.as_array().is_some() || key.as_object().is_some() {
-            return to_owned_cursor::<S, _>(key_cursor).map(Some);
+            return collection_key_owned_of_cursor(key_cursor).map(Some);
         }
         if let Some(Some(note @ KeyNote::Collection(_))) = key_cursor.bridged_key_note("") {
             return Ok(noted_key_value("", Some(note)));
@@ -6947,6 +6964,44 @@ pub(crate) fn key_owned_value<V: DocumentValue, C: DocumentCursor, S: EvalSemant
             OwnedValue::String(display.into())
         },
     ))
+}
+
+/// Materializes a document collection key in yq mode, attaching its flow flag and (under an open
+/// presentation gate) its source node handle (step 5d of ADR-0034, #6547).
+#[cold]
+#[inline(never)]
+fn collection_key_owned_of_cursor<C: DocumentCursor>(
+    key_cursor: &C,
+) -> Result<OwnedValue, EvalError> {
+    let mut owned = to_owned_cursor::<YqSemantics, _>(key_cursor)?;
+    let flow = key_cursor.style() == "flow";
+    let node = if crate::jq::presentation_src::is_open() {
+        stamp_cursor(key_cursor)
+    } else {
+        None
+    };
+    attach_collection_key_source(&mut owned, flow, node);
+    Ok(owned)
+}
+
+/// Attaches a collection key's `flow` flag and optional source node handle onto `owned`.
+/// Non-generic so monomorphizations of [`collection_key_owned_of_cursor`] share one body.
+#[cold]
+#[inline(never)]
+fn attach_collection_key_source(owned: &mut OwnedValue, flow: bool, node: Option<SrcRef>) {
+    if flow || node.is_some() {
+        let mut src = NodeSource::origin(0, 0).with_flow(flow);
+        if let Some(node) = node {
+            src = src.with_node(node);
+        }
+        owned.set_source(Rc::new(src));
+        if flow {
+            crate::jq::presentation_src::mark_flow();
+            if node.is_none() {
+                crate::jq::presentation_src::mark_stamped();
+            }
+        }
+    }
 }
 
 /// The canonical-spelling check [`key_owned_value`] and

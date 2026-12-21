@@ -37768,9 +37768,9 @@ fn eval_all_result_tree<'a>(
     };
     if jq::tostring_style::carried_by(&value) {
         apply_tostring_styles(&value, None, &mut tree);
-        if render.strip_style {
-            tree = strip_presentation_style(&value, &tree);
-        }
+    }
+    if render.strip_style {
+        tree = strip_presentation_style(&value, &tree);
     }
     (value, std::borrow::Cow::Owned(tree))
 }

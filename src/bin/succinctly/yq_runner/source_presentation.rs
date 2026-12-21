@@ -53,6 +53,15 @@ fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<
     if let Some(tree) = own_node(value).and_then(|src| node_tree(src, value)) {
         return Some(tree);
     }
+    // Step 5d of ADR-0034 (#6547): a flow collection key materialized from a copied mapping's
+    // `KeyNote::Collection` (`. + {} | to_entries`, `ea`) carries `NodeSource::flow` without a
+    // document node handle. Never override a `node_tree` rejection when `src.node.is_some()`.
+    if value
+        .source()
+        .is_some_and(|src| src.node.is_none() && src.flow)
+    {
+        return Some(CommentTree::leaf(NodeMeta::empty().with_style("flow")));
+    }
     let arr = match value {
         OwnedValue::Array(arr) => arr,
         // A built mapping names, beside each entry copied from a node, that node (`{"k": $x}`,

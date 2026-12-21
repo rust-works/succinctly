@@ -592,6 +592,7 @@ mod imp {
         static DOCUMENTS: RefCell<Documents> = RefCell::new(Documents::default());
         static NEXT_SLOT: Cell<u32> = const { Cell::new(0) };
         static STAMPED: Cell<bool> = const { Cell::new(false) };
+        static FLOW: Cell<bool> = const { Cell::new(false) };
         static CONSTRUCTION_STAMPS: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -783,6 +784,31 @@ mod imp {
         STAMPED.with(Cell::get)
     }
 
+    /// Records that a result under an open gate carries container flow presentation
+    /// (`NodeSource::flow`) even when no document cursor was stamped, so the printer resolves it
+    /// (step 5d of ADR-0034, #6547).
+    #[inline]
+    pub fn mark_stamped() {
+        if is_open() {
+            STAMPED.with(|stamped| stamped.set(true));
+        }
+    }
+
+    /// Records that a flow-styled collection key (`NodeSource::flow`) was materialized on this
+    /// thread (step 5d of ADR-0034, #6547).
+    ///
+    /// Keeps the reindex bridge registering it even when no presentation gate is open (`|=`).
+    #[inline]
+    pub fn mark_flow() {
+        FLOW.with(|flow| flow.set(true));
+    }
+
+    /// Whether any flow-styled collection key has been materialized on this thread.
+    #[inline]
+    pub fn has_flow() -> bool {
+        FLOW.with(Cell::get)
+    }
+
     /// The node id `src` names in the document with `token`, when the open gate made it for that
     /// document.
     pub fn resolve(src: SrcRef, token: usize) -> Option<usize> {
@@ -819,6 +845,17 @@ mod imp {
     }
 
     #[inline]
+    pub fn mark_stamped() {}
+
+    #[inline]
+    pub fn mark_flow() {}
+
+    #[inline]
+    pub fn has_flow() -> bool {
+        false
+    }
+
+    #[inline]
     pub fn count_construction_stamp() -> usize {
         0
     }
@@ -851,9 +888,9 @@ mod imp {
 }
 
 pub use imp::{
-    count_construction_stamp, enter, enter_documents, is_open, is_open_for_constructions,
-    is_open_for_documents, mark_constructions_plain, register_document, resolve, resolve_document,
-    stamp, stamped, Guard,
+    count_construction_stamp, enter, enter_documents, has_flow, is_open, is_open_for_constructions,
+    is_open_for_documents, mark_constructions_plain, mark_flow, mark_stamped, register_document,
+    resolve, resolve_document, stamp, stamped, Guard,
 };
 
 #[cfg(all(test, feature = "std"))]
