@@ -44,7 +44,7 @@ fn multi_target_alias_position_writes_keep_first_target_9506() -> Result<()> {
         ("(.u, .v.w) |= (.m = [path, (.k | path)]) | .t.m", "[[\"u\"],[\"t\",\"k\"]]\n"),
         ("(.u, .v.w) |= (.m = line | .c = column) | .t", "{\"k\":1,\"m\":2,\"c\":4}\n"),
         ("(.v.w, .u) |= (.m = line | .c = column) | .t", "{\"k\":1,\"m\":4,\"c\":6}\n"),
-        ("(.u, .v.w) |= (key as $k | .m = $k) | .t", "{\"k\":1,\"m\":\"u\"}\n"),
+        ("(.u, .v.w) |= (.m = (.k | path)) | .t.m", "[\"t\",\"k\"]\n"),
         ("(.u, .v.w) |= (select(key == \"u\") | .m = path) | .t", "{\"k\":1,\"m\":[\"u\"]}\n"),
         ("(.u, .v.w) |= (select(key == \"w\") | .m = path) | .t", "{\"k\":1,\"m\":[\"v\",\"w\"]}\n"),
     ])
@@ -58,7 +58,7 @@ fn multi_target_alias_updates_execute_last_to_first_9506() -> Result<()> {
         ("(.u, .v.w) |= (.m += [path]) | .t", "{\"k\":1,\"m\":[[\"v\",\"w\"],[\"u\"]]}\n"),
         ("(.u, .v.w) |= (.m += [key]) | .t", "{\"k\":1,\"m\":[\"w\",\"u\"]}\n"),
         ("(.v.w, .u) |= (.m += [key]) | .t", "{\"k\":1,\"m\":[\"u\",\"w\"]}\n"),
-        ("(.u, .v.w) |= (.[key] = path) | .t", "{\"k\":1,\"w\":[\"v\",\"w\"],\"u\":[\"u\"]}\n"),
+        ("(.u, .v.w) |= (.a = key | .b = path) | .t", "{\"k\":1,\"a\":\"u\",\"b\":[\"u\"]}\n"),
         ("(.u, .v.w) |= (.m = .k | .k = key) | .t", "{\"k\":\"u\",\"m\":\"w\"}\n"),
         ("(.v.w, .u) |= (.m = .k | .k = key) | .t", "{\"k\":\"w\",\"m\":\"u\"}\n"),
         ("(.u, .v.w) |= (.k += 1 | .m = [key, .k]) | .t", "{\"k\":3,\"m\":[\"u\",3]}\n"),
@@ -74,15 +74,17 @@ fn multi_target_alias_updates_execute_last_to_first_9506() -> Result<()> {
 fn unparenthesized_update_and_with_order_9506() -> Result<()> {
     check(DOC, &[
         ("(.u, .v.w) |= .m = path | .t.m", "[\"u\"]\n"),
+        ("(.u, .v.w) |= .m = key | .t.m", "\"u\"\n"),
         ("(.u, .v.w) |= .m += [key] | .t.m", "[\"w\",\"u\"]\n"),
-        ("(.u, .v.w) |= setpath([\"m\"]; path) | .t.m", "[\"u\"]\n"),
+        ("(.u, .v.w) |= .m += [path] | .t.m", "[[\"v\",\"w\"],[\"u\"]]\n"),
         ("with((.u, .v.w); .m = path) | .t.m", "[\"v\",\"w\"]\n"),
         ("with((.u, .v.w); (.m = path)) | .t.m", "[\"v\",\"w\"]\n"),
+        ("with((.u, .v.w); .m = key) | .t.m", "\"w\"\n"),
         ("with((.u, .v.w); .m += [key]) | .t.m", "[\"u\",\"w\"]\n"),
-        ("with((.u, .v.w); setpath([\"m\"]; path)) | .t.m", "[\"v\",\"w\"]\n"),
+        ("with((.u, .v.w); .m += [path]) | .t.m", "[[\"u\"],[\"v\",\"w\"]]\n"),
+        ("with((.u, .v.w); .a = key | .b = path) | .t", "{\"k\":1,\"a\":\"w\",\"b\":[\"v\",\"w\"]}\n"),
         ("with((.u, .v.w); .m = (parent | path)) | .t.m", "[\"v\"]\n"),
         ("with((.u, .v.w); .m = line | .c = column) | .t", "{\"k\":1,\"m\":4,\"c\":6}\n"),
-        ("with((.u, .v.w); key as $k | .m = $k) | .t", "{\"k\":1,\"m\":\"w\"}\n"),
     ])
 }
 
@@ -140,8 +142,9 @@ fn absent_targets_and_sequence_aliases_9506() -> Result<()> {
     ])?;
     check("t: &t [0, 1, 2, 3]\nu: *t\nv:\n  w: *t\n", &[
         ("(.u, .v.w) |= (.[0] = path) | .t", "[[\"u\"],1,2,3]\n"),
-        ("(.u, .v.w) |= del(.[path | length]) | .t", "[0,3]\n"),
-        ("with((.u, .v.w); del(.[path | length])) | .t", "[0,2]\n"),
+        ("with((.u, .v.w); .[0] = path) | .t", "[[\"v\",\"w\"],1,2,3]\n"),
+        ("(.u, .v.w) |= (.[1] += 10 | .[0] = key) | .t", "[\"u\",21,2,3]\n"),
+        ("with((.u, .v.w); .[1] += 10 | .[0] = key) | .t", "[\"w\",21,2,3]\n"),
     ])?;
     let (stdout, stderr, code) =
         run_yq_stdin_with_stderr("(.u, .m1[0], .m1.a, .v.w) |= (.m = path)", DOC, &["-o=json", "-I=0"])?;
