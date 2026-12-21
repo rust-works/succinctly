@@ -220973,6 +220973,7 @@ mod tests {
                 meta: 0,
                 slice_members: None,
                 meta_node: None,
+                pos_tree: None,
             }),
             fold_share: false,
             detached_origin: None,
@@ -221163,6 +221164,7 @@ mod tests {
                 meta: 0,
                 slice_members: None,
                 meta_node: None,
+                pos_tree: None,
             }),
             fold_share: false,
             detached_origin: None,
@@ -222038,6 +222040,7 @@ mod tests {
             meta: 0,
             slice_members: None,
             meta_node: None,
+            pos_tree: None,
         };
         let marker = |origin: Origin, node: Option<BindOrigin>| {
             Expr::TrackedVar(Rc::new(Tracked {
@@ -222096,6 +222099,7 @@ mod tests {
                 meta: 0,
                 slice_members: None,
                 meta_node: None,
+                pos_tree: None,
             }),
             fold_share: false,
             detached_origin: None,

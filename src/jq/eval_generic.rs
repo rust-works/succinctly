@@ -122,9 +122,9 @@ use super::expr::TomlCommentSource;
 use super::expr::YqOutputEncoder;
 use super::expr::{
     ArithOp, ArithSettleMemo, AssignOp, BindOrigin, BindSliceMembers, BindSliceSlot, BoundBody,
-    Builtin, CompareOp, Expr, FormatType, FuncDefData, Literal, MetaSlot, NumberKey, ObjectEntry,
-    ObjectKey, Origin, Pattern, PipeStages, PureArgRoute, SharedArg, StringPart, Tracked,
-    YqAsWithOuter, YqBindSlot, YqBindStep, YqConstructedNodes, YqOuterDoc,
+    Builtin, CompareOp, Expr, FormatType, FuncDefData, Literal, MetaSlot, NodePos, NodePosChildren,
+    NumberKey, ObjectEntry, ObjectKey, Origin, Pattern, PipeStages, PureArgRoute, SharedArg,
+    StringPart, Tracked, YqAsWithOuter, YqBindSlot, YqBindStep, YqConstructedNodes, YqOuterDoc,
 };
 use super::node_text;
 use super::path_mode::{DocNodes, DocVal, NodeKind, Route};
@@ -16121,25 +16121,15 @@ mod update_pos {
     use super::{
         ambient_json_sourced, ambient_source_position, dom_roots, expr_reads_value_pos_builtin,
         key_display_string, Builtin, DocumentCursor, DocumentElements, DocumentFields,
-        DocumentValue, Expr, OwnedValue, YqSemantics, MAX_NESTING_DEPTH,
+        DocumentValue, Expr, NodePos as PosNode, NodePosChildren as PosChildren, OwnedValue,
+        YqSemantics, MAX_NESTING_DEPTH,
     };
     use alloc::rc::Rc;
-    use alloc::string::{String, ToString};
+    use alloc::string::ToString;
     use alloc::vec::Vec;
     use std::cell::RefCell;
 
     const MAX_POS_NODES: usize = 65_536;
-
-    enum PosChildren {
-        None,
-        Seq(Vec<PosNode>),
-        Map(Vec<(String, (usize, usize), PosNode)>),
-    }
-
-    struct PosNode {
-        pos: (usize, usize),
-        children: PosChildren,
-    }
 
     impl PosNode {
         fn lookup(
@@ -16174,6 +16164,14 @@ mod update_pos {
                 Some(cur.pos)
             }
         }
+    }
+
+    pub(super) fn lookup(
+        tree: &PosNode,
+        ancestors: &[(Rc<OwnedValue>, OwnedValue)],
+        at_key: bool,
+    ) -> Option<(usize, usize)> {
+        tree.lookup(ancestors, at_key)
     }
 
     thread_local! {
@@ -16232,6 +16230,18 @@ mod update_pos {
         } else {
             Guard(0)
         }
+    }
+
+    pub(super) fn build_if_sourced<C: DocumentCursor>(c: &C) -> Option<PosNode> {
+        let tok = c.document_token();
+        (!c.canonicalize_numbers()
+            && !ambient_json_sourced()
+            && !dom_roots::owns_document(tok)
+            && !owns_throwaway(tok))
+        .then(|| {
+            let mut budget = MAX_POS_NODES;
+            build_tree(c, 0, &mut budget)
+        })
     }
 
     fn build_tree<C: DocumentCursor>(cursor: &C, depth: usize, budget: &mut usize) -> PosNode {
@@ -16309,8 +16319,16 @@ mod update_pos {
 
 #[cfg(not(any(feature = "std", test)))]
 mod update_pos {
-    use super::{Builtin, DocumentCursor, Expr, OwnedValue};
+    use super::{Builtin, DocumentCursor, Expr, NodePos, OwnedValue};
     use alloc::rc::Rc;
+
+    pub(super) fn lookup(
+        _: &NodePos,
+        _: &[(Rc<OwnedValue>, OwnedValue)],
+        _: bool,
+    ) -> Option<(usize, usize)> {
+        None
+    }
 
     pub(crate) struct Guard;
     pub(crate) fn enter_throwaway(_: usize) -> Guard {
@@ -16321,6 +16339,9 @@ mod update_pos {
     }
     pub(crate) fn active() -> bool {
         false
+    }
+    pub(super) fn build_if_sourced<C: DocumentCursor>(_: &C) -> Option<NodePos> {
+        None
     }
     pub(crate) fn eval_builtin(
         _: &Builtin,
@@ -16368,12 +16389,27 @@ pub(crate) fn expr_reads_value_pos_builtin(expr: &Expr) -> bool {
     })
 }
 
-/// Resolve `line`/`column` from `update_pos` for a cursorless placed identity (#9484).
+/// Resolve `line`/`column` from a materialized variable's `pos_tree` (#9462) or `update_pos` (#9484).
 fn owned_identity_update_pos_value<V: DocumentValue>(
     builtin: &Builtin,
     id: &OwnedIdentity<V>,
 ) -> Option<OwnedValue> {
-    (id.base.is_none() && !id.is_unplaced() && id.meta & META_POS != 0)
+    if id.base.is_some() || id.is_unplaced() || !matches!(builtin, Builtin::Line | Builtin::Column)
+    {
+        return None;
+    }
+    if let Some(tree) = id.pos_tree.as_deref() {
+        let (line, col) = (id.meta & META_POS != 0)
+            .then(|| update_pos::lookup(tree, &id.ancestors, id.key_node))
+            .flatten()
+            .unwrap_or((0, 0));
+        return Some(OwnedValue::Int(if matches!(builtin, Builtin::Line) {
+            line
+        } else {
+            col
+        } as i64));
+    }
+    (id.meta & META_POS != 0)
         .then(|| update_pos::eval_builtin(builtin, &id.ancestors, id.key_node))
         .flatten()
 }
@@ -32442,6 +32478,7 @@ fn bind_origin_of_identity<V: DocumentValue>(id: &OwnedIdentity<V>, navigated: b
             .then_some(id.meta_cursor)
             .flatten()
             .map(|c| (c.node_id(), c.document_token())),
+        pos_tree: id.pos_tree.clone(),
     }
 }
 
@@ -32515,6 +32552,7 @@ fn identity_from_origin<V: DocumentValue>(
             meta,
             slice_members,
             meta_node,
+            pos_tree,
             ..
         } => {
             let rehydrated_members = (!jq_mode)
@@ -32561,6 +32599,7 @@ fn identity_from_origin<V: DocumentValue>(
                 placed_index: false,
                 placed_items: false,
                 alias_home: None,
+                pos_tree: pos_tree.clone(),
             })
         }
         BindOrigin::Owned {
@@ -32573,6 +32612,7 @@ fn identity_from_origin<V: DocumentValue>(
             meta,
             slice_members,
             meta_node,
+            pos_tree,
             ..
         } => {
             let anchor = anchor?;
@@ -32628,9 +32668,232 @@ fn identity_from_origin<V: DocumentValue>(
                 placed_index: false,
                 placed_items: false,
                 alias_home: None,
+                pos_tree: pos_tree.clone(),
             })
         }
     }
+}
+
+fn update_filter_can_materialize(filter: &Expr) -> bool {
+    (needs_path_context(filter) || expr_reads_value_pos_builtin(filter))
+        && update_body_can_be_placed(filter)
+}
+
+fn update_filter_cursor_origin_mode(expr: &Expr, doc_tok: usize) -> Option<bool> {
+    let (mut found, mut reads_pos) = (false, false);
+    crate::jq::walk::any_subexpr(expr, &mut |e| {
+        let Expr::Update { filter, .. } = e else {
+            return false;
+        };
+        if update_filter_can_materialize(filter)
+            && crate::jq::walk::any_subexpr(filter, &mut |inner| {
+                matches!(
+                    inner,
+                    Expr::TrackedVar(tv) if matches!(
+                        &tv.node,
+                        Some(BindOrigin::Node { document, .. } | BindOrigin::Owned { base: Some((_, document)), .. })
+                            if *document == doc_tok
+                    )
+                )
+            })
+        {
+            found = true;
+            reads_pos |= expr_reads_value_pos_builtin(filter);
+        }
+        reads_pos
+    });
+    found.then_some(reads_pos)
+}
+
+fn wrap_pos_at_chain(chain: &AncestorChain, mut cur: NodePos) -> NodePos {
+    for (_, step) in chain.iter().rev() {
+        let key = owned_to_string::<YqSemantics>(step);
+        cur = NodePos {
+            pos: (0, 0),
+            children: NodePosChildren::Map(vec![(key, (0, 0), cur)]),
+        };
+    }
+    cur
+}
+
+fn cursor_origin_to_owned<C: DocumentCursor>(
+    origin: &BindOrigin,
+    anchor: &C,
+    want_pos: bool,
+    doc_pos: &mut (bool, Option<Rc<NodePos>>),
+) -> Option<BindOrigin> {
+    let doc_tok = anchor.document_token();
+    let build_chain = |c: &C| -> Option<(AncestorChain, bool)> {
+        let (path, ancestors, at_key) = cursor_path_and_ancestors_for::<YqSemantics, C>(c).ok()?;
+        let mut chain = vec_with_capacity(path.len());
+        for (anc, step) in ancestors.into_iter().zip(path) {
+            // STYLE-0012: an ancestor that does not decode leaves the origin unmaterialized for
+            // the update's own route.
+            chain.push((Rc::new(to_owned_cursor::<YqSemantics, C>(&anc).ok()?), step));
+        }
+        Some((chain, at_key))
+    };
+    let mut get_doc_pos = |c: &C| -> Option<Rc<NodePos>> {
+        if !want_pos {
+            return None;
+        }
+        if !doc_pos.0 {
+            doc_pos.0 = true;
+            let mut root = *c;
+            while let Some(parent) = root.document_parent() {
+                root = parent;
+            }
+            doc_pos.1 = update_pos::build_if_sourced(&root).map(Rc::new);
+        }
+        doc_pos.1.clone()
+    };
+    match origin {
+        BindOrigin::Node { node, document } if *document == doc_tok => {
+            let c = anchor.at_node_id(*node)?;
+            let (chain, at_key) = build_chain(&c)?;
+            Some(BindOrigin::Owned {
+                base: None,
+                chain,
+                key_node: at_key,
+                exact: false,
+                root: fresh_owned_root(),
+                navigated: true,
+                unplaced: false,
+                meta: META_ALL,
+                slice_members: None,
+                meta_node: (!at_key).then_some((*node, *document)),
+                pos_tree: get_doc_pos(&c),
+            })
+        }
+        BindOrigin::Owned {
+            base: Some((base_node, base_doc)),
+            chain,
+            key_node,
+            exact,
+            root,
+            navigated,
+            unplaced,
+            meta,
+            slice_members,
+            meta_node,
+            ..
+        } if *base_doc == doc_tok => {
+            let base_c = anchor.at_node_id(*base_node)?;
+            let (mut full_chain, base_at_key) = build_chain(&base_c)?;
+            let orig_empty = chain.is_empty();
+            full_chain.extend(chain.iter().cloned());
+            let is_key = *key_node || (orig_empty && base_at_key);
+            let mut new_meta = *meta;
+            let new_pos = if !want_pos {
+                None
+            } else if let Some((mnode, _)) =
+                (*meta_node).filter(|(_, d)| *d == doc_tok && !orig_empty)
+            {
+                anchor
+                    .at_node_id(mnode)
+                    .and_then(|mc| update_pos::build_if_sourced(&mc))
+                    .map(|n| Rc::new(wrap_pos_at_chain(&full_chain, n)))
+            } else if let Some(BindSliceMembers::Range {
+                seq_node,
+                document,
+                start,
+                len,
+            }) = slice_members.as_deref()
+            {
+                (*document == doc_tok)
+                    .then(|| anchor.at_node_id(*seq_node))
+                    .flatten()
+                    .and_then(|seq| {
+                        let mut elems = seq.value().as_array()?;
+                        let mut items = vec_with_capacity(*len);
+                        let mut idx = 0usize;
+                        while let Some((ec, next)) = elems.uncons_cursor() {
+                            if idx >= *start && items.len() < *len {
+                                items.push(update_pos::build_if_sourced(&ec)?);
+                            }
+                            idx += 1;
+                            elems = next;
+                        }
+                        new_meta |= META_CHILD;
+                        Some(Rc::new(wrap_pos_at_chain(
+                            &full_chain,
+                            NodePos {
+                                pos: (0, 0),
+                                children: NodePosChildren::Seq(items),
+                            },
+                        )))
+                    })
+            } else {
+                get_doc_pos(&base_c)
+            };
+            Some(BindOrigin::Owned {
+                base: None,
+                chain: full_chain,
+                key_node: is_key,
+                exact: false,
+                root: *root,
+                navigated: *navigated,
+                unplaced: *unplaced,
+                meta: new_meta,
+                slice_members: slice_members.clone(),
+                meta_node: (*meta_node).or_else(|| {
+                    (*exact && orig_empty && slice_members.is_none() && !is_key)
+                        .then_some((*base_node, *base_doc))
+                }),
+                pos_tree: new_pos,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn walk_update_filter_origins(
+    expr: &Expr,
+    in_filter: bool,
+    resolve: &mut dyn FnMut(&BindOrigin) -> Option<BindOrigin>,
+    memo: &mut BTreeMap<usize, Rc<Tracked>>,
+) -> Expr {
+    if in_filter {
+        if let Expr::TrackedVar(marker) = expr {
+            let key = Rc::as_ptr(marker) as usize;
+            if let Some(cached) = memo.get(&key) {
+                return Expr::TrackedVar(Rc::clone(cached));
+            }
+            if let Some(new_node) = marker.node.as_ref().and_then(&mut *resolve) {
+                let mut cloned = (**marker).clone();
+                cloned.node = Some(new_node);
+                let rewritten = Rc::new(cloned);
+                memo.insert(key, Rc::clone(&rewritten));
+                return Expr::TrackedVar(rewritten);
+            }
+            return expr.clone();
+        }
+    } else if let Expr::Update { path, filter } = expr {
+        if update_filter_can_materialize(filter) {
+            return Expr::Update {
+                path: Box::new(walk_update_filter_origins(path, false, resolve, memo)),
+                filter: Box::new(walk_update_filter_origins(filter, true, resolve, memo)),
+            };
+        }
+    }
+    crate::jq::walk::map_subexprs(expr, &mut |child| {
+        walk_update_filter_origins(child, in_filter, resolve, memo)
+    })
+}
+
+/// Materialize live-cursor [`BindOrigin`]s on [`Expr::TrackedVar`] nodes inside placeable
+/// [`Expr::Update`] filters of `expr`, so [`eval_placed_update_body`] keeps `path`, `key`,
+/// `is_key`, `parent`, and `line`/`column` for variables bound outside the update (#9462).
+#[cold]
+#[inline(never)]
+fn materialize_yq_update_origins<C: DocumentCursor>(expr: &mut Expr, anchor: &C) {
+    let Some(want_pos) = update_filter_cursor_origin_mode(expr, anchor.document_token()) else {
+        return;
+    };
+    let mut doc_pos = (false, None);
+    let mut resolve =
+        |origin: &BindOrigin| cursor_origin_to_owned(origin, anchor, want_pos, &mut doc_pos);
+    *expr = walk_update_filter_origins(expr, false, &mut resolve, &mut BTreeMap::new());
 }
 
 /// The identity a bound variable stands at (#2072): rebuilt from its origin
@@ -32901,7 +33164,7 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                         } else {
                             None
                         };
-                        let substituted_body = substitute_bound_var_from_with_yq_slot::<S>(
+                        let mut substituted_body = substitute_bound_var_from_with_yq_slot::<S>(
                             expr,
                             body,
                             var,
@@ -32909,6 +33172,11 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                             origin,
                             yq_bind_slot,
                         );
+                        if S::TAG == EvalTag::Yq {
+                            if let Some(c) = cursor.as_ref() {
+                                materialize_yq_update_origins(&mut substituted_body, c);
+                            }
+                        }
                         // Restore read-only scope, outer origin, and rootness AFTER
                         // `substitute_bound_var_from` captured the bound value's origin (#8495, #7180).
                         let _body_scope = node_origin::restore_as_scope::<S>(&previous);
@@ -33033,18 +33301,20 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
             } else {
                 None
             };
-            crate::jq::eval::yq_owned_at_doc_root::with(bound_at_root, || {
+            let mut out = crate::jq::eval::yq_owned_at_doc_root::with(bound_at_root, || {
                 with_opt_node_origin(bound_origin, || {
-                    Cow::Owned(substitute_bound_var_from_with_yq_slot::<S>(
+                    substitute_bound_var_from_with_yq_slot::<S>(
                         source,
                         body,
                         var,
                         &bound,
                         origin,
                         yq_bind_slot,
-                    ))
+                    )
                 })
-            })
+            });
+            materialize_yq_update_origins(&mut out, &root);
+            Cow::Owned(out)
         } else {
             Cow::Borrowed(body)
         };
@@ -33288,7 +33558,7 @@ fn yq_each_as_over_stages<S: EvalSemantics, V: DocumentValue>(
     let outer_at_root = crate::jq::eval::yq_owned_at_doc_root::active();
     for (bound, origin, from) in made {
         let _body_alias = alias_scope.enter_body();
-        let substituted = with_yq_bound_origin(&from, || {
+        let mut substituted = with_yq_bound_origin(&from, || {
             substitute_bound_var_from_with_yq_slot::<S>(
                 source,
                 body,
@@ -33298,6 +33568,7 @@ fn yq_each_as_over_stages<S: EvalSemantics, V: DocumentValue>(
                 None,
             )
         });
+        materialize_yq_update_origins(&mut substituted, &root);
         let flow = crate::jq::eval::yq_owned_at_doc_root::with(outer_at_root, || {
             with_opt_node_origin(outer_origin, || {
                 eval_each_generic::<S, V>(&substituted, value.clone(), optional, Some(root), sink)
@@ -33453,6 +33724,7 @@ fn yq_each_as_slice<S: EvalSemantics, V: DocumentValue>(
                             meta: 0,
                             slice_members: Some(Box::new(bm)),
                             meta_node: None,
+                            pos_tree: None,
                         })
                     }
                     _ => match path_context_absent_identity::<V, S>(pos, &mut base_cache) {
@@ -33498,7 +33770,7 @@ fn yq_each_as_slice<S: EvalSemantics, V: DocumentValue>(
             ..o
         });
         let bound_at_root = matches!(pos.trail, PathContextTrail::Root);
-        let substituted = crate::jq::eval::yq_owned_at_doc_root::with(bound_at_root, || {
+        let mut substituted = crate::jq::eval::yq_owned_at_doc_root::with(bound_at_root, || {
             with_opt_node_origin(bound_origin, || {
                 with_detached_if(pos.detached_origin, || {
                     substitute_bound_var_from_with_yq_slot::<S>(
@@ -33512,6 +33784,7 @@ fn yq_each_as_slice<S: EvalSemantics, V: DocumentValue>(
                 })
             })
         });
+        materialize_yq_update_origins(&mut substituted, &root);
         let flow = crate::jq::eval::yq_owned_at_doc_root::with(outer_at_root, || {
             with_opt_node_origin(outer_origin, || {
                 let _suspend_reemit = yq_empty_reemit::suspend();
@@ -33591,10 +33864,11 @@ fn yq_each_as_computed<S: EvalSemantics, V: DocumentValue>(
             .flatten();
         let substitute =
             || substitute_bound_var_from_with_yq_slot::<S>(source, body, var, &val, origin, slot);
-        let substituted = match &yq_origin {
+        let mut substituted = match &yq_origin {
             Some(from) => with_yq_bound_origin(from, substitute),
             None => substitute(),
         };
+        materialize_yq_update_origins(&mut substituted, &root);
         let _body_scope = node_origin::restore_as_scope::<S>(&previous);
         let _suspend_reemit = yq_empty_reemit::suspend();
         match eval_each_generic::<S, V>(&substituted, value.clone(), optional, Some(root), sink) {
@@ -41544,8 +41818,17 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
         let _source = super::eval::yq_as_source_scope::<S>();
         let mut expr_flat: Vec<Expr> = Vec::new();
         yq_flatten_pipe_stages(core::slice::from_ref(bind_expr), &mut expr_flat);
+        let keep = if S::TAG == EvalTag::Yq
+            && crate::jq::walk::any_subexpr(
+                body,
+                &mut |e| matches!(e, Expr::Update { filter, .. } if update_filter_can_materialize(filter)),
+            ) {
+            KeepPositions::NodeMetadata
+        } else {
+            KeepPositions::None
+        };
         let (res, saw) = yq_empty_reemit::track(|| {
-            collect_yq_context::<S, V>(&expr_flat, context, optional, cur)
+            collect_yq_context_with_positions::<S, V>(&expr_flat, context, optional, cur, keep)
         });
         (res.map_err(Flow::Escaped)?, saw)
     };
@@ -41749,8 +42032,16 @@ fn bind_items_together<S: EvalSemantics, V: DocumentValue>(
         } else {
             None
         };
-        let substituted =
+        let mut substituted =
             substitute_with_bound_origin(body, &bound_val, yq_bind_slot, bound_outer_doc);
+        if S::TAG == EvalTag::Yq {
+            if let Some(c) = bound_item.cursor().or_else(|| match &bound_item.node {
+                YqContextNode::OwnedWithId(pair) => pair.1.base.or(pair.1.anchor),
+                _ => None,
+            }) {
+                materialize_yq_update_origins(&mut substituted, &c);
+            }
+        }
         // When a single bound item belongs to a specific `--eval-all` document (e.g.
         // `(.a | select(di == 0)) as $v | del($v)`), only that document sees the live delete
         // slot; other documents in `context` see the detached slot and stay unchanged (#8454).
@@ -68455,13 +68746,15 @@ fn resolve_yq_omit_bindings_for_cursor<'e, C: DocumentCursor>(
         match e {
             Expr::TrackedVar(tv) => {
                 let materialized = match &tv.node {
-                    Some(BindOrigin::Node { node, document })
-                        if *document == anchor.document_token() =>
-                    {
-                        anchor
-                            .at_node_id(*node)
-                            .and_then(|c| yq_cursor_match_node(&c, 0).ok())
-                    }
+                    Some(
+                        BindOrigin::Node { node, document }
+                        | BindOrigin::Owned {
+                            meta_node: Some((node, document)),
+                            ..
+                        },
+                    ) if *document == anchor.document_token() => anchor
+                        .at_node_id(*node)
+                        .and_then(|c| yq_cursor_match_node(&c, 0).ok()),
                     Some(BindOrigin::Constructed(tree))
                         if !matches!(tree.as_ref(), YqConstructedNodes::Match(_)) =>
                     {
@@ -72555,6 +72848,7 @@ pub(crate) fn unplaced_bind_origin() -> BindOrigin {
         meta: META_UNPLACED,
         slice_members: None,
         meta_node: None,
+        pos_tree: None,
     }
 }
 
@@ -72660,6 +72954,9 @@ struct OwnedIdentity<V: DocumentValue> {
     /// For a value that stands at an alias, the chain to its anchor: yq reads the alias's own
     /// position there and the anchor's below it (#9352).
     alias_home: Option<Rc<AncestorChain>>,
+    /// Snapshotted YAML `(line, column)` tree carried by a variable materialized into a placed
+    /// update body (#9462).
+    pos_tree: Option<Rc<NodePos>>,
 }
 
 /// Each node above a value, with the component taken from it.
@@ -72751,6 +73048,7 @@ impl<V: DocumentValue> Clone for OwnedIdentity<V> {
             placed_index: self.placed_index,
             placed_items: self.placed_items,
             alias_home: self.alias_home.clone(),
+            pos_tree: self.pos_tree.clone(),
         }
     }
 }
@@ -72783,6 +73081,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             placed_index: false,
             placed_items: true,
             alias_home: None,
+            pos_tree: None,
         }
     }
 
@@ -72854,6 +73153,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             placed_index: false,
             placed_items: false,
             alias_home: None,
+            pos_tree: None,
         }
     }
 
@@ -73026,7 +73326,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             // update's position table), navigation keeps `META_POS | META_CHILD` down the path.
             meta: (self.meta & (META_UNPLACED | META_JQ_EXT))
                 | if self.base.is_none() && !self.is_unplaced() && self.meta & META_CHILD != 0 {
-                    self.meta & (META_POS | META_CHILD)
+                    META_POS | META_CHILD
                 } else if self.ancestors.is_empty() && self.meta & META_CHILD != 0 {
                     self.meta & !(META_STYLE | META_CHILD)
                 } else {
@@ -73038,6 +73338,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             placed_index: placed,
             placed_items: placed,
             alias_home: None,
+            pos_tree: self.pos_tree.clone(),
         }
     }
 
@@ -73267,12 +73568,13 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         self.without_node_meta()
     }
 
-    /// Mark `bits` when inside a placed yq update body backed by `update_pos` (#9484).
+    /// Mark `bits` when inside a placed yq update body backed by `update_pos` (#9484) or a
+    /// materialized variable's `pos_tree` (#9462).
     fn with_update_pos<S: EvalSemantics>(mut self, bits: u8) -> Self {
         if S::TAG == EvalTag::Yq
             && self.base.is_none()
             && !self.is_unplaced()
-            && update_pos::active()
+            && (update_pos::active() || self.pos_tree.is_some())
         {
             self.meta |= bits;
         }
@@ -76155,12 +76457,13 @@ fn owned_identity_operand<S: EvalSemantics, V: DocumentValue>(
 /// evaluator (a `<<` merge may hold the key). A missing index is a node in yq, a missing key is not.
 fn yq_may_read_absent_key(expr: &Expr, value: &OwnedValue) -> bool {
     fn step<'v>(
-        expr: &Expr,
+        expr: &'v Expr,
         at: Option<&'v OwnedValue>,
         null: &'v OwnedValue,
     ) -> Result<Option<&'v OwnedValue>, ()> {
         match strip_parens(expr) {
             Expr::Identity => Ok(at),
+            Expr::TrackedVar(tv) if at.is_some() => Ok(Some(&tv.value)),
             Expr::Optional(inner) => step(inner, at, null),
             Expr::Pipe(stages) => stages
                 .iter()
@@ -77523,7 +77826,7 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
         } else {
             None
         };
-        let substituted = match yq_origin {
+        let mut substituted = match yq_origin {
             Some(yo) => with_yq_bound_origin(&yo, || {
                 substitute_bound_var_from_with_yq_slot::<S>(
                     bind,
@@ -77543,6 +77846,11 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
                 yq_bind_slot,
             ),
         };
+        if S::TAG == EvalTag::Yq {
+            if let Some(c) = id.base.or(id.anchor).as_ref() {
+                materialize_yq_update_origins(&mut substituted, c);
+            }
+        }
         if let Some(flow) = owned_identity_as_body_reemit::<S, V>(
             &substituted,
             rest,
@@ -108457,6 +108765,7 @@ mod deferred_bind_tests_3856 {
             meta: 0,
             slice_members: None,
             meta_node: None,
+            pos_tree: None,
         }));
         assert_eq!(
             message(eval_with_cursor_using::<JqSemantics, _>(

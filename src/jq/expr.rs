@@ -439,6 +439,21 @@ pub enum BindSliceMembers {
     Entry(BindSliceSlot),
 }
 
+/// Children of a snapshotted YAML `(line, column)` tree node (#9484, #9462).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodePosChildren {
+    None,
+    Seq(Vec<NodePos>),
+    Map(Vec<(String, (usize, usize), NodePos)>),
+}
+
+/// Snapshotted YAML `(line, column)` tree node for placed yq update bodies (#9484, #9462).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodePos {
+    pub pos: (usize, usize),
+    pub children: NodePosChildren,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BindOrigin {
     /// A document node: its `DocumentCursor::node_id` and the
@@ -494,6 +509,9 @@ pub enum BindOrigin {
         /// In yq mode, when an owned value stands at a slice member's unmodified live document
         /// node (e.g. `.a[1:] | .[] | . as $x`), that node's `(node_id, document_token)` (#8488).
         meta_node: Option<(usize, usize)>,
+        /// Snapshotted YAML `(line, column)` tree for variables materialized into placed yq update
+        /// bodies (#9462), preserving slice-element and cross-document `--eval-all` positions.
+        pos_tree: Option<Rc<NodePos>>,
     },
 }
 
