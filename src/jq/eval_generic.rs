@@ -8377,6 +8377,15 @@ fn collect_props_comments<C: DocumentCursor>(
     }
 }
 
+/// The first document's leading block as yq's properties encoder prints it, nothing for another node.
+/// A TOML file's is the root mapping's comment, which that encoder does not print (#9406).
+fn props_leading_block<C: DocumentCursor>(cursor: &C) -> String {
+    if crate::jq::eval::yq_run_reads_toml() {
+        return String::new();
+    }
+    cursor.props_leading_content().unwrap_or_default()
+}
+
 /// The comments of one node as yq's encoders read them (#7117): `#` and all, a block's lines joined
 /// with a line break, the head as [`DocumentCursor::head_comment_yq_raw`] carries it.
 fn encoder_node_comments<C: DocumentCursor>(node: &C) -> EncoderNodeComments {
@@ -8768,7 +8777,7 @@ pub fn format_yq_encoder_from_tree<C: DocumentCursor>(
         if yq_encoder_prints_leading_block(encoder) {
             leading = pristine.yq_leading_content().unwrap_or_default();
         } else if matches!(encoder, YqOutputEncoder::Props { .. }) {
-            leading = pristine.props_leading_content().unwrap_or_default();
+            leading = props_leading_block(pristine);
         }
         // What the header holds is not the node's own comment as well.
         comments.own.head.clear();
@@ -26842,7 +26851,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             // The guard holds a cursor.
             let leading = cursor.as_ref().map_or_else(String::new, |c| {
                 collect_props_comments(c, "", style.1, &mut comments, 0);
-                c.props_leading_content().unwrap_or_default()
+                props_leading_block(c)
             });
             GenericResult::Owned(OwnedValue::String(
                 format_yq_props_commented(format_type, style, &owned, &comments, &leading).into(),
@@ -31836,6 +31845,8 @@ fn identity_from_origin<V: DocumentValue>(
                 origin_detached: *unplaced || ambient_origin_detached(),
                 origin_at_root: chain.is_empty(),
                 origin_src: None,
+                placed_index: false,
+                placed_items: false,
             })
         }
         BindOrigin::Owned {
@@ -31900,6 +31911,8 @@ fn identity_from_origin<V: DocumentValue>(
                 origin_detached: *unplaced || ambient_origin_detached(),
                 origin_at_root: chain.is_empty() && base_c.document_parent().is_none(),
                 origin_src: None,
+                placed_index: false,
+                placed_items: false,
             })
         }
     }
@@ -31918,7 +31931,7 @@ fn bound_var_identity<S: EvalSemantics, V: DocumentValue>(
     input: &OwnedValue,
     id: &OwnedIdentity<V>,
 ) -> OwnedIdentity<V> {
-    let anchor = id.base.as_ref().or(id.anchor.as_ref());
+    let anchor = id.anchor.as_ref().or(id.base.as_ref());
     let mut res = origin
         .and_then(|origin| identity_from_origin::<V>(origin, anchor, S::TAG == EvalTag::Jq))
         .unwrap_or_else(|| {
@@ -37030,25 +37043,54 @@ fn collect_yq_context_positioned<S: EvalSemantics, V: DocumentValue>(
         let mut cond_pipe = RestPipe::new(&flat_cond);
         let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
         let mut next: Vec<YqContextItem<V>> = Vec::new();
+        // #9479: yq reads a `select` condition read-only (#6130), so an absent key inside `cond`
+        // yields nothing instead of `null` before a following stage (`style`, `key`, `path`, ...).
+        let _read_only = super::eval::yq_as_source_scope::<S>();
         for item in &current {
+            let _iso = super::eval::alias_identity::isolate_subexpr::<S>();
+            let mut any_produced = false;
             let mut any_truthy = false;
             let mut stray: Option<Control> = None;
-            let flow = run_yq_stages_over_item_cached::<S, V>(
+            let mut flow = run_yq_stages_over_item_cached::<S, V>(
                 &mut cond_pipe,
                 item,
                 optional,
                 cur.primary_anchor(),
                 &mut base_cache,
-                &mut |produced| match generic_item_truthiness::<V, S>(produced) {
-                    Ok(truthy) => {
-                        if truthy {
-                            any_truthy = true;
+                &mut |produced| {
+                    any_produced = true;
+                    match generic_item_truthiness::<V, S>(produced) {
+                        Ok(truthy) => {
+                            if truthy {
+                                any_truthy = true;
+                            }
+                            Demand::Continue
                         }
-                        Demand::Continue
+                        Err(control) => stop_with_escape(&mut stray, control),
                     }
-                    Err(control) => stop_with_escape(&mut stray, control),
                 },
             );
+            if !any_produced
+                && stray.is_none()
+                && matches!(flow, Flow::Exhausted)
+                && yq_reemit_stage::<S>(&flat_cond).is_some()
+            {
+                flow = reemit_over_empty_context_list::<S, V>(
+                    &flat_cond,
+                    core::slice::from_ref(item),
+                    optional,
+                    cur,
+                    &mut |produced| match generic_item_truthiness::<V, S>(produced) {
+                        Ok(truthy) => {
+                            if truthy {
+                                any_truthy = true;
+                            }
+                            Demand::Continue
+                        }
+                        Err(control) => stop_with_escape(&mut stray, control),
+                    },
+                );
+            }
             let escaped = stray.or(match flow {
                 Flow::Escaped(control)
                 | Flow::Stopped {
@@ -38824,6 +38866,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                             if writes_in_place {
                                 if let Some(inner) = id.as_mut() {
                                     inner.exact = false;
+                                    inner.placed_items = false;
                                     inner.root = fresh_owned_root();
                                     inner.meta &= kept_meta;
                                 }
@@ -42039,6 +42082,7 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                 .map_err(Control::Error)?;
             if let Some(inner) = id.as_mut() {
                 inner.exact = false;
+                inner.placed_items = false;
                 inner.root = fresh_owned_root();
                 inner.meta &= stage_keeps_node_metadata(stage) | META_UNPLACED;
             }
@@ -42845,6 +42889,29 @@ fn fold_placed<S: EvalSemantics, V: DocumentValue>(
     Ok(accumulators)
 }
 
+/// The `(bound_var, READ)` pairs extracted from a parser-rewritten `ireduce` tuple (#6088).
+fn ireduce_node_reads<'a>(
+    tuple: &'a Expr,
+    read_vars: &'a [Pattern],
+) -> Option<Vec<(&'a str, &'a Expr)>> {
+    let Expr::Array(items) = tuple else {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: ireduce_node_read_tuple answers the rewrite's array construction only (#6088)"
+    };
+    let Expr::Comma(items) = &**items else {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: the rewrite's tuple holds `.` and at least one read, a comma (#6088)"
+    };
+    Some(
+        read_vars
+            .iter()
+            .zip(items.iter().skip(1))
+            .filter_map(|(var, read)| match (var, read) {
+                (Pattern::Var(bound), Expr::Array(read)) => Some((bound.as_str(), &**read)),
+                _ => None, // patchcov: coverage tolerate-line reason="unreachable: each read is bound to a variable and collected as `[READ]` (#6088)"
+            })
+            .collect(),
+    )
+}
+
 /// The UPDATE of an `ireduce` as written, before the parser bound each `$x | READ` to a variable of
 /// its own (#6088): every `$x\u{1}k | .[]` the rewrite made goes back to `$x | READ` (#9398).
 fn restore_ireduce_node_reads(
@@ -42853,20 +42920,9 @@ fn restore_ireduce_node_reads(
     tuple: &Expr,
     read_vars: &[Pattern],
 ) -> Expr {
-    let Expr::Array(items) = tuple else {
-        return update.clone(); // patchcov: coverage tolerate-line reason="unreachable: ireduce_node_read_tuple answers the rewrite's array construction only (#6088)"
+    let Some(reads) = ireduce_node_reads(tuple, read_vars) else {
+        return update.clone(); // patchcov: coverage tolerate-line reason="unreachable: ireduce_node_read_tuple answers the rewrite's array-of-comma tuple only (#6088)"
     };
-    let Expr::Comma(items) = &**items else {
-        return update.clone(); // patchcov: coverage tolerate-line reason="unreachable: the rewrite's tuple holds `.` and at least one read, a comma (#6088)"
-    };
-    let reads: Vec<(&str, &Expr)> = read_vars
-        .iter()
-        .zip(items.iter().skip(1))
-        .filter_map(|(var, read)| match (var, read) {
-            (Pattern::Var(bound), Expr::Array(read)) => Some((bound.as_str(), &**read)),
-            _ => None, // patchcov: coverage tolerate-line reason="unreachable: each read is bound to a variable and collected as `[READ]` (#6088)"
-        })
-        .collect();
     fn restore(expr: &Expr, name: &str, reads: &[(&str, &Expr)]) -> Expr {
         if let Expr::Pipe(stages) = expr {
             if stages.len() > 1 {
@@ -42968,6 +43024,7 @@ fn yq_cross_result_identity<V: DocumentValue>(
     tag: YqContextTag,
 ) -> OwnedIdentity<V> {
     id.exact = false;
+    id.placed_items = false;
     id.key_node = false;
     id.root = fresh_owned_root();
     id.meta = if matches!(stage, Expr::Compare { .. }) {
@@ -56203,7 +56260,11 @@ fn path_context_step_generic<S: EvalSemantics, V: DocumentValue>(
         // #8623: `select(cond)` keeps `pos` for each truthy output of `cond`, `cond` pulled one
         // value at a time as `if`'s is; under `S::SELECT_EMITS_ONCE_IF_ANY_TRUTHY` (yq, #1613)
         // once, however many are truthy, with `cond` still walked to the end.
+        // #9479: yq reads a `select` condition read-only (#6130), so an absent key inside `cond`
+        // yields nothing instead of `null` before a following stage (`tag`, `length`, `not`, ...).
         Expr::Builtin(Builtin::Select(cond)) => {
+            let _iso = super::eval::alias_identity::isolate_subexpr::<S>();
+            let _read_only = super::eval::yq_as_source_scope::<S>();
             let produced_from = out.len();
             let walk_error = StashedEscape::new();
             let mut truthy = 0usize;
@@ -57611,6 +57672,11 @@ fn path_context_step_target<S: EvalSemantics, V: DocumentValue>(
     if path_context_is_navigational(target) {
         return path_context_step_generic::<S, V>(target, pos, out);
     }
+    if S::TAG == EvalTag::Yq {
+        if let Some(stepped) = path_context_step_node_target::<S, V>(target, pos, out) {
+            return stepped;
+        }
+    }
     let (values, control) = path_context_component_values::<S, V>(target, pos);
     for value in values {
         out.push(PathContextPos {
@@ -57622,6 +57688,79 @@ fn path_context_step_target<S: EvalSemantics, V: DocumentValue>(
         });
     }
     control.map_or(Ok(()), Err)
+}
+
+/// (#9363) Whether a computed bracket's target hands on document nodes without being navigation:
+/// a `//` or a variable binding, alone or as a stage of a pipe or comma.
+fn yq_target_hands_on_nodes(target: &Expr) -> bool {
+    match strip_parens(target) {
+        Expr::Alternative(..) | Expr::As { .. } => true,
+        Expr::Pipe(stages) => stages.iter().any(yq_target_hands_on_nodes),
+        Expr::Comma(branches) => branches.iter().any(yq_target_hands_on_nodes),
+        _ => false,
+    }
+}
+
+/// (#9363) [`path_context_step_target`] for a target that [`yq_target_hands_on_nodes`]: yq keeps
+/// each node's own position, so `(.a // .b)[.k] | parent(2)` climbs the document. When every
+/// output is a node, each stands where it is; when any was built, all are detached copies, as for
+/// any other target. `None` when the walk has no live node to evaluate the target at.
+fn path_context_step_node_target<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    pos: &PathContextPos<V>,
+    out: &mut Vec<PathContextPos<V>>,
+) -> Option<Result<(), Control>> {
+    let PathNode::At(c) = &pos.node else {
+        return None;
+    };
+    if !yq_target_hands_on_nodes(target)
+        || needs_path_context(target)
+        || pos.at_key
+        || pos.trail_overrides_cursor_path
+        || path_context_at_slice_member::<S, V>(pos)
+    {
+        return None;
+    }
+    let mut items: Vec<GenericItem<V>> = Vec::new();
+    let flow = with_origin_detached(pos.detached_origin, || {
+        eval_each_generic::<S, V>(target, c.value(), false, Some(*c), &mut |item| {
+            items.push(item);
+            Demand::Continue
+        })
+    });
+    let all_nodes = items.iter().all(|item| {
+        matches!(
+            item,
+            GenericItem::OneCursor(_) | GenericItem::OneCursorValue(..)
+        )
+    });
+    for item in items {
+        match item {
+            GenericItem::OneCursor(node) | GenericItem::OneCursorValue(node, _) if all_nodes => {
+                match path_context_root_for::<S, V>(node) {
+                    Ok(mut next) => {
+                        next.detached_origin = pos.detached_origin;
+                        out.push(next);
+                    }
+                    Err(control) => return Some(Err(control)),
+                }
+            }
+            item => match generic_item_into_owned::<_, S>(item) {
+                Ok(value) => out.push(PathContextPos {
+                    node: PathNode::Owned(Rc::new(value), None),
+                    trail: PathContextTrail::root(),
+                    at_key: false,
+                    detached_origin: pos.detached_origin,
+                    trail_overrides_cursor_path: false,
+                }),
+                Err(control) => return Some(Err(control)),
+            },
+        }
+    }
+    Some(match flow {
+        Flow::Escaped(control) => Err(control),
+        Flow::Exhausted | Flow::Stopped { .. } => Ok(()),
+    })
 }
 
 /// One computed-bracket step (`E[K]`, or `E[K]?` with `bracket_optional`),
@@ -58409,7 +58548,8 @@ fn path_context_component_flow<S: EvalSemantics, V: DocumentValue>(
         // cannot be rewritten to constants at `pos`; evaluate it directly at `pos` (streaming over
         // the live cursor when its path matches `pos.trail`, or via the owned identity pipe over
         // `pos`'s full ancestry otherwise).
-        if needs_path_context(expr) && !path_context_absent_resolvable(expr) {
+        let orig_needs_path = needs_path_context(expr);
+        if orig_needs_path && !path_context_absent_resolvable(expr) {
             if let PathNode::At(c) = &pos.node {
                 if !pos.at_key
                     && !pos.trail_overrides_cursor_path
@@ -58507,7 +58647,20 @@ fn path_context_component_flow<S: EvalSemantics, V: DocumentValue>(
                 } else {
                     None
                 };
-                eval_each_owned::<S>(&expr, value, false, Reentry::REBUILT, sink)
+                // #9479: match the cursor arm's empty-context re-emit (`eval_yq_empty_context_pipe`)
+                // when evaluating an unmodified yq component over an owned or absent node
+                // (e.g. `.x[0:] | select(.[0].zz | true) | path`).
+                if S::TAG == EvalTag::Yq && !orig_needs_path {
+                    super::eval::eval_each_owned_reemitting::<S>(
+                        &expr,
+                        value,
+                        false,
+                        Reentry::REBUILT,
+                        sink,
+                    )
+                } else {
+                    eval_each_owned::<S>(&expr, value, false, Reentry::REBUILT, sink)
+                }
             }
         }
     })
@@ -61972,6 +62125,7 @@ pub(crate) fn path_context_needs_owned_position(exprs: &[Expr]) -> bool {
             // already exact on the eager route (#2493), and moving a correct
             // answer to a new route is risk with nothing to buy.
             if map_family_positioned(stage).is_none()
+                && by_key_positioned(stage).is_none()
                 && (!is_node || can_absent || !path_context_stage_native(stage))
             {
                 return true;
@@ -62476,6 +62630,10 @@ fn path_context_single_native(expr: &Expr) -> bool {
         // [`map_family_positioned`]).
         Expr::Builtin(Builtin::Map(_) | Builtin::MapValues(_) | Builtin::WithEntries(_)) => {
             map_family_positioned(expr).is_some()
+        }
+        // #9446: `sort_key_generic` reads the key at each element's own cursor.
+        Expr::Builtin(Builtin::SortBy(_) | Builtin::GroupBy(_) | Builtin::UniqueBy(_)) => {
+            !needs_path_context(expr) || by_key_positioned(expr).is_some()
         }
         // #8080: `eval_single`'s and `eval_each_generic`'s `Expr::Error` arms
         // evaluate a message that reads the position with the cursor, so the
@@ -64100,6 +64258,11 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         // member by `eval_map_family_positioned`, never rewritten against
         // the container's own position (#2471).
         Expr::Builtin(Builtin::Map(_) | Builtin::MapValues(_) | Builtin::WithEntries(_)) => {
+            expr.clone()
+        }
+        // So is a `sort_by`, `group_by` or `unique_by`, whose key filter stands at each element
+        // (#9446): `group_by(key)` is never the container's key.
+        Expr::Builtin(Builtin::SortBy(_) | Builtin::GroupBy(_) | Builtin::UniqueBy(_)) => {
             expr.clone()
         }
         // A definition is a transparent construct with no rewriter arm of
@@ -71566,6 +71729,12 @@ struct OwnedIdentity<V: DocumentValue> {
     /// Explicit per-node document/file origin (`NodeSource`) overriding the ambient scope
     /// (e.g. from a `TrackedVar` bound in another file/document, ADR-0030 P3).
     origin_src: Option<Rc<NodeSource>>,
+    /// The index this value stands at in its list is a node of the document (#9408): arithmetic on
+    /// such a `key` keeps its place, and on the index of a list the filter built has none. The
+    /// index outlives the value, so no rebuild of the value clears it.
+    placed_index: bool,
+    /// The same for the items of this list. Any rebuild but `del` clears it.
+    placed_items: bool,
 }
 
 /// What a stage's input was, as far as yq's style and anchor resets care (#4711).
@@ -71651,6 +71820,8 @@ impl<V: DocumentValue> Clone for OwnedIdentity<V> {
             origin_detached: self.origin_detached,
             origin_at_root: self.origin_at_root,
             origin_src: self.origin_src.clone(),
+            placed_index: self.placed_index,
+            placed_items: self.placed_items,
         }
     }
 }
@@ -71680,6 +71851,8 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_detached: ambient_origin_detached(),
             origin_at_root: base.document_parent().is_none(),
             origin_src: None,
+            placed_index: false,
+            placed_items: true,
         }
     }
 
@@ -71748,6 +71921,8 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_detached: ambient_origin_detached(),
             origin_at_root: crate::jq::eval::yq_owned_at_doc_root::active(),
             origin_src: None,
+            placed_index: false,
+            placed_items: false,
         }
     }
 
@@ -71758,8 +71933,17 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         self.exact = false;
         self.exact_meta_cursor = false;
         self.slice_members = None;
+        self.placed_items = false;
         self.root = fresh_owned_root();
         self
+    }
+
+    /// Whether the items of this list are the document's own nodes
+    /// ([`OwnedIdentity::placed_items`]).
+    fn has_placed_items(&self) -> bool {
+        self.placed_items
+            && self.slice_members.is_none()
+            && !(self.is_jq_live_node() && self.exact_meta_cursor)
     }
 
     /// Clear this node's own metadata (`meta`/`meta_cursor`) while preserving `slice_members`
@@ -71796,7 +71980,11 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         if stage_merges_mappings(stage) && input.is_mapping() {
             keeps &= !META_ANCHOR;
         }
+        let placed_items = self.has_placed_items()
+            && (stage_passes_input_through(stage)
+                || matches!(strip_parens(stage), Expr::Builtin(Builtin::Del(_))));
         let mut rebuilt = self.rebuilt();
+        rebuilt.placed_items = placed_items;
         rebuilt.meta &= keeps | META_UNPLACED | META_JQ_EXT;
         if rebuilt.meta & META_ALL == 0 {
             rebuilt.meta_cursor = None;
@@ -71840,6 +72028,17 @@ impl<V: DocumentValue> OwnedIdentity<V> {
     /// The identity of `component` inside `parent`, whose identity is `self`.
     fn child(&self, parent: &Rc<OwnedValue>, component: OwnedValue) -> Self {
         let root = owned_child_token(self.root, &component);
+        // A list index that is not there has no place in yq (#9408): `.s[5] | key + 0 | path` is
+        // `[]`, where a mapping key that is not there keeps one (`.zz | key + 0 | path`).
+        let present = match (parent.as_array(), &component) {
+            (Some(items), OwnedValue::Int(i)) => match usize::try_from(*i) {
+                Ok(i) => i < items.len(),
+                Err(_) => usize::try_from(i.unsigned_abs()).is_ok_and(|n| n <= items.len()),
+            },
+            (Some(_), _) => false,
+            (None, _) => parent.as_object().is_some(),
+        };
+        let placed = present && self.has_placed_items();
         let ancestor_slice_meta = if self.ancestor_slice_meta.is_some()
             || self.slice_members.is_some()
             || self.exact_meta_cursor
@@ -71895,6 +72094,8 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_detached: self.origin_detached,
             origin_at_root: false,
             origin_src: self.origin_src.clone(),
+            placed_index: placed,
+            placed_items: placed,
         }
     }
 
@@ -72055,6 +72256,73 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                 None => Ok(None),
             },
         }
+    }
+
+    /// [`Self::path`] of the node here, whose value is `value`. In yq the path of a key node ends in
+    /// the text of that node, which arithmetic changes (#9408): `.s[1] | key + 1 | path` is
+    /// `["s","2"]`. A null has no text of its own here, so the key stays as it was.
+    fn path_of<S: EvalSemantics>(&self, value: &OwnedValue) -> Result<Vec<OwnedValue>, EvalError> {
+        let mut path = self.path()?;
+        if S::TAG == EvalTag::Yq && !matches!(value, OwnedValue::Null) && self.is_key_node()? {
+            let text = crate::jq::eval::yq_scalar_text::<S>(value);
+            if let (Some(last), Some(text)) = (path.last_mut(), text) {
+                *last = OwnedValue::String(text.into());
+            }
+        }
+        Ok(path)
+    }
+
+    /// The entry that the key node here, whose value is `value`, names in its mapping or list, where
+    /// arithmetic changed that name and `placed` stands at the same node (#9408): the container, where
+    /// it is a node of the document, and the name.
+    #[allow(clippy::type_complexity)]
+    fn copied_key_name<S: EvalSemantics>(
+        &self,
+        value: &OwnedValue,
+        placed: &Self,
+    ) -> Result<Option<(Option<(V::Cursor, OwnedValue)>, OwnedValue)>, EvalError> {
+        let Some(text) = crate::jq::eval::yq_scalar_text::<S>(value) else {
+            return Ok(None);
+        };
+        let path = self.path()?;
+        let was = path.last().and_then(crate::jq::eval::yq_scalar_text::<S>);
+        if matches!(value, OwnedValue::Null)
+            || was.is_none_or(|was| was == text)
+            || placed.path()? != path
+        {
+            return Ok(None);
+        }
+        let name = match value {
+            OwnedValue::Int(_) => value.clone(),
+            _ => OwnedValue::String(text.into()),
+        };
+        if !self.ancestors.is_empty() {
+            return Ok(Some((None, name)));
+        }
+        let Some(parent) = self.base.and_then(|c| c.document_parent()) else {
+            return Ok(None);
+        };
+        // STYLE-0012: raised to the stage loop, which applies `optional`.
+        let container = to_owned_cursor::<S, _>(&parent)?;
+        Ok(Some((Some((parent, container)), name)))
+    }
+
+    /// The identity at the entry `name` ([`Self::copied_key_name`]), which is no node of the document.
+    fn standing_at(mut self, parent: Option<(V::Cursor, OwnedValue)>, name: OwnedValue) -> Self {
+        match (parent, self.ancestors.last_mut()) {
+            (Some((parent, container)), _) => {
+                self.base = Some(parent);
+                self.ancestors = vec![(Rc::new(container), name)];
+                self.ancestor_slice_meta = Some(vec![AncestorSliceMeta {
+                    slice_members: None,
+                    meta_cursor: Some(parent),
+                    exact_meta_cursor: true,
+                }]);
+            }
+            (None, Some((_, component))) => *component = name,
+            (None, None) => {}
+        }
+        self.without_node_meta()
     }
 
     /// `path`: the base node's path, then every component taken.
@@ -73495,6 +73763,7 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                     // `eval_map_family_positioned`.
                     if needs_path_context(stage)
                         && map_family_positioned(stage).is_none()
+                        && by_key_positioned(stage).is_none()
                         && !owned_identity_stage_resolvable(stage)
                     {
                         return false;
@@ -74014,7 +74283,7 @@ fn owned_identity_resolve_component<S: EvalSemantics, V: DocumentValue>(
         return Ok(expr.clone());
     }
     let key = id.key::<S>()?;
-    let path = id.path()?;
+    let path = id.path_of::<S>(value)?;
     let at_key = id.is_key_node()?;
     let node_meta = |builtin: &Builtin| -> Result<Option<OwnedValue>, EvalError> {
         if S::TAG == EvalTag::Jq {
@@ -75013,6 +75282,229 @@ fn yq_sum_at_right<S: EvalSemantics, V: DocumentValue>(
     Some((placed, flow))
 }
 
+/// Evaluate a yq `SRC as $x ireduce (INIT; UPDATE)` stage on the owned-identity route (#9485).
+///
+/// Each result stands where its last accumulator stands: where INIT placed it, then where UPDATE's
+/// answer placed it (matching [`fold_placed`] on the context-list route, #9398). Returns `None`
+/// for internal parser folds (`$_`, `with`'s box), destructuring patterns, unbounded operands, or
+/// bodies outside the owned-identity gate, leaving the catch-all rule to answer as before.
+#[cold]
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn eval_yq_owned_identity_fold<V: DocumentValue>(
+    input: &Expr,
+    patterns: &[Pattern],
+    init: &Expr,
+    update: &Expr,
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    optional: bool,
+) -> Option<(Vec<(OwnedValue, OwnedIdentity<V>)>, Flow)> {
+    let (source, reads, name, read_vars): (&Expr, Option<&Expr>, &str, &[Pattern]) =
+        match ireduce_node_read_tuple(input, patterns) {
+            Some((source, tuple)) => {
+                let [Pattern::Array(vars)] = patterns else {
+                    return None; // patchcov: coverage tolerate-line reason="unreachable: ireduce_node_read_tuple matched [Pattern::Array(vars)] (#6088)"
+                };
+                let [Pattern::Var(name), read_vars @ ..] = vars.as_slice() else {
+                    return None; // patchcov: coverage tolerate-line reason="unreachable: bind_ireduce_node_reads always places Pattern::Var(name) first (#6088)"
+                };
+                (source, Some(tuple), name.as_str(), read_vars)
+            }
+            None => {
+                let [Pattern::Var(name)] = patterns else {
+                    return None;
+                };
+                (input, None, name.as_str(), &[])
+            }
+        };
+    if name == "_" || name == crate::jq::parser::WITH_BINDING_BOX {
+        return None;
+    }
+    let mut source_flat: Vec<Expr> = Vec::new();
+    super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(source), &mut source_flat);
+    let mut init_flat: Vec<Expr> = Vec::new();
+    super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(init), &mut init_flat);
+    if source_flat.iter().any(yq_pipe_generates_unbounded)
+        || init_flat.iter().any(yq_pipe_generates_unbounded)
+        || !owned_identity_pipe_supported(&source_flat)
+        || !owned_identity_pipe_supported(&init_flat)
+    {
+        return None;
+    }
+    let mut extra_reads: Vec<(&str, &Expr)> = Vec::new();
+    let body: Cow<'_, Expr> = match reads {
+        Some(tuple) => {
+            let restored = restore_ireduce_node_reads(update, name, tuple, read_vars);
+            let mut flat: Vec<Expr> = Vec::new();
+            super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(&restored), &mut flat);
+            if !flat.iter().any(yq_pipe_generates_unbounded) && owned_identity_pipe_supported(&flat)
+            {
+                Cow::Owned(restored)
+            } else {
+                let parsed_reads = ireduce_node_reads(tuple, read_vars)?;
+                let mut raw_flat: Vec<Expr> = Vec::new();
+                super::eval::yq_flatten_keeping_dotless(
+                    core::slice::from_ref(update),
+                    &mut raw_flat,
+                );
+                if raw_flat.iter().any(yq_pipe_generates_unbounded)
+                    || !owned_identity_pipe_supported(&raw_flat)
+                    || !parsed_reads.iter().all(|(_, read_expr)| {
+                        !yq_pipe_generates_unbounded(read_expr)
+                            && owned_identity_pipe_supported(owned_identity_body_stages(read_expr))
+                    })
+                {
+                    return None;
+                }
+                extra_reads = parsed_reads;
+                Cow::Borrowed(update)
+            }
+        }
+        None => {
+            let mut flat: Vec<Expr> = Vec::new();
+            super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(update), &mut flat);
+            if flat.iter().any(yq_pipe_generates_unbounded) || !owned_identity_pipe_supported(&flat)
+            {
+                return None;
+            }
+            Cow::Borrowed(update)
+        }
+    };
+    let fold_anchor = id.anchor.or(id.base);
+    let eval_reemitted =
+        |reemitted: &Expr| -> Result<Vec<(OwnedValue, OwnedIdentity<V>)>, Control> {
+            let mut reemit_flat: Vec<Expr> = Vec::new();
+            super::eval::yq_flatten_keeping_dotless(
+                core::slice::from_ref(reemitted),
+                &mut reemit_flat,
+            );
+            let empty_entry = [(
+                OwnedValue::Null,
+                OwnedIdentity::unplaced_anchored(fold_anchor),
+            )];
+            collect_owned_identity_over_list::<YqSemantics, V>(&reemit_flat, &empty_entry, optional)
+        };
+    let eval_over_list = |expr: &Expr,
+                          flat: &[Expr],
+                          entries: &[(OwnedValue, OwnedIdentity<V>)]|
+     -> Result<Vec<(OwnedValue, OwnedIdentity<V>)>, Control> {
+        if entries.is_empty() {
+            return match super::eval::yq_empty_input_reemit(expr) {
+                Some(reemitted) => eval_reemitted(&reemitted),
+                None => Ok(Vec::new()),
+            };
+        }
+        let out = collect_owned_identity_over_list::<YqSemantics, V>(flat, entries, optional)?;
+        if !out.is_empty() || !yq_pipe_may_reemit(expr) {
+            return Ok(out);
+        }
+        match super::eval::yq_reemit_after_empty_stage(expr, &mut |prefix| {
+            for (item_val, item_id) in entries {
+                if yq_positioned_prefix_yields::<YqSemantics, V>(
+                    prefix,
+                    item_val,
+                    item_id.clone(),
+                    optional,
+                )? {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        }) {
+            Some(reemitted) => eval_reemitted(&reemitted),
+            None => Ok(out),
+        }
+    };
+    let entry = [(value.clone(), id.clone())];
+    // #8022: yq reads the whole source before evaluating INIT, so an error in SRC wins.
+    let nodes = match eval_over_list(source, &source_flat, &entry) {
+        Ok(nodes) => nodes,
+        Err(control) => return Some((Vec::new(), Flow::Escaped(control))),
+    };
+    let mut accumulators = match eval_over_list(init, &init_flat, &entry) {
+        Ok(accs) => accs,
+        Err(control) => return Some((Vec::new(), Flow::Escaped(control))),
+    };
+    let navigated = is_plain_navigation(source);
+    let needs_slot = may_need_var_slot(&body);
+    let mut extra_budget = super::eval::REDUCE_FOREACH_MAX_STEPS;
+    for (node_val, node_id) in nodes {
+        let origin = Some(bind_origin_of_identity(&node_id, navigated));
+        let yq_bind_slot = if needs_slot {
+            let id_path = (!id.is_unplaced())
+                .then(|| {
+                    id.path()
+                        .ok()
+                        .and_then(|p| yq_bind_steps_from_owned_path(&p))
+                })
+                .flatten();
+            yq_bind_slot_from_origin_with_base_path(
+                source,
+                origin.as_ref(),
+                fold_anchor.as_ref(),
+                id_path.as_deref(),
+            )
+        } else {
+            None
+        };
+        let yo = YqBoundOrigin {
+            detached: node_id.origin_detached,
+            at_doc_root: node_id.origin_at_root,
+            src: node_id.origin_src.clone(),
+        };
+        let mut step_body = with_yq_bound_origin(&yo, || {
+            substitute_bound_var_from_with_yq_slot::<YqSemantics>(
+                source,
+                &body,
+                name,
+                &node_val,
+                origin,
+                yq_bind_slot,
+            )
+        });
+        if !extra_reads.is_empty() {
+            let node_entry = [(node_val, node_id)];
+            for &(bound_var, read_expr) in &extra_reads {
+                let mut read_flat: Vec<Expr> = Vec::new();
+                super::eval::yq_flatten_keeping_dotless(
+                    core::slice::from_ref(read_expr),
+                    &mut read_flat,
+                );
+                let read_items = match eval_over_list(read_expr, &read_flat, &node_entry) {
+                    Ok(items) => items,
+                    Err(control) => return Some((Vec::new(), Flow::Escaped(control))),
+                };
+                let arr = OwnedValue::array_from(read_items.into_iter().map(|(v, _)| v).collect());
+                step_body = substitute_bound_var_from::<YqSemantics>(
+                    read_expr, &step_body, bound_var, &arr, None,
+                );
+            }
+        }
+        for (_, acc_id) in &mut accumulators {
+            if acc_id.anchor.is_none() {
+                acc_id.anchor = fold_anchor;
+            }
+        }
+        let mut step_flat: Vec<Expr> = Vec::new();
+        super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(&step_body), &mut step_flat);
+        let next = match eval_over_list(&step_body, &step_flat, &accumulators) {
+            Ok(out) => out,
+            Err(control) => return Some((Vec::new(), Flow::Escaped(control))),
+        };
+        let extra = next.len().saturating_sub(1);
+        if extra > extra_budget {
+            return Some((
+                Vec::new(),
+                Flow::Escaped(Control::Error(super::eval::iterations_refusal("reduce"))),
+            ));
+        }
+        extra_budget -= extra;
+        accumulators = next;
+    }
+    Some((accumulators, Flow::Exhausted))
+}
+
 /// [`yq_sum_at_right`] for a sum read at the document node `cursor`, with `rest` run on what it
 /// gives.
 #[cold]
@@ -75085,6 +75577,22 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
     // an input `key` left behind is cleared here -- `.a.b | key | tostring |
     // key` is `"b"` again in yq v4.53.3.
     let placed = owned_identity_placed_by::<S, V>(stage, rule, value, id, output, optional)?;
+    // yq computes arithmetic on a copy of the left operand, so over a key node the result is one
+    // too (#9408): `.m.a | key | . + "z" | key` prints nothing.
+    let copied_key = match &placed {
+        Some((placed, _)) if matches!(strip_parens(stage), Expr::Arithmetic { .. }) => {
+            placed.is_key_node()?
+        }
+        _ => false,
+    };
+    // What any other stage builds over such a copy stands at the entry that the copy names:
+    // `.m.a | key + "z" | length | key` is `"az"`.
+    let renamed = match &placed {
+        Some((placed, _)) if !copied_key && id.key_node && !id.exact => {
+            id.copied_key_name::<S>(value, placed)?
+        }
+        _ => None,
+    };
     Ok(placed.map(|(placed, input_shape)| match rule {
         // #2072: a bound variable stands at the node it was bound from, key
         // node or not -- the flag is the bound identity's own, not this
@@ -75098,6 +75606,11 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
             let mut out_id = placed
                 .rebuilt_by(stage, input_shape, output)
                 .with_key_node(rule == OwnedIdentityRule::KeyNode);
+            // Set here: `with_key_node(true)` drops the key's line, style and comments.
+            out_id.key_node |= copied_key;
+            if let Some((parent, name)) = renamed {
+                out_id = out_id.standing_at(parent, name);
+            }
             if matches!(strip_parens(stage), Expr::Builtin(Builtin::ToEntries)) {
                 if let Some(source) = owned_identity_slice_source::<S, V>(id, value) {
                     if output.as_array().map(<[OwnedValue]>::len) == Some(source.len()) {
@@ -75367,28 +75880,36 @@ fn owned_identity_placed_by<S: EvalSemantics, V: DocumentValue>(
             // the output stands where the input stood; `key`'s own output is
             // a key node, and yq's key node for an entry of a value it
             // synthesized carries no parent, so arithmetic over it is
-            // detached. (The one shape succinctly does not follow is yq's
-            // `.a.c | tostring | (key + "x") | path` => `["a","cx"]`, a path
-            // naming a node that does not exist -- an artifact of yq
-            // mutating the key node in place. succinctly answers `[]`.)
+            // detached. Over a *document* key node it is a copy of that node
+            // (#9408): `.a.c | (key + "x") | path` is `["a","cx"]`, a path to
+            // no node of the document.
             //
-            // A comparison or `and`/`or` over a *document* key node stands
+            // A comparison or `and`/`or` over a document key node stands
             // where the node stood (spine 2416, identity pass): `.a.b |
             // (key == "b") | key` is `"b"` and `.a.b | (key and 1) | path`
             // is `["a","b"]` in yq v4.53.3, where the same stages over an
             // entry's synthesized key node (`to_entries | .[0] | (key and
-            // 1) | key`) print nothing, as arithmetic over either does.
+            // 1) | key`) print nothing.
             if owned_identity_emits_position(left) {
                 return Ok(if matches!(left, Expr::Builtin(Builtin::Key)) {
                     let synthesized = id.base.is_none() || !id.ancestors.is_empty();
-                    let arithmetic = matches!(
-                        strip_parens(stage),
-                        Expr::Arithmetic { .. } | Expr::Negate(_)
-                    );
-                    if synthesized || arithmetic {
-                        None
-                    } else {
-                        Some((id.clone(), default_shape))
+                    match strip_parens(stage) {
+                        Expr::Arithmetic { .. } if !id.ancestors.is_empty() => {
+                            owned_identity_member_key::<S, V>(id)?.map(|kid| (kid, default_shape))
+                        }
+                        _ if synthesized => None,
+                        // yq has no unary minus.
+                        Expr::Negate(_) => None,
+                        Expr::Arithmetic { .. } => {
+                            let mut kid = id.clone();
+                            let key = kid.base.map(owned_identity_key_cursor::<S, V>);
+                            if let Some(key) = key.transpose()?.flatten() {
+                                kid.base = Some(key);
+                                kid.meta |= META_ALL;
+                            }
+                            Some((kid.with_key_node(true), default_shape))
+                        }
+                        _ => Some((id.clone(), default_shape)),
                     }
                 } else {
                     Some((id.clone(), default_shape))
@@ -76674,6 +77195,105 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
     })
 }
 
+/// The key filter of `stage` when it is a `sort_by`, `group_by` or `unique_by` whose key reads where
+/// an element stands, in stages the owned identity pipe runs (#9446): [`map_family_positioned`] for
+/// those three.
+fn by_key_positioned(stage: &Expr) -> Option<(&Builtin, &Expr)> {
+    by_key_filter(stage).filter(|(_, f)| {
+        needs_path_context(f) && owned_identity_pipe_supported(owned_identity_body_stages(f))
+    })
+}
+
+/// A `sort_by`, `group_by` or `unique_by` stage, with its key filter.
+fn by_key_filter(stage: &Expr) -> Option<(&Builtin, &Expr)> {
+    match strip_parens(stage) {
+        Expr::Builtin(
+            builtin @ (Builtin::SortBy(f) | Builtin::GroupBy(f) | Builtin::UniqueBy(f)),
+        ) => Some((builtin, f)),
+        _ => None,
+    }
+}
+
+/// [`eval_by_key_positioned`] over a value that stands nowhere, for `eval::yq_by_key_at_positions`:
+/// an element's place in the list is all its key can read. `None` also when the owned identity pipe
+/// does not run `f`.
+pub(crate) fn yq_by_key_over_a_value<S: EvalSemantics, V: DocumentValue>(
+    builtin: &Builtin,
+    f: &Expr,
+    container: &OwnedValue,
+    optional: bool,
+) -> Option<Result<OwnedValue, Control>> {
+    if !owned_identity_pipe_supported(owned_identity_body_stages(f)) {
+        return None;
+    }
+    eval_by_key_positioned::<S, V>(builtin, f, container, &OwnedIdentity::unplaced(), optional)
+}
+
+/// yq's `sort_by(f)`, `group_by(f)` and `unique_by(f)` over a list the filter built, with `f` run at
+/// each element's own position (#9446): `[4, 6] | group_by(key)` is two groups, where a copy of an
+/// element that stands nowhere gave every one the same key. The order, the groups and what counts
+/// as one key are the shared `eval::yq_sort_by`, `eval::yq_group_in_order` and
+/// `eval::yq_first_of_each_key`.
+///
+/// `None` when `container` is no list: the caller runs the stage the ordinary way, which owns the
+/// wording of the refusal.
+#[cold]
+#[inline(never)]
+fn eval_by_key_positioned<S: EvalSemantics, V: DocumentValue>(
+    builtin: &Builtin,
+    f: &Expr,
+    container: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    optional: bool,
+) -> Option<Result<OwnedValue, Control>> {
+    let OwnedValue::Array(elements) = container else {
+        return None;
+    };
+    let parent = Rc::new(container.clone());
+    let stages = owned_identity_body_stages(f);
+    let mut keyed: Vec<(Vec<OwnedValue>, OwnedValue)> = vec_with_capacity(elements.len());
+    {
+        let _scope = by_key_scope::<S>();
+        for (i, element) in elements.iter().enumerate() {
+            let mut key: Vec<OwnedValue> = Vec::new();
+            let flow = eval_owned_identity_stages::<S, V>(
+                stages,
+                Cow::Borrowed(element),
+                id.child_for::<S>(&parent, OwnedValue::Int(i as i64)),
+                optional,
+                OwnedIdentityTail::Pairs(&mut |v, _| {
+                    key.push(v.into_owned());
+                    Flow::Exhausted
+                }),
+            );
+            if let Flow::Escaped(control) = flow {
+                return Some(Err(control));
+            }
+            keyed.push((key, element.clone()));
+        }
+    }
+    let list = match builtin {
+        Builtin::SortBy(_) => {
+            yq_sort_by(&mut keyed, |(key, _)| key.as_slice());
+            keyed.into_iter().map(|(_, element)| element).collect()
+        }
+        Builtin::GroupBy(_) => {
+            let keyed = keyed
+                .into_iter()
+                .map(|(key, element)| (yq_dedup_key::<S>(key.first(), true), element));
+            let groups = crate::jq::eval::yq_group_in_order(keyed);
+            groups.into_iter().map(OwnedValue::array_from).collect()
+        }
+        _ => {
+            let keyed = keyed
+                .into_iter()
+                .map(|(key, element)| (yq_dedup_key::<S>(key.first(), false), element));
+            yq_first_of_each_key(keyed)
+        }
+    };
+    Some(Ok(OwnedValue::array_from(list)))
+}
+
 /// Whether the stages before a candidate of yq's empty-stage rule (#8002,
 /// [`super::eval::yq_reemit_after_empty_stage`]) yield anything over one member of a positioned
 /// map-family body, or `None` when they raise.
@@ -77221,7 +77841,7 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
         return Ok(stage.clone());
     }
     let key = id.key::<S>()?;
-    let path = id.path()?;
+    let path = id.path_of::<S>(value)?;
     let parent_of = |n: usize| -> Result<Option<OwnedValue>, EvalError> {
         Ok(match owned_identity_ancestor::<S, V>(value, id, n) {
             OwnedAncestor::Owned(v, _) => Some(v),
@@ -77398,6 +78018,24 @@ fn eval_owned_identity_over_list<S: EvalSemantics, V: DocumentValue>(
             _ => None,
         });
     let Some((at, branches)) = union else {
+        if S::TAG == EvalTag::Yq
+            && entries.len() > 1
+            && stages
+                .first()
+                .is_some_and(|first| matches!(strip_parens(first), Expr::TrackedVar(_)))
+        {
+            let (value, id) = entries
+                .iter()
+                .find(|(_, id)| id.anchor.is_some() || id.base.is_some())
+                .unwrap_or(&entries[0]);
+            return eval_owned_identity_stages::<S, V>(
+                stages,
+                Cow::Borrowed(value),
+                id.clone(),
+                optional,
+                tail,
+            );
+        }
         for (value, id) in entries {
             match eval_owned_identity_stages::<S, V>(
                 stages,
@@ -77809,6 +78447,54 @@ fn owned_identity_live_key_node<V: DocumentValue>(id: &OwnedIdentity<V>) -> Opti
     matches!(cursor_slot(&c), Ok(Some(CursorSlot::Key(_)))).then_some(c)
 }
 
+/// The key node of the member `c` stands at, if that key has a node to hand on (an array index has
+/// none); `c` itself where it already is one.
+fn owned_identity_key_cursor<S: EvalSemantics, V: DocumentValue>(
+    c: V::Cursor,
+) -> Result<Option<V::Cursor>, EvalError> {
+    match cursor_slot(&c)? {
+        Some(CursorSlot::Value { key, key_cursor }) => {
+            Ok(member_key_node_stands::<S, _>(&key_cursor, &key)?.then_some(key_cursor))
+        }
+        Some(CursorSlot::Key(_)) => Ok(Some(c)),
+        Some(CursorSlot::Element(_)) | None => Ok(None),
+    }
+}
+
+/// The document node of the member at `id`, where an owned walk reached it.
+fn owned_identity_member_cursor<V: DocumentValue>(id: &OwnedIdentity<V>) -> Option<V::Cursor> {
+    if id.exact_meta_cursor {
+        return id.meta_cursor;
+    }
+    match (id.ancestors.as_slice(), id.base) {
+        ([(parent, OwnedValue::String(k))], Some(base)) if id.meta & META_POS != 0 => parent
+            .as_object()
+            .filter(|obj| obj.get(k.as_ref() as &str).is_some())
+            .and_then(|_| base.value().as_object()?.find_cursor(k).ok().flatten()),
+        _ => None,
+    }
+}
+
+/// The key node of a member an owned walk reached, for arithmetic that copies it (#9408):
+/// `.m | map(key + "z" | path)`. `None` where yq gives it no place: an element of a list the filter
+/// built (`.s | map(.) | map(key + 1 | path)` is `[[],[]]`).
+fn owned_identity_member_key<S: EvalSemantics, V: DocumentValue>(
+    id: &OwnedIdentity<V>,
+) -> Result<Option<OwnedIdentity<V>>, EvalError> {
+    let in_mapping =
+        matches!(id.ancestors.last(), Some((parent, _)) if parent.as_object().is_some());
+    if id.key_node || !(in_mapping || id.placed_index) {
+        return Ok(None);
+    }
+    let key = owned_identity_member_cursor(id).map(owned_identity_key_cursor::<S, V>);
+    let mut kid = id.clone().without_meta().with_key_node(true);
+    if let Some(key) = key.transpose()?.flatten() {
+        kid.meta_cursor = Some(key);
+        kid.meta |= META_ALL;
+    }
+    Ok(Some(kid))
+}
+
 /// The stages of an owned identity pipe, run from `(value, id)` and ending
 /// in `tail` (spine 2416 step 3; the transparent constructs and the tail
 /// since the identity pass).
@@ -77991,17 +78677,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             // the same guard it retypes a non-canonically-spelled key
             // unconditionally, which is exactly the collision
             // `key_owned_value` exists to prevent.
-            let resolve_key_cursor =
-                |c: V::Cursor| -> Result<Option<V::Cursor>, EvalError> {
-                    match cursor_slot(&c)? {
-                        Some(CursorSlot::Value { key, key_cursor }) => {
-                            Ok(member_key_node_stands::<S, _>(&key_cursor, &key)?
-                                .then_some(key_cursor))
-                        }
-                        Some(CursorSlot::Key(_)) => Ok(Some(c)),
-                        Some(CursorSlot::Element(_)) | None => Ok(None),
-                    }
-                };
+            let resolve_key_cursor = owned_identity_key_cursor::<S, V>;
             // The value a later stage reads beside the node: the node's own, where that is not the
             // display string (a collection key, a tagged `!!int 5`).
             let key_at_node = |kc: &V::Cursor| -> Result<Option<OwnedValue>, EvalError> {
@@ -78062,20 +78738,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             // has a real mapping key node whose metadata (`line`, `line_comment`, `style`) survives
             // `key | (. + "x") | line`, while a synthetic sequence/slice index has no key node.
             if !id.key_node && S::TAG == EvalTag::Yq {
-                let member_val_cursor = if id.exact_meta_cursor {
-                    id.meta_cursor
-                } else if id.meta & META_POS != 0 {
-                    match (id.ancestors.as_slice(), id.base) {
-                        ([(parent, OwnedValue::String(k))], Some(base)) => parent
-                            .as_object()
-                            .filter(|obj| obj.get(k.as_ref() as &str).is_some())
-                            .and_then(|_| base.value().as_object()?.find_cursor(k).ok().flatten()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                if let Some(vc) = member_val_cursor {
+                if let Some(vc) = owned_identity_member_cursor(&id) {
                     match resolve_key_cursor(vc) {
                         Ok(Some(kc)) => {
                             let key = match key_at_node(&kc) {
@@ -78112,7 +78775,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 Err(e) => Flow::Escaped(Control::Error(e)),
             }
         }
-        Expr::Builtin(Builtin::PathNoArg) => match (id.path(), id.is_key_node()) {
+        Expr::Builtin(Builtin::PathNoArg) => match (id.path_of::<S>(&value), id.is_key_node()) {
             (Ok(path), Ok(at_key)) => {
                 let mut next = id.rebuilt().without_meta().with_key_node(false);
                 if S::TAG == EvalTag::Yq {
@@ -78692,6 +79355,26 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                     stopped => stopped,
                 };
             }
+            if S::TAG == EvalTag::Yq {
+                if let Expr::Reduce {
+                    input,
+                    patterns,
+                    init,
+                    update,
+                } = strip_parens(stage)
+                {
+                    if let Some((placed, end)) = eval_yq_owned_identity_fold::<V>(
+                        input, patterns, init, update, &value, &id, optional,
+                    ) {
+                        return match continue_owned_identity_items::<S, V>(
+                            rest, placed, optional, tail,
+                        ) {
+                            Flow::Exhausted => end,
+                            stopped => stopped,
+                        };
+                    }
+                }
+            }
             let rule = match owned_identity_rule(stage) {
                 Some(r) => r,
                 None if S::TAG == EvalTag::Jq => OwnedIdentityRule::Detaches,
@@ -78930,6 +79613,32 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                         eval_map_family_positioned::<S, V>(
                             family, f, &value, None, &id, optional, &mut emit,
                         )
+                    })
+                    .or_else(|| {
+                        // #9446: and a `sort_by`, `group_by` or `unique_by` key at each element's.
+                        if S::TAG != EvalTag::Yq {
+                            return None;
+                        }
+                        let (builtin, f) = by_key_positioned(stage).or_else(|| {
+                            (id.slice_members.is_some() || id.exact_meta_cursor)
+                                .then(|| by_key_filter(stage))
+                                .flatten()
+                                .filter(|(_, f)| {
+                                    expr_reads_any_yq_node_getter(f)
+                                        && owned_identity_pipe_supported(
+                                            owned_identity_body_stages(f),
+                                        )
+                                })
+                        })?;
+                        let list =
+                            eval_by_key_positioned::<S, V>(builtin, f, &value, &id, optional)?;
+                        Some(match list {
+                            Ok(list) => match emit(list) {
+                                Demand::Continue => Flow::Exhausted,
+                                Demand::Stop => Flow::Stopped { pending: None },
+                            },
+                            Err(control) => Flow::Escaped(control),
+                        })
                     })
             });
             let upstream = with_owned_identity_origin::<S, V, _>(&id, || match positioned {

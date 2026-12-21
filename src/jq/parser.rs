@@ -760,6 +760,12 @@ fn yq_cannot_run_twice_error() -> Expr {
 /// ([`super::eval_generic::yq_key_may_see`]), the bound node has it too, as yq's read of `.f`
 /// made it: `first((.f |= .)?, .)`.
 ///
+/// yq reads `K` from every node of that list, though only the first node's keys are used, so an
+/// error a later node's key raises is the traversal's (#9448): `(.t, .z) | .[.k]` fails where
+/// `.z` is a list. The binding therefore runs `P | K | empty` ahead of `first(P)`
+/// ([`yq_key_is_checked`]), and `P | .f | empty` ahead of that: yq reads the target from every node
+/// before it reads the key.
+///
 /// `P` is run twice, so it must be one that can be ([`yq_runs_twice`]). Any other `P` that may fan
 /// out (a call, `input`) refuses a key that reads its input, rather than reading it per node, which
 /// would index each node with a key yq does not use. A `P` that answers one node at most, and a key
@@ -781,13 +787,6 @@ fn yq_first_node_key(
     if !prefix.iter().all(yq_runs_twice) {
         return yq_cannot_run_twice_error();
     }
-    let mut first = Expr::pipe(prefix.to_vec());
-    if !prefix.iter().any(yq_may_answer_several) {
-        // An index whose key names a member that is not there answers a `null` node in yq, and the
-        // read-only run of a binding answers none (#9418): `.t[.new].l[.k // "p"] = 9` still adds.
-        first = Expr::Comma(vec![first, Expr::Literal(Literal::Null)]);
-    }
-    let mut first = Expr::FirstExpr(Box::new(first));
     let field = match super::eval::unwrap_paren(target) {
         Expr::Field(name) => Some(name),
         Expr::Optional(inner) => match super::eval::unwrap_paren(inner) {
@@ -796,15 +795,45 @@ fn yq_first_node_key(
         },
         _ => None,
     };
-    if let Some(name) = field.filter(|name| super::eval_generic::yq_key_may_see(&key, name)) {
-        let create = Expr::Update {
-            path: Box::new(Expr::Field(name.clone())),
-            filter: Box::new(Expr::Identity),
+    let created = field
+        .filter(|name| super::eval_generic::yq_key_may_see(&key, name))
+        .map(|name| {
+            let create = Expr::Update {
+                path: Box::new(Expr::Field(name.clone())),
+                filter: Box::new(Expr::Identity),
+            };
+            Expr::FirstExpr(Box::new(Expr::Comma(vec![
+                Expr::Optional(Box::new(create)),
+                Expr::Identity,
+            ])))
+        });
+    let mut branches = Vec::with_capacity(4);
+    if yq_key_is_checked(&key) && yq_runs_twice(target) {
+        let check = |read: &Expr, created: Option<&Expr>| {
+            let mut stages = prefix.to_vec();
+            stages.extend(created.cloned());
+            stages.push(read.clone());
+            stages.push(Expr::Builtin(Builtin::Empty));
+            Expr::pipe(stages)
         };
-        let created = Expr::FirstExpr(Box::new(Expr::Comma(vec![
-            Expr::Optional(Box::new(create)),
-            Expr::Identity,
-        ])));
+        if !matches!(target, Expr::Identity) {
+            branches.push(check(target, None));
+        }
+        branches.push(check(&key, created.as_ref()));
+    }
+    branches.push(Expr::pipe(prefix.to_vec()));
+    if !prefix.iter().any(yq_may_answer_several) {
+        // An index whose key names a member that is not there answers a `null` node in yq, and the
+        // read-only run of a binding answers none (#9418): `.t[.new].l[.k // "p"] = 9` still adds.
+        branches.push(Expr::Literal(Literal::Null));
+    }
+    let nodes = if branches.len() == 1 {
+        branches.remove(0)
+    } else {
+        Expr::Comma(branches)
+    };
+    let mut first = Expr::FirstExpr(Box::new(nodes));
+    if let Some(created) = created {
         first = Expr::pipe(vec![first, created]);
     }
     let var = if let Some((existing, _)) = contexts.iter().find(|(_, f)| *f == first) {
@@ -819,12 +848,56 @@ fn yq_first_node_key(
     Expr::pipe(vec![Expr::Var(var), key])
 }
 
+/// Whether [`yq_first_node_key`] runs `key` from every node, for the error a later one raises
+/// (#9448). Not a key with an effect, which must not run again, nor one holding a key-context
+/// binding of its own: it would be copied at each level of such nesting.
+fn yq_key_is_checked(key: &Expr) -> bool {
+    yq_runs_twice(key)
+        && !any_subexpr(
+            key,
+            &mut |e| matches!(e, Expr::As { var, .. } if is_yq_key_context_var(var)),
+        )
+}
+
+/// The stages of the `| empty` check branches [`yq_first_node_key`] puts ahead of the nodes, and
+/// the branches after them, if `nodes` is a union that starts with a check.
+fn yq_split_key_checks(nodes: &Expr) -> Option<(Vec<&[Expr]>, &[Expr])> {
+    let Expr::Comma(branches) = nodes else {
+        return None;
+    };
+    let checks: Vec<&[Expr]> = branches[..branches.len().saturating_sub(1)]
+        .iter()
+        .map_while(|branch| match branch {
+            Expr::Pipe(stages) if matches!(stages.last(), Some(Expr::Builtin(Builtin::Empty))) => {
+                Some(&stages[..])
+            }
+            _ => None,
+        })
+        .collect();
+    let rest = &branches[checks.len()..];
+    (!checks.is_empty()).then_some((checks, rest))
+}
+
 /// Prepend an outer fan-out `prefix` inside a synthetic key-context initializer built by
 /// [`yq_first_node_key`] (#8491): `first(Q)` becomes `first(P | Q)`, and `first(Q) | created`
-/// becomes `first(P | Q) | created`.
+/// becomes `first(P | Q) | created`. A key check ([`yq_split_key_checks`]) gets `P` of its own, to
+/// run for every node of it: `first((P | check), (P | Q))`.
 fn yq_prepend_prefix_to_first(prefix: &[Expr], first: Expr) -> Expr {
     match first {
         Expr::FirstExpr(inner) => {
+            if let Some((checks, rest)) = yq_split_key_checks(&inner) {
+                let prefixed = |tail: &[Expr]| {
+                    let mut stages = prefix.to_vec();
+                    stages.extend_from_slice(tail);
+                    Expr::pipe(stages)
+                };
+                let mut branches: Vec<Expr> = checks.into_iter().map(prefixed).collect();
+                branches.push(prefixed(&[match rest {
+                    [only] => only.clone(),
+                    _ => Expr::Comma(rest.to_vec()),
+                }]));
+                return Expr::FirstExpr(Box::new(Expr::Comma(branches)));
+            }
             let mut combined = prefix.to_vec();
             combined.push(*inner);
             Expr::FirstExpr(Box::new(Expr::pipe(combined)))
