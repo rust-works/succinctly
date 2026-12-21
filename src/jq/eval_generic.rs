@@ -8377,6 +8377,15 @@ fn collect_props_comments<C: DocumentCursor>(
     }
 }
 
+/// The first document's leading block as yq's properties encoder prints it, nothing for another node.
+/// A TOML file's is the root mapping's comment, which that encoder does not print (#9406).
+fn props_leading_block<C: DocumentCursor>(cursor: &C) -> String {
+    if crate::jq::eval::yq_run_reads_toml() {
+        return String::new();
+    }
+    cursor.props_leading_content().unwrap_or_default()
+}
+
 /// The comments of one node as yq's encoders read them (#7117): `#` and all, a block's lines joined
 /// with a line break, the head as [`DocumentCursor::head_comment_yq_raw`] carries it.
 fn encoder_node_comments<C: DocumentCursor>(node: &C) -> EncoderNodeComments {
@@ -8768,7 +8777,7 @@ pub fn format_yq_encoder_from_tree<C: DocumentCursor>(
         if yq_encoder_prints_leading_block(encoder) {
             leading = pristine.yq_leading_content().unwrap_or_default();
         } else if matches!(encoder, YqOutputEncoder::Props { .. }) {
-            leading = pristine.props_leading_content().unwrap_or_default();
+            leading = props_leading_block(pristine);
         }
         // What the header holds is not the node's own comment as well.
         comments.own.head.clear();
@@ -26842,7 +26851,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             // The guard holds a cursor.
             let leading = cursor.as_ref().map_or_else(String::new, |c| {
                 collect_props_comments(c, "", style.1, &mut comments, 0);
-                c.props_leading_content().unwrap_or_default()
+                props_leading_block(c)
             });
             GenericResult::Owned(OwnedValue::String(
                 format_yq_props_commented(format_type, style, &owned, &comments, &leading).into(),
@@ -32802,6 +32811,85 @@ fn yq_each_as_slice<S: EvalSemantics, V: DocumentValue>(
     Some(Flow::Exhausted)
 }
 
+/// Whether a yq `as` source ends in a stage that makes a value from a node and stands it where the
+/// node stood (`.b + 1`, `.k | length`, #9443). Any other source binds a document node, which the
+/// cursor route names itself (`.b | key` is the key's own node), or a value that stands nowhere.
+fn yq_bind_source_computes(source: &Expr) -> bool {
+    match strip_parens(source) {
+        Expr::Pipe(stages) => stages.last().is_some_and(yq_bind_source_computes),
+        stage => matches!(
+            owned_identity_rule(stage),
+            Some(
+                OwnedIdentityRule::Keeps
+                    | OwnedIdentityRule::LeftOperand
+                    | OwnedIdentityRule::DetachesContainer
+            )
+        ),
+    }
+}
+
+/// [`each_as_generic`] in yq mode for a computed source whose value the body reads for where it
+/// stands (#9443): `(.b + 1) as $v | $v | path` is `["b"]`. After a stage of its own pipe such an
+/// `as` runs on the owned identity route, which knows the position. One at the start of a
+/// pipe, or alone in a collect or a right side, was bound on the cursor route, which names document
+/// nodes only, so the value stood nowhere. Only the source runs on the identity route here: the
+/// body stays on the cursor route, where it reads the document's own nodes.
+///
+/// `None` leaves the bind to [`each_as_generic`]: a body that reads no position, a source the
+/// identity route does not run, and one that yielded nothing, which has no effect to repeat.
+#[cold]
+#[inline(never)]
+fn yq_each_as_computed<S: EvalSemantics, V: DocumentValue>(
+    source: &Expr,
+    var: &str,
+    body: &Expr,
+    value: &V,
+    optional: bool,
+    root: V::Cursor,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    if !yq_bind_source_computes(source)
+        || !(needs_path_context(body) || expr_reads_any_yq_node_getter(body))
+        || !super::eval::as_body_reads_var_for::<S>(body, var).reads
+        || !owned_identity_pipe_supported_in::<S>(owned_identity_body_stages(source))
+        || super::eval::walk_body_may_have_effects(source)
+    {
+        return None;
+    }
+    let previous = node_origin::capture_as_scope::<S>();
+    let alias_scope = super::eval::alias_identity::Scope::<S>::enter();
+    let source_scope = super::eval::yq_as_source_scope::<S>();
+    // STYLE-0012: a document that does not decode is left to the cursor route, which raises it.
+    let input = to_owned_with_cursor::<_, S>(value, Some(root)).ok()?;
+    let id = OwnedIdentity::<V>::kept(root);
+    let ((bound, control), from_empty) = yq_empty_reemit::track(|| {
+        owned_identity_bind_values::<S, V>(source, &input, &id, optional)
+    });
+    drop(source_scope);
+    if from_empty || (bound.is_empty() && control.is_none()) {
+        return None;
+    }
+    for (val, origin, yq_origin) in bound {
+        let _body_alias = alias_scope.enter_body();
+        let slot = may_need_var_slot(body)
+            .then(|| yq_bind_slot_from_origin(source, origin.as_ref(), Some(&root)))
+            .flatten();
+        let substitute =
+            || substitute_bound_var_from_with_yq_slot::<S>(source, body, var, &val, origin, slot);
+        let substituted = match &yq_origin {
+            Some(from) => with_yq_bound_origin(from, substitute),
+            None => substitute(),
+        };
+        let _body_scope = node_origin::restore_as_scope::<S>(&previous);
+        let _suspend_reemit = yq_empty_reemit::suspend();
+        match eval_each_generic::<S, V>(&substituted, value.clone(), optional, Some(root), sink) {
+            Flow::Exhausted => {}
+            other => return Some(other),
+        }
+    }
+    Some(control.map_or(Flow::Exhausted, Flow::Escaped))
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn each_as_mode_ext<S: EvalSemantics, V: DocumentValue>(
@@ -32829,7 +32917,8 @@ fn each_as_mode_ext<S: EvalSemantics, V: DocumentValue>(
                 return Some(flow);
             }
         }
-        return yq_each_as_slice::<S, V>(expr, var, body, value, optional, root, sink);
+        return yq_each_as_slice::<S, V>(expr, var, body, value, optional, root, sink)
+            .or_else(|| yq_each_as_computed::<S, V>(expr, var, body, value, optional, root, sink));
     }
     if cursor.is_some() && matches!(strip_parens(expr), Expr::Literal(_)) {
         return None;
@@ -57477,6 +57566,11 @@ fn path_context_step_target<S: EvalSemantics, V: DocumentValue>(
     if path_context_is_navigational(target) {
         return path_context_step_generic::<S, V>(target, pos, out);
     }
+    if S::TAG == EvalTag::Yq {
+        if let Some(stepped) = path_context_step_node_target::<S, V>(target, pos, out) {
+            return stepped;
+        }
+    }
     let (values, control) = path_context_component_values::<S, V>(target, pos);
     for value in values {
         out.push(PathContextPos {
@@ -57488,6 +57582,79 @@ fn path_context_step_target<S: EvalSemantics, V: DocumentValue>(
         });
     }
     control.map_or(Ok(()), Err)
+}
+
+/// (#9363) Whether a computed bracket's target hands on document nodes without being navigation:
+/// a `//` or a variable binding, alone or as a stage of a pipe or comma.
+fn yq_target_hands_on_nodes(target: &Expr) -> bool {
+    match strip_parens(target) {
+        Expr::Alternative(..) | Expr::As { .. } => true,
+        Expr::Pipe(stages) => stages.iter().any(yq_target_hands_on_nodes),
+        Expr::Comma(branches) => branches.iter().any(yq_target_hands_on_nodes),
+        _ => false,
+    }
+}
+
+/// (#9363) [`path_context_step_target`] for a target that [`yq_target_hands_on_nodes`]: yq keeps
+/// each node's own position, so `(.a // .b)[.k] | parent(2)` climbs the document. When every
+/// output is a node, each stands where it is; when any was built, all are detached copies, as for
+/// any other target. `None` when the walk has no live node to evaluate the target at.
+fn path_context_step_node_target<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    pos: &PathContextPos<V>,
+    out: &mut Vec<PathContextPos<V>>,
+) -> Option<Result<(), Control>> {
+    let PathNode::At(c) = &pos.node else {
+        return None;
+    };
+    if !yq_target_hands_on_nodes(target)
+        || needs_path_context(target)
+        || pos.at_key
+        || pos.trail_overrides_cursor_path
+        || path_context_at_slice_member::<S, V>(pos)
+    {
+        return None;
+    }
+    let mut items: Vec<GenericItem<V>> = Vec::new();
+    let flow = with_origin_detached(pos.detached_origin, || {
+        eval_each_generic::<S, V>(target, c.value(), false, Some(*c), &mut |item| {
+            items.push(item);
+            Demand::Continue
+        })
+    });
+    let all_nodes = items.iter().all(|item| {
+        matches!(
+            item,
+            GenericItem::OneCursor(_) | GenericItem::OneCursorValue(..)
+        )
+    });
+    for item in items {
+        match item {
+            GenericItem::OneCursor(node) | GenericItem::OneCursorValue(node, _) if all_nodes => {
+                match path_context_root_for::<S, V>(node) {
+                    Ok(mut next) => {
+                        next.detached_origin = pos.detached_origin;
+                        out.push(next);
+                    }
+                    Err(control) => return Some(Err(control)),
+                }
+            }
+            item => match generic_item_into_owned::<_, S>(item) {
+                Ok(value) => out.push(PathContextPos {
+                    node: PathNode::Owned(Rc::new(value), None),
+                    trail: PathContextTrail::root(),
+                    at_key: false,
+                    detached_origin: pos.detached_origin,
+                    trail_overrides_cursor_path: false,
+                }),
+                Err(control) => return Some(Err(control)),
+            },
+        }
+    }
+    Some(match flow {
+        Flow::Escaped(control) => Err(control),
+        Flow::Exhausted | Flow::Stopped { .. } => Ok(()),
+    })
 }
 
 /// One computed-bracket step (`E[K]`, or `E[K]?` with `bracket_optional`),

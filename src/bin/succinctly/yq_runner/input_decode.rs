@@ -49,7 +49,8 @@ pub(super) struct TranscodeOptions<'a> {
     pub tsv_auto_parse: bool,
     /// `--ini-preserve-quotes`: a value keeps the quotes that surround it.
     pub ini_preserve_quotes: bool,
-    /// The run writes TOML: `-p toml` places each comment where yq's TOML encoder reads it (#7170).
+    /// The run writes TOML or properties: `-p toml` places each comment where yq's encoder for that format
+    /// reads it (#7170, #9406).
     pub toml_output: bool,
 }
 

@@ -2090,7 +2090,10 @@ fn empty_input_reads_as(
             && !(wrap_scalars && bytes.contains(&b'#') && holds_one_bare_marker_document(&bytes));
         let no_header = had_bom
             || later_document
-            || (header_off && format == InputFormat::Yaml && !is_header_only(&bytes));
+            || (header_off && format == InputFormat::Yaml && !is_header_only(&bytes))
+            // #9405: yq's XML decoder has no header to slurp. A comment before the root element is
+            // the first key's head comment, as the YAML reader gives it with no header.
+            || (transcoded_input() == Some(TranscodedInput::Xml) && !is_header_only(&bytes));
         return Some((bytes, format, false, no_header && !front_matter));
     }
     // `at == 0` first: it settles every input but the first without opening a file.
@@ -2313,8 +2316,8 @@ static NO_DOC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 static CSV_AUTO_PARSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static TSV_AUTO_PARSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Whether the run writes TOML (`-o toml`, or `-i` on a `*.toml` file): `-p toml` then places each comment
-/// where yq's TOML encoder reads it (#7170).
+/// Whether the run writes TOML (`-o toml`, or `-i` on a `*.toml` file) or properties: `-p toml` then places
+/// each comment where yq's encoder for that format reads it (#7170, #9406).
 static TOML_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the run writes YAML that keeps its quotes (not JSON, props, ... and not `-P`, which drops
@@ -33323,7 +33326,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         std::sync::atomic::Ordering::SeqCst,
     );
     TOML_OUTPUT.store(
-        args.output_format == OutputFormat::Toml,
+        matches!(args.output_format, OutputFormat::Toml | OutputFormat::Props),
         std::sync::atomic::Ordering::SeqCst,
     );
     YAML_OUTPUT.store(
@@ -33414,6 +33417,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         properties_array_brackets: args.properties_array_brackets,
         csv_separator,
         unwrap_scalar,
+        reads_toml: string_format == Some(TranscodedInput::Toml),
         indent: encoder_indent,
         // `to_xml` indents by two whatever `-I` says, as yq's does.
         xml: XmlOptions {
@@ -33687,6 +33691,26 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         args.jq_extensions,
     )
     .map_err(|e| anyhow::anyhow!("parse error: {e}"))?;
+    // #9406: that layout holds a value's comment at its key, where a write to the value's own
+    // (`.. head_comment = ""`) does not reach it and a read of it (`.b | key | head_comment`) finds
+    // one yq does not.
+    let reads_or_writes_a_comment = split_exp_format == OutputFormat::Props
+        && jq::walk::any_subexpr(&program.expr, &mut |e| {
+            matches!(
+                e,
+                Expr::MetaAssign {
+                    slot: jq::MetaSlot::HeadComment
+                        | jq::MetaSlot::LineComment
+                        | jq::MetaSlot::FootComment,
+                    ..
+                } | Expr::Builtin(
+                    Builtin::HeadComment | Builtin::LineComment | Builtin::FootComment
+                )
+            )
+        });
+    if reads_or_writes_a_comment {
+        TOML_OUTPUT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
     // #8125: yq's `~` and container keys are nodes a string key only prints like, so they are
     // read as keys only in a filter that reads and builds, where nothing but the printer sees
     // them. `--split-exp` reads each result.
