@@ -7930,32 +7930,54 @@ pub mod alias_identity {
                         }),
                 }
             };
-            // `None`: the write leaves the table alone. `Some(None)`: it cuts each alias target.
-            // `Some(Some(to))`: it links each target into the group `to`.
-            let effect = match step.rebind {
+            let (source, arith_src) = match step.rebind {
                 // A variable is a node of the document wherever the filter runs, which `|=` then
                 // writes as `=` does (`.c |= $x`); any other read is relative to the target.
-                Rebind::Update(filter) => {
+                Rebind::Update(filter) => (
                     match (
                         unwrap_paren(filter),
                         value_source(filter, step.source_doc, &slots),
                     ) {
-                        (_, ValueSource::Built) => Some(None),
-                        (Expr::TrackedVar(_), ValueSource::Read(at)) => at
-                            .and_then(|steps| position_key(&steps))
-                            .map(|key| table.link_of(&key)),
-                        (Expr::TrackedVar(_), ValueSource::Linked(to)) => Some(Some(to)),
-                        (_, ValueSource::Read(_) | ValueSource::Linked(_)) => None,
-                    }
+                        (_, ValueSource::Built) => Some(ValueSource::Built),
+                        (Expr::TrackedVar(_), src) => Some(src),
+                        _ => None,
+                    },
+                    None,
+                ),
+                Rebind::Assign(value) => {
+                    let src = value_source(value, step.source_doc, &slots);
+                    let arith = (!table.merged_mappings.is_empty()
+                        && matches!(src, ValueSource::Read(None)))
+                    .then(|| assign_arith_source(value, step.source_doc))
+                    .flatten();
+                    (Some(src), arith)
                 }
-                Rebind::Assign(value) => match value_source(value, step.source_doc, &slots) {
-                    ValueSource::Built => Some(None),
-                    ValueSource::Read(at) => at
-                        .and_then(|steps| position_key(&steps))
-                        .map(|key| table.link_of(&key)),
-                    ValueSource::Linked(to) => Some(Some(to)),
-                },
-            }?;
+            };
+            let replaced_merges = if table.merged_mappings.is_empty() {
+                Vec::new()
+            } else if let Some(src) = match &source {
+                Some(ValueSource::Read(Some(p))) => Some(p.as_slice()),
+                _ => arith_src.as_deref(),
+            } {
+                collect_replaced_merges(table, paths, step.target_doc, Some(src))
+            } else if matches!(source, Some(ValueSource::Built | ValueSource::Linked(_))) {
+                collect_replaced_merges(table, paths, step.target_doc, None)
+            } else {
+                Vec::new()
+            };
+            // `None`: the write leaves the table alone. `Some(None)`: it cuts each alias target.
+            // `Some(Some(to))`: it links each target into the group `to`.
+            let Some(effect) = source.as_ref().and_then(|src| match src {
+                ValueSource::Built => Some(None),
+                ValueSource::Read(at) => at
+                    .as_deref()
+                    .and_then(position_key)
+                    .map(|key| table.link_of(&key)),
+                ValueSource::Linked(to) => Some(Some(*to)),
+            }) else {
+                return (!replaced_merges.is_empty())
+                    .then(|| apply_replaced_merges(table.clone(), replaced_merges));
+            };
             let mut cut = HashSet::new();
             let mut link = Vec::new();
             let mut linked = HashSet::new();
@@ -8009,11 +8031,107 @@ pub mod alias_identity {
                     }
                 }
             }
-            (!cut.is_empty() || !link.is_empty()).then(|| table.relinked(&cut, &link))
+            if cut.is_empty() && link.is_empty() && replaced_merges.is_empty() {
+                return None;
+            }
+            let next = if !cut.is_empty() || !link.is_empty() {
+                table.relinked(&cut, &link)
+            } else {
+                table.clone()
+            };
+            Some(if replaced_merges.is_empty() {
+                next
+            } else {
+                apply_replaced_merges(next, replaced_merges)
+            })
         }) else {
             return;
         };
         TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(next)));
+    }
+
+    /// Source path of a body-rewritten arithmetic RHS (`BASE | (LEFT op RIGHT)`, #9498): returns
+    /// `BASE`'s `LEFT` path so `.m |= (.e = .e * {...})` keeps `.m.e`'s merge while
+    /// `.m |= (.e = .n + 1)` clears it.
+    #[inline(never)]
+    fn assign_arith_source(value: &Expr, doc: &OwnedValue) -> Option<Vec<OwnedValue>> {
+        let mut flat = Vec::new();
+        flatten_stages(core::slice::from_ref(value), &mut flat);
+        if let [base @ .., last] = flat.as_slice() {
+            if !base.is_empty() {
+                if let Expr::Arithmetic { left, .. } = unwrap_paren(last) {
+                    let base_expr = Expr::Pipe(base.iter().map(|&s| s.clone()).collect());
+                    return concrete_steps(&super::path_below(&base_expr, left), doc);
+                }
+            }
+        }
+        None
+    }
+
+    /// Merging mappings at or below any concrete target in `paths`, skipping any mapping preserved
+    /// by a read from `source` (including self-assigns `. = .`, `.m = .m`, `.m = .m * {...}` and
+    /// copies of a mapping holding a merge at the same relative path, #9498).
+    #[inline(never)]
+    fn collect_replaced_merges(
+        table: &AliasTable,
+        paths: &[Expr],
+        doc: &OwnedValue,
+        source: Option<&[OwnedValue]>,
+    ) -> Vec<Vec<OwnedValue>> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for steps in paths.iter().filter_map(|p| concrete_steps(p, doc)) {
+            if source == Some(steps.as_slice()) {
+                continue;
+            }
+            for mm in &table.merged_mappings {
+                let Some(suffix) = mm.mapping.strip_prefix(steps.as_slice()) else {
+                    continue;
+                };
+                let kept_by_source = source.is_some_and(|src| {
+                    table
+                        .merged_mappings
+                        .iter()
+                        .any(|other| other.mapping.strip_prefix(src) == Some(suffix))
+                });
+                if !kept_by_source && position_key(&mm.mapping).is_some_and(|k| seen.insert(k)) {
+                    out.push(mm.mapping.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Drops `replaced` merging mappings and their members from `next`, recording them in
+    /// `cleared_merges` so YAML presentation clears their `<<` records (#9498).
+    #[inline(never)]
+    fn apply_replaced_merges(mut next: AliasTable, replaced: Vec<Vec<OwnedValue>>) -> AliasTable {
+        let replaced_keys: HashSet<Vec<u8>> =
+            replaced.iter().filter_map(|p| position_key(p)).collect();
+        next.merged_mappings
+            .retain(|mm| !position_key(&mm.mapping).is_some_and(|k| replaced_keys.contains(&k)));
+        let mut merged = core::mem::take(&mut next.merged);
+        merged.retain(|m| {
+            !m.member
+                .split_last()
+                .and_then(|(_, parent)| position_key(parent))
+                .is_some_and(|k| replaced_keys.contains(&k))
+        });
+        next.merged_by_member.clear();
+        next.merged_prefixes.clear();
+        next = next.with_merged(merged);
+        next.detached = true;
+        let mut cleared_keys: HashSet<Vec<u8>> = next
+            .cleared_merges
+            .iter()
+            .filter_map(|p| position_key(p))
+            .collect();
+        for path in replaced {
+            if position_key(&path).is_some_and(|k| cleared_keys.insert(k)) {
+                next.cleared_merges.push(path);
+            }
+        }
+        next
     }
 
     /// A bound slot's step as a path component.
@@ -63385,7 +63503,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 )
                 || (replaces_members
                     && !is_root_path(&paths[idx])
-                    && body_replaces_merged_members(&paths[idx], filter_expr, &result, true));
+                    && body_replaces_merged_members(&paths[idx], filter_expr, &result));
             match eval_update_body_for_one::<S>(
                 &mut result,
                 &mut pre,
@@ -64158,39 +64276,33 @@ fn body_is_write_chain(body: &Expr, at_target: bool) -> bool {
     }
 }
 
-/// Whether a write of `body` replaces a node at or below `target` that holds merged members
-/// (#9371). The body's own run over a copy of the target cannot tell that write from one through
-/// a member, and so wrote the member's source; as a write to the document it leaves it alone. A
-/// `?` merge writes only keys the node has of its own, and leaves merged ones out only over the
-/// document as read, so it counts only as the body's one write (`lone`).
-fn body_replaces_merged_members(target: &Expr, body: &Expr, doc: &OwnedValue, lone: bool) -> bool {
+/// Whether a write of `body` replaces or merges into a node at or below `target` that holds
+/// merged members (#9371, #9498). The body's own run over a copy of the target cannot tell that
+/// write from one through a member, and so wrote the member's source; as a write to the document
+/// it leaves it alone, and `*=` / `*=?` sees which keys are only merged across writes (#9394).
+fn body_replaces_merged_members(target: &Expr, body: &Expr, doc: &OwnedValue) -> bool {
     let replaces = |path: &Expr| alias_identity::replaces_merged_members(target, path, doc);
     match body {
-        Expr::Paren(inner) => body_replaces_merged_members(target, inner, doc, lone),
+        Expr::Paren(inner) => body_replaces_merged_members(target, inner, doc),
         Expr::Pipe(stages) => stages
             .iter()
-            .any(|stage| body_replaces_merged_members(target, stage, doc, false)),
+            .any(|stage| body_replaces_merged_members(target, stage, doc)),
         Expr::If {
             then_branch,
             else_branch,
             ..
         } => {
-            body_replaces_merged_members(target, then_branch, doc, lone)
-                || body_replaces_merged_members(target, else_branch, doc, lone)
+            body_replaces_merged_members(target, then_branch, doc)
+                || body_replaces_merged_members(target, else_branch, doc)
         }
         Expr::Update { path, filter } => {
             if is_alias_sensitive_assign(filter) && !assigns_to_its_own_target(filter) {
                 body_runs_on_document(filter)
-                    && body_replaces_merged_members(&path_below(target, path), filter, doc, lone)
+                    && body_replaces_merged_members(&path_below(target, path), filter, doc)
             } else {
                 replaces(path)
             }
         }
-        Expr::CompoundAssign {
-            op: AssignOp::Mul(flags),
-            path,
-            ..
-        } if flags.only_existing => lone && replaces(path),
         Expr::Assign { path, .. }
         | Expr::CompoundAssign { path, .. }
         | Expr::AlternativeAssign { path, .. } => replaces(path),
@@ -64198,14 +64310,10 @@ fn body_replaces_merged_members(target: &Expr, body: &Expr, doc: &OwnedValue, lo
     }
 }
 
-/// The most targets [`update_replaces_merged_members`] runs one at a time.
-const MEMBER_REWRITE_TARGETS: usize = 16;
-
 /// Whether an update has to run its body as writes to the document for
 /// [`body_replaces_merged_members`]. Not where its path, a target or the body goes through a
 /// slice: yq discards a write through one (#1101), so a later write of the body would read the
-/// document as it was, and go through the merge the first had replaced. A target at a time reads the whole document for each, so more
-/// than [`MEMBER_REWRITE_TARGETS`] only where the body runs at all of them in one pass.
+/// document as it was, and go through the merge the first had replaced.
 fn update_replaces_merged_members(
     path_expr: &Expr,
     targets: &[(Expr, Option<Expr>)],
@@ -64220,17 +64328,9 @@ fn update_replaces_merged_members(
     if sliced(path_expr) || sliced(body) || targets.iter().any(|(target, _)| sliced(target)) {
         return false;
     }
-    let any = targets.iter().any(|(target, _)| {
-        !is_root_path(target) && body_replaces_merged_members(target, body, doc, true)
-    });
-    if !any || targets.len() <= MEMBER_REWRITE_TARGETS {
-        return any;
-    }
-    let paths: Vec<Expr> = targets.iter().map(|(target, _)| target.clone()).collect();
-    let (mut selects, mut stages) = (Vec::new(), Vec::new());
-    push_body_writes(body, &mut selects, &mut stages)
-        && selects.is_empty()
-        && body_writes_commute(doc, &paths, &stages)
+    targets
+        .iter()
+        .any(|(target, _)| !is_root_path(target) && body_replaces_merged_members(target, body, doc))
 }
 
 /// Whether an update body asks a condition of the node it stands on.
