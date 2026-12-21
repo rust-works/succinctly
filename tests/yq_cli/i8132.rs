@@ -97,7 +97,7 @@ fn eval_all_key_rename_over_an_alias_keeps_the_list_route_8132() -> Result<()> {
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), code),
         (
-            "m:\n  q: five\n  01: seven\n  1: six\ns:\n  - first\n  - second\nr: seven\nq: first\n",
+            "m:\n  q: five\n  01: seven\n  \"1\": six\ns:\n  - first\n  - second\nr: seven\nq: first\n",
             "",
             0
         )
@@ -120,6 +120,6 @@ fn eval_all_key_rename_of_a_tagged_key_8132() -> Result<()> {
     writeln!(file, "!foo u: 3")?;
     let (stdout, stderr, code) = run_yq_files(filter, &[file.path()], &["ea", "-i"])?;
     assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", 0));
-    assert_eq!(std::fs::read_to_string(file.path())?, "7: 3\n");
+    assert_eq!(std::fs::read_to_string(file.path())?, "\"7\": 3\n");
     Ok(())
 }

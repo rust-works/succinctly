@@ -177,7 +177,8 @@ impl BridgedKeyNotes {
             self.open = self.open && !key_text_may_mislead(key);
             return;
         };
-        let may_join = matches!(note, KeyNote::Str | KeyNote::Plain) && key_text_may_mislead(key);
+        let may_join = matches!(note, KeyNote::Str | KeyNote::Text | KeyNote::Plain)
+            && key_text_may_mislead(key);
         if let (true, true, Some(run)) = (self.open, may_join, self.runs.last_mut()) {
             if run.note == *note {
                 run.last = offset;

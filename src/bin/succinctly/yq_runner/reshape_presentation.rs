@@ -6,24 +6,27 @@
 
 use super::{
     collect_write_targets, copied_scalar_presentation, copied_tag, copy_takes_style, core_tag_of,
-    go_yaml_resolved_tag, is_closed_literal, is_custom_tag, reconcile_presentation, CommentTree,
-    Expr, IndexMap, KeyCounts, NodeMeta, NumberRepr, ObjectMap, OwnedValue, ResultWithComments,
+    go_yaml_resolved_tag, is_closed_literal, is_custom_tag, reconcile_presentation, record_wearer,
+    CommentTree, Expr, IndexMap, KeyCounts, NodeMeta, NumberRepr, ObjectMap, OwnedValue,
+    ResultWithComments,
 };
 use indexmap::IndexSet;
+use std::borrow::Cow;
+use std::collections::HashMap;
 use succinctly::jq::document::{
     empty_elements_tail_gap_ok, empty_fields_tail_gap_ok, DistinctKeyCursors, DocumentCursor,
     DocumentElements, DocumentFields, DocumentValue,
 };
 use succinctly::jq::eval_generic::{
-    attach_dash_comment, to_owned_with_comments, to_owned_with_comments_pruned, AnchorMark, KeyMap,
-    KeyMeta, LazyElem, MetaBox, KEY_STYLE_PLAIN_MERGE, KEY_STYLE_STRING,
+    attach_dash_comment, string_key_note, to_owned_with_comments, to_owned_with_comments_pruned,
+    AnchorMark, KeyMap, KeyMeta, LazyElem, MetaBox, KEY_STYLE_PLAIN_MERGE, KEY_STYLE_STRING,
 };
 use succinctly::jq::{
     yq_lower_omit_keys_meta, yq_omit_sequence_index, EvalSemantics, YqScalarNode, YqSemantics,
 };
 use succinctly::jq::{
-    ArithOp, AssignOp, Builtin, EvalError, Literal, LoadKind, MergeFlags, MetaSlot, ObjectEntry,
-    ObjectKey, MAX_VALUE_TREE_DEPTH,
+    ArithOp, AssignOp, Builtin, EvalError, KeyNote, KeyNotes, Literal, LoadKind, MergeFlags,
+    MetaSlot, ObjectEntry, ObjectKey, MAX_VALUE_TREE_DEPTH,
 };
 
 /// Whether yq's key listing folds a repeated key into one (it does not: both are listed).
@@ -194,6 +197,17 @@ fn selected_entries(expr: &Expr, input: &ResultWithComments) -> Option<ResultWit
     ))
 }
 
+/// The text of the mapping key that `keys` or `to_entries` lists as `key`: a number key is a number
+/// there (#6547), and a tree finds a key's presentation by its text, the document's own (`01`, not
+/// `1`). `None` for a collection.
+fn listed_key_text(key: &OwnedValue) -> Option<Cow<'_, str>> {
+    match key {
+        OwnedValue::String(text) => Some(Cow::Borrowed(text.as_ref())),
+        OwnedValue::Array(_) | OwnedValue::Object(_) => None,
+        scalar => Some(Cow::Owned(succinctly::jq::yq_node_scalar_text(scalar))),
+    }
+}
+
 /// Where each item of the `sort_by` `expr` of `value`, the list `items`, came from. An item is
 /// looked for among those of its own `key`, in their order: the sort is stable, so equal items
 /// stay in it.
@@ -201,23 +215,20 @@ fn sorted_positions(expr: &Expr, value: &OwnedValue, items: &[OwnedValue]) -> Op
     let OwnedValue::Array(sorted) = evaluated(expr, value)? else {
         return None;
     };
-    fn key_of(item: &OwnedValue) -> Option<&str> {
+    fn key_of(item: &OwnedValue) -> Option<Cow<'_, str>> {
         match item {
-            OwnedValue::Object(entry) => match entry.get("key")? {
-                OwnedValue::String(key) => Some(key.as_ref()),
-                _ => None,
-            },
+            OwnedValue::Object(entry) => listed_key_text(entry.get("key")?),
             _ => None,
         }
     }
-    let mut unclaimed: IndexMap<&str, Vec<usize>> = IndexMap::new();
+    let mut unclaimed: IndexMap<Cow<'_, str>, Vec<usize>> = IndexMap::new();
     for (i, item) in items.iter().enumerate() {
         unclaimed.entry(key_of(item)?).or_default().push(i);
     }
     sorted
         .iter()
         .map(|item| {
-            let held = unclaimed.get_mut(key_of(item)?)?;
+            let held = unclaimed.get_mut(&*key_of(item)?)?;
             let at = held.iter().position(|&i| items.get(i) == Some(item))?;
             Some(held.remove(at))
         })
@@ -2002,6 +2013,7 @@ fn construct<C: DocumentCursor>(expr: &Expr, root: &C, depth: usize) -> Option<R
     match expr {
         Expr::Object(entries) => {
             let mut values = IndexMap::new();
+            let mut notes = KeyNotes::new();
             let mut trees = IndexMap::new();
             let mut keys = IndexMap::new();
             for (position, e) in entries.iter().enumerate() {
@@ -2015,10 +2027,13 @@ fn construct<C: DocumentCursor>(expr: &Expr, root: &C, depth: usize) -> Option<R
                 as_mapping_entry(position, &v, &mut t);
                 values.insert(key.clone(), v);
                 trees.insert(key.clone(), t);
+                notes.push(key, string_key_note(key));
                 mark_string_key(&mut keys, key);
             }
+            let mut values: ObjectMap = values.into();
+            values.set_key_notes(notes);
             Some((
-                OwnedValue::Object(values.into()),
+                OwnedValue::Object(values),
                 CommentTree::object(NodeMeta::empty(), trees, keys),
             ))
         }
@@ -2842,22 +2857,23 @@ fn trace_at_depth(
             // printed plain rather than with the live entry's presentation (#5429).
             // `keys` lists the earlier entries too, each with its own key's record (#9254).
             let has_shadows = matches!(value, OwnedValue::Object(o) if o.has_shadows());
+            let texts: Vec<Option<Cow<'_, str>>> = outputs
+                .iter()
+                .map(|output| match output {
+                    OwnedValue::Object(entry) => listed_key_text(entry.get("key")?),
+                    key => listed_key_text(key),
+                })
+                .collect();
             let mut totals = KeyCounts::default();
             if has_shadows {
-                for output in outputs {
-                    let key = match output {
-                        OwnedValue::Object(entry) => entry.get("key"),
-                        key => Some(key),
-                    };
-                    if let Some(OwnedValue::String(key)) = key {
-                        totals.bump(key.as_ref());
-                    }
+                for key in texts.iter().flatten() {
+                    totals.bump(key);
                 }
             }
             let mut earlier = KeyCounts::default();
             for (i, output) in outputs.iter().enumerate() {
                 let is_entries = matches!(expr, Expr::Builtin(Builtin::ToEntries));
-                let key = if is_entries {
+                let listed = if is_entries {
                     let OwnedValue::Object(entry) = output else {
                         return None;
                     };
@@ -2866,16 +2882,24 @@ fn trace_at_depth(
                     output
                 };
                 let (key_tree, value_tree) = match value {
-                    OwnedValue::Object(_) => {
-                        let OwnedValue::String(key) = key else {
+                    OwnedValue::Object(members) => {
+                        let key = texts[i].as_deref()?;
+                        // A number key is listed as a number only where it has no tag, so a tag
+                        // found by its text is that of another key spelled alike (`!!str 1`
+                        // beside `1`). Such a key's anchor cannot be told apart from its own.
+                        let typed = !matches!(listed, OwnedValue::String(_));
+                        if typed
+                            && (!members.contains_key(key)
+                                || (totals.of(key) > 1 && tree.key_anchor(key).is_some()))
+                        {
                             return None;
-                        };
+                        }
                         // An entry before its key's last is a shadow, found by its position
                         // among them, as the writer finds it. A tree that kept another number
                         // of shadows than the mapping holds cannot be aligned by position.
                         let shadow = has_shadows.then(|| {
-                            let ordinal = earlier.bump(key.as_ref());
-                            (ordinal, totals.of(key.as_ref()))
+                            let ordinal = earlier.bump(key);
+                            (ordinal, totals.of(key))
                         });
                         let shadow = shadow.filter(|(ordinal, total)| ordinal + 1 < *total);
                         let aligned = shadow.filter(|(_, total)| {
@@ -2900,7 +2924,7 @@ fn trace_at_depth(
                             .with_tag(
                                 own_key
                                     .key_tag(key)
-                                    .filter(|t| !succinctly::yaml::is_non_specific_tag(t))
+                                    .filter(|t| !typed && !succinctly::yaml::is_non_specific_tag(t))
                                     .or(fallback_tag)
                                     .map(str::to_string),
                             );
@@ -2946,7 +2970,7 @@ fn trace_at_depth(
         }
         Expr::Builtin(Builtin::FromEntries) => {
             let result = evaluated(expr, value)?;
-            let OwnedValue::Array(entries) = value else {
+            let (OwnedValue::Array(entries), OwnedValue::Object(built)) = (value, &result) else {
                 return None;
             };
             let mut fields = IndexMap::new();
@@ -2961,14 +2985,16 @@ fn trace_at_depth(
                 // yq reads exactly a `key` and a `value` (#4399): `evaluated` above already
                 // refused any entry that lacks either.
                 let key_field = "key";
-                let OwnedValue::String(key) = entry.get(key_field)? else {
+                let key = listed_key_text(entry.get(key_field)?)?;
+                let key = &*key;
+                if !built.contains_key(key) {
                     return None;
-                };
+                }
                 let value_field = "value";
                 let entry_tree = tree.at_index(i);
                 // Last occurrence wins, including an unstyled key. Never
                 // leave the earlier occurrence's style behind on collision.
-                let earlier_key = keys.swap_remove(key.as_ref());
+                let earlier_key = keys.swap_remove(key);
                 if let Some(earlier) =
                     fields.insert(key.to_string(), entry_tree.field(value_field).clone())
                 {
@@ -3086,6 +3112,7 @@ fn trace_at_depth(
                     }
                 }
                 let mut out: ObjectMap = values.into();
+                keep_key_notes(&mut out, members);
                 if merge_preserved && out.contains_key("<<") {
                     out.set_copied_merge(true);
                 }
@@ -3285,22 +3312,10 @@ fn trace_at_depth(
         // and the value under it is untouched.
         Expr::MetaAssign {
             slot: MetaSlot::KeyName,
-            value: rhs,
-            is_update,
             ..
         } => {
             let result = evaluated(expr, value)?;
-            // Whether the name a key was given is a string, which decides whether a plain key that
-            // reads as another type is quoted (`= "1"` is `"1":`, `= 1` is `1:`).
-            let is_string = |old: &str| {
-                let operand = if *is_update {
-                    OwnedValue::String(old.into())
-                } else {
-                    value.clone()
-                };
-                evaluated(rhs, &operand).map(|name| matches!(name, OwnedValue::String(_)))
-            };
-            let tree = renamed_tree(value, &result, tree, &is_string, depth + 1)?;
+            let tree = renamed_tree(value, &result, tree, depth + 1)?;
             Some((result, tree))
         }
         _ if is_closed_literal(expr) => closed_literal_pair(expr),
@@ -3373,6 +3388,13 @@ fn pivot_pair(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComme
     }
 }
 
+/// Whether a key rename gave the member `key` of `renamed` a string for a name, which decides
+/// whether a plain key that reads as another type is quoted (`= "1"` is `"1":`, `= 1` is `1:`). A
+/// rename notes a name that is any other scalar as [`KeyNote::Plain`] (#6547).
+fn named_by_a_string(renamed: &ObjectMap, key: &str) -> bool {
+    renamed.key_note(key) != Some(&KeyNote::Plain)
+}
+
 /// The tree of `new`, the document `old` became when a key rename gave some of its mapping members
 /// new names (#6089): the same tree with each renamed member's field and key entry moved to the new
 /// name, in the same position. `None` where the two differ in anything but the names (a member added
@@ -3381,7 +3403,6 @@ fn renamed_tree(
     old: &OwnedValue,
     new: &OwnedValue,
     tree: &CommentTree,
-    is_string: &dyn Fn(&str) -> Option<bool>,
     depth: usize,
 ) -> Option<CommentTree> {
     if depth >= MAX_VALUE_TREE_DEPTH {
@@ -3395,20 +3416,14 @@ fn renamed_tree(
             let mut fields = IndexMap::new();
             let mut keys = IndexMap::new();
             for ((old_key, old_value), (new_key, new_value)) in before.iter().zip(after.iter()) {
-                let child = renamed_tree(
-                    old_value,
-                    new_value,
-                    tree.field(old_key),
-                    is_string,
-                    depth + 1,
-                )?;
+                let child = renamed_tree(old_value, new_value, tree.field(old_key), depth + 1)?;
                 fields.insert(new_key.to_owned(), child);
                 let meta = if old_key == new_key {
                     tree.key_meta(old_key).cloned()
                 } else {
                     // A quoted key stays quoted; a plain one is a string key when it was given a
                     // string, so that it is quoted if it reads as another type.
-                    let style = if !is_string(old_key)? {
+                    let style = if !named_by_a_string(after, new_key) {
                         ""
                     } else if tree.key_meta(old_key).is_some_and(KeyMeta::is_quoted) {
                         tree.key_style(old_key)
@@ -3440,7 +3455,6 @@ fn renamed_tree(
                     old_item,
                     new_item,
                     tree.at_index(i),
-                    is_string,
                     depth + 1,
                 )?);
             }
@@ -3463,8 +3477,6 @@ fn renamed_tree(
 /// position for position; a result that differs in anything else marks nothing. A key whose text
 /// the rename kept, or that it gave a name that is not a string (`= 123`), is not marked: yq
 /// prints both bare.
-/// Nor is a key whose old text reads as another type under `|=`, whose right side yq runs on
-/// that type.
 ///
 /// `docs` lists the documents the filter was evaluated over; it is called only for such a filter.
 pub(super) fn eval_all_rename_trees(
@@ -3494,26 +3506,12 @@ pub(super) fn eval_all_rename_trees(
         return None;
     }
     let docs = docs().filter(|docs| docs.len() == results.len())?;
-    let is_string = |old: &str| {
-        // yq runs `|=`'s right side on the key node, which is an integer, a bool or a null where its
-        // text reads as one (`(.[1] | key) |= . * 2` over `1: x` is `2: x`), and the owned value
-        // keeps only the text: such a key is not marked.
-        if *is_update && super::key_reads_as_non_string(old) {
-            return Some(false);
-        }
-        let operand = if *is_update {
-            OwnedValue::String(old.into())
-        } else {
-            OwnedValue::Null
-        };
-        evaluated(rhs, &operand).map(|name| matches!(name, OwnedValue::String(_)))
-    };
     Some(
         docs.iter()
             .zip(results)
             .map(|(doc, result)| {
                 let mut tree = CommentTree::empty();
-                mark_renamed_keys(doc, result, &mut tree, &is_string, 0)?.then_some(tree)
+                mark_renamed_keys(doc, result, &mut tree, 0)?.then_some(tree)
             })
             .collect(),
     )
@@ -3526,7 +3524,6 @@ fn mark_renamed_keys(
     old: &OwnedValue,
     new: &OwnedValue,
     tree: &mut CommentTree,
-    is_string: &dyn Fn(&str) -> Option<bool>,
     depth: usize,
 ) -> Option<bool> {
     if depth >= MAX_VALUE_TREE_DEPTH {
@@ -3541,13 +3538,13 @@ fn mark_renamed_keys(
             for ((old_key, old_value), (new_key, new_value)) in before.iter().zip(after.iter()) {
                 if old_key != new_key
                     && super::key_reads_as_non_string(new_key)
-                    && is_string(old_key)?
+                    && named_by_a_string(after, new_key)
                 {
                     tree.mark_key_as_string(new_key);
                     marked = true;
                 }
                 let mut child = CommentTree::empty();
-                if mark_renamed_keys(old_value, new_value, &mut child, is_string, depth + 1)? {
+                if mark_renamed_keys(old_value, new_value, &mut child, depth + 1)? {
                     *tree.field_mut_or_insert(new_key)? = child;
                     marked = true;
                 }
@@ -3559,7 +3556,7 @@ fn mark_renamed_keys(
             }
             for (i, (old_item, new_item)) in before.iter().zip(after.iter()).enumerate() {
                 let mut child = CommentTree::empty();
-                if mark_renamed_keys(old_item, new_item, &mut child, is_string, depth + 1)? {
+                if mark_renamed_keys(old_item, new_item, &mut child, depth + 1)? {
                     *tree.item_mut_or_fill(i, after.len())? = child;
                     marked = true;
                 }
@@ -3650,6 +3647,7 @@ fn pick_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithCommen
                 }
             }
             let mut out: ObjectMap = picked.into();
+            keep_key_notes(&mut out, members);
             if members.has_copied_merge() && out.contains_key("<<") {
                 out.set_copied_merge(true);
             }
@@ -3867,33 +3865,169 @@ fn merged_root(mut tree: CommentTree, left: &NodeMeta, right: &NodeMeta) -> Comm
     tree
 }
 
-/// How many earlier entries (shadows, ADR-0027) each repeated key of `map` has; empty for a
-/// mapping that repeats none, which is nearly every mapping.
-fn repeated_key_counts(map: &ObjectMap) -> IndexMap<&str, usize> {
-    let mut counts: IndexMap<&str, usize> = IndexMap::new();
-    if map.has_shadows() {
-        for (key, _, live) in map.occurrences().flagged() {
-            if !live {
-                *counts.entry(key).or_default() += 1;
-            }
+/// Gives each key of `out`, whose members come from `members`, the note it has there (#6547).
+fn keep_key_notes(out: &mut ObjectMap, members: &ObjectMap) {
+    if members.key_notes().is_some() {
+        let mut notes = KeyNotes::new();
+        for key in out.keys() {
+            notes.push(key, members.key_note(key).cloned());
         }
+        out.set_key_notes(notes);
     }
-    counts
 }
 
-/// The leaf a repeated key's first entry takes when yq's `+` writes the right node `right` over
-/// it (#5429): that node's own comment, tag and quoting, as yq prints it (`k: !!str 5 # bee`).
-/// Not its anchor or merge record: the pass that checks every printed `*alias` against an earlier
-/// `&anchor` walks the by-key tree and never an earlier entry's leaf.
-fn replaced_first_leaf(right: &CommentTree) -> CommentTree {
-    let mut meta = right.meta().clone();
-    meta.anchor = None;
-    meta.clear_merge_record();
-    if meta.is_empty() {
-        CommentTree::empty()
-    } else {
-        CommentTree::leaf(meta)
+/// One entry of a sum `left + right`: the entry of the left mapping it stands at, and the entry of
+/// the right one whose value it has. Each is counted among the entries of its key on that side.
+struct AddedEntry {
+    left: Option<usize>,
+    right: Option<usize>,
+}
+
+/// The entries of `l + r` for each key that has more than one and that `r` wrote to (#5429, #6547).
+/// The evaluator's own `+` finds them, over copies whose values are the numbers of their entries.
+fn added_entries(l: &ObjectMap, r: &ObjectMap) -> Option<IndexMap<String, Vec<AddedEntry>>> {
+    let held = l.occurrence_len();
+    let mut ordinals = Vec::with_capacity(held + r.occurrence_len());
+    let mut numbered = |map: &ObjectMap| {
+        let mut copy = ObjectMap::with_capacity(map.len());
+        let mut seen = KeyCounts::default();
+        for (key, _) in map.occurrences() {
+            copy.push_occurrence(key.to_string(), OwnedValue::Int(ordinals.len() as i64));
+            ordinals.push(seen.bump(key));
+        }
+        copy.set_key_notes(map.key_notes().cloned().unwrap_or_default());
+        Expr::tracked_value(OwnedValue::Object(copy))
+    };
+    let (left, right) = (numbered(l), numbered(r));
+    let sum = Expr::arithmetic(ArithOp::Add, left, right);
+    let OwnedValue::Object(sum) = evaluated(&sum, &OwnedValue::Null)? else {
+        return None;
+    };
+    let mut added: IndexMap<String, Vec<AddedEntry>> = IndexMap::new();
+    for (at, (key, from)) in sum.occurrences().enumerate() {
+        let OwnedValue::Int(from) = from else {
+            return None;
+        };
+        let from = usize::try_from(*from).ok()?;
+        added.entry(key.to_string()).or_default().push(AddedEntry {
+            left: (at < held).then(|| ordinals[at]),
+            right: (from >= held).then(|| ordinals[from]),
+        });
     }
+    added.retain(|_, entries| entries.len() > 1 && entries.iter().any(|e| e.right.is_some()));
+    Some(added)
+}
+
+/// One side of a sum: its tree, and the notes of each key's entries.
+struct AddedSide<'a> {
+    tree: &'a CommentTree,
+    notes: HashMap<&'a str, Vec<Option<&'a KeyNote>>>,
+}
+
+impl<'a> AddedSide<'a> {
+    fn new(map: &'a ObjectMap, tree: &'a CommentTree) -> Self {
+        let held = map.occurrence_notes();
+        let mut notes: HashMap<&str, Vec<_>> = HashMap::new();
+        for (at, (key, _)) in map.occurrences().enumerate() {
+            let note = held.get(at).copied().flatten();
+            notes.entry(key).or_default().push(note);
+        }
+        Self { tree, notes }
+    }
+
+    /// The trees the entry `ordinal` of `key` is read from, as the writer does: its value's, and
+    /// the one that holds its key's record.
+    fn entry(&self, key: &str, ordinal: usize) -> (&'a CommentTree, &'a CommentTree) {
+        let notes = self.notes.get(key).map_or(&[][..], Vec::as_slice);
+        if record_wearer(self.tree, key, notes) == Some(ordinal) {
+            return (self.tree.field(key), self.tree);
+        }
+        // A tree that kept another number of earlier entries says nothing of one.
+        let kept = self.tree.key_meta(key).map_or(0, KeyMeta::shadow_count);
+        let at = if kept + 1 == notes.len() {
+            ordinal
+        } else {
+            usize::MAX
+        };
+        (
+            self.tree.shadow_field(key, at),
+            self.tree.shadow_key(key, at),
+        )
+    }
+}
+
+/// The tree of `key`'s value and the key's record in a sum that has the `entries` for it, each with
+/// what its own side wrote. `None` where an earlier entry's key is an alias, whose mark only the
+/// record of the last entry can hold: the left side's record stays then, and the writer gives it to
+/// the entry it is of.
+fn added_entries_tree(
+    key: &str,
+    entries: &[AddedEntry],
+    left: &AddedSide<'_>,
+    right: &AddedSide<'_>,
+    noted: bool,
+) -> Option<(CommentTree, IndexMap<String, KeyMeta>)> {
+    let trees = |entry: &AddedEntry| {
+        (
+            entry.left.map(|at| left.entry(key, at)),
+            entry.right.map(|at| right.entry(key, at)),
+        )
+    };
+    let key_holder = |entry: &AddedEntry| match trees(entry) {
+        (Some((_, holder)), _) | (None, Some((_, holder))) => holder,
+        (None, None) => left.tree,
+    };
+    let (last, earlier) = entries.split_last()?;
+    if earlier
+        .iter()
+        .any(|e| key_holder(e).key_alias(key).is_some())
+    {
+        return None;
+    }
+    let value_tree = |entry: &AddedEntry| match trees(entry) {
+        // The right value is the entry, under the left key's comments (#5429).
+        (Some((left, _)), Some((right, _))) => {
+            let mut child = right.clone();
+            let left = left.meta();
+            *child.meta_mut() = child.meta().with_head_foot_of(
+                left.head_comment().to_vec(),
+                left.foot_comment().to_vec(),
+                left,
+            );
+            child
+        }
+        (Some((value, _)), None) | (None, Some((value, _))) => value.clone(),
+        (None, None) => CommentTree::empty(),
+    };
+    let mut shadows: Vec<CommentTree> = earlier
+        .iter()
+        .map(|entry| KeyMeta::shadow_leaf(value_tree(entry)))
+        .collect();
+    // Where the keys' types tell the entries apart, the writer has to see that each has its record.
+    if !noted && shadows.iter().all(CommentTree::says_nothing) {
+        shadows.clear();
+    }
+    let holder = key_holder(last);
+    let own = KeyMeta::with_shadows(
+        holder.key_comment(key).map(str::to_string),
+        false,
+        holder.key_style(key),
+        holder.key_anchor(key).map(str::to_string),
+        holder.key_tag(key).map(str::to_string),
+        holder.key_alias(key).map(str::to_string),
+        shadows,
+    );
+    let mut record: IndexMap<String, KeyMeta> =
+        own.into_iter().map(|own| (key.to_string(), own)).collect();
+    let shadow_keys = earlier
+        .iter()
+        .map(|entry| KeyMeta::shadow_key_leaf(key, key_holder(entry).key_meta(key).cloned()))
+        .collect();
+    KeyMeta::record_shadow_keys(
+        &mut record,
+        IndexMap::from([(key.to_string(), shadow_keys)]),
+    );
+    Some((value_tree(last), record))
 }
 
 /// The style, explicit tag and anchor of a mapping key after `*` merges two mappings that both
@@ -4108,23 +4242,40 @@ fn merge_tree(
     {
         let mut fields = IndexMap::new();
         let mut keys = IndexMap::new();
-        let l_repeats = repeated_key_counts(l);
+        let added = (!deep && out.has_shadows())
+            .then(|| added_entries(l, r))
+            .flatten()
+            .unwrap_or_default();
+        let sides = (!added.is_empty()).then(|| (AddedSide::new(l, lt), AddedSide::new(r, rt)));
         for (key, value) in out {
             let lvalue = l.get(key);
             let rvalue = r.get(key);
-            // yq's `+` writes the right node over a repeated key's *first* entry and leaves the
-            // last one, which `lt.field(key)` describes, as written (`eval.rs`'s yq object `+`,
-            // #5429). The count of the key's earlier entries, when that is what this merge did.
-            let first_replaced = l_repeats
-                .get(key)
-                .copied()
-                .filter(|_| !deep && rvalue.is_some());
             // #8766: when `+` or `*` overwrites or deep-merges a copied YAML merge `"<<"` with
             // a non-merge literal (`!out.has_copied_merge()`), drop the stale plain-merge key
             // style/tag and alias mark so YAML output quotes `"<<":` instead of splicing it.
             let merge_dropped = key == "<<"
                 && !out.has_copied_merge()
                 && (l.has_copied_merge() || r.has_copied_merge());
+            // `+` leaves a key with several entries, each written by one of the sides.
+            let entries = added.get(key);
+            let written = entries.zip(sides.as_ref());
+            if let Some((mut child, record)) = written.and_then(|(entries, (left, right))| {
+                added_entries_tree(key, entries, left, right, out.key_notes().is_some())
+            }) {
+                if merge_dropped && matches!(child.meta().anchor, Some(AnchorMark::Aliases(_))) {
+                    child.meta_mut().anchor = None;
+                }
+                fields.insert(key.to_owned(), child);
+                for (key, record) in record {
+                    let kept = if merge_dropped {
+                        record.without_plain_merge()
+                    } else {
+                        Some(record)
+                    };
+                    keys.extend(kept.map(|kept| (key, kept)));
+                }
+                continue;
+            }
             let child = match (lvalue, rvalue) {
                 (Some(lvalue), Some(rvalue)) if deep => merge_tree(
                     &(lvalue.clone(), lt.field(key).clone()),
@@ -4134,8 +4285,8 @@ fn merge_tree(
                     flags,
                     depth + 1,
                 )?,
-                // The last entry of a repeated key, which `+` did not write.
-                (Some(_), Some(_)) if first_replaced.is_some() => lt.field(key).clone(),
+                // An alias key beside the right side's key of that text.
+                (Some(_), Some(_)) if entries.is_some() => lt.field(key).clone(),
                 // `+` of two mappings: the right value is the entry, under the left key's comments.
                 (Some(_), Some(_)) => {
                     let mut child = rt.field(key).clone();
@@ -4220,23 +4371,10 @@ fn merge_tree(
                 key_anchor,
                 key_tag,
                 key_tree.key_alias(key).map(str::to_string),
-                // #6335: the key's earlier entries are the ones the merge left where they were,
-                // but for the first one, which `+` wrote with the right node (#5429).
-                {
-                    let mut shadows = key_tree
-                        .key_meta(key)
-                        .map_or_else(Vec::new, |meta| meta.shadows().to_vec());
-                    if let Some(count) = first_replaced {
-                        if shadows.len() != count {
-                            shadows = vec![CommentTree::empty(); count];
-                        }
-                        shadows[0] = replaced_first_leaf(rt.field(key));
-                        if shadows.iter().all(|leaf| leaf.meta().is_empty()) {
-                            shadows.clear();
-                        }
-                    }
-                    shadows
-                },
+                // #6335: the key's earlier entries are the ones the merge left where they were.
+                key_tree
+                    .key_meta(key)
+                    .map_or_else(Vec::new, |meta| meta.shadows().to_vec()),
             );
             if let Some(meta) = KeyMeta::carrying_shadow_keys(meta, key_tree.key_meta(key)) {
                 keys.insert(key.to_owned(), meta);
