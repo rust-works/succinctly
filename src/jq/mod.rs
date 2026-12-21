@@ -343,6 +343,9 @@ pub use input_lines::{LineHighs, LineTable};
 pub use eval::input_queue_is_active;
 // #7029: the text a `--split-exp` file is named after.
 pub use eval::yq_node_scalar_text;
+// #9480: exact index grouping for yq `group_by` presentation replay.
+#[doc(hidden)]
+pub use eval::yq_group_by_indices;
 // #6923: what `-e` reads under an `-o=<format>` encoder.
 pub use encoder_comments::{
     clear_toml_decoder_comments, push_toml_decoder_comments, set_xml_decoder_comments,

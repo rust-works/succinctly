@@ -63,6 +63,7 @@ pub(super) fn supported(expr: &Expr) -> bool {
         }
         Expr::Builtin(Builtin::MapValues(f)) => supported(f),
         Expr::Builtin(Builtin::SortBy(f)) => supported(f) || sort_key_filter(f),
+        Expr::Builtin(Builtin::GroupBy(f)) => supported(f),
         Expr::Builtin(Builtin::Sort | Builtin::Flatten | Builtin::Pivot) => true,
         Expr::Builtin(Builtin::FlattenDepth(depth)) => is_closed_literal(depth),
         // Paths given as a literal or pure computed keys (such as `[(length - 1)]`, `[]`,
@@ -2104,20 +2105,67 @@ fn omit_is_rooted(expr: &Expr) -> bool {
     }
 }
 
+/// `group_by(f)` over an array's value and tree (#9480): groups by input index via
+/// [`succinctly::jq::yq_group_by_indices`] so duplicate values never misattribute a member's
+/// comments, style, anchor or tag.
+fn group_by_pair(f: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
+    let (OwnedValue::Array(items), tree) = input else {
+        return None;
+    };
+    let groups = succinctly::jq::yq_group_by_indices(f, items)?;
+    let mut out_values = Vec::with_capacity(groups.len());
+    let mut out_trees = Vec::with_capacity(groups.len());
+    for group in groups {
+        let mut g_vals = Vec::with_capacity(group.len());
+        let mut g_trees = Vec::with_capacity(group.len());
+        for idx in group {
+            g_vals.push(items.get(idx)?.clone());
+            g_trees.push(tree.at_index(idx).clone());
+        }
+        out_values.push(OwnedValue::Array(g_vals.into()));
+        out_trees.push(CommentTree::array(NodeMeta::empty(), g_trees));
+    }
+    Some((
+        OwnedValue::Array(out_values.into()),
+        CommentTree::array(NodeMeta::empty(), out_trees),
+    ))
+}
+
+fn is_group_by(expr: &Expr) -> bool {
+    matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::GroupBy(_)))
+}
+
+fn is_write_stage(expr: &Expr) -> bool {
+    matches!(
+        unwrap_paren_expr(expr),
+        Expr::Assign { .. }
+            | Expr::Update { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::MetaAssign { .. }
+    )
+}
+
 fn has_reshape(expr: &Expr) -> bool {
     match expr {
+        // Read-only `group_by` carries per-element handles via `source_presentation` (#9480);
+        // only writes combined with `group_by` need whole-tree replay here.
+        Expr::Builtin(Builtin::GroupBy(_)) => false,
         Expr::Builtin(_)
         | Expr::Arithmetic { .. }
         | Expr::MetaAssign {
             slot: MetaSlot::KeyName,
             ..
         } => true,
-        Expr::Pipe(parts) => parts.iter().any(has_reshape),
+        Expr::Pipe(parts) => {
+            parts.iter().any(has_reshape)
+                || (parts.iter().any(is_group_by) && parts.iter().any(is_write_stage))
+        }
         Expr::Paren(inner) => has_reshape(inner),
         // #5439: `. *= load("f")` writes the merge back, and `.a = load("f")` the loaded node.
         Expr::CompoundAssign { value, .. } | Expr::Assign { value, .. } => is_load(value),
         // #8009: `.a |= env(X)` writes the decoded node, whatever `.a` was.
-        Expr::Update { filter, .. } => is_env(filter),
+        // #9480: `.a |= group_by(f)` keeps each member's presentation without value matching.
+        Expr::Update { filter, .. } => is_env(filter) || is_group_by(filter),
         _ => false,
     }
 }
@@ -3109,6 +3157,9 @@ fn trace_at_depth(
                 CommentTree::object(tree.meta().clone(), fields, keys),
             ))
         }
+        // #9480: `group_by(f)` groups by input index so duplicate values keep their own member
+        // presentation (comments, flow style, anchors, tags) without value matching.
+        Expr::Builtin(Builtin::GroupBy(f)) => group_by_pair(f, input),
         // #5003: a picked entry is the document's own node, key and all: its comments, style,
         // anchor and tag come with it, as do the document's head comment and the key's.
         Expr::Builtin(Builtin::Pick(keys)) => pick_pair(keys, input),
@@ -3343,6 +3394,44 @@ fn trace_at_depth(
                 input,
             )?;
             (created.0 == result).then_some(created)
+        }
+        // #9480: `. |= group_by(f)` and `.a.b |= group_by(f)` preserve each member's presentation
+        // by input index and keep the target sequence's own metadata (head/foot comments, flow
+        // style, anchor, tag), as yq updates the target node in place.
+        Expr::Update { path, filter } if is_group_by(filter) => {
+            if matches!(unwrap_paren_expr(path), Expr::Identity) {
+                let (grouped_val, mut grouped_tree) = next(filter, input)?;
+                *grouped_tree.meta_mut() = tree.meta().clone();
+                return Some((grouped_val, grouped_tree));
+            }
+            let names = field_chain(path)?;
+            let (old_val, old_tree) =
+                names
+                    .iter()
+                    .try_fold((value, tree), |(at, at_tree), name| match at {
+                        OwnedValue::Object(fields) => fields
+                            .get(name.as_str())
+                            .map(|child| (child, at_tree.field(name))),
+                        _ => None,
+                    })?;
+            let (grouped_val, mut grouped_tree) =
+                next(filter, &(old_val.clone(), old_tree.clone()))?;
+            *grouped_tree.meta_mut() = old_tree.meta().clone();
+            let result = evaluated(expr, value)?;
+            let written = names.iter().try_fold(&result, |at, name| match at {
+                OwnedValue::Object(fields) => fields.get(name.as_str()),
+                _ => None,
+            })?;
+            if *written != grouped_val {
+                return None;
+            }
+            let targets = if active_groups.is_empty() {
+                collect_write_targets(expr, Some(value))?
+            } else {
+                super::collect_write_targets_with_aliases(expr, Some(value), active_groups)?
+            };
+            let base = reconcile_presentation(value, tree, &result, &targets);
+            Some((result, with_node_at(&base, &names, grouped_tree)?))
         }
         Expr::Assign { .. } | Expr::Update { .. } => {
             let result = evaluated(expr, value)?;
