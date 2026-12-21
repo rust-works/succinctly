@@ -17132,7 +17132,22 @@ impl<'a> Parser<'a> {
                 return stages;
             }
             let filter = settle_dels(&filter).body.unwrap_or(filter);
-            update_body_effect(&filter).unwrap_or(filter)
+            let filter = update_body_effect(&filter).unwrap_or(filter);
+            // #9506: `with_update_effect` strips `Expr::Paren` from a `with` body, so wrapping
+            // an unparenthesized write body of `|=` lets `eval_update_impl` tell `|=`
+            // (last-to-first targets, #8209) from `with` (first-to-last).
+            if matches!(
+                filter,
+                Expr::Assign { .. }
+                    | Expr::Update { .. }
+                    | Expr::CompoundAssign { .. }
+                    | Expr::AlternativeAssign { .. }
+                    | Expr::Builtin(Builtin::SetPath(..) | Builtin::Del(_) | Builtin::DelPaths(_))
+            ) {
+                Expr::Paren(Box::new(filter))
+            } else {
+                filter
+            }
         } else {
             filter
         };
