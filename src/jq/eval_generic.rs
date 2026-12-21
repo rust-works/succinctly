@@ -32652,13 +32652,10 @@ fn update_filter_cursor_origin_mode(expr: &Expr, doc_tok: usize) -> Option<bool>
 
 fn wrap_pos_at_chain(chain: &AncestorChain, mut cur: NodePos) -> NodePos {
     for (_, step) in chain.iter().rev() {
+        let key = owned_to_string::<YqSemantics>(step);
         cur = NodePos {
             pos: (0, 0),
-            children: NodePosChildren::Map(vec![(
-                owned_to_string::<YqSemantics>(step),
-                (0, 0),
-                cur,
-            )]),
+            children: NodePosChildren::Map(vec![(key, (0, 0), cur)]),
         };
     }
     cur
@@ -41766,8 +41763,17 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
         let _source = super::eval::yq_as_source_scope::<S>();
         let mut expr_flat: Vec<Expr> = Vec::new();
         yq_flatten_pipe_stages(core::slice::from_ref(bind_expr), &mut expr_flat);
+        let keep = if S::TAG == EvalTag::Yq
+            && crate::jq::walk::any_subexpr(
+                body,
+                &mut |e| matches!(e, Expr::Update { filter, .. } if update_filter_can_materialize(filter)),
+            ) {
+            KeepPositions::NodeMetadata
+        } else {
+            KeepPositions::None
+        };
         let (res, saw) = yq_empty_reemit::track(|| {
-            collect_yq_context::<S, V>(&expr_flat, context, optional, cur)
+            collect_yq_context_with_positions::<S, V>(&expr_flat, context, optional, cur, keep)
         });
         (res.map_err(Flow::Escaped)?, saw)
     };
@@ -41974,12 +41980,11 @@ fn bind_items_together<S: EvalSemantics, V: DocumentValue>(
         let mut substituted =
             substitute_with_bound_origin(body, &bound_val, yq_bind_slot, bound_outer_doc);
         if S::TAG == EvalTag::Yq {
-            let anchor = bound_item.cursor().or_else(|| match &bound_item.node {
+            if let Some(c) = bound_item.cursor().or_else(|| match &bound_item.node {
                 YqContextNode::OwnedWithId(pair) => pair.1.base.or(pair.1.anchor),
                 _ => None,
-            });
-            if let Some(c) = anchor.as_ref() {
-                materialize_yq_update_origins(&mut substituted, c);
+            }) {
+                materialize_yq_update_origins(&mut substituted, &c);
             }
         }
         // When a single bound item belongs to a specific `--eval-all` document (e.g.
