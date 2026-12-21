@@ -23514,6 +23514,55 @@ fn eval_write_on_state<W: AsRef<[u64]> + Clone>(
     }
 }
 
+/// Whether `node` carries a `<<` merge record naming more than one merge source (#9498).
+fn is_multi_source_merge(node: &CommentTree) -> bool {
+    node.meta().merge_record().is_some_and(|record| {
+        record
+            .slots
+            .iter()
+            .map(|slot| match slot {
+                MergeSlotRecord::Merge(entry) => entry.anchors.len(),
+                MergeSlotRecord::Local(_) => 0,
+            })
+            .sum::<usize>()
+            > 1
+    })
+}
+
+/// Whether walking `steps` passes through a mapping holding more than one `<<` source, whose
+/// default-mode traversal reads the last source where the rendered owned value holds the first
+/// (#9498).
+#[inline(never)]
+fn nav_crosses_multi_merge(tree: &CommentTree, steps: &[TreeStep<'_>]) -> bool {
+    let mut node = tree;
+    for step in steps {
+        if is_multi_source_merge(node) {
+            return true;
+        }
+        node = match step {
+            TreeStep::Key(k) => node.field(k),
+            TreeStep::Index(i) => node.at_index(*i),
+        };
+    }
+    false
+}
+
+/// Whether `cursor` holds any mapping with more than one `<<` merge source (#9498).
+#[inline(never)]
+fn has_multi_source_merge<W: AsRef<[u64]> + Clone>(cursor: YamlCursor<'_, W>) -> bool {
+    let (_, merged_mappings) = succinctly::yaml::collect_merge_info(cursor);
+    merged_mappings.iter().any(|mm| {
+        mm.slots
+            .iter()
+            .map(|slot| match slot {
+                jq::MergedSlot::Merge(sources) => sources.len(),
+                jq::MergedSlot::Own(_) => 0,
+            })
+            .sum::<usize>()
+            > 1
+    })
+}
+
 /// Navigate a written `(value, tree)` by a static navigation expression (`static_nav_steps_in`),
 /// finalizing the result for `flags` without a serialize-and-reindex round-trip (#8717).
 fn eval_static_nav_on_written_doc(
@@ -23526,6 +23575,9 @@ fn eval_static_nav_on_written_doc(
     let Some(steps) = static_nav_steps_in(nav, Some(value)) else {
         return Ok(None);
     };
+    if !succinctly::yaml::merge_anchor_to_spec() && nav_crosses_multi_merge(tree, &steps) {
+        return Ok(None);
+    }
     let navigated = match descend_value_and_tree(value, tree, &steps) {
         Some((mut nv, mut sub)) => {
             if !matches!(nv, OwnedValue::Object(_) | OwnedValue::Array(_)) {
@@ -24023,7 +24075,15 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
         return Ok(None);
     }
     let (defs, inner) = peel_and_expand(expr);
-    if defs.is_empty() && writes_before_reads(expr) {
+    let has_merge_keys = succinctly::yaml::may_hold_merge_keys(cursor);
+    // #9498: an owned document after a write has no `<<` entry for `keys` to list, and in default
+    // mode holds a multi-source merge's first source where traversal reads the last; both need the
+    // re-indexed YAML cursor.
+    let merge_needs_cursor = has_merge_keys
+        && (jq::walk::contains_builtin(expr, |b| {
+            matches!(b, Builtin::Keys | Builtin::KeysUnsorted)
+        }) || (!succinctly::yaml::merge_anchor_to_spec() && has_multi_source_merge(cursor)));
+    if defs.is_empty() && !merge_needs_cursor && writes_before_reads(expr) {
         return Ok(None);
     }
     let groups = collect_alias_groups(cursor);
@@ -24202,7 +24262,19 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     }
     for split in (0..stages.len() - 1).rev() {
         let prefix = wrap_func_defs(&defs, pipe_of(&stages[..=split]));
-        if safe_alias_write_targets(&prefix, &groups).is_some() {
+        let merge_write_prefix = has_merge_keys
+            && is_alias_sensitive_assign(&prefix)
+            && !jq::walk::any_subexpr(&prefix, &mut |e| {
+                matches!(
+                    e,
+                    Expr::RecursiveDescent
+                        | Expr::RecursiveDescentWithKeys
+                        | Expr::Builtin(
+                            Builtin::Recurse | Builtin::RecurseDown | Builtin::RecurseF(_)
+                        )
+                )
+            });
+        if safe_alias_write_targets(&prefix, &groups).is_some() || merge_write_prefix {
             let tail = wrap_func_defs(&defs, pipe_of(&stages[split + 1..]));
             let reports_start = sink.report_count();
             let docs = evaluate_yaml_cursor_core(
@@ -27103,6 +27175,23 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         let resolved_path = resolved.as_deref().map(meta_path_of);
         let steps = resolved.as_deref().unwrap_or(&steps);
         let path = resolved_path.as_deref().unwrap_or(&path);
+        // #9498: a static read that steps through a multi-source `<<` merge in default mode reads
+        // the last source on a live cursor where `value` holds the first (rendered) source.
+        if !succinctly::yaml::merge_anchor_to_spec() && nav_crosses_multi_merge(&tree, steps) {
+            let flags = AliasEvalFlags {
+                need_comments,
+                strip_style,
+                sort_keys,
+            };
+            out.extend(eval_with_reindexed_doc(
+                &value,
+                &tree,
+                &nav,
+                sink,
+                ReindexEval::Document(flags),
+            )?);
+            continue;
+        }
         // A path the written document has is answered by walking it, without the serialize and
         // re-index pass the evaluator costs; a path it lacks (`null` for an absent key, nothing
         // for a key under a scalar, ...) is the evaluator's to answer, with no tree to attach.
