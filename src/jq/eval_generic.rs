@@ -42734,7 +42734,7 @@ fn fold_together<S: EvalSemantics, V: DocumentValue>(
     // `select(false) | . as $i ireduce ({}; ...)` as yq does.
     let over_context = |operand: &Expr| {
         let mut flat: Vec<Expr> = Vec::new();
-        yq_flatten_pipe_stages(core::slice::from_ref(operand), &mut flat);
+        super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(operand), &mut flat);
         collect_yq_context::<S, V>(&flat, context, optional, cur)
     };
     // Source first, as `reduceOperator` reads it.
@@ -42847,7 +42847,7 @@ fn fold_placed<S: EvalSemantics, V: DocumentValue>(
     let keep = KeepPositions::SlicesAndAbsent;
     let over = |operand: &Expr, list: &[YqContextItem<V>]| {
         let mut flat: Vec<Expr> = Vec::new();
-        yq_flatten_pipe_stages(core::slice::from_ref(operand), &mut flat);
+        super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(operand), &mut flat);
         collect_yq_context_with_positions::<S, V>(&flat, list, optional, cur, keep)
             .map_err(Flow::Escaped)
     };
