@@ -224,7 +224,7 @@ fn test_an_array_of_nodes_is_all_or_nothing_3475() -> Result<()> {
     // that collides with another after its display form, is found only then: the array is atomic,
     // so each node is checked before the first byte is written.
     let bad_escape = "- ok\n- \"x\\qy\"\n";
-    let colliding = "- a\n- ? [1]\n  : v1\n  ? [2]\n  : v2\n";
+    let colliding = "- a\n- k: &k [1]\n  j: &j [2]\n  *k : v1\n  *j : v2\n";
     for (doc, filters, expected) in [
         (
             bad_escape,

@@ -1782,8 +1782,10 @@ pub trait DocumentValue: Sized + Clone {
 
     /// Like [`display_key_kind`](Self::display_key_kind), but returns `Err(reason)` when the key
     /// is a string (or alias to a string) whose bytes fail to decode, instead of substituting a
-    /// fallback spelling (#8511). Complex YAML keys still return `Ok(Some(("", true)))` so
-    /// [`DisplayKeyGuard`] continues to catch colliding complex keys.
+    /// fallback spelling (#8511). YAML collection keys (`Mapping`/`Sequence`) return
+    /// `Ok(Some(("", false)))` because yq mode keeps them apart via `KeyNote::Collection` (step 5e
+    /// of ADR-0034, #6547); non-string/unresolved alias keys still return `Ok(Some(("", true)))`
+    /// so [`DisplayKeyGuard`] catches collisions on them.
     fn display_key_kind_checked(&self) -> Result<Option<(Cow<'_, str>, bool)>, &'static str> {
         self.decoded_key_str().map(|opt| opt.map(|k| (k, false)))
     }
@@ -8043,8 +8045,8 @@ mod cursors_validation_tests {
 
     use super::{
         checked_cursors_key, checked_cursors_key_lazy, effective_value_cursors_checked,
-        member_delimiters_ok, repeat_plan_checked, resolve_display_key, DisplayKeyGuard,
-        DocumentCursor, DocumentFields, DocumentValue, LazyKeyLedger,
+        member_delimiters_ok, repeat_plan_checked, resolve_display_key, resolve_display_key_shared,
+        DisplayKeyGuard, DocumentCursor, DocumentFields, DocumentValue, LazyKeyLedger,
     };
     use crate::jq::{JqSemantics, YqSemantics};
     use crate::json::light::JsonFields;
@@ -8441,6 +8443,79 @@ mod cursors_validation_tests {
                 .as_deref(),
                 Some(want)
             );
+        }
+    }
+
+    /// Step 5e of ADR-0034 (#6547): in yq mode, `DisplayKeyGuard` and `LazyKeyLedger` allow
+    /// multiple collection keys (and a collection key beside `""`) in one mapping, while jq mode
+    /// still rejects them and yq mode still rejects colliding non-string alias keys.
+    #[test]
+    fn display_key_guard_allows_collection_keys_in_yq_mode_only_6547() {
+        fn check<S: crate::jq::EvalSemantics>(yaml: &str, expect_ok: bool) {
+            let index = YamlIndex::build(yaml.as_bytes()).expect("valid yaml");
+            let root = index.root(yaml.as_bytes()).first_child().expect("doc");
+            let fields = root.value().as_object().expect("mapping");
+            let (mut map, mut shared) = (IndexMap::<String, ()>::new(), IndexMap::new());
+            let (mut g1, mut g2) = (DisplayKeyGuard::default(), DisplayKeyGuard::default());
+            let mut ledger = LazyKeyLedger::default();
+            let (mut errs, mut f, mut n) = ([None, None, None], fields.clone(), 0);
+            while let Some((kc, vc, rest)) = f.uncons_cursors() {
+                let kv = kc.value();
+                if errs[0].is_none() {
+                    match resolve_display_key::<S, _, _>(&kv, &map, &mut g1) {
+                        Ok(k) => {
+                            map.insert(k.expect("key"), ());
+                        }
+                        Err(e) => errs[0] = Some(e.message),
+                    }
+                }
+                if errs[1].is_none() {
+                    match resolve_display_key_shared::<S, _, _>(&kv, &shared, &mut g2) {
+                        Ok(k) => {
+                            shared.insert(k.expect("key").into_string(), ());
+                        }
+                        Err(e) => errs[1] = Some(e.message),
+                    }
+                }
+                if errs[2].is_none() {
+                    errs[2] = checked_cursors_key_lazy::<S, _>(
+                        &kv,
+                        &kc,
+                        None,
+                        &vc,
+                        &f,
+                        || Some(fields.clone()),
+                        n,
+                        &mut ledger,
+                    )
+                    .err()
+                    .map(|e| e.message);
+                }
+                (f, n) = (rest, n + 1);
+            }
+            for err in errs {
+                if expect_ok {
+                    assert_eq!(err, None, "{yaml:?}");
+                } else {
+                    assert!(err.expect(yaml).contains("ambiguous"), "{yaml:?}");
+                }
+            }
+        }
+        for yaml in [
+            "? [1, 2]\n: a\n? [3, 4]\n: b\n",
+            "? {a: 1}\n: a\n? {b: 2}\n: b\n",
+            "? [1, 2]\n: a\n\"\": b\n",
+            "\"\": a\n? [1, 2]\n: b\n",
+        ] {
+            check::<YqSemantics>(yaml, true);
+            check::<JqSemantics>(yaml, false);
+        }
+        for yaml in [
+            "k: &k [1]\nj: &j [2]\n*k : a\n*j : b\n",
+            "k: &k [1]\n*k : a\n? [2]\n: b\n",
+            "k: &k [1]\n? [2]\n: b\n*k : a\n",
+        ] {
+            check::<YqSemantics>(yaml, false);
         }
     }
 }

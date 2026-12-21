@@ -13002,8 +13002,11 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for YamlValue<'a, W> {
 
     /// Like [`display_key_kind`](Self::display_key_kind), but returns `Err(reason)` when the key
     /// is a string (or alias to a string) whose bytes fail to decode, instead of substituting `""`
-    /// (#8511). Complex YAML keys (`Mapping`, `Sequence`, `Null`, unresolved/non-string alias) keep
-    /// `Ok(Some(("", true)))`, and JSON-sourced invalid-UTF-8 keys keep #4536's U+FFFD substitution.
+    /// (#8511), and does not flag a collection key (`Mapping`/`Sequence`) as a colliding fallback
+    /// (step 5e of ADR-0034, #6547): yq mode keeps repeated `""` entries alongside their
+    /// `KeyNote::Collection` notes so multiple collection keys (or a collection key beside `""`)
+    /// stay distinct. Non-string/unresolved alias keys still return `Ok(Some(("", true)))`, and
+    /// JSON-sourced invalid-UTF-8 keys keep #4536's U+FFFD substitution.
     fn display_key_kind_checked(&self) -> Result<Option<(Cow<'_, str>, bool)>, &'static str> {
         match self {
             YamlValue::String(s) => match s.as_str() {
@@ -13036,6 +13039,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for YamlValue<'a, W> {
                 }
                 _ => Ok(Some((Cow::Borrowed(""), true))),
             },
+            YamlValue::Mapping(_) | YamlValue::Sequence(_) => Ok(Some((Cow::Borrowed(""), false))),
             _ => Ok(Some((Cow::Borrowed(""), true))),
         }
     }
