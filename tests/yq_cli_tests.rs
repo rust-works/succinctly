@@ -5919,7 +5919,12 @@ fn test_yq_streaming_routes_keep_both_colliding_complex_keys_2519() -> Result<()
         (TWO, "length", &[], "2\n"),
         (TWO, "has(\"\")", &[], "true\n"),
         (TWO, "select(.)", &[], "? [1]\n: v1\n? [2]\n: v2\n"),
-        ("? [1]\n: v1\nb: 3\n", ".x = 1", &[], "'': v1\nb: 3\nx: 1\n"),
+        (
+            "? [1]\n: v1\nb: 3\n",
+            ".x = 1",
+            &[],
+            "? [1]\n: v1\nb: 3\nx: 1\n",
+        ),
         // An ordinary repeated key is kept by a write, as yq does (#1344, ADR-0027).
         ("a: 1\na: 2\n", ".x = 1", &[], "a: 1\na: 2\nx: 1\n"),
     ];
@@ -6172,16 +6177,18 @@ fn test_yq_merge_keys_still_override_ordinary_and_genuine_empty_keys_3467() -> R
             ".b | to_entries",
             "- key:\n    - 1\n  value: y\n",
         ),
+        // Each key is written as the node it is (#6547). Where a local key overrides a merged one,
+        // yq also keeps the `!!merge <<: *a` line, which this write still spells out.
         (
             MERGED_VS_LOCAL_IDENTICAL_COMPLEX,
             ".b.z = 1",
-            "a: &a\n  '': x\nb:\n  '': y\n  z: 1\n",
+            "a: &a\n  ? [1]\n  : x\nb:\n  ? [1]\n  : y\n  z: 1\n",
         ),
         (SAME_SOURCE_REPEATED_COMPLEX, "[.b[]] | length", "1\n"),
         (
             SAME_SOURCE_REPEATED_COMPLEX,
             ".b.z = 1",
-            "a: &a\n  '': x\nb:\n  !!merge <<: [*a, *a, *a]\n  z: 1\n",
+            "a: &a\n  ? [1]\n  : x\nb:\n  !!merge <<: [*a, *a, *a]\n  z: 1\n",
         ),
         (SAME_ALIAS_KEY_MERGED_AND_LOCAL, "[.b[]] | length", "1\n"),
         (
@@ -6197,7 +6204,7 @@ fn test_yq_merge_keys_still_override_ordinary_and_genuine_empty_keys_3467() -> R
         (
             EMPTY_SEQUENCE_KEY_MERGED_AND_LOCAL,
             ".b.z = 1",
-            "a: &a\n  '': x\nb:\n  '': y\n  z: 1\n",
+            "a: &a\n  []: x\nb:\n  []: y\n  z: 1\n",
         ),
         // #7354: in iteration (`.[]`), the anchored collection key `? &m {p: 1}` / `? &m [1]` has
         // empty text while the alias key `*m` stays distinct (yq v4.53.3 returns `["x","y"]`,
@@ -6233,7 +6240,7 @@ fn test_yq_merge_keys_still_override_ordinary_and_genuine_empty_keys_3467() -> R
         (
             NESTED_SEQUENCE_KEY_MERGED_AND_LOCAL,
             ".b.z = 1",
-            "a: &a\n  '': x\nb:\n  '': y\n  z: 1\n",
+            "a: &a\n  ? [1, [2, 3]]\n  : x\nb:\n  ? [1, [2, 3]]\n  : y\n  z: 1\n",
         ),
         (
             BLOCK_SEQUENCE_KEY_MERGED_AND_LOCAL,
@@ -6243,13 +6250,13 @@ fn test_yq_merge_keys_still_override_ordinary_and_genuine_empty_keys_3467() -> R
         (
             BLOCK_SEQUENCE_KEY_MERGED_AND_LOCAL,
             ".b.z = 1",
-            "a: &a\n  '': x\nb:\n  '': y\n  z: 1\n",
+            "a: &a\n  ? - 1\n    - 2\n  : x\nb:\n  ? - 1\n    - 2\n  : y\n  z: 1\n",
         ),
         (TWO_SOURCES_SHARING_A_COMPLEX_KEY, "[.b[]] | length", "1\n"),
         (
             TWO_SOURCES_SHARING_A_COMPLEX_KEY,
             ".b.z = 1",
-            "a: &a\n  '': x\nc: &c\n  '': w\nb:\n  !!merge <<: [*a, *c]\n  z: 1\n",
+            "a: &a\n  ? [1]\n  : x\nc: &c\n  ? [1]\n  : w\nb:\n  !!merge <<: [*a, *c]\n  z: 1\n",
         ),
         (ORDINARY, "[.b[]] | length", "3\n"),
         // yq lists `<<`, `p`, `r` here (#4954); `p` is replaced by an own key after the merge, so
