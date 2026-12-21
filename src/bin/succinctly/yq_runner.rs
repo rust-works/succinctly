@@ -23295,7 +23295,8 @@ fn has_alias_write_remainder_shape(
     if let Expr::Array(body) = &*inner {
         let wrapped = wrap_func_defs(&defs, (**body).clone());
         return safe_alias_write_targets(&wrapped, groups).is_some()
-            || has_alias_write_remainder_shape(&wrapped, groups);
+            || has_alias_write_remainder_shape(&wrapped, groups)
+            || writes_moved_before_navigation(&wrapped, true, &|_| true).is_some();
     }
     if let Expr::Object(entries) = &*inner {
         return entries
@@ -24080,7 +24081,11 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     if let Some(raw_branches) = top_level_comma_branches(&inner) {
         let branches: Vec<Expr> = raw_branches
             .into_iter()
-            .map(|b| wrap_func_defs(&defs, b.clone()))
+            .map(|b| {
+                let moved =
+                    writes_moved_before_navigation(b, true, &|nav| reaches_containers(nav, cursor));
+                wrap_func_defs(&defs, moved.unwrap_or_else(|| b.clone()))
+            })
             .collect();
         return eval_alias_comma(cursor, &branches, &groups, sink, flags);
     }
@@ -24090,6 +24095,7 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
         let wrapped = wrap_func_defs(&defs, (**body).clone());
         if safe_alias_write_targets(&wrapped, &groups).is_some()
             || has_alias_write_remainder_shape(&wrapped, &groups)
+            || writes_moved_before_navigation(&wrapped, true, &|_| true).is_some()
         {
             let reports_start = sink.report_count();
             let items =
@@ -24105,7 +24111,15 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
 
     // 4. Literal-key object construction (`{"v": (.y[0] = 9 | .x)}`).
     if let Expr::Object(entries) = &*inner {
-        return eval_alias_object_construction(cursor, &defs, entries, &groups, sink, flags);
+        let mut entries = entries.clone();
+        for entry in &mut entries {
+            if let Some(moved) = writes_moved_before_navigation(&entry.value, true, &|nav| {
+                reaches_containers(nav, cursor)
+            }) {
+                entry.value = moved;
+            }
+        }
+        return eval_alias_object_construction(cursor, &defs, &entries, &groups, sink, flags);
     }
 
     // 5. Pipe with a comma head (`(.y[0] = 9, .x) | length`) or a safe write prefix followed by
@@ -24119,7 +24133,11 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     if let Some(raw_branches) = top_level_comma_branches(stages[0]) {
         let branches: Vec<Expr> = raw_branches
             .into_iter()
-            .map(|b| wrap_func_defs(&defs, b.clone()))
+            .map(|b| {
+                let moved =
+                    writes_moved_before_navigation(b, true, &|nav| reaches_containers(nav, cursor));
+                wrap_func_defs(&defs, moved.unwrap_or_else(|| b.clone()))
+            })
             .collect();
         let reports_start = sink.report_count();
         if let Some(head_docs) =
@@ -26894,6 +26912,24 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             return eval_tail_over_docs(docs, &tail, sink, flags, reports_start);
         }
     }
+    // #9384: a write behind another write and a navigation, made on the document, where it reaches
+    // every alias of the node.
+    if cursor.index().has_aliases() {
+        if let Some(moved) =
+            writes_moved_before_navigation(expr, leads_to_several_aliases(expr, cursor), &|nav| {
+                reaches_containers(nav, cursor)
+            })
+        {
+            return evaluate_yaml_cursor_in_document(
+                cursor,
+                &moved,
+                sink,
+                need_comments,
+                strip_style,
+                sort_keys,
+            );
+        }
+    }
     // Also for output with no comments on a document with aliases or default-mode `<<` keys: the
     // write runs on its own, so it goes through the aliases / default `explode` expansion and the
     // navigation reads what it left (#8717, #8740).
@@ -27181,9 +27217,31 @@ fn navigated_write_may_share<W: AsRef<[u64]> + Clone>(
     expr: &Expr,
     cursor: YamlCursor<'_, W>,
 ) -> bool {
-    let Some(nav) = alias_identity::navigated_alias_write(expr) else {
-        return false;
-    };
+    alias_identity::navigated_alias_write(expr)
+        .is_some_and(|nav| answers_hold_an_alias(nav, cursor))
+}
+
+/// Whether `expr` starts by navigating to several nodes of the document (`.svcs[] | .env.X += 1`)
+/// and one of them holds an alias, so a write on one can show in another (#9384).
+fn leads_to_several_aliases<W: AsRef<[u64]> + Clone>(
+    expr: &Expr,
+    cursor: YamlCursor<'_, W>,
+) -> bool {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    let lead = stages
+        .iter()
+        .take_while(|stage| is_one_navigation(stage))
+        .count();
+    let nav = &stages[..lead];
+    nav.iter().any(|stage| iterates(stage))
+        && holds_write(expr)
+        && answers_hold_an_alias(&pipe_of(nav), cursor)
+}
+
+/// Whether a node `nav` answers on `cursor` holds an alias; an answer that is no node of the
+/// document counts as holding one.
+fn answers_hold_an_alias<W: AsRef<[u64]> + Clone>(nav: &Expr, cursor: YamlCursor<'_, W>) -> bool {
     let mut shares = false;
     // A navigation that raises answers nothing here, and raises again when the filter runs.
     let _ = eval_each_with_cursor_using::<YqSemantics, _>(nav, cursor, &mut |result| {
@@ -27199,6 +27257,25 @@ fn navigated_write_may_share<W: AsRef<[u64]> + Clone>(
     shares
 }
 
+/// Whether every node `nav` answers on `cursor` is a mapping or a sequence of the document, and
+/// there is one (#9384).
+fn reaches_containers<W: AsRef<[u64]> + Clone>(nav: &Expr, cursor: YamlCursor<'_, W>) -> bool {
+    let mut any = false;
+    let mut all = true;
+    let ran = eval_each_with_cursor_using::<YqSemantics, _>(nav, cursor, &mut |result| {
+        any = true;
+        all &= match result {
+            GenericResult::OneCursor(node) => matches!(
+                node.resolve_alias_target_cursor().unwrap_or(node).value(),
+                YamlValue::Mapping(_) | YamlValue::Sequence(_)
+            ),
+            _ => false,
+        };
+        all
+    });
+    ran.is_none() && any && all
+}
+
 /// Whether writing out every alias of the document stays within a few times its own size, or
 /// within a size that is small anyway (#9321).
 ///
@@ -27209,6 +27286,152 @@ fn aliases_expand_within_bounds<W: AsRef<[u64]> + Clone>(cursor: &YamlCursor<'_,
     const SMALL: usize = 1 << 20;
     let index = cursor.index();
     index.expanded_len() <= index.bp().len().saturating_mul(8).saturating_add(SMALL)
+}
+
+/// `expr` with each write that follows a navigation made from where the navigation starts:
+/// `.n = 2 | .svcs | .a.env.X = 9` as `.n = 2 | .svcs.a.env.X = 9 | .svcs` (#9384).
+///
+/// yq's writes change the nodes of one document, so the two are the same filter there. Ours
+/// continues on a copy of the node navigated to, which lost the alias table: with the write made on
+/// the document, every alias of the node it reaches follows. `None` when there is nothing to move.
+///
+/// `leading` also moves a write below a navigation that no write comes before (`.svcs | .a.p = 9`),
+/// for a caller that reads the document after it.
+///
+/// A `del` moves only where `reaches` says the path to its node, from where `expr` starts, leads to
+/// mappings and sequences: below a missing key yq's `.zz | del(.[0])` is `[]`, which a `del(.zz[0])`
+/// made on the document does not give.
+fn writes_moved_before_navigation(
+    expr: &Expr,
+    leading: bool,
+    reaches: &dyn Fn(&Expr) -> bool,
+) -> Option<Expr> {
+    if !holds_write(expr) || count_meta_assigns(expr) > 0 {
+        return None;
+    }
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    let mut stages: Vec<Expr> = stages.into_iter().cloned().collect();
+    let mut written = leading;
+    let mut moved = false;
+    let mut at = 0;
+    while at < stages.len() {
+        let run = stages[at..]
+            .iter()
+            .take_while(|stage| is_one_navigation(stage))
+            .count();
+        if run == 0 || !written {
+            written |= holds_write(&stages[at]);
+            at += 1;
+            continue;
+        }
+        let nav = stages[at..at + run].to_vec();
+        // The path from where `expr` starts: the navigations before, past writes that keep it.
+        let may_del = || {
+            let before = &stages[..at];
+            before
+                .iter()
+                .all(|stage| is_one_navigation(stage) || keeps_position(stage))
+                && reaches(&pipe_of(
+                    &before
+                        .iter()
+                        .filter(|stage| is_one_navigation(stage))
+                        .chain(&stages[at..at + run])
+                        .collect::<Vec<_>>(),
+                ))
+        };
+        let writes: Vec<Expr> = stages[at + run..]
+            .iter()
+            .map_while(|stage| write_below_navigation(stage, &nav, &may_del))
+            .collect();
+        if writes.is_empty() {
+            at += run;
+            continue;
+        }
+        moved = true;
+        let read_from = at + writes.len();
+        stages.splice(at..read_from + run, writes.into_iter().chain(nav));
+        // What follows the navigation is no write that moves, so the scan goes on behind it.
+        at = read_from + run;
+    }
+    moved.then(|| Expr::Pipe(stages.into_iter().collect()))
+}
+
+/// Whether `stage` is a write that answers its own input (`.a = 1`, `del(.b)`), so what follows
+/// stands where it does.
+fn keeps_position(stage: &Expr) -> bool {
+    matches!(
+        strip_parens(stage),
+        Expr::Assign { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. }
+            | Expr::Update { .. }
+            | Expr::Builtin(Builtin::Del(_))
+    )
+}
+
+/// Whether `stage` steps to a member of the node before it (`.a`, `.[-1]`), or to each (`.[]`).
+fn is_one_navigation(stage: &Expr) -> bool {
+    match strip_parens(stage) {
+        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+        Expr::Optional(inner) => is_one_navigation(inner),
+        _ => false,
+    }
+}
+
+/// Whether the navigation `stage` leads to each member of a node (`.[]`, `.[]?`).
+fn iterates(stage: &Expr) -> bool {
+    match strip_parens(stage) {
+        Expr::Iterate => true,
+        Expr::Optional(inner) => iterates(inner),
+        _ => false,
+    }
+}
+
+/// The write `stage` makes on the node `nav` leads to, as a write from where `nav` starts
+/// ([`writes_moved_before_navigation`]). `None` for any other stage, and for a write
+///
+/// - to the node itself (`.a | . = 5`), which replaces it rather than writing below it;
+/// - whose right side or target writes as well;
+/// - whose right side reads the node, where `nav` leads to several;
+/// - that deletes, unless `may_del` says `nav` reaches mappings and sequences.
+fn write_below_navigation(stage: &Expr, nav: &[Expr], may_del: &dyn Fn() -> bool) -> Option<Expr> {
+    let below = |path: &Expr| {
+        let mut steps = Vec::new();
+        flatten_plain_pipe(path, &mut steps);
+        Expr::Pipe(nav.iter().chain(steps).cloned().collect())
+    };
+    let target =
+        |path: &Expr| (!is_the_node(path) && !holds_write(path)).then(|| Box::new(below(path)));
+    let right_side = |value: &Expr| {
+        if is_closed_literal(value) {
+            return Some(Box::new(value.clone()));
+        }
+        (!nav.iter().any(iterates) && !holds_write(value)).then(|| Box::new(below(value)))
+    };
+    Some(match strip_parens(stage) {
+        Expr::Assign { path, value } => Expr::Assign {
+            path: target(path)?,
+            value: right_side(value)?,
+        },
+        Expr::CompoundAssign { op, path, value } => Expr::CompoundAssign {
+            op: *op,
+            path: target(path)?,
+            value: right_side(value)?,
+        },
+        Expr::AlternativeAssign { path, value } => Expr::AlternativeAssign {
+            path: target(path)?,
+            value: right_side(value)?,
+        },
+        Expr::Update { path, filter } => Expr::Update {
+            path: target(path)?,
+            filter: filter.clone(),
+        },
+        Expr::Builtin(Builtin::Del(path)) if may_del() => {
+            Expr::Builtin(Builtin::Del(target(path)?))
+        }
+        _ => return None,
+    })
 }
 
 /// The branches of a query that is itself a `,`, flattened through parentheses and nested commas
