@@ -220965,7 +220965,7 @@ mod tests {
             node: Some(BindOrigin::Owned {
                 base: Some((3, 7)),
                 chain,
-                key_node: false,
+                key_node: crate::jq::expr::KeyNode::None,
                 exact,
                 root: 11,
                 navigated: false,
@@ -221156,7 +221156,7 @@ mod tests {
             node: Some(BindOrigin::Owned {
                 base: None,
                 chain,
-                key_node: false,
+                key_node: crate::jq::expr::KeyNode::None,
                 exact: false,
                 root: 1,
                 navigated,
@@ -222032,7 +222032,7 @@ mod tests {
         let owned = |root: u64| BindOrigin::Owned {
             base: None,
             chain: Vec::new(),
-            key_node: false,
+            key_node: crate::jq::expr::KeyNode::None,
             exact: false,
             root,
             navigated: false,
@@ -222091,7 +222091,7 @@ mod tests {
             node: Some(BindOrigin::Owned {
                 base: Some((3, 9)),
                 chain: Vec::new(),
-                key_node: false,
+                key_node: crate::jq::expr::KeyNode::None,
                 exact: true,
                 root: 5,
                 navigated: false,

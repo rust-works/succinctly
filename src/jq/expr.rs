@@ -454,6 +454,23 @@ pub struct NodePos {
     pub children: NodePosChildren,
 }
 
+/// Whether an owned position stands on a key emitted by `key` (#2471, #9467).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyNode {
+    None,
+    Placed,
+    Unplaced,
+}
+
+impl KeyNode {
+    pub const fn is_placed(self) -> bool {
+        matches!(self, Self::Placed)
+    }
+    pub const fn is_unplaced(self) -> bool {
+        matches!(self, Self::Unplaced)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BindOrigin {
     /// A document node: its `DocumentCursor::node_id` and the
@@ -471,7 +488,7 @@ pub enum BindOrigin {
         /// The value *is* an emitted `key` (#2471): a second `key` on it
         /// emits nothing, so the flag has to survive the binding
         /// (`.a.b | key as $x | $x | key` prints nothing in yq v4.53.3).
-        key_node: bool,
+        key_node: KeyNode,
         /// The owned root is `base`'s own value, unrebuilt (#3036) -- the
         /// identity pipe's `OwnedIdentity::exact`, carried so
         /// `marker_needs_demotion` (`eval.rs`) can prove a marker bound from
