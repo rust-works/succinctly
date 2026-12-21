@@ -44,7 +44,8 @@ const STEP: &str = "  ";
 /// encoder reads the comments of the value nodes, which the YAML text yq prints can only hold as the
 /// key's or the first child's, so the nodes are written in a text that puts each where the encoder
 /// finds it (#7170): every head comment above the key it belongs to, a sequence's line comment after
-/// its key. A TOML file has no comment of a key, so nothing else is read from those places.
+/// its key. A TOML file has no comment of a key, so nothing else is read from those places. A run that
+/// writes properties is one too: that encoder reads the same comments, of scalars only (#9406).
 pub(super) fn transcode(raw: &[u8], for_toml_output: bool) -> Result<Vec<u8>, String> {
     let mut decoder = Decoder {
         parser: Parser {
