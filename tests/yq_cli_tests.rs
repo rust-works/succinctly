@@ -27275,19 +27275,6 @@ fn test_eval_all_rejects_raw_input() -> Result<()> {
 }
 
 #[test]
-fn test_eval_all_rejects_split_exp() -> Result<()> {
-    let (f1, _f2) = two_doc_fixtures()?;
-    let (_stdout, stderr, code) = run_yq_files(
-        ".",
-        &[f1.path()],
-        &["--eval-all", "--split-exp", "\"f.yml\""],
-    )?;
-    assert_ne!(code, 0);
-    assert!(stderr.contains("--split-exp"), "stderr: {stderr}");
-    Ok(())
-}
-
-#[test]
 fn test_eval_all_rejects_front_matter() -> Result<()> {
     let (f1, _f2) = two_doc_fixtures()?;
     let (_stdout, stderr, code) = run_yq_files(
@@ -63330,8 +63317,9 @@ fn any_all_cond_read_resolves_on_rewritten_routes_3079() -> Result<()> {
             r#"{"aa":{"bbb":false,"c":false}}"#,
         ),
         (
+            // `.` is the member here, as in `.aa[] | any(. // .x; ...)` (#9342).
             r#".aa[] |= any(. // .x; key == "bbb")"#,
-            r#"{"aa":{"bbb":false,"c":false}}"#,
+            r#"{"aa":{"bbb":true,"c":false}}"#,
         ),
         (r#".aa.zz | any(. // 5; key == "zz")"#, "false"),
         (

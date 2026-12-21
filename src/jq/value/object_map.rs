@@ -42,9 +42,9 @@
 //!   attached; whenever `extra` holds shadows, at least one key repeats, and
 //!   whenever it holds key notes, at least one key has one.
 //! - **I3.** A shadow is created ([`ObjectMapOf::push_occurrence`]), removed
-//!   with its key, or dropped wholesale ([`ObjectMapOf::collapse`]). The one
-//!   method that writes through to a shadow is
-//!   [`ObjectMapOf::first_occurrence_mut`], which exists for yq's `+`.
+//!   with its key, or dropped wholesale ([`ObjectMapOf::collapse`]). The
+//!   methods that write through to a shadow are
+//!   [`ObjectMapOf::first_occurrence_mut`] and yq's `+` (`add_entries`).
 //! - **I4.** Nothing in `jq` mode creates a shadow or attaches a source
 //!   handle or a key note: the producers that do are gated on the evaluation
 //!   mode, so a consumer needs no mode check.
@@ -221,6 +221,11 @@ struct ObjectMeta {
 pub enum KeyNote {
     /// A string whose text reads as another type (`"200"`).
     Str,
+    /// A key whose text reads as another type, and that the filter has as a string without knowing
+    /// whether it is one: `.a[true]` and `.a["true"]` are one path step, and `to_entries` gives
+    /// the key `true` as the string `"true"` (#2802). A reader of the key takes it for a string.
+    /// Whoever compares two keys takes it for either.
+    Text,
     /// A plain scalar whose type follows from its text (`200`, `~`, `true`).
     Plain,
     /// A scalar with an explicit tag other than `!!str`: that tag.
@@ -863,6 +868,28 @@ impl<V: Teardown> ObjectMapOf<V> {
         self.key_notes()?.live(key)
     }
 
+    /// Whether `key`'s live entry has a key that yq's `del` never removes (#8726): no string, and
+    /// its text reads as an integer. A plain `_3` goes, which YAML reads as a string; `!!int _3`
+    /// stays, and so does an alias key that reads as an integer when a path names it.
+    /// [`del_keeps_listed_key`](Self::del_keeps_listed_key) is the question for `.[]`.
+    #[doc(hidden)]
+    pub fn del_keeps_key(&self, key: &str) -> bool {
+        let digits = match (self.key_note(key), key.as_bytes().first()) {
+            (Some(KeyNote::Str | KeyNote::Text), _) => false,
+            (_, Some(b'0'..=b'9' | b'-' | b'+')) => true,
+            (note, Some(b'_')) => matches!(note, Some(KeyNote::Tagged(_))),
+            _ => false,
+        };
+        digits && crate::jq::eval::yq_parse_int64(key).is_some()
+    }
+
+    /// [`del_keeps_key`](Self::del_keeps_key) for a key that `.[]` reached, which takes an alias
+    /// key along whatever it stands for.
+    #[doc(hidden)]
+    pub fn del_keeps_listed_key(&self, key: &str) -> bool {
+        self.del_keeps_key(key) && !matches!(self.key_note(key), Some(KeyNote::Alias))
+    }
+
     /// The note of each entry of [`occurrences`](Self::occurrences), in that order. Empty,
     /// without an allocation, when no key has one.
     #[doc(hidden)]
@@ -1485,6 +1512,121 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
             Occurrence::Shadow(_, value) => Some(value),
             Occurrence::Live(slot) => map.get_index_mut(*slot).map(|(_, value)| value),
         }
+    }
+
+    /// yq's `self + other` (ADR-0027, #1344): each entry of `other` overwrites the *first* entry
+    /// here that `same` takes for its key, and is appended where there is none. `same` is given the
+    /// keys' text and the notes of both (#6547).
+    ///
+    /// In place, so that a fold that adds one entry at a time does not rebuild what it has. Only
+    /// where `other` has a key that is here are the earlier entries looked for, in one walk.
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    pub(crate) fn add_entries(
+        &mut self,
+        other: Self,
+        same: impl Fn(&str, Option<&KeyNote>, Option<&KeyNote>) -> bool,
+    ) {
+        if other.is_empty() {
+            return;
+        }
+        let copied_merge = if other.contains_key("<<") {
+            other.has_copied_merge()
+        } else {
+            self.has_copied_merge()
+        };
+        let mut earlier: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let repeats = || other.keys().any(|key| self.contains_key(key));
+        if let Some(shadows) = self.shadows().filter(|_| repeats()) {
+            let count = shadows.order.len() - shadows.live_pos.len();
+            let shadowed = shadows.order.iter().enumerate();
+            let shadowed = shadowed.filter_map(|(at, entry)| match entry {
+                Occurrence::Shadow(key, _) => Some((at, key)),
+                Occurrence::Live(_) => None,
+            });
+            // Ends at the last one, however many entries follow it.
+            for (at, key) in shadowed.take(count) {
+                if other.contains_key(key) {
+                    earlier.entry(key.clone()).or_default().push(at);
+                }
+            }
+        }
+        // No notes at all where no key has one.
+        let notes: Vec<Option<KeyNote>> = other
+            .occurrence_notes()
+            .into_iter()
+            .map(Option::<&KeyNote>::cloned)
+            .collect();
+        let notes = notes.into_iter().chain(core::iter::repeat(None));
+        for ((key, value), note) in other.into_occurrences().into_iter().zip(notes) {
+            let live = self.map.get_index_of(key.as_str()).map(|slot| {
+                let shadows = self.shadows();
+                shadows.map_or(slot, |shadows| shadows.live_pos[slot])
+            });
+            let places = earlier.get(&key).into_iter().flatten().copied().chain(live);
+            let later = earlier.get(&key).map_or(0, Vec::len);
+            let found = places.enumerate().find(|(nth, _)| {
+                let held = self.key_notes();
+                let held = held.and_then(|notes| notes.nth_back(&key, later - nth));
+                same(&key, held, note.as_ref())
+            });
+            if let Some((_, at)) = found {
+                *self.occurrence_at_mut(at) = value;
+                if key == "<<" {
+                    self.set_key_note_at(at, note);
+                }
+                continue;
+            }
+            if let Some(live) = live {
+                earlier.entry(key.clone()).or_default().push(live);
+            }
+            if note.is_some() {
+                self.push_occurrence(key.clone(), value);
+                self.set_key_note(&key, note);
+            } else {
+                self.push_occurrence(key, value);
+            }
+        }
+        if copied_merge {
+            self.set_copied_merge(true);
+        } else {
+            self.clear_copied_merge();
+        }
+    }
+
+    /// The value of the entry at `at` in [`occurrences`](Self::occurrences)' order. The map is
+    /// copied first as [`first_occurrence_mut`](Self::first_occurrence_mut) does.
+    fn occurrence_at_mut(&mut self, at: usize) -> &mut V {
+        self.clear_source();
+        let map = map_mut(&mut self.map);
+        let slot = match live_shadows_mut(&mut self.extra) {
+            None => at,
+            Some(shadows) => match &mut shadows.order[at] {
+                Occurrence::Shadow(_, value) => return value,
+                Occurrence::Live(slot) => *slot,
+            },
+        };
+        let (_, value) = map.get_index_mut(slot).expect("an entry of this object");
+        value
+    }
+
+    /// Sets the note of the entry at `at`, which may be an earlier one of its key.
+    fn set_key_note_at(&mut self, at: usize, note: Option<KeyNote>) {
+        if self.occurrence_notes().get(at).copied().flatten() == note.as_ref() {
+            return;
+        }
+        let mut notes = KeyNotes::new();
+        let held = self.occurrence_notes();
+        for (nth, (key, _)) in self.occurrences().enumerate() {
+            let own = if nth == at {
+                note.clone()
+            } else {
+                held.get(nth).copied().flatten().cloned()
+            };
+            notes.push(key, own);
+        }
+        self.set_key_notes(notes);
     }
 
     /// A mutable reference to the value for `key` -- the live (last) entry
@@ -2491,6 +2633,79 @@ mod tests {
 
     impl Teardown for Counted {}
 
+    /// [`ObjectMapOf::add_entries`] against the plain list it stands for: every entry of the right
+    /// side overwrites the first one of its key and type, or is appended (#6547).
+    #[test]
+    fn add_entries_is_the_entry_by_entry_sum_6547() {
+        type Entry = (&'static str, Option<KeyNote>);
+        let kinds: [Entry; 5] = [
+            ("1", Some(KeyNote::Plain)),
+            ("1", Some(KeyNote::Str)),
+            ("2", Some(KeyNote::Str)),
+            ("k", None),
+            ("<<", Some(KeyNote::Merge)),
+        ];
+        let same = |key: &str, a: Option<&KeyNote>, b: Option<&KeyNote>| key == "<<" || a == b;
+        let build = |entries: &[(Entry, u32)]| {
+            let mut map = ObjectMapOf::<u32>::new();
+            let mut notes = KeyNotes::new();
+            for ((key, note), value) in entries {
+                notes.push(key, note.clone());
+                map.push_occurrence((*key).to_string(), *value);
+            }
+            map.set_key_notes(notes);
+            map
+        };
+        // Every left side of up to three entries with every right side of up to two.
+        let sides = |len: usize, first: u32| {
+            (0..kinds.len().pow(len as u32)).map(move |mut code| {
+                (0..len as u32)
+                    .map(|at| {
+                        let kind = code % 5;
+                        code /= 5;
+                        (kind, first + at)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let typed = |side: Vec<(usize, u32)>| -> Vec<(Entry, u32)> {
+            let entry = |(kind, value): (usize, u32)| (kinds[kind].clone(), value);
+            side.into_iter().map(entry).collect()
+        };
+        for left in (0..=3).flat_map(|len| sides(len, 0)).map(typed) {
+            for right in (1..=2).flat_map(|len| sides(len, 10)).map(typed) {
+                let mut want = left.clone();
+                for ((key, note), value) in right.clone() {
+                    let first = want.iter_mut().find(|((held, held_note), _)| {
+                        *held == key && same(key, held_note.as_ref(), note.as_ref())
+                    });
+                    match first {
+                        Some(entry) => *entry = ((key, note), value),
+                        None => want.push(((key, note), value)),
+                    }
+                }
+                let mut sum = build(&left);
+                let shared = sum.clone();
+                sum.add_entries(build(&right), same);
+                sum.assert_invariants();
+                let notes = sum.occurrence_notes();
+                let got: Vec<(Entry, u32)> = sum
+                    .occurrences()
+                    .enumerate()
+                    .map(|(at, (key, value))| {
+                        let (text, _) = kinds.iter().find(|(text, _)| *text == key).unwrap();
+                        ((*text, notes.get(at).copied().flatten().cloned()), *value)
+                    })
+                    .collect();
+                assert_eq!(got, want, "{left:?} + {right:?}");
+                assert!(
+                    shared.eq_occurrences(&build(&left)),
+                    "a shared handle changed"
+                );
+            }
+        }
+    }
+
     #[test]
     fn every_by_value_conversion_drops_each_element_exactly_once_5782() {
         let counter = std::rc::Rc::new(core::cell::Cell::new((0, 0)));
@@ -3091,6 +3306,7 @@ mod tests {
         prop_oneof![
             Just(None),
             Just(Some(KeyNote::Str)),
+            Just(Some(KeyNote::Text)),
             Just(Some(KeyNote::Plain)),
             Just(Some(KeyNote::Alias)),
             Just(Some(KeyNote::Merge)),
@@ -3198,7 +3414,7 @@ mod tests {
                 apply(&mut map, &mut reference, &Op::PushOccurrence(k, 1));
                 let k = key(k);
                 let note = note.filter(|note| {
-                    !matches!(note, KeyNote::Str | KeyNote::Plain)
+                    !matches!(note, KeyNote::Str | KeyNote::Text | KeyNote::Plain)
                         || crate::jq::eval_generic::key_text_may_mislead(&k)
                 });
                 notes.push(&k, note.clone());

@@ -6584,7 +6584,7 @@ impl OwnedValue {
             Self::Null | Self::SpelledScalar(ScalarKind::Null, _) => Some(0),
             Self::String(s) => Some(s.chars().count()),
             Self::Array(arr) => Some(arr.len()),
-            Self::Object(obj) => Some(obj.len()),
+            Self::Object(obj) => Some(obj.occurrence_len()),
             _ => None,
         }
     }
