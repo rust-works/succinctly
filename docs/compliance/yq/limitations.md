@@ -2995,6 +2995,7 @@ Still different:
 yq evaluates the right side of `=` and `op=` inside its loop over the targets, so a right side that reads a node an earlier target changed sees the new value: `.l[] = .l[0] + 1` over `l: [1, 2, 3]` writes `[2, 3, 3]`.
 `succinctly yq` does the same since [#9395](https://github.com/rust-works/succinctly/issues/9395), and reads the right side again only after a write to something it reads.
 A target under one written before it (`(.m, ., .m) = (. + {})`) is no longer in the document, so its write is lost, as in yq.
+In a document with an alias anywhere in it, such a target is still written, so `(.m, ., .m) = (. + {})` nests `m` once more than yq does ([#9510](https://github.com/rust-works/succinctly/issues/9510)).
 Still read once, so later targets get the first target's value:
 
 - a plain path to a node that holds a target, under `=` (`.l[] = .l`, `.m[].n = .m`): yq puts the live node inside itself and prints a copy with parts of it emptied, and runs out of memory on a list of 12 numbers;
