@@ -186,6 +186,16 @@ fn walk(expr: &Expr, at: Level, written: &mut Written) -> Result<Level, Changed>
         | Expr::And(..)
         | Expr::Or(..)
         | Expr::Alternative(..) => operands(expr, at, written)?,
+        Expr::Reduce {
+            input,
+            init,
+            update,
+            ..
+        } if !reads_parent(update) && !any_subexpr(update, &mut is_write) => {
+            value(input, at, written)?;
+            value(init, at, written)?;
+            return Ok(None);
+        }
         _ if is_changed(at, *written) => return Err(Changed),
         Expr::Field(_) | Expr::Index { key: None, .. } | Expr::Iterate => {
             return Ok(at.map(|at| at.saturating_add(1)))
@@ -251,6 +261,12 @@ mod tests {
             ),
             (".c", "if .n then .n = 9 else . end | parent | .c.n", true),
             (".c", "if .n then . else .n = 9 end | parent | .c.n", true),
+            (".[]", "(.[] as $z ireduce (0; $z | parent)) | path", false),
+            (
+                ".m",
+                ".a = 9 | (.[] as $z ireduce (0; $z | parent | parent)) | .m.a",
+                true,
+            ),
         ] {
             // `if` is how a `with` body's `select` is rewritten; as text it needs the extensions.
             let parsed = |text: &str| {

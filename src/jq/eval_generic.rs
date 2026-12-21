@@ -31923,11 +31923,7 @@ fn bound_var_identity<S: EvalSemantics, V: DocumentValue>(
     input: &OwnedValue,
     id: &OwnedIdentity<V>,
 ) -> OwnedIdentity<V> {
-    let anchor = if S::TAG == EvalTag::Jq {
-        id.anchor.as_ref().or(id.base.as_ref())
-    } else {
-        id.base.as_ref()
-    };
+    let anchor = id.anchor.as_ref().or(id.base.as_ref());
     let mut res = origin
         .and_then(|origin| identity_from_origin::<V>(origin, anchor, S::TAG == EvalTag::Jq))
         .unwrap_or_else(|| {
@@ -37027,24 +37023,53 @@ fn collect_yq_context_positioned<S: EvalSemantics, V: DocumentValue>(
         let mut cond_pipe = RestPipe::new(&flat_cond);
         let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
         let mut next: Vec<YqContextItem<V>> = Vec::new();
+        // #9479: yq reads a `select` condition read-only (#6130), so an absent key inside `cond`
+        // yields nothing instead of `null` before a following stage (`style`, `key`, `path`, ...).
+        let _read_only = super::eval::yq_as_source_scope::<S>();
         for item in &current {
+            let _iso = super::eval::alias_identity::isolate_subexpr::<S>();
+            let mut any_produced = false;
             let mut any_truthy = false;
             let mut stray: Option<Control> = None;
-            let flow = run_yq_stages_over_item_cached::<S, V>(
+            let mut flow = run_yq_stages_over_item_cached::<S, V>(
                 &mut cond_pipe,
                 item,
                 optional,
                 &mut base_cache,
-                &mut |produced| match generic_item_truthiness::<V, S>(produced) {
-                    Ok(truthy) => {
-                        if truthy {
-                            any_truthy = true;
+                &mut |produced| {
+                    any_produced = true;
+                    match generic_item_truthiness::<V, S>(produced) {
+                        Ok(truthy) => {
+                            if truthy {
+                                any_truthy = true;
+                            }
+                            Demand::Continue
                         }
-                        Demand::Continue
+                        Err(control) => stop_with_escape(&mut stray, control),
                     }
-                    Err(control) => stop_with_escape(&mut stray, control),
                 },
             );
+            if !any_produced
+                && stray.is_none()
+                && matches!(flow, Flow::Exhausted)
+                && yq_reemit_stage::<S>(&flat_cond).is_some()
+            {
+                flow = reemit_over_empty_context_list::<S, V>(
+                    &flat_cond,
+                    core::slice::from_ref(item),
+                    optional,
+                    cur,
+                    &mut |produced| match generic_item_truthiness::<V, S>(produced) {
+                        Ok(truthy) => {
+                            if truthy {
+                                any_truthy = true;
+                            }
+                            Demand::Continue
+                        }
+                        Err(control) => stop_with_escape(&mut stray, control),
+                    },
+                );
+            }
             let escaped = stray.or(match flow {
                 Flow::Escaped(control)
                 | Flow::Stopped {
@@ -42809,6 +42834,29 @@ fn fold_placed<S: EvalSemantics, V: DocumentValue>(
     Ok(accumulators)
 }
 
+/// The `(bound_var, READ)` pairs extracted from a parser-rewritten `ireduce` tuple (#6088).
+fn ireduce_node_reads<'a>(
+    tuple: &'a Expr,
+    read_vars: &'a [Pattern],
+) -> Option<Vec<(&'a str, &'a Expr)>> {
+    let Expr::Array(items) = tuple else {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: ireduce_node_read_tuple answers the rewrite's array construction only (#6088)"
+    };
+    let Expr::Comma(items) = &**items else {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: the rewrite's tuple holds `.` and at least one read, a comma (#6088)"
+    };
+    Some(
+        read_vars
+            .iter()
+            .zip(items.iter().skip(1))
+            .filter_map(|(var, read)| match (var, read) {
+                (Pattern::Var(bound), Expr::Array(read)) => Some((bound.as_str(), &**read)),
+                _ => None, // patchcov: coverage tolerate-line reason="unreachable: each read is bound to a variable and collected as `[READ]` (#6088)"
+            })
+            .collect(),
+    )
+}
+
 /// The UPDATE of an `ireduce` as written, before the parser bound each `$x | READ` to a variable of
 /// its own (#6088): every `$x\u{1}k | .[]` the rewrite made goes back to `$x | READ` (#9398).
 fn restore_ireduce_node_reads(
@@ -42817,20 +42865,9 @@ fn restore_ireduce_node_reads(
     tuple: &Expr,
     read_vars: &[Pattern],
 ) -> Expr {
-    let Expr::Array(items) = tuple else {
-        return update.clone(); // patchcov: coverage tolerate-line reason="unreachable: ireduce_node_read_tuple answers the rewrite's array construction only (#6088)"
+    let Some(reads) = ireduce_node_reads(tuple, read_vars) else {
+        return update.clone(); // patchcov: coverage tolerate-line reason="unreachable: ireduce_node_read_tuple answers the rewrite's array-of-comma tuple only (#6088)"
     };
-    let Expr::Comma(items) = &**items else {
-        return update.clone(); // patchcov: coverage tolerate-line reason="unreachable: the rewrite's tuple holds `.` and at least one read, a comma (#6088)"
-    };
-    let reads: Vec<(&str, &Expr)> = read_vars
-        .iter()
-        .zip(items.iter().skip(1))
-        .filter_map(|(var, read)| match (var, read) {
-            (Pattern::Var(bound), Expr::Array(read)) => Some((bound.as_str(), &**read)),
-            _ => None, // patchcov: coverage tolerate-line reason="unreachable: each read is bound to a variable and collected as `[READ]` (#6088)"
-        })
-        .collect();
     fn restore(expr: &Expr, name: &str, reads: &[(&str, &Expr)]) -> Expr {
         if let Expr::Pipe(stages) = expr {
             if let [Expr::Var(bound), Expr::Iterate, rest @ ..] = stages.as_slice() {
@@ -56157,7 +56194,11 @@ fn path_context_step_generic<S: EvalSemantics, V: DocumentValue>(
         // #8623: `select(cond)` keeps `pos` for each truthy output of `cond`, `cond` pulled one
         // value at a time as `if`'s is; under `S::SELECT_EMITS_ONCE_IF_ANY_TRUTHY` (yq, #1613)
         // once, however many are truthy, with `cond` still walked to the end.
+        // #9479: yq reads a `select` condition read-only (#6130), so an absent key inside `cond`
+        // yields nothing instead of `null` before a following stage (`tag`, `length`, `not`, ...).
         Expr::Builtin(Builtin::Select(cond)) => {
+            let _iso = super::eval::alias_identity::isolate_subexpr::<S>();
+            let _read_only = super::eval::yq_as_source_scope::<S>();
             let produced_from = out.len();
             let walk_error = StashedEscape::new();
             let mut truthy = 0usize;
@@ -58441,7 +58482,8 @@ fn path_context_component_flow<S: EvalSemantics, V: DocumentValue>(
         // cannot be rewritten to constants at `pos`; evaluate it directly at `pos` (streaming over
         // the live cursor when its path matches `pos.trail`, or via the owned identity pipe over
         // `pos`'s full ancestry otherwise).
-        if needs_path_context(expr) && !path_context_absent_resolvable(expr) {
+        let orig_needs_path = needs_path_context(expr);
+        if orig_needs_path && !path_context_absent_resolvable(expr) {
             if let PathNode::At(c) = &pos.node {
                 if !pos.at_key
                     && !pos.trail_overrides_cursor_path
@@ -58539,7 +58581,20 @@ fn path_context_component_flow<S: EvalSemantics, V: DocumentValue>(
                 } else {
                     None
                 };
-                eval_each_owned::<S>(&expr, value, false, Reentry::REBUILT, sink)
+                // #9479: match the cursor arm's empty-context re-emit (`eval_yq_empty_context_pipe`)
+                // when evaluating an unmodified yq component over an owned or absent node
+                // (e.g. `.x[0:] | select(.[0].zz | true) | path`).
+                if S::TAG == EvalTag::Yq && !orig_needs_path {
+                    super::eval::eval_each_owned_reemitting::<S>(
+                        &expr,
+                        value,
+                        false,
+                        Reentry::REBUILT,
+                        sink,
+                    )
+                } else {
+                    eval_each_owned::<S>(&expr, value, false, Reentry::REBUILT, sink)
+                }
             }
         }
     })
@@ -75175,6 +75230,229 @@ fn yq_sum_at_right<S: EvalSemantics, V: DocumentValue>(
     Some((placed, flow))
 }
 
+/// Evaluate a yq `SRC as $x ireduce (INIT; UPDATE)` stage on the owned-identity route (#9485).
+///
+/// Each result stands where its last accumulator stands: where INIT placed it, then where UPDATE's
+/// answer placed it (matching [`fold_placed`] on the context-list route, #9398). Returns `None`
+/// for internal parser folds (`$_`, `with`'s box), destructuring patterns, unbounded operands, or
+/// bodies outside the owned-identity gate, leaving the catch-all rule to answer as before.
+#[cold]
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn eval_yq_owned_identity_fold<V: DocumentValue>(
+    input: &Expr,
+    patterns: &[Pattern],
+    init: &Expr,
+    update: &Expr,
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    optional: bool,
+) -> Option<(Vec<(OwnedValue, OwnedIdentity<V>)>, Flow)> {
+    let (source, reads, name, read_vars): (&Expr, Option<&Expr>, &str, &[Pattern]) =
+        match ireduce_node_read_tuple(input, patterns) {
+            Some((source, tuple)) => {
+                let [Pattern::Array(vars)] = patterns else {
+                    return None; // patchcov: coverage tolerate-line reason="unreachable: ireduce_node_read_tuple matched [Pattern::Array(vars)] (#6088)"
+                };
+                let [Pattern::Var(name), read_vars @ ..] = vars.as_slice() else {
+                    return None; // patchcov: coverage tolerate-line reason="unreachable: bind_ireduce_node_reads always places Pattern::Var(name) first (#6088)"
+                };
+                (source, Some(tuple), name.as_str(), read_vars)
+            }
+            None => {
+                let [Pattern::Var(name)] = patterns else {
+                    return None;
+                };
+                (input, None, name.as_str(), &[])
+            }
+        };
+    if name == "_" || name == crate::jq::parser::WITH_BINDING_BOX {
+        return None;
+    }
+    let mut source_flat: Vec<Expr> = Vec::new();
+    super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(source), &mut source_flat);
+    let mut init_flat: Vec<Expr> = Vec::new();
+    super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(init), &mut init_flat);
+    if source_flat.iter().any(yq_pipe_generates_unbounded)
+        || init_flat.iter().any(yq_pipe_generates_unbounded)
+        || !owned_identity_pipe_supported(&source_flat)
+        || !owned_identity_pipe_supported(&init_flat)
+    {
+        return None;
+    }
+    let mut extra_reads: Vec<(&str, &Expr)> = Vec::new();
+    let body: Cow<'_, Expr> = match reads {
+        Some(tuple) => {
+            let restored = restore_ireduce_node_reads(update, name, tuple, read_vars);
+            let mut flat: Vec<Expr> = Vec::new();
+            super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(&restored), &mut flat);
+            if !flat.iter().any(yq_pipe_generates_unbounded) && owned_identity_pipe_supported(&flat)
+            {
+                Cow::Owned(restored)
+            } else {
+                let parsed_reads = ireduce_node_reads(tuple, read_vars)?;
+                let mut raw_flat: Vec<Expr> = Vec::new();
+                super::eval::yq_flatten_keeping_dotless(
+                    core::slice::from_ref(update),
+                    &mut raw_flat,
+                );
+                if raw_flat.iter().any(yq_pipe_generates_unbounded)
+                    || !owned_identity_pipe_supported(&raw_flat)
+                    || !parsed_reads.iter().all(|(_, read_expr)| {
+                        !yq_pipe_generates_unbounded(read_expr)
+                            && owned_identity_pipe_supported(owned_identity_body_stages(read_expr))
+                    })
+                {
+                    return None;
+                }
+                extra_reads = parsed_reads;
+                Cow::Borrowed(update)
+            }
+        }
+        None => {
+            let mut flat: Vec<Expr> = Vec::new();
+            super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(update), &mut flat);
+            if flat.iter().any(yq_pipe_generates_unbounded) || !owned_identity_pipe_supported(&flat)
+            {
+                return None;
+            }
+            Cow::Borrowed(update)
+        }
+    };
+    let fold_anchor = id.anchor.or(id.base);
+    let eval_reemitted =
+        |reemitted: &Expr| -> Result<Vec<(OwnedValue, OwnedIdentity<V>)>, Control> {
+            let mut reemit_flat: Vec<Expr> = Vec::new();
+            super::eval::yq_flatten_keeping_dotless(
+                core::slice::from_ref(reemitted),
+                &mut reemit_flat,
+            );
+            let empty_entry = [(
+                OwnedValue::Null,
+                OwnedIdentity::unplaced_anchored(fold_anchor),
+            )];
+            collect_owned_identity_over_list::<YqSemantics, V>(&reemit_flat, &empty_entry, optional)
+        };
+    let eval_over_list = |expr: &Expr,
+                          flat: &[Expr],
+                          entries: &[(OwnedValue, OwnedIdentity<V>)]|
+     -> Result<Vec<(OwnedValue, OwnedIdentity<V>)>, Control> {
+        if entries.is_empty() {
+            return match super::eval::yq_empty_input_reemit(expr) {
+                Some(reemitted) => eval_reemitted(&reemitted),
+                None => Ok(Vec::new()),
+            };
+        }
+        let out = collect_owned_identity_over_list::<YqSemantics, V>(flat, entries, optional)?;
+        if !out.is_empty() || !yq_pipe_may_reemit(expr) {
+            return Ok(out);
+        }
+        match super::eval::yq_reemit_after_empty_stage(expr, &mut |prefix| {
+            for (item_val, item_id) in entries {
+                if yq_positioned_prefix_yields::<YqSemantics, V>(
+                    prefix,
+                    item_val,
+                    item_id.clone(),
+                    optional,
+                )? {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        }) {
+            Some(reemitted) => eval_reemitted(&reemitted),
+            None => Ok(out),
+        }
+    };
+    let entry = [(value.clone(), id.clone())];
+    // #8022: yq reads the whole source before evaluating INIT, so an error in SRC wins.
+    let nodes = match eval_over_list(source, &source_flat, &entry) {
+        Ok(nodes) => nodes,
+        Err(control) => return Some((Vec::new(), Flow::Escaped(control))),
+    };
+    let mut accumulators = match eval_over_list(init, &init_flat, &entry) {
+        Ok(accs) => accs,
+        Err(control) => return Some((Vec::new(), Flow::Escaped(control))),
+    };
+    let navigated = is_plain_navigation(source);
+    let needs_slot = may_need_var_slot(&body);
+    let mut extra_budget = super::eval::REDUCE_FOREACH_MAX_STEPS;
+    for (node_val, node_id) in nodes {
+        let origin = Some(bind_origin_of_identity(&node_id, navigated));
+        let yq_bind_slot = if needs_slot {
+            let id_path = (!id.is_unplaced())
+                .then(|| {
+                    id.path()
+                        .ok()
+                        .and_then(|p| yq_bind_steps_from_owned_path(&p))
+                })
+                .flatten();
+            yq_bind_slot_from_origin_with_base_path(
+                source,
+                origin.as_ref(),
+                fold_anchor.as_ref(),
+                id_path.as_deref(),
+            )
+        } else {
+            None
+        };
+        let yo = YqBoundOrigin {
+            detached: node_id.origin_detached,
+            at_doc_root: node_id.origin_at_root,
+            src: node_id.origin_src.clone(),
+        };
+        let mut step_body = with_yq_bound_origin(&yo, || {
+            substitute_bound_var_from_with_yq_slot::<YqSemantics>(
+                source,
+                &body,
+                name,
+                &node_val,
+                origin,
+                yq_bind_slot,
+            )
+        });
+        if !extra_reads.is_empty() {
+            let node_entry = [(node_val, node_id)];
+            for &(bound_var, read_expr) in &extra_reads {
+                let mut read_flat: Vec<Expr> = Vec::new();
+                super::eval::yq_flatten_keeping_dotless(
+                    core::slice::from_ref(read_expr),
+                    &mut read_flat,
+                );
+                let read_items = match eval_over_list(read_expr, &read_flat, &node_entry) {
+                    Ok(items) => items,
+                    Err(control) => return Some((Vec::new(), Flow::Escaped(control))),
+                };
+                let arr = OwnedValue::array_from(read_items.into_iter().map(|(v, _)| v).collect());
+                step_body = substitute_bound_var_from::<YqSemantics>(
+                    read_expr, &step_body, bound_var, &arr, None,
+                );
+            }
+        }
+        for (_, acc_id) in &mut accumulators {
+            if acc_id.anchor.is_none() {
+                acc_id.anchor = fold_anchor;
+            }
+        }
+        let mut step_flat: Vec<Expr> = Vec::new();
+        super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(&step_body), &mut step_flat);
+        let next = match eval_over_list(&step_body, &step_flat, &accumulators) {
+            Ok(out) => out,
+            Err(control) => return Some((Vec::new(), Flow::Escaped(control))),
+        };
+        let extra = next.len().saturating_sub(1);
+        if extra > extra_budget {
+            return Some((
+                Vec::new(),
+                Flow::Escaped(Control::Error(super::eval::iterations_refusal("reduce"))),
+            ));
+        }
+        extra_budget -= extra;
+        accumulators = next;
+    }
+    Some((accumulators, Flow::Exhausted))
+}
+
 /// [`yq_sum_at_right`] for a sum read at the document node `cursor`, with `rest` run on what it
 /// gives.
 #[cold]
@@ -77688,6 +77966,24 @@ fn eval_owned_identity_over_list<S: EvalSemantics, V: DocumentValue>(
             _ => None,
         });
     let Some((at, branches)) = union else {
+        if S::TAG == EvalTag::Yq
+            && entries.len() > 1
+            && stages
+                .first()
+                .is_some_and(|first| matches!(strip_parens(first), Expr::TrackedVar(_)))
+        {
+            let (value, id) = entries
+                .iter()
+                .find(|(_, id)| id.anchor.is_some() || id.base.is_some())
+                .unwrap_or(&entries[0]);
+            return eval_owned_identity_stages::<S, V>(
+                stages,
+                Cow::Borrowed(value),
+                id.clone(),
+                optional,
+                tail,
+            );
+        }
         for (value, id) in entries {
             match eval_owned_identity_stages::<S, V>(
                 stages,
@@ -79004,6 +79300,26 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                     Flow::Exhausted => end,
                     stopped => stopped,
                 };
+            }
+            if S::TAG == EvalTag::Yq {
+                if let Expr::Reduce {
+                    input,
+                    patterns,
+                    init,
+                    update,
+                } = strip_parens(stage)
+                {
+                    if let Some((placed, end)) = eval_yq_owned_identity_fold::<V>(
+                        input, patterns, init, update, &value, &id, optional,
+                    ) {
+                        return match continue_owned_identity_items::<S, V>(
+                            rest, placed, optional, tail,
+                        ) {
+                            Flow::Exhausted => end,
+                            stopped => stopped,
+                        };
+                    }
+                }
             }
             let rule = match owned_identity_rule(stage) {
                 Some(r) => r,
