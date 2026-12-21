@@ -234,6 +234,18 @@ pub enum KeyNote {
     Alias,
     /// A real `<<` merge key, as opposed to a string `"<<"`.
     Merge,
+    /// A collection key (`? [1, 2] : a`), whose text is `""` (step 5 of ADR-0034).
+    Collection(Box<CollectionKey>),
+}
+
+/// A mapping key that is a list or a mapping (step 5 of ADR-0034, #6547).
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectionKey {
+    /// The node yq compares the key by.
+    pub node: crate::jq::YqMatchNode<'static>,
+    /// Whether the key was written in flow style (`? [1, 2]`), which yq keeps outside `-P`.
+    pub flow: bool,
 }
 
 /// The notes of one mapping, found by key text, so that moving a key needs no

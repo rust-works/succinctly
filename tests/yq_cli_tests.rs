@@ -5906,17 +5906,25 @@ fn test_yq_streaming_routes_keep_both_colliding_complex_keys_2519() -> Result<()
             &["-o", "json"],
             "{\n  \"\": \"v1\",\n  \"\": \"v2\"\n}\n",
         ),
-        (TWO, "keys", &[], "- \"\"\n- \"\"\n"),
+        // Each key is the list it is (step 5 of ADR-0034, #6547), as in yq.
+        (TWO, "keys", &[], "- [1]\n- [2]\n"),
+        // yq writes each key in flow style, `key: [1]` (step 5 of ADR-0034 carries the node, not
+        // yet its style).
         (
             TWO,
             "to_entries",
             &[],
-            "- key: \"\"\n  value: v1\n- key: \"\"\n  value: v2\n",
+            "- key:\n    - 1\n  value: v1\n- key:\n    - 2\n  value: v2\n",
         ),
         (TWO, "length", &[], "2\n"),
         (TWO, "has(\"\")", &[], "true\n"),
         (TWO, "select(.)", &[], "? [1]\n: v1\n? [2]\n: v2\n"),
-        ("? [1]\n: v1\nb: 3\n", ".x = 1", &[], "'': v1\nb: 3\nx: 1\n"),
+        (
+            "? [1]\n: v1\nb: 3\n",
+            ".x = 1",
+            &[],
+            "? [1]\n: v1\nb: 3\nx: 1\n",
+        ),
         // An ordinary repeated key is kept by a write, as yq does (#1344, ADR-0027).
         ("a: 1\na: 2\n", ".x = 1", &[], "a: 1\na: 2\nx: 1\n"),
     ];
@@ -6036,21 +6044,22 @@ const TWO_ALIASES_NAMING_EQUAL_SCALARS: &str =
 fn test_yq_merge_keys_keep_colliding_complex_keys_in_streams_3467() -> Result<()> {
     let rows: &[(&str, &str, &str)] = &[
         (MERGED_VS_LOCAL_COMPLEX, "[.b[]] | length", "1\n"),
+        // yq lists the `<<` itself (#4954), and writes `[2]` in flow style.
         (
             MERGED_VS_LOCAL_COMPLEX,
             ".b | to_entries | map(.key)",
-            "- \"\"\n- \"\"\n",
+            "- - 1\n- - 2\n",
         ),
         (
             MERGED_VS_LOCAL_COMPLEX,
             ".b | to_entries",
-            "- key: \"\"\n  value: x\n- key: \"\"\n  value: y\n",
+            "- key:\n    - 1\n  value: x\n- key:\n    - 2\n  value: y\n",
         ),
         (TWO_MERGE_SOURCES_COMPLEX, "[.b[]] | length", "1\n"),
         (
             TWO_MERGE_SOURCES_COMPLEX,
             ".b | to_entries | map(.key)",
-            "- \"\"\n- \"\"\n",
+            "- - 2\n- - 1\n",
         ),
         (MERGED_COMPLEX_VS_GENUINE_EMPTY, "[.b[]] | length", "1\n"),
         // Keys that only *look* alike stay two entries: `[1]` against `["1"]`
@@ -6162,21 +6171,24 @@ fn test_yq_merge_keys_still_override_ordinary_and_genuine_empty_keys_3467() -> R
     const GENUINE_EMPTY: &str = "a: &a\n  \"\": 1\nb:\n  <<: *a\n  \"\": 2\n";
     let rows: &[(&str, &str, &str)] = &[
         (MERGED_VS_LOCAL_IDENTICAL_COMPLEX, "[.b[]] | length", "1\n"),
+        // yq lists the `<<` first (#4954), and writes `[1]` in flow style.
         (
             MERGED_VS_LOCAL_IDENTICAL_COMPLEX,
             ".b | to_entries",
-            "- key: \"\"\n  value: y\n",
+            "- key:\n    - 1\n  value: y\n",
         ),
+        // Each key is written as the node it is (#6547). Where a local key overrides a merged one,
+        // yq also keeps the `!!merge <<: *a` line, which this write still spells out.
         (
             MERGED_VS_LOCAL_IDENTICAL_COMPLEX,
             ".b.z = 1",
-            "a: &a\n  '': x\nb:\n  '': y\n  z: 1\n",
+            "a: &a\n  ? [1]\n  : x\nb:\n  ? [1]\n  : y\n  z: 1\n",
         ),
         (SAME_SOURCE_REPEATED_COMPLEX, "[.b[]] | length", "1\n"),
         (
             SAME_SOURCE_REPEATED_COMPLEX,
             ".b.z = 1",
-            "a: &a\n  '': x\nb:\n  !!merge <<: [*a, *a, *a]\n  z: 1\n",
+            "a: &a\n  ? [1]\n  : x\nb:\n  !!merge <<: [*a, *a, *a]\n  z: 1\n",
         ),
         (SAME_ALIAS_KEY_MERGED_AND_LOCAL, "[.b[]] | length", "1\n"),
         (
@@ -6192,7 +6204,7 @@ fn test_yq_merge_keys_still_override_ordinary_and_genuine_empty_keys_3467() -> R
         (
             EMPTY_SEQUENCE_KEY_MERGED_AND_LOCAL,
             ".b.z = 1",
-            "a: &a\n  '': x\nb:\n  '': y\n  z: 1\n",
+            "a: &a\n  []: x\nb:\n  []: y\n  z: 1\n",
         ),
         // #7354: in iteration (`.[]`), the anchored collection key `? &m {p: 1}` / `? &m [1]` has
         // empty text while the alias key `*m` stays distinct (yq v4.53.3 returns `["x","y"]`,
@@ -6228,7 +6240,7 @@ fn test_yq_merge_keys_still_override_ordinary_and_genuine_empty_keys_3467() -> R
         (
             NESTED_SEQUENCE_KEY_MERGED_AND_LOCAL,
             ".b.z = 1",
-            "a: &a\n  '': x\nb:\n  '': y\n  z: 1\n",
+            "a: &a\n  ? [1, [2, 3]]\n  : x\nb:\n  ? [1, [2, 3]]\n  : y\n  z: 1\n",
         ),
         (
             BLOCK_SEQUENCE_KEY_MERGED_AND_LOCAL,
@@ -6238,13 +6250,13 @@ fn test_yq_merge_keys_still_override_ordinary_and_genuine_empty_keys_3467() -> R
         (
             BLOCK_SEQUENCE_KEY_MERGED_AND_LOCAL,
             ".b.z = 1",
-            "a: &a\n  '': x\nb:\n  '': y\n  z: 1\n",
+            "a: &a\n  ? - 1\n    - 2\n  : x\nb:\n  ? - 1\n    - 2\n  : y\n  z: 1\n",
         ),
         (TWO_SOURCES_SHARING_A_COMPLEX_KEY, "[.b[]] | length", "1\n"),
         (
             TWO_SOURCES_SHARING_A_COMPLEX_KEY,
             ".b.z = 1",
-            "a: &a\n  '': x\nc: &c\n  '': w\nb:\n  !!merge <<: [*a, *c]\n  z: 1\n",
+            "a: &a\n  ? [1]\n  : x\nc: &c\n  ? [1]\n  : w\nb:\n  !!merge <<: [*a, *c]\n  z: 1\n",
         ),
         (ORDINARY, "[.b[]] | length", "3\n"),
         // yq lists `<<`, `p`, `r` here (#4954); `p` is replaced by an own key after the merge, so
@@ -56391,17 +56403,14 @@ fn test_yq_from_entries_scalar_key_stringify_2521() -> Result<()> {
         assert_eq!(output.trim(), expected, "`{filter}`");
     }
 
-    // Array/object keys are out of scope (same #2508 exclusion) -- still raise.
-    let (_out, stderr, code) = run_yq_stdin_with_stderr(
+    // An array key is the node it is (step 5 of ADR-0034, #6547), which JSON prints as `""`, as
+    // yq does.
+    let (output, code) = run_yq_stdin(
         r#"[{"key":[1,2],"value":1}] | from_entries"#,
         "",
         &["-o", "json", "-I0", "-n"],
     )?;
-    assert_ne!(code, 0);
-    assert!(
-        stderr.contains("Cannot use") && stderr.contains("as object key"),
-        "{stderr}"
-    );
+    assert_eq!((output.as_str(), code), ("{\"\":1}\n", 0));
 
     // jq mode is untouched.
     let (_out, stderr, code) =
@@ -62298,20 +62307,24 @@ mod typed_key_node_2785 {
 
     /// The native `with_entries` arm keeps `?`'s suppression and the
     /// reassembly error exactly as the composed `to_entries | map(f) |
-    /// from_entries` had them: a body that raises, and a rebuilt key that
-    /// cannot be an object key, both raise without `?` and vanish under it.
+    /// from_entries` had them: a body that raises raises without `?` and
+    /// vanishes under it. A list key no longer raises (#6547).
     #[test]
     fn with_entries_raises_and_suppresses_as_before_2785() -> Result<()> {
         const AB: &str = "a: 1\nb: 2\n";
-        for filter in [
-            "with_entries(.key = [1])",
-            "with_entries(.value |= error(\"boom\"))",
-        ] {
-            let (out, code) = run_yq_stdin(filter, AB, JSON)?;
-            assert_eq!(code, 1, "`{filter}`: {out:?}");
-        }
+        let filter = "with_entries(.value |= error(\"boom\"))";
+        let (out, code) = run_yq_stdin(filter, AB, JSON)?;
+        assert_eq!(code, 1, "`{filter}`: {out:?}");
         check(&[
-            ("[with_entries(.key = [1])?]", AB, JSON_EXT, "[]\n"),
+            // A list key is the node it is (step 5 of ADR-0034, #6547), which JSON prints as
+            // `""`, as yq does; so it no longer raises.
+            ("with_entries(.key = [1])", AB, JSON, "{\"\":1,\"\":2}\n"),
+            (
+                "[with_entries(.key = [1])?]",
+                AB,
+                JSON_EXT,
+                "[{\"\":1,\"\":2}]\n",
+            ),
             (
                 "[with_entries(.value |= error(\"boom\"))?]",
                 AB,
@@ -62319,7 +62332,7 @@ mod typed_key_node_2785 {
                 "[]\n",
             ),
             (
-                "with_entries(.key = [1])? // \"fallback\"",
+                "with_entries(.value |= error(\"boom\"))? // \"fallback\"",
                 AB,
                 JSON_EXT,
                 "\"fallback\"\n",

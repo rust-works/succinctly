@@ -273,6 +273,13 @@ const CONTAINER_ROWS: &[(&[&str], &str, &str, &str)] = &[
         "{\"m\": {\"a\": 1}}\n",
         "{\"\":1}\n",
     ),
+    // `from_entries` keeps a collection key as the node it is (step 5 of ADR-0034, #6547).
+    (
+        &["-o=json", "-I0"],
+        "[{\"key\": .s, \"value\": 1}] | from_entries",
+        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
+        "{\"\":1}\n",
+    ),
 ];
 
 /// `(args, filter, input, output)`: rows main already answered as yq does, unchanged: a `+` or `+=`
@@ -358,12 +365,6 @@ const RAISE_ROWS: &[(&[&str], &str, &str)] = &[
     (
         &["-o=json", "-I0"],
         "{(.s): 1} | .x = 2",
-        "m: {a: 1}\ne: {}\ns: [1, 2]\n",
-    ),
-    // yq: "{\"\":1}\n"
-    (
-        &["-o=json", "-I0"],
-        "[{\"key\": .s, \"value\": 1}] | from_entries",
         "m: {a: 1}\ne: {}\ns: [1, 2]\n",
     ),
     // yq: "{\"\":1}\n"

@@ -137,8 +137,8 @@ use super::tail_call::{
 };
 use super::value::FieldMap;
 use super::value::{
-    jq_literal_int_to_f64, owned_value_eq, subarray_indices, KeyNote, KeyNotes, NodeSource,
-    NumberRepr, ObjectMapOf, OwnedValue, SharableString, SrcRef, Teardown,
+    jq_literal_int_to_f64, owned_value_eq, subarray_indices, CollectionKey, KeyNote, KeyNotes,
+    NodeSource, NumberRepr, ObjectMapOf, OwnedValue, SharableString, SrcRef, Teardown,
 };
 use super::walk::any_subexpr;
 
@@ -2176,7 +2176,8 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
 }
 
 /// What the mapping key at `key_cursor`, whose text is `key`, is beyond that text (ADR-0034,
-/// #6547); `None` when the text says it all, and for a collection key (step 5 of the ADR).
+/// #6547); `None` when the text says it all. A collection key's text is `""`, and its note holds
+/// the node yq compares it by (step 5 of the ADR).
 ///
 /// A key of the reindex bridge is what the bridge carried for it. One that lost its note stays
 /// without one: its text is all there is, and calling it a string would be a guess.
@@ -2198,6 +2199,22 @@ fn key_note_of_cursor<C: DocumentCursor>(
     }
     if key_cursor.document_has_aliases() && key_cursor.is_alias() {
         return Some(KeyNote::Alias);
+    }
+    if key.is_empty() {
+        let read;
+        let value = match key_value {
+            Some(value) => value,
+            None => {
+                read = key_cursor.value();
+                &read
+            }
+        };
+        if value.as_object().is_some() || value.as_array().is_some() {
+            let flow = key_cursor.style() == "flow";
+            return yq_cursor_match_node(key_cursor, 0)
+                .ok()
+                .map(|node| collection_key_note(node, flow));
+        }
     }
     if let Some(tag) = key_cursor.explicit_tag_of_non_alias() {
         let tag = crate::yaml::reported_tag(tag);
@@ -2232,9 +2249,18 @@ fn key_note_of_cursor<C: DocumentCursor>(
 pub(crate) fn key_note_of_value(key: &str, value: &OwnedValue) -> Option<KeyNote> {
     match value {
         OwnedValue::String(_) => computed_key_note(key),
-        OwnedValue::Array(_) | OwnedValue::Object(_) => None,
+        // A list or mapping is a collection key, whose text is `""` (step 5 of ADR-0034).
+        OwnedValue::Array(_) | OwnedValue::Object(_) => crate::jq::YqMatchNode::of_owned(value)
+            .map(|node| collection_key_note(node.into_owned(), false)),
         _ => Some(KeyNote::Plain),
     }
+}
+
+/// Boxes a collection key note out of line so generic callers stay small.
+#[cold]
+#[inline(never)]
+fn collection_key_note(node: crate::jq::YqMatchNode<'static>, flow: bool) -> KeyNote {
+    KeyNote::Collection(Box::new(CollectionKey { node, flow }))
 }
 
 /// The number that the key `key` is when its note calls it a plain scalar, as the document's own key
@@ -2243,6 +2269,9 @@ pub(crate) fn key_note_of_value(key: &str, value: &OwnedValue) -> Option<KeyNote
 ///
 /// A boolean or `null` key stays its text here too until #2802 gives the two their own spellings.
 pub(crate) fn noted_key_value(key: &str, note: Option<&KeyNote>) -> Option<OwnedValue> {
+    if let Some(KeyNote::Collection(key)) = note {
+        return Some(collection_key_value(&key.node));
+    }
     if note != Some(&KeyNote::Plain) || !key_text_may_mislead(key) {
         return None;
     }
@@ -2255,6 +2284,62 @@ pub(crate) fn noted_key_value(key: &str, note: Option<&KeyNote>) -> Option<Owned
     }
     let value = resolved_scalar_to_owned::<YqSemantics>(resolved, Cow::Borrowed(key));
     key_owned_value_spells_canonically(&value, key).then_some(value)
+}
+
+/// The value of a collection key, as `keys`, `to_entries` and `key` give it (step 5 of ADR-0034).
+///
+/// Materializes the list or mapping of its node, whose scalars are what their tags say and whose
+/// own keys keep their notes.
+#[doc(hidden)]
+#[must_use]
+pub fn collection_key_value(node: &crate::jq::YqMatchNode<'static>) -> OwnedValue {
+    use crate::jq::YqMatchNode;
+    match node {
+        YqMatchNode::Scalar(scalar) => scalar_node_value(scalar),
+        YqMatchNode::Seq(items) => {
+            OwnedValue::array_from(items.iter().map(collection_key_value).collect())
+        }
+        YqMatchNode::Map(entries) => {
+            let mut out = ObjectBuilder::with_capacity(entries.len());
+            for (key, value) in entries {
+                let (text, note) = match key {
+                    YqMatchNode::Scalar(scalar) => (scalar.text(), scalar_key_note(scalar)),
+                    YqMatchNode::Alias => ("", Some(KeyNote::Alias)),
+                    collection => ("", Some(collection_key_note(collection.clone(), false))),
+                };
+                out.push_key_note(text, note);
+                out.push::<YqSemantics>(text.into(), collection_key_value(value));
+            }
+            OwnedValue::Object(out.finish())
+        }
+        YqMatchNode::Alias => OwnedValue::Null,
+    }
+}
+
+/// The value of a scalar in a collection key: what its tag says it is.
+fn scalar_node_value(scalar: &crate::jq::YqScalarNode<'_>) -> OwnedValue {
+    let text = scalar.text();
+    match scalar.tag() {
+        "!!int" | "!!float" | "!!bool" | "!!null" => resolved_scalar_to_owned::<YqSemantics>(
+            crate::yaml::resolve_plain_yq(text),
+            Cow::Borrowed(text),
+        ),
+        _ => OwnedValue::String(text.into()),
+    }
+}
+
+/// The note of a scalar key in a collection key, as the document's own key of that tag and text
+/// would have it.
+fn scalar_key_note(scalar: &crate::jq::YqScalarNode<'_>) -> Option<KeyNote> {
+    let text = scalar.text();
+    match scalar.tag() {
+        "!!str" => key_text_may_mislead(text).then_some(KeyNote::Str),
+        "!!merge" => Some(KeyNote::Merge),
+        "!!int" | "!!float" | "!!bool" | "!!null" | "!!timestamp" => {
+            key_text_may_mislead(text).then_some(KeyNote::Plain)
+        }
+        tag => Some(KeyNote::Tagged(tag.into())),
+    }
 }
 
 /// [`noted_key_value`] for a key that came over the reindex bridge (#6547).
@@ -6835,6 +6920,16 @@ pub(crate) fn key_owned_value<V: DocumentValue, C: DocumentCursor, S: EvalSemant
     let Some((display, is_fallback)) = key_display_string_kind(key) else {
         return Ok(None);
     };
+    // A collection key is the list or mapping it is (step 5 of ADR-0034), on the bridge as its
+    // note says.
+    if display.is_empty() && S::TAG == EvalTag::Yq {
+        if key.as_array().is_some() || key.as_object().is_some() {
+            return to_owned_cursor::<S, _>(key_cursor).map(Some);
+        }
+        if let Some(Some(note @ KeyNote::Collection(_))) = key_cursor.bridged_key_note("") {
+            return Ok(noted_key_value("", Some(note)));
+        }
+    }
     if is_fallback || !key_spelling_may_retype(&display) || key_cursor.explicit_tag().is_some() {
         return Ok(Some(OwnedValue::String(display.into())));
     }
@@ -109012,5 +109107,27 @@ mod direct_select_and_object_fastpath_tests {
                 "{filter} must preserve copied_merge: {val:?}"
             );
         }
+    }
+
+    /// #6547 (ADR-0034): `collection_key_value` and `YqMatchNode::of_owned` round-trip alias and
+    /// merge entries inside a collection key.
+    #[test]
+    fn collection_key_value_alias_and_merge_round_trip_6547() {
+        use crate::jq::{YqMatchNode, YqScalarNode};
+
+        let merge = YqMatchNode::Scalar(YqScalarNode::of_document("<<", None, true).into_owned());
+        let null = YqMatchNode::Scalar(YqScalarNode::of_document("null", None, true).into_owned());
+        let node = YqMatchNode::Map(vec![
+            (YqMatchNode::Alias, YqMatchNode::Alias),
+            (merge.clone(), YqMatchNode::Seq(vec![YqMatchNode::Alias])),
+        ]);
+        let owned = collection_key_value(&node);
+        assert_eq!(
+            YqMatchNode::of_owned(&owned).map(YqMatchNode::into_owned),
+            Some(YqMatchNode::Map(vec![
+                (YqMatchNode::Alias, null.clone()),
+                (merge, YqMatchNode::Seq(vec![null])),
+            ]))
+        );
     }
 }

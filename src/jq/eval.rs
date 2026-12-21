@@ -12539,7 +12539,10 @@ fn push_key_types(value: &OwnedValue, out: &mut String) {
                         KeyNote::Str => {
                             key == "<<" || super::eval_generic::is_integer_key_text(key)
                         }
-                        KeyNote::Tagged(_) | KeyNote::Alias | KeyNote::Merge => true,
+                        KeyNote::Tagged(_)
+                        | KeyNote::Alias
+                        | KeyNote::Merge
+                        | KeyNote::Collection(_) => true,
                     };
                     if let Some(note) = note.filter(says) {
                         // Writing to a `String` does not fail.
@@ -43563,8 +43566,8 @@ fn yq_entry_key_and_value(
 /// this function per the doc comment above, so `.a | with_entries(.key =
 /// key)` on a mapping is `{"0":1,"1":2}` too (an entry's `key` is its
 /// *position*, a number). See [`yq_object_key_stringify`]'s own doc comment
-/// for the full captured matrix, including why an `Array`/`Object` key is
-/// excluded.
+/// for the scalar matrix; an `Array`/`Object` key becomes a collection key
+/// in yq mode (step 5 of ADR-0034, #6547).
 pub(crate) fn entries_to_object<S: EvalSemantics, I: IntoIterator<Item = OwnedValue>>(
     entries: I,
 ) -> Result<ObjectMapOf<OwnedValue>, EvalError> {
@@ -43584,6 +43587,11 @@ pub(crate) fn entries_to_object<S: EvalSemantics, I: IntoIterator<Item = OwnedVa
         };
         let k = match &key {
             OwnedValue::String(s) => s.clone(),
+            // A list or mapping is a collection key, whose text is `""` and whose note holds it
+            // (step 5 of ADR-0034).
+            OwnedValue::Array(_) | OwnedValue::Object(_) if S::TAG == EvalTag::Yq => {
+                String::new().into()
+            }
             _ => match yq_object_key_stringify::<S>(&key) {
                 Some(s) => s.into(),
                 None => return Err(EvalError::cannot_use_as_object_key(&key)),
@@ -154205,9 +154213,22 @@ impl<'a> YqMatchNode<'a> {
                 Some(Self::Seq(out))
             }
             OwnedValue::Object(map) => {
+                let notes = map.occurrence_notes();
                 let mut out = vec_with_capacity(map.len());
-                for (k, v) in map.occurrences() {
-                    let kn = Self::Scalar(YqScalarNode::of_document(k, None, false));
+                for (at, (k, v)) in map.occurrences().enumerate() {
+                    let kn = match notes.get(at).copied().flatten() {
+                        Some(KeyNote::Collection(col)) => col.node.clone(),
+                        Some(KeyNote::Alias) => Self::Alias,
+                        Some(KeyNote::Plain | KeyNote::Merge) => {
+                            Self::Scalar(YqScalarNode::of_document(k, None, true))
+                        }
+                        Some(KeyNote::Tagged(tag)) => {
+                            Self::Scalar(YqScalarNode::of_document(k, Some(&**tag), false))
+                        }
+                        None | Some(KeyNote::Str | KeyNote::Text) => {
+                            Self::Scalar(YqScalarNode::of_document(k, None, false))
+                        }
+                    };
                     let vn = Self::of_owned_at_depth(v, depth + 1)?;
                     out.push((kn, vn));
                 }
@@ -155144,6 +155165,7 @@ impl<'a> RecordedKeyIndex<'a> {
             *slot += 1;
         }
         let node = match (note, recorded) {
+            (Some(Some(KeyNote::Collection(key))), _) => return key.node.clone(),
             (Some(Some(note)), _) => noted_key_node(display, Some(note)),
             (_, Some(node)) => return (*node).clone(),
             (Some(None), None) => noted_key_node(display, None),
@@ -155162,7 +155184,8 @@ fn noted_key_node<'a>(text: &'a str, note: Option<&KeyNote>) -> Option<YqScalarN
         Some(KeyNote::Str | KeyNote::Text) => (None, false),
         None | Some(KeyNote::Plain | KeyNote::Merge) => (None, true),
         Some(KeyNote::Tagged(tag)) => (Some(&**tag), false),
-        Some(KeyNote::Alias) => return None,
+        // A collection is no scalar: [`same_noted_key`] compares it apart.
+        Some(KeyNote::Alias | KeyNote::Collection(_)) => return None,
     };
     Some(YqScalarNode::of_document(text, tag, plain))
 }
@@ -155174,6 +155197,15 @@ fn noted_key_node<'a>(text: &'a str, note: Option<&KeyNote>) -> Option<YqScalarN
 fn same_noted_key(text: &str, a: Option<&KeyNote>, b: Option<&KeyNote>) -> bool {
     if a.is_none() && b.is_none() {
         return true;
+    }
+    // Two collection keys are one where their content is (step 5 of ADR-0034); a collection is
+    // never a scalar of its text `""`.
+    match (a, b) {
+        (Some(KeyNote::Collection(x)), Some(KeyNote::Collection(y))) => {
+            return x.node.matches(&y.node);
+        }
+        (Some(KeyNote::Collection(_)), _) | (_, Some(KeyNote::Collection(_))) => return false,
+        _ => {}
     }
     let by_text =
         |note: Option<&KeyNote>| !matches!(note, Some(KeyNote::Tagged(_) | KeyNote::Alias));
