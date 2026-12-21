@@ -14276,6 +14276,10 @@ fn path_context_reads(expr: &Expr, in_errors: bool) -> bool {
         // `eval_map_family_positioned` (`eval_generic.rs`) are what answer
         // these instead.
         Expr::Builtin(Builtin::MapValues(f) | Builtin::WithEntries(f)) => reads(f),
+        // `sort_by(f)`/`group_by(f)`/`unique_by(f)` (#9446): `f` stands at each element, as a
+        // `map` body does, so a read in it needs a list whose elements have a position
+        // (`eval_generic::eval_by_key_positioned`).
+        Expr::Builtin(Builtin::SortBy(f) | Builtin::GroupBy(f) | Builtin::UniqueBy(f)) => reads(f),
         // `.b = key` (#2471, gate reason 1 of spine 2416): an assignment's
         // right-hand side is evaluated against the assignment's own input --
         // `eval_assign` hands it the same `value` the whole stage received --
@@ -39060,19 +39064,28 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::GroupBy(f) => {
             let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
                 .then(|| int_mapping_keys::enter(Vec::new()));
-            yq_owned_at_doc_root::with(false, || builtin_group_by::<W, S>(f, value, optional))
+            yq_owned_at_doc_root::with(false, || {
+                yq_by_key_at_positions::<W, S>(builtin, f, &value, optional)
+                    .unwrap_or_else(|| builtin_group_by::<W, S>(f, value, optional))
+            })
         }
         Builtin::Unique => builtin_unique::<W, S>(value, optional),
         Builtin::UniqueBy(f) => {
             let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
                 .then(|| int_mapping_keys::enter(Vec::new()));
-            yq_owned_at_doc_root::with(false, || builtin_unique_by::<W, S>(f, value, optional))
+            yq_owned_at_doc_root::with(false, || {
+                yq_by_key_at_positions::<W, S>(builtin, f, &value, optional)
+                    .unwrap_or_else(|| builtin_unique_by::<W, S>(f, value, optional))
+            })
         }
         Builtin::Sort => builtin_sort::<W, S>(value, optional),
         Builtin::SortBy(f) => {
             let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
                 .then(|| int_mapping_keys::enter(Vec::new()));
-            yq_owned_at_doc_root::with(false, || builtin_sort_by::<W, S>(f, value, optional))
+            yq_owned_at_doc_root::with(false, || {
+                yq_by_key_at_positions::<W, S>(builtin, f, &value, optional)
+                    .unwrap_or_else(|| builtin_sort_by::<W, S>(f, value, optional))
+            })
         }
 
         // Phase 5: Object Functions
@@ -43307,6 +43320,32 @@ pub(crate) fn each_yq_index_key<S: EvalSemantics, I>(
     yq_reemitted_index_keys::<S>(key, &mut |value| {
         let _restored = yq_read_only_context::restore(previous);
         sink(own(value))
+    })
+}
+
+/// yq's `sort_by(f)`, `group_by(f)` or `unique_by(f)` over a list that reached this evaluator as a
+/// value, for a key that reads where an element stands (#9446): the body of a `|=`, or a list of a
+/// document with aliases. `None` leaves every other key, and an input that is no list, to the
+/// ordinary evaluation.
+#[inline(never)]
+fn yq_by_key_at_positions<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    builtin: &Builtin,
+    f: &Expr,
+    value: &StandardJson<'a, W>,
+    optional: bool,
+) -> Option<QueryResult<'a, W>> {
+    if S::TAG != EvalTag::Yq || !matches!(value, StandardJson::Array(_)) || !needs_path_context(f) {
+        return None;
+    }
+    // STYLE-0012: an element that does not decode is left to the ordinary evaluation, which decodes
+    // the same list and raises it.
+    let list = to_owned::<S, _>(value).ok()?;
+    let answer = super::eval_generic::yq_by_key_over_a_value::<S, StandardJson<'_, Vec<u64>>>(
+        builtin, f, &list, optional,
+    )?;
+    Some(match answer {
+        Ok(list) => QueryResult::Owned(list),
+        Err(control) => partial(Vec::new(), control),
     })
 }
 
