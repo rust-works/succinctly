@@ -25431,6 +25431,7 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
                 &mut comments,
             );
         }
+        apply_tostring_styles(&value, Some(&seq_val), &mut comments);
         if !resolved_meta_writes.is_empty() {
             if let Err(refusal) = apply_meta_assign_writes(
                 &resolved_meta_writes,
@@ -26367,6 +26368,7 @@ fn evaluate_yaml_cursor<W: AsRef<[u64]> + Clone>(
     strip_style: bool,
     sort_keys: bool,
 ) -> Result<Vec<ResultWithComments>> {
+    let _tostring_style = jq::tostring_style::enter();
     // #6950: a write materializes the document, and the cursor that answers `document_index` is
     // gone with it; yq stamps the number on the node, so it is carried as the ambient origin's.
     // Only a filter that reads it pays for the number: finding it builds the stream's table of
@@ -27548,6 +27550,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     sort_keys: bool,
     route: CoreRoute,
 ) -> Result<Vec<ResultWithComments>> {
+    let _tostring_style = jq::tostring_style::enter();
     let CoreRoute {
         pristine_override,
         places_held_comments,
@@ -28602,6 +28605,18 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     }
 
+    // #9492: strings produced by yq's `tostring` of a non-string value carry `DoubleQuotedStyle`.
+    // Placed before metadata writes, bare-scalar unwrapping, and `-P` style stripping so each
+    // overrides or clears `"double"` as yq does.
+    if jq::tostring_style::has_marks() {
+        if let Ok(docs) = &mut docs {
+            let pristine_value = presentation_sync_ctx.as_ref().map(|(pv, _)| pv);
+            for (value, comments) in docs.iter_mut() {
+                apply_tostring_styles(value, pristine_value, comments);
+            }
+        }
+    }
+
     // Apply every `PATH <slot> = value` write resolved above (#798) into
     // each result document's own reconciled tree -- same "mutate the
     // already-reconciled tree in place" timing as `propagate_assign_alias_marks`
@@ -28902,6 +28917,101 @@ fn unfold_members(tree: &mut CommentTree, value: &OwnedValue) {
         _ => return,
     };
     *tree = unfolded;
+}
+
+/// Apply `"double"` style to strings (values and mapping keys) produced by yq's `tostring` of a
+/// non-string value (#9492). Runs before explicit metadata writes (`style = ...`), bare-scalar
+/// unwrapping, and `-P` style stripping so each overrides or clears `"double"` as yq does.
+fn apply_tostring_styles(
+    value: &OwnedValue,
+    pristine: Option<&OwnedValue>,
+    comments: &mut CommentTree,
+) {
+    if !jq::tostring_style::has_marks() {
+        return;
+    }
+    apply_tostring_styles_at_depth(value, pristine, comments, 0);
+}
+
+#[cold]
+#[inline(never)]
+fn apply_tostring_styles_at_depth(
+    value: &OwnedValue,
+    pristine: Option<&OwnedValue>,
+    comments: &mut CommentTree,
+    depth: usize,
+) {
+    if depth >= succinctly::jq::MAX_VALUE_TREE_DEPTH {
+        return;
+    }
+    match value {
+        OwnedValue::String(s) => {
+            if jq::tostring_style::is_marked(s)
+                && comments.meta().style.is_empty()
+                && (comments.meta().tag().is_none()
+                    || !matches!(pristine, Some(OwnedValue::String(_))))
+            {
+                comments.meta_mut().style = "double";
+            }
+        }
+        OwnedValue::Array(items) => {
+            if !jq::tostring_style::carried_by(value) {
+                return;
+            }
+            let len = items.len();
+            if let CommentTree::Array(_, children) = comments {
+                if children.len() < len {
+                    children.resize_with(len, CommentTree::empty);
+                }
+            }
+            for (i, item) in items.iter().enumerate() {
+                if !jq::tostring_style::carried_by(item) {
+                    continue;
+                }
+                let p_item = match pristine {
+                    Some(OwnedValue::Array(p)) => p.get(i),
+                    _ => None,
+                };
+                if let Some(child) = comments.item_mut_or_fill(i, len) {
+                    apply_tostring_styles_at_depth(item, p_item, child, depth + 1);
+                }
+            }
+        }
+        OwnedValue::Object(map) => {
+            if !jq::tostring_style::carried_by(value) {
+                return;
+            }
+            for (key, item) in map.iter_stored() {
+                if jq::tostring_style::is_marked(key) {
+                    comments.mark_key_double_quoted(key.as_str());
+                }
+                if jq::tostring_style::carried_by(item) {
+                    let p_item = match pristine {
+                        Some(OwnedValue::Object(p)) => p.get(key.as_str()),
+                        _ => None,
+                    };
+                    if let Some(child) = comments.field_mut_or_insert(key.as_str()) {
+                        apply_tostring_styles_at_depth(item, p_item, child, depth + 1);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A fresh [`CommentTree`] carrying only `tostring`-produced `"double"` styles (or stripped for
+/// `-P`), for routes without a reconciled document tree (`--slurp`, `--raw-input`).
+fn tree_with_tostring_styles(value: &OwnedValue, strip_style: bool) -> CommentTree {
+    if !jq::tostring_style::carried_by(value) {
+        return CommentTree::empty();
+    }
+    let mut tree = CommentTree::empty();
+    apply_tostring_styles(value, None, &mut tree);
+    if strip_style {
+        tree = strip_presentation_style(value, &tree);
+    }
+    tree
 }
 
 /// Whether a mapping value takes the comment its key moved aside when it is no block collection
@@ -34058,6 +34168,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     if args.eval_all && writes_tag(&program.expr) {
         anyhow::bail!("tag = ... is not supported with --eval-all (#2796)");
     }
+    let _tostring_style_run =
+        (args.eval_all || args.slurp || args.raw_input).then(jq::tostring_style::enter);
     let mut eval_all_pregathered: Option<(Vec<GatheredSource>, Option<i32>)> = None;
     let mut eval_all_results: Option<Vec<OwnedValue>> = None;
     // #8506: how many documents the list route read, so its printer knows whether a `---` can mark a
@@ -34581,6 +34693,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // overridden per call site).
     macro_rules! stream_cursor {
         ($cursor:expr, $writer:expr, $is_yaml:expr, $doc_streamed:expr, $use_color:expr, $output_config:expr) => {{
+            let _tostring_style = (!is_identity).then(jq::tostring_style::enter);
             let terminator = terminator_from_config(&$output_config);
             if $is_yaml {
                 // M2 YAML path: YAML output streaming
@@ -35577,6 +35690,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             output_config: &output_config,
             has_split_doc,
             several_documents,
+            strip_style: args.pretty_print,
         };
         let eval_all_outcome = match split_expr.as_ref() {
             Some(split_expr) => EvalAllRenderOutcome {
@@ -35957,13 +36071,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 let split_separator =
                     split_doc_state.write_separator(&mut writer, &output_config, false)?;
                 any_truthy |= !jq::yq_owned_no_match(&result);
-                output_value(
-                    &mut writer,
-                    &result,
-                    &CommentTree::empty(),
-                    &output_config,
-                    split_separator,
-                )?;
+                let tree = tree_with_tostring_styles(&result, args.pretty_print);
+                output_value(&mut writer, &result, &tree, &output_config, split_separator)?;
             }
         } else {
             // Without --slurp, process each line independently
@@ -35974,13 +36083,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     let split_separator =
                         split_doc_state.write_separator(&mut writer, &output_config, false)?;
                     any_truthy |= !jq::yq_owned_no_match(&result);
-                    output_value(
-                        &mut writer,
-                        &result,
-                        &CommentTree::empty(),
-                        &output_config,
-                        split_separator,
-                    )?;
+                    let tree = tree_with_tostring_styles(&result, args.pretty_print);
+                    output_value(&mut writer, &result, &tree, &output_config, split_separator)?;
                 }
                 // halt/halt_error (#791) outranks evaluating any further lines.
                 if sink.halted().is_some() {
@@ -36193,13 +36297,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 let split_separator =
                     split_doc_state.write_separator(&mut writer, &output_config, false)?;
                 any_truthy |= !jq::yq_owned_no_match(&result);
-                output_value(
-                    &mut writer,
-                    &result,
-                    &CommentTree::empty(),
-                    &output_config,
-                    split_separator,
-                )?;
+                let tree = tree_with_tostring_styles(&result, args.pretty_print);
+                output_value(&mut writer, &result, &tree, &output_config, split_separator)?;
             }
         }
     } else if args.inplace {
@@ -37190,6 +37289,7 @@ struct EvalAllRender<'a> {
     output_config: &'a OutputConfig,
     has_split_doc: bool,
     several_documents: bool,
+    strip_style: bool,
 }
 
 /// Outcome of [`render_eval_all_results`].
@@ -37292,30 +37392,32 @@ fn eval_all_result_tree<'a>(
             std::borrow::Cow::Borrowed(tree),
         );
     }
-    let presented = render
+    let (value, mut tree) = if let Some(mut tree) = render
         .presented
-        .and_then(|(presented, sources)| presented.tree_of(result, sources));
-    let Some(mut tree) = presented else {
-        return (
-            std::borrow::Cow::Borrowed(result),
-            std::borrow::Cow::Owned(CommentTree::empty()),
-        );
+        .and_then(|(presented, sources)| presented.tree_of(result, sources))
+    {
+        if !holds_alias_mark(&tree) && !holds_merge_record(&tree) {
+            (std::borrow::Cow::Borrowed(result), tree)
+        } else {
+            let mut value = result.clone();
+            enforce_anchor_soundness_printed(
+                &mut value,
+                &mut tree,
+                render.output_config.sort_keys,
+                None,
+            );
+            (std::borrow::Cow::Owned(value), tree)
+        }
+    } else {
+        (std::borrow::Cow::Borrowed(result), CommentTree::empty())
     };
-    // A tree the handles gave may hold an `*alias` its result cannot resolve (one into an
-    // earlier document, `[.b]` over `a: &x 1` / `---` / `b: *x`): the soundness pass drops it,
-    // as it does for every other printed tree.
-    if !holds_alias_mark(&tree) && !holds_merge_record(&tree) {
-        return (
-            std::borrow::Cow::Borrowed(result),
-            std::borrow::Cow::Owned(tree),
-        );
+    if jq::tostring_style::carried_by(&value) {
+        apply_tostring_styles(&value, None, &mut tree);
+        if render.strip_style {
+            tree = strip_presentation_style(&value, &tree);
+        }
     }
-    let mut value = result.clone();
-    enforce_anchor_soundness_printed(&mut value, &mut tree, render.output_config.sort_keys, None);
-    (
-        std::borrow::Cow::Owned(value),
-        std::borrow::Cow::Owned(tree),
-    )
+    (value, std::borrow::Cow::Owned(tree))
 }
 
 /// Render `--eval-all` results into `writer`, returning whether any result was truthy and whether

@@ -1042,6 +1042,12 @@ impl<V: Teardown> ObjectMapOf<V> {
         })
     }
 
+    /// Collapsed entries with their stored [`SharableString`] keys.
+    #[inline]
+    pub fn iter_stored(&self) -> core::slice::Iter<'_, (SharableString, V)> {
+        self.map.iter_stored()
+    }
+
     /// The earliest entry for `key`: the collapsed view's value when the key
     /// does not repeat, the first shadow's otherwise.
     ///

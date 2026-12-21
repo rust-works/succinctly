@@ -3188,6 +3188,12 @@ impl<'a> JsonString<'a> {
         self.start
     }
 
+    /// The whole document buffer this string lies in.
+    #[inline]
+    pub(crate) fn document_text(&self) -> &'a [u8] {
+        self.text
+    }
+
     /// The byte offset immediately past the closing quote in the document
     /// text -- a forward scan bounded by this string's own length, not a
     /// rank/select lookup. Lets a caller that only has this key (not the

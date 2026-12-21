@@ -13489,6 +13489,18 @@ pub(crate) fn bridge_shared_for_value<S: EvalSemantics, W: Clone + AsRef<[u64]>>
     Some(shared)
 }
 
+#[inline]
+fn is_bridged_tostring_marked(s: &crate::json::light::JsonString<'_>, decoded: &str) -> bool {
+    super::tostring_style::has_marks()
+        && super::presentation_bridge::active()
+        && super::presentation_bridge::lookup_marked_string(
+            s.document_text().as_ptr() as usize,
+            s.start(),
+            decoded,
+        )
+        .is_some()
+}
+
 /// The container at `value`'s node of a bridge document `presentation_bridge` registered, as the
 /// built value it was written from, with that value's presentation handles (ADR-0030 P2, #5429):
 /// its own table, and the node its parent's table names, as its own handle. `None`, and the
@@ -13502,6 +13514,14 @@ fn presented_for_value<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
     let text = match value {
         StandardJson::Array(elements) => elements.document_text()?,
         StandardJson::Object(fields) => fields.document_text()?,
+        StandardJson::String(s) if super::tostring_style::has_marks() => {
+            let decoded = s.as_str().ok()?;
+            return super::presentation_bridge::lookup_marked_string(
+                s.document_text().as_ptr() as usize,
+                s.start(),
+                &decoded,
+            );
+        }
         _ => return None,
     };
     let cursor = standard_json_node_cursor(value)?;
@@ -25443,7 +25463,7 @@ pub(crate) fn eval_owned_string_stage<S: EvalSemantics>(
                 None => input.clone(),
             })
         }
-        Expr::Builtin(Builtin::ToString) => Some(input.clone()),
+        Expr::Builtin(Builtin::ToString) => Some(tostring_owned_borrowed::<S>(input)),
         Expr::Builtin(Builtin::AsciiUpcase) => {
             Some(OwnedValue::String(text.to_ascii_uppercase().into()))
         }
@@ -27601,10 +27621,7 @@ fn eval_owned_door_arm<S: EvalSemantics>(
             }
             _ => return None,
         },
-        Builtin::ToString => match input {
-            OwnedValue::String(_) => input.clone(),
-            _ => OwnedValue::String(tostring_text::<S>(input, false).into()),
-        },
+        Builtin::ToString => tostring_owned_borrowed::<S>(input),
         // #5816: a literal needle in a string, through the cursor builtin's own search. jq mode
         // only: yq has none of these (its lexer rejects them) and they stay the evaluator's there.
         Builtin::Index(needle) | Builtin::Rindex(needle) if S::TAG == EvalTag::Jq => {
@@ -33606,10 +33623,7 @@ fn owned_state_text_direct<S: EvalSemantics>(
                     (None, [read]) => owned_state_scalar_direct::<S>(read, state),
                     (None, _) => None,
                 };
-                value.map(|value| match value {
-                    OwnedValue::String(_) => value,
-                    other => OwnedValue::String(tostring_text::<S>(&other, false).into()),
-                })
+                value.map(tostring_owned::<S>)
             }
             None => None,
         },
@@ -35535,7 +35549,11 @@ pub(crate) fn arith_add<S: EvalSemantics>(
     match (left, right) {
         // String concatenation
         (OwnedValue::String(mut a), OwnedValue::String(b)) => {
+            let marked = S::TAG == EvalTag::Yq && super::tostring_style::take_unique_mark(&a);
             a.push_str(&b);
+            if marked {
+                super::tostring_style::mark(&mut a);
+            }
             Ok(OwnedValue::String(a))
         }
         // Array concatenation. #2889: an *empty right* operand returns
@@ -35656,7 +35674,11 @@ pub(crate) fn arith_add<S: EvalSemantics>(
         (OwnedValue::String(mut s), other)
             if yq_scalar_string_concat_is_ok::<S>() && other.is_number_or_bool() =>
         {
+            let marked = super::tostring_style::take_unique_mark(&s);
             s.push_str(&owned_to_string::<S>(&other));
+            if marked {
+                super::tostring_style::mark(&mut s);
+            }
             Ok(OwnedValue::String(s))
         }
         (other, OwnedValue::String(s))
@@ -36099,7 +36121,11 @@ pub(super) fn arith_mul<S: EvalSemantics>(
                                 result.push_str(&s);
                             }
                         }
-                        Ok(OwnedValue::String(result.into()))
+                        let mut out = SharableString::from(result);
+                        if S::TAG == EvalTag::Yq && super::tostring_style::is_marked(&s) {
+                            super::tostring_style::mark(&mut out);
+                        }
+                        Ok(OwnedValue::String(out))
                     }
                 }
                 // Type mismatch -- `left`/`right` were never consumed by
@@ -38875,8 +38901,10 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // Phase 5: String Functions
         Builtin::AsciiDowncase => builtin_ascii_downcase::<W>(value, optional),
         Builtin::AsciiUpcase => builtin_ascii_upcase::<W>(value, optional),
-        Builtin::Downcase => builtin_unicode_case::<W>(value, optional, false),
-        Builtin::Upcase => builtin_unicode_case::<W>(value, optional, true),
+        Builtin::Downcase => {
+            builtin_unicode_case::<W>(value, optional, false, S::TAG == EvalTag::Yq)
+        }
+        Builtin::Upcase => builtin_unicode_case::<W>(value, optional, true, S::TAG == EvalTag::Yq),
         Builtin::Ltrimstr(s) => builtin_ltrimstr::<W, S>(s, value, optional),
         Builtin::Rtrimstr(s) => builtin_rtrimstr::<W, S>(s, value, optional),
         Builtin::Startswith(s) => builtin_startswith::<W, S>(s, value, optional),
@@ -39133,7 +39161,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::NullLit => QueryResult::Owned(OwnedValue::Null),
 
         // Phase 10: String functions
-        Builtin::Trim => builtin_trim::<W>(value, optional),
+        Builtin::Trim => builtin_trim::<W>(value, optional, S::TAG == EvalTag::Yq),
         Builtin::Ltrim => builtin_ltrim::<W>(value, optional),
         Builtin::Rtrim => builtin_rtrim::<W>(value, optional),
 
@@ -39153,7 +39181,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::Tag => builtin_tag::<W>(value),
         Builtin::Anchor => builtin_anchor::<W>(),
         Builtin::Alias => builtin_alias::<W, S>(value),
-        Builtin::Style => builtin_style::<W>(),
+        Builtin::Style => builtin_style::<W>(value, S::TAG == EvalTag::Yq),
         Builtin::Kind => builtin_kind::<W>(value),
         Builtin::Line => builtin_line::<W>(),
         Builtin::Column => builtin_column::<W>(),
@@ -41709,12 +41737,18 @@ fn builtin_unicode_case<W: Clone + AsRef<[u64]>>(
     value: StandardJson<'_, W>,
     optional: bool,
     upper: bool,
+    is_yq: bool,
 ) -> QueryResult<'_, W> {
     match &value {
         StandardJson::String(s) => match s.as_str() {
             Ok(cow) => {
+                let marked = is_yq && is_bridged_tostring_marked(s, cow.as_ref());
                 let mapped: String = cow.chars().map(|c| simple_case(c, upper)).collect();
-                QueryResult::Owned(OwnedValue::String(mapped.into()))
+                let mut out = SharableString::from(mapped);
+                if marked {
+                    super::tostring_style::mark(&mut out);
+                }
+                QueryResult::Owned(OwnedValue::String(out))
             }
             Err(e) => QueryResult::Error(EvalError::decode_failure(e.message())),
         },
@@ -47934,10 +47968,34 @@ pub(crate) fn tostring_owned<S: EvalSemantics>(owned: OwnedValue) -> OwnedValue 
 /// written in (block when it was built by the filter), not jq's JSON text (#1130); jq mode keeps
 /// the JSON. `flow` means nothing to a scalar.
 pub(crate) fn tostring_owned_styled<S: EvalSemantics>(owned: OwnedValue, flow: bool) -> OwnedValue {
-    if let OwnedValue::String(_) = owned {
-        return owned;
+    if let OwnedValue::String(s) = owned {
+        return if S::TAG == EvalTag::Yq && super::tostring_style::is_marked(&s) {
+            OwnedValue::String(SharableString::from(s.as_str()))
+        } else {
+            OwnedValue::String(s)
+        };
     }
-    OwnedValue::String(tostring_text::<S>(&owned, flow).into())
+    let mut s = SharableString::from(tostring_text::<S>(&owned, flow));
+    if S::TAG == EvalTag::Yq {
+        super::tostring_style::mark(&mut s);
+    }
+    OwnedValue::String(s)
+}
+
+/// Borrowed twin of [`tostring_owned`], for owned fast paths that borrow their input.
+fn tostring_owned_borrowed<S: EvalSemantics>(input: &OwnedValue) -> OwnedValue {
+    if let OwnedValue::String(s) = input {
+        return if S::TAG == EvalTag::Yq && super::tostring_style::is_marked(s) {
+            OwnedValue::String(SharableString::from(s.as_str()))
+        } else {
+            input.clone()
+        };
+    }
+    let mut s = SharableString::from(tostring_text::<S>(input, false));
+    if S::TAG == EvalTag::Yq {
+        super::tostring_style::mark(&mut s);
+    }
+    OwnedValue::String(s)
 }
 
 /// The text `tostring` makes of a value that is not a string: the one definition the generic
@@ -120307,10 +120365,7 @@ pub(crate) fn eval_owned_fast_path<S: EvalSemantics>(
         // A string is handed back as it is, the same handle, as
         // `tostring_owned` does on the other routes (#3191) -- borrowed
         // here, so only a string is cloned, never a container to render.
-        Expr::Builtin(Builtin::ToString) => Some(Ok(Some(match input {
-            OwnedValue::String(_) => input.clone(),
-            _ => OwnedValue::String(tostring_text::<S>(input, false).into()),
-        }))),
+        Expr::Builtin(Builtin::ToString) => Some(Ok(Some(tostring_owned_borrowed::<S>(input)))),
         // #2086: `. + <literal>` (the common string/number-accumulator
         // shape a `reduce`/`foreach`/`until`/`while` UPDATE body takes,
         // `$x` already folded into a `Literal` by `substitute_vars` before
@@ -123695,10 +123750,8 @@ fn eval_owned_door_pipe<S: EvalSemantics>(expr: &Expr, input: &OwnedValue) -> Op
         // #7132: every value door, the composed ones too, so `length > 5 | if . then 1 else 0 end`
         // is answered stage by stage as a fold's operand reads it.
         let next = eval_owned_value_doors::<S>(stage, at).or_else(|| {
-            matches!(unwrap_paren(stage), Expr::Builtin(Builtin::ToString)).then(|| match at {
-                OwnedValue::String(_) => at.clone(),
-                _ => OwnedValue::String(tostring_text::<S>(at, false).into()),
-            })
+            matches!(unwrap_paren(stage), Expr::Builtin(Builtin::ToString))
+                .then(|| tostring_owned_borrowed::<S>(at))
         })?;
         current = Some(next);
     }
@@ -152942,12 +152995,20 @@ fn builtin_strenv<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 fn builtin_trim<W: Clone + AsRef<[u64]>>(
     value: StandardJson<'_, W>,
     optional: bool,
+    is_yq: bool,
 ) -> QueryResult<'_, W> {
     match &value {
         // #1620/#1660: an undecodable string must raise, not silently
         // substitute an empty string.
         StandardJson::String(s) => match s.as_str() {
-            Ok(cow) => QueryResult::Owned(OwnedValue::String(cow.trim().into())),
+            Ok(cow) => {
+                let marked = is_yq && is_bridged_tostring_marked(s, cow.as_ref());
+                let mut out = SharableString::from(cow.trim());
+                if marked {
+                    super::tostring_style::mark(&mut out);
+                }
+                QueryResult::Owned(OwnedValue::String(out))
+            }
             Err(e) => QueryResult::Error(EvalError::decode_failure(e.message())),
         },
         _ if optional => QueryResult::None,
@@ -155809,7 +155870,19 @@ fn builtin_anchor<'a, W: Clone + AsRef<[u64]>>() -> QueryResult<'a, W> {
 /// `src/jq/eval_generic.rs`'s `Builtin::Style` arm (#709) resolves the real
 /// block/flow/quote style for YAML input; `""` is also correct here for
 /// JSON input, which has no style concept.
-fn builtin_style<'a, W: Clone + AsRef<[u64]>>() -> QueryResult<'a, W> {
+fn builtin_style<W: Clone + AsRef<[u64]>>(
+    value: StandardJson<'_, W>,
+    is_yq: bool,
+) -> QueryResult<'_, W> {
+    if is_yq {
+        if let StandardJson::String(s) = &value {
+            if let Ok(decoded) = s.as_str() {
+                if is_bridged_tostring_marked(s, decoded.as_ref()) {
+                    return QueryResult::Owned(OwnedValue::String("double".into()));
+                }
+            }
+        }
+    }
     QueryResult::Owned(OwnedValue::String(String::new().into()))
 }
 

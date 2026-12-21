@@ -135,6 +135,8 @@ mod imp {
         source: OwnedValue,
         /// Built on the first read, in BP order.
         table: OnceCell<Vec<Node>>,
+        /// Byte offsets of `tostring`-marked strings in `text`, in ascending order (#9492).
+        marked_offsets: Vec<(usize, OwnedValue)>,
     }
 
     thread_local! {
@@ -148,12 +150,17 @@ mod imp {
         ACTIVE.with(Cell::get)
     }
 
-    pub(crate) fn register(text: usize, source: OwnedValue) {
+    pub(crate) fn register(
+        text: usize,
+        source: OwnedValue,
+        marked_offsets: Vec<(usize, OwnedValue)>,
+    ) {
         DOCS.with(|d| {
             d.borrow_mut().push(Registration {
                 text,
                 source,
                 table: OnceCell::new(),
+                marked_offsets,
             });
         });
         ACTIVE.with(|a| a.set(true));
@@ -182,6 +189,38 @@ mod imp {
             let table = reg.table.get_or_init(|| table_of(&reg.source));
             let i = table.binary_search_by_key(&position, |n| n.position).ok()?;
             Some((table[i].src, table[i].value.clone()))
+        })
+    }
+
+    /// The `tostring`-marked string recorded at byte offset `byte_start` of the document whose
+    /// text starts at `text`, when its text matches `decoded` (#9492).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn lookup_marked_string(
+        text: usize,
+        byte_start: usize,
+        decoded: &str,
+    ) -> Option<OwnedValue> {
+        DOCS.with(|d| {
+            let d = d.borrow();
+            let reg = d.iter().rev().find(|r| r.text == text)?;
+            if reg.marked_offsets.is_empty() {
+                return None;
+            }
+            let i = reg
+                .marked_offsets
+                .binary_search_by_key(&byte_start, |(pos, _)| *pos)
+                .ok()?;
+            let shared = &reg.marked_offsets[i].1;
+            match shared {
+                OwnedValue::String(marked)
+                    if super::super::tostring_style::is_marked(marked)
+                        && marked.as_str() == decoded =>
+                {
+                    Some(shared.clone())
+                }
+                _ => None,
+            }
         })
     }
 
@@ -227,6 +266,15 @@ mod imp {
                         walk(field, elems.and_then(|e| e[at]), depth + 1, k, out);
                     }
                 }
+                OwnedValue::String(s)
+                    if src.is_some() || super::super::tostring_style::is_marked(s) =>
+                {
+                    out.push(Node {
+                        position,
+                        src,
+                        value: Some(value.clone()),
+                    });
+                }
                 _ => {
                     if src.is_some() {
                         out.push(Node {
@@ -253,13 +301,19 @@ mod imp {
 mod imp {
     use super::super::value::SrcRef;
     use super::OwnedValue;
+    use alloc::vec::Vec;
 
     #[inline]
     pub(crate) fn active() -> bool {
         false
     }
 
-    pub(crate) fn register(_text: usize, _source: OwnedValue) {}
+    pub(crate) fn register(
+        _text: usize,
+        _source: OwnedValue,
+        _marked_offsets: Vec<(usize, OwnedValue)>,
+    ) {
+    }
 
     pub(crate) fn unregister(_text: usize) {}
 
@@ -269,9 +323,17 @@ mod imp {
     ) -> Option<(Option<SrcRef>, Option<OwnedValue>)> {
         None
     }
+
+    pub(crate) fn lookup_marked_string(
+        _text: usize,
+        _byte_start: usize,
+        _decoded: &str,
+    ) -> Option<OwnedValue> {
+        None
+    }
 }
 
-pub(crate) use imp::{active, lookup, register, unregister};
+pub(crate) use imp::{active, lookup, lookup_marked_string, register, unregister};
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
