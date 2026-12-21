@@ -2745,6 +2745,12 @@ pub struct NodeSource {
     /// What the container's node was written as, for a write that encodes it (#9420,
     /// `node_text`).
     pub(crate) text: Option<alloc::rc::Rc<super::node_text::NodeText>>,
+    /// Whether this container was written in YAML flow style (step 5d of ADR-0034, #6547):
+    /// carried on a collection key handed out by `to_entries`, so `with_entries` and
+    /// `from_entries` keep the key's own flow style and `to_entries` after a mapping copy
+    /// (`. + {} | to_entries`) still prints it in flow style. Cleared automatically on any
+    /// mutation of the container (`clear_source`).
+    pub flow: bool,
 }
 
 impl NodeSource {
@@ -2760,6 +2766,7 @@ impl NodeSource {
             elems_start: 0,
             elems_len: 0,
             text: None,
+            flow: false,
         }
     }
 
@@ -2768,6 +2775,13 @@ impl NodeSource {
     #[inline]
     pub const fn with_node(mut self, node: SrcRef) -> Self {
         self.node = Some(node);
+        self
+    }
+
+    /// Marks whether this container was written in YAML flow style (step 5d of ADR-0034, #6547).
+    #[inline]
+    pub const fn with_flow(mut self, flow: bool) -> Self {
+        self.flow = flow;
         self
     }
 
@@ -2809,6 +2823,7 @@ impl NodeSource {
             elems_start: u32::try_from(self.elems_start as usize + from).ok()?,
             elems_len: u32::try_from(len).ok()?,
             text: None,
+            flow: false,
         })
     }
 }
@@ -7510,6 +7525,7 @@ impl OwnedValue {
         // its handles for the stage on the other side (`presentation_bridge`).
         if S::TAG == EvalTag::Yq
             && (crate::jq::presentation_src::stamped()
+                || crate::jq::presentation_src::has_flow()
                 || crate::jq::node_text::active()
                 || crate::jq::tostring_style::has_any_marks())
         {
@@ -7543,9 +7559,12 @@ impl OwnedValue {
             self.is_scalar_root(),
             facts,
         )?;
-        // #9420: a right side or an update body is re-indexed here.
+        // #9420/#6547: a right side or an update body is re-indexed here.
         if S::TAG == EvalTag::Yq
-            && (crate::jq::node_text::active() || crate::jq::tostring_style::has_any_marks())
+            && (crate::jq::presentation_src::stamped()
+                || crate::jq::presentation_src::has_flow()
+                || crate::jq::node_text::active()
+                || crate::jq::tostring_style::has_any_marks())
         {
             doc.register_presentation(self);
         }

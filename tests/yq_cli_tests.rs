@@ -5906,15 +5906,13 @@ fn test_yq_streaming_routes_keep_both_colliding_complex_keys_2519() -> Result<()
             &["-o", "json"],
             "{\n  \"\": \"v1\",\n  \"\": \"v2\"\n}\n",
         ),
-        // Each key is the list it is (step 5 of ADR-0034, #6547), as in yq.
+        // Each key is the list it is, keeping its flow style (step 5 of ADR-0034, #6547), as in yq.
         (TWO, "keys", &[], "- [1]\n- [2]\n"),
-        // yq writes each key in flow style, `key: [1]` (step 5 of ADR-0034 carries the node, not
-        // yet its style).
         (
             TWO,
             "to_entries",
             &[],
-            "- key:\n    - 1\n  value: v1\n- key:\n    - 2\n  value: v2\n",
+            "- key: [1]\n  value: v1\n- key: [2]\n  value: v2\n",
         ),
         (TWO, "length", &[], "2\n"),
         (TWO, "has(\"\")", &[], "true\n"),
@@ -6044,22 +6042,22 @@ const TWO_ALIASES_NAMING_EQUAL_SCALARS: &str =
 fn test_yq_merge_keys_keep_colliding_complex_keys_in_streams_3467() -> Result<()> {
     let rows: &[(&str, &str, &str)] = &[
         (MERGED_VS_LOCAL_COMPLEX, "[.b[]] | length", "1\n"),
-        // yq lists the `<<` itself (#4954), and writes `[2]` in flow style.
+        // yq lists the `<<` itself (#4954); each collection key keeps its flow style (#6547).
         (
             MERGED_VS_LOCAL_COMPLEX,
             ".b | to_entries | map(.key)",
-            "- - 1\n- - 2\n",
+            "- [1]\n- [2]\n",
         ),
         (
             MERGED_VS_LOCAL_COMPLEX,
             ".b | to_entries",
-            "- key:\n    - 1\n  value: x\n- key:\n    - 2\n  value: y\n",
+            "- key: [1]\n  value: x\n- key: [2]\n  value: y\n",
         ),
         (TWO_MERGE_SOURCES_COMPLEX, "[.b[]] | length", "1\n"),
         (
             TWO_MERGE_SOURCES_COMPLEX,
             ".b | to_entries | map(.key)",
-            "- - 2\n- - 1\n",
+            "- [2]\n- [1]\n",
         ),
         (MERGED_COMPLEX_VS_GENUINE_EMPTY, "[.b[]] | length", "1\n"),
         // Keys that only *look* alike stay two entries: `[1]` against `["1"]`
@@ -6171,11 +6169,11 @@ fn test_yq_merge_keys_still_override_ordinary_and_genuine_empty_keys_3467() -> R
     const GENUINE_EMPTY: &str = "a: &a\n  \"\": 1\nb:\n  <<: *a\n  \"\": 2\n";
     let rows: &[(&str, &str, &str)] = &[
         (MERGED_VS_LOCAL_IDENTICAL_COMPLEX, "[.b[]] | length", "1\n"),
-        // yq lists the `<<` first (#4954), and writes `[1]` in flow style.
+        // yq lists the `<<` first (#4954); `[1]` keeps its flow style (#6547).
         (
             MERGED_VS_LOCAL_IDENTICAL_COMPLEX,
             ".b | to_entries",
-            "- key:\n    - 1\n  value: y\n",
+            "- key: [1]\n  value: y\n",
         ),
         // Each key is written as the node it is (#6547). Where a local key overrides a merged one,
         // yq also keeps the `!!merge <<: *a` line, which this write still spells out.

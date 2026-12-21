@@ -570,3 +570,145 @@ fn a_collection_key_is_the_node_it_is_6547() -> Result<()> {
     }
     Ok(())
 }
+
+/// A collection key keeps its own flow style through `to_entries`, `with_entries` and
+/// `from_entries`, including after mapping copies and writes, while `-P` expands it to block style
+/// and mutations to `.key` clear the inherited source (step 5d of ADR-0034, #6547).
+#[test]
+#[rustfmt::skip]
+fn a_collection_key_keeps_its_flow_style_6547() -> Result<()> {
+    let flow_seq = "? [1, 2]\n: v\nw: 1\n";
+    let flow_map = "? {a: 1}\n: v\nw: 1\n";
+    let blk_seq = "? - 1\n  - 2\n: v\nw: 1\n";
+    let blk_map = "? a: 1\n: v\nw: 1\n";
+    let m_flow = "m: {? [1, 2] : a, x: e, 1: f}\n";
+    let m_blk_flow_keys = "m:\n  ? [1, 2]\n  : a\n  ? {b: 2}\n  : c\n  x: e\n";
+    let nested_blk = "? - [1, 2]\n  - {a: 3}\n: v\n";
+    let nested_flow = "? [[1, 2], {a: 3}]\n: v\n";
+    let nested_map = "? {a: [1, 2], b: {c: 3}}\n: v\n";
+    let tagged_nested = "m:\n  ? {1: x, !t q: 2, ? [3] : 4}\n  : v\n";
+    let multi = "? [1]\n: a\n? {b: 2}\n: c\n? - 3\n: d\n";
+    let empty = "? []\n: a\n? {}\n: b\n";
+    let ea_docs = "m: {? [1, 2] : a}\n---\nm: {? {b: 3} : c}\n";
+    let yq_rows: &[(&str, &str, &[&str], &str)] = &[
+        // Flow sequence key: direct, -P, -o=json, copied mapping, mutations on value, positioned.
+        (flow_seq, "to_entries", &[], "- key: [1, 2]\n  value: v\n- key: w\n  value: 1\n"),
+        (flow_seq, "to_entries", &["-P"], "- key:\n    - 1\n    - 2\n  value: v\n- key: w\n  value: 1\n"),
+        (flow_seq, "to_entries", &["-o=json", "-I=0"], "[{\"key\":[1,2],\"value\":\"v\"},{\"key\":\"w\",\"value\":1}]\n"),
+        (flow_seq, "with_entries(.)", &[], "? [1, 2]\n: v\nw: 1\n"),
+        (flow_seq, "with_entries(.)", &["-P"], "? - 1\n  - 2\n: v\nw: 1\n"),
+        (flow_seq, "to_entries | from_entries", &[], "? [1, 2]\n: v\nw: 1\n"),
+        (flow_seq, "to_entries | from_entries", &["-P"], "? - 1\n  - 2\n: v\nw: 1\n"),
+        (flow_seq, "with_entries(.value = 2)", &[], "? [1, 2]\n: 2\nw: 2\n"),
+        (flow_seq, "with_entries(select(.value == \"v\"))", &[], "? [1, 2]\n: v\n"),
+        (flow_seq, "with_entries(select(.value == \"v\") | .value |= upcase)", &[], "? [1, 2]\n: V\n"),
+        (flow_seq, "with_entries(.value = key)", &[], "? [1, 2]\n: 0\nw: 1\n"),
+        (flow_seq, "(. + {}) | to_entries", &[], "- key: [1, 2]\n  value: v\n- key: w\n  value: 1\n"),
+        (flow_seq, "(. + {}) | to_entries", &["-P"], "- key:\n    - 1\n    - 2\n  value: v\n- key: w\n  value: 1\n"),
+        (flow_seq, "(. + {}) | with_entries(.)", &[], "? [1, 2]\n: v\nw: 1\n"),
+        (flow_seq, "(. + {}) | with_entries(.)", &["-P"], "? - 1\n  - 2\n: v\nw: 1\n"),
+        (flow_seq, "(. + {}) | keys", &[], "- [1, 2]\n- w\n"),
+        (flow_seq, "to_entries | .[0].key", &[], "[1, 2]\n"),
+        (flow_seq, "to_entries | map(.key)", &[], "- [1, 2]\n- w\n"),
+        (flow_seq, ".[] | key", &[], "[1, 2]\nw\n"),
+        // Flow mapping key.
+        (flow_map, "to_entries", &[], "- key: {a: 1}\n  value: v\n- key: w\n  value: 1\n"),
+        (flow_map, "to_entries", &["-P"], "- key:\n    a: 1\n  value: v\n- key: w\n  value: 1\n"),
+        (flow_map, "with_entries(.)", &[], "? {a: 1}\n: v\nw: 1\n"),
+        (flow_map, "with_entries(.)", &["-P"], "? a: 1\n: v\nw: 1\n"),
+        (flow_map, "to_entries | from_entries", &[], "? {a: 1}\n: v\nw: 1\n"),
+        (flow_map, "to_entries | from_entries", &["-P"], "? a: 1\n: v\nw: 1\n"),
+        (flow_map, "with_entries(.value = 2)", &[], "? {a: 1}\n: 2\nw: 2\n"),
+        (flow_map, "(. + {}) | to_entries", &[], "- key: {a: 1}\n  value: v\n- key: w\n  value: 1\n"),
+        (flow_map, "(. + {}) | to_entries", &["-P"], "- key:\n    a: 1\n  value: v\n- key: w\n  value: 1\n"),
+        (flow_map, "(. + {}) | with_entries(.)", &[], "? {a: 1}\n: v\nw: 1\n"),
+        (flow_map, "(. + {}) | with_entries(.)", &["-P"], "? a: 1\n: v\nw: 1\n"),
+        (flow_map, "(. + {}) | to_entries | reverse | from_entries", &[], "w: 1\n? {a: 1}\n: v\n"),
+        (flow_map, "(. + {}) | keys", &[], "- {a: 1}\n- w\n"),
+        (flow_map, "(. + {}) | keys", &["-P"], "- a: 1\n- w\n"),
+        (flow_map, "to_entries | .[0].key", &[], "{a: 1}\n"),
+        // Block sequence and mapping keys stay block.
+        (blk_seq, "to_entries", &[], "- key:\n    - 1\n    - 2\n  value: v\n- key: w\n  value: 1\n"),
+        (blk_seq, "with_entries(.)", &[], "? - 1\n  - 2\n: v\nw: 1\n"),
+        (blk_seq, "(. + {}) | to_entries", &[], "- key:\n    - 1\n    - 2\n  value: v\n- key: w\n  value: 1\n"),
+        (blk_seq, "(. + {}) | with_entries(.)", &[], "? - 1\n  - 2\n: v\nw: 1\n"),
+        (blk_map, "to_entries", &[], "- key:\n    a: 1\n  value: v\n- key: w\n  value: 1\n"),
+        (blk_map, "with_entries(.)", &[], "? a: 1\n: v\nw: 1\n"),
+        (blk_map, "(. + {}) | to_entries", &[], "- key:\n    a: 1\n  value: v\n- key: w\n  value: 1\n"),
+        (blk_map, "(. + {}) | with_entries(.)", &[], "? a: 1\n: v\nw: 1\n"),
+        // Nested mappings and write path (`.m |= with_entries(.)` runs without a presentation gate).
+        (m_flow, ".m | to_entries", &[], "- key: [1, 2]\n  value: a\n- key: x\n  value: e\n- key: 1\n  value: f\n"),
+        (m_flow, ".m | with_entries(.)", &[], "? [1, 2]\n: a\nx: e\n1: f\n"),
+        (m_blk_flow_keys, ".m | to_entries", &[], "- key: [1, 2]\n  value: a\n- key: {b: 2}\n  value: c\n- key: x\n  value: e\n"),
+        (m_blk_flow_keys, ".m | with_entries(.)", &[], "? [1, 2]\n: a\n? {b: 2}\n: c\nx: e\n"),
+        (m_blk_flow_keys, ".m |= with_entries(.)", &[], "m:\n  ? [1, 2]\n  : a\n  ? {b: 2}\n  : c\n  x: e\n"),
+        (m_blk_flow_keys, ".m |= with_entries(.value |= upcase)", &[], "m:\n  ? [1, 2]\n  : A\n  ? {b: 2}\n  : C\n  x: E\n"),
+        (m_blk_flow_keys, ".m |= (to_entries | reverse | from_entries)", &[], "m:\n  x: e\n  ? {b: 2}\n  : c\n  ? [1, 2]\n  : a\n"),
+        ("m:\n  ? [1, 2]\n  : a\n  x: e\n", ".m |= with_entries(.)", &["-P"], "m:\n  ? - 1\n    - 2\n  : a\n  x: e\n"),
+        ("m:\n  ? {b: 2}\n  : c\n  x: e\n", ".m |= with_entries(.)", &["-P"], "m:\n  ? b: 2\n  : c\n  x: e\n"),
+        // Nested containers inside collection keys.
+        (nested_blk, "to_entries", &[], "- key:\n    - [1, 2]\n    - {a: 3}\n  value: v\n"),
+        (nested_flow, "to_entries", &[], "- key: [[1, 2], {a: 3}]\n  value: v\n"),
+        (nested_flow, "with_entries(.)", &[], "? [[1, 2], {a: 3}]\n: v\n"),
+        (nested_map, "to_entries", &[], "- key: {a: [1, 2], b: {c: 3}}\n  value: v\n"),
+        (nested_map, "with_entries(.)", &[], "? {a: [1, 2], b: {c: 3}}\n: v\n"),
+        (tagged_nested, ".m | to_entries", &[], "- key: {1: x, !t q: 2, ? [3] : 4}\n  value: v\n"),
+        ("? [1, 2] # line\n: v\n", "to_entries", &[], "- key: [1, 2] # line\n  value: v\n"),
+        // Multiple collection keys and entry reordering / filtering.
+        (multi, "to_entries", &[], "- key: [1]\n  value: a\n- key: {b: 2}\n  value: c\n- key:\n    - 3\n  value: d\n"),
+        (multi, "with_entries(.)", &[], "? [1]\n: a\n? {b: 2}\n: c\n? - 3\n: d\n"),
+        (multi, "with_entries(.value = 9)", &[], "? [1]\n: 9\n? {b: 2}\n: 9\n? - 3\n: 9\n"),
+        (multi, "to_entries | reverse | from_entries", &[], "? - 3\n: d\n? {b: 2}\n: c\n? [1]\n: a\n"),
+        (multi, "with_entries(select(.value != \"c\"))", &[], "? [1]\n: a\n? - 3\n: d\n"),
+        // Empty collection keys and literal constructed `from_entries`.
+        (empty, "to_entries", &[], "- key: []\n  value: a\n- key: {}\n  value: b\n"),
+        (empty, "with_entries(.)", &[], "[]: a\n{}: b\n"),
+        (empty, "with_entries(.)", &["-P"], "[]: a\n{}: b\n"),
+        ("{}", "[{\"key\": [1, 2], \"value\": \"a\"}] | from_entries", &[], "? - 1\n  - 2\n: a\n"),
+        ("{}", "[{\"key\": {\"a\": 1}, \"value\": \"a\"}] | from_entries", &[], "? a: 1\n: a\n"),
+        // Key replacements whose kind changes match yq directly.
+        (flow_seq, "with_entries(select(.value == \"v\") | .key = \"z\")", &[], "z: v\n"),
+        (flow_seq, "with_entries(select(.value == \"v\") | .key = {\"b\": 2})", &[], "? b: 2\n: v\n"),
+        // `--eval-all` bridged collection keys.
+        (ea_docs, "[.m] | .[0] | to_entries", &["ea"], "- key: [1, 2]\n  value: a\n"),
+        (ea_docs, "[.m] | .[1] | to_entries", &["ea"], "- key: {b: 3}\n  value: c\n"),
+        (ea_docs, "[.m] | .[0] | with_entries(.)", &["ea"], "? [1, 2]\n: a\n"),
+        (ea_docs, "[.m] | .[1] | with_entries(.)", &["ea"], "? {b: 3}\n: c\n"),
+        (ea_docs, "[.m] | .[0] | to_entries", &["ea", "-P"], "- key:\n    - 1\n    - 2\n  value: a\n"),
+    ];
+    for &(doc, filter, args, expected) in yq_rows {
+        let got = run_yq_stdin(filter, doc, args)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter} {args:?} on {doc:?}");
+    }
+    // Presentation soundness: mutating or replacing `.key` clears `NodeSource` so a changed key
+    // never inherits a stale handle or style (recorded in `docs/compliance/yq/limitations.md`).
+    let sound_rows: &[(&str, &str, &str)] = &[
+        (
+            flow_seq,
+            "with_entries(select(.value == \"v\") | .key += [3])",
+            "? - 1\n  - 2\n  - 3\n: v\n",
+        ),
+        (
+            flow_seq,
+            "to_entries | map(if .value == \"v\" then .key[0] = 9 else . end)",
+            "- key:\n    - 9\n    - 2\n  value: v\n- key: w\n  value: 1\n",
+        ),
+        (
+            flow_seq,
+            "to_entries | map(if .value == \"v\" then .key = [9, 8] else . end)",
+            "- key:\n    - 9\n    - 8\n  value: v\n- key: w\n  value: 1\n",
+        ),
+        // A leading head comment is not moved to a foot comment on `key:`, while the key's own
+        // line comment stays on `key:`.
+        (
+            "# head\n? [1, 2] # line\n: v\n",
+            "to_entries",
+            "- key: [1, 2] # line\n  value: v\n",
+        ),
+    ];
+    for &(doc, filter, expected) in sound_rows {
+        let got = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter} on {doc:?}");
+    }
+    Ok(())
+}

@@ -42,11 +42,13 @@ pub(crate) fn carries_handles(value: &OwnedValue) -> bool {
             OwnedValue::Object(map) => map.source(),
             _ => None,
         };
-        src.is_some_and(|src| src.elems.is_some() || src.node.is_some())
+        src.is_some_and(|src| src.elems.is_some() || src.node.is_some() || src.flow)
     }
     own(value)
         || match value {
-            OwnedValue::Array(arr) => arr.iter().any(own),
+            OwnedValue::Array(arr) => arr.iter().any(|item| {
+                own(item) || matches!(item, OwnedValue::Object(map) if map.values().any(own))
+            }),
             OwnedValue::Object(map) => map.values().any(own),
             _ => false,
         }
@@ -241,7 +243,7 @@ mod imp {
                 OwnedValue::Array(items) => {
                     out.push(Node {
                         position,
-                        src,
+                        src: src.or_else(|| items.source().and_then(|s| s.node)),
                         value: Some(value.clone()),
                     });
                     let elems = items.source().and_then(|s| s.elem_refs(items.len()));
@@ -252,7 +254,7 @@ mod imp {
                 OwnedValue::Object(map) => {
                     out.push(Node {
                         position,
-                        src,
+                        src: src.or_else(|| map.source().and_then(|s| s.node)),
                         value: Some(value.clone()),
                     });
                     // A table is in entry order, which is occurrence order only without a
