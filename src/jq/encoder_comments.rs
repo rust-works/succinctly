@@ -318,7 +318,7 @@ pub struct TomlCommentNode {
     pub members: TomlCommentMembers,
 }
 
-/// What a [`TomlCommentNode`]'s members are: a mapping's entries or a sequence's items.
+/// Members of a [`TomlCommentNode`]: a mapping's entries or a sequence's items.
 #[derive(Debug, Clone, Default)]
 pub enum TomlCommentMembers {
     #[default]
@@ -327,7 +327,6 @@ pub enum TomlCommentMembers {
     Seq(Vec<TomlCommentNode>),
 }
 
-/// Which comment slot a TOML decoder lookup asks for (#9494).
 #[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TomlCommentSlot {
@@ -336,7 +335,6 @@ pub(crate) enum TomlCommentSlot {
     Foot,
 }
 
-/// One path segment from the document root into a [`TomlCommentNode`].
 #[cfg(feature = "std")]
 pub(crate) enum TomlCommentStep {
     Key(String),
@@ -386,8 +384,6 @@ pub(crate) fn has_toml_decoder_comments() -> bool {
     HAS_TOML_DECODER_COMMENTS.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Look up the comment yq's TOML decoder placed on the node `resolve` locates in `doc_text`
-/// (#9494). Returns `None` when `doc_text` is not a registered TOML document.
 #[cfg(feature = "std")]
 pub(crate) fn toml_decoder_comment(
     doc_text: &[u8],
@@ -403,13 +399,13 @@ pub(crate) fn toml_decoder_comment(
             guard
                 .iter()
                 .rev()
-                .find(|(idx, bytes, _)| *idx == fi && bytes.as_slice() == doc_text)
+                .find(|(idx, b, _)| *idx == fi && b.as_slice() == doc_text)
         })
         .or_else(|| {
             guard
                 .iter()
                 .rev()
-                .find(|(_, bytes, _)| bytes.as_slice() == doc_text)
+                .find(|(_, b, _)| b.as_slice() == doc_text)
         })?;
     if matches!(slot, TomlCommentSlot::Foot) {
         return Some(String::new());
@@ -432,9 +428,9 @@ pub(crate) fn toml_decoder_comment(
         node = next;
     }
     let raw = if matches!(slot, TomlCommentSlot::Head) {
-        node.head.as_str()
+        &node.head
     } else {
-        node.line.as_str()
+        &node.line
     };
     if raw.is_empty() {
         return Some(String::new());

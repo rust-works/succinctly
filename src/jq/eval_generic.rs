@@ -8941,8 +8941,7 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
     Some(text)
 }
 
-/// Look up the comment yq's TOML decoder attached to `cursor` (#9494), or `None` for any other
-/// document.
+/// Look up the comment yq's TOML decoder attached to `cursor` (#9494), or `None`.
 #[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
@@ -8973,8 +8972,7 @@ fn toml_decoder_comment_for<C: DocumentCursor>(
     })
 }
 
-/// `line_comment` of a node cursor, consulting registered `-p toml` decoder comments first
-/// (#9494).
+/// `line_comment` of a node cursor, consulting `-p toml` decoder comments first (#9494).
 #[cfg_attr(not(feature = "std"), allow(clippy::extra_unused_type_parameters))]
 fn line_comment_of_cursor<S: EvalSemantics, C: DocumentCursor>(
     cursor: &C,
@@ -8998,8 +8996,7 @@ fn line_comment_of_cursor<S: EvalSemantics, C: DocumentCursor>(
     Ok(joined)
 }
 
-/// `foot_comment` of a node cursor, consulting registered `-p toml` decoder comments first
-/// (#9494).
+/// `foot_comment` of a node cursor, consulting `-p toml` decoder comments first (#9494).
 #[cfg_attr(not(feature = "std"), allow(clippy::extra_unused_type_parameters))]
 fn foot_comment_of_cursor<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> String {
     #[cfg(feature = "std")]
@@ -27784,7 +27781,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         | Expr::AlternativeAssign { .. }
         | Expr::Update { .. }
             if cursor.is_some()
-                && needs_path_context(expr)
+                && (needs_path_context(expr) || yq_assign_rhs_reads_node_metadata::<S>(expr))
                 && owned_identity_pipe_supported(core::slice::from_ref(expr)) =>
         {
             collect_each_generic::<S, V>(expr, value, optional, cursor)
@@ -28347,6 +28344,18 @@ fn eval_positioned_stage_generic<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+/// Whether `expr` is a yq assignment whose RHS reads node metadata (LHS does not, #9494).
+fn yq_assign_rhs_reads_node_metadata<S: EvalSemantics>(expr: &Expr) -> bool {
+    S::TAG == EvalTag::Yq
+        && matches!(
+            expr,
+            Expr::Assign { path, value }
+                | Expr::CompoundAssign { path, value, .. }
+                | Expr::AlternativeAssign { path, value }
+                if !expr_reads_any_node_metadata(path) && expr_reads_any_node_metadata(value)
+        )
+}
+
 /// [`eval_each_generic`]'s `recurse`-family arm (#2693) -- the generic twin
 /// of `eval::each_recurse`, over the same shared [`each_recurse_walk`], so
 /// the two evaluators cannot drift on #490/#635/#636/#842/#854's rules or on
@@ -28581,7 +28590,7 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         | Expr::AlternativeAssign { .. }
         | Expr::Update { .. }
             if cursor.is_some()
-                && needs_path_context(expr)
+                && (needs_path_context(expr) || yq_assign_rhs_reads_node_metadata::<S>(expr))
                 && owned_identity_pipe_supported(core::slice::from_ref(expr)) =>
         {
             eval_positioned_stage_generic::<S, V>(expr, cursor.expect("guarded"), optional, sink)
