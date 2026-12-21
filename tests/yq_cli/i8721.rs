@@ -753,8 +753,8 @@ fn test_explode_order_soundness_and_v1_declines_expand_cleanly_8721() -> Result<
 }
 
 /// Soundness declines for anchor redeclaration before `<<`, `--sort-keys` overrides sorting before
-/// `"<<"`, metadata writes on merged keys, quoted/`!!str` merge keys, and per-item comments on
-/// sequence `<<:` entries (#8721).
+/// `"<<"`, quoted/`!!str` merge keys, and per-item comments on sequence `<<:` entries; metadata
+/// writes on merged keys land on the anchor (#8721, #9464).
 #[test]
 fn test_soundness_redecl_sort_keys_and_metadata_writes_8721() -> Result<()> {
     const SORT_OVERRIDE: &str = "x: &c\n  \"1\": 1\n  r: 2\ny:\n  <<: *c\n  \"1\": 999\n  i: 3\n";
@@ -800,26 +800,26 @@ fn test_soundness_redecl_sort_keys_and_metadata_writes_8721() -> Result<()> {
             "x: &c\n  r: 2\ny:\n  \"1\": 999\n  !!merge <<: *c\n  i: 4\n",
             "{\"x\":{\"r\":2},\"y\":{\"1\":999,\"r\":2,\"i\":4}}\n",
         ),
-        // Metadata writes on merged keys decline folding so they are never silently discarded.
+        // Metadata writes on merged keys land on the anchor and keep `<<: *c` folded (#9464).
         (
             BASIC,
             ".y.r line_comment = \"hi\"",
             &[][..],
-            "x: &c\n  r: 1\ny:\n  r: 1 # hi\n  i: 2\n",
+            "x: &c\n  r: 1 # hi\ny:\n  !!merge <<: *c\n  i: 2\n",
             "{\"x\":{\"r\":1},\"y\":{\"r\":1,\"i\":2}}\n",
         ),
         (
             BASIC,
             ".y.r tag = \"!custom\"",
             &[][..],
-            "x: &c\n  r: 1\ny:\n  r: !custom 1\n  i: 2\n",
+            "x: &c\n  r: !custom 1\ny:\n  !!merge <<: *c\n  i: 2\n",
             "{\"x\":{\"r\":1},\"y\":{\"r\":1,\"i\":2}}\n",
         ),
         (
             STRING_R,
             ".y.r style = \"single\"",
             &[][..],
-            "x: &c\n  r: hello\ny:\n  r: 'hello'\n  i: 2\n",
+            "x: &c\n  r: 'hello'\ny:\n  !!merge <<: *c\n  i: 2\n",
             "{\"x\":{\"r\":\"hello\"},\"y\":{\"r\":\"hello\",\"i\":2}}\n",
         ),
         // Quoted `"<<": *c` and `!!str <<: *c` are ordinary string keys (#8740), not `!!merge`
