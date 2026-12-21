@@ -140,6 +140,7 @@ mod lazy;
 mod local_zone;
 mod locale_time;
 mod math;
+mod node_text;
 #[cfg(feature = "regex")]
 mod onig_ffi;
 mod parse_message;
@@ -226,6 +227,10 @@ pub use eval::{enter_alias_refusal_scope, AliasRefusalScope};
 // #9131: the CLI driver says, per document, whether an update's `del(line)` may delete its node.
 #[doc(hidden)]
 pub use eval::{enter_yq_unshared_document_scope, yq_dels_by_metadata, YqUnsharedDocumentScope};
+// #9447: the CLI driver moves the writes inside a program's operands to the front, per document.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub use eval::{yq_hoist_inner_writes, yq_writes_inside};
 // #9128: the CLI driver opens the empty-stage scope once per program.
 #[doc(hidden)]
 pub use eval::{enter_yq_run_reemit_scope, YqRunReemitScope};

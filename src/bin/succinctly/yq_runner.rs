@@ -2090,7 +2090,10 @@ fn empty_input_reads_as(
             && !(wrap_scalars && bytes.contains(&b'#') && holds_one_bare_marker_document(&bytes));
         let no_header = had_bom
             || later_document
-            || (header_off && format == InputFormat::Yaml && !is_header_only(&bytes));
+            || (header_off && format == InputFormat::Yaml && !is_header_only(&bytes))
+            // #9405: yq's XML decoder has no header to slurp. A comment before the root element is
+            // the first key's head comment, as the YAML reader gives it with no header.
+            || (transcoded_input() == Some(TranscodedInput::Xml) && !is_header_only(&bytes));
         return Some((bytes, format, false, no_header && !front_matter));
     }
     // `at == 0` first: it settles every input but the first without opening a file.
@@ -2313,8 +2316,8 @@ static NO_DOC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 static CSV_AUTO_PARSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static TSV_AUTO_PARSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Whether the run writes TOML (`-o toml`, or `-i` on a `*.toml` file): `-p toml` then places each comment
-/// where yq's TOML encoder reads it (#7170).
+/// Whether the run writes TOML (`-o toml`, or `-i` on a `*.toml` file) or properties: `-p toml` then places
+/// each comment where yq's encoder for that format reads it (#7170, #9406).
 static TOML_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the run writes YAML that keeps its quotes (not JSON, props, ... and not `-P`, which drops
@@ -26364,6 +26367,8 @@ fn evaluate_yaml_cursor<W: AsRef<[u64]> + Clone>(
     strip_style: bool,
     sort_keys: bool,
 ) -> Result<Vec<ResultWithComments>> {
+    let hoisted = hoist_inner_writes(cursor, expr);
+    let expr = hoisted.as_ref().unwrap_or(expr);
     // #6950: a write materializes the document, and the cursor that answers `document_index` is
     // gone with it; yq stamps the number on the node, so it is carried as the ambient origin's.
     // Only a filter that reads it pays for the number: finding it builds the stream's table of
@@ -26400,6 +26405,40 @@ fn evaluate_yaml_cursor<W: AsRef<[u64]> + Clone>(
             && !tags_a_merge_key(cursor.text())
     });
     evaluate_yaml_cursor_in_document(cursor, expr, sink, need_comments, strip_style, sort_keys)
+}
+
+/// `expr` with the writes inside its operands moved to the front, which the document keeps (#9447).
+fn hoist_inner_writes<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+) -> Option<Expr> {
+    if !jq::yq_writes_inside::<YqSemantics>(expr) {
+        return None;
+    }
+    let shared = cursor.index().has_aliases() || succinctly::yaml::may_hold_merge_keys(cursor);
+    if shared && !aliases_expand_within_bounds(&cursor) {
+        return None;
+    }
+    let groups = collect_alias_groups(cursor);
+    // An aliased construction keeps #8717's route, which also keeps its anchors and style.
+    let (_, inner) = peel_and_expand(expr);
+    if cursor.index().has_aliases()
+        && matches!(&*inner, Expr::Object(_) | Expr::Array(_))
+        && has_alias_write_remainder_shape(expr, &groups)
+    {
+        return None;
+    }
+    let doc = generic_to_owned_cursor::<YqSemantics, _>(&cursor).ok()?;
+    let _shared_nodes = shared.then(|| {
+        let (merged, merged_mappings) = succinctly::yaml::collect_merge_info(cursor);
+        alias_identity::enter(
+            alias_identity::AliasTable::from_groups(groups)
+                .with_merged(merged)
+                .with_merged_mappings(merged_mappings)
+                .with_pristine(doc.clone()),
+        )
+    });
+    jq::yq_hoist_inner_writes::<YqSemantics>(expr, &doc)
 }
 
 /// Whether `expr` calls `map_values` (#8233).
@@ -33323,7 +33362,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         std::sync::atomic::Ordering::SeqCst,
     );
     TOML_OUTPUT.store(
-        args.output_format == OutputFormat::Toml,
+        matches!(args.output_format, OutputFormat::Toml | OutputFormat::Props),
         std::sync::atomic::Ordering::SeqCst,
     );
     YAML_OUTPUT.store(
@@ -33414,6 +33453,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         properties_array_brackets: args.properties_array_brackets,
         csv_separator,
         unwrap_scalar,
+        reads_toml: string_format == Some(TranscodedInput::Toml),
         indent: encoder_indent,
         // `to_xml` indents by two whatever `-I` says, as yq's does.
         xml: XmlOptions {
@@ -33687,6 +33727,26 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         args.jq_extensions,
     )
     .map_err(|e| anyhow::anyhow!("parse error: {e}"))?;
+    // #9406: that layout holds a value's comment at its key, where a write to the value's own
+    // (`.. head_comment = ""`) does not reach it and a read of it (`.b | key | head_comment`) finds
+    // one yq does not.
+    let reads_or_writes_a_comment = split_exp_format == OutputFormat::Props
+        && jq::walk::any_subexpr(&program.expr, &mut |e| {
+            matches!(
+                e,
+                Expr::MetaAssign {
+                    slot: jq::MetaSlot::HeadComment
+                        | jq::MetaSlot::LineComment
+                        | jq::MetaSlot::FootComment,
+                    ..
+                } | Expr::Builtin(
+                    Builtin::HeadComment | Builtin::LineComment | Builtin::FootComment
+                )
+            )
+        });
+    if reads_or_writes_a_comment {
+        TOML_OUTPUT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
     // #8125: yq's `~` and container keys are nodes a string key only prints like, so they are
     // read as keys only in a filter that reads and builds, where nothing but the printer sees
     // them. `--split-exp` reads each result.
@@ -34223,7 +34283,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // path already does, so M2 no longer needs to be disabled for JSON
     // input at all: it now gets *both* correct numbers and duplicate-key
     // preservation, matching real yq on both counts.
-    let is_m2_streamable = can_use_m2_streaming_yq(&program.expr);
+    // #9447: a write inside `select(..)` changes the document that the streamed cursors cannot show.
+    let writes_inside = jq::yq_writes_inside::<YqSemantics>(&program.expr);
+    let is_m2_streamable = !writes_inside && can_use_m2_streaming_yq(&program.expr);
     // #3475: an array of the document's own nodes (`[.users[] | select(.age > 30)]`) streams from
     // their cursors too, to stdout: the DOM route copied the whole sequence into an owned value
     // and a comment tree first. `--inplace` and `--slurp` keep their own gates. `--sort-keys`
@@ -34235,7 +34297,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // elements' presentation. Each node is checked before the first byte, as for an array of
     // nodes, so the flag that asks for that check covers both.
     let streams_slice_of_nodes = !args.sort_keys && is_slice_of_nodes(&program.expr);
-    let streams_nodes = streams_array_of_nodes || streams_slice_of_nodes;
+    let streams_nodes = !writes_inside && (streams_array_of_nodes || streams_slice_of_nodes);
     // #5283: a query that is itself a `,` of M2-streamable branches streams too. The evaluator
     // already answers one as the nodes its branches name (`eval_comma_generic`, #1361), and the
     // DOM route they used to take rebuilt each as an `IndexMap`, collapsing a duplicate mapping
@@ -34244,9 +34306,10 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // `ColorSink::Colored`) and `-0` (`NulCheckedSink`, one result at a time) stream like any other
     // query, so neither flag sends a comma back to the DOM route (#5414).
     let comma_branches = top_level_comma_branches(&program.expr).filter(|branches| {
-        branches
-            .iter()
-            .all(|branch| can_use_m2_streaming_yq(branch))
+        !writes_inside
+            && branches
+                .iter()
+                .all(|branch| can_use_m2_streaming_yq(branch))
     });
     let is_m2_streamable_comma = comma_branches.is_some();
     // What each `stream_cursor!` evaluates and streams, in order: the branches of a streamed
