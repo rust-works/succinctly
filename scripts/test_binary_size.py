@@ -393,6 +393,16 @@ class CommittedBudgetTests(unittest.TestCase):
         self.assertGreater(self.config["max_pr_growth"], 0)
         self.assertLess(self.config["max_pr_growth"], self.config["tolerance"])
 
+    def test_the_per_pr_growth_limit_is_half_a_percent(self):
+        # #9230: at 1%, five PRs of 0.50-0.80% passed without a word and were 54% of three days' growth.
+        self.assertEqual(self.config["max_pr_growth"], 0.005)
+
+    def test_one_aarch64_alignment_step_stays_inside_the_per_pr_growth_limit(self):
+        # The aarch64 binary grows in 64 KB steps, and a PR that adds a few bytes can be the one that takes it.
+        base = self.config["targets"]["aarch64-unknown-linux-gnu"]["bytes"]
+        self.assertEqual(b.check_growth(base + 65536, base, self.config["max_pr_growth"])[0], 0)
+        self.assertEqual(b.check_growth(base + 2 * 65536, base, self.config["max_pr_growth"])[0], 1)
+
     def test_every_linux_ci_leg_has_a_budget(self):
         for target in LINUX_CI_TARGETS:
             with self.subTest(target=target):

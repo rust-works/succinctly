@@ -27,6 +27,11 @@ PR that means to grow past that says so with a line `[size-growth: ok #N]` in a 
 (`--commit-range`) or in the PR body (`$PR_BODY`), as `[ledger keeps #N]` and `[no changelog]` do.
 If the base binary is missing, the budget is enforced instead (the check fails towards checking).
 
+The limit is 0.5%, down from 1% (#9230): in the 127 merges that took both targets past a fresh budget
+in three days, five PRs of 0.50-0.80% added 54% of the x86_64 growth and none had to say why. It
+cannot go much lower: the aarch64 binary's size moves in 64 KB steps (its segment alignment), and one
+step, 0.3% of it, can come from a PR that added a few hundred bytes.
+
 The budget itself catches the slow drift no single PR trips, in three places:
 
 - CI's pull-request and main-push runs report it (`--budget-mode report`), and never fail on it:

@@ -1113,6 +1113,34 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         None
     }
 
+    /// What the reindex bridge carried beside its text for this mapping key, whose decoded text
+    /// is `key` (ADR-0034, #6547):
+    /// `None` for a cursor of any other document, whose key says itself what it is, and
+    /// `Some(None)` for a bridge key that has no note, whose type is not known.
+    #[allow(clippy::option_option)] // the two levels are the two facts above
+    fn bridged_key_note(&self, _key: &str) -> Option<Option<&super::value::KeyNote>> {
+        None
+    }
+
+    /// Whether a key of this document can have a note (ADR-0034, #6547) although its text reads as
+    /// a string: one with a tag, an alias, or one that the reindex bridge carried a note for. Asked
+    /// once per key, so that the keys of a document with none of those cost no more than their text.
+    #[inline]
+    fn word_keys_may_have_notes(&self) -> bool {
+        true
+    }
+
+    /// [`bridged_key_note`](Self::bridged_key_note) for a caller that holds this key's own decoded
+    /// `value`, which spares a JSON cursor the lookup of its position.
+    #[allow(clippy::option_option)] // see `bridged_key_note`
+    fn bridged_key_note_of_value(
+        &self,
+        key: &str,
+        _value: &Self::Value,
+    ) -> Option<Option<&super::value::KeyNote>> {
+        self.bridged_key_note(key)
+    }
+
     /// [`Self::explicit_tag`] for a caller that already knows this node is not an
     /// alias, which spares a YAML cursor the value decode it otherwise pays to find
     /// that out (#4078: the DOM walk asks every node of a document that has a tag).
@@ -2385,24 +2413,30 @@ pub trait DocumentFields: Sized + Clone {
         Some((field.key, field.key_cursor, rest))
     }
 
-    /// Visit every field as `(key, value, value cursor)`, stopping at the
+    /// Visit every field as `(key, value, key cursor, value cursor)`, stopping at the
     /// first error, then check the list ended where it should (#2664).
     ///
     /// [`uncons`](Self::uncons) per member builds a whole [`DocumentField`]
     /// (176 bytes for YAML), and returns it with the rest of the list through
-    /// memory; this hands the three things a walk that checks no member
+    /// memory; this hands the four things a walk that checks no member
     /// delimiters ([`DocumentCursor::HAS_DELIMITER_CHECKS`] is `false`) reads
-    /// to a callback instead, with no key cursor and nothing to move.
+    /// to a callback instead, with the key cursor for its note (#6547) and
+    /// nothing to move.
     ///
     /// The default is the `uncons` loop, so a format pays nothing to ignore
     /// it; YAML overrides it with its own iterator.
     fn try_for_each_member(
         &self,
-        mut each: impl FnMut(Self::Value, Self::Value, Self::Cursor) -> Result<(), EvalError>,
+        mut each: impl FnMut(
+            Self::Value,
+            Self::Value,
+            Self::Cursor,
+            Self::Cursor,
+        ) -> Result<(), EvalError>,
     ) -> Result<(), EvalError> {
         let mut f = self.clone();
         while let Some((field, rest)) = f.uncons() {
-            each(field.key, field.value, field.value_cursor)?;
+            each(field.key, field.value, field.key_cursor, field.value_cursor)?;
             f = rest;
         }
         if f.ends_unpaired() {
@@ -6000,8 +6034,8 @@ where
 /// A member's display key under the #1642 collision rules (or raising on a decode failure when
 /// `S::RAISE_ON_UNDECODABLE_KEY`, #8511), or the malformed-member error for a key that will not
 /// stringify at all (#1194). One definition for `checked_key` and for the walks that read a
-/// member as `(key, value, cursor)` ([`DocumentFields::try_for_each_member`]) because their format
-/// checks no delimiters (#2664).
+/// member's parts ([`DocumentFields::try_for_each_member`]) because their format checks no
+/// delimiters (#2664).
 pub fn checked_member_key<S: EvalSemantics, F, M: KeyedMap + ?Sized>(
     key: &F::Value,
     fields: &F,

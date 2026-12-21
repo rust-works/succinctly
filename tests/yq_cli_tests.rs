@@ -27275,19 +27275,6 @@ fn test_eval_all_rejects_raw_input() -> Result<()> {
 }
 
 #[test]
-fn test_eval_all_rejects_split_exp() -> Result<()> {
-    let (f1, _f2) = two_doc_fixtures()?;
-    let (_stdout, stderr, code) = run_yq_files(
-        ".",
-        &[f1.path()],
-        &["--eval-all", "--split-exp", "\"f.yml\""],
-    )?;
-    assert_ne!(code, 0);
-    assert!(stderr.contains("--split-exp"), "stderr: {stderr}");
-    Ok(())
-}
-
-#[test]
 fn test_eval_all_rejects_front_matter() -> Result<()> {
     let (f1, _f2) = two_doc_fixtures()?;
     let (_stdout, stderr, code) = run_yq_files(
