@@ -9254,6 +9254,7 @@ These rows differ:
 - **`-o toml`.** A TOML file read and written back as TOML (`yq -i` on `*.toml`) writes an inline table as a table, as every `-o=toml` input does (see `-o=toml` above); yq keeps it.
   Its comments are kept (#7170): the read writes the text for a TOML-writing run with each head comment above its key, so the YAML reader holds them where yq's encoder looks (see `-o=toml` above).
   A run that writes any other format keeps the text above, where a table's head comment is written inside it.
+  A value's head comment is then not read as the value's: `.b | head_comment` over `# mid` above `b = 2` is `""` here and `"mid"` in yq, under `-o=props` too, where a filter that reads a comment keeps that text ([#9494](https://github.com/rust-works/succinctly/issues/9494)).
 - **Nesting.** An array or inline table nested more than 400 levels, or a key of more than 400 dotted parts, is refused (`the document nests arrays, inline tables or dotted keys more than 400 levels deep`), where yq's stack grows as far as memory allows; the YAML reader's own limit (128, see above) is reached first by a document that nests that many levels in the YAML text.
   A path that indexes an array past 2,097,152 elements (`a = [1]` then `a.99999999 = 1`) is refused (`Cannot grow array to N elements`) rather than padded with `null`.
 - `--front-matter` with an explicit `-p toml` is refused (`--front-matter and --input-format toml are incompatible`), as `-p json` is, where yq decodes the front matter as TOML.
