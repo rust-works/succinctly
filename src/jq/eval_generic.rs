@@ -4049,6 +4049,22 @@ fn yq_tostring_overrides_cursor_style<C: DocumentCursor>(value: &OwnedValue, cur
     }
 }
 
+/// Resolves `style` on a `tostring`-marked owned string at `id` when `META_STYLE` was dropped
+/// (e.g. after a write replaced the target's value, #3641, #9492).
+#[cold]
+#[inline(never)]
+fn yq_tostring_style_at_identity<V: DocumentValue>(
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+) -> &'static str {
+    if let Some(c) = owned_identity_live_node(id, META_POS) {
+        if !yq_tostring_overrides_cursor_style(value, &c) {
+            return node_style_getter(&c);
+        }
+    }
+    "double"
+}
+
 /// Whether a node at `(doc_text_ptr, node_id)` in `presentation_bridge` is a `tostring`-marked
 /// string whose text equals `decoded` (#9492).
 #[cold]
@@ -63585,6 +63601,19 @@ fn path_context_resolve_absent<S: EvalSemantics, V: DocumentValue>(
         Ok(match b {
             Builtin::Line | Builtin::Column => Some(OwnedValue::Int(0)),
             Builtin::Style
+                if S::TAG == EvalTag::Yq
+                    && matches!(
+                        &pos.node,
+                        PathNode::Owned(v, _)
+                            if matches!(
+                                v.as_ref(),
+                                OwnedValue::String(s) if super::tostring_style::is_marked(s)
+                            )
+                    ) =>
+            {
+                Some(OwnedValue::String("double".into()))
+            }
+            Builtin::Style
             | Builtin::Anchor
             | Builtin::LineComment
             | Builtin::HeadComment
@@ -63890,11 +63919,15 @@ fn yq_eval_node_meta_at<S: EvalSemantics, V: DocumentValue>(
             _ => Ok(None),
         };
     }
+    if matches!(builtin, Builtin::Style)
+        && matches!(value, OwnedValue::String(s) if super::tostring_style::is_marked(s))
+    {
+        return Ok(Some(OwnedValue::String(
+            yq_tostring_style_at_identity(value, id).into(),
+        )));
+    }
     Ok(match builtin {
         Builtin::Line | Builtin::Column => Some(OwnedValue::Int(0)),
-        Builtin::Style if matches!(value, OwnedValue::String(s) if super::tostring_style::is_marked(s)) => {
-            Some(OwnedValue::String("double".into()))
-        }
         Builtin::Style
         | Builtin::Anchor
         | Builtin::LineComment
@@ -78037,6 +78070,21 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 }
             });
             return downstream.unwrap_or(flow);
+        } else if S::TAG == EvalTag::Yq
+            && matches!(builtin, Builtin::Style)
+            && matches!(&*value, OwnedValue::String(s) if super::tostring_style::is_marked(s))
+        {
+            let output = OwnedValue::String(yq_tostring_style_at_identity(&value, &id).into());
+            let mut next = id.with_key_node(false).without_meta();
+            next.meta &= META_UNPLACED;
+            next.apply_yq_replace_at_parent();
+            return eval_owned_identity_stages::<S, V>(
+                rest,
+                Cow::Owned(output),
+                next,
+                optional,
+                tail,
+            );
         }
     }
     if S::TAG == EvalTag::Yq && id.exact_meta_cursor && !id.key_node {
