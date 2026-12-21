@@ -47,6 +47,8 @@ fn a_write_after_an_explode_reaches_what_still_shares_the_node_9357() -> Result<
         (NESTED, "explode(.svcs.a) | .svcs.a.env.o.X = 4", r#"{"i":{"X":4,"l":[1]},"common":{"o":{"X":4,"l":[1]},"X":2},"svcs":{"a":{"env":{"o":{"X":4,"l":[1]},"X":2}},"b":{"env":{"o":{"X":4,"l":[1]},"X":2}}},"z":{"X":4,"l":[1]}}"#),
         (NESTED, "explode(.common) | .z.X += 1", r#"{"i":{"X":2,"l":[1]},"common":{"o":{"X":1,"l":[1]},"X":2},"svcs":{"a":{"env":{"o":{"X":1,"l":[1]},"X":2}},"b":{"env":{"o":{"X":1,"l":[1]},"X":2}}},"z":{"X":2,"l":[1]}}"#),
         (NESTED, "explode(.svcs.a.env.o) | .z.X += 1", r#"{"i":{"X":2,"l":[1]},"common":{"o":{"X":1,"l":[1]},"X":2},"svcs":{"a":{"env":{"o":{"X":1,"l":[1]},"X":2}},"b":{"env":{"o":{"X":1,"l":[1]},"X":2}}},"z":{"X":2,"l":[1]}}"#),
+        (NESTED, "del(.common) | explode(.svcs.a) | .svcs.a.env.o.X = 4", r#"{"i":{"X":4,"l":[1]},"svcs":{"a":{"env":{"o":{"X":4,"l":[1]},"X":2}},"b":{"env":{"o":{"X":4,"l":[1]},"X":2}}},"z":{"X":4,"l":[1]}}"#),
+        (NESTED, "del(.common) | explode(.svcs.a) | .svcs.b.env.o.X = 4", r#"{"i":{"X":4,"l":[1]},"svcs":{"a":{"env":{"o":{"X":4,"l":[1]},"X":2}},"b":{"env":{"o":{"X":4,"l":[1]},"X":2}}},"z":{"X":4,"l":[1]}}"#),
     ];
     for (doc, filter, expected) in rows {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
