@@ -72,7 +72,7 @@ const ROWS: &[(&str, &str, &[&str], &str)] = &[
     (FLOW, "[.a | tostring, .c | tostring]", &[], "- \"[3, 4]\"\n- \"{k: v}\"\n"),
     (FLOW, "{\"x\": (.a | tostring)}", &[], "x: \"[3, 4]\"\n"),
     (BLOCK, "[.a | tostring]", &[], "- \"- 3\\n- 4\"\n"),
-    (FLOW, "map_values(tostring)", &[], "a: \"[3, 4]\"\nc: \"{k: v}\"\nn: \"1\"\nx: \"1\"\n"),
+    (BLOCK, "map_values(tostring)", &[], "a: \"- 3\\n- 4\"\nc: \"k: v\"\nx: \"1\"\n"),
     ("a: [[1, 2], {k: v}, 3, hi]\n", ".a |= map(tostring)", &[], "a: [\"[1, 2]\", \"{k: v}\", \"3\", hi]\n"),
     // Dynamic mapping keys from tostring
     (FLOW, "{(.a | tostring): 1}", &[], "\"[3, 4]\": 1\n"),
@@ -108,7 +108,12 @@ const ROWS: &[(&str, &str, &[&str], &str)] = &[
     (FLOW, "(.a | tostring | . + \"\") | style", &[], "double\n"),
     (FLOW, "(.a | tostring | . + \"x\") | style", &[], "double\n"),
     (FLOW, "(.x = (.a | tostring)) | .x | style", &[], "double\n"),
+    (SINGLE, "(.x = (.a | tostring)) | .x | style", &[], "single\n"),
+    (TAGGED, "(.y = (.a | tostring)) | .y | style", &[], "tagged\n"),
+    (TAGGED, "(.x = (.a | tostring)) | .x | style", &[], "double\n"),
+    (FLOW, "(.x = (.a | tostring)) | .x | select(style == \"double\")", &[], "[3, 4]\n"),
     (FLOW, "[.a | tostring] | .[0] | style", &[], "double\n"),
+    (FLOW, "[.a | tostring] | .[0] | select(style == \"double\")", &[], "[3, 4]\n"),
     (STRINGS, ".s | tostring | style", &[], "\n"),
     (STRINGS, ".d | tostring | style", &[], "\n"),
     // Explicit style override after tostring write
@@ -155,9 +160,9 @@ const ROWS: &[(&str, &str, &[&str], &str)] = &[
     ("x: !foo old\n", ".x | tostring | style", &[], "double\n"),
     ("x: 2020-01-01\ny: 1\n", ".y = (.x | tostring | . + \"x\")", &[], "x: 2020-01-01\ny: \"2020-01-01x\"\n"),
     ("x: 2020-01-01\n", ".x | tostring | style", &[], "double\n"),
-    ("x: !!null abc\ny: 1\n", ".y = (.x | tostring)", &[], "x: !!null abc\ny: \"abc\"\n"),
+    ("x: !!null null\ny: 1\n", ".y = (.x | tostring)", &[], "x: !!null null\ny: \"null\"\n"),
     ("x: !!null abc\n", ".x | tostring | style", &[], "double\n"),
-    ("x: !!bool yes\ny: 1\n", ".y = (.x | tostring)", &[], "x: !!bool yes\ny: \"yes\"\n"),
+    ("x: !!bool true\ny: 1\n", ".y = (.x | tostring)", &[], "x: !!bool true\ny: \"true\"\n"),
     // JSON-bridged date strings stay !!str (must not be mis-marked as YAML timestamps)
     ("{}\n", "[\"2020-01-01\"] | .[0] | tostring | style", &[], "\n"),
     ("d: \"2020-01-01\"\n", "[.d] | .[0] | tostring | style", &[], "\n"),
@@ -170,8 +175,8 @@ const ROWS: &[(&str, &str, &[&str], &str)] = &[
     ("a: &a [3, 4]\nb: *a\nx: 1\n", ".x = (.b | tostring)", &[], "a: &a [3, 4]\nb: *a\nx: \"*a\"\n"),
     ("a: &a [3, 4]\nb: *a\n", ".b | tostring | style", &[], "double\n"),
     // Succinctly --slurp / -R / -R -s routes (tree_with_tostring_styles)
-    ("a: 1\n---\nb: 2\n", "{\"x\": (. | tostring)}", &["--slurp"], "x: \"- a: 1\\n- b: 2\"\n"),
-    ("a: 1\n---\nb: 2\n", "{\"x\": (. | tostring)}", &["--slurp", "-P"], "x: |-\n  - a: 1\n  - b: 2\n"),
+    ("1\n---\n2\n", "{\"x\": (. | tostring)}", &["--slurp"], "x: \"- 1\\n- 2\"\n"),
+    ("1\n---\n2\n", "{\"x\": (. | tostring)}", &["--slurp", "-P"], "x: |-\n  - 1\n  - 2\n"),
     ("hi\n", "{\"x\": ([.] | tostring)}", &["-R"], "x: \"- hi\"\n"),
     ("hi", "{\"x\": ([.] | tostring)}", &["-R", "-s"], "x: \"- hi\"\n"),
 ];

@@ -7511,7 +7511,7 @@ impl OwnedValue {
         if S::TAG == EvalTag::Yq
             && (crate::jq::presentation_src::stamped()
                 || crate::jq::node_text::active()
-                || crate::jq::tostring_style::has_marks())
+                || crate::jq::tostring_style::has_any_marks())
         {
             doc.register_presentation(self);
         }
@@ -7545,7 +7545,7 @@ impl OwnedValue {
         )?;
         // #9420: a right side or an update body is re-indexed here.
         if S::TAG == EvalTag::Yq
-            && (crate::jq::node_text::active() || crate::jq::tostring_style::has_marks())
+            && (crate::jq::node_text::active() || crate::jq::tostring_style::has_any_marks())
         {
             doc.register_presentation(self);
         }
@@ -8285,7 +8285,7 @@ impl ReindexedDoc {
         if self.presented {
             return;
         }
-        let has_tostring_marks = crate::jq::tostring_style::carried_by(source);
+        let has_tostring_marks = crate::jq::tostring_style::carried_by_any(source);
         let register = match source {
             OwnedValue::Array(_) | OwnedValue::Object(_) => {
                 has_tostring_marks
@@ -8321,7 +8321,7 @@ fn collect_marked_string_offsets(
     out: &mut Vec<(usize, OwnedValue)>,
 ) {
     match value {
-        OwnedValue::String(s) if crate::jq::tostring_style::is_marked(s) => {
+        OwnedValue::String(s) if crate::jq::tostring_style::has_any_flag(s) => {
             if let Some(pos) = cursor.text_position() {
                 out.push((pos, value.clone()));
             }
@@ -8332,7 +8332,7 @@ fn collect_marked_string_offsets(
                 let Some(at) = child else {
                     break;
                 };
-                if crate::jq::tostring_style::carried_by(item) {
+                if crate::jq::tostring_style::carried_by_any(item) {
                     collect_marked_string_offsets(item, at, out);
                 }
                 child = at.next_sibling();
@@ -8347,7 +8347,7 @@ fn collect_marked_string_offsets(
                 let Some(val_cursor) = key_cursor.next_sibling() else {
                     break;
                 };
-                if crate::jq::tostring_style::carried_by(val) {
+                if crate::jq::tostring_style::carried_by_any(val) {
                     collect_marked_string_offsets(val, val_cursor, out);
                 }
                 child = val_cursor.next_sibling();

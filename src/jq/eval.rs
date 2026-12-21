@@ -13493,12 +13493,14 @@ pub(crate) fn bridge_shared_for_value<S: EvalSemantics, W: Clone + AsRef<[u64]>>
 fn is_bridged_tostring_marked(s: &crate::json::light::JsonString<'_>, decoded: &str) -> bool {
     super::tostring_style::has_marks()
         && super::presentation_bridge::active()
-        && super::presentation_bridge::lookup_marked_string(
-            s.document_text().as_ptr() as usize,
-            s.start(),
-            decoded,
+        && matches!(
+            super::presentation_bridge::lookup_marked_string(
+                s.document_text().as_ptr() as usize,
+                s.start(),
+                decoded,
+            ),
+            Some(OwnedValue::String(m)) if super::tostring_style::is_marked(&m)
         )
-        .is_some()
 }
 
 /// The container at `value`'s node of a bridge document `presentation_bridge` registered, as the
@@ -13514,7 +13516,7 @@ fn presented_for_value<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
     let text = match value {
         StandardJson::Array(elements) => elements.document_text()?,
         StandardJson::Object(fields) => fields.document_text()?,
-        StandardJson::String(s) if super::tostring_style::has_marks() => {
+        StandardJson::String(s) if super::tostring_style::has_any_marks() => {
             let decoded = s.as_str().ok()?;
             return super::presentation_bridge::lookup_marked_string(
                 s.document_text().as_ptr() as usize,
@@ -47963,17 +47965,36 @@ pub(crate) fn tostring_owned<S: EvalSemantics>(owned: OwnedValue) -> OwnedValue 
     tostring_owned_styled::<S>(owned, false)
 }
 
+/// Applies yq `tostring` mark rules to a tracked string (#9492).
+///
+/// A non-`!!str` YAML cursor string produces a fresh double-quoted string; an already-marked
+/// string loses its mark (`tostring | tostring`); ordinary `!!str` values return `None`.
+#[cold]
+#[inline(never)]
+fn yq_tostring_of_string(s: &SharableString) -> Option<OwnedValue> {
+    if super::tostring_style::is_non_str_source(s) {
+        let mut out = SharableString::from(s.as_str());
+        super::tostring_style::mark(&mut out);
+        Some(OwnedValue::String(out))
+    } else if super::tostring_style::is_marked(s) {
+        Some(OwnedValue::String(SharableString::from(s.as_str())))
+    } else {
+        None
+    }
+}
+
 /// [`tostring_owned`], told whether the value is a container its source wrote in flow style
 /// (`a: [1, 2]`). yq's `tostring` of a container is the YAML for it, in the style the node was
 /// written in (block when it was built by the filter), not jq's JSON text (#1130); jq mode keeps
 /// the JSON. `flow` means nothing to a scalar.
 pub(crate) fn tostring_owned_styled<S: EvalSemantics>(owned: OwnedValue, flow: bool) -> OwnedValue {
     if let OwnedValue::String(s) = owned {
-        return if S::TAG == EvalTag::Yq && super::tostring_style::is_marked(&s) {
-            OwnedValue::String(SharableString::from(s.as_str()))
-        } else {
-            OwnedValue::String(s)
-        };
+        if S::TAG == EvalTag::Yq && super::tostring_style::has_any_marks() {
+            if let Some(out) = yq_tostring_of_string(&s) {
+                return out;
+            }
+        }
+        return OwnedValue::String(s);
     }
     let mut s = SharableString::from(tostring_text::<S>(&owned, flow));
     if S::TAG == EvalTag::Yq {
@@ -47985,11 +48006,12 @@ pub(crate) fn tostring_owned_styled<S: EvalSemantics>(owned: OwnedValue, flow: b
 /// Borrowed twin of [`tostring_owned`], for owned fast paths that borrow their input.
 fn tostring_owned_borrowed<S: EvalSemantics>(input: &OwnedValue) -> OwnedValue {
     if let OwnedValue::String(s) = input {
-        return if S::TAG == EvalTag::Yq && super::tostring_style::is_marked(s) {
-            OwnedValue::String(SharableString::from(s.as_str()))
-        } else {
-            input.clone()
-        };
+        if S::TAG == EvalTag::Yq && super::tostring_style::has_any_marks() {
+            if let Some(out) = yq_tostring_of_string(s) {
+                return out;
+            }
+        }
+        return input.clone();
     }
     let mut s = SharableString::from(tostring_text::<S>(input, false));
     if S::TAG == EvalTag::Yq {

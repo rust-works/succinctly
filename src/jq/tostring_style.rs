@@ -12,7 +12,10 @@
 
 use super::value::{OwnedValue, SharableString, MAX_VALUE_TREE_DEPTH};
 
-pub use imp::{enter, has_marks, is_marked, mark, take_unique_mark, Guard};
+pub use imp::{
+    enter, has_any_flag, has_any_marks, has_marks, is_marked, is_non_str_source, mark,
+    mark_non_str_source, take_unique_mark, Guard,
+};
 
 /// Whether `value` is a marked string or a container holding one (as a value or mapping key).
 #[inline]
@@ -20,26 +23,44 @@ pub fn carried_by(value: &OwnedValue) -> bool {
     if !has_marks() {
         return false;
     }
-    carried_by_at(value, 0)
+    carried_by_at(value, false, 0)
+}
+
+/// Whether `value` carries either a `"double"` `tostring` mark or a non-`!!str` source mark.
+#[inline]
+pub(crate) fn carried_by_any(value: &OwnedValue) -> bool {
+    if !has_any_marks() {
+        return false;
+    }
+    carried_by_at(value, true, 0)
 }
 
 #[cold]
 #[inline(never)]
-fn carried_by_at(value: &OwnedValue, depth: usize) -> bool {
+fn carried_by_at(value: &OwnedValue, include_non_str: bool, depth: usize) -> bool {
     if depth >= MAX_VALUE_TREE_DEPTH {
         return false;
     }
+    let check = |s: &SharableString| {
+        if include_non_str {
+            has_any_flag(s)
+        } else {
+            is_marked(s)
+        }
+    };
     match value {
-        OwnedValue::String(s) => is_marked(s),
-        OwnedValue::Array(items) => items.iter().any(|item| carried_by_at(item, depth + 1)),
+        OwnedValue::String(s) => check(s),
+        OwnedValue::Array(items) => items
+            .iter()
+            .any(|item| carried_by_at(item, include_non_str, depth + 1)),
         OwnedValue::Object(map) => {
             map.iter_stored()
-                .any(|(k, v)| is_marked(k) || carried_by_at(v, depth + 1))
+                .any(|(k, v)| check(k) || carried_by_at(v, include_non_str, depth + 1))
                 || (map.has_shadows()
                     && map
                         .occurrences()
                         .flagged()
-                        .any(|(_, v, live)| !live && carried_by_at(v, depth + 1)))
+                        .any(|(_, v, live)| !live && carried_by_at(v, include_non_str, depth + 1)))
         }
         _ => false,
     }
@@ -52,15 +73,18 @@ mod imp {
     use std::collections::HashMap;
 
     const INITIAL_PRUNE_THRESHOLD: usize = 256;
+    const FLAG_DOUBLE: u8 = 1;
+    const FLAG_NON_STR_SOURCE: u8 = 2;
 
     thread_local! {
         static DEPTH: Cell<usize> = const { Cell::new(0) };
         static HAS_MARKS: Cell<bool> = const { Cell::new(false) };
+        static HAS_NON_STR_SOURCES: Cell<bool> = const { Cell::new(false) };
         static PRUNE_AT: Cell<usize> = const { Cell::new(INITIAL_PRUNE_THRESHOLD) };
         // Keyed by `SharableString::shared_id()` (`Rc::into_raw` address of the `RcInner`
         // payload), which is unique across all live promoted strings (`TAG_SHARED` and
         // `TAG_SHARED_BUF`, even when empty); `ptr_eq` double-checks identity on lookup.
-        static MARKED: RefCell<HashMap<usize, SharableString>> = RefCell::new(HashMap::new());
+        static MARKED: RefCell<HashMap<usize, (SharableString, u8)>> = RefCell::new(HashMap::new());
     }
 
     /// Keeps marked `tostring` strings recognizable until dropped.
@@ -76,6 +100,7 @@ mod imp {
             });
             if remaining == 0 {
                 HAS_MARKS.with(|h| h.set(false));
+                HAS_NON_STR_SOURCES.with(|h| h.set(false));
                 PRUNE_AT.with(|p| p.set(INITIAL_PRUNE_THRESHOLD));
                 MARKED.with(|m| m.borrow_mut().clear());
             }
@@ -90,10 +115,16 @@ mod imp {
         Guard(())
     }
 
-    /// Whether any string is marked in the active scope.
+    /// Whether any string is marked double-quoted in the active scope.
     #[inline]
     pub fn has_marks() -> bool {
         HAS_MARKS.with(Cell::get)
+    }
+
+    /// Whether any double-quoted or non-`!!str` source string is tracked in the active scope.
+    #[inline]
+    pub fn has_any_marks() -> bool {
+        HAS_MARKS.with(Cell::get) || HAS_NON_STR_SOURCES.with(Cell::get)
     }
 
     /// Marks `s` as double-quoted when a scope is active.
@@ -102,12 +133,24 @@ mod imp {
         if DEPTH.with(Cell::get) == 0 {
             return;
         }
-        mark_cold(s);
+        mark_cold(s, FLAG_DOUBLE);
+    }
+
+    /// Marks `s` as materialized from a non-`!!str` YAML cursor (`!foo old`, plain timestamp).
+    ///
+    /// Owned `tostring` turns such strings into fresh double-quoted strings without styling `s`
+    /// itself.
+    #[inline]
+    pub fn mark_non_str_source(s: &mut SharableString) {
+        if DEPTH.with(Cell::get) == 0 {
+            return;
+        }
+        mark_cold(s, FLAG_NON_STR_SOURCE);
     }
 
     #[cold]
     #[inline(never)]
-    fn mark_cold(s: &mut SharableString) {
+    fn mark_cold(s: &mut SharableString, flag: u8) {
         s.promote();
         let Some(key) = s.shared_id() else {
             return; // patchcov: coverage tolerate-line reason="unreachable: promote() always transitions to TAG_SHARED or TAG_SHARED_BUF"
@@ -117,25 +160,32 @@ mod imp {
             if map.len() >= PRUNE_AT.with(Cell::get) {
                 prune_dead(&mut map);
             }
-            map.entry(key).or_insert_with(|| s.clone());
+            map.entry(key)
+                .and_modify(|(_, flags)| *flags |= flag)
+                .or_insert_with(|| (s.clone(), flag));
         });
-        HAS_MARKS.with(|h| h.set(true));
+        if flag == FLAG_DOUBLE {
+            HAS_MARKS.with(|h| h.set(true));
+        } else {
+            HAS_NON_STR_SOURCES.with(|h| h.set(true));
+        }
     }
 
     /// Drop entries whose only remaining reference is in `MARKED` (`strong_count == 1`), so a
     /// long fold producing many transient `tostring` values keeps O(live) memory.
     #[cold]
     #[inline(never)]
-    fn prune_dead(map: &mut HashMap<usize, SharableString>) {
-        map.retain(|_, item| item.strong_count().is_some_and(|c| c > 1));
+    fn prune_dead(map: &mut HashMap<usize, (SharableString, u8)>) {
+        map.retain(|_, (item, _)| item.strong_count().is_some_and(|c| c > 1));
         let remaining = map.len();
         PRUNE_AT.with(|p| p.set(remaining.saturating_mul(2).max(INITIAL_PRUNE_THRESHOLD)));
         if remaining == 0 {
             HAS_MARKS.with(|h| h.set(false));
+            HAS_NON_STR_SOURCES.with(|h| h.set(false));
         }
     }
 
-    /// Whether `s` was marked in the active scope.
+    /// Whether `s` was marked double-quoted in the active scope.
     #[inline]
     pub fn is_marked(s: &SharableString) -> bool {
         if !HAS_MARKS.with(Cell::get) {
@@ -144,13 +194,41 @@ mod imp {
         let Some(key) = s.shared_id() else {
             return false;
         };
-        is_marked_cold(key, s)
+        has_flag_cold(key, s, FLAG_DOUBLE)
+    }
+
+    /// Whether `s` was materialized from a non-`!!str` YAML scalar in the active scope.
+    #[inline]
+    pub fn is_non_str_source(s: &SharableString) -> bool {
+        if !HAS_NON_STR_SOURCES.with(Cell::get) {
+            return false;
+        }
+        let Some(key) = s.shared_id() else {
+            return false;
+        };
+        has_flag_cold(key, s, FLAG_NON_STR_SOURCE)
+    }
+
+    /// Whether `s` carries either flag in the active scope.
+    #[inline]
+    pub fn has_any_flag(s: &SharableString) -> bool {
+        if !has_any_marks() {
+            return false;
+        }
+        let Some(key) = s.shared_id() else {
+            return false;
+        };
+        has_flag_cold(key, s, FLAG_DOUBLE | FLAG_NON_STR_SOURCE)
     }
 
     #[cold]
     #[inline(never)]
-    fn is_marked_cold(key: usize, s: &SharableString) -> bool {
-        MARKED.with(|m| m.borrow().get(&key).is_some_and(|item| item.ptr_eq(s)))
+    fn has_flag_cold(key: usize, s: &SharableString, flag: u8) -> bool {
+        MARKED.with(|m| {
+            m.borrow()
+                .get(&key)
+                .is_some_and(|(item, flags)| (flags & flag) != 0 && item.ptr_eq(s))
+        })
     }
 
     /// Reports whether `s` is marked, dropping a unique table handle before mutation.
@@ -174,13 +252,17 @@ mod imp {
     fn take_unique_mark_cold(key: usize, s: &SharableString) -> bool {
         MARKED.with(|m| {
             let mut map = m.borrow_mut();
-            if !map.get(&key).is_some_and(|item| item.ptr_eq(s)) {
+            let is_double = map
+                .get(&key)
+                .is_some_and(|(item, flags)| (flags & FLAG_DOUBLE) != 0 && item.ptr_eq(s));
+            if !is_double {
                 return false;
             }
             if s.strong_count() == Some(2) {
                 map.remove(&key);
                 if map.is_empty() {
                     HAS_MARKS.with(|h| h.set(false));
+                    HAS_NON_STR_SOURCES.with(|h| h.set(false));
                 }
             }
             true
@@ -207,10 +289,28 @@ mod imp {
     }
 
     #[inline]
+    pub fn has_any_marks() -> bool {
+        false
+    }
+
+    #[inline]
     pub fn mark(_s: &mut SharableString) {}
 
     #[inline]
+    pub fn mark_non_str_source(_s: &mut SharableString) {}
+
+    #[inline]
     pub fn is_marked(_s: &SharableString) -> bool {
+        false
+    }
+
+    #[inline]
+    pub fn is_non_str_source(_s: &SharableString) -> bool {
+        false
+    }
+
+    #[inline]
+    pub fn has_any_flag(_s: &SharableString) -> bool {
         false
     }
 
@@ -228,12 +328,16 @@ mod tests {
 
     #[test]
     fn scope_marks_tracks_clones_and_clears_on_drop() {
-        // Without an active scope, mark is a no-op.
+        // Without an active scope, mark / mark_non_str_source are no-ops.
         let mut outside = SharableString::from("outside");
         assert_eq!(outside.strong_count(), None);
         mark(&mut outside);
+        mark_non_str_source(&mut outside);
         assert!(!is_marked(&outside));
+        assert!(!is_non_str_source(&outside));
+        assert!(!has_any_flag(&outside));
         assert!(!has_marks());
+        assert!(!has_any_marks());
 
         let marked_clone = {
             let _outer = enter();
@@ -362,5 +466,17 @@ mod tests {
         let mut clean = ObjectMap::new();
         clean.insert("k".into(), OwnedValue::String(SharableString::from("v")));
         assert!(!carried_by(&OwnedValue::Object(clean)));
+
+        // Non-!!str source mark is separate from double-quoted mark.
+        let mut src = SharableString::from("2020-01-01");
+        mark_non_str_source(&mut src);
+        assert!(is_non_str_source(&src));
+        assert!(!is_marked(&src));
+        assert!(has_any_flag(&src));
+        assert!(!carried_by(&OwnedValue::String(src.clone())));
+        assert!(carried_by_any(&OwnedValue::String(src)));
+        let inline_plain = SharableString::from("plain");
+        assert!(!is_non_str_source(&inline_plain));
+        assert!(!has_any_flag(&inline_plain));
     }
 }

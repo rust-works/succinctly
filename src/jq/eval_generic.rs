@@ -4024,6 +4024,31 @@ fn yq_string_cursor_is_non_str<C: DocumentCursor, V: DocumentValue>(cursor: &C, 
     }
 }
 
+/// Reports whether a `tostring`-marked string overrides `cursor`'s style with `"double"` (#9492).
+///
+/// An existing quoting style (`'old'`, `|`, `>`) or a tagged string (`!foo old`, `!!str old`)
+/// keeps its own style; an untagged plain scalar or non-string tagged node (`!foo 1`) takes
+/// `"double"`.
+#[cold]
+#[inline(never)]
+fn yq_tostring_overrides_cursor_style<C: DocumentCursor>(value: &OwnedValue, cursor: &C) -> bool {
+    let OwnedValue::String(s) = value else {
+        return false;
+    };
+    if !super::tostring_style::is_marked(s) || !cursor.style().is_empty() {
+        return false;
+    }
+    match cursor.explicit_tag() {
+        None => true,
+        // STYLE-0012: checking whether a tagged target was originally a string; any decode error
+        // falls back conservatively to keeping the cursor's style.
+        Some(_) => !matches!(
+            to_owned_cursor::<YqSemantics, _>(cursor),
+            Ok(OwnedValue::String(_))
+        ),
+    }
+}
+
 /// Whether a node at `(doc_text_ptr, node_id)` in `presentation_bridge` is a `tostring`-marked
 /// string whose text equals `decoded` (#9492).
 #[cold]
@@ -9938,6 +9963,12 @@ fn put_node_texts<S: EvalSemantics, C: DocumentCursor>(
         let put = |child: &mut OwnedValue, at: &C| {
             if matches!(child, OwnedValue::Array(_) | OwnedValue::Object(_)) {
                 put_node_texts::<S, C>(child, at, &below, scope);
+            } else if let OwnedValue::String(s) = child {
+                if below.iter().any(|(path, _)| path.is_empty())
+                    && yq_string_cursor_is_non_str(at, &at.value())
+                {
+                    super::tostring_style::mark_non_str_source(s);
+                }
             }
         };
         match (&mut *value, step) {
@@ -63849,6 +63880,9 @@ fn yq_eval_node_meta_at<S: EvalSemantics, V: DocumentValue>(
         })
     };
     if let Some(c) = owned_identity_live_key_node(id).or_else(kept_node) {
+        if matches!(builtin, Builtin::Style) && yq_tostring_overrides_cursor_style(value, &c) {
+            return Ok(Some(OwnedValue::String("double".into())));
+        }
         return match eval_builtin::<S, V>(builtin, c.value(), false, Some(c)) {
             GenericResult::Owned(v) => Ok(Some(v)),
             GenericResult::Error(e) => Err(e),
@@ -63858,6 +63892,9 @@ fn yq_eval_node_meta_at<S: EvalSemantics, V: DocumentValue>(
     }
     Ok(match builtin {
         Builtin::Line | Builtin::Column => Some(OwnedValue::Int(0)),
+        Builtin::Style if matches!(value, OwnedValue::String(s) if super::tostring_style::is_marked(s)) => {
+            Some(OwnedValue::String("double".into()))
+        }
         Builtin::Style
         | Builtin::Anchor
         | Builtin::LineComment
@@ -77962,7 +77999,14 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 })
         };
         if let Some(c) = owned_identity_live_key_node(&id).or_else(kept_node) {
-            let outputs = eval_builtin::<S, V>(builtin, c.value(), optional, Some(c));
+            let outputs = if S::TAG == EvalTag::Yq
+                && matches!(builtin, Builtin::Style)
+                && yq_tostring_overrides_cursor_style(&value, &c)
+            {
+                GenericResult::Owned(OwnedValue::String("double".into()))
+            } else {
+                eval_builtin::<S, V>(builtin, c.value(), optional, Some(c))
+            };
             let mut downstream: Option<Flow> = None;
             let flow = drain_result_generic::<V>(outputs, &mut |item| {
                 let output = match owned_identity_materialize::<V, S>(item) {

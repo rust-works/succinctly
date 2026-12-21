@@ -214,7 +214,7 @@ mod imp {
             let shared = &reg.marked_offsets[i].1;
             match shared {
                 OwnedValue::String(marked)
-                    if super::super::tostring_style::is_marked(marked)
+                    if super::super::tostring_style::has_any_flag(marked)
                         && marked.as_str() == decoded =>
                 {
                     Some(shared.clone())
@@ -267,7 +267,7 @@ mod imp {
                     }
                 }
                 OwnedValue::String(s)
-                    if src.is_some() || super::super::tostring_style::is_marked(s) =>
+                    if src.is_some() || super::super::tostring_style::has_any_flag(s) =>
                 {
                     out.push(Node {
                         position,
