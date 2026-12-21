@@ -30013,6 +30013,13 @@ fn yq_each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    if crate::jq::eval::yq_index_may_pad::<S>(key) {
+        if let Some(flow) =
+            yq_each_padded_index_generic::<S, V>(target, key, &value, optional, sink)
+        {
+            return flow;
+        }
+    }
     let outer_origin = node_origin::current();
     if crate::jq::eval::yq_index_is_container_major::<S>(target, key) {
         return match container_major_index::<S, V>(target, key, &value, optional, cursor) {
@@ -48011,6 +48018,68 @@ fn eval_container_major_index<S: EvalSemantics, V: DocumentValue>(
     })
 }
 
+/// Apply yq's target creation and read-only key array padding to a copy of `value` (#9456).
+///
+/// STYLE-0012: callers run this before the final index step, so decode/key errors are never
+/// suppressed by the bracket's `?` (`optional`).
+#[cold]
+#[inline(never)]
+fn yq_padded_index_value_generic<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    key: &Expr,
+    value: &V,
+) -> Result<Option<Box<OwnedValue>>, EvalEscape> {
+    if !value.is_null() && !value.is_iterable() {
+        return Ok(None);
+    }
+    crate::jq::eval::yq_padded_index_value_owned::<S>(target, key, &to_owned::<S, V>(value)?)
+}
+
+/// Out-of-line yq read-only key padding for [`yq_each_index_expr_generic`] (#9456, ADR-0025).
+#[cold]
+#[inline(never)]
+fn yq_each_padded_index_generic<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    key: &Expr,
+    value: &V,
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    let padded = match yq_padded_index_value_generic::<S, V>(target, key, value) {
+        Ok(Some(v)) => v,
+        Ok(None) => return None,
+        Err(escape) => return Some(Flow::Escaped(escape.into())),
+    };
+    Some(crate::jq::eval::eval_yq_padded_index_owned::<S>(
+        target,
+        key,
+        &padded,
+        optional,
+        &mut |v| sink.push(GenericItem::Owned(v)),
+    ))
+}
+
+/// Out-of-line yq read-only key padding for [`eval_index_expr`] (#9456, ADR-0025).
+#[cold]
+#[inline(never)]
+fn eval_yq_padded_index_generic<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    key: &Expr,
+    value: &V,
+    optional: bool,
+) -> Option<GenericResult<V>> {
+    let padded = match yq_padded_index_value_generic::<S, V>(target, key, value) {
+        Ok(Some(v)) => v,
+        Ok(None) => return None,
+        Err(escape) => return Some(partial_generic(Vec::new(), escape.into())),
+    };
+    Some(collect_drive_generic::<S, V>(|sink| {
+        crate::jq::eval::eval_yq_padded_index_owned::<S>(target, key, &padded, optional, &mut |v| {
+            sink.push(GenericItem::Owned(v))
+        })
+    }))
+}
+
 /// Evaluate `E[K]` — indexing by a computed key.
 ///
 /// The counterpart of `eval::eval_index_expr`; see that function for why the
@@ -48030,6 +48099,11 @@ fn eval_index_expr<S: EvalSemantics, V: DocumentValue>(
         return collect_drive_generic::<S, V>(|sink| {
             each_index_expr_generic::<S, V>(target, key, value, optional, cursor, sink)
         });
+    }
+    if !by_name && crate::jq::eval::yq_index_may_pad::<S>(key) {
+        if let Some(result) = eval_yq_padded_index_generic::<S, V>(target, key, &value, optional) {
+            return result;
+        }
     }
     if !by_name && crate::jq::eval::yq_index_is_container_major::<S>(target, key) {
         return eval_container_major_index::<S, V>(target, key, value, optional, cursor);
@@ -58410,6 +58484,29 @@ fn path_context_step_node_target<S: EvalSemantics, V: DocumentValue>(
     })
 }
 
+/// Out-of-line yq read-only key padding for [`path_context_step_computed_index`] (#9456, ADR-0025).
+#[cold]
+#[inline(never)]
+fn yq_pad_path_context_pos<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    key: &Expr,
+    pos: &PathContextPos<V>,
+) -> Result<Option<Box<PathContextPos<V>>>, Control> {
+    let padded = match &pos.node {
+        PathNode::At(c) => yq_padded_index_value_generic::<S, V>(target, key, &c.value()),
+        PathNode::Owned(v, _) => crate::jq::eval::yq_padded_index_value_owned::<S>(target, key, v),
+        PathNode::Absent => {
+            crate::jq::eval::yq_padded_index_value_owned::<S>(target, key, &OwnedValue::Null)
+        }
+    }?;
+    Ok(padded.map(|v| {
+        Box::new(PathContextPos {
+            node: PathNode::Owned(Rc::new(*v), None),
+            ..pos.clone()
+        })
+    }))
+}
+
 /// One computed-bracket step (`E[K]`, or `E[K]?` with `bracket_optional`),
 /// from `pos` (#2471).
 ///
@@ -58432,6 +58529,12 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
     pos: &PathContextPos<V>,
     out: &mut Vec<PathContextPos<V>>,
 ) -> Result<(), Control> {
+    let padded_pos = if crate::jq::eval::yq_index_may_pad::<S>(key) {
+        yq_pad_path_context_pos::<S, V>(target, key, pos)?
+    } else {
+        None
+    };
+    let pos = padded_pos.as_deref().unwrap_or(pos);
     let produced_from = out.len();
     // #2916: `key`'s generator is pulled lazily through
     // `path_context_component_each` (#2259's own primitive), one key at a
@@ -75206,6 +75309,13 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     out: &mut Vec<(OwnedValue, OwnedIdentity<V>)>,
 ) -> Result<(), Control> {
+    let padded = match expr {
+        Expr::IndexExpr { target, key } if crate::jq::eval::yq_index_may_pad::<S>(key) => {
+            crate::jq::eval::yq_padded_index_value_owned::<S>(target, key, value)?
+        }
+        _ => None,
+    };
+    let value = padded.as_deref().unwrap_or(value);
     // `bracket_optional` reproduces the `E[K]?` spelling exactly, so the
     // suppression the values see is the one the value evaluator applies.
     let wrap = |node: Expr| -> Expr {
