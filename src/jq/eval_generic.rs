@@ -57349,6 +57349,11 @@ fn path_context_step_target<S: EvalSemantics, V: DocumentValue>(
     if path_context_is_navigational(target) {
         return path_context_step_generic::<S, V>(target, pos, out);
     }
+    if S::TAG == EvalTag::Yq {
+        if let Some(stepped) = path_context_step_node_target::<S, V>(target, pos, out) {
+            return stepped;
+        }
+    }
     let (values, control) = path_context_component_values::<S, V>(target, pos);
     for value in values {
         out.push(PathContextPos {
@@ -57360,6 +57365,79 @@ fn path_context_step_target<S: EvalSemantics, V: DocumentValue>(
         });
     }
     control.map_or(Ok(()), Err)
+}
+
+/// (#9363) Whether a computed bracket's target hands on document nodes without being navigation:
+/// a `//` or a variable binding, alone or as a stage of a pipe or comma.
+fn yq_target_hands_on_nodes(target: &Expr) -> bool {
+    match strip_parens(target) {
+        Expr::Alternative(..) | Expr::As { .. } => true,
+        Expr::Pipe(stages) => stages.iter().any(yq_target_hands_on_nodes),
+        Expr::Comma(branches) => branches.iter().any(yq_target_hands_on_nodes),
+        _ => false,
+    }
+}
+
+/// (#9363) [`path_context_step_target`] for a target that [`yq_target_hands_on_nodes`]: yq keeps
+/// each node's own position, so `(.a // .b)[.k] | parent(2)` climbs the document. When every
+/// output is a node, each stands where it is; when any was built, all are detached copies, as for
+/// any other target. `None` when the walk has no live node to evaluate the target at.
+fn path_context_step_node_target<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    pos: &PathContextPos<V>,
+    out: &mut Vec<PathContextPos<V>>,
+) -> Option<Result<(), Control>> {
+    let PathNode::At(c) = &pos.node else {
+        return None;
+    };
+    if !yq_target_hands_on_nodes(target)
+        || needs_path_context(target)
+        || pos.at_key
+        || pos.trail_overrides_cursor_path
+        || path_context_at_slice_member::<S, V>(pos)
+    {
+        return None;
+    }
+    let mut items: Vec<GenericItem<V>> = Vec::new();
+    let flow = with_origin_detached(pos.detached_origin, || {
+        eval_each_generic::<S, V>(target, c.value(), false, Some(*c), &mut |item| {
+            items.push(item);
+            Demand::Continue
+        })
+    });
+    let all_nodes = items.iter().all(|item| {
+        matches!(
+            item,
+            GenericItem::OneCursor(_) | GenericItem::OneCursorValue(..)
+        )
+    });
+    for item in items {
+        match item {
+            GenericItem::OneCursor(node) | GenericItem::OneCursorValue(node, _) if all_nodes => {
+                match path_context_root_for::<S, V>(node) {
+                    Ok(mut next) => {
+                        next.detached_origin = pos.detached_origin;
+                        out.push(next);
+                    }
+                    Err(control) => return Some(Err(control)),
+                }
+            }
+            item => match generic_item_into_owned::<_, S>(item) {
+                Ok(value) => out.push(PathContextPos {
+                    node: PathNode::Owned(Rc::new(value), None),
+                    trail: PathContextTrail::root(),
+                    at_key: false,
+                    detached_origin: pos.detached_origin,
+                    trail_overrides_cursor_path: false,
+                }),
+                Err(control) => return Some(Err(control)),
+            },
+        }
+    }
+    Some(match flow {
+        Flow::Escaped(control) => Err(control),
+        Flow::Exhausted | Flow::Stopped { .. } => Ok(()),
+    })
 }
 
 /// One computed-bracket step (`E[K]`, or `E[K]?` with `bracket_optional`),

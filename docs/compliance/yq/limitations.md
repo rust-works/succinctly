@@ -3907,6 +3907,10 @@ Two known residuals remain:
 A computed key whose source field is absent (`.a[.b]` with no `b`, or `first(.[])` over an all-scalar mapping) is no key since #8439, as in yq, so `.a[.b]` is nothing and `.x[.b]` over `x: {y: 1}` is `1`.
 Since [#8458](https://github.com/rust-works/succinctly/issues/8458), its write `.a[.b] = 1` creates the absent container (`a: []`), matching yq v4.53.3; pinned by `test_yq_computed_null_key_from_an_absent_field_creates_empty_container_4087` and `tests/yq_cli/i8458.rs`.
 
+**A computed key over `//` or `as` ([#9363](https://github.com/rust-works/succinctly/issues/9363)).**
+Each node such a target hands on keeps its place in the document, so `(.a // .b)[.k] | parent(2)` and `(.a as $v | $v)[.k] | parent(2)` climb as in yq.
+Still differing ([#9496](https://github.com/rust-works/succinctly/issues/9496)): for a key the node lacks, `parent` answers from a detached copy without the node's style, anchor or comments; with the target inside a comma and a later stage that reads no position, a climb of two levels prints nothing; and a built target (`(.a + {})[.k] | parent`) has no position here, where yq gives it one.
+
 ### `=`'s multi-output RHS: real yq takes only the last value, no fan-out
 
 [#1430](https://github.com/rust-works/succinctly/issues/1430) started as a narrower report
