@@ -26455,10 +26455,7 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     }
     if needs_path {
         // #9496: built-target computed index (`(.m.aa + {})[.r]`) stays on owned-identity.
-        if S::TAG == EvalTag::Yq
-            && cursor.is_some()
-            && yq_pipe_enters_owned_identity_for_built_index(exprs)
-        {
+        if S::TAG == EvalTag::Yq && cursor.is_some() && yq_built_index_enters_owned(exprs) {
             return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
         }
         // #4286: `E[a:b][k] | key` reads the slice index, not the slice.
@@ -36171,9 +36168,9 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         }
     } else if S::TAG != EvalTag::Jq && needs_path {
         // #9496: sink twin of the built-target computed-index owned-identity entry above.
-        if let Some(root) = cursor.filter(|_| {
-            S::TAG == EvalTag::Yq && yq_pipe_enters_owned_identity_for_built_index(exprs)
-        }) {
+        if let Some(root) =
+            cursor.filter(|_| S::TAG == EvalTag::Yq && yq_built_index_enters_owned(exprs))
+        {
             return eval_yq_built_index_owned_identity_sink::<S, V>(exprs, root, optional, sink);
         }
         // #4286: the sink route's twin of the fusion in `eval_single_pipe`.
@@ -60304,15 +60301,13 @@ fn yq_parent_prefix_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> {
     (climbs
         && !rest.is_empty()
         && path_context_pipe_is_walkable(walked)
-        && walks_a_key_over_a_comma(walked))
+        && walks_a_key_over_a_comma(walked, rest))
     .then_some((walked, rest))
 }
 
-/// Whether `walked` has a computed key and nothing that sends the walk onto a detached copy
-/// (#9341, #9496): a `//` or `as` target hands on live document nodes via
-/// [`path_context_step_node_target`], while a built target (`+`, `*`, `del`, ...) or a slice
-/// target that cannot be stepped stays off this walk.
-fn walks_a_key_over_a_comma(walked: &[Expr]) -> bool {
+/// Whether `walked` has a computed key (or steps through a possibly-absent key ahead of node
+/// metadata reads) and nothing that sends the walk onto a detached copy (#9341, #9496).
+fn walks_a_key_over_a_comma(walked: &[Expr], rest: &[Expr]) -> bool {
     let (mut has_computed_key, mut detaches) = (false, false);
     for stage in walked {
         any_subexpr(stage, &mut |e| {
@@ -60322,7 +60317,7 @@ fn walks_a_key_over_a_comma(walked: &[Expr]) -> bool {
                     let keeps_nodes = path_context_is_navigational(target)
                         || (yq_target_hands_on_nodes(target)
                             && !needs_path_context(target)
-                            && !yq_target_builds_positioned_value(target));
+                            && !yq_target_builds_value(target));
                     detaches |= !keeps_nodes;
                 }
                 Expr::SliceExpr { target, .. } => {
@@ -60333,21 +60328,24 @@ fn walks_a_key_over_a_comma(walked: &[Expr]) -> bool {
             false
         });
     }
-    has_computed_key && !detaches
+    !detaches
+        && (has_computed_key
+            || (head_passes_through_absent(walked)
+                && !walked.iter().any(stage_builds_a_slice)
+                && rest.iter().any(expr_reads_any_node_metadata)))
 }
 
-/// (#9496) Whether a computed bracket's target builds or mutates a value that yq places in the
-/// document (`+`, `*`, `del`, assignment, sort, or a pipe/comma/`//`/`as` containing one).
-fn yq_target_builds_positioned_value(target: &Expr) -> bool {
+/// (#9496) Whether a computed bracket's target builds or mutates a value yq places in the document.
+fn yq_target_builds_value(target: &Expr) -> bool {
     match strip_parens(target) {
-        Expr::Pipe(s) => s.iter().any(yq_target_builds_positioned_value),
-        Expr::Comma(b) => b.iter().any(yq_target_builds_positioned_value),
+        Expr::Pipe(s) => s.iter().any(yq_target_builds_value),
+        Expr::Comma(b) => b.iter().any(yq_target_builds_value),
         Expr::Alternative(a, b)
         | Expr::As {
             expr: a, body: b, ..
-        } => yq_target_builds_positioned_value(a) || yq_target_builds_positioned_value(b),
+        } => yq_target_builds_value(a) || yq_target_builds_value(b),
         Expr::YqAsWithOuter(b) => {
-            yq_target_builds_positioned_value(&b.expr) || yq_target_builds_positioned_value(&b.body)
+            yq_target_builds_value(&b.expr) || yq_target_builds_value(&b.body)
         }
         other => !stage_passes_input_through(other) && stage_keeps_node_metadata(other) != 0,
     }
@@ -60355,7 +60353,7 @@ fn yq_target_builds_positioned_value(target: &Expr) -> bool {
 
 /// (#9496) Whether a yq path-context pipe indexes a built target (such as `(.m.aa + {})[.r]`)
 /// whose rebuilt value and document position only the owned-identity route carries together.
-fn yq_pipe_enters_owned_identity_for_built_index(exprs: &[Expr]) -> bool {
+fn yq_built_index_enters_owned(exprs: &[Expr]) -> bool {
     let has_climbed_tail = exprs.iter().rposition(needs_path_context).is_some_and(|i| {
         i + 1 < exprs.len()
             && exprs[..=i].iter().any(|s| {
@@ -60368,7 +60366,7 @@ fn yq_pipe_enters_owned_identity_for_built_index(exprs: &[Expr]) -> bool {
     exprs.iter().any(|stage| {
         any_subexpr(stage, &mut |e| {
             matches!(e, Expr::IndexExpr { target, .. }
-                if yq_target_builds_positioned_value(target)
+                if yq_target_builds_value(target)
                     || (has_climbed_tail
                         && !path_context_is_navigational(target)
                         && !yq_target_hands_on_nodes(target)))
@@ -64443,6 +64441,7 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
                     id.slice_members.clone_from(members);
                     id.meta_cursor = None;
                     id.exact_meta_cursor = false;
+                    id.meta &= META_UNPLACED | META_JQ_EXT;
                 }
                 PathNode::At(c) if i > 0 => {
                     id.slice_members = None;
@@ -64751,6 +64750,7 @@ fn jq_step_identity<S: EvalSemantics, V: DocumentValue>(
         && id.ancestors.is_empty()
         && !id.key_node
         && id.slice_members.is_none()
+        && (matches!(component, OwnedValue::String(_)) || parent.as_array().is_some())
     {
         // #9496: advance direct live child cursors so missing-key `parent` restores metadata.
         if let Some(base) = id.base {
@@ -73007,7 +73007,11 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                 slice_members: self.slice_members.clone(),
                 meta_cursor: self.meta_cursor,
                 exact_meta_cursor: self.exact_meta_cursor,
-                meta: self.meta & META_ALL,
+                meta: if self.slice_members.is_some() {
+                    0
+                } else {
+                    self.meta & META_ALL
+                },
             });
             Some(metas)
         } else {
@@ -74555,11 +74559,13 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                     return false;
                 }
             }
-            // #9496: a computed bracket over a non-operand target (such as `(.m.aa + {})[.r]`,
-            // `(.m.aa, (.m.ab + {}))[.r]`) runs its target through this pipe so each output keeps
-            // both its built container and its document position.
+            // #9496: built/union computed bracket runs its target on the owned-identity route.
             Expr::IndexExpr { target, key } => {
-                if !body(target) || !owned_identity_component_supported(key) {
+                let last = owned_identity_body_stages(target).last().map(strip_parens);
+                if matches!(last, Some(Expr::SliceExpr { .. }))
+                    || !body(target)
+                    || !owned_identity_component_supported(key)
+                {
                     return false;
                 }
             }
@@ -75796,7 +75802,7 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-type OwnedIndexTarget<V> = (OwnedValue, OwnedIdentity<V>, Rc<OwnedValue>);
+type OwnedIndexTarget<V> = (Rc<OwnedValue>, OwnedIdentity<V>);
 
 /// (#9496) [`eval_owned_identity_stages`] for a computed bracket over a non-operand target (such
 /// as `(.m.aa + {})[.r]`, `(.m.aa, (.m.ab + {}))[.r]`): evaluates the target through this pipe so
@@ -75831,9 +75837,7 @@ fn eval_owned_identity_built_index_stage<S: EvalSemantics, V: DocumentValue>(
                 id.clone(),
                 optional,
                 OwnedIdentityTail::Pairs(&mut |v, vid| {
-                    let owned = v.into_owned();
-                    let parent = Rc::new(owned.clone());
-                    targets.push((owned, vid, parent));
+                    targets.push((Rc::new(v.into_owned()), vid));
                     Flow::Exhausted
                 }),
             );
@@ -75843,9 +75847,7 @@ fn eval_owned_identity_built_index_stage<S: EvalSemantics, V: DocumentValue>(
             };
             (targets, escape)
         };
-        let step_one = |(tv, tid, parent): &OwnedIndexTarget<V>,
-                        k: &OwnedValue,
-                        out: &mut Vec<_>| {
+        let step_one = |(tv, tid): &OwnedIndexTarget<V>, k: &OwnedValue, out: &mut Vec<_>| {
             if let Some(read) = crate::jq::eval::yq_computed_pattern_read::<S>(
                 &Expr::Identity,
                 key,
@@ -75874,7 +75876,7 @@ fn eval_owned_identity_built_index_stage<S: EvalSemantics, V: DocumentValue>(
                 .map_err(Control::Error)?
                 .flatten();
             let step_id = padded_arr.is_some().then(|| tid.clone().rebuilt());
-            let step_parent = padded_arr.map_or_else(|| Rc::clone(parent), Rc::new);
+            let step_parent = padded_arr.map_or_else(|| Rc::clone(tv), Rc::new);
             out.push((
                 v,
                 jq_step_identity::<S, V>(step_id.as_ref().unwrap_or(tid), &step_parent, component),
@@ -75913,7 +75915,7 @@ fn eval_owned_identity_built_index_stage<S: EvalSemantics, V: DocumentValue>(
         if !keys_seen && S::TAG == EvalTag::Yq && matches!(keys_flow, Flow::Exhausted) {
             let (targets, escape) = resolved.get_or_insert_with(eval_targets);
             let children = Expr::Optional(Box::new(Expr::Iterate));
-            for (tv, tid, _) in &*targets {
+            for (tv, tid) in &*targets {
                 owned_identity_step::<S, V>(&children, tv, tid, optional, &mut out)?;
             }
             return escape.take().map_or(Ok(()), Err);
@@ -75926,9 +75928,7 @@ fn eval_owned_identity_built_index_stage<S: EvalSemantics, V: DocumentValue>(
                     step_one(t, k, &mut out)?;
                 }
             }
-            if let Some(control) = escape.take() {
-                return Err(control);
-            }
+            escape.take().map_or(Ok(()), Err)?;
         }
         match keys_flow {
             Flow::Escaped(control) => Err(control),
