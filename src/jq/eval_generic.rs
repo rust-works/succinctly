@@ -75868,11 +75868,11 @@ fn eval_owned_identity_built_index_stage<S: EvalSemantics, V: DocumentValue>(
                 return Ok(());
             };
             let component = owned_index_component::<S, V>(tv, tid, k.clone());
-            let mut padded_arr = None;
-            if S::TAG == EvalTag::Yq {
-                padded_arr =
-                    yq_padded_owned_array_for_component(&component, tv).map_err(Control::Error)?;
-            }
+            let padded_arr = (S::TAG == EvalTag::Yq)
+                .then(|| yq_padded_owned_array_for_component(&component, tv))
+                .transpose()
+                .map_err(Control::Error)?
+                .flatten();
             let step_id = padded_arr.is_some().then(|| tid.clone().rebuilt());
             let step_parent = padded_arr.map_or_else(|| Rc::clone(parent), Rc::new);
             out.push((
