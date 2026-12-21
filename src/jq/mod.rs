@@ -345,7 +345,8 @@ pub use eval::input_queue_is_active;
 pub use eval::yq_node_scalar_text;
 // #6923: what `-e` reads under an `-o=<format>` encoder.
 pub use encoder_comments::{
-    set_xml_decoder_comments, XmlCommentEntry, XmlCommentMembers, XmlCommentNode,
+    clear_toml_decoder_comments, push_toml_decoder_comments, set_xml_decoder_comments,
+    TomlCommentMembers, TomlCommentNode, XmlCommentEntry, XmlCommentMembers, XmlCommentNode,
 };
 pub use eval::{
     output_encoder_saw_truthy, reset_output_encoder_truthy, set_yq_header_preprocess,

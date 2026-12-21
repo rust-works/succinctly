@@ -9170,10 +9170,87 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
     Some(text)
 }
 
+/// Look up the comment yq's TOML decoder attached to `cursor` (#9494), or `None`.
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn toml_decoder_comment_for<C: DocumentCursor>(
+    cursor: &C,
+    slot: super::encoder_comments::TomlCommentSlot,
+) -> Option<String> {
+    use super::encoder_comments::{toml_decoder_comment, TomlCommentStep};
+    let file_index = ambient_file_index().and_then(|i| usize::try_from(i).ok());
+    toml_decoder_comment(cursor.doc_text(), file_index, slot, || {
+        let mut rev_steps = Vec::new();
+        let mut cur = *cursor;
+        while let Some((parent, slot_kind)) = cursor_parent_and_slot(&cur).ok()? {
+            match slot_kind {
+                CursorSlot::Value {
+                    key: OwnedValue::String(s),
+                    ..
+                } => rev_steps.push(TomlCommentStep::Key(String::from(s.as_str()))),
+                CursorSlot::Element(idx) => {
+                    rev_steps.push(TomlCommentStep::Index(usize::try_from(idx).ok()?));
+                }
+                CursorSlot::Key(_) | CursorSlot::Value { .. } => return None,
+            }
+            cur = parent;
+        }
+        rev_steps.reverse();
+        Some(rev_steps)
+    })
+}
+
+/// `line_comment` of a node cursor, consulting `-p toml` decoder comments first (#9494).
+#[cfg_attr(not(feature = "std"), allow(clippy::extra_unused_type_parameters))]
+fn line_comment_of_cursor<S: EvalSemantics, C: DocumentCursor>(
+    cursor: &C,
+) -> Result<String, EvalError> {
+    #[cfg(feature = "std")]
+    if S::TAG == EvalTag::Yq && super::encoder_comments::has_toml_decoder_comments() {
+        if let Some(comment) =
+            toml_decoder_comment_for(cursor, super::encoder_comments::TomlCommentSlot::Line)
+        {
+            return Ok(comment);
+        }
+    }
+    let first = cursor
+        .line_comment_checked()
+        .map_err(|_| EvalError::invalid_utf8_in_comment())?;
+    let mut joined = first.unwrap_or_default();
+    for extra in cursor.line_comments().into_iter().skip(1) {
+        joined.push('\n');
+        joined.push_str(&extra);
+    }
+    Ok(joined)
+}
+
+/// `foot_comment` of a node cursor, consulting `-p toml` decoder comments first (#9494).
+#[cfg_attr(not(feature = "std"), allow(clippy::extra_unused_type_parameters))]
+fn foot_comment_of_cursor<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> String {
+    #[cfg(feature = "std")]
+    if S::TAG == EvalTag::Yq && super::encoder_comments::has_toml_decoder_comments() {
+        if let Some(comment) =
+            toml_decoder_comment_for(cursor, super::encoder_comments::TomlCommentSlot::Foot)
+        {
+            return comment;
+        }
+    }
+    cursor.foot_comment().join("\n")
+}
+
 /// `head_comment` of a node in yq mode: the lines it holds, and the ones between it and the key or
 /// dash above it (`a:` / `  # h` / `  x` reads `h`, #8716), which the index keeps on what follows
 /// the value. A scalar's or an alias's are its whole head; a flow collection's come after its own.
 fn head_comment_with_deferred<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> String {
+    #[cfg(feature = "std")]
+    if S::TAG == EvalTag::Yq && super::encoder_comments::has_toml_decoder_comments() {
+        if let Some(comment) =
+            toml_decoder_comment_for(cursor, super::encoder_comments::TomlCommentSlot::Head)
+        {
+            return comment;
+        }
+    }
     let mut lines = cursor.head_comment();
     if S::TAG == EvalTag::Yq {
         let above = cursor.head_comment_above_deferred_value();
@@ -21447,19 +21524,9 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
                 Ok(text)
             }
             NodeMeta::Style => Ok(node_style_getter(&c).to_string()),
-            NodeMeta::LineComment => {
-                let first = c
-                    .line_comment_checked()
-                    .map_err(|_| EvalError::invalid_utf8_in_comment())?;
-                let mut joined = first.unwrap_or_default();
-                for extra in c.line_comments().into_iter().skip(1) {
-                    joined.push('\n');
-                    joined.push_str(&extra);
-                }
-                Ok(joined)
-            }
+            NodeMeta::LineComment => line_comment_of_cursor::<S, C>(&c),
             NodeMeta::HeadComment => Ok(head_comment_with_deferred::<S, C>(&c)),
-            NodeMeta::FootComment => Ok(c.foot_comment().join("\n")),
+            NodeMeta::FootComment => Ok(foot_comment_of_cursor::<S, C>(&c)),
         }
     }
 
@@ -27938,9 +28005,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
         | Expr::Update { .. }
-            if cursor.is_some()
-                && needs_path_context(expr)
-                && owned_identity_pipe_supported(core::slice::from_ref(expr)) =>
+            if cursor.is_some() && positioned_stage_supported::<S>(expr) =>
         {
             collect_each_generic::<S, V>(expr, value, optional, cursor)
         }
@@ -28502,6 +28567,21 @@ fn eval_positioned_stage_generic<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+/// Whether `expr` should run on the positioned owned-identity route (#9494, ADR-0025).
+#[inline(never)]
+fn positioned_stage_supported<S: EvalSemantics>(expr: &Expr) -> bool {
+    let rhs_meta = S::TAG == EvalTag::Yq
+        && matches!(
+            expr,
+            Expr::Assign { path, value }
+                | Expr::CompoundAssign { path, value, .. }
+                | Expr::AlternativeAssign { path, value }
+                if !expr_reads_any_node_metadata(path) && expr_reads_any_node_metadata(value)
+        );
+    (needs_path_context(expr) || rhs_meta)
+        && owned_identity_pipe_supported(core::slice::from_ref(expr))
+}
+
 /// [`eval_each_generic`]'s `recurse`-family arm (#2693) -- the generic twin
 /// of `eval::each_recurse`, over the same shared [`each_recurse_walk`], so
 /// the two evaluators cannot drift on #490/#635/#636/#842/#854's rules or on
@@ -28735,9 +28815,7 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
         | Expr::Update { .. }
-            if cursor.is_some()
-                && needs_path_context(expr)
-                && owned_identity_pipe_supported(core::slice::from_ref(expr)) =>
+            if cursor.is_some() && positioned_stage_supported::<S>(expr) =>
         {
             eval_positioned_stage_generic::<S, V>(expr, cursor.expect("guarded"), optional, sink)
         }
@@ -69546,19 +69624,11 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
         // comment); any entries past the first are joined on tolerantly,
         // matching `head_comment`/`foot_comment` below rather than erroring
         // the whole result over a single bad line.
-        Builtin::LineComment => match cursor.map(|c| c.line_comment_checked()) {
-            Some(Err(_)) => GenericResult::Error(EvalError::invalid_utf8_in_comment()),
-            Some(Ok(first)) => {
-                let mut joined = first.unwrap_or_default();
-                for extra in cursor
-                    .into_iter()
-                    .flat_map(|c| c.line_comments().into_iter().skip(1))
-                {
-                    joined.push('\n');
-                    joined.push_str(&extra);
-                }
-                GenericResult::Owned(OwnedValue::String(joined.into()))
-            }
+        Builtin::LineComment => match cursor {
+            Some(c) => match line_comment_of_cursor::<S, V::Cursor>(&c) {
+                Ok(joined) => GenericResult::Owned(OwnedValue::String(joined.into())),
+                Err(e) => GenericResult::Error(e),
+            },
             None => GenericResult::Owned(OwnedValue::String(String::new().into())),
         },
 
@@ -69578,7 +69648,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
         )),
         Builtin::FootComment => GenericResult::Owned(OwnedValue::String(
             cursor
-                .map(|c| c.foot_comment().join("\n"))
+                .map(|c| foot_comment_of_cursor::<S, V::Cursor>(&c))
                 .unwrap_or_default()
                 .into(),
         )),
