@@ -99,6 +99,7 @@ This applies to a result that is streamed and to a result printed with its prese
 Where such a `<<` lists several sources and the output holds the anchor of one, it is left as `<<: [*b1, {s: 4}]`, whose source written in place merges nothing.
 A result printed without its presentation — such as a write or reshape after a navigation (`.a[0] | .z = 9`, `.a[0] | del(.z)`, `.a[0] | sort_keys(.)`, `.a[0] | with(.z; . = 9)`) — resolves such copied source merges too, while keeping filter-built, replaced, quoted, or inline `"<<"` keys unexpanded ([#8766](https://github.com/rust-works/succinctly/issues/8766)).
 A lookup on an owned value (a result copied out of the document, or one a write changed) finds a key the copied mapping does not list in the `<<` sources it keeps, through any number of levels: `{"a": .} | .a.d.p` over `d: {<<: *mid}`, `mid: {<<: *base}` is `1`, as in yq ([#9015](https://github.com/rust-works/succinctly/issues/9015)).
+The exception is a `<<` that names a list through an alias (`<<: *l` over `l: &l [*x]`): after a write, a member read through it is `null`, where yq reads it (`.c.p = 9 | .m.p` over `a: &x {p: 1}`, `l: &l [*x]`, `m: {<<: *l}`, `c: *x`).
 A key the copied mapping does list is read as listed, and yq reads it by document order.
 Over `a: &a {k: 3}` / `b: &b {<<: *a, k: q}` / `c: {k: s, <<: *b}` the copy of `c` is `{k: q, <<: {k: 3}}`, the same shape as the copy of `d: {p: 99, <<: *mid}` (`{p: 99, <<: {p: 1}, q: 2}`), where yq lets the later `<<` win.
 A copy records no order, so the first reads `q` as yq does and the second reads `99` where yq reads `1` (`.base.p = 9 | .d.p` over `d: {p: 99, <<: *mid}` is `99`, yq `9`).
@@ -207,9 +208,10 @@ consequences are recorded divergences/limitations rather than matches:
   `del(.a) | .b.p = 9` reaches `c` too, as in yq, and so does a write through a mapping that merged `<<: *x`, or through an anchor nested in the removed node.
   An alias inside the removed node follows it to the positions the node lives on at, also when a write replaced the node instead ([#9269](https://github.com/rust-works/succinctly/issues/9269)).
   Only the YAML text differs: yq prints `b: *x` / `c: *x` with no `&x` anywhere (the unreadable-output case above), and here the value is written out at each position.
-  Two shapes are still written at too few positions ([#9288](https://github.com/rust-works/succinctly/issues/9288)).
-  A mapping that merged a mapping which itself merges the removed one does not pass a write on (`del(.a) | .m.p = 9` over `a: &x {p: 1}`, `e: &y {<<: *x}`, `m: {<<: *y}` changes `m` only, where yq changes `e` too).
+  So does a mapping that merged a mapping which itself merges the removed one ([#9288](https://github.com/rust-works/succinctly/issues/9288)).
+  Some shapes still differ ([#9491](https://github.com/rust-works/succinctly/issues/9491)).
   Appending to the sequence that holds the aliases ends their sharing once the declaration is gone (`del(.l[0]) | .l += [1] | .z.p = 9` over `l: [&x {p: 1}, *x]`, `z: *x` changes `z` only, where yq changes `.l[0]` too).
+  An alias of a mapping that itself merges the removed one does not follow (`c: [*x, *y]` over `e: &y {<<: *x}`), and a replaced source that itself merges is still read as it was (`.e = {"p": 6} | .m.p = 9` over `m: {<<: *y}`).
   `del` and `delpaths` rebase the alias table, merged members, and write targets past removed sequence items
   ([#8762](https://github.com/rust-works/succinctly/issues/8762)), so `del(.items[0]) | .items[0].n = 9`,
   `del(.s[0]) | .s[1].k = 2`, `del(.s[0, 2])`, and multi-path `delpaths([["s",0],["x",0]])`
