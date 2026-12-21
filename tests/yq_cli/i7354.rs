@@ -452,33 +452,35 @@ fn test_merged_mapping_with_empty_and_collection_keys_order_7354() -> Result<()>
 
 /// #3467 rendering invariants stay intact: `views_differ` forces `MergeView::Rendering` /
 /// `MergeView::JsonRendering` to keep separate `by_identity` entries whenever a merged mapping
-/// holds a collection key, so `to_entries` lists both and materializing routes still raise.
+/// holds a collection key, so `to_entries` lists both and materializing routes keep both entries
+/// (step 5e of ADR-0034, #6547) rather than letting `""` overwrite `? [1]`.
 #[test]
 fn test_merged_collection_key_rendering_guard_preserved_7354() -> Result<()> {
     let doc = "m: &m\n  ? [1]\n  : x\no:\n  <<: *m\n  \"\": 0\n";
     let (out, stderr, code) = run_yq_stdin_with_stderr(".o | to_entries | length", doc, &[])?;
     assert_eq!((out.as_str(), code), ("2\n", 0), "stderr: {stderr}");
 
-    for filter in [".o | tojson", ".o | [.]", ".o | map_values(.)"] {
+    for (filter, expected) in [
+        (".o | tojson", "{\n  \"\": \"x\",\n  \"\": 0\n}\n\n"),
+        (".o | [.]", "- ? [1]\n  : x\n  \"\": 0\n"),
+        (".o | map_values(.)", "? [1]\n: x\n\"\": 0\n"),
+    ] {
         let (out, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
-        assert_eq!(code, 1, "{filter}: expected collision error, out={out:?}");
-        assert!(
-            stderr.contains("is ambiguous: a complex or undecodable key's display form"),
-            "{filter}: unexpected stderr: {stderr}"
+        assert_eq!(
+            (out.as_str(), code),
+            (expected, 0),
+            "{filter}: stderr={stderr}"
         );
     }
 
     // Bare `first` is only accepted without a leading `|` in yq mode; running `map_values(first)`
-    // at the root hits `yq_map_values_of_document` and must still see the rendered collision.
+    // at the root hits `yq_map_values_of_document` and must still see both rendered entries.
     let root_doc = "m: &m\n  ? [1]\n  : x\n<<: *m\n\"\": 0\n";
     let (out, stderr, code) = run_yq_stdin_with_stderr("map_values(first)", root_doc, &[])?;
-    assert_eq!(
-        code, 1,
-        "map_values(first): expected collision error, out={out:?}"
-    );
+    assert_eq!(code, 0, "map_values(first): stderr={stderr}");
     assert!(
-        stderr.contains("is ambiguous: a complex or undecodable key's display form"),
-        "map_values(first): unexpected stderr: {stderr}"
+        out.contains("? [1]\n: x\n") && out.contains("\": 0\n"),
+        "map_values(first): expected both rendered entries, got: {out:?}"
     );
     Ok(())
 }

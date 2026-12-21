@@ -643,6 +643,7 @@ fn a_collection_key_keeps_its_flow_style_6547() -> Result<()> {
         (m_flow, ".m | with_entries(.)", &[], "? [1, 2]\n: a\nx: e\n1: f\n"),
         (m_blk_flow_keys, ".m | to_entries", &[], "- key: [1, 2]\n  value: a\n- key: {b: 2}\n  value: c\n- key: x\n  value: e\n"),
         (m_blk_flow_keys, ".m | with_entries(.)", &[], "? [1, 2]\n: a\n? {b: 2}\n: c\nx: e\n"),
+        (m_blk_flow_keys, ".m |= with_entries(.)", &[], "m:\n  ? [1, 2]\n  : a\n  ? {b: 2}\n  : c\n  x: e\n"),
         (m_seq_key, ".m |= with_entries(.)", &[], "m:\n  ? [1, 2]\n  : a\n  x: e\n"),
         (m_seq_key, ".m |= with_entries(.value |= upcase)", &[], "m:\n  ? [1, 2]\n  : A\n  x: E\n"),
         (m_map_key, ".m |= (to_entries | reverse | from_entries)", &[], "m:\n  x: e\n  ? {b: 2}\n  : c\n"),
@@ -711,6 +712,79 @@ fn a_collection_key_keeps_its_flow_style_6547() -> Result<()> {
     for &(doc, filter, expected) in sound_rows {
         let got = run_yq_stdin(filter, doc, &[])?;
         assert_eq!(got, (expected.to_string(), 0), "{filter} on {doc:?}");
+    }
+    Ok(())
+}
+
+/// Two or more collection keys (or a collection key beside a genuine `""` scalar key) in one
+/// mapping stay distinct across materializing routes in yq mode (step 5e of ADR-0034, #6547).
+/// Every expected output is live-verified against yq v4.53.3.
+#[test]
+#[rustfmt::skip]
+fn multiple_collection_keys_in_one_mapping_6547() -> Result<()> {
+    let two_seq = "m:\n  ? [1, 2]\n  : a\n  ? [3, 4]\n  : b\n";
+    let two_map = "m:\n  ? {a: 1}\n  : x\n  ? {b: 2}\n  : y\n";
+    let seq_map = "m:\n  ? [1, 2]\n  : x\n  ? {a: 1}\n  : y\n";
+    let seq_empty = "m:\n  ? [1, 2]\n  : x\n  \"\": y\n";
+    let empty_seq = "m:\n  \"\": y\n  ? [1, 2]\n  : x\n";
+    let dup_seq = "m:\n  ? [1, 2]\n  : x\n  ? [1, 2]\n  : y\n";
+    let mixed = "m:\n  ? [1, 2]\n  : a\n  ?\n    - 3\n    - 4\n  : b\n";
+    let cmp_doc = "a:\n  ? [1, 2]\n  : x\n  ? [3, 4]\n  : y\nb:\n  ? [1, 2]\n  : x\nc:\n  ? [1, 2]\n  : x\n  ? [5, 6]\n  : y\n";
+    let ea_doc = "m:\n  ? [1, 2]\n  : a\n  ? [3, 4]\n  : b\n---\nm:\n  ? {x: 1}\n  : c\n  \"\": d\n";
+    let rows: &[(&str, &str, &[&str], &str)] = &[
+        (two_seq, ".m |= with_entries(.)", &[], "m:\n  ? [1, 2]\n  : a\n  ? [3, 4]\n  : b\n"),
+        (two_seq, ".m |= with_entries(.value = .value + \"!\")", &[], "m:\n  ? [1, 2]\n  : a!\n  ? [3, 4]\n  : b!\n"),
+        (two_seq, ".m as $x | $x", &[], "? [1, 2]\n: a\n? [3, 4]\n: b\n"),
+        (two_seq, "[.m]", &[], "- ? [1, 2]\n  : a\n  ? [3, 4]\n  : b\n"),
+        (two_seq, ".x = 1", &[], "m:\n  ? [1, 2]\n  : a\n  ? [3, 4]\n  : b\nx: 1\n"),
+        (two_seq, ".m |= (. + .)", &[], "m:\n  ? [1, 2]\n  : a\n  ? [3, 4]\n  : b\n"),
+        (two_seq, ".m |= (. * .)", &[], "m:\n  ? [1, 2]\n  : a\n  ? [3, 4]\n  : b\n"),
+        (two_seq, ".m |= map_values(. + \"!\")", &[], "m:\n  ? [1, 2]\n  : a\n  ? [3, 4]\n  : b!\n"),
+        (two_seq, "del(.m[\"\"])", &[], "m: {}\n"),
+        (two_seq, ".m + {} | keys", JSON, "[[1,2],[3,4]]\n"),
+        (two_seq, ".m + {} | omit([[1, 2]])", &[], "? [3, 4]\n: b\n"),
+        (two_seq, ".m + {} | pick([[3, 4]])", &[], "? [3, 4]\n: b\n"),
+        (two_seq, ".m + {} | .[] | key", &[], "[3, 4]\n"),
+        // Two mapping keys, and sequence + mapping key.
+        (two_map, ".m |= with_entries(.)", &[], "m:\n  ? {a: 1}\n  : x\n  ? {b: 2}\n  : y\n"),
+        (two_map, ".m + {} | keys", JSON, "[{\"a\":1},{\"b\":2}]\n"),
+        (seq_map, ".m |= with_entries(.)", &[], "m:\n  ? [1, 2]\n  : x\n  ? {a: 1}\n  : y\n"),
+        (seq_map, ".m + {} | omit([[1, 2]])", &[], "? {a: 1}\n: y\n"),
+        // Collection key beside a genuine `""` scalar key, in both orders.
+        (seq_empty, ".m |= with_entries(.)", &[], "m:\n  ? [1, 2]\n  : x\n  \"\": y\n"),
+        (seq_empty, ".m + {}", &[], "? [1, 2]\n: x\n\"\": y\n"),
+        (seq_empty, ".m + {} | keys", JSON, "[[1,2],\"\"]\n"),
+        (seq_empty, ".m + {} | omit([\"\"])", &[], "? [1, 2]\n: x\n"),
+        (seq_empty, ".m + {} | omit([[1, 2]])", JSON, "{\"\":\"y\"}\n"),
+        (seq_empty, ".m + {} | pick([\"\"])", JSON, "{\"\":\"y\"}\n"),
+        (seq_empty, ".m + {} | pick([[1, 2]])", &[], "? [1, 2]\n: x\n"),
+        (seq_empty, ".m + {} | .[\"\"]", JSON, "\"y\"\n"),
+        (seq_empty, ".m + {} | del(.[\"\"])", &[], "{}\n"),
+        (seq_empty, ".m |= map_values(. + \"!\")", &[], "m:\n  ? [1, 2]\n  : x\n  \"\": y!\n"),
+        (empty_seq, ".m |= with_entries(.)", &[], "m:\n  \"\": y\n  ? [1, 2]\n  : x\n"),
+        (empty_seq, ".m + {}", &[], "\"\": y\n? [1, 2]\n: x\n"),
+        (empty_seq, ".m + {} | keys", JSON, "[\"\",[1,2]]\n"),
+        (empty_seq, ".m + {} | .[\"\"]", JSON, "\"x\"\n"),
+        (empty_seq, ".m |= map_values(. + \"!\")", &[], "m:\n  \"\": y\n  ? [1, 2]\n  : x!\n"),
+        // Two identical collection keys, and mixed flow/block collection keys.
+        (dup_seq, ".m + {}", &[], "? [1, 2]\n: x\n? [1, 2]\n: y\n"),
+        (dup_seq, ".m |= with_entries(.)", &[], "m:\n  ? [1, 2]\n  : x\n  ? [1, 2]\n  : y\n"),
+        (dup_seq, ".m + {} | omit([[1, 2]])", &[], "{}\n"),
+        (dup_seq, ".m + {} | pick([[1, 2]])", &[], "? [1, 2]\n: x\n"),
+        (mixed, ".m |= with_entries(.)", &[], "m:\n  ? [1, 2]\n  : a\n  ? - 3\n    - 4\n  : b\n"),
+        (mixed, ".m + {} | with_entries(.)", &[], "? [1, 2]\n: a\n? - 3\n  - 4\n: b\n"),
+        // Whole-mapping comparisons (`unique`, `contains`, array `-`) and `--eval-all`.
+        (cmp_doc, "[.a, .a, .c] | unique | length", JSON, "2\n"),
+        (cmp_doc, "[.a, .c] - [.a] | length", JSON, "1\n"),
+        (cmp_doc, ".b as $b | .a | contains($b)", JSON, "true\n"),
+        (cmp_doc, ".c as $c | .a | contains($c)", JSON, "false\n"),
+        (ea_doc, "[.m]", &["ea"], "- ? [1, 2]\n  : a\n  ? [3, 4]\n  : b\n- ? {x: 1}\n  : c\n  \"\": d\n"),
+        (ea_doc, ".m |= with_entries(.)", &["ea", "-o=json", "-I=0"], "{\"m\":{\"\":\"a\",\"\":\"b\"}}\n{\"m\":{\"\":\"c\",\"\":\"d\"}}\n"),
+        (ea_doc, ".m | keys", &["ea", "-o=json", "-I=0"], "[[1,2],[3,4]]\n[{\"x\":1},\"\"]\n"),
+    ];
+    for &(doc, filter, args, expected) in rows {
+        let got = run_yq_stdin(filter, doc, args)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter} {args:?} on {doc:?}");
     }
     Ok(())
 }

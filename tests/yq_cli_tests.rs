@@ -5702,14 +5702,26 @@ fn test_yq_inplace_mixed_yaml_json_files_keeps_yaml_duplicate_keys_2276() -> Res
     Ok(())
 }
 
-/// #1749 sibling: `DisplayKeyGuard::check`'s own contract is "a fallback
-/// spelling on *either side* of the collision is refused" (`document.rs`'s
-/// own doc comment) -- not just fallback-vs-fallback. Pins both orders: a
-/// genuine `""` key followed by a complex key that also stringifies to
-/// `""`, and the reverse.
+/// #1749 sibling (updated by step 5e of ADR-0034, #6547): a collection key beside a genuine `""`
+/// key now stays distinct in both orders in yq mode, while a non-string alias key beside `""`
+/// still triggers `DisplayKeyGuard` in both orders.
 #[test]
 fn test_yaml_native_dom_raises_on_genuine_then_fallback_empty_key_1749() -> Result<()> {
-    for yaml in ["\"\": 1\n? [1,2]\n: 2\n", "? [1,2]\n: 1\n\"\": 2\n"] {
+    for (yaml, expected) in [
+        ("\"\": 1\n? [1,2]\n: 2\n", "\"\": 1\n? [1, 2]\n: 2\n"),
+        ("? [1,2]\n: 1\n\"\": 2\n", "? [1, 2]\n: 1\n\"\": 2\n"),
+    ] {
+        let (output, stderr, code) = run_yq_stdin_with_stderr(".[0]", yaml, &["--slurp"])?;
+        assert_eq!(
+            (output.as_str(), code),
+            (expected, 0),
+            "{yaml:?}: stderr: {stderr}"
+        );
+    }
+    for yaml in [
+        "k: &k [1, 2]\n\"\": 1\n*k : 2\n",
+        "k: &k [1, 2]\n*k : 1\n\"\": 2\n",
+    ] {
         let (_output, stderr, code) = run_yq_stdin_with_stderr(".[0]", yaml, &["--slurp"])?;
         assert_eq!(code, 1, "{yaml:?} should raise, stderr: {stderr}");
         assert!(
@@ -5721,53 +5733,32 @@ fn test_yaml_native_dom_raises_on_genuine_then_fallback_empty_key_1749() -> Resu
     Ok(())
 }
 
-/// #1749 sibling: three (not just two) colliding complex keys -- pins that
-/// the guard fires at the second occurrence regardless of how many more
-/// would have followed, not just "eventually, somehow" for exactly two.
+/// #1749 sibling (updated by step 5e of ADR-0034, #6547): three collection keys in one mapping
+/// all stay distinct across `--slurp`.
 #[test]
 fn test_yaml_native_dom_raises_on_three_colliding_complex_keys_1749() -> Result<()> {
     let yaml = "? [1,2]\n: a\n? [3,4]\n: b\n? [5,6]\n: c\n";
 
-    let (_output, stderr, code) = run_yq_stdin_with_stderr(".[0]", yaml, &["--slurp"])?;
-    assert_eq!(code, 1, "should raise, stderr: {stderr}");
-    assert!(
-        stderr.contains("ambiguous"),
-        "expected an 'ambiguous' error, got: {stderr}"
+    let (output, stderr, code) = run_yq_stdin_with_stderr(".[0]", yaml, &["--slurp"])?;
+    assert_eq!(
+        (output.as_str(), code),
+        ("? [1, 2]\n: a\n? [3, 4]\n: b\n? [5, 6]\n: c\n", 0),
+        "stderr: {stderr}"
     );
 
     Ok(())
 }
 
-/// #1749: `yaml_to_owned_value`'s own `Mapping` arm (`--slurp`/`--eval-all`/
-/// `--inplace`'s DOM fallback) is `YamlCursor`-native, not
-/// `DocumentValue`-generic, so it isn't one of the call sites #1738 fixed --
-/// found while reviewing that PR. Two different complex (non-scalar) keys
-/// both stringify to `""` under yq's own key-display rule (#222); real yq's
-/// streaming output (and succinctly's own, confirmed unaffected by
-/// `test_duplicate_mapping_key_survives_yaml_output`-style checks) just
-/// emits the resulting duplicate key twice, but `OwnedValue::Object`'s
-/// `IndexMap` cannot. Before this fix, `.[0]` here silently returned
-/// `{"": "b"}`, dropping `"a"` with no error at all (exit 0).
+/// #1749 (updated by step 5e of ADR-0034, #6547): two collection keys now survive `--slurp` and
+/// `--eval-all` as distinct keys; `--inplace -P` still refuses via #3463's complex-key guard.
 #[test]
 fn test_yaml_native_dom_raises_on_colliding_complex_key_1749() -> Result<()> {
     let yaml = "? [1,2]\n: a\n? [3,4]\n: b\n";
-
-    let (_output, stderr, code) = run_yq_stdin_with_stderr(".[0]", yaml, &["--slurp"])?;
-    assert_eq!(code, 1, "--slurp should raise, stderr: {stderr}");
-    assert!(
-        stderr.contains("ambiguous"),
-        "expected an 'ambiguous' error, got: {stderr}"
-    );
-
-    let (_output, stderr, code) = run_yq_stdin_with_stderr(".[0]", yaml, &["--eval-all"])?;
-    assert_eq!(code, 1, "--eval-all should raise, stderr: {stderr}");
-    assert!(
-        stderr.contains("ambiguous"),
-        "expected an 'ambiguous' error, got: {stderr}"
-    );
-
-    // `-P` forces the DOM path the same way an assignment or `--arg` would
-    // -- see the #1738 test above's identical note.
+    let expected = "? [1, 2]\n: a\n? [3, 4]\n: b\n";
+    for (flag, filter) in [("--slurp", ".[0]"), ("--eval-all", ".")] {
+        let (output, stderr, code) = run_yq_stdin_with_stderr(filter, yaml, &[flag])?;
+        assert_eq!((output.as_str(), code), (expected, 0), "{flag}: {stderr}");
+    }
     let mut input_file = NamedTempFile::new()?;
     write!(input_file, "{yaml}")?;
     let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
@@ -5784,8 +5775,8 @@ fn test_yaml_native_dom_raises_on_colliding_complex_key_1749() -> Result<()> {
         "--inplace -P should raise, stderr: {stderr}"
     );
     assert!(
-        stderr.contains("ambiguous"),
-        "expected an 'ambiguous' error, got: {stderr}"
+        stderr.contains("complex mapping key"),
+        "expected complex-key refusal, got: {stderr}"
     );
 
     Ok(())
@@ -5842,49 +5833,34 @@ fn test_yaml_native_dom_ordinary_repeated_key_is_not_refused_1749() -> Result<()
     Ok(())
 }
 
-/// #2519: every *generic* materializing route -- stdout's writes, `-P`,
-/// `--arg`, and every builtin that builds a map -- used to key two colliding
-/// complex keys through `resolve_display_key`, which only flagged a
-/// *decode-failure* key as a fallback spelling, so the second silently
-/// replaced the first (`'': v2`, exit 0). Real yq keeps both; succinctly's
-/// `OwnedValue::Object` cannot, so each row must raise #1749's error
-/// instead, with nothing on stdout.
+/// #2519 (updated by step 5e of ADR-0034, #6547): every generic materializing route now keeps
+/// multiple collection keys (and a collection key beside `""`) distinct via `KeyNote::Collection`.
 #[test]
+#[rustfmt::skip]
 fn test_yq_generic_routes_raise_on_colliding_complex_keys_2519() -> Result<()> {
     const TWO: &str = "? [1]\n: v1\n? [2]\n: v2\n";
     const NESTED: &str = "a:\n  ? [1]\n  : v1\n  ? [2]\n  : v2\n";
-    // A complex key colliding with a *genuine* `""` key: only one side is a
-    // fallback, which `DisplayKeyGuard` refuses just the same.
     const WITH_GENUINE_EMPTY: &str = "? {a: 1}\n: v1\n\"\": v2\n";
-    let rows: &[(&str, &str, &[&str])] = &[
-        (TWO, ".x = 1", &[]),
-        (TWO, "del(.x)", &[]),
-        (TWO, ". |= .", &[]),
-        (TWO, "tojson", &[]),
-        (TWO, "[.]", &[]),
-        (TWO, "{\"a\": .}", &[]),
-        (TWO, "map_values(.)", &[]),
-        (TWO, "sort_keys(.)", &[]),
-        (TWO, ". * {}", &[]),
-        (TWO, ".", &["-P"]),
-        (TWO, ".", &["--arg", "a", "b"]),
-        (TWO, "walk(.)", &["--jq-extensions"]),
-        (NESTED, ".b = 1", &[]),
-        (WITH_GENUINE_EMPTY, ".x = 1", &[]),
+    let rows: &[(&str, &str, &[&str], &str)] = &[
+        (TWO, ".x = 1", &[], "? [1]\n: v1\n? [2]\n: v2\nx: 1\n"),
+        (TWO, "del(.x)", &[], TWO),
+        (TWO, ". |= .", &[], TWO),
+        (TWO, "tojson", &[], "{\n  \"\": \"v1\",\n  \"\": \"v2\"\n}\n\n"),
+        (TWO, "[.]", &[], "- ? [1]\n  : v1\n  ? [2]\n  : v2\n"),
+        (TWO, "{\"a\": .}", &[], NESTED),
+        (TWO, "map_values(.)", &[], TWO),
+        (TWO, "sort_keys(.)", &[], TWO),
+        (TWO, ". * {}", &[], TWO),
+        (TWO, ".", &["-P"], "? - 1\n: v1\n? - 2\n: v2\n"),
+        (TWO, ".", &["--arg", "a", "b"], TWO),
+        (TWO, "walk(.)", &["--jq-extensions"], TWO),
+        (NESTED, ".b = 1", &[], "a:\n  ? [1]\n  : v1\n  ? [2]\n  : v2\nb: 1\n"),
+        (WITH_GENUINE_EMPTY, ".x = 1", &[], "? {a: 1}\n: v1\n\"\": v2\nx: 1\n"),
     ];
-    for &(yaml, filter, args) in rows {
+    for &(yaml, filter, args, expected) in rows {
         let (output, stderr, code) = run_yq_stdin_with_stderr(filter, yaml, args)?;
-        assert_eq!(
-            code, 1,
-            "{filter:?} {args:?} should raise, stderr: {stderr}"
-        );
-        assert!(
-            stderr.contains("is ambiguous: a complex or undecodable key's display form"),
-            "{filter:?} {args:?}: expected the collision error, got: {stderr}"
-        );
-        assert_eq!(output, "", "{filter:?} {args:?}: nothing may reach stdout");
+        assert_eq!((output.as_str(), code), (expected, 0), "{filter:?} {args:?}: {stderr}");
     }
-
     Ok(())
 }
 
@@ -5956,8 +5932,8 @@ fn test_yq_inplace_refuses_colliding_complex_keys_2519() -> Result<()> {
         let stderr = String::from_utf8(output.stderr)?;
         assert!(!output.status.success(), "-i {filter:?} should raise");
         assert!(
-            stderr.contains("is ambiguous"),
-            "-i {filter:?}: expected the collision error, got: {stderr}"
+            stderr.contains("complex mapping key"),
+            "-i {filter:?}: expected the complex-key refusal, got: {stderr}"
         );
         assert_eq!(
             std::fs::read_to_string(input_file.path())?,
@@ -6099,44 +6075,44 @@ fn test_yq_merge_keys_keep_colliding_complex_keys_in_streams_3467() -> Result<()
 }
 
 #[test]
+#[rustfmt::skip]
 fn test_yq_merge_keys_raise_instead_of_dropping_a_complex_key_3467() -> Result<()> {
-    let rows: &[(&str, &str)] = &[
-        (MERGED_VS_LOCAL_COMPLEX, ".b.z = 1"),
-        // Not even a write elsewhere in the document: the DOM route
-        // materializes `b` too, and used to lose its merged entry.
-        (MERGED_VS_LOCAL_COMPLEX, ".a.k = 1"),
-        (MERGED_VS_LOCAL_COMPLEX, ".b | tojson"),
-        (MERGED_VS_LOCAL_COMPLEX, ".b | [.]"),
-        (MERGED_VS_LOCAL_COMPLEX, ".b | map_values(.)"),
-        (TWO_MERGE_SOURCES_COMPLEX, ".b.z = 1"),
-        (MERGED_COMPLEX_VS_GENUINE_EMPTY, ".b.z = 1"),
-        (MERGED_NUMBER_VS_STRING_KEY, ".b.z = 1"),
-        (MERGED_DIFFERENT_MAPPING_KEYS, ".b.z = 1"),
-        (MERGED_EQUAL_MAPPING_KEYS, ".b.z = 1"),
-        (DIFFERENT_ALIAS_KEYS_MERGED_AND_LOCAL, ".b.z = 1"),
-        (EMPTY_SEQUENCE_VS_ONE_KEY, ".b.z = 1"),
-        (DIFFERENT_NESTED_SEQUENCE_KEYS, ".b.z = 1"),
-        (EQUAL_MAPPING_NESTED_IN_SEQUENCE_KEY, ".b.z = 1"),
-        (DIFFERENT_ALIAS_TO_MAPPING_KEYS, ".b.z = 1"),
+    // Collection keys now stay distinct across materializing routes (step 5e of ADR-0034, #6547).
+    let kept_rows: &[(&str, &str, &str)] = &[
+        (MERGED_VS_LOCAL_COMPLEX, ".b.z = 1", "a: &a\n  ? [1]\n  : x\nb:\n  ? [1]\n  : x\n  ? [2]\n  : y\n  z: 1\n"),
+        (MERGED_VS_LOCAL_COMPLEX, ".a.k = 1", "a: &a\n  ? [1]\n  : x\n  k: 1\nb:\n  ? [1]\n  : x\n  ? [2]\n  : y\n"),
+        (MERGED_VS_LOCAL_COMPLEX, ".b | tojson", "{\n  \"\": \"x\",\n  \"\": \"y\"\n}\n\n"),
+        (MERGED_VS_LOCAL_COMPLEX, ".b | [.]", "- ? [1]\n  : x\n  ? [2]\n  : y\n"),
+        (MERGED_VS_LOCAL_COMPLEX, ".b | map_values(.)", "? [1]\n: x\n? [2]\n: y\n"),
+        (TWO_MERGE_SOURCES_COMPLEX, ".b.z = 1", "a: &a\n  ? [1]\n  : x\nc: &c\n  ? [2]\n  : w\nb:\n  ? [2]\n  : w\n  ? [1]\n  : x\n  z: 1\n"),
+        (MERGED_COMPLEX_VS_GENUINE_EMPTY, ".b.z = 1", "a: &a\n  ? [1]\n  : x\nb:\n  ? [1]\n  : x\n  \"\": z\n  z: 1\n"),
+        (MERGED_NUMBER_VS_STRING_KEY, ".b.z = 1", "a: &a\n  ? [1]\n  : x\nb:\n  ? [1]\n  : x\n  ? [\"1\"]\n  : y\n  z: 1\n"),
+        (MERGED_DIFFERENT_MAPPING_KEYS, ".b.z = 1", "a: &a\n  ? {p: 1}\n  : x\nb:\n  ? {p: 1}\n  : x\n  ? {p: 2}\n  : y\n  z: 1\n"),
+        (MERGED_EQUAL_MAPPING_KEYS, ".b.z = 1", "a: &a\n  ? {p: 1}\n  : x\nb:\n  ? {p: 1}\n  : x\n  ? {p: 1}\n  : y\n  z: 1\n"),
+        (EMPTY_SEQUENCE_VS_ONE_KEY, ".b.z = 1", "a: &a\n  []: x\nb:\n  []: x\n  ? [1]\n  : y\n  z: 1\n"),
+        (DIFFERENT_NESTED_SEQUENCE_KEYS, ".b.z = 1", "a: &a\n  ? [1, [2, 3]]\n  : x\nb:\n  ? [1, [2, 3]]\n  : x\n  ? [1, [2, 4]]\n  : y\n  z: 1\n"),
+        (EQUAL_MAPPING_NESTED_IN_SEQUENCE_KEY, ".b.z = 1", "a: &a\n  ? [{p: 1}]\n  : x\nb:\n  ? [{p: 1}]\n  : x\n  ? [{p: 1}]\n  : y\n  z: 1\n"),
     ];
-    for &(yaml, filter) in rows {
+    for &(yaml, filter, expected) in kept_rows {
         let (output, stderr, code) = run_yq_stdin_with_stderr(filter, yaml, &[])?;
-        assert_eq!(
-            code, 1,
-            "{filter:?} on {yaml:?} should raise, stderr: {stderr}"
-        );
+        assert_eq!((output.as_str(), code), (expected, 0), "{filter:?} on {yaml:?}, stderr: {stderr}");
+    }
+
+    // Colliding alias-to-collection keys still raise `is ambiguous`.
+    for &(yaml, filter) in &[
+        (DIFFERENT_ALIAS_KEYS_MERGED_AND_LOCAL, ".b.z = 1"),
+        (DIFFERENT_ALIAS_TO_MAPPING_KEYS, ".b.z = 1"),
+    ] {
+        let (output, stderr, code) = run_yq_stdin_with_stderr(filter, yaml, &[])?;
+        assert_eq!(code, 1, "{filter:?} on {yaml:?} should raise, stderr: {stderr}");
         assert!(
             stderr.contains("is ambiguous: a complex or undecodable key's display form"),
             "{filter:?} on {yaml:?}: expected the collision error, got: {stderr}"
         );
-        assert_eq!(
-            output, "",
-            "{filter:?} on {yaml:?}: nothing may reach stdout"
-        );
+        assert_eq!(output, "", "{filter:?} on {yaml:?}: nothing may reach stdout");
     }
 
-    // `-i` leaves the file byte-identical (it refuses a complex key outright
-    // since #3463, and the pre-walk now also sees the merged collision).
+    // `-i` leaves the file byte-identical (#3463 refuses a complex key outright).
     let mut input_file = NamedTempFile::new()?;
     write!(input_file, "{MERGED_VS_LOCAL_COMPLEX}")?;
     let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
@@ -7132,23 +7108,30 @@ fn test_load_complex_mapping_key_spells_empty_like_the_runner_2664() -> Result<(
     Ok(())
 }
 
-/// #2664: two complex keys both spell `""`, which `OwnedValue::Object` cannot
-/// hold twice, so `load()` raises through the shared `resolve_display_key`
-/// guard like every other materializing route (#2519, a recorded ADR-0018
-/// rule-4(b) divergence from yq, which keeps both). `load` used to keep both
-/// under two renderings of the key (`{"[1]":"a","[2]":"b"}`). A genuine `""`
-/// key colliding with a complex one raises too.
+/// #2664 (updated by step 5e of ADR-0034, #6547): `load()` in yq mode keeps multiple collection
+/// keys (and a collection key beside `""`) distinct, while colliding alias-to-collection keys
+/// still raise `is ambiguous`.
 #[test]
 fn test_load_colliding_complex_mapping_keys_raise_2664() -> Result<()> {
-    for doc in ["? - 1\n: a\n? - 2\n: b\n", "\"\": a\n? [x]\n: b\n"] {
+    for (doc, expected) in [
+        ("? - 1\n: a\n? - 2\n: b\n", "? - 1\n: a\n? - 2\n: b\n"),
+        ("\"\": a\n? [x]\n: b\n", "\"\": a\n? [x]\n: b\n"),
+    ] {
         let mut input_file = NamedTempFile::new()?;
         write!(input_file, "{doc}")?;
         let path = input_file.path().display().to_string();
         let load_expr = format!("load({path:?})");
         let (out, err, code) = run_yq_stdin_with_stderr(&load_expr, "null", &[])?;
-        assert_ne!(code, 0, "doc {doc:?}: out: {out:?}");
-        assert!(err.contains("is ambiguous"), "doc {doc:?}: err: {err}");
+        assert_eq!((out.as_str(), code), (expected, 0), "doc {doc:?}: {err}");
     }
+    let alias_doc = "k: &k [1]\nj: &j [2]\n*k : a\n*j : b\n";
+    let mut input_file = NamedTempFile::new()?;
+    write!(input_file, "{alias_doc}")?;
+    let path = input_file.path().display().to_string();
+    let load_expr = format!("load({path:?})");
+    let (out, err, code) = run_yq_stdin_with_stderr(&load_expr, "null", &[])?;
+    assert_ne!(code, 0, "alias doc: out: {out:?}");
+    assert!(err.contains("is ambiguous"), "alias doc: err: {err}");
     Ok(())
 }
 
@@ -42296,11 +42279,12 @@ fn test_select_no_longer_raises_via_scalar_alias_1804_2692() -> Result<()> {
 }
 
 /// #1813: `colliding_display_key_error` remains uncatchable in yq mode (exercised via a
-/// materializing filter on colliding complex keys `? [1]` / `? [2]`, since invalid double-quoted
-/// escapes are now rejected at parse time per #8511/#8801).
+/// materializing filter on colliding alias-to-collection keys `*k` / `*j`, since collection keys
+/// stay distinct per #6547 step 5e and invalid double-quoted escapes fail at parse time per
+/// #8511/#8801).
 #[test]
 fn test_colliding_display_key_error_is_uncatchable_yq_1813() -> Result<()> {
-    let complex_doc = "? [1]\n: 1\n? [2]\n: 2\n";
+    let complex_doc = "k: &k [1]\nj: &j [2]\n*k : 1\n*j : 2\n";
 
     let (out, err, code) =
         run_yq_stdin_with_stderr("(. * {})?", complex_doc, &["--jq-extensions"])?;
@@ -55333,7 +55317,7 @@ mod issue_1349_inplace_presentation {
                 "-i and stdout must agree for `{filter}` on {input:?}"
             );
         }
-        let colliding = "? [1]\n: v1\n? [2]\n: v2\n";
+        let colliding = "k: &k [1]\nj: &j [2]\n*k : v1\n*j : v2\n";
         for filter in [".x = 1", ".b |= ."] {
             let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, colliding, &[])?;
             assert_eq!(
@@ -55398,24 +55382,26 @@ mod issue_1349_inplace_presentation {
         // not, because it would write the key back as `""`; `--slurp` has no
         // file to damage and keeps answering.
         let cases = [
-            // Two complex keys, both displaying as "".
-            ("? [1,2]\n: a\n? [3,4]\n: b\n", true, true),
-            // Three of them: the guard fires at the second, not "eventually".
-            ("? [1,2]\n: a\n? [3,4]\n: b\n? [5,6]\n: c\n", true, true),
+            // Two collection keys stay distinct since #6547 step 5e; `-i` still refuses (#3463).
+            ("? [1,2]\n: a\n? [3,4]\n: b\n", false, true),
+            // Three collection keys.
+            ("? [1,2]\n: a\n? [3,4]\n: b\n? [5,6]\n: c\n", false, true),
             // Nested one level down inside a sequence.
             (
                 "outer:\n  - ? [1,2]\n    : a\n    ? [3,4]\n    : b\n",
-                true,
+                false,
                 true,
             ),
             // Nested inside another mapping.
             (
                 "outer:\n  inner:\n    ? [1,2]\n    : a\n    ? [3,4]\n    : b\n",
-                true,
+                false,
                 true,
             ),
-            // A genuine key colliding with a complex key's fallback spelling.
-            ("\"\": g\n? [1,2]\n: a\n", true, true),
+            // A genuine `""` key beside a collection key stays distinct.
+            ("\"\": g\n? [1,2]\n: a\n", false, true),
+            // Colliding alias-to-collection keys still raise `ambiguous` on both routes.
+            ("k: &k [1]\nj: &j [2]\n*k : a\n*j : b\n", true, true),
             // An *ordinary* repeated key still wins last, no raise.
             ("a: 1\na: 2\n", false, false),
             // A lone complex key has nothing to collide with, but `-i` would

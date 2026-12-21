@@ -98584,22 +98584,25 @@ mod tests {
         assert!(!scan_accepts(&cursor), "256 levels is the walk's ceiling");
     }
 
-    /// #3478: the same, over YAML, whose complex keys are flagged as
-    /// fallbacks too (#2519) and so meet the ledger's seeding path.
+    /// #3478 (updated by step 5e of ADR-0034, #6547): the same, over YAML — collection keys now
+    /// stay distinct in yq mode while colliding alias-to-collection keys still meet the ledger's
+    /// seeding path.
     #[test]
     fn validate_cursor_lazy_key_ledger_agrees_over_yaml_3478() {
         use crate::yaml::YamlIndex;
 
         for (doc, collides) in [
-            ("? [1]\n: v1\n? [2]\n: v2\n", true),
+            ("? [1]\n: v1\n? [2]\n: v2\n", false),
             ("a: 1\n? [1]\n: v1\nb: 2\n", false),
-            ("a: 1\nb: 2\n? [1]\n: v1\n? [2]\n: v2\n", true),
-            ("x:\n  ? [1]\n  : v1\n  ? [2]\n  : v2\n", true),
+            ("a: 1\nb: 2\n? [1]\n: v1\n? [2]\n: v2\n", false),
+            ("x:\n  ? [1]\n  : v1\n  ? [2]\n  : v2\n", false),
             ("a: 1\na: 2\n", false),
-            // A clean key spelled like the complex key's `""` fallback: the
-            // collision is only visible through the seeded prefix.
-            ("\"\": 1\n? [1]\n: v1\n", true),
-            ("? [1]\n: v1\n\"\": 1\n", true),
+            ("\"\": 1\n? [1]\n: v1\n", false),
+            ("? [1]\n: v1\n\"\": 1\n", false),
+            // Colliding alias-to-collection keys still engage the seeded ledger in yq mode.
+            ("k: &k [1]\nj: &j [2]\n*k : v1\n*j : v2\n", true),
+            ("k: &k [1]\n\"\": 1\n*k : v1\n", true),
+            ("k: &k [1]\n*k : v1\n\"\": 1\n", true),
         ] {
             let index = YamlIndex::build(doc.as_bytes()).unwrap();
             let cursor = index.root(doc.as_bytes());

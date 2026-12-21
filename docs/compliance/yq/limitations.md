@@ -4044,21 +4044,21 @@ For non-escape runtime decode failures (such as a `-p json` invalid-UTF-8 value)
 For invalid double-quoted YAML escapes, parse-time rejection ([#8801](https://github.com/rust-works/succinctly/issues/8801)) now fails before writing any bytes on both streamed and materializing routes (narrowing [#355](https://github.com/rust-works/succinctly/issues/355) for that case, while [#355](https://github.com/rust-works/succinctly/issues/355) continues to apply to ordinary uncaught evaluation errors).
 For keys, [#1642](https://github.com/rust-works/succinctly/issues/1642) had previously kept undecodable keys as `""` with `DisplayKeyGuard` raising only on collisions; that fallback is now removed in yq mode.
 
-**Every materializing route still catches a colliding complex key**
-([#1749](https://github.com/rust-works/succinctly/issues/1749) for `--slurp`/`--eval-all`/`--inplace`, [#2519](https://github.com/rust-works/succinctly/issues/2519) for everything else — writes, `-P`, `--arg`, `tojson`, `map_values`, `sort_keys`, `. * {}`, `[.]`, `==` and the rest).
-`resolve_display_key` asks `DocumentValue::display_key_kind_checked` in yq mode, which flags a **complex** key (mapping, sequence, `null`, or a non-scalar/dangling alias) as a fallback spelling `""` while raising directly on a decode failure.
-Real yq keeps both entries in this case too (its underlying representation isn't a plain map); succinctly's `OwnedValue::Object` structurally cannot, so this raises rather than silently discarding one:
+**Collection keys stay distinct in yq mode since [#6547](https://github.com/rust-works/succinctly/issues/6547); non-string alias keys still hit the collision guard**
+([#1749](https://github.com/rust-works/succinctly/issues/1749) for `--slurp`/`--eval-all`/`--inplace`, [#2519](https://github.com/rust-works/succinctly/issues/2519) for writes, `-P`, `--arg`, `tojson`, `map_values`, `sort_keys`, `. * {}`, `[.]`, `==` and the rest).
+`resolve_display_key` asks `DocumentValue::display_key_kind_checked` in yq mode, which keeps YAML collection keys (`Mapping`/`Sequence`) distinct alongside their `KeyNote::Collection` notes (step 5e of ADR-0034), raises directly on a decode failure, and still flags non-string or unresolved alias keys (`*k` naming a sequence or mapping) as a fallback spelling `""`.
+Real yq keeps colliding alias-to-collection keys too; succinctly's owned writer cannot yet spell them back as `*k`, so materializing routes still raise on them rather than silently collapsing them:
 
 ```console
-$ printf '? [1,2]\n: a\n? [3,4]\n: b\n' | succinctly yq --slurp '.[0]'
+$ printf 'k: &k [1,2]\nj: &j [3,4]\n*k : a\n*j : b\n' | succinctly yq --slurp '.[0]'
 Error: object key "" is ambiguous: a complex or undecodable key's display form collides
 with another key of the same name and cannot be represented
 ```
 
-**Which routes keep both complex-key entries instead.**
+**Which routes keep both alias-to-collection entries instead.**
 A route that never builds a display-keyed map streams the mapping with both entries, under #222's `""` spelling: `.`, `-o json '.'`, `keys`, `to_entries`, `length`, `has`, and `select(.)`.
 `select`/`if`'s own validation walk deliberately keeps complex keys allowed so it does not refuse what yq itself streams.
-This is an [ADR-0018](../../adrs/adr-0018.md) rule-4(b) divergence on the materializing routes only: yq keeps both keys there too, and a duplicate-capable object ([#1344](https://github.com/rust-works/succinctly/issues/1344)) holds the entries of an *ordinary* repeated key but not a pair of complex keys that share one fallback spelling (the guard still refuses those).
+This is an [ADR-0018](../../adrs/adr-0018.md) rule-4(b) divergence on the materializing routes for non-string alias keys only: multiple sequence/mapping collection keys (and a collection key beside a genuine `""` scalar key) are kept on both streaming and materializing routes since [#6547](https://github.com/rust-works/succinctly/issues/6547).
 
 **A collection key is written as the key node on the cursor route (#6496).**
 `.` and navigation over a mapping with a key that is a sequence, a mapping or a flow collection write `? - p` / `: v` as yq does; they wrote `"": v` before.
@@ -4069,8 +4069,7 @@ A comment on the `?` line above a block collection key (`? # c` / `  - p`) is wr
 A flow mapping that holds a collection key is written with the explicit form, `{? [a] : v}`, and an empty collection key without it (`{[]: v}`), as yq does ([#8684](https://github.com/rust-works/succinctly/issues/8684)).
 A comment inside such a flow collection key (`{? [a, # c` / `b] : v}`) is kept by yq and is dropped here.
 On the routes below, an alias to the anchor of a collection key is written out as its value, where yq keeps `*k`.
-The routes that build an owned value still write the key as `""`, since the key is a string by then ([#6547](https://github.com/rust-works/succinctly/issues/6547)): `-P`, `keys`, `to_entries`, `sort_keys(.)`, `. as $x | $x` and a write.
-`[.]` is one of them only for a document with a comment or an alias; otherwise it is an array of nodes (next paragraph) and writes the key node.
+The routes that build an owned value now keep and write collection keys as their nodes too (step 5 of ADR-0034, [#6547](https://github.com/rust-works/succinctly/issues/6547)): `-P`, `keys`, `to_entries`, `with_entries`, `sort_keys(.)`, `. as $x | $x`, `[.]`, and writes, including multiple collection keys in one mapping.
 
 **An array of the document's own nodes is written from their cursors (#3475).**
 `[.users[] | select(.age > 30)]`, `[.[]]`, `[.users]` and `.users | [.[]]` print each node from the source, as `.`, `.[]` and `map(.)` do.
