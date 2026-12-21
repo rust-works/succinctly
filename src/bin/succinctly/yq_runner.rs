@@ -21970,13 +21970,27 @@ fn restyle_drops_tag(node_value: &OwnedValue, meta: &NodeMeta, style: &str) -> (
     }
 }
 
-/// The scalar a string typed by a source `!!str` reads as once that tag is gone: what its text
-/// resolves to (`"1"` is the integer `1`), or `None` for a string that stays one.
-fn retype_from_text(text: &str) -> Option<OwnedValue> {
+/// The scalar a string typed by a source tag reads as once that tag is gone or replaced: what its
+/// text resolves to (`"1"` is the integer `1`), or `None` for a string that stays one.
+///
+/// Also returns `text` when it is a non-canonical bool or null spelling that
+/// [`ResolvedScalar::to_owned_value`] drops (`True`, `TRUE`, `False`, `FALSE`, `Null`, `NULL`, `~`,
+/// `""`), so the caller keeps it on [`NodeMeta::spelling`] (#9472).
+fn retype_from_text(text: &str) -> Option<(OwnedValue, Option<String>)> {
     match resolve_plain_yq(text) {
         ResolvedScalar::Str => None,
         // The value keeps its spelling, so `0X2A` and `1_000` are written as they were (#8594).
-        typed => Some(typed.to_owned_value(std::borrow::Cow::Borrowed(text))),
+        typed => {
+            let owned = typed.to_owned_value(std::borrow::Cow::Borrowed(text));
+            let spelling = match &owned {
+                OwnedValue::Bool(true) => text != "true",
+                OwnedValue::Bool(false) => text != "false",
+                OwnedValue::Null => text != "null",
+                _ => false,
+            }
+            .then(|| text.to_string());
+            Some((owned, spelling))
+        }
     }
 }
 
@@ -21990,7 +22004,7 @@ fn retype_from_text(text: &str) -> Option<OwnedValue> {
 /// quoted needs no `!!str`. A tag that does not start with `!` is written in the verbatim form
 /// `!<tag>`. An empty text clears the tag. Every row is captured from yq v4.53.3.
 fn apply_tag(tag: &str, value: &mut OwnedValue, node: &mut CommentTree) {
-    let current = node.meta().clone();
+    let mut current = node.meta().clone();
     // A tag written in the source keeps go-yaml's tagged style when the tag is replaced, so the
     // new one is written even where it is the scalar's own (`a: !!str 1` with `!!int` is
     // `a: !!int 1`); an empty text clears it, and the scalar reads as what its text says again.
@@ -22050,7 +22064,7 @@ fn apply_tag(tag: &str, value: &mut OwnedValue, node: &mut CommentTree) {
         // encoder) reads as its text again, and a whole `!!float 0` (written without a point) is the
         // integer `0` (#9441).
         if source_tagged && !keeps_quotes_cleared {
-            if let Some(typed) = match &*value {
+            let retyped = match &*value {
                 OwnedValue::String(text) => retype_from_text(text),
                 OwnedValue::Float(f)
                     if current.tag() == Some("!!float")
@@ -22059,11 +22073,15 @@ fn apply_tag(tag: &str, value: &mut OwnedValue, node: &mut CommentTree) {
                         && f.abs() < 9e15
                         && !(*f == 0.0 && f.is_sign_negative()) =>
                 {
-                    Some(OwnedValue::Int(*f as i64))
+                    Some((OwnedValue::Int(*f as i64), None))
                 }
                 _ => None,
-            } {
+            };
+            if let Some((typed, spelling)) = retyped {
                 *value = typed;
+                if spelling.is_some() {
+                    current = current.with_spelling(spelling);
+                }
             }
         }
         *node.meta_mut() = current.with_tag(None);
@@ -22097,11 +22115,14 @@ fn apply_tag(tag: &str, value: &mut OwnedValue, node: &mut CommentTree) {
                 *node.meta_mut() = node.meta().with_tag(source_tagged.then(|| tag.to_string()));
                 return;
             }
-            // Any other tag leaves the text alone; a string typed by a source `!!str` is the
-            // type its tag now says.
+            // Any other tag leaves the text alone; a string typed by a source tag is the type
+            // its text resolves to, keeping a non-canonical bool/null spelling on `current` (#9472).
             if let (true, OwnedValue::String(text)) = (source_tagged, scalar) {
-                if let Some(typed) = retype_from_text(text) {
+                if let Some((typed, spelling)) = retype_from_text(text) {
                     *value = typed;
+                    if spelling.is_some() {
+                        current = current.with_spelling(spelling);
+                    }
                 }
             }
             resolved
