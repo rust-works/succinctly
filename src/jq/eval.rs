@@ -6655,9 +6655,7 @@ pub mod alias_identity {
     /// negative array indices, integer-spelled field names, or int-keyed mapping lookups (#8281).
     pub(crate) fn nav_stage_needs_pre_doc(stage: &Expr) -> bool {
         match unwrap_paren(stage) {
-            Expr::Index { idx, key } => {
-                *idx < 0 || key.is_some() || super::int_mapping_keys::has_scope()
-            }
+            Expr::Index { .. } => true,
             Expr::Field(name) => yq_field_name_as_index::<YqSemantics>(name).is_some(),
             Expr::Optional(inner) => nav_stage_needs_pre_doc(inner),
             Expr::Shared(shared) => nav_stage_needs_pre_doc(shared.expr()),
@@ -10467,6 +10465,7 @@ pub mod int_mapping_keys {
     pub(super) struct IntKeyTable {
         key_nodes: MapKeyNodeEntries,
         key_nodes_by_path: HashMap<Vec<u8>, usize>,
+        #[allow(dead_code)] // STYLE-0004: removed with IntKeyTable in final step-6 cleanup (#6547)
         owner_node_id: Option<usize>,
     }
 
@@ -10573,19 +10572,6 @@ pub mod int_mapping_keys {
         (STATE.with(Cell::get) & STATE_KEY_NODES) != 0
     }
 
-    /// Whether the currently installed scope already tracks the document cursor at `node_id`.
-    #[inline(always)]
-    pub(crate) fn is_scoped_to_node(node_id: usize) -> bool {
-        if !has_scope() {
-            return false;
-        }
-        TABLE.with(|t| {
-            t.borrow()
-                .as_ref()
-                .is_some_and(|table| table.owner_node_id == Some(node_id))
-        })
-    }
-
     pub(super) fn snapshot() -> Option<Rc<IntKeyTable>> {
         if !has_scope() {
             return None;
@@ -10651,44 +10637,6 @@ pub mod int_mapping_keys {
         let prev =
             EVAL_ALL_KEY_NODES.with(|cell| core::mem::replace(&mut *cell.borrow_mut(), snaps));
         EvalAllKeyNodesGuard(prev)
-    }
-
-    /// Read the per-document key-node snapshot at `index`, if installed for `--eval-all` (#8262).
-    pub(crate) fn eval_all_doc_key_node(index: usize) -> Option<Snapshot> {
-        EVAL_ALL_KEY_NODES.with(|cell| cell.borrow().get(index).cloned())
-    }
-
-    /// Look up the recorded mapping key-node list at the current root (`[]`), if any (#8262).
-    #[inline(always)]
-    pub(crate) fn root_key_nodes() -> Option<MapKeyNodeList> {
-        if !has_key_nodes() {
-            return None;
-        }
-        root_key_nodes_slow()
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn root_key_nodes_slow() -> Option<MapKeyNodeList> {
-        TABLE.with(|t| {
-            let borrow = t.borrow();
-            let table = borrow.as_ref()?;
-            let &idx = table.key_nodes_by_path.get(&[][..])?;
-            Some(table.key_nodes[idx].1.clone())
-        })
-    }
-
-    /// Replace the recorded key-node list at the current root (`[]`) after `omit`/`pick` (#8262).
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn replace_root_key_nodes(next_list: MapKeyNodeList) {
-        if !has_scope() {
-            return;
-        }
-        mutate_table(|table| {
-            table.set_key_nodes(Vec::new(), next_list);
-            table.owner_node_id = None;
-        });
     }
 
     /// Whether `stage` keeps or mutates the current document at its own root coordinates, so the
@@ -11572,11 +11520,6 @@ pub mod int_mapping_keys {
         false
     }
 
-    #[inline(always)]
-    pub(crate) fn is_scoped_to_node(_node_id: usize) -> bool {
-        false
-    }
-
     pub fn enter() -> Guard {
         Guard
     }
@@ -11595,17 +11538,6 @@ pub mod int_mapping_keys {
     pub fn enter_eval_all_doc_key_nodes(_snaps: Vec<Snapshot>) -> EvalAllKeyNodesGuard {
         EvalAllKeyNodesGuard
     }
-
-    pub(crate) fn eval_all_doc_key_node(_index: usize) -> Option<Snapshot> {
-        None
-    }
-
-    #[inline(always)]
-    pub(crate) fn root_key_nodes() -> Option<MapKeyNodeList> {
-        None
-    }
-
-    pub(crate) fn replace_root_key_nodes(_next_list: MapKeyNodeList) {}
 
     pub(crate) fn stage_keeps_root(_stage: &Expr) -> bool {
         true
@@ -30300,7 +30232,7 @@ fn projection_peel<S: EvalSemantics>(
 ) -> Option<Flow> {
     if reentry != Reentry::REBUILT
         || super::eval_generic::embed_table_active()
-        || (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
+        || (S::TAG == EvalTag::Yq && alias_identity::active())
     {
         return None;
     }
@@ -30908,8 +30840,8 @@ fn yq_plain_del_steps(path: &Expr) -> Option<Vec<StepKey<'_>>> {
 
 /// The node `.m.y` of the state that a yq fold step's `PATH = .m.y` copies (#9266), read where it
 /// lies; a container is shared until one of the two is written. `None`, for the evaluator, where the
-/// field is not there, where `PATH` is the node itself or inside it (yq creates the target before it
-/// reads), and for a container while mapping keys are typed, which the owned tree does not hold.
+/// field is not there or where `PATH` is the node itself or inside it (yq creates the target before
+/// it reads).
 fn yq_fold_state_read<S: EvalSemantics>(
     path: &Expr,
     value: &Expr,
@@ -30936,9 +30868,7 @@ fn yq_fold_state_read<S: EvalSemantics>(
         };
         node = map.get(name.as_ref())?;
     }
-    let typed_keys = matches!(node, OwnedValue::Array(_) | OwnedValue::Object(_))
-        && int_mapping_keys::has_scope();
-    (!typed_keys).then(|| node.clone())
+    Some(node.clone())
 }
 
 /// `del(.m.y)` on the state a yq fold step owns (#9165), the field removed where it lies. `None`,
@@ -78635,7 +78565,7 @@ fn key_to_path_component<S: EvalSemantics>(
     // helper answers `None` for every other key and outside yq mode, so this is ahead of the
     // dispatch below without reordering any of its arms.
     if let (OwnedValue::Object(map), Some(text)) = (container, yq_mapping_index_text::<S>(key)) {
-        if int_mapping_keys::has_scope() || (for_write && !map.contains_key(text.as_str())) {
+        if for_write && !map.contains_key(text.as_str()) {
             match key {
                 OwnedValue::Int(idx) => {
                     return Ok(Expr::Index {
@@ -154230,8 +154160,8 @@ fn builtin_pick<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     };
     let keys_expr = lowered_keys.as_ref();
 
-    // In yq mode on an object, match mapping keys by tag and text (#8262), consulting
-    // `int_mapping_keys::root_key_nodes()` for rebuilt mappings (`|=`, `--eval-all`, post-write).
+    // In yq mode on an object, match mapping keys by tag and text (#8262, #6547), reading the key
+    // notes carried across the reindex bridge for rebuilt mappings (`|=`, `--eval-all`, post-write).
     if S::TAG == EvalTag::Yq {
         if let StandardJson::Object(fields) = &value {
             let arg_nodes = match eval_yq_owned_key_nodes::<W>(keys_expr, &value, optional) {
@@ -155489,8 +155419,6 @@ impl<W: Clone + AsRef<[u64]>> YqMatchEvalCtx for OwnedYqMatchCtx<'_, '_, W> {
                         Ok(f) => f,
                         Err(e) => return Err(YqMatchStop::Escape(EvalEscape::Error(e))),
                     };
-                let recorded = int_mapping_keys::root_key_nodes();
-                let mut key_index = RecordedKeyIndex::new(recorded.as_deref());
                 let mut out = vec_with_capacity(checked.len());
                 for field in &checked {
                     let Some((key, _)) = key_display_string_kind(&field.key) else {
@@ -155498,7 +155426,7 @@ impl<W: Clone + AsRef<[u64]>> YqMatchEvalCtx for OwnedYqMatchCtx<'_, '_, W> {
                             fields.malformed_member_error(),
                         )));
                     };
-                    out.push(key_index.next_for(&key, &field.key_cursor));
+                    out.push(bridged_key_match_node(&key, &field.key_cursor));
                 }
                 Ok(YqMatchSpecial::Node(YqMatchNode::Seq(out)))
             }
@@ -155650,53 +155578,16 @@ pub(crate) fn eval_yq_owned_key_nodes<'a, W: Clone + AsRef<[u64]>>(
     eval_yq_key_nodes_with(&ctx, keys_expr, optional).map_err(YqMatchStop::into_query_result)
 }
 
-/// The nodes of a mapping's keys: what the mapping itself carries for each (ADR-0034, #6547), and
-/// for a key without a note the recorded key nodes (`display_key -> [occurrences]`) (#8262), which
-/// still hold the collection keys.
-///
-/// Resolves each occurrence in O(log N) instead of scanning linearly per field.
-struct RecordedKeyIndex<'a> {
-    by_key: BTreeMap<&'a str, Vec<&'a YqMatchNode<'static>>>,
-    seen: BTreeMap<&'a str, usize>,
-}
-
-impl<'a> RecordedKeyIndex<'a> {
-    fn new(recorded: Option<&'a [(String, YqMatchNode<'static>)]>) -> Self {
-        let mut by_key: BTreeMap<&'a str, Vec<&'a YqMatchNode<'static>>> = BTreeMap::new();
-        if let Some(list) = recorded {
-            for (name, node) in list {
-                by_key.entry(name.as_str()).or_default().push(node);
-            }
+/// The node of a mapping's key from what the reindex bridge carried for it (ADR-0034, #6547).
+fn bridged_key_match_node<C: DocumentCursor>(display: &str, cursor: &C) -> YqMatchNode<'static> {
+    match cursor.bridged_key_note(display) {
+        Some(Some(KeyNote::Collection(key))) => key.node.clone(),
+        carried => {
+            let note = carried.unwrap_or(Some(&KeyNote::Str));
+            noted_key_node(display, note).map_or(YqMatchNode::Alias, |node| {
+                YqMatchNode::Scalar(node.into_owned())
+            })
         }
-        Self {
-            by_key,
-            seen: BTreeMap::new(),
-        }
-    }
-
-    fn next_for<C: DocumentCursor>(&mut self, display: &str, cursor: &C) -> YqMatchNode<'static> {
-        self.next(display, cursor.bridged_key_note(display))
-    }
-
-    /// `note` is [`DocumentCursor::bridged_key_note`]'s answer for the key.
-    #[allow(clippy::option_option)]
-    fn next(&mut self, display: &str, note: Option<Option<&KeyNote>>) -> YqMatchNode<'static> {
-        let mut recorded = None;
-        if let Some((&key_ref, nodes)) = self.by_key.get_key_value(display) {
-            let slot = self.seen.entry(key_ref).or_insert(0);
-            recorded = nodes.get(*slot);
-            *slot += 1;
-        }
-        let node = match (note, recorded) {
-            (Some(Some(KeyNote::Collection(key))), _) => return key.node.clone(),
-            (Some(Some(note)), _) => noted_key_node(display, Some(note)),
-            (_, Some(node)) => return (*node).clone(),
-            (Some(None), None) => noted_key_node(display, None),
-            (None, None) => Some(YqScalarNode::of_document(display, None, false)),
-        };
-        node.map_or(YqMatchNode::Alias, |node| {
-            YqMatchNode::Scalar(node.into_owned())
-        })
     }
 }
 
@@ -155870,16 +155761,15 @@ impl<'a> YqArgMatcher<'a> {
     }
 }
 
-/// Non-generic core for `yq_owned_object_pick`: resolves picked field indices and updated
-/// `MapKeyNodeList` in O((N + K) log N) (#8262).
+/// Non-generic core for `yq_owned_object_pick`: resolves picked field indices in O((N + K) log N)
+/// (#8262).
 #[cold]
 #[inline(never)]
 fn yq_plan_owned_object_pick(
     keys: &[(String, bool)],
     nodes: &[YqMatchNode<'static>],
     arg_nodes: &[YqMatchNode<'static>],
-    track_key_nodes: bool,
-) -> Result<(Vec<usize>, int_mapping_keys::MapKeyNodeList), EvalError> {
+) -> Result<Vec<usize>, EvalError> {
     let mut by_tag_text: BTreeMap<String, BTreeMap<&str, (usize, bool, bool)>> = BTreeMap::new();
     let mut first_null: Option<(usize, bool, bool)> = None;
     let mut complex_fields: Vec<usize> = Vec::new();
@@ -155915,7 +155805,6 @@ fn yq_plan_owned_object_pick(
         }
     }
     let mut picked_indices: Vec<usize> = Vec::new();
-    let mut picked_key_nodes: int_mapping_keys::MapKeyNodeList = Vec::new();
     for arg in arg_nodes {
         let mut found_idx: Option<usize> = None;
         let mut collide_key: Option<&str> = None;
@@ -155973,36 +155862,25 @@ fn yq_plan_owned_object_pick(
         }
         if let Some(idx) = found_idx {
             picked_indices.push(idx);
-            if track_key_nodes {
-                picked_key_nodes.push((keys[idx].0.clone(), nodes[idx].clone()));
-            }
         }
     }
-    Ok((picked_indices, picked_key_nodes))
+    Ok(picked_indices)
 }
 
-/// Non-generic core for `yq_owned_object_omit`: selects surviving field indices and updated
-/// `MapKeyNodeList` in O((N + K) log K) (#8262).
+/// Non-generic core for `yq_owned_object_omit`: selects surviving field indices in O((N + K) log K)
+/// (#8262).
 #[cold]
 #[inline(never)]
 fn yq_plan_owned_object_omit(
-    keys: &[(String, bool)],
     nodes: &[YqMatchNode<'static>],
     arg_nodes: &[YqMatchNode<'static>],
-    track_key_nodes: bool,
-) -> (Vec<usize>, int_mapping_keys::MapKeyNodeList) {
+) -> Vec<usize> {
     let matcher = YqArgMatcher::new(arg_nodes);
-    let mut kept_indices = Vec::new();
-    let mut kept_key_nodes: int_mapping_keys::MapKeyNodeList = Vec::new();
-    for (idx, ((key, _), key_node)) in keys.iter().zip(nodes).enumerate() {
-        if !matcher.matches_key(key_node) {
-            kept_indices.push(idx);
-            if track_key_nodes {
-                kept_key_nodes.push((key.clone(), key_node.clone()));
-            }
-        }
-    }
-    (kept_indices, kept_key_nodes)
+    nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, key_node)| (!matcher.matches_key(key_node)).then_some(idx))
+        .collect()
 }
 
 /// Non-generic selector for document-cursor `omit`/`pick` over mapping key nodes (#8262).
@@ -156059,23 +155937,19 @@ fn yq_owned_object_pick<'a, W: Clone + AsRef<[u64]>>(
         Ok(f) => f,
         Err(e) => return QueryResult::Error(e),
     };
-    let recorded = int_mapping_keys::root_key_nodes();
-    let mut key_index = RecordedKeyIndex::new(recorded.as_deref());
     let mut keys: Vec<(String, bool)> = vec_with_capacity(checked.len());
     let mut nodes: Vec<YqMatchNode<'static>> = vec_with_capacity(checked.len());
     for field in &checked {
         let Some((key, is_fallback)) = key_display_string_kind(&field.key) else {
             return QueryResult::Error(fields.malformed_member_error());
         };
-        nodes.push(key_index.next_for(&key, &field.key_cursor));
+        nodes.push(bridged_key_match_node(&key, &field.key_cursor));
         keys.push((key.into_owned(), is_fallback));
     }
-    let track_key_nodes = int_mapping_keys::has_scope();
-    let (picked_indices, picked_key_nodes) =
-        match yq_plan_owned_object_pick(&keys, &nodes, arg_nodes, track_key_nodes) {
-            Ok(plan) => plan,
-            Err(e) => return QueryResult::Error(e),
-        };
+    let picked_indices = match yq_plan_owned_object_pick(&keys, &nodes, arg_nodes) {
+        Ok(plan) => plan,
+        Err(e) => return QueryResult::Error(e), // patchcov: coverage tolerate-line reason="pre-existing colliding_display_key error arm dedented when removing track_key_nodes (#6547)"
+    };
     let mut result = super::eval_generic::ObjectBuilder::new();
     for idx in picked_indices {
         let owned = match to_owned::<YqSemantics, _>(&checked[idx].value) {
@@ -156087,9 +155961,6 @@ fn yq_owned_object_pick<'a, W: Clone + AsRef<[u64]>>(
     }
     if copied_merge && result.map().contains_key("<<") {
         result.set_copied_merge();
-    }
-    if track_key_nodes {
-        int_mapping_keys::replace_root_key_nodes(picked_key_nodes);
     }
     QueryResult::Owned(OwnedValue::Object(result.finish()))
 }
@@ -156107,20 +155978,16 @@ fn yq_owned_object_omit<'a, W: Clone + AsRef<[u64]>>(
         Ok(f) => f,
         Err(e) => return QueryResult::Error(e),
     };
-    let recorded = int_mapping_keys::root_key_nodes();
-    let mut key_index = RecordedKeyIndex::new(recorded.as_deref());
     let mut keys: Vec<(String, bool)> = vec_with_capacity(checked.len());
     let mut nodes: Vec<YqMatchNode<'static>> = vec_with_capacity(checked.len());
     for field in &checked {
         let Some((key, is_fallback)) = key_display_string_kind(&field.key) else {
             return QueryResult::Error(fields.malformed_member_error());
         };
-        nodes.push(key_index.next_for(&key, &field.key_cursor));
+        nodes.push(bridged_key_match_node(&key, &field.key_cursor));
         keys.push((key.into_owned(), is_fallback));
     }
-    let track_key_nodes = int_mapping_keys::has_scope();
-    let (kept_indices, kept_key_nodes) =
-        yq_plan_owned_object_omit(&keys, &nodes, arg_nodes, track_key_nodes);
+    let kept_indices = yq_plan_owned_object_omit(&nodes, arg_nodes);
     let mut result = super::eval_generic::ObjectBuilder::new();
     let mut guard = DisplayKeyGuard::default();
     for idx in kept_indices {
@@ -156137,9 +156004,6 @@ fn yq_owned_object_omit<'a, W: Clone + AsRef<[u64]>>(
     }
     if copied_merge && result.map().contains_key("<<") {
         result.set_copied_merge();
-    }
-    if track_key_nodes {
-        int_mapping_keys::replace_root_key_nodes(kept_key_nodes);
     }
     QueryResult::Owned(OwnedValue::Object(result.finish()))
 }
