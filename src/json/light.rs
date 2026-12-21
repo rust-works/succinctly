@@ -137,9 +137,86 @@ pub struct JsonIndex<W = Vec<u64>> {
     /// and every bridge index with no copied merge, and left out of `Debug`.
     copied_merges: Box<[usize]>,
     /// What the reindex bridge's keys are beyond their text (ADR-0034, #6547), by the byte offset
-    /// of the key string's opening quote, in text order. Empty (zero allocation) for every
-    /// non-bridge index and every bridge index without a noted key, and left out of `Debug`.
-    key_notes: Box<[(usize, crate::jq::KeyNote)]>,
+    /// of the key string's opening quote. `None` for every non-bridge index and every bridge index
+    /// without a noted key, and left out of `Debug`.
+    key_notes: Option<Box<BridgedKeyNotes>>,
+}
+
+/// The noted keys of a reindex-bridge text ([`JsonIndex::set_key_notes`]).
+///
+/// A document of integer keys has a note for each, so keys that follow one another in the text
+/// and have the same note are one [`KeyNoteRun`].
+#[derive(Clone, Default)]
+pub(crate) struct BridgedKeyNotes {
+    /// In text order, and apart.
+    runs: Vec<KeyNoteRun>,
+    /// Whether the next key may join the last run.
+    open: bool,
+    /// The run of the last key found: a walk asks for the keys in order, so the next one is in
+    /// it or in the one after it. Advisory.
+    last_found: Cell<usize>,
+}
+
+/// Noted keys of a reindex-bridge text with nothing between them that the note would be wrong
+/// for: every key from `first` to `last` whose text misleads has `note`, and no other key has one.
+#[derive(Clone)]
+struct KeyNoteRun {
+    /// Offset of the opening quote of the first key.
+    first: usize,
+    /// And of the last one. A run of one key holds whatever the key's text is.
+    last: usize,
+    note: crate::jq::KeyNote,
+}
+
+impl BridgedKeyNotes {
+    /// Records the next key of the text, `key` at byte `offset`, and its note if it has one.
+    #[inline]
+    pub(crate) fn push(&mut self, offset: usize, key: &str, note: Option<&crate::jq::KeyNote>) {
+        use crate::jq::{key_text_may_mislead, KeyNote};
+        let Some(note) = note else {
+            self.open = self.open && !key_text_may_mislead(key);
+            return;
+        };
+        let may_join = matches!(note, KeyNote::Str | KeyNote::Text | KeyNote::Plain)
+            && key_text_may_mislead(key);
+        if let (true, true, Some(run)) = (self.open, may_join, self.runs.last_mut()) {
+            if run.note == *note {
+                run.last = offset;
+                return;
+            }
+        }
+        self.open = may_join;
+        self.runs.push(KeyNoteRun {
+            first: offset,
+            last: offset,
+            note: note.clone(),
+        });
+    }
+
+    /// Records that the next key of the text is one of a mapping without notes, which is not pushed.
+    #[inline]
+    pub(crate) fn interrupt(&mut self) {
+        self.open = false;
+    }
+
+    /// The note of `key`, at byte `offset`.
+    #[inline]
+    fn at(&self, offset: usize, key: &str) -> Option<&crate::jq::KeyNote> {
+        let holds = |run: &KeyNoteRun| run.first <= offset && offset <= run.last;
+        let last = self.last_found.get();
+        let found = match self.runs.get(last..) {
+            Some([run, ..]) if holds(run) => last,
+            Some([_, run, ..]) if holds(run) => last + 1,
+            _ => {
+                let at = self.runs.partition_point(|run| run.last < offset);
+                self.runs.get(at).filter(|run| holds(run))?;
+                at
+            }
+        };
+        self.last_found.set(found);
+        let run = &self.runs[found];
+        (run.first == run.last || crate::jq::key_text_may_mislead(key)).then_some(&run.note)
+    }
 }
 
 impl<W: core::fmt::Debug> core::fmt::Debug for JsonIndex<W> {
@@ -500,7 +577,7 @@ impl JsonIndex<Vec<u64>> {
                 words_per_one_fp: 0,
                 jq_depth_fault: OnceCell::new(),
                 copied_merges: Box::default(),
-                key_notes: Box::default(),
+                key_notes: None,
             };
         }
 
@@ -518,7 +595,7 @@ impl JsonIndex<Vec<u64>> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
-            key_notes: Box::default(),
+            key_notes: None,
         }
     }
 
@@ -605,7 +682,7 @@ impl JsonIndex<Vec<u64>> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
-            key_notes: Box::default(),
+            key_notes: None,
         }
     }
 
@@ -617,11 +694,12 @@ impl JsonIndex<Vec<u64>> {
         }
     }
 
-    /// Record the noted keys of a reindex-bridge text, in text order (#6547).
-    pub(crate) fn set_key_notes(&mut self, notes: Vec<(usize, crate::jq::KeyNote)>) {
-        debug_assert!(notes.windows(2).all(|pair| pair[0].0 < pair[1].0));
-        if !notes.is_empty() {
-            self.key_notes = notes.into_boxed_slice();
+    /// Record the noted keys of a reindex-bridge text (#6547).
+    pub(crate) fn set_key_notes(&mut self, notes: BridgedKeyNotes) {
+        debug_assert!(notes.runs.iter().all(|run| run.first <= run.last));
+        debug_assert!(notes.runs.windows(2).all(|two| two[0].last < two[1].first));
+        if !notes.runs.is_empty() {
+            self.key_notes = Some(Box::new(notes));
         }
     }
 
@@ -683,7 +761,7 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
             copied_merges: Box::default(),
-            key_notes: Box::default(),
+            key_notes: None,
         }
     }
 
@@ -6080,27 +6158,35 @@ fn scan_canonical_array(
     }
 }
 
-impl<W: AsRef<[u64]>> JsonCursor<'_, W> {
-    #[cold]
-    #[inline(never)]
-    fn bridged_key_note_slow(&self) -> Option<&crate::jq::KeyNote> {
-        let offset = JsonCursor::text_position(self)?;
-        let notes = &self.index.key_notes;
-        let at = notes.binary_search_by_key(&offset, |(at, _)| *at).ok()?;
-        Some(&notes[at].1)
-    }
-}
-
 impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for JsonCursor<'a, W> {
     #[inline]
-    fn bridged_key_note(&self) -> Option<Option<&crate::jq::KeyNote>> {
+    fn bridged_key_note(&self, key: &str) -> Option<Option<&crate::jq::KeyNote>> {
         if !self.index.bridge_tokens {
             return None;
         }
-        if self.index.key_notes.is_empty() {
+        let Some(notes) = &self.index.key_notes else {
             return Some(None);
+        };
+        Some(JsonCursor::text_position(self).and_then(|offset| notes.at(offset, key)))
+    }
+
+    #[inline]
+    fn word_keys_may_have_notes(&self) -> bool {
+        self.index.bridge_tokens && self.index.key_notes.is_some()
+    }
+
+    #[inline]
+    fn bridged_key_note_of_value(
+        &self,
+        key: &str,
+        value: &Self::Value,
+    ) -> Option<Option<&crate::jq::KeyNote>> {
+        match (&self.index.key_notes, value) {
+            (Some(notes), StandardJson::String(string)) if self.index.bridge_tokens => {
+                Some(notes.at(string.start(), key))
+            }
+            _ => self.bridged_key_note(key),
         }
-        Some(self.bridged_key_note_slow())
     }
 
     const PROJECTS_MEMBERS: bool = true;
@@ -9381,6 +9467,57 @@ fn stream_json_yaml_double_quoted<Out: core::fmt::Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keys that follow one another with one note share an entry, and each key still reads its
+    /// own note, whatever the order they are asked for (#6547).
+    #[test]
+    fn test_bridged_key_notes_are_found_in_any_order_6547() {
+        use crate::jq::KeyNote;
+        let (plain, str) = (Some(KeyNote::Plain), Some(KeyNote::Str));
+        // `None` for a key means a mapping without notes: its keys are not pushed.
+        let keys: [(&str, Option<Option<KeyNote>>, usize); 20] = [
+            ("a", Some(None), 0),
+            ("1", Some(plain.clone()), 1),
+            ("b", Some(None), 1),
+            ("2", Some(plain.clone()), 1),
+            ("~", Some(plain.clone()), 1),
+            ("3", Some(str.clone()), 2),
+            ("4", Some(str.clone()), 2),
+            ("5", Some(None), 2),
+            ("6", Some(str.clone()), 3),
+            ("7", None, 3),
+            ("8", Some(str), 4),
+            ("<<", Some(Some(KeyNote::Merge)), 5),
+            ("9", Some(plain.clone()), 6),
+            ("c", Some(Some(KeyNote::Alias)), 7),
+            ("d", Some(Some(KeyNote::Alias)), 8),
+            ("10", Some(plain.clone()), 9),
+            // Noted though its text says it all, so it is alone.
+            ("e", Some(plain.clone()), 10),
+            ("11", Some(plain.clone()), 11),
+            ("f", Some(None), 11),
+            ("12", Some(plain), 11),
+        ];
+        let mut notes = BridgedKeyNotes::default();
+        for (at, (key, note, runs)) in keys.iter().enumerate() {
+            match note {
+                Some(note) => notes.push(at * 10, key, note.as_ref()),
+                None => notes.interrupt(),
+            }
+            assert_eq!(notes.runs.len(), *runs, "{key}");
+        }
+        let check = |at: usize| {
+            let (key, note, _) = &keys[at];
+            let want = note.as_ref().and_then(Option::as_ref);
+            assert_eq!(notes.at(at * 10, key), want, "{key}");
+        };
+        for first in 0..keys.len() {
+            for then in (0..keys.len()).chain((0..keys.len()).rev()) {
+                check(first);
+                check(then);
+            }
+        }
+    }
 
     // ------------------------------------------------------------------
     // #5650: the byte a sibling ends on, and JSON whitespace only.

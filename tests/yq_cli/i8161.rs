@@ -2,7 +2,7 @@
 //! quoted, as yq quotes it, where a `*=` writes over a held key or under one, where `+=` appends
 //! a construction to a sequence, below a mapping key an integer index names (`.m[1]["1"] = 5`),
 //! and in a sequence a text step indexes (`.a["0"] = {"1": 5}`). A key yq prints bare is never
-//! quoted: `HELD_ROWS` pins that, and `LEFT_ROWS` the rows still left bare. Every other row was
+//! quoted: `HELD_ROWS` pins that, and `LEFT_ROWS` the rows where yq differs. Every other row was
 //! captured from yq v4.53.3.
 
 use std::io::Write;
@@ -22,6 +22,12 @@ const MERGE_ROWS: &[(&str, &str, &str)] = &[
         ".m *= {\"1\": 9}",
         "m: {1: a, 2: b}\n",
         "m: {\"1\": 9, 2: b}\n",
+    ),
+    // #6547: of two entries with one text, the last takes the string key.
+    (
+        ".m *= {\"1\": 9}",
+        "m:\n  1: a\n  1: b\n",
+        "m:\n  1: a\n  \"1\": 9\n",
     ),
     (".m *=? {\"1\": 9}", "m: {1: a}\n", "m: {\"1\": 9}\n"),
     (".m *=+ {\"1\": 9}", "m: {1: a}\n", "m: {\"1\": 9}\n"),
@@ -102,6 +108,18 @@ const ADD_ROWS: &[(&str, &str, &str)] = &[
         ". += {\"m\": {\"a\": {\"1\": 9}}}",
         "m:\n  a: x\n",
         "m:\n  a:\n    \"1\": 9\n",
+    ),
+    // #6547: the string key is not the integer beside it, whose comment stays with it.
+    (".m += {\"1\": 9}", "m: {1: a}\n", "m: {1: a, \"1\": 9}\n"),
+    (
+        ".m += {\"1\": 9}",
+        "m:\n  1: a # c\n",
+        "m:\n  1: a # c\n  \"1\": 9\n",
+    ),
+    (
+        ".m += {1: 9}",
+        "m:\n  \"1\": a # c\n",
+        "m:\n  \"1\": a # c\n  1: 9\n",
     ),
     (".m += {\"1\": 5}", "m: [1]\n", "m: [1, {\"1\": 5}]\n"),
     (
@@ -306,47 +324,47 @@ const ALIAS_ROWS: &[(&str, &str, &str)] = &[
     (
         ".m *= {\"1\": {\"1\": 9}}",
         "a: &k 1\nm: {*k : {1: z}}\n",
-        "a: &k 1\nm: {*k: {1: 9}}\n",
+        "a: &k 1\nm: {*k: {\"1\": 9}}\n",
     ),
     (
         ".m[1] *= {\"1\": 9}",
         "a: &k 1\nm: {*k : {1: z}}\n",
-        "a: &k 1\nm: {*k: {1: 9}}\n",
+        "a: &k 1\nm: {*k: {\"1\": 9}}\n",
     ),
     (
         ".m[1] = {\"1\": 5}",
         "a: &k 1\nm: {*k : {1: z}}\n",
-        "a: &k 1\nm: {*k: {1: 5}}\n",
+        "a: &k 1\nm: {*k: {\"1\": 5}}\n",
     ),
     (
         ".m[\"1\"] *= {\"1\": 9}",
         "a: &k 1\nm: {*k : {1: z}}\n",
-        "a: &k 1\nm: {*k: {1: 9}}\n",
+        "a: &k 1\nm: {*k: {\"1\": 9}}\n",
     ),
     (
         ".m *=? {\"1\": {\"1\": 9}}",
         "a: &k 1\nm: {*k : {1: z}}\n",
-        "a: &k 1\nm: {*k: {1: 9}}\n",
+        "a: &k 1\nm: {*k: {\"1\": 9}}\n",
     ),
     (
         ".m *=d {\"1\": {\"1\": 9}}",
         "a: &k 1\nm: {*k : {1: z}}\n",
-        "a: &k 1\nm: {*k: {1: 9}}\n",
+        "a: &k 1\nm: {*k: {\"1\": 9}}\n",
     ),
     (
         ".m *=+ {\"1\": {\"1\": 9}}",
         "a: &k 1\nm: {*k : {1: z}}\n",
-        "a: &k 1\nm: {*k: {1: 9}}\n",
+        "a: &k 1\nm: {*k: {\"1\": 9}}\n",
     ),
     (
         ".m *=c {\"1\": {\"1\": 9}}",
         "a: &k 1\nm: {*k : {1: z}}\n",
-        "a: &k 1\nm: {*k: {1: 9}}\n",
+        "a: &k 1\nm: {*k: {\"1\": 9}}\n",
     ),
     (
         ".m *= {\"b\": {\"1\": 9}}",
         "a: &k b\nm: {*k : {1: z}}\n",
-        "a: &k b\nm: {*k: {1: 9}}\n",
+        "a: &k b\nm: {*k: {\"1\": 9}}\n",
     ),
     // #8193: a key only the merge brings in is not one `?` merges into (yq keeps `a` and
     // `!!merge <<: *x`, #8721).
@@ -358,54 +376,51 @@ const ALIAS_ROWS: &[(&str, &str, &str)] = &[
     (
         ".m *= {\"1\": {\"1\": 9}}",
         "m: {<<: {1: {1: a}}, 3: c}\n",
-        "m: {1: {1: 9}, 3: c}\n",
+        "m: {\"1\": {\"1\": 9}, 3: c}\n",
     ),
     (
         ".m *=? {\"1\": {\"1\": 9}}",
         "m: {<<: {1: {1: a}}, 3: c}\n",
-        "m: {1: {1: 9}, 3: c}\n",
+        "m: {\"1\": {\"1\": 9}, 3: c}\n",
     ),
     (
         ".m *= {\"1\": {\"1\": 9}}",
         "m: {<<: [{1: {1: a}}], 3: c}\n",
-        "m: {1: {1: 9}, 3: c}\n",
+        "m: {\"1\": {\"1\": 9}, 3: c}\n",
     ),
 ];
 
-/// `(filter, input, output here)`: rows still left as before, where yq differs (the gap
-/// `limitations.md` records): a key beside which yq adds a second one of the same text, an anchored,
-/// tagged held key (an anchor is also kept, where only the new key is at issue), a document that
-/// writes a key twice, a sequence construction, and an integer key `setpath` creates.
+/// `(filter, input, yq's output)`: keys the tree marks nothing for, quoted because the mapping notes
+/// that they are strings (#6547).
+const NOTED_ROWS: &[(&str, &str, &str)] = &[
+    (
+        ".m += {\"a\": {\"1\": 9}}",
+        "m:\n  a: 1\n  a: {1: x}\n",
+        "m:\n  a:\n    \"1\": 9\n  a: {1: x}\n",
+    ),
+    (".m += [{\"1\": 5}]", "m: [1]\n", "m: [1, {\"1\": 5}]\n"),
+    (
+        ".m += {\"1\": {\"2\": 9}}",
+        "m: {1: {x: 1}}\n",
+        "m: {1: {x: 1}, \"1\": {\"2\": 9}}\n",
+    ),
+    (
+        "setpath([\"m\", 1, \"1\"]; 5)",
+        "m: {}\n",
+        "m:\n  \"1\":\n    \"1\": 5\n",
+    ),
+];
+
+/// `(filter, input, output here)`: rows where yq differs (the gap `limitations.md` records): an
+/// anchor on a held key or on the key above it is kept, and a tag on a held key with its type.
 const LEFT_ROWS: &[(&str, &str, &str)] = &[
     (
         ".m *= {\"a\": {\"1\": 9}}",
         "m: {&k a: {x: 1}}\n",
         "m: {&k a: {x: 1, \"1\": 9}}\n",
     ),
-    (
-        ".m += {\"a\": {\"1\": 9}}",
-        "m:\n  a: 1\n  a: {1: x}\n",
-        "m:\n  a:\n    1: 9\n  a: {1: x}\n",
-    ),
-    (
-        ".m *= {\"1\": 9}",
-        "m:\n  1: a\n  1: b\n",
-        "m:\n  1: a\n  1: 9\n",
-    ),
-    (".m += {\"1\": 9}", "m: {1: a}\n", "m: {1: 9}\n"),
-    (".m *= {\"1\": 9}", "m: {&k 1: a}\n", "m: {&k 1: 9}\n"),
+    (".m *= {\"1\": 9}", "m: {&k 1: a}\n", "m: {&k \"1\": 9}\n"),
     (".m *= {\"1\": 9}", "m: {!!int 1: a}\n", "m: {!!int 1: 9}\n"),
-    (".m += [{\"1\": 5}]", "m: [1]\n", "m: [1, {1: 5}]\n"),
-    (
-        ".m += {\"1\": {\"2\": 9}}",
-        "m: {1: {x: 1}}\n",
-        "m: {1: {2: 9}}\n",
-    ),
-    (
-        "setpath([\"m\", 1, \"1\"]; 5)",
-        "m: {}\n",
-        "m:\n  1:\n    \"1\": 5\n",
-    ),
 ];
 
 fn assert_rows(rows: &[(&str, &str, &str)]) -> Result<()> {
@@ -457,7 +472,8 @@ fn an_alias_or_merge_key_document_is_marked_as_before_8161() -> Result<()> {
 
 #[test]
 fn the_rows_left_bare_are_unchanged_8161() -> Result<()> {
-    assert_rows(LEFT_ROWS)
+    assert_rows(LEFT_ROWS)?;
+    assert_rows(NOTED_ROWS)
 }
 
 /// `-i` writes the same bytes into the file, `ea` does for a path write (a construction under `ea`

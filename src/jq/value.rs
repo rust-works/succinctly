@@ -2654,6 +2654,14 @@ pub trait Teardown: Sized {
     fn teardown_pop_parent(&mut self) -> Option<Self> {
         None
     }
+
+    /// Give `map`, which has no side data yet, the side data that every object whose keys all
+    /// have the note `rest` shares (#6547). `false` when `Self` has none to share.
+    #[inline]
+    fn share_note_of_alike_keys(map: &mut ObjectMapOf<Self>, rest: &KeyNote) -> bool {
+        let _ = (map, rest);
+        false
+    }
 }
 
 /// [`OwnedValue::Object`]'s backing store: [`ObjectMapOf`] over `OwnedValue`.
@@ -2734,6 +2742,9 @@ pub struct NodeSource {
     /// sliced: a window of another length (one a write grew without clearing the source) reads
     /// no handle ([`elem_refs`](Self::elem_refs)).
     pub elems_len: u32,
+    /// What the container's node was written as, for a write that encodes it (#9420,
+    /// `node_text`).
+    pub(crate) text: Option<alloc::rc::Rc<super::node_text::NodeText>>,
 }
 
 impl NodeSource {
@@ -2748,6 +2759,7 @@ impl NodeSource {
             elems: None,
             elems_start: 0,
             elems_len: 0,
+            text: None,
         }
     }
 
@@ -2796,6 +2808,7 @@ impl NodeSource {
             elems: Some(alloc::rc::Rc::clone(elems)),
             elems_start: u32::try_from(self.elems_start as usize + from).ok()?,
             elems_len: u32::try_from(len).ok()?,
+            text: None,
         })
     }
 }
@@ -5503,6 +5516,11 @@ impl Teardown for OwnedValue {
     const ITERATIVE: bool = true;
 
     #[inline]
+    fn share_note_of_alike_keys(map: &mut ObjectMap, rest: &KeyNote) -> bool {
+        map.take_shared_note(rest)
+    }
+
+    #[inline]
     fn is_unique_container(&self) -> bool {
         match self {
             Self::Array(items) => !items.is_shared() && !items.inner.is_empty(),
@@ -6571,7 +6589,7 @@ impl OwnedValue {
             Self::Null | Self::SpelledScalar(ScalarKind::Null, _) => Some(0),
             Self::String(s) => Some(s.chars().count()),
             Self::Array(arr) => Some(arr.len()),
-            Self::Object(obj) => Some(obj.len()),
+            Self::Object(obj) => Some(obj.occurrence_len()),
             _ => None,
         }
     }
@@ -7324,17 +7342,27 @@ impl OwnedValue {
                     facts.copied_merges.push(out.len());
                 }
                 out.push('{');
-                let notes = if S::TAG == EvalTag::Yq || FORCE_TRACK {
-                    obj.occurrence_notes()
-                } else {
-                    Vec::new()
+                let notes = (S::TAG == EvalTag::Yq || FORCE_TRACK)
+                    .then(|| obj.key_notes())
+                    .flatten();
+                // Only a repeated key needs the notes listed by position.
+                let listed = match notes {
+                    Some(_) if obj.has_shadows() => obj.occurrence_notes(),
+                    _ => Vec::new(),
                 };
                 for (i, (k, v)) in obj.occurrences().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
-                    if let Some(Some(note)) = notes.get(i) {
-                        facts.key_notes.push((out.len(), (*note).clone()));
+                    if let Some(notes) = notes {
+                        let note = match listed.get(i) {
+                            Some(note) => *note,
+                            None => notes.live(k),
+                        };
+                        facts.key_notes.push(out.len(), k, note);
+                    } else {
+                        // At each member: the value of the one before may have noted keys.
+                        facts.key_notes.interrupt();
                     }
                     out.push('"');
                     let _ = write_json_body_jq(out, k);
@@ -7472,7 +7500,9 @@ impl OwnedValue {
         )?;
         // ADR-0030 P2 (#5429): a built value crossing the bridge under the presentation gate keeps
         // its handles for the stage on the other side (`presentation_bridge`).
-        if S::TAG == EvalTag::Yq && crate::jq::presentation_src::stamped() {
+        if S::TAG == EvalTag::Yq
+            && (crate::jq::presentation_src::stamped() || crate::jq::node_text::active())
+        {
             doc.register_presentation(self);
         }
         Ok(doc)
@@ -7497,13 +7527,17 @@ impl OwnedValue {
         let Some((text, facts)) = self.to_json_for_reindex_within::<S>(budget)? else {
             return Ok(None);
         };
-        ReindexedDoc::new(
+        let mut doc = ReindexedDoc::new(
             text,
             S::REINDEX_BRIDGE_KEEPS_IDENTITY.then_some(self),
             self.is_scalar_root(),
             facts,
-        )
-        .map(Some)
+        )?;
+        // #9420: a right side or an update body is re-indexed here.
+        if S::TAG == EvalTag::Yq && crate::jq::node_text::active() {
+            doc.register_presentation(self);
+        }
+        Ok(Some(doc))
     }
 
     /// How many nodes this value's text writes out, and how many distinct nodes it holds
@@ -8160,8 +8194,8 @@ impl From<EvalError> for WriteHalt {
 struct BridgeFacts {
     /// The `{` of every mapping with a copied `<<` (#8766).
     copied_merges: Vec<usize>,
-    /// The opening quote of every key with a note, and that note (ADR-0034, #6547).
-    key_notes: Vec<(usize, KeyNote)>,
+    /// The notes of the keys, by their opening quotes (ADR-0034, #6547).
+    key_notes: crate::json::light::BridgedKeyNotes,
 }
 
 impl ReindexedDoc {
@@ -8238,7 +8272,8 @@ impl ReindexedDoc {
     fn register_presentation(&mut self, source: &OwnedValue) {
         if !self.presented
             && matches!(source, OwnedValue::Array(_) | OwnedValue::Object(_))
-            && crate::jq::presentation_bridge::carries_handles(source)
+            && (crate::jq::presentation_bridge::carries_handles(source)
+                || crate::jq::node_text::carried_by(source))
         {
             crate::jq::presentation_bridge::register(self.text.as_ptr() as usize, source.clone());
             self.presented = true;
