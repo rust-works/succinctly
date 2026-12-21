@@ -45918,6 +45918,11 @@ pub(crate) fn yq_unwraps_scalars() -> bool {
     yq_encoder_prefs::with(|prefs| prefs.unwrap_scalar)
 }
 
+/// Whether the run reads TOML, whose top comment yq's properties encoder does not print (#9406).
+pub(crate) fn yq_run_reads_toml() -> bool {
+    yq_encoder_prefs::with(|prefs| prefs.reads_toml)
+}
+
 /// The width `tostring` of a mapping or sequence is indented by: the run's `-I`, read as yq's
 /// encoder reads it (#9029).
 pub(crate) fn yq_tostring_indent() -> usize {
@@ -46357,6 +46362,9 @@ pub struct YqEncoderPrefs {
     /// `--unwrapScalar` as the run resolves it (#7093): false makes `@props` quote a value with a
     /// space in it, as `-o=props` does.
     pub unwrap_scalar: bool,
+    /// The run reads TOML (#9406): yq's decoder gives the comment at the top of the file to the root
+    /// mapping, whose comment the properties encoder does not print.
+    pub reads_toml: bool,
     /// The `--xml-*` flags and `-I` that `to_xml` reads, as `-o=xml` does (#6998).
     pub xml: XmlOptions,
     /// The run's `-I`, which `tostring` of a mapping or sequence is indented by (#9029).
@@ -46370,6 +46378,7 @@ impl Default for YqEncoderPrefs {
             properties_array_brackets: false,
             csv_separator: ',',
             unwrap_scalar: true,
+            reads_toml: false,
             xml: XmlOptions {
                 indent: 2,
                 attribute_prefix: String::from("+@"),

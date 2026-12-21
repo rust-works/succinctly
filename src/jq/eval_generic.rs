@@ -8377,6 +8377,15 @@ fn collect_props_comments<C: DocumentCursor>(
     }
 }
 
+/// The first document's leading block as yq's properties encoder prints it, nothing for another node.
+/// A TOML file's is the root mapping's comment, which that encoder does not print (#9406).
+fn props_leading_block<C: DocumentCursor>(cursor: &C) -> String {
+    if crate::jq::eval::yq_run_reads_toml() {
+        return String::new();
+    }
+    cursor.props_leading_content().unwrap_or_default()
+}
+
 /// The comments of one node as yq's encoders read them (#7117): `#` and all, a block's lines joined
 /// with a line break, the head as [`DocumentCursor::head_comment_yq_raw`] carries it.
 fn encoder_node_comments<C: DocumentCursor>(node: &C) -> EncoderNodeComments {
@@ -8768,7 +8777,7 @@ pub fn format_yq_encoder_from_tree<C: DocumentCursor>(
         if yq_encoder_prints_leading_block(encoder) {
             leading = pristine.yq_leading_content().unwrap_or_default();
         } else if matches!(encoder, YqOutputEncoder::Props { .. }) {
-            leading = pristine.props_leading_content().unwrap_or_default();
+            leading = props_leading_block(pristine);
         }
         // What the header holds is not the node's own comment as well.
         comments.own.head.clear();
@@ -26842,7 +26851,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             // The guard holds a cursor.
             let leading = cursor.as_ref().map_or_else(String::new, |c| {
                 collect_props_comments(c, "", style.1, &mut comments, 0);
-                c.props_leading_content().unwrap_or_default()
+                props_leading_block(c)
             });
             GenericResult::Owned(OwnedValue::String(
                 format_yq_props_commented(format_type, style, &owned, &comments, &leading).into(),
