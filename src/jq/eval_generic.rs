@@ -31845,6 +31845,8 @@ fn identity_from_origin<V: DocumentValue>(
                 origin_detached: *unplaced || ambient_origin_detached(),
                 origin_at_root: chain.is_empty(),
                 origin_src: None,
+                placed_index: false,
+                placed_items: false,
             })
         }
         BindOrigin::Owned {
@@ -31909,6 +31911,8 @@ fn identity_from_origin<V: DocumentValue>(
                 origin_detached: *unplaced || ambient_origin_detached(),
                 origin_at_root: chain.is_empty() && base_c.document_parent().is_none(),
                 origin_src: None,
+                placed_index: false,
+                placed_items: false,
             })
         }
     }
@@ -38816,6 +38820,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                             if writes_in_place {
                                 if let Some(inner) = id.as_mut() {
                                     inner.exact = false;
+                                    inner.placed_items = false;
                                     inner.root = fresh_owned_root();
                                     inner.meta &= kept_meta;
                                 }
@@ -42012,6 +42017,7 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                 .map_err(Control::Error)?;
             if let Some(inner) = id.as_mut() {
                 inner.exact = false;
+                inner.placed_items = false;
                 inner.root = fresh_owned_root();
                 inner.meta &= stage_keeps_node_metadata(stage) | META_UNPLACED;
             }
@@ -42923,6 +42929,7 @@ fn yq_cross_result_identity<V: DocumentValue>(
     tag: YqContextTag,
 ) -> OwnedIdentity<V> {
     id.exact = false;
+    id.placed_items = false;
     id.key_node = false;
     id.root = fresh_owned_root();
     id.meta = if matches!(stage, Expr::Compare { .. }) {
@@ -71590,6 +71597,12 @@ struct OwnedIdentity<V: DocumentValue> {
     /// Explicit per-node document/file origin (`NodeSource`) overriding the ambient scope
     /// (e.g. from a `TrackedVar` bound in another file/document, ADR-0030 P3).
     origin_src: Option<Rc<NodeSource>>,
+    /// The index this value stands at in its list is a node of the document (#9408): arithmetic on
+    /// such a `key` keeps its place, and on the index of a list the filter built has none. The
+    /// index outlives the value, so no rebuild of the value clears it.
+    placed_index: bool,
+    /// The same for the items of this list. Any rebuild but `del` clears it.
+    placed_items: bool,
 }
 
 /// What a stage's input was, as far as yq's style and anchor resets care (#4711).
@@ -71675,6 +71688,8 @@ impl<V: DocumentValue> Clone for OwnedIdentity<V> {
             origin_detached: self.origin_detached,
             origin_at_root: self.origin_at_root,
             origin_src: self.origin_src.clone(),
+            placed_index: self.placed_index,
+            placed_items: self.placed_items,
         }
     }
 }
@@ -71704,6 +71719,8 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_detached: ambient_origin_detached(),
             origin_at_root: base.document_parent().is_none(),
             origin_src: None,
+            placed_index: false,
+            placed_items: true,
         }
     }
 
@@ -71772,6 +71789,8 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_detached: ambient_origin_detached(),
             origin_at_root: crate::jq::eval::yq_owned_at_doc_root::active(),
             origin_src: None,
+            placed_index: false,
+            placed_items: false,
         }
     }
 
@@ -71782,8 +71801,17 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         self.exact = false;
         self.exact_meta_cursor = false;
         self.slice_members = None;
+        self.placed_items = false;
         self.root = fresh_owned_root();
         self
+    }
+
+    /// Whether the items of this list are the document's own nodes
+    /// ([`OwnedIdentity::placed_items`]).
+    fn has_placed_items(&self) -> bool {
+        self.placed_items
+            && self.slice_members.is_none()
+            && !(self.is_jq_live_node() && self.exact_meta_cursor)
     }
 
     /// Clear this node's own metadata (`meta`/`meta_cursor`) while preserving `slice_members`
@@ -71820,7 +71848,11 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         if stage_merges_mappings(stage) && input.is_mapping() {
             keeps &= !META_ANCHOR;
         }
+        let placed_items = self.has_placed_items()
+            && (stage_passes_input_through(stage)
+                || matches!(strip_parens(stage), Expr::Builtin(Builtin::Del(_))));
         let mut rebuilt = self.rebuilt();
+        rebuilt.placed_items = placed_items;
         rebuilt.meta &= keeps | META_UNPLACED | META_JQ_EXT;
         if rebuilt.meta & META_ALL == 0 {
             rebuilt.meta_cursor = None;
@@ -71864,6 +71896,17 @@ impl<V: DocumentValue> OwnedIdentity<V> {
     /// The identity of `component` inside `parent`, whose identity is `self`.
     fn child(&self, parent: &Rc<OwnedValue>, component: OwnedValue) -> Self {
         let root = owned_child_token(self.root, &component);
+        // A list index that is not there has no place in yq (#9408): `.s[5] | key + 0 | path` is
+        // `[]`, where a mapping key that is not there keeps one (`.zz | key + 0 | path`).
+        let present = match (parent.as_array(), &component) {
+            (Some(items), OwnedValue::Int(i)) => match usize::try_from(*i) {
+                Ok(i) => i < items.len(),
+                Err(_) => usize::try_from(i.unsigned_abs()).is_ok_and(|n| n <= items.len()),
+            },
+            (Some(_), _) => false,
+            (None, _) => parent.as_object().is_some(),
+        };
+        let placed = present && self.has_placed_items();
         let ancestor_slice_meta = if self.ancestor_slice_meta.is_some()
             || self.slice_members.is_some()
             || self.exact_meta_cursor
@@ -71919,6 +71962,8 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_detached: self.origin_detached,
             origin_at_root: false,
             origin_src: self.origin_src.clone(),
+            placed_index: placed,
+            placed_items: placed,
         }
     }
 
@@ -72079,6 +72124,73 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                 None => Ok(None),
             },
         }
+    }
+
+    /// [`Self::path`] of the node here, whose value is `value`. In yq the path of a key node ends in
+    /// the text of that node, which arithmetic changes (#9408): `.s[1] | key + 1 | path` is
+    /// `["s","2"]`. A null has no text of its own here, so the key stays as it was.
+    fn path_of<S: EvalSemantics>(&self, value: &OwnedValue) -> Result<Vec<OwnedValue>, EvalError> {
+        let mut path = self.path()?;
+        if S::TAG == EvalTag::Yq && !matches!(value, OwnedValue::Null) && self.is_key_node()? {
+            let text = crate::jq::eval::yq_scalar_text::<S>(value);
+            if let (Some(last), Some(text)) = (path.last_mut(), text) {
+                *last = OwnedValue::String(text.into());
+            }
+        }
+        Ok(path)
+    }
+
+    /// The entry that the key node here, whose value is `value`, names in its mapping or list, where
+    /// arithmetic changed that name and `placed` stands at the same node (#9408): the container, where
+    /// it is a node of the document, and the name.
+    #[allow(clippy::type_complexity)]
+    fn copied_key_name<S: EvalSemantics>(
+        &self,
+        value: &OwnedValue,
+        placed: &Self,
+    ) -> Result<Option<(Option<(V::Cursor, OwnedValue)>, OwnedValue)>, EvalError> {
+        let Some(text) = crate::jq::eval::yq_scalar_text::<S>(value) else {
+            return Ok(None);
+        };
+        let path = self.path()?;
+        let was = path.last().and_then(crate::jq::eval::yq_scalar_text::<S>);
+        if matches!(value, OwnedValue::Null)
+            || was.is_none_or(|was| was == text)
+            || placed.path()? != path
+        {
+            return Ok(None);
+        }
+        let name = match value {
+            OwnedValue::Int(_) => value.clone(),
+            _ => OwnedValue::String(text.into()),
+        };
+        if !self.ancestors.is_empty() {
+            return Ok(Some((None, name)));
+        }
+        let Some(parent) = self.base.and_then(|c| c.document_parent()) else {
+            return Ok(None);
+        };
+        // STYLE-0012: raised to the stage loop, which applies `optional`.
+        let container = to_owned_cursor::<S, _>(&parent)?;
+        Ok(Some((Some((parent, container)), name)))
+    }
+
+    /// The identity at the entry `name` ([`Self::copied_key_name`]), which is no node of the document.
+    fn standing_at(mut self, parent: Option<(V::Cursor, OwnedValue)>, name: OwnedValue) -> Self {
+        match (parent, self.ancestors.last_mut()) {
+            (Some((parent, container)), _) => {
+                self.base = Some(parent);
+                self.ancestors = vec![(Rc::new(container), name)];
+                self.ancestor_slice_meta = Some(vec![AncestorSliceMeta {
+                    slice_members: None,
+                    meta_cursor: Some(parent),
+                    exact_meta_cursor: true,
+                }]);
+            }
+            (None, Some((_, component))) => *component = name,
+            (None, None) => {}
+        }
+        self.without_node_meta()
     }
 
     /// `path`: the base node's path, then every component taken.
@@ -74039,7 +74151,7 @@ fn owned_identity_resolve_component<S: EvalSemantics, V: DocumentValue>(
         return Ok(expr.clone());
     }
     let key = id.key::<S>()?;
-    let path = id.path()?;
+    let path = id.path_of::<S>(value)?;
     let at_key = id.is_key_node()?;
     let node_meta = |builtin: &Builtin| -> Result<Option<OwnedValue>, EvalError> {
         if S::TAG == EvalTag::Jq {
@@ -75110,6 +75222,22 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
     // an input `key` left behind is cleared here -- `.a.b | key | tostring |
     // key` is `"b"` again in yq v4.53.3.
     let placed = owned_identity_placed_by::<S, V>(stage, rule, value, id, output, optional)?;
+    // yq computes arithmetic on a copy of the left operand, so over a key node the result is one
+    // too (#9408): `.m.a | key | . + "z" | key` prints nothing.
+    let copied_key = match &placed {
+        Some((placed, _)) if matches!(strip_parens(stage), Expr::Arithmetic { .. }) => {
+            placed.is_key_node()?
+        }
+        _ => false,
+    };
+    // What any other stage builds over such a copy stands at the entry that the copy names:
+    // `.m.a | key + "z" | length | key` is `"az"`.
+    let renamed = match &placed {
+        Some((placed, _)) if !copied_key && id.key_node && !id.exact => {
+            id.copied_key_name::<S>(value, placed)?
+        }
+        _ => None,
+    };
     Ok(placed.map(|(placed, input_shape)| match rule {
         // #2072: a bound variable stands at the node it was bound from, key
         // node or not -- the flag is the bound identity's own, not this
@@ -75123,6 +75251,11 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
             let mut out_id = placed
                 .rebuilt_by(stage, input_shape, output)
                 .with_key_node(rule == OwnedIdentityRule::KeyNode);
+            // Set here: `with_key_node(true)` drops the key's line, style and comments.
+            out_id.key_node |= copied_key;
+            if let Some((parent, name)) = renamed {
+                out_id = out_id.standing_at(parent, name);
+            }
             if matches!(strip_parens(stage), Expr::Builtin(Builtin::ToEntries)) {
                 if let Some(source) = owned_identity_slice_source::<S, V>(id, value) {
                     if output.as_array().map(<[OwnedValue]>::len) == Some(source.len()) {
@@ -75392,28 +75525,36 @@ fn owned_identity_placed_by<S: EvalSemantics, V: DocumentValue>(
             // the output stands where the input stood; `key`'s own output is
             // a key node, and yq's key node for an entry of a value it
             // synthesized carries no parent, so arithmetic over it is
-            // detached. (The one shape succinctly does not follow is yq's
-            // `.a.c | tostring | (key + "x") | path` => `["a","cx"]`, a path
-            // naming a node that does not exist -- an artifact of yq
-            // mutating the key node in place. succinctly answers `[]`.)
+            // detached. Over a *document* key node it is a copy of that node
+            // (#9408): `.a.c | (key + "x") | path` is `["a","cx"]`, a path to
+            // no node of the document.
             //
-            // A comparison or `and`/`or` over a *document* key node stands
+            // A comparison or `and`/`or` over a document key node stands
             // where the node stood (spine 2416, identity pass): `.a.b |
             // (key == "b") | key` is `"b"` and `.a.b | (key and 1) | path`
             // is `["a","b"]` in yq v4.53.3, where the same stages over an
             // entry's synthesized key node (`to_entries | .[0] | (key and
-            // 1) | key`) print nothing, as arithmetic over either does.
+            // 1) | key`) print nothing.
             if owned_identity_emits_position(left) {
                 return Ok(if matches!(left, Expr::Builtin(Builtin::Key)) {
                     let synthesized = id.base.is_none() || !id.ancestors.is_empty();
-                    let arithmetic = matches!(
-                        strip_parens(stage),
-                        Expr::Arithmetic { .. } | Expr::Negate(_)
-                    );
-                    if synthesized || arithmetic {
-                        None
-                    } else {
-                        Some((id.clone(), default_shape))
+                    match strip_parens(stage) {
+                        Expr::Arithmetic { .. } if !id.ancestors.is_empty() => {
+                            owned_identity_member_key::<S, V>(id)?.map(|kid| (kid, default_shape))
+                        }
+                        _ if synthesized => None,
+                        // yq has no unary minus.
+                        Expr::Negate(_) => None,
+                        Expr::Arithmetic { .. } => {
+                            let mut kid = id.clone();
+                            let key = kid.base.map(owned_identity_key_cursor::<S, V>);
+                            if let Some(key) = key.transpose()?.flatten() {
+                                kid.base = Some(key);
+                                kid.meta |= META_ALL;
+                            }
+                            Some((kid.with_key_node(true), default_shape))
+                        }
+                        _ => Some((id.clone(), default_shape)),
                     }
                 } else {
                     Some((id.clone(), default_shape))
@@ -77345,7 +77486,7 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
         return Ok(stage.clone());
     }
     let key = id.key::<S>()?;
-    let path = id.path()?;
+    let path = id.path_of::<S>(value)?;
     let parent_of = |n: usize| -> Result<Option<OwnedValue>, EvalError> {
         Ok(match owned_identity_ancestor::<S, V>(value, id, n) {
             OwnedAncestor::Owned(v, _) => Some(v),
@@ -77933,6 +78074,54 @@ fn owned_identity_live_key_node<V: DocumentValue>(id: &OwnedIdentity<V>) -> Opti
     matches!(cursor_slot(&c), Ok(Some(CursorSlot::Key(_)))).then_some(c)
 }
 
+/// The key node of the member `c` stands at, if that key has a node to hand on (an array index has
+/// none); `c` itself where it already is one.
+fn owned_identity_key_cursor<S: EvalSemantics, V: DocumentValue>(
+    c: V::Cursor,
+) -> Result<Option<V::Cursor>, EvalError> {
+    match cursor_slot(&c)? {
+        Some(CursorSlot::Value { key, key_cursor }) => {
+            Ok(member_key_node_stands::<S, _>(&key_cursor, &key)?.then_some(key_cursor))
+        }
+        Some(CursorSlot::Key(_)) => Ok(Some(c)),
+        Some(CursorSlot::Element(_)) | None => Ok(None),
+    }
+}
+
+/// The document node of the member at `id`, where an owned walk reached it.
+fn owned_identity_member_cursor<V: DocumentValue>(id: &OwnedIdentity<V>) -> Option<V::Cursor> {
+    if id.exact_meta_cursor {
+        return id.meta_cursor;
+    }
+    match (id.ancestors.as_slice(), id.base) {
+        ([(parent, OwnedValue::String(k))], Some(base)) if id.meta & META_POS != 0 => parent
+            .as_object()
+            .filter(|obj| obj.get(k.as_ref() as &str).is_some())
+            .and_then(|_| base.value().as_object()?.find_cursor(k).ok().flatten()),
+        _ => None,
+    }
+}
+
+/// The key node of a member an owned walk reached, for arithmetic that copies it (#9408):
+/// `.m | map(key + "z" | path)`. `None` where yq gives it no place: an element of a list the filter
+/// built (`.s | map(.) | map(key + 1 | path)` is `[[],[]]`).
+fn owned_identity_member_key<S: EvalSemantics, V: DocumentValue>(
+    id: &OwnedIdentity<V>,
+) -> Result<Option<OwnedIdentity<V>>, EvalError> {
+    let in_mapping =
+        matches!(id.ancestors.last(), Some((parent, _)) if parent.as_object().is_some());
+    if id.key_node || !(in_mapping || id.placed_index) {
+        return Ok(None);
+    }
+    let key = owned_identity_member_cursor(id).map(owned_identity_key_cursor::<S, V>);
+    let mut kid = id.clone().without_meta().with_key_node(true);
+    if let Some(key) = key.transpose()?.flatten() {
+        kid.meta_cursor = Some(key);
+        kid.meta |= META_ALL;
+    }
+    Ok(Some(kid))
+}
+
 /// The stages of an owned identity pipe, run from `(value, id)` and ending
 /// in `tail` (spine 2416 step 3; the transparent constructs and the tail
 /// since the identity pass).
@@ -78115,17 +78304,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             // the same guard it retypes a non-canonically-spelled key
             // unconditionally, which is exactly the collision
             // `key_owned_value` exists to prevent.
-            let resolve_key_cursor =
-                |c: V::Cursor| -> Result<Option<V::Cursor>, EvalError> {
-                    match cursor_slot(&c)? {
-                        Some(CursorSlot::Value { key, key_cursor }) => {
-                            Ok(member_key_node_stands::<S, _>(&key_cursor, &key)?
-                                .then_some(key_cursor))
-                        }
-                        Some(CursorSlot::Key(_)) => Ok(Some(c)),
-                        Some(CursorSlot::Element(_)) | None => Ok(None),
-                    }
-                };
+            let resolve_key_cursor = owned_identity_key_cursor::<S, V>;
             // The value a later stage reads beside the node: the node's own, where that is not the
             // display string (a collection key, a tagged `!!int 5`).
             let key_at_node = |kc: &V::Cursor| -> Result<Option<OwnedValue>, EvalError> {
@@ -78186,20 +78365,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             // has a real mapping key node whose metadata (`line`, `line_comment`, `style`) survives
             // `key | (. + "x") | line`, while a synthetic sequence/slice index has no key node.
             if !id.key_node && S::TAG == EvalTag::Yq {
-                let member_val_cursor = if id.exact_meta_cursor {
-                    id.meta_cursor
-                } else if id.meta & META_POS != 0 {
-                    match (id.ancestors.as_slice(), id.base) {
-                        ([(parent, OwnedValue::String(k))], Some(base)) => parent
-                            .as_object()
-                            .filter(|obj| obj.get(k.as_ref() as &str).is_some())
-                            .and_then(|_| base.value().as_object()?.find_cursor(k).ok().flatten()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                if let Some(vc) = member_val_cursor {
+                if let Some(vc) = owned_identity_member_cursor(&id) {
                     match resolve_key_cursor(vc) {
                         Ok(Some(kc)) => {
                             let key = match key_at_node(&kc) {
@@ -78236,7 +78402,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 Err(e) => Flow::Escaped(Control::Error(e)),
             }
         }
-        Expr::Builtin(Builtin::PathNoArg) => match id.path() {
+        Expr::Builtin(Builtin::PathNoArg) => match id.path_of::<S>(&value) {
             Ok(path) => {
                 let mut next = id.rebuilt().without_meta().with_key_node(false);
                 if S::TAG == EvalTag::Yq {

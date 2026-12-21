@@ -4947,6 +4947,8 @@ Nor does one in an update behind a navigation whose `parent` steps, counted with
 An `ireduce` over a source that yields nothing answers INIT, which has no position in yq; a read does so here too since [#9398](https://github.com/rust-works/succinctly/issues/9398), but an update's filter still keeps the source's position: `.x |= (.d // 3 | .[]? as $v ireduce (0; $v) | . |= key)` writes `"d"` where yq writes `0`.
 A sum whose left operand reads a key that is not there stands at its right operand's node in a read, as in yq (#9424), but in an update's filter it answers from the update's target instead of the document ([#9462](https://github.com/rust-works/succinctly/issues/9462)).
 So `.a |= (.zz + .n | path)` writes `["n"]` where yq writes `["a","n"]`, `.zz |= (.zz + [1] | path)` writes `[]` where yq writes `["zz"]`, and `.e |= (.e + [1] | key)` over `e: {f: 2}` leaves `e` where yq writes `"e"`.
+Arithmetic on the key of a list's item read through a variable stands at the item's entry here, where yq gives it no position ([#9467](https://github.com/rust-works/succinctly/issues/9467)): `.s as $x | $x | map(key + 1 | path)` is `[["s","1"],["s","2"]]` here and `[[],[]]` in yq.
+It is pinned in `tests/yq_cli/i9408.rs`.
 Other shapes still differ, as before #8039.
 A read of `key` or `path` after a write in the update's own filter is the target's, as in yq (#9335): `.b |= (.x = 1 | key)` writes `"b"`.
 A read after `parent` answers at the ancestor, as in yq (#9343): `.m.n |= (parent | key)` writes `"m"`.
