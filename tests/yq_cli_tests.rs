@@ -5906,12 +5906,15 @@ fn test_yq_streaming_routes_keep_both_colliding_complex_keys_2519() -> Result<()
             &["-o", "json"],
             "{\n  \"\": \"v1\",\n  \"\": \"v2\"\n}\n",
         ),
-        (TWO, "keys", &[], "- \"\"\n- \"\"\n"),
+        // Each key is the list it is (step 5 of ADR-0034, #6547), as in yq.
+        (TWO, "keys", &[], "- [1]\n- [2]\n"),
+        // yq writes each key in flow style, `key: [1]` (step 5 of ADR-0034 carries the node, not
+        // yet its style).
         (
             TWO,
             "to_entries",
             &[],
-            "- key: \"\"\n  value: v1\n- key: \"\"\n  value: v2\n",
+            "- key:\n    - 1\n  value: v1\n- key:\n    - 2\n  value: v2\n",
         ),
         (TWO, "length", &[], "2\n"),
         (TWO, "has(\"\")", &[], "true\n"),
@@ -6036,21 +6039,22 @@ const TWO_ALIASES_NAMING_EQUAL_SCALARS: &str =
 fn test_yq_merge_keys_keep_colliding_complex_keys_in_streams_3467() -> Result<()> {
     let rows: &[(&str, &str, &str)] = &[
         (MERGED_VS_LOCAL_COMPLEX, "[.b[]] | length", "1\n"),
+        // yq lists the `<<` itself (#4954), and writes `[2]` in flow style.
         (
             MERGED_VS_LOCAL_COMPLEX,
             ".b | to_entries | map(.key)",
-            "- \"\"\n- \"\"\n",
+            "- - 1\n- - 2\n",
         ),
         (
             MERGED_VS_LOCAL_COMPLEX,
             ".b | to_entries",
-            "- key: \"\"\n  value: x\n- key: \"\"\n  value: y\n",
+            "- key:\n    - 1\n  value: x\n- key:\n    - 2\n  value: y\n",
         ),
         (TWO_MERGE_SOURCES_COMPLEX, "[.b[]] | length", "1\n"),
         (
             TWO_MERGE_SOURCES_COMPLEX,
             ".b | to_entries | map(.key)",
-            "- \"\"\n- \"\"\n",
+            "- - 2\n- - 1\n",
         ),
         (MERGED_COMPLEX_VS_GENUINE_EMPTY, "[.b[]] | length", "1\n"),
         // Keys that only *look* alike stay two entries: `[1]` against `["1"]`
@@ -6162,10 +6166,11 @@ fn test_yq_merge_keys_still_override_ordinary_and_genuine_empty_keys_3467() -> R
     const GENUINE_EMPTY: &str = "a: &a\n  \"\": 1\nb:\n  <<: *a\n  \"\": 2\n";
     let rows: &[(&str, &str, &str)] = &[
         (MERGED_VS_LOCAL_IDENTICAL_COMPLEX, "[.b[]] | length", "1\n"),
+        // yq lists the `<<` first (#4954), and writes `[1]` in flow style.
         (
             MERGED_VS_LOCAL_IDENTICAL_COMPLEX,
             ".b | to_entries",
-            "- key: \"\"\n  value: y\n",
+            "- key:\n    - 1\n  value: y\n",
         ),
         (
             MERGED_VS_LOCAL_IDENTICAL_COMPLEX,
@@ -56391,17 +56396,14 @@ fn test_yq_from_entries_scalar_key_stringify_2521() -> Result<()> {
         assert_eq!(output.trim(), expected, "`{filter}`");
     }
 
-    // Array/object keys are out of scope (same #2508 exclusion) -- still raise.
-    let (_out, stderr, code) = run_yq_stdin_with_stderr(
+    // An array key is the node it is (step 5 of ADR-0034, #6547), which JSON prints as `""`, as
+    // yq does.
+    let (output, code) = run_yq_stdin(
         r#"[{"key":[1,2],"value":1}] | from_entries"#,
         "",
         &["-o", "json", "-I0", "-n"],
     )?;
-    assert_ne!(code, 0);
-    assert!(
-        stderr.contains("Cannot use") && stderr.contains("as object key"),
-        "{stderr}"
-    );
+    assert_eq!((output.as_str(), code), ("{\"\":1}\n", 0));
 
     // jq mode is untouched.
     let (_out, stderr, code) =
@@ -62298,20 +62300,24 @@ mod typed_key_node_2785 {
 
     /// The native `with_entries` arm keeps `?`'s suppression and the
     /// reassembly error exactly as the composed `to_entries | map(f) |
-    /// from_entries` had them: a body that raises, and a rebuilt key that
-    /// cannot be an object key, both raise without `?` and vanish under it.
+    /// from_entries` had them: a body that raises raises without `?` and
+    /// vanishes under it. A list key no longer raises (#6547).
     #[test]
     fn with_entries_raises_and_suppresses_as_before_2785() -> Result<()> {
         const AB: &str = "a: 1\nb: 2\n";
-        for filter in [
-            "with_entries(.key = [1])",
-            "with_entries(.value |= error(\"boom\"))",
-        ] {
-            let (out, code) = run_yq_stdin(filter, AB, JSON)?;
-            assert_eq!(code, 1, "`{filter}`: {out:?}");
-        }
+        let filter = "with_entries(.value |= error(\"boom\"))";
+        let (out, code) = run_yq_stdin(filter, AB, JSON)?;
+        assert_eq!(code, 1, "`{filter}`: {out:?}");
         check(&[
-            ("[with_entries(.key = [1])?]", AB, JSON_EXT, "[]\n"),
+            // A list key is the node it is (step 5 of ADR-0034, #6547), which JSON prints as
+            // `""`, as yq does; so it no longer raises.
+            ("with_entries(.key = [1])", AB, JSON, "{\"\":1,\"\":2}\n"),
+            (
+                "[with_entries(.key = [1])?]",
+                AB,
+                JSON_EXT,
+                "[{\"\":1,\"\":2}]\n",
+            ),
             (
                 "[with_entries(.value |= error(\"boom\"))?]",
                 AB,
@@ -62319,7 +62325,7 @@ mod typed_key_node_2785 {
                 "[]\n",
             ),
             (
-                "with_entries(.key = [1])? // \"fallback\"",
+                "with_entries(.value |= error(\"boom\"))? // \"fallback\"",
                 AB,
                 JSON_EXT,
                 "\"fallback\"\n",
