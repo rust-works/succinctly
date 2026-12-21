@@ -150,15 +150,15 @@ fn a_target_under_one_written_before_it_writes_nothing_9395() -> Result<()> {
     Ok(())
 }
 
-/// With an alias anywhere in the document, a target under one written before it is still
-/// written: yq gives `{"m":{"m":{"a":1},"x":1,"y":1},"x":1,"y":1}` (#9510).
+/// With an alias anywhere in the document, a target under one written before it writes nothing,
+/// matching yq (#9510).
 #[test]
-fn a_target_under_one_written_before_it_is_still_written_with_an_alias_until_9510() -> Result<()> {
+fn a_target_under_one_written_before_it_writes_nothing_with_an_alias_9510() -> Result<()> {
     check(
         "m: {a: 1}\nx: &x 1\ny: *x\n",
         &[(
             "(.m, ., .m) = (. + {})",
-            "{\"m\":{\"m\":{\"m\":{\"a\":1},\"x\":1,\"y\":1},\"x\":1,\"y\":1},\"x\":1,\"y\":1}\n",
+            "{\"m\":{\"m\":{\"a\":1},\"x\":1,\"y\":1},\"x\":1,\"y\":1}\n",
         )],
     )
 }

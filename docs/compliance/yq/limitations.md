@@ -2997,8 +2997,7 @@ Still different:
 
 yq evaluates the right side of `=` and `op=` inside its loop over the targets, so a right side that reads a node an earlier target changed sees the new value: `.l[] = .l[0] + 1` over `l: [1, 2, 3]` writes `[2, 3, 3]`.
 `succinctly yq` does the same since [#9395](https://github.com/rust-works/succinctly/issues/9395), and reads the right side again only after a write to something it reads.
-A target under one written before it (`(.m, ., .m) = (. + {})`) is no longer in the document, so its write is lost, as in yq.
-In a document with an alias anywhere in it, such a target is still written, so `(.m, ., .m) = (. + {})` nests `m` once more than yq does ([#9510](https://github.com/rust-works/succinctly/issues/9510)).
+A target under one written before it (`(.m, ., .m) = (. + {})`) is no longer in the document, so its write is lost, as in yq, including in documents with aliases ([#9510](https://github.com/rust-works/succinctly/issues/9510)).
 Still read once, so later targets get the first target's value:
 
 - a plain path to a node that holds a target, under `=` (`.l[] = .l`, `.m[].n = .m`): yq puts the live node inside itself and prints a copy with parts of it emptied, and runs out of memory on a list of 12 numbers;
@@ -3017,7 +3016,7 @@ Here it is refused once it holds more than about four million nodes and bytes (`
 yq collects the target nodes of `=`, `|=` and `op=` first and then updates each node in place, replacing its children with copies of the new value's.
 A write to a node that stood under one an earlier write replaced lands in the detached old subtree and is lost: `(.m, .m[1]) = .o` over `m: [p, q]` / `o: {"1": 5}` writes `m: {"1": 5}`.
 `succinctly yq` writes by path, so for `=` and `op=` in one narrow shape it now runs such a write on a copy of the replaced node's old value, which raises what yq raises there (`(.d, .d.b.x) += {"c": 1}` over `d: {b: {x: 1}}` adds a map to the integer `x`) and is then dropped.
-The shape: one level of nesting between paths of plain fields and non-negative indexes that the input resolves, the outer path present in the input, each target named once, no anchors or aliases in the document, and no `select` or descent in the path.
+The shape: one level of nesting between paths of plain fields and non-negative indexes that the input resolves, the outer path present in the input, each target named once, no anchor or merge home touched by a target (replacing writes that touch one use the per-step re-homing loop, [#9014](https://github.com/rust-works/succinctly/issues/9014), [#9510](https://github.com/rust-works/succinctly/issues/9510)), and no `select` or descent in the path.
 In that shape `=` and `op=` write in the order the targets are named, as yq does.
 Every other `=` and `op=` writes its paths in turn, as before, and differs from yq where the nesting shows (each pinned in `tests/yq_cli/i8142.rs`):
 - a nested path through `.[]`, `select` or a descent, a negative index, or an index past the end (`(.m, .m[]) = .o` and `(.m, .m[5]) = .o` over `m: [p, q]` write `m: {"1": {"1": 5}}` and `m: {"1": 5, "5": {"1": 5}}`, where yq writes `m: {"1": 5}`);

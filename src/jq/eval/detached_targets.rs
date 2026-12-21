@@ -329,3 +329,12 @@ pub(super) fn may_nest(paths: &[Expr]) -> bool {
         paths.iter().any(|path| component_count(path) != count)
     })
 }
+
+/// Whether any path after `i` spells more navigation components than `paths[i]`, so writing
+/// `paths[i]` may detach a later target under it (#9510).
+pub(super) fn has_deeper_later(paths: &[Expr], i: usize) -> bool {
+    let depth = component_count(&paths[i]);
+    paths[i + 1..]
+        .iter()
+        .any(|path| component_count(path) > depth)
+}
