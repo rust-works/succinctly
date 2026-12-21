@@ -43308,6 +43308,11 @@ pub(crate) fn entries_to_object<S: EvalSemantics, I: IntoIterator<Item = OwnedVa
         };
         let k = match &key {
             OwnedValue::String(s) => s.clone(),
+            // A list or mapping is a collection key, whose text is `""` and whose note holds it
+            // (step 5 of ADR-0034).
+            OwnedValue::Array(_) | OwnedValue::Object(_) if S::TAG == EvalTag::Yq => {
+                String::new().into()
+            }
             _ => match yq_object_key_stringify::<S>(&key) {
                 Some(s) => s.into(),
                 None => return Err(EvalError::cannot_use_as_object_key(&key)),
@@ -153121,6 +153126,18 @@ pub struct YqScalarNode<'a> {
 }
 
 impl<'a> YqScalarNode<'a> {
+    /// The tag the node has, as yq reports it.
+    #[must_use]
+    pub fn node_tag(&self) -> &str {
+        &self.tag
+    }
+
+    /// The node's text.
+    #[must_use]
+    pub fn node_text(&self) -> &str {
+        &self.text
+    }
+
     /// A document scalar spelled `text`: its explicit tag if it has one (a verbatim core tag in its
     /// `!!` form, as yq reports it), else what a plain scalar resolves to, else `!!str`.
     #[must_use]

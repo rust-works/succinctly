@@ -2215,7 +2215,14 @@ fn key_note_of_cursor<C: DocumentCursor>(
 pub(crate) fn key_note_of_value(key: &str, value: &OwnedValue) -> Option<KeyNote> {
     match value {
         OwnedValue::String(_) => computed_key_note(key),
-        OwnedValue::Array(_) | OwnedValue::Object(_) => None,
+        // A list or mapping is a collection key, whose text is `""` (step 5 of ADR-0034).
+        OwnedValue::Array(_) | OwnedValue::Object(_) => crate::jq::YqMatchNode::of_owned(value)
+            .map(|node| {
+                KeyNote::Collection(Box::new(CollectionKey {
+                    node: node.into_owned(),
+                    flow: false,
+                }))
+            }),
         _ => Some(KeyNote::Plain),
     }
 }
@@ -2226,6 +2233,9 @@ pub(crate) fn key_note_of_value(key: &str, value: &OwnedValue) -> Option<KeyNote
 ///
 /// A boolean or `null` key stays its text here too until #2802 gives the two their own spellings.
 pub(crate) fn noted_key_value(key: &str, note: Option<&KeyNote>) -> Option<OwnedValue> {
+    if let Some(KeyNote::Collection(key)) = note {
+        return Some(collection_key_value(&key.node));
+    }
     if note != Some(&KeyNote::Plain) || !key_text_may_mislead(key) {
         return None;
     }
@@ -2240,9 +2250,70 @@ pub(crate) fn noted_key_value(key: &str, note: Option<&KeyNote>) -> Option<Owned
     key_owned_value_spells_canonically(&value, key).then_some(value)
 }
 
+/// The value of a collection key, as `keys`, `to_entries` and `key` give it (step 5 of ADR-0034):
+/// the list or mapping of its node, whose scalars are what their tags say and whose own keys keep
+/// their notes.
+#[doc(hidden)]
+#[must_use]
+pub fn collection_key_value(node: &crate::jq::YqMatchNode<'static>) -> OwnedValue {
+    use crate::jq::YqMatchNode;
+    match node {
+        YqMatchNode::Scalar(scalar) => scalar_node_value(scalar),
+        YqMatchNode::Seq(items) => {
+            OwnedValue::array_from(items.iter().map(collection_key_value).collect())
+        }
+        YqMatchNode::Map(entries) => {
+            let mut out = ObjectBuilder::with_capacity(entries.len());
+            for (key, value) in entries {
+                let (text, note) = match key {
+                    YqMatchNode::Scalar(scalar) => (scalar.node_text(), scalar_key_note(scalar)),
+                    YqMatchNode::Alias => ("", Some(KeyNote::Alias)),
+                    collection => (
+                        "",
+                        Some(KeyNote::Collection(Box::new(CollectionKey {
+                            node: collection.clone(),
+                            flow: false,
+                        }))),
+                    ),
+                };
+                out.push_key_note(text, note);
+                out.push::<YqSemantics>(text.into(), collection_key_value(value));
+            }
+            OwnedValue::Object(out.finish())
+        }
+        YqMatchNode::Alias => OwnedValue::Null,
+    }
+}
+
+/// The value of a scalar in a collection key: what its tag says it is.
+fn scalar_node_value(scalar: &crate::jq::YqScalarNode<'_>) -> OwnedValue {
+    let text = scalar.node_text();
+    match scalar.node_tag() {
+        "!!int" | "!!float" | "!!bool" | "!!null" => resolved_scalar_to_owned::<YqSemantics>(
+            crate::yaml::resolve_plain_yq(text),
+            Cow::Owned(text.into()),
+        ),
+        _ => OwnedValue::String(text.into()),
+    }
+}
+
+/// The note of a scalar key in a collection key, as the document's own key of that tag and text
+/// would have it.
+fn scalar_key_note(scalar: &crate::jq::YqScalarNode<'_>) -> Option<KeyNote> {
+    let text = scalar.node_text();
+    match scalar.node_tag() {
+        "!!str" => key_text_may_mislead(text).then_some(KeyNote::Str),
+        "!!int" | "!!float" | "!!bool" | "!!null" | "!!timestamp" => {
+            key_text_may_mislead(text).then_some(KeyNote::Plain)
+        }
+        tag => Some(KeyNote::Tagged(tag.into())),
+    }
+}
+
 /// [`noted_key_value`] for a key that came over the reindex bridge (#6547).
 pub(crate) fn bridged_key_value<C: DocumentCursor>(key: &str, cursor: &C) -> Option<OwnedValue> {
-    if !key_text_may_mislead(key) {
+    // A collection key's text is `""`.
+    if !key_text_may_mislead(key) && !key.is_empty() {
         return None;
     }
     noted_key_value(key, cursor.bridged_key_note(key)?)
@@ -6694,6 +6765,16 @@ pub(crate) fn key_owned_value<V: DocumentValue, C: DocumentCursor, S: EvalSemant
     let Some((display, is_fallback)) = key_display_string_kind(key) else {
         return Ok(None);
     };
+    // A collection key is the list or mapping it is (step 5 of ADR-0034), on the bridge as its
+    // note says.
+    if display.is_empty() && S::TAG == EvalTag::Yq {
+        if key.as_array().is_some() || key.as_object().is_some() {
+            return to_owned_cursor::<S, _>(key_cursor).map(Some);
+        }
+        if let Some(Some(note @ KeyNote::Collection(_))) = key_cursor.bridged_key_note("") {
+            return Ok(noted_key_value("", Some(note)));
+        }
+    }
     if is_fallback || !key_spelling_may_retype(&display) || key_cursor.explicit_tag().is_some() {
         return Ok(Some(OwnedValue::String(display.into())));
     }
