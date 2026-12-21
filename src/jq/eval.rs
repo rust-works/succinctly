@@ -67685,10 +67685,7 @@ pub(crate) fn yq_padded_index_value_owned<S: EvalSemantics>(
     key: &Expr,
     value: &OwnedValue,
 ) -> Result<Option<Box<OwnedValue>>, EvalEscape> {
-    if !matches!(
-        value,
-        OwnedValue::Object(_) | OwnedValue::Array(_) | owned_null!()
-    ) {
+    if !matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_)) && !value.is_null() {
         return Ok(None);
     }
     let pad_key = yq_per_node_key(key);
