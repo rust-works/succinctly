@@ -78254,6 +78254,14 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                     } => Some((path, rhs, matches!(op, AssignOp::Add))),
                     _ => None,
                 };
+                if assign.is_some() && S::TAG == EvalTag::Yq {
+                    if let Some(split) = super::eval::yq_split_writing_rhs::<S>(stage, rest, &value)
+                    {
+                        return eval_owned_identity_stages::<S, V>(
+                            &split, value, id, optional, tail,
+                        );
+                    }
+                }
                 let is_plain_assign = matches!(strip_parens(stage), Expr::Assign { .. });
                 // #8012: a `=` takes a computed key's no-op while its targets resolve here.
                 let noop = super::eval::yq_pathless_noop::enter(is_plain_assign);
