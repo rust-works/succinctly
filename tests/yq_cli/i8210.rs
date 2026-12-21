@@ -116,8 +116,8 @@ fn as_source_binds_at_yqs_positions_8210() -> Result<()> {
     Ok(())
 }
 
-/// Shapes that keep the answer they had before #8210 (each row prints what it printed on main),
-/// with yq's answer where it differs.
+/// Shapes that #8210 left as they were, with yq's answer where it differs. #9443 placed the three
+/// whose last stage computes the value (`with_dtf(...; ., . + 1)`).
 const KEPT: &[(&str, &str, &str)] = &[
     (
         "[.x[] | [(.[] | with_dtf(\"2006\"; ., 0)) as $v | $v | path]]",
@@ -151,7 +151,7 @@ const KEPT: &[(&str, &str, &str)] = &[
     ),
     (
         "[.x[] | [(.[] | with_dtf(\"2006\"; ., . + 1)) as $v | $v | select(path|length>0)]]",
-        "[[1,2,3]]\n",
+        "[[1,2,3,2,3,4]]\n",
         "[[1,2,3,2,3,4]]\n",
     ),
     (
