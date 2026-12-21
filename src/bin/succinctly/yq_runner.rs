@@ -2090,7 +2090,10 @@ fn empty_input_reads_as(
             && !(wrap_scalars && bytes.contains(&b'#') && holds_one_bare_marker_document(&bytes));
         let no_header = had_bom
             || later_document
-            || (header_off && format == InputFormat::Yaml && !is_header_only(&bytes));
+            || (header_off && format == InputFormat::Yaml && !is_header_only(&bytes))
+            // #9405: yq's XML decoder has no header to slurp. A comment before the root element is
+            // the first key's head comment, as the YAML reader gives it with no header.
+            || (transcoded_input() == Some(TranscodedInput::Xml) && !is_header_only(&bytes));
         return Some((bytes, format, false, no_header && !front_matter));
     }
     // `at == 0` first: it settles every input but the first without opening a file.

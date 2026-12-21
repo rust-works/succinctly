@@ -1852,9 +1852,11 @@ Any other body is still read once per node, which answers the same.
   Since [#9409](https://github.com/rust-works/succinctly/issues/9409) so does a source of any other stages after its navigation (`[.] | .`, `{"k": .} | .k`), evaluated on its own, unless it holds a union and starts from several nodes, holds a `..` or an assignment, begins with a collect that reads nothing (`[] | .`), has an effect, or may not end.
   What `$v | parent` then prints is a copy: the right data, without the document's comments, flow style, quotes, anchors and aliases (`([.] | .[0]) as $v | $v | parent`).
   Since [#9422](https://github.com/rust-works/succinctly/issues/9422) an `as` nested in a `select`, a collect or an operand of a `map` body places its value too (`map(select(. as $v | $v | key))` over `[4, 6]` is `[4,6]` in both).
-  Any other source keeps the answer it had, also one whose stages yq places the same way (`.[] | (., 7) | (., . + 1)`, `.[] | select(. > 1) | (., 7)`, `.[] | with_dtf("2006"; ., 0)` in a pipe that reads a position, a source that reads a position itself).
+  Any other source keeps the answer it had, also one whose stages yq places the same way (`(.x[0] | (., . + [4]))`, `.[] | (., 7) | (., . + 1)`, `.[] | select(. > 1) | (., 7)`, `.[] | with_dtf("2006"; ., 0)` in a pipe that reads a position, a source that reads a position itself).
   A `with_dtf` whose layout reads a node places its values too, but still node by node, where yq runs the body's union branch by branch over the list: `[(.x[0][] | with_dtf(.; ., . + 1)) as $v | $v | path]` is `0,0,1,1,2,2` under `["x",0]` here and `0,1,2,0,1,2` in yq.
-  So does a body that uses the variable any other way: printing it would print the computed values beside the document's nodes, and default YAML output that holds a computed value is printed from copies, flow style, quotes and anchors gone, on main as well (`(.x[0][] | (., [.])) as $v | $v` over `x: [[[1, 2], {a: 1}]]`).
+  Since [#9443](https://github.com/rust-works/succinctly/issues/9443) a source that ends in one computed value (`.b + 1`, `.a | length`, `.l | reverse`) binds that value at the node it was made from wherever the `as` stands: `(.b + 1) as $v | $v | path` is `["b"]` in both, at the start of a pipe as behind a stage.
+  Still different there: a left operand that is absent (`.a.q + .b`, which yq stands at `.b`), a value computed from each of several nodes (`.l[] + 1`) and `$v | line`.
+  So does a body that uses the variable any other way: printing it would print the computed values beside the document's nodes, and default YAML output that holds a computed value is printed from copies, flow style, quotes and anchors gone, on main as well (`(.x[0][] | (., [.])) as $v | $v` over `x: [[[1, 2], {a: 1}]]`), and a `parent` of a computed value climbs to a copy of the node.
   So `(.x[0][] | (., [.])) as $v | $v | select(path | length > 0)` still prints only the nodes, where yq also prints the `[.]` values.
   Since [#8245](https://github.com/rust-works/succinctly/issues/8245) and [#8959](https://github.com/rust-works/succinctly/issues/8959) computed union branches outside an `as` keep their node position and metadata through downstream position/metadata readers and unions alike: `[.x[] | .[] | (., . + 1) | path]`, `[.x[0][] | (., . + 1) | select(path | length > 0)]`, `[.x[0][] | (., . + 1) | tostring | path]`, `[.x[0][] | (., . + 1) | (path, key)]`, and `[.x[0][] | select(. > 1) | (., . + 1) | path]` all match yq.
   `[.x[] | with_dtf("2006"; . + 1, 0) | path]` is `[["x",0],["x",1],["x",2],[],[],[]]` in yq and `[["x",0],["x",0],["x",1],["x",1],["x",2],["x",2]]` here (a body that only navigates, `., 0`, answers as in yq since #8078), and `[.x[0] | (with_dtf("2006"; ., . + 1), 5) | path]` is `[["x",0],["x",0],[]]` in yq and `[[],[],[]]` here.
@@ -7853,8 +7855,10 @@ a node the source wrote in flow style (`b: [1, 2]`) stays flow (`"[1, 2]"`). jq 
 unchanged: it JSON-encodes.
 Since [#6901](https://github.com/rust-works/succinctly/issues/6901) a container that is a document node is encoded with its own presentation: a flow container nested in a block one stays flow, and the quote style, trailing comments and the `*a` of an alias the source carried survive into the text.
 The text is indented by the run's `-I` as yq's is (`0` is four spaces, `1` and `10` or more are two), since [#9029](https://github.com/rust-works/succinctly/issues/9029).
+Since [#9420](https://github.com/rust-works/succinctly/issues/9420) so is one that a write encodes on its right side or in an update body: `.l = "\(.l)"` over `l: [3, 4]` writes `"[3, 4]"`.
 Not matched:
 
+- in a write, a document node that only evaluation finds (a variable's, `parent`'s, `.[$k]`'s), one whose value the same write has already changed, any node in a write after the first of a pipe (`.one = 1 | .two = (.a | tostring)`), and any node when the filter also writes metadata (`style = "flow"`): each takes the block style.
 - a container the filter builds, rebuilt by `with_entries`, behind a write or read under `--eval-all`
   takes the block style whatever its source, and carries none of the comments, quotes or aliases.
 
@@ -7862,9 +7866,8 @@ String interpolation matches too (#6092): the slot of `"I \(.m)"` is a `to_strin
 mapping or sequence interpolates as the YAML text `to_string` makes of it (`I {an: apple}` over
 `m: {an: apple}`, `"x\([1, 2])y"` is `"x- 1\n- 2y"`), and a node written in flow style stays flow.
 The slot is read at its cursor for plain navigation and `//` of it (`"\(.m)"`, `"\(.a // "d")"`).
-Any other slot (a call, `..`, an assignment's right-hand side) is read from an owned copy, which carries
-no style, so a flow container there interpolates as block: `.x = "got \(.m)"` writes `got an: apple`
-where yq writes `got {an: apple}`.
+Any other slot (a call, `..`) is read from an owned copy, which carries no style, so a flow container there interpolates as block.
+A slot in a write's right side keeps the style under the same limits as `to_string` there (#9420, above): `.x = "got \(.m)"` writes `got {an: apple}`.
 jq mode is unchanged: it interpolates `tostring`'s JSON text, as jq does.
 
 `tojson` is unchanged and still renders compactly, without that trailing newline. Captured
@@ -9035,6 +9038,7 @@ Six rows differ from yq v4.53.3, each pinned out of `tests/yq_cli/i6850.rs`:
   `-o=props` writes those of a write (`.a = 5`, `del(.a)`, `sort_keys(.)`, `-i`) and of a rebuilt value from the presentation tree the YAML printer prints the result with, as `-o=xml` does (#7166), and agrees with yq on 300-document sweeps of the read and the write filters over twelve document shapes; `--eval-all` (#4380) still writes none.
   A value read from the document gets them as yq writes them (#6922): above each property, its key's head and line comment and then its value's, each with its first `#` dropped and nothing between them (`# h` over `a: 1 # c` is `# h c`), after a blank line unless it is the first; the comment after a bare `-` goes to the item's first key, or to its first element if that is a scalar; a mapping's or sequence's own comment is dropped; and the first document's leading comment block comes first when the result is that document.
   Where succinctly attributes a comment to a different node than yq does, which `head_comment` and `line_comment` show too, the property gets it as succinctly attributes it (the comment after a bare `-` and the line break a blank line leaves under a head comment agree since #7034, and a block above the first key of a later bare `-` item, which yq reads as that key's foot, since #7044, and a byte-order mark's first comment since #7084).
+  A head comment on the first key that `to_entries` moves to the entry's `value` key, as one before an XML root element is ([#9405](https://github.com/rust-works/succinctly/issues/9405)) or one at the top of a YAML file under `--header-preprocess=false`, is printed above `0.value` here and dropped when that value is a mapping, where yq prints it first ([#9489](https://github.com/rust-works/succinctly/issues/9489)): `-p=xml -o=props to_entries` over `<!-- h -->` / `<a>1</a>` is `0.key = a`, a blank line, `# h` and `0.value = 1` here, and `# h`, `0.key = a` and `0.value = 1` in yq.
   `head_comment` reads both from the document node, so a key read inside parentheses, after a `select` or under a non-YAML `-o` loses them (#7043), and after a write (`.[0].b = 2 | .[0].a | key | head_comment` over `- # m` / `  a: 1` is `""`, yq `"m"`), under `--eval-all` and on a built value they are not there (#7034).
   `@props` in the text an `eval` reads, or on the right of an assignment (`.x = (. | @props)`), writes no comment either: that evaluation holds the value without the document node.
   Two keys whose paths join to the same property (`a.b: 1` beside `a: {b: 2}`) write two lines here, each with the later key's comment, where yq writes the property once, with the later value and comment.
