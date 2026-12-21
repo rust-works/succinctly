@@ -66063,8 +66063,11 @@ fn apply_slice_body_stage<S: EvalSemantics>(
         Expr::Optional(inner) => apply_slice_body_stage::<S>(doc, slice_steps, state, inner, true),
         Expr::Identity => Ok(true),
         Expr::Builtin(Builtin::Empty) => Ok(false),
+        // #9479: yq reads a `select` condition read-only (#6130), so an absent key inside `cond`
+        // yields nothing instead of `null` before a following stage (`tag`, `length`, ...).
         Expr::Builtin(Builtin::Select(cond)) => {
             let _iso = alias_identity::isolate_subexpr::<S>();
+            let _read_only = yq_as_source_scope::<S>();
             let (values, escape) = eval_owned_multi_keep_partial::<S>(cond, &state.val);
             if let Some(esc) = escape {
                 return match esc {
