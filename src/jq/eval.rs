@@ -595,6 +595,8 @@ mod owned_call;
 // an earlier write replaced lands in the detached copy.
 mod detached_targets;
 
+mod changed_ancestor;
+
 // #9395: what the right side of a yq `=` or `op=` reads, so that it can be read again where an
 // earlier target changed it. The write loops use it from the next change on.
 #[allow(dead_code)]
@@ -62539,12 +62541,21 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // it stands under -- see the eager loop below.
     // In yq a write passes its node on, so a `key` or `path` read after one is still the
     // target's (#9335).
-    let positioned = needs_path_context(filter_expr)
+    let reads_position = needs_path_context(filter_expr);
+    let rewritten = reads_position
         && if S::TAG == EvalTag::Yq {
             super::eval_generic::path_context_at_resolvable_past_writes(filter_expr)
         } else {
             super::eval_generic::path_context_at_resolvable(filter_expr)
         };
+    // #9342: a yq filter that navigates before it reads (`.a |= (.k | path)`) has no constant to
+    // be rewritten to, and runs from the target's position instead.
+    let placed = S::TAG == EvalTag::Yq
+        && reads_position
+        && !rewritten
+        && super::eval_generic::update_body_can_be_placed(filter_expr)
+        && !changed_ancestor::reads_changed_ancestor(path_expr, filter_expr);
+    let positioned = rewritten || placed;
     // #9343: an alias target climbs from the alias's own position, and a redirected one stands at
     // the anchor's, so such a target keeps the route it had before the filter could climb.
     let climbing = S::TAG == EvalTag::Yq
@@ -62603,6 +62614,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 base_len: base.len(),
                 pre: None,
                 shares_pre: false,
+                placed: false,
             });
             // #3036: a root path before any write updates the document
             // `|=` was called on, untouched -- see the eager loop below.
@@ -62839,7 +62851,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // asks, and a body that then passes nothing on leaves it `null`.
     // Decided before the redirect below, which a `true` here switches on for an alias target.
     let reads_on_document = S::TAG == EvalTag::Yq
-        && !positioned
+        && !rewritten
         && paths.len() == 1
         && needs_path_context(filter_expr)
         && body_reads_position_on_document(filter_expr)
@@ -63087,6 +63099,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     base: &base,
                     pre_update: pre_update.as_ref(),
                     shares_pre,
+                    placed,
                     redirect: update_redirect,
                     first_write,
                 },
@@ -63132,6 +63145,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             base_len: base.len(),
             pre: pre_update.as_ref(),
             shares_pre,
+            placed,
         });
         // #3036: a root path before any successful write still updates the
         // original document. A pending deletion leaves it untouched (#3030),
@@ -63300,7 +63314,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     && !yq_update_replay_off::active()
                     && yq_document_update_runs_targets_last_first(path_expr, filter_expr) =>
             {
-                let base = positioned.then_some(base.as_slice());
+                let base = positioned.then_some((base.as_slice(), placed));
                 return QueryResult::Error(
                     yq_last_failing_target::<W, S>(
                         path_expr,
@@ -63347,6 +63361,7 @@ struct AliasDetachUpdateCfg<'a> {
     base: &'a [OwnedValue],
     pre_update: Option<&'a Rc<OwnedValue>>,
     shares_pre: bool,
+    placed: bool,
     redirect: alias_identity::Redirect,
     first_write: (bool, u32),
 }
@@ -63400,6 +63415,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
             base_len: cfg.base.len(),
             pre: cfg.pre_update,
             shares_pre: cfg.shares_pre,
+            placed: cfg.placed,
         });
         let step_pre = result.clone();
         match rehome.resolve(&paths[idx], &initial_pre, &result, cfg.redirect) {
@@ -66367,7 +66383,7 @@ fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     filter_expr: &Expr,
     input: &StandardJson<'_, W>,
     scalar_slice_noop: bool,
-    base: Option<&[OwnedValue]>,
+    base: Option<(&[OwnedValue], bool)>,
 ) -> Option<EvalError> {
     let scalar_noop = ScalarNoop::from(scalar_slice_noop).for_mode::<S>();
     let created = eval_update_impl::<W, S>(
@@ -66405,11 +66421,12 @@ fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return None;
     }
     for path in targets.iter().rev() {
-        let pos = base.map(|base| UpdatePos {
+        let pos = base.map(|(base, placed)| UpdatePos {
             path: base.to_vec(),
             base_len: base.len(),
             pre: None,
             shares_pre: false,
+            placed,
         });
         // The root, a parent of every other target, is never named after another here
         // ([`yq_concrete_replay_declined`]), so it is written last, as a sub-path is.
@@ -72785,6 +72802,10 @@ struct UpdatePos<'a> {
     /// filter for a `parent` above their own input (#8039, yq mode, and only
     /// where a nested update's filter climbs).
     shares_pre: bool,
+    /// Whether the filter runs from this position
+    /// ([`eval_placed_update_body`](super::eval_generic::eval_placed_update_body), #9342) and is
+    /// not rewritten for it: it navigates before it reads where it stands.
+    placed: bool,
 }
 
 impl UpdatePos<'_> {
@@ -72798,6 +72819,7 @@ impl UpdatePos<'_> {
             base_len: self.base_len,
             pre: self.pre,
             shares_pre: self.shares_pre,
+            placed: self.placed,
         }
     }
 
@@ -72812,6 +72834,7 @@ impl UpdatePos<'_> {
             base_len: self.base_len,
             pre: self.pre,
             shares_pre: self.shares_pre,
+            placed: self.placed,
         }
     }
 
@@ -72857,6 +72880,30 @@ impl UpdatePos<'_> {
             cur = owned_component(cur, component)?;
         }
         Some(cur.clone())
+    }
+
+    /// The node each component of the path is taken from, for a [`placed`](Self::placed) filter,
+    /// or `None` where one it may climb to is not at hand: above the update's own input
+    /// (`.x | .a |= (.k | parent | parent | parent)`).
+    #[inline(never)]
+    fn ancestors(&self, filter_expr: &Expr) -> Option<Vec<(Rc<OwnedValue>, OwnedValue)>> {
+        // The prefix describes another update's input, not its target.
+        if super::eval_generic::ambient_stale_len() > 0 {
+            return None;
+        }
+        let climb = climb_limit(filter_expr);
+        let unread = Rc::new(OwnedValue::Null);
+        let mut out = vec_with_capacity(self.path.len());
+        for (len, component) in self.path.iter().enumerate() {
+            let above = self.path.len() - len;
+            let node = match self.pre {
+                _ if climb.is_some_and(|climb| above > climb) => Rc::clone(&unread),
+                Some(pre) if len == self.base_len => Rc::clone(pre),
+                _ => Rc::new(self.ancestor(above)?),
+            };
+            out.push((node, component.clone()));
+        }
+        Some(out)
     }
 }
 
@@ -72953,6 +73000,37 @@ pub(crate) fn reads_parent(expr: &Expr) -> bool {
     })
 }
 
+/// The most levels `expr` can climb above the node it runs on, or `None` where its spelling does
+/// not say: every `parent` in it once, unless something may run one again on what it gave.
+fn climb_limit(expr: &Expr) -> Option<usize> {
+    let mut levels = 0;
+    let unbounded = any_subexpr(expr, &mut |e| {
+        match e {
+            Expr::Builtin(Builtin::Parent) => levels += 1,
+            Expr::Builtin(Builtin::ParentN(n)) => match **n {
+                Expr::Literal(Literal::Int(n)) if (0..=64).contains(&n) => levels += n as usize,
+                _ => return true,
+            },
+            Expr::Reduce { .. }
+            | Expr::Foreach { .. }
+            | Expr::FuncDef { .. }
+            | Expr::FuncCall { .. }
+            | Expr::DefCall { .. }
+            | Expr::NamespacedCall { .. }
+            | Expr::Shared(_)
+            | Expr::Repeat(_)
+            | Expr::Until { .. }
+            | Expr::While { .. }
+            | Expr::Builtin(Builtin::RecurseF(_) | Builtin::RecurseCond(..) | Builtin::Walk(_)) => {
+                return reads_parent(expr)
+            }
+            _ => {}
+        }
+        false
+    });
+    (!unbounded).then_some(levels)
+}
+
 /// Whether a `select(...)` or `if` condition may read `parent` / `parent(n)` or node position
 /// (`key`, `is_key`, `path`) directly or through dynamic `eval(...)` or user-defined `def` calls
 /// (#8951, #8962).
@@ -73028,7 +73106,7 @@ fn position_update_filter<S: EvalSemantics>(
     let Some(pos) = pos else {
         return Ok(None);
     };
-    if !needs_path_context(filter_expr) {
+    if pos.placed || !needs_path_context(filter_expr) {
         return Ok(None);
     }
     let parent_of = |n: usize| -> Result<Option<OwnedValue>, EvalError> { Ok(pos.ancestor(n)) };
@@ -73415,21 +73493,35 @@ fn update_root_with_filter_step<S: EvalSemantics>(
         _ => None,
     };
     let filter_expr = positioned.as_ref().unwrap_or(filter_expr);
+    let ancestors = pos
+        .filter(|pos| pos.placed)
+        .and_then(|pos| pos.ancestors(filter_expr));
+    // One that cannot be placed runs over its target as if that were the document.
+    let pos = pos.filter(|pos| !pos.placed || ancestors.is_some());
+    let first_output = |body: &Expr, as_written: Option<&Expr>| match &ancestors {
+        Some(ancestors) => eval_placed_multi_first::<S>(body, root, ancestors, reentry),
+        None => eval_owned_multi_first_as::<S>(body, as_written, root, reentry),
+    };
     let run = || {
-        let output = eval_owned_multi_first_as::<S>(filter_expr, as_written, root, reentry)?;
+        let output = first_output(filter_expr, as_written)?;
         if S::TAG == EvalTag::Yq && output.is_none() && may_have_written(filter_expr) {
             // #9334: yq changes the node as each stage runs, so what the body wrote stays when a
             // later stage gives nothing: its in-place effect, the one `with` keeps of it. Run here,
             // so that it reads positions from the same base as the run above.
             // Each level of a nested body that gives nothing runs twice; the nesting limit caps it.
             let effect = super::parser::with_update_effect(filter_expr);
-            return eval_owned_multi_first::<S>(&effect, root, reentry);
+            return first_output(&effect, None);
         }
         Ok(output)
     };
     let output = match pos {
         Some(pos) => super::eval_generic::with_absolute_update_base(
-            pos.path.clone(),
+            // A placed filter's own positions are absolute, and its nested updates extend those.
+            if pos.placed {
+                Vec::new()
+            } else {
+                pos.path.clone()
+            },
             pos.pre
                 .filter(|_| pos.shares_pre)
                 .map(|pre| (Rc::clone(pre), pos.base_len)),
@@ -77586,6 +77678,72 @@ fn eval_owned_multi_first<S: EvalSemantics>(
     eval_owned_multi_first_as::<S>(expr, None, input, reentry)
 }
 
+/// What yq's empty-stage rule gives for an update filter that answered nothing over `input`.
+fn yq_reemitted_first<S: EvalSemantics>(
+    expr: &Expr,
+    as_written: Option<&Expr>,
+    input: &OwnedValue,
+    reentry: Reentry,
+) -> Result<Option<OwnedValue>, EvalEscape> {
+    match yq_owned_reemit_after_empty_stage::<S>(expr, as_written, input, reentry) {
+        Some(reemitted) => {
+            eval_owned_multi_first::<S>(&reemitted, &OwnedValue::Null, Reentry::REBUILT)
+        }
+        None => Ok(None),
+    }
+}
+
+/// Whether a pipe below the top of `body` holds a stage that may re-emit over an empty input.
+fn nested_pipe_may_reemit(body: &Expr) -> bool {
+    let top = unwrap_paren(body);
+    any_subexpr(top, &mut |e| {
+        !core::ptr::eq(e, top) && matches!(e, Expr::Pipe(_)) && yq_pipe_may_reemit(e)
+    })
+}
+
+/// [`eval_owned_multi_first`] of a yq update filter run from its target's own position, below
+/// `ancestors` (#9342).
+#[inline(never)]
+fn eval_placed_multi_first<S: EvalSemantics>(
+    expr: &Expr,
+    input: &OwnedValue,
+    ancestors: &[(Rc<OwnedValue>, OwnedValue)],
+    reentry: Reentry,
+) -> Result<Option<OwnedValue>, EvalEscape> {
+    // yq's empty-stage rule for a pipe nested in the filter (#9116) is not one this route knows.
+    // Where it answered (`(select(false) | [path]) // 1` is `[]`), the run over the value stands.
+    if nested_pipe_may_reemit(expr) && has_no_effect(expr) {
+        let (ruled, reemitted) =
+            yq_empty_reemit::track(|| eval_owned_multi_first::<S>(expr, input, reentry));
+        if reemitted {
+            return ruled;
+        }
+    }
+    let mut first: Option<OwnedValue> = None;
+    let flow =
+        super::eval_generic::eval_placed_update_body::<S>(expr, input, ancestors, &mut |v| {
+            first.get_or_insert(v);
+            Demand::Continue
+        });
+    match flow {
+        Flow::Escaped(control) => Err(control.into()),
+        Flow::Exhausted if first.is_none() => {
+            let reemitted = yq_reemitted_first::<S>(expr, None, input, reentry)?;
+            if reemitted.is_some() || !has_no_effect(expr) {
+                return Ok(reemitted);
+            }
+            // That declines where a later stage reads a position, such as a nested update's. The
+            // run over the value applies the rule as it goes: a stage that nothing reached has no
+            // position to get wrong (`.k | select(false) | [4] | . |= path` is `[]`).
+            match yq_empty_reemit::track(|| eval_owned_multi_first::<S>(expr, input, reentry)) {
+                (ruled, true) => ruled,
+                _ => Ok(None),
+            }
+        }
+        _ => Ok(first),
+    }
+}
+
 /// [`eval_owned_multi_first`] of an update filter `expr` that is `as_written` positioned at its
 /// target ([`position_update_filter`]): yq's empty-stage rule (#8002) asks which stages may re-emit
 /// of the filter as written, since a `key` positioned into a literal is not one
@@ -77612,12 +77770,7 @@ fn eval_owned_multi_first_as<S: EvalSemantics>(
             // a stage that matched nothing still runs, as in a plain pipe (#6943):
             // `.[0] |= (select(false) | 3)` writes `3`.
             Flow::Exhausted if first.is_none() => {
-                match yq_owned_reemit_after_empty_stage::<S>(expr, as_written, input, reentry) {
-                    Some(reemitted) => {
-                        eval_owned_multi_first::<S>(&reemitted, &OwnedValue::Null, Reentry::REBUILT)
-                    }
-                    None => Ok(None),
-                }
+                yq_reemitted_first::<S>(expr, as_written, input, reentry)
             }
             _ => Ok(first),
         };

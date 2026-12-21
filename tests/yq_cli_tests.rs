@@ -63317,8 +63317,9 @@ fn any_all_cond_read_resolves_on_rewritten_routes_3079() -> Result<()> {
             r#"{"aa":{"bbb":false,"c":false}}"#,
         ),
         (
+            // `.` is the member here, as in `.aa[] | any(. // .x; ...)` (#9342).
             r#".aa[] |= any(. // .x; key == "bbb")"#,
-            r#"{"aa":{"bbb":false,"c":false}}"#,
+            r#"{"aa":{"bbb":true,"c":false}}"#,
         ),
         (r#".aa.zz | any(. // 5; key == "zz")"#, "false"),
         (
