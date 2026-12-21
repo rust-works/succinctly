@@ -67787,6 +67787,7 @@ fn yq_resolve_sequential_index_expr<S: EvalSemantics>(
         let pad_key = yq_per_node_key(key);
         let mut all_padded = false;
         if !prefixes.is_empty() && yq_key_may_pad_array(&pad_key) && has_no_effect(&pad_key) {
+            let _iso = alias_identity::isolate_subexpr::<S>();
             all_padded = true;
             for pfx in prefixes {
                 if let Some(path) = expr_prefix_to_del_path(doc, pfx) {
