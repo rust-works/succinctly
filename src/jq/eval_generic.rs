@@ -64259,25 +64259,18 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             prefetched_literal(at.prefetch.expect("checked")(expr)?)
         }
         // #9401: nor can any other variable be read where it stands before it is bound:
-        // `[.[] as $v | $v | path]` over a computed value lost its outputs. #9422: nor one whose
-        // body moves to what `$v` holds (`$v | key` in `map(select(. as $v | $v | key))`), which
-        // prefetched by itself had no `$v` and gave nothing.
+        // `[.[] as $v | $v | path]` over a computed value lost its outputs.
         Expr::As { body, .. } | Expr::AsPattern { body, .. }
             if S::TAG == EvalTag::Yq
                 && at.prefetch.is_some()
-                && (moves_before_it_reads(body, expr)
-                    || matches!(expr, Expr::As { .. })
-                        && !path_context_resolvable(body, ResolveAdmits::UPDATE_TARGET)
-                        && owned_identity_pipe_supported(core::slice::from_ref(expr))) =>
+                && moves_before_it_reads(body, expr) =>
         {
             prefetched_literal(at.prefetch.expect("checked")(expr)?)
         }
         Expr::YqAsWithOuter(b)
             if S::TAG == EvalTag::Yq
                 && at.prefetch.is_some()
-                && (moves_before_it_reads(&b.body, expr)
-                    || !path_context_resolvable(&b.body, ResolveAdmits::UPDATE_TARGET)
-                        && owned_identity_pipe_supported(core::slice::from_ref(expr))) =>
+                && moves_before_it_reads(&b.body, expr) =>
         {
             prefetched_literal(at.prefetch.expect("checked")(expr)?)
         }
