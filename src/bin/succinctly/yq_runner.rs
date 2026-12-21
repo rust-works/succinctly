@@ -36188,9 +36188,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             read_stdin_string()?
         } else {
             let mut content = String::new();
-            for file_path in &input_files {
+            for (file_index, file_path) in input_files.iter().enumerate() {
                 let file_content = if is_stdin_file_argument(Path::new(file_path)) {
-                    String::from_utf8(read_stdin_file_argument()?)
+                    String::from_utf8(read_stdin_file_argument(file_index)?)
                         .context("failed to read from stdin")?
                 } else {
                     std::fs::read_to_string(file_path)
