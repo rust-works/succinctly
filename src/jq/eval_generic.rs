@@ -15987,8 +15987,8 @@ pub(crate) fn with_reindexed_document<R>(
 mod update_pos {
     use super::{
         ambient_json_sourced, ambient_source_position, dom_roots, expr_reads_value_pos_builtin,
-        key_display_string, Builtin, DocumentCursor, DocumentValue, Expr, OwnedValue, YqSemantics,
-        MAX_NESTING_DEPTH,
+        key_display_string, Builtin, DocumentCursor, DocumentElements, DocumentFields,
+        DocumentValue, Expr, OwnedValue, YqSemantics, MAX_NESTING_DEPTH,
     };
     use alloc::rc::Rc;
     use alloc::string::{String, ToString};
