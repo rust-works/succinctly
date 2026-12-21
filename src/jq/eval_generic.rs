@@ -32668,7 +32668,7 @@ fn cursor_origin_to_owned<C: DocumentCursor>(
     origin: &BindOrigin,
     anchor: &C,
     want_pos: bool,
-    doc_pos: &mut Option<Option<Rc<NodePos>>>,
+    doc_pos: &mut (bool, Option<Rc<NodePos>>),
 ) -> Option<BindOrigin> {
     let doc_tok = anchor.document_token();
     let build_chain = |c: &C| -> Option<(AncestorChain, bool)> {
@@ -32682,19 +32682,18 @@ fn cursor_origin_to_owned<C: DocumentCursor>(
         Some((chain, at_key))
     };
     let mut get_doc_pos = |c: &C| -> Option<Rc<NodePos>> {
-        want_pos
-            .then(|| {
-                doc_pos
-                    .get_or_insert_with(|| {
-                        let mut root = *c;
-                        while let Some(parent) = root.document_parent() {
-                            root = parent;
-                        }
-                        update_pos::build_if_sourced(&root).map(Rc::new)
-                    })
-                    .clone()
-            })
-            .flatten()
+        if !want_pos {
+            return None;
+        }
+        if !doc_pos.0 {
+            doc_pos.0 = true;
+            let mut root = *c;
+            while let Some(parent) = root.document_parent() {
+                root = parent;
+            }
+            doc_pos.1 = update_pos::build_if_sourced(&root).map(Rc::new);
+        }
+        doc_pos.1.clone()
     };
     match origin {
         BindOrigin::Node { node, document } if *document == doc_tok => {
@@ -32839,7 +32838,7 @@ fn materialize_yq_update_origins<C: DocumentCursor>(expr: &mut Expr, anchor: &C)
     let Some(want_pos) = update_filter_cursor_origin_mode(expr, anchor.document_token()) else {
         return;
     };
-    let mut doc_pos = None;
+    let mut doc_pos = (false, None);
     let mut resolve =
         |origin: &BindOrigin| cursor_origin_to_owned(origin, anchor, want_pos, &mut doc_pos);
     *expr = walk_update_filter_origins(expr, false, &mut resolve, &mut BTreeMap::new());
