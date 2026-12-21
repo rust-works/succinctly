@@ -700,12 +700,12 @@ fn a_collection_key_keeps_its_flow_style_6547() -> Result<()> {
             "to_entries | (.[] | select(.value == \"v\") | .key) = [9, 8]",
             "- key:\n    - 9\n    - 8\n  value: v\n- key: w\n  value: 1\n",
         ),
-        // A leading head comment is not moved to a foot comment on `key:`, while the key's own
-        // line comment stays on `key:`.
+        // A leading head comment stays at the top of the output (matching yq v4.53.3) rather than
+        // moving to a foot comment on `key:`, while the key's own line comment stays on `key:`.
         (
             "# head\n? [1, 2] # line\n: v\n",
             "to_entries",
-            "- key: [1, 2] # line\n  value: v\n",
+            "# head\n- key: [1, 2] # line\n  value: v\n",
         ),
     ];
     for &(doc, filter, expected) in sound_rows {
