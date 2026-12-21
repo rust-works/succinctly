@@ -153,9 +153,11 @@ mod imp {
         MARKED.with(|m| m.borrow().get(&key).is_some_and(|item| item.ptr_eq(s)))
     }
 
-    /// Checks whether `s` is marked and, when `s` and the table are the only holders of its `Rc`
-    /// (`strong_count == 2`), removes the table's handle so the caller's subsequent in-place
-    /// mutation (`push_str`) avoids a copy-on-write clone before re-marking.
+    /// Reports whether `s` is marked, dropping a unique table handle before mutation.
+    ///
+    /// When `s` and the table are the only holders of its `Rc` (`strong_count == 2`), removing the
+    /// table's handle lets the caller's subsequent in-place `push_str` avoid a copy-on-write clone
+    /// before re-marking.
     #[inline]
     pub fn take_unique_mark(s: &SharableString) -> bool {
         if !HAS_MARKS.with(Cell::get) {
