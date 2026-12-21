@@ -4055,7 +4055,8 @@ fn bridged_tostring_value_for_cursor<C: DocumentCursor>(cursor: &C) -> Option<Ow
         if !super::tostring_style::is_marked(marked) {
             return None;
         }
-        let decoded = cursor.value().as_str()?;
+        let val = cursor.value();
+        let decoded = val.as_str()?;
         return (decoded.as_ref() == marked.as_str()).then_some(shared);
     }
     if !super::tostring_style::carried_by(&shared) {

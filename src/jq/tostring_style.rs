@@ -39,7 +39,7 @@ fn carried_by_at(value: &OwnedValue, depth: usize) -> bool {
                     && map
                         .occurrences()
                         .flagged()
-                        .any(|((_, v), live)| !live && carried_by_at(v, depth + 1)))
+                        .any(|(_, v, live)| !live && carried_by_at(v, depth + 1)))
         }
         _ => false,
     }
