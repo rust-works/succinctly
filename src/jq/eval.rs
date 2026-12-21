@@ -73227,8 +73227,8 @@ fn climb_limit(expr: &Expr) -> Option<usize> {
     let unbounded = any_subexpr(expr, &mut |e| {
         match e {
             Expr::Builtin(Builtin::Parent) => levels += 1,
-            Expr::Builtin(Builtin::ParentN(n)) => match **n {
-                Expr::Literal(Literal::Int(n)) if (0..=64).contains(&n) => levels += n as usize,
+            Expr::Builtin(Builtin::ParentN(n)) => match owned_integer_literal(n) {
+                Some(n) if (0..=64).contains(&n) => levels += n as usize,
                 _ => return true,
             },
             Expr::Reduce { .. }
