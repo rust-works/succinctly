@@ -119,10 +119,8 @@ fn test_detached_comma_branches_with_line_and_file_index_or_path_8944() -> Resul
             "((.a | del(.b) | .missing), \"lit\") | [., line, path]",
             "[null,0,[\"a\",\"missing\"]]\n[\"lit\",0,[]]\n",
         ),
-        (
-            "((.a | del(.b)), .a.c, .missing, \"lit\") | [., line, path]",
-            "[{\"c\":2},2,[\"a\"]]\n[2,3,[\"a\",\"c\"]]\n[null,0,[\"missing\"]]\n[\"lit\",0,[]]\n",
-        ),
+        // `((.a | del(.b)), .a.c, ..)` reads `.a.c` after the write since #9447: its line is pinned
+        // in `i9447.rs` (#9468).
         // Downstream metadata, position, and filter combinations.
         (
             "(\"a\", \"b\") | [., line, column, file_index, document_index]",
