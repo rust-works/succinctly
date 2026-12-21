@@ -24444,7 +24444,7 @@ fn evaluate_write_then_collect<W: AsRef<[u64]> + Clone>(
     };
     if !cursor
         .index()
-        .may_hold_presentation(cursor.text(), cursor.bp_pos())
+        .may_hold_presentation(cursor.text(), cursor.bp_position())
         && count_meta_assigns(&prefix) == 0
     {
         return Ok(None);
