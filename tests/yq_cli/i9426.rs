@@ -69,6 +69,10 @@ const ROWS: &[(&str, &str, &str)] = &[
     ("ea", "[.[][(.zz | \"k\"), \"l\"] | path]", "[[\"a\",\"k\"],[\"a\",\"l\"],[\"b\",\"k\"],[\"b\",\"l\"]]\n"),
     ("ea", ".[][(.zz | (\"k\", \"l\"))] += 1", "{\"a\":{\"k\":2,\"l\":3},\"b\":{\"k\":4,\"l\":5}}\n"),
     ("ea", ".[][(.zz, .yy)]", "1\n2\n3\n4\n"),
+    // A computed index into a node the write creates.
+    ("ea", ".zz[(.zz | length)] = 1", "{\"a\":{\"k\":1,\"l\":2},\"b\":{\"k\":3,\"l\":4},\"zz\":[null,1]}\n"),
+    ("ea", ".zz[(.zz | \"k\")] = 1", "{\"a\":{\"k\":1,\"l\":2},\"b\":{\"k\":3,\"l\":4},\"zz\":{\"k\":1}}\n"),
+    ("ea", ".[].zz[(.zz | length)] = 1", "{\"a\":{\"k\":1,\"l\":2,\"zz\":[null,1]},\"b\":{\"k\":3,\"l\":4,\"zz\":[null,1]}}\n"),
 ];
 
 #[test]
@@ -97,5 +101,24 @@ fn an_error_a_later_stage_raises_is_raised_9426() -> Result<()> {
         run_yq_stdin_with_stderr(".a[(.zz | error(\"no\"))] = 9", DOC, &["-o=json", "-I=0"])?;
     assert_eq!((stdout.as_str(), code), ("", 1), "{stderr}");
     assert!(stderr.contains("Error: no"), "{stderr}");
+    Ok(())
+}
+
+/// Under `--eval-all` an error in a computed key ends the run, `?` or not, as in yq.
+#[test]
+fn an_error_in_a_computed_key_under_eval_all_is_raised_9426() -> Result<()> {
+    for filter in [
+        ".[][(.zz | error(\"x\"))]",
+        ".[][(.zz | (\"k\", error(\"x\")))]",
+        ".[] | .[(.zz | error(\"x\"))]?",
+    ] {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(filter, TWO, &["--eval-all", "-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            ("", "Error: x\n", 1),
+            "{filter}"
+        );
+    }
     Ok(())
 }
