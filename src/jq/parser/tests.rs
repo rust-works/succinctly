@@ -5574,6 +5574,45 @@ fn ireduce_node_reads_bind_a_variable_per_distinct_read_6088() {
     assert_eq!(vars.len(), 3);
 }
 
+/// #9483: chained reads off the loop variable (`$i | parent | key`, `($i | parent) | key`,
+/// `$i | .y | parent | key`, `$i | parent(2) | key`) bind the whole read chain up through its
+/// last hoistable node read, deduplicating identical chains and stopping before a stage that
+/// mentions `$i` or a variable bound inside UPDATE.
+#[test]
+fn ireduce_chained_node_reads_bind_whole_chain_9483() {
+    for (filter, expected_vars) in [
+        (".[] as $i ireduce(0; $i | parent | key)", 2),
+        (".[] as $i ireduce(0; ($i | parent) | key)", 2),
+        (".[] as $i ireduce(0; $i | .y | parent | key)", 2),
+        (".[] as $i ireduce(0; $i | parent(2) | key)", 2),
+        (
+            ".[] as $i ireduce([]; . + [($i | parent | key), (($i | parent) | key)])",
+            2,
+        ),
+        (".[] as $i ireduce(0; ($i | parent) | ($i | key))", 3),
+        (
+            ".[] as $i ireduce(0; . as $k | $i | parent | select(. == $k))",
+            2,
+        ),
+    ] {
+        let Pattern::Array(vars) = &ireduce_patterns(filter)[0] else {
+            panic!("the chained read was not bound: {filter}");
+        };
+        assert_eq!(vars.len(), expected_vars, "{filter}");
+    }
+    // Outer `ireduce` leaves an inner `ireduce`'s rewritten read tuple untouched and does not
+    // hoist reads out of a dead `; V` block.
+    for filter in [
+        ".[] as $a ireduce(0; $a[] as $b ireduce(0; $b | key))",
+        ".[] as $z ireduce(0; ($z | parent | .a = 9 | key); 1)",
+    ] {
+        let expected = vec![Pattern::Var(
+            if filter.contains("$a") { "a" } else { "z" }.into(),
+        )];
+        assert_eq!(ireduce_patterns(filter), expected, "{filter}");
+    }
+}
+
 /// #8444: in yq mode a literal string bound yq's `parseInt` reads folds into the static slice
 /// its integer would, so `.a["1":]` and `.a[1:]` are one program; a refused one, and every
 /// string in jq mode, stays a runtime bound.

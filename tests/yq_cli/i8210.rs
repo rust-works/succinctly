@@ -117,7 +117,8 @@ fn as_source_binds_at_yqs_positions_8210() -> Result<()> {
 }
 
 /// Shapes that #8210 left as they were, with yq's answer where it differs. #9443 placed the three
-/// whose last stage computes the value (`with_dtf(...; ., . + 1)`).
+/// whose last stage computes the value (`with_dtf(...; ., . + 1)`), and #9483 formatted the
+/// sequence-element key path (`["x","0"]`).
 const KEPT: &[(&str, &str, &str)] = &[
     (
         "[.x[] | [(.[] | with_dtf(\"2006\"; ., 0)) as $v | $v | path]]",
@@ -181,7 +182,7 @@ const KEPT: &[(&str, &str, &str)] = &[
     ),
     (
         "[.x | (.[0] | (key, 0)) as $v | ($v | path)]",
-        "[[\"x\",0],[]]\n",
+        "[[\"x\",\"0\"],[]]\n",
         "[[\"x\",\"0\"],[]]\n",
     ),
     (

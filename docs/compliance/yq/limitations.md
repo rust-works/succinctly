@@ -8866,19 +8866,18 @@ A single token is held whole while it is scanned, as go-yaml holds it: a quoted 
 
 yq's own colorizer also repeats the line break after a tag that ends its line (`a: !tag` / `  b: 1` prints a blank line between them), and `succinctly yq -C` repeats it as well.
 
-## An `ireduce` loop variable answers a node read only when the read is its first stage ([#6088](https://github.com/rust-works/succinctly/issues/6088))
+## An `ireduce` loop variable answers a node read through its own pipe ([#6088](https://github.com/rust-works/succinctly/issues/6088), [#9483](https://github.com/rust-works/succinctly/issues/9483))
 
 yq binds `$i` in `SRC as $i ireduce (INIT; UPDATE)` to the node `SRC` selected, so `$i | path`, `$i | key`, `$i | line` and the other node reads answer from where it sits.
-`succinctly yq` binds the element's value, and takes each of those reads before the fold, at the one place the node is still in hand: `SRC | [., READ, ...]` feeds the fold, and the update's `$i | READ` is replaced by what that read answered.
-The reads are `path`, `key`, `parent`, `line`, `column`, `document_index`, `file_index`, `filename`, `tag`, `anchor`, `alias`, `style`, `kind`, `line_comment`, `head_comment` and `foot_comment`, and the answer is yq's for each.
-Only the first stage after `$i` is read from the node: in `$i | parent | key` the `parent` is, and the `key` of the parent sees a value, so it is `[]` where yq prints the parent's key.
-A `$i | READ` stays a value read in an update that binds `$i` again anywhere (the rewrite cannot tell which `$i` a read means), in a nested `ireduce` over the same name, and in a fold whose pattern is not a single `$i` (`as [$a, $b] ireduce`).
+`succinctly yq` binds the element's value, and takes each read chain of `$i` before the fold, at the one place the node is still in hand: `SRC | [., [READ], ...]` feeds the fold, and the update's `$i | READ` is replaced by what that chain answered.
+The reads are `path`, `key`, `is_key`, `parent`, `parent(n)`, `line`, `column`, `document_index`, `file_index`, `filename`, `tag`, `anchor`, `alias`, `style`, `kind`, `line_comment`, `head_comment` and `foot_comment`, and the answer is yq's for each.
+Since [#9483](https://github.com/rust-works/succinctly/issues/9483) chained reads in a pipe starting from `$i` (`$i | parent | key`, `$i | parent | path`, `$i | .y | parent | key`, `$i | key | path`) are taken whole from the node up through the last hoistable read stage, rather than stopping after the first stage.
+A read of `$i` stays a value read when passed through a nested `as` binding (`($i | parent) as $p | $p | key`) or nested `ireduce` over `$i[]`, in an update that binds `$i` again anywhere (the rewrite cannot tell which `$i` a read means), in a nested `ireduce` over the same name, and in a fold whose pattern is not a single `$i` (`as [$a, $b] ireduce`).
 Every read the update names is taken for every element, whether or not the step reaches it.
 `parent` copies the parent once per element, so it costs the parent's size per step.
 The fold's own result stands where its last accumulator stands when a later stage reads that position, as in yq ([#9398](https://github.com/rust-works/succinctly/issues/9398)): `.l | (.[] as $z ireduce (0; $z)) | path` over `l: [1, 2]` is `["l",1]`.
 The fold then runs over the whole list of nodes that reach it; a fold whose result's position is not read still runs once per node, and so does a destructuring one (`as [$a, $b] ireduce`).
-Still different: a step that answers a key (`($z | key)`), whose result stands at no node here, or at its place in an enclosing `[...]`, and at that key in yq.
-So is a fold over nothing whose INIT is absent or reads a key (`(select(false) as $z ireduce (.[0]; .a = $z)) | .a | parent`).
+Still different: a fold over nothing whose INIT is absent or reads a key (`(select(false) as $z ireduce (.[0]; .a = $z)) | .a | parent`), and a placed fold whose update writes to a computed key reading `$z`'s position (`($z | key)` in an assignment path).
 
 ## `@csv` and `@tsv` keep a `null`'s spelling ([#6131](https://github.com/rust-works/succinctly/issues/6131))
 

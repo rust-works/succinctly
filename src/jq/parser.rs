@@ -42,7 +42,9 @@ use super::eval::{
     needs_path_context, pattern_alternatives_var_names, try_compare_op, yields_at_most_one_value,
     yq_parse_int64, EvalError, EvalSemantics, JqSemantics, YqSemantics,
 };
-use super::eval_generic::{yq_has_flat_built_once_stage, yq_once_wrapper_body};
+use super::eval_generic::{
+    ireduce_node_read_tuple, yq_has_flat_built_once_stage, yq_once_wrapper_body,
+};
 use super::expr::{
     ArithOp, ArithSettleMemo, AssignOp, Builtin, CompareOp, Expr, FormatType, FuncDefBound, Import,
     Include, Libm1, Libm2, Libm3, Literal, LoadKind, MergeFlags, MetaObject, MetaSlot, MetaValue,
@@ -62,6 +64,7 @@ fn is_node_read(stage: &Expr) -> bool {
                 | Builtin::IsKey
                 | Builtin::Key
                 | Builtin::Parent
+                | Builtin::ParentN(_)
                 | Builtin::Line
                 | Builtin::Column
                 | Builtin::DocumentIndex
@@ -79,54 +82,233 @@ fn is_node_read(stage: &Expr) -> bool {
     )
 }
 
-/// Whether `expr` binds `name` anew, so a `$name` inside it is not the loop variable.
-fn rebinds_name(expr: &Expr, name: &str) -> bool {
-    any_subexpr(expr, &mut |e| match e {
-        Expr::As { var, .. } => var == name,
-        Expr::AsPattern { patterns, .. }
-        | Expr::Reduce { patterns, .. }
-        | Expr::Foreach { patterns, .. } => pattern_alternatives_var_names(patterns)
-            .iter()
-            .any(|bound| bound == name),
-        Expr::FuncDef { params, .. } => params.iter().any(|p| p.name() == name),
+/// Collect every variable name bound anywhere inside `expr`, so [`bind_ireduce_node_reads`] can
+/// detect rebinding of the loop variable and avoid hoisting stages that reference a variable bound
+/// inside the update.
+fn collect_bound_names(expr: &Expr, names: &mut BTreeSet<String>) {
+    any_subexpr(expr, &mut |e| {
+        match e {
+            Expr::As { var, .. } => {
+                names.insert(var.clone());
+            }
+            Expr::YqAsWithOuter(b) => {
+                names.insert(b.var.clone());
+            }
+            Expr::AsPattern { patterns, .. }
+            | Expr::Reduce { patterns, .. }
+            | Expr::Foreach { patterns, .. } => {
+                names.extend(pattern_alternatives_var_names(patterns));
+            }
+            Expr::FuncDef { params, .. } => {
+                names.extend(params.iter().map(|p| p.name().to_owned()));
+            }
+            _ => {}
+        }
+        false
+    });
+}
+
+/// Flatten nested pipes and parentheses in a yq `ireduce` update pipe while preserving 1-stage
+/// dotless-bracket marker pipes ([`Expr::yq_dotless_bracket`]).
+fn flatten_ireduce_pipe<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Paren(inner) => flatten_ireduce_pipe(inner, out),
+        Expr::Pipe(stages) if stages.len() > 1 => {
+            for stage in stages {
+                flatten_ireduce_pipe(stage, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+/// Whether `stage` in a `$name | ...` chain cannot be hoisted into `SRC | [., [READ]]`: it
+/// references `$name` itself, a variable bound inside `update`, or a construct with side effects,
+/// control flow, bindings, or unbounded iteration.
+fn ireduce_stage_blocks_hoist(
+    stage: &Expr,
+    name: &str,
+    bound_in_update: &BTreeSet<String>,
+) -> bool {
+    any_subexpr(stage, &mut |e| match e {
+        Expr::Var(v) => v == name || bound_in_update.contains(v),
+        Expr::Error(_)
+        | Expr::Break(_)
+        | Expr::FuncCall { .. }
+        | Expr::DefCall { .. }
+        | Expr::FuncDef { .. }
+        | Expr::NamespacedCall { .. }
+        | Expr::Assign { .. }
+        | Expr::Update { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::AlternativeAssign { .. }
+        | Expr::MetaAssign { .. }
+        | Expr::Reduce { .. }
+        | Expr::Foreach { .. }
+        | Expr::While { .. }
+        | Expr::Until { .. }
+        | Expr::Repeat(_)
+        | Expr::As { .. }
+        | Expr::AsPattern { .. }
+        | Expr::YqAsWithOuter(_)
+        | Expr::Builtin(
+            Builtin::Halt
+            | Builtin::HaltError
+            | Builtin::HaltErrorCode(_)
+            | Builtin::Debug
+            | Builtin::DebugMsg(_)
+            | Builtin::Stderr
+            | Builtin::Input
+            | Builtin::Inputs
+            | Builtin::EnvObject(_)
+            | Builtin::StrEnv(_)
+            | Builtin::Load(_, _)
+            | Builtin::EvalExpr(_, _)
+            | Builtin::System(_, _),
+        ) => true,
         _ => false,
     })
 }
 
-/// `update` with each `$name | READ` (READ a node-reading builtin, [`is_node_read`]) replaced by
-/// `$bound | .[]`, `$bound` a variable of the READ's own holding all it outputs, the READ appended
-/// to `reads` the first time it is met. A READ that outputs nothing (`key` of a root) then still
-/// outputs nothing in the update.
-fn replace_node_reads(update: &Expr, name: &str, reads: &mut Vec<(Builtin, String)>) -> Expr {
+/// Index of the last hoistable stage in `tail` that reads a node, stopping before any stage that
+/// blocks hoisting ([`ireduce_stage_blocks_hoist`]).
+fn find_ireduce_read_end(
+    tail: &[&Expr],
+    name: &str,
+    bound_in_update: &BTreeSet<String>,
+) -> Option<usize> {
+    let mut last_read: Option<usize> = None;
+    for (offset, stage) in tail.iter().enumerate() {
+        if ireduce_stage_blocks_hoist(stage, name, bound_in_update) {
+            break;
+        }
+        if any_subexpr(stage, &mut is_node_read) {
+            last_read = Some(offset);
+        }
+    }
+    last_read
+}
+
+/// Replace each `$name | ... | READ` chain in `update` with `$bound | .[]` (#6088, #9483).
+///
+/// Captures up through the last hoistable node-reading stage ([`is_node_read`]) and appends the
+/// chain to `reads` the first time it is met. A read that outputs nothing (`key` of a root) then
+/// still outputs nothing in the update.
+fn replace_node_reads(
+    update: &Expr,
+    name: &str,
+    bound_in_update: &BTreeSet<String>,
+    reads: &mut Vec<(Expr, String)>,
+) -> Expr {
+    if let Expr::If {
+        cond,
+        then_branch,
+        else_branch,
+    } = update
+    {
+        // Skip the unreachable `then_branch` of a dead `; V` ireduce block (`parse_ireduce_update`),
+        // so reads inside it are never hoisted into `SRC` (#9483).
+        if matches!(cond.as_ref(), Expr::Literal(Literal::Bool(false))) {
+            return Expr::If {
+                cond: cond.clone(),
+                then_branch: then_branch.clone(),
+                else_branch: Box::new(replace_node_reads(
+                    else_branch,
+                    name,
+                    bound_in_update,
+                    reads,
+                )),
+            };
+        }
+    }
+    if let Expr::Reduce {
+        input,
+        patterns,
+        init,
+        update: inner_update,
+    } = update
+    {
+        // Preserve an already-rewritten inner `ireduce`'s `(SRC) | [., [READ], ...]` tuple so
+        // flattening `input` cannot hoist the inner tuple into the outer fold (#9483).
+        if let Some((inner_src, tuple)) = ireduce_node_read_tuple(input, patterns) {
+            let replaced_src = replace_node_reads(inner_src, name, bound_in_update, reads);
+            let replaced_input =
+                Expr::pipe(vec![Expr::Paren(Box::new(replaced_src)), tuple.clone()]);
+            let replaced_init = replace_node_reads(init, name, bound_in_update, reads);
+            let rebinds = pattern_alternatives_var_names(patterns)
+                .iter()
+                .any(|bound| bound == name);
+            let replaced_update = if rebinds {
+                (**inner_update).clone()
+            } else {
+                replace_node_reads(inner_update, name, bound_in_update, reads)
+            };
+            return Expr::Reduce {
+                input: Box::new(replaced_input),
+                patterns: patterns.clone(),
+                init: Box::new(replaced_init),
+                update: Box::new(replaced_update),
+            };
+        }
+    }
     if let Expr::Pipe(stages) = update {
-        if let [Expr::Var(var), read @ Expr::Builtin(builtin), rest @ ..] = &stages[..] {
-            if var == name && is_node_read(read) {
-                let bound = match reads.iter().find(|(seen, _)| seen == builtin) {
-                    Some((_, bound)) => bound.clone(),
-                    None => {
-                        let bound = format!("{name}\u{1}{}", reads.len());
-                        reads.push((builtin.clone(), bound.clone()));
-                        bound
+        if stages.len() > 1 {
+            let mut flat: Vec<&Expr> = Vec::new();
+            flatten_ireduce_pipe(update, &mut flat);
+            let has_read = flat.iter().enumerate().any(|(i, s)| {
+                matches!(s, Expr::Var(v) if v == name)
+                    && find_ireduce_read_end(&flat[i + 1..], name, bound_in_update).is_some()
+            });
+            if has_read {
+                let mut out: Vec<Expr> = Vec::new();
+                let mut i = 0;
+                while i < flat.len() {
+                    if let Expr::Var(var) = flat[i] {
+                        if var == name {
+                            if let Some(end_offset) =
+                                find_ireduce_read_end(&flat[i + 1..], name, bound_in_update)
+                            {
+                                let end = i + 1 + end_offset;
+                                let read_expr = Expr::pipe(
+                                    flat[i + 1..=end].iter().copied().cloned().collect(),
+                                );
+                                let bound = match reads.iter().find(|(seen, _)| seen == &read_expr)
+                                {
+                                    Some((_, bound)) => bound.clone(),
+                                    None => {
+                                        let bound = format!("{name}\u{1}{}", reads.len());
+                                        reads.push((read_expr, bound.clone()));
+                                        bound
+                                    }
+                                };
+                                out.push(Expr::Var(bound));
+                                out.push(Expr::Iterate);
+                                i = end + 1;
+                                continue;
+                            }
+                        }
                     }
-                };
-                let mut out = vec![Expr::Var(bound), Expr::Iterate];
-                out.extend(rest.iter().map(|s| replace_node_reads(s, name, reads)));
+                    out.push(replace_node_reads(flat[i], name, bound_in_update, reads));
+                    i += 1;
+                }
                 return Expr::pipe(out);
             }
         }
     }
-    map_subexprs(update, &mut |e| replace_node_reads(e, name, reads))
+    map_subexprs(update, &mut |e| {
+        replace_node_reads(e, name, bound_in_update, reads)
+    })
 }
 
 /// yq's `SRC as $v ireduce (INIT; UPDATE)` binds `$v` to the node `SRC` selected, so `$v | path`,
-/// `$v | key`, `$v | line` and the rest answer from where that node sits (#6088). The fold binds the
-/// element's value instead, and `path` of a value is `[]`.
+/// `$v | key`, `$v | parent | key`, `$v | line` and the rest answer from where that node sits
+/// (#6088, #9483). The fold binds the element's value instead, and `path` of a value is `[]`.
 ///
-/// Each such read is taken where the node is still in hand: `SRC | [., READ, ...]` yields the
-/// element and every READ the update makes of it, each collected as `[READ]`, `$v` is bound to the
-/// first and each read to its own variable, and the update's `$v | READ` becomes that variable's
-/// `.[]`. An update with no such read, a pattern that is not a single `$v`, and an update that
-/// binds `$v` again anywhere are left as written.
+/// Each such read chain is taken where the node is still in hand: `SRC | [., [READ], ...]` yields
+/// the element and every read chain the update makes of it, each collected as `[READ]`, `$v` is
+/// bound to the first and each read to its own variable, and the update's `$v | READ` becomes that
+/// variable's `.[]`. An update with no such read, a pattern that is not a single `$v`, and an
+/// update that binds `$v` again anywhere are left as written.
 #[inline(never)] // one rare call site (`ireduce`): out of line, so it does not grow the parser's inlined body (#6088)
 fn bind_ireduce_node_reads(
     source: Expr,
@@ -136,11 +318,13 @@ fn bind_ireduce_node_reads(
     let [Pattern::Var(name)] = patterns.as_slice() else {
         return (source, patterns, update);
     };
-    if rebinds_name(&update, name) {
+    let mut bound_in_update = BTreeSet::new();
+    collect_bound_names(&update, &mut bound_in_update);
+    if bound_in_update.contains(name) {
         return (source, patterns, update);
     }
-    let mut reads: Vec<(Builtin, String)> = Vec::new();
-    let replaced = replace_node_reads(&update, name, &mut reads);
+    let mut reads: Vec<(Expr, String)> = Vec::new();
+    let replaced = replace_node_reads(&update, name, &bound_in_update, &mut reads);
     if reads.is_empty() {
         return (source, patterns, update);
     }
@@ -148,7 +332,7 @@ fn bind_ireduce_node_reads(
     tuple.extend(
         reads
             .iter()
-            .map(|(read, _)| Expr::Array(Box::new(Expr::Builtin(read.clone())))),
+            .map(|(read, _)| Expr::Array(Box::new(read.clone()))),
     );
     let source = Expr::pipe(vec![
         Expr::Paren(Box::new(source)),
@@ -552,9 +736,7 @@ pub fn is_yq_key_context_var(var: &str) -> bool {
 /// `line`, `anchor`, ...): binding the first node into a variable drops slice/cursor metadata, so
 /// such keys stay per-node rather than taking [`yq_first_node_key`] (#8489, #8491).
 fn yq_key_reads_node_metadata(key: &Expr) -> bool {
-    any_subexpr(key, &mut |e| {
-        is_node_read(e) || matches!(e, Expr::Builtin(Builtin::ParentN(_)))
-    })
+    any_subexpr(key, &mut is_node_read)
 }
 
 /// Error raised when a yq computed index key reads its input after a fan-out stage that cannot
