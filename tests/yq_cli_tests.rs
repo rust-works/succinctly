@@ -5755,8 +5755,8 @@ fn test_yaml_native_dom_raises_on_three_colliding_complex_keys_1749() -> Result<
 fn test_yaml_native_dom_raises_on_colliding_complex_key_1749() -> Result<()> {
     let yaml = "? [1,2]\n: a\n? [3,4]\n: b\n";
     let expected = "? [1, 2]\n: a\n? [3, 4]\n: b\n";
-    for flag in ["--slurp", "--eval-all"] {
-        let (output, stderr, code) = run_yq_stdin_with_stderr(".[0]", yaml, &[flag])?;
+    for (flag, filter) in [("--slurp", ".[0]"), ("--eval-all", ".")] {
+        let (output, stderr, code) = run_yq_stdin_with_stderr(filter, yaml, &[flag])?;
         assert_eq!((output.as_str(), code), (expected, 0), "{flag}: {stderr}");
     }
     let mut input_file = NamedTempFile::new()?;
