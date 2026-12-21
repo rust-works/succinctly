@@ -27780,9 +27780,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
         | Expr::Update { .. }
-            if cursor.is_some()
-                && (needs_path_context(expr) || yq_assign_rhs_reads_node_metadata::<S>(expr))
-                && owned_identity_pipe_supported(core::slice::from_ref(expr)) =>
+            if cursor.is_some() && positioned_stage_supported::<S>(expr) =>
         {
             collect_each_generic::<S, V>(expr, value, optional, cursor)
         }
@@ -28344,16 +28342,19 @@ fn eval_positioned_stage_generic<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-/// Whether `expr` is a yq assignment whose RHS reads node metadata (LHS does not, #9494).
-fn yq_assign_rhs_reads_node_metadata<S: EvalSemantics>(expr: &Expr) -> bool {
-    S::TAG == EvalTag::Yq
+/// Whether `expr` should run on the positioned owned-identity route (#9494, ADR-0025).
+#[inline(never)]
+fn positioned_stage_supported<S: EvalSemantics>(expr: &Expr) -> bool {
+    let rhs_meta = S::TAG == EvalTag::Yq
         && matches!(
             expr,
             Expr::Assign { path, value }
                 | Expr::CompoundAssign { path, value, .. }
                 | Expr::AlternativeAssign { path, value }
                 if !expr_reads_any_node_metadata(path) && expr_reads_any_node_metadata(value)
-        )
+        );
+    (needs_path_context(expr) || rhs_meta)
+        && owned_identity_pipe_supported(core::slice::from_ref(expr))
 }
 
 /// [`eval_each_generic`]'s `recurse`-family arm (#2693) -- the generic twin
@@ -28589,9 +28590,7 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         | Expr::CompoundAssign { .. }
         | Expr::AlternativeAssign { .. }
         | Expr::Update { .. }
-            if cursor.is_some()
-                && (needs_path_context(expr) || yq_assign_rhs_reads_node_metadata::<S>(expr))
-                && owned_identity_pipe_supported(core::slice::from_ref(expr)) =>
+            if cursor.is_some() && positioned_stage_supported::<S>(expr) =>
         {
             eval_positioned_stage_generic::<S, V>(expr, cursor.expect("guarded"), optional, sink)
         }
