@@ -69776,6 +69776,14 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
 /// resolves to that output's own spliced value, not a shared one.
 ///
 /// yq mode only (#3448): jq's `op=`/`//=` is [`each_assign`].
+/// Whether a multi-target write replaces a target's children even when the new value equals the
+/// old (`=` / `op=`, vs `//=` which leaves a truthy target intact, #9510).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetachOnEqual {
+    Always,
+    OnChange,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
@@ -69789,7 +69797,7 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // A `*=` merge's flags, and whether its `?` may reach aliases (#8193, #9394).
     node_merge: Option<(MergeFlags, bool)>,
     replaces: bool,
-    always_detaches: bool,
+    detach_on_equal: DetachOnEqual,
     mut build_filter: impl FnMut(OwnedValue) -> Expr,
 ) -> QueryResult<'a, W> {
     let (rhs_values, terminal) = match normalize_rhs_values_for_fork::<W, S>(
@@ -69852,7 +69860,7 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         yq_assign_detach(value_expr, reread),
         again,
         replaces,
-        always_detaches,
+        detach_on_equal == DetachOnEqual::Always,
         RebuiltPaths::Track,
         None,
         // The right side is kept beside its filter only for that merge.
@@ -70022,7 +70030,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         &reread,
         node_merge,
         edits_no_node(value_expr),
-        true,
+        DetachOnEqual::Always,
         move |rhs_value| Expr::Arithmetic {
             op: arith_op,
             left: Box::new(Expr::Identity),
@@ -70112,7 +70120,7 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         &reread,
         None,
         edits_no_node(value_expr),
-        false,
+        DetachOnEqual::OnChange,
         |rhs_value| {
             Expr::Alternative(
                 Box::new(Expr::Identity),
