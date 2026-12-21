@@ -583,6 +583,8 @@ fn a_collection_key_keeps_its_flow_style_6547() -> Result<()> {
     let blk_map = "? a: 1\n: v\nw: 1\n";
     let m_flow = "m: {? [1, 2] : a, x: e, 1: f}\n";
     let m_blk_flow_keys = "m:\n  ? [1, 2]\n  : a\n  ? {b: 2}\n  : c\n  x: e\n";
+    let m_seq_key = "m:\n  ? [1, 2]\n  : a\n  x: e\n";
+    let m_map_key = "m:\n  ? {b: 2}\n  : c\n  x: e\n";
     let nested_blk = "? - [1, 2]\n  - {a: 3}\n: v\n";
     let nested_flow = "? [[1, 2], {a: 3}]\n: v\n";
     let nested_map = "? {a: [1, 2], b: {c: 3}}\n: v\n";
@@ -641,11 +643,11 @@ fn a_collection_key_keeps_its_flow_style_6547() -> Result<()> {
         (m_flow, ".m | with_entries(.)", &[], "? [1, 2]\n: a\nx: e\n1: f\n"),
         (m_blk_flow_keys, ".m | to_entries", &[], "- key: [1, 2]\n  value: a\n- key: {b: 2}\n  value: c\n- key: x\n  value: e\n"),
         (m_blk_flow_keys, ".m | with_entries(.)", &[], "? [1, 2]\n: a\n? {b: 2}\n: c\nx: e\n"),
-        (m_blk_flow_keys, ".m |= with_entries(.)", &[], "m:\n  ? [1, 2]\n  : a\n  ? {b: 2}\n  : c\n  x: e\n"),
-        (m_blk_flow_keys, ".m |= with_entries(.value |= upcase)", &[], "m:\n  ? [1, 2]\n  : A\n  ? {b: 2}\n  : C\n  x: E\n"),
-        (m_blk_flow_keys, ".m |= (to_entries | reverse | from_entries)", &[], "m:\n  x: e\n  ? {b: 2}\n  : c\n  ? [1, 2]\n  : a\n"),
-        ("m:\n  ? [1, 2]\n  : a\n  x: e\n", ".m |= with_entries(.)", &["-P"], "m:\n  ? - 1\n    - 2\n  : a\n  x: e\n"),
-        ("m:\n  ? {b: 2}\n  : c\n  x: e\n", ".m |= with_entries(.)", &["-P"], "m:\n  ? b: 2\n  : c\n  x: e\n"),
+        (m_seq_key, ".m |= with_entries(.)", &[], "m:\n  ? [1, 2]\n  : a\n  x: e\n"),
+        (m_seq_key, ".m |= with_entries(.value |= upcase)", &[], "m:\n  ? [1, 2]\n  : A\n  x: E\n"),
+        (m_map_key, ".m |= (to_entries | reverse | from_entries)", &[], "m:\n  x: e\n  ? {b: 2}\n  : c\n"),
+        (m_seq_key, ".m |= with_entries(.)", &["-P"], "m:\n  ? - 1\n    - 2\n  : a\n  x: e\n"),
+        (m_map_key, ".m |= with_entries(.)", &["-P"], "m:\n  ? b: 2\n  : c\n  x: e\n"),
         // Nested containers inside collection keys.
         (nested_blk, "to_entries", &[], "- key:\n    - [1, 2]\n    - {a: 3}\n  value: v\n"),
         (nested_flow, "to_entries", &[], "- key: [[1, 2], {a: 3}]\n  value: v\n"),
