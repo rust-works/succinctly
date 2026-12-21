@@ -4209,6 +4209,46 @@ pub mod alias_identity {
                 }
             }
         }
+
+        /// Records a replaced target `path` (in `initial_pre` coordinates) so a later target
+        /// strictly below it writes into a detached copy of its pre-write value (`step_pre` at
+        /// `val_path`) instead of mutating the document (#9510). Keeps any existing
+        /// `strict_below_only` entry for the same prefix (e.g. from `sever_rebound_recording`).
+        #[inline(never)]
+        pub(crate) fn record_detached_below(
+            &mut self,
+            path: &Expr,
+            initial_pre: &OwnedValue,
+            val_path: &Expr,
+            step_pre: &OwnedValue,
+        ) {
+            let Some(resolved) = concrete_steps(path, initial_pre).filter(|resolved| {
+                !self.entries.iter().any(|e| {
+                    e.strict_below_only
+                        && e.old_prefix.len() == resolved.len()
+                        && path_starts_with(&e.old_prefix, resolved)
+                })
+            }) else {
+                return;
+            };
+            let val_steps = if core::ptr::eq(path, val_path) {
+                Some(resolved.clone())
+            } else {
+                concrete_steps(val_path, step_pre)
+            };
+            if let Some(node_val) = val_steps
+                .as_deref()
+                .and_then(|steps| get_value_at_path(step_pre, steps))
+            {
+                self.record(RehomeEntry {
+                    old_prefix: resolved,
+                    candidates: Vec::new(),
+                    node_val,
+                    is_anchor: false,
+                    strict_below_only: true,
+                });
+            }
+        }
     }
 
     fn iter_target_matches(comps: &[Expr], prefix: &[OwnedValue], pre: &OwnedValue) -> bool {
@@ -4318,6 +4358,18 @@ pub mod alias_identity {
             anchors.chain(homes).any(|position| found(position))
         })
         .unwrap_or(false)
+    }
+
+    /// Whether `path` stands at or below a tracked anchor, external-group member, or merge home,
+    /// so replacing a container above it may leave its node alive elsewhere (#9510).
+    #[inline(never)]
+    pub(crate) fn path_reaches_shared_node(path: &Expr, doc: &OwnedValue) -> bool {
+        concrete_steps(path, doc).is_none_or(|steps| {
+            any_followed_position(&mut |pos| !pos.is_empty() && path_starts_with(&steps, pos))
+                || any_mirrored_position(&mut |pos| {
+                    !pos.is_empty() && path_starts_with(&steps, pos)
+                })
+        })
     }
 
     /// Whether a write to `path` may land on the node another position holds, because the path
@@ -10003,6 +10055,15 @@ pub mod alias_identity {
             _doc: &OwnedValue,
         ) {
         }
+
+        pub(crate) fn record_detached_below(
+            &mut self,
+            _path: &Expr,
+            _initial_pre: &OwnedValue,
+            _val_path: &Expr,
+            _step_pre: &OwnedValue,
+        ) {
+        }
     }
 
     /// No position follows another without a table.
@@ -10012,6 +10073,11 @@ pub mod alias_identity {
 
     /// No position is followed without a table.
     pub(crate) fn any_followed_position(_found: &mut dyn FnMut(&[OwnedValue]) -> bool) -> bool {
+        false
+    }
+
+    /// No shared node without a table.
+    pub(crate) fn path_reaches_shared_node(_path: &Expr, _doc: &OwnedValue) -> bool {
         false
     }
 
@@ -61869,6 +61935,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         yq_assign_detach(value_expr, &reread),
         again,
         edits_no_node(value_expr),
+        true,
         RebuiltPaths::Track,
         Some((alias_identity::Rebind::Assign(value_expr), first_write)),
         |value| value,
@@ -69283,24 +69350,25 @@ fn yq_reread_rhs<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 }
 
 /// Whether a yq `=` or `op=` over `path_expr` may take #8142's detached-target route, before the
-/// targets themselves are looked at ([`detached_targets::DetachedTargets::new`]): no alias table
-/// (a node yq replaces can stay reachable through an alias) and no `select` or descent in the
-/// path. Anything else keeps the write loop it had, and `|=` always does ([`eval_update_impl`]).
+/// targets themselves are looked at ([`detached_targets::DetachedTargets::new`]): no `select` or
+/// descent in the path. [`fork_rhs_over_paths`] skips `DetachedTargets` when a target touches an
+/// anchor or merge home (`touches_alias_home`), where replacing writes take the per-step re-homing
+/// loop (#9014, #9510). Anything else keeps the write loop it had, and `|=` always does
+/// ([`eval_update_impl`]).
 fn yq_detach_safe(path_expr: &Expr) -> bool {
-    !alias_identity::active()
-        && !any_subexpr(path_expr, &mut |e| {
-            matches!(
-                e,
-                Expr::RecursiveDescent
-                    | Expr::RecursiveDescentWithKeys
-                    | Expr::Builtin(
-                        Builtin::Select(_)
-                            | Builtin::Recurse
-                            | Builtin::RecurseDown
-                            | Builtin::RecurseF(_)
-                    )
-            )
-        })
+    !any_subexpr(path_expr, &mut |e| {
+        matches!(
+            e,
+            Expr::RecursiveDescent
+                | Expr::RecursiveDescentWithKeys
+                | Expr::Builtin(
+                    Builtin::Select(_)
+                        | Builtin::Recurse
+                        | Builtin::RecurseDown
+                        | Builtin::RecurseF(_)
+                )
+        )
+    })
 }
 
 /// The [`Detach`] mode of a yq `=`/`op=` over `value_expr`: a right side that reads nothing of
@@ -69355,6 +69423,7 @@ fn fork_write_paths_with_alias_detach<State>(
     write_one: &mut ForkPathWriter<'_, State>,
     reread: Option<&mut rhs_reread::RhsReread<'_>>,
     prepare: &mut dyn FnMut(OwnedValue) -> State,
+    always_detaches: bool,
 ) -> Result<(), EvalEscape> {
     let saved_table = alias_identity::checkpoint();
     let run = fork_write_paths_with_alias_detach_inner(
@@ -69366,6 +69435,7 @@ fn fork_write_paths_with_alias_detach<State>(
         write_one,
         reread,
         prepare,
+        always_detaches,
     );
     if run.is_err() {
         alias_identity::restore_checkpoint(&saved_table);
@@ -69383,6 +69453,7 @@ fn fork_write_paths_with_alias_detach_inner<State>(
     write_one: &mut ForkPathWriter<'_, State>,
     mut reread: Option<&mut rhs_reread::RhsReread<'_>>,
     prepare: &mut dyn FnMut(OwnedValue) -> State,
+    always_detaches: bool,
 ) -> Result<(), EvalEscape> {
     let last_path = paths.len().saturating_sub(1);
     let mut rehome = alias_identity::RehomeMap::default();
@@ -69395,7 +69466,6 @@ fn fork_write_paths_with_alias_detach_inner<State>(
                 rhs_reread::Reread::Value(value) => *state = prepare(value),
                 rhs_reread::Reread::Nothing => continue,
             }
-            plan.wrote(path);
         }
         let step_pre = result.clone();
         match rehome.resolve(path, initial_pre, result, alias_identity::Redirect::THROUGH) {
@@ -69422,6 +69492,14 @@ fn fork_write_paths_with_alias_detach_inner<State>(
                     );
                 }
                 alias_identity::mirror_after_write(&step_pre, result);
+                if detached_targets::has_deeper_later(paths, i)
+                    && (always_detaches || step_pre != *result)
+                {
+                    rehome.record_detached_below(path, initial_pre, path, &step_pre);
+                }
+                if let Some(plan) = reread.as_deref_mut() {
+                    plan.wrote(path);
+                }
             }
             alias_identity::RehomeOutcome::Live {
                 paths: live_paths,
@@ -69455,9 +69533,22 @@ fn fork_write_paths_with_alias_detach_inner<State>(
                 }
                 alias_identity::mirror_after_write(&step_pre, result);
                 rehome.finish_live(&old_prefix, &candidate, at_anchor, &step_pre, result);
+                if detached_targets::has_deeper_later(paths, i)
+                    && (always_detaches || step_pre != *result)
+                {
+                    if let Some(live_path) = live_paths.first() {
+                        rehome.record_detached_below(path, initial_pre, live_path, &step_pre);
+                    }
+                }
+                if let Some(plan) = reread.as_deref_mut() {
+                    plan.wrote(path);
+                }
             }
             alias_identity::RehomeOutcome::Orphaned { copy, rest } => {
-                write_one(copy, &rest, state, is_last)?;
+                // Write into a scratch copy so an outer orphaned target cannot corrupt `copy`
+                // for a deeper orphaned target under the same replaced ancestor (#9510).
+                let mut scratch = copy.clone();
+                write_one(&mut scratch, &rest, state, is_last)?;
             }
         }
     }
@@ -69503,6 +69594,8 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
     mut reread: Option<rhs_reread::RhsReread<'_>>,
     // Whether the right side edits no node it reads ([`edits_no_node`], #9000).
     replaces: bool,
+    // Whether every write replaces its target's children even on an equal value (`=`/`op=`, not `//=`, #9510).
+    always_detaches: bool,
     rebuilt: RebuiltPaths,
     // #9004, #9009: target rebinding (`=` only) to apply after detach and before mirroring.
     rebind: Option<(alias_identity::Rebind<'_>, (bool, u32))>,
@@ -69517,15 +69610,14 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
     // alias slots that were still untouched copies of it.
     let pre = alias_identity::active().then(|| pristine.clone());
     let saved_table = (rhs_values.len() > 1 && pre.is_some()).then(alias_identity::checkpoint);
-    let per_step_detach = pre.is_some()
-        && replaces
-        && paths.len() > 1
-        && alias_identity::any_target_may_detach(paths, &pristine);
+    let touches_alias_home =
+        pre.is_some() && paths.len() > 1 && alias_identity::any_target_may_detach(paths, &pristine);
+    let per_step_detach = touches_alias_home && replaces;
     // #8142: yq resolved every target before writing any; a path under one an earlier write
     // replaced writes the detached copy instead of the document.
     // The plan is spelled over the input, before any target was created (`original`).
     let mut detached = original
-        .filter(|_| !matches!(detach, Detach::Off))
+        .filter(|_| !matches!(detach, Detach::Off) && !touches_alias_home)
         .and_then(|original| detached_targets::DetachedTargets::new(paths, original));
     for (j, rhs_value) in rhs_values.into_iter().enumerate() {
         if j > 0 {
@@ -69549,6 +69641,7 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
                 &mut write_one,
                 reread.as_mut(),
                 &mut prepare,
+                always_detaches,
             ) {
                 return match escape {
                     EvalEscape::Error(_) if optional => owned_vec_to_result(docs),
@@ -69579,8 +69672,13 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
                     Err(EvalEscape::Error(_)) if optional => return owned_vec_to_result(docs),
                     Err(escape) => return partial(docs, escape.into()),
                 }
-                // A node an alias names stays in the document when its place is replaced.
-                lost = pre.is_none() && plan.is_detached(path);
+                // A target under one written before it is detached unless an alias still holds
+                // its node (#9510).
+                lost = always_detaches
+                    && plan.is_detached(path)
+                    && !pre.as_ref().is_some_and(|pre| {
+                        touches_alias_home && alias_identity::path_reaches_shared_node(path, pre)
+                    });
                 if lost && detached.is_none() {
                     continue;
                 }
@@ -69691,6 +69789,7 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // A `*=` merge's flags, and whether its `?` may reach aliases (#8193, #9394).
     node_merge: Option<(MergeFlags, bool)>,
     replaces: bool,
+    always_detaches: bool,
     mut build_filter: impl FnMut(OwnedValue) -> Expr,
 ) -> QueryResult<'a, W> {
     let (rhs_values, terminal) = match normalize_rhs_values_for_fork::<W, S>(
@@ -69753,6 +69852,7 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         yq_assign_detach(value_expr, reread),
         again,
         replaces,
+        always_detaches,
         RebuiltPaths::Track,
         None,
         // The right side is kept beside its filter only for that merge.
@@ -69922,6 +70022,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         &reread,
         node_merge,
         edits_no_node(value_expr),
+        true,
         move |rhs_value| Expr::Arithmetic {
             op: arith_op,
             left: Box::new(Expr::Identity),
@@ -70011,6 +70112,7 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         &reread,
         None,
         edits_no_node(value_expr),
+        false,
         |rhs_value| {
             Expr::Alternative(
                 Box::new(Expr::Identity),
@@ -70836,6 +70938,7 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         None,
         Detach::Off,
         None,
+        false,
         false,
         RebuiltPaths::Skip,
         None,
