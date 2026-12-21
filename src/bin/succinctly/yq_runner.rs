@@ -26367,6 +26367,8 @@ fn evaluate_yaml_cursor<W: AsRef<[u64]> + Clone>(
     strip_style: bool,
     sort_keys: bool,
 ) -> Result<Vec<ResultWithComments>> {
+    let hoisted = hoist_inner_writes(cursor, expr);
+    let expr = hoisted.as_ref().unwrap_or(expr);
     // #6950: a write materializes the document, and the cursor that answers `document_index` is
     // gone with it; yq stamps the number on the node, so it is carried as the ambient origin's.
     // Only a filter that reads it pays for the number: finding it builds the stream's table of
@@ -26403,6 +26405,40 @@ fn evaluate_yaml_cursor<W: AsRef<[u64]> + Clone>(
             && !tags_a_merge_key(cursor.text())
     });
     evaluate_yaml_cursor_in_document(cursor, expr, sink, need_comments, strip_style, sort_keys)
+}
+
+/// `expr` with the writes inside its operands moved to the front, which the document keeps (#9447).
+fn hoist_inner_writes<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+) -> Option<Expr> {
+    if !jq::yq_writes_inside::<YqSemantics>(expr) {
+        return None;
+    }
+    let shared = cursor.index().has_aliases() || succinctly::yaml::may_hold_merge_keys(cursor);
+    if shared && !aliases_expand_within_bounds(&cursor) {
+        return None;
+    }
+    let groups = collect_alias_groups(cursor);
+    // An aliased construction keeps #8717's route, which also keeps its anchors and style.
+    let (_, inner) = peel_and_expand(expr);
+    if cursor.index().has_aliases()
+        && matches!(&*inner, Expr::Object(_) | Expr::Array(_))
+        && has_alias_write_remainder_shape(expr, &groups)
+    {
+        return None;
+    }
+    let doc = generic_to_owned_cursor::<YqSemantics, _>(&cursor).ok()?;
+    let _shared_nodes = shared.then(|| {
+        let (merged, merged_mappings) = succinctly::yaml::collect_merge_info(cursor);
+        alias_identity::enter(
+            alias_identity::AliasTable::from_groups(groups)
+                .with_merged(merged)
+                .with_merged_mappings(merged_mappings)
+                .with_pristine(doc.clone()),
+        )
+    });
+    jq::yq_hoist_inner_writes::<YqSemantics>(expr, &doc)
 }
 
 /// Whether `expr` calls `map_values` (#8233).
@@ -34247,7 +34283,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // path already does, so M2 no longer needs to be disabled for JSON
     // input at all: it now gets *both* correct numbers and duplicate-key
     // preservation, matching real yq on both counts.
-    let is_m2_streamable = can_use_m2_streaming_yq(&program.expr);
+    // #9447: a write inside `select(..)` changes the document that the streamed cursors cannot show.
+    let writes_inside = jq::yq_writes_inside::<YqSemantics>(&program.expr);
+    let is_m2_streamable = !writes_inside && can_use_m2_streaming_yq(&program.expr);
     // #3475: an array of the document's own nodes (`[.users[] | select(.age > 30)]`) streams from
     // their cursors too, to stdout: the DOM route copied the whole sequence into an owned value
     // and a comment tree first. `--inplace` and `--slurp` keep their own gates. `--sort-keys`
@@ -34259,7 +34297,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // elements' presentation. Each node is checked before the first byte, as for an array of
     // nodes, so the flag that asks for that check covers both.
     let streams_slice_of_nodes = !args.sort_keys && is_slice_of_nodes(&program.expr);
-    let streams_nodes = streams_array_of_nodes || streams_slice_of_nodes;
+    let streams_nodes = !writes_inside && (streams_array_of_nodes || streams_slice_of_nodes);
     // #5283: a query that is itself a `,` of M2-streamable branches streams too. The evaluator
     // already answers one as the nodes its branches name (`eval_comma_generic`, #1361), and the
     // DOM route they used to take rebuilt each as an `IndexMap`, collapsing a duplicate mapping
@@ -34268,9 +34306,10 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // `ColorSink::Colored`) and `-0` (`NulCheckedSink`, one result at a time) stream like any other
     // query, so neither flag sends a comma back to the DOM route (#5414).
     let comma_branches = top_level_comma_branches(&program.expr).filter(|branches| {
-        branches
-            .iter()
-            .all(|branch| can_use_m2_streaming_yq(branch))
+        !writes_inside
+            && branches
+                .iter()
+                .all(|branch| can_use_m2_streaming_yq(branch))
     });
     let is_m2_streamable_comma = comma_branches.is_some();
     // What each `stream_cursor!` evaluates and streams, in order: the branches of a streamed

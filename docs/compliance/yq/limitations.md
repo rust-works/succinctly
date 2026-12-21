@@ -3018,7 +3018,7 @@ Within the shape, still different:
 Reversing the write order alone would not be enough: writing by path, an equal new value does not show that the node was replaced, so with the outer node updated first the write under it would be kept.
 `(.m.x, .m) |= {"x": 1}` over `m: {x: 1}` is `m: {x: 1}` in yq and here, and would become `m: {x: {x: 1}}`.
 
-### A write inside an expression is kept in a right side only (#9407)
+### A write inside an expression is kept where it can be made first (#9407, #9447)
 
 yq evaluates an operand, a right side, a collection's entries and a binding's source over the document's own nodes, so a write inside one of them stays.
 In the right side of `=` and `op=` it stays here too: `.n = (.s[0] = 9 | .s[0])` changes `.s[0]` and `.n`.
@@ -3031,7 +3031,13 @@ It is also dropped for such a target when the list that grows is another one (`.
 A write to a key that is not there is dropped in both tools, but a later stage of that right side still reads its value here, where yq reads nothing (`.n = (.zz = 2 | .zz)`).
 A node such a write replaced has no line here (`.n = (.s[0] = 9 | .s[0] | line)` is 0), where yq keeps the old node's.
 A removal from a list in a right side leaves the removed item's comment on the item after it: `.n = (del(.s[0]) | 1)` over `s:` with the items `- 4 # c4` and `- 6` prints `- 6 # c4` here and `- 6` in yq.
-Everywhere else the write is dropped ([#9447](https://github.com/rust-works/succinctly/issues/9447)): `(.s[0] = 9 | 1) as $x | .`, `.n + (.s[0] = 9 | 1) | parent`, `{"a": (.s[0] = 9 | 1), "b": .s}`, `[(.s[0] = 9 | 1), .s[0]]`, and the right side of a metadata write (`.n line_comment = (.s[0] = 9 | "c")`).
+A write inside an operand, a collection, a comma, a string interpolation, a `select`, a binding's or a fold's source stays too ([#9447](https://github.com/rust-works/succinctly/issues/9447)): `(.s[0] = 9 | 1) as $x | .` and `{"a": (.s[0] = 9 | 1), "b": .s}` show the new `.s[0]`.
+It is made before the whole expression, under the same limits, and where the parts evaluated before it answer the same after it.
+Such a write takes the presentation a write in front gives, even where it changes nothing that is printed: `(del(.n) | 1) as $x | .s` prints a flow list in block style and `select((.[0].n = 8 | true))` expands an inline `<<`, as `del(.n) | 1 as $x | .s` and a write ahead of the `select` do ([#9463](https://github.com/rust-works/succinctly/issues/9463)).
+So it is still dropped after a part that yq keeps as a copy of what the write changes (`{"a": .n, "b": (.n = 9 | 1)} as $x | .`), after a computed part other than arithmetic, a comparison or a construction (`(.s | length) + (.n = 9 | 1) | parent`), and where the write removes a node an earlier part named (`.n, (del(.n) | 1), .`).
+It is also dropped in the right side of a metadata write (`.n tag = (.s[0] = 9 | "!!str")`, [#9475](https://github.com/rust-works/succinctly/issues/9475)), in the second operand of `and`, `or` and `//`, in the argument of a builtin other than `select` and `map` (`has((.n = 9 | "n"))`), in an index (`.s[(.n = 0 | .n)]`), and under `--eval-all`.
+Over several nodes, each write is made before any of the expressions around them is evaluated: `.s[] | (. = 9 | 1) as $x | (parent | .[1] + 0)` over `s: [4, 6]` is `9`, `9` here and `6`, `9` in yq.
+A node read after the write has no line here, as after any write ([#9468](https://github.com/rust-works/succinctly/issues/9468)): `((.a | del(.b)), .a.c) | line` over `a: {b: 1, c: 2}` in block style reads 0 for `.a.c`, where yq reads 3.
 
 ### String interpolation with a multi-valued `\(...)` slot — yq takes the first value only
 
@@ -7784,7 +7790,8 @@ Still different: a `sort_keys` that is not a stage of the update (`with(.a; sort
 Where the mapping has a `<<`, yq sorts the entries as written, with the merge first, and here the merged keys are sorted among the others: `with(.f; sort_keys(.))` over `f: {y: *q, <<: *q, a: 0}`, as `.f |= sort_keys(.)` and `sort_keys(.f)` already did.
 On an alias, yq leaves a `sort_keys` alone and here it sorts the anchor's mapping: `with(.s; sort_keys(.))` over `s: *a`, as `.s |= sort_keys(.)` already did.
 A `map_values` there (`with(.s; map_values(. + 1))`) changes the anchor's values in yq, and here gives `.s` its own changed copy.
-A write wrapped in `//` (`with(.a; del(.x) // 1)`, `with(.a; (.z = 1) // 2)`) is dropped here and applied in yq.
+A write wrapped in `//` (`with(.a; (.z = 1) // 2)`) is dropped here and applied in yq.
+A `del` wrapped so (`with(.a; del(.x) // 1)`) is applied, as in yq, since [#9447](https://github.com/rust-works/succinctly/issues/9447).
 
 `from_yaml` of text the semi-index does not reject still decodes where yq fails: `"--- \n..."` is
 `null` and `"a: !!int x"` is the string `x` (`"a: b: c"` used to be `{"a":"b"}` and is yq's
