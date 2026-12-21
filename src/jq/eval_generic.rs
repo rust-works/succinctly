@@ -9678,7 +9678,7 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     // #6666: the memos belong to a document, and `rebuilt` is this bridge's own (a `rooted` one
     // is the caller's, whose scope is already open: opening it again would be a no-op).
     let mut scope = None;
-    let mut _throwaway = None;
+    let mut throwaway = None;
     let cursor = match rooted.as_deref() {
         Some(doc) => doc.root(),
         None => {
@@ -9688,7 +9688,7 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
             };
             scope = enter_document_scope(&rebuilt);
             let root = rebuilt.root();
-            _throwaway = Some(enter_throwaway_document(root.document_token()));
+            throwaway = Some(enter_throwaway_document(root.document_token()));
             root
         }
     };
@@ -9719,6 +9719,7 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     // is what lets a real failure, if this invariant is ever violated by a
     // future change, surface as a normal `EvalError` instead of a panic.
     let result = query_result_to_generic::<V, S>(full_eval::<Vec<u64>, S>(&expr, cursor));
+    drop(throwaway);
     drop(scope);
     result
 }

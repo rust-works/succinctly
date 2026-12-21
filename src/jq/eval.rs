@@ -62557,9 +62557,9 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // In yq a write passes its node on, so a `key` or `path` read after one is still the
     // target's (#9335).
     let reads_position = needs_path_context(filter_expr);
-    let reads_pos_meta =
-        S::TAG == EvalTag::Yq && super::eval_generic::expr_reads_value_pos_builtin(filter_expr);
-    let can_place = S::TAG == EvalTag::Yq
+    let is_yq = S::TAG == EvalTag::Yq;
+    let reads_pos_meta = is_yq && super::eval_generic::expr_reads_value_pos_builtin(filter_expr);
+    let can_place = is_yq
         && (reads_position || reads_pos_meta)
         && super::eval_generic::update_body_can_be_placed(filter_expr)
         && !changed_ancestor::reads_changed_ancestor(path_expr, filter_expr);
