@@ -30,7 +30,7 @@ use succinctly::jq::eval_generic::{
     eval_with_cursor_using, eval_yq_slice_of_nodes, is_quoted_string_style,
     to_owned as generic_to_owned, to_owned_cursor as generic_to_owned_cursor,
     to_owned_with_comments, to_owned_with_comments_pruned, to_owned_yaml_cursor,
-    validate_streamed_cursors, AnchorMark, CommentTree, GenericResult, LazyElem,
+    validate_streamed_cursors, AnchorMark, CommentTree, GenericResult, KeyMeta, LazyElem,
     MappingMergeRecord, MergeEntryRecord, MergeSlotRecord, NodeMeta, ObjectBuilder, SilentKind,
     KEY_STYLE_PLAIN_MERGE, KEY_STYLE_STRING, VALUE_STYLE_STRING,
 };
@@ -39,8 +39,9 @@ use succinctly::jq::{
     self, alias_identity, assert_value_tree_depth, is_alias_sensitive_assign,
     nesting_depth_exceeded_message, nonfinite_display_string, nonfinite_literal_display,
     sync_aliased_paths, sync_merged_members, ArithOp, AssignOp, Builtin, DefScope, EvalError, Expr,
-    FormatType, Literal, LuaOptions, MergeFlags, MetaSlot, NumberRepr, ObjectKey, ObjectMap,
-    OwnedValue, QueryResult, TomlCommentSource, XmlOptions, YqOutputEncoder, YqSemantics,
+    FormatType, KeyNote, KeyNotes, Literal, LuaOptions, MergeFlags, MetaSlot, NumberRepr,
+    ObjectKey, ObjectMap, OwnedValue, QueryResult, TomlCommentSource, XmlOptions, YqOutputEncoder,
+    YqSemantics,
 };
 use succinctly::json::light::JsonCursor;
 use succinctly::json::validate;
@@ -2316,6 +2317,12 @@ static TSV_AUTO_PARSE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// where yq's TOML encoder reads it (#7170).
 static TOML_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the run writes YAML that keeps its quotes (not JSON, props, ... and not `-P`, which drops
+/// them): only there is a quoted scalar whose tag a write cleared printed as the string it was
+/// written as, `"0"`, where yq's other encoders read the text back as what it resolves to
+/// (`-o=json` and `-P` print `0`, #9441).
+static YAML_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// `--ini-preserve-quotes`, which `-p ini` reads (#6925).
 static INI_PRESERVE_QUOTES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -3861,6 +3868,7 @@ fn to_owned_canonicalizing_numbers_at_depth<V: DocumentValue>(
                 &mut guard,
                 is_first,
             )?;
+            map.note_key::<YqSemantics, _>(&key, &key_cursor);
             // yq keeps a repeated mapping key's earlier entry (ADR-0027, #1344).
             map.push::<YqSemantics>(
                 key,
@@ -9576,6 +9584,8 @@ struct SplitFiles {
     /// one printer, which keeps its "document already printed" state across them: the first result
     /// of a document after the run's first is written with the `---` separator, as it is on stdout.
     doc_streamed: bool,
+    /// The same state where the results' documents and files are known (#9399).
+    printed: PrintedOrigins,
 }
 
 impl SplitFiles {
@@ -9586,6 +9596,7 @@ impl SplitFiles {
             encoder,
             run_ended: false,
             doc_streamed: false,
+            printed: PrintedOrigins::default(),
         }
     }
 }
@@ -9595,7 +9606,13 @@ impl SplitFiles {
 struct SplitPosition {
     /// Its zero-based output index, which `$index` is bound to.
     output_index: i64,
-    /// The first result its document produced.
+    /// Its document and file, where they are known (#9399): yq's printer separates the results by
+    /// them, and `di` and `fi` in the name expression read them.
+    origin: Option<jq::ResultOrigin>,
+    /// Whether the filter built it, so that it has no file: `filename` is `""` (#9399).
+    fresh: bool,
+    /// Whether a separator comes before it where `origin` does not say: it is the first result its
+    /// document produced.
     first_in_doc: bool,
 }
 
@@ -9611,10 +9628,10 @@ struct SplitPosition {
 /// for other uncaught evaluation errors in this file — rather than aborting
 /// the run outright.
 ///
-/// `at.first_in_doc` says `result` is the first its document produced (#7053): only then does the
-/// printer's document separator come before it (never before the run's first result, never under
-/// `--no-doc`, and only for the encodings that write one), where two results of one document are
-/// written back to back as they are on stdout (#2486).
+/// The printer's document separator comes before `result` when `at` says its document is another than
+/// the one before it (#7053): never before the run's first result, never under `--no-doc`, and only
+/// for the encodings that write one. Two results of one document are written back to back as they
+/// are on stdout (#2486), and a document that opens with a `---` of its own has no second one.
 fn write_split_result(
     result: &OwnedValue,
     comments: &CommentTree,
@@ -9626,8 +9643,19 @@ fn write_split_result(
 ) -> Result<()> {
     let SplitPosition {
         output_index,
+        origin,
+        fresh,
         first_in_doc,
     } = at;
+    let _origin_scope = origin
+        .filter(|_| !EMPTY_DOCUMENT_RUN.with(Cell::get))
+        .map(|origin| {
+            if fresh {
+                jq::enter_fresh_result_scope()
+            } else {
+                jq::enter_result_origin_scope(origin)
+            }
+        });
     let index_val = OwnedValue::Int(output_index);
     let per_result_expr = jq::substitute_vars_yq(split_expr, [("index", &index_val)]);
 
@@ -9714,13 +9742,21 @@ fn write_split_result(
     no_color_config.use_color = false;
     // The separator opens a file that is not the run's first. JSON has no separator; every
     // encoder but kyaml is `--no-doc` (see `run_yq`).
-    if first_in_doc && no_color_config.output_format == OutputFormat::Yaml {
+    let separates = match origin {
+        Some(origin) => files.printed.separates(origin),
+        None => first_in_doc,
+    };
+    if separates && no_color_config.output_format == OutputFormat::Yaml {
         emit_yaml_doc_separator(
             &mut buf,
             &mut files.doc_streamed,
             true,
-            no_color_config.no_doc,
+            no_color_config.no_doc || prints_own_marker(content, content_comments),
         )?;
+    }
+    files.doc_streamed = true;
+    if let Some(origin) = origin {
+        files.printed.printed(origin);
     }
     output_value(&mut buf, content, content_comments, &no_color_config, None)?;
     std::fs::write(&filename, &buf).with_context(write_failure)
@@ -17577,13 +17613,14 @@ fn same_node_or_under(a: &[MetaPathStep], b: &[MetaPathStep]) -> bool {
     })
 }
 
-/// Whether `meta` holds a mis-tagged `!!bool`, `!!null`, or `!!int` scalar spelling whose text
-/// does not resolve to a value of that tag's type (`!!bool maybe`, `!!null zzz`, `!!int -0`).
+/// Whether `meta` holds a mis-tagged `!!bool`, `!!null`, `!!int`, or `!!float` scalar spelling
+/// whose text does not resolve to a value of that tag's type (`!!bool maybe`, `!!null zzz`,
+/// `!!int -0`), or for `!!float` resolves to an integer (`!!float 0x1F`, #9286).
 fn node_has_mistagged_spelling(meta: &NodeMeta) -> bool {
     let Some(tag) = meta.tag() else {
         return false;
     };
-    if !matches!(tag, "!!bool" | "!!null" | "!!int") {
+    if !matches!(tag, "!!bool" | "!!null" | "!!int" | "!!float") {
         return false;
     }
     meta.spelling().is_some_and(|spelling| {
@@ -17592,6 +17629,7 @@ fn node_has_mistagged_spelling(meta: &NodeMeta) -> bool {
             "!!bool" => !matches!(resolved, ResolvedScalar::Bool(_)),
             "!!null" => !matches!(resolved, ResolvedScalar::Null),
             "!!int" => !matches!(resolved, ResolvedScalar::Int(_)),
+            "!!float" => matches!(resolved, ResolvedScalar::Int(_)) || spelling == "-0",
             _ => false,
         }
     })
@@ -18162,7 +18200,7 @@ fn is_plain_assign_chain(expr: &Expr) -> bool {
 /// `..`, `.a[-1]` and a computed `.[(.i)]` resolve at every candidate the
 /// same way a static `.a.b` does (real yq writes every candidate:
 /// `.[] line_comment = "hi"` on `a: 1\nb: 2` => `a: 1 # hi` / `b: 2 # hi`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum MetaPathStep {
     Key(String),
     Index(usize),
@@ -20310,9 +20348,14 @@ fn resolve_meta_assign_writes(
         return None;
     }
     let mut out = Vec::new();
+    let shared = shares_nodes();
     let nodes = DocNodes {
-        shared: shares_nodes(),
+        shared,
         aliases,
+        positions: aliases
+            .filter(|_| shared)
+            .map_or_else(SharedNodes::default, SharedNodes::of)
+            .into(),
     };
     resolve_pipeline_writes(&stages, root_value, true, true, nodes, sink, &mut out).then_some(out)
 }
@@ -20415,7 +20458,7 @@ fn resolve_as_meta_writes(
         let body = jq::substitute_vars_yq(body, [(var, value)]);
         let mut inner = Vec::new();
         flatten_pipe_stages(&body, &mut inner);
-        if !resolve_pipeline_writes(&inner, current, exact, false, nodes, sink, out) {
+        if !resolve_pipeline_writes(&inner, current, exact, false, nodes.clone(), sink, out) {
             return Some(false);
         }
     }
@@ -20456,6 +20499,7 @@ fn resolve_pipeline_writes(
                     update: *is_update,
                     own_nodes: !nodes.shared,
                     aliases: nodes.aliases,
+                    positions: &nodes.positions,
                 };
                 if !resolve_one_meta_assign(target, *slot, value, form, &current, sink, out) {
                     return false;
@@ -20463,7 +20507,15 @@ fn resolve_pipeline_writes(
             }
             Expr::As { expr, var, body } if reachable_meta_assigns(&[*stage]) > 0 => {
                 match resolve_as_meta_writes(
-                    expr, var, body, None, &current, exact, nodes, sink, out,
+                    expr,
+                    var,
+                    body,
+                    None,
+                    &current,
+                    exact,
+                    nodes.clone(),
+                    sink,
+                    out,
                 ) {
                     Some(true) => {}
                     Some(false) => return false,
@@ -20478,7 +20530,7 @@ fn resolve_pipeline_writes(
                     Some(&b.outer),
                     &current,
                     exact,
-                    nodes,
+                    nodes.clone(),
                     sink,
                     out,
                 ) {
@@ -20515,6 +20567,9 @@ fn resolve_pipeline_writes(
                 }
                 Some(mut next) => {
                     exact &= next.len() == 1;
+                    if !nodes.positions.aliases.is_empty() {
+                        std::rc::Rc::make_mut(&mut nodes.positions).after_stage(stage, &current);
+                    }
                     current = std::borrow::Cow::Owned(next.swap_remove(0));
                     // Where an alias is after a stage other than a `select`, which passes its
                     // input on, the document's tree no longer says.
@@ -20886,13 +20941,185 @@ fn union_branches(expr: &Expr) -> Vec<&Expr> {
     }
 }
 
+/// The aliases of a document and the nodes they stand for (#9414). An alias is the anchor's own
+/// node in yq, where the value and the presentation tree hold a copy at each alias.
+#[derive(Clone, Default)]
+struct SharedNodes {
+    /// Each alias and the anchor it names, in document order.
+    aliases: Vec<(Vec<MetaPathStep>, Vec<MetaPathStep>)>,
+    /// [`Self::aliases`] by the alias's path.
+    anchor_of: std::collections::BTreeMap<Vec<MetaPathStep>, Vec<MetaPathStep>>,
+}
+
+impl SharedNodes {
+    fn of(tree: &CommentTree) -> Self {
+        let mut found = Self::default();
+        if holds_alias_mark(tree) {
+            found.collect(
+                tree,
+                &mut Vec::new(),
+                &mut std::collections::BTreeMap::new(),
+            );
+        }
+        found
+    }
+
+    /// `declared` holds the last declaration of each anchor name so far.
+    fn collect<'t>(
+        &mut self,
+        node: &'t CommentTree,
+        path: &mut Vec<MetaPathStep>,
+        declared: &mut std::collections::BTreeMap<&'t str, Vec<MetaPathStep>>,
+    ) {
+        assert_value_tree_depth(path.len());
+        match &node.meta().anchor {
+            Some(AnchorMark::Declares(name)) => {
+                declared.insert(name.as_str(), path.clone());
+            }
+            Some(AnchorMark::Aliases(name)) => {
+                if let Some(anchor) = declared.get(name.as_str()) {
+                    self.aliases.push((path.clone(), anchor.clone()));
+                    self.anchor_of.insert(path.clone(), anchor.clone());
+                }
+                // What is under an alias is the anchor's, found there.
+                return;
+            }
+            None => {}
+        }
+        match node {
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
+            CommentTree::Array(_, items) => {
+                for (i, item) in items.iter().enumerate() {
+                    path.push(MetaPathStep::Index(i));
+                    self.collect(item, path, declared);
+                    path.pop();
+                }
+            }
+            CommentTree::Object(_, fields, _) => {
+                for (key, field) in &**fields {
+                    path.push(MetaPathStep::Key(key.clone()));
+                    self.collect(field, path, declared);
+                    path.pop();
+                }
+            }
+        }
+    }
+
+    /// The node `path` reaches, as a path through no alias. A path that ends at an alias is the
+    /// alias node's own.
+    fn node_at(&self, path: Vec<MetaPathStep>) -> Vec<MetaPathStep> {
+        let mut at = path;
+        // Every round moves the path to a node written earlier in the document.
+        while let Some((len, anchor)) =
+            (1..at.len()).find_map(|len| Some((len, self.anchor_of.get(&at[..len])?)))
+        {
+            at = anchor.iter().chain(&at[len..]).cloned().collect();
+        }
+        at
+    }
+
+    /// Forget what `stage`, run over `before`, no longer leaves where it was. A value write takes the
+    /// aliases at or under its targets and those whose anchor is under one, `explode` the aliases at
+    /// or under its targets, and a `del` what it removes, with all that moves up in a list it
+    /// removes from. Any stage but these and a `select` forgets them all.
+    fn after_stage(&mut self, stage: &Expr, before: &OwnedValue) {
+        if is_value_identity_stage(stage) {
+            return;
+        }
+        let stage = strip_parens(stage);
+        let target = match stage {
+            Expr::MetaAssign {
+                target,
+                slot: MetaSlot::Explode,
+                ..
+            } => target,
+            Expr::Builtin(Builtin::Select(_)) | Expr::MetaAssign { .. } => return,
+            Expr::Builtin(Builtin::Del(path))
+            | Expr::Assign { path, .. }
+            | Expr::Update { path, .. }
+            | Expr::CompoundAssign { path, .. }
+            | Expr::AlternativeAssign { path, .. } => path,
+            _ => return *self = Self::default(),
+        };
+        let paths = Expr::Builtin(Builtin::Path(target.clone()));
+        let Some(written) = evaluate_input_quiet(before, &paths) else {
+            return *self = Self::default();
+        };
+        let written: Vec<_> = written
+            .iter()
+            .filter_map(|path| meta_path_from_value(path, before))
+            .collect();
+        let moved =
+            |to: &Vec<MetaPathStep>, alias: &[MetaPathStep], anchor: &[MetaPathStep]| match stage {
+                Expr::MetaAssign { .. } => alias.starts_with(to),
+                Expr::Builtin(Builtin::Del(_)) => {
+                    let gone = match to.split_last() {
+                        Some((MetaPathStep::Index(_), list)) => list,
+                        _ => to.as_slice(),
+                    };
+                    alias.starts_with(gone) || anchor.starts_with(gone)
+                }
+                _ => alias.starts_with(to) || (to.len() < anchor.len() && anchor.starts_with(to)),
+            };
+        self.aliases
+            .retain(|(alias, anchor)| !written.iter().any(|to| moved(to, alias, anchor)));
+        self.anchor_of = self.aliases.iter().cloned().collect();
+    }
+
+    /// The aliases whose copy in `value` is the anchor's, when one of `writes` reaches an anchor:
+    /// the ones that follow it. Not one that an `explode` made a node of its own before the last of
+    /// them that reaches its anchor.
+    fn following(&self, writes: &[ResolvedMetaWrite], value: &OwnedValue) -> Self {
+        let reached = self
+            .aliases
+            .iter()
+            .any(|(_, anchor)| writes.iter().any(|write| write.path.starts_with(anchor)));
+        let mut found = Self::default();
+        if reached {
+            found.aliases = self
+                .aliases
+                .iter()
+                .filter(|(alias, anchor)| {
+                    let exploded = writes.iter().position(|write| {
+                        matches!(write.effect, MetaEffect::Explode)
+                            && alias.starts_with(&write.path)
+                    });
+                    let changed = writes.iter().rposition(|write| {
+                        !matches!(write.effect, MetaEffect::Explode)
+                            && write.path.starts_with(anchor)
+                    });
+                    if exploded.is_some_and(|exploded| changed.is_some_and(|at| exploded < at)) {
+                        return false;
+                    }
+                    let copy = owned_value_at(value, alias);
+                    copy.is_some() && copy == owned_value_at(value, anchor)
+                })
+                .cloned()
+                .collect();
+        }
+        found
+    }
+
+    /// Bring each alias's copy in `value` up to date with its anchor.
+    fn follow(&self, value: &mut OwnedValue) {
+        for (alias, anchor) in &self.aliases {
+            let shared = owned_value_at(value, anchor).cloned();
+            if let (Some(shared), Some(copy)) = (shared, owned_value_at_mut(value, alias)) {
+                *copy = shared;
+            }
+        }
+    }
+}
+
 /// What the document a metadata write is resolved over holds that the plain value does not.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct DocNodes<'t> {
     /// It holds an alias, an explicit tag or a merge key (#8141).
     shared: bool,
     /// Its presentation tree, while it still is the value being resolved over (#9313).
     aliases: Option<&'t CommentTree>,
+    /// Its aliases that still stand where they stood (#9414).
+    positions: std::rc::Rc<SharedNodes>,
 }
 
 /// Where a metadata right side reads from, for the alias nodes on the way (#9313): yq reads an
@@ -20936,6 +21163,7 @@ fn lands_on_a_node(expr: &Expr) -> bool {
 struct MetaWriteForm<'t> {
     /// The document's presentation tree (#9313).
     aliases: Option<&'t CommentTree>,
+    positions: &'t SharedNodes,
     /// `|=` rather than `=`.
     update: bool,
     /// The document holds no alias, explicit tag or merge key, so the value this pass evaluates
@@ -21122,7 +21350,20 @@ fn resolve_one_meta_assign(
                 tree: form.aliases.filter(|_| !on_key),
                 base: &path,
             };
-            let Some(answer) = meta_rhs_answer(&candidate, value, at, sink) else {
+            // #9337: a right side that reads where it stands (`.a line_comment |= key`) runs on the
+            // target in its document, which the value alone does not say.
+            let from_document = (!on_key && jq::needs_path_context(value))
+                .then(|| nav_expr_of(&path))
+                .flatten()
+                .map(|target| Expr::pipe(vec![target, value.clone()]));
+            let answer = match &from_document {
+                Some(read) => {
+                    let at = AliasRead { base: &[], ..at };
+                    meta_rhs_answer(current, read, at, sink)
+                }
+                None => meta_rhs_answer(&candidate, value, at, sink),
+            };
+            let Some(answer) = answer else {
                 return false;
             };
             if sink.report_count() != reports_before {
@@ -21158,6 +21399,21 @@ fn resolve_one_meta_assign(
                 .into_iter()
                 .map(|(path, on_key)| (path, on_key, s.clone())),
         );
+    }
+
+    // #9414: a target under an alias is the anchor's node, once however many paths reach it, with
+    // the last text. `explode` makes the alias a node of its own instead.
+    if !form.positions.aliases.is_empty() && !matches!(slot, WritableSlot::Explode) {
+        let mut last = std::collections::BTreeMap::new();
+        for (i, (path, on_key, _)) in texts.iter_mut().enumerate() {
+            *path = form.positions.node_at(core::mem::take(path));
+            last.insert((path.clone(), *on_key), i);
+        }
+        let mut i = 0;
+        texts.retain(|(path, on_key, _)| {
+            i += 1;
+            last.get(&(path.clone(), *on_key)) == Some(&(i - 1))
+        });
     }
 
     // A key node and the document root take a text for a single target only (#2796). The entries
@@ -21437,6 +21693,15 @@ fn apply_meta_assign_writes(
     {
         collect_declared_anchors(tree, &mut declared_anchors);
     }
+    // #9414: a style or a tag can change the value of a node, and the node's aliases with it.
+    let retypes = |write: &ResolvedMetaWrite| {
+        matches!(write.effect, MetaEffect::Style(_) | MetaEffect::Tag(_))
+    };
+    let following = if writes.iter().any(retypes) {
+        SharedNodes::of(tree).following(writes, value)
+    } else {
+        SharedNodes::default()
+    };
     let mut container_heads: Vec<&[MetaPathStep]> = Vec::new();
     // The comment tree as the assignment being applied found it (#2796): its targets are judged
     // against it, so a head one target leaves on the next entry is not that entry's own.
@@ -21644,6 +21909,7 @@ fn apply_meta_assign_writes(
             | MetaEffect::SetKey { .. } => {} // patchcov: coverage tolerate-line reason="unreachable: apply_meta_assign_writes handles every Clear, SetRoot, SetEntry and SetKey before reaching this match (#2796)"
         }
     }
+    following.follow(value);
     Ok(())
 }
 
@@ -21746,10 +22012,50 @@ fn apply_tag(tag: &str, value: &mut OwnedValue, node: &mut CommentTree) {
             format!("!<{tag}>")
         }
     };
+    // A tag write leaves the node's text alone (#9441): yq reads the new tag over what was written,
+    // so a scalar whose value does not hold its text (`!!float 0x1F`, `!!bool maybe`, `!!int -0`)
+    // becomes that text again, and the tag below types it, where the value alone would print as `31`.
+    // A quoted scalar that loses its tag is the string it was written as (`!!int "0"` is `"0"`).
+    let keeps_quotes_cleared = is_quoted_string_style(current.style)
+        && YAML_OUTPUT.load(std::sync::atomic::Ordering::SeqCst);
+    if source_tagged && !matches!(&*value, OwnedValue::Object(_) | OwnedValue::Array(_)) {
+        let text = match &*value {
+            OwnedValue::String(_) => None,
+            scalar => tagged_spelling(&current, scalar)
+                .filter(|spelling| !spelling_names_value(spelling, scalar))
+                .map(str::to_string)
+                .or_else(|| {
+                    (tag.is_empty() && keeps_quotes_cleared)
+                        .then(|| {
+                            current
+                                .spelling()
+                                .filter(|spelling| spelling_names_value(spelling, scalar))
+                                .map(str::to_string)
+                                .or_else(|| plain_scalar_text(scalar))
+                        })
+                        .flatten()
+                }),
+        };
+        if let Some(text) = text {
+            *value = OwnedValue::String(text.into());
+        }
+    }
     if tag.is_empty() {
-        if source_tagged {
+        // In YAML a quoted scalar is the string it was written as; a plain one (or any, for another
+        // encoder) reads as its text again, and a whole `!!float 0` (written without a point) is the
+        // integer `0` (#9441).
+        if source_tagged && !keeps_quotes_cleared {
             if let Some(typed) = match &*value {
                 OwnedValue::String(text) => retype_from_text(text),
+                OwnedValue::Float(f)
+                    if current.tag() == Some("!!float")
+                        && current.spelling().is_none()
+                        && f.fract() == 0.0
+                        && f.abs() < 9e15
+                        && !(*f == 0.0 && f.is_sign_negative()) =>
+                {
+                    Some(OwnedValue::Int(*f as i64))
+                }
                 _ => None,
             } {
                 *value = typed;
@@ -22990,7 +23296,8 @@ fn has_alias_write_remainder_shape(
     if let Expr::Array(body) = &*inner {
         let wrapped = wrap_func_defs(&defs, (**body).clone());
         return safe_alias_write_targets(&wrapped, groups).is_some()
-            || has_alias_write_remainder_shape(&wrapped, groups);
+            || has_alias_write_remainder_shape(&wrapped, groups)
+            || writes_moved_before_navigation(&wrapped, true, &|_| true).is_some();
     }
     if let Expr::Object(entries) = &*inner {
         return entries
@@ -23775,7 +24082,11 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     if let Some(raw_branches) = top_level_comma_branches(&inner) {
         let branches: Vec<Expr> = raw_branches
             .into_iter()
-            .map(|b| wrap_func_defs(&defs, b.clone()))
+            .map(|b| {
+                let moved =
+                    writes_moved_before_navigation(b, true, &|nav| reaches_containers(nav, cursor));
+                wrap_func_defs(&defs, moved.unwrap_or_else(|| b.clone()))
+            })
             .collect();
         return eval_alias_comma(cursor, &branches, &groups, sink, flags);
     }
@@ -23785,6 +24096,7 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
         let wrapped = wrap_func_defs(&defs, (**body).clone());
         if safe_alias_write_targets(&wrapped, &groups).is_some()
             || has_alias_write_remainder_shape(&wrapped, &groups)
+            || writes_moved_before_navigation(&wrapped, true, &|_| true).is_some()
         {
             let reports_start = sink.report_count();
             let items =
@@ -23800,7 +24112,15 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
 
     // 4. Literal-key object construction (`{"v": (.y[0] = 9 | .x)}`).
     if let Expr::Object(entries) = &*inner {
-        return eval_alias_object_construction(cursor, &defs, entries, &groups, sink, flags);
+        let mut entries = entries.clone();
+        for entry in &mut entries {
+            if let Some(moved) = writes_moved_before_navigation(&entry.value, true, &|nav| {
+                reaches_containers(nav, cursor)
+            }) {
+                entry.value = moved;
+            }
+        }
+        return eval_alias_object_construction(cursor, &defs, &entries, &groups, sink, flags);
     }
 
     // 5. Pipe with a comma head (`(.y[0] = 9, .x) | length`) or a safe write prefix followed by
@@ -23814,7 +24134,11 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     if let Some(raw_branches) = top_level_comma_branches(stages[0]) {
         let branches: Vec<Expr> = raw_branches
             .into_iter()
-            .map(|b| wrap_func_defs(&defs, b.clone()))
+            .map(|b| {
+                let moved =
+                    writes_moved_before_navigation(b, true, &|nav| reaches_containers(nav, cursor));
+                wrap_func_defs(&defs, moved.unwrap_or_else(|| b.clone()))
+            })
             .collect();
         let reports_start = sink.report_count();
         if let Some(head_docs) =
@@ -26589,6 +26913,24 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             return eval_tail_over_docs(docs, &tail, sink, flags, reports_start);
         }
     }
+    // #9384: a write behind another write and a navigation, made on the document, where it reaches
+    // every alias of the node.
+    if cursor.index().has_aliases() {
+        if let Some(moved) =
+            writes_moved_before_navigation(expr, leads_to_several_aliases(expr, cursor), &|nav| {
+                reaches_containers(nav, cursor)
+            })
+        {
+            return evaluate_yaml_cursor_in_document(
+                cursor,
+                &moved,
+                sink,
+                need_comments,
+                strip_style,
+                sort_keys,
+            );
+        }
+    }
     // Also for output with no comments on a document with aliases or default-mode `<<` keys: the
     // write runs on its own, so it goes through the aliases / default `explode` expansion and the
     // navigation reads what it left (#8717, #8740).
@@ -26876,9 +27218,31 @@ fn navigated_write_may_share<W: AsRef<[u64]> + Clone>(
     expr: &Expr,
     cursor: YamlCursor<'_, W>,
 ) -> bool {
-    let Some(nav) = alias_identity::navigated_alias_write(expr) else {
-        return false;
-    };
+    alias_identity::navigated_alias_write(expr)
+        .is_some_and(|nav| answers_hold_an_alias(nav, cursor))
+}
+
+/// Whether `expr` starts by navigating to several nodes of the document (`.svcs[] | .env.X += 1`)
+/// and one of them holds an alias, so a write on one can show in another (#9384).
+fn leads_to_several_aliases<W: AsRef<[u64]> + Clone>(
+    expr: &Expr,
+    cursor: YamlCursor<'_, W>,
+) -> bool {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    let lead = stages
+        .iter()
+        .take_while(|stage| is_one_navigation(stage))
+        .count();
+    let nav = &stages[..lead];
+    nav.iter().any(|stage| iterates(stage))
+        && holds_write(expr)
+        && answers_hold_an_alias(&pipe_of(nav), cursor)
+}
+
+/// Whether a node `nav` answers on `cursor` holds an alias; an answer that is no node of the
+/// document counts as holding one.
+fn answers_hold_an_alias<W: AsRef<[u64]> + Clone>(nav: &Expr, cursor: YamlCursor<'_, W>) -> bool {
     let mut shares = false;
     // A navigation that raises answers nothing here, and raises again when the filter runs.
     let _ = eval_each_with_cursor_using::<YqSemantics, _>(nav, cursor, &mut |result| {
@@ -26894,6 +27258,25 @@ fn navigated_write_may_share<W: AsRef<[u64]> + Clone>(
     shares
 }
 
+/// Whether every node `nav` answers on `cursor` is a mapping or a sequence of the document, and
+/// there is one (#9384).
+fn reaches_containers<W: AsRef<[u64]> + Clone>(nav: &Expr, cursor: YamlCursor<'_, W>) -> bool {
+    let mut any = false;
+    let mut all = true;
+    let ran = eval_each_with_cursor_using::<YqSemantics, _>(nav, cursor, &mut |result| {
+        any = true;
+        all &= match result {
+            GenericResult::OneCursor(node) => matches!(
+                node.resolve_alias_target_cursor().unwrap_or(node).value(),
+                YamlValue::Mapping(_) | YamlValue::Sequence(_)
+            ),
+            _ => false,
+        };
+        all
+    });
+    ran.is_none() && any && all
+}
+
 /// Whether writing out every alias of the document stays within a few times its own size, or
 /// within a size that is small anyway (#9321).
 ///
@@ -26904,6 +27287,152 @@ fn aliases_expand_within_bounds<W: AsRef<[u64]> + Clone>(cursor: &YamlCursor<'_,
     const SMALL: usize = 1 << 20;
     let index = cursor.index();
     index.expanded_len() <= index.bp().len().saturating_mul(8).saturating_add(SMALL)
+}
+
+/// `expr` with each write that follows a navigation made from where the navigation starts:
+/// `.n = 2 | .svcs | .a.env.X = 9` as `.n = 2 | .svcs.a.env.X = 9 | .svcs` (#9384).
+///
+/// yq's writes change the nodes of one document, so the two are the same filter there. Ours
+/// continues on a copy of the node navigated to, which lost the alias table: with the write made on
+/// the document, every alias of the node it reaches follows. `None` when there is nothing to move.
+///
+/// `leading` also moves a write below a navigation that no write comes before (`.svcs | .a.p = 9`),
+/// for a caller that reads the document after it.
+///
+/// A `del` moves only where `reaches` says the path to its node, from where `expr` starts, leads to
+/// mappings and sequences: below a missing key yq's `.zz | del(.[0])` is `[]`, which a `del(.zz[0])`
+/// made on the document does not give.
+fn writes_moved_before_navigation(
+    expr: &Expr,
+    leading: bool,
+    reaches: &dyn Fn(&Expr) -> bool,
+) -> Option<Expr> {
+    if !holds_write(expr) || count_meta_assigns(expr) > 0 {
+        return None;
+    }
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    let mut stages: Vec<Expr> = stages.into_iter().cloned().collect();
+    let mut written = leading;
+    let mut moved = false;
+    let mut at = 0;
+    while at < stages.len() {
+        let run = stages[at..]
+            .iter()
+            .take_while(|stage| is_one_navigation(stage))
+            .count();
+        if run == 0 || !written {
+            written |= holds_write(&stages[at]);
+            at += 1;
+            continue;
+        }
+        let nav = stages[at..at + run].to_vec();
+        // The path from where `expr` starts: the navigations before, past writes that keep it.
+        let may_del = || {
+            let before = &stages[..at];
+            before
+                .iter()
+                .all(|stage| is_one_navigation(stage) || keeps_position(stage))
+                && reaches(&pipe_of(
+                    &before
+                        .iter()
+                        .filter(|stage| is_one_navigation(stage))
+                        .chain(&stages[at..at + run])
+                        .collect::<Vec<_>>(),
+                ))
+        };
+        let writes: Vec<Expr> = stages[at + run..]
+            .iter()
+            .map_while(|stage| write_below_navigation(stage, &nav, &may_del))
+            .collect();
+        if writes.is_empty() {
+            at += run;
+            continue;
+        }
+        moved = true;
+        let read_from = at + writes.len();
+        stages.splice(at..read_from + run, writes.into_iter().chain(nav));
+        // What follows the navigation is no write that moves, so the scan goes on behind it.
+        at = read_from + run;
+    }
+    moved.then(|| Expr::Pipe(stages.into_iter().collect()))
+}
+
+/// Whether `stage` is a write that answers its own input (`.a = 1`, `del(.b)`), so what follows
+/// stands where it does.
+fn keeps_position(stage: &Expr) -> bool {
+    matches!(
+        strip_parens(stage),
+        Expr::Assign { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. }
+            | Expr::Update { .. }
+            | Expr::Builtin(Builtin::Del(_))
+    )
+}
+
+/// Whether `stage` steps to a member of the node before it (`.a`, `.[-1]`), or to each (`.[]`).
+fn is_one_navigation(stage: &Expr) -> bool {
+    match strip_parens(stage) {
+        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+        Expr::Optional(inner) => is_one_navigation(inner),
+        _ => false,
+    }
+}
+
+/// Whether the navigation `stage` leads to each member of a node (`.[]`, `.[]?`).
+fn iterates(stage: &Expr) -> bool {
+    match strip_parens(stage) {
+        Expr::Iterate => true,
+        Expr::Optional(inner) => iterates(inner),
+        _ => false,
+    }
+}
+
+/// The write `stage` makes on the node `nav` leads to, as a write from where `nav` starts
+/// ([`writes_moved_before_navigation`]). `None` for any other stage, and for a write
+///
+/// - to the node itself (`.a | . = 5`), which replaces it rather than writing below it;
+/// - whose right side or target writes as well;
+/// - whose right side reads the node, where `nav` leads to several;
+/// - that deletes, unless `may_del` says `nav` reaches mappings and sequences.
+fn write_below_navigation(stage: &Expr, nav: &[Expr], may_del: &dyn Fn() -> bool) -> Option<Expr> {
+    let below = |path: &Expr| {
+        let mut steps = Vec::new();
+        flatten_plain_pipe(path, &mut steps);
+        Expr::Pipe(nav.iter().chain(steps).cloned().collect())
+    };
+    let target =
+        |path: &Expr| (!is_the_node(path) && !holds_write(path)).then(|| Box::new(below(path)));
+    let right_side = |value: &Expr| {
+        if is_closed_literal(value) {
+            return Some(Box::new(value.clone()));
+        }
+        (!nav.iter().any(iterates) && !holds_write(value)).then(|| Box::new(below(value)))
+    };
+    Some(match strip_parens(stage) {
+        Expr::Assign { path, value } => Expr::Assign {
+            path: target(path)?,
+            value: right_side(value)?,
+        },
+        Expr::CompoundAssign { op, path, value } => Expr::CompoundAssign {
+            op: *op,
+            path: target(path)?,
+            value: right_side(value)?,
+        },
+        Expr::AlternativeAssign { path, value } => Expr::AlternativeAssign {
+            path: target(path)?,
+            value: right_side(value)?,
+        },
+        Expr::Update { path, filter } => Expr::Update {
+            path: target(path)?,
+            filter: filter.clone(),
+        },
+        Expr::Builtin(Builtin::Del(path)) if may_del() => {
+            Expr::Builtin(Builtin::Del(target(path)?))
+        }
+        _ => return None,
+    })
 }
 
 /// The branches of a query that is itself a `,`, flattened through parentheses and nested commas
@@ -28630,8 +29159,10 @@ fn strip_presentation_style_at_depth(
             // #9279: a string's explicit tag is written when its text would not resolve to it,
             // and never beside quotes; a `!!str` one only for a YAML 1.1 bool spelling, and
             // otherwise leaves the node known to be a string.
+            // #9286: `!!merge` is kept whatever its text, and an empty string writes the tag
+            // alone, except `!!str ""`.
             let tagged_text = match (tree.meta().tag(), value) {
-                (Some(tag), OwnedValue::String(text)) if tag != "!!merge" && !text.is_empty() => {
+                (Some(tag), OwnedValue::String(text)) if tag != "!!str" || !text.is_empty() => {
                     Some((tag, &**text))
                 }
                 _ => None,
@@ -28656,7 +29187,7 @@ fn strip_presentation_style_at_depth(
                 } else {
                     match tagged_text {
                         Some((tag, text)) if tag != "!!str" => {
-                            if go_yaml_resolved_tag(text) == tag {
+                            if tag != "!!merge" && go_yaml_resolved_tag(text) == tag {
                                 next.with_tag(None)
                             } else {
                                 next
@@ -29527,14 +30058,18 @@ fn join_block_entries(entries: Vec<(String, bool)>) -> String {
 /// always did; only the other cases collect. Kept as one small enum so the iterator's state stays
 /// out of `emit_yaml_value_at_depth`'s frame, which the nesting-depth guard is sized against (#1017).
 enum ObjectEntries<'a> {
-    Plain(succinctly::jq::field_map::Iter<'a, OwnedValue>),
+    Plain(
+        succinctly::jq::field_map::Iter<'a, OwnedValue>,
+        Option<&'a KeyNotes>,
+    ),
     Listed(std::vec::IntoIter<ObjectEntry<'a>>),
 }
 
-/// One entry of a mapping: its key, its value, whether it is the live (last) entry of its key,
-/// and, for a shadow, its position among that key's earlier entries (0 for the first), which is
-/// how [`field_comments_of`] finds the spelling the tree kept for it (#6335).
-type ObjectEntry<'a> = (&'a str, &'a OwnedValue, bool, usize);
+/// One entry of a mapping: its key, its value, whether it wears the record the tree keeps for the
+/// live (last) entry of its key, and, for a shadow, its position among that key's earlier entries
+/// (0 for the first), which is how [`field_comments_of`] finds the spelling the tree kept for it
+/// (#6335). Last, what the mapping notes of its key, where that is more than its text (#6547).
+type ObjectEntry<'a> = (&'a str, &'a OwnedValue, bool, usize, Option<&'a KeyNote>);
 
 /// Counts the entries seen per key: the one definition of "the n-th earlier entry of this key"
 /// that the writer ([`ObjectEntries`]) and the `to_entries` trace
@@ -29561,7 +30096,7 @@ impl<'a> KeyCounts<'a> {
 impl<'a> ObjectEntries<'a> {
     fn of(obj: &'a ObjectMap, comments: &CommentTree, sort_keys: bool) -> Self {
         if !sort_keys && !obj.has_shadows() {
-            return Self::Plain(obj.iter());
+            return Self::Plain(obj.iter(), obj.key_notes());
         }
         Self::Listed(Self::listed(obj, comments, sort_keys).into_iter())
     }
@@ -29571,28 +30106,26 @@ impl<'a> ObjectEntries<'a> {
         let mut entries: Vec<_> = obj
             .occurrences()
             .flagged()
-            .map(|(k, v, live)| (k, v, live, 0))
+            .map(|(k, v, live)| (k, v, live, 0, None))
             .collect();
         // Only a tree that kept a shadow leaf (its spelling, comment, tag or quoting) has anything
         // to find by ordinal; the rest print plain, so no entry is numbered.
         if comments.has_shadow_leaves() {
             // Document order, so the count of a key's earlier shadows is the ordinal of this one.
             let mut totals = KeyCounts::default();
-            for (k, _, live, _) in &entries {
+            for (k, _, live, ..) in &entries {
                 if !live {
                     totals.bump(k);
                 }
             }
             let mut seen = KeyCounts::default();
-            for (k, _, live, ordinal) in &mut entries {
+            for (k, _, live, ordinal, _) in &mut entries {
                 if !*live {
                     let position = seen.bump(k);
                     // A tree that kept a different number of shadows for this key than the
                     // mapping now holds (a write changed the count) cannot be aligned by
                     // position: the entry prints plain rather than another one's spelling.
-                    let kept = comments
-                        .key_meta(k)
-                        .map_or(0, succinctly::jq::eval_generic::KeyMeta::shadow_count);
+                    let kept = comments.key_meta(k).map_or(0, KeyMeta::shadow_count);
                     *ordinal = if kept == totals.of(k) {
                         position
                     } else {
@@ -29600,6 +30133,13 @@ impl<'a> ObjectEntries<'a> {
                     };
                 }
             }
+        }
+        let notes = obj.occurrence_notes();
+        for (entry, note) in entries.iter_mut().zip(&notes) {
+            entry.4 = written_note(entry.0, *note);
+        }
+        if obj.has_shadows() && !notes.is_empty() {
+            records_by_key_type(&mut entries, &notes, comments);
         }
         // Sorting is stable, so a key's entries keep their document order.
         if sort_keys {
@@ -29615,9 +30155,89 @@ impl<'a> Iterator for ObjectEntries<'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Plain(iter) => iter.next().map(|(k, v)| (k, v, true, 0)),
+            Self::Plain(iter, notes) => iter.next().map(|(k, v)| {
+                let note = notes.and_then(|notes| notes.live(k));
+                (k, v, true, 0, written_note(k, note))
+            }),
             Self::Listed(iter) => iter.next(),
         }
+    }
+}
+
+/// Give each of the entries that share a key's text the tree record that is of its own type, where
+/// a filter put them together (#6547). The tree finds a record by the text, so `.m += {"1": 9}`
+/// over `1: a # c` left the integer key's comment on the new string entry.
+#[cold]
+#[inline(never)]
+fn records_by_key_type<'a>(
+    entries: &mut [ObjectEntry<'a>],
+    notes: &[Option<&'a KeyNote>],
+    comments: &CommentTree,
+) {
+    let mut by_text: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (at, (key, ..)) in entries.iter().enumerate() {
+        by_text.entry(*key).or_default().push(at);
+    }
+    for (key, places) in by_text.into_iter().filter(|(_, places)| places.len() > 1) {
+        let live = places[places.len() - 1];
+        let held: Vec<_> = places.iter().map(|at| notes[*at]).collect();
+        // The types differ, so a string is one whatever its text.
+        if held.iter().any(|note| *note != held[0]) {
+            for &at in &places {
+                entries[at].4 = notes[at];
+            }
+        }
+        let wearer = record_wearer(comments, key, &held).map(|nth| places[nth]);
+        if wearer != Some(live) {
+            (entries[live].2, entries[live].3) = (false, usize::MAX);
+            if let Some(at) = wearer {
+                (entries[at].2, entries[at].3) = (true, 0);
+            }
+        }
+    }
+}
+
+/// Which entry of `key`, whose entries have `notes` in document order, the record is of that `tree`
+/// keeps for the live one (#6547). That is the last entry, unless a write added it beside the entry
+/// the record describes. `None` where the record could be of either.
+fn record_wearer(tree: &CommentTree, key: &str, notes: &[Option<&KeyNote>]) -> Option<usize> {
+    let live = notes.len().checked_sub(1)?;
+    let kept = tree.key_meta(key).map_or(0, KeyMeta::shadow_count);
+    if kept == live || notes.iter().all(Option::is_none) {
+        return Some(live);
+    }
+    // The mark of an alias whose anchor is not printed is gone, and its key looks like a plain one.
+    let was_alias = |note: Option<&KeyNote>| {
+        note == Some(&KeyNote::Alias) && is_record_of(tree, key, Some(&KeyNote::Plain))
+    };
+    if is_record_of(tree, key, notes[live]) {
+        let unsure = notes[..live].iter().copied().any(was_alias);
+        return (!unsure).then_some(live);
+    }
+    let fits = |note: Option<&KeyNote>| note.is_some() && is_record_of(tree, key, note);
+    let earlier = notes[..live].iter().copied();
+    let found = earlier.clone().position(fits);
+    found
+        .or_else(|| earlier.clone().position(was_alias))
+        .or(Some(live))
+}
+
+/// Whether the record `tree` keeps for `key` can be that of a key with `note`.
+fn is_record_of(tree: &CommentTree, key: &str, note: Option<&KeyNote>) -> bool {
+    let record = tree.key_meta(key);
+    let quoted = record.is_some_and(KeyMeta::is_quoted);
+    let tag = tree.key_tag(key);
+    let alias = tree.key_alias(key).is_some();
+    match note {
+        // The text says what the key is, which is not so of an alias or a tagged key.
+        None => !alias && tag.is_none_or(|tag| tag == "!!str"),
+        Some(KeyNote::Str) => quoted || tag == Some("!!str"),
+        // The string or the typed key of that text (#2802).
+        Some(KeyNote::Text) => !alias && tag.is_none_or(|tag| tag == "!!str"),
+        Some(KeyNote::Plain) => !quoted && tag.is_none() && !alias,
+        Some(KeyNote::Tagged(_)) => tag.is_some_and(|tag| tag != "!!str"),
+        Some(KeyNote::Alias) => alias,
+        Some(KeyNote::Merge) => tree.key_style(key) == KEY_STYLE_PLAIN_MERGE,
     }
 }
 
@@ -30041,12 +30661,12 @@ fn emit_yaml_value_at_depth(
                 // Flow style for nested in flow context
                 let ci = flow_continuation(indent, &config.indent_str);
                 let child_indent = flow_child_indent(&ci, &config.indent_str);
-                let render_flow_field = |k: &str, v: &OwnedValue, live: bool, ordinal: usize| {
+                let render_flow_field = |(k, v, live, ordinal, note): ObjectEntry<'_>| {
                     let kc = key_comments_of(comments, k, live, ordinal);
                     let key = with_key_anchor(
                         kc,
                         k,
-                        emit_quoted_key(kc, k, true, config.json_sourced_floats),
+                        emit_quoted_key(kc, k, true, config.json_sourced_floats, note),
                         true,
                     );
                     let field_comments = field_comments_of(comments, k, live, ordinal);
@@ -30068,11 +30688,13 @@ fn emit_yaml_value_at_depth(
                         .into_iter()
                         .map(|item| match item {
                             MappedEmitItem::Merge(entry) => render_flow_merge_entry(entry),
-                            MappedEmitItem::Local(k, v) => render_flow_field(k, v, true, 0),
+                            MappedEmitItem::Local(k, v) => {
+                                render_flow_field((k, v, true, 0, written_note(k, obj.key_note(k))))
+                            }
                         })
                         .collect(),
                     None => ObjectEntries::of(obj, comments, config.sort_keys)
-                        .map(|(k, v, live, ordinal)| render_flow_field(k, v, live, ordinal))
+                        .map(render_flow_field)
                         .collect(),
                 };
                 // #8783: a flow mapping below its mapping key embeds its head comments inside `{`.
@@ -30087,10 +30709,7 @@ fn emit_yaml_value_at_depth(
                 with_container_tag(value, comments, rendered)
             } else {
                 // Block style mapping
-                let render_block_field = |k: &str,
-                                          v: &OwnedValue,
-                                          live: bool,
-                                          ordinal: usize,
+                let render_block_field = |(k, v, live, ordinal, note): ObjectEntry<'_>,
                                           next_has_head: bool|
                  -> (String, bool) {
                     let kc = key_comments_of(comments, k, live, ordinal);
@@ -30150,7 +30769,7 @@ fn emit_yaml_value_at_depth(
                         Some(with_key_anchor(
                             kc,
                             k,
-                            emit_quoted_key(kc, k, false, config.json_sourced_floats),
+                            emit_quoted_key(kc, k, false, config.json_sourced_floats, note),
                             false,
                         ))
                     }
@@ -30171,7 +30790,7 @@ fn emit_yaml_value_at_depth(
                         with_key_anchor(
                             kc,
                             k,
-                            emit_quoted_key(kc, k, false, config.json_sourced_floats),
+                            emit_quoted_key(kc, k, false, config.json_sourced_floats, note),
                             false,
                         )
                     });
@@ -30369,7 +30988,10 @@ fn emit_yaml_value_at_depth(
                                             }
                                         },
                                     );
-                                    render_block_field(k, v, true, 0, next_has_head)
+                                    render_block_field(
+                                        (k, v, true, 0, written_note(k, obj.key_note(k))),
+                                        next_has_head,
+                                    )
                                 }
                             })
                             .collect()
@@ -30380,16 +31002,16 @@ fn emit_yaml_value_at_depth(
                         entries
                             .iter()
                             .enumerate()
-                            .map(|(entry_idx, &(k, v, live, ordinal))| {
+                            .map(|(entry_idx, &entry)| {
                                 let next_has_head = entries.get(entry_idx + 1).is_some_and(
-                                    |&(nk, _, nlive, nord)| {
+                                    |&(nk, _, nlive, nord, _)| {
                                         !field_comments_of(comments, nk, nlive, nord)
                                             .meta()
                                             .head_comment()
                                             .is_empty()
                                     },
                                 );
-                                render_block_field(k, v, live, ordinal, next_has_head)
+                                render_block_field(entry, next_has_head)
                             })
                             .collect()
                     }
@@ -30754,7 +31376,13 @@ fn emit_tagged_scalar(
         return None;
     }
     if let Some(tag) = comments.meta().tag() {
-        let written = tagged_spelling(comments.meta(), value);
+        // The text a tag write left on a scalar whose value it still names (`!!int True`, #9441).
+        let written = tagged_spelling(comments.meta(), value).or_else(|| {
+            comments
+                .meta()
+                .spelling()
+                .filter(|spelling| spelling_names_value(spelling, value))
+        });
         let quoted = |q: fn(&str) -> String| {
             written
                 .map(str::to_string)
@@ -30912,8 +31540,9 @@ fn spelling_names_value(spelling: &str, value: &OwnedValue) -> bool {
     }
 }
 
-/// The text a `!!bool`, `!!null`, or `!!int -0` node was written with, while the node still holds
-/// that type (#8524, #8259). Under `!!bool`/`!!null` any text is a value (`!!bool maybe` is false,
+/// The text a `!!bool`, `!!null`, `!!int -0`, or `!!float 0x1F` node was written with, while the
+/// node still holds that type (#8524, #8259, #9286). A `!!float` spelled as an integer (`0x1F`,
+/// `+1`, `01`) resolves to a float its own text does not name. Under `!!bool`/`!!null` any text is a value (`!!bool maybe` is false,
 /// `!!null zzz` is null), and `!!int -0` resolves to `Int(0)` (normalized to
 /// `NumberLiteral(Int(0), "0")` through the reindex bridge) while `source_spelling` keeps `"-0"`
 /// (which resolves to `!!float`, so restyling keeps `!!int`). A spelling that names the other
@@ -30930,6 +31559,11 @@ fn tagged_spelling<'m>(meta: &'m NodeMeta, value: &OwnedValue) -> Option<&'m str
             if spelling == "-0" =>
         {
             true
+        }
+        ("!!float", OwnedValue::Float(f) | OwnedValue::NumberLiteral(NumberRepr::Float(f), _)) => {
+            // `-0` is a float that prints as `0` (#9441).
+            (spelling == "-0" && *f == 0.0)
+                || matches!(resolve_plain_yq(spelling), ResolvedScalar::Int(n) if n as f64 == *f)
         }
         _ => false,
     };
@@ -31132,11 +31766,34 @@ fn yaml_quote_string_with_style(s: &str, style: &str, in_flow: bool, json_source
     }
 }
 
+/// The note `key` is written by: that it is a string counts only where its text is an integer as a
+/// number prints one. Any other such key is written as the presentation says, and bare without one:
+/// under `--jq-extensions` the bare key of `{true: 5}`, which yq writes plain, is noted as a string.
+fn written_note<'a>(key: &str, note: Option<&'a KeyNote>) -> Option<&'a KeyNote> {
+    let integer = || key.parse::<i64>().is_ok_and(|n| n.to_string() == key);
+    note.filter(|note| **note != KeyNote::Str || integer())
+}
+
 /// Quote a mapping key for YAML emission, keeping an explicitly tagged plain `<<` (`!!str <<`,
 /// `!!merge <<`, `!custom <<`) unquoted behind its tag while quoting any untagged string `"<<"`
-/// key (#8740).
-fn emit_quoted_key(kc: &CommentTree, k: &str, flow: bool, json_sourced: bool) -> String {
-    let style = kc.key_style(k);
+/// key (#8740). An untagged key is written as the type `note` says it has, where the tree's record
+/// is of another or has none: a key a filter added, or took from another mapping (#6547).
+fn emit_quoted_key(
+    kc: &CommentTree,
+    k: &str,
+    flow: bool,
+    json_sourced: bool,
+    note: Option<&KeyNote>,
+) -> String {
+    let style = match (kc.key_style(k), note) {
+        ("", Some(KeyNote::Str)) if kc.key_tag(k).is_none() => KEY_STYLE_STRING,
+        ("single" | "double" | KEY_STYLE_STRING, Some(KeyNote::Plain))
+            if kc.key_tag(k).is_none() =>
+        {
+            ""
+        }
+        (style, _) => style,
+    };
     if k == "<<" && style.is_empty() && kc.key_tag(k).is_some() {
         return String::from("<<");
     }
@@ -32669,6 +33326,10 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         args.output_format == OutputFormat::Toml,
         std::sync::atomic::Ordering::SeqCst,
     );
+    YAML_OUTPUT.store(
+        args.output_format == OutputFormat::Yaml && !args.pretty_print,
+        std::sync::atomic::Ordering::SeqCst,
+    );
     *XML_INPUT_OPTIONS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(input_xml::XmlOptions {
@@ -32998,9 +33659,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         if args.raw_input {
             anyhow::bail!("--eval-all and --raw-input are incompatible");
         }
-        if args.split_exp.is_some() {
-            anyhow::bail!("--eval-all and --split-exp are incompatible");
-        }
         if args.front_matter.is_some() {
             anyhow::bail!("--eval-all and --front-matter are incompatible");
         }
@@ -33196,7 +33854,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     let results_need_origins = !args.inplace
         && !args.null_input
         && args.document.is_none()
-        && matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto)
+        // A `--split-exp` name reads them whatever the output format (#9399).
+        && (args.split_exp.is_some()
+            || matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto))
         && !results_have_no_document
         && !input_document_results
         && !contains_split_doc(&program.expr);
@@ -33208,7 +33868,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         && !args.inplace
         && !args.null_input
         && args.document.is_none()
-        && matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto)
+        && (args.split_exp.is_some()
+            || matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto))
         && !results_have_no_document
         && !contains_split_doc(&program.expr);
     let mut eval_all_result_origins: Option<Vec<jq::ResultOrigin>> = None;
@@ -33232,6 +33893,18 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
 
     // #7036: `--split-exp` encodes each result after naming it, in `write_split_result`.
     let mut split_encoder: Option<Expr> = None;
+    // #9259: the `-o` encoders whose route under `--eval-all` follows the filter as written, so that
+    // it keeps comments. `xml` and `toml` write comments too but keep the list route: the document
+    // route prints a marker line's comment for them where yq prints none.
+    let encoder_piped = args.split_exp.is_none()
+        && matches!(
+            output_encoder,
+            Some(
+                YqOutputEncoder::Kyaml(..)
+                    | YqOutputEncoder::Props { .. }
+                    | YqOutputEncoder::Lua(_)
+            )
+        );
     if let Some(format) = output_encoder {
         let encode = Expr::Format(FormatType::YqOutput(format));
         if args.split_exp.is_some() {
@@ -33391,17 +34064,24 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // ADR-0030 P2 (#5429): the presentation gate of the `--eval-all` evaluation, open from the
     // evaluation to the output of its results.
     let mut ea_presented: Option<ea_presentation::EaPresentation> = None;
+    // The filter as written: an `-o` encoder piped on above is yq's printer, which takes no part
+    // in how the filter runs over the documents (#9259). Not under `-i`, which stays on the list
+    // route: that changes what is written over the input files, and is left to #4380.
+    let filter_expr = match &program.expr {
+        Expr::Pipe(stages) if encoder_piped && !args.inplace => &stages[0],
+        expr => expr,
+    };
     // #8234: a lone write whose right side is no literal answers each document on its own where
     // yq reads that right side in none of them (the documents are checked once read, below).
-    let per_document_by_shape = eval_all_matches_per_document(&program.expr)
-        || eval_all_metadata_write_per_document(&program.expr);
+    let per_document_by_shape = eval_all_matches_per_document(filter_expr)
+        || eval_all_metadata_write_per_document(filter_expr);
     // #8132: a lone key rename to a string answers each document on its own too, where the list
     // is not empty (checked once read, below).
-    let key_rename = eval_all_key_rename_per_document(&program.expr);
+    let key_rename = eval_all_key_rename_per_document(filter_expr);
     // #8054: or a `del()` of its own that selects by node metadata, which the owned value
     // answers with defaults and the per-document route resolves on each document's cursor.
     let by_shape = resolve_run_input_format(args.input_format, &input_files) == InputFormat::Yaml
-        && (per_document_by_shape || key_rename || is_lone_write(&program.expr));
+        && (per_document_by_shape || key_rename || is_lone_write(filter_expr));
     // `-i` writes the one evaluation's results to the first file (#7042). With one file that is the
     // file the per-document route writes back, so a filter of a per-document shape takes the
     // rewrite too (#8748); with several files, or another filter, it never does. Every run without
@@ -33451,9 +34131,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                         && !multi_doc_computed_key
                         && !source_has(b'&')
                         && !source_has(b'*')
-                        && all_docs.iter().all(|(doc, ..)| {
-                            jq::yq_unread_rhs_write(&program.expr, doc).is_some()
-                        })));
+                        && all_docs
+                            .iter()
+                            .all(|(doc, ..)| jq::yq_unread_rhs_write(filter_expr, doc).is_some())));
             // #5721: yq evaluates a list of one document as it evaluates that document alone, so
             // the plain route's answer is `ea`'s whatever the filter. It is taken for a null
             // document, which is how the owned value reads an empty input (an empty stdin or
@@ -34895,7 +35575,20 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             has_split_doc,
             several_documents,
         };
-        let eval_all_outcome = render_eval_all_results(&mut writer, &results, &eval_all_render)?;
+        let eval_all_outcome = match split_expr.as_ref() {
+            Some(split_expr) => EvalAllRenderOutcome {
+                any_truthy: split_eval_all_results(
+                    &results,
+                    &eval_all_render,
+                    split_expr,
+                    SplitFiles::new(split_exp_format, split_encoder.clone()),
+                    results_have_no_document,
+                    &mut sink,
+                )?,
+                emitted_string: false,
+            },
+            None => render_eval_all_results(&mut writer, &results, &eval_all_render)?,
+        };
         any_truthy |= eval_all_outcome.any_truthy;
         // #7042: `-i` with `--eval-all` writes the results of the one evaluation to the first file and
         // leaves the others as they are, as yq does. A halt or a reported error keeps the file as it
@@ -35009,6 +35702,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     split_expr,
                     SplitPosition {
                         output_index,
+                        origin: None,
+                        fresh: false,
                         first_in_doc: at == 0,
                     },
                     &null_input_output_config,
@@ -35029,15 +35724,18 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         } else {
             // `--front-matter` is rejected in combination above, so every
             // gathered body is `None` here.
-            let (input_sources, validate_exit_code) = gather_input_sources(
-                &input_files,
-                args.input_format,
-                args.front_matter,
-                args.validate,
-                args.output_format,
-                args.eval_all,
-                !args.eval_all,
-            )?;
+            let (input_sources, validate_exit_code) = match eval_all_pregathered.take() {
+                Some(gathered) => gathered,
+                None => gather_input_sources(
+                    &input_files,
+                    args.input_format,
+                    args.front_matter,
+                    args.validate,
+                    args.output_format,
+                    args.eval_all,
+                    !args.eval_all,
+                )?,
+            };
             // #1564: unlike --eval-all/--slurp, each file's split output is
             // already written independently of the others (the loop below)
             // -- process whatever passed and report the failure once done,
@@ -35059,6 +35757,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 // equivalent, and `yq 'file_index' f1 f2` prints `0` then `1`
                 // on both binaries because of it.
                 let _file_index_scope = file_index_scope_for(*file_index);
+                let dom_origins = per_result_origin.then(|| DomOriginsScope::enter(*file_index));
 
                 // Yaml/Auto and Json both go through the same cursor-native
                 // evaluator now (#1398) -- JSON is a YAML subset, and
@@ -35108,7 +35807,28 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     }
                 };
                 global_doc_index += num_docs;
-                for results in doc_results {
+                let file_origins = dom_origins
+                    .as_ref()
+                    .map(|_| DomOriginsScope::take_documents())
+                    .unwrap_or_default();
+                let mut file_origins = file_origins.iter();
+                for (document, results) in doc_results.into_iter().enumerate() {
+                    let mut origins = file_origins
+                        .next()
+                        .flatten()
+                        .filter(|origins| origins.len() == results.len());
+                    // The filter's text says which document every result is of (#9399). Not under
+                    // `--doc`, whose document prints as if it were the only one.
+                    let known_origin = if args.document.is_some() {
+                        None
+                    } else if results_have_no_document {
+                        Some(FRESH_RESULT)
+                    } else {
+                        input_document_results.then_some(jq::ResultOrigin {
+                            document,
+                            file: *file_index,
+                        })
+                    };
                     // See the --null-input arm above: a halt already
                     // present when this document's batch starts
                     // means every element of `results` is a
@@ -35125,7 +35845,11 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                             split_expr,
                             SplitPosition {
                                 output_index,
-                                first_in_doc: at == 0,
+                                origin: known_origin
+                                    .or_else(|| origins.as_mut().and_then(Iterator::next)),
+                                fresh: known_origin == Some(FRESH_RESULT)
+                                    && results_have_no_document,
+                                first_in_doc: at == 0 || has_split_doc,
                             },
                             &file_output_config,
                             &mut written_split_files,
@@ -36500,6 +37224,97 @@ fn eval_documents_together_noting_origins<'a>(
     }
 }
 
+/// The origin of a result yq builds with no document (#7019).
+const FRESH_RESULT: jq::ResultOrigin = jq::ResultOrigin {
+    document: 0,
+    file: 0,
+};
+
+/// Write each `--eval-all` result to the file `split_expr` names (#9399), returning whether any
+/// was truthy.
+fn split_eval_all_results(
+    results: &[OwnedValue],
+    render: &EvalAllRender<'_>,
+    split_expr: &Expr,
+    mut files: SplitFiles,
+    no_document: bool,
+    sink: &mut ErrorSink,
+) -> Result<bool> {
+    let mut any_truthy = false;
+    // A halt the filter raised leaves the results before it, which are written; one a name
+    // expression raises ends the run (#791).
+    let halted_before = sink.halted().is_some();
+    for (i, (result, output_index)) in results.iter().zip(0_i64..).enumerate() {
+        any_truthy |= !jq::yq_owned_no_match(result);
+        let (value, tree) = eval_all_result_tree(i, result, render);
+        let origin = match render.origins {
+            Some(origins) => Some(origins[i]),
+            None => no_document.then_some(FRESH_RESULT),
+        };
+        write_split_result(
+            &value,
+            &tree,
+            split_expr,
+            SplitPosition {
+                output_index,
+                origin,
+                fresh: no_document,
+                first_in_doc: i == 0 || render.has_split_doc || render.several_documents,
+            },
+            render.output_config,
+            &mut files,
+            sink,
+        )?;
+        if files.run_ended || (!halted_before && sink.halted().is_some()) {
+            break;
+        }
+    }
+    Ok(any_truthy)
+}
+
+/// `--eval-all`'s result number `i` as it is printed: the value, and the comments, style and anchors
+/// it keeps.
+fn eval_all_result_tree<'a>(
+    i: usize,
+    result: &'a OwnedValue,
+    render: &EvalAllRender<'a>,
+) -> (
+    std::borrow::Cow<'a, OwnedValue>,
+    std::borrow::Cow<'a, CommentTree>,
+) {
+    let renamed = render.rename_trees.and_then(|trees| trees.get(i)?.as_ref());
+    if let Some(tree) = render.merged_tree.or(renamed) {
+        return (
+            std::borrow::Cow::Borrowed(result),
+            std::borrow::Cow::Borrowed(tree),
+        );
+    }
+    let presented = render
+        .presented
+        .and_then(|(presented, sources)| presented.tree_of(result, sources));
+    let Some(mut tree) = presented else {
+        return (
+            std::borrow::Cow::Borrowed(result),
+            std::borrow::Cow::Owned(CommentTree::empty()),
+        );
+    };
+    // A tree the handles gave may hold an `*alias` its result cannot resolve (one into an
+    // earlier document, `[.b]` over `a: &x 1` / `---` / `b: *x`): the soundness pass drops it,
+    // as it does for every other printed tree.
+    if !holds_alias_mark(&tree) && !holds_merge_record(&tree) {
+        return (
+            std::borrow::Cow::Borrowed(result),
+            std::borrow::Cow::Owned(tree),
+        );
+    }
+    let mut value = result.clone();
+    enforce_anchor_soundness_printed(&mut value, &mut tree, render.output_config.sort_keys, None);
+    (
+        std::borrow::Cow::Owned(value),
+        std::borrow::Cow::Owned(tree),
+    )
+}
+
 /// Render `--eval-all` results into `writer`, returning whether any result was truthy and whether
 /// any top-level result was a string (#8520).
 fn render_eval_all_results<W: Write>(
@@ -36556,36 +37371,8 @@ fn render_eval_all_results<W: Write>(
         };
         any_truthy |= !jq::yq_owned_no_match(result);
         emitted_string |= matches!(result, OwnedValue::String(_));
-        let renamed = render.rename_trees.and_then(|trees| trees.get(i)?.as_ref());
-        let presented = render
-            .merged_tree
-            .or(renamed)
-            .is_none()
-            .then_some(render.presented)
-            .flatten()
-            .and_then(|(presented, sources)| presented.tree_of(result, sources));
-        // A tree the handles gave may hold an `*alias` its result cannot resolve (one into an
-        // earlier document, `[.b]` over `a: &x 1` / `---` / `b: *x`): the soundness pass drops it,
-        // as it does for every other printed tree.
-        let presented = presented.map(|mut tree| {
-            let value = (holds_alias_mark(&tree) || holds_merge_record(&tree)).then(|| {
-                let mut value = result.clone();
-                enforce_anchor_soundness_printed(
-                    &mut value,
-                    &mut tree,
-                    render.output_config.sort_keys,
-                    None,
-                );
-                value
-            });
-            (value, tree)
-        });
-        let empty = CommentTree::empty();
-        let (result, tree) = match &presented {
-            Some((value, tree)) => (value.as_ref().unwrap_or(result), tree),
-            None => (result, render.merged_tree.or(renamed).unwrap_or(&empty)),
-        };
-        output_value(writer, result, tree, render.output_config, separator)?;
+        let (value, tree) = eval_all_result_tree(i, result, render);
+        output_value(writer, &value, &tree, render.output_config, separator)?;
         if let Some(origin) = origin {
             printed_origins.printed(origin);
         }
@@ -36845,7 +37632,7 @@ mod tests {
         };
         let numbered = |tree: &CommentTree, sort_keys: bool| -> Vec<(String, bool, usize)> {
             ObjectEntries::of(&obj, tree, sort_keys)
-                .map(|(k, _, live, ordinal)| (k.to_owned(), live, ordinal))
+                .map(|(k, _, live, ordinal, _)| (k.to_owned(), live, ordinal))
                 .collect()
         };
         let entry = |k: &str, live: bool, ordinal: usize| (k.to_string(), live, ordinal);

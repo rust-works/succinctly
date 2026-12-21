@@ -631,47 +631,39 @@ fn rebuilt_mappings_keep_key_tag_and_text_8262() -> Result<()> {
     Ok(())
 }
 
-/// Some shapes still match a key by its text alone, as before this issue, among them a literal
-/// mapping at the head of the pipe and `|=` under `ea` over two or more documents, where yq
-/// v4.53.3 answers `{"1":"b"}`, the whole mapping, and `0x0: a` removed from each document.
-/// Pinned so that closing a gap is seen (#9146).
+/// A mapping that a filter built matches by the type of its keys too: a literal mapping at the head
+/// of the pipe, and `|=` under `ea` over two or more documents (#9146, #6547).
 #[test]
-fn some_rebuilt_mappings_still_match_by_text_8262() -> Result<()> {
+fn rebuilt_mappings_match_by_key_type_9146() -> Result<()> {
     for (filter, expected) in [
-        (
-            "{0: \"a\", \"1\": \"b\"} | omit([0])",
-            "{\"0\":\"a\",\"1\":\"b\"}\n",
-        ),
+        ("{0: \"a\", \"1\": \"b\"} | omit([0])", "{\"1\":\"b\"}\n"),
         (
             "{0: \"a\", \"1\": \"b\"} | omit([\"0\"])",
-            "{\"1\":\"b\"}\n",
+            "{\"0\":\"a\",\"1\":\"b\"}\n",
         ),
     ] {
         let got = run_yq_stdin(filter, "x: 1\n", JSON)?;
         assert_eq!(got, (expected.to_string(), 0), "{filter}");
     }
     // Also a mapping bound to a variable after a write, rebuilt by `to_entries`/`from_entries` or
-    // a construction, or written to after it was navigated to. yq omits `1: c` in each.
+    // a construction, or written to after it was navigated to: `1: c` goes in each.
     let doc = "x: 0\nm: {0x0: a, \"0x0\": b, 1: c, \"1\": d}\n";
-    let all = "{\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\"}\n";
+    let left = "{\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"d\"}\n";
     for filter in [
         ".x = 1 | .m as $v | $v | omit([1])",
         ".m | to_entries | from_entries | omit([1])",
         "{\"q\": .m} | .q | omit([1])",
     ] {
         let got = run_yq_stdin(filter, doc, JSON)?;
-        assert_eq!(got, (all.to_string(), 0), "{filter}");
+        assert_eq!(got, (left.to_string(), 0), "{filter}");
     }
     let got = run_yq_stdin(".m | .x = 1 | omit([1])", doc, JSON)?;
-    let with_x = "{\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"x\":1}\n";
+    let with_x = "{\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"d\",\"x\":1}\n";
     assert_eq!(got, (with_x.to_string(), 0));
     let docs = "m: {0x0: a, \"0x0\": b, k: c}\n---\nm: {0x0: d, \"0x0\": e, k: f}\n";
     let got = run_yq_stdin(".m |= omit([0x0])", docs, EA_JSON)?;
-    let whole = concat!(
-        "{\"m\":{\"0x0\":\"a\",\"0x0\":\"b\",\"k\":\"c\"}}\n",
-        "{\"m\":{\"0x0\":\"d\",\"0x0\":\"e\",\"k\":\"f\"}}\n",
-    );
-    assert_eq!(got, (whole.to_string(), 0));
+    let left = "{\"m\":{\"0x0\":\"b\",\"k\":\"c\"}}\n{\"m\":{\"0x0\":\"e\",\"k\":\"f\"}}\n";
+    assert_eq!(got, (left.to_string(), 0));
     Ok(())
 }
 

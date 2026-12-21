@@ -43,7 +43,7 @@ fn nav_then_write_or_reshape_reads_back_whole_8766() -> Result<()> {
     let updated = r#"{"p":1,"q":2,"r":3,"z":9}"#;
     let deleted = r#"{"p":1,"q":2,"r":3}"#;
     let unchanged = r#"{"p":1,"q":2,"r":3,"z":3}"#;
-    let picked = r#"{"z":3,"p":1,"q":2}"#;
+    let picked = r#"{"z":3}"#;
     let with_k_after = r#"{"p":1,"q":2,"r":3,"z":3,"k":4}"#;
     let with_k_before = r#"{"k":4,"p":1,"q":2,"r":3,"z":3}"#;
     let updated_list = format!("[{updated}]");
@@ -55,7 +55,7 @@ fn nav_then_write_or_reshape_reads_back_whole_8766() -> Result<()> {
         (".a[0] | .z |= 9", updated),
         (".a[0] | del(.z)", deleted),
         (".a[0] | sort_keys(.)", unchanged),
-        // Exercises internal `copied_merge` splicing on a rebuilt mapping rather than pinned yq parity.
+        // #6547: a merge key is not the text `<<`, so a string does not pick it, as in yq.
         (r#"(.a[0] | map_values(.)) | pick(["z", "<<"])"#, picked),
         (".a[0] | pick(keys)", unchanged),
         (".a[0] | with(.z; . = 9)", updated),
