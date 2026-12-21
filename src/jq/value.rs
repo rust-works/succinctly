@@ -4555,25 +4555,26 @@ impl SharableString {
     /// first and un-shares it, so while this is `true` neither has been
     /// written through since they were split.
     #[inline]
-    #[allow(unsafe_code)] // reads `repr.shared` / `repr.shared_buf` after verifying matching tags
     pub fn ptr_eq(&self, other: &Self) -> bool {
+        matches!((self.shared_id(), other.shared_id()), (Some(a), Some(b)) if a == b)
+    }
+
+    /// Unique identity key for a promoted string's `Rc` allocation (`TAG_SHARED` or
+    /// `TAG_SHARED_BUF`), or `None` for inline or owned heap storage. Both variants offset
+    /// `Rc::into_raw` by the `RcInner` header, so two live promoted strings never collide
+    /// even when empty.
+    #[inline]
+    #[allow(unsafe_code)] // reads `repr.shared` / `repr.shared_buf` after verifying the tag
+    pub(crate) fn shared_id(&self) -> Option<usize> {
         let tag = self.tag();
-        if tag != other.tag() {
-            return false;
-        }
         if tag == TAG_SHARED {
-            // SAFETY: Both values have `tag == TAG_SHARED`, so `repr.shared` holds a unique
-            // `Rc<str>` allocation address (even for empty strings).
-            unsafe {
-                core::ptr::eq(self.repr.shared.ptr, other.repr.shared.ptr)
-                    && self.repr.shared.len == other.repr.shared.len
-            }
+            // SAFETY: `tag == TAG_SHARED` guarantees `repr.shared.ptr` came from `Rc::<str>::into_raw`.
+            Some(unsafe { self.repr.shared.ptr } as usize)
         } else if tag == TAG_SHARED_BUF {
-            // SAFETY: Both values have `tag == TAG_SHARED_BUF`, so `repr.shared_buf.ptr` holds
-            // a unique `Rc<String>` allocation address.
-            unsafe { core::ptr::eq(self.repr.shared_buf.ptr, other.repr.shared_buf.ptr) }
+            // SAFETY: `tag == TAG_SHARED_BUF` guarantees `repr.shared_buf.ptr` came from `Rc::<String>::into_raw`.
+            Some(unsafe { self.repr.shared_buf.ptr } as usize)
         } else {
-            false
+            None
         }
     }
 
@@ -4587,8 +4588,15 @@ impl SharableString {
     /// the next write through this handle will copy the string. `false` for
     /// an inline/owned string and for the last handle on promoted storage.
     #[inline]
-    #[allow(unsafe_code)] // inspects `Rc::strong_count` without consuming the `Rc`
     pub fn is_aliased(&self) -> bool {
+        self.strong_count().is_some_and(|c| c > 1)
+    }
+
+    /// Reference count of a promoted string (`TAG_SHARED` or `TAG_SHARED_BUF`), or `None` for
+    /// inline or owned heap storage.
+    #[inline]
+    #[allow(unsafe_code)] // inspects `Rc::strong_count` without consuming the `Rc`
+    pub(crate) fn strong_count(&self) -> Option<usize> {
         let tag = self.tag();
         if tag == TAG_SHARED {
             // SAFETY: `tag == TAG_SHARED` guarantees `repr.shared` came from `Rc::<str>::into_raw`;
@@ -4596,16 +4604,16 @@ impl SharableString {
             let rc = core::mem::ManuallyDrop::new(unsafe {
                 alloc::rc::Rc::from_raw(self.repr.shared.raw_str())
             });
-            alloc::rc::Rc::strong_count(&rc) > 1
+            Some(alloc::rc::Rc::strong_count(&rc))
         } else if tag == TAG_SHARED_BUF {
             // SAFETY: `tag == TAG_SHARED_BUF` guarantees `repr.shared_buf.ptr` came from
             // `Rc::<String>::into_raw`; wrapping in `ManuallyDrop` leaves the refcount unchanged.
             let rc = core::mem::ManuallyDrop::new(unsafe {
                 alloc::rc::Rc::from_raw(self.repr.shared_buf.ptr)
             });
-            alloc::rc::Rc::strong_count(&rc) > 1
+            Some(alloc::rc::Rc::strong_count(&rc))
         } else {
-            false
+            None
         }
     }
 
@@ -7501,7 +7509,9 @@ impl OwnedValue {
         // ADR-0030 P2 (#5429): a built value crossing the bridge under the presentation gate keeps
         // its handles for the stage on the other side (`presentation_bridge`).
         if S::TAG == EvalTag::Yq
-            && (crate::jq::presentation_src::stamped() || crate::jq::node_text::active())
+            && (crate::jq::presentation_src::stamped()
+                || crate::jq::node_text::active()
+                || crate::jq::tostring_style::has_any_marks())
         {
             doc.register_presentation(self);
         }
@@ -7534,7 +7544,9 @@ impl OwnedValue {
             facts,
         )?;
         // #9420: a right side or an update body is re-indexed here.
-        if S::TAG == EvalTag::Yq && crate::jq::node_text::active() {
+        if S::TAG == EvalTag::Yq
+            && (crate::jq::node_text::active() || crate::jq::tostring_style::has_any_marks())
+        {
             doc.register_presentation(self);
         }
         Ok(Some(doc))
@@ -8270,14 +8282,78 @@ impl ReindexedDoc {
     #[cold]
     #[inline(never)]
     fn register_presentation(&mut self, source: &OwnedValue) {
-        if !self.presented
-            && matches!(source, OwnedValue::Array(_) | OwnedValue::Object(_))
-            && (crate::jq::presentation_bridge::carries_handles(source)
-                || crate::jq::node_text::carried_by(source))
-        {
-            crate::jq::presentation_bridge::register(self.text.as_ptr() as usize, source.clone());
+        if self.presented {
+            return;
+        }
+        let has_tostring_marks = crate::jq::tostring_style::carried_by_any(source);
+        let register = match source {
+            OwnedValue::Array(_) | OwnedValue::Object(_) => {
+                has_tostring_marks
+                    || crate::jq::presentation_bridge::carries_handles(source)
+                    || crate::jq::node_text::carried_by(source)
+            }
+            OwnedValue::String(_) if has_tostring_marks => {
+                self.root_string = Some(source.clone());
+                true
+            }
+            _ => false,
+        };
+        if register {
+            let mut marked_offsets = Vec::new();
+            if has_tostring_marks {
+                collect_marked_string_offsets(source, self.root(), &mut marked_offsets);
+            }
+            crate::jq::presentation_bridge::register(
+                self.text.as_ptr() as usize,
+                source.clone(),
+                marked_offsets,
+            );
             self.presented = true;
         }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn collect_marked_string_offsets(
+    value: &OwnedValue,
+    cursor: crate::json::light::JsonCursor<'_>,
+    out: &mut Vec<(usize, OwnedValue)>,
+) {
+    match value {
+        OwnedValue::String(s) if crate::jq::tostring_style::has_any_flag(s) => {
+            if let Some(pos) = cursor.text_position() {
+                out.push((pos, value.clone()));
+            }
+        }
+        OwnedValue::Array(items) => {
+            let mut child = cursor.first_child();
+            for item in items {
+                let Some(at) = child else {
+                    break;
+                };
+                if crate::jq::tostring_style::carried_by_any(item) {
+                    collect_marked_string_offsets(item, at, out);
+                }
+                child = at.next_sibling();
+            }
+        }
+        OwnedValue::Object(map) => {
+            let mut child = cursor.first_child();
+            for (_, val) in map.occurrences() {
+                let Some(key_cursor) = child else {
+                    break;
+                };
+                let Some(val_cursor) = key_cursor.next_sibling() else {
+                    break;
+                };
+                if crate::jq::tostring_style::carried_by_any(val) {
+                    collect_marked_string_offsets(val, val_cursor, out);
+                }
+                child = val_cursor.next_sibling();
+            }
+        }
+        _ => {}
     }
 }
 

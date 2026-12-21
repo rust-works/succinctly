@@ -1321,6 +1321,16 @@ fn document_bool_to_owned<S: EvalSemantics, V: DocumentValue>(value: &V) -> Opti
 pub fn to_owned_cursor<S: EvalSemantics, C: DocumentCursor>(
     cursor: &C,
 ) -> Result<OwnedValue, EvalError> {
+    // #9492: recover a `tostring`-marked string (or a container carrying one) across a
+    // re-index bridge so downstream stages keep its `"double"` style.
+    if S::TAG == EvalTag::Yq
+        && super::tostring_style::has_marks()
+        && super::presentation_bridge::active()
+    {
+        if let Some(shared) = bridged_tostring_value_for_cursor(cursor) {
+            return Ok(shared);
+        }
+    }
     // #7977 step 9: inside a call machine run over this document, what is built here is
     // remembered, so every later materialization of it, or of a node inside it, shares it.
     if S::TAG == EvalTag::Jq && doc_memo::active() {
@@ -4025,6 +4035,113 @@ fn plain_timestamp<C: DocumentCursor, V: DocumentValue>(cursor: &C, value: &V) -
         && crate::yaml::go_yaml_resolved_tag(&text) == "!!timestamp"
 }
 
+/// Whether a string-valued YAML cursor is actually a non-`!!str` node (custom tag, explicit
+/// non-`!!str` tag, plain timestamp, or plain `<<` merge scalar), for which yq's `tostring` sets
+/// `"double"` style (#9492).
+fn yq_string_cursor_is_non_str<C: DocumentCursor, V: DocumentValue>(cursor: &C, value: &V) -> bool {
+    // A JSON cursor (including `ReindexedDoc`'s bridge text) carries only JSON strings, never
+    // unquoted YAML timestamps or custom-tagged scalars.
+    if cursor.materializes_members_one_to_one() {
+        return false;
+    }
+    match cursor
+        .explicit_tag()
+        .filter(|tag| !crate::yaml::is_non_specific_tag(tag))
+    {
+        Some(tag) => tag != "!!str" && tag != "!<tag:yaml.org,2002:str>",
+        None => plain_timestamp(cursor, value) || plain_merge_tag(cursor, value).is_some(),
+    }
+}
+
+/// Reports whether a `tostring`-marked string overrides `cursor`'s style with `"double"` (#9492).
+///
+/// An existing quoting style (`'old'`, `|`, `>`) or a tagged string (`!foo old`, `!!str old`)
+/// keeps its own style; an untagged plain scalar or non-string tagged node (`!foo 1`) takes
+/// `"double"`.
+#[cold]
+#[inline(never)]
+fn yq_tostring_overrides_cursor_style<C: DocumentCursor>(value: &OwnedValue, cursor: &C) -> bool {
+    let OwnedValue::String(s) = value else {
+        return false;
+    };
+    if !super::tostring_style::is_marked(s) || !cursor.style().is_empty() {
+        return false;
+    }
+    match cursor.explicit_tag() {
+        None => true,
+        // STYLE-0012: checking whether a tagged target was originally a string; any decode error
+        // falls back conservatively to keeping the cursor's style.
+        Some(_) => !matches!(
+            to_owned_cursor::<YqSemantics, _>(cursor),
+            Ok(OwnedValue::String(_))
+        ),
+    }
+}
+
+/// Resolves `style` on a `tostring`-marked owned string at `id` when `META_STYLE` was dropped
+/// (e.g. after a write replaced the target's value, #3641, #9492).
+#[cold]
+#[inline(never)]
+fn yq_tostring_style_at_identity<V: DocumentValue>(
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+) -> &'static str {
+    if let Some(c) = owned_identity_live_node(id, META_POS) {
+        if !yq_tostring_overrides_cursor_style(value, &c) {
+            return node_style_getter(&c);
+        }
+    }
+    "double"
+}
+
+/// Whether a node at `(doc_text_ptr, node_id)` in `presentation_bridge` is a `tostring`-marked
+/// string whose text equals `decoded` (#9492).
+#[cold]
+#[inline(never)]
+fn bridged_tostring_double_style(
+    doc_text_ptr: usize,
+    node_id: usize,
+    decoded: Option<&str>,
+) -> bool {
+    let Some((_, Some(OwnedValue::String(marked)))) =
+        super::presentation_bridge::lookup(doc_text_ptr, node_id)
+    else {
+        return false;
+    };
+    super::tostring_style::is_marked(&marked) && decoded == Some(marked.as_str())
+}
+
+/// Recover a `tostring`-marked string (or a container carrying one) from `presentation_bridge`
+/// at `cursor` (#9492).
+#[cold]
+#[inline(never)]
+fn bridged_tostring_value_for_cursor<C: DocumentCursor>(cursor: &C) -> Option<OwnedValue> {
+    let (src, Some(shared)) =
+        super::presentation_bridge::lookup(cursor.doc_text().as_ptr() as usize, cursor.node_id())?
+    else {
+        return None;
+    };
+    if let OwnedValue::String(ref marked) = shared {
+        if !super::tostring_style::is_marked(marked) {
+            return None;
+        }
+        let val = cursor.value();
+        let decoded = val.as_str()?;
+        return (decoded.as_ref() == marked.as_str()).then_some(shared);
+    }
+    if !super::tostring_style::carried_by(&shared) {
+        return None;
+    }
+    let fresh = to_owned_cursor_unremembered::<YqSemantics, C>(cursor).ok()?;
+    if !super::presentation_bridge::same_tree(&shared, &fresh) {
+        return None;
+    }
+    Some(match src {
+        Some(node) => super::presentation_bridge::with_own_node(shared, node),
+        None => shared,
+    })
+}
+
 /// `!!merge` for a plain `<<` scalar, the tag YAML resolves it to wherever it sits, value or key,
 /// which yq reports (`tag`, `type`) and writes (`a: !!merge <<`, #5833); `None` for anything
 /// else. A quoted `"<<"` and a JSON string are `!!str`, and so is a plain scalar that only starts
@@ -5631,6 +5748,23 @@ impl CommentTree {
                 meta.style = KEY_STYLE_STRING;
             } // patchcov: coverage tolerate-line reason="unreachable from the yq runner: it marks only a key the node did not hold, and the tree has no quoting, tag or alias for one (#8137)"
         } // patchcov: coverage tolerate-line reason="unreachable from the yq runner: it marks only where the value is an object, whose tree `as_object_tree` made an `Object` (#8137)"
+    }
+
+    /// Record that object field `key`'s key was made by yq's `tostring` of a non-string value and
+    /// prints double-quoted (#9492). A key that already has an explicit quoting, tag, or alias
+    /// keeps it; [`KEY_STYLE_STRING`] (which marks only that the key is a string) is upgraded to
+    /// `"double"`.
+    pub fn mark_key_double_quoted(&mut self, key: &str) {
+        self.as_object_tree();
+        if let Self::Object(_, _, keys) = self {
+            let meta = keys.entry_or_default(key.to_string());
+            if (meta.style.is_empty() || meta.style == KEY_STYLE_STRING)
+                && meta.tag.is_none()
+                && meta.alias.is_none()
+            {
+                meta.style = "double";
+            } // patchcov: coverage tolerate-line reason="defensive: a tostring-created key has no pre-existing quoting, tag or alias on the reconciled tree (#9492)"
+        } // patchcov: coverage tolerate-line reason="unreachable from the yq runner: it marks only where the value is an object, whose tree `as_object_tree` made an `Object` (#9492)"
     }
 
     /// The subtree for object key `key`, mutably, adding an empty one when the node has none
@@ -9041,6 +9175,14 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
         return GenericResult::Owned(tostring_owned::<S>(owned));
     }
 
+    // #9492: a string produced by yq's `tostring` of a non-string value has `"double"` style.
+    if S::TAG == EvalTag::Yq
+        && matches!(strip_parens(expr), Expr::Builtin(Builtin::Style))
+        && matches!(&owned, OwnedValue::String(s) if super::tostring_style::is_marked(s))
+    {
+        return GenericResult::Owned(OwnedValue::String("double".into()));
+    }
+
     // ADR-0028: the round trip below drops a spelled null's text, which these keep.
     if let Some(answer) =
         crate::jq::eval::yq_spelled_elements_builtin::<S>(strip_parens(expr), &owned)
@@ -9883,6 +10025,12 @@ fn put_node_texts<S: EvalSemantics, C: DocumentCursor>(
         let put = |child: &mut OwnedValue, at: &C| {
             if matches!(child, OwnedValue::Array(_) | OwnedValue::Object(_)) {
                 put_node_texts::<S, C>(child, at, &below, scope);
+            } else if let OwnedValue::String(s) = child {
+                if below.iter().any(|(path, _)| path.is_empty())
+                    && yq_string_cursor_is_non_str(at, &at.value())
+                {
+                    super::tostring_style::mark_non_str_source(s);
+                }
             }
         };
         match (&mut *value, step) {
@@ -51166,7 +51314,7 @@ fn eval_has_generic<S: EvalSemantics, V: DocumentValue>(
             let owned = to_owned_cursor::<S, _>(&c).ok()?;
             // A mapping compares the node's text, an array reads an index (#8734).
             match tag_forced_text::<S, _>(&c, &c.value(), &owned) {
-                Some(text) if listed_object::<S, V>(&value).is_some() => text,
+                Some(text) if listed_object::<S, V>(&value).is_some() => OwnedValue::String(text),
                 _ => owned,
             }
         }
@@ -51186,7 +51334,7 @@ fn tag_forced_text<S: EvalSemantics, C: DocumentCursor>(
     cursor: &C,
     value: &C::Value,
     owned: &OwnedValue,
-) -> Option<OwnedValue> {
+) -> Option<super::value::SharableString> {
     if S::TAG != EvalTag::Yq
         || !matches!(owned, OwnedValue::Null | OwnedValue::Bool(_))
         || cursor.is_alias()
@@ -51194,7 +51342,7 @@ fn tag_forced_text<S: EvalSemantics, C: DocumentCursor>(
     {
         return None;
     }
-    Some(OwnedValue::String(value.as_str()?.into()))
+    Some(value.as_str()?.into())
 }
 
 /// The fields a key-listing builtin (`keys`, `keys_unsorted`, `length`, `has`) reads (#3556).
@@ -63656,6 +63804,19 @@ fn path_context_resolve_absent<S: EvalSemantics, V: DocumentValue>(
         Ok(match b {
             Builtin::Line | Builtin::Column => Some(OwnedValue::Int(0)),
             Builtin::Style
+                if S::TAG == EvalTag::Yq
+                    && matches!(
+                        &pos.node,
+                        PathNode::Owned(v, _)
+                            if matches!(
+                                v.as_ref(),
+                                OwnedValue::String(s) if super::tostring_style::is_marked(s)
+                            )
+                    ) =>
+            {
+                Some(OwnedValue::String("double".into()))
+            }
+            Builtin::Style
             | Builtin::Anchor
             | Builtin::LineComment
             | Builtin::HeadComment
@@ -63951,12 +64112,22 @@ fn yq_eval_node_meta_at<S: EvalSemantics, V: DocumentValue>(
         })
     };
     if let Some(c) = owned_identity_live_key_node(id).or_else(kept_node) {
+        if matches!(builtin, Builtin::Style) && yq_tostring_overrides_cursor_style(value, &c) {
+            return Ok(Some(OwnedValue::String("double".into())));
+        }
         return match eval_builtin::<S, V>(builtin, c.value(), false, Some(c)) {
             GenericResult::Owned(v) => Ok(Some(v)),
             GenericResult::Error(e) => Err(e),
             // patchcov: coverage tolerate-line reason="unreachable: eval_builtin for the eight node-metadata getters only returns GenericResult::Owned or GenericResult::Error (#4712)"
             _ => Ok(None),
         };
+    }
+    if matches!(builtin, Builtin::Style)
+        && matches!(value, OwnedValue::String(s) if super::tostring_style::is_marked(s))
+    {
+        return Ok(Some(OwnedValue::String(
+            yq_tostring_style_at_identity(value, id).into(),
+        )));
     }
     Ok(match builtin {
         Builtin::Line | Builtin::Column => Some(OwnedValue::Int(0)),
@@ -69183,7 +69354,23 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
         }
 
         Builtin::Style => {
-            let style = cursor.map_or("", |c| node_style_getter(&c));
+            let mut style = cursor.map_or("", |c| node_style_getter(&c));
+            if S::TAG == EvalTag::Yq
+                && style.is_empty()
+                && super::tostring_style::has_marks()
+                && super::presentation_bridge::active()
+            {
+                if let Some(c) = cursor {
+                    let decoded = value.as_str();
+                    if bridged_tostring_double_style(
+                        c.doc_text().as_ptr() as usize,
+                        c.node_id(),
+                        decoded.as_deref(),
+                    ) {
+                        style = "double";
+                    }
+                }
+            }
             GenericResult::Owned(OwnedValue::String(style.into()))
         }
 
@@ -71001,14 +71188,31 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     if text.ends_with('\n') {
                         text.pop();
                     }
-                    GenericResult::Owned(OwnedValue::String(text.into()))
+                    let mut s = super::value::SharableString::from(text);
+                    super::tostring_style::mark(&mut s);
+                    GenericResult::Owned(OwnedValue::String(s))
                 }
                 None => {
-                    if let Some(text) = cursor
+                    if let Some(mut s) = cursor
                         .as_ref()
                         .and_then(|c| tag_forced_text::<S, _>(c, &value, &owned))
                     {
-                        return GenericResult::Owned(text);
+                        super::tostring_style::mark(&mut s);
+                        return GenericResult::Owned(OwnedValue::String(s));
+                    }
+                    if let OwnedValue::String(mut s) = owned {
+                        if S::TAG == EvalTag::Yq
+                            && cursor
+                                .as_ref()
+                                .is_some_and(|c| yq_string_cursor_is_non_str(c, &value))
+                        {
+                            super::tostring_style::mark(&mut s);
+                            return GenericResult::Owned(OwnedValue::String(s));
+                        }
+                        return GenericResult::Owned(tostring_owned_styled::<S>(
+                            OwnedValue::String(s),
+                            false,
+                        ));
                     }
                     // #1130: a container the source wrote in flow style stringifies in flow style.
                     let flow = cursor.is_some_and(|c| c.style() == "flow");
@@ -78562,7 +78766,14 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 })
         };
         if let Some(c) = owned_identity_live_key_node(&id).or_else(kept_node) {
-            let outputs = eval_builtin::<S, V>(builtin, c.value(), optional, Some(c));
+            let outputs = if S::TAG == EvalTag::Yq
+                && matches!(builtin, Builtin::Style)
+                && yq_tostring_overrides_cursor_style(&value, &c)
+            {
+                GenericResult::Owned(OwnedValue::String("double".into()))
+            } else {
+                eval_builtin::<S, V>(builtin, c.value(), optional, Some(c))
+            };
             let mut downstream: Option<Flow> = None;
             let flow = drain_result_generic::<V>(outputs, &mut |item| {
                 let output = match owned_identity_materialize::<V, S>(item) {
@@ -78593,6 +78804,21 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 }
             });
             return downstream.unwrap_or(flow);
+        } else if S::TAG == EvalTag::Yq
+            && matches!(builtin, Builtin::Style)
+            && matches!(&*value, OwnedValue::String(s) if super::tostring_style::is_marked(s))
+        {
+            let output = OwnedValue::String(yq_tostring_style_at_identity(&value, &id).into());
+            let mut next = id.with_key_node(false).without_meta();
+            next.meta &= META_UNPLACED;
+            next.apply_yq_replace_at_parent();
+            return eval_owned_identity_stages::<S, V>(
+                rest,
+                Cow::Owned(output),
+                next,
+                optional,
+                tail,
+            );
         }
     }
     if S::TAG == EvalTag::Yq && id.exact_meta_cursor && !id.key_node {

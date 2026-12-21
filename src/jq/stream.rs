@@ -1182,6 +1182,9 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
             // caller exists), so there is no jq convention to protect here.
             out.write_str(literal)
         }
+        OwnedValue::String(s) if super::tostring_style::is_marked(s) => {
+            write_go_yaml_double_quoted(out, s)
+        }
         OwnedValue::String(s) => stream_yaml_string_in(out, s, indent_spaces == 0 && depth > 0),
         OwnedValue::Array(arr) => {
             if arr.is_empty() {
@@ -1255,38 +1258,67 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
             if obj.is_empty() {
                 return out.write_str("{}");
             }
-            let mut entries: Vec<(&str, &OwnedValue)> = obj.occurrences().collect();
+            let mut entries: Vec<(&str, Option<&super::SharableString>, &OwnedValue)> =
+                if obj.has_shadows() {
+                    obj.occurrences().map(|(k, v)| (k, None, v)).collect()
+                } else {
+                    obj.iter_stored()
+                        .map(|(k, v)| (k.as_str(), Some(k), v))
+                        .collect()
+                };
             if sort_keys {
                 crate::util::sort::sort_slice_by(&mut entries, |a, b| a.0.cmp(b.0));
             }
             if indent_spaces == 0 {
                 // Flow style
                 out.write_char('{')?;
-                for (i, (key, val)) in entries.into_iter().enumerate() {
+                for (i, (key, stored_key, val)) in entries.into_iter().enumerate() {
                     if i > 0 {
                         out.write_str(", ")?;
                     }
-                    stream_yaml_string_in(out, key, true)?;
+                    if stored_key.is_some_and(super::tostring_style::is_marked) {
+                        write_go_yaml_double_quoted(out, key)?;
+                    } else {
+                        stream_yaml_string_in(out, key, true)?;
+                    }
                     out.write_str(": ")?;
                     stream_owned_value_yaml_at_depth(val, out, "", 0, unit, sort_keys, depth + 1)?;
                 }
                 out.write_char('}')
             } else {
                 // Block style
-                for (i, (key, val)) in entries.into_iter().enumerate() {
+                for (i, (key, stored_key, val)) in entries.into_iter().enumerate() {
                     if i > 0 {
                         out.write_char('\n')?;
                         out.write_str(indent)?;
                     }
-                    stream_yaml_string(out, key)?;
+                    let marked_key = stored_key.is_some_and(super::tostring_style::is_marked);
+                    let explicit_key = marked_key && !crate::yaml::go_yaml_key_is_simple(key);
+                    if explicit_key {
+                        out.write_str("? ")?;
+                        write_go_yaml_double_quoted(out, key)?;
+                        out.write_char('\n')?;
+                        out.write_str(indent)?;
+                    } else if marked_key {
+                        write_go_yaml_double_quoted(out, key)?;
+                    } else {
+                        stream_yaml_string(out, key)?;
+                    }
                     out.write_str(":")?;
-                    // For nested containers, put on next line with extra indent
+                    // For nested containers, put on next line with extra indent (or inline on `: `
+                    // at compact indent behind an explicit `? ` key, as go-yaml writes it).
                     if matches!(val, OwnedValue::Array(_) | OwnedValue::Object(_))
                         && !is_empty_container(val)
                     {
-                        out.write_char('\n')?;
-                        let child_indent = deeper_indent(indent, indent_spaces, unit);
-                        out.write_str(&child_indent)?;
+                        let child_indent = if explicit_key {
+                            out.write_char(' ')?;
+                            compact_indent(indent)
+                        } else {
+                            out.write_char('\n')?;
+                            let child_indent = deeper_indent(indent, indent_spaces, unit);
+                            out.write_str(&child_indent)?;
+                            child_indent
+                        };
                         stream_owned_value_yaml_at_depth(
                             val,
                             out,
@@ -1330,6 +1362,7 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
 /// [`go_yaml_multiline_scalar`].
 fn block_scalar_at(value: &OwnedValue, indent: &str, digit: usize) -> Option<String> {
     match value {
+        OwnedValue::String(s) if super::tostring_style::is_marked(s) => None,
         OwnedValue::String(s) => go_yaml_multiline_scalar(s, indent, digit),
         _ => None,
     }

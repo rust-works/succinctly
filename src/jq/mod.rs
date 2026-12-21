@@ -187,6 +187,8 @@ mod slice;
 pub use slice::literal_slice_range;
 pub mod stream;
 mod tail_call;
+#[doc(hidden)]
+pub mod tostring_style;
 pub mod utf8_document;
 // Copy-on-write instrumentation for the shared containers (#2999). Compiled
 // under `std`/`test` like `util::select_stats`; the wrappers' call sites are
