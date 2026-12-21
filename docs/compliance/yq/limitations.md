@@ -207,9 +207,10 @@ consequences are recorded divergences/limitations rather than matches:
   `del(.a) | .b.p = 9` reaches `c` too, as in yq, and so does a write through a mapping that merged `<<: *x`, or through an anchor nested in the removed node.
   An alias inside the removed node follows it to the positions the node lives on at, also when a write replaced the node instead ([#9269](https://github.com/rust-works/succinctly/issues/9269)).
   Only the YAML text differs: yq prints `b: *x` / `c: *x` with no `&x` anywhere (the unreadable-output case above), and here the value is written out at each position.
-  Two shapes are still written at too few positions ([#9288](https://github.com/rust-works/succinctly/issues/9288)).
-  A mapping that merged a mapping which itself merges the removed one does not pass a write on (`del(.a) | .m.p = 9` over `a: &x {p: 1}`, `e: &y {<<: *x}`, `m: {<<: *y}` changes `m` only, where yq changes `e` too).
+  So does a mapping that merged a mapping which itself merges the removed one ([#9288](https://github.com/rust-works/succinctly/issues/9288)).
+  Some shapes still differ ([#9491](https://github.com/rust-works/succinctly/issues/9491)).
   Appending to the sequence that holds the aliases ends their sharing once the declaration is gone (`del(.l[0]) | .l += [1] | .z.p = 9` over `l: [&x {p: 1}, *x]`, `z: *x` changes `z` only, where yq changes `.l[0]` too).
+  An alias of a mapping that itself merges the removed one does not follow (`c: [*x, *y]` over `e: &y {<<: *x}`), and a replaced source that itself merges is still read as it was (`.e = {"p": 6} | .m.p = 9` over `m: {<<: *y}`).
   `del` and `delpaths` rebase the alias table, merged members, and write targets past removed sequence items
   ([#8762](https://github.com/rust-works/succinctly/issues/8762)), so `del(.items[0]) | .items[0].n = 9`,
   `del(.s[0]) | .s[1].k = 2`, `del(.s[0, 2])`, and multi-path `delpaths([["s",0],["x",0]])`

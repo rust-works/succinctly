@@ -4775,14 +4775,11 @@ pub mod alias_identity {
                 is_replaced_above(src)
             }
         };
+        // A member read through a `<<` that stays in the value as a key is not listed there, and is
+        // merged all the same (#9288).
         let still_merged = |m: &MergedMember| {
-            matches!(
-                (
-                    get_value_at_path(pre, &m.member),
-                    get_value_at_path(pre, &m.render_home)
-                ),
-                (Some(member), Some(home)) if member.identical(&home)
-            )
+            same_node(pre, &m.member, &m.render_home)
+                || unlisted_member(pre, &m.member, &m.render_home)
         };
 
         // A write directly *at* an anchor edits that anchor in place (keeping its group intact),
@@ -5076,6 +5073,10 @@ pub mod alias_identity {
             let Some(node) = position_key(&member.render_home) else {
                 continue;
             };
+            // An unlisted member holds no copy of the node, so it is no home for the others.
+            if unlisted_member(pre, &member.member, &member.render_home) {
+                continue;
+            }
             surviving_by_home
                 .entry(node.clone())
                 .or_default()
