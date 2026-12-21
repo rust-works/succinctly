@@ -62232,22 +62232,21 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
     }
     #[cfg(feature = "std")]
-    if S::TAG == EvalTag::Yq && alias_identity::unexploded() {
-        if body_may_need_splitting(filter_expr) {
-            let doc = match to_owned::<S, _>(&input) {
-                Ok(doc) => doc,
-                Err(e) => return suppress_or_raise(e, optional),
+    if S::TAG == EvalTag::Yq && alias_identity::unexploded() && body_may_need_splitting(filter_expr)
+    {
+        let doc = match to_owned::<S, _>(&input) {
+            Ok(doc) => doc,
+            Err(e) => return suppress_or_raise(e, optional),
+        };
+        if let Some(updates) = update_as_document_updates::<S>(path_expr, filter_expr, &doc) {
+            return match eval_owned_multi::<S>(&Expr::Pipe(updates.into()), &doc) {
+                Ok(outputs) => match outputs.into_iter().last() {
+                    Some(out) => QueryResult::Owned(out),
+                    None => QueryResult::None,
+                },
+                Err(EvalEscape::Error(e)) => suppress_or_raise(e, optional),
+                Err(escape) => escape.into(),
             };
-            if let Some(updates) = update_as_document_updates::<S>(path_expr, filter_expr, &doc) {
-                return match eval_owned_multi::<S>(&Expr::Pipe(updates.into()), &doc) {
-                    Ok(outputs) => match outputs.into_iter().last() {
-                        Some(out) => QueryResult::Owned(out),
-                        None => QueryResult::None,
-                    },
-                    Err(EvalEscape::Error(e)) => suppress_or_raise(e, optional),
-                    Err(escape) => escape.into(),
-                };
-            }
         }
     }
     eval_update_impl::<W, S>(
