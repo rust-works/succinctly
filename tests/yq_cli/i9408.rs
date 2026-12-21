@@ -11,6 +11,15 @@ const DOC: &str = "s: [4, 6]\nm: {a: 1, b: {c: 2}}\ni: {7: x, true: y, 1.50: z}\
 #[rustfmt::skip]
 const ROWS: &[(&str, &str)] = &[
     (".s[1] | key + 0 | path", "[\"s\",\"1\"]\n"),
+    // A list index that is not there has no place; a mapping key that is not there keeps one.
+    (".s[5] | key + 0 | path", "[]\n"),
+    (".zz[0] | key + 0 | path", "[]\n"),
+    (".s[5][0] | key + 0 | path", "[]\n"),
+    (".s[2] | key + 0 | path", "[]\n"),
+    (".s[5] | key + 1 | . == 6 | key", ""),
+    (".s[-1] | key + 0 | path", "[\"s\",\"1\"]\n"),
+    (".zz | key + 0 | path", "[\"zz0\"]\n"),
+    (".m.zz | key + \"y\" | path", "[\"m\",\"zzy\"]\n"),
     (".s[1] | key - 1 | path", "[\"s\",\"0\"]\n"),
     (".s[1] | key / 4 | path", "[\"s\",\"0.25\"]\n"),
     (".s[1] | key + 0 | parent", "[4,6]\n"),

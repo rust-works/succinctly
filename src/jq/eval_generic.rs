@@ -71591,6 +71591,17 @@ impl<V: DocumentValue> OwnedIdentity<V> {
     /// The identity of `component` inside `parent`, whose identity is `self`.
     fn child(&self, parent: &Rc<OwnedValue>, component: OwnedValue) -> Self {
         let root = owned_child_token(self.root, &component);
+        // A list index that is not there has no place in yq (#9408): `.s[5] | key + 0 | path` is
+        // `[]`, where a mapping key that is not there keeps one (`.zz | key + 0 | path`).
+        let present = match (parent.as_array(), &component) {
+            (Some(items), OwnedValue::Int(i)) => match usize::try_from(*i) {
+                Ok(i) => i < items.len(),
+                Err(_) => usize::try_from(i.unsigned_abs()).is_ok_and(|n| n <= items.len()),
+            },
+            (Some(_), _) => false,
+            (None, _) => parent.as_object().is_some(),
+        };
+        let placed = present && self.has_placed_items();
         let ancestor_slice_meta = if self.ancestor_slice_meta.is_some()
             || self.slice_members.is_some()
             || self.exact_meta_cursor
@@ -71646,8 +71657,8 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_detached: self.origin_detached,
             origin_at_root: false,
             origin_src: self.origin_src.clone(),
-            placed_index: self.has_placed_items(),
-            placed_items: self.has_placed_items(),
+            placed_index: placed,
+            placed_items: placed,
         }
     }
 
