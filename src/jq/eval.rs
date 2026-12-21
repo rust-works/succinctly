@@ -46,7 +46,7 @@ use super::document::{
     effective_value_cursors_checked, key_display_string, key_display_string_kind, stream_len,
     tail_gap_ok, DisplayKeyGuard, DocumentCursor, DocumentElements, DocumentFields,
 };
-use super::eval_generic::YqKeyRead;
+use super::eval_generic::{AncestorChain, YqKeyRead};
 use super::glob::yq_match_key;
 #[cfg(feature = "std")]
 use super::input_lines::LineHighs;
@@ -62562,11 +62562,6 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         && super::eval_generic::update_body_can_be_placed(filter_expr)
         && !changed_ancestor::reads_changed_ancestor(path_expr, filter_expr);
     let positioned = rewritten || placed;
-    // #9343: an alias target climbs from the alias's own position, and a redirected one stands at
-    // the anchor's, so such a target keeps the route it had before the filter could climb.
-    let climbing = S::TAG == EvalTag::Yq
-        && positioned
-        && super::eval_generic::path_context_resolves_by_climbing(filter_expr);
 
     // #2974: jq's `|=` is `_modify(paths; f)`, a `reduce path(paths) as $p`
     // that updates one path before asking for the next, so a filter that
@@ -62621,6 +62616,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 pre: None,
                 shares_pre: false,
                 placed: false,
+                alias: None,
             });
             // #3036: a root path before any write updates the document
             // `|=` was called on, untouched -- see the eager loop below.
@@ -62877,8 +62873,12 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // Only aliases can make a node hold itself; without one, `.m = parent` copies a value.
         && !(alias_identity::active()
             && body_copies_a_node_into_itself(&paths, filter_expr, &result));
+    // #9352: a body of writes that runs from the target's position writes the shared node too.
+    let writes_in_place =
+        S::TAG == EvalTag::Yq && positioned && body_is_write_chain(filter_expr, false);
     let update_redirect = alias_identity::Redirect {
         through_terminal: body_on_document
+            || writes_in_place
             || (is_alias_sensitive_assign(filter_expr) && !assigns_to_its_own_target(filter_expr)),
         fan_out_iterate: true,
         collapse_slices: true,
@@ -62916,7 +62916,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         && (reads_on_document
             || replaces_members
             || targeted.iter().any(|(target, alias)| {
-                body_needs_document(target, alias.is_some(), filter_expr, &result)
+                body_needs_document(target, alias.is_some(), positioned, filter_expr, &result)
             }));
     // yq runs an update's targets from the last to the first and a `with`'s from the first to the
     // last (#8209), which shows once two of them write one node. The parser keeps the group a
@@ -62926,6 +62926,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
     let (mut paths, target_aliases): (Vec<Expr>, Vec<Option<Expr>>) = targeted.into_iter().unzip();
     let target_was_alias: Vec<bool> = target_aliases.iter().map(Option::is_some).collect();
+    let alias_targets = alias_target_positions(positioned, &target_aliases, &result);
 
     // yq's slice-assignment no-op (#1101, generalized to any chain depth by
     // #1116) — `update_path` itself now no-ops the *write* whenever it
@@ -63096,6 +63097,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     pre_update: pre_update.as_ref(),
                     shares_pre,
                     placed,
+                    alias_targets: &alias_targets,
                     redirect: update_redirect,
                     first_write,
                 },
@@ -63113,7 +63115,13 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     for idx in 0..paths.len() {
         if body_on_document {
             let on_document = reads_on_document
-                || body_needs_document(&paths[idx], target_was_alias[idx], filter_expr, &result)
+                || body_needs_document(
+                    &paths[idx],
+                    target_was_alias[idx],
+                    positioned,
+                    filter_expr,
+                    &result,
+                )
                 || (replaces_members
                     && !is_root_path(&paths[idx])
                     && body_replaces_merged_members(&paths[idx], filter_expr, &result, true));
@@ -63136,12 +63144,13 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Err(escape) => return escape.into(),
             }
         }
-        let pos = (positioned && !(climbing && target_was_alias[idx])).then(|| UpdatePos {
+        let pos = positioned.then(|| UpdatePos {
             path: base.clone(),
             base_len: base.len(),
             pre: pre_update.as_ref(),
             shares_pre,
             placed,
+            alias: alias_targets.get(idx).and_then(Option::as_ref),
         });
         // #3036: a root path before any successful write still updates the
         // original document. A pending deletion leaves it untouched (#3030),
@@ -63358,6 +63367,7 @@ struct AliasDetachUpdateCfg<'a> {
     pre_update: Option<&'a Rc<OwnedValue>>,
     shares_pre: bool,
     placed: bool,
+    alias_targets: &'a [Option<AliasTarget>],
     redirect: alias_identity::Redirect,
     first_write: (bool, u32),
 }
@@ -63412,6 +63422,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
             pre: cfg.pre_update,
             shares_pre: cfg.shares_pre,
             placed: cfg.placed,
+            alias: cfg.alias_targets.get(idx).and_then(Option::as_ref),
         });
         let step_pre = result.clone();
         match rehome.resolve(&paths[idx], &initial_pre, &result, cfg.redirect) {
@@ -64196,10 +64207,19 @@ fn body_copies_a_node_into_itself(targets: &[Expr], body: &Expr, doc: &OwnedValu
 /// Whether the update at `target` has to run as writes to the document (#9311): its body, which
 /// [`body_runs_on_document`], goes through an alias below the target, or asks a condition of a
 /// target that is an alias itself (`was_alias`; `target` is the anchor's node by then), or reads the
-/// position of one, which is not the anchor's (#9320).
-fn body_needs_document(target: &Expr, was_alias: bool, body: &Expr, doc: &OwnedValue) -> bool {
+/// position of one, which is not the anchor's (#9320) and which a `positioned` body is given, or
+/// copies an alias below the target (#9410).
+fn body_needs_document(
+    target: &Expr,
+    was_alias: bool,
+    positioned: bool,
+    body: &Expr,
+    doc: &OwnedValue,
+) -> bool {
     !is_root_path(target)
-        && ((was_alias && (!is_alias_sensitive_assign(body) || needs_path_context(body)))
+        && ((was_alias
+            && !positioned
+            && (!is_alias_sensitive_assign(body) || needs_path_context(body)))
             || body_reaches_through_alias(target, body, doc)
             || body_copies_an_alias(target, body, doc))
 }
@@ -66455,6 +66475,7 @@ fn yq_last_failing_target<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             pre: None,
             shares_pre: false,
             placed,
+            alias: None,
         });
         // The root, a parent of every other target, is never named after another here
         // ([`yq_concrete_replay_declined`]), so it is written last, as a sub-path is.
@@ -71314,7 +71335,7 @@ fn rebase_remaining_update_paths(remaining: &mut [Expr], ops: &[RemovalOp]) {
 /// `Null` as an error -- but once that arm learned to no-op for a genuine
 /// read-through, the hardcoded `false` started swallowing the real error for
 /// `null | (.a[0:1]|.) |= null`, which jq raises.
-fn is_effectively_identity(expr: &Expr) -> bool {
+pub(crate) fn is_effectively_identity(expr: &Expr) -> bool {
     match unwrap_path_component(expr).0 {
         Expr::Identity => true,
         Expr::Pipe(inner) => inner.iter().all(is_effectively_identity),
@@ -72893,9 +72914,54 @@ struct UpdatePos<'a> {
     /// ([`eval_placed_update_body`](super::eval_generic::eval_placed_update_body), #9342) and is
     /// not rewritten for it: it navigates before it reads where it stands.
     placed: bool,
+    /// Set where the target is an alias.
+    alias: Option<&'a AliasTarget>,
+}
+
+/// Where an update's alias target stands, below the update's input (#9352): yq reads the alias's
+/// own position at the target itself and the anchor's anywhere below it.
+struct AliasTarget {
+    alias: Vec<OwnedValue>,
+    anchor: Vec<OwnedValue>,
+}
+
+/// The [`AliasTarget`] of each target, none of them where the filter reads no position.
+fn alias_target_positions(
+    positioned: bool,
+    aliases: &[Option<Expr>],
+    doc: &OwnedValue,
+) -> Vec<Option<AliasTarget>> {
+    if !positioned || aliases.iter().all(Option::is_none) {
+        return Vec::new();
+    }
+    let through = alias_identity::Redirect {
+        through_terminal: true,
+        ..alias_identity::Redirect::SINGLE
+    };
+    let position = |alias: &Expr| {
+        let mut anchor = vec![alias.clone()];
+        alias_identity::redirect_paths(&mut anchor, doc, through);
+        Some(AliasTarget {
+            alias: alias_identity::concrete_steps(alias, doc)?,
+            anchor: alias_identity::concrete_steps(anchor.first()?, doc)?,
+        })
+    };
+    aliases
+        .iter()
+        .map(|alias| alias.as_ref().and_then(position))
+        .collect()
 }
 
 impl UpdatePos<'_> {
+    /// This position, standing at `steps` below the update's input.
+    fn at(&self, steps: &[OwnedValue]) -> Self {
+        let mut at = self.clone();
+        at.path.truncate(self.base_len);
+        at.path.extend_from_slice(steps);
+        at.alias = None;
+        at
+    }
+
     /// The position of `component` inside the value this one describes.
     fn child(&self, component: OwnedValue) -> Self {
         let mut path = vec_with_capacity(self.path.len() + 1);
@@ -72907,6 +72973,7 @@ impl UpdatePos<'_> {
             pre: self.pre,
             shares_pre: self.shares_pre,
             placed: self.placed,
+            alias: self.alias,
         }
     }
 
@@ -72922,6 +72989,7 @@ impl UpdatePos<'_> {
             pre: self.pre,
             shares_pre: self.shares_pre,
             placed: self.placed,
+            alias: self.alias,
         }
     }
 
@@ -72971,9 +73039,15 @@ impl UpdatePos<'_> {
 
     /// The node each component of the path is taken from, for a [`placed`](Self::placed) filter,
     /// or `None` where one it may climb to is not at hand: above the update's own input
-    /// (`.x | .a |= (.k | parent | parent | parent)`).
+    /// (`.x | .a |= (.k | parent | parent | parent)`). With them, those of the anchor where the
+    /// target is an alias.
     #[inline(never)]
-    fn ancestors(&self, filter_expr: &Expr) -> Option<Vec<(Rc<OwnedValue>, OwnedValue)>> {
+    fn ancestors(&self, filter_expr: &Expr) -> Option<(AncestorChain, Option<Rc<AncestorChain>>)> {
+        if let Some(target) = self.alias {
+            let (chain, _) = self.at(&target.alias).ancestors(filter_expr)?;
+            let (home, _) = self.at(&target.anchor).ancestors(filter_expr)?;
+            return Some((chain, Some(Rc::new(home))));
+        }
         // The prefix describes another update's input, not its target.
         if super::eval_generic::ambient_stale_len() > 0 {
             return None;
@@ -72990,7 +73064,7 @@ impl UpdatePos<'_> {
             };
             out.push((node, component.clone()));
         }
-        Some(out)
+        Some((out, None))
     }
 }
 
@@ -73024,6 +73098,14 @@ fn nests_parent_reading_update(filter: &Expr) -> bool {
     any_subexpr(
         filter,
         &mut |e| matches!(e, Expr::Update { filter, .. } if reads_parent(filter)),
+    )
+}
+
+/// Whether an update nested in `filter` writes the very node it is given (`. |= f`).
+fn updates_its_own_input(filter: &Expr) -> bool {
+    any_subexpr(
+        filter,
+        &mut |e| matches!(e, Expr::Update { path, .. } if is_root_path(path)),
     )
 }
 
@@ -73196,6 +73278,8 @@ fn position_update_filter<S: EvalSemantics>(
     if pos.placed || !needs_path_context(filter_expr) {
         return Ok(None);
     }
+    let at_alias = pos.alias.map(|target| pos.at(&target.alias));
+    let pos = at_alias.as_ref().unwrap_or(pos);
     let parent_of = |n: usize| -> Result<Option<OwnedValue>, EvalError> { Ok(pos.ancestor(n)) };
     super::eval_generic::resolve_path_context_at::<S>(
         filter_expr,
@@ -73604,10 +73688,11 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     let output = match pos {
         Some(pos) => super::eval_generic::with_absolute_update_base(
             // A placed filter's own positions are absolute, and its nested updates extend those.
-            if pos.placed {
-                Vec::new()
-            } else {
-                pos.path.clone()
+            match pos.alias {
+                _ if pos.placed => Vec::new(),
+                // #9352: an update below an alias stands where the anchor does.
+                Some(target) if !updates_its_own_input(filter_expr) => pos.at(&target.anchor).path,
+                _ => pos.path.clone(),
             },
             pos.pre
                 .filter(|_| pos.shares_pre)
@@ -77794,7 +77879,7 @@ fn nested_pipe_may_reemit(body: &Expr) -> bool {
 fn eval_placed_multi_first<S: EvalSemantics>(
     expr: &Expr,
     input: &OwnedValue,
-    ancestors: &[(Rc<OwnedValue>, OwnedValue)],
+    ancestors: &(AncestorChain, Option<Rc<AncestorChain>>),
     reentry: Reentry,
 ) -> Result<Option<OwnedValue>, EvalEscape> {
     // yq's empty-stage rule for a pipe nested in the filter (#9116) is not one this route knows.

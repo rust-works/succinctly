@@ -246,11 +246,10 @@ fn a_parent_read_on_an_alias_target_writes_nothing_through_it() {
                 r#"with(.svcs.own; .n = 7 | select((.n | parent | key) == "own") | .n = 9)"#,
                 own,
             ),
-            // With an earlier write this is not yq's answer, which has `tmpl.n` 7 too (#9352):
-            // pinned so that a change to the route is noticed.
+            // The write ahead of the `select` reaches the shared node (#9352).
             (
                 r#"with(.svcs.web; .n = 7 | select((.n | parent | key) == "web") | .n = 9)"#,
-                r#"{"tmpl":{"n":1,"l":[1,2]},"svcs":{"web":{"n":7,"l":[1,2]},"own":{"n":5,"l":[3]}}}"#,
+                r#"{"tmpl":{"n":7,"l":[1,2]},"svcs":{"web":{"n":7,"l":[1,2]},"own":{"n":5,"l":[3]}}}"#,
             ),
         ],
     );
