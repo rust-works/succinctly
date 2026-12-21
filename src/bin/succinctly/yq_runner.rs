@@ -27953,7 +27953,6 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let _int_mapping_keys_guard =
         (int_mapping_keys.is_some() || map_key_nodes.is_some()).then(|| {
             jq::int_mapping_keys::enter_for_node_with_key_nodes(
-                int_mapping_keys.clone().unwrap_or_default(),
                 map_key_nodes.unwrap_or_default(),
                 Some(DocumentCursor::node_id(&cursor)),
             )
