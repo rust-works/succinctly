@@ -258,15 +258,14 @@ fn a_nested_update_reads_key_and_parent_at_its_own_input_8039() -> Result<()> {
 /// An `ireduce` over a source that yields nothing answers INIT, which has no position (#9398).
 #[test]
 fn a_fold_over_nothing_has_no_position_9398() -> Result<()> {
-    for (filter, expected) in [(".x | (.d // 3 | .[]? as $v ireduce (0; $v) | key)", "")] {
-        let (stdout, code) = run_yq_stdin(filter, SPINE, &["-p=json", "-o=json", "-I0"])?;
-        assert_eq!((stdout.as_str(), code), (expected, 0), "{filter}");
-    }
+    let filter = ".x | (.d // 3 | .[]? as $v ireduce (0; $v) | key)";
+    let (stdout, code) = run_yq_stdin(filter, SPINE, &["-p=json", "-o=json", "-I0"])?;
+    assert_eq!((stdout.as_str(), code), ("", 0), "{filter}");
     Ok(())
 }
 
-/// Where the owned identity rule places a value differently from yq (an update's `ireduce` over nothing),
-/// an update reads that place as a read does (#8039,
+/// Where the owned identity rule places a value differently from yq (an update's `ireduce` over
+/// nothing), an update reads that place as a read does (#8039,
 /// recorded in `docs/compliance/yq/limitations.md`). Main answered these as yq does by accident,
 /// from no position at all; a fix to the rule changes them together with the read rows below.
 #[test]
