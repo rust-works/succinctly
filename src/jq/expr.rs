@@ -5485,6 +5485,38 @@ impl Expr {
         self.yq_dotless_bracket().is_some() || self.yq_dotless_index_expr().is_some()
     }
 
+    /// The `[., [READ], ...]` wrapper tuple `bind_ireduce_node_reads` appends to a fold's source
+    /// (#6088), with its leading `.` wrapped in a 1-stage `Pipe` no program text builds
+    /// ([`Self::pipe`] collapses 1-stage pipes).
+    ///
+    /// Marking the tuple lets yq's empty-stage rule recognize it even after a pipe's rest is cloned
+    /// into a fresh `Expr::Pipe` (e.g. `RestPipe::run_owned`, `owned_select_door`) so the wrapper
+    /// never re-emits `[]` over an empty stage (#9391, #9419).
+    pub(crate) fn yq_ireduce_node_read_tuple_of(mut items: Vec<Self>) -> Self {
+        debug_assert!(matches!(items.first(), Some(Self::Identity)));
+        if let Some(first) = items.first_mut() {
+            *first = Self::Pipe(vec![Self::Identity].into());
+        }
+        Self::Array(Box::new(Self::comma(items)))
+    }
+
+    /// Whether `self` is a wrapper tuple built by [`Self::yq_ireduce_node_read_tuple_of`] (#9419).
+    pub(crate) fn is_yq_ireduce_node_read_tuple(&self) -> bool {
+        matches!(
+            self,
+            Self::Array(inner)
+                if matches!(
+                    inner.as_ref(),
+                    Self::Comma(items)
+                        if matches!(
+                            items.first(),
+                            Some(Self::Pipe(stages))
+                                if matches!(stages.as_slice(), [Self::Identity])
+                        )
+                )
+        )
+    }
+
     /// Chain multiple expressions together.
     pub fn pipe(exprs: Vec<Self>) -> Self {
         if exprs.len() == 1 {

@@ -16458,6 +16458,7 @@ pub(crate) fn resolve_path_context_at<S: EvalSemantics>(
             at_key: false,
             parent_of: Some(parent_of),
             prefetch: None,
+            prefetch_fold: None,
             prefetch_escaped: None,
             prefetch_catch_break: None,
             jq_meta: None,
@@ -43080,7 +43081,7 @@ fn fold_together<S: EvalSemantics, V: DocumentValue>(
     // `select(false) | . as $i ireduce ({}; ...)` as yq does.
     let over_context = |operand: &Expr| {
         let mut flat: Vec<Expr> = Vec::new();
-        yq_flatten_pipe_stages(core::slice::from_ref(operand), &mut flat);
+        super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(operand), &mut flat);
         collect_yq_context::<S, V>(&flat, context, optional, cur)
     };
     // Source first, as `reduceOperator` reads it.
@@ -43193,7 +43194,7 @@ fn fold_placed<S: EvalSemantics, V: DocumentValue>(
     let keep = KeepPositions::SlicesAndAbsent;
     let over = |operand: &Expr, list: &[YqContextItem<V>]| {
         let mut flat: Vec<Expr> = Vec::new();
-        yq_flatten_pipe_stages(core::slice::from_ref(operand), &mut flat);
+        super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(operand), &mut flat);
         collect_yq_context_with_positions::<S, V>(&flat, list, optional, cur, keep)
             .map_err(Flow::Escaped)
     };
@@ -64074,6 +64075,7 @@ fn path_context_resolve_absent<S: EvalSemantics, V: DocumentValue>(
             at_key: pos.at_key,
             parent_of: None,
             prefetch: None,
+            prefetch_fold: None,
             prefetch_escaped: None,
             prefetch_catch_break: None,
             jq_meta: if S::TAG == EvalTag::Yq && !matches!(pos.node, PathNode::At(_)) {
@@ -64121,6 +64123,9 @@ struct PathContextAt<'a> {
     /// ([`owned_identity_prefetch`]); the constant route supplies none and
     /// its gate refuses such shapes up front.
     prefetch: Option<&'a PrefetchFn<'a>>,
+    /// [`Self::prefetch`] for a yq fold's source (#9419), where a later stage reading position runs
+    /// on the re-emitted unplaced node instead of declining.
+    prefetch_fold: Option<&'a PrefetchFn<'a>>,
     /// Whether an earlier [`Self::prefetch`] escaped: the stage stops where the
     /// escape stops it, so nothing built after that is delivered. Only the owned
     /// identity pipe supplies one, with its `escaped` cell; where there is no
@@ -64855,6 +64860,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                 at_key: at.at_key,
                 parent_of: at.parent_of,
                 prefetch: at.prefetch,
+                prefetch_fold: at.prefetch_fold,
                 prefetch_escaped: at.prefetch_escaped,
                 prefetch_catch_break: at.prefetch_catch_break,
                 jq_meta: if S::TAG == EvalTag::Yq {
@@ -64992,10 +64998,12 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             let init = boxed(init)?;
             let escaped_before = at.prefetch_escaped.is_some_and(|escaped| escaped());
             // #9353: a yq fold source re-emits after a stage that matched nothing, so a `key` in
-            // one stays a read.
+            // one stays a read. #9419: when prefetched through `owned_identity_prefetch`, allow
+            // later stages reading position on the re-emitted unplaced node.
             let input = if S::TAG == EvalTag::Yq {
                 let source_at = PathContextAt {
                     tracked_key: true,
+                    prefetch: at.prefetch_fold.or(at.prefetch),
                     ..*at
                 };
                 Box::new(path_context_resolve_constants::<S>(input, &source_at)?)
@@ -65227,6 +65235,7 @@ fn path_context_resolve_climbed<S: EvalSemantics>(
             None => Ok(None),
         }),
         prefetch: None,
+        prefetch_fold: None,
         prefetch_escaped: None,
         prefetch_catch_break: None,
         jq_meta: None,
@@ -74746,6 +74755,7 @@ fn owned_identity_resolve_component<S: EvalSemantics, V: DocumentValue>(
             // appear in one.
             parent_of: None,
             prefetch: None,
+            prefetch_fold: None,
             prefetch_escaped: None,
             prefetch_catch_break: None,
             jq_meta: Some(&node_meta),
@@ -75819,17 +75829,39 @@ fn eval_yq_owned_identity_fold<V: DocumentValue>(
     };
     let fold_anchor = id.anchor.or(id.base);
     let eval_reemitted =
-        |reemitted: &Expr| -> Result<Vec<(OwnedValue, OwnedIdentity<V>)>, Control> {
-            let mut reemit_flat: Vec<Expr> = Vec::new();
-            super::eval::yq_flatten_keeping_dotless(
-                core::slice::from_ref(reemitted),
-                &mut reemit_flat,
-            );
+        |mut reemitted: Expr| -> Result<Vec<(OwnedValue, OwnedIdentity<V>)>, Control> {
             let empty_entry = [(
                 OwnedValue::Null,
                 OwnedIdentity::unplaced_anchored(fold_anchor),
             )];
-            collect_owned_identity_over_list::<YqSemantics, V>(&reemit_flat, &empty_entry, optional)
+            loop {
+                let mut reemit_flat: Vec<Expr> = Vec::new();
+                super::eval::yq_flatten_keeping_dotless(
+                    core::slice::from_ref(&reemitted),
+                    &mut reemit_flat,
+                );
+                let out = collect_owned_identity_over_list::<YqSemantics, V>(
+                    &reemit_flat,
+                    &empty_entry,
+                    optional,
+                )?;
+                if !out.is_empty() {
+                    return Ok(out);
+                }
+                let Some(next) =
+                    super::eval::yq_reemit_after_empty_stage_for_fold(&reemitted, &mut |prefix| {
+                        yq_positioned_prefix_yields::<YqSemantics, V>(
+                            prefix,
+                            &empty_entry[0].0,
+                            empty_entry[0].1.clone(),
+                            optional,
+                        )
+                    })
+                else {
+                    return Ok(out);
+                };
+                reemitted = next;
+            }
         };
     let eval_over_list = |expr: &Expr,
                           flat: &[Expr],
@@ -75837,7 +75869,7 @@ fn eval_yq_owned_identity_fold<V: DocumentValue>(
      -> Result<Vec<(OwnedValue, OwnedIdentity<V>)>, Control> {
         if entries.is_empty() {
             return match super::eval::yq_empty_input_reemit(expr) {
-                Some(reemitted) => eval_reemitted(&reemitted),
+                Some(reemitted) => eval_reemitted(reemitted),
                 None => Ok(Vec::new()),
             };
         }
@@ -75845,7 +75877,7 @@ fn eval_yq_owned_identity_fold<V: DocumentValue>(
         if !out.is_empty() || !yq_pipe_may_reemit(expr) {
             return Ok(out);
         }
-        match super::eval::yq_reemit_after_empty_stage(expr, &mut |prefix| {
+        match super::eval::yq_reemit_after_empty_stage_for_fold(expr, &mut |prefix| {
             for (item_val, item_id) in entries {
                 if yq_positioned_prefix_yields::<YqSemantics, V>(
                     prefix,
@@ -75858,7 +75890,7 @@ fn eval_yq_owned_identity_fold<V: DocumentValue>(
             }
             Some(false)
         }) {
-            Some(reemitted) => eval_reemitted(&reemitted),
+            Some(reemitted) => eval_reemitted(reemitted),
             None => Ok(out),
         }
     };
@@ -78304,7 +78336,10 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
         })
     };
     let prefetch = |sub: &Expr| -> Result<Vec<OwnedValue>, EvalError> {
-        owned_identity_prefetch::<S, V>(sub, value, id, optional, escaped)
+        owned_identity_prefetch::<S, V>(sub, value, id, optional, false, escaped)
+    };
+    let prefetch_fold = |sub: &Expr| -> Result<Vec<OwnedValue>, EvalError> {
+        owned_identity_prefetch::<S, V>(sub, value, id, optional, true, escaped)
     };
     let prefetch_escaped = || escaped.borrow().is_some();
     let prefetch_catch_break = |name: &str| {
@@ -78331,6 +78366,7 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
             at_key,
             parent_of: Some(&parent_of),
             prefetch: Some(&prefetch),
+            prefetch_fold: Some(&prefetch_fold),
             prefetch_escaped: Some(&prefetch_escaped),
             prefetch_catch_break: Some(&prefetch_catch_break),
             jq_meta: Some(&node_meta),
@@ -78349,6 +78385,7 @@ fn owned_identity_prefetch<S: EvalSemantics, V: DocumentValue>(
     value: &OwnedValue,
     id: &OwnedIdentity<V>,
     optional: bool,
+    fold_source: bool,
     escaped: &core::cell::RefCell<Option<Control>>,
 ) -> Result<Vec<OwnedValue>, EvalError> {
     if escaped.borrow().is_some() {
@@ -78378,12 +78415,19 @@ fn owned_identity_prefetch<S: EvalSemantics, V: DocumentValue>(
     // after a stage that matched nothing still runs once. The stages before the candidate are
     // asked at this position, through this pipe, since they read it (`key` is each member's).
     if exhausted && values.is_empty() && S::TAG == EvalTag::Yq && yq_pipe_may_reemit(sub) {
-        let reemitted = super::eval::yq_reemit_after_empty_stage(sub, &mut |prefix| {
-            yq_positioned_prefix_yields::<S, V>(prefix, value, id.clone(), optional)
-        });
+        let reemitted = if fold_source {
+            super::eval::yq_reemit_after_empty_stage_for_fold(sub, &mut |prefix| {
+                yq_positioned_prefix_yields::<S, V>(prefix, value, id.clone(), optional)
+            })
+        } else {
+            super::eval::yq_reemit_after_empty_stage(sub, &mut |prefix| {
+                yq_positioned_prefix_yields::<S, V>(prefix, value, id.clone(), optional)
+            })
+        };
         if let Some(reemitted) = reemitted {
-            // The rewrite reads no input and no path context (the candidate and every stage after
-            // it must not, as written), so any node stands in for the position.
+            let _reemit = yq_empty_reemit::enter();
+            // The rewrite reads no input and either reads no path context or (for a fold source,
+            // #9419) runs on an unplaced node, so any node stands in for the position.
             let flow = eval_each_owned::<S>(
                 &reemitted,
                 &OwnedValue::Null,
@@ -84180,6 +84224,7 @@ mod tests {
                     parent_of: None,
                     jq_meta: None,
                     prefetch: None,
+                    prefetch_fold: None,
                     prefetch_escaped: None,
                     prefetch_catch_break: None,
                     resolving: None,
