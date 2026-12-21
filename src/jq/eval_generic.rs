@@ -126,6 +126,7 @@ use super::expr::{
     ObjectKey, Origin, Pattern, PipeStages, PureArgRoute, SharedArg, StringPart, Tracked,
     YqAsWithOuter, YqBindSlot, YqBindStep, YqConstructedNodes, YqOuterDoc,
 };
+use super::node_text;
 use super::path_mode::{DocNodes, DocVal, NodeKind, Route};
 use super::slice::{
     fold_bounds, literal_component_from_values, slice_str, SliceBound, SliceBounds,
@@ -9772,7 +9773,8 @@ fn bridge_to_full_evaluator<S: EvalSemantics, V: DocumentValue>(
     let expr = rebased.as_ref();
     let rooted = reindexed_root_for::<S, _>(expr, cursor.as_ref());
     match bridge_input_over::<_, S>(expr, &value, cursor, rooted.as_deref()) {
-        Ok(owned) => {
+        Ok(mut owned) => {
+            let _texts = bridge_node_texts::<S, _>(expr, cursor.as_ref(), &mut owned);
             let _int_keys = bridge_int_mapping_keys_guard::<S, V>(expr, cursor);
             let _root = (S::TAG == EvalTag::Yq && node_origin::tracking_active()).then(|| {
                 crate::jq::eval::yq_owned_at_doc_root::enter(is_yq_root_or_owned_root::<S, _>(
@@ -9785,6 +9787,126 @@ fn bridge_to_full_evaluator<S: EvalSemantics, V: DocumentValue>(
         Err(e) if suppresses(&e, optional) => GenericResult::None,
         Err(e) => GenericResult::Error(e),
     }
+}
+
+/// Put the text of each document node `expr` encodes beside its copy in `owned`, the value of the
+/// node at `cursor`, for the owned evaluation `expr` is about to cross to (#9420, `node_text`). The
+/// guard keeps the texts readable; `None` where there are none.
+#[inline]
+fn bridge_node_texts<S: EvalSemantics, C: DocumentCursor>(
+    expr: &Expr,
+    cursor: Option<&C>,
+    owned: &mut OwnedValue,
+) -> Option<node_text::Guard> {
+    if S::TAG != EvalTag::Yq || !matches!(owned, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+        return None;
+    }
+    let cursor = cursor?;
+    let reads = node_text::Plan::of(expr);
+    if reads.is_empty() {
+        return None;
+    }
+    let (scope, guard) = node_text::enter()?;
+    let reads: Vec<_> = reads.iter().map(|(path, at)| (&path[..], *at)).collect();
+    put_node_texts::<S, C>(owned, cursor, &reads, scope);
+    Some(guard)
+}
+
+/// [`bridge_node_texts`] for `value`, the copy of the node at `cursor`, and the paths below it. A
+/// child the copy and the document do not agree on (a repeated or a merged key) gets no text.
+fn put_node_texts<S: EvalSemantics, C: DocumentCursor>(
+    value: &mut OwnedValue,
+    cursor: &C,
+    reads: &[(&[node_text::Step<'_>], usize)],
+    scope: usize,
+) {
+    use node_text::Step;
+    let own = value.source_rc().cloned();
+    let mut steps: Vec<Step<'_>> = Vec::new();
+    for (path, _) in reads {
+        if let Some(step) = path.first().filter(|step| !steps.contains(step)) {
+            steps.push(*step);
+        }
+    }
+    for step in &steps {
+        let below: Vec<_> = reads
+            .iter()
+            .filter(|(path, _)| path.first() == Some(step))
+            .map(|(path, at)| (&path[1..], *at))
+            .collect();
+        let put = |child: &mut OwnedValue, at: &C| {
+            if matches!(child, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+                put_node_texts::<S, C>(child, at, &below, scope);
+            }
+        };
+        match (&mut *value, step) {
+            (OwnedValue::Object(map), Step::Field(name)) if !map.has_shadows() => {
+                let at = cursor.value().as_object();
+                let at = at.and_then(|fields| fields.find_cursor(name).ok().flatten());
+                if let (Some(at), Some(child)) = (at, map.get_mut(*name)) {
+                    put(child, &at);
+                }
+            }
+            (OwnedValue::Object(map), Step::Iterate) if !map.has_shadows() => {
+                let mut members = Vec::new();
+                let mut rest = cursor.value().as_object();
+                while let Some((key, at, next)) = rest.and_then(|f| f.uncons_cursors()) {
+                    members.push((key_display_string(&key.value()).map(Cow::into_owned), at));
+                    rest = Some(next);
+                }
+                if members.len() != map.len() {
+                    continue;
+                }
+                for (name, at) in &members {
+                    if let Some(child) = name.as_deref().and_then(|name| map.get_mut(name)) {
+                        put(child, at);
+                    }
+                }
+            }
+            (OwnedValue::Array(items), Step::Index(index)) => {
+                let index = match usize::try_from(*index) {
+                    Ok(index) => Some(index),
+                    Err(_) => usize::try_from(index.unsigned_abs())
+                        .ok()
+                        .and_then(|back| items.len().checked_sub(back)),
+                };
+                let at = cursor.value().as_array();
+                let at = index.and_then(|i| at.and_then(|elements| elements.get_cursor(i)));
+                if let (Some(at), Some(child)) = (at, index.and_then(|i| items.get_mut(i))) {
+                    put(child, &at);
+                }
+            }
+            (OwnedValue::Array(items), Step::Iterate) => {
+                let mut rest = cursor.value().as_array();
+                for child in items.iter_mut() {
+                    let Some((at, next)) = rest.and_then(|elements| elements.uncons_cursor())
+                    else {
+                        break;
+                    };
+                    put(child, &at);
+                    rest = Some(next);
+                }
+            }
+            _ => {}
+        }
+    }
+    let by_indent: Vec<(usize, String)> = reads
+        .iter()
+        .filter(|(path, _)| path.is_empty())
+        .filter_map(|(_, at)| {
+            yq_node_yaml_text::<S, C>(Some(cursor), value, *at, false).map(|text| (*at, text))
+        })
+        .collect();
+    // Reaching a child cleared what stood beside `value`, which has not changed.
+    if by_indent.is_empty() {
+        if let Some(own) = own {
+            value.set_source(own);
+        }
+        return;
+    }
+    let mut source = own.map_or(NodeSource::origin(0, 0), |own| (*own).clone());
+    source.text = Some(Rc::new(node_text::NodeText { scope, by_indent }));
+    value.set_source(Rc::new(source));
 }
 
 /// Whether yq's `del(target)` hands on the node at `cursor` itself (#9057): `target` names only
@@ -9847,7 +9969,8 @@ fn bridge_to_full_evaluator_flow<S: EvalSemantics, V: DocumentValue>(
     let expr = rebased.as_ref();
     let rooted = reindexed_root_for::<S, _>(expr, cursor.as_ref());
     match bridge_input_over::<_, S>(expr, &value, cursor, rooted.as_deref()) {
-        Ok(owned) => {
+        Ok(mut owned) => {
+            let _texts = bridge_node_texts::<S, _>(expr, cursor.as_ref(), &mut owned);
             let result = {
                 let _int_keys = bridge_int_mapping_keys_guard::<S, V>(expr, cursor);
                 let _root = (S::TAG == EvalTag::Yq && node_origin::tracking_active()).then(|| {
@@ -9905,7 +10028,8 @@ fn bridge_to_each_owned_flow<S: EvalSemantics, V: DocumentValue>(
     let rebased = rebase_yq_del_for_cursor::<S, _>(expr, cursor.as_ref());
     let expr = rebased.as_ref();
     match bridge_ambient_input::<_, S>(expr, &value, cursor) {
-        Ok(owned) => {
+        Ok(mut owned) => {
+            let _texts = bridge_node_texts::<S, _>(expr, cursor.as_ref(), &mut owned);
             // #7260: an assignment the owned route answers writes into `owned` itself, which this
             // frame would otherwise keep while the write copied every container on its path. No
             // door ahead of that answer in `eval_each_owned` takes an assignment, so the answer is
@@ -9963,7 +10087,8 @@ fn bridge_update_flow<S: EvalSemantics, V: DocumentValue>(
     let rebased = rebase_yq_del_for_cursor::<S, _>(expr, cursor.as_ref());
     let expr = rebased.as_ref();
     match bridge_ambient_input::<_, S>(expr, &value, cursor) {
-        Ok(owned) => {
+        Ok(mut owned) => {
+            let _texts = bridge_node_texts::<S, _>(expr, cursor.as_ref(), &mut owned);
             // #7260: see `bridge_to_each_owned_flow`.
             let owned = match crate::jq::eval::owned_assign_moved::<S>(expr, owned) {
                 crate::jq::eval::OwnedStep::Handled(Ok(value)) => {
@@ -27649,13 +27774,16 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             let rooted = reindexed_root_for::<S, _>(expr, cursor.as_ref());
             // #9057: asked of the document's cursor, which the re-indexed one below is not.
             let _del = yq_del_child_input::<S, _>(expr, cursor);
+            // #9420: a yq write comes this way; the texts stay readable while the document lives.
             let rebuilt;
             let cursor = match rooted.as_deref() {
                 Some(doc) => doc.root(),
                 None => {
-                    let owned = owned_or_err!(bridge_ambient_input::<_, S>(expr, &value, cursor));
-                    rebuilt = owned_or_err!(owned.reindexed::<S>());
-                    rebuilt.root()
+                    let mut owned =
+                        owned_or_err!(bridge_ambient_input::<_, S>(expr, &value, cursor));
+                    let texts = bridge_node_texts::<S, _>(expr, cursor.as_ref(), &mut owned);
+                    rebuilt = (texts, owned_or_err!(owned.reindexed::<S>()));
+                    rebuilt.1.root()
                 }
             };
 

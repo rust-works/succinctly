@@ -47945,6 +47945,9 @@ pub(crate) fn tostring_owned_styled<S: EvalSemantics>(owned: OwnedValue, flow: b
 /// [`tostring_owned_styled`]) share.
 pub(crate) fn tostring_text<S: EvalSemantics>(value: &OwnedValue, flow: bool) -> String {
     if S::TAG == EvalTag::Yq && matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+        if let Some(text) = super::node_text::of(value, yq_tostring_indent()) {
+            return String::from(text.strip_suffix('\n').unwrap_or(text));
+        }
         return super::stream::owned_container_to_yaml_string(value, flow);
     }
     owned_to_string::<S>(value)

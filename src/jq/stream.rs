@@ -983,6 +983,9 @@ fn stream_owned_value_yaml<W: core::fmt::Write>(
 /// A flow-sourced container comes out block here, since an [`OwnedValue`]
 /// carries no source style (#739, #865).
 pub(crate) fn owned_value_to_yaml_format(value: &OwnedValue) -> String {
+    if let Some(text) = super::node_text::of(value, 2) {
+        return alloc::format!("{text}\n");
+    }
     let mut out = String::new();
     let written = match value {
         OwnedValue::String(s) => stream_yaml_root_string(&mut out, s, 2),
@@ -1031,6 +1034,9 @@ pub(crate) fn yq_encoder_indent_width(indent: usize) -> usize {
 /// [`owned_value_to_yaml_format`] with yq's `to_yaml(N)` indent (#4206). yq's encoder reads `0`
 /// as four spaces and `1` as two, takes `N` up to 9 as written, and past that writes 2.
 pub(crate) fn owned_value_to_yaml_format_indented(value: &OwnedValue, indent: usize) -> String {
+    if let Some(text) = super::node_text::of(value, yq_to_yaml_indent_width(indent)) {
+        return alloc::format!("{text}\n");
+    }
     let width = yq_encoder_indent_width(indent);
     let mut out = String::new();
     let written = match value {

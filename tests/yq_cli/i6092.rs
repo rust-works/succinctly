@@ -58,14 +58,12 @@ fn an_alternative_slot_keeps_the_nodes_style() -> Result<()> {
     Ok(())
 }
 
-/// Known gap, pinned so a change is deliberate: a write's right-hand side is read from an owned
-/// copy, which carries no node style, so a flow container interpolates as block. yq writes
-/// `got {an: apple}` here.
+/// The style is kept in a write's right side too (#9420).
 #[test]
-fn a_write_right_hand_side_interpolates_a_flow_container_as_block_gap_6092() -> Result<()> {
+fn a_write_right_hand_side_interpolates_a_flow_container_as_flow_6092() -> Result<()> {
     let (out, code) = run_yq_stdin(r#".x = "got \(.m)" | .x"#, DOC, &["-o=json"])?;
     assert_eq!(code, 0);
-    assert_eq!(out.trim_end(), r#""got an: apple""#);
+    assert_eq!(out.trim_end(), r#""got {an: apple}""#);
     Ok(())
 }
 

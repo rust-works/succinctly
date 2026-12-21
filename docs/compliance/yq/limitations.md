@@ -7853,8 +7853,10 @@ a node the source wrote in flow style (`b: [1, 2]`) stays flow (`"[1, 2]"`). jq 
 unchanged: it JSON-encodes.
 Since [#6901](https://github.com/rust-works/succinctly/issues/6901) a container that is a document node is encoded with its own presentation: a flow container nested in a block one stays flow, and the quote style, trailing comments and the `*a` of an alias the source carried survive into the text.
 The text is indented by the run's `-I` as yq's is (`0` is four spaces, `1` and `10` or more are two), since [#9029](https://github.com/rust-works/succinctly/issues/9029).
+Since [#9420](https://github.com/rust-works/succinctly/issues/9420) so is one that a write encodes on its right side or in an update body: `.l = "\(.l)"` over `l: [3, 4]` writes `"[3, 4]"`.
 Not matched:
 
+- in a write, a document node that only evaluation finds (a variable's, `parent`'s, `.[$k]`'s), one whose value the same write has already changed, any node in a write after the first of a pipe (`.one = 1 | .two = (.a | tostring)`), and any node when the filter also writes metadata (`style = "flow"`): each takes the block style.
 - a container the filter builds, rebuilt by `with_entries`, behind a write or read under `--eval-all`
   takes the block style whatever its source, and carries none of the comments, quotes or aliases.
 
@@ -7862,9 +7864,8 @@ String interpolation matches too (#6092): the slot of `"I \(.m)"` is a `to_strin
 mapping or sequence interpolates as the YAML text `to_string` makes of it (`I {an: apple}` over
 `m: {an: apple}`, `"x\([1, 2])y"` is `"x- 1\n- 2y"`), and a node written in flow style stays flow.
 The slot is read at its cursor for plain navigation and `//` of it (`"\(.m)"`, `"\(.a // "d")"`).
-Any other slot (a call, `..`, an assignment's right-hand side) is read from an owned copy, which carries
-no style, so a flow container there interpolates as block: `.x = "got \(.m)"` writes `got an: apple`
-where yq writes `got {an: apple}`.
+Any other slot (a call, `..`) is read from an owned copy, which carries no style, so a flow container there interpolates as block.
+A slot in a write's right side keeps the style under the same limits as `to_string` there (#9420, above): `.x = "got \(.m)"` writes `got {an: apple}`.
 jq mode is unchanged: it interpolates `tostring`'s JSON text, as jq does.
 
 `tojson` is unchanged and still renders compactly, without that trailing newline. Captured
