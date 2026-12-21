@@ -12672,6 +12672,14 @@ pub(crate) fn yq_spelled_elements_builtin<S: EvalSemantics>(
     }
     let mut items: Vec<OwnedValue> = items.iter().cloned().collect();
     if matches!(builtin, Builtin::GroupBy(_)) {
+        if let Some(srcs) = owned_elem_srcs(input) {
+            let keyed: Vec<(String, OwnedValue, Option<super::value::SrcRef>)> = items
+                .into_iter()
+                .zip(srcs.iter().copied())
+                .map(|(item, src)| (yq_dedup_key::<S>(Some(&item), true), item, src))
+                .collect();
+            return Some(Ok(super::eval_generic::yq_group_with_sources(keyed)));
+        }
         let keyed = items
             .into_iter()
             .map(|item| (yq_dedup_key::<S>(Some(&item), true), item));
@@ -12707,6 +12715,34 @@ pub(crate) fn yq_first_of_each_key<T>(keyed: impl ExactSizeIterator<Item = (Stri
         }
     }
     out
+}
+
+/// yq mode only (#9480): group `items` by `f`, returning the input indices of each group in
+/// first-occurrence order so a presentation pass can reassemble each member's tree without
+/// matching by value. Returns `None` if any element's key cannot be evaluated.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn yq_group_by_indices(f: &Expr, items: &[OwnedValue]) -> Option<Vec<Vec<usize>>> {
+    let _scope = by_key_scope::<YqSemantics>();
+    let mut keyed: Vec<(String, usize)> = vec_with_capacity(items.len());
+    let is_identity = matches!(unwrap_paren(f), Expr::Identity);
+    for (i, item) in items.iter().enumerate() {
+        let key = if is_identity {
+            yq_dedup_key::<YqSemantics>(Some(item), true)
+        } else {
+            let doc = alloc::rc::Rc::new(item.reindexed_without_provenance::<YqSemantics>().ok()?);
+            let first_key = match eval_reindexed_document::<YqSemantics>(f, &doc) {
+                QueryResult::None => None,
+                QueryResult::Owned(v) => Some(v),
+                QueryResult::One(v) => Some(to_owned::<YqSemantics, _>(&v).ok()?),
+                _ => return None,
+            };
+            yq_dedup_key::<YqSemantics>(first_key.as_ref(), true)
+        };
+        keyed.push((key, i));
+    }
+    Some(yq_group_in_order(keyed.into_iter()))
 }
 
 /// yq mode only (#2799): group elements by [`yq_dedup_key`], groups in order of their first
@@ -42915,6 +42951,31 @@ fn builtin_group_by<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         })
     };
     match value {
+        StandardJson::Array(elements)
+            if S::TAG == EvalTag::Yq && super::presentation_bridge::active() =>
+        {
+            let cursors = match elements.collect_cursors_checked() {
+                Ok(c) => c,
+                Err(e) => return suppress_or_raise(e, optional),
+            };
+            let mut keyed: Vec<(String, OwnedValue, Option<super::value::SrcRef>)> =
+                vec_with_capacity(cursors.len());
+            let _scope = by_key_scope::<S>();
+            for cursor in cursors {
+                let item = cursor.value();
+                let key = match collect_array_items::<W, S>(f, item.clone(), optional) {
+                    Ok(items) => items,
+                    Err(escape) => return escape,
+                };
+                let owned_item = match to_owned::<S, _>(&item) {
+                    Ok(v) => v,
+                    Err(e) => return suppress_or_raise(e, optional),
+                };
+                let (owned_item, src) = presented_at::<S, _>(&cursor, owned_item);
+                keyed.push((yq_dedup_key::<S>(key.first(), true), owned_item, src));
+            }
+            QueryResult::Owned(super::eval_generic::yq_group_with_sources(keyed))
+        }
         StandardJson::Array(elements) => {
             let items: Vec<StandardJson<'a, W>> = elements.collect();
 

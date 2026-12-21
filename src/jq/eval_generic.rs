@@ -53560,11 +53560,36 @@ fn group_by_array_generic<S: EvalSemantics, V: DocumentValue>(
     GenericResult::LazySeq(Box::new(LazySeq::from_groups::<S>(sorted, ends)))
 }
 
-/// yq's `group_by(f)` over a list of the document, for an `f` that reads where an element stands or
-/// its metadata (#9423): the key is read at the element's own node, as `unique_by` reads it. The
-/// groups are `eval::builtin_group_by`'s: an ordered map on the text of the first key, of copies of
-/// the elements, so an alias-bearing document has no mark to get wrong
-/// (see [`reordering_may_keep_cursors`]).
+/// Group `(key, value, src)` triples in yq first-occurrence order and attach each group's
+/// per-element presentation handles (#9480). De-monomorphized so callers across `eval.rs` and
+/// `eval_generic.rs` share one copy.
+#[cold]
+#[inline(never)]
+pub(crate) fn yq_group_with_sources(
+    keyed: Vec<(String, OwnedValue, Option<SrcRef>)>,
+) -> OwnedValue {
+    let groups =
+        crate::jq::eval::yq_group_in_order(keyed.into_iter().map(|(k, v, src)| (k, (v, src))));
+    let groups = groups
+        .into_iter()
+        .map(|group| {
+            let mut vals = vec_with_capacity(group.len());
+            let mut refs = vec_with_capacity(group.len());
+            for (v, src) in group {
+                vals.push(v);
+                refs.push(src);
+            }
+            with_elem_sources(OwnedValue::array_from(vals), refs)
+        })
+        .collect();
+    OwnedValue::array_from(groups)
+}
+
+/// yq's `group_by(f)` over a list of the document, for an `f` that reads where an element stands,
+/// reads its metadata (#9423), or runs while the YAML presentation gate is open (#9480): the key
+/// is read at the element's own node, as `unique_by` reads it. Under the open presentation gate,
+/// each member carries its [`SrcRef`] into its group's [`NodeSource`] so YAML output keeps its
+/// comments, flow style, anchors, tags and quoting.
 #[cold]
 #[inline(never)]
 fn yq_group_by_position<S: EvalSemantics, V: DocumentValue>(
@@ -53580,17 +53605,36 @@ fn yq_group_by_position<S: EvalSemantics, V: DocumentValue>(
         return GenericResult::Error(err);
     }
     let cursors = owned_or_suppress!(elements.collect_cursors_checked(), optional);
+    let stamp =
+        crate::jq::presentation_src::is_open() && !plain_document(cursors.len(), cursors.first());
     let _scope = by_key_scope::<S>();
+    if stamp {
+        let mut owned: Vec<(OwnedValue, Option<SrcRef>)> = vec_with_capacity(cursors.len());
+        for elem in &cursors {
+            let val = owned_or_suppress!(to_owned_cursor::<S, _>(elem), optional);
+            owned.push((val, stamp_cursor(elem)));
+        }
+        let mut keyed: Vec<(String, OwnedValue, Option<SrcRef>)> = vec_with_capacity(cursors.len());
+        for (elem, (val, src)) in cursors.into_iter().zip(owned) {
+            let key = match sort_key_generic::<S, V>(f, &elem, optional) {
+                Ok(key) => yq_dedup_key::<S>(key.as_key_slice().first(), true),
+                Err(control) => return sort_family_control(control),
+            };
+            keyed.push((key, val, src));
+        }
+        return GenericResult::Owned(yq_group_with_sources(keyed));
+    }
+    let mut owned: Vec<OwnedValue> = vec_with_capacity(cursors.len());
+    for elem in &cursors {
+        owned.push(owned_or_suppress!(to_owned_cursor::<S, _>(elem), optional));
+    }
     let mut keyed: Vec<(String, OwnedValue)> = vec_with_capacity(cursors.len());
-    for cursor in cursors {
-        let key = match sort_key_generic::<S, V>(f, &cursor, optional) {
+    for (elem, val) in cursors.into_iter().zip(owned) {
+        let key = match sort_key_generic::<S, V>(f, &elem, optional) {
             Ok(key) => yq_dedup_key::<S>(key.as_key_slice().first(), true),
             Err(control) => return sort_family_control(control),
         };
-        keyed.push((
-            key,
-            owned_or_suppress!(to_owned_cursor::<S, _>(&cursor), optional),
-        ));
+        keyed.push((key, val));
     }
     let groups = crate::jq::eval::yq_group_in_order(keyed.into_iter());
     GenericResult::Owned(OwnedValue::array_from(
@@ -71485,13 +71529,15 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             group_by_array_generic::<S, V>(f, cursors, optional)
         }
 
-        // #9423: in yq mode the bridge below hands `f` copies of the elements, which stand nowhere, so
-        // a key that reads a position or a node's metadata had none to read. Any other key answers the
-        // same from a copy and keeps the bridge, as does an input that is no array, for its wording.
+        // #9423, #9480: in yq mode the bridge below hands `f` copies of the elements, which stand
+        // nowhere and drop their document handles. Keep live cursors when `f` reads a position or
+        // node metadata, or while the YAML presentation gate is open.
         Builtin::GroupBy(f)
             if S::TAG == EvalTag::Yq
                 && cursor.is_some()
-                && (needs_path_context(f) || expr_reads_any_yq_node_getter(f))
+                && (needs_path_context(f)
+                    || expr_reads_any_yq_node_getter(f)
+                    || crate::jq::presentation_src::is_open())
                 && value.as_array().is_some() =>
         {
             yq_group_by_position::<S, V>(f, &value, cursor.as_ref(), optional)
@@ -78237,6 +78283,16 @@ fn eval_by_key_positioned<S: EvalSemantics, V: DocumentValue>(
             keyed.into_iter().map(|(_, element)| element).collect()
         }
         Builtin::GroupBy(_) => {
+            if let Some(srcs) = elements.source().and_then(|s| s.elem_refs(elements.len())) {
+                let keyed: Vec<(String, OwnedValue, Option<SrcRef>)> = keyed
+                    .into_iter()
+                    .zip(srcs.iter().copied())
+                    .map(|((key, element), src)| {
+                        (yq_dedup_key::<S>(key.first(), true), element, src)
+                    })
+                    .collect();
+                return Some(Ok(yq_group_with_sources(keyed)));
+            }
             let keyed = keyed
                 .into_iter()
                 .map(|(key, element)| (yq_dedup_key::<S>(key.first(), true), element));
