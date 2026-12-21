@@ -795,8 +795,9 @@ mod imp {
     }
 
     /// Records that a flow-styled collection key (`NodeSource::flow`) was materialized on this
-    /// thread, so the reindex bridge registers it even when no presentation gate is open (write
-    /// paths like `|=`, step 5d of ADR-0034, #6547).
+    /// thread (step 5d of ADR-0034, #6547).
+    ///
+    /// Keeps the reindex bridge registering it even when no presentation gate is open (`|=`).
     #[inline]
     pub fn mark_flow() {
         FLOW.with(|flow| flow.set(true));
