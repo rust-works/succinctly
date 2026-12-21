@@ -67717,6 +67717,7 @@ fn eval_yq_index_keys_owned<S: EvalSemantics>(
     key: &Expr,
     input: &OwnedValue,
 ) -> Result<Vec<OwnedValue>, Control> {
+    let _iso = alias_identity::isolate_subexpr::<S>();
     let mut keys = Vec::new();
     let flow = each_yq_index_key::<S, _>(
         key,
