@@ -208,7 +208,7 @@ fn test_mixed_comma_inside_a_larger_filter_keeps_the_earlier_bytes_8140() -> Res
         (
             "[(.x.a, .m | key) = true]",
             "a: \"x\"\nt: |\n  block\nm: {x: 'y'}\n",
-            "- a: x\n  t: |\n    block\n  m:\n    x: y\n  x:\n    a: true\n",
+            "- a: \"x\"\n  t: |\n    block\n  m: {x: 'y'}\n  x:\n    a: true\n",
         ),
         (
             ".m | (.x.a, .str | key) |= \"q z\"",

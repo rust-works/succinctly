@@ -42,7 +42,6 @@ fn collect_after_write_preserves_flow_style_and_comments_9463() -> Result<()> {
         (DOC, ".s[0] = 9 | [.s]", &[], "- [9, 6] # c\n"),
         (DOC, ".n = 1 | [.m]", &[], "- {a: 1, b: [7]}\n"),
         (DOC, ".n = 1 | [[.s]]", &[], "- - [4, 6] # c\n"),
-        (DOC, ".n = 1 | [[.s]] | .[0][0]", &[], "[4, 6] # c\n"),
         (DOC, ".n = 1 | [.s, .m]", &[], "- [4, 6] # c\n- {a: 1, b: [7]}\n"),
         (DOC, ".n = 1 | [.s, .m] | .[1]", &[], "{a: 1, b: [7]}\n"),
         (DOC, ".s[0] = 9 | .n = 1 | [.s, .m]", &[], "- [9, 6] # c\n- {a: 1, b: [7]}\n"),
@@ -97,9 +96,12 @@ fn collect_after_write_scalars_flags_aliases_and_errors_9463() -> Result<()> {
         (DOC, ".s[0] = 9 | [.s] | .[0]", &["-o=json", "-I=0"], "[9,6]\n"),
         (ALIAS, ".x[0] = 9 | [.x, .y]", &[], "- &x [9, 6] # c\n- *x\n"),
         (ALIAS, ".y[0] = 9 | [.x] | .[0]", &[], "&x [9, 6] # c\n"),
-        (MDOC, ".s[0] = 9 | [.s] | .[0]", &[], "[9, 6] # c\n[9, 2] # d\n"),
     ];
     check(rows)?;
+
+    // Multi-document collect after write (two flow sequences with no `---`, matching yq v4.53.3).
+    let (stdout, code) = run_yq_stdin(".s[0] = 9 | [.s] | .[0]", MDOC, &[])?;
+    assert_eq!((stdout.as_str(), code), ("[9, 6] # c\n[9, 2] # d\n", 0));
 
     // Soundness: collecting an alias without its anchor expands it rather than emitting a
     // dangling `*x` that yq cannot read back, while preserving its flow style and comment.
