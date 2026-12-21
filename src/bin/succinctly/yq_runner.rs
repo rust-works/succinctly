@@ -23460,7 +23460,8 @@ fn eval_with_reindexed_doc(
     let _pause_origins = PauseDomOrigins::enter();
     let yaml = serialize_for_reindex(value, tree);
     let bytes = yaml.as_bytes();
-    if let Ok(index) = YamlIndex::build_yq(bytes) {
+    if let Ok(mut index) = YamlIndex::build_yq(bytes) {
+        index.render_merges_through_aliases_only();
         let root = index.root(bytes);
         if let YamlValue::Sequence(docs) = root.value() {
             if let Some((doc_cursor, _)) = docs.uncons_cursor() {
@@ -24324,6 +24325,147 @@ fn split_trailing_static_nav(expr: &Expr) -> Option<(Expr, Expr, Vec<TreeStep<'_
         .collect::<Option<Vec<_>>>()?
         .concat();
     Some((prefix, pipe_of(tail), steps))
+}
+
+/// Whether `expr` is a document-mutating write stage that rewrites the document in place
+/// (excluding `select`/`empty`/`debug`, which can drop outputs or emit side effects).
+fn is_plain_write_stage(expr: &Expr) -> bool {
+    matches!(
+        strip_parens(expr),
+        Expr::Assign { .. }
+            | Expr::Update { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. }
+            | Expr::MetaAssign { .. }
+            | Expr::Builtin(
+                Builtin::Del(_)
+                    | Builtin::SetPath(..)
+                    | Builtin::DelPaths(_)
+                    | Builtin::SortKeys(_),
+            )
+    )
+}
+
+/// Index of the last plain write in `stages`'s leading write-and-identity prefix.
+fn leading_write_prefix_end(stages: &[&Expr]) -> Option<usize> {
+    let mut last_write = None;
+    for (i, stage) in stages.iter().enumerate() {
+        if is_plain_write_stage(stage) {
+            last_write = Some(i);
+        } else if !matches!(strip_parens(stage), Expr::Identity) {
+            break;
+        }
+    }
+    last_write
+}
+
+/// Whether `expr` is an array-collecting pipe stage (`[...]`, `[...][k]`, `[...]?`).
+fn is_array_collect_stage(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Array(_) => true,
+        Expr::Optional(inner) | Expr::IndexExpr { target: inner, .. } => {
+            is_array_collect_stage(inner)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` reads stream or source-position metadata that re-indexing a single written
+/// document into a fresh YAML buffer would alter.
+fn tail_reads_stream_context(expr: &Expr) -> bool {
+    jq::walk::contains_builtin(expr, |b| {
+        matches!(
+            b,
+            Builtin::Line
+                | Builtin::Column
+                | Builtin::InputLineNumber
+                | Builtin::DocumentIndex
+                | Builtin::FileIndex
+                | Builtin::Filename
+                | Builtin::AtOffset(_)
+                | Builtin::AtPosition(..)
+                | Builtin::EvalExpr(..)
+        )
+    })
+}
+
+/// Split `WRITE_PREFIX | ... | [...] | ...` or `[WRITE_PREFIX | ...] | ...` into its write prefix
+/// and array-collecting tail (#9463).
+fn split_write_then_collect(expr: &Expr) -> Option<(Expr, Expr)> {
+    if is_alias_sensitive_assign(expr) {
+        return None;
+    }
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    let (prefix, tail) = if let Some(split) = leading_write_prefix_end(&stages) {
+        let rest = &stages[split + 1..];
+        if !rest.iter().any(|stage| is_array_collect_stage(stage)) {
+            return None;
+        }
+        (pipe_of(&stages[..=split]), pipe_of(rest))
+    } else {
+        let Expr::Array(inner) = strip_parens(*stages.first()?) else {
+            return None;
+        };
+        let mut inner_stages = Vec::new();
+        flatten_plain_pipe(inner, &mut inner_stages);
+        let split = leading_write_prefix_end(&inner_stages)?;
+        let inner_tail = if split + 1 == inner_stages.len() {
+            Expr::Identity
+        } else {
+            pipe_of(&inner_stages[split + 1..])
+        };
+        let collected = Expr::Array(Box::new(inner_tail));
+        let tail = if stages.len() == 1 {
+            collected
+        } else {
+            let mut parts = Vec::with_capacity(stages.len());
+            parts.push(collected);
+            parts.extend(stages[1..].iter().copied().cloned());
+            Expr::Pipe(parts.into())
+        };
+        (pipe_of(&inner_stages[..=split]), tail)
+    };
+    (!tail_reads_stream_context(&tail) && !condition_has_effect(&prefix)).then_some((prefix, tail))
+}
+
+/// Evaluate a write prefix with presentation reconciliation and run its array-collecting tail on
+/// the re-indexed written document (#9463).
+#[cold]
+#[inline(never)]
+fn evaluate_write_then_collect<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+    sink: &mut ErrorSink,
+    flags: AliasEvalFlags,
+) -> Result<Option<Vec<ResultWithComments>>> {
+    let Some((prefix, tail)) = split_write_then_collect(expr) else {
+        return Ok(None);
+    };
+    if !cursor
+        .index()
+        .may_hold_presentation(cursor.text(), cursor.bp_pos())
+        && count_meta_assigns(&prefix) == 0
+    {
+        return Ok(None);
+    }
+    let reports_start = sink.report_count();
+    let docs = evaluate_yaml_cursor_core(
+        cursor,
+        &prefix,
+        sink,
+        true,
+        false,
+        false,
+        CoreRoute::inner(None),
+    )?;
+    if sink.report_count() != reports_start || sink.halted().is_some() {
+        return Ok(Some(Vec::new()));
+    }
+    if docs.len() != 1 {
+        return Ok(None);
+    }
+    eval_tail_over_docs(docs, &tail, sink, flags, reports_start).map(Some)
 }
 
 /// `expr` as a *static navigation* followed by a pipeline that holds a write
@@ -27065,6 +27207,19 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
                 sort_keys,
             };
             if let Some(results) = evaluate_alias_write_remainder(cursor, expr, sink, flags)? {
+                if dom_reads_origins(cursor.document_index()) {
+                    clear_last_dom_origins();
+                }
+                return Ok(results);
+            }
+        }
+        if need_comments {
+            let flags = AliasEvalFlags {
+                need_comments,
+                strip_style,
+                sort_keys,
+            };
+            if let Some(results) = evaluate_write_then_collect(cursor, expr, sink, flags)? {
                 if dom_reads_origins(cursor.document_index()) {
                     clear_last_dom_origins();
                 }
