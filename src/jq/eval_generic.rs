@@ -9678,6 +9678,7 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     // #6666: the memos belong to a document, and `rebuilt` is this bridge's own (a `rooted` one
     // is the caller's, whose scope is already open: opening it again would be a no-op).
     let mut scope = None;
+    let mut _throwaway = None;
     let cursor = match rooted.as_deref() {
         Some(doc) => doc.root(),
         None => {
@@ -9686,7 +9687,9 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
                 Err(error) => return GenericResult::Error(error),
             };
             scope = enter_document_scope(&rebuilt);
-            rebuilt.root()
+            let root = rebuilt.root();
+            _throwaway = Some(enter_throwaway_document(root.document_token()));
+            root
         }
     };
 
@@ -15977,6 +15980,296 @@ pub(crate) fn with_reindexed_document<R>(
     f: impl FnOnce() -> R,
 ) -> R {
     dom_roots::with(doc, f)
+}
+
+/// Throwaway bridge docs and snapshotted `(line, column)` trees for placed yq updates (#9484).
+#[cfg(any(feature = "std", test))]
+mod update_pos {
+    use super::{
+        ambient_json_sourced, ambient_source_position, dom_roots, expr_reads_value_pos_builtin,
+        key_display_string, Builtin, DocumentCursor, DocumentValue, Expr, OwnedValue, YqSemantics,
+        MAX_NESTING_DEPTH,
+    };
+    use alloc::rc::Rc;
+    use alloc::string::{String, ToString};
+    use alloc::vec::Vec;
+    use std::cell::RefCell;
+
+    const MAX_POS_NODES: usize = 65_536;
+
+    enum PosChildren {
+        None,
+        Seq(Vec<PosNode>),
+        Map(Vec<(String, (usize, usize), PosNode)>),
+    }
+
+    struct PosNode {
+        pos: (usize, usize),
+        children: PosChildren,
+    }
+
+    impl PosNode {
+        fn lookup(
+            &self,
+            ancestors: &[(Rc<OwnedValue>, OwnedValue)],
+            at_key: bool,
+        ) -> Option<(usize, usize)> {
+            let mut cur = self;
+            let mut key_pos = None;
+            for (_, step) in ancestors {
+                let (next, kp) = match (&cur.children, step) {
+                    (PosChildren::Seq(items), OwnedValue::Int(i)) => {
+                        (items.get(usize::try_from(*i).ok()?)?, None)
+                    }
+                    (PosChildren::Map(entries), OwnedValue::String(k)) => {
+                        let (_, kp, c) = entries.iter().rev().find(|(n, _, _)| n == k.as_str())?;
+                        (c, Some(*kp))
+                    }
+                    (PosChildren::Map(entries), OwnedValue::Int(i)) => {
+                        let k = i.to_string();
+                        let (_, kp, c) = entries.iter().rev().find(|(n, _, _)| n == &k)?;
+                        (c, Some(*kp))
+                    }
+                    _ => return None,
+                };
+                cur = next;
+                key_pos = kp;
+            }
+            if at_key {
+                key_pos
+            } else {
+                Some(cur.pos)
+            }
+        }
+    }
+
+    thread_local! {
+        static THROWAWAY: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        static POS_STACK: RefCell<Vec<Option<PosNode>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Bit 0: popped from `THROWAWAY`; bit 1: popped from `POS_STACK`.
+    pub(crate) struct Guard(u8);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.0 & 1 != 0 {
+                THROWAWAY.with(|t| t.borrow_mut().pop());
+            }
+            if self.0 & 2 != 0 {
+                POS_STACK.with(|s| s.borrow_mut().pop());
+            }
+        }
+    }
+
+    pub(crate) fn enter_throwaway(document: usize) -> Guard {
+        THROWAWAY.with(|t| t.borrow_mut().push(document));
+        Guard(1)
+    }
+
+    pub(crate) fn owns_throwaway(document: usize) -> bool {
+        THROWAWAY.with(|t| t.borrow().contains(&document))
+    }
+
+    pub(crate) fn active() -> bool {
+        POS_STACK.with(|s| s.borrow().last().is_some_and(Option::is_some))
+    }
+
+    pub(crate) fn eval_builtin(
+        builtin: &Builtin,
+        ancestors: &[(Rc<OwnedValue>, OwnedValue)],
+        at_key: bool,
+    ) -> Option<OwnedValue> {
+        if !matches!(builtin, Builtin::Line | Builtin::Column) || !active() {
+            return None;
+        }
+        let (line, col) = POS_STACK
+            .with(|s| s.borrow().last()?.as_ref()?.lookup(ancestors, at_key))
+            .unwrap_or((0, 0));
+        Some(OwnedValue::Int(if matches!(builtin, Builtin::Line) {
+            line as i64
+        } else {
+            col as i64
+        }))
+    }
+
+    pub(crate) fn suspend() -> Guard {
+        if active() {
+            POS_STACK.with(|s| s.borrow_mut().push(None));
+            Guard(2)
+        } else {
+            Guard(0)
+        }
+    }
+
+    fn build_tree<C: DocumentCursor>(cursor: &C, depth: usize, budget: &mut usize) -> PosNode {
+        let pos = ambient_source_position::<YqSemantics, C>(cursor)
+            .unwrap_or_else(|| (cursor.line(), cursor.column()));
+        let children = if depth >= MAX_NESTING_DEPTH || *budget == 0 {
+            PosChildren::None
+        } else {
+            *budget -= 1;
+            let val = cursor.value();
+            if let Some(mut fields) = val.as_object() {
+                let mut entries = Vec::new();
+                while let Some((kc, vc, next)) = fields.uncons_cursors() {
+                    if let Some(name) = key_display_string(&kc.value()) {
+                        let kp = ambient_source_position::<YqSemantics, C>(&kc)
+                            .unwrap_or_else(|| (kc.line(), kc.column()));
+                        entries.push((name.into_owned(), kp, build_tree(&vc, depth + 1, budget)));
+                    }
+                    fields = next;
+                }
+                PosChildren::Map(entries)
+            } else if let Some(mut elems) = val.as_array() {
+                let mut items = Vec::new();
+                while let Some((ec, next)) = elems.uncons_cursor() {
+                    items.push(build_tree(&ec, depth + 1, budget));
+                    elems = next;
+                }
+                PosChildren::Seq(items)
+            } else {
+                PosChildren::None
+            }
+        };
+        PosNode { pos, children }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn enter_bridge<C: DocumentCursor>(
+        expr: &Expr,
+        cursor: Option<&C>,
+        climb_to_root: bool,
+        throwaway: Option<usize>,
+    ) -> Guard {
+        let mut bits = 0u8;
+        if let Some(c) = cursor {
+            let tok = c.document_token();
+            let wants_pos = !c.canonicalize_numbers()
+                && !ambient_json_sourced()
+                && !dom_roots::owns_document(tok)
+                && !owns_throwaway(tok)
+                && crate::jq::walk::uses_position_builtins(expr)
+                && crate::jq::walk::any_subexpr(
+                    expr,
+                    &mut |e| matches!(e, Expr::Update { filter, .. } if expr_reads_value_pos_builtin(filter)),
+                );
+            if wants_pos {
+                let mut root = *c;
+                if climb_to_root {
+                    while let Some(parent) = root.document_parent() {
+                        root = parent;
+                    }
+                }
+                let mut budget = MAX_POS_NODES;
+                POS_STACK.with(|s| s.borrow_mut().push(Some(build_tree(&root, 0, &mut budget))));
+                bits |= 2;
+            }
+        }
+        if let Some(tok) = throwaway {
+            THROWAWAY.with(|t| t.borrow_mut().push(tok));
+            bits |= 1;
+        }
+        Guard(bits)
+    }
+}
+
+#[cfg(not(any(feature = "std", test)))]
+mod update_pos {
+    use super::{Builtin, DocumentCursor, Expr, OwnedValue};
+    use alloc::rc::Rc;
+
+    pub(crate) struct Guard;
+    pub(crate) fn enter_throwaway(_: usize) -> Guard {
+        Guard
+    }
+    pub(crate) fn owns_throwaway(_: usize) -> bool {
+        false
+    }
+    pub(crate) fn active() -> bool {
+        false
+    }
+    pub(crate) fn eval_builtin(
+        _: &Builtin,
+        _: &[(Rc<OwnedValue>, OwnedValue)],
+        _: bool,
+    ) -> Option<OwnedValue> {
+        None
+    }
+    pub(crate) fn suspend() -> Guard {
+        Guard
+    }
+    pub(crate) fn enter_bridge<C: DocumentCursor>(
+        _: &Expr,
+        _: Option<&C>,
+        _: bool,
+        _: Option<usize>,
+    ) -> Guard {
+        Guard
+    }
+}
+
+/// Mark `document` as a throwaway bridge doc with no user source positions (#9484).
+pub(crate) fn enter_throwaway_document(document: usize) -> update_pos::Guard {
+    update_pos::enter_throwaway(document)
+}
+
+/// Whether `expr` reads `line` or `column` as a value outside `del(...)` and write paths (#9484).
+pub(crate) fn expr_reads_value_pos_builtin(expr: &Expr) -> bool {
+    use crate::jq::walk::Visit;
+    crate::jq::walk::search_subexpr(expr, &mut |e| match e {
+        Expr::Builtin(Builtin::Line | Builtin::Column) => Visit::Found,
+        Expr::Builtin(Builtin::Del(_)) => Visit::Skip,
+        Expr::Assign { value: rhs, .. }
+        | Expr::CompoundAssign { value: rhs, .. }
+        | Expr::AlternativeAssign { value: rhs, .. }
+        | Expr::MetaAssign { value: rhs, .. }
+        | Expr::Update { filter: rhs, .. } => {
+            if expr_reads_value_pos_builtin(rhs) {
+                Visit::Found
+            } else {
+                Visit::Skip
+            }
+        }
+        _ => Visit::Descend,
+    })
+}
+
+/// Resolve `line`/`column` from `update_pos` for a cursorless placed identity (#9484).
+fn owned_identity_update_pos_value<V: DocumentValue>(
+    builtin: &Builtin,
+    id: &OwnedIdentity<V>,
+) -> Option<OwnedValue> {
+    (id.base.is_none() && !id.is_unplaced() && id.meta & META_POS != 0)
+        .then(|| update_pos::eval_builtin(builtin, &id.ancestors, id.key_node))
+        .flatten()
+}
+
+/// Cold reindex helper for [`eval_single`]'s `_` arm (ADR-0025, #9484).
+#[cold]
+#[inline(never)]
+fn bridge_single_reindex<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    value: &V,
+    cursor: Option<V::Cursor>,
+) -> Result<
+    (
+        update_pos::Guard,
+        Option<node_text::Guard>,
+        super::value::ReindexedDoc,
+    ),
+    EvalError,
+> {
+    let mut owned = bridge_ambient_input::<_, S>(expr, value, cursor)?;
+    let texts = bridge_node_texts::<S, _>(expr, cursor.as_ref(), &mut owned);
+    let doc = owned.reindexed::<S>()?;
+    let guard = update_pos::enter_bridge(
+        expr,
+        cursor.as_ref().filter(|_| S::TAG == EvalTag::Yq),
+        !current_path_base().is_empty(),
+        Some(doc.root().document_token()),
+    );
+    Ok((guard, texts, doc))
 }
 
 /// The registered reindexed document whose root `witness` names, if any
@@ -25286,11 +25579,11 @@ fn run_owned_identity_over<S: EvalSemantics>(
 }
 
 /// Whether the body of a yq update can run from its target's position
-/// ([`eval_placed_update_body`], #9342). One that reads the node's layout or metadata cannot: a
-/// position in a computed value has none. Nor can one with a `splitDoc`, whose output has a path in
-/// yq and no parent.
+/// ([`eval_placed_update_body`], #9342). One that reads the node's layout or metadata other than
+/// `line`/`column` (#9484) cannot: a position in a computed value has none. Nor can one with a
+/// `splitDoc`, whose output has a path in yq and no parent.
 pub(crate) fn update_body_can_be_placed(body: &Expr) -> bool {
-    !expr_reads_any_yq_node_getter(body)
+    !expr_reads_non_pos_yq_node_getter(body)
         && !crate::jq::walk::any_subexpr(body, &mut |e| {
             matches!(e, Expr::Builtin(Builtin::SplitDoc))
         })
@@ -25309,7 +25602,7 @@ pub(crate) fn eval_placed_update_body<S: EvalSemantics>(
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
     type Doc = crate::json::light::StandardJson<'static, Vec<u64>>;
-    let mut id = OwnedIdentity::<Doc>::detached();
+    let mut id = OwnedIdentity::<Doc>::detached().with_update_pos::<S>(META_POS | META_CHILD);
     id.ancestors.clone_from(ancestors);
     id.alias_home.clone_from(alias_home);
     run_owned_identity_over::<S>(owned_identity_body_stages(body), input, id, false, sink)
@@ -28068,11 +28361,8 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             let cursor = match rooted.as_deref() {
                 Some(doc) => doc.root(),
                 None => {
-                    let mut owned =
-                        owned_or_err!(bridge_ambient_input::<_, S>(expr, &value, cursor));
-                    let texts = bridge_node_texts::<S, _>(expr, cursor.as_ref(), &mut owned);
-                    rebuilt = (texts, owned_or_err!(owned.reindexed::<S>()));
-                    rebuilt.1.root()
+                    rebuilt = owned_or_err!(bridge_single_reindex::<S, V>(expr, &value, cursor));
+                    rebuilt.2.root()
                 }
             };
 
@@ -32080,6 +32370,7 @@ fn identity_from_origin<V: DocumentValue>(
             exact,
             root,
             unplaced,
+            meta,
             slice_members,
             meta_node,
             ..
@@ -32120,7 +32411,7 @@ fn identity_from_origin<V: DocumentValue>(
                 } else if exact_meta_cursor {
                     META_ALL
                 } else {
-                    0
+                    *meta & (META_POS | META_CHILD)
                 },
                 origin_detached: *unplaced || ambient_origin_detached(),
                 origin_at_root: chain.is_empty(),
@@ -64286,6 +64577,9 @@ fn yq_eval_node_meta_at<S: EvalSemantics, V: DocumentValue>(
             _ => Ok(None),
         };
     }
+    if let Some(pos) = owned_identity_update_pos_value(builtin, id) {
+        return Ok(Some(pos));
+    }
     if matches!(builtin, Builtin::Style)
         && matches!(value, OwnedValue::String(s) if super::tostring_style::is_marked(s))
     {
@@ -69410,7 +69704,11 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
     // error) instead of reporting offsets in text the user never wrote. Only
     // these builtins: `key`/`parent`/`path` still need the cursor to navigate.
     let cursor = if crate::jq::walk::is_cursor_metadata_builtin(builtin) {
-        cursor.filter(|c| !dom_roots::owns_document(c.document_token()))
+        cursor.filter(|c| {
+            let tok = c.document_token();
+            !dom_roots::owns_document(tok)
+                && (matches!(builtin, Builtin::Style) || !update_pos::owns_throwaway(tok))
+        })
     } else {
         cursor
     };
@@ -72440,8 +72738,12 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             // node (its position, anchor and comments); style is a presentation of the container it
             // was read from, and a child of a child (`.d.e` after `.d = {...}`) may come from what a
             // write put there, so neither is carried.
+            // #9484: inside a placed update body (`base.is_none()`, `META_CHILD` set from the
+            // update's position table), navigation keeps `META_POS | META_CHILD` down the path.
             meta: (self.meta & (META_UNPLACED | META_JQ_EXT))
-                | if self.ancestors.is_empty() && self.meta & META_CHILD != 0 {
+                | if self.base.is_none() && !self.is_unplaced() && self.meta & META_CHILD != 0 {
+                    self.meta & (META_POS | META_CHILD)
+                } else if self.ancestors.is_empty() && self.meta & META_CHILD != 0 {
                     self.meta & !(META_STYLE | META_CHILD)
                 } else {
                     0
@@ -72681,6 +72983,18 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         self.without_node_meta()
     }
 
+    /// Mark `bits` when inside a placed yq update body backed by `update_pos` (#9484).
+    fn with_update_pos<S: EvalSemantics>(mut self, bits: u8) -> Self {
+        if S::TAG == EvalTag::Yq
+            && self.base.is_none()
+            && !self.is_unplaced()
+            && update_pos::active()
+        {
+            self.meta |= bits;
+        }
+        self
+    }
+
     /// `path`: the base node's path, then every component taken.
     fn path(&self) -> Result<Vec<OwnedValue>, EvalError> {
         let mut path = match self.base {
@@ -72736,6 +73050,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                 } else if had_meta_cursor {
                     self.meta &= META_UNPLACED | META_JQ_EXT;
                 }
+                self = self.with_update_pos::<S>(META_POS | META_CHILD);
                 if self.ancestors.is_empty() {
                     if S::TAG == EvalTag::Jq {
                         if let Some(c) = self.base {
@@ -78689,6 +79004,15 @@ fn expr_reads_any_yq_node_getter(expr: &Expr) -> bool {
         )
 }
 
+/// Like [`expr_reads_any_yq_node_getter`], excluding `line`/`column` (`META_POS`) (#9484).
+fn expr_reads_non_pos_yq_node_getter(expr: &Expr) -> bool {
+    (expr_node_metadata_bits(expr) & !META_POS != 0)
+        || crate::jq::walk::any_subexpr(
+            expr,
+            &mut |n| matches!(n, Expr::Builtin(b) if is_yq_exact_node_getter(b)),
+        )
+}
+
 /// Whether `expr` reads any kept-node metadata getter anywhere in its tree (#4712).
 pub(crate) fn expr_reads_any_node_metadata(expr: &Expr) -> bool {
     match expr {
@@ -79001,11 +79325,16 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 }
             });
             return downstream.unwrap_or(flow);
-        } else if S::TAG == EvalTag::Yq
-            && matches!(builtin, Builtin::Style)
-            && matches!(&*value, OwnedValue::String(s) if super::tostring_style::is_marked(s))
+        } else if let Some(output) = (S::TAG == EvalTag::Yq)
+            .then(|| {
+                owned_identity_update_pos_value(builtin, &id).or_else(|| {
+                    (matches!(builtin, Builtin::Style)
+                        && matches!(&*value, OwnedValue::String(s) if super::tostring_style::is_marked(s)))
+                    .then(|| OwnedValue::String(yq_tostring_style_at_identity(&value, &id).into()))
+                })
+            })
+            .flatten()
         {
-            let output = OwnedValue::String(yq_tostring_style_at_identity(&value, &id).into());
             let mut next = id.with_key_node(false).without_meta();
             next.meta &= META_UNPLACED;
             next.apply_yq_replace_at_parent();
@@ -79165,7 +79494,9 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 Ok(Some(key)) => eval_owned_identity_stages::<S, V>(
                     rest,
                     Cow::Owned(key),
-                    id.without_meta().with_key_node(true),
+                    id.without_meta()
+                        .with_key_node(true)
+                        .with_update_pos::<S>(META_POS),
                     optional,
                     tail,
                 ),
@@ -80068,9 +80399,26 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                     // enclosing update installed.
                     match id.update_base(stage) {
                         Ok(path) if S::TAG == EvalTag::Yq && id.is_unplaced() => {
+                            let _no_pos = update_pos::suspend();
                             with_unplaced_update_base(path, || run(&mut emit))
                         }
-                        Ok(path) => with_path_base(&path, || run(&mut emit)),
+                        Ok(path) => {
+                            let _pos = (S::TAG == EvalTag::Yq
+                                && matches!(strip_parens(stage), Expr::Update { .. }))
+                            .then(|| {
+                                if id.meta & META_POS == 0 {
+                                    update_pos::suspend()
+                                } else {
+                                    update_pos::enter_bridge(
+                                        stage_expr,
+                                        id.base.as_ref(),
+                                        true,
+                                        None,
+                                    )
+                                }
+                            });
+                            with_path_base(&path, || run(&mut emit))
+                        }
                         Err(e) => Flow::Escaped(Control::Error(e)),
                     }
                 }

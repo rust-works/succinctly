@@ -29879,6 +29879,7 @@ fn owned_bridge<S: EvalSemantics>(
         }
     };
     let cursor = doc.root();
+    let _throwaway = super::eval_generic::enter_throwaway_document(cursor.document_token());
     // #6666: the memos (element index, key index, slot scans) belong to a document, and this one
     // is the bridge's own: a loop over its arrays reads each by index, so an unscoped read walks
     // the whole array every time.
@@ -62556,19 +62557,22 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // In yq a write passes its node on, so a `key` or `path` read after one is still the
     // target's (#9335).
     let reads_position = needs_path_context(filter_expr);
+    let reads_pos_meta =
+        S::TAG == EvalTag::Yq && super::eval_generic::expr_reads_value_pos_builtin(filter_expr);
+    let can_place = S::TAG == EvalTag::Yq
+        && (reads_position || reads_pos_meta)
+        && super::eval_generic::update_body_can_be_placed(filter_expr)
+        && !changed_ancestor::reads_changed_ancestor(path_expr, filter_expr);
     let rewritten = reads_position
+        && !(reads_pos_meta && can_place)
         && if S::TAG == EvalTag::Yq {
             super::eval_generic::path_context_at_resolvable_past_writes(filter_expr)
         } else {
             super::eval_generic::path_context_at_resolvable(filter_expr)
         };
-    // #9342: a yq filter that navigates before it reads (`.a |= (.k | path)`) has no constant to
-    // be rewritten to, and runs from the target's position instead.
-    let placed = S::TAG == EvalTag::Yq
-        && reads_position
-        && !rewritten
-        && super::eval_generic::update_body_can_be_placed(filter_expr)
-        && !changed_ancestor::reads_changed_ancestor(path_expr, filter_expr);
+    // #9342, #9484: a yq filter that navigates before reading where it stands, or reads
+    // `line`/`column` as a value, runs from its target's position instead of constant rewriting.
+    let placed = !rewritten && can_place;
     let positioned = rewritten || placed;
 
     // #2974: jq's `|=` is `_modify(paths; f)`, a `reduce path(paths) as $p`
@@ -132456,6 +132460,7 @@ fn eval_path_context_pipe_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err(e) => return QueryResult::Error(e), // patchcov: coverage tolerate-line reason="unreachable in the current test suite: eval_path_context_pipe_owned itself has zero total call-site coverage today (not just this arm), confirmed by a full-suite eprintln probe across every test binary -- reaching its error arm needs first solving how to reach the function at all, out of scope for #3261's reindex-bridge fix"
     };
     let cursor = doc.root();
+    let _throwaway = super::eval_generic::enter_throwaway_document(cursor.document_token());
 
     let result =
         super::eval_generic::eval_path_context_pipe_with_cursor::<S, _>(exprs, cursor, optional);
