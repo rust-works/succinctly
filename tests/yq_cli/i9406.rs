@@ -67,11 +67,13 @@ const READS: &[(&str, &str, &str)] = &[
     (A, "head_comment", "top\n"),
     (A, ".a | key | head_comment", "\n"),
     (A, ".b | key | head_comment", "\n"),
+    (A, ".b | head_comment", "mid\n"),
     (A, ".a | line_comment", "\n"),
     (A, ".a.b | key | head_comment", ""),
     (B, "head_comment", "t1\nt2\n"),
     (B, ".a | key | head_comment", "\n"),
     (B, ".b | key | head_comment", "\n"),
+    (B, ".b | head_comment", "mid\n"),
     (B, ".a | line_comment", "line\n"),
     (B, ".a.b | key | head_comment", ""),
     (C, "head_comment", "\n"),
@@ -101,17 +103,5 @@ fn a_comment_read_under_props_is_yqs_9406() -> Result<()> {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    Ok(())
-}
-
-/// A value's head comment read under `-p toml` is empty here, where yq's decoder gives it to the value
-/// and answers `mid` (#9494); main answers the same.
-#[test]
-fn a_toml_values_head_comment_reads_empty_until_9494() -> Result<()> {
-    for doc in [A, B] {
-        let (stdout, _, code) =
-            run_yq_stdin_with_stderr(".b | head_comment", doc, &["-p=toml", "-o=props"])?;
-        assert_eq!((stdout.as_str(), code), ("\n", 0), "{doc:?}");
-    }
     Ok(())
 }

@@ -16,7 +16,9 @@
 //! The nodes are then written as yq's YAML encoder writes them (block style, two-space indent,
 //! a sequence indented inside its mapping), and the run reads that text as `-p yaml`.
 
-use succinctly::jq::{go_quote_bytes, yq_match_key, yq_parse_int64};
+use succinctly::jq::{
+    go_quote_bytes, yq_match_key, yq_parse_int64, TomlCommentMembers, TomlCommentNode,
+};
 use succinctly::yaml::{
     go_yaml_explicit_key_scalar, go_yaml_key_is_simple, go_yaml_resolved_tag, resolve_plain_yq,
 };
@@ -47,6 +49,15 @@ const STEP: &str = "  ";
 /// its key. A TOML file has no comment of a key, so nothing else is read from those places. A run that
 /// writes properties is one too: that encoder reads the same comments, of scalars only (#9406).
 pub(super) fn transcode(raw: &[u8], for_toml_output: bool) -> Result<Vec<u8>, String> {
+    transcode_with_comments(raw, for_toml_output).map(|(text, _)| text)
+}
+
+/// [`transcode`], also returning the comments yq's TOML decoder attached to each value node
+/// (#9494).
+pub(super) fn transcode_with_comments(
+    raw: &[u8],
+    for_toml_output: bool,
+) -> Result<(Vec<u8>, Option<TomlCommentNode>), String> {
     let mut decoder = Decoder {
         parser: Parser {
             left: raw,
@@ -60,7 +71,7 @@ pub(super) fn transcode(raw: &[u8], for_toml_output: bool) -> Result<Vec<u8>, St
     };
     let root = decoder.decode()?;
     let Some(root) = root else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     };
     let mut out = Out::default();
     if for_toml_output {
@@ -73,7 +84,28 @@ pub(super) fn transcode(raw: &[u8], for_toml_output: bool) -> Result<Vec<u8>, St
     } else {
         render_root(&mut out, &root);
     }
-    Ok(out.text.into_bytes())
+    Ok((out.text.into_bytes(), Some(into_toml_comments(root))))
+}
+
+fn into_toml_comments(node: Node) -> TomlCommentNode {
+    let members = match node.kind {
+        Kind::Map => TomlCommentMembers::Map(
+            node.keys
+                .into_iter()
+                .zip(node.items)
+                .map(|(k, v)| (k, into_toml_comments(v)))
+                .collect(),
+        ),
+        Kind::Seq => {
+            TomlCommentMembers::Seq(node.items.into_iter().map(into_toml_comments).collect())
+        }
+        Kind::Scalar => TomlCommentMembers::None,
+    };
+    TomlCommentNode {
+        head: node.head,
+        line: node.line,
+        members,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

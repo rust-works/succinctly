@@ -2260,8 +2260,12 @@ fn rewind_kept_inputs() {
 
 /// Read input from stdin as bytes, decoded when the run reads a string format (#6925).
 fn read_stdin() -> Result<Vec<u8>> {
+    read_stdin_at(0)
+}
+
+fn read_stdin_at(file_index: usize) -> Result<Vec<u8>> {
     if null_input_is_empty_stdin() {
-        return decode_transcoded_input(Vec::new(), "-");
+        return decode_transcoded_input(Vec::new(), "-", file_index);
     }
     let buffer = read_kept(Path::new("-"), || {
         let mut buffer = Vec::new();
@@ -2270,7 +2274,7 @@ fn read_stdin() -> Result<Vec<u8>> {
             .context("failed to read from stdin")?;
         Ok(buffer)
     })?;
-    decode_transcoded_input(buffer, "-")
+    decode_transcoded_input(buffer, "-", file_index)
 }
 
 /// The run's transcoded input format (#6925), set once by [`run_yq_inner`]: `-p base64` / `-p uri`
@@ -2450,10 +2454,22 @@ fn decode_xml_input(
     Ok(text)
 }
 
+/// A file read with `-p toml`: its YAML text, and its decoder comments registered for comment
+/// reads (`head_comment`, `line_comment`, `foot_comment`, #9494).
+fn decode_toml_input(raw: &[u8], name: &str, file_index: usize) -> Result<Vec<u8>> {
+    let for_toml_output = TOML_OUTPUT.load(std::sync::atomic::Ordering::SeqCst);
+    let (text, comments) = input_toml::transcode_with_comments(raw, for_toml_output)
+        .map_err(|message| anyhow::anyhow!("bad file '{name}': {message}"))?;
+    if let Some(comments) = comments {
+        jq::push_toml_decoder_comments(file_index, text.clone(), comments);
+    }
+    Ok(text)
+}
+
 /// `raw`, read from the input yq names `name` (`-` for stdin), as the run reads it: under a
 /// transcoded input format the text it decodes to, or yq's `bad file '<name>': ...` when it does
 /// not decode (#6925). Every other run reads the bytes as they are.
-fn decode_transcoded_input(raw: Vec<u8>, name: &str) -> Result<Vec<u8>> {
+fn decode_transcoded_input(raw: Vec<u8>, name: &str, file_index: usize) -> Result<Vec<u8>> {
     match transcoded_input() {
         None => Ok(raw),
         Some(format) => {
@@ -2463,6 +2479,9 @@ fn decode_transcoded_input(raw: Vec<u8>, name: &str) -> Result<Vec<u8>> {
                 .clone();
             if format == TranscodedInput::Xml {
                 return decode_xml_input(&raw, xml.as_ref(), name);
+            }
+            if format == TranscodedInput::Toml {
+                return decode_toml_input(&raw, name, file_index);
             }
             format
                 .transcode(
@@ -2523,22 +2542,22 @@ fn is_drained_stdin_file_argument(path: &Path) -> bool {
 /// Read stdin as the contents of a `-` file argument (#4367). Stdin is read once: yq reads the
 /// stream for the first `-` and a second one finds it drained, so it contributes an empty
 /// source (`yq '.' - -` prints one document).
-fn read_stdin_file_argument() -> Result<Vec<u8>> {
+fn read_stdin_file_argument(file_index: usize) -> Result<Vec<u8>> {
     if STDIN_FILE_ARGUMENT_READ.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return decode_transcoded_input(Vec::new(), "-");
+        return decode_transcoded_input(Vec::new(), "-", file_index);
     }
-    read_stdin()
+    read_stdin_at(file_index)
 }
 
 /// Read input from a file; a `-` argument reads stdin like yq's (#4367).
-fn read_file(path: &Path) -> Result<Vec<u8>> {
+fn read_file(path: &Path, file_index: usize) -> Result<Vec<u8>> {
     if is_stdin_file_argument(path) {
-        return read_stdin_file_argument();
+        return read_stdin_file_argument(file_index);
     }
     let raw = read_kept(path, || {
         std::fs::read(path).with_context(|| format!("failed to read file: {}", path.display()))
     })?;
-    decode_transcoded_input(raw, &path.display().to_string())
+    decode_transcoded_input(raw, &path.display().to_string(), file_index)
 }
 
 /// Substitutes invalid UTF-8 in a `-p json` document when the output is JSON
@@ -3676,7 +3695,7 @@ fn gather_input_sources(
             if is_drained_stdin_file_argument(path) {
                 continue;
             }
-            let file_bytes = match read_file(path) {
+            let file_bytes = match read_file(path, at) {
                 Ok(bytes) => bytes,
                 // #9173: yq prints what the files before it produced, then fails on the one it
                 // cannot open; a run that evaluates the files one by one reports it last.
@@ -33430,6 +33449,7 @@ static FRONT_MATTER_AFTER_BOM: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>) -> Result<i32> {
+    jq::clear_toml_decoder_comments();
     HEADER_PREPROCESS.store(args.header_preprocess, std::sync::atomic::Ordering::Relaxed);
     succinctly::jq::set_yq_header_preprocess(args.header_preprocess);
     FRONT_MATTER_AFTER_BOM.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -33903,23 +33923,22 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     )
     .map_err(|e| anyhow::anyhow!("parse error: {e}"))?;
     // #9406: that layout holds a value's comment at its key, where a write to the value's own
-    // (`.. head_comment = ""`) does not reach it and a read of it (`.b | key | head_comment`) finds
-    // one yq does not.
-    let reads_or_writes_a_comment = split_exp_format == OutputFormat::Props
+    // (`.. head_comment = ""`) does not reach it. Comment reads consult the TOML decoder's
+    // comment tree directly (#9494), so only comment writes take the layout off.
+    let writes_a_comment = split_exp_format == OutputFormat::Props
         && jq::walk::any_subexpr(&program.expr, &mut |e| {
             matches!(
                 e,
                 Expr::MetaAssign {
                     slot: jq::MetaSlot::HeadComment
                         | jq::MetaSlot::LineComment
-                        | jq::MetaSlot::FootComment,
+                        | jq::MetaSlot::FootComment
+                        | jq::MetaSlot::Comments,
                     ..
-                } | Expr::Builtin(
-                    Builtin::HeadComment | Builtin::LineComment | Builtin::FootComment
-                )
+                }
             )
         });
-    if reads_or_writes_a_comment {
+    if writes_a_comment {
         TOML_OUTPUT.store(false, std::sync::atomic::Ordering::SeqCst);
     }
     // #8125: yq's `~` and container keys are nodes a string key only prints like, so they are
@@ -35429,7 +35448,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 // `yaml_validate_guard`/`YamlIndex::build` returns just
                 // below) -- `flush_then_err` keeps this error as the
                 // reported one even if the flush also fails.
-                let (yaml_bytes, fmt, had_bom) = match read_file(path) {
+                let (yaml_bytes, fmt, had_bom) = match read_file(path, file_index) {
                     Ok(bytes) => match read_input_noting_empty_document(
                         bytes,
                         // #4394: the first file's extension decides for all of them.
@@ -36478,7 +36497,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             }
             // #4394: the first file's extension decides for all of them.
             let resolved_format = run_input_format;
-            let file_bytes = read_file(path)?;
+            let file_bytes = read_file(path, file_index)?;
             let raw_bom = front_matter::leading_bom_len(&file_bytes) > 0;
             let Some((raw_bytes, resolved_format, had_bom)) = read_input_noting_empty_document(
                 file_bytes,

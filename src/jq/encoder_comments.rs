@@ -309,3 +309,142 @@ pub(crate) fn xml_decoder_comments(comments: &mut EncoderComments, leading: &mut
     #[cfg(not(feature = "std"))]
     let _ = (comments, leading);
 }
+
+/// What yq's TOML decoder put on one value node and its members (#9494).
+#[derive(Debug, Clone, Default)]
+pub struct TomlCommentNode {
+    pub head: String,
+    pub line: String,
+    pub members: TomlCommentMembers,
+}
+
+/// What a [`TomlCommentNode`]'s members are: a mapping's entries or a sequence's items.
+#[derive(Debug, Clone, Default)]
+pub enum TomlCommentMembers {
+    #[default]
+    None,
+    Map(Vec<(String, TomlCommentNode)>),
+    Seq(Vec<TomlCommentNode>),
+}
+
+/// Which comment slot a TOML decoder lookup asks for (#9494).
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TomlCommentSlot {
+    Head,
+    Line,
+    Foot,
+}
+
+/// One path segment from the document root into a [`TomlCommentNode`].
+#[cfg(feature = "std")]
+pub(crate) enum TomlCommentStep {
+    Key(String),
+    Index(usize),
+}
+
+#[cfg(feature = "std")]
+static HAS_TOML_DECODER_COMMENTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "std")]
+static TOML_DECODER_COMMENTS: std::sync::RwLock<Vec<(usize, Vec<u8>, TomlCommentNode)>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Clear registered TOML decoder comments at the start of a yq run (#9494).
+pub fn clear_toml_decoder_comments() {
+    #[cfg(feature = "std")]
+    {
+        HAS_TOML_DECODER_COMMENTS.store(false, std::sync::atomic::Ordering::Release);
+        TOML_DECODER_COMMENTS
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
+/// Register the decoded comments for a TOML input alongside its transcoded YAML bytes (#9494).
+pub fn push_toml_decoder_comments(
+    file_index: usize,
+    yaml_bytes: Vec<u8>,
+    comments: TomlCommentNode,
+) {
+    #[cfg(feature = "std")]
+    {
+        TOML_DECODER_COMMENTS
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((file_index, yaml_bytes, comments));
+        HAS_TOML_DECODER_COMMENTS.store(true, std::sync::atomic::Ordering::Release);
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = (file_index, yaml_bytes, comments);
+}
+
+#[cfg(feature = "std")]
+#[inline]
+pub(crate) fn has_toml_decoder_comments() -> bool {
+    HAS_TOML_DECODER_COMMENTS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Look up the comment yq's TOML decoder placed on the node `resolve` locates in `doc_text`
+/// (#9494). Returns `None` when `doc_text` is not a registered TOML document.
+#[cfg(feature = "std")]
+pub(crate) fn toml_decoder_comment(
+    doc_text: &[u8],
+    file_index: Option<usize>,
+    slot: TomlCommentSlot,
+    resolve: impl FnOnce() -> Option<Vec<TomlCommentStep>>,
+) -> Option<String> {
+    let guard = TOML_DECODER_COMMENTS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_, _, root) = file_index
+        .and_then(|fi| {
+            guard
+                .iter()
+                .rev()
+                .find(|(idx, bytes, _)| *idx == fi && bytes.as_slice() == doc_text)
+        })
+        .or_else(|| {
+            guard
+                .iter()
+                .rev()
+                .find(|(_, bytes, _)| bytes.as_slice() == doc_text)
+        })?;
+    if matches!(slot, TomlCommentSlot::Foot) {
+        return Some(String::new());
+    }
+    let Some(path) = resolve() else {
+        return Some(String::new());
+    };
+    let mut node = root;
+    for step in &path {
+        let next = match (step, &node.members) {
+            (TomlCommentStep::Key(k), TomlCommentMembers::Map(entries)) => {
+                entries.iter().rfind(|(ek, _)| ek == k).map(|(_, v)| v)
+            }
+            (TomlCommentStep::Index(i), TomlCommentMembers::Seq(items)) => items.get(*i),
+            _ => None, // patchcov: coverage tolerate-line reason="unreachable: cursor path matches the transcoded TOML tree"
+        };
+        let Some(next) = next else {
+            return Some(String::new()); // patchcov: coverage tolerate-line reason="unreachable: cursor path exists in the transcoded TOML tree"
+        };
+        node = next;
+    }
+    let raw = if matches!(slot, TomlCommentSlot::Head) {
+        node.head.as_str()
+    } else {
+        node.line.as_str()
+    };
+    if raw.is_empty() {
+        return Some(String::new());
+    }
+    let mut out = String::with_capacity(raw.len());
+    for (i, line) in raw.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(line.strip_prefix("# ").unwrap_or(line));
+    }
+    Some(out)
+}
