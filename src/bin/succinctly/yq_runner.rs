@@ -38,10 +38,10 @@ use succinctly::jq::stream::StreamFailure;
 use succinctly::jq::{
     self, alias_identity, assert_value_tree_depth, is_alias_sensitive_assign,
     nesting_depth_exceeded_message, nonfinite_display_string, nonfinite_literal_display,
-    sync_aliased_paths, sync_merged_members, ArithOp, AssignOp, Builtin, DefScope, EvalError, Expr,
-    FormatType, KeyNote, KeyNotes, Literal, LuaOptions, MergeFlags, MetaSlot, NumberRepr,
-    ObjectKey, ObjectMap, OwnedValue, QueryResult, TomlCommentSource, XmlOptions, YqOutputEncoder,
-    YqSemantics,
+    sync_aliased_paths, sync_merged_members, ArithOp, AssignOp, Builtin, CollectionKey, DefScope,
+    EvalError, Expr, FormatType, KeyNote, KeyNotes, Literal, LuaOptions, MergeFlags, MetaSlot,
+    NumberRepr, ObjectKey, ObjectMap, OwnedValue, QueryResult, TomlCommentSource, XmlOptions,
+    YqOutputEncoder, YqSemantics,
 };
 use succinctly::json::light::JsonCursor;
 use succinctly::json::validate;
@@ -30332,6 +30332,7 @@ fn is_record_of(tree: &CommentTree, key: &str, note: Option<&KeyNote>) -> bool {
         Some(KeyNote::Tagged(_)) => tag.is_some_and(|tag| tag != "!!str"),
         Some(KeyNote::Alias) => alias,
         Some(KeyNote::Merge) => tree.key_style(key) == KEY_STYLE_PLAIN_MERGE,
+        Some(KeyNote::Collection(_)) => !alias,
     }
 }
 
@@ -30757,12 +30758,22 @@ fn emit_yaml_value_at_depth(
                 let child_indent = flow_child_indent(&ci, &config.indent_str);
                 let render_flow_field = |(k, v, live, ordinal, note): ObjectEntry<'_>| {
                     let kc = key_comments_of(comments, k, live, ordinal);
-                    let key = with_key_anchor(
-                        kc,
-                        k,
-                        emit_quoted_key(kc, k, true, config.json_sourced_floats, note),
-                        true,
-                    );
+                    let key = match note {
+                        // Step 5 of ADR-0034: `{? [1, 2] : a}`, as yq writes a collection key.
+                        Some(KeyNote::Collection(key)) => {
+                            match collection_key_text(key, config, &ci, &child_indent, true, depth)
+                            {
+                                Ok(text) => format!("? {text} "),
+                                Err(simple) => simple.to_string(),
+                            }
+                        }
+                        _ => with_key_anchor(
+                            kc,
+                            k,
+                            emit_quoted_key(kc, k, true, config.json_sourced_floats, note),
+                            true,
+                        ),
+                    };
                     let field_comments = field_comments_of(comments, k, live, ordinal);
                     let val = emit_yaml_value_at_depth(
                         v,
@@ -30827,8 +30838,23 @@ fn emit_yaml_value_at_depth(
                     // front (#4913); a YAML key keeps the spelling it was written in (#4950).
                     let unstyled_key =
                         kc.key_style(k).is_empty() || kc.key_style(k) == KEY_STYLE_STRING;
+                    // Step 5 of ADR-0034: a collection key is the node it is, after `? `, and an
+                    // empty one a simple key.
+                    let collection_key = match note {
+                        Some(KeyNote::Collection(key)) => Some(collection_key_text(
+                            key,
+                            config,
+                            indent,
+                            &val_indent,
+                            false,
+                            depth,
+                        )),
+                        _ => None,
+                    };
                     // An alias key is `*name` however long its target is (#5469).
-                    let explicit_key = if go_yaml_key_is_simple(k) || kc.key_alias(k).is_some() {
+                    let explicit_key = if let Some(text) = &collection_key {
+                        text.clone().ok()
+                    } else if go_yaml_key_is_simple(k) || kc.key_alias(k).is_some() {
                         None
                     } else if unstyled_key
                         && (config.json_sourced_floats
@@ -30880,13 +30906,14 @@ fn emit_yaml_value_at_depth(
                     } else {
                         base_indent
                     };
-                    let key = explicit_key.unwrap_or_else(|| {
-                        with_key_anchor(
+                    let key = explicit_key.unwrap_or_else(|| match &collection_key {
+                        Some(Err(simple)) => simple.to_string(),
+                        _ => with_key_anchor(
                             kc,
                             k,
                             emit_quoted_key(kc, k, false, config.json_sourced_floats, note),
                             false,
-                        )
+                        ),
                     });
                     let field_comments = field_comments_of(comments, k, live, ordinal);
                     let value_head = field_comments.meta().value_head();
@@ -31867,6 +31894,55 @@ fn yaml_quote_string_with_style(s: &str, style: &str, in_flow: bool, json_source
 fn written_note<'a>(key: &str, note: Option<&'a KeyNote>) -> Option<&'a KeyNote> {
     let integer = || key.parse::<i64>().is_ok_and(|n| n.to_string() == key);
     note.filter(|note| **note != KeyNote::Str || integer())
+}
+
+/// Whether the run writes with `-P`, which puts every collection key in block style: yq keeps a flow
+/// key's style otherwise (step 5 of ADR-0034, #6547). One flag for the run, as `-P` is.
+static PRETTY_PRINT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The collection key `key` of a mapping whose `:` stands at `indent`, as yq writes it (step 5 of
+/// ADR-0034, #6547).
+///
+/// `Ok` is what follows the `? ` of a block mapping, with the blanks that put a block key's first
+/// line at `child_indent`, where its other lines stand; in a flow mapping (`in_flow`) it is the
+/// flow collection. `Err` is an empty list or mapping, which yq writes as a simple key.
+fn collection_key_text(
+    key: &CollectionKey,
+    config: &OutputConfig,
+    indent: &str,
+    child_indent: &str,
+    in_flow: bool,
+    depth: usize,
+) -> Result<String, &'static str> {
+    let value = succinctly::jq::eval_generic::collection_key_value(&key.node);
+    match &value {
+        OwnedValue::Array(items) if items.is_empty() => return Err("[]"),
+        OwnedValue::Object(members) if members.is_empty() => return Err("{}"),
+        _ => {}
+    }
+    let flow = in_flow || (key.flow && !PRETTY_PRINT.load(std::sync::atomic::Ordering::Relaxed));
+    let mut tree = CommentTree::empty();
+    if flow {
+        tree.set_meta(NodeMeta::empty().with_style("flow"));
+    }
+    let text = emit_yaml_value_at_depth(
+        &value,
+        &tree,
+        config,
+        child_indent,
+        flow,
+        depth + 1,
+        child_indent,
+    );
+    if flow {
+        return Ok(text);
+    }
+    let first = text.strip_prefix(child_indent).unwrap_or(&text);
+    let blanks = child_indent
+        .len()
+        .saturating_sub(indent.len())
+        .saturating_sub(2);
+    Ok(format!("{}{first}", " ".repeat(blanks)))
 }
 
 /// Quote a mapping key for YAML emission, keeping an explicitly tagged plain `<<` (`!!str <<`,
@@ -33564,6 +33640,10 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // The printer takes 4 below; `tostring` keeps the run's own `-I`, as yq's does (#9029).
     let encoder_indent = usize::from(args.indent);
     node_info::set_enabled(describes_nodes, args.pretty_print);
+    PRETTY_PRINT.store(
+        args.pretty_print && !describes_nodes,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     if describes_nodes {
         args.output_format = OutputFormat::Yaml;
         args.indent = 4;

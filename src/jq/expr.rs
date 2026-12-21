@@ -5315,13 +5315,22 @@ impl Expr {
             Self::Iterate,
             // yq matches a key by its text, so one that reads as null, a boolean or a
             // number is matched as it is spelled (#9307), and kept where that text finds it.
+            // A list or mapping key, which `keys` gives as itself (ADR-0034), has the text
+            // `""`, as its node's value is empty (#6547).
             Self::If {
                 cond: Box::new(type_is("!!str")),
                 then_branch: Box::new(Self::Builtin(Builtin::Select(Box::new(
                     is_matching.clone(),
                 )))),
                 else_branch: Box::new(Self::pipe(vec![
-                    Self::Builtin(Builtin::ToString),
+                    Self::If {
+                        cond: Box::new(Self::Or(
+                            Box::new(type_is("!!seq")),
+                            Box::new(type_is("!!map")),
+                        )),
+                        then_branch: Box::new(Self::Literal(Literal::String("".into()))),
+                        else_branch: Box::new(Self::Builtin(Builtin::ToString)),
+                    },
                     Self::Builtin(Builtin::Select(Box::new(is_matching))),
                     Self::Builtin(Builtin::Select(Box::new(is_found))),
                 ])),

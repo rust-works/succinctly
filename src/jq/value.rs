@@ -38,8 +38,8 @@ mod object_map;
 
 pub use field_map::FieldMap;
 pub use object_map::{
-    FlaggedOccurrences, KeyNote, KeyNotes, ObjectMapEntry, ObjectMapIntoIter, ObjectMapOf,
-    OccupiedMapEntry, Occurrences, VacantMapEntry,
+    CollectionKey, FlaggedOccurrences, KeyNote, KeyNotes, ObjectMapEntry, ObjectMapIntoIter,
+    ObjectMapOf, OccupiedMapEntry, Occurrences, VacantMapEntry,
 };
 
 /// The keys of a [`OwnedValue::entry`]: inline SSO strings with zero heap allocation or refcount

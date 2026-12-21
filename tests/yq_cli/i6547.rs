@@ -493,3 +493,80 @@ fn a_lone_key_is_written_by_its_type_6547() -> Result<()> {
     }
     Ok(())
 }
+
+/// A list or mapping key is the node it is (step 5 of ADR-0034): `keys`, `to_entries` and `key` give
+/// it as that list or mapping, a copied mapping writes it back as `? [1, 2]`, and `pick` and `omit`
+/// find it there. JSON prints it as `""`, as yq does.
+#[test]
+#[rustfmt::skip]
+fn a_collection_key_is_the_node_it_is_6547() -> Result<()> {
+    let d0 = "m: {? [1, 2] : a, x: e, 1: f}\nn: {? {a: 1} : b, y: g}\n";
+    let d1 = "m: {? [1, 2] : a, x: e}\n---\nm: {? [3] : b, x: f}\n";
+    let d2 = "w: 1\n? - p\n  - q\n: v\n";
+    let d3 = "m: {? [1, 2] : a, x: e, 1: f}\n";
+    let d4 = "? {a: 1}\n: v\nw: 1\n";
+    let d5 = "a:\n  ? - 1\n  : x\nb:\n  ? - 1\n  : y\nc:\n  ? - 2\n  : x\n";
+    let d6 = "m: {? [] : a}\nn: {? {} : b}\n";
+    let d7 = "m:\n  ? {1: x, !t q: 2, ? [3] : 4}\n  : v\n";
+    let rows: &[(&str, &str, &[&str], &str)] = &[
+        (d0, "{\"k\": .m} | .k | omit([[1,2]])", &["-o=json", "-I=0"], "{\"x\":\"e\",\"1\":\"f\"}\n"),
+        (d0, ".m + {\"z\": 1} | omit([[1,2]])", &["-o=json", "-I=0"], "{\"x\":\"e\",\"1\":\"f\",\"z\":1}\n"),
+        (d0, ".m * {\"z\": 1} | pick([[1,2], \"z\"])", &["-o=json", "-I=0"], "{\"\":\"a\",\"z\":1}\n"),
+        (d0, ".m | sort_keys(.) | omit([[1,2]])", &["-o=json", "-I=0"], "{\"1\":\"f\",\"x\":\"e\"}\n"),
+        (d1, ".m |= omit([[1,2]])", &["ea", "-o=json", "-I=0"], "{\"m\":{\"x\":\"e\"}}\n{\"m\":{\"\":\"b\",\"x\":\"f\"}}\n"),
+        (d1, ".m |= pick([[3]])", &["ea", "-o=json", "-I=0"], "{\"m\":{}}\n{\"m\":{\"\":\"b\"}}\n"),
+        (d1, "[.m] | .[0] | omit([[1,2]])", &["ea", "-o=json", "-I=0"], "{\"x\":\"e\"}\n"),
+        (d2, ". as $x | $x", &["-o=yaml"], "w: 1\n? - p\n  - q\n: v\n"),
+        (d2, ".", &["-P"], "w: 1\n? - p\n  - q\n: v\n"),
+        (d2, "sort_keys(.)", &["-o=yaml"], "? - p\n  - q\n: v\nw: 1\n"),
+        (d2, ".w = 2", &["-o=yaml"], "w: 2\n? - p\n  - q\n: v\n"),
+        (d2, ".m.x = 9", &["-o=yaml"], "w: 1\n? - p\n  - q\n: v\nm:\n  x: 9\n"),
+        (d2, "with_entries(.)", &["-o=yaml"], "w: 1\n? - p\n  - q\n: v\n"),
+        (d2, "to_entries | from_entries", &["-o=yaml"], "w: 1\n? - p\n  - q\n: v\n"),
+        (d2, ".m |= with_entries(.)", &["-o=yaml"], "w: 1\n? - p\n  - q\n: v\nm: null\n"),
+        (d2, "del(.w)", &["-o=yaml"], "? - p\n  - q\n: v\n"),
+        (d2, "keys", &["-o=json", "-I=0"], "[\"w\",[\"p\",\"q\"]]\n"),
+        (d2, "to_entries", &["-o=json", "-I=0"], "[{\"key\":\"w\",\"value\":1},{\"key\":[\"p\",\"q\"],\"value\":\"v\"}]\n"),
+        (d2, "to_entries", &["-o=yaml"], "- key: w\n  value: 1\n- key:\n    - p\n    - q\n  value: v\n"),
+        (d3, ". as $x | $x", &["-o=yaml"], "m: {? [1, 2] : a, x: e, 1: f}\n"),
+        (d3, ".", &["-P"], "m:\n  ? - 1\n    - 2\n  : a\n  x: e\n  1: f\n"),
+        (d3, "sort_keys(.)", &["-o=yaml"], "m: {? [1, 2] : a, x: e, 1: f}\n"),
+        (d3, ".w = 2", &["-o=yaml"], "m: {? [1, 2] : a, x: e, 1: f}\nw: 2\n"),
+        (d3, ".m.x = 9", &["-o=yaml"], "m: {? [1, 2] : a, x: 9, 1: f}\n"),
+        (d3, "with_entries(.)", &["-o=yaml"], "m: {? [1, 2] : a, x: e, 1: f}\n"),
+        (d3, "to_entries | from_entries", &["-o=yaml"], "m: {? [1, 2] : a, x: e, 1: f}\n"),
+        (d3, ".m |= with_entries(.)", &["-o=yaml"], "m: {? [1, 2] : a, x: e, 1: f}\n"),
+        (d3, "del(.w)", &["-o=yaml"], "m: {? [1, 2] : a, x: e, 1: f}\n"),
+        (d3, ".m | keys", &["-o=json", "-I=0"], "[[1,2],\"x\",1]\n"),
+        (d3, ".m | to_entries", &["-o=json", "-I=0"], "[{\"key\":[1,2],\"value\":\"a\"},{\"key\":\"x\",\"value\":\"e\"},{\"key\":1,\"value\":\"f\"}]\n"),
+        (d3, ".m | keys", &["-o=yaml"], "- [1, 2]\n- x\n- 1\n"),
+        (d3, "to_entries", &["-o=yaml"], "- key: m\n  value: {? [1, 2] : a, x: e, 1: f}\n"),
+        (d4, ". as $x | $x", &["-o=yaml"], "? {a: 1}\n: v\nw: 1\n"),
+        (d4, ".", &["-P"], "? a: 1\n: v\nw: 1\n"),
+        (d4, "sort_keys(.)", &["-o=yaml"], "? {a: 1}\n: v\nw: 1\n"),
+        (d4, ".w = 2", &["-o=yaml"], "? {a: 1}\n: v\nw: 2\n"),
+        (d4, ".m.x = 9", &["-o=yaml"], "? {a: 1}\n: v\nw: 1\nm:\n  x: 9\n"),
+        (d4, ".m |= with_entries(.)", &["-o=yaml"], "? {a: 1}\n: v\nw: 1\nm: null\n"),
+        (d4, "del(.w)", &["-o=yaml"], "? {a: 1}\n: v\n"),
+        (d4, "keys", &["-o=json", "-I=0"], "[{\"a\":1},\"w\"]\n"),
+        (d4, "to_entries", &["-o=json", "-I=0"], "[{\"key\":{\"a\":1},\"value\":\"v\"},{\"key\":\"w\",\"value\":1}]\n"),
+        (d4, "keys", &["-o=yaml"], "- {a: 1}\n- w\n"),
+        (d4, "to_entries | from_entries | keys", &["-o=json", "-I=0"], "[{\"a\":1},\"w\"]\n"),
+        (d4, ".* = \"W\"", &["-o=json", "-I=0"], "{\"\":\"W\",\"w\":\"W\"}\n"),
+        (d3, "(.m + {\"\": 9}) | keys", &["-o=json", "-I=0"], "[[1,2],\"x\",1,\"\"]\n"),
+        (d3, "(.m + {\"\": 9}) | to_entries | map(.key)", &["-o=json", "-I=0"], "[[1,2],\"x\",1,\"\"]\n"),
+        (d5, "(.a + .b) | keys", &["-o=json", "-I=0"], "[[1]]\n"),
+        (d5, "(.a + .c) | keys", &["-o=json", "-I=0"], "[[1],[2]]\n"),
+        (d5, ".a + .c", &["-o=yaml"], "? - 1\n: x\n? - 2\n: x\n"),
+        (d5, "[.a, .a, .c] | unique | map(keys)", &["-o=json", "-I=0"], "[[[1]],[[2]]]\n"),
+        (d6, ". as $x | $x", &["-o=yaml"], "m: {[]: a}\nn: {{}: b}\n"),
+        (d6, ".", &["-P"], "m:\n  []: a\nn:\n  {}: b\n"),
+        (d7, ".m + {} | keys | .[0] | keys", &["-o=json", "-I=0"], "[1,\"q\",[3]]\n"),
+        (d7, ".m | to_entries | from_entries | keys | .[0] | keys", &["-o=json", "-I=0"], "[1,\"q\",[3]]\n"),
+    ];
+    for &(doc, filter, args, expected) in rows {
+        let got = run_yq_stdin(filter, doc, args)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter} {args:?} on {doc:?}");
+    }
+    Ok(())
+}
