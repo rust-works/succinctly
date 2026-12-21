@@ -15775,6 +15775,9 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                 update: update.clone(),
             })
         }
+        // The parser's `[., [READ], ...]` wrapper tuple is not a stage of the program and never
+        // re-emits over an empty context (#9391, #9419).
+        Expr::Array(_) if stripped.is_yq_ireduce_node_read_tuple() => None,
         // Regardless of `body`: the collected array is emitted once even
         // when its own body loops zero times over the empty context.
         Expr::Array(_) => Some(Expr::Array(Box::new(Expr::Comma(Vec::new())))),
@@ -16137,7 +16140,7 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
     }
     match stripped {
         Expr::Literal(_) => true,
-        Expr::Array(_) => arrays,
+        Expr::Array(_) => arrays && !stripped.is_yq_ireduce_node_read_tuple(),
         // #8112: a variable bound outside the stage is its value, as a literal is. Like a
         // collection it is a stage pipes have after their head (`.a as $v | .users[] | $v`), so
         // it counts only where a collection does.
@@ -173743,6 +173746,13 @@ mod tests {
             assert!(yq_stage_can_reemit(&expr), "`{src}`");
             assert!(!yq_stage_can_reemit_in(&expr, false), "`{src}`");
         }
+        // #9419: the parser's `ireduce` node-read tuple never re-emits over an empty context.
+        let tuple = Expr::yq_ireduce_node_read_tuple_of(vec![
+            Expr::Identity,
+            Expr::Array(Box::new(Expr::Builtin(Builtin::Tag))),
+        ]);
+        assert!(!yq_stage_can_reemit(&tuple));
+        assert_eq!(yq_empty_input_reemit(&tuple), None);
     }
 
     /// #8096: `error(m)` over an empty context raises the first answer of `m`'s rewrite, or yq's

@@ -50,6 +50,8 @@ const CHAINED_AND_COMPOUND: &[(&str, &str)] = &[
     ("(.zz[] | 1 | key | [key]) as $z ireduce (7; $z | tag)", "\"!!seq\""),
     (r#"(.zz[] | 1 | key | "k=\(key)") as $z ireduce (7; $z | tag)"#, "\"!!str\""),
     ("(.zz[] | 1 | key | 2 | key) as $z ireduce (7; $z | tag)", "7"),
+    ("(.zz[] | 1 | select(true) | key) as $z ireduce (7; $z | tag)", "7"),
+    ("(.a | 1 | .zz[]?) as $z ireduce (7; $z | tag)", "7"),
     ("(.zz[] | 1 | select(false) | 2 | key | 3) as $z ireduce (7; $z | tag)", "\"!!int\""),
     ("(.zz[] | 1 | [key] | select(false) | 2) as $z ireduce (7; $z | tag)", "\"!!int\""),
     ("(.zz[] | .yy[] | 1 | [key]) as $z ireduce (7; $z | tag)", "\"!!seq\""),

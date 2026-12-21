@@ -152,7 +152,7 @@ fn bind_ireduce_node_reads(
     );
     let source = Expr::pipe(vec![
         Expr::Paren(Box::new(source)),
-        Expr::Array(Box::new(Expr::comma(tuple))),
+        Expr::yq_ireduce_node_read_tuple_of(tuple),
     ]);
     let mut vars = vec![Pattern::Var(name.clone())];
     vars.extend(reads.into_iter().map(|(_, bound)| Pattern::Var(bound)));
