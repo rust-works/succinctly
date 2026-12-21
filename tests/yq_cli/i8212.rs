@@ -2,7 +2,7 @@
 //! another type once plain (`"123"`, `"null"`, `"true"`) is quoted, as yq quotes it: the owned-value
 //! route `ea` takes printed it bare (`123: 2`), an integer key where the filter wrote a string, and
 //! `ea -i` wrote that into the file. A key yq prints bare is never quoted: `HELD_ROWS` pins that,
-//! and `LEFT_ROWS` the rows still left bare. Every `FIXED_ROWS` and `HELD_ROWS` output was captured
+//! and `NOTED_ROWS` what the mapping's own notes quote (#6547). Every row's output was captured
 //! from yq v4.53.3 (`yq ea FILTER` over the input on stdin).
 
 use std::io::Write;
@@ -70,6 +70,11 @@ const FIXED_ROWS: &[(&str, &str, &str)] = &[
     ),
     // An integer key renamed to a string.
     (r#"(.[1] | key) = "7""#, "a: 1\n1: x\n", "a: 1\n\"7\": x\n"),
+    (
+        r#"(.t | key) = ("1", "2")"#,
+        "a: 1\nt: 2\n",
+        "a: 1\n\"2\": 2\n",
+    ),
 ];
 
 /// `(filter, input, yq's output)`: a renamed key yq prints bare stays bare.
@@ -82,95 +87,59 @@ const HELD_ROWS: &[(&str, &str, &str)] = &[
     (r#"(.t | key) = "x""#, "a: 1\nt: 2\n", "a: 1\nx: 2\n"),
 ];
 
-/// `(filter, input, succinctly's output, yq's output)`: still bare where yq quotes. A key the
-/// rename creates (`.nope`, a padded slot, a null document), a name with its old text, a right side
-/// that yields several names, reads the document or binds a variable, a target with a `select`, and
-/// a rename in a pipe mark nothing.
-const LEFT_ROWS: &[(&str, &str, &str, &str)] = &[
-    // `|=` over a key whose old text reads as another type: yq runs the right side on the integer.
-    (
-        r#"(.m[] | key) |= "0x" + ."#,
-        "m:\n  1: a\n  b: c\n",
-        "m:\n  0x1: a\n  \"0xb\": c\n",
-        "m:\n  \"0x1\": a\n  \"0xb\": c\n",
-    ),
-    (
-        r#"(.nope | key) = "5""#,
-        "a: 1\n",
-        "a: 1\n5: null\n",
-        "a: 1\n\"5\": null\n",
-    ),
-    (
-        r#"(.[1] | key) = "1""#,
-        "a: 1\n1: x\n",
-        "a: 1\n1: x\n",
-        "a: 1\n\"1\": x\n",
-    ),
-    (
-        r#"(.t | key) = ("1", "2")"#,
-        "a: 1\nt: 2\n",
-        "a: 1\n2: 2\n",
-        "a: 1\n\"2\": 2\n",
-    ),
+/// `(filter, input, yq's output)`: renames the tree marks nothing for, whose key is quoted because the
+/// mapping notes that it is a string (#6547): a key the rename creates (`.nope`, a padded slot, a null
+/// document), a name with its old text, a right side that reads the document or binds a variable, a
+/// target with a `select`, and a rename in a pipe.
+const NOTED_ROWS: &[(&str, &str, &str)] = &[
+    (r#"(.nope | key) = "5""#, "a: 1\n", "a: 1\n\"5\": null\n"),
+    (r#"(.[1] | key) = "1""#, "a: 1\n1: x\n", "a: 1\n\"1\": x\n"),
     (
         "(.t | key) = .a",
         "a: \"1\"\nt: 2\n",
-        "a: \"1\"\n1: 2\n",
         "a: \"1\"\n\"1\": 2\n",
     ),
     (
         r#"(.t | key) |= ("1" as $x | $x)"#,
         "a: 1\nt: 2\n",
-        "a: 1\n1: 2\n",
         "a: 1\n\"1\": 2\n",
     ),
     (
         r#"(.[] | select(. == 2) | key) = "1""#,
         "a: 1\nt: 2\n",
-        "a: 1\n1: 2\n",
         "a: 1\n\"1\": 2\n",
     ),
     (
         r#"(.l[2].t | key) = "1""#,
         "l:\n  - t: 1\n",
-        "l:\n  - t: 1\n  - null\n  - 1: null\n",
         "l:\n  - t: 1\n  - null\n  - \"1\": null\n",
     ),
-    (r#"(.t | key) = "1""#, "~\n", "1: null\n", "\"1\": null\n"),
+    (r#"(.t | key) = "1""#, "~\n", "\"1\": null\n"),
     (
         r#"(.t | key) = "123" | .z = 1"#,
         "a: 1\nt: 2\n",
-        "a: 1\n123: 2\nz: 1\n",
         "a: 1\n\"123\": 2\nz: 1\n",
     ),
 ];
 
-/// `(filter, input, succinctly's output, yq's output)`: a key yq prints bare that this still prints
-/// bare, though with other text, as before. yq runs `|=`'s right side on an integer key as the
-/// integer (`. * 2` doubles it), where the owned value has only its text, so a key whose old text
-/// reads as another type is not marked under `|=`. (A key with an explicit tag, which the owned
-/// value does not carry, is pinned in `i8132.rs`: `ea` now answers its rename a document at a time.)
-const UNMARKED_ROWS: &[(&str, &str, &str, &str)] = &[
-    ("(.[1] | key) |= . * 2", "1: x\n", "11: x\n", "2: x\n"),
-    ("(.[1] | key) |= . * 3", "1: x\n", "111: x\n", "3: x\n"),
-    ("(.[1] | key) |= . + .", "1: x\n", "11: x\n", "2: x\n"),
+/// `(filter, input, yq's output)`: `|=`'s right side runs on a plain number key as the number
+/// (#6547), and on any other key as its text.
+const TYPED_ROWS: &[(&str, &str, &str)] = &[
+    ("(.[1] | key) |= . * 2", "1: x\n", "2: x\n"),
+    ("(.[1] | key) |= . * 3", "1: x\n", "3: x\n"),
+    ("(.[1] | key) |= . + .", "1: x\n", "2: x\n"),
+    ("(.[123] | key) |= . * 2", "123: x\n", "246: x\n"),
+    ("(.[] | key) |= . * 2", "a: 1\n1: x\n", "aa: 1\n2: x\n"),
+    ("(.m[1] | key) |= . * 2", "m:\n  1: x\n", "m:\n  2: x\n"),
     (
-        "(.[123] | key) |= . * 2",
-        "123: x\n",
-        "123123: x\n",
-        "246: x\n",
+        r#"(.m[] | key) |= "0x" + ."#,
+        "m:\n  1: a\n  b: c\n",
+        "m:\n  \"0x1\": a\n  \"0xb\": c\n",
     ),
     (
         "(.[] | key) |= . * 2",
-        "a: 1\n1: x\n",
-        "aa: 1\n11: x\n",
-        "aa: 1\n2: x\n",
-    ),
-    (
-        "(.m[1] | key) |= . * 2",
-        "m:\n  1: x\n",
-        "m:\n  11: x\n",
-        "m:\n  2: x\n",
+        "\"1\": x\na: y\n",
+        "\"11\": x\naa: y\n",
     ),
 ];
 
@@ -193,8 +162,8 @@ fn ea_quotes_a_key_renamed_to_a_typed_string_8212() -> Result<()> {
 }
 
 #[test]
-fn ea_leaves_the_other_renames_as_before_8212() -> Result<()> {
-    for (filter, input, expected, _yq) in LEFT_ROWS {
+fn ea_quotes_the_names_the_mapping_notes_8212() -> Result<()> {
+    for (filter, input, expected) in NOTED_ROWS {
         let (stdout, code) = ea(filter, input, &[])?;
         assert_eq!((stdout.as_str(), code), (*expected, 0), "ea {filter}");
     }
@@ -255,8 +224,8 @@ fn ea_inplace_writes_the_quoted_key_8212() -> Result<()> {
 }
 
 #[test]
-fn ea_marks_no_integer_key_under_update_nor_a_tagged_source_8212() -> Result<()> {
-    for (filter, input, expected, _yq) in UNMARKED_ROWS {
+fn ea_renames_a_number_key_as_the_number_6547() -> Result<()> {
+    for (filter, input, expected) in TYPED_ROWS {
         let (stdout, code) = ea(filter, input, &[])?;
         assert_eq!((stdout.as_str(), code), (*expected, 0), "ea {filter}");
         let mut file = NamedTempFile::new()?;
