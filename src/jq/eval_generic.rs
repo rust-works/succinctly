@@ -75361,17 +75361,39 @@ fn eval_yq_owned_identity_fold<V: DocumentValue>(
     };
     let fold_anchor = id.anchor.or(id.base);
     let eval_reemitted =
-        |reemitted: &Expr| -> Result<Vec<(OwnedValue, OwnedIdentity<V>)>, Control> {
-            let mut reemit_flat: Vec<Expr> = Vec::new();
-            super::eval::yq_flatten_keeping_dotless(
-                core::slice::from_ref(reemitted),
-                &mut reemit_flat,
-            );
+        |mut reemitted: Expr| -> Result<Vec<(OwnedValue, OwnedIdentity<V>)>, Control> {
             let empty_entry = [(
                 OwnedValue::Null,
                 OwnedIdentity::unplaced_anchored(fold_anchor),
             )];
-            collect_owned_identity_over_list::<YqSemantics, V>(&reemit_flat, &empty_entry, optional)
+            loop {
+                let mut reemit_flat: Vec<Expr> = Vec::new();
+                super::eval::yq_flatten_keeping_dotless(
+                    core::slice::from_ref(&reemitted),
+                    &mut reemit_flat,
+                );
+                let out = collect_owned_identity_over_list::<YqSemantics, V>(
+                    &reemit_flat,
+                    &empty_entry,
+                    optional,
+                )?;
+                if !out.is_empty() {
+                    return Ok(out);
+                }
+                let Some(next) =
+                    super::eval::yq_reemit_after_empty_stage_for_fold(&reemitted, &mut |prefix| {
+                        yq_positioned_prefix_yields::<YqSemantics, V>(
+                            prefix,
+                            &empty_entry[0].0,
+                            empty_entry[0].1.clone(),
+                            optional,
+                        )
+                    })
+                else {
+                    return Ok(out);
+                };
+                reemitted = next;
+            }
         };
     let eval_over_list = |expr: &Expr,
                           flat: &[Expr],
@@ -75379,7 +75401,7 @@ fn eval_yq_owned_identity_fold<V: DocumentValue>(
      -> Result<Vec<(OwnedValue, OwnedIdentity<V>)>, Control> {
         if entries.is_empty() {
             return match super::eval::yq_empty_input_reemit(expr) {
-                Some(reemitted) => eval_reemitted(&reemitted),
+                Some(reemitted) => eval_reemitted(reemitted),
                 None => Ok(Vec::new()),
             };
         }
@@ -75387,7 +75409,7 @@ fn eval_yq_owned_identity_fold<V: DocumentValue>(
         if !out.is_empty() || !yq_pipe_may_reemit(expr) {
             return Ok(out);
         }
-        match super::eval::yq_reemit_after_empty_stage(expr, &mut |prefix| {
+        match super::eval::yq_reemit_after_empty_stage_for_fold(expr, &mut |prefix| {
             for (item_val, item_id) in entries {
                 if yq_positioned_prefix_yields::<YqSemantics, V>(
                     prefix,
@@ -75400,7 +75422,7 @@ fn eval_yq_owned_identity_fold<V: DocumentValue>(
             }
             Some(false)
         }) {
-            Some(reemitted) => eval_reemitted(&reemitted),
+            Some(reemitted) => eval_reemitted(reemitted),
             None => Ok(out),
         }
     };

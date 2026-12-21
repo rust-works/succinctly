@@ -16318,7 +16318,30 @@ pub(crate) fn yq_reemit_after_empty_stage(
     body: &Expr,
     prefix_matched: &mut dyn FnMut(&Expr) -> Option<bool>,
 ) -> Option<Expr> {
-    yq_reemit_after_empty_stage_as(body, None, prefix_matched)
+    yq_reemit_after_empty_stage_as(body, None, LaterPositionRead::Decline, prefix_matched)
+}
+
+/// [`yq_reemit_after_empty_stage`] for a fold's source (#9419): the re-emitted pipe runs against
+/// an unplaced `null`, so a later stage (or rewritten candidate) that reads `key`, `path` or
+/// `parent` is kept instead of declined.
+pub(crate) fn yq_reemit_after_empty_stage_for_fold(
+    body: &Expr,
+    prefix_matched: &mut dyn FnMut(&Expr) -> Option<bool>,
+) -> Option<Expr> {
+    yq_reemit_after_empty_stage_as(body, None, LaterPositionRead::Allow, prefix_matched)
+}
+
+/// Whether [`yq_reemit_after_empty_stage_as`] declines a candidate whose rewrite or later stages
+/// read path context (`key`, `path`, `parent`) outside an `error` message or left-driven
+/// comparison (#8002, #8080, #8286).
+///
+/// Positioned update bodies pass `Decline`; a fold source (`Allow`, #9419) evaluates the
+/// re-emitted expression against an unplaced `null`, where `key` and `parent` yield nothing and
+/// `path` yields `[]`, matching yq's plain-pipe rule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaterPositionRead {
+    Decline,
+    Allow,
 }
 
 /// [`yq_reemit_after_empty_stage`] for a `body` that is `as_written` with its path-context reads
@@ -16327,6 +16350,7 @@ pub(crate) fn yq_reemit_after_empty_stage(
 fn yq_reemit_after_empty_stage_as(
     body: &Expr,
     as_written: Option<&Expr>,
+    later_pos: LaterPositionRead,
     prefix_matched: &mut dyn FnMut(&Expr) -> Option<bool>,
 ) -> Option<Expr> {
     let written = as_written.unwrap_or(body);
@@ -16354,10 +16378,12 @@ fn yq_reemit_after_empty_stage_as(
         // Outside an `error` message (#8080) or a left-driven comparison / `and` / `or` (#8286):
         // a later `error(key)` raises `aborted` and a later `4 != key` answers `true` over the
         // unplaced node (or after a second empty stage), matching yq, while bare reads (`| key`),
-        // interpolations (`| "k=\(key)"`) and calls reading position still decline.
-        if written_flat[at + 1..]
-            .iter()
-            .any(yq_later_stage_declines_reemit)
+        // interpolations (`| "k=\(key)"`) and calls reading position still decline. Fold sources
+        // (`LaterPositionRead::Allow`, #9419) keep them because the re-emitted pipe runs unplaced.
+        if later_pos == LaterPositionRead::Decline
+            && written_flat[at + 1..]
+                .iter()
+                .any(yq_later_stage_declines_reemit)
         {
             return None;
         }
@@ -16367,7 +16393,7 @@ fn yq_reemit_after_empty_stage_as(
         // The candidate's own reads are of the empty context, which the rewrite drops (#8034):
         // `select(false) | [key]` is `[]` and `select(false) | (1, key)` is `1` in yq. Only a
         // read the rewrite keeps would stand at the target's position.
-        if needs_path_context_outside_errors(&head) {
+        if later_pos == LaterPositionRead::Decline && needs_path_context_outside_errors(&head) {
             return None;
         }
         // A postfix index is part of the term in yq, so `select(false) | [key][0]` is nothing there
@@ -16592,14 +16618,19 @@ fn yq_reemit_over_values<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if S::TAG != EvalTag::Yq || context.is_empty() {
         return None; // patchcov: coverage tolerate-line reason="guard: every caller asks in yq mode, for one node; it keeps a future jq-mode caller from getting yq's rule"
     }
-    yq_reemit_after_empty_stage_as(body, as_written, &mut |prefix| {
-        for value in context {
-            if query_result_yields(&eval_single::<W, S>(prefix, value.clone(), optional))? {
-                return Some(true);
+    yq_reemit_after_empty_stage_as(
+        body,
+        as_written,
+        LaterPositionRead::Decline,
+        &mut |prefix| {
+            for value in context {
+                if query_result_yields(&eval_single::<W, S>(prefix, value.clone(), optional))? {
+                    return Some(true);
+                }
             }
-        }
-        Some(false)
-    })
+            Some(false)
+        },
+    )
 }
 
 /// [`yq_reemit_after_empty_stage`] over the one owned node a body was evaluated on; `as_written`
@@ -16614,14 +16645,19 @@ fn yq_owned_reemit_after_empty_stage<S: EvalSemantics>(
     if S::TAG != EvalTag::Yq {
         return None; // patchcov: coverage tolerate-line reason="guard: every caller asks in yq mode; it keeps a future jq-mode caller from getting yq's rule"
     }
-    yq_reemit_after_empty_stage_as(body, as_written, &mut |prefix| {
-        let mut seen = false;
-        let flow = eval_each_owned::<S>(prefix, input, false, reentry, &mut |_| {
-            seen = true;
-            Demand::Stop
-        });
-        (!matches!(flow, Flow::Escaped(_))).then_some(seen)
-    })
+    yq_reemit_after_empty_stage_as(
+        body,
+        as_written,
+        LaterPositionRead::Decline,
+        &mut |prefix| {
+            let mut seen = false;
+            let flow = eval_each_owned::<S>(prefix, input, false, reentry, &mut |_| {
+                seen = true;
+                Demand::Stop
+            });
+            (!matches!(flow, Flow::Escaped(_))).then_some(seen)
+        },
+    )
 }
 
 /// [`eval_each_owned`] of a body a builtin runs on one owned node as a context of its own (yq's
@@ -67305,13 +67341,17 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // (`eval_owned_multi_first_as`): `with(.a; . = (select(false) | key))` writes nothing.
     if S::READ_ONLY_ABSENT_KEY_IS_EMPTY && query_result_is_empty(&evaluated) {
         let as_written = yq_tail_rhs::as_written(value_expr);
-        let reemit =
-            yq_reemit_after_empty_stage_as(value_expr, as_written.as_deref(), &mut |prefix| {
+        let reemit = yq_reemit_after_empty_stage_as(
+            value_expr,
+            as_written.as_deref(),
+            LaterPositionRead::Decline,
+            &mut |prefix| {
                 query_result_yields(&match vivified {
                     Some(doc) => eval_owned_input::<W, S>(prefix, doc, optional, Reentry::REBUILT),
                     None => eval_single::<W, S>(prefix, input.clone(), optional),
                 })
-            });
+            },
+        );
         if let Some(reemit) = reemit {
             evaluated =
                 eval_owned_input::<W, S>(&reemit, &OwnedValue::Null, optional, Reentry::REBUILT)
@@ -128933,7 +128973,7 @@ pub(crate) fn drive_yq_reemitting_source<S: EvalSemantics>(
         matches!(e, Expr::TrackedVar(_) | Expr::DeferredVar(_))
             && !(node_reads.is_some() && reemit_outer_value(e))
     };
-    let mut next = yq_reemit_after_empty_stage(written, prefix_yields);
+    let mut next = yq_reemit_after_empty_stage_for_fold(written, prefix_yields);
     loop {
         let Some(reemitted) = next
             .take()
@@ -128959,7 +128999,7 @@ pub(crate) fn drive_yq_reemitting_source<S: EvalSemantics>(
         if produced || !matches!(flow, Flow::Exhausted) {
             return flow;
         }
-        next = yq_reemit_after_empty_stage(&reemitted, &mut |prefix| {
+        next = yq_reemit_after_empty_stage_for_fold(&reemitted, &mut |prefix| {
             let mut yields = false;
             let flow = drive_source_against_null::<S>(prefix, false, &mut |_| {
                 yields = true;
