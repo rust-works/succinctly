@@ -34,9 +34,17 @@ const TARGET_FIRST: &[(&str, &str, &str)] = &[
     ("t: {k: [1], a: {p: 1}}\nz: {a: [x]}\n", ".[] | .a.b[.k.j]", "b"),
 ];
 
-/// (filter, stdout) where no node's key raises: the first node's keys are used, as before.
+const NESTED: &str = "l: [{a: [10, 20], x: [{p: 1, j: p}]}, {a: [30, 40], x: [{p: 0, j: p}]}]\n";
+const NESTED_LIST: &str =
+    "- l: [{a: [10, 20], x: [{p: 1, j: p}]}, {a: [30, 40], x: [{p: 0, j: p}]}]\n\
+                           - l: [{a: [50, 60], x: [{p: 0, j: p}]}]\n";
+
+/// (input, filter, stdout) where no node's key raises: the first node's keys are used, as before.
 #[rustfmt::skip]
 const ANSWERS: &[(&str, &str, &str)] = &[
+    // A key holding a computed key after its own fan-out is read from the first node alone.
+    (NESTED, ".l[] | .a[.x[] | .[.j]]", "20\n40\n"),
+    (NESTED_LIST, ".[] | .l[] | .a[.x[] | .[.j]]", "20\n40\n60\n"),
     // `?` inside the key drops the later node's error.
     (DOC, ".[] | .[.k?]", "{\"k\":\"p\"}\n{\"k\":\"p\"}\n"),
     // `map` reads its key from each node, so no key reads over the list.

@@ -677,20 +677,23 @@ fn yq_key_is_checked(key: &Expr) -> bool {
         )
 }
 
-/// The `| empty` check branches [`yq_first_node_key`] puts ahead of the nodes, and the branches
-/// after them, if `nodes` is a union that starts with a check.
-fn yq_split_key_checks(nodes: &Expr) -> Option<(&[Expr], &[Expr])> {
+/// The stages of the `| empty` check branches [`yq_first_node_key`] puts ahead of the nodes, and
+/// the branches after them, if `nodes` is a union that starts with a check.
+fn yq_split_key_checks(nodes: &Expr) -> Option<(Vec<&[Expr]>, &[Expr])> {
     let Expr::Comma(branches) = nodes else {
         return None;
     };
-    let checks = branches[..branches.len().saturating_sub(1)]
+    let checks: Vec<&[Expr]> = branches[..branches.len().saturating_sub(1)]
         .iter()
-        .take_while(|branch| {
-            matches!(branch, Expr::Pipe(stages)
-                if matches!(stages.last(), Some(Expr::Builtin(Builtin::Empty))))
+        .map_while(|branch| match branch {
+            Expr::Pipe(stages) if matches!(stages.last(), Some(Expr::Builtin(Builtin::Empty))) => {
+                Some(&stages[..])
+            }
+            _ => None,
         })
-        .count();
-    (checks > 0).then(|| branches.split_at(checks))
+        .collect();
+    let rest = &branches[checks.len()..];
+    (!checks.is_empty()).then_some((checks, rest))
 }
 
 /// Prepend an outer fan-out `prefix` inside a synthetic key-context initializer built by
@@ -706,13 +709,7 @@ fn yq_prepend_prefix_to_first(prefix: &[Expr], first: Expr) -> Expr {
                     stages.extend_from_slice(tail);
                     Expr::pipe(stages)
                 };
-                let mut branches: Vec<Expr> = checks
-                    .iter()
-                    .map(|check| match check {
-                        Expr::Pipe(stages) => prefixed(stages),
-                        other => prefixed(core::slice::from_ref(other)),
-                    })
-                    .collect();
+                let mut branches: Vec<Expr> = checks.into_iter().map(prefixed).collect();
                 branches.push(prefixed(&[match rest {
                     [only] => only.clone(),
                     _ => Expr::Comma(rest.to_vec()),
