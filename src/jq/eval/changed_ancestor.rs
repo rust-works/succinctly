@@ -7,7 +7,7 @@
 //!
 //! Where the climbed node stands, and how many children it has, the update does not change.
 
-use super::{reads_parent, Builtin, Expr, Literal};
+use super::{owned_integer_literal, reads_parent, Builtin, Expr};
 use crate::jq::walk::{any_subexpr, search_subexpr, Visit};
 
 /// How far below the update's target a value stands; `None` where the spelling does not say, and
@@ -87,19 +87,23 @@ fn operands(expr: &Expr, at: Level, written: &mut Written) -> Result<(), Changed
 /// Where the outputs of `expr` stand when `.` is at `at`.
 fn walk(expr: &Expr, at: Level, written: &mut Written) -> Result<Level, Changed> {
     let climb = match expr {
-        Expr::Builtin(Builtin::Parent) => Some(1),
-        Expr::Builtin(Builtin::ParentN(n)) => match **n {
-            Expr::Literal(Literal::Int(n)) if n >= 0 => Some(n),
-            _ => None,
+        Expr::Builtin(Builtin::Parent) => Some(Some(1)),
+        Expr::Builtin(Builtin::ParentN(n)) => match owned_integer_literal(n) {
+            Some(levels) if levels >= 0 => Some(Some(levels)),
+            _ => {
+                value(n, at, written)?;
+                Some(None)
+            }
         },
         _ => None,
     };
     if let Some(levels) = climb {
-        return match at {
+        return Ok(match (at, levels) {
+            (Some(at), Some(levels)) => Some(at.saturating_sub(levels)),
             // It may be any node, so a changed one.
-            None if written.is_some() => Ok(Some(i64::MIN)),
-            at => Ok(at.map(|at| at.saturating_sub(levels))),
-        };
+            _ if written.is_some() => Some(i64::MIN),
+            _ => None,
+        });
     }
     match expr {
         Expr::Identity => return Ok(at),
@@ -269,6 +273,21 @@ mod tests {
                 ".a = 9 | (.[] as $z ireduce (0; $z | parent | parent)) | .m.a",
                 true,
             ),
+            // #9501: `parent(n)` parses its literal count as `NumberLiteral(Int(n), _)`.
+            (".l[]", ".k[0] | parent(2) | key", false),
+            (".l[]", ".k[0] | parent(3) | length", false),
+            (".l[]", ".n = 9 | .m = (parent(1) | length)", false),
+            (".l[]", ".k[0] | parent(2) | .n", false),
+            (".l[]", ".k[0] | parent(3) | .[1].n", true),
+            (".l[]", ".k[0] | parent(0) | key", false),
+            (".l[]", ".k[0] | parent(99) | length", false),
+            (".l[]", ".k[0] | parent(-2) | key", false),
+            (".l[]", ".k[0] | parent(-2) | .[1].n", true),
+            (".a", ".k[0] | parent(-2) | key", false),
+            (".c", "del(.n) | .k | parent(1)", false),
+            (".c", ".n = 9 | .k[0] | parent(2) | .n", false),
+            (".c", ".n = 9 | .n | parent(2) | .c.n", true),
+            (".c", ".n = 9 | parent(parent | .c.n)", true),
         ] {
             // `if` is how a `with` body's `select` is rewritten; as text it needs the extensions.
             let parsed = |text: &str| {
