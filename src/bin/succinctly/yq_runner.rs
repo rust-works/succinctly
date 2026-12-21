@@ -9609,11 +9609,10 @@ impl SplitFiles {
 struct SplitPosition {
     /// Its zero-based output index, which `$index` is bound to.
     output_index: i64,
-    /// Its document and file, where they are known (#9399): yq's printer separates the results by
-    /// them, and `di` and `fi` in the name expression read them.
+    /// Its document and file, and whether it was built with none (#9399, #9474): yq's printer
+    /// separates the results by them, and `di`, `fi` and `filename` in the name expression read
+    /// them.
     origin: Option<jq::ResultOrigin>,
-    /// Whether the filter built it, so that it has no file: `filename` is `""` (#9399).
-    fresh: bool,
     /// Whether a separator comes before it where `origin` does not say: it is the first result its
     /// document produced.
     first_in_doc: bool,
@@ -9647,18 +9646,11 @@ fn write_split_result(
     let SplitPosition {
         output_index,
         origin,
-        fresh,
         first_in_doc,
     } = at;
     let _origin_scope = origin
         .filter(|_| !EMPTY_DOCUMENT_RUN.with(Cell::get))
-        .map(|origin| {
-            if fresh {
-                jq::enter_fresh_result_scope()
-            } else {
-                jq::enter_result_origin_scope(origin)
-            }
-        });
+        .map(jq::enter_result_origin_scope);
     let index_val = OwnedValue::Int(output_index);
     let per_result_expr = jq::substitute_vars_yq(split_expr, [("index", &index_val)]);
 
@@ -23422,6 +23414,10 @@ fn eval_with_reindexed_doc(
     sink: &mut ErrorSink,
     mode: ReindexEval,
 ) -> Result<Vec<ResultWithComments>> {
+    // The re-indexed buffer is a synthetic 1-document YAML stream (`document_index == Some(0)`),
+    // so pause `DOM_ORIGINS` for its duration so it cannot overwrite the caller document's
+    // per-result origins (#9474).
+    let _pause_origins = PauseDomOrigins::enter();
     let yaml = serialize_for_reindex(value, tree);
     let bytes = yaml.as_bytes();
     if let Ok(index) = YamlIndex::build_yq(bytes) {
@@ -26414,7 +26410,21 @@ fn evaluate_yaml_cursor<W: AsRef<[u64]> + Clone>(
             && !succinctly::yaml::may_hold_merge_keys(cursor)
             && !tags_a_merge_key(cursor.text())
     });
-    evaluate_yaml_cursor_in_document(cursor, expr, sink, need_comments, strip_style, sort_keys)
+    let results = evaluate_yaml_cursor_in_document(
+        cursor,
+        expr,
+        sink,
+        need_comments,
+        strip_style,
+        sort_keys,
+    )?;
+    if results.is_empty() || !dom_may_miss_origins(results.len()) {
+        return Ok(results);
+    }
+    if let Some(local_idx) = cursor.document_index() {
+        ensure_dom_origins(cursor, expr, local_idx, results.len());
+    }
+    Ok(results)
 }
 
 /// `expr` with the writes inside its operands moved to the front, which the document keeps (#9447).
@@ -26668,14 +26678,22 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
     // the flow style and the comments yq keeps when it reorders it in place.
     if need_comments {
         if let Some(written) = reorder_read_as_write(cursor, expr) {
-            return evaluate_yaml_cursor_in_document(
+            let results = evaluate_yaml_cursor_in_document(
                 cursor,
                 &written,
                 sink,
                 need_comments,
                 strip_style,
                 sort_keys,
-            );
+            )?;
+            // `reorder_read_as_write` turns a read (`reverse`, `unique`) into an update
+            // (`. |= ...`), which keeps the document root where `reverse`/`unique` detaches
+            // (#9474): clear the rewritten query's origins so `ensure_dom_origins` reads the
+            // original `expr`'s.
+            if dom_reads_origins(cursor.document_index()) {
+                clear_last_dom_origins();
+            }
+            return Ok(results);
         }
     }
     // The key nodes of a mapping behind a static navigation (`.a | map(key)`, #5450): the listing
@@ -26959,7 +26977,11 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             if sink.report_count() != reports_start || sink.halted().is_some() {
                 return Ok(Vec::new());
             }
-            return eval_tail_over_docs(docs, &tail, sink, flags, reports_start);
+            let results = eval_tail_over_docs(docs, &tail, sink, flags, reports_start)?;
+            if dom_reads_origins(cursor.document_index()) {
+                clear_last_dom_origins();
+            }
+            return Ok(results);
         }
     }
     // #9384: a write behind another write and a navigation, made on the document, where it reaches
@@ -27001,6 +27023,9 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
                 sort_keys,
             };
             if let Some(results) = evaluate_alias_write_remainder(cursor, expr, sink, flags)? {
+                if dom_reads_origins(cursor.document_index()) {
+                    clear_last_dom_origins();
+                }
                 return Ok(results);
             }
         }
@@ -28285,8 +28310,10 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let detached;
     // #2427: a comma whose results' origins are read keeps its branches apart only when each
     // branch's origin is known from its text (`.name, "x"`); any other is evaluated whole on the
-    // route that reads each result's origin, as the M2 route does.
-    let branch_origins = dom_reads_origins(cursor.document_index()).then(|| {
+    // route that reads each result's origin, as the M2 route does. Internal `CoreRoute::inner`
+    // probes and write-prefix passes never record per-result origins (#9474).
+    let read_origins = places_held_comments && dom_reads_origins(cursor.document_index());
+    let branch_origins = read_origins.then(|| {
         comma_branches
             .as_ref()
             .and_then(|branches| dom_branch_origins(branches, cursor.document_index()))
@@ -28299,8 +28326,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 .is_some()
                 .then(jq::yq_self_delete_log::enter);
             // #2427: each result with its document and file, as yq's printer reads them.
-            let with_origins = dom_reads_origins(cursor.document_index())
-                .then(|| generic_results_with_origins(expr, cursor));
+            let with_origins = read_origins.then(|| generic_results_with_origins(expr, cursor));
             let result = match with_origins {
                 Some(_) => GenericResult::None,
                 None => eval_with_cursor_using::<YqSemantics, _>(expr, cursor),
@@ -32367,10 +32393,26 @@ fn generic_results_with_origins<C: DocumentCursor + Copy>(
     (results, origins)
 }
 
+/// How [`DomOrigins`] tracks per-result origins for a file (#2427, #9474).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DomOriginsMode {
+    /// Ordinary stdout YAML run (#2427): only separates `---`, so document 0 of file 0 needs no
+    /// per-result tracking (its results all compare as `(0, 0)`).
+    SeparatorsOnly,
+    /// `--split-exp` over a filter whose results are all nodes of the input document (#9474):
+    /// records each non-empty document's real `local_document` index without running the
+    /// origin-tracking evaluator.
+    LocalOnly,
+    /// `--split-exp` over a filter that may mix document nodes and fresh values (#9474): reads
+    /// every result's `(document, file, detached)` origin, including document 0 of file 0.
+    AllDocuments,
+}
+
 /// The DOM route's share of ADR-0030 P3b (#2427): while a file is evaluated, each document's
 /// results' origins, in the order of its results.
 struct DomOrigins {
     file: usize,
+    mode: DomOriginsMode,
     /// The documents' origins, filed so far.
     origins: FileOrigins,
     /// Reusable scratch buffer holding the last evaluation's origins before
@@ -32494,9 +32536,12 @@ impl FileOrigins {
         }
         let mut mask = 0u8;
         for (i, origin) in origins.iter().enumerate() {
-            if origin.document == 0 && origin.file == 0 {
-                // bit stays 0 -> (0, 0)
-            } else if origin.document == local_document && origin.file == self.file {
+            if origin.detached && origin.document == 0 && origin.file == 0 {
+                // bit stays 0 -> fresh/detached (0, 0, detached: true)
+            } else if !origin.detached
+                && origin.document == local_document
+                && origin.file == self.file
+            {
                 mask |= 1u8 << i;
             } else {
                 return None;
@@ -32543,18 +32588,6 @@ impl FileOrigins {
                 self.tail_count += 1;
                 return;
             }
-            if self.file == 0
-                && local_document == 1
-                && self.tail_count == 1
-                && self.bytes.is_empty()
-                && tag.leading_zeros() == self.tail_tag.leading_zeros()
-            {
-                // Doc 0 of file 0 has `(local_doc, file) == (0, 0)`, so any mask of the same
-                // inline length decodes every slot to `(0, 0)`.
-                self.tail_tag = tag;
-                self.tail_count = 2;
-                return;
-            }
             self.flush_tail_run();
             self.tail_tag = tag;
             self.tail_count = 1;
@@ -32588,6 +32621,19 @@ impl FileOrigins {
         }
     }
 
+    fn push_all_local(&mut self, local_document: usize, len: usize) {
+        if len == 0 {
+            self.prepare_non_inline(local_document);
+            self.bytes.push(ORIGIN_TAG_EMPTY);
+        } else if len <= 6 {
+            self.push_inline_tag(local_document, (1u8 << len) | ((1u8 << len) - 1));
+        } else {
+            self.prepare_non_inline(local_document);
+            self.bytes.push(ORIGIN_TAG_ALL_LOCAL);
+            write_origin_varint(&mut self.bytes, len);
+        }
+    }
+
     fn push_document(&mut self, local_document: usize, origins: Option<&[jq::ResultOrigin]>) {
         let Some(slice) = origins else {
             self.prepare_non_inline(local_document);
@@ -32605,25 +32651,23 @@ impl FileOrigins {
         }
         self.prepare_non_inline(local_document);
         let len = slice.len();
-        if slice.iter().all(|o| o.document == 0 && o.file == 0) {
+        let is_zero = |o: &jq::ResultOrigin| o.detached && o.document == 0 && o.file == 0;
+        let is_local = |o: &jq::ResultOrigin| {
+            !o.detached && o.document == local_document && o.file == self.file
+        };
+        if slice.iter().all(is_zero) {
             self.bytes.push(ORIGIN_TAG_ALL_ZERO);
             write_origin_varint(&mut self.bytes, len);
-        } else if slice
-            .iter()
-            .all(|o| o.document == local_document && o.file == self.file)
-        {
+        } else if slice.iter().all(is_local) {
             self.bytes.push(ORIGIN_TAG_ALL_LOCAL);
             write_origin_varint(&mut self.bytes, len);
-        } else if slice.iter().all(|o| {
-            (o.document == 0 && o.file == 0)
-                || (o.document == local_document && o.file == self.file)
-        }) {
+        } else if slice.iter().all(|o| is_zero(o) || is_local(o)) {
             self.bytes.push(ORIGIN_TAG_BITMASK);
             write_origin_varint(&mut self.bytes, len);
             let start = self.bytes.len();
             self.bytes.resize(start + len.div_ceil(8), 0);
             for (i, o) in slice.iter().enumerate() {
-                if o.document != 0 || o.file != 0 {
+                if is_local(o) {
                     self.bytes[start + (i >> 3)] |= 1u8 << (i & 7);
                 }
             }
@@ -32695,12 +32739,10 @@ impl Iterator for DocOrigins<'_> {
                     jq::ResultOrigin {
                         document: self.local_doc,
                         file: self.file,
+                        detached: false,
                     }
                 } else {
-                    jq::ResultOrigin {
-                        document: 0,
-                        file: 0,
-                    }
+                    FRESH_RESULT
                 })
             }
             DocOriginsKind::AllZero { remaining } => {
@@ -32708,10 +32750,7 @@ impl Iterator for DocOrigins<'_> {
                     return None;
                 }
                 *remaining -= 1;
-                Some(jq::ResultOrigin {
-                    document: 0,
-                    file: 0,
-                })
+                Some(FRESH_RESULT)
             }
             DocOriginsKind::AllLocal { remaining } => {
                 if *remaining == 0 {
@@ -32721,6 +32760,7 @@ impl Iterator for DocOrigins<'_> {
                 Some(jq::ResultOrigin {
                     document: self.local_doc,
                     file: self.file,
+                    detached: false,
                 })
             }
             DocOriginsKind::Bitmask { bytes, index, len } => {
@@ -32733,12 +32773,10 @@ impl Iterator for DocOrigins<'_> {
                     jq::ResultOrigin {
                         document: self.local_doc,
                         file: self.file,
+                        detached: false,
                     }
                 } else {
-                    jq::ResultOrigin {
-                        document: 0,
-                        file: 0,
-                    }
+                    FRESH_RESULT
                 })
             }
             DocOriginsKind::Extra(iter) => iter.next().copied(),
@@ -32926,9 +32964,22 @@ struct DomOriginsScope;
 
 impl DomOriginsScope {
     fn enter(file: usize) -> Self {
+        Self::enter_mode(file, DomOriginsMode::SeparatorsOnly)
+    }
+
+    fn enter_local(file: usize) -> Self {
+        Self::enter_mode(file, DomOriginsMode::LocalOnly)
+    }
+
+    fn enter_all(file: usize) -> Self {
+        Self::enter_mode(file, DomOriginsMode::AllDocuments)
+    }
+
+    fn enter_mode(file: usize, mode: DomOriginsMode) -> Self {
         DOM_ORIGINS.with(|origins| {
             *origins.borrow_mut() = Some(DomOrigins {
                 file,
+                mode,
                 origins: FileOrigins::new(file),
                 last: Vec::new(),
                 has_last: false,
@@ -32955,15 +33006,102 @@ impl Drop for DomOriginsScope {
     }
 }
 
-/// Whether the DOM route reads the origin of each result of `document` (#2427): not for the first
-/// file's first document, whose results are all of document 0 and file 0.
+/// Suspends [`DOM_ORIGINS`] while evaluating a re-indexed sub-document so its synthetic document-0
+/// cursor cannot overwrite the caller document's per-result origins (#9474).
+#[must_use]
+struct PauseDomOrigins(Option<DomOrigins>);
+
+impl PauseDomOrigins {
+    fn enter() -> Self {
+        Self(DOM_ORIGINS.with(|origins| origins.borrow_mut().take()))
+    }
+}
+
+impl Drop for PauseDomOrigins {
+    fn drop(&mut self) {
+        if let Some(saved) = self.0.take() {
+            DOM_ORIGINS.with(|origins| *origins.borrow_mut() = Some(saved));
+        }
+    }
+}
+
+/// Whether the DOM route reads the origin of each result of `document` (#2427, #9474): in
+/// `SeparatorsOnly` mode not for the first file's first document, whose results all compare as
+/// `(0, 0)`; in `AllDocuments` mode (`--split-exp`) for every document so fresh values read
+/// `filename == ""`; in `LocalOnly` mode never (each document's results are all local).
 fn dom_reads_origins(document: Option<usize>) -> bool {
     DOM_ORIGINS.with(|origins| {
         origins
             .borrow()
             .as_ref()
-            .is_some_and(|origins| origins.file > 0 || document.is_some_and(|d| d > 0))
+            .is_some_and(|origins| match origins.mode {
+                DomOriginsMode::SeparatorsOnly => {
+                    origins.file > 0 || document.is_some_and(|d| d > 0)
+                }
+                DomOriginsMode::LocalOnly => false,
+                DomOriginsMode::AllDocuments => true,
+            })
     })
+}
+
+/// Fast pre-check before reading `cursor.document_index()` (#4871): whether `DOM_ORIGINS` is active
+/// in a per-result mode and does not yet hold `results` origins (#9474).
+fn dom_may_miss_origins(results: usize) -> bool {
+    DOM_ORIGINS.with(|origins| {
+        origins.borrow().as_ref().is_some_and(|origins| {
+            origins.mode != DomOriginsMode::LocalOnly
+                && (!origins.has_last || origins.last.len() != results)
+        })
+    })
+}
+
+/// Whether `DOM_ORIGINS` expected `results` per-result origins for `document` and does not hold a
+/// matching batch yet (#9474).
+fn dom_missing_origins(document: Option<usize>, results: usize) -> bool {
+    DOM_ORIGINS.with(|origins| {
+        origins.borrow().as_ref().is_some_and(|origins| {
+            let wanted = match origins.mode {
+                DomOriginsMode::SeparatorsOnly => {
+                    origins.file > 0 || document.is_some_and(|d| d > 0)
+                }
+                DomOriginsMode::LocalOnly => false,
+                DomOriginsMode::AllDocuments => true,
+            };
+            wanted && (!origins.has_last || origins.last.len() != results)
+        })
+    })
+}
+
+/// If `DOM_ORIGINS` wanted per-result origins for `cursor`'s document but a presentation-preserving
+/// shortcut inside [`evaluate_yaml_cursor_in_document`] returned without recording them (or
+/// recorded origins for a rewritten expression), compute them from the authoritative
+/// origin-tracking evaluator while [`evaluate_yaml_cursor`]'s document scopes are still active
+/// (#9474).
+#[cold]
+#[inline(never)]
+fn ensure_dom_origins<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+    local_idx: usize,
+    results_len: usize,
+) {
+    if !dom_missing_origins(Some(local_idx), results_len) {
+        return;
+    }
+    if jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(
+                Builtin::Debug | Builtin::DebugMsg(_) | Builtin::Stderr | Builtin::System(..)
+            )
+        )
+    }) {
+        return;
+    }
+    let (_, origins) = generic_results_with_origins(expr, cursor);
+    if origins.len() == results_len {
+        set_last_dom_origins(origins);
+    }
 }
 
 /// The origin of every result of each top-level comma branch of `expr` over `document`, where each
@@ -32983,12 +33121,10 @@ fn dom_branch_origins(
                 Some(jq::ResultOrigin {
                     document: document.unwrap_or(0),
                     file,
+                    detached: false,
                 })
             } else if crate::cli::yq_result_document::results_have_no_document(branch) {
-                Some(jq::ResultOrigin {
-                    document: 0,
-                    file: 0,
-                })
+                Some(FRESH_RESULT)
             } else {
                 None
             }
@@ -33011,7 +33147,15 @@ fn clear_last_dom_origins() {
 fn file_dom_origins(local_document: usize, results: usize) {
     DOM_ORIGINS.with(|origins| {
         if let Some(origins) = origins.borrow_mut().as_mut() {
-            let first_document = origins.file == 0 && local_document == 0;
+            if origins.mode == DomOriginsMode::LocalOnly {
+                origins.has_last = false;
+                origins.last.clear();
+                origins.origins.push_all_local(local_document, results);
+                return;
+            }
+            let first_document = origins.mode == DomOriginsMode::SeparatorsOnly
+                && origins.file == 0
+                && local_document == 0;
             let has_last = origins.has_last;
             origins.has_last = false;
             if has_last && origins.last.len() == results {
@@ -33945,9 +34089,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     let results_need_origins = !args.inplace
         && !args.null_input
         && args.document.is_none()
-        // A `--split-exp` name reads them whatever the output format (#9399).
-        && (args.split_exp.is_some()
-            || matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto))
+        && matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto)
         && !results_have_no_document
         && !input_document_results
         && !contains_split_doc(&program.expr);
@@ -34897,6 +35039,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                             printed_origins.printed(origin.unwrap_or(jq::ResultOrigin {
                                 document: 0,
                                 file: 0,
+                                detached: false,
                             }));
                             *$doc_streamed = true;
                         }
@@ -35797,7 +35940,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     SplitPosition {
                         output_index,
                         origin: None,
-                        fresh: false,
                         first_in_doc: at == 0,
                     },
                     &null_input_output_config,
@@ -35851,7 +35993,20 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 // equivalent, and `yq 'file_index' f1 f2` prints `0` then `1`
                 // on both binaries because of it.
                 let _file_index_scope = file_index_scope_for(*file_index);
-                let dom_origins = per_result_origin.then(|| DomOriginsScope::enter(*file_index));
+                // Record every result's `(document, file, detached)` origin on the per-file
+                // `--split-exp` route (#9399, #9474), preserving real document indices even when
+                // earlier documents yield no results. Not under `--doc`, whose document prints as
+                // if it were the only one.
+                let dom_origins =
+                    if args.document.is_none() && !has_split_doc && !results_have_no_document {
+                        Some(if input_document_results {
+                            DomOriginsScope::enter_local(*file_index)
+                        } else {
+                            DomOriginsScope::enter_all(*file_index)
+                        })
+                    } else {
+                        None
+                    };
 
                 // Yaml/Auto and Json both go through the same cursor-native
                 // evaluator now (#1398) -- JSON is a YAML subset, and
@@ -35906,23 +36061,15 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     .map(|_| DomOriginsScope::take_documents())
                     .unwrap_or_default();
                 let mut file_origins = file_origins.iter();
-                for (document, results) in doc_results.into_iter().enumerate() {
+                // A filter whose every result is freshly built has no document or file (#9399).
+                // Not under `--doc`, whose document prints as if it were the only one.
+                let known_origin =
+                    (args.document.is_none() && results_have_no_document).then_some(FRESH_RESULT);
+                for results in doc_results {
                     let mut origins = file_origins
                         .next()
                         .flatten()
                         .filter(|origins| origins.len() == results.len());
-                    // The filter's text says which document every result is of (#9399). Not under
-                    // `--doc`, whose document prints as if it were the only one.
-                    let known_origin = if args.document.is_some() {
-                        None
-                    } else if results_have_no_document {
-                        Some(FRESH_RESULT)
-                    } else {
-                        input_document_results.then_some(jq::ResultOrigin {
-                            document,
-                            file: *file_index,
-                        })
-                    };
                     // See the --null-input arm above: a halt already
                     // present when this document's batch starts
                     // means every element of `results` is a
@@ -35941,8 +36088,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                                 output_index,
                                 origin: known_origin
                                     .or_else(|| origins.as_mut().and_then(Iterator::next)),
-                                fresh: known_origin == Some(FRESH_RESULT)
-                                    && results_have_no_document,
                                 first_in_doc: at == 0 || has_split_doc,
                             },
                             &file_output_config,
@@ -37322,6 +37467,7 @@ fn eval_documents_together_noting_origins<'a>(
 const FRESH_RESULT: jq::ResultOrigin = jq::ResultOrigin {
     document: 0,
     file: 0,
+    detached: true,
 };
 
 /// Write each `--eval-all` result to the file `split_expr` names (#9399), returning whether any
@@ -37352,7 +37498,6 @@ fn split_eval_all_results(
             SplitPosition {
                 output_index,
                 origin,
-                fresh: no_document,
                 first_in_doc: i == 0 || render.has_split_doc || render.several_documents,
             },
             render.output_config,
@@ -42230,7 +42375,12 @@ mod tests {
 
     #[test]
     fn file_origins_compact_encoding_size_and_roundtrip_8940() {
-        let o = |document, file| jq::ResultOrigin { document, file };
+        let o = |document, file| jq::ResultOrigin {
+            document,
+            file,
+            detached: false,
+        };
+        let fresh = FRESH_RESULT;
         let decode_all = |fo: &FileOrigins| -> Vec<Option<Vec<jq::ResultOrigin>>> {
             fo.iter()
                 .map(|doc| {
@@ -42256,20 +42406,20 @@ mod tests {
         // 600k uniform documents (`.name, "x"`): RLE keeps heap allocation at zero bytes.
         let mut uniform = FileOrigins::new(0);
         for doc in 0..600_000usize {
-            uniform.push_document(doc, Some(&[o(doc, 0), o(0, 0)]));
+            uniform.push_document(doc, Some(&[o(doc, 0), fresh]));
         }
         assert_eq!(uniform.heap_bytes(), 0);
         let mut uniform_iter = uniform.iter();
         for doc in 0..5usize {
             let items: Vec<_> = uniform_iter.next().unwrap().unwrap().collect();
-            assert_eq!(items, [o(doc, 0), o(0, 0)]);
+            assert_eq!(items, [o(doc, 0), fresh]);
         }
         assert_eq!(uniform_iter.count(), 600_000 - 5);
 
         // 600k alternating documents (`.opt // "d"`): <= 1 MiB (down from 24 MiB).
         let mut alternating = FileOrigins::new(0);
         for doc in 0..600_000usize {
-            let origin = if doc % 2 == 0 { o(doc, 0) } else { o(0, 0) };
+            let origin = if doc % 2 == 0 { o(doc, 0) } else { fresh };
             alternating.push_document(doc, Some(&[origin]));
         }
         assert_eq!(alternating.bytes.len(), 600_000 - 1);
@@ -42280,7 +42430,7 @@ mod tests {
         );
         let mut alt_iter = alternating.iter();
         for doc in 0..10usize {
-            let expected = if doc % 2 == 0 { o(doc, 0) } else { o(0, 0) };
+            let expected = if doc % 2 == 0 { o(doc, 0) } else { fresh };
             let items: Vec<_> = alt_iter.next().unwrap().unwrap().collect();
             assert_eq!(items, [expected]);
         }
@@ -42292,27 +42442,20 @@ mod tests {
         let mut fo = FileOrigins::new(file);
         let mut expected: Vec<Option<Vec<jq::ResultOrigin>>> = Vec::new();
 
-        // Doc 0 of file 2: distinguishes (0, 2) from (0, 0).
-        let d0 = vec![o(0, file), o(0, 0)];
+        // Doc 0 of file 2: distinguishes (0, 2) from fresh.
+        let d0 = vec![o(0, file), fresh];
         fo.push_document(0, Some(&d0));
         expected.push(Some(d0));
 
         // Run of 5 identical inline docs (flushes via ORIGIN_TAG_REPEAT).
         for doc in 1..=5usize {
-            let row = vec![o(0, 0), o(doc, file), o(doc, file)];
+            let row = vec![fresh, o(doc, file), o(doc, file)];
             fo.push_document(doc, Some(&row));
             expected.push(Some(row));
         }
 
         // Inline lengths 1..=6 with mixed patterns.
-        let d6 = vec![
-            o(0, 0),
-            o(6, file),
-            o(0, 0),
-            o(6, file),
-            o(6, file),
-            o(0, 0),
-        ];
+        let d6 = vec![fresh, o(6, file), fresh, o(6, file), o(6, file), fresh];
         fo.push_document(6, Some(&d6));
         expected.push(Some(d6));
 
@@ -42326,7 +42469,7 @@ mod tests {
         let d10 = vec![o(10, file)];
         fo.push_document(10, Some(&d10));
         expected.push(Some(d10));
-        let d75 = vec![o(75, file), o(0, 0)];
+        let d75 = vec![o(75, file), fresh];
         fo.push_document(75, Some(&d75));
         expected.push(Some(d75));
 
@@ -42337,26 +42480,40 @@ mod tests {
 
         // AllZero > 6 (len 9) via push_all_zero, plus push_all_zero for len 0 and len 3.
         fo.push_all_zero(142, 9);
-        expected.push(Some(vec![o(0, 0); 9]));
+        expected.push(Some(vec![fresh; 9]));
         fo.push_all_zero(143, 0);
         expected.push(Some(Vec::new()));
         fo.push_all_zero(144, 3);
-        expected.push(Some(vec![o(0, 0); 3]));
+        expected.push(Some(vec![fresh; 3]));
+
+        // AllLocal via push_all_local (len 9, len 0, len 3).
+        fo.push_all_local(145, 9);
+        expected.push(Some(vec![o(145, file); 9]));
+        fo.push_all_local(146, 0);
+        expected.push(Some(Vec::new()));
+        fo.push_all_local(147, 3);
+        expected.push(Some(vec![o(147, file); 3]));
 
         // Mixed bitmask spanning multiple bytes (len 17).
-        let d145: Vec<_> = (0..17)
-            .map(|i| if i % 3 == 0 { o(145, file) } else { o(0, 0) })
+        let d148: Vec<_> = (0..17)
+            .map(|i| if i % 3 == 0 { o(148, file) } else { fresh })
             .collect();
-        fo.push_document(145, Some(&d145));
-        expected.push(Some(d145));
+        fo.push_document(148, Some(&d148));
+        expected.push(Some(d148));
 
-        // Extra fallback: custom (document, file) pairs neither (0, 0) nor (local_doc, file).
-        let d146 = vec![o(99, 7), o(0, 0), o(146, file), o(usize::MAX, usize::MAX)];
-        fo.push_document(146, Some(&d146));
-        expected.push(Some(d146));
+        // Extra fallback: custom (document, file) pairs neither fresh nor (local_doc, file).
+        let d149 = vec![
+            o(99, 7),
+            fresh,
+            o(0, 0),
+            o(149, file),
+            o(usize::MAX, usize::MAX),
+        ];
+        fo.push_document(149, Some(&d149));
+        expected.push(Some(d149));
 
         // Indices beyond u32::MAX (usize::MAX) and non-monotonic jump back to 5.
-        let dmax = vec![o(usize::MAX, file), o(0, 0)];
+        let dmax = vec![o(usize::MAX, file), fresh];
         fo.push_document(usize::MAX, Some(&dmax));
         expected.push(Some(dmax));
         let d5 = vec![o(5, file)];
@@ -42368,7 +42525,7 @@ mod tests {
         // DomOriginsScope integration: first_document auto-fill, clear_last_dom_origins, mismatch.
         let taken = {
             let _scope = DomOriginsScope::enter(0);
-            // Doc 0 of file 0 without set_last_dom_origins -> auto-fills (0, 0) x 2.
+            // Doc 0 of file 0 without set_last_dom_origins -> auto-fills fresh x 2.
             file_dom_origins(0, 2);
             // Doc 1 records origins then produces 0 results -> cleared so it doesn't leak to doc 2.
             set_last_dom_origins([o(1, 0)]);
@@ -42376,7 +42533,7 @@ mod tests {
             // Doc 2 produces 1 result with no origins recorded -> unpaired (None).
             file_dom_origins(2, 1);
             // Doc 3 produces 2 results with matching origins.
-            set_last_dom_origins([o(3, 0), o(0, 0)]);
+            set_last_dom_origins([o(3, 0), fresh]);
             file_dom_origins(3, 2);
             // Doc 4 produces 2 results with mismatched count (1 origin) -> unpaired (None).
             set_last_dom_origins([o(4, 0)]);
@@ -42386,11 +42543,43 @@ mod tests {
         assert_eq!(
             decode_all(&taken),
             [
-                Some(vec![o(0, 0), o(0, 0)]),
+                Some(vec![fresh, fresh]),
                 None,
-                Some(vec![o(3, 0), o(0, 0)]),
+                Some(vec![o(3, 0), fresh]),
                 None,
             ]
         );
+
+        // LocalOnly mode records each non-empty document's real index even when earlier ones skip.
+        let local_taken = {
+            let _scope = DomOriginsScope::enter_local(1);
+            assert!(!dom_reads_origins(Some(0)));
+            assert!(!dom_reads_origins(Some(1)));
+            file_dom_origins(1, 2);
+            file_dom_origins(3, 1);
+            DomOriginsScope::take_documents()
+        };
+        assert_eq!(
+            decode_all(&local_taken),
+            [Some(vec![o(1, 1), o(1, 1)]), Some(vec![o(3, 1)])]
+        );
+
+        // AllDocuments mode distinguishes attached doc 0 of file 0 from detached fresh values,
+        // and PauseDomOrigins suspends tracking across synthetic re-indexed sub-evaluations.
+        let all_taken = {
+            let _scope = DomOriginsScope::enter_all(0);
+            assert!(dom_reads_origins(Some(0)));
+            set_last_dom_origins([o(0, 0), fresh]);
+            {
+                let _pause = PauseDomOrigins::enter();
+                assert!(!dom_reads_origins(Some(0)));
+                assert!(!dom_missing_origins(Some(0), 1));
+                set_last_dom_origins([o(9, 9)]);
+            }
+            assert!(dom_reads_origins(Some(0)));
+            file_dom_origins(0, 2);
+            DomOriginsScope::take_documents()
+        };
+        assert_eq!(decode_all(&all_taken), [Some(vec![o(0, 0), fresh])]);
     }
 }

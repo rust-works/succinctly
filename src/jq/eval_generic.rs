@@ -22569,12 +22569,22 @@ fn eval_each_owned_input_in(
 pub struct ResultOrigin {
     pub document: usize,
     pub file: usize,
+    /// Whether the result is a fresh/detached value built with no document or file
+    /// (`filename == ""`, `fi == 0`, `di == 0`, #9399, #9474).
+    pub detached: bool,
 }
 
 /// The [`ResultOrigin`] of a result handed to a sink now, read from the ambient origin P3a keeps
 /// installed while each result is pushed, and from the result's own cursor where none says (#2427).
 /// The same reads, in the same order, as the `document_index` and `file_index` builtins.
 fn pushed_result_origin(cursor_document: Option<usize>) -> ResultOrigin {
+    if ambient_origin_detached() {
+        return ResultOrigin {
+            document: 0,
+            file: 0,
+            detached: true,
+        };
+    }
     let document = ambient_document_index()
         .or_else(|| cursor_document.and_then(|d| i64::try_from(d).ok()))
         .or_else(ambient_document_fallback)
@@ -22583,6 +22593,7 @@ fn pushed_result_origin(cursor_document: Option<usize>) -> ResultOrigin {
     ResultOrigin {
         document: usize::try_from(document).unwrap_or(0),
         file: usize::try_from(file).unwrap_or(0),
+        detached: false,
     }
 }
 

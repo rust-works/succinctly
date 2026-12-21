@@ -61383,28 +61383,12 @@ pub fn enter_document_index_scope(document: usize) -> Option<FileIndexScope> {
     super::eval_generic::enter_document_in_origin(document).map(FileIndexScope)
 }
 
-/// Make `document_index` and `file_index` (and so `filename`) answer `origin` for a result the CLI
+/// Make `document_index`, `file_index` and `filename` answer `origin` for a result the CLI
 /// evaluates a second expression against, as `--split-exp` does, until the returned guard is
-/// dropped (#9399).
+/// dropped (#9399, #9474).
 #[must_use = "the scope ends when the guard is dropped"]
 pub fn enter_result_origin_scope(origin: super::eval_generic::ResultOrigin) -> FileIndexScope {
-    FileIndexScope(super::eval_generic::enter_node_origin(
-        super::eval_generic::NodeOrigin {
-            file: origin.file,
-            document: Some(origin.document),
-            document_fallback: None,
-            json_sourced: false,
-            detached: false,
-            synthetic: false,
-        },
-    ))
-}
-
-/// Make `document_index` and `file_index` answer 0 and `filename` answer `""` for a value the filter
-/// built, which yq gives no file, until the returned guard is dropped (#9399).
-#[must_use = "the scope ends when the guard is dropped"]
-pub fn enter_fresh_result_scope() -> FileIndexScope {
-    FileIndexScope(super::eval_generic::enter_node_origin(
+    FileIndexScope(super::eval_generic::enter_node_origin(if origin.detached {
         super::eval_generic::NodeOrigin {
             file: 0,
             document: None,
@@ -61412,8 +61396,28 @@ pub fn enter_fresh_result_scope() -> FileIndexScope {
             json_sourced: false,
             detached: true,
             synthetic: true,
-        },
-    ))
+        }
+    } else {
+        super::eval_generic::NodeOrigin {
+            file: origin.file,
+            document: Some(origin.document),
+            document_fallback: None,
+            json_sourced: false,
+            detached: false,
+            synthetic: false,
+        }
+    }))
+}
+
+/// Make `document_index` and `file_index` answer 0 and `filename` answer `""` for a value the filter
+/// built, which yq gives no file, until the returned guard is dropped (#9399).
+#[must_use = "the scope ends when the guard is dropped"]
+pub fn enter_fresh_result_scope() -> FileIndexScope {
+    enter_result_origin_scope(super::eval_generic::ResultOrigin {
+        document: 0,
+        file: 0,
+        detached: true,
+    })
 }
 
 /// Make `line`/`column` of a node read under `--eval-all` answer the position in the source text
