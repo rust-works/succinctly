@@ -30240,6 +30240,7 @@ fn is_record_of(tree: &CommentTree, key: &str, note: Option<&KeyNote>) -> bool {
         Some(KeyNote::Tagged(_)) => tag.is_some_and(|tag| tag != "!!str"),
         Some(KeyNote::Alias) => alias,
         Some(KeyNote::Merge) => tree.key_style(key) == KEY_STYLE_PLAIN_MERGE,
+        Some(KeyNote::Collection(_)) => !alias,
     }
 }
 

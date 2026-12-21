@@ -12381,7 +12381,10 @@ fn push_key_types(value: &OwnedValue, out: &mut String) {
                         KeyNote::Str => {
                             key == "<<" || super::eval_generic::is_integer_key_text(key)
                         }
-                        KeyNote::Tagged(_) | KeyNote::Alias | KeyNote::Merge => true,
+                        KeyNote::Tagged(_)
+                        | KeyNote::Alias
+                        | KeyNote::Merge
+                        | KeyNote::Collection(_) => true,
                     };
                     if let Some(note) = note.filter(says) {
                         // Writing to a `String` does not fail.
@@ -154247,6 +154250,9 @@ impl<'a> RecordedKeyIndex<'a> {
     /// `note` is [`DocumentCursor::bridged_key_note`]'s answer for the key.
     #[allow(clippy::option_option)]
     fn next(&mut self, display: &str, note: Option<Option<&KeyNote>>) -> YqMatchNode<'static> {
+        if let Some(Some(KeyNote::Collection(key))) = note {
+            return key.node.clone();
+        }
         let mut recorded = None;
         if let Some((&key_ref, nodes)) = self.by_key.get_key_value(display) {
             let slot = self.seen.entry(key_ref).or_insert(0);
@@ -154272,7 +154278,8 @@ fn noted_key_node<'a>(text: &'a str, note: Option<&KeyNote>) -> Option<YqScalarN
         Some(KeyNote::Str | KeyNote::Text) => (None, false),
         None | Some(KeyNote::Plain | KeyNote::Merge) => (None, true),
         Some(KeyNote::Tagged(tag)) => (Some(&**tag), false),
-        Some(KeyNote::Alias) => return None,
+        // A collection is no scalar: [`same_noted_key`] compares it apart.
+        Some(KeyNote::Alias | KeyNote::Collection(_)) => return None,
     };
     Some(YqScalarNode::of_document(text, tag, plain))
 }
@@ -154284,6 +154291,15 @@ fn noted_key_node<'a>(text: &'a str, note: Option<&KeyNote>) -> Option<YqScalarN
 fn same_noted_key(text: &str, a: Option<&KeyNote>, b: Option<&KeyNote>) -> bool {
     if a.is_none() && b.is_none() {
         return true;
+    }
+    // Two collection keys are one where their content is (step 5 of ADR-0034); a collection is
+    // never a scalar of its text `""`.
+    match (a, b) {
+        (Some(KeyNote::Collection(x)), Some(KeyNote::Collection(y))) => {
+            return x.node.matches(&y.node);
+        }
+        (Some(KeyNote::Collection(_)), _) | (_, Some(KeyNote::Collection(_))) => return false,
+        _ => {}
     }
     let by_text =
         |note: Option<&KeyNote>| !matches!(note, Some(KeyNote::Tagged(_) | KeyNote::Alias));

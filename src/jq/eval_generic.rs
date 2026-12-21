@@ -137,8 +137,8 @@ use super::tail_call::{
 };
 use super::value::FieldMap;
 use super::value::{
-    jq_literal_int_to_f64, owned_value_eq, subarray_indices, KeyNote, KeyNotes, NodeSource,
-    NumberRepr, ObjectMapOf, OwnedValue, SharableString, SrcRef, Teardown,
+    jq_literal_int_to_f64, owned_value_eq, subarray_indices, CollectionKey, KeyNote, KeyNotes,
+    NodeSource, NumberRepr, ObjectMapOf, OwnedValue, SharableString, SrcRef, Teardown,
 };
 use super::walk::any_subexpr;
 
@@ -2006,8 +2006,13 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
         if S::TAG == EvalTag::Yq {
             // Most keys: a word, in a document where a word is all a key can be. Without a list
             // of notes to keep in step, there is nothing to record.
+            // A collection key's text is `""`, which says nothing of what it is.
             let misleads = key_text_may_mislead(key);
-            if !misleads && self.notes.is_none() && !key_cursor.word_keys_may_have_notes() {
+            if !misleads
+                && !key.is_empty()
+                && self.notes.is_none()
+                && !key_cursor.word_keys_may_have_notes()
+            {
                 return;
             }
             self.push_key_note(
@@ -2137,7 +2142,8 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
 }
 
 /// What the mapping key at `key_cursor`, whose text is `key`, is beyond that text (ADR-0034,
-/// #6547); `None` when the text says it all, and for a collection key (step 5 of the ADR).
+/// #6547); `None` when the text says it all. A collection key's text is `""`, and its note holds
+/// the node yq compares it by (step 5 of the ADR).
 ///
 /// A key of the reindex bridge is what the bridge carried for it. One that lost its note stays
 /// without one: its text is all there is, and calling it a string would be a guess.
@@ -2159,6 +2165,22 @@ fn key_note_of_cursor<C: DocumentCursor>(
     }
     if key_cursor.document_has_aliases() && key_cursor.is_alias() {
         return Some(KeyNote::Alias);
+    }
+    if key.is_empty() {
+        let read;
+        let value = match key_value {
+            Some(value) => value,
+            None => {
+                read = key_cursor.value();
+                &read
+            }
+        };
+        if value.as_object().is_some() || value.as_array().is_some() {
+            let flow = key_cursor.style() == "flow";
+            return yq_cursor_match_node(key_cursor, 0)
+                .ok()
+                .map(|node| KeyNote::Collection(Box::new(CollectionKey { node, flow })));
+        }
     }
     if let Some(tag) = key_cursor.explicit_tag_of_non_alias() {
         let tag = crate::yaml::reported_tag(tag);

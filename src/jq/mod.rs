@@ -369,7 +369,7 @@ pub use value::{
 /// ADR-0034's key notes (#6547): internal and unstable, `pub` only for the
 /// `succinctly` binary crate, so hidden from the docs.
 #[doc(hidden)]
-pub use value::{KeyNote, KeyNotes};
+pub use value::{CollectionKey, KeyNote, KeyNotes};
 /// ADR-0030's container source handle (#7243): internal and unstable, `pub`
 /// only for the `succinctly` binary crate, so hidden from the docs.
 #[doc(hidden)]
