@@ -26545,6 +26545,10 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
         return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
     }
     if needs_path {
+        // #9496: built-target computed index (`(.m.aa + {})[.r]`) stays on owned-identity.
+        if S::TAG == EvalTag::Yq && cursor.is_some() && yq_built_index_enters_owned(exprs) {
+            return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
+        }
         // #4286: `E[a:b][k] | key` reads the slice index, not the slice.
         if !optional && cursor.is_some() {
             if let Some(owned) = try_fused_slice_key::<S, V>(exprs, value.clone(), cursor) {
@@ -36492,6 +36496,12 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
             return flow;
         }
     } else if S::TAG != EvalTag::Jq && needs_path {
+        // #9496: sink twin of the built-target computed-index owned-identity entry above.
+        if let Some(root) =
+            cursor.filter(|_| S::TAG == EvalTag::Yq && yq_built_index_enters_owned(exprs))
+        {
+            return eval_yq_built_index_owned_identity_sink::<S, V>(exprs, root, optional, sink);
+        }
         // #4286: the sink route's twin of the fusion in `eval_single_pipe`.
         if !optional && cursor.is_some() {
             if let Some(owned) = try_fused_slice_key::<S, V>(exprs, value.clone(), cursor) {
@@ -58805,7 +58815,7 @@ fn path_context_step_target<S: EvalSemantics, V: DocumentValue>(
 /// a `//` or a variable binding, alone or as a stage of a pipe or comma.
 fn yq_target_hands_on_nodes(target: &Expr) -> bool {
     match strip_parens(target) {
-        Expr::Alternative(..) | Expr::As { .. } => true,
+        Expr::Alternative(..) | Expr::As { .. } | Expr::YqAsWithOuter(_) => true,
         Expr::Pipe(stages) => stages.iter().any(yq_target_hands_on_nodes),
         Expr::Comma(branches) => branches.iter().any(yq_target_hands_on_nodes),
         _ => false,
@@ -58813,9 +58823,9 @@ fn yq_target_hands_on_nodes(target: &Expr) -> bool {
 }
 
 /// (#9363) [`path_context_step_target`] for a target that [`yq_target_hands_on_nodes`]: yq keeps
-/// each node's own position, so `(.a // .b)[.k] | parent(2)` climbs the document. When every
-/// output is a node, each stands where it is; when any was built, all are detached copies, as for
-/// any other target. `None` when the walk has no live node to evaluate the target at.
+/// each node's own position, so `(.a // .b)[.k] | parent(2)` climbs the document. Each node stands
+/// where it is and any built output is a detached copy (#9496). `None` when the walk has no live
+/// node to evaluate the target at.
 fn path_context_step_node_target<S: EvalSemantics, V: DocumentValue>(
     target: &Expr,
     pos: &PathContextPos<V>,
@@ -58839,15 +58849,9 @@ fn path_context_step_node_target<S: EvalSemantics, V: DocumentValue>(
             Demand::Continue
         })
     });
-    let all_nodes = items.iter().all(|item| {
-        matches!(
-            item,
-            GenericItem::OneCursor(_) | GenericItem::OneCursorValue(..)
-        )
-    });
     for item in items {
         match item {
-            GenericItem::OneCursor(node) | GenericItem::OneCursorValue(node, _) if all_nodes => {
+            GenericItem::OneCursor(node) | GenericItem::OneCursorValue(node, _) => {
                 match path_context_root_for::<S, V>(node) {
                     Ok(mut next) => {
                         next.detached_origin = pos.detached_origin;
@@ -60687,27 +60691,100 @@ fn yq_parent_prefix_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> {
     (climbs
         && !rest.is_empty()
         && path_context_pipe_is_walkable(walked)
-        && walks_a_key_over_a_comma(walked))
+        && walks_a_key_over_a_comma(walked, rest))
     .then_some((walked, rest))
 }
 
-/// Whether `walked` has a computed key over a comma and nothing that sends the walk onto a
-/// detached copy: a computed key or slice over a target it cannot step (`(.a // .b)[.k]`,
-/// `(.a as $v | $v)[.k]`). Such a copy has no line, anchor, style or ancestry of its own.
-fn walks_a_key_over_a_comma(walked: &[Expr]) -> bool {
-    let (mut over_comma, mut detaches) = (false, false);
+/// Whether `walked` has a computed key (or steps through a possibly-absent key ahead of node
+/// metadata reads) and nothing that sends the walk onto a detached copy (#9341, #9496).
+fn walks_a_key_over_a_comma(walked: &[Expr], rest: &[Expr]) -> bool {
+    let (mut has_computed_key, mut detaches) = (false, false);
     for stage in walked {
         any_subexpr(stage, &mut |e| {
-            if let Expr::IndexExpr { target, .. } = e {
-                over_comma |= any_subexpr(target, &mut |t| matches!(t, Expr::Comma(_)));
-            }
-            if let Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } = e {
-                detaches |= !path_context_is_navigational(target);
+            match e {
+                Expr::IndexExpr { target, .. } => {
+                    has_computed_key = true;
+                    let keeps_nodes = path_context_is_navigational(target)
+                        || (yq_target_hands_on_nodes(target)
+                            && !needs_path_context(target)
+                            && !yq_target_builds_value(target));
+                    detaches |= !keeps_nodes;
+                }
+                Expr::SliceExpr { target, .. } => {
+                    detaches |= !path_context_is_navigational(target);
+                }
+                _ => {}
             }
             false
         });
     }
-    over_comma && !detaches
+    !detaches
+        && (has_computed_key
+            || (head_passes_through_absent(walked)
+                && !walked.iter().any(stage_builds_a_slice)
+                && rest.iter().any(expr_reads_any_node_metadata)))
+}
+
+/// (#9496) Whether a computed bracket's target builds or mutates a value yq places in the document.
+fn yq_target_builds_value(target: &Expr) -> bool {
+    match strip_parens(target) {
+        Expr::Pipe(s) => s.iter().any(yq_target_builds_value),
+        Expr::Comma(b) => b.iter().any(yq_target_builds_value),
+        Expr::Alternative(a, b)
+        | Expr::As {
+            expr: a, body: b, ..
+        } => yq_target_builds_value(a) || yq_target_builds_value(b),
+        Expr::YqAsWithOuter(b) => {
+            yq_target_builds_value(&b.expr) || yq_target_builds_value(&b.body)
+        }
+        other => !stage_passes_input_through(other) && stage_keeps_node_metadata(other) != 0,
+    }
+}
+
+/// (#9496) Whether a yq path-context pipe indexes a built target (such as `(.m.aa + {})[.r]`)
+/// whose rebuilt value and document position only the owned-identity route carries together.
+fn yq_built_index_enters_owned(exprs: &[Expr]) -> bool {
+    let has_climbed_tail = exprs.iter().rposition(needs_path_context).is_some_and(|i| {
+        i + 1 < exprs.len()
+            && exprs[..=i].iter().any(|s| {
+                matches!(
+                    strip_parens(s),
+                    Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))
+                )
+            })
+    });
+    exprs.iter().any(|stage| {
+        any_subexpr(stage, &mut |e| {
+            matches!(e, Expr::IndexExpr { target, .. }
+                if yq_target_builds_value(target)
+                    || (has_climbed_tail
+                        && !path_context_is_navigational(target)
+                        && !yq_target_hands_on_nodes(target)))
+        })
+    }) && owned_identity_pipe_supported(exprs)
+}
+
+#[cold]
+#[inline(never)]
+fn eval_yq_built_index_owned_identity_sink<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    root: V::Cursor,
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    // STYLE-0012: decoding a live document cursor raises decode failures regardless of `optional`
+    // (#1755), matching `eval_each_pipe_generic_stages`'s own owned-identity entry.
+    let owned = match to_owned_cursor::<S, _>(&root) {
+        Ok(v) => v,
+        Err(e) => return Flow::Escaped(Control::Error(e)),
+    };
+    eval_owned_identity_pipe::<S, V>(
+        exprs,
+        Cow::Owned(owned),
+        OwnedIdentity::kept(root),
+        optional,
+        sink,
+    )
 }
 
 /// (#8080) The length of a navigational prefix ending on an `error` whose
@@ -64754,6 +64831,7 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
                     id.slice_members.clone_from(members);
                     id.meta_cursor = None;
                     id.exact_meta_cursor = false;
+                    id.meta &= META_UNPLACED | META_JQ_EXT;
                 }
                 PathNode::At(c) if i > 0 => {
                     id.slice_members = None;
@@ -65055,6 +65133,38 @@ fn jq_step_identity<S: EvalSemantics, V: DocumentValue>(
                 crate::jq::c_builtin_identity::array_index(items.len(), &component)
             {
                 component = OwnedValue::Int(resolved as i64);
+            }
+        }
+    } else if S::TAG == EvalTag::Yq
+        && id.exact
+        && id.ancestors.is_empty()
+        && !id.key_node
+        && id.slice_members.is_none()
+        && (matches!(component, OwnedValue::String(_)) || parent.as_array().is_some())
+    {
+        // #9496: advance direct live child cursors so missing-key `parent` restores metadata.
+        if let Some(base) = id.base {
+            let anchor = if base.document_has_aliases() && base.is_alias() {
+                base.alias_target_cursor()
+            } else {
+                None
+            };
+            let effective = anchor.unwrap_or(base);
+            if let Some(child_c) = step_cursor_by_component::<V>(effective, &component) {
+                if child_c
+                    .document_parent()
+                    .is_some_and(|p| p.same_node(&effective))
+                {
+                    let mut next = OwnedIdentity::kept(child_c);
+                    if anchor.is_some() {
+                        next.origin_detached = false;
+                        next.origin_src = None;
+                    } else {
+                        next.origin_detached = id.origin_detached;
+                        next.origin_src.clone_from(&id.origin_src);
+                    }
+                    return next;
+                }
             }
         }
     }
@@ -72867,6 +72977,7 @@ struct AncestorSliceMeta<V: DocumentValue> {
     slice_members: Option<Rc<SliceMembers<V>>>,
     meta_cursor: Option<V::Cursor>,
     exact_meta_cursor: bool,
+    meta: u8,
 }
 
 impl<V: DocumentValue> Clone for AncestorSliceMeta<V> {
@@ -72875,6 +72986,7 @@ impl<V: DocumentValue> Clone for AncestorSliceMeta<V> {
             slice_members: self.slice_members.clone(),
             meta_cursor: self.meta_cursor,
             exact_meta_cursor: self.exact_meta_cursor,
+            meta: self.meta,
         }
     }
 }
@@ -73279,6 +73391,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         let ancestor_slice_meta = if self.ancestor_slice_meta.is_some()
             || self.slice_members.is_some()
             || self.exact_meta_cursor
+            || (self.meta_cursor.is_some() && self.meta & META_ALL != 0)
         {
             let mut metas = self.ancestor_slice_meta.clone().unwrap_or_else(|| {
                 vec![
@@ -73286,6 +73399,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                         slice_members: None,
                         meta_cursor: None,
                         exact_meta_cursor: false,
+                        meta: 0,
                     };
                     self.ancestors.len()
                 ]
@@ -73294,6 +73408,11 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                 slice_members: self.slice_members.clone(),
                 meta_cursor: self.meta_cursor,
                 exact_meta_cursor: self.exact_meta_cursor,
+                meta: if self.slice_members.is_some() {
+                    0
+                } else {
+                    self.meta & META_ALL
+                },
             });
             Some(metas)
         } else {
@@ -73401,8 +73520,20 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             }
             return child;
         }
-        if self.exact_meta_cursor {
-            if let Some(c) = self.meta_cursor {
+        if self.exact_meta_cursor || (self.exact && self.ancestors.is_empty() && !self.key_node) {
+            if let Some(c) = if self.exact_meta_cursor {
+                self.meta_cursor
+            } else {
+                self.base
+            } {
+                if !self.exact_meta_cursor {
+                    child.ancestor_slice_meta = Some(vec![AncestorSliceMeta {
+                        slice_members: None,
+                        meta_cursor: Some(c),
+                        exact_meta_cursor: true,
+                        meta: self.meta & META_ALL,
+                    }]);
+                }
                 if c.document_has_aliases() && c.is_alias() {
                     if let Some(anchor) = c.alias_target_cursor() {
                         child.base = Some(anchor);
@@ -73412,6 +73543,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                             slice_members: None,
                             meta_cursor: Some(anchor),
                             exact_meta_cursor: true,
+                            meta: META_ALL,
                         }]);
                         child.origin_detached = false;
                         child.origin_src = None;
@@ -73433,12 +73565,28 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         }
         if self.ancestors.is_empty() {
             if let Some(c) = self.base {
-                if c.document_has_aliases() && c.is_alias() {
-                    if let Some(anchor) = c.alias_target_cursor() {
-                        child.base = Some(anchor);
-                        child.origin_detached = false;
-                        child.origin_src = None;
-                    }
+                let anchor = if c.document_has_aliases() && c.is_alias() {
+                    c.alias_target_cursor()
+                } else {
+                    None
+                };
+                if let Some(anchor) = anchor {
+                    child.base = Some(anchor);
+                    child.origin_detached = false;
+                    child.origin_src = None;
+                }
+                // #9496: preserve a rebuilt root's kept metadata (`+`, `*`, padded array) so
+                // climbing back with `parent` restores its anchor/style/comments/line.
+                if !self.key_node
+                    && self.meta & META_ALL != 0
+                    && child.ancestor_slice_meta.is_none()
+                {
+                    child.ancestor_slice_meta = Some(vec![AncestorSliceMeta {
+                        slice_members: None,
+                        meta_cursor: anchor.or(self.meta_cursor).or(Some(c)),
+                        exact_meta_cursor: false,
+                        meta: self.meta & META_ALL,
+                    }]);
                 }
             }
         }
@@ -73560,6 +73708,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                     slice_members: None,
                     meta_cursor: Some(parent),
                     exact_meta_cursor: true,
+                    meta: META_ALL,
                 }]);
             }
             (None, Some((_, component))) => *component = name,
@@ -73630,6 +73779,8 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                     self.exact_meta_cursor = prev.exact_meta_cursor;
                     if self.exact_meta_cursor {
                         self.meta = (self.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
+                    } else if prev.meta != 0 {
+                        self.meta = (self.meta & (META_UNPLACED | META_JQ_EXT)) | prev.meta;
                     } else if had_meta_cursor {
                         self.meta &= META_UNPLACED | META_JQ_EXT;
                     }
@@ -74811,6 +74962,16 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                     return false;
                 }
             }
+            // #9496: built/union computed bracket runs its target on the owned-identity route.
+            Expr::IndexExpr { target, key } => {
+                let last = owned_identity_body_stages(target).last().map(strip_parens);
+                if matches!(last, Some(Expr::SliceExpr { .. }))
+                    || !body(target)
+                    || !owned_identity_component_supported(key)
+                {
+                    return false;
+                }
+            }
             Expr::Negate(inner) => {
                 if needs_path_context(stage) {
                     if !owned_identity_operand_resolvable(inner) {
@@ -75340,10 +75501,13 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
             } else {
                 None
             };
+            let was_padded = padded.is_some();
             let parent = Rc::new(padded.unwrap_or_else(|| value.clone()));
+            let step_id = was_padded.then(|| id.clone().rebuilt());
+            let step_id = step_id.as_ref().unwrap_or(id);
             out.extend(children.into_iter().map(|(component, v)| {
                 let vid = match component {
-                    Some(component) => jq_step_identity::<S, V>(id, &parent, component),
+                    Some(component) => jq_step_identity::<S, V>(step_id, &parent, component),
                     None => id.clone(),
                 };
                 (v, vid)
@@ -75816,18 +75980,20 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                 for v in values {
                     let component =
                         owned_index_component::<S, V>(target_value, target_id, k.clone());
-                    let step_parent = if S::TAG == EvalTag::Yq {
+                    let (step_parent, was_padded) = if S::TAG == EvalTag::Yq {
                         match yq_padded_owned_array_for_component(&component, target_value) {
-                            Ok(Some(padded)) => Rc::new(padded),
-                            Ok(None) => Rc::clone(parent),
+                            Ok(Some(padded)) => (Rc::new(padded), true),
+                            Ok(None) => (Rc::clone(parent), false),
                             Err(err) => return walk_error.stop(Control::Error(err)),
                         }
                     } else {
-                        Rc::clone(parent)
+                        (Rc::clone(parent), false)
                     };
+                    let step_id = was_padded.then(|| target_id.clone().rebuilt());
+                    let step_id = step_id.as_ref().unwrap_or(target_id);
                     out.push((
                         v,
-                        jq_step_identity::<S, V>(target_id, &step_parent, component),
+                        jq_step_identity::<S, V>(step_id, &step_parent, component),
                     ));
                 }
                 match control {
@@ -76036,6 +76202,150 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
         // `Expr::IndexExpr { .. } | Expr::SliceExpr { .. }` arm, the two shapes
         // this match handles. No predicate involved, nothing to pin.
         other => unreachable!("not a computed navigation step: {other:?}"),
+    }
+}
+
+type OwnedIndexTarget<V> = (Rc<OwnedValue>, OwnedIdentity<V>);
+
+/// (#9496) [`eval_owned_identity_stages`] for a computed bracket over a non-operand target (such
+/// as `(.m.aa + {})[.r]`, `(.m.aa, (.m.ab + {}))[.r]`): evaluates the target through this pipe so
+/// every output keeps both its built container and its document position.
+#[cold]
+#[inline(never)]
+// STYLE-0004: mirrors `eval_owned_identity_stages`'s stage context plus `bracket_optional`.
+#[allow(clippy::too_many_arguments)]
+fn eval_owned_identity_built_index_stage<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    key: &Expr,
+    rest: &[Expr],
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    bracket_optional: bool,
+    optional: bool,
+    tail: OwnedIdentityTail<'_, V>,
+) -> Flow {
+    let mut out = Vec::new();
+    let step_result = (|| -> Result<(), Control> {
+        let was_read_only = yq_read_only_context::active();
+        let sum_or_merge = crate::jq::eval::yq_sum_or_merge_read::<S>(target);
+        let container_major = crate::jq::eval::yq_index_is_container_major::<S>(target, key);
+        let walk_error = StashedEscape::new();
+        let key_direct_retry = crate::jq::eval::direct_pattern_retry(key);
+        let mut resolved: Option<(Vec<OwnedIndexTarget<V>>, Option<Control>)> = None;
+        let eval_targets = || {
+            let mut targets = Vec::new();
+            let flow = eval_owned_identity_stages::<S, V>(
+                owned_identity_body_stages(target),
+                Cow::Borrowed(value),
+                id.clone(),
+                optional,
+                OwnedIdentityTail::Pairs(&mut |v, vid| {
+                    targets.push((Rc::new(v.into_owned()), vid));
+                    Flow::Exhausted
+                }),
+            );
+            let escape = match flow {
+                Flow::Escaped(c) => Some(c),
+                Flow::Exhausted | Flow::Stopped { .. } => None,
+            };
+            (targets, escape)
+        };
+        let step_one = |(tv, tid): &OwnedIndexTarget<V>, k: &OwnedValue, out: &mut Vec<_>| {
+            if let Some(read) = crate::jq::eval::yq_computed_pattern_read::<S>(
+                &Expr::Identity,
+                key,
+                k,
+                bracket_optional,
+            ) {
+                return owned_identity_step::<S, V>(&read, tv, tid, optional, out);
+            }
+            if let Some(err) = crate::jq::eval::yq_negative_index_error::<S>(tv, k) {
+                return Err(Control::Error(err));
+            }
+            let Some(v) = crate::jq::eval::index_one_owned_read_of::<S>(
+                sum_or_merge,
+                tv,
+                k,
+                bracket_optional || optional,
+            )
+            .map_err(Control::Error)?
+            else {
+                return Ok(());
+            };
+            let component = owned_index_component::<S, V>(tv, tid, k.clone());
+            let padded_arr = (S::TAG == EvalTag::Yq)
+                .then(|| yq_padded_owned_array_for_component(&component, tv))
+                .transpose()
+                .map_err(Control::Error)?
+                .flatten();
+            let step_id = padded_arr.is_some().then(|| tid.clone().rebuilt());
+            let step_parent = padded_arr.map_or_else(|| Rc::clone(tv), Rc::new);
+            out.push((
+                v,
+                jq_step_identity::<S, V>(step_id.as_ref().unwrap_or(tid), &step_parent, component),
+            ));
+            Ok(())
+        };
+        let (mut keys_seen, mut components) = (false, Vec::new());
+        let mut on_key = |k: OwnedValue| {
+            keys_seen = true;
+            if container_major {
+                components.push(k);
+                return Demand::Continue;
+            }
+            walk_error.begin();
+            let _scope = was_read_only.then(yq_read_only_context::enter);
+            let (targets, escape) = resolved.get_or_insert_with(eval_targets);
+            for t in &*targets {
+                if let Err(control) = step_one(t, &k, &mut out) {
+                    return walk_error.stop(control);
+                }
+            }
+            if let Some(control) = escape.take() {
+                return walk_error.stop(control);
+            }
+            Demand::Continue
+        };
+        let keys_flow = crate::jq::eval::each_yq_index_key::<S, _>(
+            key,
+            |k| k,
+            &mut on_key,
+            |s| owned_identity_component_flow::<S, V>(key, value, id, optional, s),
+        );
+        if let Some(control) = walk_error.take(&keys_flow, key_direct_retry) {
+            return Err(control);
+        }
+        if !keys_seen && S::TAG == EvalTag::Yq && matches!(keys_flow, Flow::Exhausted) {
+            let (targets, escape) = resolved.get_or_insert_with(eval_targets);
+            let children = Expr::Optional(Box::new(Expr::Iterate));
+            for (tv, tid) in &*targets {
+                owned_identity_step::<S, V>(&children, tv, tid, optional, &mut out)?;
+            }
+            return escape.take().map_or(Ok(()), Err);
+        }
+        if !components.is_empty() {
+            let _scope = was_read_only.then(yq_read_only_context::enter);
+            let (targets, escape) = resolved.get_or_insert_with(eval_targets);
+            for t in &*targets {
+                for k in &components {
+                    step_one(t, k, &mut out)?;
+                }
+            }
+            escape.take().map_or(Ok(()), Err)?;
+        }
+        match keys_flow {
+            Flow::Escaped(control) => Err(control),
+            _ => Ok(()),
+        }
+    })();
+    match step_result {
+        Err(control @ Control::Error(_)) if S::ERROR_DISCARDS_THE_OUTPUTS_BEFORE_IT => {
+            Flow::Escaped(control)
+        }
+        step_result => match continue_owned_identity_items::<S, V>(rest, out, optional, tail) {
+            Flow::Exhausted => step_result.map_or_else(Flow::Escaped, |()| Flow::Exhausted),
+            other => other,
+        },
     }
 }
 
@@ -80366,8 +80676,17 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         Expr::Try { expr, catch } => {
             eval_owned_identity_try::<S, V>(expr, catch.as_deref(), rest, value, id, optional, tail)
         }
+        Expr::IndexExpr { target, key } => eval_owned_identity_built_index_stage::<S, V>(
+            target, key, rest, &value, &id, false, optional, tail,
+        ),
         Expr::Optional(inner) => {
-            eval_owned_identity_try::<S, V>(inner, None, rest, value, id, optional, tail)
+            if let Expr::IndexExpr { target, key } = &**inner {
+                eval_owned_identity_built_index_stage::<S, V>(
+                    target, key, rest, &value, &id, true, optional, tail,
+                )
+            } else {
+                eval_owned_identity_try::<S, V>(inner, None, rest, value, id, optional, tail)
+            }
         }
         Expr::Label { name, body } => {
             match eval_owned_identity_scoped::<S, V>(body, rest, value, id, optional, &mut tail) {
