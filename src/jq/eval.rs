@@ -10151,6 +10151,10 @@ pub mod alias_identity {
         false
     }
 
+    pub(crate) fn is_static_nav_stage(_stage: &Expr) -> bool {
+        false
+    }
+
     pub(crate) fn redirect_concrete_path(
         _path: &mut crate::jq::ArrayVecMut<'_, OwnedValue>,
         _doc: &OwnedValue,
@@ -62416,24 +62420,21 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
     }
     #[cfg(feature = "std")]
-    if S::TAG == EvalTag::Yq && alias_identity::unexploded() {
-        if let Some((written, writes, value)) = split_body_write(path_expr, filter_expr) {
-            let doc = match to_owned::<S, _>(&input) {
-                Ok(doc) => doc,
-                Err(e) => return suppress_or_raise(e, optional),
+    if S::TAG == EvalTag::Yq && alias_identity::unexploded() && body_may_need_splitting(filter_expr)
+    {
+        let doc = match to_owned::<S, _>(&input) {
+            Ok(doc) => doc,
+            Err(e) => return suppress_or_raise(e, optional),
+        };
+        if let Some(updates) = update_as_document_updates::<S>(path_expr, filter_expr, &doc) {
+            return match eval_owned_multi::<S>(&Expr::Pipe(updates.into()), &doc) {
+                Ok(outputs) => match outputs.into_iter().last() {
+                    Some(out) => QueryResult::Owned(out),
+                    None => QueryResult::None,
+                },
+                Err(EvalEscape::Error(e)) => suppress_or_raise(e, optional),
+                Err(escape) => escape.into(),
             };
-            // Writes that change only the target's own nodes need no split.
-            if writes.iter().any(|write| {
-                written_path(write).is_some_and(|path| {
-                    alias_identity::touches_shared_node(&path_below(&written, path), &doc)
-                })
-            }) {
-                let write = Expr::Update {
-                    path: Box::new(written),
-                    filter: Box::new(Expr::Pipe(writes.into())),
-                };
-                return run_writes::<W, S>([write, value], &doc, optional);
-            }
         }
     }
     eval_update_impl::<W, S>(
@@ -62534,21 +62535,11 @@ fn flatten_stages<'e>(body: &'e Expr, out: &mut Vec<&'e Expr>) {
 /// longer path may fail past the `?`.
 #[cfg(feature = "std")]
 fn split_body_write(target: &Expr, body: &Expr) -> Option<(Expr, Vec<Expr>, Expr)> {
-    let is_write = |stage: &Expr| written_path(stage).is_some() && body_runs_on_document(stage);
     if is_root_path(target) || !alias_identity::is_static_nav_stage(target) {
         return None;
     }
-    let mut stages = Vec::new();
-    flatten_stages(body, &mut stages);
-    let nav = stages
-        .iter()
-        .take_while(|stage| alias_identity::is_static_nav_stage(stage))
-        .count();
-    let writes = stages[nav..].iter().take_while(|s| is_write(s)).count();
-    let (head, rest) = stages.split_at(nav + writes);
-    let (nav, writes) = head.split_at(nav);
-    if writes.is_empty()
-        || (nav.is_empty() && rest.is_empty())
+    let BodyParts { nav, writes, rest } = body_parts(body)?;
+    if (nav.is_empty() && rest.is_empty())
         || rest.iter().any(|stage| {
             alias_identity::stages_may_write_alias(core::slice::from_ref(*stage))
                 || needs_path_context(stage)
@@ -62556,9 +62547,8 @@ fn split_body_write(target: &Expr, body: &Expr) -> Option<(Expr, Vec<Expr>, Expr
     {
         return None;
     }
-    let pipe = |stages: Vec<&Expr>| Expr::Pipe(stages.into_iter().cloned().collect());
     let mut written = target.clone();
-    for step in nav {
+    for step in &nav {
         written = path_below(&written, step);
     }
     let has = |is: fn(&Expr) -> bool| any_subexpr(&written, &mut |e| is(e));
@@ -62570,9 +62560,308 @@ fn split_body_write(target: &Expr, body: &Expr) -> Option<(Expr, Vec<Expr>, Expr
         writes.iter().map(|write| (*write).clone()).collect(),
         Expr::Update {
             path: Box::new(target.clone()),
-            filter: Box::new(pipe(nav.iter().chain(rest).copied().collect())),
+            filter: Box::new(pipe_of(nav.iter().chain(&rest).copied())),
         },
     ))
+}
+
+#[cfg(feature = "std")]
+fn pipe_of<'e>(stages: impl Iterator<Item = &'e Expr>) -> Expr {
+    flatten_components(stages.cloned().collect())
+}
+
+/// An update body as the steps to the node it writes at, its writes, and what it answers then.
+#[cfg(feature = "std")]
+struct BodyParts<'e> {
+    nav: Vec<&'e Expr>,
+    writes: Vec<&'e Expr>,
+    rest: Vec<&'e Expr>,
+}
+
+/// The [`BodyParts`] of `body`, or `None` where no write follows its first steps.
+#[cfg(feature = "std")]
+fn body_parts(body: &Expr) -> Option<BodyParts<'_>> {
+    let is_write = |stage: &Expr| written_path(stage).is_some() && body_runs_on_document(stage);
+    let mut nav = Vec::new();
+    flatten_stages(body, &mut nav);
+    let at = nav
+        .iter()
+        .take_while(|stage| alias_identity::is_static_nav_stage(stage))
+        .count();
+    let mut writes = nav.split_off(at);
+    let at = writes.iter().take_while(|stage| is_write(stage)).count();
+    let rest = writes.split_off(at);
+    (!writes.is_empty()).then_some(BodyParts { nav, writes, rest })
+}
+
+/// Whether [`update_as_document_updates`] could have an answer for `body`, judged by its form alone.
+#[cfg(feature = "std")]
+fn body_may_need_splitting(body: &Expr) -> bool {
+    match unwrap_paren(body) {
+        Expr::As { .. }
+        | Expr::Builtin(Builtin::Map(_) | Builtin::MapValues(_) | Builtin::WithEntries(_)) => true,
+        body => {
+            body_parts(body).is_some_and(|parts| !parts.nav.is_empty() || !parts.rest.is_empty())
+        }
+    }
+}
+
+/// Whether one of `writes`, read from the node at `at`, may change a node with more than one position.
+#[cfg(feature = "std")]
+fn writes_touch_shared_node(at: &Expr, writes: &[&Expr], doc: &OwnedValue) -> bool {
+    writes.iter().any(|write| {
+        written_path(write)
+            .is_some_and(|path| alias_identity::touches_shared_node(&path_below(at, path), doc))
+    })
+}
+
+/// `target |= body` as updates of the document, one after another, where `body` writes to a node
+/// that has more than one position and the run over the target's own value would change only the
+/// copy there (#9322, #9410). `None` where it needs no such split, or where none is known.
+///
+/// - Several targets run one after another, from the last to the first, as yq runs them: a later one
+///   reads what an earlier one wrote.
+/// - `E as $v | B` is `B` with the value of `E` at the target in place of `$v`.
+/// - `map(B)` writes at the members in order, and then maps to what `B` answers. `map_values(B)` is
+///   `.[] |= B`, and the writes `with_entries` makes below `.value` are writes to the members.
+#[cfg(feature = "std")]
+fn update_as_document_updates<S: EvalSemantics>(
+    target: &Expr,
+    body: &Expr,
+    doc: &OwnedValue,
+) -> Option<Vec<Expr>> {
+    let update = |path: Expr, filter: Expr| Expr::Update {
+        path: Box::new(path),
+        filter: Box::new(filter),
+    };
+    let body = unwrap_paren(body);
+    if is_fixed_fan_out(target) {
+        let paths = {
+            let _iso = alias_identity::isolate_subexpr::<S>();
+            concrete_update_paths::<S>(target, doc)?
+        };
+        let split = targets_stand_apart(&paths, doc)
+            && paths
+                .iter()
+                .any(|path| update_as_document_updates::<S>(path, body, doc).is_some());
+        return split.then(|| {
+            let updates = paths.into_iter().rev();
+            updates.map(|path| update(path, body.clone())).collect()
+        });
+    }
+    if is_root_path(target) || !alias_identity::is_static_nav_stage(target) {
+        return None;
+    }
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, target);
+    let node = || eval_slice_target_value::<S>(doc, &steps).ok().flatten();
+    let members = path_below(target, &Expr::Iterate);
+    match body {
+        Expr::As {
+            expr,
+            var,
+            body: inner,
+        } if !super::eval_generic::update_order_is_seen(expr) && !needs_path_context(body) => {
+            let values = {
+                let _iso = alias_identity::isolate_subexpr::<S>();
+                let read = Expr::Pipe(vec![target.clone(), (**expr).clone()].into());
+                eval_owned_multi::<S>(&read, doc).ok()?
+            };
+            let [value] = &values[..] else {
+                return None;
+            };
+            // A null read from the document may be a key that is not there, which yq binds as no
+            // node: `.o.r as $v | .p = $v` leaves `p` as it was (#9410 review).
+            if matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+                || (matches!(value, OwnedValue::Null) && !reads_no_input(expr))
+            {
+                return None;
+            }
+            let bound = substitute_vars_yq(inner, [(var.as_str(), value)]);
+            update_as_document_updates::<S>(target, &bound, doc).or_else(|| {
+                let parts = body_parts(&bound)?;
+                (parts.nav.is_empty()
+                    && parts.rest.is_empty()
+                    && writes_touch_shared_node(target, &parts.writes, doc))
+                .then(|| vec![update(target.clone(), bound.clone())])
+            })
+        }
+        Expr::Builtin(Builtin::MapValues(inner)) => {
+            let shared = body_parts(inner).is_some_and(|parts| {
+                let at = path_below(&members, &pipe_of(parts.nav.iter().copied()));
+                writes_touch_shared_node(&at, &parts.writes, doc)
+            });
+            (shared || update_as_document_updates::<S>(&members, inner, doc).is_some())
+                .then(|| vec![update(members, (**inner).clone())])
+        }
+        Expr::Builtin(Builtin::Map(inner)) => {
+            let BodyParts { nav, writes, rest } = body_parts(inner)?;
+            let way = pipe_of(nav.iter().copied());
+            // What follows the writes has to name a node: a value made of one is made before the
+            // next member's write.
+            if !rest
+                .iter()
+                .all(|stage| alias_identity::is_static_nav_stage(stage))
+                || !writes_touch_shared_node(&path_below(&members, &way), &writes, doc)
+            {
+                return None;
+            }
+            let len = match node()? {
+                OwnedValue::Array(items) => Some(items.len()),
+                OwnedValue::Object(_) => None,
+                _ => return None,
+            };
+            let reads_member = |write: &&Expr| match write {
+                Expr::Assign { value, .. }
+                | Expr::CompoundAssign { value, .. }
+                | Expr::AlternativeAssign { value, .. } => !reads_no_input(value),
+                _ => false,
+            };
+            let mut updates = if writes.iter().any(reads_member) {
+                let member = |idx: usize| Expr::Index {
+                    idx: idx as i64,
+                    key: None,
+                };
+                (0..len?)
+                    .map(|idx| path_below(target, &member(idx)))
+                    .map(|at| update(path_below(&at, &way), pipe_of(writes.iter().copied())))
+                    .collect()
+            } else {
+                vec![update(
+                    path_below(&members, &way),
+                    pipe_of(writes.iter().copied()),
+                )]
+            };
+            if len.is_none() || !nav.is_empty() || !rest.is_empty() {
+                let answer = pipe_of(nav.iter().chain(&rest).copied());
+                updates.push(update(
+                    target.clone(),
+                    Expr::Builtin(Builtin::Map(Box::new(answer))),
+                ));
+            }
+            Some(updates)
+        }
+        Expr::Builtin(Builtin::WithEntries(inner)) => {
+            let parts = body_parts(inner)?;
+            if !parts.nav.is_empty()
+                || !parts.rest.is_empty()
+                || !matches!(node()?, OwnedValue::Object(_))
+            {
+                return None;
+            }
+            let mut writes = Vec::new();
+            for write in parts.writes {
+                push_writes_below_value(write, &mut writes)?;
+            }
+            let touched: Vec<&Expr> = writes.iter().collect();
+            writes_touch_shared_node(&members, &touched, doc)
+                .then(|| vec![update(members, flatten_components(writes.clone()))])
+        }
+        body => {
+            let (written, writes, value) = split_body_write(target, body)?;
+            // Writes that change only the target's own nodes need no split.
+            let touched: Vec<&Expr> = writes.iter().collect();
+            if !writes_touch_shared_node(&written, &touched, doc) {
+                return None;
+            }
+            // A body that answers an alias puts that alias at the target, not a copy of its node:
+            // `.ms[] |= (.x | .p += 1)` writes to `.ms[0]` through the same node as to `.ms[1]`.
+            let value = match value {
+                Expr::Update { path, filter } if alias_identity::is_static_nav_stage(&filter) => {
+                    let answer = path_below(target, &filter);
+                    let mut steps = Vec::new();
+                    push_path_components(&mut steps, &answer);
+                    if alias_identity::is_alias_at(doc, &steps) {
+                        Expr::Assign {
+                            path,
+                            value: Box::new(answer),
+                        }
+                    } else {
+                        Expr::Update { path, filter }
+                    }
+                }
+                value => value,
+            };
+            Some(vec![update(written, flatten_components(writes)), value])
+        }
+    }
+}
+
+/// Whether `path` names several places by fields, indexes, `.[]` and commas alone.
+#[cfg(feature = "std")]
+fn is_fixed_fan_out(path: &Expr) -> bool {
+    fn plain(path: &Expr) -> bool {
+        match path {
+            Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+            Expr::Optional(inner) | Expr::Paren(inner) => plain(inner),
+            Expr::Pipe(stages) => stages.iter().all(plain),
+            Expr::Comma(stages) => stages.iter().all(plain),
+            _ => false,
+        }
+    }
+    plain(path) && any_subexpr(path, &mut |e| matches!(e, Expr::Iterate | Expr::Comma(_)))
+}
+
+/// Whether none of `paths` is at, above or below another one.
+#[cfg(feature = "std")]
+fn targets_stand_apart(paths: &[Expr], doc: &OwnedValue) -> bool {
+    let mut keys = vec_with_capacity(paths.len());
+    for path in paths {
+        let Some(key) = alias_identity::concrete_steps(path, doc)
+            .and_then(|steps| alias_identity::position_key(&steps))
+        else {
+            return false;
+        };
+        keys.push(key);
+    }
+    keys.sort_unstable();
+    keys.windows(2).all(|pair| !pair[1].starts_with(&pair[0]))
+}
+
+/// The writes of `write`, a stage of `with_entries`, that lie below the entry's `.value`, each read
+/// from that value (#9410). `None` for any other write, or one that reads more than a constant.
+#[cfg(feature = "std")]
+fn push_writes_below_value(write: &Expr, out: &mut Vec<Expr>) -> Option<()> {
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, written_path(write)?);
+    if !matches!(steps.first(), Some(Expr::Field(name)) if name == "value") {
+        return None;
+    }
+    steps.remove(0);
+    if steps.is_empty() {
+        let Expr::Update { filter, .. } = write else {
+            return None;
+        };
+        let parts = body_parts(filter)?;
+        if !parts.nav.is_empty() || !parts.rest.is_empty() {
+            return None;
+        }
+        out.extend(parts.writes.into_iter().cloned());
+        return Some(());
+    }
+    let path = Box::new(flatten_components(steps));
+    out.push(match write {
+        Expr::Assign { value, .. } if reads_no_input(value) => Expr::Assign {
+            path,
+            value: value.clone(),
+        },
+        Expr::CompoundAssign { op, value, .. } if reads_no_input(value) => Expr::CompoundAssign {
+            op: *op,
+            path,
+            value: value.clone(),
+        },
+        Expr::AlternativeAssign { value, .. } if reads_no_input(value) => Expr::AlternativeAssign {
+            path,
+            value: value.clone(),
+        },
+        Expr::Update { filter, .. } => Expr::Update {
+            path,
+            filter: filter.clone(),
+        },
+        Expr::Builtin(Builtin::Del(_)) => Expr::Builtin(Builtin::Del(path)),
+        _ => return None,
+    });
+    Some(())
 }
 
 /// #2855: `sort_keys(f)` is the one caller that must *not* vivify an absent
@@ -64466,7 +64755,20 @@ fn body_copies_a_node_into_itself(targets: &[Expr], body: &Expr, doc: &OwnedValu
 fn body_needs_document(target: &Expr, was_alias: bool, body: &Expr, doc: &OwnedValue) -> bool {
     !is_root_path(target)
         && ((was_alias && (!is_alias_sensitive_assign(body) || needs_path_context(body)))
-            || body_reaches_through_alias(target, body, doc))
+            || body_reaches_through_alias(target, body, doc)
+            || body_copies_an_alias(target, body, doc))
+}
+
+/// Whether `body` assigns a node below `target` that is an alias (#9410): `.refs |= (.[1] = .[0])`. The
+/// copy names the anchor's node too, which only a write to the document can note.
+fn body_copies_an_alias(target: &Expr, body: &Expr, doc: &OwnedValue) -> bool {
+    let mut copies = Vec::new();
+    push_body_copies(target, body, &mut copies);
+    copies.iter().flat_map(|(_, held)| held).any(|path| {
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, path);
+        alias_identity::is_alias_at(doc, &steps)
+    })
 }
 
 /// `path`, read from the node at `target`, as a path from the document.
@@ -64491,6 +64793,10 @@ fn stage_on_document(targets: &[Expr], alias: Option<&Expr>, stage: &Expr) -> Op
     // nothing ([`body_writes_commute`]).
     let value_at = |value: &Expr| {
         Box::new(match targets {
+            // Spelled as one path, so that a copy of an alias stays one (#9410).
+            [target] if alias_identity::is_static_nav_stage(value) => {
+                path_below(alias.unwrap_or(target), value)
+            }
             [target] if !reads_no_input(value) => {
                 Expr::Pipe(vec![alias.unwrap_or(target).clone(), value.clone()].into())
             }
@@ -64643,9 +64949,21 @@ fn eval_update_body_for_one<S: EvalSemantics>(
             *result = doc;
             Ok(true)
         }
-        Err(EvalEscape::Error(_)) if alias.is_none() || !needs_path_context(filter_expr) => {
+        Err(EvalEscape::Error(error)) if alias.is_none() || !needs_path_context(filter_expr) => {
             alias_identity::restore_checkpoint(&table);
-            Ok(false)
+            // Two writes that clash only because they meet in one node (#9410) raise here alone.
+            let copy_raises = {
+                let _iso = alias_identity::isolate_subexpr::<S>();
+                let mut steps = Vec::new();
+                push_path_components(&mut steps, target);
+                let node = eval_slice_target_value::<S>(result, &steps)?;
+                eval_owned_multi::<S>(filter_expr, &node.unwrap_or(OwnedValue::Null)).is_err()
+            };
+            if copy_raises {
+                Ok(false)
+            } else {
+                Err(EvalEscape::Error(error))
+            }
         }
         Err(escape) => {
             alias_identity::restore_checkpoint(&table);
