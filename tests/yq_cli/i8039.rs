@@ -316,7 +316,7 @@ fn an_update_nested_after_a_navigation_names_the_whole_path_8039() -> Result<()>
         (".x |= (to_entries | (. |= path))", "{\"x\":[\"x\"]}\n"),
         // yq: `["x","b","c"]`.
         (
-            ".x |= (.b |= (.c | select(line > 0) | . |= path))",
+            ".x |= (.b |= (.c | select(style == \"\") | . |= path))",
             "{\"x\":{\"b\":[\"x\",\"c\"],\"d\":2}}\n",
         ),
     ] {

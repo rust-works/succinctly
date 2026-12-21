@@ -115,7 +115,9 @@ fn walk(expr: &Expr, at: Level, written: &mut Written) -> Result<Level, Changed>
             | Builtin::IsKey
             | Builtin::Length
             | Builtin::Keys
-            | Builtin::KeysUnsorted,
+            | Builtin::KeysUnsorted
+            | Builtin::Line
+            | Builtin::Column,
         )
         | Expr::Literal(_) => return Ok(None),
         Expr::Builtin(Builtin::Select(cond)) => {
