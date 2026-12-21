@@ -10120,49 +10120,6 @@ pub fn collect_map_key_nodes<C: DocumentCursor>(
     walk(cursor, &mut memo, &mut visiting, 0, &mut budget)
 }
 
-/// Local [`crate::jq::eval::int_mapping_keys`] guard for a yq cursor-bridge call.
-///
-/// Installed when the expression contains `del`, `delpaths`, `omit`, or `pick` and the cursor is
-/// below the document root (`.m | del(.[0])`), cursorless, or without an outer document scope.
-#[inline]
-fn bridge_int_mapping_keys_guard<S: EvalSemantics, V: DocumentValue>(
-    expr: &Expr,
-    cursor: Option<V::Cursor>,
-) -> Option<crate::jq::eval::int_mapping_keys::Guard> {
-    if S::TAG != EvalTag::Yq
-        || (crate::jq::eval::int_mapping_keys::has_scope()
-            && cursor.is_none_or(|c| {
-                c.document_parent().is_none()
-                    || crate::jq::eval::int_mapping_keys::is_scoped_to_node(c.node_id())
-                    || c.kind().is_none()
-                    || c.canonicalize_numbers()
-            }))
-    {
-        return None;
-    }
-    let needs_del = crate::jq::walk::contains_builtin(expr, |b| {
-        matches!(b, Builtin::Del(_) | Builtin::DelPaths(_))
-    });
-    let needs_omit_pick = crate::jq::walk::contains_builtin(expr, |b| {
-        matches!(b, Builtin::Omit(_) | Builtin::Pick(_))
-    });
-    if !needs_del && !needs_omit_pick {
-        return None;
-    }
-    let (key_nodes, owner) = match cursor {
-        Some(c) => (
-            if needs_omit_pick {
-                collect_map_key_nodes(c)
-            } else {
-                Vec::new()
-            },
-            Some(c.node_id()),
-        ),
-        None => (Vec::new(), None),
-    };
-    Some(crate::jq::eval::int_mapping_keys::enter_for_node_with_key_nodes(key_nodes, owner))
-}
-
 fn bridge_to_full_evaluator<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
     value: V,
@@ -10194,7 +10151,6 @@ fn bridge_to_full_evaluator<S: EvalSemantics, V: DocumentValue>(
     match bridge_input_over::<_, S>(expr, &value, cursor, rooted.as_deref()) {
         Ok(mut owned) => {
             let _texts = bridge_node_texts::<S, _>(expr, cursor.as_ref(), &mut owned);
-            let _int_keys = bridge_int_mapping_keys_guard::<S, V>(expr, cursor);
             let _root = (S::TAG == EvalTag::Yq && node_origin::tracking_active()).then(|| {
                 crate::jq::eval::yq_owned_at_doc_root::enter(is_yq_root_or_owned_root::<S, _>(
                     cursor,
@@ -10397,7 +10353,6 @@ fn bridge_to_full_evaluator_flow<S: EvalSemantics, V: DocumentValue>(
         Ok(mut owned) => {
             let _texts = bridge_node_texts::<S, _>(expr, cursor.as_ref(), &mut owned);
             let result = {
-                let _int_keys = bridge_int_mapping_keys_guard::<S, V>(expr, cursor);
                 let _root = (S::TAG == EvalTag::Yq && node_origin::tracking_active()).then(|| {
                     crate::jq::eval::yq_owned_at_doc_root::enter(is_yq_root_or_owned_root::<S, _>(
                         cursor,
@@ -10469,7 +10424,6 @@ fn bridge_to_each_owned_flow<S: EvalSemantics, V: DocumentValue>(
                 }
                 crate::jq::eval::OwnedStep::Declined(owned) => owned,
             };
-            let _int_keys = bridge_int_mapping_keys_guard::<S, V>(expr, cursor);
             let _del = yq_del_child_input::<S, _>(expr, cursor);
             eval_each_owned::<S>(expr, &owned, optional, Reentry::Against(root), &mut |v| {
                 sink.push(GenericItem::Owned(v))
@@ -10526,7 +10480,6 @@ fn bridge_update_flow<S: EvalSemantics, V: DocumentValue>(
                 crate::jq::eval::OwnedStep::Declined(owned) => owned,
             };
             let result = {
-                let _int_keys = bridge_int_mapping_keys_guard::<S, V>(expr, cursor);
                 let _root = (S::TAG == EvalTag::Yq && node_origin::tracking_active()).then(|| {
                     crate::jq::eval::yq_owned_at_doc_root::enter(is_yq_root_or_owned_root::<S, _>(
                         cursor,
@@ -28514,7 +28467,6 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             // handed is not decoded and written out again: this arm paid that
             // second serialize-and-index per line while the bridges above it
             // did not (+57% on the M4 Pro, +66% on the 7950X at 1 MB).
-            let _int_keys = bridge_int_mapping_keys_guard::<S, V>(expr, cursor);
             let rooted = reindexed_root_for::<S, _>(expr, cursor.as_ref());
             // #9057: asked of the document's cursor, which the re-indexed one below is not.
             let _del = yq_del_child_input::<S, _>(expr, cursor);
@@ -36703,45 +36655,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         return eval_each_generic::<S, V>(first, value, optional, cursor, sink);
     }
 
-    // #8726: when stepping into a non-root YAML cursor whose pipe still contains `del`/`delpaths`
-    // (`.m | .k = 2 | del(.[0])`, `.s | del(.[0]) | del(.[0][0])`), scope `int_mapping_keys` to
-    // this cursor for the whole sub-pipe so mutations in `first` persist into `rest` without
-    // leaking root keys. Never overwrite an active scope by re-collecting from a re-indexed JSON
-    // cursor (`c.kind().is_none()`).
     let is_yaml_cursor = cursor.is_some_and(|c| c.kind().is_some() && !c.canonicalize_numbers());
-    let _non_root_int_keys = if S::TAG == EvalTag::Yq
-        && is_yaml_cursor
-        && cursor.is_some_and(|c| c.document_parent().is_some())
-        && cursor
-            .is_some_and(|c| !crate::jq::eval::int_mapping_keys::is_scoped_to_node(c.node_id()))
-    {
-        let needs_del = exprs.iter().any(|stage| {
-            crate::jq::walk::contains_builtin(stage, |b| {
-                matches!(b, Builtin::Del(_) | Builtin::DelPaths(_))
-            })
-        });
-        let needs_omit_pick = exprs.iter().any(|stage| {
-            crate::jq::walk::contains_builtin(stage, |b| {
-                matches!(b, Builtin::Omit(_) | Builtin::Pick(_))
-            })
-        });
-        if needs_del || needs_omit_pick {
-            cursor.map(|c| {
-                crate::jq::eval::int_mapping_keys::enter_for_node_with_key_nodes(
-                    if needs_omit_pick {
-                        collect_map_key_nodes(c)
-                    } else {
-                        Vec::new()
-                    },
-                    Some(c.node_id()),
-                )
-            })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
 
     let mut downstream: Option<Flow> = None;
     let mut stopped_at = crate::jq::eval::pipe_retry_generation();
@@ -40977,22 +40891,16 @@ fn eval_yq_omit_keys_stage<V: DocumentValue>(
         }
         return eval_yq_context_pipe::<YqSemantics, V>(rest, &out, optional, cur, sink);
     };
-    // #8262: when `keys_expr` reads `keys` over a mapping with recorded non-string key nodes
-    // (e.g. `ea '.m | omit([(keys | .[0])])'`), evaluate against `context[0]` with its `int_keys`
-    // scope so the key's tag and text survive into the resolved keys expression.
+    // #8262, #6547: when `keys_expr` reads `keys` over a mapping with noted keys
+    // (e.g. `ea '.m | omit([(keys | .[0])])'`), evaluate against `context[0]` across the reindex
+    // bridge so each key's tag and text survive into the resolved keys expression.
     let first_ctx_match_nodes = if crate::jq::walk::contains_builtin(lowered.as_ref(), |b| {
         matches!(b, Builtin::Keys | Builtin::KeysUnsorted)
     }) {
         context.first().and_then(|first_item| {
-            let _ik = first_item
-                .int_keys
-                .as_ref()
-                .map(crate::jq::eval::int_mapping_keys::enter_snapshot);
-            if !crate::jq::eval::int_mapping_keys::has_key_nodes() {
-                return None;
-            }
-            let owned =
-                generic_item_into_owned::<_, YqSemantics>(first_item.to_generic_item()).ok()?;
+            let owned = generic_item_into_owned::<_, YqSemantics>(first_item.to_generic_item())
+                .ok()
+                .filter(|v| matches!(v, OwnedValue::Object(map) if map.key_notes().is_some()))?;
             let reindexed = owned.reindexed::<YqSemantics>().ok()?;
             super::eval::eval_yq_owned_key_nodes::<Vec<u64>>(
                 lowered.as_ref(),
@@ -44686,9 +44594,8 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
     let _origin_tracking = node_origin::enter_program_tracking_if::<S>(expr);
     let inputs: Vec<YqContextItem<C::Value>> = documents
         .iter()
-        .enumerate()
-        .map(|(doc_idx, doc)| {
-            let mut item = YqContextItem::new(
+        .map(|doc| {
+            YqContextItem::new(
                 match doc.cursor {
                     Some(cursor) => YqContextNode::Cursor(cursor),
                     None => YqContextNode::Owned(doc.value.clone()),
@@ -44699,9 +44606,7 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
                     detached: doc.origin.detached,
                     at_doc_root: true,
                 },
-            );
-            item.int_keys = crate::jq::eval::int_mapping_keys::eval_all_doc_key_node(doc_idx);
-            item
+            )
         })
         .collect();
     let mut flat: Vec<Expr> = Vec::new();
@@ -69524,12 +69429,9 @@ fn yq_omit_pick_of_document_object<V: DocumentValue>(
     cursor: Option<&V::Cursor>,
 ) -> Option<GenericResult<V>> {
     let cursor = cursor?;
-    // A mapping that came over the reindex bridge carries what its keys are (#6547), and
-    // `int_mapping_keys` may have recorded key nodes for a JSON-backed cursor (#8262): `eval.rs`
-    // matches by both.
-    if cursor.bridged_key_note("").is_some()
-        || (cursor.kind().is_none() && crate::jq::eval::int_mapping_keys::has_key_nodes())
-    {
+    // A mapping that came over the reindex bridge carries what its keys are (#6547): `eval.rs`
+    // matches by them.
+    if cursor.bridged_key_note("").is_some() {
         return None;
     }
     // For `pick` on an unexploded alias node (`.r | pick([0x0])`), yq raises after evaluating keys.
@@ -72232,7 +72134,6 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 };
             }
             let owned_builtin_expr = builtin_expr(whole, builtin);
-            let _int_keys = bridge_int_mapping_keys_guard::<S, V>(&owned_builtin_expr, cursor);
             eval_on_owned_over::<S, _>(
                 &owned_builtin_expr,
                 owned,
@@ -72801,7 +72702,6 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 bridge_input_over::<_, S>(expr, &value, cursor, rooted.as_deref()),
                 optional
             );
-            let _int_keys = bridge_int_mapping_keys_guard::<S, V>(expr, cursor);
             let _del = yq_del_child_input::<S, _>(expr, cursor);
             eval_on_owned_over::<S, _>(expr, owned, optional, Reentry::Against(root), rooted)
         }
