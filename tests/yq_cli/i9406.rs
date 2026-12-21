@@ -54,3 +54,54 @@ fn a_toml_files_comments_in_properties_are_yqs_9406() -> Result<()> {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
+
+const A: &str = "# top\na = 1\n# mid\nb = 2\n";
+const B: &str = "# t1\n# t2\na = 1 # line\n# mid\nb = 2\n# foot\n";
+const C: &str = "[a]\n# h\n[a.b]\nc = 1\n";
+const D: &str = "# t1\n# m1\n# m2\nb = 2\n";
+
+/// `(document, filter, what yq prints)` under `-p=toml -o=props`: a filter that reads a comment
+/// reads it where yq's decoder put it, not where properties print it.
+#[rustfmt::skip]
+const READS: &[(&str, &str, &str)] = &[
+    (A, "head_comment", "top\n"),
+    (A, ".a | key | head_comment", "\n"),
+    (A, ".b | key | head_comment", "\n"),
+    (A, ".b | head_comment", "mid\n"),
+    (A, ".a | line_comment", "\n"),
+    (A, ".a.b | key | head_comment", ""),
+    (B, "head_comment", "t1\nt2\n"),
+    (B, ".a | key | head_comment", "\n"),
+    (B, ".b | key | head_comment", "\n"),
+    (B, ".b | head_comment", "mid\n"),
+    (B, ".a | line_comment", "line\n"),
+    (B, ".a.b | key | head_comment", ""),
+    (C, "head_comment", "\n"),
+    (C, ".a | key | head_comment", "\n"),
+    (C, ".b | key | head_comment", "\n"),
+    (C, ".b | head_comment", "\n"),
+    (C, ".a | line_comment", "\n"),
+    (C, ".a.b | key | head_comment", "\n"),
+    (D, "head_comment", "t1\nm1\nm2\n"),
+    (D, ".a | key | head_comment", "\n"),
+    (D, ".b | key | head_comment", "\n"),
+    (D, ".b | head_comment", "\n"),
+    (D, ".a | line_comment", "\n"),
+    (D, ".a.b | key | head_comment", "\n"),
+];
+
+#[test]
+fn a_comment_read_under_props_is_yqs_9406() -> Result<()> {
+    let mut wrong = Vec::new();
+    for (doc, filter, expected) in READS {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(filter, doc, &["-p=toml", "-o=props"])?;
+        if (stdout.as_str(), code) != (*expected, 0) {
+            wrong.push(format!(
+                "{filter} over {doc:?}\n  yq:   {expected:?}\n  ours: {stdout:?} ({code}) {stderr}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
