@@ -692,12 +692,12 @@ fn a_collection_key_keeps_its_flow_style_6547() -> Result<()> {
         ),
         (
             flow_seq,
-            "to_entries | map(if .value == \"v\" then .key[0] = 9 else . end)",
+            "to_entries | (.[] | select(.value == \"v\") | .key[0]) = 9",
             "- key:\n    - 9\n    - 2\n  value: v\n- key: w\n  value: 1\n",
         ),
         (
             flow_seq,
-            "to_entries | map(if .value == \"v\" then .key = [9, 8] else . end)",
+            "to_entries | (.[] | select(.value == \"v\") | .key) = [9, 8]",
             "- key:\n    - 9\n    - 8\n  value: v\n- key: w\n  value: 1\n",
         ),
         // A leading head comment is not moved to a foot comment on `key:`, while the key's own
