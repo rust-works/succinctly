@@ -4,8 +4,7 @@
 //! so the value was left unchanged. `path` already read the position the enclosing update
 //! installed; `key` is now its last component, and `parent` climbs the enclosing update's input.
 //! A value yq builds with no position (`5 | . |= key`, whose `5` has no key) gives the updates it
-//! reaches none, as a read of it gets none. An update whose own reads cannot be resolved at its
-//! target names no position for its filter, as before.
+//! reaches none, as a read of it gets none.
 //!
 //! Every row was captured from yq v4.53.3. `with` is not a jq builtin, and `succinctly jq` still
 //! refuses it as jq 1.7.1 does; a nested update there climbs no `parent` either.
@@ -256,32 +255,36 @@ fn a_nested_update_reads_key_and_parent_at_its_own_input_8039() -> Result<()> {
     Ok(())
 }
 
-/// Where the owned identity rule places a value differently from yq (`.b.c + 1` over an absent
-/// operand, an `ireduce` that answers INIT), an update reads that place as a read does (#8039,
+/// An `ireduce` over a source that yields nothing answers INIT, which has no position (#9398).
+#[test]
+fn a_fold_over_nothing_has_no_position_9398() -> Result<()> {
+    let filter = ".x | (.d // 3 | .[]? as $v ireduce (0; $v) | key)";
+    let (stdout, code) = run_yq_stdin(filter, SPINE, &["-p=json", "-o=json", "-I0"])?;
+    assert_eq!((stdout.as_str(), code), ("", 0), "{filter}");
+    Ok(())
+}
+
+/// Where the owned identity rule places a value differently from yq (an update's `ireduce` over
+/// nothing), an update reads that place as a read does (#8039,
 /// recorded in `docs/compliance/yq/limitations.md`). Main answered these as yq does by accident,
 /// from no position at all; a fix to the rule changes them together with the read rows below.
 #[test]
 fn an_update_reads_the_identity_rules_position_where_it_differs_from_yq_8039() -> Result<()> {
     for (filter, expected, yq) in [
-        // `.b.c + 1` over an absent `.b.c`: yq gives the sum no position (`key` answers nothing,
-        // `path` is `[]`); the rule places it at its left operand.
+        // `.b.c + 1` over an absent `.b.c`: yq gives the sum no position, and so do both here since
+        // #9424.
         (
             ".x |= (.b |= (.b.c + 1 | . |= key))",
-            "{\"x\":{\"b\":\"c\",\"d\":2}}\n",
+            "{\"x\":{\"b\":1,\"d\":2}}\n",
             "{\"x\":{\"b\":1,\"d\":2}}",
         ),
-        (".x | .b | (.b.c + 1 | key)", "\"c\"\n", "(nothing)"),
-        // An `ireduce` over a source that yields nothing answers INIT, which has no position in yq;
-        // the rule keeps the source's.
+        (".x | .b | (.b.c + 1 | key)", "", "(nothing)"),
+        // An update's filter still keeps the source's position for an `ireduce` over nothing, which
+        // a read no longer does since #9398.
         (
             ".x |= (.d // 3 | .[]? as $v ireduce (0; $v) | . |= key)",
             "{\"x\":\"d\"}\n",
             "{\"x\":0}",
-        ),
-        (
-            ".x | (.d // 3 | .[]? as $v ireduce (0; $v) | key)",
-            "\"d\"\n",
-            "(nothing)",
         ),
         // #2435: yq creates `.zz.q` on the way, so its parent is a map; the snapshot holds `zz` as
         // the `null` it was created as.
@@ -298,33 +301,28 @@ fn an_update_reads_the_identity_rules_position_where_it_differs_from_yq_8039() -
     Ok(())
 }
 
-/// An update whose own reads cannot all be resolved at its target names no position for its
-/// filter, as before #8039 (`docs/compliance/yq/limitations.md`): the prefix the updates nested in
-/// it read stays the enclosing update's, and a stage that hands the position on gives them only the
-/// part it adds. Each row's yq answer is in the assert message.
+/// An update whose filter navigates before it reads where it stands runs from its target's position
+/// (#9342), so the updates nested in it name the whole path. One that also reads the node's layout
+/// cannot, and names no position, as before #8039 (`docs/compliance/yq/limitations.md`).
 #[test]
-fn an_unpositioned_update_names_no_position_for_its_filter_8039() -> Result<()> {
-    for (filter, expected, yq) in [
+fn an_update_nested_after_a_navigation_names_the_whole_path_8039() -> Result<()> {
+    for (filter, expected) in [
         (
             ".x |= (.b |= (.c | . |= path))",
+            "{\"x\":{\"b\":[\"x\",\"b\",\"c\"],\"d\":2}}\n",
+        ),
+        (".x |= (.d // 3 | (. |= path))", "{\"x\":[\"x\",\"d\"]}\n"),
+        (".x |= ([.[]] | (. |= path))", "{\"x\":[\"x\"]}\n"),
+        (".x |= (to_entries | (. |= path))", "{\"x\":[\"x\"]}\n"),
+        // yq: `["x","b","c"]`.
+        (
+            ".x |= (.b |= (.c | select(line > 0) | . |= path))",
             "{\"x\":{\"b\":[\"x\",\"c\"],\"d\":2}}\n",
-            "[\"x\",\"b\",\"c\"]",
-        ),
-        (
-            ".x |= (.d // 3 | (. |= path))",
-            "{\"x\":[\"d\"]}\n",
-            "[\"x\",\"d\"]",
-        ),
-        (".x |= ([.[]] | (. |= path))", "{\"x\":[]}\n", "[\"x\"]"),
-        (
-            ".x |= (to_entries | (. |= path))",
-            "{\"x\":[]}\n",
-            "[\"x\"]",
         ),
     ] {
         let (stdout, code) = run_yq_stdin(filter, SPINE, &["-p=json", "-o=json", "-I0"])?;
         assert_eq!(code, 0, "{filter}");
-        assert_eq!(stdout, expected, "{filter} (yq v4.53.3: {yq})");
+        assert_eq!(stdout, expected, "{filter}");
     }
     Ok(())
 }
