@@ -27553,6 +27553,11 @@ struct CoreRoute {
     /// placed on a later line of the same document (#7230). Not for a result another encoder writes,
     /// or one the caller navigates into before printing it, which places its own.
     places_held_comments: bool,
+    /// The caller encodes each result with a non-YAML output encoder (`format_yq_encoder_from_tree`)
+    /// rather than the YAML printer, so a bare scalar result keeps its replayed presentation tree
+    /// (for example `-o=kyaml` printing `# h` on `to_entries | .[0].key`, #9489) instead of skipping
+    /// the replay or unwrapping the tree as YAML bare scalars do.
+    keeps_scalar_tree: bool,
 }
 
 impl CoreRoute {
@@ -27561,14 +27566,25 @@ impl CoreRoute {
         Self {
             pristine_override,
             places_held_comments: true,
+            keeps_scalar_tree: false,
         }
     }
 
-    /// Results the caller encodes otherwise, navigates into, or only inspects.
+    /// Results the caller navigates into or only inspects.
     fn inner(pristine_override: Option<(OwnedValue, CommentTree)>) -> Self {
         Self {
             pristine_override,
             places_held_comments: false,
+            keeps_scalar_tree: false,
+        }
+    }
+
+    /// Results the caller encodes with a comment- or spelling-aware output encoder (#9489).
+    fn for_encoder(pristine_override: Option<(OwnedValue, CommentTree)>) -> Self {
+        Self {
+            pristine_override,
+            places_held_comments: false,
+            keeps_scalar_tree: true,
         }
     }
 }
@@ -27597,6 +27613,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let CoreRoute {
         pristine_override,
         places_held_comments,
+        keeps_scalar_tree,
     } = route;
     // #7156: `-o xml` writes the comments of the node it is given, and a write or a built value holds
     // them in its presentation tree and not on a cursor. So the filter runs without its encoder, with
@@ -27621,7 +27638,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             true,
             strip_style,
             sort_keys,
-            CoreRoute::inner(pristine_override),
+            CoreRoute::for_encoder(pristine_override),
         )?;
         let mut encoded = Vec::with_capacity(results.len());
         for (value, tree) in results {
@@ -28377,7 +28394,8 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         // #865: a construction of plain reads is replayed from the nodes it names.
         if let Ok(results) = &mut docs {
             if results.len() == 1
-                && matches!(results[0].0, OwnedValue::Array(_) | OwnedValue::Object(_))
+                && (keeps_scalar_tree
+                    || matches!(results[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
             {
                 if let Some((traced, tree)) =
                     reshape_presentation::trace_navigation_construction(expr, &cursor)
@@ -28398,7 +28416,8 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     {
         if let Ok(results) = &mut docs {
             if results.len() == 1
-                && matches!(results[0].0, OwnedValue::Array(_) | OwnedValue::Object(_))
+                && (keeps_scalar_tree
+                    || matches!(results[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
             {
                 let input =
                     to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok();
@@ -28698,7 +28717,8 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // root included (`# h\n42\n# f\n` prints `# h\n42`, live-verified) --
     // real yq's own asymmetry, not a succinctly gap.
     // #7093: not for `--unwrapScalar=false`, where the scalar is a node and keeps them.
-    let unwrap_bare_scalars = !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
+    let unwrap_bare_scalars =
+        !keeps_scalar_tree && !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
     if let Ok(docs) = &mut docs {
         for (value, comments) in docs.iter_mut() {
             if unwrap_bare_scalars {

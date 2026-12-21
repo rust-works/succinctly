@@ -8672,34 +8672,44 @@ fn encoder_comments_of_tree(
     super::value::assert_value_tree_depth(depth);
     let meta = tree.meta();
     let members = match value {
-        // One entry per occurrence, as the encoders walk them (#9224): the tree holds one node for each
-        // key, the last entry's, so an earlier entry of a repeated key carries no comments.
+        // One entry per occurrence, as the encoders walk them (#9224): the tree holds one node for
+        // each key, the last entry's, and keeps each earlier entry's subtree and key record under
+        // `shadow_field`/`shadow_key` (#6335, #9254, #9489).
         OwnedValue::Object(entries) => EncoderMembers::Map({
             // Only a mapping that repeats a key has an entry that is not its key's last.
-            let mut left: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut totals: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
             if entries.has_shadows() {
                 for (key, _) in entries.occurrences() {
-                    *left.entry(key).or_insert(0) += 1;
+                    *totals.entry(key).or_insert(0) += 1;
                 }
             }
             entries
                 .occurrences()
                 .map(|(key, entry)| {
-                    if let Some(remaining) = left.get_mut(key) {
-                        *remaining -= 1;
-                        if *remaining > 0 {
-                            return EncoderEntry {
-                                key: key.to_owned(),
-                                key_comments: EncoderNodeComments::default(),
-                                value: EncoderComments::default(),
-                            };
+                    let (child, key_tree) = if let Some(&total) = totals.get(key) {
+                        let count = seen.entry(key).or_insert(0);
+                        let ordinal = *count;
+                        *count += 1;
+                        if ordinal + 1 < total {
+                            if tree.key_meta(key).map_or(0, KeyMeta::shadow_count) == total - 1 {
+                                (
+                                    tree.shadow_field(key, ordinal),
+                                    tree.shadow_key(key, ordinal),
+                                )
+                            } else {
+                                (CommentTree::shared_empty(), CommentTree::shared_empty())
+                            }
+                        } else {
+                            (tree.field(key), tree)
                         }
-                    }
-                    let child = tree.field(key);
+                    } else {
+                        (tree.field(key), tree)
+                    };
                     let child_meta = child.meta();
                     let mut value = encoder_comments_of_tree(entry, child, depth + 1);
                     value.own = EncoderNodeComments {
-                        head: String::new(),
+                        head: tree_comment_block(child_meta.value_head()),
                         line: child_meta.comment.clone().unwrap_or_default(),
                         foot: String::new(),
                     };
@@ -8707,7 +8717,7 @@ fn encoder_comments_of_tree(
                         key: key.to_owned(),
                         key_comments: EncoderNodeComments {
                             head: tree_comment_block(child_meta.head_comment()),
-                            line: tree.key_comment(key).unwrap_or_default().to_string(),
+                            line: key_tree.key_comment(key).unwrap_or_default().to_string(),
                             foot: tree_comment_block(child_meta.foot_comment()),
                         },
                         value,
@@ -8726,9 +8736,14 @@ fn encoder_comments_of_tree(
         ),
         _ => EncoderMembers::None,
     };
+    let own_head = if meta.head_comment().is_empty() {
+        meta.value_head()
+    } else {
+        meta.head_comment()
+    };
     EncoderComments {
         own: EncoderNodeComments {
-            head: tree_comment_block(meta.head_comment()),
+            head: tree_comment_block(own_head),
             line: meta.comment.clone().unwrap_or_default(),
             foot: tree_comment_block(meta.foot_comment()),
         },

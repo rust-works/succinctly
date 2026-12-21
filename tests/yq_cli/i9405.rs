@@ -47,6 +47,8 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     (C, &["-o=kyaml"], "sort_keys(.)", "{\n  # h\n  \"+p_xml\": \"version=\\\"1.0\\\"\",\n  a: {\n    b: \"2\",\n    c: \"3\",\n  },\n  # f\n}\n"),
     (A, &["ea", "-o=props"], ".", "a.b = 2\n"),
     (A, &["ea", "-o=kyaml"], ".", "{\n  # h\n  a: {\n    b: \"2\",\n  },\n}\n"),
+    (A, &["-o=props"], "to_entries", "# h\n0.key = a\n0.value.b = 2\n"),
+    (B, &["-o=props"], "to_entries", "# h\n0.key = a\n0.value = 1\n"),
 ];
 
 #[test]
@@ -63,20 +65,5 @@ fn a_comment_before_the_xml_root_is_the_first_keys_9405() -> Result<()> {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    Ok(())
-}
-
-/// `-o=props` prints a first key's head comment that `to_entries` moved to the entry's `value` key
-/// above `0.value`, or not at all under a mapping, where yq prints it first (#9489). yq v4.53.3 prints
-/// `# h\n0.key = a\n0.value = 1\n` and `# h\n0.key = a\n0.value.b = 2\n`.
-#[test]
-fn props_prints_the_moved_comment_above_the_value_until_9489() -> Result<()> {
-    for (document, expected) in [
-        (B, "0.key = a\n\n# h\n0.value = 1\n"),
-        (A, "0.key = a\n0.value.b = 2\n"),
-    ] {
-        let (stdout, code) = run_yq_stdin("to_entries", document, &["-p=xml", "-o=props"])?;
-        assert_eq!((stdout.as_str(), code), (expected, 0), "{document:?}");
-    }
     Ok(())
 }

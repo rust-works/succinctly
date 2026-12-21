@@ -2941,16 +2941,47 @@ fn trace_at_depth(
                                     .or_else(|| tree.key_alias(key))
                                     .map(|name| AnchorMark::Aliases(name.to_string()))
                             });
-                        let value_tree = match (shadow, aligned) {
+                        let mut value_tree = match (shadow, aligned) {
                             (None, _) => tree.field(key).clone(),
                             (Some(_), Some((ordinal, _))) => {
                                 tree.shadow_field(key, ordinal).clone()
                             }
                             (Some(_), None) => CommentTree::empty(),
                         };
+                        if is_entries {
+                            // #9489: yq reuses the original key node as the `key` entry's value,
+                            // so its head, foot and line comments live on `key` (as its value's
+                            // head/foot/line) rather than on `value`'s key.
+                            let key_head = value_tree.meta().head_comment().to_vec();
+                            let key_foot = value_tree.meta().foot_comment().to_vec();
+                            if !key_head.is_empty() || !key_foot.is_empty() {
+                                key_meta = key_meta
+                                    .with_head_foot(Vec::new(), key_foot)
+                                    .with_value_head(key_head);
+                                let meta = value_tree.meta().with_head_foot(Vec::new(), Vec::new());
+                                *value_tree.meta_mut() = meta;
+                            }
+                            if let Some(key_line) = own_key.key_comment(key) {
+                                key_meta.comment = Some(key_line.to_string());
+                            }
+                        }
                         (CommentTree::leaf(key_meta), value_tree)
                     }
-                    OwnedValue::Array(_) => (CommentTree::empty(), tree.at_index(i).clone()),
+                    OwnedValue::Array(_) => {
+                        let mut value_tree = tree.at_index(i).clone();
+                        if is_entries && !value_tree.meta().head_comment().is_empty() {
+                            // #9489: a sequence item's head comment becomes `value`'s value head
+                            // comment, not the synthetic `"value"` key's head comment.
+                            let item_head = value_tree.meta().head_comment().to_vec();
+                            let item_foot = value_tree.meta().foot_comment().to_vec();
+                            let meta = value_tree
+                                .meta()
+                                .with_head_foot(Vec::new(), item_foot)
+                                .with_value_head(item_head);
+                            *value_tree.meta_mut() = meta;
+                        }
+                        (CommentTree::empty(), value_tree)
+                    }
                     _ => return None,
                 };
                 children.push(if is_entries {
@@ -2992,12 +3023,28 @@ fn trace_at_depth(
                 }
                 let value_field = "value";
                 let entry_tree = tree.at_index(i);
+                let key_tree = entry_tree.field(key_field);
+                let mut field_tree = entry_tree.field(value_field).clone();
+                // #9489: the entry's key node carries the rebuilt mapping key's head, foot and
+                // line comments; any head comment on the synthetic `"value"` key is dropped.
+                let key_head = key_tree.meta().value_head().to_vec();
+                let key_foot = key_tree.meta().foot_comment().to_vec();
+                if !key_head.is_empty()
+                    || !key_foot.is_empty()
+                    || !field_tree.meta().head_comment().is_empty()
+                {
+                    let foot = if key_foot.is_empty() {
+                        field_tree.meta().foot_comment().to_vec()
+                    } else {
+                        key_foot
+                    };
+                    let meta = field_tree.meta().with_head_foot(key_head, foot);
+                    *field_tree.meta_mut() = meta;
+                }
                 // Last occurrence wins, including an unstyled key. Never
                 // leave the earlier occurrence's style behind on collision.
                 let earlier_key = keys.swap_remove(key);
-                if let Some(earlier) =
-                    fields.insert(key.to_string(), entry_tree.field(value_field).clone())
-                {
+                if let Some(earlier) = fields.insert(key.to_string(), field_tree) {
                     shadow_leaves
                         .entry(key.to_string())
                         .or_default()
@@ -3011,9 +3058,8 @@ fn trace_at_depth(
                             earlier_key.and_then(|earlier| earlier.without_anchor_and_alias()),
                         ));
                 }
-                let key_tree = entry_tree.field(key_field);
                 if let Some(meta) = KeyMeta::with_alias(
-                    None,
+                    key_tree.meta().comment.clone(),
                     false,
                     key_tree.style(),
                     key_tree.declared_anchor().map(str::to_string),
