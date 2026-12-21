@@ -91,3 +91,18 @@ fn a_clash_in_the_shared_node_raises_9410() -> Result<()> {
     assert!(stderr.contains("!!int () cannot be added to a"), "{stderr}");
     Ok(())
 }
+
+/// A value bound from a key that is not there is no node in yq, and a write of it to a key that is
+/// there leaves the key as it was; a `null` the filter writes is written.
+#[test]
+fn a_value_bound_from_a_key_that_is_not_there_writes_nothing_9410() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (".ms[] |= (.x.zz as $v | .x.p = $v) | .x", r#"{"p":1,"o":{"r":5}}"#),
+        (".m.a |= (.zz as $v | .p = $v) | .x", r#"{"p":1,"o":{"r":5}}"#),
+        (".refs[0] |= (.o.q as $v | .p = $v) | .x", r#"{"p":1,"o":{"r":5}}"#),
+        (".m.a |= (null as $v | .p = $v) | .x", r#"{"p":null,"o":{"r":5}}"#),
+        (".m.a |= (.o.r as $v | .p = $v) | .x", r#"{"p":5,"o":{"r":5}}"#),
+    ];
+    check(rows)
+}

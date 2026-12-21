@@ -62482,7 +62482,11 @@ fn update_as_document_updates<S: EvalSemantics>(
             let [value] = &values[..] else {
                 return None;
             };
-            if matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+            // A null read from the document may be a key that is not there, which yq binds as no
+            // node: `.o.r as $v | .p = $v` leaves `p` as it was (#9410 review).
+            if matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+                || (matches!(value, OwnedValue::Null) && !reads_no_input(expr))
+            {
                 return None;
             }
             let bound = substitute_vars_yq(inner, [(var.as_str(), value)]);
