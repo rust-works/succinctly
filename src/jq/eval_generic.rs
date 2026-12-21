@@ -37022,24 +37022,53 @@ fn collect_yq_context_positioned<S: EvalSemantics, V: DocumentValue>(
         let mut cond_pipe = RestPipe::new(&flat_cond);
         let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
         let mut next: Vec<YqContextItem<V>> = Vec::new();
+        // #9479: yq reads a `select` condition read-only (#6130), so an absent key inside `cond`
+        // yields nothing instead of `null` before a following stage (`style`, `key`, `path`, ...).
+        let _read_only = super::eval::yq_as_source_scope::<S>();
         for item in &current {
+            let _iso = super::eval::alias_identity::isolate_subexpr::<S>();
+            let mut any_produced = false;
             let mut any_truthy = false;
             let mut stray: Option<Control> = None;
-            let flow = run_yq_stages_over_item_cached::<S, V>(
+            let mut flow = run_yq_stages_over_item_cached::<S, V>(
                 &mut cond_pipe,
                 item,
                 optional,
                 &mut base_cache,
-                &mut |produced| match generic_item_truthiness::<V, S>(produced) {
-                    Ok(truthy) => {
-                        if truthy {
-                            any_truthy = true;
+                &mut |produced| {
+                    any_produced = true;
+                    match generic_item_truthiness::<V, S>(produced) {
+                        Ok(truthy) => {
+                            if truthy {
+                                any_truthy = true;
+                            }
+                            Demand::Continue
                         }
-                        Demand::Continue
+                        Err(control) => stop_with_escape(&mut stray, control),
                     }
-                    Err(control) => stop_with_escape(&mut stray, control),
                 },
             );
+            if !any_produced
+                && stray.is_none()
+                && matches!(flow, Flow::Exhausted)
+                && yq_reemit_stage::<S>(&flat_cond).is_some()
+            {
+                flow = reemit_over_empty_context_list::<S, V>(
+                    &flat_cond,
+                    core::slice::from_ref(item),
+                    optional,
+                    cur,
+                    &mut |produced| match generic_item_truthiness::<V, S>(produced) {
+                        Ok(truthy) => {
+                            if truthy {
+                                any_truthy = true;
+                            }
+                            Demand::Continue
+                        }
+                        Err(control) => stop_with_escape(&mut stray, control),
+                    },
+                );
+            }
             let escaped = stray.or(match flow {
                 Flow::Escaped(control)
                 | Flow::Stopped {
@@ -56149,7 +56178,11 @@ fn path_context_step_generic<S: EvalSemantics, V: DocumentValue>(
         // #8623: `select(cond)` keeps `pos` for each truthy output of `cond`, `cond` pulled one
         // value at a time as `if`'s is; under `S::SELECT_EMITS_ONCE_IF_ANY_TRUTHY` (yq, #1613)
         // once, however many are truthy, with `cond` still walked to the end.
+        // #9479: yq reads a `select` condition read-only (#6130), so an absent key inside `cond`
+        // yields nothing instead of `null` before a following stage (`tag`, `length`, `not`, ...).
         Expr::Builtin(Builtin::Select(cond)) => {
+            let _iso = super::eval::alias_identity::isolate_subexpr::<S>();
+            let _read_only = super::eval::yq_as_source_scope::<S>();
             let produced_from = out.len();
             let walk_error = StashedEscape::new();
             let mut truthy = 0usize;
@@ -58355,7 +58388,8 @@ fn path_context_component_flow<S: EvalSemantics, V: DocumentValue>(
         // cannot be rewritten to constants at `pos`; evaluate it directly at `pos` (streaming over
         // the live cursor when its path matches `pos.trail`, or via the owned identity pipe over
         // `pos`'s full ancestry otherwise).
-        if needs_path_context(expr) && !path_context_absent_resolvable(expr) {
+        let orig_needs_path = needs_path_context(expr);
+        if orig_needs_path && !path_context_absent_resolvable(expr) {
             if let PathNode::At(c) = &pos.node {
                 if !pos.at_key
                     && !pos.trail_overrides_cursor_path
@@ -58453,7 +58487,20 @@ fn path_context_component_flow<S: EvalSemantics, V: DocumentValue>(
                 } else {
                     None
                 };
-                eval_each_owned::<S>(&expr, value, false, Reentry::REBUILT, sink)
+                // #9479: match the cursor arm's empty-context re-emit (`eval_yq_empty_context_pipe`)
+                // when evaluating an unmodified yq component over an owned or absent node
+                // (e.g. `.x[0:] | select(.[0].zz | true) | path`).
+                if S::TAG == EvalTag::Yq && !orig_needs_path {
+                    super::eval::eval_each_owned_reemitting::<S>(
+                        &expr,
+                        value,
+                        false,
+                        Reentry::REBUILT,
+                        sink,
+                    )
+                } else {
+                    eval_each_owned::<S>(&expr, value, false, Reentry::REBUILT, sink)
+                }
             }
         }
     })
