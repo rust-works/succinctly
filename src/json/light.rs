@@ -6765,6 +6765,15 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for StandardJson<'a, W> {
         }
     }
 
+    #[inline]
+    fn as_spelled_bool(&self) -> Option<(bool, Option<&'static str>)> {
+        match self {
+            StandardJson::Bool(b) => Some((*b, None)),
+            StandardJson::Spelled(kind, text) => kind.as_bool().map(|b| (b, Some(*text))),
+            _ => None,
+        }
+    }
+
     fn as_bool(&self) -> Option<bool> {
         match self {
             StandardJson::Bool(b) => Some(*b),

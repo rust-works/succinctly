@@ -8463,10 +8463,7 @@ fn emit_c_builtin(
             );
         }
         (Builtin::IsBoolean, [], _) => {
-            return sink(
-                OwnedValue::Bool(matches!(input, OwnedValue::Bool(_))),
-                reg.clone(),
-            );
+            return sink(OwnedValue::Bool(input.as_bool().is_some()), reg.clone());
         }
         (Builtin::IsNumber, [], _) => {
             return sink(OwnedValue::Bool(input.is_number()), reg.clone());
@@ -8555,9 +8552,7 @@ fn emit_c_builtin(
         {
             return Err(raise_eval(EvalError::new("trim input must be a string")));
         }
-        (Builtin::ToBoolean, [], _)
-            if !matches!(input, OwnedValue::Bool(_) | OwnedValue::String(_)) =>
-        {
+        (Builtin::ToBoolean, [], _) if !matches!(input, owned_bool!(OwnedValue::String(_))) => {
             return Err(raise_eval(EvalError::cannot_parse_as_boolean(input)));
         }
         (Builtin::Gmtime, [], _) if !input.is_number() => {

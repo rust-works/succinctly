@@ -702,7 +702,10 @@ pub(crate) fn eval_owned_number_map<S: EvalSemantics>(
 /// finite plain numbers, and arrays and objects of those ([`eval_owned_number_map`]).
 fn is_plain_answer(value: &OwnedValue) -> bool {
     match value {
-        owned_null!(OwnedValue::Bool(_) | OwnedValue::String(_)) => true,
+        OwnedValue::Null
+        | OwnedValue::Bool(_)
+        | OwnedValue::SpelledScalar(..)
+        | OwnedValue::String(_) => true,
         OwnedValue::Array(items) => items.iter().all(is_plain_answer),
         OwnedValue::Object(map) => map.values().all(is_plain_answer),
         other => crate::jq::eval::is_plain_finite_number(other),
@@ -876,8 +879,8 @@ fn to_owned_checked_at_depth<S: EvalSemantics, V: DocumentValue>(
         Ok(OwnedValue::array_from(items))
     } else if value.is_null() {
         Ok(document_null_to_owned::<S, V>(value))
-    } else if let Some(b) = value.as_bool() {
-        Ok(OwnedValue::Bool(b))
+    } else if let Some(b) = document_bool_to_owned::<S, V>(value) {
+        Ok(b)
     } else if let Some(i) = value.bridge_computed_int() {
         // #6275: a computed integer re-indexed by the bridge -- bare, never a literal.
         Ok(OwnedValue::Int(i))
@@ -1194,8 +1197,8 @@ fn scalar_to_owned<S: EvalSemantics, V: DocumentValue>(
         } else {
             OwnedValue::Null
         })
-    } else if let Some(b) = value.as_bool() {
-        Ok(OwnedValue::Bool(b))
+    } else if let Some(b) = document_bool_to_owned::<S, V>(value) {
+        Ok(b)
     } else if let Some(i) = value.bridge_computed_int() {
         // #6275: a computed integer re-indexed by the bridge -- bare, never a literal.
         Ok(OwnedValue::Int(i))
@@ -1277,6 +1280,27 @@ fn document_null_to_owned<S: EvalSemantics, V: DocumentValue>(value: &V) -> Owne
         }
         _ => OwnedValue::Null,
     }
+}
+
+/// [`document_null_to_owned`] for a document boolean, or `None` for anything else: yq mode keeps
+/// `True`, `TRUE`, `False` and `FALSE`.
+#[inline]
+fn document_bool_to_owned<S: EvalSemantics, V: DocumentValue>(value: &V) -> Option<OwnedValue> {
+    if S::TAG != EvalTag::Yq {
+        return value.as_bool().map(OwnedValue::Bool);
+    }
+    let (b, spelling) = value.as_spelled_bool()?;
+    Some(match spelling {
+        None => OwnedValue::Bool(b),
+        Some(text) => {
+            let kind = if b {
+                super::value::ScalarKind::True
+            } else {
+                super::value::ScalarKind::False
+            };
+            OwnedValue::SpelledScalar(kind, text.into())
+        }
+    })
 }
 
 /// Converts a `DocumentCursor`'s value to an `OwnedValue`, resolving an
@@ -1825,6 +1849,11 @@ fn yaml_scalar_in_one_resolve<S: EvalSemantics, W: AsRef<[u64]> + Clone>(
             Some(match s.resolve_plain_scalar(&text) {
                 // ADR-0028: as the accessor chain does, keeping the spelling.
                 crate::yaml::ResolvedScalar::Null => document_null_to_owned::<S, _>(value),
+                // `true` and `false` need no second look at their text.
+                crate::yaml::ResolvedScalar::Bool(b) if !text.starts_with(['T', 'F']) => {
+                    OwnedValue::Bool(b)
+                }
+                crate::yaml::ResolvedScalar::Bool(_) => document_bool_to_owned::<S, _>(value)?,
                 resolved => resolved_scalar_to_owned::<S>(resolved, text),
             })
         }
@@ -6646,10 +6675,10 @@ fn materialize_lazy_keys<V: DocumentValue, S: EvalSemantics>(
 /// that build a key here hold it as a string (#6547). `key` itself hands on
 /// the node of a tagged or complex key instead ([`key_node_spells`], #8734).
 ///
-/// **The canonical-spelling gate (#2785 regression, #2802):** `OwnedValue`
-/// cannot keep a non-canonical spelling's text -- `~`, `01` and `True` all
-/// resolve to the same `Null`/`Int(1)`/`Bool(true)` as their canonical
-/// spellings `null`/`1`/`true`. Retyping both members of a document holding
+/// **The canonical-spelling gate (#2785 regression, #2802):** a mapping key
+/// is a string, with no room for a non-canonical spelling's type -- `~`,
+/// `01` and `True` all resolve to the same `Null`/`Int(1)`/`Bool(true)` as
+/// their canonical spellings `null`/`1`/`true`. Retyping both members of a document holding
 /// e.g. `null: a` and `~: b` would therefore materialize the *same*
 /// `OwnedValue::Null` key for each, and `entries_to_object`'s
 /// `IndexMap<String, _>` would silently collapse them into one entry on the
@@ -6658,8 +6687,8 @@ fn materialize_lazy_keys<V: DocumentValue, S: EvalSemantics>(
 /// [`yq_scalar_text`] of the resolved value reproduces `display`
 /// byte-for-byte; otherwise it falls back to the display string, same as an
 /// explicitly tagged or complex key. `1`, `true`, `null`, `1.5` and `-3`
-/// retype; `01`, `~`, `True`, `NULL` and `+4` stay strings until #2802 can
-/// carry their own text through the reindex bridge -- matching yq's own resolved *type* either way
+/// retype; `01`, `~`, `True`, `NULL` and `+4` stay strings until mapping keys
+/// are typed (#9106) -- matching yq's own resolved *type* either way
 /// (both become the same node), only differing in this reader's
 /// materialization for the spellings `OwnedValue` cannot distinguish.
 ///
@@ -20915,7 +20944,7 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         // What promoting it would read, decoded as promoting it decodes, without remembering it:
         // a jump keeps nothing of what it tests.
         let value = to_owned_cursor_unremembered::<S, _>(&c)?;
-        Ok(!matches!(value, owned_null!(OwnedValue::Bool(false))))
+        Ok(value.is_truthy())
     }
 
     fn single(&self, expr: &Expr, node: usize) -> Option<Result<DocVal, EvalError>> {
@@ -51139,8 +51168,7 @@ fn eval_has_generic<S: EvalSemantics, V: DocumentValue>(
 /// The text of a node that an explicit tag makes a null or a bool (`!!null x`, `!!bool True`), as a
 /// string (#8734). yq's `to_string` and `has` read that text, and `owned`, the value the node
 /// resolved to, keeps none of it (ADR-0028). `None` for every other node, an alias included (its
-/// text is the anchor's name), and in jq mode. An untagged `True` is still read as `true`, which is
-/// that ADR's P3.
+/// text is the anchor's name), and in jq mode. An untagged `True` carries its own text.
 fn tag_forced_text<S: EvalSemantics, C: DocumentCursor>(
     cursor: &C,
     value: &C::Value,
@@ -58701,7 +58729,12 @@ fn path_context_step_bool_null_key<S: EvalSemantics, V: DocumentValue>(
     tpos: &PathContextPos<V>,
     out: &mut Vec<PathContextPos<V>>,
 ) -> Option<Result<(), Control>> {
-    if S::TAG != EvalTag::Yq || !matches!(component, owned_null!(OwnedValue::Bool(_))) {
+    if S::TAG != EvalTag::Yq
+        || !matches!(
+            component,
+            OwnedValue::Null | OwnedValue::Bool(_) | OwnedValue::SpelledScalar(..)
+        )
+    {
         return None;
     }
     let text = crate::jq::eval::yq_mapping_index_text::<S>(component)?;
@@ -58792,7 +58825,10 @@ fn path_context_step_bool_null_key<S: EvalSemantics, V: DocumentValue>(
 fn yq_format_path_components<S: EvalSemantics>(mut path: Vec<OwnedValue>) -> Vec<OwnedValue> {
     if S::TAG == EvalTag::Yq {
         for comp in &mut path {
-            if matches!(comp, owned_null!(OwnedValue::Bool(_))) {
+            if matches!(
+                comp,
+                OwnedValue::Null | OwnedValue::Bool(_) | OwnedValue::SpelledScalar(..)
+            ) {
                 if let Some(text) = crate::jq::eval::yq_mapping_index_text::<S>(comp) {
                     *comp = OwnedValue::String(text.into());
                 }
@@ -74711,7 +74747,10 @@ fn owned_index_component<S: EvalSemantics, V: DocumentValue>(
         // `{false: 42}`) stay typed while quoted keys (`{"null": 42}`) and detached
         // constructed objects report the string key; a miss keeps the typed `Null`/`Bool`
         // component. Collection keys (`Array`/`Object`, #8490) always report `""`.
-        if matches!(key, owned_null!(OwnedValue::Bool(_))) {
+        if matches!(
+            key,
+            OwnedValue::Null | OwnedValue::Bool(_) | OwnedValue::SpelledScalar(..)
+        ) {
             if let OwnedValue::Object(map) = target {
                 if map.contains_key(text) {
                     if let Some(base) = target_id.base {
@@ -97179,11 +97218,12 @@ mod tests {
     }
 
     /// ADR-0028 (#2802): jq mode never builds a `SpelledScalar`, on either conversion a
-    /// document goes through; yq mode builds one for each null written other than `null`, and
-    /// both conversions agree on which.
+    /// document goes through; yq mode builds one for each null written other than `null` and each
+    /// boolean written other than `true` and `false`, and both conversions agree on which.
     #[test]
-    fn only_yq_mode_builds_a_spelled_null_2802() {
-        let doc = b"a: ~\nb: Null\nc: NULL\nd:\ne: [~, null]\nf: &x ~\ng: *x\n";
+    fn only_yq_mode_builds_a_spelled_scalar_2802() {
+        let doc = b"a: ~\nb: Null\nc: NULL\nd:\ne: [~, null]\nf: &x ~\ng: *x\n\
+h: True\ni: FALSE\nj: [TRUE, true, False, false, \"True\"]\nk: &y True\nl: *y\n";
         let index = crate::yaml::YamlIndex::build(doc).unwrap();
         let cursor = index
             .root(doc)
@@ -97196,8 +97236,8 @@ mod tests {
         };
         assert_eq!(spelled(to_owned_cursor::<JqSemantics, _>(&cursor)), 0);
         assert_eq!(spelled(to_owned_yaml_cursor::<JqSemantics, _>(&cursor)), 0);
-        assert_eq!(spelled(to_owned_cursor::<YqSemantics, _>(&cursor)), 7);
-        assert_eq!(spelled(to_owned_yaml_cursor::<YqSemantics, _>(&cursor)), 7);
+        assert_eq!(spelled(to_owned_cursor::<YqSemantics, _>(&cursor)), 13);
+        assert_eq!(spelled(to_owned_yaml_cursor::<YqSemantics, _>(&cursor)), 13);
     }
 
     /// #2664: the YAML scalar override ([`yaml_scalar_in_one_resolve`]) is a

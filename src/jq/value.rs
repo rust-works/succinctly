@@ -6355,8 +6355,8 @@ impl OwnedValue {
 
     /// Check if this value is "truthy" (not null and not false).
     ///
-    /// A [`SpelledScalar`](Self::SpelledScalar) is truthy as what it resolved to (the jq
-    /// rule); where yq decides from the text instead is a P2/P3 question (ADR-0028).
+    /// A [`SpelledScalar`](Self::SpelledScalar) is truthy as what it resolved to, which is yq's rule
+    /// too: a document's `False` is falsy (ADR-0028's third amendment).
     pub fn is_truthy(&self) -> bool {
         !matches!(
             self,
@@ -6389,7 +6389,7 @@ impl OwnedValue {
     /// non-`String` side (#2507: `0 + "x"`/`true + "x"` both concatenate in
     /// real yq, `[1,2] + "x"`/`{} + "x"` do not).
     pub(crate) fn is_number_or_bool(&self) -> bool {
-        self.is_number() || matches!(self, Self::Bool(_))
+        self.is_number() || self.as_bool().is_some()
     }
 
     /// Get the type name of this value.
