@@ -24410,6 +24410,10 @@ fn split_write_then_collect(expr: &Expr) -> Option<(Expr, Expr)> {
         let mut inner_stages = Vec::new();
         flatten_plain_pipe(inner, &mut inner_stages);
         let split = leading_write_prefix_end(&inner_stages)?;
+        let prefix = pipe_of(&inner_stages[..=split]);
+        if count_meta_assigns(&prefix) > 0 {
+            return None;
+        }
         let inner_tail = if split + 1 == inner_stages.len() {
             Expr::Identity
         } else {
@@ -24424,7 +24428,7 @@ fn split_write_then_collect(expr: &Expr) -> Option<(Expr, Expr)> {
             parts.extend(stages[1..].iter().copied().cloned());
             Expr::Pipe(parts.into())
         };
-        (pipe_of(&inner_stages[..=split]), tail)
+        (prefix, tail)
     };
     (!tail_reads_stream_context(&tail) && !condition_has_effect(&prefix)).then_some((prefix, tail))
 }
