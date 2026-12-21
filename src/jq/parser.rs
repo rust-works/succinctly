@@ -589,7 +589,7 @@ fn yq_first_node_key(
     contexts: &mut Vec<(String, Expr)>,
     next_var: &mut usize,
 ) -> Expr {
-    if !prefix.iter().any(yq_may_answer_several)
+    if !yq_prefix_may_fan_out(prefix)
         || key.is_yq_wildcard_key()
         || yq_key_reads_node_metadata(&key)
         || super::eval_generic::yq_key_reads_no_input(&key)
@@ -599,7 +599,13 @@ fn yq_first_node_key(
     if !prefix.iter().all(yq_runs_twice) {
         return yq_cannot_run_twice_error();
     }
-    let mut first = Expr::FirstExpr(Box::new(Expr::pipe(prefix.to_vec())));
+    let mut first = Expr::pipe(prefix.to_vec());
+    if !prefix.iter().any(yq_may_answer_several) {
+        // An index whose key names a member that is not there answers a `null` node in yq, and the
+        // read-only run of a binding answers none (#9418): `.t[.new].l[.k // "p"] = 9` still adds.
+        first = Expr::Comma(vec![first, Expr::Literal(Literal::Null)]);
+    }
+    let mut first = Expr::FirstExpr(Box::new(first));
     let field = match super::eval::unwrap_paren(target) {
         Expr::Field(name) => Some(name),
         Expr::Optional(inner) => match super::eval::unwrap_paren(inner) {
@@ -853,8 +859,7 @@ fn yq_bind_stage_keys(
             let mut sub_prefix = prefix.to_vec();
             let mut out = Vec::with_capacity(inner_stages.len());
             for s in inner_stages {
-                let s = if sub_prefix.iter().any(yq_may_answer_several) && yq_stage_has_list_key(&s)
-                {
+                let s = if yq_prefix_may_fan_out(&sub_prefix) && yq_stage_has_list_key(&s) {
                     yq_bind_stage_keys(s, &sub_prefix, contexts, next_var, env_args_pseudo)
                 } else {
                     s
@@ -952,7 +957,7 @@ fn yq_first_node_pipe(
     let mut prefix = Vec::with_capacity(stages.len());
     yq_advance_pipe_prefix(&mut prefix, &stages[0], env_args_pseudo);
     for stage in &mut stages[1..] {
-        if prefix.iter().any(yq_may_answer_several)
+        if yq_prefix_may_fan_out(&prefix)
             && yq_stage_has_list_key(stage)
             && !(var_stage_once && yq_stage_head_once(stage, env_args_pseudo))
         {
@@ -1003,6 +1008,42 @@ fn yq_may_answer_several(stage: &Expr) -> bool {
         ) => Visit::Found,
         _ => Visit::Descend,
     })
+}
+
+/// Whether the stages before a computed index may hand it several nodes, so that its key is read
+/// over the first of them ([`yq_first_node_key`]).
+///
+/// An index is one such stage where its key may find nothing: yq reads every child then (#9418), so
+/// `.t[.zz] | .l[.k]` takes `.k` from `t`'s first child. Which it does is known only over a
+/// document, so this counts only where the stages can run twice: the usual answer is one node,
+/// which reads the same either way, and must not be refused ([`yq_cannot_run_twice_error`]). Nor
+/// where one of them climbs (`(.t.a | parent)[.w] | .l[.k]`, `.t | .[(parent | .w)] | .l[.k]`): a
+/// `del` cannot name a target through the binding there.
+fn yq_prefix_may_fan_out(prefix: &[Expr]) -> bool {
+    prefix.iter().any(yq_may_answer_several)
+        || (prefix.iter().any(yq_index_key_may_be_empty)
+            && prefix.iter().all(yq_runs_twice)
+            && !prefix.iter().any(yq_climbs))
+}
+
+/// Whether `stage` climbs to a `parent`, in an index key too.
+fn yq_climbs(stage: &Expr) -> bool {
+    crate::jq::walk::any_subexpr(stage, &mut |e| {
+        matches!(e, Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)))
+    })
+}
+
+/// Whether `stage` is a traversal holding a computed index whose key may yield nothing.
+fn yq_index_key_may_be_empty(stage: &Expr) -> bool {
+    match stage {
+        Expr::IndexExpr { target, key } => {
+            (!key.is_yq_wildcard_key() && !super::eval_generic::yq_key_reads_no_input(key))
+                || yq_index_key_may_be_empty(target)
+        }
+        Expr::Paren(inner) | Expr::Optional(inner) => yq_index_key_may_be_empty(inner),
+        Expr::Pipe(stages) => stages.iter().any(yq_index_key_may_be_empty),
+        _ => false,
+    }
 }
 
 /// Whether a stage of a yq traversal's prefix can be run a second time to the same answer, with
