@@ -6142,6 +6142,15 @@ pub mod alias_identity {
         }
     }
 
+    /// Temporarily suspend the ambient alias table for a read-only sub-node clone (#9456).
+    pub(crate) fn suspend() -> PipeGuard {
+        let mut guard = PipeGuard::new();
+        if active() {
+            guard.replace(None);
+        }
+        guard
+    }
+
     impl Drop for PipeGuard {
         #[inline(always)]
         fn drop(&mut self) {
@@ -10346,6 +10355,13 @@ pub mod alias_identity {
         _targets: &[Expr],
     ) -> Vec<super::RemovalOp> {
         Vec::new()
+    }
+
+    /// No-op guard without `std` (#9456).
+    pub(crate) struct SuspendGuard;
+
+    pub(crate) fn suspend() -> SuspendGuard {
+        SuspendGuard
     }
 }
 
@@ -57005,6 +57021,11 @@ fn eval_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             each_index_expr::<W, S>(target, key, value, optional, sink)
         });
     }
+    if !by_name && yq_index_may_pad::<S>(key) {
+        if let Some(result) = eval_yq_padded_index_expr::<W, S>(target, key, &value, optional) {
+            return result;
+        }
+    }
     if !by_name && yq_index_is_container_major::<S>(target, key) {
         return eval_container_major_index::<W, S>(target, key, value, optional);
     }
@@ -57650,6 +57671,38 @@ pub(crate) fn yq_container_major_index<S: EvalSemantics>(
             )
         }
     }
+}
+
+/// Out-of-line yq read-only key padding for [`eval_index_expr`] (#9456, ADR-0025).
+#[cold]
+#[inline(never)]
+fn eval_yq_padded_index_expr<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    target: &Expr,
+    key: &Expr,
+    value: &StandardJson<'a, W>,
+    optional: bool,
+) -> Option<QueryResult<'a, W>> {
+    if !matches!(
+        value,
+        StandardJson::Null | StandardJson::Array(_) | StandardJson::Object(_)
+    ) {
+        return None;
+    }
+    // STYLE-0012: container decode and read-only key padding happen before the final index step,
+    // so `optional` never suppresses a decode or key error here; it reaches only the final index.
+    let padded = match to_owned::<S, W>(value)
+        .map_err(EvalEscape::from)
+        .and_then(|owned| yq_padded_index_value_owned::<S>(target, key, &owned))
+    {
+        Ok(Some(v)) => v,
+        Ok(None) => return None,
+        Err(escape) => return Some(escape.into()),
+    };
+    Some(collect_depth_first::<W, S>(|sink| {
+        eval_yq_padded_index_owned::<S>(target, key, &padded, optional, &mut |v| {
+            sink(Item::Owned(v))
+        })
+    }))
 }
 
 /// [`eval_index_expr`] for a read [`yq_index_is_container_major`] flagged (#9358). Out of line, so
@@ -67155,7 +67208,8 @@ pub(crate) fn yq_path_needs_sequential_carry(expr: &Expr) -> bool {
                     || branches.iter().any(walk)
             }
             Expr::Alternative(left, right) => has_dynamic(right) || walk(left) || walk(right),
-            Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => walk(target),
+            Expr::IndexExpr { target, key } => walk(target) || yq_index_may_pad::<YqSemantics>(key),
+            Expr::SliceExpr { target, .. } => walk(target),
             Expr::As { var, body, .. } => {
                 (crate::jq::parser::is_yq_key_context_var(var)
                     || !var_reaches_path_position(body, var))
@@ -67548,6 +67602,158 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
     Ok(())
 }
 
+/// Peel a leading synthetic `%key context` stage (`$var | K` -> `K`), before or after
+/// [`substitute_var_core`] wrapped its value in a 1-stage `Expr::Pipe` (#9456).
+fn yq_peel_key_context_var_prefix(key: &Expr) -> Option<Expr> {
+    let Expr::Pipe(stages) = key else { return None };
+    let is_synthetic = match stages.first()? {
+        Expr::Var(name) => crate::jq::parser::is_yq_key_context_var(name),
+        Expr::Pipe(inner) if inner.len() == 1 => matches!(
+            inner[0],
+            Expr::Literal(_) | Expr::TrackedVar(_) | Expr::Array(_) | Expr::Object(_)
+        ),
+        _ => false,
+    };
+    is_synthetic.then(|| flatten_components(stages[1..].to_vec()))
+}
+
+fn yq_per_node_key(key: &Expr) -> Cow<'_, Expr> {
+    yq_peel_key_context_var_prefix(key).map_or(Cow::Borrowed(key), Cow::Owned)
+}
+
+/// Whether `expr` contains an index step that can pad a `null` or short array in place (#9456).
+fn yq_key_may_pad_array(expr: &Expr) -> bool {
+    use crate::jq::walk::Visit;
+    crate::jq::walk::search_subexpr(expr, &mut |e| match e {
+        Expr::Pipe(s)
+            if s.len() == 2
+                && matches!(s[0], Expr::Builtin(Builtin::Keys | Builtin::KeysUnsorted))
+                && matches!(s[1], Expr::Index { .. }) =>
+        {
+            Visit::Skip
+        }
+        Expr::Index { idx, key: None } if *idx >= 0 => Visit::Found,
+        Expr::IndexExpr { key, .. } if !key.is_yq_wildcard_key() => Visit::Found,
+        _ => Visit::Descend,
+    })
+}
+
+/// Fast gate for [`yq_padded_index_value_owned`] (#9456).
+pub(crate) fn yq_index_may_pad<S: EvalSemantics>(key: &Expr) -> bool {
+    if S::TAG != EvalTag::Yq || key.is_yq_wildcard_key() {
+        return false;
+    }
+    let pad_key = yq_per_node_key(key);
+    yq_key_may_pad_array(&pad_key) && has_no_effect(&pad_key)
+}
+
+fn yq_live_del_node(path: Vec<YqDelPathStep>) -> YqDelNode {
+    YqDelNode::Live {
+        path,
+        value_override: None,
+        slice_source: None,
+        key_state: YqDelKeyState::Normal,
+    }
+}
+
+fn expr_prefix_to_del_path(doc: &OwnedValue, prefix: &[Expr]) -> Option<Vec<YqDelPathStep>> {
+    let mut cur = doc;
+    let mut out = vec_with_capacity(prefix.len());
+    for step in prefix {
+        match (unwrap_path_component(step).0, cur) {
+            (Expr::Field(name), OwnedValue::Object(map)) => {
+                cur = map.get(name.as_str())?;
+                out.push(YqDelPathStep::Field(name.clone()));
+            }
+            (Expr::Index { idx, key: None }, OwnedValue::Array(items)) => {
+                let at = array_slot(items.len(), *idx)?;
+                cur = items.get(at)?;
+                out.push(YqDelPathStep::Index(at));
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Apply yq's target creation and read-only key array padding to a copy of `value`, returning
+/// `Some(padded)` only when the key actually padded a `null` or short array (#9456).
+#[cold]
+#[inline(never)]
+pub(crate) fn yq_padded_index_value_owned<S: EvalSemantics>(
+    target: &Expr,
+    key: &Expr,
+    value: &OwnedValue,
+) -> Result<Option<Box<OwnedValue>>, EvalEscape> {
+    if !matches!(
+        value,
+        OwnedValue::Object(_) | OwnedValue::Array(_) | owned_null!()
+    ) {
+        return Ok(None);
+    }
+    let pad_key = yq_per_node_key(key);
+    let mut working = value.clone();
+    let bare = match unwrap_paren(target) {
+        Expr::Optional(i) => unwrap_paren(i),
+        t => t,
+    };
+    if let Expr::Field(name) = bare {
+        match &mut working {
+            OwnedValue::Object(map) if map.get(name.as_str()).is_none() => {
+                map.insert(name.clone(), OwnedValue::Null);
+            }
+            v if v.is_null() => {
+                working = OwnedValue::object_from([(name.clone(), OwnedValue::Null)]);
+            }
+            _ => {}
+        }
+    } else if let Some(created) = yq_chained_target_key_context::<S>(target, &pad_key, &working) {
+        working = created;
+    }
+    let before = working.clone();
+    let _suspend = alias_identity::suspend();
+    let _ = yq_del_eval_subexpr(&pad_key, &yq_live_del_node(Vec::new()), &mut working)?;
+    Ok((working != before).then(|| Box::new(working)))
+}
+
+fn eval_yq_index_keys_owned<S: EvalSemantics>(
+    key: &Expr,
+    input: &OwnedValue,
+) -> Result<Vec<OwnedValue>, Control> {
+    let mut keys = Vec::new();
+    let flow = each_yq_index_key::<S, _>(
+        key,
+        |k| k,
+        &mut |k| {
+            keys.push(k);
+            Demand::Continue
+        },
+        |sink| eval_each_owned::<S>(key, input, false, Reentry::REBUILT, sink),
+    );
+    match flow {
+        Flow::Escaped(control) => Err(control),
+        Flow::Exhausted | Flow::Stopped { .. } => Ok(keys),
+    }
+}
+
+/// Evaluate `target[key]` (or `target[key]?`) over a padded `OwnedValue` (#9456).
+#[cold]
+#[inline(never)]
+pub(crate) fn eval_yq_padded_index_owned<S: EvalSemantics>(
+    target: &Expr,
+    key: &Expr,
+    padded: &OwnedValue,
+    optional: bool,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
+    let keys = match eval_yq_index_keys_owned::<S>(key, padded) {
+        Ok(keys) => keys,
+        Err(control) => return Flow::Escaped(control), // patchcov: coverage tolerate-line reason="defensive: yq_del_eval_subexpr already propagated key escapes (#9456)"
+    };
+    let read = yq_container_major_index::<S>(target, keys, optional);
+    eval_each_owned::<S>(&read, padded, false, Reentry::REBUILT, sink)
+}
+
 /// Reverse [`crate::jq::parser::yq_first_node_key`]'s synthetic `%key context` wrapper
 /// (`$var | K` -> `K`) when sequential pipe-comma resolution already evaluates each branch's key
 /// directly against `prefixes[0]` (#8973).
@@ -67565,9 +67771,7 @@ fn yq_strip_key_context_var(expr: &Expr, var: &str) -> Expr {
 }
 
 /// Resolve `target[key]` (or `target[key]?` when `optional` is `true`) sequentially when `target`
-/// carries mutations across comma / `//` branches (#8973). `target` and `key` are evaluated
-/// without optional error suppression so explicit `error(...)` in `key` and out-of-range negative
-/// index errors still propagate as in yq v4.53.3.
+/// carries mutations across comma / `//` branches (#8973) or `key` pads arrays in place (#9456).
 fn yq_resolve_sequential_index_expr<S: EvalSemantics>(
     target: &Expr,
     key: &Expr,
@@ -67579,23 +67783,39 @@ fn yq_resolve_sequential_index_expr<S: EvalSemantics>(
 ) -> Result<(), YqSeqError> {
     let mut mid_paths = Vec::new();
     yq_resolve_sequential_expr::<S>(target, doc, prefixes, cfg, &mut mid_paths)?;
-    if mid_paths.is_empty() {
-        return Ok(());
-    }
     let closed_key = if key.is_yq_wildcard_key() {
         key.clone()
     } else {
+        let pad_key = yq_per_node_key(key);
+        let mut all_padded = false;
+        if !prefixes.is_empty() && yq_key_may_pad_array(&pad_key) && has_no_effect(&pad_key) {
+            all_padded = true;
+            for pfx in prefixes {
+                if let Some(path) = expr_prefix_to_del_path(doc, pfx) {
+                    let _ = yq_del_eval_subexpr(&pad_key, &yq_live_del_node(path), doc)
+                        .map_err(YqSeqError::Escape)?;
+                } else {
+                    all_padded = false;
+                }
+            }
+        }
         let key_input = if prefixes.is_empty() || prefixes[0].is_empty() {
             &*doc
         } else {
             navigate_prefix_value::<S>(doc, &prefixes[0]).unwrap_or(NULL_VALUE)
         };
-        let (key_vals, escape) = {
-            let _ro = yq_read_only_context::enter();
-            eval_owned_multi_keep_partial::<S>(key, key_input)
-        };
-        if let Some(esc) = escape {
-            return Err(YqSeqError::Escape(esc));
+        let key_vals = eval_yq_index_keys_owned::<S>(key, key_input)
+            .map_err(|c| YqSeqError::Escape(EvalEscape::from(c)))?;
+        if !all_padded
+            && prefixes.len() > 1
+            && has_no_effect(key)
+            && !super::eval_generic::yq_key_reads_no_input(key)
+        {
+            for pfx in &prefixes[1..] {
+                let input = navigate_prefix_value::<S>(doc, pfx).unwrap_or(NULL_VALUE);
+                eval_yq_index_keys_owned::<S>(key, input)
+                    .map_err(|c| YqSeqError::Escape(EvalEscape::from(c)))?;
+            }
         }
         match key_vals.len() {
             0 => Expr::Builtin(Builtin::Empty),
@@ -67603,6 +67823,9 @@ fn yq_resolve_sequential_index_expr<S: EvalSemantics>(
             _ => Expr::Comma(key_vals.iter().map(owned_to_expr).collect()),
         }
     };
+    if mid_paths.is_empty() {
+        return Ok(());
+    }
     let root_prefix = [Vec::new()];
     for mp in mid_paths {
         let indexed = Expr::IndexExpr {
@@ -118913,7 +119136,14 @@ fn substitute_var_core(
         // would also re-walk every argument from every level below on each
         // binding, which is the O(depth^2) traversal this design removes.
         Expr::Shared(inner) => Expr::Shared(Rc::clone(inner)),
-        Expr::Var(name) if name == var_name => replacement.into_expr(),
+        Expr::Var(name) if name == var_name => {
+            let replaced = replacement.into_expr();
+            if crate::jq::parser::is_yq_key_context_var(name) {
+                Expr::Pipe(vec![replaced].into())
+            } else {
+                replaced
+            }
+        }
         // #2727: `Expr::Error` used to stop here with `msg.clone()`,
         // unconditionally opaque, so a bound variable referenced inside
         // `error(...)`'s message was never substituted (#2095's own review
@@ -119143,6 +119373,7 @@ fn substitute_var_core(
         Expr::Pipe(stages)
             if splice
                 && stages.len() == 2
+                && !crate::jq::parser::is_yq_key_context_var(var_name)
                 && matches!(&stages[0], Expr::Var(name) if name == var_name) =>
         {
             if let (Expr::Field(field), VarReplacement::Value(OwnedValue::Object(object), mark)) =
@@ -142646,6 +142877,11 @@ fn yq_del_walk_expr_inner(
                     yq_del_walk_expr_inner(target, vec![input_node.clone()], doc, false, mode)?;
                 // #8439 / #8824: walk the key in place so array indexing pads `doc` and `parent`
                 // resolves, with absent keys yielding empty in yq's read-only key context (#8497).
+                if let Some(per_node) = yq_peel_key_context_var_prefix(key)
+                    .filter(|k| yq_key_may_pad_array(k) && has_no_effect(k))
+                {
+                    let _ = yq_del_eval_subexpr(&per_node, &input_node, doc)?;
+                }
                 let keys = yq_del_eval_subexpr(key, &input_node, doc)?;
                 // #9270: yq turns a `null` into a mapping for a bracket key (`.["a*"]`), and
                 // leaves it a `null` for a wildcard field step (`.a*`).
