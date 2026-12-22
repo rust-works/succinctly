@@ -4830,14 +4830,19 @@ pub mod alias_identity {
                         match (kind, step) {
                             (CopyKind::Shift(off, len), Val::Int(i)) => {
                                 if let Some(n) = usize::try_from(*i).ok().filter(|&n| n < *len) {
-                                    out.push([dst, &[Val::Int((n + *off) as i64)], rest].concat());
+                                    out.push(
+                                        [dst.as_slice(), &[Val::Int((n + *off) as i64)], rest]
+                                            .concat(),
+                                    );
                                 }
                             }
                             (CopyKind::Remap(remap), Val::Int(i)) => {
                                 if let Some(n) =
                                     usize::try_from(*i).ok().and_then(|n| *remap.get(n)?)
                                 {
-                                    out.push([dst, &[Val::Int(n as i64)], rest].concat());
+                                    out.push(
+                                        [dst.as_slice(), &[Val::Int(n as i64)], rest].concat(),
+                                    );
                                 }
                             }
                             (CopyKind::Obj(ov), Val::String(k))
@@ -4845,7 +4850,7 @@ pub mod alias_identity {
                                     obj_overwrites(e, k, if at_dst { dst } else { &[] }, pre)
                                 }) =>
                             {
-                                let mapped = [dst, tail].concat();
+                                let mapped = [dst.as_slice(), tail].concat();
                                 if child_at(pre, pos).is_none_or(|p| {
                                     child_at(self.post, &mapped).is_some_and(|q| q.identical(p))
                                 }) {
@@ -71284,6 +71289,7 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Detach::Off,
         None,
         false,
+        None,
         false,
         RebuiltPaths::Skip,
         None,
