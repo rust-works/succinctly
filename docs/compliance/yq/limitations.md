@@ -8673,7 +8673,6 @@ Still different:
 - **A block mapping whose key line carries the comment** (`b: # t` / `  x: 1`) overwritten with an empty `{}` / `[]`.
   yq writes `b: # t` and the `{}` on the next line, which it cannot read back as the same document; this build writes `b: {} # t`.
 - **An explicit-key entry** (`? [1] # t` / `: 2`) written through `.[] = 5` prints `'': 5` here and `? [1] # t` / `: 5` in yq: the complex key is spelled `""` ([#3992](https://github.com/rust-works/succinctly/issues/3992)), a different mechanism from the comment.
-- **The same block mapping overwritten with `null`** prints `b: null # t` in yq and `b: # t` here (the key comment is kept and the value is the empty scalar).
 
 ### `kind` of an alias on the owned routes ([#4866](https://github.com/rust-works/succinctly/issues/4866))
 
