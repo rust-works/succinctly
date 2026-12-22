@@ -1323,13 +1323,10 @@ fn document_bool_to_owned<S: EvalSemantics, V: DocumentValue>(value: &V) -> Opti
 pub fn to_owned_cursor<S: EvalSemantics, C: DocumentCursor>(
     cursor: &C,
 ) -> Result<OwnedValue, EvalError> {
-    // #9492: recover a `tostring`-marked string (or a container carrying one) across a
-    // re-index bridge so downstream stages keep its `"double"` style.
-    if S::TAG == EvalTag::Yq
-        && super::presentation_bridge::active()
-        && (super::tostring_style::has_any_marks() || super::node_text::active())
-    {
-        if let Some(shared) = bridged_tostring_value_for_cursor(cursor) {
+    // #9492, #6101, #9171: recover a `tostring`/`node_text`-marked string or a presentation-tracked
+    // value across a re-index bridge so downstream stages keep its style, spelling, and handles.
+    if S::TAG == EvalTag::Yq && super::presentation_bridge::active() {
+        if let Some(shared) = bridged_value_for_cursor(cursor) {
             return Ok(shared);
         }
     }
@@ -4242,27 +4239,16 @@ fn bridged_tostring_double_style(
     super::tostring_style::is_marked(&marked) && decoded == Some(marked.as_str())
 }
 
-/// Recover a `tostring`-marked string (or a container carrying one) from `presentation_bridge`
-/// at `cursor` (#9492).
+/// Recover a `tostring`-marked string, a container carrying handles, or a presented scalar with
+/// its original spelling from `presentation_bridge` at `cursor` (#9492, #9171).
 #[cold]
 #[inline(never)]
-fn bridged_tostring_value_for_cursor<C: DocumentCursor>(cursor: &C) -> Option<OwnedValue> {
+fn bridged_value_for_cursor<C: DocumentCursor>(cursor: &C) -> Option<OwnedValue> {
     let (src, Some(shared)) =
         super::presentation_bridge::lookup(cursor.doc_text().as_ptr() as usize, cursor.node_id())?
     else {
         return None;
     };
-    if let OwnedValue::String(ref marked) = shared {
-        if !super::tostring_style::has_any_flag(marked) {
-            return None;
-        }
-        let val = cursor.value();
-        let decoded = val.as_str()?;
-        return (decoded.as_ref() == marked.as_str()).then_some(shared);
-    }
-    if !super::tostring_style::carried_by_any(&shared) && !super::node_text::carried_by(&shared) {
-        return None;
-    }
     let fresh = to_owned_cursor_unremembered::<YqSemantics, C>(cursor).ok()?;
     if !super::presentation_bridge::same_tree(&shared, &fresh) {
         return None;
@@ -8005,10 +7991,23 @@ fn first_cursor<V: DocumentValue>(elems: &[LazyElem<V>]) -> Option<&V::Cursor> {
 /// The handle of the document node `cursor` stands on, under the open presentation gate
 /// (ADR-0030 P2, #5429); `None` where the gate is closed or the node is of another document.
 fn stamp_cursor<C: DocumentCursor>(cursor: &C) -> Option<SrcRef> {
+    if super::presentation_bridge::active() {
+        if let Some(src) = stamp_bridged_cursor(cursor) {
+            return Some(src);
+        }
+    }
     if !cursor.may_hold_presentation() {
         return None;
     }
     crate::jq::presentation_src::stamp(cursor.document_token(), cursor.node_id())
+}
+
+/// The handle `presentation_bridge` recorded for the bridged node `cursor` stands on (#9171).
+#[cold]
+#[inline(never)]
+fn stamp_bridged_cursor<C: DocumentCursor>(cursor: &C) -> Option<SrcRef> {
+    super::presentation_bridge::lookup(cursor.doc_text().as_ptr() as usize, cursor.node_id())
+        .and_then(|(src, _)| src)
 }
 
 /// [`stamp_cursor`] for a pending element: a computed one names no node.
@@ -8023,7 +8022,7 @@ fn stamp_elem<V: DocumentValue>(elem: &LazyElem<V>) -> Option<SrcRef> {
 /// (ADR-0030 P2, #5429). A built array is no node of any document, so its handle carries no
 /// origin (document and file 0, as yq's built node has none) and no node of its own: only the
 /// per-element table, which every mutation of the array clears with the handle.
-fn with_elem_sources(value: OwnedValue, refs: Vec<Option<SrcRef>>) -> OwnedValue {
+pub(crate) fn with_elem_sources(value: OwnedValue, refs: Vec<Option<SrcRef>>) -> OwnedValue {
     if refs.iter().all(Option::is_none) {
         return value;
     }
@@ -9158,6 +9157,13 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
         return None;
     }
     let cursor = cursor?;
+    // #9171, #6101: a re-index bridge cursor is synthetic JSON, not a YAML source node; fall
+    // through so `tostring` / `to_yaml` consults `node_text::of(&owned)` recovered by the bridge.
+    if super::presentation_bridge::active()
+        && super::presentation_bridge::has_document(cursor.doc_text().as_ptr() as usize)
+    {
+        return None;
+    }
     // An alias node is encoded as the reference it is (`*x`), whatever it points at.
     let alias = cursor.alias();
     let container = matches!(owned, OwnedValue::Array(_) | OwnedValue::Object(_));
@@ -9857,10 +9863,73 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     // arms rather than `.unwrap()`/`.expect()` because the *type* (`Result`)
     // is what lets a real failure, if this invariant is ever violated by a
     // future change, surface as a normal `EvalError` instead of a panic.
-    let result = query_result_to_generic::<V, S>(full_eval::<Vec<u64>, S>(&expr, cursor));
+    let qr = if S::TAG == EvalTag::Yq && super::presentation_bridge::active() {
+        eval_bridged_yq_presentation(&expr, cursor)
+    } else {
+        full_eval::<Vec<u64>, S>(&expr, cursor)
+    };
+    let result = query_result_to_generic::<V, S>(qr);
     drop(throwaway);
     drop(scope);
     result
+}
+
+/// Whether `expr` is a pure yq construction/bind/concat stage over a registered bridge document
+/// whose scalars can keep their [`SrcRef`] handles by evaluating through `eval_generic` (#9171).
+fn bridged_presentation_shape(expr: &Expr) -> bool {
+    let outer_ok = matches!(
+        unwrap_paren(expr),
+        Expr::Array(_)
+            | Expr::Object(_)
+            | Expr::As { .. }
+            | Expr::YqAsWithOuter(_)
+            | Expr::Arithmetic {
+                op: ArithOp::Add,
+                ..
+            }
+            | Expr::Pipe(_)
+    );
+    outer_ok
+        && crate::jq::walk::any_subexpr(expr, &mut |e| {
+            matches!(e, Expr::Array(_) | Expr::Object(_))
+        })
+        && !needs_path_context(expr)
+        && !expr_reads_any_yq_node_getter(expr)
+        && !crate::jq::walk::any_subexpr(expr, &mut |e| {
+            matches!(
+                e,
+                Expr::Assign { .. }
+                    | Expr::Update { .. }
+                    | Expr::CompoundAssign { .. }
+                    | Expr::AlternativeAssign { .. }
+                    | Expr::MetaAssign { .. }
+                    | Expr::Builtin(
+                        Builtin::Del(_)
+                            | Builtin::DelPaths(_)
+                            | Builtin::SortKeys(_)
+                            | Builtin::SortKeysOneLevel
+                    )
+            )
+        })
+}
+
+/// Evaluate a bridged yq stage through `eval_generic` when `cursor` is registered in
+/// `presentation_bridge` and `expr` constructs a collection out of its elements (#9171), keeping
+/// each copied scalar's `JsonCursor` alive until stamping; otherwise run `full_eval`.
+#[cold]
+#[inline(never)]
+fn eval_bridged_yq_presentation<'a>(
+    expr: &Expr,
+    cursor: crate::json::light::JsonCursor<'a, Vec<u64>>,
+) -> QueryResult<'a, Vec<u64>> {
+    if crate::jq::presentation_src::is_open()
+        && super::presentation_bridge::has_document(cursor.doc_text().as_ptr() as usize)
+        && bridged_presentation_shape(expr)
+    {
+        let result = eval_with_cursor_unscoped::<YqSemantics, _>(expr, cursor);
+        return super::eval::generic_to_query_result::<Vec<u64>, YqSemantics>(result);
+    }
+    full_eval::<Vec<u64>, YqSemantics>(expr, cursor)
 }
 
 /// Materialize `value` (with its `cursor`, if any) and hand `expr` to the
@@ -28370,9 +28439,14 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                 }
             } else if S::TAG == EvalTag::Yq
                 && cursor.is_some_and(|c| {
-                    // ADR-0030 P2 (#5429): or a document's reindexed copy under the `--eval-all`
-                    // presentation gate, whose nodes name the source's.
-                    c.kind().is_some() || crate::jq::presentation_src::is_open_for_documents()
+                    // ADR-0030 P2 (#5429, #9171): or a document's reindexed copy under the
+                    // `--eval-all` gate or `presentation_bridge`, whose nodes name the source's.
+                    c.kind().is_some()
+                        || crate::jq::presentation_src::is_open_for_documents()
+                        || (super::presentation_bridge::active()
+                            && super::presentation_bridge::has_document(
+                                c.doc_text().as_ptr() as usize
+                            ))
                 })
             {
                 // #8483: a yq `,` array (`[.a[1], .a[2]]`, `[.a[1], 99, .a[2]]`) keeps every YAML
@@ -45605,7 +45679,11 @@ fn result_keeping_node<V: DocumentValue>(
             if crate::jq::presentation_src::same_scalar(&value, node_val)
                 && node.may_hold_presentation()
                 && node_prints_as(&node, node_val)
-                && tag_survives_arithmetic(node.explicit_tag(), &value) =>
+                && tag_survives_arithmetic(node.explicit_tag(), &value)
+                && !(super::presentation_bridge::active()
+                    && super::presentation_bridge::has_document(
+                        node.doc_text().as_ptr() as usize
+                    )) =>
         {
             GenericItem::OneCursor(node)
         }

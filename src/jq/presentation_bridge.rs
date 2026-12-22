@@ -46,10 +46,8 @@ pub(crate) fn carries_handles(value: &OwnedValue) -> bool {
     }
     own(value)
         || match value {
-            OwnedValue::Array(arr) => arr.iter().any(|item| {
-                own(item) || matches!(item, OwnedValue::Object(map) if map.values().any(own))
-            }),
-            OwnedValue::Object(map) => map.values().any(own),
+            OwnedValue::Array(arr) => arr.iter().any(carries_handles),
+            OwnedValue::Object(map) => map.values().any(carries_handles),
             _ => false,
         }
 }
@@ -177,6 +175,11 @@ mod imp {
             }
             ACTIVE.with(|a| a.set(!d.is_empty()));
         });
+    }
+
+    /// Whether `text` is a registered bridge document.
+    pub(crate) fn has_document(text: usize) -> bool {
+        DOCS.with(|d| d.borrow().iter().any(|r| r.text == text))
     }
 
     /// The handle and source value recorded for the node at BP `position` of the document whose
@@ -319,6 +322,10 @@ mod imp {
 
     pub(crate) fn unregister(_text: usize) {}
 
+    pub(crate) fn has_document(_text: usize) -> bool {
+        false
+    }
+
     pub(crate) fn lookup(
         _text: usize,
         _position: usize,
@@ -335,7 +342,7 @@ mod imp {
     }
 }
 
-pub(crate) use imp::{active, lookup, lookup_marked_string, register, unregister};
+pub(crate) use imp::{active, has_document, lookup, lookup_marked_string, register, unregister};
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
