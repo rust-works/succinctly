@@ -26620,20 +26620,25 @@ fn eval_single_pipe<S: EvalSemantics, V: DocumentValue>(
                 .iter()
                 .any(|stage| yq_nested_pipe_may_reemit::<S>(stage))
         });
+        let nested_pos =
+            at.is_none() && yq_nested_reemit_under_position::<S>(exprs) && !reemit_declined(exprs);
         if at.is_some_and(|at| {
             exprs[at..]
                 .iter()
                 .any(|stage| yq_stage_can_reemit_in(stage, false))
-        }) || (nested && !REEMIT_DECLINE_HANDS_OFF)
+        }) || ((nested || nested_pos) && !REEMIT_DECLINE_HANDS_OFF)
         {
             return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
         }
-        let declined = ReemitDeclined::raise(nested, exprs);
+        let declined = if nested_pos {
+            ReemitDeclined::raise_all(exprs)
+        } else {
+            ReemitDeclined::raise(nested, exprs)
+        };
         let result = eval_single_pipe_stages::<S, V>(exprs, whole, value.clone(), optional, cursor);
         drop(declined);
         if generic_result_is_empty(&result)
-            && (at.is_some()
-                || (yq_at_document_root(cursor) && yq_nested_reemit_under_position::<S>(exprs)))
+            && (at.is_some() || nested_pos)
             && !reemit_declined(exprs)
         {
             return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
@@ -36310,19 +36315,12 @@ fn eval_each_pipe_generic<S: EvalSemantics, V: DocumentValue>(
     eval_each_pipe_generic_stages::<S, V>(tail, needs_path, value, optional, cursor, sink)
 }
 
-/// Whether `cursor` is a document's root: a position no node stands above.
-fn yq_at_document_root<C: DocumentCursor>(cursor: Option<C>) -> bool {
-    cursor.is_some_and(|c| c.document_parent().is_none())
-}
-
 /// A pipe whose only stage that may re-emit is nested in one of its own, under a stage that reads
-/// the position (#9349): the pipe as written, and when it answered nothing, the flat pipe, which
-/// runs yq's once-over-an-empty-list stages. A pipe with an output is left as it is, since the flat
+/// the position (#9349, #9392): the pipe as written, and when it answered nothing, the flat pipe,
+/// which runs yq's once-over-an-empty-list stages on a fresh unplaced node
+/// ([`eval_yq_reemitted_unplaced`]). A pipe with an output is left as it is, since the flat
 /// spelling spells an integer key in `path` as a string.
-///
-/// Only at a document's root: the flat pipe answers a node built over an empty list with the
-/// position it was run from, where yq answers nothing or an empty path. Those are the same at the
-/// root and nowhere else, where the wrong position is printed, or raises (`parent | .a`).
+#[cold]
 #[inline(never)]
 fn eval_yq_nested_reemit_pipe<S: EvalSemantics, V: DocumentValue>(
     tail: RestTail<'_>,
@@ -36332,14 +36330,10 @@ fn eval_yq_nested_reemit_pipe<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    if !yq_at_document_root(cursor) {
-        return eval_each_pipe_generic_stages::<S, V>(
-            tail, needs_path, value, optional, cursor, sink,
-        );
-    }
     let exprs = tail.stages();
     let mut produced = false;
     let flow = {
+        let _declined = ReemitDeclined::raise_all(exprs);
         let budget = sink.budget();
         let mut counting = forward_budget(budget, |item: GenericItem<V>| -> Demand {
             produced = true;
@@ -36362,6 +36356,7 @@ fn eval_yq_nested_reemit_pipe<S: EvalSemantics, V: DocumentValue>(
 
 /// [`eval_each_pipe_generic`] over `exprs` flattened (#9349). Out of line so `Vec<Expr>` stays off
 /// the frames of the pipes that do not need it (ADR-0025).
+#[cold]
 #[inline(never)]
 fn eval_each_pipe_reemit_flat<S: EvalSemantics, V: DocumentValue>(
     exprs: &[Expr],
@@ -36438,6 +36433,17 @@ pub(crate) struct ReemitDeclined {
 
 impl ReemitDeclined {
     pub(crate) fn raise(on: bool, stages: &[Expr]) -> Option<Self> {
+        Self::raise_from(on, stages.get(1..).unwrap_or_default())
+    }
+
+    /// Like [`Self::raise`], starting at stage 0 so pipes nested at the head are declined too
+    /// (#9392): a stack of parenthesised pipes under `path`/`key`/`parent` would otherwise each
+    /// run and flatten on its own when empty, doubling at every level.
+    fn raise_all(stages: &[Expr]) -> Option<Self> {
+        Self::raise_from(true, stages)
+    }
+
+    fn raise_from(on: bool, stages: &[Expr]) -> Option<Self> {
         #[cfg(feature = "std")]
         if on {
             fn mark(stage: &Expr, out: &mut Vec<(usize, usize)>) {
@@ -36451,7 +36457,7 @@ impl ReemitDeclined {
             return REEMIT_DECLINED.with(|declined| {
                 let mut declined = declined.borrow_mut();
                 let len = declined.len();
-                for stage in stages.iter().skip(1) {
+                for stage in stages {
                     mark(stage, &mut declined);
                 }
                 Some(Self { len })
@@ -36597,6 +36603,11 @@ fn eval_yq_empty_context_pipe<S: EvalSemantics, V: DocumentValue>(
         let Some(head) = yq_empty_input_reemit(&exprs[at]) else {
             continue;
         };
+        if super::eval::yq_write_rhs::active()
+            && super::eval::yq_splat_holds_nothing(&head, &exprs[at + 1..])
+        {
+            continue;
+        }
         // Did the context reaching stage `at` hold anything? Asked of the stages before it alone,
         // so a `with_dtf` scope among them is declined as it is in the whole pipe (#8076).
         let mut context_seen = false;
@@ -36625,12 +36636,59 @@ fn eval_yq_empty_context_pipe<S: EvalSemantics, V: DocumentValue>(
         if context_seen {
             continue;
         }
-        // #8053: a dotless bracket after it splats (`yq_reemit_rest`).
-        let reemitted = Expr::pipe(super::eval::yq_reemit_rest(head, &exprs[at + 1..]));
-        let _reemit = yq_empty_reemit::enter();
-        return eval_each_generic::<S, V>(&reemitted, value, optional, cursor, sink);
+        return eval_yq_reemitted_unplaced::<S, V>(
+            head,
+            &exprs[at + 1..],
+            value,
+            optional,
+            cursor,
+            sink,
+        );
     }
     flow
+}
+
+/// Run a yq stage re-emitted over an empty context (`head`, followed by `after`) on a fresh
+/// unplaced stand-in node (#9392): in yq, a node built over an empty list has no position of its
+/// own (`path` is `[]`, `key` and `parent` are empty, `line`/`column`/`document_index`/
+/// `file_index` are `0`, `filename` is `""`), rather than inheriting the enclosing cursor's
+/// position. Keeps `cursor` as an anchor so bound document-node variables in `after` still
+/// resolve.
+#[cold]
+#[inline(never)]
+fn eval_yq_reemitted_unplaced<S: EvalSemantics, V: DocumentValue>(
+    head: Expr,
+    after: &[Expr],
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    // #8053: a dotless bracket after it splats (`yq_reemit_rest`).
+    let reemitted = super::eval::yq_reemit_rest(head, after);
+    // #3856: a deferred binding (`DeferredVar`) has no decoded value and must resolve against a
+    // live cursor of its document. `deferred_bind::walk_pipe` already keeps any pipe with a
+    // position or metadata read after a non-navigational stage eager, so keeping `cursor` here
+    // cannot leak the enclosing node's position into `path`/`key`/`parent`.
+    if cursor.is_some()
+        && reemitted
+            .iter()
+            .any(|s| any_subexpr(s, &mut |e| matches!(e, Expr::DeferredVar(_))))
+    {
+        let pipe = Expr::pipe(reemitted);
+        let _reemit = yq_empty_reemit::enter();
+        return eval_each_generic::<S, V>(&pipe, value, optional, cursor, sink);
+    }
+    let stand_in = [YqContextItem::new(
+        YqContextNode::Owned(OwnedValue::Null),
+        YqContextTag::fresh(),
+    )];
+    let anchor = cursor.map(|c| (c, None));
+    let track_pos = yq_reads_node_position(&reemitted);
+    let mut cur = YqContextCursor::new(YqContextTag::fresh(), anchor.as_slice(), track_pos);
+    cur.reads_pos = track_pos && reads_node_metadata(&reemitted) & META_POS != 0;
+    let _reemit = yq_empty_reemit::enter();
+    eval_yq_context_pipe::<S, V>(&reemitted, &stand_in, optional, &cur, sink)
 }
 
 /// How the first stage of [`eval_each_pipe_generic_stages`] hands an owned result to `rest` when
@@ -43486,6 +43544,11 @@ fn reemit_over_empty_context_list<S: EvalSemantics, V: DocumentValue>(
         let Some(head) = yq_empty_input_reemit(&stages[at]) else {
             continue;
         };
+        if super::eval::yq_write_rhs::active()
+            && super::eval::yq_splat_holds_nothing(&head, &stages[at + 1..])
+        {
+            continue;
+        }
         let empty = if at == 0 {
             inputs.is_empty()
         } else {
@@ -60387,6 +60450,13 @@ fn path_context_walk_generic<S: EvalSemantics, V: DocumentValue>(
                 return Err(Control::Error(e));
             }
             walked?;
+            if S::TAG == EvalTag::Yq && items.is_empty() && yq_pipe_may_reemit(inner) {
+                if let Flow::Escaped(control) =
+                    yq_walk_empty_array_reemit::<S, V>(inner, pos, &mut items)
+                {
+                    return Err(control);
+                }
+            }
             Ok(sink.push(GenericItem::Owned(OwnedValue::array_from(items))))
         }
         // `key` at the document root emits nothing: real yq prints nothing
@@ -60426,6 +60496,52 @@ fn path_context_walk_generic<S: EvalSemantics, V: DocumentValue>(
             })
         }),
     }
+}
+
+/// Re-emit a yq empty-context stage inside a cursor-walked `[...]` whose walk yielded nothing
+/// (#9392): `path_context_walk_generic` walks positions one by one, so an `error(...)` or bound
+/// variable after an empty `.zz[]` inside `.x | [(.zz[] | error("boom")) | key]` never ran.
+#[cold]
+#[inline(never)]
+fn yq_walk_empty_array_reemit<S: EvalSemantics, V: DocumentValue>(
+    inner: &Expr,
+    pos: &PathContextPos<V>,
+    items: &mut Vec<OwnedValue>,
+) -> Flow {
+    let mut conversion_error = None;
+    let mut collect = |item: GenericItem<V>| match generic_item_into_owned::<_, S>(item) {
+        Ok(v) => {
+            items.push(v);
+            Demand::Continue
+        }
+        Err(control) => stop_with_escape(&mut conversion_error, control), // patchcov: coverage tolerate-line reason="defensive: re-emitted items are already owned or live document cursors"
+    };
+    let flow = match &pos.node {
+        PathNode::At(c) => {
+            eval_each_generic::<S, V>(inner, c.value(), false, Some(*c), &mut collect)
+        }
+        _ => {
+            let owned = match &pos.node {
+                PathNode::Owned(v, _) => (**v).clone(),
+                _ => OwnedValue::Null,
+            };
+            let anchor = pos.trail.links().find_map(|link| match &link.from {
+                PathNode::At(c) => Some((*c, None)),
+                _ => None,
+            });
+            let mut flat: Vec<Expr> = Vec::new();
+            super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(inner), &mut flat);
+            let start = [YqContextItem::new(
+                YqContextNode::Owned(owned),
+                YqContextTag::fresh(),
+            )];
+            let track_pos = yq_reads_node_position(&flat);
+            let mut cur = YqContextCursor::new(YqContextTag::fresh(), anchor.as_slice(), track_pos);
+            cur.reads_pos = track_pos && reads_node_metadata(&flat) & META_POS != 0;
+            eval_yq_context_pipe::<S, V>(&flat, &start, false, &cur, &mut collect)
+        }
+    };
+    resume_from_escape(conversion_error, flow)
 }
 
 /// Whether `first | key` is a mapping's iteration followed by `key` at a position
@@ -78195,6 +78311,35 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     mut tail: OwnedIdentityTail<'_, V>,
 ) -> Flow {
+    // #9392: `yq_empty_context_reemit_as` wraps a possibly-empty binding source in
+    // `[source] as REEMIT_SOURCE_VAR | if length == 0 then unbound else (REEMIT_SOURCE_VAR | .[])
+    // as $v | body`. Running the synthetic `[source] | .[]` here would stamp index `0` from the
+    // collector onto `$v`'s identity (`i9409`), so unwrap it and bind `source` directly.
+    let (bind, var, body, unbound_body) = match (S::TAG, var, bind, body) {
+        (
+            EvalTag::Yq,
+            super::eval::REEMIT_SOURCE_VAR,
+            Expr::Array(source),
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            },
+        ) => match else_branch.as_ref() {
+            Expr::As {
+                var: inner_var,
+                body: inner_body,
+                ..
+            } => (
+                source.as_ref(),
+                inner_var.as_str(),
+                inner_body.as_ref(),
+                Some(then_branch.as_ref()),
+            ),
+            _ => (bind, var, body, None), // patchcov: coverage tolerate-line reason="defensive: `yq_empty_context_reemit_as` always places `Expr::As` in `else_branch`"
+        },
+        _ => (bind, var, body, None),
+    };
     // The source stands where this stage stands, so its reads are constants
     // -- the same rewrite a computed navigation component gets, and the same
     // predicate gated it (`owned_identity_bind_supported`).
@@ -78222,11 +78367,12 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
     // enclosing binding, #8963), when the source has no output (#4139); see
     // `eval::yq_runs_as_body_without_source`.
     if S::TAG == EvalTag::Yq && bound_values.is_empty() && control.is_none() {
-        let body: Cow<'_, Expr> = match outer {
-            Some(outer_expr) => Cow::Owned(substitute_var_expr_with_doc(
+        let body: Cow<'_, Expr> = match (unbound_body, outer) {
+            (Some(unbound), _) => Cow::Borrowed(unbound),
+            (None, Some(outer_expr)) => Cow::Owned(substitute_var_expr_with_doc(
                 body, var, outer_expr, outer_doc,
             )),
-            None => Cow::Borrowed(body),
+            (None, None) => Cow::Borrowed(body),
         };
         if let Some(flow) =
             owned_identity_as_body_reemit::<S, V>(&body, rest, value, id, optional, tail.reborrow())
@@ -79938,11 +80084,13 @@ fn owned_identity_as_body_reemit<S: EvalSemantics, V: DocumentValue>(
     if S::TAG != EvalTag::Yq || !yq_pipe_may_reemit(body) {
         return None;
     }
-    let reemitted = super::eval::yq_reemit_after_empty_stage(body, &mut |prefix| {
+    let reemitted = super::eval::yq_reemit_after_empty_stage_for_fold(body, &mut |prefix| {
         yq_positioned_prefix_yields::<S, V>(prefix, value, id.clone(), optional)
     })?;
-    // The rewrite reads no input and no path context, so any node stands in for the position.
+    // The rewrite reads no input and runs on an unplaced node (#9392), so any node stands in for
+    // the position.
     let mut outputs: Vec<OwnedValue> = Vec::new();
+    let _reemit = yq_empty_reemit::enter();
     let flow = eval_each_owned::<S>(
         &reemitted,
         &OwnedValue::Null,

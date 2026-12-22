@@ -14291,7 +14291,7 @@ const REEMIT_MAX_COPIED_NODES: usize = 1_000_000;
 
 /// The variable the rewrite of an `as` whose source may answer nothing binds that source's
 /// outputs to, collected (#8044). Its `\u{1}` keeps it out of any name a program can spell.
-const REEMIT_SOURCE_VAR: &str = "\u{1}reemit-source";
+pub(crate) const REEMIT_SOURCE_VAR: &str = "\u{1}reemit-source";
 
 /// The target of a marked dotless computed-key bracket (`$v[$i]`, `{"a": 1, "b": 2}[$k]`, #8933),
 /// or `None` for an unmarked `IndexExpr` (`$v.[$i]`, `$v.b[$i]`) or any other expression.
@@ -15147,7 +15147,7 @@ fn yq_dotless_splat_follows(after: &[Expr]) -> bool {
 }
 
 /// [`yq_dotless_splat_is_empty`] on a write's right side too.
-fn yq_splat_holds_nothing(head: &Expr, after: &[Expr]) -> bool {
+pub(crate) fn yq_splat_holds_nothing(head: &Expr, after: &[Expr]) -> bool {
     fn holds_nothing(head: &Expr) -> bool {
         match unwrap_paren(head) {
             Expr::Array(body) => matches!(&**body, Expr::Comma(branches) if branches.is_empty()),
@@ -15160,9 +15160,10 @@ fn yq_splat_holds_nothing(head: &Expr, after: &[Expr]) -> bool {
                 _ => true,
             },
             Expr::Comma(branches) => branches.iter().all(holds_nothing),
-            // A binding's rewrite answers what its body does (`(1 as $x | [$x])[0]`).
-            Expr::As { body, .. } => holds_nothing(body),
-            Expr::YqAsWithOuter(b) => holds_nothing(&b.body),
+            // A binding's rewrite answers what its body does (`(1 as $x | [$x])[0]`), only when
+            // its source cannot raise (`(error("boom") as $x | [$x])[0]`, `((1 - "a") as $x |
+            // [$x])[0]`).
+            Expr::As { expr, body, .. } => holds_nothing(expr) && holds_nothing(body),
             _ => false,
         }
     }
