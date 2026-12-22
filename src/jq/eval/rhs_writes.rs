@@ -14,9 +14,40 @@ use alloc::vec::Vec;
 use super::alias_identity::{is_static_nav_stage, touches_shared_node};
 use super::{
     any_subexpr, array_slot, contains_assign, flatten_components, flatten_stages, path_below,
-    push_path_components, reads_no_input, unwrap_path_component, vec_with_capacity, written_path,
-    yq_assign_rhs_unused, Builtin, EvalSemantics, Expr, OwnedValue,
+    push_path_components, reads_no_input, unwrap_paren, unwrap_path_component, vec_with_capacity,
+    written_path, yq_assign_rhs_unused, Builtin, EvalSemantics, Expr, OwnedValue,
 };
+use crate::jq::expr::MetaSlot;
+
+/// Whether `stage` is an `explode(...)` write (#9438).
+pub(super) fn is_explode(stage: &Expr) -> bool {
+    matches!(
+        unwrap_paren(stage),
+        Expr::MetaAssign {
+            slot: MetaSlot::Explode,
+            ..
+        }
+    )
+}
+
+/// The path a write or `explode(P)` targets, for [`Place::new`] (#9438).
+/// `explode(P)` is parsed as `(P | ..)` (or `..` for `explode(.)`); its target path is `P` (or `.`).
+pub(super) fn write_target_path(stage: &Expr) -> Option<Expr> {
+    if let Expr::MetaAssign {
+        target,
+        slot: MetaSlot::Explode,
+        ..
+    } = unwrap_paren(stage)
+    {
+        let mut stages = Vec::new();
+        flatten_stages(target, &mut stages);
+        return matches!(stages.last(), Some(Expr::RecursiveDescent)).then(|| {
+            stages.pop();
+            flatten_components(stages.into_iter().cloned().collect())
+        });
+    }
+    written_path(stage).cloned()
+}
 
 /// One step of a path, as the document resolves it.
 #[derive(PartialEq)]
@@ -120,6 +151,9 @@ pub(super) fn keeps(stage: &Expr, at: &Place, other: &Place, doc: &OwnedValue) -
     if touches_shared_node(&at.path, doc) && touches_shared_node(&other.path, doc) {
         return false;
     }
+    if is_explode(stage) {
+        return true;
+    }
     let (written, steps) = (&at.steps, &other.steps);
     if !matches!(stage, Expr::Builtin(Builtin::Del(_))) {
         return written.len() >= steps.len() || !meet(written, steps);
@@ -154,7 +188,7 @@ fn repeats(stage: &Expr, at: &Place) -> bool {
     match stage {
         Expr::Assign { value, .. } => reads_no_input(value),
         Expr::Builtin(Builtin::Del(_)) => matches!(at.steps.last(), Some(Step::Key(_))),
-        _ => false,
+        _ => is_explode(stage),
     }
 }
 
@@ -175,10 +209,10 @@ pub(super) fn split<S: EvalSemantics>(write: &Expr, doc: &OwnedValue) -> Option<
     let operator = matches!(write, Expr::CompoundAssign { .. });
     let mut places: Vec<(&Expr, Place)> = vec_with_capacity(writes.len());
     for stage in writes {
-        let at = Place::new(path_below(&nav, written_path(stage)?), doc)?;
+        let at = Place::new(path_below(&nav, &write_target_path(stage)?), doc)?;
         if !at.lands(doc)
             || !keeps(stage, &at, &target, doc)
-            || (operator && at.overlaps(&target))
+            || (operator && !is_explode(stage) && at.overlaps(&target))
             || (many && !repeats(stage, &at))
             || shifts_a_shared_node(stage, &at, doc)
             || ((many || any_subexpr(path, &mut |e| from_the_end(e))) && at.pads(doc))
@@ -193,7 +227,7 @@ pub(super) fn split<S: EvalSemantics>(write: &Expr, doc: &OwnedValue) -> Option<
     if yq_assign_rhs_unused::<S>(path, doc) {
         return None;
     }
-    let writes = Expr::Pipe(places.into_iter().map(|(stage, _)| stage.clone()).collect());
+    let writes = flatten_components(places.into_iter().map(|(stage, _)| stage.clone()).collect());
     let at_root = matches!(&nav, Expr::Pipe(stages) if stages.is_empty());
     let first = if at_root {
         writes
@@ -232,7 +266,7 @@ pub(super) fn leading_writes(
     value: &Expr,
     step: fn(&Expr) -> bool,
 ) -> Option<(Vec<&Expr>, Vec<&Expr>, Vec<&Expr>)> {
-    if !matches!(value, Expr::Paren(_) | Expr::Pipe(_)) && written_path(value).is_none() {
+    if !matches!(value, Expr::Paren(_) | Expr::Pipe(_)) && write_target_path(value).is_none() {
         return None;
     }
     let mut nav = Vec::new();
@@ -250,8 +284,10 @@ pub(super) fn leading_writes(
 /// Whether `stage` is a write whose own operands write nothing.
 fn is_plain_write(stage: &Expr) -> bool {
     match stage {
-        Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } => !contains_assign(value),
+        Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } => {
+            !contains_assign(value) && !any_subexpr(value, &mut |e| write_target_path(e).is_some())
+        }
         Expr::Update { .. } | Expr::Builtin(Builtin::Del(_)) => true,
-        _ => false,
+        _ => is_explode(stage),
     }
 }

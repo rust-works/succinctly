@@ -8,19 +8,20 @@ use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::rhs_writes::{keeps, leading_writes, shifts_a_shared_node, Place};
+use super::rhs_writes::{keeps, leading_writes, shifts_a_shared_node, write_target_path, Place};
 use super::{
     any_subexpr, eval_owned_multi, flatten_components, flatten_stages, path_below, reads_no_input,
-    reads_parent, unwrap_paren, vec_with_capacity, written_path, Builtin, EvalSemantics, Expr,
-    ObjectKey, OwnedValue, StringPart,
+    reads_parent, unwrap_paren, vec_with_capacity, Builtin, EvalSemantics, Expr, ObjectKey,
+    OwnedValue, StringPart,
 };
+use crate::jq::expr::MetaSlot;
 
 /// Writes to make first, and the expression that is left.
 type Lifted = (Vec<Expr>, Expr);
 
 /// Whether `program` has a write that [`hoist`] may move, whatever the document.
 pub fn writes_inside<S: EvalSemantics>(program: &Expr) -> bool {
-    any_subexpr(program, &mut |e| written_path(e).is_some())
+    any_subexpr(program, &mut |e| write_target_path(e).is_some())
         && run::<S>(program, &Expr::Identity, None).is_some()
 }
 
@@ -56,7 +57,7 @@ fn run<S: EvalSemantics>(expr: &Expr, at: &Expr, doc: Option<&OwnedValue>) -> Op
             }
         };
         // The rest is looked at again only where it may have more.
-        let more = any_subexpr(&rest, &mut |e| written_path(e).is_some());
+        let more = any_subexpr(&rest, &mut |e| write_target_path(e).is_some());
         let advanced = match doc.as_deref() {
             Some(now) if more && !writes.is_empty() => {
                 let write = Expr::Update {
@@ -115,7 +116,7 @@ impl Scope<'_> {
                     writes
                 }
                 // A binding holds a copy, so a write in the body stays there.
-                None if !any_subexpr(source, &mut |e| written_path(e).is_some()) => {
+                None if !any_subexpr(source, &mut |e| write_target_path(e).is_some()) => {
                     **body = run::<S>(body, &self.at, self.doc)?;
                     Vec::new()
                 }
@@ -214,7 +215,7 @@ impl Scope<'_> {
             let mut places: Vec<(&Expr, Place)> = vec_with_capacity(writes.len());
             for &stage in self.doc.map_or(&[][..], |_| &writes) {
                 let doc = self.doc?;
-                let path = path_below(&nav_path, written_path(stage)?);
+                let path = path_below(&nav_path, &write_target_path(stage)?);
                 let at = Place::new(path_below(&self.at, &path), doc)?;
                 if !at.lands(doc)
                     || shifts_a_shared_node(stage, &at, doc)
@@ -307,8 +308,25 @@ fn under(nav: &[&Expr], writes: Vec<Expr>) -> Vec<Expr> {
     if nav.is_empty() || writes.is_empty() {
         return writes;
     }
+    let prefix = flatten_components(cloned(nav));
+    if let [write] = writes.as_slice() {
+        if let Expr::MetaAssign {
+            target,
+            slot: MetaSlot::Explode,
+            value,
+            is_update,
+        } = unwrap_paren(write)
+        {
+            return Vec::from([Expr::MetaAssign {
+                target: Box::new(path_below(&prefix, target)),
+                slot: MetaSlot::Explode,
+                value: value.clone(),
+                is_update: *is_update,
+            }]);
+        }
+    }
     let write = Expr::Update {
-        path: Box::new(flatten_components(cloned(nav))),
+        path: Box::new(prefix),
         filter: Box::new(flatten_components(writes)),
     };
     Vec::from([write])

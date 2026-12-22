@@ -70712,7 +70712,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             // #6130: yq's `select` reads its condition read-only, so a pipe from an absent key is
             // empty; the scope is gone before anything downstream runs.
             let cond_result = {
-                let _iso = super::eval::alias_identity::isolate_subexpr::<S>();
+                let _iso = super::eval::alias_identity::isolate_select::<S>();
                 let _scope = super::eval::yq_as_source_scope::<S>();
                 eval_single::<S, _>(cond, value.clone(), false, cursor)
             };
