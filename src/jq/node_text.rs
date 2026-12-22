@@ -137,9 +137,11 @@ impl<'a> Plan<'a> {
     }
 
     fn finish(self) -> Vec<Read> {
-        (!self.writes_metadata)
-            .then_some(self.reads)
-            .unwrap_or_default()
+        if self.writes_metadata {
+            Vec::new()
+        } else {
+            self.reads
+        }
     }
 
     /// Notes that the nodes `at` are encoded, to a string that is no node.
