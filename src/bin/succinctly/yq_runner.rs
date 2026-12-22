@@ -37214,7 +37214,14 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                         | OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _),
                     ..
                 )]
-            ) {
+            ) || (all_docs.len() == 1
+                && !args.inplace
+                && split_expr.is_none()
+                && eval_all_presents(&args, &input_files)
+                && gathered.0.len() == 1
+                && gathered.0[0].1 == InputFormat::Yaml
+                && reshape_presentation::is_key_listing_query(&program.expr))
+            {
                 eval_all_per_document = true;
             } else {
                 let reported = sink.report_count();
