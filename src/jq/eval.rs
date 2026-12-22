@@ -3882,6 +3882,29 @@ pub mod alias_identity {
         HAS_TABLE.with(std::cell::Cell::get) && !in_update_body()
     }
 
+    /// Expand root-relative write/delete `ps` with alias-mirrored peer paths (#9468).
+    pub(crate) fn expand_paths(ps: &mut Vec<Vec<OwnedValue>>, r: bool, ok: bool) {
+        if r && active() {
+            TABLE.with(|t| {
+                if let Some(table) = t.borrow().as_ref() {
+                    for i in 0..ps.len() {
+                        let p = ps[i].clone();
+                        for (def, aliases) in &table.groups {
+                            let peers = core::iter::once(def).chain(aliases);
+                            for src in peers.clone() {
+                                if p.starts_with(src) && (ok || p.len() > src.len()) {
+                                    for dst in peers.clone().filter(|d| *d != src) {
+                                        ps.push([&dst[..], &p[src.len()..]].concat());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     /// Records that an `explode` runs, whatever its targets, in an update body too (#9322). Answers
     /// whether one was recorded before, which [`explode_at`] puts back.
     pub(crate) fn note_explode() -> bool {
@@ -10090,6 +10113,9 @@ pub mod alias_identity {
     pub fn active() -> bool {
         false
     }
+
+    #[cfg(test)]
+    pub(crate) fn expand_paths(_: &mut Vec<Vec<OwnedValue>>, _: bool, _: bool) {}
 
     /// One surviving alias group after rebasing (`no_std` stand-in, #8462).
     #[derive(Debug, Clone)]

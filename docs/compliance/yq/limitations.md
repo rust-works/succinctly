@@ -3053,7 +3053,6 @@ Such a write takes the presentation a write in front gives, even where it change
 So it is still dropped after a part that yq keeps as a copy of what the write changes (`{"a": .n, "b": (.n = 9 | 1)} as $x | .`), after a computed part other than arithmetic, a comparison or a construction (`(.s | length) + (.n = 9 | 1) | parent`), and where the write removes a node an earlier part named (`.n, (del(.n) | 1), .`).
 It is also dropped in the right side of a metadata write (`.n tag = (.s[0] = 9 | "!!str")`, [#9475](https://github.com/rust-works/succinctly/issues/9475)), in the second operand of `and`, `or` and `//`, in the argument of a builtin other than `select` and `map` (`has((.n = 9 | "n"))`), in an index (`.s[(.n = 0 | .n)]`), and under `--eval-all`.
 Over several nodes, each write is made before any of the expressions around them is evaluated: `.s[] | (. = 9 | 1) as $x | (parent | .[1] + 0)` over `s: [4, 6]` is `9`, `9` here and `6`, `9` in yq.
-A node read after the write has no line here, as after any write ([#9468](https://github.com/rust-works/succinctly/issues/9468)): `((.a | del(.b)), .a.c) | line` over `a: {b: 1, c: 2}` in block style reads 0 for `.a.c`, where yq reads 3.
 
 ### String interpolation with a multi-valued `\(...)` slot — yq takes the first value only
 
