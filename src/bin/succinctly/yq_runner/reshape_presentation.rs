@@ -799,7 +799,11 @@ pub(super) fn assign_entries_rhs_supported(expr: &Expr) -> bool {
     succinctly::jq::walk::contains_builtin(expr, |b| {
         matches!(
             b,
-            Builtin::ToEntries | Builtin::Keys | Builtin::KeysUnsorted | Builtin::Pick(_)
+            Builtin::ToEntries
+                | Builtin::Keys
+                | Builtin::KeysUnsorted
+                | Builtin::Pick(_)
+                | Builtin::Map(_)
         )
     }) && shape_ok(expr)
 }
@@ -2840,6 +2844,64 @@ pub(super) fn carry_document_leading(rebuilt: &mut CommentTree, root: &CommentTr
         .with_preamble(root.meta().preamble().map(str::to_string));
 }
 
+/// Replays `map(f)` (and sequence `map_values(f)`, keeping its own tag/comment/anchor) (#7018).
+fn trace_map_seq(
+    f: &Expr,
+    input: &ResultWithComments,
+    depth: usize,
+    is_map: bool,
+) -> Option<ResultWithComments> {
+    let (value, tree) = input;
+    let next = |e: &Expr, pair: &ResultWithComments| trace_at_depth(e, pair, &[], depth + 1);
+    let (mut values, mut trees, mut first_dropped) = (Vec::new(), Vec::new(), false);
+    let select = select_condition(f);
+    let input_empty = match value {
+        OwnedValue::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                if let Some(cond) = select {
+                    if !evaluated(cond, item)?.is_truthy() {
+                        first_dropped |= i == 0;
+                        continue;
+                    }
+                    values.push(item.clone());
+                    trees.push(tree.at_index(i).clone());
+                    continue;
+                }
+                let (v, t) = next(f, &(item.clone(), tree.at_index(i).clone()))?;
+                values.push(v);
+                trees.push(t);
+            }
+            items.is_empty()
+        }
+        OwnedValue::Object(fields) if is_map && select.is_none() && !fields.is_empty() => {
+            for (key, item) in fields {
+                let (v, t) = next(f, &(item.clone(), tree.field(key).clone()))?;
+                values.push(v);
+                trees.push(t);
+            }
+            false
+        }
+        _ => return None,
+    };
+    let mut meta = if first_dropped {
+        tree.meta()
+            .with_head_foot(Vec::new(), tree.meta().foot_comment().to_vec())
+    } else {
+        tree.meta().clone()
+    };
+    if is_map && !input_empty {
+        meta.comment = None;
+        meta.anchor = None;
+        if meta.tag().is_some() {
+            meta = meta.with_tag(Some("!!seq".to_string()));
+        }
+    }
+    Some((
+        OwnedValue::Array(values.into_iter().collect()),
+        CommentTree::array(meta, trees),
+    ))
+}
+
 fn trace_at_depth(
     expr: &Expr,
     input: &ResultWithComments,
@@ -3280,7 +3342,7 @@ fn trace_at_depth(
                     CommentTree::object(tree.meta().clone(), fields, keys),
                 ))
             }
-            _ => next(&Expr::Builtin(Builtin::Map(f.clone())), input),
+            _ => trace_map_seq(f, input, depth, false),
         },
         // `flatten` keeps every leaf's own node (#5429). The value is built here too, and the caller
         // compares it with the authoritative one, so a depth this reads differently is the plain
@@ -3313,43 +3375,7 @@ fn trace_at_depth(
         // #6102: `pivot` moves each cell into a new sequence or mapping, with its comment, style,
         // anchor and tag, and pads a short row with an empty node, which yq prints as nothing.
         Expr::Builtin(Builtin::Pivot) => pivot_pair(expr, input),
-        Expr::Builtin(Builtin::Map(f)) => {
-            let OwnedValue::Array(items) = value else {
-                return None;
-            };
-            let mut values = Vec::new();
-            let mut trees = Vec::new();
-            // yq keeps a document's head comment on its first key, so it goes with that entry.
-            let mut first_dropped = false;
-            let select = select_condition(f);
-            for (i, item) in items.iter().enumerate() {
-                if let Some(cond) = select {
-                    // #6674: an item that passes is kept as it is, with its own tree; one that
-                    // fails is dropped. A test with no single answer is the plain route's.
-                    let keep = evaluated(cond, item)?;
-                    if !keep.is_truthy() {
-                        first_dropped |= i == 0;
-                        continue;
-                    }
-                    values.push(item.clone());
-                    trees.push(tree.at_index(i).clone());
-                    continue;
-                }
-                let (v, t) = next(f, &(item.clone(), tree.at_index(i).clone()))?;
-                values.push(v);
-                trees.push(t);
-            }
-            let meta = if first_dropped {
-                tree.meta()
-                    .with_head_foot(Vec::new(), tree.meta().foot_comment().to_vec())
-            } else {
-                tree.meta().clone()
-            };
-            Some((
-                OwnedValue::Array(values.into_iter().collect()),
-                CommentTree::array(meta, trees),
-            ))
-        }
+        Expr::Builtin(Builtin::Map(f)) => trace_map_seq(f, input, depth, true),
         Expr::Arithmetic {
             op, left, right, ..
         } => {

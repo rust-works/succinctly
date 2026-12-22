@@ -7451,6 +7451,11 @@ impl<V: DocumentValue> LazySource<V> {
     }
 }
 
+/// Flow-style bit for `Instruction::yq_map_meta` (#7018).
+const YQ_MAP_FLOW: u8 = 1;
+/// Explicit-tag bit for `Instruction::yq_map_meta` (#7018).
+const YQ_MAP_TAGGED: u8 = 2;
+
 /// One deferred `map(f)` stage. `select(g)` composes as a plain pipe stage
 /// evaluating `g` and testing truthiness the same way `Builtin::Select`
 /// already does elsewhere — this design adds no dedicated `select` variant.
@@ -7463,6 +7468,8 @@ impl<V: DocumentValue> LazySource<V> {
 struct Instruction<V: DocumentValue> {
     f: Rc<Expr>,
     run: StageRun<V>,
+    /// In yq mode, flow/tag bits from the mapped container (#7018).
+    yq_map_meta: u8,
 }
 
 /// A [`LazySeq`] stage's evaluation, in one mode: see [`Instruction`].
@@ -7478,6 +7485,7 @@ impl<V: DocumentValue> Clone for Instruction<V> {
         Self {
             f: Rc::clone(&self.f),
             run: self.run,
+            yq_map_meta: self.yq_map_meta,
         }
     }
 }
@@ -7587,6 +7595,7 @@ impl<V: DocumentValue> LazySeq<V> {
         let instr = Instruction {
             f: Rc::new(f),
             run: run_stage::<S, V>,
+            yq_map_meta: 0,
         };
         match &mut self.instructions {
             Some(instructions) => Rc::make_mut(instructions).push(instr),
@@ -7654,6 +7663,41 @@ impl<V: DocumentValue> LazySeq<V> {
     fn push_map<S: EvalSemantics>(mut self, f: &Expr) -> Self {
         self.push_map_in_place::<S>(f);
         self
+    }
+
+    /// The yq presentation bits recorded on this sequence's first `map` stage (#7018).
+    #[inline]
+    fn yq_map_meta(&self) -> u8 {
+        self.instructions
+            .as_deref()
+            .and_then(|v| v.first())
+            .map_or(0, |instr| instr.yq_map_meta)
+    }
+
+    /// Whether this `LazySeq` was produced by yq's `map` over a flow-style container (#7018).
+    #[inline]
+    pub fn is_yq_flow_map(&self) -> bool {
+        self.yq_map_meta() & YQ_MAP_FLOW != 0
+    }
+
+    /// Whether this `LazySeq` was produced by yq's `map` over an explicitly tagged container (#7018).
+    #[inline]
+    pub fn is_yq_tagged_map(&self) -> bool {
+        self.yq_map_meta() & YQ_MAP_TAGGED != 0
+    }
+
+    /// Records `cursor`'s yq `map` presentation bits on the first instruction (#7018).
+    #[cold]
+    #[inline(never)]
+    fn set_yq_map_meta(&mut self, cursor: Option<&V::Cursor>) {
+        let bits = yq_map_meta_of(cursor);
+        if bits != 0 {
+            if let Some(instructions) = &mut self.instructions {
+                if let Some(first) = Rc::make_mut(instructions).first_mut() {
+                    first.yq_map_meta = bits;
+                }
+            }
+        }
     }
 
     /// An array whose elements are exactly `cursors`, with no `map` stage on
@@ -7836,7 +7880,16 @@ impl<V: DocumentValue> LazySeq<V> {
         if self.holds_only_nodes() {
             return Ok(self);
         }
-        Ok(Self::from_mixed(self.drain_atomic()?))
+        let bits = self.yq_map_meta();
+        let mut settled = Self::from_mixed(self.drain_atomic()?);
+        if bits != 0 {
+            settled.instructions = Some(Rc::new(alloc::vec![Instruction {
+                f: Rc::new(Expr::Identity),
+                run: identity_stage::<V>,
+                yq_map_meta: bits,
+            }]));
+        }
+        Ok(settled)
     }
 
     /// Pull every remaining element to completion, discarding the whole
@@ -7847,7 +7900,9 @@ impl<V: DocumentValue> LazySeq<V> {
     pub fn materialize_atomic<S: EvalSemantics>(self) -> Result<OwnedValue, Control> {
         // ADR-0030 P2 (#5429): under the presentation gate each element copied from a node keeps
         // that node's handle, which the yq printer resolves to its tag, comment, anchor and quoting.
-        if S::TAG == EvalTag::Yq && crate::jq::presentation_src::is_open() {
+        if S::TAG == EvalTag::Yq
+            && (crate::jq::presentation_src::is_open() || self.is_yq_flow_map())
+        {
             return self.materialize_atomic_stamped::<S>();
         }
         self.materialize_atomic_plain::<S>()
@@ -7859,6 +7914,11 @@ impl<V: DocumentValue> LazySeq<V> {
     #[cold]
     #[inline(never)]
     fn materialize_atomic_stamped<S: EvalSemantics>(self) -> Result<OwnedValue, Control> {
+        let flow = self.is_yq_flow_map();
+        if !crate::jq::presentation_src::is_open() && !super::presentation_bridge::active() {
+            let value = self.materialize_atomic_plain::<S>()?;
+            return Ok(with_elem_sources_and_flow(value, Vec::new(), true));
+        }
         let refs: Option<Vec<Option<SrcRef>>> =
             if self.instructions.is_none() && self.pending.is_empty() {
                 match &self.source {
@@ -7892,12 +7952,13 @@ impl<V: DocumentValue> LazySeq<V> {
                     out.push(lazy_elem_to_owned::<_, S>(item).map_err(Control::Error)?);
                 }
                 let value = OwnedValue::array_from(out);
-                if plain_document(items.len(), first_cursor(&items)) {
+                if !flow && plain_document(items.len(), first_cursor(&items)) {
                     return Ok(value);
                 }
-                Ok(with_elem_sources(
+                Ok(with_elem_sources_and_flow(
                     value,
                     items.iter().map(stamp_elem).collect(),
+                    flow,
                 ))
             }
         }
@@ -8018,18 +8079,77 @@ fn stamp_elem<V: DocumentValue>(elem: &LazyElem<V>) -> Option<SrcRef> {
     }
 }
 
+/// No-op stage preserving `yq_map_meta` across `LazySeq::settle_atomic` (#7018).
+fn identity_stage<V: DocumentValue>(
+    _: &Expr,
+    elem: LazyElem<V>,
+) -> Result<Vec<LazyElem<V>>, Control> {
+    Ok(alloc::vec![elem])
+}
+
+/// Reads yq flow-style and explicit-tag bits from the mapped container cursor (#7018).
+#[cold]
+#[inline(never)]
+fn yq_map_meta_of<C: DocumentCursor>(cursor: Option<&C>) -> u8 {
+    let Some(c) = cursor else {
+        return 0;
+    };
+    if !c.may_hold_presentation() || c.is_alias() {
+        return 0;
+    }
+    let mut bits = 0;
+    if c.style() == "flow" {
+        bits |= YQ_MAP_FLOW;
+    }
+    if c.explicit_tag_of_non_alias().is_some() {
+        bits |= YQ_MAP_TAGGED;
+    }
+    bits
+}
+
+/// Builds a `LazySeq` for `Builtin::Map`, recording yq container presentation bits out of line
+/// (#7018) without growing `eval_builtin_in`'s stack frame.
+fn lazy_map_seq<S: EvalSemantics, V: DocumentValue>(
+    source: LazySource<V>,
+    f: &Expr,
+    cursor: Option<&V::Cursor>,
+) -> GenericResult<V> {
+    let mut seq = LazySeq::new(source).push_map::<S>(f);
+    if S::TAG == EvalTag::Yq {
+        seq.set_yq_map_meta(cursor);
+    }
+    GenericResult::LazySeq(Box::new(seq))
+}
+
 /// `value`, an array built from elements `refs` names one for one, with those handles beside it
 /// (ADR-0030 P2, #5429). A built array is no node of any document, so its handle carries no
 /// origin (document and file 0, as yq's built node has none) and no node of its own: only the
 /// per-element table, which every mutation of the array clears with the handle.
 pub(crate) fn with_elem_sources(value: OwnedValue, refs: Vec<Option<SrcRef>>) -> OwnedValue {
-    if refs.iter().all(Option::is_none) {
+    with_elem_sources_and_flow(value, refs, false)
+}
+
+fn with_elem_sources_and_flow(
+    value: OwnedValue,
+    refs: Vec<Option<SrcRef>>,
+    flow: bool,
+) -> OwnedValue {
+    let has_refs = refs.iter().any(Option::is_some);
+    if !has_refs && !flow {
         return value;
     }
     match value {
-        OwnedValue::Array(arr) if arr.len() == refs.len() => OwnedValue::Array(
-            arr.with_source(Rc::new(NodeSource::origin(0, 0).with_elems(refs.into()))),
-        ),
+        OwnedValue::Array(arr) if !has_refs || arr.len() == refs.len() => {
+            let mut src = NodeSource::origin(0, 0).with_flow(flow);
+            if has_refs {
+                src = src.with_elems(refs.into());
+            }
+            if flow {
+                crate::jq::presentation_src::mark_flow();
+                crate::jq::presentation_src::mark_stamped();
+            }
+            OwnedValue::Array(arr.with_source(Rc::new(src)))
+        }
         other => other,
     }
 }
@@ -14510,11 +14630,30 @@ impl<V: DocumentValue> GenericResult<V> {
             // the identical shape with the YAML writers substituted.
             Self::LazySeq(seq) => match seq.clone().drain_atomic() {
                 Ok(items) => {
+                    let (flow, tagged) = (
+                        S::TAG == EvalTag::Yq && seq.is_yq_flow_map(),
+                        S::TAG == EvalTag::Yq && seq.is_yq_tagged_map(),
+                    );
+                    let seq_indent = if flow {
+                        IndentSpec {
+                            width: 0,
+                            unit: indent.unit,
+                        }
+                    } else {
+                        indent
+                    };
                     let owned = match sequence_streamable_cursors(&items) {
                         Some(cursors) => {
-                            if let Err(e) =
-                                V::Cursor::stream_sequence_yaml(&cursors, out, indent, sort_keys)
-                            {
+                            if tagged {
+                                out.write_str(if flow || cursors.is_empty() {
+                                    "!!seq "
+                                } else {
+                                    "!!seq\n"
+                                })?;
+                            }
+                            if let Err(e) = V::Cursor::stream_sequence_yaml(
+                                &cursors, out, seq_indent, sort_keys,
+                            ) {
                                 absorb_stream_failure(e, &mut stats)?;
                                 return Ok(stats);
                             }
@@ -14526,8 +14665,11 @@ impl<V: DocumentValue> GenericResult<V> {
                             .collect::<Result<Vec<_>, _>>()
                         {
                             Ok(items) => {
+                                if tagged {
+                                    out.write_str(if flow { "!!seq " } else { "!!seq\n" })?;
+                                }
                                 OwnedValue::array_from(items)
-                                    .stream_yaml(out, indent, sort_keys)?;
+                                    .stream_yaml(out, seq_indent, sort_keys)?;
                                 true
                             }
                             Err(e) => {
@@ -71062,9 +71204,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 if S::TAG == EvalTag::Yq && elements.is_empty() {
                     return GenericResult::One(value);
                 }
-                GenericResult::LazySeq(Box::new(
-                    LazySeq::new(LazySource::Elements(elements, None)).push_map::<S>(f),
-                ))
+                lazy_map_seq::<S, V>(LazySource::Elements(elements, None), f, cursor.as_ref())
             } else if let Some(fields) = value.as_object() {
                 // #2594: the zero-field `{,}` has no member for the probe
                 // below to check.
@@ -71098,7 +71238,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     Ok(Some(plan)) => LazySource::cursors(plan.value_cursors(&fields)),
                     Ok(None) => LazySource::Values(fields),
                 };
-                GenericResult::LazySeq(Box::new(LazySeq::new(source).push_map::<S>(f)))
+                lazy_map_seq::<S, V>(source, f, cursor.as_ref())
             } else if S::TAG == EvalTag::Yq && cursor_is_null(&value, cursor.as_ref()) {
                 // #1907: real yq no-ops a scalar target for `map` entirely
                 // -- `f` never even runs (confirmed live, v4.53.3: `5 |
@@ -88172,6 +88312,22 @@ mod tests {
             empty_result.collect_owned::<JqSemantics>().unwrap(),
             vec![OwnedValue::array()]
         );
+    }
+
+    #[test]
+    fn instruction_clone_keeps_yq_map_meta_7018() {
+        let mut seq =
+            LazySeq::<crate::yaml::YamlValue<'_, Vec<u64>>>::new(LazySource::IndexRange {
+                next: 0,
+                len: 1,
+            })
+            .push_map::<YqSemantics>(&Expr::Identity);
+        if let Some(rc) = &mut seq.instructions {
+            Rc::make_mut(rc)[0].yq_map_meta = YQ_MAP_FLOW | YQ_MAP_TAGGED;
+        }
+        let mut cloned = seq.clone();
+        cloned.push_map_in_place::<YqSemantics>(&Expr::Identity);
+        assert_eq!(cloned.yq_map_meta(), YQ_MAP_FLOW | YQ_MAP_TAGGED);
     }
 
     /// #789: embedding `LazySeq<V>` directly in `GenericResult::LazySeq`

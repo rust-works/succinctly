@@ -1189,7 +1189,7 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
         OwnedValue::Array(arr) => {
             if arr.is_empty() {
                 out.write_str("[]")
-            } else if indent_spaces == 0 {
+            } else if indent_spaces == 0 || arr.source().is_some_and(|s| s.flow) {
                 // Flow style
                 out.write_char('[')?;
                 for (i, elem) in arr.iter().enumerate() {
@@ -1309,6 +1309,7 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
                     // at compact indent behind an explicit `? ` key, as go-yaml writes it).
                     if matches!(val, OwnedValue::Array(_) | OwnedValue::Object(_))
                         && !is_empty_container(val)
+                        && !matches!(val, OwnedValue::Array(a) if a.source().is_some_and(|s| s.flow))
                     {
                         let child_indent = if explicit_key {
                             out.write_char(' ')?;

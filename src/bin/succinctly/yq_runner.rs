@@ -4844,6 +4844,21 @@ fn any_document(
     false
 }
 
+/// Applies yq `map` flow-style and `!!seq` tag bits to a `LazySeq` root tree (#7018).
+fn apply_yq_map_meta(tree: &mut CommentTree, flow: bool, tagged: bool) {
+    if !flow && !tagged {
+        return;
+    }
+    let mut meta = NodeMeta::empty();
+    if flow {
+        meta = meta.with_style("flow");
+    }
+    if tagged {
+        meta = meta.with_tag(Some("!!seq".to_string()));
+    }
+    tree.set_meta(meta);
+}
+
 /// Give the one array `results` holds the flow style of the node a `NAV | map(f)` maps, when that
 /// node is a flow-style sequence or mapping, and nothing else of that node: yq's `map` builds a
 /// new sequence that copies the style of the node it maps, not its comments or anchor (#6986).
@@ -4859,8 +4874,13 @@ fn restyle_flow_map_result<W: AsRef<[u64]> + Clone>(
     let Some((nav, _)) = split_map_read(expr) else {
         return;
     };
-    if flow_collection_target(nav.as_ref(), cursor).is_some() {
-        tree.set_meta(NodeMeta::empty().with_style("flow"));
+    let Some(target) = flow_collection_target(nav.as_ref(), cursor) else {
+        return;
+    };
+    let non_empty = matches!(target.value(), YamlValue::Sequence(s) if !s.is_empty())
+        || matches!(target.value(), YamlValue::Mapping(m) if !m.is_empty());
+    if non_empty {
+        apply_yq_map_meta(tree, true, tree.meta().tag().is_some());
     }
 }
 
@@ -30413,6 +30433,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             GenericResult::LazySeq(seq) => {
                 let keeps_nodes = need_comments && presentation_sync_ctx.is_none();
                 let built = if keeps_nodes {
+                    let (flow, tagged) = (seq.is_yq_flow_map(), seq.is_yq_tagged_map());
                     // ADR-0030 P2 (#5429): an element the evaluator built (`map({"k": .a})`) keeps
                     // the presentation its handles resolve to.
                     seq.drain_atomic().map(|items| {
@@ -30420,6 +30441,10 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                             _presentation_gate
                                 .as_ref()
                                 .and_then(|_| source_presentation::tree_of(v, &cursor))
+                        })
+                        .map(|(val, mut tree)| {
+                            apply_yq_map_meta(&mut tree, flow, tagged);
+                            (val, tree)
                         })
                     })
                 } else {
