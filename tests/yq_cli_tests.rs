@@ -32235,6 +32235,8 @@ fn test_yq_assign_never_evaluates_rhs_for_noop_or_zero_targets_1412() -> Result<
             "(select(false), select(false)) -= error(\"boom\")",
             r#"{"a":1}"#,
         ),
+        // #9369: `.a` on scalar `5` is empty, so `(.a | length)` yields zero targets (yq v4.53.3: `5`).
+        ("5\n", "(.a | length) += error(\"boom\")", "5"),
     ];
     for (input, filter, expected) in rows {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, input, &["-o", "json", "-I0"])?;
@@ -32251,11 +32253,11 @@ fn test_yq_assign_never_evaluates_rhs_for_noop_or_zero_targets_1412() -> Result<
     assert_ne!(code, 0);
     assert!(err.contains("boom"), "err={err}");
 
-    // Unchanged: a left side yq does not track as a path still runs the right side.
+    // Unchanged: a left side yq does not track as a path still runs the right side when it yields a node.
     for filter in [
         "[.a] = error(\"boom\")",
         "1 = error(\"boom\")",
-        "(.a | length) += error(\"boom\")",
+        "(. | length) += error(\"boom\")",
         "(.a, 1) = error(\"boom\")",
     ] {
         let (_out, err, code) = run_yq_stdin_with_stderr(filter, "5\n", &["-o", "json", "-I0"])?;

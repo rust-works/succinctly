@@ -11432,8 +11432,9 @@ impl<'a> Parser<'a> {
         }
         self.next();
         self.skip_ws();
-        // #5460: a path argument, so a kept key after a `+`/`*` head reads as the step it was.
-        let path = Self::fold_sum_or_merge_key(self.parse_expr()?);
+        // #5460/#9369: a path argument, so a kept key after a `+`/`*` head reads as the dotless
+        // bracket step it was.
+        let path = Self::fold_sum_or_merge_key(self.parse_expr()?, true);
         self.skip_ws();
         if matches!(path, Expr::Comma(_)) {
             return Err(ParseError::new(
@@ -14773,7 +14774,7 @@ impl<'a> Parser<'a> {
             let yq = self.mode == ParserMode::Yq;
             return Ok(arg?.map(|path| {
                 Builtin::Del(Box::new(if yq {
-                    Self::fold_sum_or_merge_key(path)
+                    Self::fold_sum_or_merge_key(path, false)
                 } else {
                     path
                 }))
@@ -16812,7 +16813,7 @@ impl<'a> Parser<'a> {
         self.release_yq_minus_owner(claimed);
         let value = value?;
         self.yq_forty_op = Some(forty_op);
-        let target = Self::fold_sum_or_merge_key(left);
+        let target = Self::fold_sum_or_merge_key(left, false);
         if self.yq_forty_saw_as {
             // #8003: `eval_meta_assign` ignores a `MetaAssign`'s RHS on non-plain-write routes
             // (and `yq_runner` refuses `tag =` when piped), so lower directly when the RHS
@@ -17009,25 +17010,40 @@ impl<'a> Parser<'a> {
     /// [`Self::keep_string_key_after_sum_or_merge`] undone for an assignment's target: a write
     /// through `(A + B)["k"]` is the no-op it always was (#4361), and the kept computed key would
     /// read as a path expression that is not one. The key is the head of the target, bare or as
-    /// the first stage of a longer path (`(A + B)["k"].x`, `(A + B)["k"][0]`).
-    fn fold_sum_or_merge_key(left: Expr) -> Expr {
+    /// the first stage of a longer path (`(A + B)["k"].x`, `(A + B)["k"][0]`). When `mark_dotless`
+    /// is set (#9369), the folded step keeps [`Expr::yq_dotless_bracket_of`] so updates tell the
+    /// bracket form (`(.m + {"a": 5})["zz"]`, which reads nothing in yq) from the dot form
+    /// (`(.m + {"a": 5}).zz`, which reads `null`).
+    fn fold_sum_or_merge_key(left: Expr, mark_dotless: bool) -> Expr {
         match left {
             Expr::IndexExpr { target, key } if target.is_sum_or_merge() => {
                 match Self::path_step_of_kept_key(&key) {
-                    Some(step) => Expr::pipe(vec![*target, step]),
+                    Some(step) => Expr::pipe(vec![
+                        *target,
+                        if mark_dotless {
+                            Expr::yq_dotless_bracket_of(step)
+                        } else {
+                            step
+                        },
+                    ]),
                     None => Expr::IndexExpr { target, key },
                 }
             }
-            Expr::Pipe(stages) => {
+            Expr::Pipe(stages) if stages.len() > 1 => {
                 let mut folded = stages.to_vec();
                 let head = folded.remove(0);
-                folded.insert(0, Self::fold_sum_or_merge_key(head));
+                folded.insert(0, Self::fold_sum_or_merge_key(head, mark_dotless));
                 Expr::pipe(folded)
             }
-            Expr::Paren(inner) => Expr::Paren(Box::new(Self::fold_sum_or_merge_key(*inner))),
-            Expr::Comma(items) => {
-                Expr::Comma(items.into_iter().map(Self::fold_sum_or_merge_key).collect())
+            Expr::Paren(inner) => {
+                Expr::Paren(Box::new(Self::fold_sum_or_merge_key(*inner, mark_dotless)))
             }
+            Expr::Comma(items) => Expr::Comma(
+                items
+                    .into_iter()
+                    .map(|item| Self::fold_sum_or_merge_key(item, mark_dotless))
+                    .collect(),
+            ),
             other => other,
         }
     }
@@ -17071,7 +17087,7 @@ impl<'a> Parser<'a> {
     /// other target is an ordinary [`Expr::Assign`] / [`Expr::Update`]. Out of line so the recursive
     /// assignment parser keeps one `Expr`-sized local.
     fn assign_or_rename_key(&self, left: Expr, value: Expr, is_update: bool) -> Expr {
-        let target = Self::fold_sum_or_merge_key(left);
+        let target = Self::fold_sum_or_merge_key(left, self.mode == ParserMode::Yq);
         if self.mode == ParserMode::Yq && target.key_node_prefix().is_some() {
             return Expr::MetaAssign {
                 target: Box::new(target),
@@ -17105,7 +17121,7 @@ impl<'a> Parser<'a> {
     /// An `op=` update of `left` (`+=`, `*=`, ...), with yq's update-or-create idiom read as yq does
     /// (#7068).
     fn compound_assign(&self, op: AssignOp, left: Expr, value: Expr) -> Expr {
-        let target = Self::fold_sum_or_merge_key(left);
+        let target = Self::fold_sum_or_merge_key(left, self.mode == ParserMode::Yq);
         let build = |path: Expr| Expr::CompoundAssign {
             op,
             path: Box::new(path),
@@ -17222,7 +17238,7 @@ impl<'a> Parser<'a> {
             self.yq_forty_op = None;
             self.yq_forty_saw_as = false;
             return Ok(self.shadowed_update_assignment(Expr::AlternativeAssign {
-                path: Box::new(Self::fold_sum_or_merge_key(left)),
+                path: Box::new(Self::fold_sum_or_merge_key(left, false)),
                 value: Box::new(value),
             }));
         }
