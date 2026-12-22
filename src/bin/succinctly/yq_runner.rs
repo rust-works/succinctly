@@ -5207,8 +5207,8 @@ enum WriteKind {
     Del,
 }
 
-/// Structural shape of a wholesale array write at a [`WriteTarget`] (#7070, #8770).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Structural shape of a wholesale array write at a [`WriteTarget`] (#7070, #8770, #7236).
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ArrayWriteShape {
     None,
     /// Appends one string literal (`+= "z"`, `|= . + "z"`, `= PATH + "z"`, #7070): yq copies the
@@ -5218,41 +5218,80 @@ enum ArrayWriteShape {
     Reverses,
     /// Keeps one run of the sequence in place: `|= .[S:E]` or `= (PATH | .[S:E])` (#2511).
     Slices(Option<i64>, Option<i64>),
+    /// Builds a sequence directly from static indices of the sequence itself: `|= [.[1], .[0]]`
+    /// or `= [.a[1], .a[0]]` (#7236).
+    Indices(Box<[i64]>),
 }
 
 impl ArrayWriteShape {
+    /// Whether this shape rearranges elements by exact index without making new non-null values.
+    fn is_reshape(&self) -> bool {
+        matches!(self, Self::Reverses | Self::Slices(..) | Self::Indices(_))
+    }
+
     /// The shape of a stage that rearranges its input without making any element.
     fn of_reshape(expr: &Expr) -> Self {
         match strip_parens(expr) {
             Expr::Builtin(Builtin::Reverse) => Self::Reverses,
             Expr::Slice { start, end, .. } => Self::Slices(*start, *end),
+            Expr::Array(inner) => Self::indices_of(&[], inner),
             _ => Self::None,
         }
     }
 
-    /// The shape of `PATH = value` when `value` is `PATH` itself rearranged (#2511).
+    /// Static index selection `[PREFIX[i0], PREFIX[i1], ...]` (#7236).
+    fn indices_of(prefix: &[PathStep], inner: &Expr) -> Self {
+        array_literal_items(inner)
+            .into_iter()
+            .map(|item| {
+                let mut steps = Vec::new();
+                if !static_path_steps(item, &mut steps)
+                    || steps.len() != prefix.len() + 1
+                    || steps[..prefix.len()] != *prefix
+                {
+                    return None;
+                }
+                match steps.last() {
+                    Some(PathStep::Index(idx)) => Some(*idx),
+                    _ => None,
+                }
+            })
+            .collect::<Option<Vec<i64>>>()
+            .filter(|indices| !indices.is_empty())
+            .map_or(Self::None, |indices| {
+                Self::Indices(indices.into_boxed_slice())
+            })
+    }
+
+    /// The shape of `PATH = value` when `value` is `PATH` itself rearranged (#2511, #7236).
     fn of_self_reshape(path: &Expr, value: &Expr) -> Self {
-        let Expr::Pipe(stages) = strip_parens(value) else {
+        let mut written = Vec::new();
+        if !static_path_steps(path, &mut written) {
             return Self::None;
-        };
-        let Some((last, read)) = stages.split_last() else {
-            return Self::None;
-        };
-        let (mut written, mut source) = (Vec::new(), Vec::new());
-        if static_path_steps(path, &mut written)
-            && read.iter().all(|s| static_path_steps(s, &mut source))
-            && written == source
-        {
-            Self::of_reshape(last)
-        } else {
-            Self::None
+        }
+        match strip_parens(value) {
+            Expr::Pipe(stages) => {
+                let mut source = Vec::new();
+                match stages.split_last() {
+                    Some((last, read))
+                        if read.iter().all(|s| static_path_steps(s, &mut source))
+                            && written == source =>
+                    {
+                        Self::of_reshape(last)
+                    }
+                    _ => Self::None,
+                }
+            }
+            Expr::Array(inner) => Self::indices_of(&written, inner),
+            _ => Self::None,
         }
     }
 
-    /// For each result element of a `len`-element sequence so rearranged, the slot it came from.
-    fn sources(self, len: usize) -> Option<Vec<usize>> {
+    /// For each result element of a `len`-element sequence so rearranged, the slot it came from
+    /// (`None` for an out-of-bounds index that yields `null`).
+    fn sources(&self, len: usize) -> Option<Vec<Option<usize>>> {
         match self {
-            Self::Reverses => Some((0..len).rev().collect()),
+            Self::Reverses => Some((0..len).rev().map(Some).collect()),
             Self::Slices(start, end) => {
                 let bound = |b: i64| {
                     let from_end = usize::try_from(b.unsigned_abs()).unwrap_or(usize::MAX);
@@ -5263,7 +5302,14 @@ impl ArrayWriteShape {
                     }
                 };
                 let start = start.map_or(0, bound);
-                Some((start..end.map_or(len, bound).max(start)).collect())
+                Some(
+                    (start..end.map_or(len, bound).max(start))
+                        .map(Some)
+                        .collect(),
+                )
+            }
+            Self::Indices(indices) => {
+                Some(indices.iter().map(|&idx| resolve_index(idx, len)).collect())
             }
             Self::None | Self::AppendsString => None,
         }
@@ -6347,7 +6393,7 @@ fn collect_write_targets_with_aliases_and_int_keys(
                     fresh,
                     copies,
                     stage,
-                    array_shape,
+                    array_shape: ArrayWriteShape::None,
                     literal_keys: None,
                     spelled_keys: Vec::new(),
                 });
@@ -6356,16 +6402,21 @@ fn collect_write_targets_with_aliases_and_int_keys(
         }
         match lhs {
             Expr::Paren(inner) => push_at(inner, kind, (fresh, copies), array_shape, stage, out),
-            // `(.a, .b) += "z"`, `(.a, .b) |= . + "z"` (#7070): writes each branch's own
-            // sequence the same way.
-            Expr::Comma(branches) if array_shape == ArrayWriteShape::AppendsString => branches
-                .iter()
-                .all(|b| push_at(b, kind, (fresh, copies), array_shape, stage, out)),
+            // `(.a, .b) += "z"`, `(.a, .b) |= . + "z"` (#7070), `(.a, .b) |= [9]`,
+            // `(.a, .b) |= reverse` (#7236): writes each branch's own target the same way.
+            Expr::Comma(branches)
+                if array_shape == ArrayWriteShape::AppendsString
+                    || (kind == WriteKind::Set && (fresh || array_shape.is_reshape())) =>
+            {
+                branches
+                    .iter()
+                    .all(|b| push_at(b, kind, (fresh, copies), array_shape.clone(), stage, out))
+            }
             _ => {
                 let mut path = Vec::new();
-                // #7236: a write of a closed literal reaches every member `.[]` yields, and each
-                // gets the node a literal builds. Nothing else is read through `.[]` here.
-                let each = kind == WriteKind::Set && fresh;
+                // #7236: a write of a closed literal or exact sequence reshape reaches every
+                // member `.[]` yields. Nothing else is read through `.[]` here.
+                let each = kind == WriteKind::Set && (fresh || array_shape.is_reshape());
                 if !static_path_steps_each(lhs, each, &mut path) {
                     // #8139: a write stepping below a slice either stays in the copy or redirects
                     // through an alias/merge member onto its anchor, without renumbering container
@@ -6421,13 +6472,9 @@ fn collect_write_targets_with_aliases_and_int_keys(
                     ArrayWriteShape::of_self_reshape(path, value)
                 };
                 let before = out.len();
-                push_with_shape(
-                    path,
-                    WriteKind::Set,
-                    (closed, !closed && !self_merge),
-                    array_shape,
-                    out,
-                ) && attach_literal_keys(&mut out[before..], value, KeyWrite::Replace)
+                let copies = !closed && !self_merge && !array_shape.is_reshape();
+                push_with_shape(path, WriteKind::Set, (closed, copies), array_shape, out)
+                    && attach_literal_keys(&mut out[before..], value, KeyWrite::Replace)
             }
             Expr::Update { path, filter } => {
                 // #8462: `with(.x; del(.[1:]))` / `.x |= del(.[1:])` deletes `path` itself; a
@@ -7727,7 +7774,7 @@ type RelTarget<'t> = (
     WriteKind,
     bool,
     bool,
-    ArrayWriteShape,
+    &'t ArrayWriteShape,
     usize,
 );
 
@@ -7748,6 +7795,27 @@ fn has_fresh_set_here(targets: &[RelTarget<'_>]) -> bool {
     targets
         .iter()
         .any(|(steps, kind, fresh, ..)| steps.is_empty() && *kind == WriteKind::Set && *fresh)
+}
+
+/// Drop an `Aliases` mark when a closed-literal write rebound this node with no later copy write
+/// to restore an alias reference (#7236).
+fn clear_rebound_alias(meta: &mut NodeMeta, targets: &[RelTarget<'_>]) {
+    if !matches!(meta.anchor, Some(AnchorMark::Aliases(_))) {
+        return;
+    }
+    let Some(fresh_stage) = targets
+        .iter()
+        .filter(|(steps, kind, fresh, ..)| steps.is_empty() && *kind == WriteKind::Set && *fresh)
+        .map(|(.., stage)| *stage)
+        .max()
+    else {
+        return;
+    };
+    if !targets.iter().any(|(steps, kind, _, copies, _, stage)| {
+        steps.is_empty() && *kind == WriteKind::Set && *copies && *stage > fresh_stage
+    }) {
+        meta.anchor = None;
+    }
 }
 
 /// Whether one of `targets` (already narrowed to a child) writes another node of the document at
@@ -7917,7 +7985,7 @@ fn emptied_by_dels(len: usize, targets: &[RelTarget<'_>]) -> bool {
             |(steps, kind, _, _, array_shape, stage)| match (steps.first(), kind) {
                 (_, WriteKind::Del) => false,
                 (None | Some(PathStep::Index(_) | PathStep::Each), _) => {
-                    *stage < last_stage || *array_shape == ArrayWriteShape::AppendsString
+                    *stage < last_stage || matches!(array_shape, ArrayWriteShape::AppendsString)
                 }
                 _ => false,
             },
@@ -7955,15 +8023,19 @@ fn array_sources(
             return vec![None; r_items.len()];
         }
 
-        // #8770, #2511: a single-stage reverse or slice says which slot every element came from,
-        // even when elements hold equal values (`[!!bool maybe, !!bool nope]`, `[a # c0, a # c1,
-        // b # c2]`) that `align_by_value` would pair first-come-first-served.
+        // #8770, #2511, #7236: a single-stage reverse, slice or static index selection says which
+        // slot every element came from, even when elements hold equal values (`[!!bool maybe,
+        // !!bool nope]`, `[a # c0, a # c1, b # c2]`) that `align_by_value` would pair
+        // first-come-first-served.
         if wholesale_sets.len() == 1 && !has_child_target {
             if let Some(sources) = array_shape.sources(p_items.len()) {
                 if sources.len() == r_items.len()
-                    && sources.iter().zip(r_items).all(|(&p, r)| *r == p_items[p])
+                    && sources.iter().zip(r_items).all(|(src, r)| match src {
+                        Some(p) => *r == p_items[*p],
+                        None => r.is_null(),
+                    })
                 {
-                    return sources.into_iter().map(Some).collect();
+                    return sources;
                 }
             }
         }
@@ -8035,9 +8107,9 @@ fn array_sources(
         // An append is the exception: it writes the quote style of the sequence's first element
         // (#7070), which the positional fallback reads off the pristine slot.
         if survivors.is_empty()
-            && !targets
-                .iter()
-                .any(|(_, _, _, _, array_shape, _)| *array_shape == ArrayWriteShape::AppendsString)
+            && !targets.iter().any(|(_, _, _, _, array_shape, _)| {
+                matches!(array_shape, ArrayWriteShape::AppendsString)
+            })
         {
             return vec![None; r_items.len()];
         }
@@ -8366,7 +8438,7 @@ fn reconcile_presentation(
                 t.kind,
                 t.fresh,
                 t.copies,
-                t.array_shape,
+                &t.array_shape,
                 t.stage,
             )
         })
@@ -8453,20 +8525,44 @@ fn chain_stages_of(stage: &Expr) -> Option<Vec<ChainStage<'_>>> {
         let mut steps = Vec::new();
         static_path_steps(path, &mut steps).then(|| as_slots(steps))
     };
+    let static_paths_each = |path: &Expr| {
+        fn branches<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+            match expr {
+                Expr::Paren(inner) => branches(inner, out),
+                Expr::Comma(items) => items.iter().for_each(|item| branches(item, out)),
+                other => out.push(other),
+            }
+        }
+        let mut raw = Vec::new();
+        branches(path, &mut raw);
+        if raw.is_empty() || raw.len() > 32 {
+            return None;
+        }
+        raw.into_iter()
+            .map(|branch| {
+                let mut steps = Vec::new();
+                static_path_steps_each(branch, true, &mut steps).then(|| as_slots(steps))
+            })
+            .collect::<Option<Vec<_>>>()
+    };
     let literal = |value: &Expr| evaluate_input_quiet(&OwnedValue::Null, value);
     match strip_parens(stage) {
         stage if is_value_identity_stage(stage) => stages.push(ChainStage::Identity),
         // `=` writes each value of its right side in turn, the last one staying.
         Expr::Assign { path, value } if is_closed_literal(value) => {
-            let path = static_path(path)?;
+            let paths = static_paths_each(path)?;
             for value in literal(value)? {
-                stages.push(ChainStage::Set(path.clone(), value, stage));
+                for path in &paths {
+                    stages.push(ChainStage::Set(path.clone(), value.clone(), stage));
+                }
             }
         }
         // `|=` writes the first.
         Expr::Update { path, filter } if is_closed_literal(filter) => {
             let value = literal(filter)?.into_iter().next()?;
-            stages.push(ChainStage::Set(static_path(path)?, value, stage));
+            for path in static_paths_each(path)? {
+                stages.push(ChainStage::Set(path, value.clone(), stage));
+            }
         }
         Expr::Assign { path, value } => {
             stages.push(ChainStage::Copy(
@@ -8621,7 +8717,12 @@ fn chained_write_stages<'e>(
         break;
     }
     // A later write at, above or below a node an earlier one wrote, or one an earlier copy read.
-    let related = |p: &[PathStep], q: &[PathStep]| p.starts_with(q) || q.starts_with(p);
+    // `PathStep::Each` reaches every child at its depth, so it overlaps any step there (#7236).
+    let related = |p: &[PathStep], q: &[PathStep]| {
+        p.iter()
+            .zip(q)
+            .all(|(a, b)| a == b || matches!(a, PathStep::Each) || matches!(b, PathStep::Each))
+    };
     let touched: Vec<(usize, &[PathStep])> = stages
         .iter()
         .enumerate()
@@ -8831,7 +8932,11 @@ fn reconcile_presentation_by_stage(
                     &[(path.as_slice(), WriteKind::Set, true)],
                     &mut live_int_keys,
                 );
-                (collect_write_targets(expr, Some(&value))?, None)
+                let mut targets = collect_write_targets(expr, Some(&value))?;
+                if targets.len() > 1 {
+                    targets.retain(|t| t.path == *path);
+                }
+                (targets, None)
             }
             ChainStage::Copy(path, source, expr) => {
                 let read = read_owned_at(&value, source)?.clone();
@@ -9096,12 +9201,12 @@ fn reconcile_stage_in_place(
                     .path
                     .get(path.len()..)
                     .filter(|_| t.path.starts_with(path))?;
-                Some((rest, t.kind, t.fresh, t.copies, t.array_shape, t.stage))
+                Some((rest, t.kind, t.fresh, t.copies, &t.array_shape, t.stage))
             })
             .collect::<Option<_>>()?;
         *node = reconcile_presentation_at_depth(old, node, new, &relative, steps.len());
         let copied = targets.iter().any(|t| t.copies);
-        rederive_key_entry(tree, &steps, copied && new.is_null());
+        rederive_key_entry(tree, &steps, copied && is_absent_null(new));
         Some(())
     });
     if spliced.is_none() {
@@ -9246,9 +9351,18 @@ fn set_owned_at(node: &mut OwnedValue, path: &[PathStep], new: OwnedValue) -> Op
             }
             set_owned_at(&mut items[at], rest, new)
         }
-        // A chain stage's path is static (`static_path_steps`), so it holds no `Each`, and
+        PathStep::Each => match node {
+            OwnedValue::Array(items) => items
+                .make_vec()
+                .iter_mut()
+                .try_for_each(|item| set_owned_at(item, rest, new.clone())),
+            OwnedValue::Object(fields) if !fields.has_shadows() => fields
+                .values_mut()
+                .try_for_each(|val| set_owned_at(val, rest, new.clone())),
+            _ => None,
+        },
         // `chained_write_stages` has made a spelled key an index.
-        PathStep::Each | PathStep::Spelled(..) => None,
+        PathStep::Spelled(..) => None,
     }
 }
 
@@ -9339,6 +9453,12 @@ fn assert_value_depth_below(value: &OwnedValue, depth: usize) {
     }
 }
 
+/// Whether `v` is an empty/absent YAML scalar (`k:\n`), as distinct from an explicit `null` or
+/// `~` scalar (#7236): only an absent scalar keeps `value_absent` on a carried-over key comment.
+fn is_absent_null(v: &OwnedValue) -> bool {
+    matches!(v, OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, s) if s.is_empty())
+}
+
 /// Panics past `succinctly::jq::MAX_VALUE_TREE_DEPTH` levels of nesting
 /// (#1005) — see that constant's own doc comment for why. `result_value` is
 /// the evaluated filter output, which can be constructed via `reduce`/
@@ -9382,6 +9502,7 @@ fn reconcile_presentation_at_depth(
             // have inherited anything: real yq prints `.o = {"a": "1"}` with
             // no comment on `a`, even where the value is unchanged.
             let fresh_write = has_fresh_set_here(targets);
+            clear_rebound_alias(&mut own_meta, targets);
             // #8721: replacing the mapping or explicitly deleting `<<` drops any recorded merge;
             // deleting a local override key (`del(.y.r)`) removes it from the local slot list so
             // the uncovered merged key can fold back into `<<`.
@@ -9441,7 +9562,7 @@ fn reconcile_presentation_at_depth(
                     let held = pristine_keys.get(k).filter(|_| !fresh_write);
                     let carried = held
                         .filter(|_| !recreated)
-                        .and_then(|meta| meta.carried_over(r_v.is_null(), true));
+                        .and_then(|meta| meta.carried_over(is_absent_null(r_v), true));
                     if let Some(meta) = carried {
                         key_comments.insert(k.to_owned(), meta);
                     }
@@ -9450,12 +9571,13 @@ fn reconcile_presentation_at_depth(
             CommentTree::object(own_meta, fields, key_comments)
         }
         (OwnedValue::Array(p_items), OwnedValue::Array(r_items)) => {
-            let own_meta = grown_container_meta(
+            let mut own_meta = grown_container_meta(
                 pristine_tree.meta(),
                 (p_items.is_empty() || emptied_by_dels(p_items.len(), targets))
                     && !r_items.is_empty()
                     && !has_copy_here(targets),
             );
+            clear_rebound_alias(&mut own_meta, targets);
             // #870: which pristine slot each result slot really came from —
             // identity unless a write at this node moved things.
             let sources = array_sources(p_items, r_items, targets);
@@ -9468,7 +9590,7 @@ fn reconcile_presentation_at_depth(
                 .filter(|(steps, kind, _, _, array_shape, _)| {
                     steps.is_empty()
                         && *kind == WriteKind::Set
-                        && *array_shape == ArrayWriteShape::AppendsString
+                        && matches!(array_shape, ArrayWriteShape::AppendsString)
                 })
                 .count();
             // A closed literal written to the sequence first (`.a = ["p"] | .a += "z"`) has no quoted
@@ -9674,7 +9796,7 @@ fn written_scalar_leaf(
     pristine_value: &OwnedValue,
     result_value: &OwnedValue,
 ) -> CommentTree {
-    CommentTree::leaf(written_scalar_meta(
+    let mut meta = written_scalar_meta(
         pristine_tree.meta(),
         !same_scalar(pristine_value, result_value),
         // A closed literal written right here (`.a = true`) brings its own text, even
@@ -9682,7 +9804,9 @@ fn written_scalar_leaf(
         has_fresh_set_here(targets),
         pristine_value,
         result_value,
-    ))
+    );
+    clear_rebound_alias(&mut meta, targets);
+    CommentTree::leaf(meta)
 }
 
 /// The metadata a scalar keeps once a write has run over it. Untouched, all of it. Written,
@@ -18730,16 +18854,10 @@ fn is_bare_exact_array_reshape(expr: &Expr, tree: &CommentTree) -> bool {
     match strip_parens(expr) {
         Expr::Optional(inner) => is_bare_exact_array_reshape(inner, tree),
         Expr::Update { path, filter } => {
-            matches!(
-                ArrayWriteShape::of_reshape(filter),
-                ArrayWriteShape::Reverses | ArrayWriteShape::Slices(..)
-            ) && target_is_array(path)
+            ArrayWriteShape::of_reshape(filter).is_reshape() && target_is_array(path)
         }
         Expr::Assign { path, value } => {
-            matches!(
-                ArrayWriteShape::of_self_reshape(path, value),
-                ArrayWriteShape::Reverses | ArrayWriteShape::Slices(..)
-            ) && target_is_array(path)
+            ArrayWriteShape::of_self_reshape(path, value).is_reshape() && target_is_array(path)
         }
         _ => false,
     }
@@ -26783,15 +26901,43 @@ fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
             is_node_metadata_slot(builtin) || matches!(builtin, Builtin::Tag)
         })
     };
-    let by_data = |stage: &Expr| match strip_parens(stage) {
-        Expr::Builtin(Builtin::Del(path)) => {
-            static_del_paths(path).is_none() && items_removed(path).is_none()
+    #[derive(Clone, Copy)]
+    enum DataStage<'e> {
+        Del(&'e Expr),
+        Update(&'e Expr, &'e Expr),
+        Assign(&'e Expr, &'e Expr),
+    }
+    fn data_stage(stage: &Expr) -> Option<DataStage<'_>> {
+        match strip_parens(stage) {
+            Expr::Builtin(Builtin::Del(path))
+                if static_del_paths(path).is_none() && items_removed(path).is_none() =>
+            {
+                Some(DataStage::Del(path))
+            }
+            Expr::Update { path, filter }
+                if (is_closed_literal(filter)
+                    || builds_bool(filter)
+                    || ArrayWriteShape::of_reshape(filter).is_reshape())
+                    && !static_path_steps_each(path, true, &mut Vec::new())
+                    && jq::walk::contains_builtin(path, |b| matches!(b, Builtin::Select(_))) =>
+            {
+                Some(DataStage::Update(path, filter))
+            }
+            Expr::Assign { path, value }
+                if (is_closed_literal(value) || builds_bool(value))
+                    && !static_path_steps_each(path, true, &mut Vec::new())
+                    && jq::walk::contains_builtin(path, |b| matches!(b, Builtin::Select(_))) =>
+            {
+                Some(DataStage::Assign(path, value))
+            }
+            _ => None,
         }
-        _ => false,
-    };
+    }
     let mut stages = Vec::new();
     flatten_pipe_stages(expr, &mut stages);
-    let last = stages.iter().rposition(|stage| by_data(stage))?;
+    let last = stages
+        .iter()
+        .rposition(|stage| data_stage(stage).is_some())?;
     if !stages.iter().all(|stage| is_write_chain(stage))
         || condition_has_effect(expr)
         || jq::walk::any_subexpr(expr, &mut |e| {
@@ -26801,9 +26947,13 @@ fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         return None;
     }
     let mut out: Vec<Expr> = stages.iter().map(|stage| (*stage).clone()).collect();
-    for at in (0..=last).filter(|at| by_data(stages[*at])) {
-        let Expr::Builtin(Builtin::Del(path)) = strip_parens(stages[at]) else {
-            return None;
+    for at in 0..=last {
+        let Some(kind) = data_stage(stages[at]) else {
+            continue;
+        };
+        let (path, is_del) = match kind {
+            DataStage::Del(path) => (path, true),
+            DataStage::Update(path, _) | DataStage::Assign(path, _) => (path, false),
         };
         let from = if at == 0 {
             Reached::Node(doc)
@@ -26812,7 +26962,7 @@ fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         };
         if holds_write(path)
             || steps_down(path, from).is_none()
-            || (has_aliases && asks_about_the_node(path))
+            || (has_aliases && (asks_about_the_node(path) || !is_del))
         {
             return None;
         }
@@ -26842,22 +26992,48 @@ fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
                     | Builtin::ParentN(_)
             )
         });
-        let paths = ask(path.as_ref().clone()).or_else(|| {
+        let paths = ask(path.clone()).or_else(|| {
             (!asks_where)
                 .then(|| ask(iterating_quietly(path)))
                 .flatten()
         })?;
         let mut named = paths
             .iter()
-            .map(|path| nav_expr_of(&meta_path_from_value(path, doc)?))
+            .map(|path| {
+                let steps = meta_path_from_value(path, doc)?;
+                if !is_del && steps.is_empty() {
+                    Some(Expr::Identity)
+                } else {
+                    nav_expr_of(&steps)
+                }
+            })
             .collect::<Option<Vec<_>>>()?;
-        out[at] = match named.len() {
-            0 => Expr::Identity,
-            1 => Expr::Builtin(Builtin::Del(Box::new(named.remove(0)))),
-            _ => Expr::Builtin(Builtin::Del(Box::new(Expr::Comma(named)))),
+        out[at] = if named.is_empty() {
+            Expr::Identity
+        } else {
+            let target = if named.len() == 1 {
+                named.remove(0)
+            } else {
+                Expr::Comma(named)
+            };
+            match kind {
+                DataStage::Del(_) => Expr::Builtin(Builtin::Del(Box::new(target))),
+                DataStage::Update(_, filter) => Expr::Update {
+                    path: Box::new(target),
+                    filter: Box::new(filter.clone()),
+                },
+                DataStage::Assign(_, value) => Expr::Assign {
+                    path: Box::new(target),
+                    value: Box::new(value.clone()),
+                },
+            }
         };
     }
-    Some(Expr::Pipe(out.into()))
+    Some(if out.len() == 1 {
+        out.pop()?
+    } else {
+        Expr::Pipe(out.into())
+    })
 }
 
 /// Resolve a dynamic single-index `del(.[EXPR])` at the head of a slice/sequence write tail
@@ -42906,8 +43082,9 @@ mod tests {
     }
 
     /// #7236: a literal piped through stages that only pass it on is closed (`[1] | .`, `[1] | debug`),
-    /// and one piped through anything else, or no stage at all, is not. A chain stage's static path
-    /// has no `.[]` step, so one is not written through.
+    /// and one piped through anything else, or no stage at all, is not; `set_owned_at` updates
+    /// containers through `PathStep::Each` and rejects scalars and `PathStep::Spelled`; and
+    /// `chain_stages_of` declines comma LHS paths past its 32-branch cap.
     #[test]
     fn a_literal_through_identity_stages_is_closed_7236() {
         let lit = || Expr::Array(Box::new(Expr::Literal(succinctly::jq::Literal::Int(1))));
@@ -42925,11 +43102,41 @@ mod tests {
         assert!(!is_closed_literal(&pipe(vec![Expr::Identity, lit()])));
         assert!(!is_closed_literal(&pipe(vec![])));
 
-        let mut node = OwnedValue::Array(vec![OwnedValue::Int(1)].into());
+        let mut arr = OwnedValue::Array(vec![OwnedValue::Int(1)].into());
         assert_eq!(
-            set_owned_at(&mut node, &[PathStep::Each], OwnedValue::Int(2)),
+            set_owned_at(&mut arr, &[PathStep::Each], OwnedValue::Int(2)),
+            Some(())
+        );
+        assert_eq!(arr, OwnedValue::Array(vec![OwnedValue::Int(2)].into()));
+        let mut obj =
+            OwnedValue::Object(IndexMap::from_iter([("a".to_string(), OwnedValue::Int(1))]).into());
+        assert_eq!(
+            set_owned_at(&mut obj, &[PathStep::Each], OwnedValue::Int(2)),
+            Some(())
+        );
+        assert_eq!(
+            obj,
+            OwnedValue::Object(IndexMap::from_iter([("a".to_string(), OwnedValue::Int(2))]).into())
+        );
+        let mut scalar = OwnedValue::Int(1);
+        assert_eq!(
+            set_owned_at(&mut scalar, &[PathStep::Each], OwnedValue::Int(2)),
             None
         );
+        assert_eq!(
+            set_owned_at(
+                &mut arr,
+                &[PathStep::Spelled(0, "0".into())],
+                OwnedValue::Int(3)
+            ),
+            None
+        );
+        let wide_lhs = Expr::Comma((0..33).map(|i| Expr::Index { idx: i, key: None }).collect());
+        assert!(chain_stages_of(&Expr::Update {
+            path: Box::new(wide_lhs),
+            filter: Box::new(lit()),
+        })
+        .is_none());
     }
 
     fn setpath(path: Expr, value: Expr) -> Expr {
@@ -43546,7 +43753,7 @@ mod tests {
             WriteKind::Del,
             false,
             false,
-            ArrayWriteShape::None,
+            &ArrayWriteShape::None,
             0,
         )];
         assert_eq!(

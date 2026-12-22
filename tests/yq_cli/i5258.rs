@@ -252,14 +252,15 @@ fn test_5258_d_pretty_print_keeps_the_comment_beside_an_empty_collection() -> Re
 
 /// A block mapping whose key line carries the comment (`b: # t`): the comment belongs to the key,
 /// which a write over the value leaves alone. Over `{}` / `[]` yq writes `b: # t` and the empty
-/// collection on the next line, which it cannot read back; over `null` it moves the comment beside
-/// the value. This tool prints `b: {} # t` and `b: # t` (recorded in `limitations.md`).
+/// collection on the next line, which it cannot read back; over `null` it prints `b: null # t`
+/// (#7236). This tool prints `b: {} # t`, `b: [] # t` (recorded in `limitations.md`), and
+/// `b: null # t`.
 #[test]
 fn test_5258_e_a_key_line_comment_stays_on_the_key() -> Result<()> {
     for (filter, want) in [
         (".b = {}", "a: 1\nb: {} # t\n"),
         (".b = []", "a: 1\nb: [] # t\n"),
-        (".b = null", "a: 1\nb: # t\n"),
+        (".b = null", "a: 1\nb: null # t\n"),
     ] {
         let (out, code) = run_yq_stdin(filter, "a: 1\nb: # t\n  x: 1\n", &[])?;
         assert_eq!(code, 0, "{filter}");
