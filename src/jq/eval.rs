@@ -14979,13 +14979,16 @@ fn yq_reemit_after_empty_stage_as(
             return None;
         }
         // A postfix index is part of the term in yq, so `select(false) | [key][0]` is nothing there
-        // and not `[] | .[0]`: a candidate that reads path context, and any in a positioned filter,
-        // leaves the next one to re-emit where the splat is empty, on a write's right side too, and
-        // the first kind declines where it may not be. An explicit `[key] | .[0]`, which the parser
-        // does not mark (#8053), is `null` (#9373).
+        // and not `[] | .[0]`: a candidate that reads path context, any in a positioned filter, or
+        // any evaluated unplaced (`LaterPositionRead::Allow`, #9184, #9392) leaves the next one to
+        // re-emit where the splat is empty, on a write's right side too, and the first kind
+        // declines where it may not be. An explicit `[key] | .[0]`, which the parser does not mark
+        // (#8053), is `null` (#9373).
         let after = &written_flat[at + 1..];
         let reads_position = needs_path_context_outside_errors(&written_flat[at]);
-        if (reads_position || as_written.is_some()) && yq_splat_holds_nothing(&head, after) {
+        if (reads_position || as_written.is_some() || later_pos == LaterPositionRead::Allow)
+            && yq_splat_holds_nothing(&head, after)
+        {
             continue;
         }
         if reads_position && yq_dotless_splat_follows(after) {

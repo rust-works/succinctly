@@ -113,6 +113,8 @@ fn var_bound_in_update_keeps_position_and_line_column_9184() -> Result<()> {
         (".m |= (. as $v | select(false) | ($v.p + 1) | path)", "{\"a\":1,\"l\":[1,2],\"m\":[\"m\",\"p\"]}\n"),
         (".a |= (. as $v | (.zz | $v | [key, path, line, column]))", "{\"a\":[\"a\",[\"a\"],1,4],\"l\":[1,2],\"m\":{\"p\":1}}\n"),
         (".m | (. as $v | select(false) | ($v | [key, path, line]))", "[\"m\",[\"m\"],3]\n"),
+        ("with(.m; . as $v | . = (select(false) | (1 as $x | [$x])[0] | path))", "{\"a\":1,\"l\":[1,2],\"m\":{\"p\":1}}\n"),
+        ("with(.m; . as $v | . = (select(false) | ($v | path)))", "{\"a\":1,\"l\":[1,2],\"m\":[\"m\"]}\n"),
     ];
     check(ROOT, Y2J, rows)?;
     #[rustfmt::skip]
@@ -120,6 +122,7 @@ fn var_bound_in_update_keeps_position_and_line_column_9184() -> Result<()> {
         (".m |= (. as $v | {\"x\": (select(false) | ($v | error(key)))})", "Error: m"),
         (".m |= (. as $v | ((select(false) | ($v | error(key))), line))", "Error: m"),
         (".m |= (. as $v | ((select(false) | $v), line) | error(key))", "Error: m"),
+        ("with(.m; . as $v | . = (select(false) | (error(\"boom\") as $x | [$x])[0] | path))", "Error: boom"),
     ];
     check_err(errs)?;
     #[rustfmt::skip]

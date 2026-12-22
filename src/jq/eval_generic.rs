@@ -79656,10 +79656,7 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
         })
     };
     let prefetch = |sub: &Expr| -> Result<Vec<OwnedValue>, EvalError> {
-        owned_identity_prefetch::<S, V>(sub, value, id, optional, false, escaped)
-    };
-    let prefetch_fold = |sub: &Expr| -> Result<Vec<OwnedValue>, EvalError> {
-        owned_identity_prefetch::<S, V>(sub, value, id, optional, true, escaped)
+        owned_identity_prefetch::<S, V>(sub, value, id, optional, escaped)
     };
     let prefetch_escaped = || escaped.borrow().is_some();
     let prefetch_catch_break = |name: &str| {
@@ -79686,7 +79683,7 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
             at_key,
             parent_of: Some(&parent_of),
             prefetch: Some(&prefetch),
-            prefetch_fold: Some(&prefetch_fold),
+            prefetch_fold: None,
             prefetch_escaped: Some(&prefetch_escaped),
             prefetch_catch_break: Some(&prefetch_catch_break),
             jq_meta: Some(&node_meta),
@@ -79705,7 +79702,6 @@ fn owned_identity_prefetch<S: EvalSemantics, V: DocumentValue>(
     value: &OwnedValue,
     id: &OwnedIdentity<V>,
     optional: bool,
-    fold_source: bool,
     escaped: &core::cell::RefCell<Option<Control>>,
 ) -> Result<Vec<OwnedValue>, EvalError> {
     if escaped.borrow().is_some() {
@@ -79735,15 +79731,9 @@ fn owned_identity_prefetch<S: EvalSemantics, V: DocumentValue>(
     // after a stage that matched nothing still runs once. The stages before the candidate are
     // asked at this position, through this pipe, since they read it (`key` is each member's).
     if exhausted && values.is_empty() && S::TAG == EvalTag::Yq {
-        if let Some(reemitted) =
-            yq_owned_id_next_reemit::<S, V>(sub, value, id, optional, fold_source)
-        {
-            let (items, flow) = eval_yq_owned_id_reemit_chain::<S, V>(
-                reemitted,
-                id.anchor.or(id.base),
-                optional,
-                fold_source,
-            );
+        if let Some(reemitted) = yq_owned_id_next_reemit::<S, V>(sub, value, id, optional) {
+            let (items, flow) =
+                eval_yq_owned_id_reemit_chain::<S, V>(reemitted, id.anchor.or(id.base), optional);
             values.extend(items.into_iter().map(|(v, _)| v));
             if let Flow::Escaped(control) = flow {
                 *escaped.borrow_mut() = Some(control);
@@ -79753,30 +79743,21 @@ fn owned_identity_prefetch<S: EvalSemantics, V: DocumentValue>(
     Ok(values)
 }
 
-/// Find the next empty-stage re-emit of `expr` over `(value, id)` (#9184). When `allow_later_pos`
-/// is true (an `as` body, fold source, or `Comma` branch), later position reads are allowed on the
-/// unplaced stand-in; otherwise they are allowed only when the candidate starts with a bound yq
-/// variable (`$v | path`), keeping `select(false) | 3 | key` and `(1 | key) + 2` declined.
+/// Find the next empty-stage re-emit of `expr` over `(value, id)` (#9184). Later position reads
+/// are allowed because [`eval_yq_owned_id_reemit_chain`] evaluates the rewrite on an unplaced
+/// stand-in, where bare `key`/`parent` yield nothing, `path` yields `[]`, and bound variables
+/// keep their recorded positions.
 fn yq_owned_id_next_reemit<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
     value: &OwnedValue,
     id: &OwnedIdentity<V>,
     optional: bool,
-    allow_later_pos: bool,
 ) -> Option<Expr> {
     if !yq_pipe_may_reemit(expr) {
         return None;
     }
     let mut prefix = |p: &Expr| yq_positioned_prefix_yields::<S, V>(p, value, id.clone(), optional);
-    if allow_later_pos {
-        return super::eval::yq_reemit_after_empty_stage_for_fold(expr, &mut prefix);
-    }
-    super::eval::yq_reemit_after_empty_stage(expr, &mut prefix).or_else(|| {
-        super::eval::yq_reemit_after_empty_stage_for_fold(expr, &mut prefix).filter(|re| {
-            let stages = owned_identity_body_stages(re);
-            stages.first().is_some_and(is_yq_var_head) && owned_identity_pipe_supported(stages)
-        })
-    })
+    super::eval::yq_reemit_after_empty_stage_for_fold(expr, &mut prefix)
 }
 
 /// Evaluate an empty-stage re-emit `reemitted` on an unplaced stand-in carrying `anchor`, looping
@@ -79790,7 +79771,6 @@ fn eval_yq_owned_id_reemit_chain<S: EvalSemantics, V: DocumentValue>(
     mut reemitted: Expr,
     anchor: Option<V::Cursor>,
     optional: bool,
-    allow_later_pos: bool,
 ) -> (Vec<(OwnedValue, OwnedIdentity<V>)>, Flow) {
     let _reemit = yq_empty_reemit::enter();
     let unplaced = OwnedIdentity::unplaced_anchored(anchor);
@@ -79825,13 +79805,9 @@ fn eval_yq_owned_id_reemit_chain<S: EvalSemantics, V: DocumentValue>(
         if !items.is_empty() || !matches!(flow, Flow::Exhausted) {
             return (items, flow);
         }
-        let Some(next) = yq_owned_id_next_reemit::<S, V>(
-            &reemitted,
-            &OwnedValue::Null,
-            &unplaced,
-            optional,
-            allow_later_pos,
-        ) else {
+        let Some(next) =
+            yq_owned_id_next_reemit::<S, V>(&reemitted, &OwnedValue::Null, &unplaced, optional)
+        else {
             return (items, flow);
         };
         reemitted = next;
@@ -80057,11 +80033,11 @@ fn eval_yq_owned_id_comma_branch<S: EvalSemantics, V: DocumentValue>(
     if !matches!(flow, Flow::Exhausted) || produced {
         return flow;
     }
-    let Some(reemitted) = yq_owned_id_next_reemit::<S, V>(branch, value, id, optional, true) else {
+    let Some(reemitted) = yq_owned_id_next_reemit::<S, V>(branch, value, id, optional) else {
         return Flow::Exhausted;
     };
     let (items, reemit_flow) =
-        eval_yq_owned_id_reemit_chain::<S, V>(reemitted, id.anchor.or(id.base), optional, true);
+        eval_yq_owned_id_reemit_chain::<S, V>(reemitted, id.anchor.or(id.base), optional);
     match continue_owned_identity_items::<S, V>(rest, items, optional, tail) {
         Flow::Exhausted => reemit_flow,
         other => other,
@@ -80081,9 +80057,9 @@ fn owned_identity_as_body_reemit<S: EvalSemantics, V: DocumentValue>(
     if S::TAG != EvalTag::Yq {
         return None;
     }
-    let reemitted = yq_owned_id_next_reemit::<S, V>(body, value, id, optional, true)?;
+    let reemitted = yq_owned_id_next_reemit::<S, V>(body, value, id, optional)?;
     let (items, flow) =
-        eval_yq_owned_id_reemit_chain::<S, V>(reemitted, id.anchor.or(id.base), optional, true);
+        eval_yq_owned_id_reemit_chain::<S, V>(reemitted, id.anchor.or(id.base), optional);
     Some(
         match continue_owned_identity_items::<S, V>(rest, items, optional, tail) {
             // Deliver what the rewrite made, then its escape (#2495).
