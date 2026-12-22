@@ -65983,14 +65983,9 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Err(EvalEscape::Error(_)) if optional => return Err(QueryResult::None),
             Err(escape) => return Err(escape.into()),
         };
-        let write_target = if plain_assign {
-            YqWriteTarget::PlainAssign
-        } else {
-            YqWriteTarget::Update
-        };
         if seq.paths.is_empty()
             && !seq.changed
-            && yq_var_write_has_no_targets(path_expr, &pristine, write_target)
+            && yq_write_has_no_targets(path_expr, &pristine, plain_assign)
         {
             return Err(QueryResult::Owned(pristine));
         }
@@ -66048,7 +66043,7 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // `#8935` queued absent `//` left paths to vivify).
             if paths.is_empty()
                 && alt_vivify_paths.is_empty()
-                && yq_var_write_has_no_targets(path_expr, &pristine, write_target)
+                && yq_write_has_no_targets(path_expr, &pristine, plain_assign)
             {
                 return Err(QueryResult::Owned(pristine));
             }
@@ -108971,6 +108966,17 @@ fn yq_pathless_answer(
             None => Ok(()),
         };
     }
+    if is_yq_computed_update_target(expr) {
+        // Keep `yq_pathless_walk`'s array-key checks (e.g. `(.l + .m)[1.0] = 9`), then evaluate
+        // every fan-out branch with post-compute steps under `yq_read_only_context` so prefix and
+        // per-element tail errors propagate while absent-key steps stay empty (`del((.a +
+        // .b).nokey[-5])`, #8012, #9369).
+        if let Err(Pathless::Raises(e)) = yq_pathless_walk::<YqSemantics>(expr, input, false) {
+            return Err(e.into());
+        }
+        yq_eval_computed_read_only(expr, input)?;
+        return Ok(());
+    }
     match yq_pathless_walk::<YqSemantics>(expr, input, false) {
         Ok(_) => Ok(()),
         Err(Pathless::Raises(e)) => Err(e.into()),
@@ -115094,40 +115100,63 @@ fn yq_has_built_collection_head_member(path_expr: &Expr) -> bool {
     }
 }
 
+/// Pure yq builtins whose output is a freshly computed value rather than a document node
+/// (#9298, #9369).
+fn yq_computing_builtin(builtin: &Builtin) -> bool {
+    matches!(
+        builtin,
+        Builtin::Length
+            | Builtin::Keys
+            | Builtin::KeysUnsorted
+            | Builtin::ToEntries
+            | Builtin::ToString
+            | Builtin::Sort
+            | Builtin::Reverse
+            | Builtin::Unique
+            | Builtin::Split(_)
+            | Builtin::Upcase
+            | Builtin::Downcase
+            | Builtin::Trim
+    )
+}
+
+/// Whether `expr` computes a detached value in yq (#9298, #9369).
+fn yq_expr_computes(expr: &Expr) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Arithmetic { .. }
+        | Expr::Compare { .. }
+        | Expr::And(..)
+        | Expr::Or(..)
+        | Expr::Not
+        | Expr::Literal(_)
+        | Expr::Negate(_) => true,
+        Expr::Builtin(builtin) => yq_computing_builtin(builtin),
+        Expr::Pipe(stages) => stages.iter().any(yq_expr_computes),
+        _ => false,
+    }
+}
+
 /// Whether the update target `expr` is a value yq computes (`.m + {"a": 5}`, `(.l + [9])[0]`,
-/// `.m | length`, a literal), or a step into one (#9298).
+/// `.m | length`, `.b | not`, `.b and true`, a literal), or a step into one (#9298, #9369).
 ///
 /// There is nothing of the document to write to, but yq runs the update's filter on the value all the
 /// same, and raises what it raises. Evaluated once more for that, so only constructs that do nothing
 /// but compute; `parent` can lead back to the document. Not over an `--eval-all` document list, where
-/// yq computes across the documents.
-fn is_yq_computed_update_target(expr: &Expr) -> bool {
-    fn computing(builtin: &Builtin) -> bool {
-        matches!(
-            builtin,
-            Builtin::Length
-                | Builtin::Keys
-                | Builtin::KeysUnsorted
-                | Builtin::ToEntries
-                | Builtin::ToString
-                | Builtin::Sort
-                | Builtin::Split(_)
-                | Builtin::Upcase
-        )
-    }
-    fn computes(expr: &Expr) -> bool {
-        match unwrap_paren(expr) {
-            Expr::Arithmetic { .. } | Expr::Compare { .. } | Expr::Literal(_) | Expr::Negate(_) => {
-                true
+/// yq computes across the documents. When `allow_bare_flatten` is set, a bare trailing `flatten`
+/// (`(.l | flatten) |= (test("a"))`) is also included so an update propagates filter errors without
+/// turning navigation through `flatten` (`(.l | flatten)[] = 9`, which mutates in yq) into a no-op.
+fn is_yq_computed_update_target_with(expr: &Expr, allow_bare_flatten: bool) -> bool {
+    fn subexpr_ok(expr: &Expr, bare_flatten: bool, in_array: bool) -> bool {
+        !search_subexpr(expr, &mut |node| match node {
+            // An array literal (`[3, 4]`, `[[1, 2]]`) collects its comma into one value (#9369).
+            Expr::Array(inner) => {
+                if subexpr_ok(inner, bare_flatten, true) {
+                    Visit::Skip
+                } else {
+                    Visit::Found
+                }
             }
-            Expr::Builtin(builtin) => computing(builtin),
-            Expr::Pipe(stages) => stages.iter().any(computes),
-            _ => false,
-        }
-    }
-    computes(expr)
-        && !super::eval_generic::yq_documents_together()
-        && !search_subexpr(expr, &mut |node| match node {
+            Expr::Comma(_) if in_array => Visit::Descend,
             Expr::Identity
             | Expr::Field(_)
             | Expr::Index { .. }
@@ -115135,46 +115164,168 @@ fn is_yq_computed_update_target(expr: &Expr) -> bool {
             | Expr::Iterate
             | Expr::Literal(_)
             | Expr::Negate(_)
+            | Expr::Not
+            | Expr::And(..)
+            | Expr::Or(..)
             | Expr::Paren(_)
             | Expr::Pipe(_)
-            | Expr::Array(_)
             | Expr::Object(_)
             | Expr::Arithmetic { .. }
             | Expr::Compare { .. } => Visit::Descend,
-            Expr::Builtin(builtin) if computing(builtin) => Visit::Descend,
+            Expr::Optional(inner) if matches!(**inner, Expr::Iterate) => Visit::Descend,
+            Expr::Builtin(Builtin::Flatten | Builtin::FlattenDepth(_)) if bare_flatten => {
+                Visit::Descend
+            }
+            Expr::Builtin(builtin) if yq_computing_builtin(builtin) => Visit::Descend,
             _ => Visit::Found,
         })
+    }
+    let bare_flatten = allow_bare_flatten
+        && matches!(
+            match unwrap_paren(expr) {
+                Expr::Pipe(stages) => stages.last().map(unwrap_paren),
+                other => Some(other),
+            },
+            Some(Expr::Builtin(Builtin::Flatten | Builtin::FlattenDepth(_)))
+        );
+    !super::eval_generic::yq_documents_together()
+        && (yq_expr_computes(expr) || bare_flatten)
+        && subexpr_ok(expr, bare_flatten, false)
 }
 
-/// Whether the computed update target `expr` starts with a bracket step that finds no key in a mapping
-/// that `+` or `*` built (`(.a + .b)[0]`, `(.a + .b)["zz"]`): yq reads nothing there, not even a `null`,
-/// so the update has no target (#9298). `(.a + .b).zz` reads a `null` in yq; it is the same `Expr` here
-/// and is left out with them.
+fn is_yq_computed_update_target(expr: &Expr) -> bool {
+    is_yq_computed_update_target_with(expr, false)
+}
+
+/// Whether the computed update target `expr` starts with a dotless bracket step that finds no key
+/// in a mapping that `+` or `*` built (`(.a + .b)[0]`, `(.a + .b)["zz"]`): yq reads nothing there,
+/// not even a `null`, so the write has no target (#9298, #9369). The dot form (`(.a + .b).zz`) is
+/// not wrapped in [`Expr::yq_dotless_bracket_of`], so it still runs on `null` for `|=`/`op=`.
 fn yq_misses_key_of_merged_mapping(expr: &Expr, doc: &OwnedValue) -> bool {
     let Expr::Pipe(stages) = unwrap_paren(expr) else {
         return false;
     };
     match stages.as_slice() {
-        [head, step @ (Expr::Index { .. } | Expr::Field(_)), ..]
-            if matches!(unwrap_paren(head), Expr::Arithmetic { .. }) =>
-        {
-            let (values, _) = eval_owned_multi_keep_partial::<YqSemantics>(head, doc);
-            values.iter().any(|value| match (value, step) {
-                (OwnedValue::Object(map), Expr::Field(key)) => !map.contains_key(key),
-                (OwnedValue::Object(_), _) => true,
-                _ => false,
-            })
+        [head, step, ..] if head.is_sum_or_merge() => {
+            let Some(step) = step.yq_dotless_bracket() else {
+                return false;
+            };
+            let (values, escape) = eval_owned_multi_keep_partial::<YqSemantics>(head, doc);
+            escape.is_none()
+                && !values.is_empty()
+                && values.iter().all(|value| match (value, step) {
+                    (OwnedValue::Object(map), Expr::Field(key)) => !map.contains_key(key),
+                    (OwnedValue::Object(map), Expr::Index { idx, key }) => {
+                        !yq_literal_index_text::<YqSemantics>(*idx, key.as_ref())
+                            .is_some_and(|text| map.contains_key(text.as_str()))
+                    }
+                    _ => false,
+                })
         }
         [head, ..] => yq_misses_key_of_merged_mapping(head, doc),
         [] => false,
     }
 }
 
-/// Whether `path_expr` is or contains (in a top-level comma) a [`is_yq_computed_update_target`].
+/// Flatten non-sentinel pipes and parens of a computed target while preserving 1-stage dotless
+/// bracket sentinels (#9369).
+fn flatten_computed_stages<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match unwrap_paren(expr) {
+        Expr::Pipe(stages) if stages.len() > 1 => {
+            for stage in stages {
+                flatten_computed_stages(stage, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+/// Evaluate a computed target `expr` with any post-compute trailing steps running under
+/// [`yq_read_only_context`] (#9369): propagates the first escape from either the computing prefix
+/// or any fan-out element's tail, and returns `Ok(true)` when zero target nodes were produced.
+fn yq_eval_computed_read_only(expr: &Expr, doc: &OwnedValue) -> Result<bool, EvalEscape> {
+    let mut stages = Vec::new();
+    flatten_computed_stages(expr, &mut stages);
+    let split = stages
+        .iter()
+        .rposition(|stage| yq_expr_computes(stage))
+        .unwrap_or(0);
+    let prefix = Expr::pipe(
+        stages[..=split]
+            .iter()
+            .map(|stage| (*stage).clone())
+            .collect(),
+    );
+    let (head_vals, escape) = eval_owned_multi_keep_partial::<YqSemantics>(&prefix, doc);
+    if let Some(esc) = escape {
+        return Err(esc);
+    }
+    let tail = &stages[split + 1..];
+    if tail.is_empty() {
+        return Ok(head_vals.is_empty());
+    }
+    let tail_expr = Expr::pipe(tail.iter().map(|stage| (*stage).clone()).collect());
+    let _read_only = yq_read_only_context::enter();
+    let mut empty = true;
+    for val in &head_vals {
+        let (targets, tail_esc) = eval_owned_multi_keep_partial::<YqSemantics>(&tail_expr, val);
+        if let Some(esc) = tail_esc {
+            return Err(esc);
+        }
+        if !targets.is_empty() {
+            empty = false;
+        }
+    }
+    Ok(empty)
+}
+
+/// Whether a single computed write target `member` produces zero nodes in yq (#9369), so `=` or
+/// `op=` skips its right-hand side instead of running it (`(.m.x + 1).a = error("r")`,
+/// `(.m + {"a": 5}).zz = error("r")`, `(.m + {"a": 5})["zz"] += error("r")`). For plain `=`, yq's
+/// second pass runs trailing steps after the computing stage with `DontAutoCreate = true`, which
+/// [`yq_read_only_context`] mirrors.
+fn yq_computed_member_is_empty(member: &Expr, doc: &OwnedValue, plain_assign: bool) -> bool {
+    if yq_misses_key_of_merged_mapping(member, doc) {
+        return true;
+    }
+    if !plain_assign {
+        let (targets, escape) = eval_owned_multi_keep_partial::<YqSemantics>(member, doc);
+        return escape.is_none() && targets.is_empty();
+    }
+    yq_eval_computed_read_only(member, doc).unwrap_or(false)
+}
+
+/// Whether `path_expr` is a variable-rooted (#8933) or computed (#9369) write target that
+/// produces zero target nodes in yq, meaning `=`/`op=` returns the document unchanged without
+/// evaluating its right-hand side.
+#[cold]
+#[inline(never)]
+fn yq_write_has_no_targets(path_expr: &Expr, doc: &OwnedValue, plain_assign: bool) -> bool {
+    let write_target = if plain_assign {
+        YqWriteTarget::PlainAssign
+    } else {
+        YqWriteTarget::Update
+    };
+    if yq_var_write_has_no_targets(path_expr, doc, write_target) {
+        return true;
+    }
+    let members = match unwrap_paren(path_expr) {
+        Expr::Comma(members) => members.as_slice(),
+        _ => core::slice::from_ref(path_expr),
+    };
+    !members.is_empty()
+        && members.iter().all(|member| {
+            is_yq_computed_update_target(member)
+                && yq_computed_member_is_empty(member, doc, plain_assign)
+        })
+}
+
+/// Whether `path_expr` is or contains (in a top-level comma) a computed update target (#9298,
+/// #9369).
 fn yq_has_computed_update_target(path_expr: &Expr) -> bool {
     match unwrap_paren(path_expr) {
         Expr::Comma(members) => members.iter().any(yq_has_computed_update_target),
-        _ => is_yq_computed_update_target(path_expr),
+        _ => is_yq_computed_update_target_with(path_expr, true),
     }
 }
 
@@ -116181,7 +116332,7 @@ fn run_yq_built_collection_update_filter(
             return Ok(());
         }
         _ if !is_yq_built_collection_head_member(path_expr)
-            && (!is_yq_computed_update_target(path_expr)
+            && (!is_yq_computed_update_target_with(path_expr, true)
                 || yq_misses_key_of_merged_mapping(path_expr, doc)) =>
         {
             return Ok(());
@@ -116351,6 +116502,7 @@ fn recoverable_write_members(expr: &Expr) -> Option<&[Expr]> {
         .iter()
         .all(|member| {
             is_yq_built_collection_head_member(member)
+                || is_yq_computed_update_target(member)
                 || (is_yq_grammar_write_target(member) && !fans_out(member))
         })
         .then_some(members)
