@@ -20321,12 +20321,14 @@ fn resolve_fold_target<W: AsRef<[u64]> + Clone>(
     })
 }
 
+type FoldTargetParts<'a> = (&'a Expr, &'a str, Vec<(&'a str, &'a Expr)>);
+
 /// Extract `(source, loop_var, hoisted_reads)` from a single-variable `ireduce` pattern
 /// (including the parser's `#6088` node-read tuple rewrite `(SRC) | [., [READ], ...]`).
 fn fold_target_parts<'a>(
     input: &'a Expr,
     patterns: &'a [succinctly::jq::Pattern],
-) -> Option<(&'a Expr, &'a str, Vec<(&'a str, &'a Expr)>)> {
+) -> Option<FoldTargetParts<'a>> {
     use succinctly::jq::Pattern;
     match (patterns, strip_parens(input)) {
         ([Pattern::Var(name)], _) if name != "_" && !name.starts_with("// ") => {
