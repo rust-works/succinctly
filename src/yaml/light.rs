@@ -8902,6 +8902,8 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
     struct PendingMapping {
         mapping: Vec<OwnedValue>,
         slots: Vec<PendingSlot>,
+        is_sequence: bool,
+        list_alias_bp: Option<usize>,
     }
 
     fn step(key: &YamlField<'_, impl AsRef<[u64]>>) -> OwnedValue {
@@ -8956,15 +8958,31 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
                 // Record the raw merge layout of any mapping holding a real `<<` merge (#8482).
                 let mut raw_slots: Vec<PendingSlot> = Vec::new();
                 let mut has_merge_slot = false;
+                let mut has_seq_merge = false;
+                let mut list_alias_bp = None;
                 for raw_field in fields.listed() {
                     let key_value = raw_field.key();
                     let is_merge = is_spec_merge_key(&raw_field.key_cursor, &key_value);
                     if is_merge {
+                        let vc = raw_field.value_cursor;
+                        let raw_val = vc.value();
+                        let is_seq = matches!(raw_val, YamlValue::Sequence(_));
+                        let alias_seq_bp = match raw_val {
+                            YamlValue::Alias {
+                                target: Some(t), ..
+                            } => matches!(vc.resolve_alias_chain(), Some(YamlValue::Sequence(_)))
+                                .then_some(t.bp_pos),
+                            _ => None,
+                        };
                         let srcs: Vec<YamlCursor<'a, W>> = if spec_mode {
                             spec_merge_sources(raw_field.value_cursor)
                                 .into_iter()
                                 .flatten()
                                 .collect()
+                        } else if alias_seq_bp.is_some() {
+                            let mut s: Vec<_> = traversal_sources(raw_field.value_cursor).collect();
+                            s.reverse();
+                            s
                         } else {
                             let mut s: Vec<_> = merge_sources_tagged(raw_field.value_cursor)
                                 .into_iter()
@@ -8973,10 +8991,12 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
                             s.reverse();
                             s
                         };
-                        if srcs.is_empty() {
+                        if srcs.is_empty() && alias_seq_bp.is_none() {
                             raw_slots.push(PendingSlot::Own("<<".into()));
                         } else {
                             has_merge_slot = true;
+                            has_seq_merge |= is_seq;
+                            list_alias_bp = list_alias_bp.or(alias_seq_bp);
                             let pending_srcs = srcs
                                 .into_iter()
                                 .map(|src| PendingSource {
@@ -8997,6 +9017,8 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
                     pending_mappings.push(PendingMapping {
                         mapping: path.clone(),
                         slots: raw_slots,
+                        is_sequence: has_seq_merge,
+                        list_alias_bp,
                     });
                 }
 
@@ -9157,6 +9179,8 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
                 })
                 .collect(),
             spec_mode,
+            is_sequence: pm.is_sequence,
+            list_alias: pm.list_alias_bp.and_then(|bp| homes.get(&bp).cloned()),
         })
         .collect();
     (members, mappings)
