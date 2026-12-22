@@ -9157,6 +9157,13 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
         return None;
     }
     let cursor = cursor?;
+    // #9171, #6101: a re-index bridge cursor is synthetic JSON, not a YAML source node; fall
+    // through so `tostring` / `to_yaml` consults `node_text::of(&owned)` recovered by the bridge.
+    if super::presentation_bridge::active()
+        && super::presentation_bridge::has_document(cursor.doc_text().as_ptr() as usize)
+    {
+        return None;
+    }
     // An alias node is encoded as the reference it is (`*x`), whatever it points at.
     let alias = cursor.alias();
     let container = matches!(owned, OwnedValue::Array(_) | OwnedValue::Object(_));
