@@ -29291,8 +29291,21 @@ fn navigated_write_may_share<W: AsRef<[u64]> + Clone>(
     expr: &Expr,
     cursor: YamlCursor<'_, W>,
 ) -> bool {
+    let include_self = jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::RecursiveDescent
+                | Expr::RecursiveDescentWithKeys
+                | Expr::Builtin(
+                    Builtin::Recurse
+                        | Builtin::RecurseDown
+                        | Builtin::RecurseF(_)
+                        | Builtin::RecurseCond(..)
+                )
+        )
+    });
     alias_identity::navigated_alias_write(expr)
-        .is_some_and(|nav| answers_hold_an_alias(nav, cursor, false))
+        .is_some_and(|nav| answers_hold_an_alias(nav, cursor, include_self))
 }
 
 /// Whether `expr` starts by navigating to several nodes of the document (`.svcs[] | .env.X += 1`)

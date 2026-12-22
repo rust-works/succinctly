@@ -2813,6 +2813,11 @@ pub mod alias_identity {
         /// write passes *through* an external-anchor member, drained by [`mirror_after_write`] /
         /// [`mirror_and_rebase_after_del`] (#8281).
         external_written: RefCell<Vec<(usize, Vec<OwnedValue>)>>,
+        /// Merged member paths whose source lies outside a navigated subtree (#4223), skipped by
+        /// `resolve_recursive_descent_sink` (`merged_keys_at`).
+        external_merged: Vec<Vec<OwnedValue>>,
+        /// Whether the navigated subtree root `[]` itself is an untouched alias node (#4223).
+        root_is_alias: bool,
     }
 
     impl AliasTable {
@@ -2870,6 +2875,8 @@ pub mod alias_identity {
                 external_groups: Vec::new(),
                 external_by_member: std::collections::HashMap::new(),
                 external_written: RefCell::new(Vec::new()),
+                external_merged: Vec::new(),
+                root_is_alias: false,
             }
         }
 
@@ -2921,6 +2928,8 @@ pub mod alias_identity {
                 rebuilt_paths: self.rebuilt_paths.clone(),
                 rebuilt_keys: self.rebuilt_keys.clone(),
                 external_written: RefCell::new(next.external_written),
+                external_merged: self.external_merged.clone(),
+                root_is_alias: self.root_is_alias,
                 ..table
             }
         }
@@ -3113,9 +3122,7 @@ pub mod alias_identity {
             for (idx, members) in self.external_groups.iter().enumerate() {
                 let rebased_members: Vec<Vec<OwnedValue>> =
                     members.iter().filter_map(|m| rebase_path(m, ops)).collect();
-                if rebased_members.len() >= 2
-                    || (!new_merged.is_empty() && !rebased_members.is_empty())
-                {
+                if !rebased_members.is_empty() {
                     let entry = written.iter().find(|(group, _)| *group == idx);
                     if let Some(canon) = entry.and_then(|(_, canon)| rebase_path(canon, ops)) {
                         new_external_written.push((new_external_groups.len(), canon));
@@ -3129,6 +3136,12 @@ pub mod alias_identity {
                 .with_merged_mappings(new_mappings);
             table.orig_defs = new_orig_defs;
             table.external_written = RefCell::new(new_external_written);
+            table.external_merged = self
+                .external_merged
+                .iter()
+                .filter_map(|p| rebase_path(p, ops))
+                .collect();
+            table.root_is_alias = self.root_is_alias;
             table.wrote.set(true);
             table.exploded.set(self.exploded.get());
             table.rebased = true;
@@ -3209,6 +3222,12 @@ pub mod alias_identity {
                 || self.external_by_member.contains_key(key)
                 || self.merged_prefixes.contains(key)
                 || self.merged_by_member.contains_key(key)
+                || (self.root_is_alias && key.is_empty())
+                || self.external_merged.iter().any(|p| {
+                    p.split_last()
+                        .and_then(|(_, parent)| position_key(parent))
+                        .is_some_and(|pk| pk.starts_with(key))
+                })
         }
 
         /// Whether `path` sits at or below a path replaced by an earlier write stage (#8139).
@@ -3641,11 +3660,20 @@ pub mod alias_identity {
                 Some(path[prefix.len()..].to_vec())
             }
 
+            let doc_check = pre.or(self.pristine.as_ref());
+            let mut root_is_alias =
+                prefix.is_empty() && self.root_is_alias && !self.is_rebuilt(&[]);
             let mut resolved = prefix.to_vec();
             for _ in 0..self.hop_bound() {
                 let mut redirected = None;
                 for cut in 1..=resolved.len() {
                     if let Some(def) = self.anchor_for(&resolved[..cut]) {
+                        if cut == resolved.len()
+                            && !self.is_rebuilt(&resolved)
+                            && !doc_check.is_some_and(|d| !same_node(d, &resolved, def))
+                        {
+                            root_is_alias = true;
+                        }
                         let mut next = vec_with_capacity(def.len() + resolved.len() - cut);
                         next.extend_from_slice(def);
                         next.extend_from_slice(&resolved[cut..]);
@@ -3657,6 +3685,13 @@ pub mod alias_identity {
                     Some(next) => resolved = next,
                     None => break,
                 }
+            }
+            if !root_is_alias
+                && !self.external_by_member.is_empty()
+                && !self.is_rebuilt(&resolved)
+                && position_key(&resolved).is_some_and(|k| self.external_by_member.contains_key(&k))
+            {
+                root_is_alias = true;
             }
 
             // Re-home anchors, nested aliases, and merges outside `resolved` onto survivors (#9438).
@@ -3725,8 +3760,25 @@ pub mod alias_identity {
                     fallbacks,
                 });
             }
-            if new_merged.is_empty() && new_external_groups.iter().all(|g| g.len() < 2) {
-                new_external_groups.clear();
+            let mut new_external_merged: Vec<Vec<OwnedValue>> = self
+                .external_merged
+                .iter()
+                .filter_map(|p| strip_prefix(p, &resolved))
+                .collect();
+            for m in &self.merged {
+                if let Some(member) = strip_prefix(&m.member, &resolved) {
+                    let live = !self.is_rebuilt(&m.member)
+                        && !doc_check.is_some_and(|d| {
+                            !same_node(d, &m.member, &m.render_home)
+                                && !unlisted_member(d, &m.member, &m.render_home)
+                        });
+                    if live
+                        && !new_merged.iter().any(|nm| nm.member == member)
+                        && !new_external_merged.iter().any(|em| em == &member)
+                    {
+                        new_external_merged.push(member);
+                    }
+                }
             }
 
             let mut new_mappings = Vec::new();
@@ -3766,9 +3818,11 @@ pub mod alias_identity {
             }
 
             if new_groups.is_empty()
-                && new_external_groups.iter().all(|g| g.len() < 2)
+                && new_external_groups.is_empty()
                 && new_merged.is_empty()
+                && new_external_merged.is_empty()
                 && new_mappings.is_empty()
+                && !root_is_alias
             {
                 return None;
             }
@@ -3776,6 +3830,8 @@ pub mod alias_identity {
                 .with_external_groups(new_external_groups)
                 .with_merged(new_merged)
                 .with_merged_mappings(new_mappings);
+            table.external_merged = new_external_merged;
+            table.root_is_alias = root_is_alias;
             if !table.merged.is_empty() {
                 table.lent = src
                     .lent
@@ -4028,6 +4084,10 @@ pub mod alias_identity {
             };
             let (cut, link) = table.exploded_links(exploded);
             let mut next = table.relinked(&cut, &link);
+            if exploded(&[]) {
+                next.root_is_alias = false;
+            }
+            next.external_merged.retain(|p| !exploded(p));
             let lent_exploded: HashSet<Vec<u8>> = table
                 .lent
                 .iter()
@@ -7421,20 +7481,19 @@ pub mod alias_identity {
     /// alias (`.y.k.q` on `i: &i [1, 2] / o: &o {k: {q: *i}} / y: *o`) is recognised too, while a
     /// non-alias child reached through an alias (`.y[0]`, `.y.k`) returns `false`.
     pub(crate) fn is_alias_at(doc: &OwnedValue, components: &[Expr]) -> bool {
-        if components.is_empty() {
-            return false;
-        }
         with_table(|table| is_alias_at_in_table(doc, components, table)).unwrap_or(false)
     }
 
     /// Merged keys (`<<: *m`) at `components` in `doc` (following intermediate aliases so explicit
-    /// steps through an alias reach the anchor's merging mapping, #9354). Used by
+    /// steps through an alias reach the anchor's merging mapping, #9354, #4223). Used by
     /// `resolve_recursive_descent_sink` so `..` / `...` skip merged members rather than updating a
     /// shared source twice.
     #[cold]
     #[inline(never)]
     pub(crate) fn merged_keys_at(doc: &OwnedValue, components: &[Expr]) -> Vec<String> {
-        if !with_table(|table| !table.merged.is_empty()).unwrap_or(false) {
+        if !with_table(|table| !table.merged.is_empty() || !table.external_merged.is_empty())
+            .unwrap_or(false)
+        {
             return Vec::new();
         }
         let mut paths = vec![rebuild(components.to_vec())];
@@ -7447,9 +7506,11 @@ pub mod alias_identity {
                     table
                         .merged
                         .iter()
-                        .filter_map(|m| match m.member.split_last() {
+                        .map(|m| m.member.as_slice())
+                        .chain(table.external_merged.iter().map(Vec::as_slice))
+                        .filter_map(|member| match member.split_last() {
                             Some((OwnedValue::String(key), parent))
-                                if parent == steps.as_slice() && !table.is_rebuilt(&m.member) =>
+                                if parent == steps.as_slice() && !table.is_rebuilt(member) =>
                             {
                                 Some(key.to_string())
                             }
@@ -7535,7 +7596,10 @@ pub mod alias_identity {
     }
 
     fn is_alias_at_in_table(doc: &OwnedValue, components: &[Expr], table: &AliasTable) -> bool {
-        if table.alias_group.is_empty() {
+        if components.is_empty() {
+            return table.root_is_alias && !table.is_rebuilt(&[]);
+        }
+        if table.alias_group.is_empty() && table.external_by_member.is_empty() {
             return false;
         }
         let mut prefix: Vec<OwnedValue> = Vec::new();
@@ -7550,27 +7614,48 @@ pub mod alias_identity {
             }
             prefix.push(step);
             for _ in 0..table.hop_bound() {
-                let Some(&group_idx) = table.alias_group.get(&key) else {
-                    break;
-                };
-                let def = &table.groups[group_idx].0;
-                if !same_node(doc, &prefix, def) {
-                    break;
+                if let Some(&group_idx) = table.alias_group.get(&key) {
+                    let def = &table.groups[group_idx].0;
+                    if !same_node(doc, &prefix, def) {
+                        break;
+                    }
+                    if i + 1 == components.len() {
+                        return true;
+                    }
+                    // An explicit step goes through this alias. The table names aliases inside the
+                    // anchor's node by the anchor's position, so the rest of the path is read
+                    // there.
+                    prefix.clear();
+                    prefix.extend_from_slice(def);
+                    key.clear();
+                    if !def
+                        .iter()
+                        .all(|step| push_step_key(&mut key, step).is_some())
+                    {
+                        return false;
+                    }
+                    continue;
                 }
-                if i + 1 == components.len() {
-                    return true;
-                }
-                // An explicit step goes through this alias. The table names aliases inside the
-                // anchor's node by the anchor's position, so the rest of the path is read there.
-                prefix.clear();
-                prefix.extend_from_slice(def);
-                key.clear();
-                if !def
-                    .iter()
-                    .all(|step| push_step_key(&mut key, step).is_some())
+                if let Some(&ext_idx) = table
+                    .external_by_member
+                    .get(&key)
+                    .filter(|_| !table.is_rebuilt(&prefix))
                 {
-                    return false;
+                    if i + 1 == components.len() {
+                        return true;
+                    }
+                    if let Some((first, first_key)) = table.external_groups[ext_idx]
+                        .first()
+                        .filter(|f| f.as_slice() != prefix.as_slice() && same_node(doc, &prefix, f))
+                        .and_then(|f| position_key(f).map(|fk| (f, fk)))
+                    {
+                        prefix.clear();
+                        prefix.extend_from_slice(first);
+                        key = first_key;
+                        continue;
+                    }
                 }
+                break;
             }
         }
         false
@@ -9605,7 +9690,11 @@ pub mod alias_identity {
             groups
                 .iter()
                 .any(|(anchor, aliases)| meets(anchor) || aliases.iter().any(meets))
-                || external.iter().flatten().any(meets)
+                || external
+                    .iter()
+                    .filter(|g| g.len() >= 2)
+                    .flatten()
+                    .any(meets)
                 || table.merged.iter().any(|merged| {
                     [&merged.member, &merged.write_home, &merged.render_home]
                         .into_iter()
@@ -140968,7 +141057,8 @@ fn yq_del_node_is_alias(node: &YqDelNode, doc: &OwnedValue) -> bool {
         return false;
     };
     if path.is_empty() {
-        return yq_update_target_is_alias::active();
+        return yq_update_target_is_alias::active()
+            || (alias_identity::active() && alias_identity::is_alias_at(doc, &[]));
     }
     if !alias_identity::active() {
         return false;
