@@ -122,10 +122,11 @@ use super::expr::KeyNode;
 use super::expr::TomlCommentSource;
 use super::expr::YqOutputEncoder;
 use super::expr::{
-    ArithOp, ArithSettleMemo, AssignOp, BindOrigin, BindSliceMembers, BindSliceSlot, BoundBody,
-    Builtin, CompareOp, Expr, FormatType, FuncDefData, Literal, MetaSlot, NodePos, NodePosChildren,
-    NumberKey, ObjectEntry, ObjectKey, Origin, Pattern, PipeStages, PureArgRoute, SharedArg,
-    StringPart, Tracked, YqAsWithOuter, YqBindSlot, YqBindStep, YqConstructedNodes, YqOuterDoc,
+    ArithOp, ArithSettleMemo, AssignOp, BindEntriesSource, BindOrigin, BindSliceMembers,
+    BindSliceSlot, BoundBody, Builtin, CompareOp, Expr, FormatType, FuncDefData, Literal, MetaSlot,
+    NodePos, NodePosChildren, NumberKey, ObjectEntry, ObjectKey, Origin, Pattern, PipeStages,
+    PureArgRoute, SharedArg, StringPart, Tracked, YqAsWithOuter, YqBindSlot, YqBindStep,
+    YqConstructedNodes, YqOuterDoc,
 };
 use super::node_text;
 use super::path_mode::{DocNodes, DocVal, NodeKind, Route};
@@ -54265,6 +54266,100 @@ impl<V: DocumentValue> SliceSlot<V> {
     }
 }
 
+/// Source of a yq `to_entries` array's live member cursors (#8488, #7062).
+enum EntriesSource<V: DocumentValue> {
+    /// `to_entries` over a sequence or slice: `.value` steps onto element `i`, `.key` is synthetic.
+    Seq(Rc<SliceMembers<V>>),
+    /// `to_entries` over a document mapping: `.key` and `.value` step onto member `i`'s cursors.
+    Map(Vec<(V::Cursor, V::Cursor)>),
+}
+
+/// Live `.key` and `.value` slots of one `to_entries` entry (#8488, #7062).
+struct EntrySlots<V: DocumentValue> {
+    key: SliceSlot<V>,
+    value: SliceSlot<V>,
+}
+
+impl<V: DocumentValue> EntrySlots<V> {
+    fn field(&self, name: &str) -> Option<&SliceSlot<V>> {
+        match name {
+            "key" => Some(&self.key),
+            "value" => Some(&self.value),
+            _ => None,
+        }
+    }
+}
+
+impl<V: DocumentValue> EntriesSource<V> {
+    fn anchor_cursor(&self) -> Option<V::Cursor> {
+        match self {
+            Self::Seq(inner) => inner.anchor_cursor(),
+            Self::Map(pairs) => pairs.first().map(|(key_c, _)| *key_c),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Seq(inner) => inner.len(),
+            Self::Map(pairs) => pairs.len(),
+        }
+    }
+
+    fn get_entry(&self, index: usize) -> Option<EntrySlots<V>> {
+        match self {
+            Self::Seq(inner) => match inner.get_slot(index) {
+                SliceSlot::None => None,
+                value => Some(EntrySlots {
+                    key: SliceSlot::None,
+                    value,
+                }),
+            },
+            Self::Map(pairs) => pairs.get(index).map(|&(key_c, val_c)| EntrySlots {
+                key: SliceSlot::Cursor(key_c),
+                value: SliceSlot::Cursor(val_c),
+            }),
+        }
+    }
+
+    fn range(&self, range: core::ops::Range<usize>) -> Option<Self> {
+        match self {
+            Self::Seq(inner) => inner.range(range).map(|sub| Self::Seq(Rc::new(sub))),
+            Self::Map(pairs) => pairs.get(range).map(|slice| Self::Map(slice.to_vec())),
+        }
+    }
+
+    fn to_bind(&self) -> Option<BindEntriesSource> {
+        match self {
+            Self::Seq(inner) => inner
+                .to_bind()
+                .map(|bm| BindEntriesSource::Seq(Box::new(bm))),
+            Self::Map(pairs) => pairs.first().map(|(key_c, _)| BindEntriesSource::Map {
+                document: key_c.document_token(),
+                pairs: pairs
+                    .iter()
+                    .map(|(k, v)| (k.node_id(), v.node_id()))
+                    .collect(),
+            }),
+        }
+    }
+
+    fn from_bind(bm: &BindEntriesSource, anchor: &V::Cursor) -> Option<Self> {
+        match bm {
+            BindEntriesSource::Seq(inner) => {
+                SliceMembers::from_bind(inner, anchor).map(|m| Self::Seq(Rc::new(m)))
+            }
+            BindEntriesSource::Map { document, pairs } => {
+                let mut out = (*document == anchor.document_token())
+                    .then(|| vec_with_capacity(pairs.len()))?;
+                for &(key_id, val_id) in pairs {
+                    out.push((anchor.at_node_id(key_id)?, anchor.at_node_id(val_id)?));
+                }
+                Some(Self::Map(out))
+            }
+        }
+    }
+}
+
 enum SliceMembers<V: DocumentValue> {
     /// A contiguous slice of a document sequence (#8444): O(1) to build and O(1) per lookup via
     /// the sequence's element memo. `seq_cursor` is the sequence node itself (for `'static`
@@ -54278,11 +54373,11 @@ enum SliceMembers<V: DocumentValue> {
     /// Explicit per-slot cursors or nested slices from a collected yq sequence such as
     /// `[.a[]]`, `[.a[1:][]]`, `[.a[1], .a[2]]`, or `[.a[1:], .a[2:]]` (#8483, #8488).
     Items(Vec<SliceSlot<V>>),
-    /// `to_entries` over a yq sequence or slice (#8488): indexing slot `i` yields a
-    /// [`Self::Entry`] whose `.value` field steps onto element `i`'s live node.
-    ToEntries(Rc<Self>),
-    /// One `{"key": k, "value": v}` entry produced by `to_entries` over a sequence/slice (#8488).
-    Entry(SliceSlot<V>),
+    /// `to_entries` over a yq sequence, slice, or mapping (#8488, #7062): indexing slot `i`
+    /// yields a [`Self::Entry`] whose `.key`/`.value` fields step onto member `i`'s live nodes.
+    ToEntries(EntriesSource<V>),
+    /// One `{"key": k, "value": v}` entry produced by `to_entries` (#8488, #7062).
+    Entry(EntrySlots<V>),
 }
 
 impl<V: DocumentValue> SliceMembers<V> {
@@ -54296,8 +54391,8 @@ impl<V: DocumentValue> SliceMembers<V> {
                 SliceSlot::Nested(m) => m.anchor_cursor(),
                 SliceSlot::None => None,
             }),
-            Self::ToEntries(inner) => inner.anchor_cursor(),
-            Self::Entry(slot) => match slot {
+            Self::ToEntries(source) => source.anchor_cursor(),
+            Self::Entry(entry) => match &entry.value {
                 SliceSlot::Cursor(c) => Some(*c),
                 SliceSlot::Nested(m) => m.anchor_cursor(),
                 SliceSlot::None => None,
@@ -54311,7 +54406,7 @@ impl<V: DocumentValue> SliceMembers<V> {
         match self {
             Self::Range { len, .. } => *len,
             Self::Items(items) => items.len(),
-            Self::ToEntries(inner) => inner.len(),
+            Self::ToEntries(source) => source.len(),
             Self::Entry(_) => 0,
         }
     }
@@ -54360,7 +54455,7 @@ impl<V: DocumentValue> SliceMembers<V> {
                 })
             }
             Self::Items(items) => items.get(range).map(|slice| Self::Items(slice.to_vec())),
-            Self::ToEntries(inner) => inner.range(range).map(|sub| Self::ToEntries(Rc::new(sub))),
+            Self::ToEntries(source) => source.range(range).map(Self::ToEntries),
             Self::Entry(_) => None,
         }
     }
@@ -54401,10 +54496,11 @@ impl<V: DocumentValue> SliceMembers<V> {
             Self::Items(items) => Some(BindSliceMembers::Items(
                 items.iter().map(SliceSlot::to_bind).collect(),
             )),
-            Self::ToEntries(inner) => inner
-                .to_bind()
-                .map(|bm| BindSliceMembers::ToEntries(Box::new(bm))),
-            Self::Entry(slot) => Some(BindSliceMembers::Entry(slot.to_bind())),
+            Self::ToEntries(source) => source.to_bind().map(BindSliceMembers::ToEntries),
+            Self::Entry(entry) => Some(BindSliceMembers::Entry {
+                key: entry.key.to_bind(),
+                value: entry.value.to_bind(),
+            }),
         }
     }
 
@@ -54439,10 +54535,13 @@ impl<V: DocumentValue> SliceMembers<V> {
                     .map(|s| SliceSlot::from_bind(s, anchor))
                     .collect(),
             )),
-            BindSliceMembers::ToEntries(inner) => {
-                Self::from_bind(inner, anchor).map(|m| Self::ToEntries(Rc::new(m)))
+            BindSliceMembers::ToEntries(source) => {
+                EntriesSource::from_bind(source, anchor).map(Self::ToEntries)
             }
-            BindSliceMembers::Entry(slot) => Some(Self::Entry(SliceSlot::from_bind(slot, anchor))),
+            BindSliceMembers::Entry { key, value } => Some(Self::Entry(EntrySlots {
+                key: SliceSlot::from_bind(key, anchor),
+                value: SliceSlot::from_bind(value, anchor),
+            })),
         }
     }
 
@@ -55941,17 +56040,14 @@ fn slice_member_child<V: DocumentValue>(
     child: OwnedValue,
     next: &mut Option<(usize, V::Elements)>,
 ) -> PathNode<V> {
-    if let SliceMembers::Entry(slot) = members {
-        return match (expr, component) {
-            (Expr::Field(name), Some(OwnedValue::String(k)))
-                if name == "value" && k.as_ref() == "value" =>
-            {
-                match slot {
-                    SliceSlot::Cursor(c) => PathNode::At(*c),
-                    SliceSlot::Nested(m) => PathNode::Owned(Rc::new(child), Some(Rc::clone(m))),
-                    SliceSlot::None => PathNode::Owned(Rc::new(child), None),
-                }
-            }
+    if let SliceMembers::Entry(entry) = members {
+        let slot = match component {
+            Some(OwnedValue::String(k)) => entry.field(k),
+            _ => None,
+        };
+        return match slot {
+            Some(SliceSlot::Cursor(c)) => PathNode::At(*c),
+            Some(SliceSlot::Nested(m)) => PathNode::Owned(Rc::new(child), Some(Rc::clone(m))),
             _ => PathNode::Owned(Rc::new(child), None),
         };
     }
@@ -55959,12 +56055,13 @@ fn slice_member_child<V: DocumentValue>(
     if len != Some(members.len()) {
         return PathNode::Owned(Rc::new(child), None);
     }
-    if let SliceMembers::ToEntries(inner) = members {
+    if let SliceMembers::ToEntries(source) = members {
         return match (expr, component) {
             (Expr::Index { .. } | Expr::Iterate, Some(OwnedValue::Int(i))) => {
-                let slot = usize::try_from(*i).map_or(SliceSlot::None, |idx| inner.get_slot(idx));
-                let entry_members =
-                    (!matches!(slot, SliceSlot::None)).then(|| Rc::new(SliceMembers::Entry(slot)));
+                let entry_members = usize::try_from(*i)
+                    .ok()
+                    .and_then(|idx| source.get_entry(idx))
+                    .map(|entry| Rc::new(SliceMembers::Entry(entry)));
                 PathNode::Owned(Rc::new(child), entry_members)
             }
             (Expr::Slice { start, end, .. }, None) => {
@@ -66874,9 +66971,6 @@ fn yq_slice_or_entries_meta_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> 
         .iter()
         .take_while(|stage| path_context_is_navigational(stage))
         .count();
-    if head_len == 0 {
-        return None;
-    }
     let (head, rest) = exprs.split_at(head_len);
     let head_has_slice = head.iter().any(stage_builds_a_slice);
     let head_ends_in_element =
@@ -70305,7 +70399,17 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
     // evaluation it already had. `to_owned_cursor` materializes the container
     // the same way the fallback below would, so a decode failure surfaces
     // from that fallback rather than being re-reported here.
-    if let Some((family, f)) = map_family_positioned_builtin(builtin) {
+    let positioned_map =
+        map_family_positioned_builtin(builtin).or_else(|| match (S::TAG, builtin) {
+            (EvalTag::Yq, Builtin::WithEntries(f))
+                if expr_reads_any_yq_node_getter(f)
+                    && owned_identity_pipe_supported(owned_identity_body_stages(f)) =>
+            {
+                Some((MapFamily::WithEntries, f.as_ref()))
+            }
+            _ => None,
+        });
+    if let Some((family, f)) = positioned_map {
         if let Some(c) = cursor {
             // STYLE-0012: neither raises nor suppresses -- a failure to
             // materialize the container here hands the stage back to the
@@ -73482,28 +73586,27 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         }
         if let Some(members) = self.slice_members.as_deref() {
             match members {
-                SliceMembers::Entry(slot) => {
-                    if matches!(&component, OwnedValue::String(k) if k.as_ref() == "value") {
-                        match slot {
-                            SliceSlot::Cursor(c) => {
+                SliceMembers::Entry(entry) => {
+                    if let OwnedValue::String(k) = &component {
+                        match entry.field(k) {
+                            Some(SliceSlot::Cursor(c)) => {
                                 child.meta_cursor = Some(*c);
                                 child.exact_meta_cursor = true;
                                 child.meta =
                                     (child.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
                             }
-                            SliceSlot::Nested(m) => {
+                            Some(SliceSlot::Nested(m)) => {
                                 child.slice_members = Some(Rc::clone(m));
                             }
-                            SliceSlot::None => {}
+                            _ => {}
                         }
                     }
                 }
-                SliceMembers::ToEntries(inner) => {
-                    if parent.as_array().map(<[OwnedValue]>::len) == Some(inner.len()) {
+                SliceMembers::ToEntries(source) => {
+                    if parent.as_array().map(<[OwnedValue]>::len) == Some(source.len()) {
                         if let Some(idx) = owned_int_index(&component) {
-                            let slot = inner.get_slot(idx);
-                            if !matches!(slot, SliceSlot::None) {
-                                child.slice_members = Some(Rc::new(SliceMembers::Entry(slot)));
+                            if let Some(entry) = source.get_entry(idx) {
+                                child.slice_members = Some(Rc::new(SliceMembers::Entry(entry)));
                             }
                         }
                     }
@@ -73616,6 +73719,18 @@ impl<V: DocumentValue> OwnedIdentity<V> {
     /// *positioned at* the key node has that key (`.a.b | key | tostring |
     /// key` is `"b"` in yq v4.53.3), whereas the live key node itself has
     /// none -- that is `key_node` above, and `cursor_key`'s own answer.
+    /// Whether this identity's immediate parent in `ancestors` is a synthetic `to_entries`
+    /// `{"key": k, "value": v}` entry (#7062): its `"key"` and `"value"` fields are synthetic
+    /// entry keys at line 0, not the source mapping's key node.
+    fn parent_is_to_entries_entry(&self) -> bool {
+        self.ancestor_slice_meta
+            .as_deref()
+            .and_then(|metas| metas.last())
+            .is_some_and(|meta| {
+                matches!(meta.slice_members.as_deref(), Some(SliceMembers::Entry(_)))
+            })
+    }
+
     /// Whether this identity currently stands on a mapping key node (#8585): either explicitly
     /// flagged by `key`/yq `first` (`self.key_node`), or an unrebuilt live cursor whose document
     /// slot is `CursorSlot::Key`.
@@ -77261,12 +77376,10 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
             if let Some((parent, name)) = renamed {
                 out_id = out_id.standing_at(parent, name);
             }
-            if matches!(strip_parens(stage), Expr::Builtin(Builtin::ToEntries)) {
-                if let Some(source) = owned_identity_slice_source::<S, V>(id, value) {
-                    if output.as_array().map(<[OwnedValue]>::len) == Some(source.len()) {
-                        out_id.slice_members = Some(Rc::new(SliceMembers::ToEntries(source)));
-                    }
-                }
+            if S::TAG == EvalTag::Yq
+                && matches!(strip_parens(stage), Expr::Builtin(Builtin::ToEntries))
+            {
+                out_id.slice_members = yq_to_entries_slice_members::<V>(id, output);
             }
             if matches!(strip_parens(stage), Expr::Builtin(Builtin::KeysUnsorted)) {
                 if let (Some(c), Some(arr)) = (id.yq_exact_cursor(), output.as_array()) {
@@ -77297,6 +77410,50 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
             out_id
         }
     }))
+}
+
+/// Live member cursors for yq `to_entries` over a slice, live sequence, or live mapping
+/// (#8488, #7062): sequence/slice entries carry `.value`'s slot; mapping entries carry both
+/// `.key` and `.value` cursors.
+#[cold]
+#[inline(never)]
+fn yq_to_entries_slice_members<V: DocumentValue>(
+    id: &OwnedIdentity<V>,
+    output: &OwnedValue,
+) -> Option<Rc<SliceMembers<V>>> {
+    let out_len = output.as_array().map(<[OwnedValue]>::len)?;
+    if out_len == 0 {
+        return None;
+    }
+    if let Some(members) = &id.slice_members {
+        return (out_len == members.len()).then(|| {
+            Rc::new(SliceMembers::ToEntries(EntriesSource::Seq(Rc::clone(
+                members,
+            ))))
+        });
+    }
+    let cursor = id.yq_exact_cursor()?;
+    if yq_unexploded_alias(&cursor) {
+        return None;
+    }
+    let val = cursor.value();
+    if let Some(list) = val.as_array() {
+        return Some(Rc::new(SliceMembers::ToEntries(EntriesSource::Seq(
+            Rc::new(SliceMembers::Range {
+                seq_cursor: Some(cursor),
+                list,
+                start: 0,
+                len: out_len,
+            }),
+        ))));
+    }
+    let mut fields = val.as_object_rendered()?;
+    let mut pairs = vec_with_capacity(out_len);
+    while let Some((key_c, val_c, rest)) = fields.uncons_cursors() {
+        pairs.push((key_c, val_c));
+        fields = rest;
+    }
+    (pairs.len() == out_len).then(|| Rc::new(SliceMembers::ToEntries(EntriesSource::Map(pairs))))
 }
 
 /// Key-node cursors for yq `keys` / `keys_unsorted` over a live mapping cursor (#9386), so
@@ -78817,12 +78974,12 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
         && yq_pipe_may_reemit(f);
     // yq's `map_values(f)` is `.[] |= f`, so `f` is a write's right side (#8096); not `with_entries`.
     let write_rhs = matches!(family, MapFamily::MapValues).then(super::eval::yq_write_rhs::enter);
-    // #8488: `with_entries` runs its body over the `to_entries` entries of a slice or live
-    // sequence, so each entry's `.value` keeps its member cursor.
+    // #8488, #7062: `with_entries` runs its body over the `to_entries` entries of a slice, live
+    // sequence, or live mapping, so each entry's `.key` and `.value` keep their live cursors.
     let entries_id = if S::TAG == EvalTag::Yq && matches!(family, MapFamily::WithEntries) {
-        owned_identity_slice_source::<S, V>(id, container).map(|source| {
+        yq_to_entries_slice_members::<V>(id, &parent).map(|members| {
             let mut eid = id.clone();
-            eid.slice_members = Some(Rc::new(SliceMembers::ToEntries(source)));
+            eid.slice_members = Some(members);
             eid
         })
     } else {
@@ -80380,7 +80537,10 @@ fn owned_identity_member_key<S: EvalSemantics, V: DocumentValue>(
     if id.key_node != KeyNode::None || !(in_mapping || id.placed_index) {
         return Ok(None);
     }
-    let key = owned_identity_member_cursor(id).map(owned_identity_key_cursor::<S, V>);
+    let key = (!id.parent_is_to_entries_entry())
+        .then(|| owned_identity_member_cursor(id))
+        .flatten()
+        .map(owned_identity_key_cursor::<S, V>);
     let mut kid = id.clone().without_meta().with_key_node(true);
     if let Some(key) = key.transpose()?.flatten() {
         kid.meta_cursor = Some(key);
@@ -80659,6 +80819,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             // `key | (. + "x") | line`, while a synthetic sequence/slice index has no key node.
             if id.key_node == KeyNode::None
                 && S::TAG == EvalTag::Yq
+                && !id.parent_is_to_entries_entry()
                 && matches!(id.ancestors.last(), Some((parent, _)) if parent.as_object().is_some())
             {
                 if let Some(vc) = owned_identity_member_cursor(&id) {
@@ -81656,6 +81817,16 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                         Err(e) => Flow::Escaped(Control::Error(e)),
                     }
                 }
+                None if S::TAG == EvalTag::Yq
+                    && matches!(strip_parens(stage), Expr::Builtin(Builtin::ToEntries))
+                    && id.yq_exact_cursor().is_some() =>
+                {
+                    eval_yq_to_entries_cursor::<V>(
+                        id.yq_exact_cursor().expect("checked"),
+                        optional,
+                        &mut emit,
+                    )
+                }
                 None => eval_each_owned::<S>(
                     stage_expr,
                     &value,
@@ -81669,6 +81840,32 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 None => owned_identity_after_prefetch(upstream, escaped),
             }
         }
+    }
+}
+
+/// Evaluate yq `to_entries` against its live document cursor inside [`eval_owned_identity_stages`]
+/// (#7062) so typed non-string mapping keys (`~`, `True`, `5`, collections) match the cursor route
+/// instead of degrading to display strings through `owned_to_entries`.
+#[cold]
+#[inline(never)]
+fn eval_yq_to_entries_cursor<V: DocumentValue>(
+    cursor: V::Cursor,
+    optional: bool,
+    emit: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
+    match eval_builtin::<YqSemantics, V>(
+        &Builtin::ToEntries,
+        cursor.value(),
+        optional,
+        Some(cursor),
+    ) {
+        GenericResult::Owned(val) => match emit(val) {
+            Demand::Continue => Flow::Exhausted,
+            Demand::Stop => Flow::Stopped { pending: None },
+        },
+        GenericResult::None => Flow::Exhausted,
+        GenericResult::Error(err) => Flow::Escaped(Control::Error(err)),
+        _ => unreachable!("Builtin::ToEntries returns Owned, None, or Error"), // patchcov: coverage tolerate-line reason="unreachable: eval_builtin Builtin::ToEntries returns only Owned, None, or Error"
     }
 }
 
@@ -83007,6 +83204,11 @@ fn owned_identity_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
             let mut oid = id
                 .clone()
                 .rebuilt_by(stage, NodeShape::of_document(&node_value), output);
+            if S::TAG == EvalTag::Yq
+                && matches!(strip_parens(stage), Expr::Builtin(Builtin::ToEntries))
+            {
+                oid.slice_members = yq_to_entries_slice_members::<V>(&id, output);
+            }
             if want_pos && oid.meta & META_POS != 0 {
                 oid.pos_tree = update_pos::build_if_sourced(&cursor).and_then(|tree| {
                     // STYLE-0012: `cursor` was already materialized to produce `output`.
