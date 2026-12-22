@@ -164,17 +164,15 @@ fn test_stages_that_already_kept_presentation_5429() -> Result<()> {
 }
 
 /// What this slice leaves as it was, each a recorded gap (`docs/compliance/yq/limitations.md`): a
-/// scalar the stage copies out of a built value into a new one (yq: `- 1 # c0`, `k: "two" # c1`),
-/// a write to a built value (yq: `q: 'two' # cq`, decision 3's boundary), and arithmetic that
-/// changes the value (yq: `- 2 # bx`, decision 10).
+/// write to a built value (yq: `q: 'two' # cq`, decision 3's boundary) and arithmetic that changes
+/// the value (yq: `- 2 # bx`, decision 10). The scalar-copy rows this slice used to leave plain
+/// (`[.c[]] | [.[]]`, `[.c[]] | .[] as $z | [$z]`, `[.c[]] | {"k": .[1]}`) now keep their
+/// presentation (#9171, pinned in `tests/yq_cli/i9171.rs`).
 #[test]
 fn test_rows_this_slice_leaves_plain_5429() -> Result<()> {
     check(
         D,
         &[
-            ("[.c[]] | [.[]]", "- 1\n- two\n- 3\n"),
-            ("[.c[]] | .[] as $z | [$z]", "- 1\n- two\n- 3\n"),
-            ("[.c[]] | {\"k\": .[1]}", "k: two\n"),
             ("{\"p\": .b.p, \"q\": .b.q} | del(.p)", "q: two\n"),
             (
                 "{\"p\": .b.p, \"q\": .b.q} | sort_keys(.)",

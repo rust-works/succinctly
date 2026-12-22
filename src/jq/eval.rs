@@ -12961,6 +12961,9 @@ pub(crate) fn yq_spelled_elements_builtin<S: EvalSemantics>(
         )));
     }
     if matches!(builtin, Builtin::Unique) {
+        if let Some(srcs) = owned_elem_srcs(input) {
+            return Some(Ok(yq_unique_with_sources(items, srcs.to_vec())));
+        }
         let keyed = items
             .into_iter()
             .map(|item| (yq_dedup_key::<S>(Some(&item), false), item));
@@ -40284,6 +40287,9 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err(QueryResult::Error(e)) => Err(Some(e)),
         Err(_) => Err(None),
     };
+    let keep_bridged_srcs = S::TAG == EvalTag::Yq
+        && super::presentation_bridge::active()
+        && (f.is_pure_identity() || matches!(unwrap_paren(f), Expr::Builtin(Builtin::Select(_))));
     match value {
         StandardJson::Object(fields) => {
             // #1829: preserve a decode-failure key via its raw source span
@@ -40363,9 +40369,10 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 .collect();
             let is_live = |i: usize| last_of[keyed[i].0.as_str()] == i;
             // What each field becomes: an earlier entry of a repeated key is kept as read.
+            type LiveEntry = (OwnedValue, Option<super::value::SrcRef>);
             enum Rewritten {
                 Earlier(OwnedValue),
-                Live(Option<OwnedValue>),
+                Live(Option<LiveEntry>),
             }
             let mut rewritten: Vec<Rewritten> = vec_with_capacity(checked.len());
             let mut fields_left = checked.into_iter().enumerate();
@@ -40377,6 +40384,7 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     }
                     continue;
                 }
+                let value_cursor = field.value_cursor;
                 let value_to_insert = match rewrite(field.value) {
                     Ok(v) => v,
                     // #8233: yq raises at the last member that raises.
@@ -40392,6 +40400,13 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     }
                     Err(result) => return result,
                 };
+                let value_to_insert = value_to_insert.map(|v| {
+                    if keep_bridged_srcs {
+                        presented_at::<S, _>(&value_cursor, v)
+                    } else {
+                        (v, None)
+                    }
+                });
                 rewritten.push(Rewritten::Live(value_to_insert));
             }
             let dropped: Vec<bool> = rewritten
@@ -40399,16 +40414,20 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 .map(|r| matches!(r, Rewritten::Live(None)))
                 .collect();
             let mut result_map = super::eval_generic::ObjectBuilder::new();
+            let mut entry_srcs: Vec<Option<super::value::SrcRef>> = Vec::new();
             let mut guard = DisplayKeyGuard::default();
             for (i, outcome) in rewritten.into_iter().enumerate() {
                 let (key, is_fallback, key_cursor) = &keyed[i];
                 match outcome {
-                    Rewritten::Live(Some(value)) => {
+                    Rewritten::Live(Some((value, src))) => {
                         if !guard.check(result_map.map(), key, *is_fallback) {
                             return QueryResult::Error(EvalError::colliding_display_key(key));
                         }
                         result_map.note_key::<S, _>(key, key_cursor);
                         result_map.push::<S>(key.clone(), value);
+                        if keep_bridged_srcs {
+                            entry_srcs.push(src);
+                        }
                     }
                     Rewritten::Live(None) => {}
                     // Kept only while its key's live entry is.
@@ -40424,7 +40443,13 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             if copied_merge && f.is_pure_identity() && result_map.map().contains_key("<<") {
                 result_map.set_copied_merge();
             }
-            QueryResult::Owned(OwnedValue::Object(result_map.finish()))
+            let map = result_map.finish();
+            let map = if keep_bridged_srcs {
+                attach_map_elem_sources(map, entry_srcs)
+            } else {
+                map
+            };
+            QueryResult::Owned(OwnedValue::Object(map))
         }
         StandardJson::Array(elements) => {
             // map_values on array applies to each element. #1829:
@@ -40437,6 +40462,7 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Err(e) => return suppress_or_raise(e, optional),
             };
             let mut results: Vec<OwnedValue> = vec_with_capacity(cursors.len());
+            let mut srcs: Vec<Option<super::value::SrcRef>> = Vec::new();
             let mut cursors_left = cursors.into_iter();
             while let Some(cursor) = cursors_left.next() {
                 // `cursor.value()` re-resolves `text_position()` a second
@@ -40446,7 +40472,15 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 // already resolved each element's position once internally
                 // to run its delimiter check, then discards it.
                 match rewrite(cursor.value()) {
-                    Ok(Some(owned)) => results.push(owned),
+                    Ok(Some(owned)) => {
+                        if keep_bridged_srcs {
+                            let (owned, src) = presented_at::<S, _>(&cursor, owned);
+                            results.push(owned);
+                            srcs.push(src);
+                        } else {
+                            results.push(owned);
+                        }
+                    }
                     Ok(None) => {}
                     // #8233: yq raises at the last member that raises.
                     Err(QueryResult::Error(first))
@@ -40459,7 +40493,12 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     Err(result) => return result,
                 }
             }
-            QueryResult::Owned(OwnedValue::array_from(results))
+            let arr = OwnedValue::array_from(results);
+            QueryResult::Owned(if keep_bridged_srcs {
+                super::eval_generic::with_elem_sources(arr, srcs)
+            } else {
+                arr
+            })
         }
         // #929: real jq defines map_values(f) via `.[] |= f`'s own `.[]`,
         // so a non-object/array input fails the same way any other bare
@@ -42847,6 +42886,14 @@ fn builtin_flatten<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // flatten"` in yq v4.53.3. One zero-capture closure (`Copy`, so it can
     // be passed to `scalar_fallback` at both call sites below) rather than
     // two copies of the same error literal (#1901 review).
+    // #9171: keep per-element presentation handles when flattening a built yq sequence.
+    if S::TAG == EvalTag::Yq && super::presentation_bridge::active() {
+        if let (StandardJson::Array(elements), OwnedValue::Int(d)) = (&value, &depth) {
+            if let Ok((items, srcs)) = collect_bridged_elements::<W>(*elements) {
+                return QueryResult::Owned(yq_flatten_with_sources(items, srcs, *d));
+            }
+        }
+    }
     let yq_reject_non_array = || EvalError::yq_only_arrays_supported_for("flatten");
     let items: Result<Vec<OwnedValue>, EvalError> = match &value {
         // STYLE-0012: routed at the shared `match items` fold below -- see
@@ -43351,6 +43398,14 @@ fn builtin_unique<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // `{"a":3,"b":1} | unique` is `"only arrays are supported for unique"`
     // in yq v4.53.3. One closure for both call sites (#1901 review), same
     // pattern as `builtin_any`.
+    // #9171: keep per-element presentation handles on `unique` over a built yq sequence.
+    if S::TAG == EvalTag::Yq && super::presentation_bridge::active() {
+        if let StandardJson::Array(elements) = &value {
+            if let Ok((items, srcs)) = collect_bridged_elements::<W>(*elements) {
+                return QueryResult::Owned(yq_unique_with_sources(items, srcs));
+            }
+        }
+    }
     let yq_reject_non_array = |value: &StandardJson<'a, W>| {
         scalar_fallback(value, optional, || {
             EvalError::yq_only_arrays_supported_for("unique")
@@ -60845,11 +60900,105 @@ pub(crate) fn eval_prepared_owned_with_file_index<'a, W: Clone + AsRef<[u64]>, S
     eval_owned_unrouted::<W, S>(expr, input, file_origin)
 }
 
+/// Pair of element values and their per-element presentation handles (#9171).
+type BridgedElems = (Vec<OwnedValue>, Vec<Option<super::value::SrcRef>>);
+
+/// Attach per-entry presentation handles to a built mapping from `map_values` (#9171).
+#[cold]
+#[inline(never)]
+fn attach_map_elem_sources(
+    map: ObjectMapOf<OwnedValue>,
+    refs: Vec<Option<super::value::SrcRef>>,
+) -> ObjectMapOf<OwnedValue> {
+    if map.has_shadows() || map.len() != refs.len() || refs.iter().all(Option::is_none) {
+        return map;
+    }
+    map.with_source(alloc::rc::Rc::new(
+        super::value::NodeSource::origin(0, 0).with_elems(refs.into()),
+    ))
+}
+
+/// Collect elements of a bridged yq array together with each element's [`SrcRef`] handle (#9171).
+#[cold]
+#[inline(never)]
+fn collect_bridged_elements<W: Clone + AsRef<[u64]>>(
+    elements: JsonElements<'_, W>,
+) -> Result<BridgedElems, EvalError> {
+    let cursors = elements.collect_cursors_checked()?;
+    let mut vals = vec_with_capacity(cursors.len());
+    let mut srcs = vec_with_capacity(cursors.len());
+    for cursor in cursors {
+        let owned = to_owned::<YqSemantics, _>(&cursor.value())?;
+        let (owned, src) = presented_at::<YqSemantics, _>(&cursor, owned);
+        vals.push(owned);
+        srcs.push(src);
+    }
+    Ok((vals, srcs))
+}
+
+/// yq `unique` over a built array while preserving each kept element's [`SrcRef`] handle (#9171).
+#[cold]
+#[inline(never)]
+fn yq_unique_with_sources(
+    items: Vec<OwnedValue>,
+    srcs: Vec<Option<super::value::SrcRef>>,
+) -> OwnedValue {
+    let keyed = items
+        .into_iter()
+        .zip(srcs)
+        .map(|(item, src)| (yq_dedup_key::<YqSemantics>(Some(&item), false), (item, src)));
+    let (vals, refs): (Vec<_>, Vec<_>) = yq_first_of_each_key(keyed).into_iter().unzip();
+    super::eval_generic::with_elem_sources(OwnedValue::array_from(vals), refs)
+}
+
+/// yq `flatten` / `flatten(n)` over a built array while preserving per-element handles (#9171).
+#[cold]
+#[inline(never)]
+fn yq_flatten_with_sources(
+    items: Vec<OwnedValue>,
+    srcs: Vec<Option<super::value::SrcRef>>,
+    depth: i64,
+) -> OwnedValue {
+    fn walk(
+        items: &[OwnedValue],
+        srcs: Option<&[Option<super::value::SrcRef>]>,
+        depth: i64,
+        tree_depth: usize,
+        out: &mut BridgedElems,
+    ) {
+        assert_value_tree_depth(tree_depth);
+        if depth == 0 {
+            out.0.extend_from_slice(items);
+            match srcs {
+                Some(srcs) => out.1.extend_from_slice(srcs),
+                None => out.1.resize(out.0.len(), None),
+            }
+            return;
+        }
+        let next_depth = depth - 1;
+        for (i, item) in items.iter().enumerate() {
+            if let OwnedValue::Array(inner) = item {
+                let inner_srcs = inner.source().and_then(|s| s.elem_refs(inner.len()));
+                walk(inner, inner_srcs, next_depth, tree_depth + 1, out);
+            } else {
+                out.0.push(item.clone());
+                out.1.push(srcs.and_then(|s| s[i]));
+            }
+        }
+    }
+    let mut out = (
+        vec_with_capacity(items.len()),
+        vec_with_capacity(items.len()),
+    );
+    walk(&items, Some(&srcs), depth, 0, &mut out);
+    super::eval_generic::with_elem_sources(OwnedValue::array_from(out.0), out.1)
+}
+
 /// The generic evaluator's result in this evaluator's shape (spine 2416,
 /// phase 3). Lazy variants are materialized first; a cursor stays a cursor
 /// where [`QueryResult`] can hold one, and a batch of cursors becomes their
 /// values -- `QueryResult` has no `ManyCursor`.
-fn generic_to_query_result<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+pub(crate) fn generic_to_query_result<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     result: super::eval_generic::GenericResult<StandardJson<'_, W>>,
 ) -> QueryResult<'_, W> {
     use super::eval_generic::GenericResult;
