@@ -69467,8 +69467,13 @@ fn yq_omit_pick_of_document_object<V: DocumentValue>(
 ) -> Option<GenericResult<V>> {
     let cursor = cursor?;
     // A mapping that came over the reindex bridge carries what its keys are (#6547): `eval.rs`
-    // matches by them.
-    if cursor.bridged_key_note("").is_some() {
+    // matches by them. Under `--eval-all` (`is_open_for_documents`), a note-free reindexed
+    // document has only string keys and stamps its presentation handles directly here (#5003),
+    // because falling through would rebuild a throwaway copy outside `presentation_src`.
+    if cursor.bridged_key_note("").is_some()
+        && (cursor.word_keys_may_have_notes()
+            || !crate::jq::presentation_src::is_open_for_documents())
+    {
         return None;
     }
     // For `pick` on an unexploded alias node (`.r | pick([0x0])`), yq raises after evaluating keys.
