@@ -3588,6 +3588,9 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         if explicit == "!!float" {
                             reject_tagged_non_finite_float(&str_val)?;
                         }
+                        if matches!(explicit, "!!int" | "!<tag:yaml.org,2002:int>") {
+                            reject_tagged_invalid_int(&str_val)?;
+                        }
                         if let Some(resolved) = resolve_tagged(&str_val, explicit) {
                             reject_non_finite_json_scalar(resolved, &str_val)?;
                             return Ok(stream_resolved_scalar_as_json(
@@ -6497,7 +6500,7 @@ fn may_spell_a_large_integer(bytes: &[u8]) -> bool {
 /// The first byte and the length rule out almost every scalar before anything is parsed.
 #[cold]
 #[inline(never)]
-fn int_past_i64_failure(text: &str) -> Option<String> {
+pub(crate) fn int_past_i64_failure(text: &str) -> Option<String> {
     if !may_spell_a_large_integer(text.as_bytes()) {
         return None;
     }
@@ -6550,6 +6553,59 @@ fn reject_int_past_i64(text: &str) -> Result<(), StreamFailure> {
         Some(message) => Err(StreamFailure::Decode(EvalError::decode_failure(message))),
         None => Ok(()),
     }
+}
+
+/// The failure yq's `parseInt64` raises for an explicit `!!int` scalar that `resolve_tagged`
+/// leaves as a string (#7141).
+#[cold]
+#[inline(never)]
+pub(crate) fn tagged_int_failure(text: &str) -> String {
+    let plain: alloc::string::String = text.chars().filter(|&c| c != '_').collect();
+    let (radix, rest) = if let Some(digits) = plain
+        .strip_prefix("0x")
+        .or_else(|| plain.strip_prefix("0X"))
+    {
+        (16, digits)
+    } else if let Some(digits) = plain.strip_prefix("0o") {
+        (8, digits)
+    } else {
+        (10, plain.as_str())
+    };
+    let digits = rest.strip_prefix(['+', '-']).unwrap_or(rest);
+    let mut value: u64 = 0;
+    let mut reason = if digits.is_empty() {
+        "invalid syntax"
+    } else {
+        "value out of range"
+    };
+    for c in digits.chars() {
+        let Some(digit) = c.to_digit(radix) else {
+            reason = "invalid syntax";
+            break;
+        };
+        let Some(next) = value
+            .checked_mul(u64::from(radix))
+            .and_then(|v| v.checked_add(u64::from(digit)))
+        else {
+            break;
+        };
+        value = next;
+    }
+    let quoted = crate::jq::go_quote_bytes(rest.as_bytes());
+    alloc::format!("{PARSE_INT_FAILURE}{quoted}: {reason}")
+}
+
+/// Refuses an explicit `!!int` scalar whose text yq's `parseInt64` rejects (#7141).
+#[inline]
+fn reject_tagged_invalid_int(text: &str) -> Result<(), StreamFailure> {
+    if matches!(resolve_tagged(text, "!!int"), Some(ResolvedScalar::Str))
+        && crate::yaml::spelled_int_value(text).is_none()
+    {
+        return Err(StreamFailure::Decode(EvalError::decode_failure(
+            tagged_int_failure(text),
+        )));
+    }
+    Ok(())
 }
 
 /// The failure yq's JSON encoder raises for a scalar forced to `!!float` whose text Go's

@@ -4780,7 +4780,12 @@ fn reorder_read_as_write<W: AsRef<[u64]> + Clone>(
     expr: &Expr,
 ) -> Option<Expr> {
     let (nav, reorder) = split_reorder_read(expr)?;
-    flow_sequence_target(nav.as_ref(), cursor)?;
+    let target = flow_sequence_target(nav.as_ref(), cursor)?;
+    if matches!(reorder, Expr::Builtin(Builtin::Sort))
+        && succinctly::jq::eval_generic::yq_flow_sort_has_int_error(target)
+    {
+        return None;
+    }
     let path = nav.unwrap_or(Expr::Identity);
     Some(Expr::Pipe(
         vec![

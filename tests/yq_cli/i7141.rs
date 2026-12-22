@@ -6,8 +6,9 @@
 //! `succinctly yq` printed the decimal as a rounded float (`9223372036854776000.0`) and a `0x` spelling as a string.
 //! A sign, `.0`, 2^64 and above, and the YAML and props encoders are not affected, as in yq.
 //!
-//! Every row was captured from yq v4.53.3. What still differs, listed in `limitations.md`: a value the filter builds
-//! (`[.a]`), arithmetic, `tag` and `type` (`!!int` in yq, `!!float` here), and the owned routes.
+//! Every row was captured from yq v4.53.3. What still differs, listed in `limitations.md`:
+//! arithmetic and comparisons, values the filter builds (`[.a]`), container-level `to_json`/`@json`,
+//! `sort` exit 1 vs panic, and the owned routes.
 
 use anyhow::Result;
 
@@ -205,6 +206,138 @@ fn an_integer_that_fits_a_float_or_a_string_or_is_not_json_is_unchanged_7141() -
         let flags: Vec<&str> = flags.split(' ').filter(|f| *f != ".").collect();
         let (stdout, _, code) = run_yq_stdin_with_stderr(".", doc, &flags)?;
         assert_eq!((stdout.as_str(), code), (want, 0), "{doc:?} {flags:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn u64_int_tag_tostring_json_sort_and_explicit_int_tag_7141() -> Result<()> {
+    let dec = "a: 9223372036854775808\n";
+    let hex = "a: 0x8000000000000000\n";
+    let pi_dec = "Error: strconv.ParseInt: parsing \"9223372036854775808\": value out of range";
+    let pf_hex = "Error: strconv.ParseFloat: parsing \"0x8000000000000000\": invalid syntax";
+    let w = "Error: json: error calling MarshalJSON for type *yqlib.CandidateNode: strconv.ParseInt: parsing ";
+    let b64 = "Error: cannot encode !!int as base64, can only operate on strings";
+    for doc in [
+        dec,
+        "a: 18446744073709551615\n",
+        "a: 9_223_372_036_854_775_808\n",
+        hex,
+        "a: 0o1000000000000000000000\n",
+        "a: 0O1777777777777777777777\n",
+        "a: 0b1000000000000000000000000000000000000000000000000000000000000000\n",
+        "a: 01777777777777777777777\n",
+        "a: !!int 9223372036854775808\n",
+        "a: !!int abc\n",
+        "a: !!int\n",
+    ] {
+        for f in [".a | tag", ".a | type"] {
+            let (out, _, code) = run_yq_stdin_with_stderr(f, doc, &[])?;
+            assert_eq!((out.as_str(), code), ("!!int\n", 0), "{doc:?} {f}");
+        }
+        let (_, err, code) = run_yq_stdin_with_stderr(".a | @base64", doc, &[])?;
+        assert_eq!((error_line(&err), code), (b64, 1), "{doc:?}");
+    }
+    let jf: &[&str] = &["-o", "json", "-I=0"];
+    #[rustfmt::skip]
+    let errs: &[(&str, &str, &[&str], &str)] = &[
+        (dec, ".a | to_json", &[], "\"9223372036854775808\": value out of range"),
+        (dec, ".a | to_json(0)", &[], "\"9223372036854775808\": value out of range"),
+        (dec, ".a | @json", &[], "\"9223372036854775808\": value out of range"),
+        (hex, ".a | @json", &[], "\"8000000000000000\": value out of range"),
+        ("a: !!int abc\n", ".a | to_json", &[], "\"abc\": invalid syntax"),
+        ("a: !!int\n", ".a | to_json", &[], "\"\": invalid syntax"),
+        ("a: !!int\n", ".a", jf, "\"\": invalid syntax"),
+        ("a: !!int \"\"\n", ".a", jf, "\"\": invalid syntax"),
+        ("a: !!int 9223372036854775808\n", ".a", jf, "\"9223372036854775808\": value out of range"),
+        ("a: !!int 18446744073709551616\n", ".a", jf, "\"18446744073709551616\": value out of range"),
+        ("a: !!int -9223372036854775809\n", ".a", jf, "\"-9223372036854775809\": value out of range"),
+        ("a: !!int \"0x8000000000000000\"\n", ".a", jf, "\"8000000000000000\": value out of range"),
+        ("a: !!int \"0o1000000000000000000000\"\n", ".a", jf, "\"1000000000000000000000\": value out of range"),
+        ("a: !!int 0x10000000000000000g\n", ".a", jf, "\"10000000000000000g\": value out of range"),
+        ("a: !!int 0xFFFFFFFFFFFFFFFFg\n", ".a", jf, "\"FFFFFFFFFFFFFFFFg\": invalid syntax"),
+        ("a: !!int null\n", ".a | to_json", &[], "\"null\": invalid syntax"),
+        ("a: !!int ~\n", ".a | to_json", &[], "\"~\": invalid syntax"),
+        ("a: !!int 0X8000000000000000\n", ".a", jf, "\"8000000000000000\": value out of range"),
+        ("a: !!int 0x-8000000000000001\n", ".a", jf, "\"-8000000000000001\": value out of range"),
+        ("a: !!int 0x+8000000000000000\n", ".a", jf, "\"+8000000000000000\": value out of range"),
+        ("a: !!int 0o-1000000000000000000001\n", ".a", jf, "\"-1000000000000000000001\": value out of range"),
+        ("a: !<tag:yaml.org,2002:int> abc\n", ".a", jf, "\"abc\": invalid syntax"),
+    ];
+    for &(doc, filter, flags, tail) in errs {
+        let (_, err, code) = run_yq_stdin_with_stderr(filter, doc, flags)?;
+        assert_eq!(
+            (error_line(&err), code),
+            (format!("{w}{tail}").as_str(), 1),
+            "{doc:?} {filter}"
+        );
+    }
+    for &(doc, filter, want) in &[
+        (
+            "9223372036854775808\n",
+            "sort",
+            "Error: node at path [] is not an array or map (it's a !!int)",
+        ),
+        ("a: [9223372036854775808, 1]\n", ".a | sort", pi_dec),
+        ("a: [9223372036854775808, 1]\n", ".a | min", pi_dec),
+        ("a: [9223372036854775808, 1]\n", ".a | max", pi_dec),
+        ("a: [0x8000000000000000, 1.0]\n", ".a | sort", pf_hex),
+        (
+            "a: [9223372036854775808, 18446744073709551615]\n",
+            ".a | sort",
+            "Error: strconv.ParseInt: parsing \"18446744073709551615\": value out of range",
+        ),
+        (
+            "a: [!!int \"1\", 9223372036854775808]\n",
+            ".a | sort",
+            pi_dec,
+        ),
+    ] {
+        let (_, err, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        assert_eq!((error_line(&err), code), (want, 1), "{doc:?} {filter}");
+    }
+    let oks: &[(&str, &str, &[&str], &str)] = &[
+        (dec, ".a | tostring", &[], "9223372036854775808\n"),
+        (dec, "[.a | tostring]", &[], "- \"9223372036854775808\"\n"),
+        (hex, "[.a | tostring]", &[], "- \"0x8000000000000000\"\n"),
+        ("k: &a 9223372036854775808\nb: *a\n", ".b | tag", &[], "\n"),
+        ("a: !!str 9223372036854775808\n", ".a | tag", &[], "!!str\n"),
+        ("a: !!int 08\n", ".a | tag", &[], "!!int\n"),
+        (
+            "a: [9223372036854775808, 1.0]\n",
+            ".a | sort",
+            &[],
+            "[1.0, 9223372036854775808]\n",
+        ),
+        (
+            "a: [9_223_372_036_854_775_808, 1.0]\n",
+            ".a | sort",
+            &[],
+            "[1.0, 9_223_372_036_854_775_808]\n",
+        ),
+        (
+            "a: [!!str 1, 9223372036854775808]\n",
+            ".a | sort",
+            &[],
+            "[!!str 1, 9223372036854775808]\n",
+        ),
+        (
+            "a: [9223372036854775808, 9223372036854775808]\n",
+            ".a | unique",
+            &[],
+            "[9223372036854775808]\n",
+        ),
+        (
+            "{\"a\":9223372036854775808}\n",
+            ".a | @json",
+            &["-p", "json"],
+            "9223372036854775807\n",
+        ),
+        ("a: !!int 08\n", ".a", &["-o", "json", "-I=0"], "8\n"),
+    ];
+    for &(doc, filter, flags, want) in oks {
+        let (out, _, code) = run_yq_stdin_with_stderr(filter, doc, flags)?;
+        assert_eq!((out.as_str(), code), (want, 0), "{doc:?} {filter}");
     }
     Ok(())
 }

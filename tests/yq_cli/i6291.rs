@@ -122,20 +122,17 @@ fn a_tag_with_no_value_is_the_empty_string_whatever_the_tag_6291() -> Result<()>
     Ok(())
 }
 
-/// `!!int` with no value: yq's JSON encoder fails (`strconv.ParseInt: parsing ""`), and this reads
-/// the empty string, as it does `!!int abc` (the loader absorbs what it cannot read). `!!float` with
-/// no value fails here as it does in yq (`strconv.ParseFloat: parsing ""`, #7115).
+/// `!!int` and `!!float` with no value both fail in yq's JSON encoder (`strconv.ParseInt` /
+/// `strconv.ParseFloat: parsing ""`, #7141, #7115).
 #[test]
-fn a_valueless_int_tag_reads_the_empty_string_6291() -> Result<()> {
-    let (stdout, code) = run_yq_stdin(".", "k: !!int\nj: 1\n", &["-o", "json", "-I0"])?;
-    assert_eq!(stdout, "{\"k\":\"\",\"j\":1}\n");
-    assert_eq!(code, 0);
-    let (_, stderr, code) =
-        run_yq_stdin_with_stderr(".", "k: !!float\nj: 1\n", &["-o", "json", "-I0"])?;
-    assert_eq!(
-        stderr.lines().next().unwrap_or(""),
-        "Error: json: error calling MarshalJSON for type *yqlib.CandidateNode: json: error calling MarshalJSON for type *yqlib.CandidateNode: strconv.ParseFloat: parsing \"\": invalid syntax"
-    );
-    assert_eq!(code, 1);
+fn a_valueless_int_or_float_tag_fails_in_json_6291() -> Result<()> {
+    for (doc, want) in [
+        ("k: !!int\nj: 1\n", "Error: json: error calling MarshalJSON for type *yqlib.CandidateNode: json: error calling MarshalJSON for type *yqlib.CandidateNode: strconv.ParseInt: parsing \"\": invalid syntax"),
+        ("k: !!float\nj: 1\n", "Error: json: error calling MarshalJSON for type *yqlib.CandidateNode: json: error calling MarshalJSON for type *yqlib.CandidateNode: strconv.ParseFloat: parsing \"\": invalid syntax"),
+    ] {
+        let (_, stderr, code) = run_yq_stdin_with_stderr(".", doc, &["-o", "json", "-I0"])?;
+        assert_eq!(stderr.lines().next().unwrap_or(""), want, "{doc:?}");
+        assert_eq!(code, 1, "{doc:?}");
+    }
     Ok(())
 }

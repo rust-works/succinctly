@@ -474,6 +474,7 @@ pub use light::{
 };
 #[doc(hidden)]
 pub use light::{holds_spelled_scalars, may_hold_merge_keys};
+pub(crate) use light::{int_past_i64_failure, tagged_int_failure};
 #[doc(hidden)] // shared with the `succinctly yq` DOM writer; not a supported API
 pub use light::{is_merge_tag, reported_tag};
 pub use light::{merge_anchor_to_spec, set_merge_anchor_to_spec};
