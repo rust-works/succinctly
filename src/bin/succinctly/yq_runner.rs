@@ -8591,6 +8591,9 @@ fn chained_write_stages<'e>(
         }
         let rest = &flat[at..];
         let removed: Vec<Vec<PathStep>> = stages.iter().filter_map(removed_from).collect();
+        let has_copy = stages
+            .iter()
+            .any(|s| matches!(s, ChainStage::Copy(..) | ChainStage::AddSubCopy(..)));
         // A later `.d = .e` replaces the sequence whole, whatever was removed from it.
         let replaces = |stage: &Expr| {
             let Expr::Assign { path, .. } = strip_parens(stage) else {
@@ -8600,10 +8603,10 @@ fn chained_write_stages<'e>(
             static_path_steps(path, &mut written)
                 && removed.iter().any(|parent| parent.starts_with(&written))
         };
-        if removed.is_empty()
-            || !rest
-                .iter()
-                .all(|stage| writes_without_del(stage) && !replaces(stage))
+        if (removed.is_empty() && !has_copy)
+            || !rest.iter().all(|stage| {
+                writes_without_del(stage) && !replaces(stage) && !has_unfollowed_write(stage)
+            })
         {
             return None;
         }
@@ -8729,7 +8732,16 @@ fn reconcile_presentation_by_stage(
             ChainStage::Identity => continue,
             ChainStage::Rest(rest) => {
                 let parts = rest;
-                let rest = Expr::Pipe(rest.iter().map(|s| (*s).clone()).collect::<Vec<_>>().into());
+                let rest = match parts.as_slice() {
+                    [only] => (*only).clone(),
+                    _ => Expr::Pipe(
+                        parts
+                            .iter()
+                            .map(|s| (*s).clone())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    ),
+                };
                 let written_by = |stages: &Expr| {
                     collect_write_targets_with_aliases_and_int_keys(
                         stages,
@@ -8755,6 +8767,23 @@ fn reconcile_presentation_by_stage(
                     &before,
                     &mut tree,
                 );
+                if !propagate_appended_copy_presentation(
+                    &rest,
+                    result_value,
+                    &value,
+                    &before,
+                    &mut tree,
+                ) {
+                    drop_replaced_tagged_text(&rest, &rest, Some(&value), &mut tree);
+                    propagate_assign_spellings(
+                        &rest,
+                        &rest,
+                        result_value,
+                        &value,
+                        &before,
+                        &mut tree,
+                    );
+                }
                 // A key an earlier `del` removed and one of these stages writes again is new, and
                 // a string where the filter spells one (`.m["1"] style="double"`).
                 let mut spelled: Vec<WriteTarget> = Vec::new();
@@ -8934,6 +8963,17 @@ fn reconcile_presentation_by_stage(
             ChainStage::DelItems(parent, _) => Some(parent.as_slice()),
             ChainStage::Identity | ChainStage::Del(_) | ChainStage::Rest(_) => None,
         };
+        let src_leaf_meta = match stage {
+            ChainStage::Copy(_, src, _) | ChainStage::AddSubCopy(_, _, src, _)
+                if copy.is_some() =>
+            {
+                resolved_tree_steps(&value, src)
+                    .and_then(|steps| comment_tree_at_path(&tree, &steps))
+                    .filter(|node| matches!(node, CommentTree::Leaf(_)))
+                    .map(|node| node.meta().clone())
+            }
+            _ => None,
+        };
         // A copy is judged against the target as the stage found it, the one node of the tree the
         // copy pass reads from it.
         let before = copy.map(|_| {
@@ -8947,12 +8987,83 @@ fn reconcile_presentation_by_stage(
         reconcile_stage_in_place(&value, &mut tree, &next, &targets, path);
         // Each stage is one write over the document it finds, which is what this asks for.
         mark_string_keys(&value, &next, &mut tree, &targets, || true);
-        if let (Some(expr), Some(before)) = (copy, before) {
-            propagate_assign_copied_presentation(expr, &next, &value, &before, &mut tree);
-        }
+        let copied_target = if let (Some(expr), Some(before)) = (copy, before) {
+            propagate_assign_copied_presentation(expr, &next, &value, &before, &mut tree)
+        } else {
+            false
+        };
+        let copy_state = copy.map(|_| (copied_target, src_leaf_meta.as_ref()));
+        sync_staged_stage_spellings(stage, copy_state, &value, &next, &mut tree);
         value = next;
     }
     (value == *result_value).then_some(tree)
+}
+
+/// Sync scalar spellings and mis-tagged text for one replayed [`ChainStage`] (#9215).
+#[cold]
+#[inline(never)]
+fn sync_staged_stage_spellings(
+    stage: &ChainStage<'_>,
+    copy_state: Option<(bool, Option<&NodeMeta>)>,
+    value: &OwnedValue,
+    next: &OwnedValue,
+    tree: &mut CommentTree,
+) {
+    let (dst_path, op, rhs) = match (stage, copy_state) {
+        (
+            ChainStage::Copy(dst_path, src_path, _)
+            | ChainStage::AddSubCopy(dst_path, _, src_path, _),
+            Some((copied_target, src_leaf_meta)),
+        ) => {
+            if let Some(dst_steps) = resolved_tree_steps(next, dst_path)
+                .filter(|d| resolved_tree_steps(value, src_path).as_deref() != Some(d.as_slice()))
+            {
+                if let (Some(written), Some(node)) = (
+                    owned_value_at(next, &meta_path_of(&dst_steps)),
+                    comment_tree_at_path_or_create_mut(tree, &dst_steps),
+                ) {
+                    if let node @ CommentTree::Leaf(_) = node {
+                        let spelling = src_leaf_meta.and_then(|meta| {
+                            meta.spelling()
+                                .filter(|s| spelling_names_value(s, written))
+                                .or_else(|| tagged_spelling(meta, written))
+                                .map(str::to_string)
+                        });
+                        if node.meta().spelling() != spelling.as_deref() {
+                            let meta = node.meta().with_spelling(spelling);
+                            *node.meta_mut() = meta;
+                        }
+                    } else if !copied_target {
+                        drop_tagged_text(node);
+                    }
+                }
+            }
+            return;
+        }
+        (ChainStage::Add(dst_path, literal, _), _) => (dst_path, &AssignOp::Add, Some(literal)),
+        (ChainStage::AddSubCopy(dst_path, op, src_path, _), _) => {
+            (dst_path, op, read_owned_at(value, src_path))
+        }
+        _ => return,
+    };
+    if let Some(node) =
+        resolved_tree_steps(next, dst_path).and_then(|steps| comment_tree_at_path_mut(tree, &steps))
+    {
+        match (op, read_owned_at(value, dst_path), rhs, node) {
+            (AssignOp::Add, Some(OwnedValue::Array(_)), _, CommentTree::Array(..)) => {}
+            (
+                AssignOp::Add,
+                Some(OwnedValue::Object(_)),
+                Some(OwnedValue::Object(added)),
+                CommentTree::Object(_, fields, _),
+            ) => added.keys().for_each(|k| {
+                if let Some(field) = fields.get_mut(k) {
+                    drop_tagged_text(field);
+                }
+            }),
+            (_, _, _, node) => drop_tagged_text(node),
+        }
+    }
 }
 
 /// [`reconcile_presentation`] for one stage of a chain, in place: only the node at `path` when the
@@ -9192,7 +9303,7 @@ fn assign_reads_tree_by_shape(expr: &Expr) -> bool {
                 static_path_steps(inner, &mut steps)
                     && matches!(steps.last(), Some(PathStep::Key(_)))
             }
-            Expr::Identity => true,
+            Expr::Update { .. } | Expr::Identity => true,
             Expr::Paren(inner) | Expr::Optional(inner) | Expr::As { body: inner, .. } => {
                 walk(inner, reads)
             }
@@ -10067,7 +10178,7 @@ fn split_exp_file_name(name: &str, format: OutputFormat) -> String {
 /// emit. The borrow is sound because the value tree and the `CommentTree`
 /// the second pass mutates are two distinct objects (see
 /// [`enforce_anchor_soundness`]'s two parameters).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum TreeStep<'a> {
     Key(&'a str),
     Index(usize),
@@ -16425,12 +16536,15 @@ enum CopyStage<'e> {
     Assign(&'e Expr, &'e Expr),
     /// `+=` or `-=` — behaves as a copy only when the target was absent or `null` at this stage.
     AddSub(&'e AssignOp, &'e Expr, &'e Expr),
+    /// `PATH |= FILTER` — never copies a source, but writes `PATH` while leaving other copies
+    /// intact (#9215).
+    Update(&'e Expr, &'e Expr),
     /// A static mapping-key deletion (`del(.d)`), which leaves every array index unchanged.
     Del(Vec<PathStep>),
 }
 
-/// Extract a root-level chain of `=`, `+=`/`-=`, identity, and static mapping-key `del` stages
-/// (#5249). `None` if any stage is outside that set.
+/// Extract a root-level chain of `=`, `+=`/`-=`, `|=`, identity, and static mapping-key `del`
+/// stages (#5249, #9215). `None` if any stage is outside that set.
 fn collect_copy_chain(expr: &Expr) -> Option<Vec<CopyStage<'_>>> {
     match expr {
         Expr::Assign { path, value } => {
@@ -16441,6 +16555,9 @@ fn collect_copy_chain(expr: &Expr) -> Option<Vec<CopyStage<'_>>> {
             path,
             value,
         } => Some(vec![CopyStage::AddSub(op, path.as_ref(), value.as_ref())]),
+        Expr::Update { path, filter } => {
+            Some(vec![CopyStage::Update(path.as_ref(), filter.as_ref())])
+        }
         Expr::Builtin(Builtin::Del(inner)) => {
             let mut steps = Vec::new();
             if static_path_steps(inner, &mut steps)
@@ -16501,7 +16618,7 @@ fn propagate_assign_copied_presentation(
     pristine_value: &OwnedValue,
     pristine: &CommentTree,
     tree: &mut CommentTree,
-) {
+) -> bool {
     propagate_arithmetic_write(expr, value, pristine_value, pristine, tree);
     if has_merge_write(expr) {
         propagate_merge_write_keys(expr, value, pristine_value, pristine, tree);
@@ -16509,8 +16626,9 @@ fn propagate_assign_copied_presentation(
     // Every step below reads from and writes to the document root, as in
     // [`propagate_assign_spellings`].
     let Some(stages) = collect_copy_chain(expr) else {
-        return;
+        return false;
     };
+    let mut copied_any = false;
     let stage_count = stages.len();
     let lone = stage_count == 1;
     let has_merge_stage = stages.iter().any(|s| match s {
@@ -16528,15 +16646,22 @@ fn propagate_assign_copied_presentation(
                 .any(|s| matches!(s, CopyStage::AddSub(..) | CopyStage::Del(_))));
     let mut cur_value: Option<OwnedValue> = track_values.then(|| pristine_value.clone());
     let mut cur_tree: Option<CommentTree> = (!lone && has_merge_stage).then(|| pristine.clone());
-    for (stage, item) in stages.into_iter().enumerate() {
+    for (stage, item) in stages.iter().enumerate() {
         let (compound_op, path_expr, value_expr) = match item {
-            CopyStage::Assign(path_expr, value_expr) => (None, path_expr, value_expr),
-            CopyStage::AddSub(op, path_expr, value_expr) => (Some(op), path_expr, value_expr),
+            CopyStage::Assign(path_expr, value_expr) => (None, *path_expr, *value_expr),
+            CopyStage::AddSub(op, path_expr, value_expr) => (Some(*op), *path_expr, *value_expr),
+            CopyStage::Update(_, filter_expr) => {
+                if !matches!(strip_parens(filter_expr), Expr::Identity) {
+                    cur_value = None;
+                    cur_tree = None;
+                }
+                continue;
+            }
             CopyStage::Del(path) => {
                 let prev_val = cur_tree.is_some().then(|| cur_value.clone()).flatten();
                 if cur_value
                     .as_mut()
-                    .is_some_and(|v| del_owned_at(v, &path).is_none())
+                    .is_some_and(|v| del_owned_at(v, path).is_none())
                 {
                     cur_value = None;
                     cur_tree = None;
@@ -16544,7 +16669,7 @@ fn propagate_assign_copied_presentation(
                     (prev_val, cur_value.as_ref(), cur_tree.take())
                 {
                     let del_target = WriteTarget {
-                        path,
+                        path: path.clone(),
                         kind: WriteKind::Del,
                         fresh: false,
                         copies: false,
@@ -16632,9 +16757,27 @@ fn propagate_assign_copied_presentation(
                     // A node copied onto itself (`.d = .d`) is left as it was, the anchors below
                     // it included, which a copy of it would not carry (#8612).
                     let onto_itself = |steps: &[TreeStep<'_>]| matches!(&reads[..], [only] if meta_path_of(only) == meta_path_of(steps));
+                    let later_replaces = |steps: &[TreeStep<'_>]| {
+                        let target = meta_path_of(steps);
+                        stages[stage + 1..].iter().any(|later| {
+                            let CopyStage::Update(upd_path, upd_filter) = later else {
+                                return false;
+                            };
+                            if matches!(strip_parens(upd_filter), Expr::Identity) {
+                                return false;
+                            }
+                            write_regions(upd_path, None).is_none_or(|regions| {
+                                regions.iter().any(|(prefix, _)| {
+                                    let prefix = meta_path_of(prefix);
+                                    prefix.len() <= target.len()
+                                        && same_node_or_under(&prefix, &target)
+                                })
+                            })
+                        })
+                    };
                     let targets: Vec<_> = raw_targets
                         .iter()
-                        .filter(|steps| !onto_itself(steps))
+                        .filter(|steps| !onto_itself(steps) && !later_replaces(steps))
                         .filter(|steps| {
                             if compound_op.is_some() {
                                 stage_val.is_some_and(|v| {
@@ -16703,6 +16846,7 @@ fn propagate_assign_copied_presentation(
                                         copy.meta().with_value_head(value_head.to_vec());
                                 }
                                 *target = copy;
+                                copied_any = true;
                             }
                         } // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#5249)"
                     }
@@ -16821,6 +16965,7 @@ fn propagate_assign_copied_presentation(
             );
         }
     }
+    copied_any
 }
 
 /// Replay an assignment whose right side builds an entry or key list (`.r = (to_entries |
@@ -17398,6 +17543,26 @@ fn propagate_appended_copy_presentation(
     pristine_value: &OwnedValue,
     pristine: &CommentTree,
     tree: &mut CommentTree,
+) -> bool {
+    let mut applied = false;
+    propagate_appended_copy_presentation_inner(
+        expr,
+        value,
+        pristine_value,
+        pristine,
+        tree,
+        &mut applied,
+    );
+    applied
+}
+
+fn propagate_appended_copy_presentation_inner(
+    expr: &Expr,
+    value: &OwnedValue,
+    pristine_value: &OwnedValue,
+    pristine: &CommentTree,
+    tree: &mut CommentTree,
+    applied: &mut bool,
 ) {
     let stages: Vec<&Expr> = match strip_parens(expr) {
         Expr::Pipe(parts) => parts.iter().map(strip_parens).collect(),
@@ -17569,6 +17734,11 @@ fn propagate_appended_copy_presentation(
             return;
         }
     }
+    let rebuilt: Vec<Vec<MetaPathStep>> = slotted
+        .iter()
+        .filter(|(.., from_start, _)| *from_start)
+        .map(|(steps, ..)| meta_path_of(steps))
+        .collect();
     for (steps, start, sources, alone, from_start, earlier) in slotted {
         let at = meta_path_of(&steps);
         let Some(OwnedValue::Array(new)) = owned_value_at(value, &at) else {
@@ -17630,7 +17800,7 @@ fn propagate_appended_copy_presentation(
         for (slot, source) in (start..).zip(sources) {
             let Some((read, mut copy)) = source else {
                 // A literal is written plain, not with the item it replaces.
-                if from_start {
+                if from_start || rebuilt.contains(&at) {
                     steps.push(TreeStep::Index(slot));
                     if let Some(node) = comment_tree_at_path_or_create_mut(tree, &steps) {
                         *node = CommentTree::empty();
@@ -17675,6 +17845,7 @@ fn propagate_appended_copy_presentation(
             steps.pop();
         }
     }
+    *applied = true;
 }
 
 /// The items of a construction's comma (`[.b, 1, (.c, .d)]`), in order, parentheses dropped.
@@ -18104,9 +18275,12 @@ fn propagate_assign_spellings(
     let bound = nested.len();
     let has_aliases = has_text && tree_has_anchor_or_alias(pristine);
     for stage in stages {
-        let (compound_op, path_expr, value_expr) = match stage {
-            CopyStage::Assign(path_expr, value_expr) => (None, path_expr, value_expr),
-            CopyStage::AddSub(op, path_expr, value_expr) => (Some(op), path_expr, value_expr),
+        let (compound_op, path_expr, value_expr, update_filter) = match stage {
+            CopyStage::Assign(path_expr, value_expr) => (None, path_expr, Some(value_expr), None),
+            CopyStage::AddSub(op, path_expr, value_expr) => {
+                (Some(op), path_expr, Some(value_expr), None)
+            }
+            CopyStage::Update(path_expr, filter_expr) => (None, path_expr, None, Some(filter_expr)),
             CopyStage::Del(path) => {
                 written_paths = written_paths.and_then(|mut paths| {
                     paths.push(meta_path_of_path_steps(&path)?);
@@ -18131,15 +18305,21 @@ fn propagate_assign_spellings(
         nested_known = nested_known
             && (!has_text
                 || (nested_write_paths(path_expr, &mut nested)
-                    && nested_write_paths(value_expr, &mut nested)));
+                    && value_expr.map_or_else(
+                        || !update_filter.is_some_and(holds_a_write),
+                        |v| nested_write_paths(v, &mut nested),
+                    )));
         for path in &nested[before..] {
             drop_overwritten_copies(path, None, value, pristine, tree, &mut copies);
         }
+        if update_filter.is_some_and(|f| matches!(strip_parens(f), Expr::Identity)) {
+            continue;
+        }
         let targets = static_nav_targets_in(path_expr, false, Some(value));
-        let onto_itself =
-            compound_op.is_none() && strip_parens(path_expr) == strip_parens(value_expr);
+        let onto_itself = compound_op.is_none()
+            && value_expr.is_some_and(|v| strip_parens(path_expr) == strip_parens(v));
         if has_text && !copies.is_empty() && !onto_itself {
-            let merged = compound_op.map(|op| (op, value_expr));
+            let merged = compound_op.zip(value_expr);
             drop_overwritten_copies(path_expr, merged, value, pristine, tree, &mut copies);
         }
         // The text of mis-tagged scalars, as the copy at this stage read it.
@@ -18164,7 +18344,7 @@ fn propagate_assign_spellings(
         };
         if let (Some(path_steps), Some(value_steps)) = (
             static_nav_steps_in(path_expr, Some(value)),
-            static_nav_steps_in(value_expr, Some(value)),
+            value_expr.and_then(|v| static_nav_steps_in(v, Some(value))),
         ) {
             let target_empty = compound_op.is_none()
                 || stage_val.is_some_and(|v| {
@@ -18221,7 +18401,7 @@ fn propagate_assign_spellings(
                 if let (true, None, Some(read)) = (
                     has_text,
                     compound_op,
-                    static_nav_steps_in(value_expr, Some(value)),
+                    value_expr.and_then(|v| static_nav_steps_in(v, Some(value))),
                 ) {
                     copy_text(tree, &target, &read);
                     copies.push(target);
@@ -18237,7 +18417,9 @@ fn propagate_assign_spellings(
             }
         }
         if cur_value.is_some() {
-            let Some(targets) = static_nav_targets(path_expr, false) else {
+            let (Some(targets), Some(value_expr)) =
+                (static_nav_targets(path_expr, false), value_expr)
+            else {
                 cur_value = None;
                 continue;
             };
@@ -18475,15 +18657,35 @@ fn tree_has_any_mistagged_spelling(tree: &CommentTree) -> bool {
         }
 }
 
-/// Whether `expr` is a bare single-stage `|= reverse` (`. |= reverse` or `<static nav> |= reverse`),
-/// where [`array_sources`] aligns every element by exact reverse index without value matching (#8770).
-fn is_bare_reverse_update(expr: &Expr) -> bool {
+/// Whether `expr` is a bare single-stage exact-index sequence reshape (`|= reverse`, `|= .[S:E]`,
+/// `= (.d | reverse)`, `= (.d | .[S:E])`), where [`array_sources`] aligns every element by exact
+/// index without value matching (#8770, #9215).
+fn is_bare_exact_array_reshape(expr: &Expr, tree: &CommentTree) -> bool {
+    let target_is_array = |path: &Expr| {
+        if matches!(strip_parens(path), Expr::Identity) {
+            matches!(tree, CommentTree::Array(..))
+        } else {
+            static_nav_steps(path).is_some_and(|steps| {
+                matches!(
+                    comment_tree_at_path(tree, &steps),
+                    Some(CommentTree::Array(..))
+                )
+            })
+        }
+    };
     match strip_parens(expr) {
-        Expr::Optional(inner) => is_bare_reverse_update(inner),
+        Expr::Optional(inner) => is_bare_exact_array_reshape(inner, tree),
         Expr::Update { path, filter } => {
-            matches!(strip_parens(filter), Expr::Builtin(Builtin::Reverse))
-                && (matches!(strip_parens(path), Expr::Identity)
-                    || static_nav_steps(path).is_some())
+            matches!(
+                ArrayWriteShape::of_reshape(filter),
+                ArrayWriteShape::Reverses | ArrayWriteShape::Slices(..)
+            ) && target_is_array(path)
+        }
+        Expr::Assign { path, value } => {
+            matches!(
+                ArrayWriteShape::of_self_reshape(path, value),
+                ArrayWriteShape::Reverses | ArrayWriteShape::Slices(..)
+            ) && target_is_array(path)
         }
         _ => false,
     }
@@ -18492,16 +18694,19 @@ fn is_bare_reverse_update(expr: &Expr) -> bool {
 /// Forget the text of a mis-tagged `!!bool` or `!!null` scalar (#8524, #8770) wherever `expr` may
 /// have replaced the node with an equal value, which the reconcile cannot tell from leaving it
 /// alone: `.c = $x` writes `false` over a `c: !!bool maybe` that was false already. Only the writes
-/// listed here are known to leave the other nodes be (or, for bare `|= reverse`, align by exact
-/// reverse index); after anything else no text is kept. `expr` is `original` as the reconcile reads
-/// it, without its `as` bindings, so a write inside one of those is only in `original`.
+/// listed here are known to leave the other nodes be (or, for bare `|= reverse` / `|= .[S:E]`,
+/// align by exact index); after anything else no text is kept. `expr` is `original` as the
+/// reconcile reads it, without its `as` bindings, so a write inside one of those is only in
+/// `original`.
 fn drop_replaced_tagged_text(
     original: &Expr,
     expr: &Expr,
     pristine: Option<&OwnedValue>,
     tree: &mut CommentTree,
 ) {
-    if !tree_has_any_mistagged_spelling(tree) || is_bare_reverse_update(expr) {
+    if !tree_has_any_mistagged_spelling(tree)
+        || (!has_unfollowed_write(original) && is_bare_exact_array_reshape(expr, tree))
+    {
         return;
     }
     // What a write replaced is looked up in the result's tree by the write's own path. That finds
@@ -18524,23 +18729,33 @@ fn drop_replaced_tagged_text(
             }
         }
     }
-    // `.d += [x]` leaves every element where it was, but only with no other stage to move them.
-    if let Expr::CompoundAssign {
-        path,
-        op: AssignOp::Add,
-        value,
-    } = strip_parens(expr)
-    {
-        if let (true, Expr::Array(_), Some(targets)) =
-            (precise, strip_parens(value), tagged_text_targets(path))
+    // `.d += [x]` and `.d |= . + [x]` leave every element where it was, with no other stage.
+    let append_path = match strip_parens(expr) {
+        Expr::CompoundAssign {
+            path,
+            op: AssignOp::Add,
+            value,
+        } if matches!(strip_parens(value), Expr::Array(_)) => Some(path.as_ref()),
+        Expr::Update { path, filter }
+            if matches!(
+                strip_parens(filter),
+                Expr::Arithmetic { op: ArithOp::Add, left, right, .. }
+                    if matches!(strip_parens(left), Expr::Identity)
+                        && matches!(strip_parens(right), Expr::Array(_))
+            ) =>
         {
-            let appends = targets.iter().all(|steps| {
+            Some(path.as_ref())
+        }
+        _ => None,
+    };
+    if let (true, Some(path)) = (precise, append_path) {
+        if let Some(targets) = tagged_text_targets(path) {
+            if targets.iter().all(|steps| {
                 matches!(
                     comment_tree_at_path_mut(tree, steps),
                     Some(CommentTree::Array(..))
                 )
-            });
-            if appends {
+            }) {
                 return;
             }
         }
@@ -18667,7 +18882,15 @@ fn has_unfollowed_write(expr: &Expr) -> bool {
         | Expr::AlternativeAssign { path, value } => holds_a_write(path) || holds_a_write(value),
         // A filter that is writes is walked into; any other gives up all of its target.
         Expr::Update { path, filter } => {
-            holds_a_write(path) || (is_write_chain(filter) && has_unfollowed_write(filter))
+            holds_a_write(path)
+                || if is_write_chain(filter) {
+                    has_unfollowed_write(filter)
+                        || jq::walk::contains_builtin(filter, |b| {
+                            matches!(b, Builtin::Parent | Builtin::ParentN(_))
+                        })
+                } else {
+                    holds_a_write(filter)
+                }
         }
         Expr::Builtin(Builtin::Del(path)) => holds_a_write(path),
         Expr::MetaAssign { .. } | Expr::Builtin(Builtin::SortKeys(_)) => holds_a_write(expr),
@@ -26815,7 +27038,13 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
             );
         }
         // After a stage-by-stage reconcile too: it checks each slot against the value (#8793).
-        propagate_appended_copy_presentation(pass_expr, &value, &seq_val, &seq_tree, &mut comments);
+        let appended = propagate_appended_copy_presentation(
+            pass_expr,
+            &value,
+            &seq_val,
+            &seq_tree,
+            &mut comments,
+        );
         if !pristine_var_copies.is_empty() {
             apply_pristine_var_copies(
                 pristine_var_copies,
@@ -26834,15 +27063,20 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
                 &mut comments,
             );
         }
-        drop_replaced_tagged_text(analysis_tail, pass_expr, Some(&seq_val), &mut comments);
-        propagate_assign_spellings(
-            analysis_tail,
-            pass_expr,
-            &value,
-            &seq_val,
-            &seq_tree,
-            &mut comments,
-        );
+        let unfollowed = has_unfollowed_write(analysis_tail);
+        if !staged || unfollowed {
+            if !appended || unfollowed {
+                drop_replaced_tagged_text(analysis_tail, pass_expr, Some(&seq_val), &mut comments);
+            }
+            propagate_assign_spellings(
+                analysis_tail,
+                pass_expr,
+                &value,
+                &seq_val,
+                &seq_tree,
+                &mut comments,
+            );
+        }
         if !pristine_var_copies.is_empty() {
             apply_pristine_var_copy_spellings(
                 pristine_var_copies,
@@ -29976,6 +30210,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // Copy the source's trailing comment and flow style through a plain assignment from a static
     // read (#5249). It comes before the alias pass below and carries no anchor mark of its own,
     // so that pass stays the one place an alias mark is decided.
+    let mut appended_all = true;
     if let Some((pristine_value, pristine)) = presentation_sync_ctx.as_ref() {
         for (value, comments) in docs.iter_mut().flatten() {
             if !staged.get() {
@@ -29988,7 +30223,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 );
             }
             // After a stage-by-stage reconcile too: it checks each slot against the value (#8793).
-            propagate_appended_copy_presentation(
+            appended_all &= propagate_appended_copy_presentation(
                 pass_expr,
                 value,
                 pristine_value,
@@ -30065,17 +30300,22 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // The same for a scalar's source spelling (#2875): not gated on `has_aliases`, since a
     // document with no alias in it still holds `a:` and `a: ~`.
     if let Some((pristine_value, pristine_tree)) = presentation_sync_ctx.as_ref() {
+        let unfollowed = has_unfollowed_write(expr);
         if let Ok(docs) = &mut docs {
             for (value, comments) in docs.iter_mut() {
-                drop_replaced_tagged_text(expr, pass_expr, Some(pristine_value), comments);
-                propagate_assign_spellings(
-                    expr,
-                    pass_expr,
-                    value,
-                    pristine_value,
-                    pristine_tree,
-                    comments,
-                );
+                if !staged.get() || unfollowed {
+                    if !appended_all || unfollowed {
+                        drop_replaced_tagged_text(expr, pass_expr, Some(pristine_value), comments);
+                    }
+                    propagate_assign_spellings(
+                        expr,
+                        pass_expr,
+                        value,
+                        pristine_value,
+                        pristine_tree,
+                        comments,
+                    );
+                }
                 if !pristine_var_copies.is_empty() {
                     apply_pristine_var_copy_spellings(
                         pristine_var_copies,
