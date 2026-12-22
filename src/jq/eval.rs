@@ -2725,7 +2725,7 @@ pub mod alias_identity {
         vec_with_capacity, Expr, MergeFlags, MergedMapping, MergedMember, MergedSlot, MergedSource,
         NumberRepr, ObjectMap, OwnedValue, RemovalOp, YqBindSlot, YqBindStep,
     };
-    use crate::jq::expr::{BindStamp, BoundLink};
+    use crate::jq::expr::{BindStamp, BoundAlias, BoundLink};
     use alloc::borrow::Cow;
     use alloc::rc::Rc;
     use alloc::vec::Vec;
@@ -3111,7 +3111,9 @@ pub mod alias_identity {
             for (idx, members) in self.external_groups.iter().enumerate() {
                 let rebased_members: Vec<Vec<OwnedValue>> =
                     members.iter().filter_map(|m| rebase_path(m, ops)).collect();
-                if rebased_members.len() >= 2 {
+                if rebased_members.len() >= 2
+                    || (!new_merged.is_empty() && !rebased_members.is_empty())
+                {
                     let entry = written.iter().find(|(group, _)| *group == idx);
                     if let Some(canon) = entry.and_then(|(_, canon)| rebase_path(canon, ops)) {
                         new_external_written.push((new_external_groups.len(), canon));
@@ -3804,6 +3806,20 @@ pub mod alias_identity {
                     .collect();
             }
             Some(table)
+        }
+        fn live_for_orig(&self, orig: &[u8]) -> Option<(Option<AliasLink>, &[OwnedValue])> {
+            let eq = |pos: &[OwnedValue]| position_key(pos).as_deref() == Some(orig);
+            if let Some(idx) = self.orig_defs.iter().position(|def| eq(def)) {
+                return Some((Some(AliasLink::Group(idx)), &self.groups[idx].0));
+            }
+            let ext = &self.external_groups;
+            if let Some(idx) = ext.iter().position(|ms| ms.first().is_some_and(|p| eq(p))) {
+                return Some((Some(AliasLink::External(idx)), &ext[idx][0]));
+            }
+            self.merged.iter().find_map(|mm| {
+                let par = mm.write_home.split_last()?.1;
+                eq(par).then_some((None, par))
+            })
         }
     }
 
@@ -6343,9 +6359,10 @@ pub mod alias_identity {
     #[inline(never)]
     fn pre_descend_needed_slow(stage: &Expr, rest: &[Expr]) -> bool {
         !stage_keeps_alias_root(stage)
-            && is_static_nav_stage(stage)
-            && (nav_stage_needs_pre_doc(stage)
-                || with_table(|t| t.wrote.get() && !t.merged.is_empty()) == Some(true))
+            && ((is_static_nav_stage(stage)
+                && (nav_stage_needs_pre_doc(stage)
+                    || with_table(|t| t.wrote.get() && !t.merged.is_empty()) == Some(true)))
+                || stage_may_carry_aliases(stage))
             && (accepting_loaded() || stages_may_write_alias(rest))
     }
 
@@ -6826,7 +6843,7 @@ pub mod alias_identity {
         })
     }
 
-    fn expr_may_write_alias(expr: &Expr) -> bool {
+    pub(crate) fn expr_may_write_alias(expr: &Expr) -> bool {
         any_subexpr(expr, &mut |e| {
             matches!(
                 e,
@@ -6845,6 +6862,214 @@ pub mod alias_identity {
                     )
             )
         })
+    }
+
+    fn push_uniq<T: PartialEq>(items: &mut Vec<T>, item: T) {
+        if !items.contains(&item) {
+            items.push(item);
+        }
+    }
+    fn push_step(base: &[OwnedValue], step: OwnedValue) -> Vec<OwnedValue> {
+        [base, core::slice::from_ref(&step)].concat()
+    }
+    fn merged_member(member: Vec<OwnedValue>, home: Vec<OwnedValue>) -> MergedMember {
+        MergedMember {
+            member,
+            write_home: home.clone(),
+            render_home: home,
+            fallbacks: Vec::new(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn from_bound_aliases(bound: &[BoundAlias], wrote: bool, exploded: bool) -> Option<AliasTable> {
+        type OrigGroup<'a> = (&'a [u8], Vec<Vec<OwnedValue>>, bool);
+        type MergeHome<'a> = (&'a [u8], &'a OwnedValue, &'a [OwnedValue], &'a [OwnedValue]);
+        let mut groups: Vec<OrigGroup<'_>> = Vec::new();
+        for (rel, orig, _) in bound.iter().filter(|entry| !entry.2) {
+            if let Some(grp) = groups.iter_mut().find(|grp| grp.0 == orig.as_slice()) {
+                push_uniq(&mut grp.1, rel.clone());
+            } else {
+                groups.push((orig, vec![rel.clone()], false));
+            }
+        }
+        let (mut lent, mut merged, mut homes): (_, _, Vec<MergeHome<'_>>) =
+            (Vec::new(), Vec::new(), Vec::new());
+        for (mem, src, _) in bound.iter().filter(|entry| entry.2) {
+            if let Some((key, parent)) = mem.split_last() {
+                if let Some(grp) = groups.iter_mut().find(|grp| grp.0 == src.as_slice()) {
+                    grp.2 = true;
+                    push_uniq(&mut lent, grp.1[0].clone());
+                    let home = push_step(&grp.1[0], key.clone());
+                    merged.push(merged_member(mem.clone(), home));
+                } else if let Some((_, _, home_parent, home)) = homes
+                    .iter()
+                    .find(|entry| entry.0 == src.as_slice() && entry.1 == key)
+                {
+                    push_uniq(&mut lent, home_parent.to_vec());
+                    merged.push(merged_member(mem.clone(), home.to_vec()));
+                } else {
+                    homes.push((src.as_slice(), key, parent, mem.as_slice()));
+                }
+            }
+        }
+        let ext: Vec<_> = groups
+            .into_iter()
+            .filter_map(|(_, ms, used)| (ms.len() >= 2 || used).then_some(ms))
+            .collect();
+        if ext.is_empty() && merged.is_empty() {
+            return None;
+        }
+        let mut tbl = AliasTable::from_groups(Vec::new())
+            .with_external_groups(ext)
+            .with_merged(merged);
+        (tbl.lent, tbl.detached) = (lent, true);
+        tbl.wrote.set(wrote);
+        tbl.exploded.set(exploded);
+        Some(tbl)
+    }
+
+    /// Whether `expr` constructs (`{...}`, `[...]`) or binds (`as $v`) a node before a write (#9445).
+    pub fn is_copied_or_bound_alias_write(expr: &Expr) -> bool {
+        let mut flat = Vec::new();
+        flatten_stages(core::slice::from_ref(expr), &mut flat);
+        !flat
+            .iter()
+            .any(|s| explodes_unrecorded(core::slice::from_ref(*s)))
+            && expr_may_write_alias(expr)
+            && any_subexpr(expr, &mut |sub| {
+                matches!(sub, Expr::Object(_) | Expr::Array(_) | Expr::As { .. })
+                    || matches!(sub, Expr::AsPattern { .. } | Expr::YqAsWithOuter(_))
+            })
+    }
+
+    fn stage_may_carry_aliases(stage: &Expr) -> bool {
+        matches!(
+            super::unwrap_bind_source(unwrap_path_component(stage).0),
+            Expr::Object(_) | Expr::Array(_) | Expr::TrackedVar(_)
+        )
+    }
+
+    fn bound_aliases_of(tv: &super::Tracked) -> Option<Cow<'_, [BoundAlias]>> {
+        match &tv.yq_bind_slot {
+            Some(YqBindSlot::Live(_, st)) => match &st.link {
+                BoundLink::Subtree(sub) => Some(Cow::Borrowed(sub.as_ref())),
+                BoundLink::Alias(def) => Some(Cow::Owned(vec![(Vec::new(), def.clone(), false)])),
+                BoundLink::Unknown => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn resolve_nav_steps(expr: &Expr, pre: Option<&OwnedValue>) -> Option<Vec<OwnedValue>> {
+        let (mut comps, mut cur) = (Vec::new(), pre.cloned());
+        push_path_components(&mut comps, expr);
+        comps
+            .iter()
+            .map(|comp| {
+                let step = resolve_step_for_container(comp, cur.as_ref(), false)?;
+                cur = cur
+                    .as_ref()
+                    .and_then(|val| get_value_at_path(val, core::slice::from_ref(&step)));
+                Some(step)
+            })
+            .collect()
+    }
+
+    fn extract_path_aliases(
+        tbl: &AliasTable,
+        dst: &[OwnedValue],
+        src: &[OwnedValue],
+        out: &mut Vec<BoundAlias>,
+        depth: usize,
+    ) {
+        let mut res = src.to_vec();
+        for _ in 0..tbl.hop_bound() {
+            match (1..res.len())
+                .find_map(|cut| Some([tbl.anchor_for(&res[..cut])?, &res[cut..]].concat()))
+            {
+                Some(next) => res = next,
+                None => break,
+            }
+        }
+        let g_iter = tbl
+            .groups
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (def, ms))| Some((position_key(&tbl.orig_defs[idx])?, def, ms)));
+        let e_iter = tbl
+            .external_groups
+            .iter()
+            .filter_map(|ms| Some((position_key(ms.first()?)?, ms.first()?, ms)));
+        for (orig, home, ms) in g_iter.chain(e_iter) {
+            for pos in ms.iter().filter(|pos| path_starts_with(pos, &res)) {
+                let full = [dst, &pos[res.len()..]].concat();
+                push_uniq(out, (full.clone(), orig.clone(), false));
+                if depth < 8 && pos != home {
+                    extract_path_aliases(tbl, &full, home, out, depth + 1);
+                }
+            }
+        }
+        for mm in &tbl.merged {
+            if mm.member.len() > res.len() && path_starts_with(&mm.member, &res) {
+                if let Some((_, par)) = mm.write_home.split_last() {
+                    let idx = tbl.groups.iter().position(|(def, _)| def == par);
+                    let orig = idx.map_or(par, |pos| tbl.orig_defs[pos].as_slice());
+                    if let Some(key) = position_key(orig) {
+                        push_uniq(out, ([dst, &mm.member[res.len()..]].concat(), key, true));
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_copied(
+        tbl: &AliasTable,
+        pre: Option<&OwnedValue>,
+        expr: &Expr,
+        dst: &[OwnedValue],
+        out: &mut Vec<BoundAlias>,
+    ) {
+        match super::unwrap_bind_source(unwrap_path_component(expr).0) {
+            Expr::TrackedVar(tv) => {
+                if let Some(bound) = bound_aliases_of(tv) {
+                    for (rel, orig, is_m) in bound.iter() {
+                        push_uniq(out, ([dst, rel.as_slice()].concat(), orig.clone(), *is_m));
+                    }
+                }
+            }
+            Expr::Object(entries) => {
+                for ent in entries {
+                    if let super::ObjectKey::Literal(name) = &ent.key {
+                        let next = push_step(dst, OwnedValue::String(name.as_str().into()));
+                        collect_copied(tbl, pre, &ent.value, &next, out);
+                    }
+                }
+            }
+            Expr::Array(inner) => {
+                let items = match unwrap_paren(inner) {
+                    Expr::Comma(parts) => parts.as_slice(),
+                    other => core::slice::from_ref(other),
+                };
+                for (idx, item) in items.iter().enumerate() {
+                    if !(is_static_nav_stage(item)
+                        || stage_may_carry_aliases(item)
+                        || matches!(unwrap_paren(item), Expr::Identity | Expr::Literal(_)))
+                    {
+                        break;
+                    }
+                    let next = push_step(dst, OwnedValue::Int(idx as i64));
+                    collect_copied(tbl, pre, item, &next, out);
+                }
+            }
+            _ if is_static_nav_stage(expr) || matches!(unwrap_paren(expr), Expr::Identity) => {
+                if let Some(steps) = resolve_nav_steps(expr, pre) {
+                    extract_path_aliases(tbl, dst, &steps, out, 0);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Whether `stage` is a pure static field/index navigation chain (`.m`, `.[0]`, `.m.sub`),
@@ -6880,28 +7105,24 @@ pub mod alias_identity {
         stage: &Expr,
         pre_doc: Option<&OwnedValue>,
     ) -> Option<Rc<AliasTable>> {
-        if !is_static_nav_stage(stage) {
+        if is_static_nav_stage(stage) {
+            return table
+                .descend_prefix(&resolve_nav_steps(stage, pre_doc)?, pre_doc)
+                .map(Rc::new);
+        }
+        if !stage_may_carry_aliases(stage) {
             return None;
         }
-        let mut components = Vec::new();
-        push_path_components(&mut components, stage);
-        let mut steps = vec_with_capacity(components.len());
-        let mut cur_val = pre_doc.cloned();
-        for component in &components {
-            let step = resolve_step_for_container(component, cur_val.as_ref(), false)?;
-            cur_val = cur_val
-                .as_ref()
-                .and_then(|v| get_value_at_path(v, core::slice::from_ref(&step)));
-            steps.push(step);
-        }
-        table.descend_prefix(&steps, pre_doc).map(Rc::new)
+        let mut out = Vec::new();
+        collect_copied(table, pre_doc, stage, &[], &mut out);
+        from_bound_aliases(&out, table.wrote.get(), table.exploded.get()).map(Rc::new)
     }
 
     fn descend_active_table_for_stage(
         stage: &Expr,
         pre_doc: Option<&OwnedValue>,
     ) -> Option<Rc<AliasTable>> {
-        if !is_static_nav_stage(stage) {
+        if !is_static_nav_stage(stage) && !stage_may_carry_aliases(stage) {
             return None;
         }
         with_table(|table| descend_table_for_stage(table, stage, pre_doc)).flatten()
@@ -8266,6 +8487,7 @@ pub mod alias_identity {
         sever_rebound_impl(paths, step, Some(rehome));
     }
 
+    #[inline(never)]
     fn sever_rebound_impl(paths: &[Expr], step: SeverStep<'_>, rehome: Option<&mut RehomeMap>) {
         let (first, writes) = step.first;
         let Some(Some(next)) = with_table(|table| {
@@ -8295,8 +8517,19 @@ pub mod alias_identity {
                         .map_or(ValueSource::Read(None), |idx| {
                             ValueSource::Linked(AliasLink::Group(idx))
                         }),
+                    BoundLink::Subtree(_) => ValueSource::Built,
                 }
             };
+            let mut copied = Vec::new();
+            match step.rebind {
+                Rebind::Assign(rhs) => {
+                    collect_copied(table, Some(step.source_doc), rhs, &[], &mut copied);
+                }
+                Rebind::Update(rhs) if matches!(unwrap_paren(rhs), Expr::TrackedVar(_)) => {
+                    collect_copied(table, Some(step.source_doc), rhs, &[], &mut copied);
+                }
+                Rebind::Update(_) => {}
+            }
             let (source, arith_src) = match step.rebind {
                 // A variable is a node of the document wherever the filter runs, which `|=` then
                 // writes as `=` does (`.c |= $x`); any other read is relative to the target.
@@ -8347,7 +8580,7 @@ pub mod alias_identity {
             };
             let mut cut = HashSet::new();
             let mut link = Vec::new();
-            let mut linked = HashSet::new();
+            let (mut add_m, mut cut_m) = (Vec::new(), Vec::new());
             for path in paths {
                 let Some(steps) = concrete_steps(path, step.target_doc) else {
                     continue;
@@ -8356,20 +8589,45 @@ pub mod alias_identity {
                     continue; // patchcov: coverage tolerate-line reason="unreachable: concrete_steps yields only the string and integer steps position_key spells (#9004)"
                 };
                 let current = table.link_of(&key);
-                if current == effect {
-                    continue;
-                }
-                if let Some(to) = effect {
-                    // An anchor is never its own alias (`.b = .c` over `b: &b ..` / `c: *b`).
-                    let is_def =
-                        matches!(to, AliasLink::Group(idx) if table.groups[idx].0 == steps);
-                    if is_def || !linked.insert(key.clone()) {
-                        continue;
+                if current != effect {
+                    if let Some(to) = effect.filter(
+                        |to| !matches!(to, AliasLink::Group(idx) if table.groups[*idx].0 == steps),
+                    ) {
+                        link.push((to, steps.clone()));
                     }
-                    link.push((to, steps));
+                    if current.is_some() {
+                        cut.insert(key);
+                    }
                 }
-                if current.is_some() {
-                    cut.insert(key);
+                if !matches!(source.as_ref(), Some(ValueSource::Read(Some(src))) if src == &steps) {
+                    let below =
+                        |p: &[OwnedValue]| p.len() > steps.len() && path_starts_with(p, &steps);
+                    let all = table
+                        .groups
+                        .iter()
+                        .flat_map(|(_, ms)| ms)
+                        .chain(table.external_groups.iter().flatten());
+                    cut.extend(
+                        all.filter(|pos| below(pos))
+                            .filter_map(|pos| position_key(pos)),
+                    );
+                    if table.merged.iter().any(|mm| below(&mm.member)) {
+                        cut_m.push(steps.clone());
+                    }
+                    for (rel, orig, is_m) in &copied {
+                        if let Some((to, base)) = table.live_for_orig(orig) {
+                            let dst = [steps.as_slice(), rel.as_slice()].concat();
+                            match (*is_m, rel.last(), to) {
+                                (true, Some(key), _) => {
+                                    add_m.push(merged_member(dst, push_step(base, key.clone())));
+                                }
+                                (false, Some(_), Some(to)) if base != dst.as_slice() => {
+                                    link.push((to, dst));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
             }
             if let Some(rehome_map) = rehome.filter(|_| !cut.is_empty()) {
@@ -8398,19 +8656,35 @@ pub mod alias_identity {
                     }
                 }
             }
-            if cut.is_empty() && link.is_empty() && replaced_merges.is_empty() {
+            let merge_delta = !cut_m.is_empty() || !add_m.is_empty();
+            if cut.is_empty() && link.is_empty() && replaced_merges.is_empty() && !merge_delta {
                 return None;
             }
-            let next = if !cut.is_empty() || !link.is_empty() {
+            let mut next = if !cut.is_empty() || !link.is_empty() {
                 table.relinked(&cut, &link)
             } else {
                 table.clone()
             };
-            Some(if replaced_merges.is_empty() {
-                next
-            } else {
-                apply_replaced_merges(next, replaced_merges)
-            })
+            if !replaced_merges.is_empty() {
+                next = apply_replaced_merges(next, replaced_merges);
+            }
+            if merge_delta {
+                let mut ms = core::mem::take(&mut next.merged);
+                ms.retain(|entry| {
+                    !cut_m.iter().any(|pref| {
+                        entry.member.len() > pref.len() && path_starts_with(&entry.member, pref)
+                    })
+                });
+                for entry in add_m {
+                    if !ms.iter().any(|cur| cur.member == entry.member) {
+                        ms.push(entry);
+                    }
+                }
+                (next.merged_by_member, next.merged_prefixes, next.detached) =
+                    (HashMap::new(), HashSet::new(), true);
+                next = next.with_merged(ms);
+            }
+            Some(next)
         }) else {
             return;
         };
@@ -8509,17 +8783,17 @@ pub mod alias_identity {
         }
     }
 
-    /// The alias link of the node at a binding's slot, as the table sees it now (#9051).
+    /// The alias link of the node at a binding's slot, as the table sees it now (#9051, #9445).
     pub(crate) fn bound_link(steps: &[YqBindStep]) -> BoundLink {
         with_table(|table| {
-            if table.groups.is_empty() {
-                return None;
+            let path: Vec<OwnedValue> = steps.iter().map(bind_step_value).collect::<Option<_>>()?;
+            if let Some(AliasLink::Group(idx)) = position_key(&path).and_then(|k| table.link_of(&k))
+            {
+                return position_key(&table.orig_defs[idx]).map(BoundLink::Alias);
             }
-            let path: Option<Vec<OwnedValue>> = steps.iter().map(bind_step_value).collect();
-            match table.link_of(&position_key(&path?)?)? {
-                AliasLink::Group(idx) => position_key(&table.orig_defs[idx]).map(BoundLink::Alias),
-                AliasLink::External(_) => None,
-            }
+            let mut out = Vec::new();
+            extract_path_aliases(table, &[], &path, &mut out, 0);
+            (!out.is_empty()).then(|| BoundLink::Subtree(Rc::from(out)))
         })
         .flatten()
         .unwrap_or(BoundLink::Unknown)
@@ -10916,6 +11190,10 @@ pub mod alias_identity {
     /// No link is known without a table.
     pub(crate) fn bound_link(_steps: &[super::YqBindStep]) -> crate::jq::expr::BoundLink {
         crate::jq::expr::BoundLink::Unknown
+    }
+
+    pub(crate) fn expr_may_write_alias(_: &Expr) -> bool {
+        false
     }
 
     /// Nothing is an alias without a table.

@@ -25575,6 +25575,10 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
                         if jq::walk::any_subexpr(p, &mut |pe| matches!(pe, Expr::Var(v) if v == var))
                 )
             });
+        // #9445: keep `alias_identity` active when binding an alias or alias-bearing node.
+        if uses_var && !var_in_path_arg && answers_hold_an_alias(source, cursor, true) {
+            return Ok(None);
+        }
         if !has_alias_write_remainder_shape(&wrapped_body, &groups) && !var_in_path_arg {
             return Ok(None);
         }
@@ -28982,7 +28986,7 @@ fn navigated_write_may_share<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
 ) -> bool {
     alias_identity::navigated_alias_write(expr)
-        .is_some_and(|nav| answers_hold_an_alias(nav, cursor))
+        .is_some_and(|nav| answers_hold_an_alias(nav, cursor, false))
 }
 
 /// Whether `expr` starts by navigating to several nodes of the document (`.svcs[] | .env.X += 1`)
@@ -29000,21 +29004,27 @@ fn leads_to_several_aliases<W: AsRef<[u64]> + Clone>(
     let nav = &stages[..lead];
     nav.iter().any(|stage| iterates(stage))
         && holds_write(expr)
-        && answers_hold_an_alias(&pipe_of(nav), cursor)
+        && answers_hold_an_alias(&pipe_of(nav), cursor, false)
 }
 
 /// Whether a node `nav` answers on `cursor` holds an alias; an answer that is no node of the
 /// document counts as holding one.
-fn answers_hold_an_alias<W: AsRef<[u64]> + Clone>(nav: &Expr, cursor: YamlCursor<'_, W>) -> bool {
+fn answers_hold_an_alias<W: AsRef<[u64]> + Clone>(
+    nav: &Expr,
+    cursor: YamlCursor<'_, W>,
+    include_self: bool,
+) -> bool {
     let mut shares = false;
     // A navigation that raises answers nothing here, and raises again when the filter runs.
     let _ = eval_each_with_cursor_using::<YqSemantics, _>(nav, cursor, &mut |result| {
         shares |= match result {
             GenericResult::OneCursor(node) => node
                 .resolve_alias_target_cursor()
-                .unwrap_or(node)
-                .holds_alias(),
-            _ => true,
+                .map_or_else(|| node.holds_alias(), |t| include_self || t.holds_alias()),
+            GenericResult::Owned(v) if include_self => {
+                matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_))
+            }
+            _ => !include_self,
         };
         !shares
     });
@@ -29408,7 +29418,8 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         && !alias_sensitive
         && !before_reads
         && (alias_identity::is_branching_alias_write(expr)
-            || navigated_write_may_share(expr, cursor))
+            || navigated_write_may_share(expr, cursor)
+            || alias_identity::is_copied_or_bound_alias_write(expr))
         && aliases_expand_within_bounds(&cursor);
     let alias_ctx = match (has_aliases
         && (alias_sensitive || before_reads || branching_alias_write))
