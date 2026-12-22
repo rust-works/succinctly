@@ -8379,19 +8379,14 @@ It is read here as one update per node of the list over that node's own subtree,
 An assignment after another fan-out (`.[]`, a union, `map`) or with a right side that reads the node (`.. | select(...) = .a`) still runs per node, which differs from yq only where the targets of different nodes overlap.
 
 A write through `..` reaches an anchored node once too (#4223): `(.. | select(tag=="!!int")) |= . + 1` is `p: 2, q: 3` in yq and was `p: 3, q: 4` here, the shared node incremented twice.
-Paths below an untouched alias position are not visited during descent (`alias_identity::is_alias_at`); explicit paths through an alias still are, as before (yq's rule 6).
+Paths below an untouched alias position are not visited during descent (`alias_identity::is_alias_at`), including behind static navigation (`.y | (.. | select(tag == "!!int")) |= . + 5`, `.anchors.copy | (.. | select(tag == "!!int")) |= . + 1`) and across `<<` merge keys (`.m | (.. | select(tag == "!!int")) |= . + 10`); explicit paths through an alias still are, as before (yq's rule 6).
 A `del` follows the same rule, and an explicit step before the `..` or after it still follows an alias (#8480).
 A `del` or write whose `select` or `if` condition tests `tag`, `type`, `kind`, `has`, `length`, truthiness (`not`, `.`), or `==`/`!=` reads an untouched alias node itself rather than its anchor's value ([#8718](https://github.com/rust-works/succinctly/issues/8718)): `del(.. | select(. == 1))` leaves `y: 1`, `del(.. | select(has("p")))` leaves `c`, and `(.[] | select(tag != "!!seq")) = 5` writes `y` only.
 Every recursive descent in a `del` or write target — including `...`, commas before `..` (`del((.y, .x) | .. | select(. == 2))`), and targets with multiple `..` or `...` stages (`del(.. | .. | select(. == 2))`) — stops directly at an untouched alias node during path resolution (`alias_identity::is_alias_at`).
 Ordering comparisons (`. < 2`), `tostring`, `keys`, `contains`, and regex/string predicates inside a `select` on an alias node still read through the anchor rather than reproducing yq's alias-node text or errors.
+Owned-value `..` routes backed by live member cursors (`to_entries`, slices, and collected sequences `[...]`) also stop at alias nodes (`[.anchors | to_entries | .[] | ..] | length` is 8, `[.s[0:2] | ..] | length` is 3, `[.anchors.copy] | [..] | length` is 2).
 
-Still diverging: a `..` write behind a navigation stage
-(`.y | (.. | select(tag == "!!int")) |= . + 5`) still goes into an alias node inside the navigated
-subtree, since the alias table names positions from the document root; `..` over an owned value
-(`to_entries | .[] | ..` expands the alias); a merge key (`<<: *b`, which yq also treats as the
-stop, listing `m.<<` where this lists the merged `m.p`/`m.q`, and which it writes through to the
-anchor: `.m.p |= . + 1` also changes `base.p` there); and `recurse(f; cond)` as a write target
-(`(recurse(.[]?; true) | select(tag == "!!int")) |= . + 1` reaches a shared node once per alias), as `path(recurse(.[]?; cond))`, or with a `cond` the cursor walk does not take.
+Still diverging: `..` over an owned value without live member cursors (object constructions `{"a": .anchors.copy} | ..`, `reverse`, `sort`, `unique`) still expands aliases, and `recurse(f; cond)` as a write target (`(recurse(.[]?; true) | select(tag == "!!int")) |= . + 1` reaches a shared node once per alias), as `path(recurse(.[]?; cond))`, or with a `cond` the cursor walk does not take ([#5504](https://github.com/rust-works/succinctly/issues/5504), [#5506](https://github.com/rust-works/succinctly/issues/5506)).
 
 ### An empty input ([#4099](https://github.com/rust-works/succinctly/issues/4099))
 

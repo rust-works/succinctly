@@ -26836,7 +26836,9 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
             if exprs
                 .iter()
                 .any(|stage| matches!(unwrap_paren(stage), Expr::Array(_)))
-                && exprs.iter().any(expr_reads_any_yq_node_getter)
+                && (exprs.iter().any(expr_reads_any_yq_node_getter)
+                    || (root.document_has_aliases()
+                        && exprs.iter().any(expr_has_recursive_descent)))
             {
                 if let Some(result) = try_yq_collected_seq_path_walk::<S, V>(exprs, root) {
                     return result;
@@ -36847,7 +36849,9 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
             if exprs
                 .iter()
                 .any(|stage| matches!(unwrap_paren(stage), Expr::Array(_)))
-                && exprs.iter().any(expr_reads_any_yq_node_getter)
+                && (exprs.iter().any(expr_reads_any_yq_node_getter)
+                    || (root.document_has_aliases()
+                        && exprs.iter().any(expr_has_recursive_descent)))
             {
                 if let Some(flow) =
                     try_yq_collected_seq_path_sink::<S, V>(exprs, root, optional, sink)
@@ -66510,7 +66514,10 @@ type CollectedSeqEval<V> = (Rc<OwnedValue>, Option<Rc<SliceMembers<V>>>);
 
 /// Split a yq-mode pipe containing a collected sequence `[...]` followed by navigation and
 /// path-context/metadata reads (#8483).
-fn yq_collected_seq_path_split(exprs: &[Expr]) -> Option<CollectedSeqSplit<'_>> {
+fn yq_collected_seq_path_split(
+    exprs: &[Expr],
+    doc_has_aliases: bool,
+) -> Option<CollectedSeqSplit<'_>> {
     let i = exprs
         .iter()
         .position(|stage| !path_context_is_navigational(stage))?;
@@ -66550,6 +66557,18 @@ fn yq_collected_seq_path_split(exprs: &[Expr]) -> Option<CollectedSeqSplit<'_>> 
         .take_while(|stage| path_context_is_navigational(stage))
         .count();
     if nav_len == 0 {
+        if doc_has_aliases
+            && after.iter().any(expr_has_recursive_descent)
+            && owned_identity_pipe_supported(after)
+        {
+            return Some(CollectedSeqSplit {
+                nav_prefix,
+                array_expr,
+                after_nav: &[],
+                rest: after,
+                tail: CollectedSeqTail::Absent(AbsentRestRoute::OwnedIdentity),
+            });
+        }
         return None;
     }
     let (after_nav, rest) = after.split_at(nav_len);
@@ -66770,7 +66789,8 @@ fn try_yq_collected_seq_path_sink<S: EvalSemantics, V: DocumentValue>(
     if S::TAG != EvalTag::Yq {
         return None;
     }
-    let flat_owned = if yq_collected_seq_path_split(exprs).is_some() {
+    let has_aliases = root.document_has_aliases();
+    let flat_owned = if yq_collected_seq_path_split(exprs, has_aliases).is_some() {
         None
     } else if yq_pipe_has_flattenable_stage(exprs) {
         let mut flat = Vec::new();
@@ -66786,7 +66806,7 @@ fn try_yq_collected_seq_path_sink<S: EvalSemantics, V: DocumentValue>(
         after_nav,
         rest,
         tail,
-    } = yq_collected_seq_path_split(stages)?;
+    } = yq_collected_seq_path_split(stages, has_aliases)?;
     let root_pos = match path_context_root_for::<S, V>(root) {
         Ok(pos) => pos,
         Err(control) => return Some(Flow::Escaped(control)),
@@ -67096,7 +67116,10 @@ fn yq_stage_starts_with_to_entries(stage: &Expr) -> bool {
     }
 }
 
-fn yq_slice_or_entries_meta_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> {
+fn yq_slice_or_entries_meta_split(
+    exprs: &[Expr],
+    doc_has_aliases: bool,
+) -> Option<(&[Expr], &[Expr])> {
     if exprs.is_empty() {
         return None;
     }
@@ -67113,7 +67136,8 @@ fn yq_slice_or_entries_meta_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> 
         return None;
     }
     if !rest.is_empty()
-        && rest.iter().any(expr_reads_any_yq_node_getter)
+        && (rest.iter().any(expr_reads_any_yq_node_getter)
+            || (doc_has_aliases && rest.iter().any(expr_has_recursive_descent)))
         && owned_identity_pipe_supported(rest)
     {
         return Some((head, rest));
@@ -67121,7 +67145,8 @@ fn yq_slice_or_entries_meta_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> 
     if head_ends_in_element
         && !is_to_entries
         && !stages_read_origin_metadata(exprs)
-        && head_slice_needs_meta_walk_without_getter(head)
+        && (head_slice_needs_meta_walk_without_getter(head)
+            || (doc_has_aliases && head.iter().any(expr_has_recursive_descent)))
     {
         return Some((head, rest));
     }
@@ -67144,7 +67169,8 @@ fn try_yq_slice_or_entries_meta_sink<S: EvalSemantics, V: DocumentValue>(
     if S::TAG != EvalTag::Yq {
         return None;
     }
-    let (head, rest) = yq_slice_or_entries_meta_split(exprs)?;
+    let has_aliases = root.document_has_aliases();
+    let (head, rest) = yq_slice_or_entries_meta_split(exprs, has_aliases)?;
     let root_pos = match path_context_root_for::<S, V>(root) {
         Ok(pos) => pos,
         Err(control) => return Some(Flow::Escaped(control)),
@@ -67152,7 +67178,8 @@ fn try_yq_slice_or_entries_meta_sink<S: EvalSemantics, V: DocumentValue>(
     let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
     let rest_starts_with_to_entries = rest.first().is_some_and(yq_stage_starts_with_to_entries);
     let rest_uses_owned_identity = (rest_starts_with_to_entries
-        || rest.iter().any(expr_reads_any_yq_node_getter))
+        || rest.iter().any(expr_reads_any_yq_node_getter)
+        || (has_aliases && rest.iter().any(expr_has_recursive_descent)))
         && owned_identity_pipe_supported(rest);
     if !rest.is_empty()
         && !rest_starts_with_to_entries
@@ -67270,7 +67297,7 @@ fn try_yq_slice_or_entries_meta_walk<S: EvalSemantics, V: DocumentValue>(
     if S::TAG != EvalTag::Yq {
         return None;
     }
-    yq_slice_or_entries_meta_split(exprs)?;
+    yq_slice_or_entries_meta_split(exprs, root.document_has_aliases())?;
     let mut items: Vec<GenericItem<V>> = Vec::new();
     let flow = try_yq_slice_or_entries_meta_sink::<S, V>(
         exprs,
@@ -67796,8 +67823,10 @@ fn eval_pos_absent_rest<S: EvalSemantics, V: DocumentValue>(
             if S::TAG == EvalTag::Yq && matches!(pos.node, PathNode::Owned(_, Some(_))) {
                 if let Some((first, after)) = rest.split_first() {
                     if let Expr::Array(inner) = unwrap_paren(first) {
-                        if !after.iter().any(needs_path_context)
-                            || owned_identity_pipe_supported(after)
+                        if !(matches!(route, AbsentRestRoute::OwnedIdentity)
+                            && expr_has_recursive_descent(inner))
+                            && (!after.iter().any(needs_path_context)
+                                || owned_identity_pipe_supported(after))
                         {
                             return eval_slice_array_rest::<S, V>(
                                 pos, inner, after, optional, base_cache, sink,
@@ -80709,6 +80738,24 @@ fn is_yq_exact_node_getter(b: &Builtin) -> bool {
     matches!(b, Builtin::Tag | Builtin::Kind | Builtin::Type)
 }
 
+/// Whether `expr` contains a structural recursive descent (`..`, `...`, `recurse`,
+/// `recurse(.[]?)`, `recurse(.[]?; cond)`) that stops at YAML alias nodes in yq mode (#4223).
+fn expr_has_recursive_descent(expr: &Expr) -> bool {
+    crate::jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::RecursiveDescent
+                | Expr::RecursiveDescentWithKeys
+                | Expr::Builtin(
+                    Builtin::Recurse
+                        | Builtin::RecurseDown
+                        | Builtin::RecurseF(_)
+                        | Builtin::RecurseCond(..)
+                )
+        )
+    })
+}
+
 /// Whether `expr` reads any yq node-metadata getter or exact-node getter (`tag`/`kind`/`type`)
 /// anywhere in its tree (#8488). Synthetic wildcard keys (`is_yq_wildcard_key`) are skipped,
 /// matching `path_context_reads`: their internal `type == "!!str"` reads each iterated key, never
@@ -82092,7 +82139,8 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                         if S::TAG == EvalTag::Yq && id.has_yq_exact_node() {
                             if let Expr::Builtin(builtin) = strip_parens(stage) {
                                 let (family, f) = map_family_body(builtin)?;
-                                return (expr_reads_any_yq_node_getter(f)
+                                return ((expr_reads_any_yq_node_getter(f)
+                                    || expr_has_recursive_descent(f))
                                     && owned_identity_pipe_supported(owned_identity_body_stages(
                                         f,
                                     )))
@@ -82131,6 +82179,24 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                             },
                             Err(control) => Flow::Escaped(control),
                         })
+                    })
+                    .or_else(|| {
+                        if S::TAG != EvalTag::Yq || stage_needs_ext || !id.has_yq_exact_node() {
+                            return None;
+                        }
+                        match strip_parens(stage) {
+                            Expr::Array(inner)
+                                if expr_has_recursive_descent(inner)
+                                    && owned_identity_pipe_supported(
+                                        owned_identity_body_stages(inner),
+                                    ) =>
+                            {
+                                Some(eval_yq_owned_identity_array::<V>(
+                                    inner, &value, &id, optional, &mut emit,
+                                ))
+                            }
+                            _ => None,
+                        }
                     })
             });
             let upstream = with_owned_identity_origin::<S, V, _>(&id, || match positioned {
@@ -82208,6 +82274,38 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 None => owned_identity_after_prefetch(upstream, escaped),
             }
         }
+    }
+}
+
+/// Evaluate `[inner]` inside [`eval_owned_identity_stages`] when `inner` contains recursive
+/// descent (`..` / `...` / `recurse`) over a yq `OwnedIdentity` carrying live cursors (#4223),
+/// so alias nodes stop descent instead of falling through to cursorless `eval_each_owned`.
+#[cold]
+#[inline(never)]
+fn eval_yq_owned_identity_array<V: DocumentValue>(
+    inner: &Expr,
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    optional: bool,
+    emit: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
+    let mut items: Vec<OwnedValue> = Vec::new();
+    let flow = eval_owned_identity_stages::<YqSemantics, V>(
+        owned_identity_body_stages(inner),
+        Cow::Borrowed(value),
+        id.clone(),
+        optional,
+        OwnedIdentityTail::Pairs(&mut |v, _| {
+            items.push(v.into_owned());
+            Flow::Exhausted
+        }),
+    );
+    if let Flow::Escaped(control) = flow {
+        return Flow::Escaped(control);
+    }
+    match emit(OwnedValue::array_from(items)) {
+        Demand::Continue => Flow::Exhausted,
+        Demand::Stop => Flow::Stopped { pending: None },
     }
 }
 

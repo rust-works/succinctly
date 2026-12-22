@@ -21438,6 +21438,11 @@ fn evaluate_staged_metadata_write<W: AsRef<[u64]> + Clone>(
     let Some((prefix, tail)) = split_staged_metadata_write(expr) else {
         return Ok(None);
     };
+    // #4223: re-indexing a navigated subtree of an aliased document drops external `*alias` /
+    // `<<: *alias` links and expands them into plain copies; keep the live `alias_identity` route.
+    if cursor.index().has_aliases() && navigated_write_may_share(expr, cursor) {
+        return Ok(None);
+    }
     let _pause = PauseDomOrigins::enter();
     let docs = evaluate_yaml_cursor_in_document(cursor, &prefix, sink, true, false, false)?;
     if sink.report_count() != reports_start || sink.halted().is_some() {
@@ -29460,8 +29465,21 @@ fn navigated_write_may_share<W: AsRef<[u64]> + Clone>(
     expr: &Expr,
     cursor: YamlCursor<'_, W>,
 ) -> bool {
+    let include_self = jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::RecursiveDescent
+                | Expr::RecursiveDescentWithKeys
+                | Expr::Builtin(
+                    Builtin::Recurse
+                        | Builtin::RecurseDown
+                        | Builtin::RecurseF(_)
+                        | Builtin::RecurseCond(..)
+                )
+        )
+    });
     alias_identity::navigated_alias_write(expr)
-        .is_some_and(|nav| answers_hold_an_alias(nav, cursor, false))
+        .is_some_and(|nav| answers_hold_an_alias(nav, cursor, include_self))
 }
 
 /// Whether `expr` starts by navigating to several nodes of the document (`.svcs[] | .env.X += 1`)
