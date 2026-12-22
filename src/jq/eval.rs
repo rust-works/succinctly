@@ -9193,6 +9193,401 @@ pub mod alias_identity {
         })
     }
 
+    type Val = OwnedValue;
+    type Pos = [Val];
+    type LinearRes<T> = Result<Option<T>, super::EvalEscape>;
+
+    struct LinearRun<'a> {
+        table: &'a AliasTable,
+        pre: &'a Val,
+        doc: &'a mut Val,
+        base: Vec<Val>,
+        protected: HashSet<Vec<u8>>,
+        merge_sources: HashSet<Vec<u8>>,
+        dirty: HashSet<Vec<u8>>,
+    }
+
+    fn child_at<'v>(doc: &'v Val, path: &Pos) -> Option<&'v Val> {
+        path.iter()
+            .try_fold(doc, |cur, step| child(Some(cur), step))
+    }
+
+    fn is_built_scalar(e: &Expr) -> bool {
+        use Builtin as B;
+        let v = unwrap_paren(e);
+        is_closed_literal(v)
+            || matches!(
+                v,
+                Expr::StringInterpolation(_)
+                    | Expr::Format(_)
+                    | Expr::Negate(_)
+                    | Expr::Compare { .. }
+                    | Expr::And(..)
+                    | Expr::Or(..)
+                    | Expr::Not
+                    | Expr::Builtin(
+                        B::Key
+                            | B::IsKey
+                            | B::PathNoArg
+                            | B::FileIndex
+                            | B::Filename
+                            | B::Length
+                            | B::ToString
+                            | B::Type
+                            | B::Kind
+                            | B::Tag
+                            | B::Anchor
+                            | B::Join(_),
+                    )
+            )
+            || matches!(v, Expr::TrackedVar(m) if m.yq_bind_slot == Some(YqBindSlot::Built))
+    }
+
+    impl LinearRun<'_> {
+        fn home_of(&self, p: &Pos, alias: bool, wr: bool) -> Option<&Pos> {
+            if let Some(m) = self.table.merged_at(self.pre, p) {
+                return Some(&m.write_home);
+            }
+            if !alias {
+                return None;
+            }
+            if let Some(def) = self.table.anchor_for(p) {
+                return same_node(self.pre, p, def).then_some(def);
+            }
+            let (g, c) = self.table.external_canon_for(self.pre, p)?;
+            if wr {
+                self.table.record_external_write(g, c);
+            }
+            (c != p).then_some(c)
+        }
+
+        fn walk(&self, t: &Pos, steps: &[Expr], wr: bool) -> Option<Vec<Val>> {
+            let (mut cur, mut hops, bound) = (t.to_vec(), 0, self.table.hop_bound());
+            for (i, comp) in steps.iter().enumerate() {
+                let c = wr.then(|| child_at(self.doc, &cur)).flatten();
+                cur.push(match comp {
+                    Expr::Field(n) if !matches!(c, Some(Val::Array(_))) => Val::string(n.clone()),
+                    Expr::Index { idx: n, key: None }
+                        if *n >= 0 && !matches!(c, Some(Val::Object(_))) =>
+                    {
+                        Val::Int(*n)
+                    }
+                    _ => return None,
+                });
+                while hops < bound {
+                    let Some(next) = self.home_of(&cur, i + 1 < steps.len(), wr) else {
+                        break;
+                    };
+                    cur = next.to_vec();
+                    hops += 1;
+                }
+            }
+            Some(cur)
+        }
+
+        fn resolve_writes(&self, t: &Pos, p: &Expr, out: &mut Vec<Vec<Val>>) -> bool {
+            let p = unwrap_paren(p);
+            if let Expr::Comma(bs) = p {
+                return bs.iter().all(|b| self.resolve_writes(t, b, out));
+            }
+            let mut steps = Vec::new();
+            push_path_components(&mut steps, p);
+            let Some(cur) = (!steps.is_empty())
+                .then(|| self.walk(t, &steps, true))
+                .flatten()
+            else {
+                return false;
+            };
+            let mk = !self.table.merged_mappings.is_empty()
+                && matches!(cur.last(), Some(Val::String(s)) if s.as_str() == "<<");
+            let k = position_key(&cur).unwrap_or_default();
+            if mk || self.table.affects_alias_or_merge_key(&k) || self.protected.contains(&k) {
+                return false;
+            }
+            out.push(cur);
+            true
+        }
+
+        fn may_link(&self, t: &Pos, value: &Expr) -> bool {
+            match unwrap_paren(value) {
+                v if is_built_scalar(v) => false,
+                Expr::Arithmetic { left, right, .. } | Expr::Alternative(left, right) => {
+                    self.may_link(t, left) || self.may_link(t, right)
+                }
+                v if is_static_nav_stage(v) => {
+                    let mut steps = Vec::new();
+                    push_path_components(&mut steps, v);
+                    self.walk(t, &steps, false)
+                        .and_then(|c| position_key(&c))
+                        .is_none_or(|k| self.table.link_of(&k).is_some())
+                }
+                Expr::Pipe(stages) => !stages.last().is_some_and(is_built_scalar),
+                _ => true,
+            }
+        }
+
+        fn write_dst(&mut self, dst: &Pos, val: Val) -> Option<()> {
+            let (mut cur, mut k) = (Some(&*self.doc), Vec::new());
+            for s in dst {
+                if !self.merge_sources.is_empty() && cur.is_some() {
+                    cur = child(cur, s);
+                    if cur.is_none() && self.merge_sources.contains(&k) {
+                        return None;
+                    }
+                }
+                let _ = push_step_key(&mut k, s);
+                if !self.dirty.contains(&k) {
+                    self.dirty.insert(k.clone());
+                }
+            }
+            let steps: Vec<Expr> = dst.iter().filter_map(step_to_expr).collect();
+            let s = super::ScalarNoop::Off;
+            super::set_path_steps::<YqSemantics>(self.doc, &steps, val, s, false, 0).ok()?;
+            Some(())
+        }
+
+        fn sync_at(&self, path: &mut Vec<Val>, key: &mut Vec<u8>, hops: usize) -> Option<Val> {
+            if hops >= self.table.hop_bound() {
+                return None; // patchcov: coverage tolerate-line reason="cycle guard: hop_bound exceeds alias count (#9390)"
+            }
+            if let Some(home) = self.home_of(path, true, false) {
+                let mut home_key = position_key(home).unwrap_or_default();
+                return self
+                    .sync_at(&mut home.to_vec(), &mut home_key, hops + 1)
+                    .or_else(|| {
+                        self.dirty
+                            .contains(&home_key)
+                            .then(|| child_at(self.doc, home).cloned())
+                            .flatten()
+                    });
+            }
+            if !self.table.alias_prefixes.contains(key.as_slice())
+                && !self.table.merged_prefixes.contains(key.as_slice())
+            {
+                return None;
+            }
+            let cur = child_at(self.doc, path)?;
+            let steps: Vec<Val> = match cur {
+                Val::Object(m) => m.keys().map(Val::string).collect(),
+                Val::Array(a) => (0..a.len() as i64).map(Val::Int).collect(),
+                _ => return None, // patchcov: coverage tolerate-line reason="protected prevents replacing container above alias/merge (#9390)"
+            };
+            let mut out: Option<Val> = None;
+            for step in steps {
+                let base_len = key.len();
+                let _ = push_step_key(key, &step);
+                path.push(step.clone());
+                if let Some(updated) = self.sync_at(path, key, hops) {
+                    let dst = out.get_or_insert_with(|| cur.clone());
+                    let _ = replace_existing_at_path(dst, core::slice::from_ref(&step), updated);
+                }
+                path.pop();
+                key.truncate(base_len);
+            }
+            out
+        }
+
+        fn eval_read(
+            &self,
+            target: &Pos,
+            alias: Option<&Pos>,
+            expr: &Expr,
+            rhs: bool,
+        ) -> LinearRes<Vec<Val>> {
+            use crate::jq::eval_generic as eg;
+            let resolved: Cow<'_, Expr> = if super::needs_path_context(expr) {
+                if !eg::path_context_at_resolvable(expr) {
+                    return Ok(None);
+                }
+                let ps = [self.base.as_slice(), alias.unwrap_or(target)].concat();
+                let res =
+                    eg::resolve_path_context_at::<YqSemantics>(expr, ps.last(), &ps, &|_| Ok(None));
+                Cow::Owned(res.map_err(super::EvalEscape::Error)?)
+            } else {
+                Cow::Borrowed(expr)
+            };
+            let _pos = matches!(resolved, Cow::Owned(_))
+                .then(|| super::yq_rhs_reemit::enter_positioned(&resolved, expr));
+            let node = match child_at(self.doc, target) {
+                Some(cur) if !super::reads_no_input(&resolved) => (!self.dirty.is_empty())
+                    .then_some(target)
+                    .and_then(position_key)
+                    .and_then(|mut key| self.sync_at(&mut target.to_vec(), &mut key, 0))
+                    .map_or(Cow::Borrowed(cur), Cow::Owned),
+                _ => Cow::Borrowed(super::NULL_VALUE),
+            };
+            let _nr = super::yq_owned_at_doc_root::enter(false);
+            let _alias = super::yq_update_target_is_alias::enter(alias.is_some());
+            let _iso = isolate_subexpr::<YqSemantics>();
+            let _rhs = rhs.then(super::yq_write_rhs::enter);
+            let _ro = rhs.then(super::yq_as_source_scope::<YqSemantics>);
+            let _re = rhs.then(|| super::yq_rhs_reemit::enable_for::<YqSemantics>(&resolved));
+            let _sl = rhs.then(super::yq_self_delete_log::suspend);
+            super::eval_owned_multi::<YqSemantics>(&resolved, &node).map(Some)
+        }
+
+        fn apply_assign(
+            &mut self,
+            t: &Pos,
+            a: Option<&Pos>,
+            op: Option<super::ArithOp>,
+            (path, value): (&Expr, &Expr),
+        ) -> LinearRes<bool> {
+            let mut dsts = Vec::new();
+            if !self.resolve_writes(t, path, &mut dsts)
+                || (op.is_none() && self.may_link(t, value))
+                || (op.is_some_and(|o| !matches!(o, super::ArithOp::Add))
+                    && dsts.iter().any(|d| child_at(self.doc, d).is_none()))
+            {
+                return Ok(None);
+            }
+            if !super::reads_no_input(value)
+                && dsts.iter().any(|d| {
+                    child_at(self.doc, d).is_none() && self.write_dst(d, Val::Null).is_none()
+                })
+            {
+                return Ok(None);
+            }
+            let Some(rhs) = self.eval_read(t, a, value, true)?.and_then(|mut o| o.pop()) else {
+                return Ok(None);
+            };
+            let is_c = |v: &Val| matches!(v, Val::Object(_) | Val::Array(_));
+            for d in &dsts {
+                let v = match op {
+                    None => rhs.clone(),
+                    Some(aop) => {
+                        let cur = child_at(self.doc, d).cloned().unwrap_or(Val::Null);
+                        if matches!(aop, super::ArithOp::Mul(_)) && (is_c(&cur) || is_c(&rhs)) {
+                            return Ok(None);
+                        }
+                        super::arith_combine::<YqSemantics>(aop, cur, rhs.clone())
+                            .map_err(super::EvalEscape::Error)?
+                    }
+                };
+                if self.write_dst(d, v).is_none() {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(true))
+        }
+
+        fn run_body(&mut self, t: &Pos, a: Option<&Pos>, body: &Expr) -> LinearRes<bool> {
+            match unwrap_paren(body) {
+                Expr::Identity => Ok(Some(true)),
+                Expr::Pipe(stages) => {
+                    for s in stages {
+                        match self.run_body(t, a, s)? {
+                            Some(true) => {}
+                            other => return Ok(other),
+                        }
+                    }
+                    Ok(Some(true))
+                }
+                Expr::Builtin(Builtin::Select(_)) => {
+                    Ok(self.eval_read(t, a, body, false)?.map(|o| !o.is_empty()))
+                }
+                Expr::Assign { path, value } => self.apply_assign(t, a, None, (path, value)),
+                Expr::CompoundAssign { op, path, value } => {
+                    self.apply_assign(t, a, Some(super::compound_arith_op(*op)), (path, value))
+                }
+                _ => Ok(None),
+            }
+        }
+
+        fn run_all(&mut self, ts: &[Expr], al: &[Option<Expr>], body: &Expr) -> LinearRes<bool> {
+            let step = |e: &Expr| concrete_steps(e, self.pre).filter(|s| !s.is_empty());
+            for (t, a) in ts.iter().zip(al) {
+                let Some(ts) = step(t) else { return Ok(None) };
+                let as_ = a.as_ref().and_then(step);
+                if a.is_some() && as_.is_none() {
+                    return Ok(None); // patchcov: coverage tolerate-line reason="redirect_paths_marked only marks concrete alias paths (#9390)"
+                }
+                if self.run_body(&ts, as_.as_deref(), body)?.is_none() {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(!self.dirty.is_empty()))
+        }
+    }
+
+    /// Runs a multi-target yq update body in one linear pass in place over a single working copy,
+    /// syncing only dirty shared slots inside each target on read and mirroring once at the end
+    /// (#9390).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn eval_linear_body(
+        doc: &OwnedValue,
+        targets: &[Expr],
+        aliases: &[Option<Expr>],
+        body: &Expr,
+    ) -> Result<Option<OwnedValue>, super::EvalEscape> {
+        let Some(table) = active()
+            .then(|| TABLE.with(|t| t.borrow().clone()))
+            .flatten()
+            .filter(|t| {
+                t.merged_mappings.iter().all(|m| m.list_alias.is_none())
+                    && t.merged.iter().all(|m| m.write_home == m.render_home)
+            })
+        else {
+            return Ok(None);
+        };
+        let (mut protected, mut merge_sources) = (HashSet::new(), HashSet::new());
+        let mut add_pfx = |path: &[OwnedValue]| {
+            let mut k = Vec::new();
+            for s in path {
+                if !protected.contains(&k) {
+                    protected.insert(k.clone());
+                }
+                let _ = push_step_key(&mut k, s);
+            }
+            protected.insert(k);
+        };
+        for p in table.groups.iter().map(|(d, _)| d).chain(&table.lent) {
+            add_pfx(p);
+        }
+        for mm in &table.merged_mappings {
+            add_pfx(&mm.mapping);
+            for slot in &mm.slots {
+                if let MergedSlot::Merge(srcs) = slot {
+                    for p in srcs.iter().filter_map(|s| s.path.as_deref()) {
+                        add_pfx(p);
+                        merge_sources.extend(position_key(p));
+                    }
+                }
+            }
+        }
+        let base = super::needs_path_context(body)
+            .then(crate::jq::eval_generic::current_path_base)
+            .unwrap_or_default();
+        let cp = checkpoint();
+        let ext_len = table.external_written.borrow().len();
+        let mut out = doc.clone();
+        let res = LinearRun {
+            table: &table,
+            pre: doc,
+            doc: &mut out,
+            base,
+            protected,
+            merge_sources,
+            dirty: HashSet::new(),
+        }
+        .run_all(targets, aliases, body);
+        if let Ok(Some(wrote)) = res {
+            if wrote {
+                mirror_after_write(doc, &mut out);
+            } else {
+                table.external_written.borrow_mut().truncate(ext_len);
+            }
+            return Ok(Some(out));
+        }
+        table.external_written.borrow_mut().truncate(ext_len);
+        restore_checkpoint(&cp);
+        match res {
+            Err(super::EvalEscape::Error(_)) | Ok(_) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Whose value the value of each node holds, to ask whether the copies an update body makes go
     /// round (#9311). A node is a position with every alias on the way read as its anchor's node.
     pub(crate) struct CopyGraph {
@@ -62369,6 +62764,14 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Ok(Some(done)) => return QueryResult::Owned(done),
             Ok(None) => {}
             Err(escape) => return escape.into(),
+        }
+        #[cfg(feature = "std")]
+        if S::TAG == EvalTag::Yq && paths.len() > 1 {
+            match alias_identity::eval_linear_body(&result, &paths, &target_aliases, filter_expr) {
+                Ok(Some(done)) => return QueryResult::Owned(done),
+                Ok(None) => {}
+                Err(escape) => return escape.into(),
+            }
         }
     }
     for idx in 0..paths.len() {
