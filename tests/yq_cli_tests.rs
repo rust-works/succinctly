@@ -61393,11 +61393,10 @@ mod yaml_format_block_style_1183 {
     /// yq's answer beside it, so closing one fails loudly here.
     #[test]
     fn recorded_gaps_1183() -> Result<()> {
-        // An `OwnedValue` carries no source style (#739, #865): a container the filter
-        // builds comes out block, where yq keeps the flow style of a node it copies
-        // (`[.a] | @yaml` is `- {b: 1}\n`). A document node keeps its style since #6901
-        // (`tests/yq_cli/i6901.rs`).
-        check_on("a: {b: 1}\n", &[("[.a] | @yaml", r#""- b: 1\n""#)])?;
+        // A copied container keeps the flow style of the node it copies since #6933
+        // (`tests/yq_cli/i6933.rs`), matching yq v4.53.3. A document node keeps its
+        // style since #6901 (`tests/yq_cli/i6901.rs`).
+        check_on("a: {b: 1}\n", &[("[.a] | @yaml", r#""- {b: 1}\n""#)])?;
         check_on(
             "null\n",
             &[

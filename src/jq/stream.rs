@@ -986,6 +986,9 @@ pub(crate) fn owned_value_to_yaml_format(value: &OwnedValue) -> String {
     if let Some(text) = super::node_text::of(value, 2) {
         return alloc::format!("{text}\n");
     }
+    if let Some(text) = super::presentation_src::format_yaml(value, 2, true) {
+        return text;
+    }
     let mut out = String::new();
     let written = match value {
         OwnedValue::String(s) => stream_yaml_root_string(&mut out, s, 2),
@@ -1024,7 +1027,8 @@ pub(crate) fn yq_to_yaml_indent_width(indent: usize) -> usize {
 /// The width yq's YAML encoder writes for a requested indent `N`: [`yq_to_yaml_indent_width`] up
 /// to 9, and 2 past that. One definition for `to_yaml(N)` and for `tostring`, which reads `-I`
 /// (#9029).
-pub(crate) fn yq_encoder_indent_width(indent: usize) -> usize {
+#[doc(hidden)]
+pub fn yq_encoder_indent_width(indent: usize) -> usize {
     match yq_to_yaml_indent_width(indent) {
         n if n > 9 => 2,
         n => n,
@@ -1038,6 +1042,9 @@ pub(crate) fn owned_value_to_yaml_format_indented(value: &OwnedValue, indent: us
         return alloc::format!("{text}\n");
     }
     let width = yq_encoder_indent_width(indent);
+    if let Some(text) = super::presentation_src::format_yaml(value, width, true) {
+        return text;
+    }
     let mut out = String::new();
     let written = match value {
         OwnedValue::String(s) => stream_yaml_root_string(&mut out, s, width),
@@ -1086,6 +1093,11 @@ pub(crate) fn owned_value_to_yq_json_string(value: &OwnedValue, indent: usize) -
 /// [`OwnedValue`] carries no per-node style, #739, #865): a block container holding a flow one
 /// prints the inner one in block, where yq keeps its flow.
 pub(crate) fn owned_container_to_yaml_string(value: &OwnedValue, flow: bool) -> String {
+    if let Some(text) =
+        super::presentation_src::format_yaml(value, super::eval::yq_tostring_indent(), false)
+    {
+        return text;
+    }
     let mut out = String::new();
     let written = if flow {
         stream_owned_value_yaml(value, &mut out, "", 0, ' ', false)

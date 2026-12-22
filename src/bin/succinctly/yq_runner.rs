@@ -29762,6 +29762,129 @@ fn split_comment_encoder(expr: &Expr) -> Option<(Expr, &YqOutputEncoder)> {
     Some((inner, encoder))
 }
 
+/// The program and YAML encoder stage (`to_yaml`, `to_yaml(N)`, `@yaml`, or `tostring`) `expr`
+/// ends with, with its resolved indent width and whether it keeps a trailing line break (#6933).
+fn split_yaml_encoder(expr: &Expr) -> Option<(Expr, usize, bool)> {
+    let Expr::Pipe(stages) = expr else {
+        return None;
+    };
+    let (last, prefix) = stages.split_last()?;
+    let (indent, trailing_newline) = match last {
+        Expr::Format(FormatType::Yaml) => (2, true),
+        Expr::Format(FormatType::YqYaml(n)) => (jq::stream::yq_encoder_indent_width(*n), true),
+        Expr::Builtin(Builtin::ToString) => (jq::presentation_src::tostring_indent(), false),
+        _ => return None,
+    };
+    let inner = match prefix {
+        [only] => only.clone(),
+        _ => Expr::Pipe(prefix.to_vec().into()),
+    };
+    Some((inner, indent, trailing_newline))
+}
+
+/// The single `\(expr)` slot of a yq string interpolation when `expr` is a container construction
+/// piped into `tostring`, so it runs against the live cursor and keeps source style (#6933).
+fn single_interpolation_slot(expr: &Expr) -> Option<&Expr> {
+    let Expr::StringInterpolation(parts) = expr else {
+        return None;
+    };
+    let [succinctly::jq::StringPart::Expr(slot)] = parts.as_slice() else {
+        return None;
+    };
+    match slot.as_ref() {
+        Expr::Pipe(stages)
+            if matches!(
+                stages.as_slice(),
+                [
+                    Expr::Array(_) | Expr::Object(_),
+                    Expr::Builtin(Builtin::ToString)
+                ]
+            ) =>
+        {
+            Some(slot.as_ref())
+        }
+        _ => None,
+    }
+}
+
+/// Renders a YAML container with its presentation tree for `to_yaml`, `@yaml` or `tostring`
+/// (#6933).
+fn format_yaml_value_from_tree(
+    value: &OwnedValue,
+    tree: &CommentTree,
+    indent: usize,
+    trailing_newline: bool,
+) -> String {
+    debug_assert!(matches!(
+        value,
+        OwnedValue::Array(_) | OwnedValue::Object(_)
+    ));
+    let needs_style = jq::tostring_style::carried_by(value);
+    // #8909: a collection holding a dangling alias writes its value so `from_yaml` can read it
+    // back (ADR-0018 rule 4(a)); a bare root alias keeps `*name` as in yq.
+    let needs_anchor = tree.alias_name().is_none() && holds_alias_mark(tree);
+    let adjusted_tree = if needs_style || needs_anchor {
+        let mut cloned = tree.clone();
+        if needs_style {
+            apply_tostring_styles(value, None, &mut cloned);
+        }
+        if needs_anchor {
+            enforce_anchor_soundness(value, &mut cloned, false);
+        }
+        Some(cloned)
+    } else {
+        None
+    };
+    let tree = adjusted_tree.as_ref().unwrap_or(tree);
+    let config = OutputConfig {
+        indent_str: " ".repeat(indent),
+        ..OutputConfig::read_back_probe(false)
+    };
+    let mut text = emit_yaml_value(value, tree, &config, "", false);
+    let anchor = tree.declared_anchor();
+    let tag = block_container_tag(value, tree);
+    text = match (anchor, tag.as_deref()) {
+        (None, None) => text,
+        (Some(anchor), None) if is_flow_safe(value, tree) => format!("&{anchor} {text}"),
+        _ => format!("{}\n{text}", block_header(anchor, tag.as_deref())),
+    };
+    let head = prepend_head_comment_lines(String::new(), tree.meta().head_comment(), "");
+    if !head.is_empty() {
+        text = format!("{head}{text}");
+    }
+    text = if is_flow_safe(value, tree) {
+        with_trailing_comment(text, &trailing_comment_suffix(tree, ""))
+    } else {
+        append_own_comment_line(text, tree.own(), "")
+    };
+    let root_foot = if tree.meta().foot_comment().is_empty() {
+        tree.meta().value_foot()
+    } else {
+        tree.meta().foot_comment()
+    };
+    text = append_foot_comment_lines(text, root_foot, "").0;
+    if trailing_newline {
+        text.push('\n');
+    } else if text.ends_with('\n') {
+        text.pop();
+    }
+    text
+}
+
+/// Runs `f` with `formatter` active when `enabled` is true (#6933).
+#[inline]
+fn run_with_yaml_fmt<R>(
+    enabled: bool,
+    formatter: &impl Fn(&OwnedValue, usize, bool) -> Option<String>,
+    f: impl FnOnce() -> R,
+) -> R {
+    if enabled {
+        jq::presentation_src::with_yaml_formatter(formatter, f)
+    } else {
+        f()
+    }
+}
+
 /// What the caller of [`evaluate_yaml_cursor_core`] does with its results, grouped so the function
 /// stays within clippy's argument limits (as [`FallbackStreamState`] does).
 struct CoreRoute {
@@ -29877,6 +30000,84 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
         return Ok(encoded);
     }
+    // #6933: a reshape or flow-sequence reorder piped into `to_yaml`, `@yaml` or `tostring`
+    // evaluates its prefix with comments so flow style, comments and anchors survive encoding.
+    if let Some((inner, indent, trailing_newline)) = split_yaml_encoder(expr)
+        .filter(|_| !cursor.index().is_json_sourced() && pristine_override.is_none())
+    {
+        let rewritten = reorder_read_as_write(cursor, &inner);
+        if rewritten.is_some()
+            || reshape_presentation::needed(&inner)
+            || matches!(split_reorder_read(&inner), Some((None, _)))
+        {
+            let run_expr = rewritten.as_ref().unwrap_or(&inner);
+            let reports_before = sink.report_count();
+            let results = if rewritten.is_some() {
+                let out = evaluate_yaml_cursor_in_document(
+                    cursor, run_expr, sink, true, false, sort_keys,
+                )?;
+                clear_last_dom_origins();
+                out
+            } else {
+                evaluate_yaml_cursor_core(
+                    cursor,
+                    run_expr,
+                    sink,
+                    true,
+                    false,
+                    sort_keys,
+                    CoreRoute::for_encoder(None),
+                )?
+            };
+            if sink.report_count() > reports_before {
+                return Ok(Vec::new());
+            }
+            if results
+                .iter()
+                .all(|(v, _)| matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_)))
+            {
+                let scalar_tree = || {
+                    if !trailing_newline
+                        && !strip_style
+                        && (keeps_scalar_tree
+                            || WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst))
+                    {
+                        CommentTree::leaf(NodeMeta::empty().with_style("double"))
+                    } else {
+                        CommentTree::empty()
+                    }
+                };
+                return Ok(results
+                    .into_iter()
+                    .map(|(v, tree)| {
+                        let text = format_yaml_value_from_tree(&v, &tree, indent, trailing_newline);
+                        let mut s = jq::SharableString::from(text);
+                        if !trailing_newline {
+                            jq::tostring_style::mark(&mut s);
+                        }
+                        (OwnedValue::String(s), scalar_tree())
+                    })
+                    .collect());
+            }
+        }
+    } else if let Some(slot) = single_interpolation_slot(expr)
+        .filter(|_| !cursor.index().is_json_sourced() && pristine_override.is_none())
+    {
+        let results = evaluate_yaml_cursor_core(
+            cursor,
+            slot,
+            sink,
+            need_comments,
+            strip_style,
+            sort_keys,
+            CoreRoute::for_encoder(None),
+        )?;
+        return Ok(results
+            .into_iter()
+            .take(1)
+            .map(|(v, _)| (v, CommentTree::empty()))
+            .collect());
+    }
     // Snapshot alias-sync context from the pristine document *before*
     // evaluation, only when it could possibly matter (#711): an
     // assignment-family expression against a document that actually has
@@ -29988,8 +30189,12 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // ADR-0030 P2 (#5429): a read printed as YAML keeps, on each array element the evaluator
     // copied from a node, that node's presentation, resolved from the handle the element carries.
     // A write reconciles its own presentation by position and is not given handles; nor is a run
-    // whose output is no YAML.
-    let _presentation_gate = (need_comments && presentation_sync_ctx.is_none())
+    // whose output is no YAML unless it encodes a YAML string (`to_yaml`, `@yaml`, `tostring`,
+    // #6933). JSON-sourced input carries no YAML flow style to preserve.
+    let json_sourced = cursor.index().is_json_sourced();
+    let encodes_yaml =
+        !need_comments && !json_sourced && jq::presentation_src::expr_encodes_yaml(expr);
+    let _presentation_gate = ((need_comments || encodes_yaml) && presentation_sync_ctx.is_none())
         .then(|| jq::presentation_src::enter(DocumentCursor::document_token(&cursor)));
     // Whether a result's tree is reconciled against the document's (a write, #739, or the replay of
     // an entries operator below), and so can hold a comment a write moved off its line (#7230).
@@ -30534,16 +30739,35 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     });
     let comma_branches = comma_branches.filter(|_| !matches!(branch_origins, Some(None)));
     let branch_origins = branch_origins.flatten();
+    let use_yaml_fmt = _presentation_gate.is_some() && !json_sourced;
+    let yaml_from_sources = |v: &OwnedValue, indent: usize, trailing_newline: bool| {
+        if !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+            return None;
+        }
+        let tree = source_presentation::tree_of(v, &cursor)?;
+        Some(format_yaml_value_from_tree(
+            v,
+            &tree,
+            indent,
+            trailing_newline,
+        ))
+    };
     let mut docs = match comma_branches {
         None => {
             let self_del_guard = presentation_sync_ctx
                 .is_some()
                 .then(jq::yq_self_delete_log::enter);
             // #2427: each result with its document and file, as yq's printer reads them.
-            let with_origins = read_origins.then(|| generic_results_with_origins(expr, cursor));
+            let with_origins = read_origins.then(|| {
+                run_with_yaml_fmt(use_yaml_fmt, &yaml_from_sources, || {
+                    generic_results_with_origins(expr, cursor)
+                })
+            });
             let result = match with_origins {
                 Some(_) => GenericResult::None,
-                None => eval_with_cursor_using::<YqSemantics, _>(expr, cursor),
+                None => run_with_yaml_fmt(use_yaml_fmt, &yaml_from_sources, || {
+                    eval_with_cursor_using::<YqSemantics, _>(expr, cursor)
+                }),
             };
             alias_rebased = alias_identity::was_rebased();
             rebased_groups = alias_identity::rebased_groups();
@@ -30564,7 +30788,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     let mut origins = origins.into_iter();
                     for result in results {
                         let origin = origins.next();
-                        let pairs = conv(sink, result)?;
+                        let pairs = run_with_yaml_fmt(use_yaml_fmt, &yaml_from_sources, || {
+                            conv(sink, result)
+                        })?;
                         if let Some(origin) = origin {
                             converted_origins.extend(std::iter::repeat_n(origin, pairs.len()));
                         }
@@ -30580,7 +30806,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     set_last_dom_origins(converted_origins);
                     Ok(converted)
                 }
-                None => conv(sink, result),
+                None => run_with_yaml_fmt(use_yaml_fmt, &yaml_from_sources, || conv(sink, result)),
             }
         }
         Some(branches) => {
@@ -30596,9 +30822,13 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             for (at, branch) in branches.into_iter().enumerate() {
                 let _ = jq::yq_self_delete_log::take();
                 let reports = sink.report_count();
-                let branch_result = eval_with_cursor_using::<YqSemantics, _>(branch, cursor);
+                let branch_result = run_with_yaml_fmt(use_yaml_fmt, &yaml_from_sources, || {
+                    eval_with_cursor_using::<YqSemantics, _>(branch, cursor)
+                });
                 *self_del_batches.borrow_mut() = jq::yq_self_delete_log::take();
-                let converted = conv(sink, branch_result)?;
+                let converted = run_with_yaml_fmt(use_yaml_fmt, &yaml_from_sources, || {
+                    conv(sink, branch_result)
+                })?;
                 if sink.report_count() != reports {
                     failed = true;
                     break;
