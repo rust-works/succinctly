@@ -54,7 +54,7 @@ pub(super) fn supported(expr: &Expr) -> bool {
         }),
         Expr::Arithmetic {
             op, left, right, ..
-        } => plain_op(op) && supported(left) && supported(right),
+        } => plain_op(op) && operand_supported(left) && operand_supported(right),
         Expr::Builtin(
             Builtin::Keys | Builtin::KeysUnsorted | Builtin::ToEntries | Builtin::FromEntries,
         ) => true,
@@ -108,6 +108,19 @@ pub(super) fn supported(expr: &Expr) -> bool {
         }
         Expr::Update { path, filter } => static_path(path) && supported(filter),
         _ => false,
+    }
+}
+
+/// Like [`supported`], also admitting an object construction (`{"a": .b}`, `{"1": .a.k}`) as an
+/// arithmetic operand without hijacking `{...} | to_entries` from `source_presentation` (#9299).
+fn operand_supported(expr: &Expr) -> bool {
+    match super::strip_parens(expr) {
+        Expr::Object(entries) => entries.iter().all(|entry| {
+            (matches!(&entry.key, ObjectKey::Literal(_))
+                || matches!(&entry.key, ObjectKey::Expr(key) if is_closed_literal(key)))
+                && operand_supported(&entry.value)
+        }),
+        other => supported(other),
     }
 }
 
@@ -3453,9 +3466,60 @@ fn trace_at_depth(
             let tree = renamed_tree(value, &result, tree, depth + 1)?;
             Some((result, tree))
         }
+        Expr::Object(entries) if !is_closed_literal(expr) => trace_object(entries, input, depth),
         _ if is_closed_literal(expr) => closed_literal_pair(expr),
         _ => None,
     }
+}
+
+/// Replay an object construction (`{"a": .b}`, `{"1": .a.k}`, `{1: .a.k}`) (#9299).
+#[cold]
+#[inline(never)]
+fn trace_object(
+    entries: &[ObjectEntry],
+    input: &ResultWithComments,
+    depth: usize,
+) -> Option<ResultWithComments> {
+    let mut values = IndexMap::new();
+    let mut notes = KeyNotes::new();
+    let mut trees = IndexMap::new();
+    let mut keys = IndexMap::new();
+    for (position, entry) in entries.iter().enumerate() {
+        let (key_text, note, is_string) = match &entry.key {
+            ObjectKey::Literal(k) => (k.clone(), string_key_note(k), true),
+            ObjectKey::Expr(k_expr) => {
+                let kv = evaluated(k_expr, &OwnedValue::Null)?;
+                let is_str = matches!(kv, OwnedValue::String(_));
+                let alone = Expr::Object(vec![ObjectEntry {
+                    key: ObjectKey::Expr(Box::new(Expr::tracked_value(kv))),
+                    value: Expr::Literal(Literal::Null),
+                }]);
+                let OwnedValue::Object(map) = evaluated(&alone, &OwnedValue::Null)? else {
+                    return None; // patchcov: coverage tolerate-line reason="unreachable: Expr::Object evaluates to an Object (#9299)"
+                };
+                let (k, _) = map.iter().next()?;
+                (k.to_owned(), map.key_note(k).cloned(), is_str)
+            }
+            ObjectKey::Bare => return None, // patchcov: coverage tolerate-line reason="unreachable: supported() rejects ObjectKey::Bare (#9299)"
+        };
+        if values.contains_key(key_text.as_str()) {
+            return None;
+        }
+        let (v, mut t) = trace_at_depth(&entry.value, input, &[], depth + 1)?;
+        as_mapping_entry(position, &v, &mut t);
+        if is_string {
+            mark_string_key(&mut keys, &key_text);
+        }
+        notes.push(&key_text, note);
+        values.insert(key_text.clone(), v);
+        trees.insert(key_text, t);
+    }
+    let mut values: ObjectMap = values.into();
+    values.set_key_notes(notes);
+    Some((
+        OwnedValue::Object(values),
+        CommentTree::object(NodeMeta::empty(), trees, keys),
+    ))
 }
 
 /// The tree of a node `pivot` creates to pad a short row (#6102): a `null` with an empty spelling,
@@ -4170,12 +4234,15 @@ fn added_entries_tree(
 /// for a value (#9282). The anchor is the right key's, so `&p k` merged with `k` is `k`.
 ///
 /// `None` keeps the left key as it is, for a `<<` merge key or an alias key, and for a string key
-/// under a plain right key that reads as another type: the tree does not say whether that is a
-/// document's `1: y` or a string a filter built (`with_entries(.key = "1")`).
+/// under a `KeyNote::Text` right key (`with_entries(.key = "true")`, #2802). Document and literal
+/// plain keys carry `KeyNote::Plain`, so `1:` over `"1":` and `&l1 null` over `'null'` copy the
+/// right key (#9299).
 fn copied_key<'a>(
     key: &str,
     left: &'a CommentTree,
+    left_note: Option<&KeyNote>,
     right: &'a CommentTree,
+    right_note: Option<&KeyNote>,
 ) -> Option<(&'static str, Option<String>, Option<String>)> {
     let special = |tree: &CommentTree| {
         tree.key_style(key) == KEY_STYLE_PLAIN_MERGE
@@ -4188,31 +4255,43 @@ fn copied_key<'a>(
     if special(left) || special(right) {
         return None;
     }
-    // A side with no tree of its own was built by the filter (`{"1": 5}`), where every key is a
-    // string.
-    let style_of = |tree: &CommentTree| match tree {
+    // A key's style: `Leaf` has no tree of its own (`Plain` => bare, else string); a plain key
+    // noted `Str` (`with_entries(.key = "1")`) is likewise a built string (#6547, #9299).
+    let style_of = |tree: &CommentTree, note: Option<&KeyNote>| match tree {
+        CommentTree::Leaf(_) if note == Some(&KeyNote::Plain) => "",
         CommentTree::Leaf(_) => KEY_STYLE_STRING,
-        _ => tree.key_style(key),
+        _ => match (tree.key_style(key), note) {
+            ("", Some(KeyNote::Str)) if tree.key_tag(key).is_none() => KEY_STYLE_STRING,
+            (style, _) => style,
+        },
     };
     // A key's type is its tag's, else `!!str` when quoted and what its text reads as when plain; a
     // custom tag does not count, so it is the text's.
-    let type_of = |tree: &'a CommentTree| -> &'a str {
+    let type_of = |tree: &'a CommentTree, note: Option<&KeyNote>| -> &'a str {
         match tree.key_tag(key) {
             Some(tag) if !is_custom_tag(tag) => tag,
-            None if matches!(style_of(tree), "single" | "double" | KEY_STYLE_STRING) => "!!str",
+            None if matches!(style_of(tree, note), "single" | "double" | KEY_STYLE_STRING) => {
+                "!!str"
+            }
             _ => go_yaml_resolved_tag(key),
         }
     };
-    if style_of(right).is_empty()
+    if matches!(right_note, Some(KeyNote::Text))
+        && style_of(right, right_note).is_empty()
         && right.key_tag(key).is_none()
-        && type_of(right) != "!!str"
-        && type_of(left) == "!!str"
+        && type_of(right, right_note) != "!!str"
+        && type_of(left, left_note) == "!!str"
     {
         return None;
     }
-    let plain = matches!(style_of(left), "" | KEY_STYLE_STRING) && left.key_tag(key).is_none();
-    let takes_style = copy_takes_style(plain, type_of(left), type_of(right));
-    let style = style_of(if takes_style { right } else { left });
+    let plain =
+        matches!(style_of(left, left_note), "" | KEY_STYLE_STRING) && left.key_tag(key).is_none();
+    let takes_style = copy_takes_style(plain, type_of(left, left_note), type_of(right, right_note));
+    let style = if takes_style {
+        style_of(right, right_note)
+    } else {
+        style_of(left, left_note)
+    };
     let tag = copied_tag(
         left.key_tag(key).filter(|tag| is_custom_tag(tag)),
         right.key_tag(key),
@@ -4454,7 +4533,7 @@ fn merge_tree(
             let copies_key =
                 deep && !flags.only_new && !merge_dropped && lvalue.is_some() && rvalue.is_some();
             let copied_key = if copies_key {
-                copied_key(key, lt, rt)
+                copied_key(key, lt, l.key_note(key), rt, r.key_note(key))
             } else {
                 None
             };
@@ -4476,21 +4555,6 @@ fn merge_tree(
                     !(merge_dropped && (*tag == "!!merge" || *tag == "tag:yaml.org,2002:merge"))
                 })
                 .map(str::to_string);
-            // A string key the filter built under a value taken from a plain `1:` keeps that
-            // spelling, as yq's `*` writes the right key (#9303).
-            let key_style = if key_style == KEY_STYLE_STRING
-                && !flags.only_new
-                && lvalue.is_some()
-                && rvalue.is_some()
-                && matches!(rt, CommentTree::Object(..))
-                && rt.key_style(key).is_empty()
-                && rt.key_tag(key).is_none()
-                && go_yaml_resolved_tag(key) != "!!str"
-            {
-                ""
-            } else {
-                key_style
-            };
             let (key_style, key_tag, key_anchor) = match copied_key {
                 Some(copied) => copied,
                 None => (
@@ -4499,9 +4563,15 @@ fn merge_tree(
                     key_tree.key_anchor(key).map(str::to_string),
                 ),
             };
+            let value_absent = value.is_null()
+                && if rvalue.is_some() && (!flags.only_new || lvalue == Some(&OwnedValue::Null)) {
+                    rt.key_comment_if_value_absent(key).is_some()
+                } else {
+                    key_tree.key_comment_if_value_absent(key).is_some()
+                };
             let meta = KeyMeta::with_shadows(
                 key_comment.map(str::to_string),
-                false,
+                value_absent,
                 key_style,
                 key_anchor,
                 key_tag,

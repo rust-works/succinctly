@@ -16333,6 +16333,9 @@ fn propagate_assign_copied_presentation(
     tree: &mut CommentTree,
 ) {
     propagate_arithmetic_write(expr, value, pristine_value, pristine, tree);
+    if has_merge_write(expr) {
+        propagate_merge_write_keys(expr, value, pristine_value, pristine, tree);
+    }
     // Every step below reads from and writes to the document root, as in
     // [`propagate_assign_spellings`].
     let Some(stages) = collect_copy_chain(expr) else {
@@ -16624,6 +16627,260 @@ fn propagate_assign_copied_presentation(
                 &mut cur_value,
                 &mut cur_tree,
             );
+        }
+    }
+}
+
+fn is_mul_expr(expr: &Expr) -> bool {
+    matches!(expr, Expr::Arithmetic { op, .. } if matches!(op, ArithOp::Mul(_)))
+}
+
+/// Zero-allocation check for `*` merge writes so non-merge writes skip [`propagate_merge_write_keys`] (#9299).
+fn has_merge_write(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Pipe(stages) => stages.iter().any(has_merge_write),
+        Expr::CompoundAssign { op, .. } => matches!(op, AssignOp::Mul(_)),
+        Expr::Assign { value, .. } => jq::walk::any_subexpr(value, &mut is_mul_expr),
+        Expr::Update { filter, .. } => {
+            let f = strip_parens(filter);
+            is_mul_expr(f)
+                || matches!(f, Expr::CompoundAssign { op, .. } if matches!(op, AssignOp::Mul(_)))
+        }
+        _ => false,
+    }
+}
+
+/// Static target paths of a non-deleting write stage, or `None` for `del` / unsupported stages.
+fn static_stage_targets(stage: &Expr, doc: &OwnedValue) -> Option<Vec<Vec<MetaPathStep>>> {
+    if jq::walk::any_subexpr(stage, &mut |e| {
+        matches!(e, Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)))
+    }) {
+        return None;
+    }
+    let path = match strip_parens(stage) {
+        Expr::Assign { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::Update { path, .. } => path.as_ref(),
+        _ => return None,
+    };
+    let resolved = resolve_static_steps(path, doc, true);
+    let path = resolved.as_ref().unwrap_or(path);
+    if matches!(strip_parens(path), Expr::Identity) {
+        Some(vec![Vec::new()])
+    } else {
+        let targets = static_nav_targets_in(path, true, Some(doc))?;
+        Some(targets.into_iter().map(|s| meta_path_of(&s)).collect())
+    }
+}
+
+/// Whether `expr` may read any path written by `earlier` (conservative `true` for non-static reads).
+fn rhs_may_read_written(expr: &Expr, doc: &OwnedValue, earlier: &[Vec<Vec<MetaPathStep>>]) -> bool {
+    if is_closed_literal(expr) {
+        return false;
+    }
+    let resolved = resolve_static_steps(expr, doc, true);
+    let expr = resolved.as_ref().unwrap_or(expr);
+    if let Some(steps) = static_nav_steps_in(expr, Some(doc)) {
+        let p = meta_path_of(&steps);
+        return earlier.iter().flatten().any(|t| meta_paths_overlap(&p, t));
+    }
+    match strip_parens(expr) {
+        Expr::Arithmetic { left, right, .. } => {
+            rhs_may_read_written(left, doc, earlier) || rhs_may_read_written(right, doc, earlier)
+        }
+        _ => true,
+    }
+}
+
+fn tree_has_key_meta(tree: &CommentTree) -> bool {
+    match tree {
+        CommentTree::Object(_, fs, ks) => !ks.is_empty() || fs.values().any(tree_has_key_meta),
+        CommentTree::Array(_, items) => items.iter().any(tree_has_key_meta),
+        CommentTree::Leaf(_) | CommentTree::Silent(_) => false,
+    }
+}
+
+/// Overlay mapping-key presentation (`KeyMeta`) from `merged` onto `target` in place, keeping
+/// `target`'s own node metadata, value presentation, and anchors intact (#9299).
+#[cold]
+#[inline(never)]
+fn overlay_merged_keys(target: &mut CommentTree, merged: &CommentTree, value: &OwnedValue) {
+    let materialize = matches!(target, CommentTree::Leaf(_) | CommentTree::Silent(_));
+    if materialize && !tree_has_key_meta(merged) {
+        return;
+    }
+    match (value, merged) {
+        (OwnedValue::Object(members), CommentTree::Object(_, m_fields, m_keys)) => {
+            if materialize {
+                *target = CommentTree::object(target.take_meta(), IndexMap::new(), IndexMap::new());
+            }
+            if let CommentTree::Object(_, t_fields, t_keys) = target {
+                for (k, v) in members {
+                    if let Some(meta) = m_keys.get(k) {
+                        *t_keys.entry_or_default(k.to_owned()) = meta.clone();
+                    } else if let Some(slot) = t_keys.get_mut(k) {
+                        *slot = KeyMeta::default();
+                    }
+                    if let Some(m_child) = m_fields.get(k) {
+                        if let Some(t_child) = t_fields.get_mut(k) {
+                            overlay_merged_keys(t_child, m_child, v);
+                        } else if tree_has_key_meta(m_child) {
+                            let mut fresh = CommentTree::empty();
+                            overlay_merged_keys(&mut fresh, m_child, v);
+                            t_fields.insert(k.to_owned(), fresh);
+                        }
+                    }
+                }
+            }
+        }
+        (OwnedValue::Array(items), CommentTree::Array(_, m_items)) => {
+            if materialize {
+                *target = CommentTree::array(target.take_meta(), Vec::new());
+            }
+            if let CommentTree::Array(_, t_items) = target {
+                if t_items.len() < items.len() && tree_has_key_meta(merged) {
+                    t_items.resize_with(items.len(), CommentTree::empty);
+                }
+                for ((item, t_c), m_c) in items.iter().zip(t_items.iter_mut()).zip(m_items.iter()) {
+                    overlay_merged_keys(t_c, m_c, item);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Apply `*` merge-write key presentation onto targets in `tree` (#9299).
+#[cold]
+#[inline(never)]
+fn propagate_merge_write_keys(
+    expr: &Expr,
+    value: &OwnedValue,
+    pristine_value: &OwnedValue,
+    pristine: &CommentTree,
+    tree: &mut CommentTree,
+) {
+    use reshape_presentation as rp;
+    use std::borrow::Cow;
+    enum Stage<'a> {
+        Assign(&'a Expr),
+        Mul(MergeFlags, &'a Expr),
+        Update(Cow<'a, Expr>),
+    }
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    let Some(all_targets): Option<Vec<_>> = stages
+        .iter()
+        .map(|s| static_stage_targets(s, pristine_value))
+        .collect()
+    else {
+        return;
+    };
+    let overlay = |at: &[MetaPathStep], v: &OwnedValue, m: &CommentTree, t: &mut CommentTree| {
+        if owned_value_at(value, at) == Some(v) {
+            if let Some(dst) = comment_tree_at_path_or_create_mut(t, &meta_path_to_tree_steps(at)) {
+                overlay_merged_keys(dst, m, v);
+            }
+        }
+    };
+    for (idx, stage) in stages.iter().enumerate() {
+        let kind = match strip_parens(stage) {
+            Expr::CompoundAssign {
+                op: AssignOp::Mul(f),
+                value: r,
+                ..
+            } => Stage::Mul(*f, r),
+            Expr::Assign { value: r, .. }
+                if jq::walk::any_subexpr(r, &mut is_mul_expr) && rp::assign_rhs_supported(r) =>
+            {
+                Stage::Assign(r)
+            }
+            Expr::Update { filter, .. } => {
+                let mf =
+                    match strip_parens(filter) {
+                        f if is_mul_expr(f) => Cow::Borrowed(filter.as_ref()),
+                        Expr::CompoundAssign {
+                            op: AssignOp::Mul(f),
+                            path: p,
+                            value: r,
+                        } if matches!(strip_parens(p), Expr::Identity) => Cow::Owned(
+                            Expr::arithmetic(ArithOp::Mul(*f), Expr::Identity, (**r).clone()),
+                        ),
+                        _ => continue,
+                    };
+                if !rp::assign_rhs_supported(&mf) {
+                    continue;
+                }
+                Stage::Update(mf)
+            }
+            _ => continue,
+        };
+        let rhs = match &kind {
+            Stage::Assign(r) | Stage::Mul(_, r) => Some(*r),
+            Stage::Update(_) => None,
+        };
+        let cur = &all_targets[idx];
+        if stages.len() > 1 {
+            let prev = &all_targets[..idx];
+            let stale =
+                idx > 0 && rhs.is_some_and(|r| rhs_may_read_written(r, pristine_value, prev));
+            let clash = all_targets.iter().enumerate().any(|(j, o)| {
+                j != idx
+                    && cur
+                        .iter()
+                        .any(|a| o.iter().any(|b| meta_paths_overlap(a, b)))
+            });
+            if stale || clash {
+                continue;
+            }
+        }
+        let is_box = |at: &[MetaPathStep]| {
+            matches!(
+                owned_value_at(value, at),
+                Some(OwnedValue::Object(_) | OwnedValue::Array(_))
+            )
+        };
+        if !cur.iter().any(|at| is_box(at)) {
+            continue;
+        }
+        let res = rhs.and_then(|r| resolve_static_steps(r, pristine_value, true));
+        let trace_doc = |e: &Expr| rp::trace(e, &(pristine_value.clone(), pristine.clone()));
+        match kind {
+            Stage::Assign(r) => {
+                if let Some((v, m)) = trace_doc(res.as_ref().unwrap_or(r)) {
+                    for at in cur.iter().filter(|at| is_box(at)) {
+                        overlay(at, &v, &m, tree);
+                    }
+                }
+            }
+            Stage::Mul(flags, r) => {
+                let r = res.as_ref().unwrap_or(r);
+                for at in cur.iter().filter(|at| is_box(at)) {
+                    let lhs = at
+                        .is_empty()
+                        .then_some(Expr::Identity)
+                        .or_else(|| nav_expr_of(at));
+                    if let Some((v, m)) = lhs
+                        .map(|l| Expr::arithmetic(ArithOp::Mul(flags), l, r.clone()))
+                        .filter(rp::assign_rhs_supported)
+                        .and_then(|e| trace_doc(&e))
+                    {
+                        overlay(at, &v, &m, tree);
+                    }
+                }
+            }
+            Stage::Update(mf) => {
+                for at in cur.iter().filter(|at| is_box(at)) {
+                    let sub_t = comment_tree_at_path(pristine, &meta_path_to_tree_steps(at))
+                        .cloned()
+                        .unwrap_or_else(CommentTree::empty);
+                    if let Some((v, m)) = owned_value_at(pristine_value, at)
+                        .and_then(|sv| rp::trace(&mf, &(sv.clone(), sub_t)))
+                    {
+                        overlay(at, &v, &m, tree);
+                    }
+                }
+            }
         }
     }
 }

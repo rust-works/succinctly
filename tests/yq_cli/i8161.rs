@@ -2,7 +2,7 @@
 //! quoted, as yq quotes it, where a `*=` writes over a held key or under one, where `+=` appends
 //! a construction to a sequence, below a mapping key an integer index names (`.m[1]["1"] = 5`),
 //! and in a sequence a text step indexes (`.a["0"] = {"1": 5}`). A key yq prints bare is never
-//! quoted: `HELD_ROWS` pins that, and `LEFT_ROWS` the rows where yq differs. Every other row was
+//! quoted: `HELD_ROWS` pins that. Every row (including `LEFT_ROWS`, fixed in #9299) was
 //! captured from yq v4.53.3.
 
 use std::io::Write;
@@ -411,16 +411,16 @@ const NOTED_ROWS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// `(filter, input, output here)`: rows where yq differs (the gap `limitations.md` records): an
-/// anchor on a held key or on the key above it is kept, and a tag on a held key with its type.
+/// `(filter, input, yq's output)`: held keys with an anchor or core tag that `*=` overwrites
+/// (previously kept on the left key, fixed in #9299).
 const LEFT_ROWS: &[(&str, &str, &str)] = &[
     (
         ".m *= {\"a\": {\"1\": 9}}",
         "m: {&k a: {x: 1}}\n",
-        "m: {&k a: {x: 1, \"1\": 9}}\n",
+        "m: {a: {x: 1, \"1\": 9}}\n",
     ),
-    (".m *= {\"1\": 9}", "m: {&k 1: a}\n", "m: {&k \"1\": 9}\n"),
-    (".m *= {\"1\": 9}", "m: {!!int 1: a}\n", "m: {!!int 1: 9}\n"),
+    (".m *= {\"1\": 9}", "m: {&k 1: a}\n", "m: {\"1\": 9}\n"),
+    (".m *= {\"1\": 9}", "m: {!!int 1: a}\n", "m: {\"1\": 9}\n"),
 ];
 
 fn assert_rows(rows: &[(&str, &str, &str)]) -> Result<()> {
