@@ -106,13 +106,13 @@ fn a_copy_leaves_each_repeated_key_as_written_9254() -> Result<()> {
     Ok(())
 }
 
-/// An earlier key's anchor is not printed where the name is declared elsewhere: an alias behind
-/// that key would read as the key. The mapping prints as this build always has under `sort_keys`;
-/// yq writes the last entry over the earlier ones.
+/// An earlier key's anchor stays on its key, and any later `*alias` that it shadows is written
+/// out as its value so it never reads as that key (#9254, #9263). The mapping prints as this build
+/// always has under `sort_keys`; yq writes the last entry over the earlier ones.
 #[test]
 fn an_earlier_keys_anchor_never_captures_an_alias_9254() -> Result<()> {
     const DOCUMENT: &str = "m: &q 5\nz: *q\n&q \"n\": a\nn: b\n";
-    let expected = "m: &q 5\n\"n\": a\nn: b\nz: *q\n";
+    let expected = "m: &q 5\n&q \"n\": a\nn: b\nz: 5\n";
     assert_eq!(over(&["sort_keys(.)"], DOCUMENT)?.0, expected);
     assert_eq!(over(&["-i", "sort_keys(.)"], DOCUMENT)?.1, expected);
     assert_eq!(
@@ -121,19 +121,18 @@ fn an_earlier_keys_anchor_never_captures_an_alias_9254() -> Result<()> {
             "m: &q 5\nz: *q\n&q \"n\": a\nn: b\n"
         )?
         .0,
-        "a: &q 5\nb:\n  m: &q 5\n  z: *q\n  \"n\": a\n  n: b\nc: *q\n"
+        "a: &q 5\nb:\n  m: &q 5\n  z: *q\n  &q \"n\": a\n  n: b\nc: 5\n"
     );
     Ok(())
 }
 
-/// An anchor on a key spelled unlike its later twin stays on its own key. yq keeps the `*q` below
-/// it; here the alias is written out, as a shadow entry's anchor is not one an alias can name
-/// (recorded in docs/compliance/yq/limitations.md).
+/// An anchor on a key spelled unlike its later twin stays on its own key and resolves aliases
+/// after it, matching yq v4.53.3 (#9254, #9263).
 #[test]
 fn an_anchor_stays_with_the_key_that_declares_it_9254() -> Result<()> {
     assert_eq!(
         over(&[".d = 1"], "&q \"1\": a\n1: b\nc: *q\n")?.0,
-        "&q \"1\": a\n1: b\nc: \"1\"\nd: 1\n"
+        "&q \"1\": a\n1: b\nc: *q\nd: 1\n"
     );
     Ok(())
 }

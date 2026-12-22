@@ -2947,12 +2947,9 @@ fn trace_at_depth(
                         let key = texts[i].as_deref()?;
                         // A number key is listed as a number only where it has no tag, so a tag
                         // found by its text is that of another key spelled alike (`!!str 1`
-                        // beside `1`). Such a key's anchor cannot be told apart from its own.
+                        // beside `1`).
                         let typed = !matches!(listed, OwnedValue::String(_));
-                        if typed
-                            && (!members.contains_key(key)
-                                || (totals.of(key) > 1 && tree.key_anchor(key).is_some()))
-                        {
+                        if typed && !members.contains_key(key) {
                             return None;
                         }
                         // An entry before its key's last is a shadow, found by its position
@@ -2989,17 +2986,13 @@ fn trace_at_depth(
                                     .or(fallback_tag)
                                     .map(str::to_string),
                             );
-                        // An anchor or alias the earlier entry has none of its own for is the
-                        // live entry's: where the two keys are spelled alike, the walk that
-                        // captured the tree moved it there.
+                        // Each entry carries only its own key's anchor or alias (#9263).
                         key_meta.anchor = own_key
                             .key_anchor(key)
-                            .or_else(|| tree.key_anchor(key))
                             .map(|name| AnchorMark::Declares(name.to_string()))
                             .or_else(|| {
                                 own_key
                                     .key_alias(key)
-                                    .or_else(|| tree.key_alias(key))
                                     .map(|name| AnchorMark::Aliases(name.to_string()))
                             });
                         let mut value_tree = match (shadow, aligned) {
@@ -3110,14 +3103,11 @@ fn trace_at_depth(
                         .entry(key.to_string())
                         .or_default()
                         .push(KeyMeta::shadow_leaf(earlier));
-                    // #9254: and it keeps its own key's record.
+                    // #9254, #9263: and it keeps its own key's record (including its anchor).
                     shadow_keys
                         .entry(key.to_string())
                         .or_default()
-                        .push(KeyMeta::shadow_key_leaf(
-                            key,
-                            earlier_key.and_then(|earlier| earlier.without_anchor_and_alias()),
-                        ));
+                        .push(KeyMeta::shadow_key_leaf(key, earlier_key));
                 }
                 if let Some(meta) = KeyMeta::with_alias(
                     key_tree.meta().comment.clone(),
