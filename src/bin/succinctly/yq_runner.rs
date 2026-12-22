@@ -6406,8 +6406,10 @@ fn collect_write_targets_with_aliases_and_int_keys(
                 let closed = is_closed_literal(value) || builds_bool(value);
                 // `.a = .a + ...`, `.a = .a * ...`, `.a = (.a + ...) + ...`: grows or extends the
                 // target itself rather than copying another node onto it, so an empty flow `[]` /
-                // `{}` becomes block-styled (`grown`, #7070).
-                let self_merge = is_self_merge_assign(path, value);
+                // `{}` becomes block-styled (`grown`, #7070). A bare self-assign (`.a = .a`) also
+                // leaves the target's own node (and any `<<` merge record) intact (#9491).
+                let self_merge =
+                    strip_parens(value) == strip_parens(path) || is_self_merge_assign(path, value);
                 // `.a = .a + "z"`: the right side reads the same path and adds a string literal.
                 let array_shape = if matches!(
                     strip_parens(value),

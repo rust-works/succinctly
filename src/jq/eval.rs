@@ -3037,10 +3037,12 @@ pub mod alias_identity {
                         MergedSlot::Merge(sources) => {
                             let mut rebased_sources = vec_with_capacity(sources.len());
                             for src in sources {
+                                let keeps_mk = src.keys.iter().any(|k| k == "<<");
                                 let (new_path, keys) = match src.path.as_deref() {
                                     Some(p) => match rebase_path(p, ops) {
                                         Some(rebased_p) => {
                                             let keys = get_value_at_path(post, &rebased_p)
+                                                .filter(|_| !keeps_mk)
                                                 .and_then(|v| match v {
                                                     OwnedValue::Object(obj) => Some(
                                                         obj.keys().map(str::to_owned).collect(),
@@ -5319,18 +5321,51 @@ pub mod alias_identity {
                 new_orig_defs.push(table.orig_defs[at].clone());
             }
         }
+        let mut anchor_homes: Vec<Vec<Vec<OwnedValue>>> = vec![Vec::new(); table.groups.len()];
         for &at in &replaced_order {
             let aliases = [&kept_aliases[at][..], &moved_aliases[at]].concat();
             match &new_homes.anchors[at] {
                 Some(_) if aliases.is_empty() => {}
                 Some(def) if inside_another[at] => {
+                    anchor_homes[at].clone_from(&rehomed_all_homes[at]);
+                    for pos in core::iter::once(def).chain(&aliases) {
+                        if !anchor_homes[at].contains(pos) {
+                            anchor_homes[at].push(pos.clone());
+                        }
+                    }
                     new_groups.push((def.clone(), aliases));
                     new_orig_defs.push(table.orig_defs[at].clone());
                 }
-                Some(_) => final_external_groups.push(aliases),
+                Some(_) => {
+                    anchor_homes[at].clone_from(&aliases);
+                    final_external_groups.push(aliases);
+                }
                 None => {}
             }
         }
+        // Every surviving position of a replaced anchor or external-group member holding `src`
+        // (#9491): a merging mapping whose anchor left keeps sharing through its surviving aliases.
+        let all_homes_of = |src: &[OwnedValue], whole: bool| -> Vec<Vec<OwnedValue>> {
+            let anchor = prefixes_in(&new_homes.anchors_at, src, whole)
+                .into_iter()
+                .rev()
+                .find_map(|at| {
+                    let homes = anchor_homes[at].as_slice();
+                    (!homes.is_empty()).then_some((table.groups[at].0.len(), homes))
+                });
+            let member = new_homes.member_above(src, whole);
+            let Some((len, homes)) = [member, anchor]
+                .into_iter()
+                .flatten()
+                .max_by_key(|(len, _)| *len)
+            else {
+                return Vec::new();
+            };
+            homes
+                .iter()
+                .map(|home| [home.as_slice(), &src[len..]].concat())
+                .collect()
+        };
 
         let mut new_external_written = Vec::new();
         for (old_idx, canon) in table.external_written.borrow().iter() {
@@ -5436,59 +5471,101 @@ pub mod alias_identity {
             }
         };
         let mut new_merged: Vec<MergedMember> = vec_with_capacity(table.merged.len());
+        let mut seen_members: HashSet<Vec<u8>> = HashSet::new();
         for member in &table.merged {
             let moved = home_replaced(&member.render_home);
-            if moved && (is_replaced_at_or_above(&member.member) || !still_merged(member)) {
+            if moved && !still_merged(member) {
                 continue;
             }
-            if !moved && is_replaced_at_or_above(&member.member) && changed(&member.member) {
-                continue;
-            }
+            let dest_members = if is_replaced_at_or_above(&member.member) {
+                let dests = all_homes_of(&member.member, false);
+                if dests.is_empty() && (moved || changed(&member.member)) {
+                    continue;
+                }
+                if dests.is_empty() {
+                    vec![member.member.clone()]
+                } else {
+                    dests
+                }
+            } else {
+                vec![member.member.clone()]
+            };
             let Some(render_home) = rehome_home(&member.render_home) else {
                 continue;
             };
-            let write_home =
-                rehome_home(&member.write_home).unwrap_or_else(|| member.member.clone());
-            // The home itself, with nowhere else to write, is an ordinary member from here on.
-            if moved && render_home == member.member && write_home == member.member {
-                continue;
-            }
+            let write_home_rehomed = rehome_home(&member.write_home);
             let fallbacks: Vec<Vec<OwnedValue>> = member
                 .fallbacks
                 .iter()
                 .filter_map(&mut rehome_home)
                 .collect();
-            new_merged.push(MergedMember {
-                member: member.member.clone(),
-                write_home,
-                render_home,
-                fallbacks,
-            });
+            for dest in dest_members {
+                let write_home = write_home_rehomed.clone().unwrap_or_else(|| dest.clone());
+                // The home itself, with nowhere else to write, is an ordinary member from here on.
+                if moved && render_home == dest && write_home == dest {
+                    continue;
+                }
+                if position_key(&dest).is_some_and(|key| !seen_members.insert(key)) {
+                    continue;
+                }
+                new_merged.push(MergedMember {
+                    member: dest,
+                    write_home,
+                    render_home: render_home.clone(),
+                    fallbacks: fallbacks.clone(),
+                });
+            }
         }
 
         // A replaced source orders and adds no more keys, as one a `del` removed (#8482, #9001).
-        let mut new_merged_mappings = table.merged_mappings.clone();
-        for slot in new_merged_mappings.iter_mut().flat_map(|mm| &mut mm.slots) {
-            let MergedSlot::Merge(sources) = slot else {
-                continue;
-            };
-            for source in sources {
-                let Some(path) = source.path.as_deref().filter(|p| src_path_replaced(p)) else {
+        let mut new_merged_mappings: Vec<MergedMapping> =
+            vec_with_capacity(table.merged_mappings.len());
+        for orig_mm in &table.merged_mappings {
+            let mut mm = orig_mm.clone();
+            for slot in &mut mm.slots {
+                let MergedSlot::Merge(sources) = slot else {
                     continue;
                 };
-                if let Some(new_path) = rehome_source(path) {
-                    if position_key(&new_path).is_some_and(|key| lent_keys.insert(key)) {
-                        now_lent.push(new_path.clone());
+                for source in sources {
+                    let Some(path) = source.path.as_deref().filter(|p| src_path_replaced(p)) else {
+                        continue;
+                    };
+                    if let Some(new_path) = rehome_source(path) {
+                        if position_key(&new_path).is_some_and(|key| lent_keys.insert(key)) {
+                            now_lent.push(new_path.clone());
+                        }
+                        source.path = Some(new_path);
+                    } else {
+                        if let Some(OwnedValue::Object(entries)) = get_value_at_path(pre, path)
+                            .filter(|_| !source.keys.iter().any(|k| k == "<<"))
+                        {
+                            source.keys = entries.keys().map(str::to_owned).collect();
+                        }
+                        source.path = None;
                     }
-                    source.path = Some(new_path);
-                } else {
-                    if let Some(OwnedValue::Object(entries)) = get_value_at_path(pre, path)
-                        .filter(|_| !source.keys.iter().any(|k| k == "<<"))
-                    {
-                        source.keys = entries.keys().map(str::to_owned).collect();
-                    }
-                    source.path = None;
                 }
+            }
+            let dests = if is_replaced_at_or_above(&mm.mapping) {
+                all_homes_of(&mm.mapping, true)
+            } else {
+                Vec::new()
+            };
+            if !dests.is_empty() {
+                for dest in dests {
+                    if !new_merged_mappings
+                        .iter()
+                        .any(|other| other.mapping == dest)
+                    {
+                        let mut moved_mm = mm.clone();
+                        moved_mm.mapping = dest;
+                        new_merged_mappings.push(moved_mm);
+                    }
+                }
+            } else if !new_merged_mappings
+                .iter()
+                .any(|other| other.mapping == mm.mapping)
+            {
+                new_merged_mappings.push(mm);
             }
         }
 
@@ -7914,31 +7991,38 @@ pub mod alias_identity {
         // Merged members first: a mapping that is itself aliased copies the member's new value
         // (and any updated merge key order or newly added source keys, #8482, #8721) on to its
         // alias slots in the pass after (#6785).
-        let (sources_changed, updated_mappings, check_merges) = with_table(|table| {
-            propagate_merged_members(pre, post, &table.merged);
-            let sources_changed = reorder_merged_mappings(pre, post, &table.merged_mappings, None);
-            propagate_anchor_writes(pre, post, &table.mirror_groups(pre));
-            table.wrote.set(true);
-            let check_merges = table.merged_mappings.iter().any(|mm| {
-                merge_key_at(post, mm).is_some_and(|(post_m, _)| {
-                    table.detached
-                        || merge_key_at(pre, mm).is_none_or(|(pre_m, _)| !pre_m.identical(&post_m))
-                })
-            });
-            (
-                sources_changed,
-                super::added_own_key_updates(pre, post, &table.merged_mappings),
-                check_merges,
-            )
-        })
-        .unwrap_or((false, None, false));
+        let (sources_changed, updated_mappings, check_merges, check_cleared) =
+            with_table(|table| {
+                propagate_merged_members(pre, post, &table.merged);
+                let sources_changed =
+                    reorder_merged_mappings(pre, post, &table.merged_mappings, None);
+                propagate_anchor_writes(pre, post, &table.mirror_groups(pre));
+                table.wrote.set(true);
+                let check_merges = table.merged_mappings.iter().any(|mm| {
+                    merge_key_at(post, mm).is_some_and(|(post_m, _)| {
+                        (table.detached && !mm_has_source_merge_key(mm))
+                            || merge_key_at(pre, mm)
+                                .is_none_or(|(pre_m, _)| !pre_m.identical(&post_m))
+                    })
+                });
+                (
+                    sources_changed,
+                    super::added_own_key_updates(pre, post, &table.merged_mappings),
+                    check_merges,
+                    has_cleared_merge_source(table),
+                )
+            })
+            .unwrap_or((false, None, false, false));
         let dirty = sources_changed || updated_mappings.is_some();
-        if dirty || check_merges {
+        if dirty || check_merges || check_cleared {
             TABLE.with(|t| {
                 let mut borrow = t.borrow_mut();
                 if let Some(cur) = borrow.as_ref() {
                     let mut next = (**cur).clone();
-                    let synced = check_merges && sync_merge_lists(&mut next, pre, post, None);
+                    let cleared_synced =
+                        check_cleared && sync_cleared_merge_sources(&mut next, pre, post);
+                    let lists_synced = check_merges && sync_merge_lists(&mut next, pre, post, None);
+                    let synced = cleared_synced || lists_synced;
                     if let Some(new_mappings) = if synced {
                         super::added_own_key_updates(pre, post, &next.merged_mappings)
                     } else {
@@ -7946,7 +8030,7 @@ pub mod alias_identity {
                     } {
                         next.merged_mappings = new_mappings;
                     }
-                    if sources_changed {
+                    if sources_changed && !synced {
                         let mut merged = core::mem::take(&mut next.merged);
                         super::refresh_merged_members(post, &next.merged_mappings, &mut merged);
                         next.merged_by_member.clear();
@@ -7959,6 +8043,151 @@ pub mod alias_identity {
                 }
             });
         }
+    }
+
+    fn mm_has_source_merge_key(mm: &MergedMapping) -> bool {
+        !super::has_own_merge_key(mm)
+            && mm.slots.iter().any(|slot| match slot {
+                MergedSlot::Merge(srcs) => {
+                    srcs.iter().any(|src| src.keys.iter().any(|k| k == "<<"))
+                }
+                MergedSlot::Own(_) => false,
+            })
+    }
+
+    fn has_cleared_merge_source(table: &AliasTable) -> bool {
+        !table.cleared_merges.is_empty()
+            && table.merged_mappings.iter().any(mm_has_source_merge_key)
+    }
+
+    /// Resync mappings that merged a source whose own `<<` was cleared (`.e = {"p": 6}` or
+    /// `del(.e["<<"])` over `e: &y {<<: *x}`, `m: {<<: *y}`): drop or re-home the stale copied
+    /// `"<<"` key, materialize the source's new keys, and refresh `merged` (#9491).
+    #[cold]
+    #[inline(never)]
+    fn sync_cleared_merge_sources(
+        table: &mut AliasTable,
+        pre: &OwnedValue,
+        post: &mut OwnedValue,
+    ) -> bool {
+        let mut cleared: HashSet<Vec<u8>> = table
+            .cleared_merges
+            .iter()
+            .filter_map(|path| position_key(path))
+            .collect();
+        let mut cut = HashSet::new();
+        let mut link = Vec::new();
+        let mut any = false;
+        let pre_sync = post.clone();
+        for _ in 0..table.merged_mappings.len() {
+            let mut round = false;
+            for idx in 0..table.merged_mappings.len() {
+                let mut pre_keys = Vec::new();
+                let mut matched = false;
+                for slot in &table.merged_mappings[idx].slots {
+                    let MergedSlot::Merge(srcs) = slot else {
+                        continue;
+                    };
+                    let mut slot_keys = vec_with_capacity(srcs.len());
+                    for src in srcs {
+                        let has_mk = src.keys.iter().any(|k| k == "<<");
+                        if has_mk
+                            && src.path.as_deref().is_some_and(|path| {
+                                position_key(path).is_some_and(|key| cleared.contains(&key))
+                                    && matches!(
+                                        get_value_at_path(post, path),
+                                        Some(OwnedValue::Object(_))
+                                    )
+                            })
+                        {
+                            matched = true;
+                        }
+                        let keys = if has_mk {
+                            src.keys.clone()
+                        } else {
+                            src.path
+                                .as_deref()
+                                .and_then(|path| get_value_at_path(pre, path))
+                                .and_then(|val| {
+                                    val.as_object()
+                                        .map(|obj| obj.keys().map(str::to_owned).collect())
+                                })
+                                .unwrap_or_else(|| src.keys.clone())
+                        };
+                        slot_keys.push(keys);
+                    }
+                    pre_keys.push(slot_keys);
+                }
+                if !matched || super::has_own_merge_key(&table.merged_mappings[idx]) {
+                    continue;
+                }
+                let pre_w = super::compute_merged_winners(
+                    &table.merged_mappings[idx],
+                    &table.merged_mappings[idx].slots,
+                    &pre_keys,
+                    pre,
+                    None,
+                );
+                for slot in &mut table.merged_mappings[idx].slots {
+                    let MergedSlot::Merge(srcs) = slot else {
+                        continue;
+                    };
+                    for src in srcs {
+                        let Some(path) = src.path.as_deref() else {
+                            continue;
+                        };
+                        if src.keys.iter().any(|k| k == "<<") {
+                            if let Some(OwnedValue::Object(obj)) = get_value_at_path(post, path) {
+                                if position_key(path).is_some_and(|key| cleared.contains(&key))
+                                    || !obj.contains_key("<<")
+                                {
+                                    src.keys = obj.keys().map(str::to_owned).collect();
+                                }
+                            }
+                        }
+                    }
+                }
+                let still_has_mk = mm_has_source_merge_key(&table.merged_mappings[idx]);
+                let mut merge_path = table.merged_mappings[idx].mapping.clone();
+                merge_path.push(OwnedValue::string("<<"));
+                if let Some(key) = position_key(&merge_path) {
+                    cut.insert(key);
+                }
+                if still_has_mk {
+                    remove_existing_at_path(post, &merge_path);
+                    sync_inline_merge_keys(post, &table.merged_mappings[idx], &pre_w, true, false);
+                    let pw = super::merged_winners_in(&table.merged_mappings[idx], post);
+                    if let Some(mut src_mk) = pw.get("<<").and_then(|w| w.src_path.clone()) {
+                        src_mk.push(OwnedValue::string("<<"));
+                        if let Some(to) = position_key(&src_mk).and_then(|k| table.link_of(&k)) {
+                            link.push((to, merge_path));
+                        }
+                    }
+                } else {
+                    sync_inline_merge_keys(post, &table.merged_mappings[idx], &pre_w, true, true);
+                    if let Some(key) = position_key(&table.merged_mappings[idx].mapping) {
+                        cleared.insert(key);
+                    }
+                }
+                round = true;
+                any = true;
+            }
+            if !round {
+                break;
+            }
+        }
+        if !any {
+            return false;
+        }
+        *table = table.relinked(&cut, &link);
+        let mut merged = core::mem::take(&mut table.merged);
+        super::refresh_merged_members(post, &table.merged_mappings, &mut merged);
+        table.merged_by_member.clear();
+        table.merged_prefixes.clear();
+        *table = core::mem::replace(table, AliasTable::from_groups(Vec::new())).with_merged(merged);
+        table.detached = true;
+        propagate_anchor_writes(&pre_sync, post, &table.mirror_groups(&pre_sync));
+        true
     }
 
     fn merge_key_at(doc: &OwnedValue, mm: &MergedMapping) -> Option<(OwnedValue, bool)> {
@@ -8077,7 +8306,9 @@ pub mod alias_identity {
                 && table.merged_mappings[idx].is_sequence
                 && matches!(&post_m, OwnedValue::Array(a) if a.is_empty());
             if let (Some(pm), false) = (pre_m, empty_seq) {
-                if del_ctx.is_some() && pm.identical(&post_m) {
+                if (del_ctx.is_some() || mm_has_source_merge_key(&table.merged_mappings[idx]))
+                    && pm.identical(&post_m)
+                {
                     continue;
                 }
                 let srcs = live_merge_sources(table, post, &table.merged_mappings[idx], direct);
@@ -8862,6 +9093,10 @@ pub mod alias_identity {
         let _ = reorder_merged_mappings(pre, post, &table.merged_mappings, Some(ops));
         super::propagate_anchor_writes_rebased(pre, post, &table.mirror_groups(pre), ops);
         let mut rebased = table.rebase(ops, pre, post);
+        if has_cleared_merge_source(&rebased) {
+            let pre_sync = post.clone();
+            let _ = sync_cleared_merge_sources(&mut rebased, &pre_sync, post);
+        }
         if !rebased.merged_mappings.is_empty() {
             let _ = sync_merge_lists(&mut rebased, pre, post, Some((&table.merged_mappings, ops)));
         }
