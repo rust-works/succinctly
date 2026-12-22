@@ -142,6 +142,8 @@ pub struct YamlIndex<W = Vec<u64>> {
     /// merged view then lists an inline-mapping source's keys too. Carried here for the same
     /// reason as `canonicalize_numbers` above.
     merge_rendering_aliases_only: bool,
+    /// Also use `MergeView::JsonRendering` in `YamlFields::rendered()` for `from_yaml`/`env()` (#9237).
+    pub(crate) owned_merges_aliases_only: bool,
     /// Whether the text is the empty document the CLI makes up for an input that held none (#5008), set by
     /// [`Self::mark_synthesized_empty`]: its line break is not a blank line of the input, so a write over it
     /// prints none. Off by default.
@@ -585,6 +587,7 @@ impl YamlIndex<Vec<u64>> {
             style_less: false,
             header_doc_markers: true,
             merge_rendering_aliases_only: false,
+            owned_merges_aliases_only: false,
             synthesized_empty: false,
             after_bom: false,
             read_without_header: false,
@@ -675,6 +678,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             style_less: false,
             header_doc_markers: true,
             merge_rendering_aliases_only: false,
+            owned_merges_aliases_only: false,
             synthesized_empty: false,
             after_bom: false,
             read_without_header: false,
@@ -792,6 +796,12 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     /// runner only, before streaming through any cursor.
     pub fn render_merges_through_aliases_only(&mut self) {
         self.merge_rendering_aliases_only = true;
+    }
+
+    /// Drops inline `<<` sources in materialized `from_yaml` / `env()` values too (#9237).
+    pub(crate) fn drop_inline_merges_in_owned(&mut self) {
+        self.merge_rendering_aliases_only = true;
+        self.owned_merges_aliases_only = true;
     }
 
     /// Marks the text as the empty document the CLI makes up for an input that held none (#5008): the line break it

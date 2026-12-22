@@ -48241,9 +48241,7 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     decode_yaml_text_with_controls::<W, S>(text, optional, false)
 }
 
-/// Rewrites `text` containing U+FEFF for `from_yaml` / `env()` in yq mode (#9153..#9192, #9237),
-/// returning `(rewritten, leading_mark, header_stripped)` per yq's `processReadStream` and
-/// go-yaml v3's `determine_encoding` + `is_bom(buffer, 0)` scanner.
+/// Rewrites `text` containing U+FEFF for `from_yaml`/`env()` in yq mode (#9153..#9192, #9237).
 #[cold]
 #[inline(never)]
 fn prepare_yq_bom_text(text: String, header_preprocess: bool) -> (String, bool, bool) {
@@ -48259,10 +48257,8 @@ fn prepare_yq_bom_text(text: String, header_preprocess: bool) -> (String, bool, 
     if first_chunk.is_empty() {
         return (String::from("\n"), false, had_header);
     }
-    let (first_body, stripped_mark) = match first_chunk.strip_prefix(MARK) {
-        Some(after) => (after, true),
-        None => (first_chunk.as_str(), false),
-    };
+    let stripped_mark = first_chunk.starts_with(MARK);
+    let first_body = first_chunk.strip_prefix(MARK).unwrap_or(&first_chunk);
     let leading_mark = !had_header && stripped_mark;
     if !had_header && !stripped_mark {
         return (text, false, false);
@@ -48382,13 +48378,13 @@ fn apply_bom_chunk(chunk: &str) -> String {
             }
             continue;
         }
-        let blen = yaml_break_len(&bytes[at..]);
+        let (blen, rest_slice) = (yaml_break_len(&bytes[at..]), &chunk[at..]);
         if blen > 0 {
-            out.push_str(&chunk[at..at + blen]);
+            out.push_str(&rest_slice[..blen]);
             at += blen;
             continue;
         }
-        out.push_str(&chunk[at..]);
+        out.push_str(rest_slice);
         return out;
     }
     out
@@ -48624,7 +48620,7 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
         Err(e) => return suppress_or_raise(EvalError::new(format!("yaml: {e}")), optional),
     };
     if S::TAG == EvalTag::Yq {
-        index.render_merges_through_aliases_only();
+        index.drop_inline_merges_in_owned();
     }
     let root = index.root(bytes);
     let first = match root.value() {
