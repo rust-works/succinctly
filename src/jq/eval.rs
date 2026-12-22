@@ -10805,29 +10805,6 @@ pub mod int_mapping_keys {
         Snapshot(snapshot())
     }
 
-    /// Restores, on drop, the table installed now, whatever [`advance_past_stage`] puts there
-    /// meanwhile.
-    pub(crate) fn hold() -> Guard {
-        Guard(snapshot())
-    }
-
-    /// Move the live table past `stage`, which read `doc`, for the later stages of a pipe under
-    /// [`hold`] (#8262).
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn advance_past_stage(stage: &Expr, doc: &OwnedValue) {
-        if has_scope() && !stage_keeps_root(stage) {
-            restore(snapshot_after_stage(None, stage, Some(doc)).0);
-        }
-    }
-
-    /// An empty scoped [`Snapshot`] representing a constructed value with no recorded key nodes.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn empty_snapshot() -> Snapshot {
-        Snapshot(Some(Rc::new(IntKeyTable::default())))
-    }
-
     /// Install `snap` as the active `int_mapping_keys` table until the returned [`Guard`] drops.
     #[cold]
     #[inline(never)]
@@ -11418,28 +11395,6 @@ pub mod int_mapping_keys {
 
     #[inline(always)]
     pub(crate) fn take_snapshot() -> Snapshot {
-        Snapshot
-    }
-
-    pub(crate) fn hold() -> Guard {
-        Guard
-    }
-
-    pub(crate) fn advance_past_stage(_stage: &Expr, _doc: &OwnedValue) {}
-
-    pub(crate) fn empty_snapshot() -> Snapshot {
-        Snapshot
-    }
-
-    pub(crate) fn enter_snapshot(_snap: &Snapshot) -> Guard {
-        Guard
-    }
-
-    pub(crate) fn snapshot_after_stage(
-        _snap: Option<&Snapshot>,
-        _stage: &Expr,
-        _doc: Option<&OwnedValue>,
-    ) -> Snapshot {
         Snapshot
     }
 

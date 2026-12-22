@@ -11447,9 +11447,8 @@ impl<V: DocumentValue> CommaArray<V> {
     }
 
     /// The array a yq-mode `,` construction makes (#8483): keeps every YAML document node as its
-    /// cursor (scalars and aliases included), building an owned array only when empty, when no
-    /// element is a document node, or when `int_mapping_keys` is scoped (`del`/`delpaths`, #8726)
-    /// and mixed owned elements need the array-level int-key table.
+    /// cursor (scalars and aliases included), building an owned array only when empty or when no
+    /// element is a document node.
     fn finish_yq_nodes<S: EvalSemantics>(self) -> GenericResult<V> {
         let Self { mut nodes, elems } = self;
         let Some(elems) = elems else {
@@ -11461,15 +11460,7 @@ impl<V: DocumentValue> CommaArray<V> {
             }
             return GenericResult::LazySeq(Box::new(LazySeq::from_repeating_cursors(nodes)));
         };
-        let needs_table_materialization = crate::jq::eval::int_mapping_keys::has_scope()
-            && (crate::jq::eval::int_mapping_keys::has_key_nodes()
-                || elems.iter().any(|e| {
-                    matches!(
-                        e,
-                        LazyElem::Owned(OwnedValue::Object(_) | OwnedValue::Array(_))
-                    )
-                }));
-        if !needs_table_materialization && elems.iter().any(|e| matches!(e, LazyElem::Cursor(_))) {
+        if elems.iter().any(|e| matches!(e, LazyElem::Cursor(_))) {
             return GenericResult::LazySeq(Box::new(LazySeq::from_mixed(elems)));
         }
         match to_owned_all_elems_shared::<S, V>(&elems) {
@@ -23505,10 +23496,6 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
 ) -> GenericResult<V> {
     #[cfg(feature = "std")]
     let mut alias_pipe_guard = crate::jq::eval::alias_identity::PipeGuard::new();
-    // #8262: a stage here may leave the value's root (`.x = 1 | .m`), and the recorded mapping
-    // keys have to move with it. The table as it was is back when the fold returns.
-    let keys_tracked = S::TAG == EvalTag::Yq && crate::jq::eval::int_mapping_keys::has_key_nodes();
-    let _int_keys = keys_tracked.then(crate::jq::eval::int_mapping_keys::hold);
     for (j, expr) in stages.iter().enumerate() {
         // #7337: see `fold_pipe_stages_sink`. The stages, which hold a `?//` bind, run as one pipe
         // over each value in hand, so a later stage's error retries the bind's next alternative.
@@ -23839,12 +23826,7 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
                 // Continue piping from owned value via JSON round-trip.
                 // #2642: `o` is a prior stage's computed value, never
                 // document-backed.
-                let pre = keys_tracked.then(|| o.clone());
-                let out = eval_on_owned::<S, _>(expr, o, optional, Reentry::REBUILT);
-                if let Some(pre) = pre {
-                    crate::jq::eval::int_mapping_keys::advance_past_stage(expr, &pre);
-                }
-                out
+                eval_on_owned::<S, _>(expr, o, optional, Reentry::REBUILT)
             }
             GenericResult::ManyOwned(os) => {
                 // Continue piping from owned values via JSON round-trip
@@ -25004,16 +24986,7 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
         // existing heap slot instead of freeing it and allocating a
         // same-size replacement -- the hot path for a chained
         // `map(f) | map(g) | map(h)`, where this arm runs once per stage.
-        // #8726: in yq mode with `int_mapping_keys` scoped, a `map` body that runs `del`/`delpaths`
-        // must evaluate eagerly under the active array-level int-key table rather than deferring
-        // past the stage's guard drop.
-        Expr::Builtin(Builtin::Map(h))
-            if !(S::TAG == EvalTag::Yq
-                && crate::jq::eval::int_mapping_keys::has_scope()
-                && crate::jq::walk::contains_builtin(h, |b| {
-                    matches!(b, Builtin::Del(_) | Builtin::DelPaths(_))
-                })) =>
-        {
+        Expr::Builtin(Builtin::Map(h)) => {
             // #7565: jq's `map(f)` is `[.[] | f]`, so `map(f) | map(g)` runs `f` on every
             // element before `g` sees the array. Fusing `h` onto the chain runs the stages
             // element by element instead, which is unobservable only when `h` or every stage
@@ -26449,19 +26422,6 @@ fn eval_single_pipe<S: EvalSemantics, V: DocumentValue>(
     if S::TAG == EvalTag::Yq
         && node_origin::tracking_active()
         && (ambient_origin_detached() || stages_read_origin_metadata(exprs))
-    {
-        return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
-    }
-    // #8726: when `int_mapping_keys` is scoped in yq mode and the pipe contains `del`/`delpaths`,
-    // route through the sink pipe driver so per-stage root/sub-cursor/literal transitions update
-    // `int_mapping_keys` in one place.
-    if S::TAG == EvalTag::Yq
-        && crate::jq::eval::int_mapping_keys::has_scope()
-        && exprs.iter().any(|stage| {
-            crate::jq::walk::contains_builtin(stage, |b| {
-                matches!(b, Builtin::Del(_) | Builtin::DelPaths(_))
-            })
-        })
     {
         return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
     }
@@ -36797,8 +36757,6 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         return eval_each_generic::<S, V>(first, value, optional, cursor, sink);
     }
 
-    let is_yaml_cursor = cursor.is_some_and(|c| c.kind().is_some() && !c.canonicalize_numbers());
-
     let mut downstream: Option<Flow> = None;
     let mut stopped_at = crate::jq::eval::pipe_retry_generation();
     // #2416 step 3: an owned value leaving the cursor domain at `first`
@@ -36927,51 +36885,6 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         0
     };
     let force_lazy = tail.first_holds_retrying_pattern_bind();
-    let int_keys_active = S::TAG == EvalTag::Yq && crate::jq::eval::int_mapping_keys::has_scope();
-    let int_keys_first_is_root =
-        int_keys_active && crate::jq::eval::yq_stage_first_item_is_doc_root(first);
-    let int_keys_comma: Option<&[Expr]> = if int_keys_active {
-        match strip_parens(first) {
-            Expr::Comma(branches)
-                if branches.iter().all(|b| {
-                    matches!(
-                        strip_parens(b),
-                        Expr::Identity
-                            | Expr::Object(_)
-                            | Expr::Array(_)
-                            | Expr::Field(_)
-                            | Expr::Index { .. }
-                            | Expr::Literal(_)
-                    )
-                }) =>
-            {
-                Some(branches.as_slice())
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let int_keys_pre_doc = if int_keys_active
-        && !is_yaml_cursor
-        && crate::jq::eval::int_mapping_keys::has_key_nodes()
-        && !int_keys_first_is_root
-        && !crate::jq::eval::int_mapping_keys::stage_keeps_root(first)
-    {
-        // STYLE-0012: best-effort snapshot of a re-indexed owned intermediate for int_mapping_keys path resolution; decode errors surface when `first` runs.
-        to_owned::<S, _>(&value).ok()
-    } else {
-        None
-    };
-    let int_keys_iterate = int_keys_pre_doc
-        .as_ref()
-        .and_then(|doc| crate::jq::eval::yq_iterate_steps_from_owned(first, doc));
-    let int_keys_pre_table = (int_keys_active
-        && !int_keys_first_is_root
-        && (!crate::jq::eval::int_mapping_keys::stage_keeps_root(first)
-            || int_keys_iterate.is_some()
-            || int_keys_comma.is_some()))
-    .then(crate::jq::eval::int_mapping_keys::take_snapshot);
     #[cfg(feature = "std")]
     let alias_pre = if S::TAG == EvalTag::Yq
         && crate::jq::eval::alias_identity::PreDescend::needed(first, rest.stages())
@@ -36990,10 +36903,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     let need_alias_step = S::TAG == EvalTag::Yq
         && (loaded_capture.is_active() || crate::jq::eval::alias_identity::active());
     let upstream = {
-        let mut item_idx = 0usize;
         let mut driver = forward_budget(outer_budget, |item: GenericItem<V>| -> Demand {
-            let idx = item_idx;
-            item_idx += 1;
             #[cfg(feature = "std")]
             let (_capture_pause, loaded_alias_guard) = if need_alias_step {
                 crate::jq::eval::alias_identity::pause_and_transition(
@@ -37009,38 +36919,6 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
             };
             #[cfg(feature = "std")]
             let export_loaded = need_alias_step && loaded_alias_guard.transitioned();
-            // #8726: when `first` produces an owned/lazy value or a re-indexed JSON cursor (not a
-            // self-describing YAML cursor), transition `int_mapping_keys` past `first` so
-            // constructed literals (`{"0": 1}`, `{0: 1}`, `[., {"0": 2}]`) and navigated owned
-            // paths (`.k = 1 | .m[-1] | del(.[0])`) get their exact int-key table.
-            let item_is_yaml_cursor = matches!(
-                item,
-                GenericItem::OneCursor(ref c) | GenericItem::OneCursorValue(ref c, _)
-                    if c.kind().is_some() && !c.canonicalize_numbers()
-            );
-            let _stage_int_keys = if int_keys_active && !item_is_yaml_cursor {
-                if int_keys_first_is_root {
-                    (idx > 0).then(crate::jq::eval::int_mapping_keys::enter)
-                } else if let Some(ref steps) = int_keys_iterate {
-                    Some(steps.guard_for_from(int_keys_pre_table.as_ref(), idx))
-                } else if let Some(branches) = int_keys_comma {
-                    branches.get(idx).and_then(|b| {
-                        crate::jq::eval::int_mapping_keys::enter_after_stage_from(
-                            int_keys_pre_table.as_ref(),
-                            b,
-                            int_keys_pre_doc.as_ref(),
-                        )
-                    })
-                } else {
-                    crate::jq::eval::int_mapping_keys::enter_after_stage_from(
-                        int_keys_pre_table.as_ref(),
-                        first,
-                        int_keys_pre_doc.as_ref(),
-                    )
-                }
-            } else {
-                None
-            };
             let mut run = |item: GenericItem<V>, snk: &mut dyn Sink<V>| -> Flow {
                 match first_leave {
                     FirstLeave::JqAbsentNav(root)
@@ -37298,10 +37176,6 @@ struct YqContextItem<V: DocumentValue> {
     /// `yq_bind_slot`s without disturbing `tag.detached` (`NodeOrigin::detached` for
     /// `document_index` / `file_index` / `filename`, #8454).
     bind_slot_detached: bool,
-    /// Per-item `int_mapping_keys` override for constructed/navigated owned items carried through
-    /// `eval_yq_context_pipe` (`Union`, `Collect`, `Binary`, `BuiltOnce`, #8726). `None` inherits
-    /// the ambient table (or the item's own YAML cursor when `node` is a YAML cursor).
-    int_keys: Option<crate::jq::eval::int_mapping_keys::Snapshot>,
     /// Per-item loaded-document `AliasTable` transition carried through `eval_yq_context_pipe`
     /// (`(load(f1), load(f2)) | .c.d = 2`, #8281).
     #[cfg(feature = "std")]
@@ -37315,7 +37189,6 @@ impl<V: DocumentValue> YqContextItem<V> {
             node,
             tag,
             bind_slot_detached: false,
-            int_keys: None,
             #[cfg(feature = "std")]
             alias_table: crate::jq::eval::alias_identity::LoadedTable::None,
             var_copy: 0,
@@ -38596,16 +38469,6 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                     if S::TAG == EvalTag::Yq && loaded_capture.is_active() {
                         entry.alias_table = loaded_capture.take_loaded();
                     }
-                    if S::TAG == EvalTag::Yq
-                        && crate::jq::eval::int_mapping_keys::has_scope()
-                        && !matches!(
-                            entry.node,
-                            YqContextNode::Cursor(ref c)
-                                if c.kind().is_some() && !c.canonicalize_numbers()
-                        )
-                    {
-                        entry.int_keys = Some(crate::jq::eval::int_mapping_keys::take_snapshot());
-                    }
                     out.push(entry);
                     Demand::Continue
                 }
@@ -38725,10 +38588,6 @@ fn collect_yq_context_owned_with_id<S: EvalSemantics, V: DocumentValue>(
             at_doc_root: item.tag.at_doc_root,
         });
         let run = || {
-            let _item_int_keys = item
-                .int_keys
-                .as_ref()
-                .map(crate::jq::eval::int_mapping_keys::enter_snapshot);
             eval_owned_identity_stages::<S, V>(
                 stages,
                 val,
@@ -38757,15 +38616,10 @@ fn collect_yq_context_owned_with_id<S: EvalSemantics, V: DocumentValue>(
                         detached,
                         at_doc_root: vid.origin_at_root,
                     };
-                    let mut item_out = YqContextItem::new(
+                    out.push(YqContextItem::new(
                         YqContextNode::OwnedWithId(Box::new((v.into_owned(), vid))),
                         tag,
-                    );
-                    if S::TAG == EvalTag::Yq && crate::jq::eval::int_mapping_keys::has_scope() {
-                        item_out.int_keys =
-                            Some(crate::jq::eval::int_mapping_keys::take_snapshot());
-                    }
-                    out.push(item_out);
+                    ));
                     Flow::Exhausted
                 }),
             )
@@ -38966,10 +38820,6 @@ fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
                     at_doc_root: id.origin_at_root,
                 });
                 let run = || {
-                    let _item_int_keys = item
-                        .int_keys
-                        .as_ref()
-                        .map(crate::jq::eval::int_mapping_keys::enter_snapshot);
                     eval_owned_identity_stages::<S, V>(
                         &stages[leave_at..],
                         Cow::Owned(val),
@@ -38998,17 +38848,10 @@ fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
                                 detached: out_detached,
                                 at_doc_root: vid.origin_at_root,
                             };
-                            let mut item_out = YqContextItem::new(
+                            out.push(YqContextItem::new(
                                 YqContextNode::OwnedWithId(Box::new((v.into_owned(), vid))),
                                 tag,
-                            );
-                            if S::TAG == EvalTag::Yq
-                                && crate::jq::eval::int_mapping_keys::has_scope()
-                            {
-                                item_out.int_keys =
-                                    Some(crate::jq::eval::int_mapping_keys::take_snapshot());
-                            }
-                            out.push(item_out);
+                            ));
                             Flow::Exhausted
                         }),
                     )
@@ -39050,10 +38893,6 @@ fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
         let flow = {
             let run_leaving = || -> Flow {
                 let _vc = node_origin::enter_var_copy::<S>(item.var_copy);
-                let _item_int_keys = item
-                    .int_keys
-                    .as_ref()
-                    .map(crate::jq::eval::int_mapping_keys::enter_snapshot);
                 eval_each_generic::<S, V>(
                     leaving,
                     c.value(),
@@ -39069,21 +38908,10 @@ fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
                                 detached,
                                 at_doc_root: c_out.document_parent().is_none(),
                             };
-                            let mut entry = match yq_context_item::<_, S>(gen_item, cursor_tag) {
+                            let entry = match yq_context_item::<_, S>(gen_item, cursor_tag) {
                                 Ok(e) => e,
                                 Err(control) => return stop_with_escape(&mut stray, control),
                             };
-                            if item.int_keys.is_some() && c.kind().is_none() {
-                                // STYLE-0012: best-effort pre-stage snapshot for `int_mapping_keys`;
-                                // decode errors on `c` are handled by `eval_each_generic`.
-                                let pre_doc = to_owned::<S, _>(&c.value()).ok();
-                                entry.int_keys =
-                                    Some(crate::jq::eval::int_mapping_keys::snapshot_after_stage(
-                                        item.int_keys.as_ref(),
-                                        leaving,
-                                        pre_doc.as_ref(),
-                                    ));
-                            }
                             if after.is_empty() {
                                 out.push(entry);
                                 return Demand::Continue;
@@ -39145,17 +38973,10 @@ fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
                                     detached,
                                     at_doc_root: vid.origin_at_root,
                                 };
-                                let mut item_out = YqContextItem::new(
+                                out.push(YqContextItem::new(
                                     YqContextNode::OwnedWithId(Box::new((v.into_owned(), vid))),
                                     tag,
-                                );
-                                if S::TAG == EvalTag::Yq
-                                    && crate::jq::eval::int_mapping_keys::has_scope()
-                                {
-                                    item_out.int_keys =
-                                        Some(crate::jq::eval::int_mapping_keys::take_snapshot());
-                                }
-                                out.push(item_out);
+                                ));
                                 Flow::Exhausted
                             }),
                         );
@@ -39845,9 +39666,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             && !stages.iter().any(update_order_is_seen)
             && !stages.iter().any(yq_pipe_generates_unbounded)
             && !inputs.iter().any(|item| {
-                item.bind_slot_detached
-                    || item.int_keys.is_some()
-                    || item.tag.origin.is_some_and(|o| o.json_sourced)
+                item.bind_slot_detached || item.tag.origin.is_some_and(|o| o.json_sourced)
             })
         {
             return eval_yq_context_owned_union::<S, V>(stages, inputs, optional, cur, sink);
@@ -39871,25 +39690,9 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         };
         // #6943: whether anything came out, for the stage that re-emits over an empty list.
         let mut produced = false;
-        let last_stage = stages.last();
-        let needs_last_int_keys_transition = S::TAG == EvalTag::Yq
-            && last_stage
-                .is_some_and(|st| !crate::jq::eval::int_mapping_keys::stage_keeps_root(st));
         let budget = sink.budget();
         let mut counting = forward_budget(budget, |item: GenericItem<V>| -> Demand {
             produced = true;
-            let item_is_yaml_cursor = matches!(
-                item,
-                GenericItem::OneCursor(ref c) | GenericItem::OneCursorValue(ref c, _)
-                    if c.kind().is_some() && !c.canonicalize_numbers()
-            );
-            let _last_int_keys = (needs_last_int_keys_transition && !item_is_yaml_cursor)
-                .then(|| {
-                    last_stage.and_then(|st| {
-                        crate::jq::eval::int_mapping_keys::enter_after_stage(st, None)
-                    })
-                })
-                .flatten();
             sink.push(item)
         });
         // The stages run once per entry, so one `RestPipe` drives them all: it
@@ -39964,10 +39767,6 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             };
             let flow = {
                 let _handed_off = ReemitSuppressed::raise(owner.is_some());
-                let _item_int_keys = item
-                    .int_keys
-                    .as_ref()
-                    .map(crate::jq::eval::int_mapping_keys::enter_snapshot);
                 #[cfg(feature = "std")]
                 let _item_alias = item.alias_table.enter_guard();
                 run_yq_stages_over_item_cached::<S, V>(
@@ -40139,26 +39938,6 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             } else {
                 KeepPositions::None
             };
-            let int_keys_active =
-                S::TAG == EvalTag::Yq && crate::jq::eval::int_mapping_keys::has_scope();
-            let union_pre_table = int_keys_active.then(|| match context.as_slice() {
-                [only] => only
-                    .int_keys
-                    .clone()
-                    .unwrap_or_else(crate::jq::eval::int_mapping_keys::take_snapshot),
-                _ => crate::jq::eval::int_mapping_keys::take_snapshot(),
-            });
-            let (union_pre_doc, inherited_int_keys) = match context.as_slice() {
-                [only] if int_keys_active => (
-                    match &only.node {
-                        YqContextNode::Owned(d) => Some(d),
-                        YqContextNode::OwnedWithId(pair) => Some(&pair.0),
-                        _ => None,
-                    },
-                    only.int_keys.as_ref(),
-                ),
-                _ => (None, None),
-            };
             #[cfg(feature = "std")]
             let alias_context_active = S::TAG == EvalTag::Yq
                 && (crate::jq::eval::alias_identity::active()
@@ -40204,35 +39983,6 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                                     YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
                                 ) {
                                     item.bind_slot_detached = true;
-                                }
-                            }
-                        }
-                        if int_keys_active {
-                            if !crate::jq::eval::int_mapping_keys::stage_keeps_root(branch) {
-                                let branch_snap =
-                                    crate::jq::eval::int_mapping_keys::snapshot_after_stage(
-                                        union_pre_table.as_ref(),
-                                        branch,
-                                        union_pre_doc,
-                                    );
-                                for item in &mut branch_items {
-                                    if matches!(
-                                        item.node,
-                                        YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
-                                    ) && item.int_keys.is_none()
-                                    {
-                                        item.int_keys = Some(branch_snap.clone());
-                                    }
-                                }
-                            } else if let Some(inherited) = inherited_int_keys {
-                                for item in &mut branch_items {
-                                    if matches!(
-                                        item.node,
-                                        YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
-                                    ) && item.int_keys.is_none()
-                                    {
-                                        item.int_keys = Some(inherited.clone());
-                                    }
                                 }
                             }
                         }
@@ -40330,23 +40080,6 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             united
         }
         YqListStage::Collect => {
-            let int_keys_active =
-                S::TAG == EvalTag::Yq && crate::jq::eval::int_mapping_keys::has_scope();
-            let collect_pre_table = int_keys_active.then(|| match context.as_slice() {
-                [only] => only
-                    .int_keys
-                    .clone()
-                    .unwrap_or_else(crate::jq::eval::int_mapping_keys::take_snapshot),
-                _ => crate::jq::eval::int_mapping_keys::take_snapshot(),
-            });
-            let collect_pre_doc = match context.as_slice() {
-                [only] if int_keys_active => match &only.node {
-                    YqContextNode::Owned(d) => Some(d),
-                    YqContextNode::OwnedWithId(pair) => Some(&pair.0),
-                    _ => None,
-                },
-                _ => None,
-            };
             let collected = {
                 #[cfg(feature = "std")]
                 let _suppress_loaded =
@@ -40355,30 +40088,17 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             };
             match collected {
                 Ok(mut item) => {
-                    if S::TAG == EvalTag::Yq {
-                        if matches!(
+                    if S::TAG == EvalTag::Yq
+                        && matches!(
                             item.node,
                             YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
-                        ) {
-                            item.bind_slot_detached = true;
-                            #[cfg(feature = "std")]
-                            if crate::jq::eval::alias_identity::active() {
-                                item.alias_table =
-                                    crate::jq::eval::alias_identity::LoadedTable::Cleared;
-                            }
-                        }
-                        if int_keys_active
-                            && matches!(
-                                item.node,
-                                YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
-                            )
-                        {
-                            item.int_keys =
-                                Some(crate::jq::eval::int_mapping_keys::snapshot_after_stage(
-                                    collect_pre_table.as_ref(),
-                                    &stages[at],
-                                    collect_pre_doc,
-                                ));
+                        )
+                    {
+                        item.bind_slot_detached = true;
+                        #[cfg(feature = "std")]
+                        if crate::jq::eval::alias_identity::active() {
+                            item.alias_table =
+                                crate::jq::eval::alias_identity::LoadedTable::Cleared;
                         }
                     }
                     vec![item]
@@ -40396,8 +40116,6 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             match crossed {
                 Ok(mut items) => {
                     if S::TAG == EvalTag::Yq {
-                        let empty_int = crate::jq::eval::int_mapping_keys::has_scope()
-                            .then(crate::jq::eval::int_mapping_keys::empty_snapshot);
                         #[cfg(feature = "std")]
                         let clear_alias = crate::jq::eval::alias_identity::active();
                         for item in &mut items {
@@ -40406,9 +40124,6 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                                 YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
                             ) {
                                 item.bind_slot_detached = true;
-                                if let Some(ref empty) = empty_int {
-                                    item.int_keys = Some(empty.clone());
-                                }
                                 #[cfg(feature = "std")]
                                 if clear_alias {
                                     item.alias_table =
@@ -40486,17 +40201,12 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         YqListStage::BuiltOnce => match built_once::<S, V>(&stages[at], optional) {
             Ok(mut items) => {
                 if S::TAG == EvalTag::Yq {
-                    let empty_int = crate::jq::eval::int_mapping_keys::has_scope()
-                        .then(crate::jq::eval::int_mapping_keys::empty_snapshot);
                     for item in &mut items {
                         if matches!(
                             item.node,
                             YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
                         ) {
                             item.bind_slot_detached = true;
-                            if let Some(ref empty) = empty_int {
-                                item.int_keys = Some(empty.clone());
-                            }
                         }
                     }
                 }
@@ -41035,8 +40745,7 @@ fn eval_yq_omit_keys_stage<V: DocumentValue>(
                 detached: item.tag.detached,
                 at_doc_root: item.tag.at_doc_root,
             };
-            let mut alone = YqContextItem::new(item.node.clone(), alone_tag);
-            alone.int_keys.clone_from(&item.int_keys);
+            let alone = YqContextItem::new(item.node.clone(), alone_tag);
             match collect_yq_context::<YqSemantics, V>(
                 core::slice::from_ref(&empty_stage),
                 core::slice::from_ref(&alone),
@@ -41200,8 +40909,7 @@ fn eval_yq_omit_keys_stage<V: DocumentValue>(
             detached: item.tag.detached,
             at_doc_root: item.tag.at_doc_root,
         };
-        let mut alone = YqContextItem::new(item.node.clone(), alone_tag);
-        alone.int_keys.clone_from(&item.int_keys);
+        let alone = YqContextItem::new(item.node.clone(), alone_tag);
         match collect_yq_context::<YqSemantics, V>(
             core::slice::from_ref(&resolved_stage),
             core::slice::from_ref(&alone),
@@ -80327,10 +80035,6 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         // before it was already delivered" contract `Flow::Escaped` states
         // elsewhere in this file), and only then report the stage's own
         // escape, if it had one.
-        let _int_keys_guard = (S::TAG == EvalTag::Yq
-            && crate::jq::eval::int_mapping_keys::has_key_nodes())
-        .then(|| crate::jq::eval::int_mapping_keys::enter_after_stage(stage, Some(&value)))
-        .flatten();
         let cont = continue_owned_identity_items::<S, V>(rest, out, optional, tail.reborrow());
         match cont {
             Flow::Exhausted => {}
@@ -81353,10 +81057,6 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 let track = S::TAG == EvalTag::Yq && node_origin::tracking_active();
                 let live_detached = track && ambient_origin_detached();
                 let live_at_root = track && crate::jq::eval::yq_owned_at_doc_root::active();
-                let _stage_int_keys = (S::TAG == EvalTag::Yq
-                    && crate::jq::eval::int_mapping_keys::has_scope())
-                .then(|| crate::jq::eval::int_mapping_keys::enter_after_stage(stage, Some(&value)))
-                .flatten();
                 let flow = match owned_identity_after_stage::<S, V>(
                     stage, rule, &value, &id, &output, optional,
                 ) {
