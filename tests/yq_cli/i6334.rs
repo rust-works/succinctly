@@ -597,8 +597,8 @@ fn test_flow_comment_after_a_single_pair_or_an_empty_value_6334() -> Result<()> 
         // and the deferred one is dropped.
         ("v: {a: , # c\n  } # e\n", ".", &[], "v: {a: null} # e\n"),
         ("v: [a: , # c\n  ] # e\n", ".", &[], "v: [{a: null}] # e\n"),
-        // Own-line comments after a single pair's trailing comma stay, though the one on the
-        // comma's line is dropped.
+        // Own-line comments after a single pair's trailing comma stay; a comment on that
+        // comma's line appends inside its braces.
         (
             "v: [{}\n  , true\n  , \"q\", # c1\n  k3: \"q\" # c2\n  ,\n  # o3\n   # c4\n  ]\n",
             ".",
@@ -768,13 +768,6 @@ fn test_flow_comment_after_a_single_pair_or_an_empty_value_6334() -> Result<()> 
 #[test]
 fn test_flow_comments_that_still_differ_from_yq_6334() -> Result<()> {
     for (doc, expected, yq_prints) in [
-        // The comment on the line of a comma that starts a line after own-line comments is the next scalar's
-        // line comment in yq.
-        (
-            "v: [\n  [ 's'\n  # c3\n  , # c4\n  ~, \"q\"\n  ]]\n",
-            "v: [['s',\n    # c3\n    ~, \"q\"]]\n",
-            "v: [['s',\n    # c3\n    ~, # c4\n    \"q\"]]\n",
-        ),
         // A comment after a comma that follows own-line comments, before the closing bracket, is written by yq
         // after the collection.
         (
@@ -802,6 +795,262 @@ fn test_flow_comments_that_still_differ_from_yq_6334() -> Result<()> {
         "-P on {doc:?}"
     );
     assert_ne!(stdout, "v:\n  - a: 1\nw: # c\n# f\n  - 1\ny: 2 # z\n");
+    Ok(())
+}
+
+/// #6334 residuals closed here, every row captured live from yq v4.53.3:
+/// - a comment on the line of a comma after own-line comments is deferred to the next value (or
+///   the closing collection),
+/// - a later comma-line comment after a single pair with a comment appends inside its braces, and
+/// - under `-I4`, nested flow collections inside a `- [` item close at their parent item's column.
+#[test]
+fn test_flow_comma_comments_and_nested_i4_closing_brackets_6334() -> Result<()> {
+    let rows: &[(&str, &str, &[&str], &str)] = &[
+        (
+            "v: [\n  [ 's'\n  # c3\n  , # c4\n  ~, \"q\"\n  ]]\n",
+            ".",
+            &[],
+            "v: [['s',\n    # c3\n    ~, # c4\n    \"q\"]]\n",
+        ),
+        (
+            "v: [\n  [ 's'\n  # c3\n  , # c4\n  ~, \"q\"\n  ]]\n",
+            ".z = 1",
+            &[],
+            "v: [['s',\n    # c3\n    ~, # c4\n    \"q\"]]\nz: 1\n",
+        ),
+        (
+            "v: [\n  [ 's'\n  # c3\n  , # c4\n  ~, \"q\"\n  ]]\n",
+            ".",
+            &["-P"],
+            "v:\n  - - s\n    # c3\n    - ~ # c4\n    - q\n",
+        ),
+        (
+            "v: [\n  [ 's'\n  # c3\n  , # c4\n  ~, \"q\"\n  ]]\n",
+            ".v[0][1] | line_comment",
+            &[],
+            "c4\n",
+        ),
+        (
+            "v: [\n  [ 's'\n  # c3\n  , # c4\n  ~, \"q\"\n  ]]\n",
+            ".v[0][1] | head_comment",
+            &[],
+            "c3\n",
+        ),
+        (
+            "v: [a\n  # c1\n  , # c2\n  b, c]\n",
+            ".",
+            &[],
+            "v: [a,\n  # c1\n  b, # c2\n  c]\n",
+        ),
+        (
+            "v: [a\n  # c1\n  , # c2\n  b, c]\n",
+            ".",
+            &["-I4"],
+            "v: [a,\n    # c1\n    b, # c2\n    c]\n",
+        ),
+        ("v: [a\n  # c1\n  , # c2\n  ]\n", ".", &[], "v: [a] # c2\n"),
+        (
+            "v: [a\n  # c1\n  , # c2\n  ]\n",
+            ".z = 1",
+            &[],
+            "v: [a] # c2\nz: 1\n",
+        ),
+        (
+            "v: [a\n  # c1\n  , # c2\n  ]\n",
+            ".",
+            &["-P"],
+            "v:\n  - a\n",
+        ),
+        ("v: [a\n  # c1\n  , # c2\n  ]\n", ".v", &[], "[a] # c2\n"),
+        (
+            "v: [a\n  # c1\n  , # c2\n  ]\n",
+            ".v | line_comment",
+            &[],
+            "c2\n",
+        ),
+        (
+            "v: {a: 1\n  # c1\n  , # c2\n  b: 2, c: 3}\n",
+            ".",
+            &[],
+            "v: {a: 1,\n  # c1\n  b: 2, # c2\n  c: 3}\n",
+        ),
+        (
+            "v: {a: 1\n  # c1\n  , # c2\n  b: 2, c: 3}\n",
+            ".z = 1",
+            &[],
+            "v: {a: 1,\n  # c1\n  b: 2, # c2\n  c: 3}\nz: 1\n",
+        ),
+        (
+            "v: {a: 1\n  # c1\n  , # c2\n  b: 2, c: 3}\n",
+            ".",
+            &["-P"],
+            "v:\n  a: 1\n  # c1\n  b: 2 # c2\n  c: 3\n",
+        ),
+        (
+            "v: {a: 1\n  # c1\n  , # c2\n  }\n",
+            ".",
+            &[],
+            "v: {a: 1} # c2\n",
+        ),
+        (
+            "v: [a\n  # c1\n  , # c2\n  [b], c]\n",
+            ".",
+            &[],
+            "v: [a,\n  # c1\n  [b], c]\n",
+        ),
+        (
+            "v: [a\n  # c1\n  , # c2\n  x: 1\n  , # c3\n  b]\n",
+            ".",
+            &[],
+            "v: [a, {\n    # c1\n    x: 1, # c3\n}, b]\n",
+        ),
+        (
+            "v: [a\n  # c1\n  , # c2\n  x: # c3\n  1\n  , # c4\n  b]\n",
+            ".",
+            &[],
+            "v: [a, {\n    # c1\n    x: 1, # c3\n    # c4\n}, b]\n",
+        ),
+        (
+            "v: [a\n  # c1\n  , # c2\n  x: 1 # c3\n  , # c4\n  b]\n",
+            ".",
+            &[],
+            "v: [a, {\n    # c1\n    x: 1, # c3\n    # c4\n}, b]\n",
+        ),
+        (
+            "v: [a: 1 # x\n, # y\n  b]\n",
+            ".",
+            &[],
+            "v: [{a: 1, # x\n    # y\n}, b]\n",
+        ),
+        (
+            "v: [a: 1 # x\n, # y\n  b]\n",
+            ".z = 1",
+            &[],
+            "v: [{a: 1, # x\n    # y\n}, b]\nz: 1\n",
+        ),
+        (
+            "v: [a: 1 # x\n, # y\n  b]\n",
+            ".",
+            &["-P"],
+            "v:\n  - a: 1 # x\n    # y\n  - b\n",
+        ),
+        (
+            "v: [a: 1 # x\n, # y\n  b]\n",
+            ".",
+            &["-I4"],
+            "v: [{a: 1, # x\n        # y\n}, b]\n",
+        ),
+        (
+            "v: [a: 1 # x\n, # y\n  b]\n",
+            ".v[0].a | line_comment",
+            &[],
+            "x\ny\n",
+        ),
+        (
+            "v: [a: 1 # x\n, # y\n  ]\n",
+            ".",
+            &[],
+            "v: [{a: 1, # x\n    # y\n}]\n",
+        ),
+        (
+            "v: [a: [1] # x\n, # y\n  b]\n",
+            ".",
+            &[],
+            "v: [{a: [1] # x\n    # y\n}, b]\n",
+        ),
+        (
+            "v: [? a : 1 # x\n, # y\n  b]\n",
+            ".",
+            &[],
+            "v: [{a: 1, # x\n    # y\n}, b]\n",
+        ),
+        (
+            "- [[x, # c\n  y, # d\n]]\n- 2\n",
+            ".",
+            &["-I4"],
+            "- [[x, # c\n    y, # d\n  ]]\n- 2\n",
+        ),
+        (
+            "- [[x, # c\n  y, # d\n]]\n- 2\n",
+            ". + [3]",
+            &["-I4"],
+            "- [[x, # c\n    y, # d\n  ]]\n- 2\n- 3\n",
+        ),
+        (
+            "- [[x, # c\n  y, # d\n]]\n- 2\n",
+            ".[0]",
+            &["-I4"],
+            "[[x, # c\n        y, # d\n    ]]\n",
+        ),
+        (
+            "- [[x, # c\n  y, # d\n]]\n- 2\n",
+            ".",
+            &["-I4", "-P"],
+            "- - - x # c\n    - y # d\n- 2\n",
+        ),
+        (
+            "k:\n  - [[x, # c\n    y, # d\n  ]]\n  - 2\n",
+            ".",
+            &["-I4"],
+            "k:\n    - [[x, # c\n        y, # d\n      ]]\n    - 2\n",
+        ),
+        (
+            "k:\n  - [x, y, # c\n  ]\n  - 2\n",
+            ".",
+            &["-I4"],
+            "k:\n    - [x, y, # c\n    ]\n    - 2\n",
+        ),
+        (
+            "- {a: [x, # c\n  y, # d\n]}\n- 2\n",
+            ".",
+            &["-I4"],
+            "- {a: [x, # c\n    y, # d\n  ]}\n- 2\n",
+        ),
+        (
+            "v: {a: 1\n  # c1\n  , # c2\n  b: 2 # c3\n  , # c4\n  c: 3}\n",
+            ".",
+            &[],
+            "v: {a: 1,\n  # c1\n  b: 2, # c3\n  # c4\n  c: 3}\n",
+        ),
+        (
+            "v: {a: , # c\n  b: 2 # c3\n  , # c4\n  c: 3}\n",
+            ".",
+            &[],
+            "v: {a: null, b: 2, # c3\n  # c4\n  c: 3}\n",
+        ),
+        (
+            "- k:\n    # head\n    [x, y, # c\n    ]\n",
+            ".",
+            &["-I4"],
+            "- k: [\n    # head\n    x, y, # c\n  ]\n",
+        ),
+        (
+            "a:\n  - k:\n      # head\n      [x, y, # c\n      ]\n",
+            ".",
+            &["-I4"],
+            "a:\n    - k: [\n        # head\n        x, y, # c\n      ]\n",
+        ),
+        (
+            "- k:\n    # head\n    [[x, y, # c\n    ]]\n",
+            ".",
+            &["-I4"],
+            "- k: [\n    # head\n    [x, y, # c\n    ]]\n",
+        ),
+        (
+            "- [x, # c\n  [y, # d\n  z, # e\n]]\n- 2\n",
+            ".",
+            &["-I4"],
+            "- [x, # c\n  [y, # d\n    z, # e\n  ]]\n- 2\n",
+        ),
+    ];
+    for &(doc, filter, flags, expected) in rows {
+        let (stdout, code) = run_yq_stdin(filter, doc, flags)?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (expected, 0),
+            "{flags:?} {filter} on {doc:?}"
+        );
+    }
     Ok(())
 }
 

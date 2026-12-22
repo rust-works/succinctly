@@ -2518,7 +2518,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         unit: char,
         sort_keys: bool,
         known_not_flow: bool,
-        nested_flow: Option<(&str, usize)>,
+        nested_flow: Option<(&str, &str, usize)>,
         block_digit: Option<usize>,
         embed_flow_head: bool,
         held_key: &mut Option<Self>,
@@ -2702,9 +2702,13 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 }
                 if fields.is_empty() {
                     if embed_flow_head {
-                        if let Some((continuation, _)) =
-                            flow_comment_layout(indent, indent_spaces, unit, nested_flow)
-                        {
+                        if let Some((continuation, _)) = flow_comment_layout(
+                            indent,
+                            indent_spaces,
+                            unit,
+                            nested_flow,
+                            block_digit,
+                        ) {
                             let head = head_comment_lines_with_blanks(
                                 self.text,
                                 self.index.get_head_comments(self.bp_pos),
@@ -2739,28 +2743,29 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                     // #6334: as for a flow sequence, an entry's own comment is laid out after its
                     // comma.
                     if let Some((continuation, owner)) =
-                        flow_comment_layout(indent, indent_spaces, unit, nested_flow).filter(|_| {
-                            embed_flow_head
-                                || (self.index.has_comments()
-                                    && items.iter().any(|field| {
-                                        field.value_cursor().line_comment_raw().is_some()
-                                            || field
-                                                .key_cursor()
-                                                .head_comment_raw()
-                                                .next()
-                                                .is_some()
-                                            || field
-                                                .key_cursor()
-                                                .foot_comment_raw()
-                                                .next()
-                                                .is_some()
-                                    }))
-                        })
+                        flow_comment_layout(indent, indent_spaces, unit, nested_flow, block_digit)
+                            .filter(|_| {
+                                embed_flow_head
+                                    || (self.index.has_comments()
+                                        && items.iter().any(|field| {
+                                            field.value_cursor().line_comment_raw().is_some()
+                                                || field
+                                                    .key_cursor()
+                                                    .head_comment_raw()
+                                                    .next()
+                                                    .is_some()
+                                                || field
+                                                    .key_cursor()
+                                                    .foot_comment_raw()
+                                                    .next()
+                                                    .is_some()
+                                        }))
+                            })
                     {
                         let child_flow = if indent_spaces != 0 {
                             Some((indent, indent_spaces))
                         } else {
-                            nested_flow
+                            nested_flow.map(|(items, _, step)| (items, step))
                         };
                         let mut entries = Vec::with_capacity(items.len());
                         for field in &items {
@@ -2813,7 +2818,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             if indent_spaces != 0 {
                                 Some((indent, indent_spaces))
                             } else {
-                                nested_flow
+                                nested_flow.map(|(items, _, step)| (items, step))
                             },
                         )?;
                         if i == last_index {
@@ -3079,7 +3084,12 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                     sort_keys,
                                     false,
                                     None,
-                                    None,
+                                    Some(
+                                        child_indent
+                                            .chars()
+                                            .count()
+                                            .saturating_sub(indent.chars().count()),
+                                    ),
                                     true,
                                     &mut None,
                                 )?;
@@ -3167,16 +3177,17 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                     // #6334: an element's own comment breaks the line, which go-yaml lays out
                     // after the comma and before the next element.
                     if let Some((continuation, owner)) =
-                        flow_comment_layout(indent, indent_spaces, unit, nested_flow).filter(|_| {
-                            embed_flow_head
-                                || (self.index.has_comments()
-                                    && flow_elements_have_comment(elements))
-                        })
+                        flow_comment_layout(indent, indent_spaces, unit, nested_flow, block_digit)
+                            .filter(|_| {
+                                embed_flow_head
+                                    || (self.index.has_comments()
+                                        && flow_elements_have_comment(elements))
+                            })
                     {
                         let child_flow = if indent_spaces != 0 {
                             Some((indent, indent_spaces))
                         } else {
-                            nested_flow
+                            nested_flow.map(|(items, _, step)| (items, step))
                         };
                         let mut items = Vec::new();
                         let mut elems = elements;
@@ -3220,7 +3231,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             if indent_spaces != 0 {
                                 Some((indent, indent_spaces))
                             } else {
-                                nested_flow
+                                nested_flow.map(|(items, _, step)| (items, step))
                             },
                         )?;
                         if rest.is_empty() {
@@ -14321,9 +14332,9 @@ fn write_yaml_child_inline<W: AsRef<[u64]>, Out: core::fmt::Write>(
         } else {
             String::from(indent)
         };
-        (deeper_yaml_indent(&own, step, unit), step)
+        (deeper_yaml_indent(&own, step, unit), own, step)
     });
-    if let (Some((scalar_indent, step)), Some(YamlValue::String(string))) =
+    if let (Some((scalar_indent, _, step)), Some(YamlValue::String(string))) =
         (&item_indent, &resolved)
     {
         // #6058: a single-quoted item with an empty line keeps its quotes across the break, and
@@ -14381,7 +14392,7 @@ fn write_yaml_child_inline<W: AsRef<[u64]>, Out: core::fmt::Write>(
     // step in, through a channel of its own.
     let nested_flow = item_indent
         .as_ref()
-        .map(|(indent, step)| (indent.as_str(), *step));
+        .map(|(indent, owner, step)| (indent.as_str(), owner.as_str(), *step));
     value.stream_yaml_value_at(
         resolved,
         out,
@@ -15344,26 +15355,25 @@ fn write_yq_header_spelling_markers<W: AsRef<[u64]>, Out: core::fmt::Write>(
 
 /// Where a flow collection's elements continue after a line break and where its closing `]` goes
 /// (#6334), or `None` for the compact output that has no indent. A collection written at `indent`
-/// continues at the indent of its own elements and closes one step above `indent`, the indent its
-/// value is written at; one inside another flow collection is written with `indent_spaces` 0 and
-/// takes its elements' indent from `nested_flow`, as the collection around it computed it.
+/// continues at the indent of its own elements and closes at its owner's column (`block_digit`
+/// above `indent`, or one step above when omitted); one inside another flow collection is written
+/// with `indent_spaces` 0 and takes both its elements' indent and its closing `]`'s owner indent
+/// from `nested_flow`, as the collection around it computed them.
 fn flow_comment_layout(
     indent: &str,
     indent_spaces: usize,
     unit: char,
-    nested_flow: Option<(&str, usize)>,
+    nested_flow: Option<(&str, &str, usize)>,
+    block_digit: Option<usize>,
 ) -> Option<(String, String)> {
     if indent_spaces != 0 {
         let step: String = (0..indent_spaces).map(|_| unit).collect();
-        let owner = &indent[..indent.len().saturating_sub(indent_spaces)];
+        let owner = &indent[..indent
+            .len()
+            .saturating_sub(block_digit.unwrap_or(indent_spaces))];
         return Some((flow_continuation(indent, &step), String::from(owner)));
     }
-    nested_flow.map(|(items, step)| {
-        (
-            String::from(items),
-            String::from(&items[..items.len().saturating_sub(step)]),
-        )
-    })
+    nested_flow.map(|(items, owner, _)| (String::from(items), String::from(owner)))
 }
 
 fn flow_elements_have_comment<W: AsRef<[u64]>>(elements: YamlElements<'_, W>) -> bool {
