@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 
-use crate::{run_jq_stdin, run_yq_stdin};
+use crate::{run_jq_stdin, run_yq_stdin, run_yq_stdin_with_stderr};
 
 /// `(document, filter, yq's output)`.
 const ROWS: &[(&str, &str, &str)] = &[
@@ -289,6 +289,186 @@ fn a_body_that_reads_the_node_or_deletes_is_stages_too_7069() -> Result<()> {
     ] {
         let (out, code) = run_yq_stdin(filter, "a:\n  b: thing\n  c: something\n", &[])?;
         assert_eq!((out.as_str(), code), (expected, 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// Further `with` and `|=` metadata-body shapes (#7069): node-reading right-hand sides for
+/// `style`/`tag`/`line_comment`, writes and `del` beside metadata, nested `with`/`|=`,
+/// optional targets over multi-node paths, `select` before presentation-only metadata writes
+/// ahead of trailing writes, non-empty `head_comment`/`foot_comment`, missing paths, and
+/// multi-document inputs. Every row is a live yq v4.53.3 capture.
+const EXTRA_META_ROWS: &[(&str, &str, &str)] = &[
+    (
+        "a:\n  b: hi\n  s: double\n",
+        "with(.a; .b style = .s)",
+        "a:\n  b: \"hi\"\n  s: double\n",
+    ),
+    (
+        "a:\n  b: 1\n  t: \"!!str\"\n",
+        "with(.a; .b tag = .t)",
+        "a:\n  b: \"1\"\n  t: \"!!str\"\n",
+    ),
+    (
+        "a:\n  b: 1\n  c: hi\n",
+        "with(.a; .b = .c | .b style = \"double\")",
+        "a:\n  b: \"hi\"\n  c: hi\n",
+    ),
+    (
+        "a:\n  b: 1\n  c: 2\n  d: note\n",
+        ".a |= (.b = .c | .b line_comment = .d)",
+        "a:\n  b: 2 # note\n  c: 2\n  d: note\n",
+    ),
+    (
+        "a:\n  b: 1\n  c: hi\n",
+        "with(.a; .b line_comment = (.c + \"!\"))",
+        "a:\n  b: 1 # hi!\n  c: hi\n",
+    ),
+    (
+        "a:\n  x: 1\n",
+        ".a |= (.x += 1 | .x style = \"double\")",
+        "a:\n  x: \"2\"\n",
+    ),
+    (
+        "a:\n  b: 1\n  c: old\n",
+        "with(.a; .c = \"hi\" | .b line_comment = .c)",
+        "a:\n  b: 1 # hi\n  c: hi\n",
+    ),
+    (
+        "a:\n  b: 1\n  c: 2\n",
+        "with(.a; del(.c) | .b style = \"double\")",
+        "a:\n  b: \"1\"\n",
+    ),
+    (
+        "a:\n  b: 1\n  c: 2\n",
+        "with(.a; .b line_comment = \"x\" | del(.c))",
+        "a:\n  b: 1 # x\n",
+    ),
+    (
+        "a:\n  b: 1\n  c: 2\n",
+        ".a |= (del(.c) | .b style = \"double\")",
+        "a:\n  b: \"1\"\n",
+    ),
+    (
+        "a:\n  n: 1\n  o:\n    p: 2\n",
+        "with(.a; with(.o; .p style = \"double\"))",
+        "a:\n  n: 1\n  o:\n    p: \"2\"\n",
+    ),
+    (
+        "a:\n  n: 1\n  o:\n    p: 2\n",
+        "with(.a; .o |= (.p = 9 | .p style = \"double\"))",
+        "a:\n  n: 1\n  o:\n    p: \"9\"\n",
+    ),
+    (
+        "a:\n  n: 1\n  o:\n    p: 2\n",
+        ".a |= with(.o; .p style = \"double\")",
+        "a:\n  n: 1\n  o:\n    p: \"2\"\n",
+    ),
+    (
+        "a:\n  n: 0\n---\na:\n  n: 5\n",
+        "with(.a; .n = 1 | .n line_comment = \"x\")",
+        "a:\n  n: 1 # x\n---\na:\n  n: 1 # x\n",
+    ),
+    (
+        "a:\n  n: 1\n  o: 2\n",
+        "with(.a; .n head_comment = \"h\")",
+        "a:\n  n: 1\n  # h\n  o: 2\n",
+    ),
+    (
+        "a:\n  n: 1\n  o: 2\n",
+        "with(.a; .n foot_comment = \"f\")",
+        "a:\n  n: 1\n  # f\n\n  o: 2\n",
+    ),
+    (
+        "a: 1\n",
+        "with(.z; .b = \"hi\" | .b style = \"double\")",
+        "a: 1\nz:\n  b: \"hi\"\n",
+    ),
+    (
+        "a: {n: 1, o: {p: 2}}\n",
+        "with(.a; select(.n == 1) | . style=\"\" | .n = 2)",
+        "a:\n  n: 2\n  o: {p: 2}\n",
+    ),
+    (
+        "a: {n: 1, o: {p: 2}}\n",
+        "with(.a; select(.n == 9) | . style=\"\" | .n = 2)",
+        "a: {n: 1, o: {p: 2}}\n",
+    ),
+    (
+        "m:\n  x: {n: 1}\n  y: {n: 2}\n",
+        "with(.m[]; select(.n == 1) | . style=\"\" | .n = 2 | .m = 3)",
+        "m:\n  x:\n    n: 2\n    m: 3\n  y: {n: 2}\n",
+    ),
+    (
+        "a: {n: 1, o: {p: 2}}\n",
+        "with(.a; select(.n == 1) | . style=\"\" | .n = 2 | .m = 3)",
+        "a:\n  n: 2\n  o: {p: 2}\n  m: 3\n",
+    ),
+    (
+        "a: {n: 1, o: {p: 2}}\n",
+        "with(.a; select(.n == 1) | . style=\"\" | del(.n) | .m = 3)",
+        "a:\n  o: {p: 2}\n  m: 3\n",
+    ),
+    (
+        "a: {n: 1, o: {p: 2}}\n",
+        "with(.a; select(.n == 1) | . style=\"\" | .m = .n)",
+        "a:\n  n: 1\n  o: {p: 2}\n  m: 1\n",
+    ),
+    (
+        "m:\n  x: {n: 1}\n  y: {n: 2}\n",
+        "with(.m[]; .n? line_comment = key)",
+        "m:\n  x: {n: 1, # x\n}\n  y: {n: 2, # y\n}\n",
+    ),
+    (
+        "m:\n  x: {o: {p: 1}}\n  y: {o: {q: 2}}\n",
+        "with(.m[]; .o?.p? line_comment = key)",
+        "m:\n  x: {o: {p: 1, # x\n}}\n  y: {o: {q: 2, p: null, # y\n}}\n",
+    ),
+    (
+        "m:\n  x: {n: 1}\n  y: {n: 2}\n",
+        ".m[] |= (.n? line_comment = key)",
+        "m:\n  x: {n: 1, # x\n}\n  y: {n: 2, # y\n}\n",
+    ),
+    (
+        "m:\n  x: {n: 1}\n  y: 2\n",
+        "with(.m[]; .n? line_comment = key)",
+        "m:\n  x: {n: 1, # x\n}\n  y: 2\n",
+    ),
+    (
+        "m:\n  x: {n: 1}\n  y: {k: 2}\n",
+        "with(.m[]; .n? line_comment = key)",
+        "m:\n  x: {n: 1, # x\n}\n  y: {k: 2, n: null, # y\n}\n",
+    ),
+];
+
+#[test]
+fn more_metadata_body_shapes_and_errors_7069() -> Result<()> {
+    for &(doc, filter, want) in EXTRA_META_ROWS {
+        let (out, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter} on {doc:?}");
+    }
+    for (filter, expected_err) in [
+        ("with(.a; .b line_comment = error(\"boom\"))", "boom"),
+        (
+            "with(.a; .b = error(\"boom\") | .b style = \"double\")",
+            "boom",
+        ),
+        (
+            "with(.a; select(. | style == \"flow\") | . style=\"\" | .n = 2)",
+            "only supported as a pipe stage",
+        ),
+        (
+            "with(.a; select(line == 1) | . style=\"\" | .n = 2)",
+            "only supported as a pipe stage",
+        ),
+        (
+            "with(.a; select(tag == \"!foo\") | . style=\"\" | .n = 2)",
+            "only supported as a pipe stage",
+        ),
+    ] {
+        let (out, stderr, code) = run_yq_stdin_with_stderr(filter, "a: {b: 1, n: 1}\n", &[])?;
+        assert_eq!((out.as_str(), code), ("", 1), "{filter}\n{stderr}");
+        assert!(stderr.contains(expected_err), "{filter}: {stderr}");
     }
     Ok(())
 }

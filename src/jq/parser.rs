@@ -2629,8 +2629,9 @@ fn yq_mixed_key_comma(target: &Expr, value: &Expr) -> Option<(Vec<Expr>, Vec<Exp
 /// - an `=` or a `|=` of a literal, a `sort_keys` or a `map_values` (#9221), with `PATH` in front;
 /// - any other write to the node, as an update of its own (`PATH |= (.m = key)`);
 /// - in a `with` alone, which discards what a stage answers: a navigation, which `PATH` goes on
-///   by; a `select` before nothing but comments, styles and anchors, which a path may hold; and
-///   whatever follows the last metadata write.
+///   by; a `select` before nothing but comments, styles and anchors (up to the last metadata
+///   write, when its condition reads no cursor metadata or `tag` if later stages follow), which a
+///   path may hold; and whatever follows the last metadata write.
 ///
 /// A metadata write's own right side is read at `PATH` ([`meta_value_at`]). `PATH` has to be
 /// navigation with no comma. `None` for any other body (it keeps the update), and for one with no
@@ -2678,6 +2679,7 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
     // Only a climb sees what that did to the others.
     let climbs = stages.len() > 1 && stages.iter().any(|stage| super::eval::reads_parent(stage));
     let mut at = path.clone();
+    let mut filtered = false;
     let mut rewritten = Vec::with_capacity(stages.len());
     for (nth, &stage) in stages.iter().enumerate() {
         let order_shows = climbs && !is_single_static_path(&at);
@@ -2708,7 +2710,7 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
             Expr::Assign {
                 path: target,
                 value,
-            } if is_plain_literal(value) => {
+            } if !filtered && is_plain_literal(value) => {
                 rewritten.push(Expr::Assign {
                     path: Box::new(path_under(&at, target)),
                     value: value.clone(),
@@ -2717,20 +2719,20 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
             Expr::Update {
                 path: target,
                 filter,
-            } if is_plain_literal(filter) => {
+            } if !filtered && is_plain_literal(filter) => {
                 rewritten.push(Expr::Update {
                     path: Box::new(path_under(&at, target)),
                     filter: filter.clone(),
                 });
             }
             // yq sorts the node it is given (#9221).
-            Expr::Builtin(Builtin::SortKeys(Some(target))) => {
+            Expr::Builtin(Builtin::SortKeys(Some(target))) if !filtered => {
                 rewritten.push(Expr::Builtin(Builtin::SortKeys(Some(Box::new(
                     path_under(&at, target),
                 )))));
             }
             // yq's `map_values(f)` is `.[] |= f`, and `f` reads only the value it is given (#9221).
-            Expr::Builtin(Builtin::MapValues(filter)) => {
+            Expr::Builtin(Builtin::MapValues(filter)) if !filtered => {
                 rewritten.push(Expr::Update {
                     path: Box::new(path_under(&at, &Expr::Iterate)),
                     filter: filter.clone(),
@@ -2740,7 +2742,7 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
             Expr::Builtin(Builtin::Del(target)) if super::eval::yq_del_names_input(target) => {
                 return None
             }
-            write if answers_the_node(write, false) && !order_shows => {
+            write if !filtered && answers_the_node(write, false) && !order_shows => {
                 rewritten.push(Expr::Update {
                     path: Box::new(at.clone()),
                     filter: Box::new(with_update_effect(write)),
@@ -2748,14 +2750,25 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
             }
             step if in_with && nth < last_metadata && steps_on(step) => at = path_under(&at, step),
             // A metadata write's path cannot hold a `select` that climbs.
-            Expr::Builtin(Builtin::Select(_))
+            Expr::Builtin(Builtin::Select(cond))
                 if in_with
+                    && nth < last_metadata
                     && !super::eval::reads_parent(stage)
-                    && stages[nth + 1..]
+                    && stages[nth + 1..=last_metadata]
                         .iter()
-                        .all(|stage| metadata_slot(stage).is_some_and(shows_only)) =>
+                        .all(|stage| metadata_slot(stage).is_some_and(shows_only))
+                    && (last_metadata + 1 == stages.len()
+                        || !super::walk::any_subexpr(cond, &mut |e| {
+                            matches!(
+                                e,
+                                Expr::Builtin(b)
+                                    if super::walk::is_cursor_metadata_builtin(b)
+                                        || matches!(b, Builtin::Tag)
+                            )
+                        })) =>
             {
                 at = path_under(&at, stage);
+                filtered = true;
             }
             _ if in_with && nth > last_metadata && !order_shows => {
                 let rest: Vec<Expr> = stages[nth..].iter().map(|&stage| stage.clone()).collect();
@@ -2826,7 +2839,7 @@ fn meta_value_at(at: &Expr, target: &Expr, value: &Expr) -> Option<(Expr, bool)>
         match target {
             Expr::Identity => Some(0),
             Expr::Field(_) | Expr::Index { .. } => Some(1),
-            Expr::Paren(inner) => levels(inner),
+            Expr::Paren(inner) | Expr::Optional(inner) => levels(inner),
             Expr::Pipe(steps) => steps.iter().map(levels).sum(),
             _ => None,
         }
