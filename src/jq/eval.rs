@@ -7427,6 +7427,40 @@ pub mod alias_identity {
         with_table(|table| is_alias_at_in_table(doc, components, table)).unwrap_or(false)
     }
 
+    /// Merged keys (`<<: *m`) at `components` in `doc` (following intermediate aliases so explicit
+    /// steps through an alias reach the anchor's merging mapping, #9354). Used by
+    /// `resolve_recursive_descent_sink` so `..` / `...` skip merged members rather than updating a
+    /// shared source twice.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn merged_keys_at(doc: &OwnedValue, components: &[Expr]) -> Vec<String> {
+        if !with_table(|table| !table.merged.is_empty()).unwrap_or(false) {
+            return Vec::new();
+        }
+        let mut paths = vec![rebuild(components.to_vec())];
+        redirect_paths_preserving_external(&mut paths, doc, Redirect::SINGLE);
+        paths
+            .first()
+            .and_then(|path| concrete_steps(path, doc))
+            .and_then(|steps| {
+                with_table(|table| {
+                    table
+                        .merged
+                        .iter()
+                        .filter_map(|m| match m.member.split_last() {
+                            Some((OwnedValue::String(key), parent))
+                                if parent == steps.as_slice() && !table.is_rebuilt(&m.member) =>
+                            {
+                                Some(key.to_string())
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    }
+
     /// `position`'s steps as one key: a tag byte and the step, so a `String` and an `Int` never
     /// collide. `None` for a step `collect_alias_groups` never produces.
     pub(super) fn position_key(position: &[OwnedValue]) -> Option<Vec<u8>> {
@@ -11630,6 +11664,10 @@ pub mod alias_identity {
 
     pub(crate) fn is_alias_at(_doc: &OwnedValue, _components: &[Expr]) -> bool {
         false
+    }
+
+    pub(crate) fn merged_keys_at(_doc: &OwnedValue, _components: &[Expr]) -> Vec<String> {
+        Vec::new()
     }
 
     pub(crate) fn is_static_nav_stage(_stage: &Expr) -> bool {
@@ -90481,12 +90519,15 @@ fn resolve_recursive_descent_sink<'a, S: EvalSemantics>(
                 unreachable!("resolve_recursive_descent_sink never produces an owned value")
             }
         };
-        if let Some(children) = RecursiveChildren::of(current, with_keys) {
+        if let Some(mut children) = RecursiveChildren::of(current, with_keys) {
             if let (Some(root), Some(base)) = (alias_root.as_ref(), frame.at.as_ref()) {
                 let mut full = base.to_vec();
                 full.extend(prefix.to_vec());
                 if alias_identity::is_alias_at(root, &full) {
                     continue;
+                }
+                if let RecursiveChildren::Object { skip_keys, .. } = &mut children {
+                    *skip_keys = alias_identity::merged_keys_at(root, &full);
                 }
             }
             stack.push(DescentFrame {
@@ -90507,6 +90548,7 @@ enum RecursiveChildren<'a> {
         fields: super::value::field_map::Iter<'a, OwnedValue>,
         pending_value: Option<(String, &'a OwnedValue)>,
         with_keys: bool,
+        skip_keys: Vec<String>,
     },
 }
 
@@ -90522,6 +90564,7 @@ impl<'a> RecursiveChildren<'a> {
                 fields: map.iter(),
                 pending_value: None,
                 with_keys,
+                skip_keys: Vec::new(),
             }),
             _ => None,
         }
@@ -90561,6 +90604,7 @@ impl<'a> DescentFrame<'a> {
                 fields,
                 pending_value,
                 with_keys,
+                skip_keys,
             } => {
                 if let Some((k, v)) = pending_value.take() {
                     return Some(PathBranch::new(
@@ -90569,7 +90613,12 @@ impl<'a> DescentFrame<'a> {
                         self.trackable,
                     ));
                 }
-                let (k, v) = fields.next()?;
+                let (k, v) = loop {
+                    let (k, v) = fields.next()?;
+                    if !skip_keys.iter().any(|mk| mk == k) {
+                        break (k, v);
+                    }
+                };
                 if *with_keys {
                     *pending_value = Some((k.to_owned(), v));
                     return Some(

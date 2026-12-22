@@ -10812,12 +10812,35 @@ fn has_non_merge_double_lt(value: &OwnedValue, tree: &CommentTree) -> bool {
     }
 }
 
+/// Whether `merge_tree` (the `"<<"` child of a mapping's `CommentTree`) is this mapping's own
+/// `!!merge <<` entry rather than one copied in from a merged source anchor (#9354).
+fn own_merge_entry_matches(entry: &MergeEntryRecord, merge_tree: &CommentTree) -> bool {
+    if entry.is_sequence {
+        matches!(
+            merge_tree,
+            CommentTree::Array(_, items)
+                if items.len() == entry.anchors.len()
+                    && items
+                        .iter()
+                        .zip(&entry.anchors)
+                        .all(|(item, name)| item.alias_name() == Some(name.as_str()))
+        )
+    } else {
+        entry
+            .anchors
+            .first()
+            .is_some_and(|name| merge_tree.alias_name() == Some(name.as_str()))
+    }
+}
+
 /// Whether `tree`'s `"<<"` entry should be expanded or dropped in owned default-mode `-o=json`:
 /// - Any non-`!!merge` `"<<"` key (`"<<": ...`, `'<<': ...`, `!!str <<: ...`) expands or drops by
 ///   key text (#8740).
 /// - A `!!merge <<` entry copied from a merged source anchor that is itself declared in the same
 ///   output document (e.g. `mid: &mid {<<: *base, r: 3}` then `a[0]: {<<: *mid, z: 9}`, #8503)
 ///   also expands, matching yq's in-place explosion of `&mid` before `a[0]` merges it.
+/// - A mapping's own `!!merge <<` entry kept by `MergeView::Rendering` only because its merge
+///   source(s) are empty (`base: &b {}` / `m: {<<: *b, z: 3}`, #9354) drops in JSON rendering.
 fn should_expand_double_lt_for_json(tree: &CommentTree, anchors: &DeclaredAnchorMeta) -> bool {
     if !matches!(tree, CommentTree::Object(..)) {
         return false;
@@ -10825,12 +10848,16 @@ fn should_expand_double_lt_for_json(tree: &CommentTree, anchors: &DeclaredAnchor
     if !is_tree_merge_key(tree) {
         return true;
     }
+    let merge_tree = tree.field("<<");
     tree.meta().merge_record().is_some_and(|record| {
         record.slots.iter().any(|slot| match slot {
-            MergeSlotRecord::Merge(entry) => entry
-                .anchors
-                .iter()
-                .any(|a| anchors.get(a).is_some_and(|info| info.has_merge)),
+            MergeSlotRecord::Merge(entry) => {
+                entry
+                    .anchors
+                    .iter()
+                    .any(|a| anchors.get(a).is_some_and(|info| info.has_merge))
+                    || own_merge_entry_matches(entry, merge_tree)
+            }
             MergeSlotRecord::Local(_) => false,
         })
     })
@@ -25283,22 +25310,6 @@ fn nav_crosses_multi_merge(tree: &CommentTree, steps: &[TreeStep<'_>]) -> bool {
     false
 }
 
-/// Whether `cursor` holds any mapping with more than one `<<` merge source (#9498).
-#[inline(never)]
-fn has_multi_source_merge<W: AsRef<[u64]> + Clone>(cursor: YamlCursor<'_, W>) -> bool {
-    let (_, merged_mappings) = succinctly::yaml::collect_merge_info(cursor);
-    merged_mappings.iter().any(|mm| {
-        mm.slots
-            .iter()
-            .map(|slot| match slot {
-                jq::MergedSlot::Merge(sources) => sources.len(),
-                jq::MergedSlot::Own(_) => 0,
-            })
-            .sum::<usize>()
-            > 1
-    })
-}
-
 /// Navigate a written `(value, tree)` by a static navigation expression (`static_nav_steps_in`),
 /// finalizing the result for `flags` without a serialize-and-reindex round-trip (#8717).
 fn eval_static_nav_on_written_doc(
@@ -25796,8 +25807,8 @@ fn eval_alias_object_construction<W: AsRef<[u64]> + Clone>(
 /// - recursive descents after a write (`.y[0] = 9 | ..`, `.y[0] = 9 | [.. | path]`,
 ///   `.y[0] = 9 | [.. | select(tag == "!!int")]`), plus `del(.y[0]) | [...]` and `sort_keys`.
 ///
-/// Returns `Ok(None)` when `expr` is outside these shapes (including metadata writes and
-/// `#8774`'s direct read-only-tail path), leaving evaluation to `evaluate_yaml_cursor_core`.
+/// Returns `Ok(None)` when `expr` is outside these shapes (including metadata writes and tails
+/// reading stream/source-position metadata), leaving evaluation to `evaluate_yaml_cursor_core`.
 fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     expr: &Expr,
@@ -25811,17 +25822,6 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
         return Ok(None);
     }
     let (defs, inner) = peel_and_expand(expr);
-    let has_merge_keys = succinctly::yaml::may_hold_merge_keys(cursor);
-    // #9498: an owned document after a write has no `<<` entry for `keys` to list, and in default
-    // mode holds a multi-source merge's first source where traversal reads the last; both need the
-    // re-indexed YAML cursor.
-    let merge_needs_cursor = has_merge_keys
-        && (jq::walk::contains_builtin(expr, |b| {
-            matches!(b, Builtin::Keys | Builtin::KeysUnsorted)
-        }) || (!succinctly::yaml::merge_anchor_to_spec() && has_multi_source_merge(cursor)));
-    if defs.is_empty() && !merge_needs_cursor && writes_before_reads(expr) {
-        return Ok(None);
-    }
     let groups = collect_alias_groups(cursor);
 
     // 1. `EXPR as $var | BODY`: evaluate `EXPR` against the pre-write document, substitute `$var`
@@ -26001,36 +26001,37 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
         }
     }
     for split in (0..stages.len() - 1).rev() {
-        let prefix = wrap_func_defs(&defs, pipe_of(&stages[..=split]));
-        let merge_write_prefix = has_merge_keys
-            && is_alias_sensitive_assign(&prefix)
-            && !jq::walk::any_subexpr(&prefix, &mut |e| {
-                matches!(
-                    e,
-                    Expr::RecursiveDescent
-                        | Expr::RecursiveDescentWithKeys
-                        | Expr::Builtin(
-                            Builtin::Recurse | Builtin::RecurseDown | Builtin::RecurseF(_)
-                        )
-                )
-            });
-        if safe_alias_write_targets(&prefix, &groups).is_some() || merge_write_prefix {
-            let tail = wrap_func_defs(&defs, pipe_of(&stages[split + 1..]));
-            let reports_start = sink.report_count();
-            let docs = evaluate_yaml_cursor_core(
-                cursor,
-                &prefix,
-                sink,
-                true,
-                false,
-                false,
-                CoreRoute::inner(None),
-            )?;
-            if sink.report_count() != reports_start {
-                return Ok(Some(Vec::new()));
-            }
-            return eval_tail_over_docs(docs, &tail, sink, flags, reports_start).map(Some);
+        if matches!(
+            strip_parens(stages[split]),
+            Expr::Identity | Expr::Builtin(Builtin::Select(_) | Builtin::Empty)
+        ) {
+            continue;
         }
+        let prefix = wrap_func_defs(&defs, pipe_of(&stages[..=split]));
+        if !is_alias_sensitive_assign(&prefix) {
+            continue;
+        }
+        let tail = wrap_func_defs(&defs, pipe_of(&stages[split + 1..]));
+        if tail_reads_stream_context(&tail) || condition_has_effect(&prefix) {
+            continue;
+        }
+        let reports_start = sink.report_count();
+        let docs = evaluate_yaml_cursor_core(
+            cursor,
+            &prefix,
+            sink,
+            true,
+            false,
+            false,
+            CoreRoute::inner(None),
+        )?;
+        if sink.report_count() != reports_start {
+            return Ok(Some(Vec::new()));
+        }
+        if docs.is_empty() {
+            return Ok(None);
+        }
+        return eval_tail_over_docs(docs, &tail, sink, flags, reports_start).map(Some);
     }
     Ok(None)
 }
@@ -26080,6 +26081,9 @@ fn only_reads(expr: &Expr) -> bool {
             | Builtin::Key
             | Builtin::Line
             | Builtin::Column
+            | Builtin::DocumentIndex
+            | Builtin::FileIndex
+            | Builtin::Filename
             | Builtin::Add
             | Builtin::Min
             | Builtin::Max
@@ -28966,7 +28970,17 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             && succinctly::yaml::may_hold_merge_keys(cursor))
         || jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Keys | Builtin::KeysUnsorted))
     {
-        split_trailing_static_nav(expr)
+        split_trailing_static_nav(expr).filter(|(prefix, _, _)| {
+            if !cursor.index().has_aliases() {
+                return true;
+            }
+            let mut head_stages = Vec::new();
+            flatten_plain_pipe(prefix, &mut head_stages);
+            !head_stages.last().is_some_and(|last| {
+                matches!(strip_parens(last), Expr::Builtin(Builtin::Select(_)))
+                    && !tail_reads_stream_context(last)
+            })
+        })
     } else {
         None
     };
