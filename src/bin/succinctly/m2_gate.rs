@@ -222,6 +222,16 @@ fn streams(expr: &Expr, yq: bool) -> bool {
 /// A slice that is the whole query is [`is_slice_of_nodes`]'s; inside a pipe before any other
 /// stage it stays on the DOM path.
 fn pipe_streams_each_stage(exprs: &[Expr], yq: bool) -> bool {
+    // #9258: `keys | reverse` (or `sort`/`unique`) materializes in `fold_lazy_keys_stage` anyway,
+    // dropping key comments/tags/anchors on M2; let DOM replay each key's presentation.
+    if yq
+        && exprs.iter().enumerate().any(|(i, stage)| {
+            matches!(strip(stage), Expr::Builtin(Builtin::KeysUnsorted))
+                && exprs[i + 1..].iter().any(is_reorder_builtin)
+        })
+    {
+        return false;
+    }
     exprs.iter().enumerate().all(|(i, stage)| {
         streams(stage, yq)
             || (yq

@@ -1530,6 +1530,40 @@ fn has_line_break(s: &str) -> bool {
     s.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'])
 }
 
+/// Write a key cursor's standalone head comment lines ahead of its `- ` item (#9258).
+#[cold]
+#[inline(never)]
+fn write_yaml_key_head_comments<C: DocumentCursor>(
+    out: &mut dyn core::fmt::Write,
+    cursor: &C,
+) -> core::fmt::Result {
+    for line in cursor.head_comment_raw() {
+        out.write_str(&line)?;
+        out.write_char('\n')?;
+    }
+    Ok(())
+}
+
+/// Write a key cursor's trailing line comments (`c: # cc`) and standalone foot comments (#9258).
+#[cold]
+#[inline(never)]
+fn write_yaml_key_trailing_comments<C: DocumentCursor>(
+    out: &mut dyn core::fmt::Write,
+    cursor: &C,
+) -> Result<bool, core::fmt::Error> {
+    for (idx, comment) in cursor.line_comments_raw().into_iter().enumerate() {
+        out.write_char(if idx == 0 { ' ' } else { '\n' })?;
+        out.write_str(&comment)?;
+    }
+    let mut wrote_foot = false;
+    for line in cursor.foot_comment_raw() {
+        out.write_char('\n')?;
+        out.write_str(&line)?;
+        wrote_foot = true;
+    }
+    Ok(wrote_foot)
+}
+
 /// Stream a `DocumentFields`' keys (`keys_unsorted`) as YAML without an
 /// intermediate `Vec<String>`/`OwnedValue::Array` (#685).
 ///
@@ -1588,6 +1622,7 @@ pub fn stream_lazy_keys_yaml<W: core::fmt::Write, F: DocumentFields>(
     } else {
         // Block style
         let mut cursors = DistinctKeyCursors::new(fields, collapse);
+        let mut prev_had_foot = false;
         for (i, (key, cursor)) in cursors.by_ref().enumerate() {
             let key = match key_owned_value::<_, _, YqSemantics>(&key, &cursor)
                 .transpose()
@@ -1600,11 +1635,23 @@ pub fn stream_lazy_keys_yaml<W: core::fmt::Write, F: DocumentFields>(
                 }
             };
             if i > 0 {
+                if prev_had_foot {
+                    out.write_char('\n')?;
+                }
                 out.write_char('\n')?;
+            }
+            let has_comments = cursor.document_has_comments();
+            if has_comments {
+                write_yaml_key_head_comments(out, &cursor)?;
             }
             out.write_str("- ")?;
             // The continuation of an item's scalar sits two columns in, whatever `-I` says.
             stream_yaml_key_node(out, &key, &cursor, Some(("  ", indent.width)))?;
+            prev_had_foot = if has_comments {
+                write_yaml_key_trailing_comments(out, &cursor)?
+            } else {
+                false
+            };
         }
         // #1956: `ended_unpaired()` alone missed a malformed `,`/`:` delimiter
         // -- `is_malformed()` checks both #1194 faults this walk can find.

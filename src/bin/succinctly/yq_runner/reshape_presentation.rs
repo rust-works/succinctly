@@ -781,6 +781,27 @@ pub(super) fn assign_rhs_supported(expr: &Expr) -> bool {
         && !expr_mutates(expr)
 }
 
+/// Whether `expr` is a pure entry-list or key-list expression (optionally wrapped in `[...]` or
+/// `{...}`) whose presentation [`trace`] can replay as the right side of an assignment
+/// (`.r = (to_entries | reverse)`, `.r = [to_entries]`, `.r = {"k": to_entries}`, #9258).
+pub(super) fn assign_entries_rhs_supported(expr: &Expr) -> bool {
+    fn shape_ok(expr: &Expr) -> bool {
+        match super::strip_parens(expr) {
+            Expr::Array(inner) => array_operands(inner).into_iter().all(shape_ok),
+            Expr::Object(entries) => entries
+                .iter()
+                .all(|entry| matches!(&entry.key, ObjectKey::Literal(_)) && shape_ok(&entry.value)),
+            other => assign_rhs_supported(other),
+        }
+    }
+    succinctly::jq::walk::contains_builtin(expr, |b| {
+        matches!(
+            b,
+            Builtin::ToEntries | Builtin::Keys | Builtin::KeysUnsorted
+        )
+    }) && shape_ok(expr)
+}
+
 /// Index `k` where a pipe `parts` splits into a `keys`-bearing navigation construction
 /// (`parts[..=k]`) followed by one or more pure supported stages (`parts[k + 1..]`, #5469),
 /// without allocating or cloning. Non-`keys` staged constructions (`[.] | .[0]`,
@@ -1312,20 +1333,6 @@ fn collect_construction_reads(
     }
 }
 
-/// Standalone foot comments attached to the last key of a mapping (`# doc foot` directly under
-/// the final entry of a root mapping replaced by `. |= keys` / `. = keys`, #5469).
-fn last_mapping_key_foot<C: DocumentCursor>(node: &C) -> Vec<String> {
-    if !node.document_has_standalone_comments() {
-        return Vec::new();
-    }
-    let Some(fields) = node.value().as_object_listed() else {
-        return Vec::new();
-    };
-    DistinctKeyCursors::new(&fields, COLLAPSE)
-        .last()
-        .map_or_else(Vec::new, |(_, cursor)| cursor.foot_comment_raw())
-}
-
 /// Evaluate a `keys`-bearing write RHS against the live document cursor `root` (starting at
 /// `base_steps` — the target path for `|=`, or `[]` for `=`), returning `(value, tree,
 /// explicit_flow)` when safe to substitute.
@@ -1355,12 +1362,6 @@ fn keys_rhs_pair<C: DocumentCursor>(
         let (value, mut tree) = node_keys_pair(&source)?;
         if has_complex_key(&value) {
             return None;
-        }
-        if target_steps.is_empty() && source_steps.is_empty() {
-            let foot = last_mapping_key_foot(&source);
-            if !foot.is_empty() {
-                *tree.meta_mut() = tree.meta().with_head_foot(Vec::new(), foot);
-            }
         }
         if flow {
             tree.meta_mut().style = "flow";
@@ -1737,7 +1738,7 @@ fn key_list<F: DocumentFields>(
     let mut trees = Vec::new();
     let mut cursors = DistinctKeyCursors::new(fields, collapse);
     for (key, cursor) in cursors.by_ref() {
-        let (key_value, tree) = node_pair_as(&cursor, false).ok()?;
+        let (key_value, tree) = node_pair_as(&cursor, true).ok()?;
         let text = key.as_str();
         let merge = tree.meta().tag().is_none()
             && !cursor.canonicalize_numbers()
@@ -2633,37 +2634,65 @@ pub(super) fn matches_listed_keys(
     replayed: &OwnedValue,
     tree: &CommentTree,
 ) -> bool {
-    let (OwnedValue::Array(wanted), OwnedValue::Array(got)) = (authoritative, replayed) else {
-        return false;
-    };
-    if typed_key_shares_a_marked_text(wanted, got, tree) {
-        return false;
+    matches_listed_keys_at_depth(authoritative, replayed, tree, 0)
+}
+
+fn matches_listed_keys_at_depth(
+    authoritative: &OwnedValue,
+    replayed: &OwnedValue,
+    tree: &CommentTree,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_VALUE_TREE_DEPTH {
+        return false; // patchcov: coverage tolerate-line reason="defensive: OwnedValue nesting is bounded by MAX_VALUE_TREE_DEPTH (#9258)"
     }
-    let same_key = |wanted: &OwnedValue, got: &OwnedValue| {
-        wanted == got
-            || matches!(got, OwnedValue::String(text)
-                if !matches!(wanted, OwnedValue::String(_) | OwnedValue::Array(_) | OwnedValue::Object(_))
-                    && wanted.to_json() == text.as_ref())
-    };
-    wanted.len() == got.len()
-        && wanted
-            .iter()
-            .zip(got.iter())
-            .all(|(wanted, got)| match (wanted, got) {
-                (OwnedValue::Object(wanted), OwnedValue::Object(got)) => {
-                    wanted.len() == got.len()
-                        && wanted.iter().all(|(name, value)| {
-                            got.get(name).is_some_and(|other| {
-                                if name == "key" {
-                                    same_key(value, other)
-                                } else {
-                                    value == other
-                                }
-                            })
-                        })
-                }
-                _ => same_key(wanted, got),
-            })
+    match (authoritative, replayed) {
+        (OwnedValue::Array(wanted), OwnedValue::Array(got)) => {
+            if wanted.len() != got.len() || typed_key_shares_a_marked_text(wanted, got, tree) {
+                return false;
+            }
+            wanted
+                .iter()
+                .zip(got.iter())
+                .enumerate()
+                .all(|(i, (w, g))| {
+                    let child = tree.at_index(i);
+                    match (w, g) {
+                        (OwnedValue::Object(wo), OwnedValue::Object(go))
+                            if wo.len() == 2
+                                && go.len() == 2
+                                && wo.contains_key("key")
+                                && wo.contains_key("value") =>
+                        {
+                            wo.get("key")
+                                .zip(go.get("key"))
+                                .is_some_and(|(wk, gk)| same_listed_key(wk, gk))
+                                && wo.get("value") == go.get("value")
+                        }
+                        (OwnedValue::Array(_) | OwnedValue::Object(_), _) => {
+                            matches_listed_keys_at_depth(w, g, child, depth + 1)
+                        }
+                        _ => same_listed_key(w, g),
+                    }
+                })
+        }
+        (OwnedValue::Object(wanted), OwnedValue::Object(got)) => {
+            wanted.len() == got.len()
+                && wanted.iter().all(|(name, w)| {
+                    got.get(name).is_some_and(|g| {
+                        matches_listed_keys_at_depth(w, g, tree.field(name), depth + 1)
+                    })
+                })
+        }
+        _ => authoritative == replayed,
+    }
+}
+
+fn same_listed_key(wanted: &OwnedValue, got: &OwnedValue) -> bool {
+    wanted == got
+        || matches!(got, OwnedValue::String(text)
+            if !matches!(wanted, OwnedValue::String(_) | OwnedValue::Array(_) | OwnedValue::Object(_))
+                && succinctly::jq::yq_node_scalar_text(wanted) == text.as_ref())
 }
 
 /// Whether an entry `got` lists as text where `wanted` types it shares that text with another
@@ -2809,7 +2838,18 @@ fn trace_at_depth(
     match expr {
         Expr::Identity => Some(input.clone()),
         Expr::Paren(inner) => trace_at_depth(inner, input, active_groups, depth + 1),
-        Expr::Field(key) => Some((evaluated(expr, value)?, tree.field(key).clone())),
+        Expr::Field(key) => {
+            let mut field = tree.field(key).clone();
+            let value_head = field.meta().value_head().to_vec();
+            if !value_head.is_empty() || !field.meta().head_comment().is_empty() {
+                let meta = field
+                    .meta()
+                    .with_head_foot(value_head, field.meta().foot_comment().to_vec())
+                    .with_value_head(Vec::new());
+                *field.meta_mut() = meta;
+            }
+            Some((evaluated(expr, value)?, field))
+        }
         Expr::Index { idx, .. } => {
             let OwnedValue::Array(items) = value else {
                 return None;
@@ -3002,22 +3042,25 @@ fn trace_at_depth(
                             }
                             (Some(_), None) => CommentTree::empty(),
                         };
-                        if is_entries {
-                            // #9489: yq reuses the original key node as the `key` entry's value,
-                            // so its head, foot and line comments live on `key` (as its value's
-                            // head/foot/line) rather than on `value`'s key.
-                            let key_head = value_tree.meta().head_comment().to_vec();
-                            let key_foot = value_tree.meta().foot_comment().to_vec();
-                            if !key_head.is_empty() || !key_foot.is_empty() {
+                        // #9489, #9258: yq reuses the original key node for `keys` and as the
+                        // `key` entry's value in `to_entries`, so its head, foot and line comments
+                        // ride on the key node (as `value_head` inside `to_entries`, and as
+                        // `head_comment` in a `keys` list).
+                        let key_head = value_tree.meta().head_comment().to_vec();
+                        let key_foot = value_tree.meta().foot_comment().to_vec();
+                        if !key_head.is_empty() || !key_foot.is_empty() {
+                            if is_entries {
                                 key_meta = key_meta
                                     .with_head_foot(Vec::new(), key_foot)
                                     .with_value_head(key_head);
                                 let meta = value_tree.meta().with_head_foot(Vec::new(), Vec::new());
                                 *value_tree.meta_mut() = meta;
+                            } else {
+                                key_meta = key_meta.with_head_foot(key_head, key_foot);
                             }
-                            if let Some(key_line) = own_key.key_comment(key) {
-                                key_meta.comment = Some(key_line.to_string());
-                            }
+                        }
+                        if let Some(key_line) = own_key.key_comment(key) {
+                            key_meta.comment = Some(key_line.to_string());
                         }
                         (CommentTree::leaf(key_meta), value_tree)
                     }
@@ -3457,9 +3500,32 @@ fn trace_at_depth(
             Some((result, tree))
         }
         Expr::Object(entries) if !is_closed_literal(expr) => trace_object(entries, input, depth),
+        Expr::Array(inner) if !is_closed_literal(expr) => trace_array(inner, input, depth),
         _ if is_closed_literal(expr) => closed_literal_pair(expr),
         _ => None,
     }
+}
+
+/// Replay an array construction (`[to_entries]`, `[to_entries | reverse]`) (#9258).
+#[cold]
+#[inline(never)]
+fn trace_array(
+    inner: &Expr,
+    input: &ResultWithComments,
+    depth: usize,
+) -> Option<ResultWithComments> {
+    let operands = array_operands(inner);
+    let mut values = Vec::with_capacity(operands.len());
+    let mut trees = Vec::with_capacity(operands.len());
+    for operand in operands {
+        let (v, t) = trace_at_depth(operand, input, &[], depth + 1)?;
+        values.push(v);
+        trees.push(t);
+    }
+    Some((
+        OwnedValue::Array(values.into_iter().collect()),
+        CommentTree::array(NodeMeta::empty(), trees),
+    ))
 }
 
 /// Replay an object construction (`{"a": .b}`, `{"1": .a.k}`, `{1: .a.k}`) (#9299).
