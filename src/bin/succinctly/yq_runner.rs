@@ -29807,9 +29807,55 @@ fn split_yaml_encoder(expr: &Expr) -> Option<(Expr, usize, bool)> {
     Some((inner, indent, trailing_newline))
 }
 
-/// The single `\(expr)` slot of a yq string interpolation when `expr` is a container construction
-/// piped into `tostring`, so it runs against the live cursor and keeps source style (#6933).
-fn single_interpolation_slot(expr: &Expr) -> Option<&Expr> {
+/// Extracts `(NAV, explode(.))` when `expr` is a non-empty static navigation followed by
+/// `explode(.)` or `explode(..)` (#6933).
+fn split_static_nav_explode(expr: &Expr) -> Option<(Expr, &Expr)> {
+    let (nav, last) = split_static_nav_then_last(expr)?;
+    matches!(
+        last,
+        Expr::MetaAssign {
+            slot: MetaSlot::Explode,
+            target,
+            ..
+        } if matches!(strip_parens(target), Expr::RecursiveDescent)
+    )
+    .then(|| (pipe_of(&nav), last))
+}
+
+/// The `evaluate_yaml_cursor_in_document` expression to run for the prefix `inner` of a YAML
+/// encoder when it needs the document's presentation tree (#6933).
+fn yaml_encoder_doc_expr<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    inner: &Expr,
+) -> Option<Expr> {
+    if let Some(written) = reorder_read_as_write(cursor, inner) {
+        return Some(written);
+    }
+    if is_alias_sensitive_assign(inner) || split_trailing_static_nav(inner).is_some() {
+        return Some(inner.clone());
+    }
+    if cursor.index().has_aliases() {
+        let (nav, explode) = split_static_nav_explode(inner)?;
+        return matches!(
+            eval_with_cursor_using::<YqSemantics, _>(&nav, cursor),
+            GenericResult::OneCursor(_)
+        )
+        .then(|| Expr::Pipe(vec![explode.clone(), nav].into()));
+    }
+    let (nav, _, _) = split_leading_static_nav(inner)?;
+    matches!(
+        eval_with_cursor_using::<YqSemantics, _>(&nav, cursor),
+        GenericResult::OneCursor(_)
+    )
+    .then(|| inner.clone())
+}
+
+/// The single `\(expr)` slot of a yq string interpolation when it runs against the live cursor
+/// to keep source style (#6933).
+fn single_interpolation_slot<'e, W: AsRef<[u64]> + Clone>(
+    expr: &'e Expr,
+    cursor: YamlCursor<'_, W>,
+) -> Option<&'e Expr> {
     let Expr::StringInterpolation(parts) = expr else {
         return None;
     };
@@ -29828,7 +29874,9 @@ fn single_interpolation_slot(expr: &Expr) -> Option<&Expr> {
         {
             Some(slot.as_ref())
         }
-        _ => None,
+        other => split_yaml_encoder(other)
+            .and_then(|(inner, _, _)| yaml_encoder_doc_expr(cursor, &inner))
+            .map(|_| other),
     }
 }
 
@@ -30025,19 +30073,21 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
         return Ok(encoded);
     }
-    // #6933: a reshape or flow-sequence reorder piped into `to_yaml`, `@yaml` or `tostring`
-    // evaluates its prefix with comments so flow style, comments and anchors survive encoding.
+    // #6933: a reshape, flow-sequence reorder, write, or `explode(.)` piped into `to_yaml`,
+    // `@yaml` or `tostring` evaluates its prefix with comments so style, comments and anchors
+    // survive encoding.
+    let mut allow_nav_meta_fallthrough = false;
     if let Some((inner, indent, trailing_newline)) = split_yaml_encoder(expr)
         .filter(|_| !cursor.index().is_json_sourced() && pristine_override.is_none())
     {
-        let rewritten = reorder_read_as_write(cursor, &inner);
-        if rewritten.is_some()
+        let doc_expr = yaml_encoder_doc_expr(cursor, &inner);
+        if doc_expr.is_some()
             || reshape_presentation::needed(&inner)
             || matches!(split_reorder_read(&inner), Some((None, _)))
         {
-            let run_expr = rewritten.as_ref().unwrap_or(&inner);
+            let run_expr = doc_expr.as_ref().unwrap_or(&inner);
             let reports_before = sink.report_count();
-            let results = if rewritten.is_some() {
+            let results = if doc_expr.is_some() {
                 let out = evaluate_yaml_cursor_in_document(
                     cursor, run_expr, sink, true, false, sort_keys,
                 )?;
@@ -30084,10 +30134,16 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     })
                     .collect());
             }
+            // Non-container results from `NAV | explode(.)` or scalar metadata writes fall
+            // through to value encoding without triggering `#2679` on the outer encoder pipe.
+            allow_nav_meta_fallthrough = doc_expr.is_some();
+        } else {
+            allow_nav_meta_fallthrough = split_static_nav_explode(&inner).is_some();
         }
-    } else if let Some(slot) = single_interpolation_slot(expr)
+    } else if let Some(slot) = single_interpolation_slot(expr, cursor)
         .filter(|_| !cursor.index().is_json_sourced() && pristine_override.is_none())
     {
+        let reports_before = sink.report_count();
         let results = evaluate_yaml_cursor_core(
             cursor,
             slot,
@@ -30097,6 +30153,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             sort_keys,
             CoreRoute::for_encoder(None),
         )?;
+        if results.is_empty() && sink.report_count() == reports_before && sink.halted().is_none() {
+            return Ok(vec![(OwnedValue::String("".into()), CommentTree::empty())]);
+        }
         return Ok(results
             .into_iter()
             .take(1)
@@ -30284,7 +30343,10 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         // *navigated* subtree, which this route has no tree for, and it was dropped without a
         // word -- the outcome #798's own triage ruled out. Only that shape: a write that a
         // later stage replaces (`.a style = "double" | .a + 1`) has nothing to lose.
-        None if need_comments && meta_write_behind_navigation(expr) => {
+        None if need_comments
+            && !allow_nav_meta_fallthrough
+            && meta_write_behind_navigation(expr) =>
+        {
             sink.report(
                 DiagStyle::Yq,
                 &EvalError::new(

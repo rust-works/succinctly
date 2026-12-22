@@ -164,11 +164,19 @@ impl Scope<'_> {
                 self.lift_first::<S>(parts, false, true)?
             }
             Expr::StringInterpolation(parts) => {
+                let seen = seen
+                    || parts
+                        .iter()
+                        .filter(
+                            |part| matches!(part, StringPart::Expr(slot) if !reads_no_input(slot)),
+                        )
+                        .nth(1)
+                        .is_some();
                 let parts = parts.iter_mut().filter_map(|part| match part {
                     StringPart::Expr(slot) => Some(&mut **slot),
                     StringPart::Literal(_) => None,
                 });
-                self.lift_first::<S>(parts, false, true)?
+                self.lift_first::<S>(parts, false, seen)?
             }
             // Only brought to the front of the right side, where `rhs_writes` finds it.
             Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. }

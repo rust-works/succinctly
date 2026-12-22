@@ -1,10 +1,10 @@
-//! #6933 (part 1): yq's `to_yaml`, `@yaml`, `tostring`, and string interpolation keep source flow
-//! style, comments, anchors, and aliases for values copied, constructed, reshaped, or reordered
-//! from the document, including under `-o=json` and `-P`.
+//! #6933: yq's `to_yaml`, `@yaml`, `tostring`, and string interpolation keep source flow style,
+//! comments, anchors, and aliases for values copied, constructed, reshaped, reordered, written
+//! behind a navigation, or exploded from the document, including under `-o=json` and `-P`.
 //!
 //! Every expected output was captured live from pinned yq v4.53.3, except dangling aliases inside
 //! collections (`[.b] | to_yaml`, `{"k": .b} | to_yaml`), which dereference per ADR-0018 rule 4(a)
-//! and #8909.
+//! and #8909, and the known gaps noted inline below.
 
 use anyhow::Result;
 
@@ -88,6 +88,89 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     // Scalar fallback inside `split_yaml_encoder` and while `stamped()` is true.
     ("a: 1\n", &[], ".a | . + 1 | to_yaml", "2\n\n"),
     ("o: {p: 1, q: [1]}\n", &[], "[.o] | length | to_yaml", "1\n\n"),
+    // Navigated writes and root writes (#6933 part 2).
+    (BASIC, &[], ".l | .[0] = 9 | to_yaml", "[9, 2]\n\n"),
+    (BASIC, &[], ".o | .p = 5 | to_yaml", "{p: 5, q: [1]}\n\n"),
+    (BASIC, &[], ".o | del(.p) | to_yaml", "{q: [1]}\n\n"),
+    (BASIC, &[], ".l | .[0] = 9 | @yaml", "[9, 2]\n\n"),
+    (BASIC, &[], ".o | .p = 5 | @yaml", "{p: 5, q: [1]}\n\n"),
+    (BASIC, &[], ".o | del(.p) | @yaml", "{q: [1]}\n\n"),
+    (BASIC, &[], ".l | .[0] = 9 | tostring", "[9, 2]\n"),
+    (BASIC, &[], ".o | .p = 5 | tostring", "{p: 5, q: [1]}\n"),
+    (BASIC, &[], ".o | del(.p) | tostring", "{q: [1]}\n"),
+    (BASIC, &[], "\"\\(.l | .[0] = 9)\"", "[9, 2]\n"),
+    (BASIC, &[], "\"\\(.o | .p = 5)\"", "{p: 5, q: [1]}\n"),
+    (BASIC, &[], "\"\\(.o | del(.p))\"", "{q: [1]}\n"),
+    (BASIC, &[], ".o | .p += 1 | to_yaml", "{p: 2, q: [1]}\n\n"),
+    (BASIC, &[], ".l | .[0] += 1 | to_yaml", "[2, 2]\n\n"),
+    (BASIC, &[], ".o | .q[0] = 9 | to_yaml", "{p: 1, q: [9]}\n\n"),
+    (BASIC, &[], ".o | (.p = 5 | del(.q)) | to_yaml", "{p: 5}\n\n"),
+    (BASIC, &[], ".o | .p = 5 | to_yaml(0)", "{p: 5, q: [1]}\n\n"),
+    (BASIC, &[], ".o | .p = 5 | to_yaml(4)", "{p: 5, q: [1]}\n\n"),
+    (BASIC, &["-P"], ".o | .p = 5 | to_yaml", "{p: 5, q: [1]}\n\n"),
+    (BASIC, &["-o=json"], ".o | .p = 5 | to_yaml", "\"{p: 5, q: [1]}\\n\"\n"),
+    (BASIC, &["-o=json"], ".l | .[0] = 9 | to_yaml", "\"[9, 2]\\n\"\n"),
+    (BASIC, &["-o=json"], ".o | del(.p) | to_yaml", "\"{q: [1]}\\n\"\n"),
+    (BASIC, &["-o=json"], ".o | .p = 5 | tostring", "\"{p: 5, q: [1]}\"\n"),
+    (BASIC, &["-o=json"], "\"\\(.o | .p = 5)\"", "\"{p: 5, q: [1]}\"\n"),
+    (BASIC, &[], ".o.p = 5 | .o | to_yaml", "{p: 5, q: [1]}\n\n"),
+    (BASIC, &[], "del(.o.p) | .o | to_yaml", "{q: [1]}\n\n"),
+    (BASIC, &[], ". | .o.p = 5 | to_yaml", "o: {p: 5, q: [1]}\nl: [1, 2]\n\n"),
+    (BASIC, &[], ".o |= (.p = 5) | to_yaml", "o: {p: 5, q: [1]}\nl: [1, 2]\n\n"),
+    (BASIC, &[], ".o | .p style = \"double\" | to_yaml", "{p: \"1\", q: [1]}\n\n"),
+    (BASIC, &[], ".o | .p tag = \"!!str\" | to_yaml", "{p: \"1\", q: [1]}\n\n"),
+    (BASIC, &[], ".missing | .p = 5 | to_yaml", "p: 5\n\n"),
+    (BASIC, &[], ".missing | del(.p) | to_yaml", "null\n\n"),
+    // Missing-target metadata write under `-o=json` does not trigger `#2679` (falls back to block).
+    (BASIC, &["-o=json"], ".missing | .p style = \"double\" | to_yaml", "\"p: null\\n\"\n"),
+    // Empty-yielding single-slot interpolation prints an empty string.
+    (BASIC, &[], "\"\\(.o | .p = 5 | select(false))\"", "\n"),
+    (BASIC, &["-o=json"], "\"\\(.o | .p = 5 | select(false))\"", "\"\"\n"),
+    (COMMENTED, &[], ".l | .[0] = 9 | to_yaml", "[9, 2] # lc\n\n"),
+    (COMMENTED, &[], ".o | .p = 5 | to_yaml", "{p: 5, q: [1]} # oc\n\n"),
+    (COMMENTED, &[], ".o | del(.p) | to_yaml", "{q: [1]} # oc\n\n"),
+    (COMMENTED, &["-o=json"], ".o | .p = 5 | to_yaml", "\"{p: 5, q: [1]} # oc\\n\"\n"),
+    ("b:\n  p: 1\n  q:\n    - 1\n    - 2\n", &[], ".b | .p = 5 | to_yaml", "p: 5\nq:\n  - 1\n  - 2\n\n"),
+    ("b:\n  p: 1\n  q:\n    - 1\n    - 2\n", &[], ".b | del(.p) | to_yaml", "q:\n  - 1\n  - 2\n\n"),
+    ("b:\n  p: 1\n  q:\n    - 1\n    - 2\n", &[], ".b | .q[0] = 9 | to_yaml", "p: 1\nq:\n  - 9\n  - 2\n\n"),
+    ("b:\n  p: 1\n  q:\n    - 1\n    - 2\n", &[], ".b | .p = 5 | to_yaml(4)", "p: 5\nq:\n    - 1\n    - 2\n\n"),
+    ("b:\n  p: 1\n  q:\n    - 1\n    - 2\n", &[], ".b | .p = 5 | to_yaml(0)", "p: 5\nq:\n    - 1\n    - 2\n\n"),
+    ("b:\n  p: 1\n  q:\n    - 1\n    - 2\n", &["-I=4"], ".b | .p = 5 | tostring", "p: 5\nq:\n    - 1\n    - 2\n"),
+    ("o: {p: 1, q: [1]}\n---\no: {p: 2, q: [3]}\n", &[], ".o | .p = 5 | to_yaml", "{p: 5, q: [1]}\n\n---\n{p: 5, q: [3]}\n\n"),
+    ("{\"o\":{\"p\":1,\"q\":[1]}}", &["-p", "json"], ".o | .p = 5 | to_yaml", "p: 5\nq:\n  - 1\n\n"),
+    // `explode(.)` and navigated `explode(.)` (#6933 part 2).
+    (BASIC, &[], ".o | explode(.)", "{p: 1, q: [1]}\n"),
+    (BASIC, &[], ".o | explode(.) | to_yaml", "{p: 1, q: [1]}\n\n"),
+    (BASIC, &[], ".o | explode(.) | @yaml", "{p: 1, q: [1]}\n\n"),
+    (BASIC, &[], ".o | explode(.) | tostring", "{p: 1, q: [1]}\n"),
+    (BASIC, &[], "\"\\(.o | explode(.))\"", "{p: 1, q: [1]}\n"),
+    (BASIC, &[], ".missing | explode(.) | to_yaml", "null\n\n"),
+    ("a: &a {p: 1}\nb: {x: *a}\n", &[], "explode(.) | to_yaml", "a: {p: 1}\nb: {x: {p: 1}}\n\n"),
+    ("a: &a {p: 1}\nb: {x: *a}\n", &[], "explode(.) | .b | to_yaml", "{x: {p: 1}}\n\n"),
+    ("a: &a {p: 1}\nb: {x: *a}\n", &[], ".b | explode(.) | to_yaml", "{x: {p: 1}}\n\n"),
+    ("a: &a {p: 1}\nb: {x: *a}\n", &[], ".b | explode(.) | @yaml", "{x: {p: 1}}\n\n"),
+    ("a: &a {p: 1}\nb: {x: *a}\n", &[], ".b | explode(.) | tostring", "{x: {p: 1}}\n"),
+    ("a: &a {p: 1}\nb: {x: *a}\n", &[], "\"\\(.b | explode(.))\"", "{x: {p: 1}}\n"),
+    ("a: &a {p: 1}\nb: {x: *a}\n", &["-o=json"], ".b | explode(.) | to_yaml", "\"{x: {p: 1}}\\n\"\n"),
+    ("a: &a {p: 1}\nb: {x: *a}\n", &["-P"], ".b | explode(.) | to_yaml", "{x: {p: 1}}\n\n"),
+    ("a: &a {p: 1}\nb: {x: *a}\n", &[], ".missing | explode(.) | to_yaml", "null\n\n"),
+    // Known gap: navigated writes other than `explode(.)` on aliased documents expand dangling
+    // aliases soundly (#8909) and fall back to block style (yq prints `{x: *a, y: 2}`).
+    ("a: &a {p: 1}\nb: {x: *a}\n", &[], ".b | .y = 2 | to_yaml", "x:\n  p: 1\ny: 2\n\n"),
+    ("a: &a {p: 1} # ac\nb: {x: *a} # bc\n", &[], ".b | explode(.) | to_yaml", "{x: {p: 1}} # bc\n\n"),
+    ("a: &a {p: 1} # ac\nb: {x: *a} # bc\n", &[], "explode(.) | to_yaml", "a: {p: 1} # ac\nb: {x: {p: 1}} # bc\n\n"),
+    ("a: &a\n  p: 1\nb:\n  x: *a\n", &[], "explode(.) | to_yaml", "a:\n  p: 1\nb:\n  x:\n    p: 1\n\n"),
+    ("a: &a\n  p: 1\nb: {x: *a}\n", &[], ".b | explode(.) | to_yaml", "{x: {p: 1}}\n\n"),
+    // Known gap: `explode(.)` on a bare alias clears `*a` without promoting the target's flow
+    // style (yq prints `{p: 1}`).
+    (ALIAS, &[], ".b | explode(.) | to_yaml", "p: 1\n\n"),
+    ("a: 1\n", &[], ".a | .p = 5 | to_yaml", "1\n\n"),
+    ("a: 1\n", &[], ".a | explode(.) | to_yaml", "1\n\n"),
+    ("a: &a 1\nb: *a\n", &[], ".b | explode(.) | to_yaml", "1\n\n"),
+    ("a: 1\n", &[], ".a | . style = \"double\" | to_yaml", "1\n\n"),
+    ("a: 1\n", &[], "\"\\(.a | . + 1)\"", "2\n"),
+    // Known gap: multi-part interpolation falls back to block style (yq prints `"x={p: 5}"`).
+    ("o: {p: 1}\n", &["-o=json"], "\"x=\\(.o | .p = 5)\"", "\"x=p: 5\"\n"),
 ];
 
 #[test]
@@ -103,6 +186,10 @@ fn to_yaml_and_tostring_keep_copied_and_reshaped_style_6933() -> Result<()> {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let (_, _, code) = run_yq_stdin_with_stderr(".a | sort | to_yaml", "a: 1\n", &[])?;
+    assert_eq!(code, 1);
+    let (_, _, code) = run_yq_stdin_with_stderr(".o | .p = error(\"boom\") | to_yaml", BASIC, &[])?;
+    assert_eq!(code, 1);
+    let (_, _, code) = run_yq_stdin_with_stderr("\"\\(.o | .p = error(\"boom\"))\"", BASIC, &[])?;
     assert_eq!(code, 1);
     Ok(())
 }
