@@ -29018,9 +29018,10 @@ fn answers_hold_an_alias<W: AsRef<[u64]> + Clone>(
     // A navigation that raises answers nothing here, and raises again when the filter runs.
     let _ = eval_each_with_cursor_using::<YqSemantics, _>(nav, cursor, &mut |result| {
         shares |= match result {
-            GenericResult::OneCursor(node) => node
-                .resolve_alias_target_cursor()
-                .map_or_else(|| node.holds_alias(), |t| include_self || t.holds_alias()),
+            GenericResult::OneCursor(node) => {
+                let target = node.resolve_alias_target_cursor().unwrap_or(node);
+                (include_self && target.bp_position() != node.bp_position()) || target.holds_alias()
+            }
             GenericResult::Owned(v) if include_self => {
                 matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_))
             }
