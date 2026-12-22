@@ -1778,15 +1778,6 @@ Three things differ.
   `del(.x[] | $v)` deletes `$v`'s live slot in both yq and here since [#8454](https://github.com/rust-works/succinctly/issues/8454) ([#2643](https://github.com/rust-works/succinctly/issues/2643)).
   The left side of a write (`(.x[] | $v) = 5`) is a no-op in both.
 
-### A group after a pipe step can answer `key` and `path` differently outside an enclosing group ([#9381](https://github.com/rust-works/succinctly/issues/9381))
-
-A parenthesised pipe or binding after a pipe step that reads a node's metadata runs on the document's own nodes.
-A value it computes or builds can then differ from yq in a `key` or `path` that is outside the parentheses around them both.
-`(.x | (.zz as $z | $z | select(style == "double") | [.])) | key` over `x: {a: s}` gives nothing in yq and `"x"` in `succinctly yq`.
-`(.x | (.b | select(style == "double") | length)) | key` over `x: {b: "q"}` gives `"b"` in yq and nothing in `succinctly yq`.
-A group stays on the identity route when a stage follows it in the same pipe, when it holds a parenthesised pipe that a stage follows, or when it holds a `[...]`, string or literal stage that re-emits once over an empty context for every node together.
-Since [#9386](https://github.com/rust-works/succinctly/issues/9386), direct navigation on that route keeps live document cursors and exact node getters (`style`, `line`, `anchor`, `tag`, `kind`, `type`), so `.x | ((.b | select(style == "")) | key)`, `.x | (.b | [style, key])`, and non-node-by-node stages after a parenthesised `as` binding (`[key]`, `"\(key)"`, `,`, `//`, `ireduce`) match yq.
-
 ### `env(NAME)` and `strenv(NAME)` read the variable once for their whole context ([#7996](https://github.com/rust-works/succinctly/issues/7996))
 
 yq's `envOperator` returns one new node for the nodes it is given, however many there are and even when there are none, and the node has no document index.
