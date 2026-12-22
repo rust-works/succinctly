@@ -38682,18 +38682,24 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
     let mut out: Vec<YqContextItem<V>> = Vec::new();
     let mut stray: Option<Control> = None;
     #[cfg(feature = "std")]
+    let inputs_have_table = inputs.iter().any(|item| {
+        matches!(
+            item.alias_table,
+            crate::jq::eval::alias_identity::LoadedTable::Table(_)
+        )
+    });
+    #[cfg(feature = "std")]
+    let keep_input_table = inputs_have_table
+        && stages
+            .iter()
+            .all(crate::jq::eval::alias_identity::stage_keeps_alias_root);
+    #[cfg(feature = "std")]
     let loaded_capture = crate::jq::eval::alias_identity::LoadStageCapture::enter(
         S::TAG == EvalTag::Yq
             && (stages
                 .iter()
                 .any(crate::jq::eval::alias_identity::stage_may_yield_loaded)
-                || ((crate::jq::eval::alias_identity::active()
-                    || inputs.iter().any(|item| {
-                        matches!(
-                            item.alias_table,
-                            crate::jq::eval::alias_identity::LoadedTable::Table(_)
-                        )
-                    }))
+                || ((crate::jq::eval::alias_identity::active() || inputs_have_table)
                     && stages
                         .iter()
                         .any(crate::jq::eval::alias_identity::stage_may_branch_alias_root))),
@@ -38738,8 +38744,15 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                 Ok(mut entry) => {
                     entry.var_copy = cur.out_var_copy.get();
                     #[cfg(feature = "std")]
-                    if S::TAG == EvalTag::Yq && loaded_capture.is_active() {
-                        entry.alias_table = loaded_capture.take_loaded();
+                    if S::TAG == EvalTag::Yq {
+                        if loaded_capture.is_active() {
+                            entry.alias_table = loaded_capture.take_loaded();
+                        } else if keep_input_table {
+                            entry.alias_table = crate::jq::eval::alias_identity::snapshot().map_or(
+                                crate::jq::eval::alias_identity::LoadedTable::Cleared,
+                                crate::jq::eval::alias_identity::LoadedTable::Table,
+                            );
+                        }
                     }
                     out.push(entry);
                     Demand::Continue
@@ -39935,8 +39948,18 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     // #8164: `--eval-all`'s documents carry where they were read from; nothing else here does.
     let documents = inputs.iter().any(|item| item.tag.origin.is_some());
     let Some((at, kind)) = yq_list_stage_over(stages, together, inputs.len(), documents) else {
+        #[cfg(feature = "std")]
+        let has_alias_tables = inputs.iter().any(|item| {
+            matches!(
+                item.alias_table,
+                crate::jq::eval::alias_identity::LoadedTable::Table(_)
+            )
+        });
+        #[cfg(not(feature = "std"))]
+        let has_alias_tables = false;
         if S::TAG == EvalTag::Yq
             && inputs.len() > 1
+            && !has_alias_tables
             && yq_stages_have_union(stages)
             && owned_identity_pipe_supported(stages)
             && !stages.iter().any(update_order_is_seen)
@@ -44753,10 +44776,13 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
 ) -> GenericResult<C::Value> {
     let _forced = origins.is_some().then(node_origin::force_tracking);
     let _origin_tracking = node_origin::enter_program_tracking_if::<S>(expr);
+    #[cfg(feature = "std")]
+    let mut ea_tables = crate::jq::eval::alias_identity::take_eval_all_tables();
     let inputs: Vec<YqContextItem<C::Value>> = documents
         .iter()
-        .map(|doc| {
-            YqContextItem::new(
+        .enumerate()
+        .map(|(idx, doc)| {
+            let item = YqContextItem::new(
                 match doc.cursor {
                     Some(cursor) => YqContextNode::Cursor(cursor),
                     None => YqContextNode::Owned(doc.value.clone()),
@@ -44767,7 +44793,16 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
                     detached: doc.origin.detached,
                     at_doc_root: true,
                 },
-            )
+            );
+            #[cfg(not(feature = "std"))]
+            let _ = idx;
+            #[cfg(feature = "std")]
+            let mut item = item;
+            #[cfg(feature = "std")]
+            if let Some(t) = ea_tables.get_mut(idx).and_then(Option::take) {
+                item.alias_table = crate::jq::eval::alias_identity::LoadedTable::Table(t);
+            }
+            item
         })
         .collect();
     let mut flat: Vec<Expr> = Vec::new();
