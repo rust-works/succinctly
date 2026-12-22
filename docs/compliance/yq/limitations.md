@@ -9021,11 +9021,12 @@ A sign (`+9223372036854775808` is a float), 2^64 and above, JSON input, and ever
 These now match yq v4.53.3 on document cursors (`tests/yq_cli/i7141.rs`):
 - `tag` and `type` report `!!int`, so `@base64`, `@uri`, `@sh`, and scalar `sort` refuse the scalar as `!!int`;
 - `tostring` keeps the source spelling (double-quoted when wrapped in a collection);
-- scalar `to_json`, `to_json(N)`, `@json`, and document-array `sort`/`min`/`max` match yq's `ParseInt`/`ParseFloat` failures;
-- explicit `!!int` scalars that `ParseInt` rejects (`!!int 9223372036854775808`, `!!int 18446744073709551616`, `!!int abc`, `!!int ""`, bare `!!int`) fail in `-o=json` as in yq.
+- scalar and container `to_json`, `to_json(N)`, and `@json` match yq's `MarshalJSON`-wrapped `ParseInt` failures depth-first, and document-array `sort`/`min`/`max` match yq's `ParseInt`/`ParseFloat` failures;
+- arithmetic (`+`, `-`, `*`, `/`, `%`) and comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) match yq's `ParseInt`/`ParseFloat`/text rules on document cursors (including `null` passthrough, string concatenation, division via `ParseFloat`, and text-only `==`/`!=`);
+- explicit `!!int` scalars that `ParseInt` rejects (`!!int 9223372036854775808`, `!!int 18446744073709551616`, `!!int abc`, `!!int ""`, bare `!!int`) fail in `-o=json` and document-cursor ops as in yq.
 These still differ:
-- arithmetic and comparisons on such a scalar (`.a + 1`, `.a < 1`) still read a float or concatenate text;
-- a value the filter builds from it (`[.a]`, `{"k": .a}`), container-level `to_json`/`@json` (`. | to_json`), and every route that evaluates on owned values (`--eval-all`, `--slurp`) still lose the `!!int` tag;
+- a value the filter builds from it (`[.a]`, `{"k": .a}`), and every route that evaluates on owned values (`--eval-all`, `--slurp`), still lose the `!!int` tag;
+- an alias node read directly (`.b | to_json` over `a: &a 9223372036854775808` / `b: *a`) skips the alias target's `!!int` failure;
 - `sort` on a document array exits 1 with `Error:` here where yq panics (exit 2);
 - an underscore run that go-yaml still reads as a float (`9223372036854775808__0`) fails as `ParseFloat` in yq and is a string here.
 
