@@ -3338,19 +3338,21 @@ fn eval_all_documents(
     input_sources: &[GatheredSource],
     document: Option<usize>,
 ) -> Result<Vec<(OwnedValue, usize, usize, bool)>> {
-    eval_all_documents_keeping(input_sources, document, &[]).map(|(all_docs, _)| all_docs)
+    eval_all_documents_keeping(input_sources, document, &[], false).map(|(all_docs, ..)| all_docs)
 }
 
 /// [`eval_all_documents`], also handing back the YAML index each source in `keep` was read
 /// through (ADR-0030 P2, #5429: the presentation a result's handles name is read from it), and
-/// `None` for every other source.
+/// per-document [`alias_identity::AliasTable`]s when `collect_aliases` is true (#9458).
 fn eval_all_documents_keeping(
     input_sources: &[GatheredSource],
     document: Option<usize>,
     keep: &[bool],
-) -> Result<(EaDocuments, KeptIndexes)> {
+    collect_aliases: bool,
+) -> Result<(EaDocuments, KeptIndexes, EaAliasTables)> {
     let mut all_docs: Vec<(OwnedValue, usize, usize, bool)> = Vec::new();
     let mut indexes = Vec::with_capacity(keep.len());
+    let mut alias_tables: EaAliasTables = Vec::new();
     let mut global_doc_index: usize = 0;
     for (at, (bytes, format, _, after_bom, file_idx)) in input_sources.iter().enumerate() {
         // #2282: `to_owned_canonicalizing_numbers_at_depth` (reached via
@@ -3360,28 +3362,44 @@ fn eval_all_documents_keeping(
         // #8804: yq never runs `--header-preprocess` on later `--eval-all` files, so check
         // disallowed control bytes from byte 0 even when document formatting kept the header route.
         let controls_no_head = !glue_leading_marker_for(true, *file_idx);
-        let inputs = if keep.get(at).copied().unwrap_or(false) && *format == InputFormat::Yaml {
-            let (inputs, mut idx) = parse_yaml_keeping_index(bytes, *after_bom, controls_no_head)?;
-            if *file_idx > 0 {
-                idx.mark_read_without_header();
-            }
-            indexes.push(Some(idx));
-            inputs
-        } else {
-            if at < keep.len() {
-                indexes.push(None);
-            }
-            parse_input_with_controls(bytes, *format, *after_bom, controls_no_head)?
-        };
+        let keep_this = keep.get(at).copied().unwrap_or(false);
+        let scan_aliases = collect_aliases
+            && *format == InputFormat::Yaml
+            && (bytes.contains(&b'*') || bytes.contains(&b'<') || tags_a_merge_key(bytes));
+        let (inputs, mut tables, kept_idx) =
+            if (keep_this || scan_aliases) && *format == InputFormat::Yaml {
+                let (inputs, mut idx, tables) =
+                    parse_yaml_keeping_index(bytes, *after_bom, controls_no_head, scan_aliases)?;
+                if *file_idx > 0 {
+                    idx.mark_read_without_header();
+                }
+                (inputs, tables, keep_this.then_some(idx))
+            } else {
+                (
+                    parse_input_with_controls(bytes, *format, *after_bom, controls_no_head)?,
+                    Vec::new(),
+                    None,
+                )
+            };
+        if at < keep.len() {
+            indexes.push(kept_idx);
+        }
         for (doc_idx, input) in inputs.into_iter().enumerate() {
+            let table = tables.get_mut(doc_idx).and_then(Option::take);
             let should_include = document.is_none_or(|target| target == global_doc_index);
             if should_include {
                 all_docs.push((input, *file_idx, doc_idx, *format == InputFormat::Json));
+                if collect_aliases {
+                    alias_tables.push(table);
+                }
             }
             global_doc_index += 1;
         }
     }
-    Ok((all_docs, indexes))
+    if alias_tables.iter().all(Option::is_none) {
+        alias_tables.clear();
+    }
+    Ok((all_docs, indexes, alias_tables))
 }
 
 /// The document list `--eval-all` evaluates over ([`eval_all_documents`]).
@@ -3389,6 +3407,9 @@ type EaDocuments = Vec<(OwnedValue, usize, usize, bool)>;
 
 /// The index each source was read through, where `eval_all_documents_keeping` was asked to keep it.
 type KeptIndexes = Vec<Option<YamlIndex<Vec<u64>>>>;
+
+/// Per-document alias tables collected for `--eval-all` (#9458).
+type EaAliasTables = Vec<Option<alias_identity::AliasTable>>;
 
 /// Alias groups and live [`alias_identity::AliasTable`] for a loaded document replayed by
 /// `reshape_presentation::trace` (#8281).
@@ -4292,30 +4313,49 @@ fn parse_input_with_controls(
         | InputFormat::Toml
         | InputFormat::Kyaml => {
             // Parse as YAML (Auto defaults to YAML when no extension hint)
-            parse_yaml_keeping_index(bytes, after_bom, controls_no_head).map(|(values, _)| values)
+            parse_yaml_keeping_index(bytes, after_bom, controls_no_head, false)
+                .map(|(values, ..)| values)
         }
     }
 }
 
-/// The YAML arm of [`parse_input_with_controls`]: every document of `bytes`, and the index they
-/// were read through.
+/// The YAML arm of [`parse_input_with_controls`]: every document of `bytes`, the index they
+/// were read through, and optional per-document alias tables when `collect_aliases` is true.
 fn parse_yaml_keeping_index(
     bytes: &[u8],
     after_bom: bool,
     controls_no_head: bool,
-) -> Result<(Vec<OwnedValue>, YamlIndex<Vec<u64>>)> {
+    collect_aliases: bool,
+) -> Result<(Vec<OwnedValue>, YamlIndex<Vec<u64>>, EaAliasTables)> {
     let mut index = build_yq_source_with_controls(bytes, after_bom, controls_no_head)
         .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?;
     index.render_merges_through_aliases_only(); // #4987, see the stdin site
     note_synthesized_empty(&mut index); // #5008
     let root = index.root(bytes);
+    let collect = collect_aliases && (index.has_aliases() || index.may_have_merge_keys(bytes));
+    let mut tables = Vec::new();
 
     let values = match root.value() {
         YamlValue::Sequence(docs) => {
             let mut values = Vec::new();
             let mut rest = docs;
             while let Some((doc_cursor, next)) = rest.uncons_cursor() {
-                values.push(yaml_to_owned_value(doc_cursor)?);
+                let doc = yaml_to_owned_value(doc_cursor)?;
+                if collect {
+                    let groups = collect_alias_groups(doc_cursor);
+                    let (merged, merged_mappings) =
+                        succinctly::yaml::collect_merge_info(doc_cursor);
+                    tables.push(
+                        (!groups.is_empty() || !merged.is_empty() || !merged_mappings.is_empty())
+                            .then(|| {
+                                alias_identity::AliasTable::from_groups(groups)
+                                    .with_merged(merged)
+                                    .with_merged_mappings(merged_mappings)
+                                    .with_pristine(doc.clone())
+                            }),
+                    );
+                }
+                values.push(doc);
                 rest = next;
             }
             values
@@ -4325,7 +4365,7 @@ fn parse_yaml_keeping_index(
         // cursor either way.
         _ => vec![yaml_to_owned_value(root)?],
     };
-    Ok((values, index))
+    Ok((values, index, tables))
 }
 
 /// A single jq result value paired with its parallel [`CommentTree`] (issue #710).
@@ -35866,8 +35906,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 split_keep_all,
                 &gathered.0,
             );
-            let (all_docs, presented_indexes) =
-                eval_all_documents_keeping(&gathered.0, args.document, &presented_sources)?;
+            let (all_docs, presented_indexes, alias_tables) =
+                eval_all_documents_keeping(&gathered.0, args.document, &presented_sources, true)?;
             eval_all_document_count = Some(all_docs.len());
             // #8234: every document skips the right side, so none reads the list. A source with an
             // anchor or an alias keeps the list route: the write there follows the alias table,
@@ -35925,6 +35965,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     &all_docs,
                     eval_all_origins,
                     ea_presented.as_mut(),
+                    alias_tables,
                 );
                 let results = query_result_to_owned_values(query_result, &mut sink);
                 eval_all_result_origins = origins;
@@ -37253,8 +37294,12 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     false,
                     &input_sources,
                 );
-                let (all_docs, presented_indexes) =
-                    eval_all_documents_keeping(&input_sources, args.document, &presented_sources)?;
+                let (all_docs, presented_indexes, alias_tables) = eval_all_documents_keeping(
+                    &input_sources,
+                    args.document,
+                    &presented_sources,
+                    true,
+                )?;
                 eval_all_document_count = Some(all_docs.len());
                 let _positions = source_positions::enter(&program.expr, &input_sources);
                 let _names = eval_all_names_scope();
@@ -37269,6 +37314,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     &all_docs,
                     eval_all_origins,
                     ea_presented.as_mut(),
+                    alias_tables,
                 );
                 let results = query_result_to_owned_values(query_result, &mut sink);
                 eval_all_result_origins = origins;
@@ -38968,7 +39014,10 @@ fn eval_documents_together_noting_origins<'a>(
     documents: &[(OwnedValue, usize, usize, bool)],
     origins: bool,
     presentation: Option<&mut ea_presentation::EaPresentation>,
+    alias_tables: EaAliasTables,
 ) -> (QueryResult<'a, Vec<u64>>, Option<Vec<jq::ResultOrigin>>) {
+    let _ea_aliases =
+        (!alias_tables.is_empty()).then(|| alias_identity::enter_eval_all_tables(alias_tables));
     // ADR-0030 P2 (#5429): under the presentation gate the reindexed documents are kept, since
     // the handles the results carry name their nodes.
     if let Some(presentation) = presentation {

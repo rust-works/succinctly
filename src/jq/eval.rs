@@ -3843,6 +3843,30 @@ pub mod alias_identity {
         /// Saved [`BRANCH_DEFAULT`] entries while [`CapturePause`] suspends streaming capture
         /// (#8281).
         static PAUSE_BRANCH_STACK: RefCell<Vec<LoadedTable>> = const { RefCell::new(Vec::new()) };
+        /// Per-document alias tables for the active `--eval-all` evaluation (#9458).
+        static EVAL_ALL_TABLES: RefCell<Vec<Option<Rc<AliasTable>>>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    /// Restores `--eval-all` per-document alias tables on drop (#9458).
+    #[must_use]
+    pub struct EvalAllTablesGuard(Vec<Option<Rc<AliasTable>>>);
+
+    impl Drop for EvalAllTablesGuard {
+        fn drop(&mut self) {
+            EVAL_ALL_TABLES.with(|s| *s.borrow_mut() = core::mem::take(&mut self.0));
+        }
+    }
+
+    /// Installs per-document alias tables for the next `--eval-all` evaluation (#9458).
+    pub fn enter_eval_all_tables(tables: Vec<Option<AliasTable>>) -> EvalAllTablesGuard {
+        let next = tables.into_iter().map(|t| t.map(Rc::new)).collect();
+        EvalAllTablesGuard(EVAL_ALL_TABLES.with(|s| core::mem::replace(&mut *s.borrow_mut(), next)))
+    }
+
+    /// Takes the installed `--eval-all` per-document alias tables (#9458).
+    pub(crate) fn take_eval_all_tables() -> Vec<Option<Rc<AliasTable>>> {
+        EVAL_ALL_TABLES.with(|s| core::mem::take(&mut *s.borrow_mut()))
     }
 
     const LOAD_INACTIVE: u32 = u32::MAX;
@@ -9483,6 +9507,42 @@ pub mod alias_identity {
         })?
     }
 
+    /// Traversal keys of an unlisted merge mapping (`<<: *n`) at `path`, excluding synthetic
+    /// `"<<"` and including unlisted merged winners (#9458).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unlisted_mapping_keys(
+        doc: &OwnedValue,
+        path: &[OwnedValue],
+    ) -> Option<Vec<String>> {
+        with_table(|t| {
+            let cur = through_aliases(t, doc, path);
+            t.merged_mappings
+                .iter()
+                .any(|mm| mm.mapping == cur && !super::has_own_merge_key(mm))
+                .then_some(())?;
+            let val = get_value_at_path(doc, &cur)?;
+            let map = val.as_object().filter(|m| m.contains_key("<<"))?;
+            let mut keys = t.unlisted_members(doc, &cur);
+            keys.extend(map.keys().filter(|k| *k != "<<").map(str::to_owned));
+            Some(keys)
+        })
+        .flatten()
+    }
+
+    /// [`unlisted_mapping_keys`] for a path expressed as resolver `Expr` steps (#9458).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unlisted_mapping_keys_expr(doc: &OwnedValue, at: &[Expr]) -> Option<Vec<String>> {
+        let mut steps = Vec::new();
+        for c in at {
+            let step =
+                resolve_step_for_container(c, get_value_at_path(doc, &steps).as_ref(), true)?;
+            steps.push(step);
+        }
+        unlisted_mapping_keys(doc, &steps)
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn inline_merge_list_len(doc: &OwnedValue, c: &[OwnedValue]) -> Option<usize> {
@@ -10719,6 +10779,14 @@ pub mod alias_identity {
         _path: &[OwnedValue],
         _name: &str,
     ) -> Option<Vec<OwnedValue>> {
+        None
+    }
+
+    pub(crate) fn unlisted_mapping_keys(_: &OwnedValue, _: &[OwnedValue]) -> Option<Vec<String>> {
+        None
+    }
+
+    pub(crate) fn unlisted_mapping_keys_expr(_: &OwnedValue, _: &[Expr]) -> Option<Vec<String>> {
         None
     }
 
@@ -109284,6 +109352,44 @@ fn container_major_targets<'a, S: EvalSemantics>(
     Some(ordered)
 }
 
+#[cold]
+#[inline(never)]
+fn yq_match_wildcard_key(keys: &[String], key: &Expr) -> Vec<OwnedValue> {
+    let mut out = Vec::new();
+    let match_pat = |pat: &str, out: &mut Vec<OwnedValue>| {
+        let start = out.len();
+        for k in keys {
+            if super::glob::yq_match_key(k, pat) {
+                out.push(OwnedValue::string(k.clone()));
+            }
+        }
+        if out.len() == start {
+            out.push(OwnedValue::string(pat));
+        }
+    };
+    if let Expr::Comma(parts) = key {
+        for part in parts {
+            if let Some(pat) = part.yq_wildcard_pattern() {
+                match_pat(pat, &mut out);
+            } else if let Expr::Literal(lit) = part {
+                out.push(literal_to_owned(lit));
+            }
+        }
+    } else if let Some(pat) = key.yq_wildcard_pattern() {
+        match_pat(pat, &mut out);
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn yq_unlisted_wildcard_keys_at(frame: &Frame, key: &Expr) -> Option<Vec<OwnedValue>> {
+    let at = frame.at.as_ref()?.to_vec();
+    let doc = invocation_roots::get(frame.invocation)?;
+    let keys = alias_identity::unlisted_mapping_keys_expr(&doc, &at)?;
+    Some(yq_match_wildcard_key(&keys, key))
+}
+
 /// Resolve `E[K]` in path context, with or without a trailing `?`.
 ///
 /// The two spellings differ in one thing only: what happens when the resolved
@@ -109460,7 +109566,11 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
             return ResolveFlow::Escaped(escape);
         }
     }
-    let key_flow = drive_index_key::<S>(target, key, value, trackable, &mut |k| {
+    let unlisted_keys =
+        (S::TAG == EvalTag::Yq && alias_identity::active() && key.is_yq_wildcard_key())
+            .then(|| yq_unlisted_wildcard_keys_at(frame, key))
+            .flatten();
+    let mut on_key = |k: OwnedValue| -> Demand {
         // #3293: a re-invocation after a stop is a `?//` retry inside `key`;
         // it supersedes whatever the retried-past call decided.
         stash.begin();
@@ -109723,7 +109833,17 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
             return stash.stop(Control::from(control));
         }
         Demand::Continue
-    });
+    };
+    let key_flow = match unlisted_keys {
+        Some(keys) => {
+            if keys.into_iter().all(|k| on_key(k) == Demand::Continue) {
+                Flow::Exhausted
+            } else {
+                Flow::Stopped { pending: None }
+            }
+        }
+        None => drive_index_key::<S>(target, key, value, trackable, &mut on_key),
+    };
     // #3293: a retry inside `key` that produced nothing, or raised, never
     // re-invoked the sink to reset what it recorded, and supersedes the
     // consumer's stop and the stash alike.
@@ -142033,7 +142153,15 @@ fn yq_del_walk_expr_inner(
                         let kind = match yq_del_lookup_doc(doc, &path) {
                             Some(OwnedValue::Array(arr)) => IterKind::Array(arr.len()),
                             Some(OwnedValue::Object(map)) => {
-                                IterKind::Object(map.keys().map(str::to_owned).collect())
+                                let keys = if alias_identity::active() {
+                                    yq_del_steps_to_owned(&path).and_then(|p| {
+                                        alias_identity::unlisted_mapping_keys(doc, &p)
+                                    })
+                                } else {
+                                    None
+                                }
+                                .unwrap_or_else(|| map.keys().map(str::to_owned).collect());
+                                IterKind::Object(keys)
                             }
                             Some(owned_null!()) => IterKind::Null,
                             _ => IterKind::Other,
@@ -142197,7 +142325,26 @@ fn yq_del_walk_expr_inner(
                 {
                     let _ = yq_del_eval_subexpr(&per_node, &input_node, doc)?;
                 }
-                let keys = yq_del_eval_subexpr(key, &input_node, doc)?;
+                let keys = if let (
+                    true,
+                    YqDelNode::Live {
+                        path,
+                        value_override: None,
+                        ..
+                    },
+                ) = (
+                    alias_identity::active() && key.is_yq_wildcard_key(),
+                    &input_node,
+                ) {
+                    match yq_del_steps_to_owned(path)
+                        .and_then(|p| alias_identity::unlisted_mapping_keys(doc, &p))
+                    {
+                        Some(keys) => yq_match_wildcard_key(&keys, key),
+                        None => yq_del_eval_subexpr(key, &input_node, doc)?,
+                    }
+                } else {
+                    yq_del_eval_subexpr(key, &input_node, doc)?
+                };
                 // #9270: yq turns a `null` into a mapping for a bracket key (`.["a*"]`), and
                 // leaves it a `null` for a wildcard field step (`.a*`).
                 let field_wildcard = key.is_yq_wildcard_key() && !key.is_yq_bracket_wildcard_key();
@@ -142216,8 +142363,30 @@ fn yq_del_walk_expr_inner(
                 }
                 for k in &keys {
                     for tnode in &target_nodes {
-                        // #9283: a computed pattern key stands for the names it matches in this node.
-                        let names = yq_computed_pattern_names(key, k, tnode.value(doc));
+                        // #9283, #9458: a computed pattern key stands for the names it matches in
+                        // this node (including unlisted merged keys).
+                        let names = match (alias_identity::active(), tnode, k) {
+                            (
+                                true,
+                                YqDelNode::Live {
+                                    path,
+                                    value_override: None,
+                                    ..
+                                },
+                                OwnedValue::String(pat),
+                            ) if !key.is_yq_wildcard_key() && Expr::is_yq_key_pattern(pat) => {
+                                yq_del_steps_to_owned(path)
+                                    .and_then(|p| alias_identity::unlisted_mapping_keys(doc, &p))
+                                    .map(|keys| {
+                                        yq_match_wildcard_key(
+                                            &keys,
+                                            &Expr::yq_bracket_wildcard_keys(pat),
+                                        )
+                                    })
+                            }
+                            _ => None,
+                        }
+                        .or_else(|| yq_computed_pattern_names(key, k, tnode.value(doc)));
                         for k in names.as_deref().unwrap_or_else(|| core::slice::from_ref(k)) {
                             match k {
                                 OwnedValue::String(s) => {

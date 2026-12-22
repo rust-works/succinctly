@@ -9049,7 +9049,21 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
                                 fields
                                     .listed()
                                     .filter(|f| is_spec_merge_key(&f.key_cursor, &f.key()))
-                                    .flat_map(|f| merge_sources(f.value_cursor()))
+                                    .flat_map(|f| {
+                                        if spec_mode {
+                                            spec_merge_sources(f.value_cursor())
+                                                .into_iter()
+                                                .flatten()
+                                                .collect()
+                                        } else {
+                                            let ms = merge_sources(f.value_cursor());
+                                            if ms.is_empty() {
+                                                traversal_sources(f.value_cursor()).collect()
+                                            } else {
+                                                ms
+                                            }
+                                        }
+                                    })
                                     .collect()
                             });
                             // One listing per source, however many keys and mappings ask (#8769).

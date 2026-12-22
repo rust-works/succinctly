@@ -5403,6 +5403,25 @@ impl Expr {
         }
     }
 
+    /// The glob pattern held by a single [`Self::yq_wildcard_keys`] /
+    /// [`Self::yq_bracket_wildcard_keys`] node (`None` for a comma list or other expr, #9458).
+    #[must_use]
+    pub(crate) fn yq_wildcard_pattern(&self) -> Option<&str> {
+        if let Self::As { var, body, .. } = self {
+            if let (true, Self::Pipe(stages)) = (
+                var == YQ_WILDCARD_MAP || var == YQ_BRACKET_WILDCARD_MAP,
+                body.as_ref(),
+            ) {
+                if let Some(Self::If { then_branch, .. }) = stages.last() {
+                    if let Self::Literal(Literal::String(p)) = then_branch.as_ref() {
+                        return Some(p.as_str());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Create a computed-key index expression: `target[key]`.
     pub fn index_by(target: Self, key: Self) -> Self {
         Self::IndexExpr {
