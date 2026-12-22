@@ -77,7 +77,7 @@ pub(super) fn supported(expr: &Expr) -> bool {
             matches!(&**file, Expr::Literal(Literal::String(_)))
         }
         // #8009: `env(NAME)` decodes the variable's text as `load` decodes a file.
-        Expr::Builtin(Builtin::EnvObject(_)) => true,
+        Expr::Builtin(Builtin::EnvObject(_) | Builtin::FromYaml) => true,
         // `. *= X` and `. += X` are `. * X` and `. + X` written back at the root.
         Expr::CompoundAssign { op, path, value } => {
             matches!(**path, Expr::Identity)
@@ -2196,13 +2196,22 @@ pub(super) fn needed_for_merge_tree(expr: &Expr) -> bool {
     supported(expr) && env_replayable(expr) && has_reshape(expr)
 }
 
-/// Whether `expr` is a `load(..)` or an `env(NAME)` (in parentheses or not): a node decoded from text,
-/// with the presentation it was written with.
+/// Whether `expr` ends in `from_yaml` (e.g. `"\"z\"" | from_yaml`) (#9297).
+fn is_from_yaml(expr: &Expr) -> bool {
+    match unwrap_paren_expr(expr) {
+        Expr::Builtin(Builtin::FromYaml) => true,
+        Expr::Pipe(parts) => parts.last().is_some_and(is_from_yaml),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a `load(..)`, `env(NAME)` or `from_yaml` (in parentheses or not): a node
+/// decoded from text, with the presentation it was written with.
 fn is_load(expr: &Expr) -> bool {
     match expr {
         Expr::Builtin(Builtin::Load(..) | Builtin::EnvObject(_)) => true,
         Expr::Paren(inner) => is_load(inner),
-        _ => false,
+        other => is_from_yaml(other),
     }
 }
 
@@ -3330,6 +3339,8 @@ fn trace_at_depth(
         }
         // #8009: the node `env(NAME)` decoded, with its comments and style.
         Expr::Builtin(Builtin::EnvObject(name)) => super::env_document_pair(name),
+        // #9297: the node `from_yaml` decoded, with its comments and style.
+        Expr::Builtin(Builtin::FromYaml) => value.as_str().and_then(super::from_yaml_document_pair),
         // `. *= X` at the root: the merge `. * X` is what is written back.
         Expr::CompoundAssign {
             op,
@@ -3366,7 +3377,7 @@ fn trace_at_depth(
                         .map(|child| (child, at_tree.field(name))),
                     _ => None,
                 });
-            let loaded = if is_env(rhs) {
+            let loaded = if is_env(rhs) || is_from_yaml(rhs) {
                 env_written(old, &loaded_value, loaded)?
             } else {
                 keeping_line_comment(old, &loaded_value, loaded)?

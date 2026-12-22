@@ -3430,6 +3430,11 @@ fn load_document_pair_with_aliases(
 /// entry, where yq does not keep it once the node is written or read into.
 fn env_document_pair(name: &str) -> Option<ResultWithComments> {
     let text = std::env::var(name).ok()?;
+    from_yaml_document_pair(&text)
+}
+
+/// The value `from_yaml` (or `env`) decodes, with its presentation (#8009, #9297).
+fn from_yaml_document_pair(text: &str) -> Option<ResultWithComments> {
     let first = text
         .lines()
         .map(str::trim_start)
@@ -16402,14 +16407,23 @@ fn collect_copy_chain(expr: &Expr) -> Option<Vec<CopyStage<'_>>> {
             value,
         } => Some(vec![CopyStage::AddSub(op, path.as_ref(), value.as_ref())]),
         Expr::Builtin(Builtin::Del(inner)) => {
-            let mut steps = Vec::new();
-            if static_path_steps(inner, &mut steps)
-                && matches!(steps.last(), Some(PathStep::Key(_)))
-            {
-                Some(vec![CopyStage::Del(steps)])
-            } else {
-                None
+            fn key_dels(expr: &Expr, out: &mut Vec<CopyStage<'_>>) -> bool {
+                match expr {
+                    Expr::Paren(e) | Expr::Optional(e) => key_dels(e, out),
+                    Expr::Comma(bs) => !bs.is_empty() && bs.iter().all(|b| key_dels(b, out)),
+                    _ => {
+                        let mut steps = Vec::new();
+                        let ok = static_path_steps(expr, &mut steps)
+                            && matches!(steps.last(), Some(PathStep::Key(_)));
+                        if ok {
+                            out.push(CopyStage::Del(steps));
+                        }
+                        ok
+                    }
+                }
             }
+            let mut out = Vec::new();
+            key_dels(inner, &mut out).then_some(out)
         }
         Expr::Identity => Some(Vec::new()),
         Expr::Paren(inner) | Expr::Optional(inner) => collect_copy_chain(inner),
@@ -19564,19 +19578,14 @@ fn resolve_metadata_write_targets<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     expr: &Expr,
 ) -> Option<Expr> {
-    resolve_metadata_write_targets_in(cursor, expr, &[], false)
+    resolve_metadata_write_targets_in(cursor, expr, &[])
 }
 
-/// [`resolve_metadata_write_targets`] below the definitions `defs`, outermost first. `wrapped` is
-/// whether a `def`, a collect, a leading `.` or an outer pipe stands around the write (#8054): a
-/// write there that the cursor finds selects nothing runs as written, as before, since resolving it
-/// to `empty` would no longer create a missing key its navigation names (`(.x[] | select(style ==
-/// "")) = 1` gives `x: []` in yq).
+/// [`resolve_metadata_write_targets`] below `defs`, outermost first (#8054, #9297).
 fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     expr: &Expr,
     defs: &[&Expr],
-    wrapped: bool,
 ) -> Option<Expr> {
     if let Expr::FuncDef {
         name,
@@ -19588,7 +19597,7 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
     {
         let mut scope = defs.to_vec();
         scope.push(expr);
-        let then = resolve_metadata_write_targets_in(cursor, then, &scope, true)?;
+        let then = resolve_metadata_write_targets_in(cursor, then, &scope)?;
         return Some(Expr::FuncDef {
             name: name.clone(),
             params: params.clone(),
@@ -19598,14 +19607,24 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
         });
     }
     // A collect hands its body the document (`[del(.[] | select(style == ""))]`), and so does a
-    // `.` in front of the write (`. | del(...)`); the first stage of a pipe is resolved the same
-    // way (`[(.. | select(tag == "!!str")) |= upcase] | length`).
-    match expr {
-        Expr::Array(body) => resolve_metadata_write_targets_in(cursor, body, defs, true)
+    // `.` in front of the write (`. | del(...)`) or a read-only `as $x` binding whose variable is
+    // unused in the body; the first stage of a pipe is resolved the same way.
+    match strip_parens(expr) {
+        Expr::Array(body) => resolve_metadata_write_targets_in(cursor, body, defs)
             .map(|body| Expr::Array(Box::new(body))),
+        Expr::As { expr, var, body }
+            if !holds_write(expr)
+                && !jq::walk::any_subexpr(body, &mut |e| matches!(e, Expr::Var(v) if v == var)) =>
+        {
+            resolve_metadata_write_targets_in(cursor, body, defs).map(|body| Expr::As {
+                expr: expr.clone(),
+                var: var.clone(),
+                body: Box::new(body),
+            })
+        }
         Expr::Pipe(stages) => match &stages[..] {
             [Expr::Identity, rest @ ..] if !rest.is_empty() => {
-                resolve_metadata_write_targets_in(cursor, &Expr::pipe(rest.to_vec()), defs, true)
+                resolve_metadata_write_targets_in(cursor, &Expr::pipe(rest.to_vec()), defs)
                     .map(|rest| Expr::Pipe(vec![Expr::Identity, rest].into()))
             }
             _ => {
@@ -19613,9 +19632,7 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
                     return Some(resolved);
                 }
                 let first = stages.first()?;
-                let around =
-                    wrapped || retarget_write(first, &mut |_| Some(Expr::Identity)).is_none();
-                let first = resolve_metadata_write_targets_in(cursor, first, defs, around)?;
+                let first = resolve_metadata_write_targets_in(cursor, first, defs)?;
                 let mut stages: Vec<Expr> = stages.iter().cloned().collect();
                 stages[0] = first;
                 Some(Expr::Pipe(stages.into()))
@@ -19625,23 +19642,17 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
             // `.x |= del(Q)` is `del(.x | Q)` in yq, and the flat write is one the cursor answers
             // (#8103).
             if let Some(resolved) = flatten_update_write(write)
-                .and_then(|flat| resolve_flat_update(cursor, &flat, defs, wrapped))
+                .and_then(|flat| resolve_flat_update(cursor, &flat, defs))
             {
+                return Some(resolved);
+            }
+            if let Some(resolved) = resolve_update_map_metadata(cursor, write) {
                 return Some(resolved);
             }
             let deleting = is_del(write);
             let is_meta_assign = matches!(strip_parens(write), Expr::MetaAssign { .. });
-            let decline_empty = wrapped && !deleting;
             retarget_write(write, &mut |target| {
-                cursor_metadata_target(
-                    cursor,
-                    target,
-                    defs,
-                    decline_empty,
-                    deleting,
-                    is_meta_assign,
-                    None,
-                )
+                cursor_metadata_target(cursor, target, defs, deleting, is_meta_assign, None)
             })
         }
     }
@@ -19690,7 +19701,7 @@ fn resolve_del_after_writes<W: AsRef<[u64]> + Clone>(
     {
         return None;
     }
-    let del = resolve_metadata_write_targets_in(cursor, &stages[at], defs, true)?;
+    let del = resolve_metadata_write_targets_in(cursor, &stages[at], defs)?;
     // A selection the cursor refuses runs as written, as it did.
     if jq::walk::any_subexpr(&del, &mut |e| matches!(e, Expr::Error(_))) {
         return None;
@@ -19791,7 +19802,6 @@ fn resolve_flat_update<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     flat: &FlatUpdate,
     defs: &[&Expr],
-    wrapped: bool,
 ) -> Option<Expr> {
     // An update reads each node it writes, and reads an alias there through to its anchor.
     let updates = !matches!(
@@ -19860,7 +19870,7 @@ fn resolve_flat_update<W: AsRef<[u64]> + Clone>(
         stages.push(target.clone());
         Some(Expr::pipe(stages))
     })?;
-    let resolved = resolve_metadata_write_targets_in(cursor, &write, defs, wrapped)?;
+    let resolved = resolve_metadata_write_targets_in(cursor, &write, defs)?;
     if nulls == 0 {
         return Some(resolved);
     }
@@ -20090,6 +20100,200 @@ fn is_plain_literal(expr: &Expr) -> bool {
     }
 }
 
+/// Extract `(updated, selection, transform, is_map)` from `PATH |= map/filter/[.[] | select(...)]` (#9297).
+fn extract_update_map_metadata(write: &Expr) -> Option<(Expr, Expr, Option<Expr>, bool)> {
+    let Expr::Update { path, filter } = strip_parens(write) else {
+        return None;
+    };
+    if !is_pure_navigation(path)
+        || jq::walk::any_subexpr(path, &mut |e| {
+            matches!(
+                e,
+                Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys | Expr::Slice { .. }
+            )
+        })
+    {
+        return None;
+    }
+    if let Some((u, s, t, m)) = extract_update_map_metadata(filter) {
+        return Some((Expr::pipe(vec![(**path).clone(), u]), s, t, m));
+    }
+    let mut stages = Vec::new();
+    let arr = match strip_parens(filter) {
+        Expr::Builtin(Builtin::Map(b)) => {
+            flatten_plain_pipe(b, &mut stages);
+            None
+        }
+        Expr::Builtin(Builtin::Filter(a)) => Some(a.as_ref()),
+        a @ Expr::Array(_) => Some(a),
+        _ => return None,
+    };
+    let is_map = arr.is_none();
+    if let Some(Expr::Array(inner)) = arr.map(strip_parens) {
+        flatten_plain_pipe(inner, &mut stages);
+        if !matches!(stages.first().map(|s| strip_parens(s)), Some(Expr::Iterate)) {
+            return None;
+        }
+        stages.remove(0);
+    }
+    let at = stages
+        .iter()
+        .take_while(|s| matches!(strip_parens(s), Expr::Builtin(Builtin::Select(_))))
+        .count();
+    if at == 0 {
+        return None;
+    }
+    let selection = pipe_of(&stages[..at]);
+    let transform = (at < stages.len()).then(|| pipe_of(&stages[at..]));
+    let bad = |e: &Expr, allow_meta: bool| {
+        use Builtin as B;
+        (!allow_meta && (selects_by_node_metadata(e) || selects_by_tag(e)))
+            || condition_has_effect(e)
+            || jq::walk::any_subexpr(e, &mut |s| {
+                matches!(
+                    s,
+                    Expr::Builtin(B::Parent | B::ParentN(_) | B::EvalExpr(..) | B::Load(..))
+                        | Expr::FuncCall { .. }
+                        | Expr::DefCall { .. }
+                )
+            })
+    };
+    (!bad(&selection, true)
+        && !transform.as_ref().is_some_and(|t| bad(t, false))
+        && (selects_by_node_metadata(&selection) || selects_by_tag(&selection)))
+    .then(|| ((**path).clone(), selection, transform, is_map))
+}
+
+/// Resolve metadata-selecting `PATH |= map/filter/[.[] | select(...)]` on `cursor` (#9297).
+#[cold]
+#[inline(never)]
+fn resolve_update_map_metadata<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    write: &Expr,
+) -> Option<Expr> {
+    fn comma_expr(mut items: Vec<Expr>) -> Expr {
+        match items.len() {
+            0 => Expr::Builtin(Builtin::Empty),
+            1 => items.remove(0),
+            _ => Expr::Comma(items),
+        }
+    }
+    let (updated, selection, transform, is_map) = extract_update_map_metadata(write)?;
+    let needs_cursor = selects_by_node_metadata(&selection)
+        || (selects_by_tag(&selection)
+            && (cursor.index().has_explicit_tags()
+                || (!cursor.index().has_aliases()
+                    && compares_a_timestamp_tag(&selection)
+                    && holds_timestamp(cursor))));
+    let shape = jq::yq_owned_document::current();
+    let needs = jq::yq_condition_shape_needs(&selection);
+    if !needs_cursor
+        || (needs.spelled_bools && shape.spelled_bools)
+        || (needs.spelled_nulls && shape.spelled_nulls)
+        || (needs.aliases_or_merge_keys && shape.aliases_or_merge_keys)
+        || succinctly::yaml::may_hold_merge_keys(cursor)
+    {
+        return None;
+    }
+    let paths = cursor_answers(cursor, &[&updated], Builtin::PathNoArg)?;
+    let lines = cursor_answers(cursor, &[&updated], Builtin::Line)?;
+    let values = {
+        let mut scratch = ErrorSink::default();
+        let results = evaluate_yaml_cursor_core(
+            cursor,
+            &updated,
+            &mut scratch,
+            false,
+            false,
+            false,
+            CoreRoute::inner(None),
+        )
+        .ok()?;
+        (!scratch.hit()).then(|| results.into_iter().map(|(v, _)| v).collect::<Vec<_>>())?
+    };
+    let mut seen = BTreeSet::new();
+    let has_dup = paths.iter().any(|p| !seen.insert(p.to_json()));
+    if !values
+        .iter()
+        .any(|v| matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_)))
+        || lines.iter().any(|l| matches!(l, OwnedValue::Int(0)))
+        || holds_one_another(&paths)
+        || (has_dup && transform.is_some())
+    {
+        return None;
+    }
+    seen.clear();
+    let mut out = Vec::new();
+    for (path_val, val) in paths.iter().zip(&values) {
+        if !seen.insert(path_val.to_json()) {
+            continue;
+        }
+        let node_nav = navigation_for(path_val)?;
+        let seq_len = match val {
+            OwnedValue::Array(items) => Some(items.len() as i64),
+            OwnedValue::Object(map) => {
+                if is_map && map.is_empty() {
+                    continue;
+                }
+                None
+            }
+            scalar => {
+                if !is_map || scalar.is_null() {
+                    out.push(Expr::Update {
+                        path: Box::new(node_nav),
+                        filter: Box::new(Expr::Array(Box::new(Expr::Builtin(Builtin::Empty)))),
+                    });
+                }
+                continue;
+            }
+        };
+        let selected = cursor_answers(
+            cursor,
+            &[&node_nav, &Expr::Iterate, &selection],
+            Builtin::PathNoArg,
+        )?;
+        if let Some(len) = seq_len.filter(|_| transform.is_none() && !cursor.index().has_aliases())
+        {
+            let kept: BTreeSet<i64> = selected
+                .iter()
+                .map(|s| s.as_array()?.last()?.as_i64())
+                .collect::<Option<_>>()?;
+            let dropped: Vec<Expr> = (0..len)
+                .filter(|i| !kept.contains(i))
+                .map(|i| match &node_nav {
+                    Expr::Identity => Expr::index(i),
+                    nav => Expr::pipe(vec![nav.clone(), Expr::index(i)]),
+                })
+                .collect();
+            if !dropped.is_empty() {
+                out.push(Expr::Builtin(Builtin::Del(Box::new(comma_expr(dropped)))));
+            }
+        } else {
+            let items: Vec<Expr> = selected
+                .iter()
+                .map(|sel| {
+                    let step = navigation_for(&OwnedValue::Array(
+                        vec![sel.as_array()?.last()?.clone()].into(),
+                    ))?;
+                    Some(match &transform {
+                        Some(t) => Expr::pipe(vec![step, t.clone()]),
+                        None => step,
+                    })
+                })
+                .collect::<Option<_>>()?;
+            out.push(Expr::Update {
+                path: Box::new(node_nav),
+                filter: Box::new(Expr::Array(Box::new(comma_expr(items)))),
+            });
+        }
+    }
+    Some(if out.is_empty() {
+        Expr::Identity
+    } else {
+        Expr::pipe(out)
+    })
+}
+
 /// One write target that selects nodes by node metadata, resolved on the cursor (#5479, #8020,
 /// #8037): `None` when it selects by none, which runs as written.
 ///
@@ -20123,7 +20327,6 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     target: &Expr,
     defs: &[&Expr],
-    decline_empty: bool,
     deleting: bool,
     is_meta_assign: bool,
     comma: Option<&Expr>,
@@ -20146,7 +20349,6 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
                     cursor,
                     member,
                     defs,
-                    decline_empty,
                     deleting,
                     is_meta_assign,
                     comma.or(Some(target)),
@@ -20619,7 +20821,10 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         member.extend(tail.iter().map(|stage| (*stage).clone()));
         matched.push(Expr::pipe(member));
     }
-    if matched.is_empty() && decline_empty {
+    if matched.is_empty()
+        && !deleting
+        && empty_target_vivifies_without_existing_nodes(cursor, navigation)
+    {
         return None;
     }
     Some(match matched.len() {
@@ -20632,6 +20837,103 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         1 => matched.remove(0),
         _ => Expr::Paren(Box::new(Expr::Comma(matched))),
     })
+}
+
+/// Whether an empty metadata write target passes a missing/null node without reaching existing
+/// nodes before its first selection (`(.y[] | select(style == "double")) = "Z"`, #9297).
+fn empty_target_vivifies_without_existing_nodes<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    navigation: &[&Expr],
+) -> bool {
+    if comma_alternatives(navigation).is_some_and(|ways| {
+        ways.iter()
+            .all(|way| reaches_nodes(cursor, Vec::new(), way))
+    }) {
+        return false;
+    }
+    let before = navigation
+        .iter()
+        .position(|s| {
+            jq::walk::any_subexpr(s, &mut |e| {
+                matches!(e, Expr::Builtin(Builtin::Select(_)) | Expr::If { .. })
+            })
+        })
+        .unwrap_or(navigation.len());
+    before > 0
+        && cursor_answers(cursor, &navigation[..before], Builtin::Line)
+            .is_some_and(|ls| ls.iter().all(|l| matches!(l, OwnedValue::Int(0))))
+}
+
+/// Whether `stage` selects by re-indexable node metadata or tags (excluding stream/line metadata).
+fn stage_needs_cursor_metadata(stage: &Expr) -> bool {
+    let needs = |t: &Expr| {
+        !tail_reads_stream_context(t)
+            && ((selects_by_node_metadata(t) && jq::walk::uses_cursor_metadata_builtins(t))
+                || selects_by_tag(t))
+    };
+    match strip_parens(stage) {
+        Expr::As { expr, body, .. } if !holds_write(expr) => stage_needs_cursor_metadata(body),
+        other => {
+            written_target(other).is_some_and(|t| needs(&t))
+                || flatten_update_write(other).is_some_and(|f| needs(&f.target))
+                || extract_update_map_metadata(other).is_some_and(|(_, s, _, _)| needs(&s))
+        }
+    }
+}
+
+/// Split `PREFIX | STAGE | ...` where `STAGE` (index > 0) selects by re-indexable metadata (#9297).
+fn split_staged_metadata_write(expr: &Expr) -> Option<(Expr, Expr)> {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    let at = stages
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(i, s)| stage_needs_cursor_metadata(s).then_some(i))?;
+    Some((pipe_of(&stages[..at]), pipe_of(&stages[at..])))
+}
+
+/// Re-index a staged metadata write's prefix, or substitute a single-value `as $var` (#9297).
+#[cold]
+#[inline(never)]
+fn evaluate_staged_metadata_write<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+    sink: &mut ErrorSink,
+    flags: AliasEvalFlags,
+) -> Result<Option<Vec<ResultWithComments>>> {
+    let reports_start = sink.report_count();
+    if let Expr::As {
+        expr: source,
+        var,
+        body,
+    } = strip_parens(expr)
+    {
+        if !holds_write(source)
+            && !condition_has_effect(source)
+            && jq::walk::any_subexpr(body, &mut |e| matches!(e, Expr::Var(v) if v == var))
+            && (stage_needs_cursor_metadata(body) || split_staged_metadata_write(body).is_some())
+        {
+            let bound =
+                evaluate_yaml_cursor_in_document(cursor, source, sink, false, false, false)?;
+            if sink.report_count() != reports_start || sink.halted().is_some() {
+                return Ok(Some(Vec::new()));
+            }
+            if let [(val, _)] = bound.as_slice() {
+                let sub = jq::substitute_vars_yq(body, [(var.as_str(), val)]);
+                return eval_expr_on_state(&None, cursor, &sub, sink, flags).map(Some);
+            }
+        }
+    }
+    let Some((prefix, tail)) = split_staged_metadata_write(expr) else {
+        return Ok(None);
+    };
+    let _pause = PauseDomOrigins::enter();
+    let docs = evaluate_yaml_cursor_in_document(cursor, &prefix, sink, true, false, false)?;
+    if sink.report_count() != reports_start || sink.halted().is_some() {
+        return Ok(Some(Vec::new()));
+    }
+    eval_tail_over_docs(docs, &tail, sink, flags, reports_start).map(Some)
 }
 
 /// The ways through the commas of `stages`, each a plain run of stages: `. | (.a, .b)` is
@@ -28052,6 +28354,14 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             return Ok(vec![(value, tree)]);
         }
         return Ok(vec![(auth_value, CommentTree::empty())]);
+    }
+    let staged_flags = AliasEvalFlags {
+        need_comments,
+        strip_style,
+        sort_keys,
+    };
+    if let Some(results) = evaluate_staged_metadata_write(cursor, expr, sink, staged_flags)? {
+        return Ok(results);
     }
     // #8484, #8485: `-o props`/`-o xml` appends a comment-aware encoder to the filter; when the
     // inner expression is a leading slice or collected sequence followed by a write or reshape,
