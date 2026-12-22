@@ -11077,6 +11077,7 @@ fn collect_declared_anchors_in_tree<'c>(
 /// A previously emitted `&anchor` mapping, its presentation tree, and its validated folded-key
 /// set (when the anchor itself folds a `<<` merge), tracked by [`scan_merge_records`] (#8721,
 /// #8503).
+#[derive(Clone)]
 struct DeclaredMergeAnchor<'v, 'c> {
     value: &'v OwnedValue,
     comments: &'c CommentTree,
@@ -11229,8 +11230,10 @@ fn compute_validated_folded_keys<'v, 'c>(
     comments: &'c CommentTree,
     record: &MappingMergeRecord,
     declared: &IndexMap<&'c str, DeclaredMergeAnchor<'v, 'c>>,
+    earlier_slot_declared: &[IndexMap<&'c str, DeclaredMergeAnchor<'v, 'c>>],
     sort_keys: bool,
 ) -> MergeVerdict {
+    let slot_declared = |merge_idx: usize| earlier_slot_declared.get(merge_idx).unwrap_or(declared);
     let has_local_double_lt = record
         .slots
         .iter()
@@ -11245,14 +11248,17 @@ fn compute_validated_folded_keys<'v, 'c>(
 
     // Order & anchor kind: every source anchor must have been emitted earlier as a mapping.
     let mut has_merge = false;
+    let mut merge_idx = 0usize;
     for slot in &record.slots {
         if let MergeSlotRecord::Merge(entry) = slot {
+            let slot_decl = slot_declared(merge_idx);
+            merge_idx += 1;
             if entry.anchors.is_empty() {
                 return MergeVerdict::Decline;
             }
             for anchor in &entry.anchors {
                 if !matches!(
-                    declared.get(anchor.as_str()),
+                    slot_decl.get(anchor.as_str()),
                     Some(DeclaredMergeAnchor {
                         value: OwnedValue::Object(_),
                         ..
@@ -11297,6 +11303,7 @@ fn compute_validated_folded_keys<'v, 'c>(
     // referenced by that (or a later) `<<`.
     if !record.spec_mode {
         let mut locals_so_far: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut merge_idx = 0usize;
         for slot in &record.slots {
             match slot {
                 MergeSlotRecord::Local(k) => {
@@ -11305,11 +11312,13 @@ fn compute_validated_folded_keys<'v, 'c>(
                     }
                 }
                 MergeSlotRecord::Merge(entry) => {
+                    let slot_decl = slot_declared(merge_idx);
+                    merge_idx += 1;
                     if !locals_so_far.is_empty() {
                         for anchor in &entry.anchors {
                             if locals_so_far
                                 .iter()
-                                .any(|&k| anchor_supplies_key(anchor.as_str(), k, declared))
+                                .any(|&k| anchor_supplies_key(anchor.as_str(), k, slot_decl))
                             {
                                 return if locals_moved {
                                     MergeVerdict::Decline
@@ -11328,12 +11337,15 @@ fn compute_validated_folded_keys<'v, 'c>(
     // source wins within a sequence; in default mode, a later `<<` slot overwrites an earlier
     // `<<` slot).
     let mut expected_merged: IndexMap<&'v str, (&'v OwnedValue, &'c CommentTree)> = IndexMap::new();
-    let mut expected_merge_entry: Option<&'c MergeEntryRecord> = None;
+    let mut expected_merge_entry: Option<(&'c MergeEntryRecord, usize)> = None;
+    let mut merge_idx = 0usize;
     if record.spec_mode {
         for slot in &record.slots {
             if let MergeSlotRecord::Merge(entry) = slot {
+                let slot_decl = slot_declared(merge_idx);
+                merge_idx += 1;
                 for anchor in &entry.anchors {
-                    if let Some(decl) = declared.get(anchor.as_str()) {
+                    if let Some(decl) = slot_decl.get(anchor.as_str()) {
                         if let OwnedValue::Object(anchor_obj) = decl.value {
                             for (ak, av) in anchor_obj {
                                 expected_merged.entry(ak).or_insert((av, decl.comments));
@@ -11346,8 +11358,11 @@ fn compute_validated_folded_keys<'v, 'c>(
     } else {
         for slot in &record.slots {
             if let MergeSlotRecord::Merge(entry) = slot {
+                let cur_merge_idx = merge_idx;
+                let slot_decl = slot_declared(cur_merge_idx);
+                merge_idx += 1;
                 for anchor in entry.anchors.iter().rev() {
-                    if let Some(decl) = declared.get(anchor.as_str()) {
+                    if let Some(decl) = slot_decl.get(anchor.as_str()) {
                         let OwnedValue::Object(anchor_obj) = decl.value else {
                             continue;
                         };
@@ -11374,7 +11389,7 @@ fn compute_validated_folded_keys<'v, 'c>(
                             if expected_merged.contains_key("<<") {
                                 return MergeVerdict::Decline;
                             }
-                            expected_merge_entry = Some(anchor_merge_entry);
+                            expected_merge_entry = Some((anchor_merge_entry, cur_merge_idx));
                             for (ak, av) in anchor_obj {
                                 if !anchor_folded.iter().any(|f| f == ak) {
                                     if ak == "<<" {
@@ -11414,7 +11429,7 @@ fn compute_validated_folded_keys<'v, 'c>(
     // - If its value in `obj` diverged (e.g. `.y |= . + {r: 3}`), it is left out of `folded_keys`
     //   and emitted as a local override after `<<`.
     let mut folded_keys: Vec<String> = Vec::new();
-    if let Some(anchor_merge_entry) = expected_merge_entry {
+    if let Some((anchor_merge_entry, entry_merge_idx)) = expected_merge_entry {
         if slot_local_set.contains("<<") {
             return MergeVerdict::Decline;
         }
@@ -11425,7 +11440,7 @@ fn compute_validated_folded_keys<'v, 'c>(
             actual_merge_val,
             comments,
             anchor_merge_entry,
-            declared,
+            slot_declared(entry_merge_idx),
         ) {
             return MergeVerdict::Decline;
         }
@@ -11451,44 +11466,15 @@ fn compute_validated_folded_keys<'v, 'c>(
         }
     }
 
-    // Redeclaration soundness check (ADR-0018 Rule 4(a)): if any emitted local key placed BEFORE
-    // a `<<` slot declares an `&anchor` (on its key or value subtree) with the same name as a
-    // merge source anchor, emitting `<<: *c` would resolve `*c` to that local declaration on
-    // read-back. Check source slot order (used by `!sort_keys`), and when
-    // `sort_keys` is set also check sorted order (`k < "<<"` emitted before `!!merge <<:`).
-    {
-        let mut redeclared_before_merge: std::collections::BTreeSet<&'c str> =
-            std::collections::BTreeSet::new();
-        for slot in &record.slots {
-            match slot {
-                MergeSlotRecord::Local(k) => {
-                    if obj.contains_key(k.as_str()) && !folded_keys.iter().any(|f| f == k) {
-                        if let Some(ka) = comments.key_anchor(k) {
-                            redeclared_before_merge.insert(ka);
-                        }
-                        collect_declared_anchors_in_tree(
-                            comments.field(k),
-                            &mut redeclared_before_merge,
-                        );
-                    }
-                }
-                MergeSlotRecord::Merge(entry) => {
-                    if entry
-                        .anchors
-                        .iter()
-                        .any(|a| redeclared_before_merge.contains(a.as_str()))
-                    {
-                        return MergeVerdict::Decline;
-                    }
-                }
-            }
-        }
-    }
+    // Redeclaration soundness check (ADR-0018 Rule 4(a)): surviving `slot_local_set` keys emitted
+    // before `<<` were already scanned into `slot_declared` (#9545). Under `--sort-keys`, also
+    // guard non-slot local keys (newly added or diverged overrides) sorting `< "<<"` that could
+    // redeclare a merge source anchor before `!!merge <<:`.
     if sort_keys {
         let mut redeclared_before_sorted_merge: std::collections::BTreeSet<&'c str> =
             std::collections::BTreeSet::new();
         for k in obj.keys() {
-            if k < "<<" && !folded_keys.iter().any(|f| f == k) {
+            if k < "<<" && !slot_local_set.contains(k) && !folded_keys.iter().any(|f| f == k) {
                 if let Some(ka) = comments.key_anchor(k) {
                     redeclared_before_sorted_merge.insert(ka);
                 }
@@ -11577,7 +11563,32 @@ fn compute_validated_folded_keys<'v, 'c>(
         }
     }
 
-    if locals_moved && !merge_reader_keeps_order(obj, record, &folded_keys, declared) {
+    // Under `!sort_keys`, if `obj` was reordered (e.g. `sort_keys(.)`) so a folded key now
+    // appears before a surviving local key that precedes the first `<<` slot, decline folding so
+    // emitting that local key before `<<` does not undo the key order (#9545).
+    if !sort_keys && !folded_keys.is_empty() {
+        let mut pre: std::collections::BTreeSet<&str> = record
+            .slots
+            .iter()
+            .map_while(|s| match s {
+                MergeSlotRecord::Local(k) => Some(k.as_str()),
+                MergeSlotRecord::Merge(_) => None,
+            })
+            .filter(|k| obj.contains_key(*k))
+            .collect();
+        for k in obj.keys() {
+            if pre.is_empty() {
+                break;
+            }
+            if !pre.remove(k) && folded_keys.iter().any(|f| f == k) {
+                return MergeVerdict::Decline;
+            }
+        }
+    }
+
+    if locals_moved
+        && !merge_reader_keeps_order(obj, record, &folded_keys, declared, earlier_slot_declared)
+    {
         return MergeVerdict::Decline;
     }
 
@@ -11594,6 +11605,7 @@ fn merge_reader_keeps_order<'c>(
     record: &MappingMergeRecord,
     folded_keys: &[String],
     declared: &IndexMap<&'c str, DeclaredMergeAnchor<'_, 'c>>,
+    earlier_slot_declared: &[IndexMap<&'c str, DeclaredMergeAnchor<'_, 'c>>],
 ) -> bool {
     let items = folded_emit_items(obj, record, folded_keys, false);
     let local_at: std::collections::BTreeMap<&str, usize> = items
@@ -11605,12 +11617,15 @@ fn merge_reader_keeps_order<'c>(
         })
         .collect();
     let mut order: IndexSet<&str> = IndexSet::new();
+    let mut merge_idx = 0usize;
     for (at, item) in items.iter().enumerate() {
         match item {
             MappedEmitItem::Local(k, _) => {
                 order.insert(*k);
             }
             MappedEmitItem::Merge(entry) => {
+                let slot_decl = earlier_slot_declared.get(merge_idx).unwrap_or(declared);
+                merge_idx += 1;
                 // Sources are read from the last listed to the first, whose overridden keys
                 // move to the override.
                 for (n, anchor) in entry.anchors.iter().enumerate().rev() {
@@ -11618,7 +11633,7 @@ fn merge_reader_keeps_order<'c>(
                         value: OwnedValue::Object(source),
                         folded_keys: None,
                         ..
-                    }) = declared.get(anchor.as_str())
+                    }) = slot_decl.get(anchor.as_str())
                     else {
                         return false;
                     };
@@ -11962,6 +11977,189 @@ fn validate_merge_records_once(
     shadowed_merges
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn scan_object_entry<'v, 'c>(
+    obj: &'v ObjectMap,
+    comments: &'c CommentTree,
+    k: &'v str,
+    sort_keys: bool,
+    declared: &mut IndexMap<&'c str, DeclaredMergeAnchor<'v, 'c>>,
+    decisions: &mut Vec<MergeDecision<'v>>,
+    path: &mut Vec<TreeStep<'v>>,
+    depth: usize,
+) {
+    if let Some(key_anc) = comments.key_anchor(k) {
+        declared.shift_remove(key_anc);
+    }
+    if let Some(v) = obj.get(k) {
+        path.push(TreeStep::Key(k));
+        scan_merge_records(
+            v,
+            comments.field(k),
+            sort_keys,
+            declared,
+            decisions,
+            path,
+            depth + 1,
+        );
+        path.pop();
+    }
+}
+
+/// Validates and scans a mapping carrying a `MappingMergeRecord`, pre-scanning earlier sibling
+/// entries that supply or shadow any merge anchor so `<<: *sibling` folds cleanly (#9545).
+///
+/// Marked `#[inline(never)]` so its local collections never bloat [`scan_merge_records`]'s
+/// recursive stack frame for ordinary mappings (`i3260_depth_capacity`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn scan_merge_record_object<'v, 'c>(
+    obj: &'v ObjectMap,
+    comments: &'c CommentTree,
+    record: &MappingMergeRecord,
+    sort_keys: bool,
+    declared: &mut IndexMap<&'c str, DeclaredMergeAnchor<'v, 'c>>,
+    decisions: &mut Vec<MergeDecision<'v>>,
+    path: &mut Vec<TreeStep<'v>>,
+    depth: usize,
+) -> Option<Vec<String>> {
+    let mut merge_anchors: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut merge_count = 0usize;
+    let mut last_merge = 0usize;
+    for (idx, slot) in record.slots.iter().enumerate() {
+        if let MergeSlotRecord::Merge(entry) = slot {
+            merge_count += 1;
+            last_merge = idx;
+            merge_anchors.extend(entry.anchors.iter().map(String::as_str));
+        }
+    }
+    let key_declares_merge_anchor = |k: &str| {
+        if comments
+            .key_anchor(k)
+            .is_some_and(|ka| merge_anchors.contains(ka))
+        {
+            return true;
+        }
+        let mut declared_here: std::collections::BTreeSet<&'c str> =
+            std::collections::BTreeSet::new();
+        collect_declared_anchors_in_tree(comments.field(k), &mut declared_here);
+        declared_here.iter().any(|a| merge_anchors.contains(a))
+    };
+
+    let mut pre_keys: Vec<&'v str> = Vec::new();
+    let mut earlier_slot_declared: Vec<IndexMap<&'c str, DeclaredMergeAnchor<'v, 'c>>> = Vec::new();
+    let mut saved: Option<(IndexMap<&'c str, DeclaredMergeAnchor<'v, 'c>>, usize)> = None;
+    let slot_slice = if sort_keys {
+        record.slots.as_slice()
+    } else {
+        &record.slots[..last_merge]
+    };
+    let needs_prescan = slot_slice.iter().any(|slot| match slot {
+        MergeSlotRecord::Local(k) => {
+            (!sort_keys || k.as_str() < "<<")
+                && obj.contains_key(k.as_str())
+                && key_declares_merge_anchor(k.as_str())
+        }
+        MergeSlotRecord::Merge(_) => false,
+    });
+    if needs_prescan {
+        saved = Some((declared.clone(), decisions.len()));
+        let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        if sort_keys {
+            for k in record.slots.iter().filter_map(|s| match s {
+                MergeSlotRecord::Local(k) if k.as_str() < "<<" => Some(k.as_str()),
+                _ => None,
+            }) {
+                if let Some((ok, _)) = obj.get_key_value(k) {
+                    if seen.insert(ok) {
+                        pre_keys.push(ok);
+                    }
+                }
+            }
+            pre_keys.sort_unstable();
+            for &k in &pre_keys {
+                scan_object_entry(
+                    obj, comments, k, sort_keys, declared, decisions, path, depth,
+                );
+            }
+        } else {
+            let mut seen_merges = 0usize;
+            for slot in &record.slots {
+                match slot {
+                    MergeSlotRecord::Local(k) if seen_merges < merge_count => {
+                        if let Some((ok, _)) = obj.get_key_value(k.as_str()) {
+                            if seen.insert(ok) {
+                                pre_keys.push(ok);
+                                scan_object_entry(
+                                    obj, comments, ok, sort_keys, declared, decisions, path, depth,
+                                );
+                            }
+                        }
+                    }
+                    MergeSlotRecord::Merge(_) => {
+                        seen_merges += 1;
+                        if seen_merges < merge_count {
+                            earlier_slot_declared.push(declared.clone());
+                        }
+                    }
+                    MergeSlotRecord::Local(_) => {}
+                }
+            }
+        }
+    }
+
+    let verdict = compute_validated_folded_keys(
+        obj,
+        comments,
+        record,
+        declared,
+        &earlier_slot_declared,
+        sort_keys,
+    );
+    let (own_folded_keys, final_verdict, keys) = match verdict {
+        MergeVerdict::Fold(folded_keys) => {
+            let order = folded_emit_key_order(obj, record, &folded_keys, sort_keys);
+            let own = matches!(comments.anchor_mark(), Some(AnchorMark::Declares(_)))
+                .then(|| folded_keys.clone());
+            (own, MergeVerdict::Fold(folded_keys), order)
+        }
+        MergeVerdict::Decline => (
+            None,
+            MergeVerdict::Decline,
+            sorted_object_keys(obj, sort_keys),
+        ),
+        MergeVerdict::DeclinePreMergeShadow => {
+            let v = if obj.contains_key("<<") {
+                MergeVerdict::DeclinePreMergeShadow
+            } else {
+                MergeVerdict::Decline
+            };
+            (None, v, sorted_object_keys(obj, sort_keys))
+        }
+    };
+
+    let start_idx = if let Some((saved_declared, saved_decisions_len)) = saved {
+        if keys.starts_with(&pre_keys) {
+            pre_keys.len()
+        } else {
+            *declared = saved_declared;
+            decisions.truncate(saved_decisions_len);
+            0
+        }
+    } else {
+        0
+    };
+    decisions.push((path.clone(), final_verdict));
+
+    for &k in &keys[start_idx..] {
+        scan_object_entry(
+            obj, comments, k, sort_keys, declared, decisions, path, depth,
+        );
+    }
+    own_folded_keys
+}
+
 fn scan_merge_records<'v, 'c>(
     value: &'v OwnedValue,
     comments: &'c CommentTree,
@@ -11979,49 +12177,15 @@ fn scan_merge_records<'v, 'c>(
     let mut own_folded_keys: Option<Vec<String>> = None;
     match value {
         OwnedValue::Object(obj) => {
-            let keys: Vec<&'v str> = if let Some(record) = comments.meta().merge_record() {
-                match compute_validated_folded_keys(obj, comments, record, declared, sort_keys) {
-                    MergeVerdict::Fold(folded_keys) => {
-                        let order = folded_emit_key_order(obj, record, &folded_keys, sort_keys);
-                        if matches!(comments.anchor_mark(), Some(AnchorMark::Declares(_))) {
-                            own_folded_keys = Some(folded_keys.clone());
-                        }
-                        decisions.push((path.clone(), MergeVerdict::Fold(folded_keys)));
-                        order
-                    }
-                    MergeVerdict::Decline => {
-                        decisions.push((path.clone(), MergeVerdict::Decline));
-                        sorted_object_keys(obj, sort_keys)
-                    }
-                    MergeVerdict::DeclinePreMergeShadow => {
-                        let verdict = if obj.contains_key("<<") {
-                            MergeVerdict::DeclinePreMergeShadow
-                        } else {
-                            MergeVerdict::Decline
-                        };
-                        decisions.push((path.clone(), verdict));
-                        sorted_object_keys(obj, sort_keys)
-                    }
-                }
+            if let Some(record) = comments.meta().merge_record() {
+                own_folded_keys = scan_merge_record_object(
+                    obj, comments, record, sort_keys, declared, decisions, path, depth,
+                );
             } else {
-                sorted_object_keys(obj, sort_keys)
-            };
-            for k in keys {
-                if let Some(key_anc) = comments.key_anchor(k) {
-                    declared.shift_remove(key_anc);
-                }
-                if let Some(v) = obj.get(k) {
-                    path.push(TreeStep::Key(k));
-                    scan_merge_records(
-                        v,
-                        comments.field(k),
-                        sort_keys,
-                        declared,
-                        decisions,
-                        path,
-                        depth + 1,
+                for k in sorted_object_keys(obj, sort_keys) {
+                    scan_object_entry(
+                        obj, comments, k, sort_keys, declared, decisions, path, depth,
                     );
-                    path.pop();
                 }
             }
         }

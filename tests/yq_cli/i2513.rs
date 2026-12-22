@@ -40,11 +40,11 @@ const ROWS: &[(&str, &str, &str)] = &[
         ".item.b = 3",
         "item:\n  a: &y 1\n  b: 3\nz: *y\n",
     ),
-    // A source that is a sibling inside the merging mapping is written there too.
+    // A source that is a sibling inside the merging mapping is written there too (#9545 folds it).
     (
         "item:\n  x: &d {a: &y 1}\n  <<: *d\n  b: 2\nz: *y\n",
         ".item.b = 3",
-        "item:\n  x: &d {a: &y 1}\n  a: 1\n  b: 3\nz: *y\n",
+        "item:\n  x: &d {a: &y 1}\n  !!merge <<: *d\n  b: 3\nz: *y\n",
     ),
     // A `<<` sequence mixing an alias source (copied) with an inline one (kept).
     (
