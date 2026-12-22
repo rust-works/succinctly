@@ -4181,6 +4181,18 @@ fn yq_array_int_error<V: DocumentValue>(cursors: &[V::Cursor]) -> Option<EvalErr
         .flatten()
 }
 
+/// Whether a flow sequence cursor triggers a yq `sort` `!!int` parse error (#7141).
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn yq_flow_sort_has_int_error<C: DocumentCursor>(cursor: C) -> bool {
+    cursor
+        .value()
+        .as_array()
+        .and_then(|e| e.collect_cursors_checked().ok())
+        .is_some_and(|cs| cs.len() >= 2 && yq_array_int_error::<C::Value>(&cs).is_some())
+}
+
 /// [`yq_slices_to_empty_sequence`] for a target that may not be a string at all, in yq mode only:
 /// the answer a computed-bound slice needs once its target has left its cursor (#4569).
 ///

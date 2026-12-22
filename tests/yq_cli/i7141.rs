@@ -238,129 +238,31 @@ fn u64_int_tag_tostring_json_sort_and_explicit_int_tag_7141() -> Result<()> {
         let (_, err, code) = run_yq_stdin_with_stderr(".a | @base64", doc, &[])?;
         assert_eq!((error_line(&err), code), (b64, 1), "{doc:?}");
     }
+    let jf: &[&str] = &["-o", "json", "-I=0"];
+    #[rustfmt::skip]
     let errs: &[(&str, &str, &[&str], &str)] = &[
-        (
-            dec,
-            ".a | to_json",
-            &[],
-            "\"9223372036854775808\": value out of range",
-        ),
-        (
-            dec,
-            ".a | to_json(0)",
-            &[],
-            "\"9223372036854775808\": value out of range",
-        ),
-        (
-            dec,
-            ".a | @json",
-            &[],
-            "\"9223372036854775808\": value out of range",
-        ),
-        (
-            hex,
-            ".a | @json",
-            &[],
-            "\"8000000000000000\": value out of range",
-        ),
-        (
-            "a: !!int abc\n",
-            ".a | to_json",
-            &[],
-            "\"abc\": invalid syntax",
-        ),
+        (dec, ".a | to_json", &[], "\"9223372036854775808\": value out of range"),
+        (dec, ".a | to_json(0)", &[], "\"9223372036854775808\": value out of range"),
+        (dec, ".a | @json", &[], "\"9223372036854775808\": value out of range"),
+        (hex, ".a | @json", &[], "\"8000000000000000\": value out of range"),
+        ("a: !!int abc\n", ".a | to_json", &[], "\"abc\": invalid syntax"),
         ("a: !!int\n", ".a | to_json", &[], "\"\": invalid syntax"),
-        (
-            "a: !!int\n",
-            ".a",
-            &["-o", "json", "-I=0"],
-            "\"\": invalid syntax",
-        ),
-        (
-            "a: !!int \"\"\n",
-            ".a",
-            &["-o", "json", "-I=0"],
-            "\"\": invalid syntax",
-        ),
-        (
-            "a: !!int 9223372036854775808\n",
-            ".a",
-            &["-o", "json", "-I=0"],
-            "\"9223372036854775808\": value out of range",
-        ),
-        (
-            "a: !!int 18446744073709551616\n",
-            ".a",
-            &["-o", "json", "-I=0"],
-            "\"18446744073709551616\": value out of range",
-        ),
-        (
-            "a: !!int -9223372036854775809\n",
-            ".a",
-            &["-o", "json", "-I=0"],
-            "\"-9223372036854775809\": value out of range",
-        ),
-        (
-            "a: !!int \"0x8000000000000000\"\n",
-            ".a",
-            &["-o", "json", "-I=0"],
-            "\"8000000000000000\": value out of range",
-        ),
-        (
-            "a: !!int \"0o1000000000000000000000\"\n",
-            ".a",
-            &["-o", "json", "-I=0"],
-            "\"1000000000000000000000\": value out of range",
-        ),
-        (
-            "a: !!int 0x10000000000000000g\n",
-            ".a",
-            &["-o", "json", "-I=0"],
-            "\"10000000000000000g\": value out of range",
-        ),
-        (
-            "a: !!int 0xFFFFFFFFFFFFFFFFg\n",
-            ".a",
-            &["-o", "json", "-I=0"],
-            "\"FFFFFFFFFFFFFFFFg\": invalid syntax",
-        ),
-        (
-            "a: !!int null\n",
-            ".a | to_json",
-            &[],
-            "\"null\": invalid syntax",
-        ),
+        ("a: !!int\n", ".a", jf, "\"\": invalid syntax"),
+        ("a: !!int \"\"\n", ".a", jf, "\"\": invalid syntax"),
+        ("a: !!int 9223372036854775808\n", ".a", jf, "\"9223372036854775808\": value out of range"),
+        ("a: !!int 18446744073709551616\n", ".a", jf, "\"18446744073709551616\": value out of range"),
+        ("a: !!int -9223372036854775809\n", ".a", jf, "\"-9223372036854775809\": value out of range"),
+        ("a: !!int \"0x8000000000000000\"\n", ".a", jf, "\"8000000000000000\": value out of range"),
+        ("a: !!int \"0o1000000000000000000000\"\n", ".a", jf, "\"1000000000000000000000\": value out of range"),
+        ("a: !!int 0x10000000000000000g\n", ".a", jf, "\"10000000000000000g\": value out of range"),
+        ("a: !!int 0xFFFFFFFFFFFFFFFFg\n", ".a", jf, "\"FFFFFFFFFFFFFFFFg\": invalid syntax"),
+        ("a: !!int null\n", ".a | to_json", &[], "\"null\": invalid syntax"),
         ("a: !!int ~\n", ".a | to_json", &[], "\"~\": invalid syntax"),
-        (
-            "a: !!int 0X8000000000000000\n",
-            ".a",
-            &["-o", "json", "-I=0"],
-            "\"8000000000000000\": value out of range",
-        ),
-        (
-            "a: !!int 0x-8000000000000001\n",
-            ".a",
-            &["-o", "json", "-I=0"],
-            "\"-8000000000000001\": value out of range",
-        ),
-        (
-            "a: !!int 0x+8000000000000000\n",
-            ".a",
-            &["-o", "json", "-I=0"],
-            "\"+8000000000000000\": value out of range",
-        ),
-        (
-            "a: !!int 0o-1000000000000000000001\n",
-            ".a",
-            &["-o", "json", "-I=0"],
-            "\"-1000000000000000000001\": value out of range",
-        ),
-        (
-            "a: !<tag:yaml.org,2002:int> abc\n",
-            ".a",
-            &["-o", "json", "-I=0"],
-            "\"abc\": invalid syntax",
-        ),
+        ("a: !!int 0X8000000000000000\n", ".a", jf, "\"8000000000000000\": value out of range"),
+        ("a: !!int 0x-8000000000000001\n", ".a", jf, "\"-8000000000000001\": value out of range"),
+        ("a: !!int 0x+8000000000000000\n", ".a", jf, "\"+8000000000000000\": value out of range"),
+        ("a: !!int 0o-1000000000000000000001\n", ".a", jf, "\"-1000000000000000000001\": value out of range"),
+        ("a: !<tag:yaml.org,2002:int> abc\n", ".a", jf, "\"abc\": invalid syntax"),
     ];
     for &(doc, filter, flags, tail) in errs {
         let (_, err, code) = run_yq_stdin_with_stderr(filter, doc, flags)?;
