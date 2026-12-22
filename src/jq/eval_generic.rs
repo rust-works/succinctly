@@ -4076,8 +4076,109 @@ fn yq_node_tag<V: DocumentValue>(value: &V, cursor: Option<V::Cursor>) -> Option
         if plain_timestamp(&c, value) {
             return Some("!!timestamp".to_string());
         }
+        // #7141: go-yaml types an unsigned integer in `[2^63, 2^64)` as `!!int`.
+        if !c.canonicalize_numbers() {
+            if let Some(text) = c.plain_scalar_source(value) {
+                if crate::yaml::int_past_i64_failure(&text).is_some() {
+                    return Some("!!int".to_string());
+                }
+            }
+        }
     }
     None
+}
+
+/// Source text and `strconv.ParseInt` error for a YAML `!!int` scalar `ParseInt` refuses (#7141).
+struct YqIntFailure {
+    text: String,
+    parse_int: String,
+}
+
+impl YqIntFailure {
+    fn parse_float(&self) -> Option<String> {
+        let dec = !self.text.is_empty()
+            && self.text.bytes().all(|b| b.is_ascii_digit())
+            && self.text.parse::<f64>().is_ok_and(f64::is_finite);
+        if dec || crate::yaml::underscored_float_value(&self.text).is_some() {
+            return None;
+        }
+        let q = crate::jq::go_quote_bytes(self.text.as_bytes());
+        Some(format!("strconv.ParseFloat: parsing {q}: invalid syntax"))
+    }
+}
+
+/// Returns [`YqIntFailure`] for a plain YAML integer in `[2^63, 2^64)` or an invalid `!!int` tag.
+fn yq_cursor_int_failure<V: DocumentValue>(v: &V, c: Option<&V::Cursor>) -> Option<YqIntFailure> {
+    let c = c?;
+    if c.is_alias() {
+        return None;
+    }
+    if let Some(tag) = c
+        .explicit_tag()
+        .filter(|t| !crate::yaml::is_non_specific_tag(t))
+    {
+        if !matches!(tag, "!!int" | "!<tag:yaml.org,2002:int>") {
+            return None;
+        }
+        let text = {
+            let s = v.as_str()?;
+            let bad = matches!(
+                crate::yaml::resolve_tagged(&s, "!!int"),
+                Some(crate::yaml::ResolvedScalar::Str)
+            ) && crate::yaml::spelled_int_value(&s).is_none();
+            bad.then(|| s.into_owned())?
+        };
+        let parse_int = crate::yaml::tagged_int_failure(&text);
+        return Some(YqIntFailure { text, parse_int });
+    }
+    if c.canonicalize_numbers() {
+        return None;
+    }
+    let text = c.plain_scalar_source(v)?;
+    let parse_int = crate::yaml::int_past_i64_failure(&text)?;
+    Some(YqIntFailure {
+        text: text.into_owned(),
+        parse_int,
+    })
+}
+
+/// Checks a YAML scalar cursor for a `!!int` `ParseInt` failure on `to_json`/`@json` (#7141).
+#[cold]
+#[inline(never)]
+fn yq_cursor_json_int_error<V: DocumentValue>(v: &V, c: Option<&V::Cursor>) -> Option<EvalError> {
+    let fail = yq_cursor_int_failure(v, c)?;
+    Some(EvalError::decode_failure(format!(
+        "json: error calling MarshalJSON for type *yqlib.CandidateNode: {}",
+        fail.parse_int
+    )))
+}
+
+/// Checks a document array in yq `sort`/`min`/`max` for a `!!int` `ParseInt` failure (#7141).
+#[cold]
+#[inline(never)]
+fn yq_array_int_error<V: DocumentValue>(cursors: &[V::Cursor]) -> Option<EvalError> {
+    let (mut last, mut has_int, mut has_float) = (None, false, false);
+    for c in cursors {
+        let v = c.value();
+        if let Some(fail) = yq_cursor_int_failure(&v, Some(c)) {
+            if last.replace(fail).is_some() {
+                has_int = true;
+            }
+        } else {
+            match yq_type_tag(&v, Some(*c)).as_str() {
+                "!!int" => has_int = true,
+                "!!float" => has_float = true,
+                _ => {}
+            }
+        }
+    }
+    let fail = last?;
+    if has_int {
+        return Some(EvalError::decode_failure(fail.parse_int));
+    }
+    has_float
+        .then(|| fail.parse_float().map(EvalError::decode_failure))
+        .flatten()
 }
 
 /// [`yq_slices_to_empty_sequence`] for a target that may not be a string at all, in yq mode only:
@@ -8851,6 +8952,11 @@ fn owned_for_format<V: DocumentValue, S: EvalSemantics>(
     value: &V,
     cursor: Option<V::Cursor>,
 ) -> Result<OwnedValue, EvalError> {
+    if S::TAG == EvalTag::Yq && matches!(format_type, FormatType::Json | FormatType::YqJson(_)) {
+        if let Some(err) = yq_cursor_json_int_error(value, cursor.as_ref()) {
+            return Err(err);
+        }
+    }
     if let (FormatType::YqOutput(encoder), Some(node)) = (format_type, &cursor) {
         // #8181: `-e` reads the node the encoder is handed, by yq's rule; an encoder other than
         // YAML's prints an alias's target.
@@ -8875,7 +8981,13 @@ fn yq_cursor_to_json_result<S: EvalSemantics, V: DocumentValue>(
     trailing_newline: bool,
     optional: bool,
 ) -> Option<GenericResult<V>> {
-    if S::TAG != EvalTag::Yq || crate::yaml::merge_anchor_to_spec() {
+    if S::TAG != EvalTag::Yq {
+        return None;
+    }
+    if let Some(err) = cursor.and_then(|c| yq_cursor_json_int_error(&c.value(), Some(c))) {
+        return Some(GenericResult::Error(err));
+    }
+    if crate::yaml::merge_anchor_to_spec() {
         return None;
     }
     let c = cursor.filter(|c| c.may_have_merge_keys())?;
@@ -52301,14 +52413,20 @@ fn tag_forced_text<S: EvalSemantics, C: DocumentCursor>(
     value: &C::Value,
     owned: &OwnedValue,
 ) -> Option<super::value::SharableString> {
-    if S::TAG != EvalTag::Yq
-        || !matches!(owned, OwnedValue::Null | OwnedValue::Bool(_))
-        || cursor.is_alias()
-        || cursor.explicit_tag().is_none()
-    {
+    if S::TAG != EvalTag::Yq || cursor.is_alias() {
         return None;
     }
-    Some(value.as_str()?.into())
+    if matches!(owned, OwnedValue::Null | OwnedValue::Bool(_)) && cursor.explicit_tag().is_some() {
+        return Some(value.as_str()?.into());
+    }
+    if !cursor.canonicalize_numbers() && cursor.explicit_tag().is_none() {
+        if let Some(text) = cursor.plain_scalar_source(value) {
+            if crate::yaml::int_past_i64_failure(&text).is_some() {
+                return Some(text.into_owned().into());
+            }
+        }
+    }
+    None
 }
 
 /// The fields a key-listing builtin (`keys`, `keys_unsorted`, `length`, `has`) reads (#3556).
@@ -72166,6 +72284,11 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             // Format/Path/GetPath. Defensive today (see `Reverse`'s sibling
             // comment above for why).
             let mut cursors = owned_or_suppress!(elements.collect_cursors_checked(), optional);
+            if S::TAG == EvalTag::Yq && matches!(builtin, Builtin::Sort) && cursors.len() >= 2 {
+                if let Some(err) = yq_array_int_error::<V>(&cursors) {
+                    return GenericResult::Error(err);
+                }
+            }
             // #7260: an array of document numbers sorts on their parsed values, not on decoded
             // copies of every element; `[.]` keys a number as the number itself.
             if key.is_none_or(|f| unwrap_paren(f).is_identity()) {
@@ -72351,6 +72474,11 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             // yq has no element to pick and picks nothing (#4236).
             if cursors.is_empty() {
                 return GenericResult::None;
+            }
+            if S::TAG == EvalTag::Yq && cursors.len() >= 2 {
+                if let Some(err) = yq_array_int_error::<V>(&cursors) {
+                    return GenericResult::Error(err);
+                }
             }
             let keyed = match key_elements_generic::<S, V>(cursors, None, optional) {
                 Ok(keyed) => keyed,
