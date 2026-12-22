@@ -72,7 +72,7 @@ fn part2_alias_length_keys_and_tag_after_write_9354() -> Result<()> {
         run_yq_stdin_with_stderr(".s[].env.X = 9 | .z | keys", DOC_COMMON, JSON)?;
     assert_eq!((out.as_str(), code), ("", 1));
     assert!(
-        err.contains("cannot get keys of"),
+        err.contains("has no keys"),
         "expected keys error on alias node, got: {err:?}"
     );
 
