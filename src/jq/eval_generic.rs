@@ -62659,14 +62659,33 @@ fn yq_inherited_bind_slot(expr: &Expr) -> InheritedBindSlot {
         return InheritedBindSlot::NotFromVar;
     };
     let mut slot = tv.yq_bind_slot.clone();
+    let mut child_steps = Some(Vec::new());
     for stage in &stages[1..] {
         if yq_bind_stage_preserves_slot(stage) {
-            // keeps `slot`
+            if !matches!(
+                strip_parens(stage),
+                Expr::Identity | Expr::Builtin(Builtin::Select(_))
+            ) {
+                child_steps = None;
+            }
         } else if yq_bind_stage_steps_child(stage) {
-            slot = Some(YqBindSlot::Detached);
+            match (child_steps.as_mut(), strip_parens(stage)) {
+                (Some(s), Expr::Field(n)) => s.push(OwnedValue::String(n.as_str().into())),
+                (Some(s), Expr::Index { idx, key: None }) if *idx >= 0 => {
+                    s.push(OwnedValue::Int(*idx));
+                }
+                _ => child_steps = None,
+            }
+            slot = Some(YqBindSlot::Detached(None));
         } else {
             slot = None;
+            child_steps = None;
         }
+    }
+    if let (Some(YqBindSlot::Detached(st)), Some(steps)) =
+        (&mut slot, child_steps.filter(|s| !s.is_empty()))
+    {
+        *st = crate::jq::eval::alias_identity::descend_bound_stamp(tv, &steps);
     }
     match slot {
         Some(slot) => InheritedBindSlot::Slot(slot),
@@ -62749,17 +62768,15 @@ pub(crate) fn yq_bind_slot_from_origin<C: DocumentCursor>(
 }
 
 fn live_yq_bind_slot(steps: Vec<YqBindStep>) -> Option<YqBindSlot> {
+    let stamp = super::expr::BindStamp {
+        writes: crate::jq::eval::alias_identity::write_count(),
+        link: crate::jq::eval::alias_identity::bound_link(&steps),
+    };
     if steps.is_empty() && !yq_update_self_delete_is_armed() {
-        None
+        (!matches!(stamp.link, super::expr::BoundLink::Unknown))
+            .then(|| YqBindSlot::Built(Some(stamp)))
     } else {
-        let link = crate::jq::eval::alias_identity::bound_link(&steps);
-        Some(YqBindSlot::Live(
-            steps,
-            super::expr::BindStamp {
-                writes: crate::jq::eval::alias_identity::write_count(),
-                link,
-            },
-        ))
+        Some(YqBindSlot::Live(steps, stamp))
     }
 }
 
@@ -62779,7 +62796,7 @@ fn yq_bind_slot_from_origin_inner(
         InheritedBindSlot::NotFromVar => {}
     }
     if yq_expr_yields_detached_child(expr) {
-        return Some(YqBindSlot::Detached);
+        return Some(YqBindSlot::Detached(None));
     }
     match origin {
         Some(BindOrigin::Node { .. }) => {
@@ -62794,7 +62811,7 @@ fn yq_bind_slot_from_origin_inner(
             ..
         }) => {
             if *unplaced {
-                return (!chain.is_empty()).then_some(YqBindSlot::Detached);
+                return (!chain.is_empty()).then_some(YqBindSlot::Detached(None));
             }
             let mut steps = match base {
                 Some(_) => origin_path?,
@@ -75968,7 +75985,12 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
             if S::TAG == EvalTag::Yq {
                 vid.apply_tracked_origin(var);
             }
-            out.push((var.value.clone(), vid));
+            let val = if S::TAG == EvalTag::Yq && super::eval::alias_identity::active() {
+                super::eval::alias_identity::refresh_tracked_in_owned(var, value)
+            } else {
+                var.value.clone()
+            };
+            out.push((val, vid));
             Ok(())
         }
         // The bare `E[K]?` / `E[S:T]?` spelling: its `?` covers the

@@ -126,17 +126,30 @@ pub(crate) enum YqBindSlot {
     /// which has no parent in yq and acts as parentless in `del`), with what the binding knew of
     /// the node when it was made.
     Live(Vec<YqBindStep>, BindStamp),
-    /// Bound to a live node outside the current subtree (e.g. `.a.b as $v | .c | del($v)`):
-    /// has a parent in yq, so it deletes nothing in this subtree and does not stop earlier
-    /// deletions in a comma.
-    Detached,
+    /// Detached from current subtree or stepped from a bound var; optional alias stamp (#9445).
+    Detached(Option<BindStamp>),
     /// Bound *inside* a yq plain-assignment (`=`) LHS (`(.a as $y | ...) = 5`, #2643): yq's
     /// Pass 2 (`DontAutoCreate: true`) re-binds `$y` fresh from the document, so stepping into a
     /// missing mapping key on `$y` yields zero results instead of `null`.
     PlainAssignInner,
-    /// Bound to a value its source expression constructed (`{"d": 1} as $x`), so it is no node of
-    /// the document: writing it over an alias replaces the alias (#9022).
-    Built,
+    /// Constructed or root value (`{"d": 1} as $x`, `. as $r`), with optional alias stamp (#9445).
+    Built(Option<BindStamp>),
+}
+
+impl YqBindSlot {
+    pub(crate) fn has_live_or_stamp(&self) -> bool {
+        matches!(
+            self,
+            Self::Live(..) | Self::Detached(Some(_)) | Self::Built(Some(_))
+        )
+    }
+    pub(crate) fn clear_stamp(&self) -> Option<Self> {
+        match self {
+            Self::Detached(Some(_)) => Some(Self::Detached(None)),
+            Self::Built(Some(_)) => Some(Self::Built(None)),
+            _ => None,
+        }
+    }
 }
 
 /// The payload of an [`Expr::TrackedVar`] marker: the frozen value and
@@ -196,7 +209,7 @@ pub struct Tracked {
 impl Tracked {
     /// Whether the binding stands at no slot: none was recorded, or the value was constructed.
     pub(crate) fn has_no_yq_slot(&self) -> bool {
-        matches!(self.yq_bind_slot, None | Some(YqBindSlot::Built))
+        matches!(self.yq_bind_slot, None | Some(YqBindSlot::Built(_)))
     }
 }
 
