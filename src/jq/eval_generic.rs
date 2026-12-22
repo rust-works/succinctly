@@ -4245,64 +4245,96 @@ fn yq_array_int_error<V: DocumentValue>(cursors: &[V::Cursor]) -> Option<EvalErr
         .flatten()
 }
 
-/// Outcome of [`yq_int_fanout_dispatch`] (#7141): either the untouched `!!int` cursor node
-/// (`null + .a`, `null - .a`, `.a * null`) or a computed/errored owned result.
-enum YqIntOutcome<C> {
-    Passthrough(C),
-    Value(Result<OwnedValue, EvalError>),
-}
-
-/// Returns the cursor of a YAML `!!int` scalar `ParseInt` refuses (#7141).
+/// Returns whether `v`/`c` is a YAML `!!int` scalar `ParseInt` refuses (#7141).
+/// Kept out of line so hot recursive paths (`direct_cond_verdict_with`) hold no
+/// `Option<YqIntFailure>` temporary in debug builds (ADR-0025).
+#[cold]
 #[inline(never)]
-fn yq_scalar_int_node<V: DocumentValue>(item: &GenericItem<V>) -> Option<V::Cursor> {
-    scalar_node_of(item).filter(|c| yq_cursor_int_failure(&c.value(), Some(c)).is_some())
+fn yq_has_cursor_int_failure<V: DocumentValue>(v: &V, c: &V::Cursor) -> bool {
+    yq_cursor_int_failure(v, Some(c)).is_some()
 }
 
 /// Keeps the cursor of a YAML `!!int` scalar `ParseInt` refuses in `S::KeptNode` (0 bytes in jq).
-#[inline]
+/// Out of line like [`fanout_left_node`] so `binary_fanout_each_generic_with`'s closures hold no
+/// `Option<V::Cursor>` temporary in debug builds (ADR-0025).
+#[inline(never)]
 fn fanout_int_node<V: DocumentValue, S: EvalSemantics>(
     item: &GenericItem<V>,
 ) -> S::KeptNode<V::Cursor> {
     let node = if S::TAG == EvalTag::Yq {
-        yq_scalar_int_node(item)
+        scalar_node_of(item).filter(|c| yq_has_cursor_int_failure(&c.value(), c))
     } else {
         None
     };
     <S::KeptNode<V::Cursor> as super::eval::KeptNode<V::Cursor>>::keep(node)
 }
 
-/// Dispatches yq binary ops when either operand is a `!!int` cursor `ParseInt` refuses (#7141).
+/// Returns the yq binary op when either fanout operand is a `!!int` cursor `ParseInt` refuses
+/// (#7141). Out of line so `on_inner` stays flat in debug builds (ADR-0025).
+#[inline(never)]
+fn fanout_int_op<V: DocumentValue, S: EvalSemantics>(
+    rules: &BinaryFanoutRules,
+    left: S::KeptNode<V::Cursor>,
+    right: S::KeptNode<V::Cursor>,
+) -> Option<EmptyOperandOp> {
+    (S::TAG == EvalTag::Yq
+        && (super::eval::KeptNode::node(left).is_some()
+            || super::eval::KeptNode::node(right).is_some()))
+    .then_some(rules.empty)
+    .flatten()
+}
+
+/// Evaluates and pushes a yq binary op when either operand is a `!!int` cursor `ParseInt`
+/// refuses (#7141). Out of line and cold so `binary_fanout_each_generic_with`'s closures add
+/// neither locals nor stack temporaries on recursive calls (ADR-0025).
 #[cold]
 #[inline(never)]
-fn yq_int_fanout_dispatch<V: DocumentValue>(
+#[allow(clippy::too_many_arguments)] // STYLE-0004: avoids temporary arg tuples in on_inner (ADR-0025)
+fn yq_int_fanout_push<V: DocumentValue, S: EvalSemantics>(
+    rules: &BinaryFanoutRules,
     op: EmptyOperandOp,
-    left_val: &OwnedValue,
-    right_val: &OwnedValue,
-    left_cursor: Option<V::Cursor>,
-    right_cursor: Option<V::Cursor>,
-) -> YqIntOutcome<V::Cursor> {
+    outer_int: S::KeptNode<V::Cursor>,
+    inner_int: S::KeptNode<V::Cursor>,
+    left_node: S::KeptNode<V::Cursor>,
+    outer_val: &OwnedValue,
+    inner_val: &OwnedValue,
+    left_snap: &node_origin::OriginSnapshot,
+    result_detached: bool,
+    result_at_root: bool,
+    optional: bool,
+    abort: &StashedVerdict<Flow>,
+    sink: &mut dyn Sink<V>,
+) -> Demand {
+    debug_assert!(rules.left_major);
+    let lc = super::eval::KeptNode::node(outer_int);
+    let rc = super::eval::KeptNode::node(inner_int);
     let passthrough = match op {
-        EmptyOperandOp::Arith(ArithOp::Add | ArithOp::Sub) if left_val.is_null() => right_cursor,
-        EmptyOperandOp::Arith(ArithOp::Mul(_)) if right_val.is_null() => left_cursor,
+        EmptyOperandOp::Arith(ArithOp::Add | ArithOp::Sub) if outer_val.is_null() => rc,
+        EmptyOperandOp::Arith(ArithOp::Mul(_)) if inner_val.is_null() => lc,
         _ => None,
     };
-    let outcome = match passthrough {
-        Some(node) => YqIntOutcome::Passthrough(node),
-        None => {
-            let li = left_cursor.and_then(|c| yq_cursor_int_failure(&c.value(), Some(&c)));
-            let ri = right_cursor.and_then(|c| yq_cursor_int_failure(&c.value(), Some(&c)));
-            YqIntOutcome::Value(yq_int_binary_op(
-                op,
-                left_val,
-                right_val,
-                li.as_ref(),
-                ri.as_ref(),
-            ))
-        }
-    };
+    if let Some(node) = passthrough {
+        #[cfg(feature = "std")]
+        crate::jq::eval::alias_identity::clear_pending_loaded();
+        let _left = left_snap.enter_with(result_detached, result_at_root);
+        return sink.push(GenericItem::OneCursor(node));
+    }
+    let li = lc.and_then(|c| yq_cursor_int_failure(&c.value(), Some(&c)));
+    let ri = rc.and_then(|c| yq_cursor_int_failure(&c.value(), Some(&c)));
+    let res = yq_int_binary_op(op, outer_val, inner_val, li.as_ref(), ri.as_ref());
     #[cfg(feature = "std")]
     crate::jq::eval::alias_identity::clear_pending_loaded();
-    outcome
+    match res {
+        Ok(v) => {
+            let _left = left_snap.enter_with(result_detached, result_at_root);
+            sink.push(fanout_result::<V, S>(rules, left_node, outer_val, v, false))
+        }
+        Err(e) => abort.stop_with_downstream(
+            optional
+                .then_some(Flow::Exhausted)
+                .unwrap_or(Flow::Escaped(Control::Error(e))),
+        ),
+    }
 }
 
 /// Evaluates yq binary arithmetic or comparison when either operand is a `!!int` scalar `ParseInt`
@@ -31774,7 +31806,7 @@ fn direct_cond_verdict_with<S: EvalSemantics, V: DocumentValue>(
                     return matches!(op, CompareOp::Eq | CompareOp::Ne)
                         .then_some(matches!(op, CompareOp::Ne));
                 }
-                if S::TAG == EvalTag::Yq && yq_cursor_int_failure(&node, Some(cursor)).is_some() {
+                if S::TAG == EvalTag::Yq && yq_has_cursor_int_failure(&node, cursor) {
                     return None;
                 }
                 // A node that cannot be copied (a decode failure) raises on the general route.
@@ -46013,25 +46045,24 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
                 Ok(v) => v,
                 Err(control) => return abort.stop_with_downstream(Flow::Escaped(control)),
             };
-            let combined = match (
-                S::TAG,
-                rules.empty,
-                super::eval::KeptNode::node(outer_int),
-                super::eval::KeptNode::node(inner_int),
-            ) {
-                (EvalTag::Yq, Some(op), lc, rc) if lc.is_some() || rc.is_some() => {
-                    debug_assert!(rules.left_major);
-                    match yq_int_fanout_dispatch::<V>(op, &outer_val, &inner_val, lc, rc) {
-                        YqIntOutcome::Passthrough(node) => {
-                            let _left = left_snap.enter_with(result_detached, result_at_root);
-                            return sink.push(GenericItem::OneCursor(node));
-                        }
-                        YqIntOutcome::Value(res) => res,
-                    }
-                }
-                _ => combine(&outer_val, inner_val, rules.left_major),
-            };
-            match combined {
+            if let Some(op) = fanout_int_op::<V, S>(&rules, outer_int, inner_int) {
+                return yq_int_fanout_push::<V, S>(
+                    &rules,
+                    op,
+                    outer_int,
+                    inner_int,
+                    left_node,
+                    &outer_val,
+                    &inner_val,
+                    &left_snap,
+                    result_detached,
+                    result_at_root,
+                    optional,
+                    &abort,
+                    sink,
+                );
+            }
+            match combine(&outer_val, inner_val, rules.left_major) {
                 Ok(v) => {
                     let _left = left_snap.enter_with(result_detached, result_at_root);
                     // Built and pushed here, not by `push_empty_operand_result`: this push is on
