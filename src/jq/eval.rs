@@ -154354,8 +154354,16 @@ fn builtin_pick<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         StandardJson::Array(elements) => {
             // For arrays, pick specified indices
             let arr: Vec<_> = (*elements).collect();
+            let cursors = if S::TAG == EvalTag::Yq && super::presentation_bridge::active() {
+                // STYLE-0012: best-effort presentation cursor lookup; picked elements still
+                // materialize via `to_owned_or_suppress!` below.
+                elements.collect_cursors_checked().ok()
+            } else {
+                None
+            };
             let len = arr.len() as i64;
             let mut result = Vec::new();
+            let mut srcs: Vec<Option<super::value::SrcRef>> = Vec::new();
 
             for key in keys {
                 // #4257 (yq): an array is indexed by an integer, by a string that
@@ -154390,11 +154398,25 @@ fn builtin_pick<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     // become "".
                     // #2001: ...or_suppress -- see the Object arm above.
                     let owned = to_owned_or_suppress!(&arr[actual_idx as usize], optional);
+                    let (owned, src) =
+                        match cursors.as_ref().and_then(|cs| cs.get(actual_idx as usize)) {
+                            Some(c) => presented_at::<S, _>(c, owned),
+                            None => (owned, None),
+                        };
+                    record_entry_src(&mut srcs, result.len(), src);
                     result.push(owned);
                 }
                 // If index out of bounds, yq silently skips it
             }
-            QueryResult::Owned(OwnedValue::array_from(result))
+            let array = OwnedValue::array_from(result);
+            let array = if srcs.is_empty() {
+                array
+            } else {
+                array.with_source(alloc::rc::Rc::new(
+                    super::value::NodeSource::origin(0, 0).with_elems(srcs.into()),
+                ))
+            };
+            QueryResult::Owned(array)
         }
         // #1755: a decode failure on the scalar itself must raise
         // unconditionally, checked ahead of `optional` -- see
@@ -154409,7 +154431,7 @@ fn builtin_pick<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// (`"1"`, `"0x1"`, `"1_0"`), or an integral float that fits an `i64` (a JSON-sourced `1.0` is an
 /// index in yq; a YAML-sourced or literal one is not, and cannot be told apart here). `None` for
 /// everything else, which yq refuses.
-fn yq_pick_index(key: &OwnedValue) -> Option<i64> {
+pub(crate) fn yq_pick_index(key: &OwnedValue) -> Option<i64> {
     match key {
         OwnedValue::Int(i) | OwnedValue::NumberLiteral(NumberRepr::Int(i), _) => Some(*i),
         OwnedValue::String(text) => yq_parse_int64(text),
@@ -155908,6 +155930,21 @@ fn yq_omit_array_indices(arg_nodes: &[YqMatchNode<'static>]) -> BTreeSet<usize> 
     omit_indices
 }
 
+/// Record a bridged entry's or element's optional presentation handle at `pos` (ADR-0030 P2, #5003).
+#[inline]
+fn record_entry_src(
+    srcs: &mut Vec<Option<super::value::SrcRef>>,
+    pos: usize,
+    src: Option<super::value::SrcRef>,
+) {
+    if src.is_some() {
+        srcs.extend(core::iter::repeat_n(None, pos - srcs.len()));
+        srcs.push(src);
+    } else if !srcs.is_empty() {
+        srcs.push(None);
+    }
+}
+
 /// yq `pick` on an owned `StandardJson::Object`, matching each field by its [`YqMatchNode`] (#8262).
 #[cold]
 #[inline(never)]
@@ -155935,18 +155972,32 @@ fn yq_owned_object_pick<'a, W: Clone + AsRef<[u64]>>(
         Err(e) => return QueryResult::Error(e), // patchcov: coverage tolerate-line reason="pre-existing colliding_display_key error arm dedented when removing track_key_nodes (#6547)"
     };
     let mut result = super::eval_generic::ObjectBuilder::new();
-    for idx in picked_indices {
+    let mut srcs: Vec<Option<super::value::SrcRef>> = Vec::new();
+    let bridging = super::presentation_bridge::active();
+    for (pos, idx) in picked_indices.into_iter().enumerate() {
         let owned = match to_owned::<YqSemantics, _>(&checked[idx].value) {
             Ok(v) => v,
             Err(e) => return suppress_or_raise(e, optional),
         };
+        let (owned, src) = if bridging {
+            presented_at::<YqSemantics, _>(&checked[idx].value_cursor, owned)
+        } else {
+            (owned, None)
+        };
+        record_entry_src(&mut srcs, pos, src);
         result.note_key::<YqSemantics, _>(&keys[idx].0, &checked[idx].key_cursor);
         result.push::<YqSemantics>(keys[idx].0.clone(), owned);
     }
     if copied_merge && result.map().contains_key("<<") {
         result.set_copied_merge();
     }
-    QueryResult::Owned(OwnedValue::Object(result.finish()))
+    let object = result.finish();
+    let object = if srcs.is_empty() {
+        object
+    } else {
+        object_with_entry_srcs(object, srcs)
+    };
+    QueryResult::Owned(OwnedValue::Object(object))
 }
 
 /// yq `omit` on an owned `StandardJson::Object`, matching each field by its [`YqMatchNode`] (#8262).
@@ -155973,8 +156024,10 @@ fn yq_owned_object_omit<'a, W: Clone + AsRef<[u64]>>(
     }
     let kept_indices = yq_plan_owned_object_omit(&nodes, arg_nodes);
     let mut result = super::eval_generic::ObjectBuilder::new();
+    let mut srcs: Vec<Option<super::value::SrcRef>> = Vec::new();
+    let bridging = super::presentation_bridge::active();
     let mut guard = DisplayKeyGuard::default();
-    for idx in kept_indices {
+    for (pos, idx) in kept_indices.into_iter().enumerate() {
         let (key, is_fallback) = &keys[idx];
         if !guard.check(result.map(), key, *is_fallback) {
             return QueryResult::Error(EvalError::colliding_display_key(key));
@@ -155983,13 +156036,25 @@ fn yq_owned_object_omit<'a, W: Clone + AsRef<[u64]>>(
             Ok(v) => v,
             Err(e) => return suppress_or_raise(e, optional),
         };
+        let (owned, src) = if bridging {
+            presented_at::<YqSemantics, _>(&checked[idx].value_cursor, owned)
+        } else {
+            (owned, None)
+        };
+        record_entry_src(&mut srcs, pos, src);
         result.note_key::<YqSemantics, _>(key, &checked[idx].key_cursor);
         result.push::<YqSemantics>(key.clone(), owned);
     }
     if copied_merge && result.map().contains_key("<<") {
         result.set_copied_merge();
     }
-    QueryResult::Owned(OwnedValue::Object(result.finish()))
+    let object = result.finish();
+    let object = if srcs.is_empty() {
+        object
+    } else {
+        object_with_entry_srcs(object, srcs)
+    };
+    QueryResult::Owned(OwnedValue::Object(object))
 }
 
 fn is_omit_key_meta_assign(e: &Expr) -> bool {
@@ -156124,16 +156189,38 @@ fn builtin_omit<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             StandardJson::Array(elements) => {
                 let omit_indices = yq_omit_array_indices(&arg_nodes);
                 let arr: Vec<_> = (*elements).collect();
+                let cursors = if super::presentation_bridge::active() {
+                    // STYLE-0012: best-effort presentation cursor lookup; surviving elements still
+                    // materialize via `to_owned` and `suppress_or_raise` below.
+                    elements.collect_cursors_checked().ok()
+                } else {
+                    None
+                };
                 let mut kept = vec_with_capacity(arr.len());
+                let mut srcs: Vec<Option<super::value::SrcRef>> = Vec::new();
                 for (index, elem) in arr.iter().enumerate() {
                     if !omit_indices.contains(&index) {
-                        match to_owned::<YqSemantics, _>(elem) {
-                            Ok(v) => kept.push(v),
+                        let owned = match to_owned::<YqSemantics, _>(elem) {
+                            Ok(v) => v,
                             Err(e) => return suppress_or_raise(e, optional),
-                        }
+                        };
+                        let (owned, src) = match cursors.as_ref().and_then(|cs| cs.get(index)) {
+                            Some(c) => presented_at::<YqSemantics, _>(c, owned),
+                            None => (owned, None),
+                        };
+                        record_entry_src(&mut srcs, kept.len(), src);
+                        kept.push(owned);
                     }
                 }
-                QueryResult::Owned(OwnedValue::array_from(kept))
+                let array = OwnedValue::array_from(kept);
+                let array = if srcs.is_empty() {
+                    array
+                } else {
+                    array.with_source(alloc::rc::Rc::new(
+                        super::value::NodeSource::origin(0, 0).with_elems(srcs.into()),
+                    ))
+                };
+                QueryResult::Owned(array)
             }
             _ => yq_omit_unchanged::<W>(value),
         };
