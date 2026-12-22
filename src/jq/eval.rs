@@ -3706,8 +3706,8 @@ pub mod alias_identity {
             let rehomed = rehomed_table(self, pre.or(self.pristine.as_ref()), &replaced, None);
             let src = rehomed.as_ref().unwrap_or(self);
 
-            let mut new_groups = Vec::new();
-            for (def, aliases) in &src.groups {
+            let (mut new_groups, mut new_orig_defs) = (Vec::new(), Vec::new());
+            for (orig_def, (def, aliases)) in src.orig_defs.iter().zip(&src.groups) {
                 if let Some(new_def) = strip_prefix(def, &resolved) {
                     let new_aliases: Vec<Vec<OwnedValue>> = aliases
                         .iter()
@@ -3715,6 +3715,7 @@ pub mod alias_identity {
                         .collect();
                     if !new_aliases.is_empty() {
                         new_groups.push((new_def, new_aliases));
+                        new_orig_defs.push(orig_def.clone());
                     }
                 }
             }
@@ -3831,6 +3832,7 @@ pub mod alias_identity {
                 .with_external_groups(new_external_groups)
                 .with_merged(new_merged)
                 .with_merged_mappings(new_mappings);
+            table.orig_defs = new_orig_defs;
             table.external_merged = new_external_merged;
             table.root_is_alias = root_is_alias;
             if !table.merged.is_empty() {

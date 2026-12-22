@@ -75989,17 +75989,13 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
             if S::TAG == EvalTag::Yq {
                 vid.apply_tracked_origin(var);
             }
-            let val = match (S::TAG == EvalTag::Yq && super::eval::alias_identity::active())
+            let refreshed = (S::TAG == EvalTag::Yq && super::eval::alias_identity::active())
                 .then(|| super::eval::alias_identity::refresh_tracked(var, value))
-                .flatten()
-            {
-                Some(v) => {
-                    vid = vid.rebuilt();
-                    v
-                }
-                None => var.value.clone(),
-            };
-            out.push((val, vid));
+                .flatten();
+            if refreshed.is_some() {
+                vid = vid.rebuilt();
+            }
+            out.push((refreshed.unwrap_or_else(|| var.value.clone()), vid));
             Ok(())
         }
         // The bare `E[K]?` / `E[S:T]?` spelling: its `?` covers the
