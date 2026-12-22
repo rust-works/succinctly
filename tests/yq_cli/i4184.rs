@@ -126,11 +126,8 @@ fn test_bare_object_collects_across_context_4184() -> Result<()> {
             "{\"n\":1,\"m\":5}\n{\"n\":3,\"m\":7}\n",
         ),
     ] {
-        assert_eq!(
-            run_yq_stdin(filter, doc, args)?,
-            expected,
-            "{filter} over {doc}"
-        );
+        let (out, code) = run_yq_stdin(filter, doc, args)?;
+        assert_eq!((out.as_str(), code), (expected, 0), "{filter} over {doc}");
     }
     Ok(())
 }
@@ -161,10 +158,8 @@ fn test_bare_object_context_errors_4184() -> Result<()> {
 #[test]
 fn test_bare_object_eval_all_and_repeat_var_4184() -> Result<()> {
     let ea_args = &["ea", "-o=json", "-I=0"];
-    assert_eq!(
-        run_yq_stdin("{.k}", "k: [{x: 1}]\n---\nk: [{y: 2}]\n", ea_args)?,
-        "2\n"
-    );
+    let (out, code) = run_yq_stdin("{.k}", "k: [{x: 1}]\n---\nk: [{y: 2}]\n", ea_args)?;
+    assert_eq!((out.as_str(), code), ("2\n", 0));
     let (stdout, stderr, code) =
         run_yq_stdin_with_stderr("{.k}", "k: [1, 2]\n---\nk: [3]\n", ea_args)?;
     assert_eq!(stdout, "");
@@ -235,11 +230,8 @@ fn test_bare_object_eval_all_and_repeat_var_4184() -> Result<()> {
         ("[[1,2],[3,4]]", "{., .}", "1\n2\n3\n4\n"),
         ("[[1,2],[3,4]]", "{., ., .}", "1\n2\n2\n4\n9\n12\n12\n16\n"),
     ] {
-        assert_eq!(
-            run_yq_stdin(filter, doc, args)?,
-            expected,
-            "{filter} over {doc}"
-        );
+        let (out, code) = run_yq_stdin(filter, doc, args)?;
+        assert_eq!((out.as_str(), code), (expected, 0), "{filter} over {doc}");
     }
     Ok(())
 }
