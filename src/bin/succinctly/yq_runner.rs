@@ -29764,6 +29764,31 @@ fn split_yaml_encoder(expr: &Expr) -> Option<(Expr, usize, bool)> {
     Some((inner, indent, trailing_newline))
 }
 
+/// The single `\(expr)` slot of a yq string interpolation when `expr` is a container construction
+/// piped into `tostring`, so it runs against the live cursor and keeps source style (#6933).
+fn single_interpolation_slot(expr: &Expr) -> Option<&Expr> {
+    let Expr::StringInterpolation(parts) = expr else {
+        return None;
+    };
+    let [succinctly::jq::StringPart::Expr(slot)] = parts.as_slice() else {
+        return None;
+    };
+    match slot {
+        Expr::Pipe(stages)
+            if matches!(
+                stages.as_slice(),
+                [
+                    Expr::Array(_) | Expr::Object(_),
+                    Expr::Builtin(Builtin::ToString)
+                ]
+            ) =>
+        {
+            Some(slot)
+        }
+        _ => None,
+    }
+}
+
 /// Renders a YAML container with its presentation tree for `to_yaml`, `@yaml` or `tostring`
 /// (#6933).
 fn format_yaml_value_from_tree(
@@ -29776,14 +29801,23 @@ fn format_yaml_value_from_tree(
         value,
         OwnedValue::Array(_) | OwnedValue::Object(_)
     ));
-    let styled_tree = if jq::tostring_style::carried_by(value) {
+    let needs_style = jq::tostring_style::carried_by(value);
+    // #8909: a collection holding a dangling alias writes its value so `from_yaml` can read it
+    // back (ADR-0018 rule 4(a)); a bare root alias keeps `*name` as in yq.
+    let needs_anchor = tree.alias_name().is_none() && holds_alias_mark(tree);
+    let adjusted_tree = if needs_style || needs_anchor {
         let mut cloned = tree.clone();
-        apply_tostring_styles(value, None, &mut cloned);
+        if needs_style {
+            apply_tostring_styles(value, None, &mut cloned);
+        }
+        if needs_anchor {
+            enforce_anchor_soundness(value, &mut cloned, false);
+        }
         Some(cloned)
     } else {
         None
     };
-    let tree = styled_tree.as_ref().unwrap_or(tree);
+    let tree = adjusted_tree.as_ref().unwrap_or(tree);
     let config = OutputConfig {
         indent_str: " ".repeat(indent),
         ..OutputConfig::read_back_probe(false)
@@ -29957,15 +29991,23 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         if rewritten.is_some() || reshape_presentation::needed(&inner) {
             let run_expr = rewritten.as_ref().unwrap_or(&inner);
             let reports_before = sink.report_count();
-            let results = evaluate_yaml_cursor_core(
-                cursor,
-                run_expr,
-                sink,
-                true,
-                false,
-                sort_keys,
-                CoreRoute::for_encoder(None),
-            )?;
+            let results = if rewritten.is_some() {
+                let out = evaluate_yaml_cursor_in_document(
+                    cursor, run_expr, sink, true, false, sort_keys,
+                )?;
+                clear_last_dom_origins();
+                out
+            } else {
+                evaluate_yaml_cursor_core(
+                    cursor,
+                    run_expr,
+                    sink,
+                    true,
+                    false,
+                    sort_keys,
+                    CoreRoute::for_encoder(None),
+                )?
+            };
             if sink.report_count() > reports_before {
                 return Ok(Vec::new());
             }
@@ -29997,6 +30039,23 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     .collect());
             }
         }
+    } else if let Some(slot) = single_interpolation_slot(expr)
+        .filter(|_| !cursor.index().is_json_sourced() && pristine_override.is_none())
+    {
+        let results = evaluate_yaml_cursor_core(
+            cursor,
+            slot,
+            sink,
+            need_comments,
+            strip_style,
+            sort_keys,
+            CoreRoute::for_encoder(None),
+        )?;
+        return Ok(results
+            .into_iter()
+            .take(1)
+            .map(|(v, _)| (v, CommentTree::empty()))
+            .collect());
     }
     // Snapshot alias-sync context from the pristine document *before*
     // evaluation, only when it could possibly matter (#711): an

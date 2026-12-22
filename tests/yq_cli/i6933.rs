@@ -2,7 +2,9 @@
 //! style, comments, anchors, and aliases for values copied, constructed, reshaped, or reordered
 //! from the document, including under `-o=json` and `-P`.
 //!
-//! Every expected output was captured live from pinned yq v4.53.3.
+//! Every expected output was captured live from pinned yq v4.53.3, except dangling aliases inside
+//! collections (`[.b] | to_yaml`, `{"k": .b} | to_yaml`), which dereference per ADR-0018 rule 4(a)
+//! and #8909.
 
 use anyhow::Result;
 
@@ -71,13 +73,13 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     ("# h\n- 1 # a\n- 2 # b\n", &[], ". | sort | to_yaml", "# h\n- 1 # a\n- 2 # b\n\n"),
     ("# h\n- 1 # a\n- 2 # b\n", &[], ". | reverse | to_yaml", "# h\n- 2 # b\n- 1 # a\n\n"),
     ("# h\n- 1 # a\n- 2 # b\n# foot\n", &[], ". | sort | to_yaml", "# h\n- 1 # a\n- 2 # b\n# foot\n\n"),
-    // Anchors and aliases (flow and block).
+    // Anchors and aliases (flow and block); dangling aliases in collections dereference (#8909).
     (ALIAS, &[], "[.a] | to_yaml", "- &a {p: 1}\n\n"),
     (ALIAS, &[], "{\"k\": .a} | to_yaml", "k: &a {p: 1}\n\n"),
     (ALIAS, &[], "{\"k\": .a} | .k | to_yaml", "&a {p: 1}\n\n"),
     ("a: &a\n  p: 1\n", &[], "{\"k\": .a} | .k | to_yaml", "&a\np: 1\n\n"),
-    (ALIAS, &[], "[.b] | to_yaml", "- *a\n\n"),
-    (ALIAS, &[], "{\"k\": .b} | to_yaml", "k: *a\n\n"),
+    (ALIAS, &[], "[.b] | to_yaml", "- {p: 1}\n\n"),
+    (ALIAS, &[], "{\"k\": .b} | to_yaml", "k: {p: 1}\n\n"),
     (ALIAS, &[], "{\"k\": .b} | .k | to_yaml", "*a\n\n"),
     (ALIAS, &[], "[.a, .b] | to_yaml", "- &a {p: 1}\n- *a\n\n"),
     // `-p json` keeps block style (no YAML flow style to preserve).
