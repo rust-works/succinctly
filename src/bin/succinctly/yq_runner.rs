@@ -11396,7 +11396,7 @@ fn compute_validated_folded_keys<'v, 'c>(
         if let MergeSlotRecord::Merge(entry) = slot {
             let slot_decl = slot_declared(merge_idx);
             merge_idx += 1;
-            if entry.anchors.is_empty() {
+            if entry.anchors.is_empty() && !entry.is_sequence {
                 return MergeVerdict::Decline;
             }
             for anchor in &entry.anchors {
@@ -13781,7 +13781,9 @@ fn apply_self_delete_batches(
                         });
                     }
                 }
-                jq::RemovalOp::Root | jq::RemovalOp::MergeCleared(_) => return None,
+                jq::RemovalOp::Root
+                | jq::RemovalOp::MergeCleared(_)
+                | jq::RemovalOp::MergeListIndices(..) => return None,
             }
         }
         if !targets.is_empty() {
@@ -29383,6 +29385,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let alias_rebased;
     let rebased_groups;
     let cleared_merges;
+    let trimmed_merges;
     // #9000, #9001: a write that replaced a container above an anchor or a merge source took the
     // sharing apart.
     let detached;
@@ -29435,6 +29438,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             alias_rebased = alias_identity::was_rebased();
             rebased_groups = alias_identity::rebased_groups();
             cleared_merges = alias_identity::cleared_merges();
+            trimmed_merges = alias_identity::trimmed_merge_lists();
             detached = alias_identity::detached_tables();
             *self_del_batches.borrow_mut() = jq::yq_self_delete_log::take();
             drop(self_del_guard);
@@ -29500,6 +29504,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             alias_rebased = alias_identity::was_rebased();
             rebased_groups = alias_identity::rebased_groups();
             cleared_merges = alias_identity::cleared_merges();
+            trimmed_merges = alias_identity::trimmed_merge_lists();
             detached = alias_identity::detached_tables();
             drop(self_del_guard);
             drop(alias_identity_guard.take());
@@ -29909,6 +29914,41 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     if let Some(steps) = steps {
                         if let Some(node) = comment_tree_at_path_mut(comments, &steps) {
                             node.meta_mut().clear_merge_record();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let (false, Ok(docs)) = (trimmed_merges.is_empty(), &mut docs) {
+        for (_, comments) in docs {
+            for (path, indices) in &trimmed_merges {
+                let steps: Option<Vec<_>> = path
+                    .iter()
+                    .map(|s| {
+                        s.as_str()
+                            .map(TreeStep::Key)
+                            .or_else(|| usize::try_from(s.as_i64()?).ok().map(TreeStep::Index))
+                    })
+                    .collect();
+                if let Some(mut meta) = steps
+                    .as_deref()
+                    .and_then(|s| comment_tree_at_path_mut(comments, s))
+                    .map(CommentTree::meta_mut)
+                {
+                    if let Some(MergeSlotRecord::Merge(e)) = meta.merge_record_mut().and_then(|r| {
+                        r.slots
+                            .iter_mut()
+                            .find(|s| matches!(s, MergeSlotRecord::Merge(e) if e.is_sequence))
+                    }) {
+                        if indices.is_empty() {
+                            e.anchors.clear();
+                        } else {
+                            let n = e.anchors.len();
+                            for &i in indices.iter().rev().filter(|&&i| i < n) {
+                                e.anchors.remove(i);
+                            }
                         }
                     }
                 }
@@ -32461,7 +32501,7 @@ fn render_block_merge_entry(
             .or(entry.key_comment.as_deref())
             .map_or_else(String::new, |c| comment_suffix_text(c, indent));
         format!("{indent}!!merge <<: *{}{comment_suffix}", entry.anchors[0])
-    } else if entry.seq_is_flow {
+    } else if entry.seq_is_flow || entry.anchors.is_empty() {
         let aliases: Vec<String> = entry.anchors.iter().map(|a| format!("*{a}")).collect();
         let comment_suffix = entry
             .line_comment
