@@ -7696,14 +7696,9 @@ Residual divergences remain, all in cases yq itself reaches through its node mod
 - **What reading grows** ([#8125](https://github.com/rust-works/succinctly/issues/8125)). yq turns a null it reads a field from into a mapping holding that field, so a later read of the same node sees more than here: `{(.m): .[]}` over an empty document answers once more in yq, and `{(.m): 1}, .` prints `{"m": null}` second.
   A mapping under a `!!null` tag (`n: !!null {a: 1}`) is read here as the mapping, where yq reads a null, so `.n` prints it and a `.[]` over it answers once more here.
 - **Several inputs.** After a fan-out (`.[] | {.k}`), yq runs `COLLECT_OBJECT` once over every
-  matching node, so `N` is the node count and the size check spans all of them;
-  `succinctly yq` builds each input's object on its own. `.[] | {.k}` over elements whose `k`
-  has different lengths is the `CollectObject: mismatching node sizes` error in yq and no output
-  here, and `[.l[] | {.nope}]` is `[{}]` in yq and `[{},{}]` here (#4184). Pair-only
-  constructions are unaffected (one object per node either way) unless a pair can be empty
-  (#4193): then the fold spans every node too, so `.v[] | {"n": .p, "m": (.q | select(. > 1))}`
-  over three nodes of which the middle one has no `m` is nothing in yq, and `{"n":1,"m":5}
-  {"n":3,"m":7}` here.
+  matching node, so `N` is the node count and the size check spans all of them.
+  Since [#4184](https://github.com/rust-works/succinctly/issues/4184), `succinctly yq` routes a `{...}` holding a bare entry through `eval_yq_context_pipe` (`YqListStage::CollectObject`), so `.[] | {.k}` over elements whose `k` has different lengths raises `CollectObject: mismatching node sizes`, `[.l[] | {.nope}]` is `[{}]`, and `map({.k})` and `ea '{.k}'` collect across the whole context list too.
+  Each `key: value` pair in a `{...}` produces one inner sequence slot per context node, so pair-only constructions agree node-for-node with yq (verified against yq v4.53.3: `.v[] | {"n": .p, "m": (.q | select(. > 1))}` over three nodes of which the middle one has no `m` is `{"n":1,"m":5}` and `{"n":3,"m":7}` in both).
 - **`,` over two reads of one variable (#4183).** A `,` drops its right operand when both operands
   are the very same list (a pointer comparison in `operator_union.go`), and a variable read hands back
   the list the variable is stored in, so `[1] as $z | ($z, $z)` is `[1]` once, as `., .` is, and
@@ -7715,8 +7710,8 @@ Residual divergences remain, all in cases yq itself reaches through its node mod
   and reads as nothing (`.items[] as $i | $i.name, $i.id` prints only the names); `succinctly yq`
   parses it that way now. The collapse is keyed on the variable's name, so a variable the host binds
   (`--arg`, an extension real yq has no flag for, and `$index` under `--split-exp`) follows the same
-  rule unverified. Not matched: a bare entry of an object, where the collapse shows differently
-  (`[[1,2],[3,4]] as $z | {$z, $z}` is `1 2 3 4` in yq and `1 2 2 4 9 12 12 16` here).
+  rule unverified.
+  Two trailing bare entries of an object with the same list identity collapse the same way since [#4184](https://github.com/rust-works/succinctly/issues/4184), so `[[1,2],[3,4]] as $z | {$z, $z}` is `1 2 3 4` and `{., .}` is `{.}` as in yq.
 - **A parenthesized pair (#4185).** `{"x": 1, ("a": 2)}` is `{"x":1,"a":2}` in yq (`:` is an
   ordinary binary operator). `succinctly yq` flattens a parenthesised run of pairs at an entry
   position into the object's own entries, in order (`{("a": 2, ("b": 3))}` is `{"a":2,"b":3}`);

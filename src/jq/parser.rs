@@ -5886,6 +5886,7 @@ fn yq_map_union_body_over_the_list(
     let has_list_key = yq_stage_has_list_key(body);
     let owned_by_the_list = has_flat_union(body)
         || yq_has_flat_built_once_stage(body)
+        || super::eval_generic::yq_has_flat_bare_object(body)
         || has_flat_reemit_stage(body)
         || (var_stage_once && has_flat_once_stage(body, env_args_pseudo))
         || has_list_key;
@@ -9249,6 +9250,11 @@ impl<'a> Parser<'a> {
             }
         }
 
+        // #4184: collapse two trailing bare entries with the same yq list identity
+        // (`[[1,2],[3,4]] as $z | {$z, $z}` is `1 2 3 4`, and `{., .}` is `{.}`).
+        if self.mode == ParserMode::Yq && entries.len() >= 2 {
+            collapse_yq_bare_object_tail(&mut entries);
+        }
         if self.spell_tilde_keys {
             Self::spell_tilde_entries(&mut entries, &tilde_entries, &self.spelled_nulls);
         }
@@ -18350,6 +18356,21 @@ impl<'a> Parser<'a> {
 /// both print 4 lines, where unwrapping the inner pair back to `.`
 /// would collapse the outer pair too and print 2. A one-branch union
 /// evaluates to exactly its branch, so nothing else changes.
+/// #4184: yq's `{...}` is `COLLECT_OBJECT` over a `UNION` of entries, so the same
+/// pointer-compare tail collapse as [`yq_union`] applies to two trailing bare entries.
+#[cold]
+#[inline(never)]
+fn collapse_yq_bare_object_tail(entries: &mut Vec<ObjectEntry>) {
+    let tail = &entries[entries.len() - 2..];
+    if matches!(tail[0].key, ObjectKey::Bare) && matches!(tail[1].key, ObjectKey::Bare) {
+        let key = |e: &Expr| yq_union_list_identity(e, Some(YqUnionList::Input), true);
+        let (left, right) = (key(&tail[0].value), key(&tail[1].value));
+        if left.is_some() && left == right {
+            entries.pop();
+        }
+    }
+}
+
 fn yq_union(mut exprs: Vec<Expr>) -> Expr {
     if exprs.len() >= 2 {
         let tail = &exprs[exprs.len() - 2..];
