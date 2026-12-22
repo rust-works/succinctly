@@ -2725,7 +2725,7 @@ pub mod alias_identity {
         vec_with_capacity, Expr, MergeFlags, MergedMapping, MergedMember, MergedSlot, MergedSource,
         NumberRepr, ObjectMap, OwnedValue, RemovalOp, YqBindSlot, YqBindStep,
     };
-    use crate::jq::expr::{BindStamp, BoundLink, MetaSlot};
+    use crate::jq::expr::{BindStamp, BoundLink};
     use alloc::borrow::Cow;
     use alloc::rc::Rc;
     use alloc::vec::Vec;
@@ -3322,16 +3322,19 @@ pub mod alias_identity {
                     .collect()
             };
             let mut groups = Vec::new();
+            let push_links = |dst: &mut Vec<Vec<OwnedValue>>, target: AliasLink| {
+                for (_, p) in link.iter().filter(|(to, _)| *to == target) {
+                    if !dst.contains(p) {
+                        dst.push(p.clone());
+                    }
+                }
+            };
             let mut orig_defs = Vec::new();
             for (idx, (orig_def, (def, aliases))) in
                 self.orig_defs.iter().zip(&self.groups).enumerate()
             {
                 let mut aliases = kept(aliases);
-                aliases.extend(
-                    link.iter()
-                        .filter(|(to, _)| *to == AliasLink::Group(idx))
-                        .map(|(_, position)| position.clone()),
-                );
+                push_links(&mut aliases, AliasLink::Group(idx));
                 if !aliases.is_empty() {
                     groups.push((def.clone(), aliases));
                     orig_defs.push(orig_def.clone());
@@ -3343,11 +3346,7 @@ pub mod alias_identity {
                 .enumerate()
                 .map(|(idx, members)| {
                     let mut members = kept(members);
-                    members.extend(
-                        link.iter()
-                            .filter(|(to, _)| *to == AliasLink::External(idx))
-                            .map(|(_, position)| position.clone()),
-                    );
+                    push_links(&mut members, AliasLink::External(idx));
                     members
                 })
                 .collect();
@@ -3360,6 +3359,7 @@ pub mod alias_identity {
             next.alias_count = fresh.alias_count;
             next.external_groups = fresh.external_groups;
             next.external_by_member = fresh.external_by_member;
+            next.detached |= !cut.is_empty() || !link.is_empty();
             if !cut.is_empty() {
                 next.external_written.borrow_mut().retain(|(_, canon)| {
                     !position_key(canon).is_some_and(|key| cut.contains(&key))
@@ -3625,8 +3625,8 @@ pub mod alias_identity {
 
         /// Restricts this table to the subtree rooted at `prefix` (following aliases along
         /// `prefix`), returning `None` when no tracked alias groups or merged members remain under
-        /// it (#8281).
-        fn descend_prefix(&self, prefix: &[OwnedValue]) -> Option<Self> {
+        /// it (#8281, #9438).
+        fn descend_prefix(&self, prefix: &[OwnedValue], pre: Option<&OwnedValue>) -> Option<Self> {
             fn strip_prefix(path: &[OwnedValue], prefix: &[OwnedValue]) -> Option<Vec<OwnedValue>> {
                 if path.len() < prefix.len() {
                     return None;
@@ -3655,36 +3655,42 @@ pub mod alias_identity {
                 }
             }
 
+            // Re-home anchors, nested aliases, and merges outside `resolved` onto survivors (#9438).
+            let outside = |pos: &[OwnedValue]| !path_starts_with(pos, &resolved);
+            let replaced = Replaced {
+                above: &outside,
+                at_or_above: &outside,
+                changed: &|_| true,
+                at_anchor: false,
+            };
+            let rehomed = rehomed_table(self, pre.or(self.pristine.as_ref()), &replaced, None);
+            let src = rehomed.as_ref().unwrap_or(self);
+
             let mut new_groups = Vec::new();
-            let mut new_external_groups = Vec::new();
-            for (def, aliases) in &self.groups {
-                let new_aliases: Vec<Vec<OwnedValue>> = aliases
-                    .iter()
-                    .filter_map(|alias| strip_prefix(alias, &resolved))
-                    .collect();
+            for (def, aliases) in &src.groups {
                 if let Some(new_def) = strip_prefix(def, &resolved) {
+                    let new_aliases: Vec<Vec<OwnedValue>> = aliases
+                        .iter()
+                        .filter_map(|alias| strip_prefix(alias, &resolved))
+                        .collect();
                     if !new_aliases.is_empty() {
                         new_groups.push((new_def, new_aliases));
                     }
-                } else if new_aliases.len() >= 2 {
-                    // Anchor lives outside `resolved`, while 2+ aliases survive inside it: keep
-                    // them as an external-anchor sibling group so writes through any sibling
-                    // mirror across all siblings while direct replacement stays positional (#8281).
-                    new_external_groups.push(new_aliases);
                 }
             }
-            for members in &self.external_groups {
+            let mut new_external_groups = Vec::new();
+            for members in &src.external_groups {
                 let kept: Vec<Vec<OwnedValue>> = members
                     .iter()
                     .filter_map(|member| strip_prefix(member, &resolved))
                     .collect();
-                if kept.len() >= 2 {
+                if !kept.is_empty() {
                     new_external_groups.push(kept);
                 }
             }
 
             let mut new_merged = Vec::new();
-            for m in &self.merged {
+            for m in &src.merged {
                 let Some(member) = strip_prefix(&m.member, &resolved) else {
                     continue;
                 };
@@ -3694,6 +3700,15 @@ pub mod alias_identity {
                 let Some(render_home) = strip_prefix(&m.render_home, &resolved) else {
                     continue;
                 };
+                let own_merge = |h: &[OwnedValue]| {
+                    member.split_last().is_some_and(|(_, map)| {
+                        path_starts_with(h, map)
+                            && matches!(h.get(map.len()), Some(OwnedValue::String(k)) if k == "<<")
+                    })
+                };
+                if own_merge(&write_home) && own_merge(&render_home) {
+                    continue;
+                }
                 let fallbacks: Vec<Vec<OwnedValue>> = m
                     .fallbacks
                     .iter()
@@ -3706,9 +3721,12 @@ pub mod alias_identity {
                     fallbacks,
                 });
             }
+            if new_merged.is_empty() && new_external_groups.iter().all(|g| g.len() < 2) {
+                new_external_groups.clear();
+            }
 
             let mut new_mappings = Vec::new();
-            for mm in &self.merged_mappings {
+            for mm in &src.merged_mappings {
                 let Some(mapping) = strip_prefix(&mm.mapping, &resolved) else {
                     continue;
                 };
@@ -3744,7 +3762,7 @@ pub mod alias_identity {
             }
 
             if new_groups.is_empty()
-                && new_external_groups.is_empty()
+                && new_external_groups.iter().all(|g| g.len() < 2)
                 && new_merged.is_empty()
                 && new_mappings.is_empty()
             {
@@ -3754,6 +3772,13 @@ pub mod alias_identity {
                 .with_external_groups(new_external_groups)
                 .with_merged(new_merged)
                 .with_merged_mappings(new_mappings);
+            if !table.merged.is_empty() {
+                table.lent = src
+                    .lent
+                    .iter()
+                    .filter_map(|p| strip_prefix(p, &resolved))
+                    .collect();
+            }
             table.wrote.set(self.wrote.get());
             table.exploded.set(self.exploded.get());
             if let Some(pristine) = self
@@ -3886,6 +3911,7 @@ pub mod alias_identity {
         saved_load_depth: usize,
         saved_pending_loaded: LoadedTable,
         saved_branch_default: Option<LoadedTable>,
+        propagate_explode: bool,
     }
 
     const SCOPE_INACTIVE: u32 = u32::MAX;
@@ -3967,6 +3993,9 @@ pub mod alias_identity {
     /// happens inside an update body, where `paths` are not the document's.
     pub(crate) fn explode_at(mut paths: Vec<Expr>, doc: &OwnedValue, noted: bool) {
         redirect_paths_preserving_external(&mut paths, doc, Redirect::SINGLE);
+        let prev = active()
+            .then(|| TABLE.with(|t| t.borrow().clone()))
+            .flatten();
         let next = with_table(|table| {
             let at: HashSet<Vec<u8>> = paths
                 .iter()
@@ -3981,19 +4010,140 @@ pub mod alias_identity {
             };
             let (cut, link) = table.exploded_links(exploded);
             let mut next = table.relinked(&cut, &link);
-            if table.merged.iter().any(|merged| exploded(&merged.member)) {
-                let mut merged = core::mem::take(&mut next.merged);
-                merged.retain(|merged| !exploded(&merged.member));
-                next.merged_by_member.clear();
-                next.merged_prefixes.clear();
-                next = next.with_merged(merged);
+            let lent_exploded: HashSet<Vec<u8>> = table
+                .lent
+                .iter()
+                .filter(|m| exploded(m))
+                .filter_map(|m| position_key(m))
+                .collect();
+            if !lent_exploded.is_empty()
+                || table.merged.iter().any(|merged| exploded(&merged.member))
+                || table.merged_mappings.iter().any(|mm| exploded(&mm.mapping))
+            {
+                next = explode_merges(table, next, &exploded, &lent_exploded);
             }
             next.exploded.set(noted);
             next
         });
-        if let Some(next) = next {
-            TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(next)));
+        if let Some((prev, next)) = prev.zip(next) {
+            let next = Rc::new(next);
+            TABLE.with(|t| *t.borrow_mut() = Some(Rc::clone(&next)));
+            // Propagate into enclosing `Scope` frames holding `prev`, stopping at `isolate_subexpr` (#9438).
+            SCOPES.with(|s| {
+                s.borrow_mut()
+                    .iter_mut()
+                    .rev()
+                    .take_while(|f| {
+                        f.propagate_explode && f.pre.as_ref().is_some_and(|p| Rc::ptr_eq(p, &prev))
+                    })
+                    .for_each(|f| f.pre = Some(Rc::clone(&next)));
+            });
         }
+    }
+
+    /// Drops exploded merges/layouts and re-homes surviving merges off exploded homes (#9438).
+    #[cold]
+    #[inline(never)]
+    fn explode_merges(
+        prev: &AliasTable,
+        mut next: AliasTable,
+        exploded: &dyn Fn(&[OwnedValue]) -> bool,
+        lent_exploded: &HashSet<Vec<u8>>,
+    ) -> AliasTable {
+        let alias_rehome: HashMap<Vec<u8>, Vec<OwnedValue>> = prev
+            .external_groups
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ms)| {
+                let k = position_key(ms.first()?).filter(|k| lent_exploded.contains(k))?;
+                Some((k, next.external_groups[i].first()?.clone()))
+            })
+            .collect();
+        let rehome_parent = |home: &[OwnedValue]| -> Option<Vec<OwnedValue>> {
+            let (key, src) = home.split_last()?;
+            let k = position_key(src)?;
+            if !lent_exploded.contains(&k) {
+                return Some(home.to_vec());
+            }
+            let mut moved = alias_rehome.get(&k)?.clone();
+            moved.push(key.clone());
+            Some(moved)
+        };
+        let mut member_homes: HashMap<Vec<u8>, Vec<OwnedValue>> = HashMap::new();
+        for m in &prev.merged {
+            if !exploded(&m.member) && rehome_parent(&m.render_home).is_none() {
+                if let Some(k) = position_key(&m.render_home) {
+                    member_homes.entry(k).or_insert_with(|| m.member.clone());
+                }
+            }
+        }
+        next.lent.retain(|m| !exploded(m));
+        let mut lent_keys: HashSet<Vec<u8>> =
+            next.lent.iter().filter_map(|m| position_key(m)).collect();
+        let mut new_lent = Vec::new();
+        let mut rehome_home = |home: &[OwnedValue]| -> Option<Vec<OwnedValue>> {
+            let moved =
+                rehome_parent(home).or_else(|| member_homes.get(&position_key(home)?).cloned())?;
+            if moved.as_slice() != home {
+                if let Some((_, map)) = moved.split_last() {
+                    if position_key(map).is_some_and(|k| lent_keys.insert(k)) {
+                        new_lent.push(map.to_vec());
+                    }
+                }
+            }
+            Some(moved)
+        };
+        let merged = core::mem::take(&mut next.merged)
+            .into_iter()
+            .filter(|m| !exploded(&m.member))
+            .filter_map(|m| {
+                let render_home = rehome_home(&m.render_home)?;
+                let write_home = rehome_home(&m.write_home).unwrap_or_else(|| m.member.clone());
+                (render_home != m.member || write_home != m.member).then(|| MergedMember {
+                    fallbacks: m.fallbacks.iter().filter_map(|f| rehome_home(f)).collect(),
+                    member: m.member,
+                    write_home,
+                    render_home,
+                })
+            })
+            .collect();
+        next.merged_by_member.clear();
+        next.merged_prefixes.clear();
+        next = next.with_merged(merged);
+        next.lent.extend(new_lent);
+        let mut cleared: HashSet<Vec<u8>> = next
+            .cleared_merges
+            .iter()
+            .filter_map(|p| position_key(p))
+            .collect();
+        next.merged_mappings = core::mem::take(&mut next.merged_mappings)
+            .into_iter()
+            .filter_map(|mut mm| {
+                if exploded(&mm.mapping) {
+                    if position_key(&mm.mapping).is_some_and(|k| cleared.insert(k)) {
+                        next.cleared_merges.push(mm.mapping);
+                    }
+                    return None;
+                }
+                for s in &mut mm.slots {
+                    if let MergedSlot::Merge(srcs) = s {
+                        for src in srcs {
+                            if let Some(k) = src
+                                .path
+                                .as_deref()
+                                .and_then(position_key)
+                                .filter(|k| lent_exploded.contains(k))
+                            {
+                                src.path = alias_rehome.get(&k).cloned();
+                            }
+                        }
+                    }
+                }
+                Some(mm)
+            })
+            .collect();
+        next.detached = true;
+        next
     }
 
     /// Whether the installed table still says which positions share a node: every `explode` that has
@@ -4786,7 +4936,7 @@ pub mod alias_identity {
             },
             at_anchor,
         };
-        if let Some(next) = rehomed_table(&table, pre, &replaced, rehome) {
+        if let Some(next) = rehomed_table(&table, Some(pre), &replaced, rehome) {
             TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(next)));
         }
     }
@@ -4890,7 +5040,7 @@ pub mod alias_identity {
     #[inline(never)]
     fn rehomed_table(
         table: &AliasTable,
-        pre: &OwnedValue,
+        pre: Option<&OwnedValue>,
         replaced: &Replaced<'_>,
         mut rehome: Option<&mut RehomeMap>,
     ) -> Option<AliasTable> {
@@ -4930,9 +5080,14 @@ pub mod alias_identity {
         };
         // A member read through a `<<` that stays in the value as a key is not listed there, and is
         // merged all the same (#9288).
+        let get_value_at_path = |doc: Option<&OwnedValue>, path: &[OwnedValue]| {
+            doc.and_then(|d| super::get_value_at_path(d, path))
+        };
         let still_merged = |m: &MergedMember| {
-            same_node(pre, &m.member, &m.render_home)
-                || unlisted_member(pre, &m.member, &m.render_home)
+            pre.is_none_or(|pre| {
+                same_node(pre, &m.member, &m.render_home)
+                    || unlisted_member(pre, &m.member, &m.render_home)
+            })
         };
 
         // A write directly *at* an anchor edits that anchor in place (keeping its group intact),
@@ -5227,7 +5382,7 @@ pub mod alias_identity {
                 continue;
             };
             // An unlisted member holds no copy of the node, so it is no home for the others.
-            if unlisted_member(pre, &member.member, &member.render_home) {
+            if pre.is_some_and(|pre| unlisted_member(pre, &member.member, &member.render_home)) {
                 continue;
             }
             surviving_by_home
@@ -5327,7 +5482,8 @@ pub mod alias_identity {
                     }
                     source.path = Some(new_path);
                 } else {
-                    if let Some(OwnedValue::Object(entries)) = get_value_at_path(pre, path).as_ref()
+                    if let Some(OwnedValue::Object(entries)) = get_value_at_path(pre, path)
+                        .filter(|_| !source.keys.iter().any(|k| k == "<<"))
                     {
                         source.keys = entries.keys().map(str::to_owned).collect();
                     }
@@ -5471,6 +5627,7 @@ pub mod alias_identity {
                 saved_load_depth: 0,
                 saved_pending_loaded: LoadedTable::None,
                 saved_branch_default: None,
+                propagate_explode: true,
             });
             idx
         })
@@ -5478,7 +5635,7 @@ pub mod alias_identity {
 
     #[cold]
     #[inline(never)]
-    fn scope_push_isolated_slow() -> u32 {
+    fn scope_push_isolated_slow(propagate_explode: bool) -> u32 {
         let pre = TABLE.with(|t| t.borrow().clone());
         let saved_load_depth = LOAD_CONSUMER_DEPTH.with(|d| d.replace(0));
         let (saved_pending_loaded, saved_branch_default) = if saved_load_depth > 0 {
@@ -5506,6 +5663,7 @@ pub mod alias_identity {
                 saved_load_depth,
                 saved_pending_loaded,
                 saved_branch_default,
+                propagate_explode,
             });
             idx
         })
@@ -5641,8 +5799,21 @@ pub mod alias_identity {
     /// the outer table. Zero-cost for `JqSemantics`.
     #[inline(always)]
     pub(crate) fn isolate_subexpr<S: super::EvalSemantics>() -> Scope<S> {
+        isolate_with::<S>(false)
+    }
+
+    #[inline(always)]
+    pub(crate) fn isolate_select<S: super::EvalSemantics>() -> Scope<S> {
+        isolate_with::<S>(true)
+    }
+
+    #[inline(always)]
+    fn isolate_with<S: super::EvalSemantics>(propagate: bool) -> Scope<S> {
         if S::TAG == super::EvalTag::Yq && (active() || accepting_loaded()) {
-            Scope(scope_push_isolated_slow(), core::marker::PhantomData)
+            Scope(
+                scope_push_isolated_slow(propagate),
+                core::marker::PhantomData,
+            )
         } else {
             Scope(SCOPE_INACTIVE, core::marker::PhantomData)
         }
@@ -6173,7 +6344,8 @@ pub mod alias_identity {
     fn pre_descend_needed_slow(stage: &Expr, rest: &[Expr]) -> bool {
         !stage_keeps_alias_root(stage)
             && is_static_nav_stage(stage)
-            && nav_stage_needs_pre_doc(stage)
+            && (nav_stage_needs_pre_doc(stage)
+                || with_table(|t| t.wrote.get() && !t.merged.is_empty()) == Some(true))
             && (accepting_loaded() || stages_may_write_alias(rest))
     }
 
@@ -6619,29 +6791,38 @@ pub mod alias_identity {
         }
     }
 
-    /// Whether `stages` hold an `explode` that the table does not record: one that is not a stage, nor
-    /// the body of an update that is one ([`explode_at`]). The writes beside it would still be linked.
+    /// Whether `stages` hold an `explode` that the table does not record: one that is not a stage,
+    /// the body of an update that is one, at the front of a write's right side, or directly inside
+    /// a `select` ([`explode_at`], #9438). The writes beside it would still be linked.
     fn explodes_unrecorded(stages: &[Expr]) -> bool {
-        fn is_explode(expr: &Expr) -> bool {
-            matches!(
-                expr,
-                Expr::MetaAssign {
-                    slot: MetaSlot::Explode,
-                    ..
-                }
-            )
+        fn select_explodes(expr: &Expr) -> usize {
+            match unwrap_paren(expr) {
+                Expr::And(l, r) | Expr::Or(l, r) => select_explodes(l) + select_explodes(r),
+                other => usize::from(super::rhs_writes::is_explode(other)),
+            }
         }
         stages.iter().any(|stage| {
             let mut explodes = 0;
             any_subexpr(stage, &mut |e| {
-                explodes += usize::from(is_explode(e));
+                explodes += usize::from(super::rhs_writes::is_explode(e));
                 false
             });
             let recorded = match unwrap_paren(stage) {
-                Expr::Update { filter, .. } => is_explode(unwrap_paren(filter)),
-                stage => is_explode(stage),
+                Expr::Update { filter, .. } => usize::from(super::rhs_writes::is_explode(filter)),
+                Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } => {
+                    super::rhs_writes::leading_writes(value, is_static_nav_stage).map_or(
+                        0,
+                        |(_, ws, _)| {
+                            ws.iter()
+                                .filter(|w| super::rhs_writes::is_explode(w))
+                                .count()
+                        },
+                    )
+                }
+                Expr::Builtin(Builtin::Select(cond)) => select_explodes(cond),
+                stage => usize::from(super::rhs_writes::is_explode(stage)),
             };
-            explodes > usize::from(recorded)
+            explodes > recorded
         })
     }
 
@@ -6713,7 +6894,7 @@ pub mod alias_identity {
                 .and_then(|v| get_value_at_path(v, core::slice::from_ref(&step)));
             steps.push(step);
         }
-        table.descend_prefix(&steps).map(Rc::new)
+        table.descend_prefix(&steps, pre_doc).map(Rc::new)
     }
 
     fn descend_active_table_for_stage(
@@ -8672,7 +8853,7 @@ pub mod alias_identity {
             changed: &|_| true,
             at_anchor: false,
         };
-        let table = match rehomed_table(&table, pre, &replaced, None) {
+        let table = match rehomed_table(&table, Some(pre), &replaced, None) {
             Some(rehomed) => Rc::new(rehomed),
             None => table,
         };
@@ -10632,6 +10813,11 @@ pub mod alias_identity {
 
     #[inline(always)]
     pub(crate) fn isolate_subexpr<S: super::EvalSemantics>() -> Scope<S> {
+        Scope::enter()
+    }
+
+    #[inline(always)]
+    pub(crate) fn isolate_select<S: super::EvalSemantics>() -> Scope<S> {
         Scope::enter()
     }
 
@@ -38797,7 +38983,7 @@ fn builtin_select<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ) -> QueryResult<'a, W> {
     // #6130: yq's `select` runs its condition read-only, so a pipe from an absent key is empty.
     let cond_result = {
-        let _iso = alias_identity::isolate_subexpr::<S>();
+        let _iso = alias_identity::isolate_select::<S>();
         let _scope = yq_as_source_scope::<S>();
         let _suspend_log = (S::TAG == EvalTag::Yq).then(yq_self_delete_log::suspend);
         eval_single::<W, S>(cond, value.clone(), optional)
