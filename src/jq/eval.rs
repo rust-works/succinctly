@@ -8591,7 +8591,7 @@ pub mod alias_identity {
             };
             let mut cut = HashSet::new();
             let mut link = Vec::new();
-            let (mut add_m, mut cut_m) = (Vec::new(), Vec::new());
+            let (mut add_m, mut cut_below) = (Vec::new(), HashSet::new());
             for path in paths {
                 let Some(steps) = concrete_steps(path, step.target_doc) else {
                     continue;
@@ -8600,6 +8600,28 @@ pub mod alias_identity {
                     continue; // patchcov: coverage tolerate-line reason="unreachable: concrete_steps yields only the string and integer steps position_key spells (#9004)"
                 };
                 let current = table.link_of(&key);
+                if copy_rhs.is_some()
+                    && !matches!(source.as_ref(), Some(ValueSource::Read(Some(src))) if src == &steps)
+                {
+                    if table.alias_prefixes.contains(&key) || table.merged_prefixes.contains(&key) {
+                        cut_below.insert(key.clone());
+                    }
+                    for (rel, orig, is_m) in &copied {
+                        if let Some((to, base)) = table.live_for_orig(orig) {
+                            let dst = [steps.as_slice(), rel.as_slice()].concat();
+                            match (*is_m, rel.last(), to) {
+                                (true, Some(key), _) => {
+                                    add_m.push(merged_member(dst, push_step(base, key.clone())));
+                                }
+                                (false, Some(_), Some(to)) if !matches!(to, AliasLink::Group(idx) if table.groups[idx].0 == dst) =>
+                                {
+                                    link.push((to, dst));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 if current != effect {
                     if let Some(to) = effect.filter(
                         |to| !matches!(to, AliasLink::Group(idx) if table.groups[*idx].0 == steps),
@@ -8610,37 +8632,21 @@ pub mod alias_identity {
                         cut.insert(key);
                     }
                 }
-                if copy_rhs.is_some()
-                    && !matches!(source.as_ref(), Some(ValueSource::Read(Some(src))) if src == &steps)
-                {
-                    let below =
-                        |p: &[OwnedValue]| p.len() > steps.len() && path_starts_with(p, &steps);
-                    let all = table
-                        .groups
-                        .iter()
-                        .filter(|(def, _)| !below(def))
-                        .flat_map(|(_, ms)| ms)
-                        .chain(table.external_groups.iter().flatten());
-                    cut.extend(all.filter(|p| below(p)).filter_map(|p| position_key(p)));
-                    if table.merged.iter().any(|mm| below(&mm.member)) {
-                        cut_m.push(steps.clone());
-                    }
-                    for (rel, orig, is_m) in &copied {
-                        if let Some((to, base)) = table.live_for_orig(orig) {
-                            let dst = [steps.as_slice(), rel.as_slice()].concat();
-                            match (*is_m, rel.last(), to) {
-                                (true, Some(key), _) => {
-                                    add_m.push(merged_member(dst, push_step(base, key.clone())));
-                                }
-                                (false, Some(_), Some(to)) if !matches!(to, AliasLink::Group(i) if table.groups[i].0 == dst) =>
-                                {
-                                    link.push((to, dst));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
+            }
+            let has_cut = |p: &[OwnedValue], def: Option<&[OwnedValue]>| {
+                (0..p.len()).any(|d| {
+                    position_key(&p[..d]).is_some_and(|pk| cut_below.contains(&pk))
+                        && def.is_none_or(|ad| ad.len() <= d || !path_starts_with(ad, &p[..d]))
+                })
+            };
+            if !cut_below.is_empty() {
+                for (def, ms) in &table.groups {
+                    let hit = ms.iter().filter(|p| has_cut(p, Some(def)));
+                    cut.extend(hit.filter_map(|p| position_key(p)));
                 }
+                let ext = table.external_groups.iter().flatten();
+                let hit = ext.filter(|p| has_cut(p, None));
+                cut.extend(hit.filter_map(|p| position_key(p)));
             }
             if let Some(rehome_map) = rehome.filter(|_| !cut.is_empty()) {
                 for members in &table.external_groups {
@@ -8668,7 +8674,9 @@ pub mod alias_identity {
                     }
                 }
             }
-            let merge_delta = !cut_m.is_empty() || !add_m.is_empty();
+            let cut_m =
+                !cut_below.is_empty() && table.merged.iter().any(|mm| has_cut(&mm.member, None));
+            let merge_delta = cut_m || !add_m.is_empty();
             if cut.is_empty() && link.is_empty() && replaced_merges.is_empty() && !merge_delta {
                 return None;
             }
@@ -8682,11 +8690,9 @@ pub mod alias_identity {
             }
             if merge_delta {
                 let mut ms = core::mem::take(&mut next.merged);
-                ms.retain(|entry| {
-                    !cut_m.iter().any(|pref| {
-                        entry.member.len() > pref.len() && path_starts_with(&entry.member, pref)
-                    })
-                });
+                if cut_m {
+                    ms.retain(|entry| !has_cut(&entry.member, None));
+                }
                 for entry in add_m {
                     if !ms.iter().any(|cur| cur.member == entry.member) {
                         ms.push(entry);
