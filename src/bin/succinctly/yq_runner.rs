@@ -25225,22 +25225,6 @@ fn nav_crosses_multi_merge(tree: &CommentTree, steps: &[TreeStep<'_>]) -> bool {
     false
 }
 
-/// Whether `cursor` holds any mapping with more than one `<<` merge source (#9498).
-#[inline(never)]
-fn has_multi_source_merge<W: AsRef<[u64]> + Clone>(cursor: YamlCursor<'_, W>) -> bool {
-    let (_, merged_mappings) = succinctly::yaml::collect_merge_info(cursor);
-    merged_mappings.iter().any(|mm| {
-        mm.slots
-            .iter()
-            .map(|slot| match slot {
-                jq::MergedSlot::Merge(sources) => sources.len(),
-                jq::MergedSlot::Own(_) => 0,
-            })
-            .sum::<usize>()
-            > 1
-    })
-}
-
 /// Navigate a written `(value, tree)` by a static navigation expression (`static_nav_steps_in`),
 /// finalizing the result for `flags` without a serialize-and-reindex round-trip (#8717).
 fn eval_static_nav_on_written_doc(
@@ -25738,8 +25722,8 @@ fn eval_alias_object_construction<W: AsRef<[u64]> + Clone>(
 /// - recursive descents after a write (`.y[0] = 9 | ..`, `.y[0] = 9 | [.. | path]`,
 ///   `.y[0] = 9 | [.. | select(tag == "!!int")]`), plus `del(.y[0]) | [...]` and `sort_keys`.
 ///
-/// Returns `Ok(None)` when `expr` is outside these shapes (including metadata writes and
-/// `#8774`'s direct read-only-tail path), leaving evaluation to `evaluate_yaml_cursor_core`.
+/// Returns `Ok(None)` when `expr` is outside these shapes (including metadata writes and tails
+/// reading stream/source-position metadata), leaving evaluation to `evaluate_yaml_cursor_core`.
 fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
     expr: &Expr,
@@ -25753,17 +25737,6 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
         return Ok(None);
     }
     let (defs, inner) = peel_and_expand(expr);
-    let has_merge_keys = succinctly::yaml::may_hold_merge_keys(cursor);
-    // #9498: an owned document after a write has no `<<` entry for `keys` to list, and in default
-    // mode holds a multi-source merge's first source where traversal reads the last; both need the
-    // re-indexed YAML cursor.
-    let merge_needs_cursor = has_merge_keys
-        && (jq::walk::contains_builtin(expr, |b| {
-            matches!(b, Builtin::Keys | Builtin::KeysUnsorted)
-        }) || (!succinctly::yaml::merge_anchor_to_spec() && has_multi_source_merge(cursor)));
-    if defs.is_empty() && !merge_needs_cursor && writes_before_reads(expr) {
-        return Ok(None);
-    }
     let groups = collect_alias_groups(cursor);
 
     // 1. `EXPR as $var | BODY`: evaluate `EXPR` against the pre-write document, substitute `$var`
@@ -25939,36 +25912,37 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
         }
     }
     for split in (0..stages.len() - 1).rev() {
-        let prefix = wrap_func_defs(&defs, pipe_of(&stages[..=split]));
-        let merge_write_prefix = has_merge_keys
-            && is_alias_sensitive_assign(&prefix)
-            && !jq::walk::any_subexpr(&prefix, &mut |e| {
-                matches!(
-                    e,
-                    Expr::RecursiveDescent
-                        | Expr::RecursiveDescentWithKeys
-                        | Expr::Builtin(
-                            Builtin::Recurse | Builtin::RecurseDown | Builtin::RecurseF(_)
-                        )
-                )
-            });
-        if safe_alias_write_targets(&prefix, &groups).is_some() || merge_write_prefix {
-            let tail = wrap_func_defs(&defs, pipe_of(&stages[split + 1..]));
-            let reports_start = sink.report_count();
-            let docs = evaluate_yaml_cursor_core(
-                cursor,
-                &prefix,
-                sink,
-                true,
-                false,
-                false,
-                CoreRoute::inner(None),
-            )?;
-            if sink.report_count() != reports_start {
-                return Ok(Some(Vec::new()));
-            }
-            return eval_tail_over_docs(docs, &tail, sink, flags, reports_start).map(Some);
+        if matches!(
+            strip_parens(stages[split]),
+            Expr::Identity | Expr::Builtin(Builtin::Select(_) | Builtin::Empty)
+        ) {
+            continue;
         }
+        let prefix = wrap_func_defs(&defs, pipe_of(&stages[..=split]));
+        if !is_alias_sensitive_assign(&prefix) {
+            continue;
+        }
+        let tail = wrap_func_defs(&defs, pipe_of(&stages[split + 1..]));
+        if tail_reads_stream_context(&tail) || condition_has_effect(&prefix) {
+            continue;
+        }
+        let reports_start = sink.report_count();
+        let docs = evaluate_yaml_cursor_core(
+            cursor,
+            &prefix,
+            sink,
+            true,
+            false,
+            false,
+            CoreRoute::inner(None),
+        )?;
+        if sink.report_count() != reports_start {
+            return Ok(Some(Vec::new()));
+        }
+        if docs.is_empty() {
+            return Ok(None);
+        }
+        return eval_tail_over_docs(docs, &tail, sink, flags, reports_start).map(Some);
     }
     Ok(None)
 }
@@ -26018,6 +25992,9 @@ fn only_reads(expr: &Expr) -> bool {
             | Builtin::Key
             | Builtin::Line
             | Builtin::Column
+            | Builtin::DocumentIndex
+            | Builtin::FileIndex
+            | Builtin::Filename
             | Builtin::Add
             | Builtin::Min
             | Builtin::Max
