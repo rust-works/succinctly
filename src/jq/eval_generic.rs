@@ -33229,15 +33229,10 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    if S::TAG == EvalTag::Yq {
-        if let Some(r) = super::eval::alias_identity::rewrite_var_rebind(expr, var, body) {
-            return eval_each_generic::<S, V>(&r, value, optional, cursor, sink);
-        }
-    }
     // #8210 (yq union/with_dtf), #8488 (yq slice binds, including shadowed `YqAsWithOuter`), and
     // #8611 Decision D2-b (jq position extensions): one shared out-of-line branch keeps
     // `each_as_generic`'s debug stack frame at or below ADR-0025's floor.
-    if (S::TAG == EvalTag::Yq && cursor.is_some())
+    if (S::TAG == EvalTag::Yq && (cursor.is_some() || super::eval::alias_identity::active()))
         || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(body))
     {
         if let Some(flow) = each_as_mode_ext::<S, V>(
@@ -34147,6 +34142,10 @@ fn each_as_mode_ext<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Option<Flow> {
     if S::TAG == EvalTag::Yq {
+        if let Some(r) = super::eval::alias_identity::rewrite_var_rebind(expr, var, body) {
+            let v = value.clone();
+            return Some(eval_each_generic::<S, V>(&r, v, optional, cursor, sink));
+        }
         let root = cursor?;
         if !has_outer {
             if let Some(flow) =
