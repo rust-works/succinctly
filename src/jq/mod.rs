@@ -220,6 +220,9 @@ pub use eval::{
     KeptNode, MergedMapping, MergedMember, MergedSlot, MergedSource, QueryResult, SecurityScope,
     SharedNodesScope, SourcePositionsScope, VisibleDef, YqSemantics,
 };
+// #9427: `--split-exp` evaluates a JSON-sourced `--eval-all` result with `line`/`column` = 0.
+#[doc(hidden)]
+pub use eval::enter_json_result_origin_scope;
 // #8462: the CLI driver replays runtime self-delete RemovalOps onto CommentTree.
 pub use eval::{
     eval_full, eval_full_prechecked, eval_owned_scalar_fast, eval_reindexed_document,

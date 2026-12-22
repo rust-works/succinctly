@@ -61063,6 +61063,22 @@ pub fn enter_result_origin_scope(origin: super::eval_generic::ResultOrigin) -> F
     }))
 }
 
+/// Like [`enter_result_origin_scope`], marking the node JSON-sourced (#9427).
+#[must_use = "the scope ends when the guard is dropped"]
+pub fn enter_json_result_origin_scope(
+    o: Option<super::eval_generic::ResultOrigin>,
+) -> FileIndexScope {
+    use super::eval_generic::{enter_node_origin, NodeOrigin};
+    FileIndexScope(enter_node_origin(NodeOrigin {
+        file: o.map_or(0, |o| o.file),
+        document: Some(o.map_or(0, |o| o.document)),
+        document_fallback: None,
+        json_sourced: true,
+        detached: false,
+        synthetic: false,
+    }))
+}
+
 /// Make `document_index` and `file_index` answer 0 and `filename` answer `""` for a value the filter
 /// built, which yq gives no file, until the returned guard is dropped (#9399).
 #[must_use = "the scope ends when the guard is dropped"]
@@ -61230,7 +61246,7 @@ pub fn eval_documents_together<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     documents: &[(OwnedValue, usize, usize, bool)],
 ) -> QueryResult<'a, W> {
-    eval_documents_together_recording::<W, S>(expr, documents, None, None)
+    eval_documents_together_recording::<W, S>(expr, documents, None, None, None)
 }
 
 /// [`eval_documents_together`] that also answers each result's document and file index, as yq's
@@ -61245,7 +61261,7 @@ pub fn eval_documents_together_with_origins<'a, W: Clone + AsRef<[u64]>, S: Eval
 ) -> (QueryResult<'a, W>, Vec<super::eval_generic::ResultOrigin>) {
     let mut origins = Vec::new();
     let result =
-        eval_documents_together_recording::<W, S>(expr, documents, Some(&mut origins), None);
+        eval_documents_together_recording::<W, S>(expr, documents, Some(&mut origins), None, None);
     (result, origins)
 }
 
@@ -61262,6 +61278,7 @@ pub fn eval_documents_together_presenting<'a, W: Clone + AsRef<[u64]>, S: EvalSe
     expr: &Expr,
     documents: &[(OwnedValue, usize, usize, bool)],
     origins: bool,
+    result_nodes: Option<&mut Vec<Option<super::value::SrcRef>>>,
 ) -> (
     QueryResult<'a, W>,
     Option<Vec<super::eval_generic::ResultOrigin>>,
@@ -61274,6 +61291,7 @@ pub fn eval_documents_together_presenting<'a, W: Clone + AsRef<[u64]>, S: EvalSe
         documents,
         origins.then_some(&mut noted),
         Some(&mut kept),
+        result_nodes,
     );
     (result, origins.then_some(noted), kept)
 }
@@ -61283,8 +61301,11 @@ fn eval_documents_together_recording<'a, W: Clone + AsRef<[u64]>, S: EvalSemanti
     documents: &[(OwnedValue, usize, usize, bool)],
     origins: Option<&mut Vec<super::eval_generic::ResultOrigin>>,
     keep: Option<&mut Vec<Option<super::value::ReindexedDoc>>>,
+    result_nodes: Option<&mut Vec<Option<super::value::SrcRef>>>,
 ) -> QueryResult<'a, W> {
-    use super::eval_generic::{reindex_bridge_is_identity, NodeOrigin, YqDocument};
+    use super::eval_generic::{
+        eval_yq_documents_together, reindex_bridge_is_identity, NodeOrigin, YqDocument,
+    };
     let _origin_tracking = super::eval_generic::node_origin::enter_program_tracking_if::<S>(expr);
 
     // Same throwaway document `eval_owned_input_bridge` builds, and the
@@ -61346,7 +61367,7 @@ fn eval_documents_together_recording<'a, W: Clone + AsRef<[u64]>, S: EvalSemanti
         })
         .collect();
 
-    let result = super::eval_generic::eval_yq_documents_together::<S, _>(expr, &inputs, origins);
+    let result = eval_yq_documents_together::<S, _>(expr, &inputs, origins, result_nodes);
     let result = detach_from_temp_document::<_, S>(generic_to_query_result::<_, S>(result));
     // The throwaway documents are dropped on return, and a later one could be allocated where
     // one stood (#4646).

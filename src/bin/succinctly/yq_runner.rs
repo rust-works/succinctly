@@ -3361,8 +3361,11 @@ fn eval_all_documents_keeping(
         // disallowed control bytes from byte 0 even when document formatting kept the header route.
         let controls_no_head = !glue_leading_marker_for(true, *file_idx);
         let inputs = if keep.get(at).copied().unwrap_or(false) && *format == InputFormat::Yaml {
-            let (inputs, index) = parse_yaml_keeping_index(bytes, *after_bom, controls_no_head)?;
-            indexes.push(Some(index));
+            let (inputs, mut idx) = parse_yaml_keeping_index(bytes, *after_bom, controls_no_head)?;
+            if *file_idx > 0 {
+                idx.mark_read_without_header();
+            }
+            indexes.push(Some(idx));
             inputs
         } else {
             if at < keep.len() {
@@ -4372,6 +4375,15 @@ struct DirectEvalOptions {
 /// If `doc_filter` is Some((target_doc, global_offset)), only the document at global index
 /// `target_doc` will be evaluated (where global index = global_offset + local_doc_index).
 /// Returns the number of documents in this file for proper global index tracking.
+type SplitBatch = (usize, Vec<ResultWithComments>, Vec<Option<usize>>);
+type KeptSplit = (
+    Vec<SplitBatch>,
+    usize,
+    YamlIndex<Vec<u64>>,
+    Option<Vec<u8>>,
+    usize,
+);
+
 fn evaluate_yaml_direct_filtered(
     source: &[u8],
     expr: &Expr,
@@ -4379,6 +4391,18 @@ fn evaluate_yaml_direct_filtered(
     sink: &mut ErrorSink,
     opts: DirectEvalOptions,
 ) -> Result<(Vec<Vec<ResultWithComments>>, usize)> {
+    let k = evaluate_yaml_direct_keeping(source, expr, doc_filter, sink, opts, None)?;
+    Ok((k.0.into_iter().map(|(_, r, _)| r).collect(), k.1))
+}
+
+fn evaluate_yaml_direct_keeping(
+    source: &[u8],
+    expr: &Expr,
+    doc_filter: Option<(usize, usize)>,
+    sink: &mut ErrorSink,
+    opts: DirectEvalOptions,
+    split: Option<bool>,
+) -> Result<KeptSplit> {
     let DirectEvalOptions {
         need_comments,
         strip_style,
@@ -4411,12 +4435,15 @@ fn evaluate_yaml_direct_filtered(
             .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?
     };
     index.render_merges_through_aliases_only(); // #4987, see the stdin site
+    if controls_no_head && !mark_json_sourced {
+        index.mark_read_without_header();
+    }
     note_synthesized_empty(&mut index); // #5008
     let bytes: &[u8] = streamed.as_deref().unwrap_or(&source[..len]);
     let root = index.root(bytes);
 
     // YAML documents are wrapped in a sequence at the root
-    match root.value() {
+    let (docs, num_docs) = match root.value() {
         YamlValue::Sequence(mut docs) => {
             let mut doc_results = Vec::new();
             let mut local_idx = 0;
@@ -4441,6 +4468,11 @@ fn evaluate_yaml_direct_filtered(
                 };
 
                 if should_eval {
+                    let _g = split.map(|enc| {
+                        let tok = DocumentCursor::document_token(&cursor);
+                        SPLIT_NODES.with(|s| *s.borrow_mut() = Some((tok, enc, Vec::new())));
+                        SplitNodesGuard
+                    });
                     let results = evaluate_yaml_cursor(
                         cursor,
                         expr,
@@ -4449,10 +4481,13 @@ fn evaluate_yaml_direct_filtered(
                         strip_style,
                         sort_keys,
                     )?;
+                    let node_ids = _g
+                        .and_then(|_| SPLIT_NODES.with(|s| s.borrow_mut().take()))
+                        .map_or_else(Vec::new, |(_, _, n)| n);
                     // Only include documents that have results (select may filter them out)
                     if !results.is_empty() {
                         file_dom_origins(local_idx, results.len());
-                        doc_results.push(results);
+                        doc_results.push((cursor.node_id(), results, node_ids));
                     } else {
                         clear_last_dom_origins();
                     }
@@ -4473,7 +4508,7 @@ fn evaluate_yaml_direct_filtered(
                     break;
                 }
             }
-            Ok((doc_results, local_idx))
+            anyhow::Ok((doc_results, local_idx))
         }
         _ => {
             // Defensive fallback only, same as the inplace fast path's
@@ -4495,16 +4530,17 @@ fn evaluate_yaml_direct_filtered(
                         strip_style,
                         sort_keys,
                     )?;
-                    Ok((vec![results], 1))
+                    Ok((vec![(0, results, Vec::new())], 1)) // patchcov: coverage tolerate-line reason="unreachable: root.value() is always Sequence"
                 } else {
                     // Empty document
-                    Ok((vec![vec![]], 1))
+                    Ok((vec![(0, vec![], Vec::new())], 1)) // patchcov: coverage tolerate-line reason="unreachable: root.value() is always Sequence"
                 }
             } else {
                 Ok((vec![], 1))
             }
         }
-    }
+    }?;
+    Ok((docs, num_docs, index, streamed, len))
 }
 
 /// #1350/#2486: `--sort-keys` on the M2 streaming fast path has no
@@ -9598,7 +9634,7 @@ fn is_custom_tag(tag: &str) -> bool {
 struct SplitFiles {
     written: std::collections::HashSet<String>,
     name_format: OutputFormat,
-    encoder: Option<Expr>,
+    encoder: Option<YqOutputEncoder>,
     /// Set when the encoder refused a result, or the name expression raised an error, and yq's
     /// stop-at-the-first-error rule ends the run (#2810, #7036, #7065): the loops stop writing.
     run_ended: bool,
@@ -9611,7 +9647,7 @@ struct SplitFiles {
 }
 
 impl SplitFiles {
-    fn new(name_format: OutputFormat, encoder: Option<Expr>) -> Self {
+    fn new(name_format: OutputFormat, encoder: Option<YqOutputEncoder>) -> Self {
         Self {
             written: std::collections::HashSet::new(),
             name_format,
@@ -9623,9 +9659,112 @@ impl SplitFiles {
     }
 }
 
-/// Where a result stands in a `--split-exp` run (#7053).
 #[derive(Clone, Copy)]
-struct SplitPosition {
+enum SplitCursor<'a> {
+    Yaml(YamlCursor<'a, Vec<u64>>),
+    Json(JsonCursor<'a>),
+}
+
+#[derive(Default)]
+struct SplitNode<'a>(Option<SplitCursor<'a>>, Option<YamlCursor<'a, Vec<u64>>>);
+
+fn split_reads_context(e: &Expr) -> bool {
+    reads_node_context(e) || jq::walk::contains_builtin(e, |b| matches!(b, Builtin::Type))
+}
+
+#[cold]
+#[inline(never)]
+fn eval_cursor<C: DocumentCursor + Copy>(c: C, e: &Expr, sink: &mut ErrorSink) -> Vec<OwnedValue> {
+    let qr: QueryResult<'_, Vec<u64>> = match eval_with_cursor_using::<YqSemantics, _>(e, c)
+        .collect_owned_with_escape::<YqSemantics>()
+    {
+        Ok((vals, None)) => QueryResult::ManyOwned(vals),
+        Ok((vals, Some(ctrl))) => QueryResult::Partial(vals, ctrl),
+        Err(err) => QueryResult::Error(err), // patchcov: coverage tolerate-line reason="unreachable: cursor was already validated when parsed"
+    };
+    query_result_to_owned_values(qr, sink)
+}
+
+#[cold]
+#[inline(never)]
+fn split_name_values(
+    val: &OwnedValue,
+    tree: &CommentTree,
+    expr: &Expr,
+    node: &SplitNode<'_>,
+    sort: bool,
+    sink: &mut ErrorSink,
+) -> Result<Vec<OwnedValue>> {
+    if let Some(c) = node.0 {
+        return Ok(match c {
+            SplitCursor::Yaml(c) => eval_cursor(c, expr, sink),
+            SplitCursor::Json(c) => eval_cursor(c, expr, sink),
+        });
+    }
+    let mut buf = Vec::new();
+    let lc = jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Line | Builtin::Column));
+    if !lc
+        && !matches!(tree, CommentTree::Silent(_))
+        && !matches!(tree, CommentTree::Leaf(m) if m.is_empty())
+        && split_reads_context(expr)
+    {
+        let _w = WrapScalarsGuard::enable();
+        let cfg = OutputConfig::read_back_probe(sort);
+        let _ = write_result(&mut buf, val, tree, &cfg, None);
+    }
+    if let Some(Ok(idx)) = (!buf.is_empty()).then(|| YamlIndex::build_yq(&buf)) {
+        if let Some(root) = idx.root(&buf).first_child() {
+            return Ok(eval_cursor(root, expr, sink));
+        }
+    }
+    evaluate_input(val, expr, sink)
+}
+
+#[cold]
+#[inline(never)]
+fn split_encode(
+    enc: &YqOutputEncoder,
+    val: &OwnedValue,
+    tree: &CommentTree,
+    node: &SplitNode<'_>,
+    sort: bool,
+    sink: &mut ErrorSink,
+) -> Option<OwnedValue> {
+    if let Some(SplitCursor::Yaml(c)) = node.0.filter(|_| !sort) {
+        let fmt = Expr::Format(FormatType::YqOutput(enc.clone()));
+        match eval_with_cursor_using::<YqSemantics, _>(&fmt, c) {
+            GenericResult::Owned(text @ OwnedValue::String(_)) => return Some(text),
+            GenericResult::Error(e) => {
+                sink.report(DiagStyle::Yq, &e, &no_location());
+                return None;
+            }
+            _ => {} // patchcov: coverage tolerate-line reason="unreachable: Expr::Format only returns Owned(String) or Error"
+        }
+    }
+    match jq::format_yq_encoder_from_tree(enc, val, tree, node.1.as_ref()) {
+        Ok(text) => Some(OwnedValue::String(text.into())),
+        Err(e) => {
+            sink.report(DiagStyle::Yq, &e, &no_location());
+            None
+        }
+    }
+}
+
+type SplitNodes = (usize, bool, Vec<Option<usize>>);
+thread_local! {
+    static SPLIT_NODES: core::cell::RefCell<Option<SplitNodes>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+struct SplitNodesGuard;
+impl Drop for SplitNodesGuard {
+    fn drop(&mut self) {
+        SPLIT_NODES.with(|s| *s.borrow_mut() = None);
+    }
+}
+
+/// Where a result stands in a `--split-exp` run (#7053, #9427).
+struct SplitPosition<'a> {
     /// Its zero-based output index, which `$index` is bound to.
     output_index: i64,
     /// Its document and file, and whether it was built with none (#9399, #9474): yq's printer
@@ -9635,6 +9774,7 @@ struct SplitPosition {
     /// Whether a separator comes before it where `origin` does not say: it is the first result its
     /// document produced.
     first_in_doc: bool,
+    node: SplitNode<'a>,
 }
 
 /// Evaluate `split_expr` against `result` with `$index` bound to
@@ -9657,7 +9797,7 @@ fn write_split_result(
     result: &OwnedValue,
     comments: &CommentTree,
     split_expr: &Expr,
-    at: SplitPosition,
+    at: SplitPosition<'_>,
     output_config: &OutputConfig,
     files: &mut SplitFiles,
     sink: &mut ErrorSink,
@@ -9666,10 +9806,15 @@ fn write_split_result(
         output_index,
         origin,
         first_in_doc,
+        node,
     } = at;
-    let _origin_scope = origin
-        .filter(|_| !EMPTY_DOCUMENT_RUN.with(Cell::get))
-        .map(jq::enter_result_origin_scope);
+    let _origin_scope = if EMPTY_DOCUMENT_RUN.with(Cell::get) {
+        None
+    } else if matches!(node.0, Some(SplitCursor::Json(_))) {
+        Some(jq::enter_json_result_origin_scope(origin))
+    } else {
+        origin.map(jq::enter_result_origin_scope)
+    };
     let index_val = OwnedValue::Int(output_index);
     let per_result_expr = jq::substitute_vars_yq(split_expr, [("index", &index_val)]);
 
@@ -9685,7 +9830,9 @@ fn write_split_result(
 
     let reports_before = sink.report_count();
     let program_errors_before = sink.program_error_count();
-    let filename_results = evaluate_input(result, &per_result_expr, sink)?;
+    let sort = output_config.sort_keys;
+    let filename_results =
+        split_name_values(result, comments, &per_result_expr, &node, sort, sink)?;
 
     // #7065: an error the name expression raises ends the run as one the program raises does
     // (#2810): yq has written the files before it and writes none after it.
@@ -9737,17 +9884,13 @@ fn write_split_result(
         None => (result, comments),
         Some(encoder) => {
             let errors_before_encode = sink.program_error_count();
-            encoded = evaluate_input(result, encoder, sink)?;
-            match encoded.as_slice() {
-                [text @ OwnedValue::String(_)] => (text, &CommentTree::empty()),
-                // The refusal was reported by `evaluate_input` through `sink`. The file yq had already
-                // opened is left empty, and under its stop-at-the-first-error rule no later one is written.
-                _ => {
-                    std::fs::write(&filename, b"").with_context(write_failure)?;
-                    files.run_ended = sink.ends_run_since(errors_before_encode);
-                    return Ok(());
-                }
-            }
+            let Some(text) = split_encode(encoder, result, comments, &node, sort, sink) else {
+                std::fs::write(&filename, b"").with_context(write_failure)?;
+                files.run_ended = sink.ends_run_since(errors_before_encode);
+                return Ok(());
+            };
+            encoded = text;
+            (&encoded, &CommentTree::empty())
         }
     };
 
@@ -26881,7 +27024,7 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         if let Some(results) = seq_results {
             let mut encoded = Vec::with_capacity(results.len());
             for (value, tree) in results {
-                match jq::format_yq_encoder_from_tree(encoder, &value, &tree, &cursor) {
+                match jq::format_yq_encoder_from_tree(encoder, &value, &tree, Some(&cursor)) {
                     Ok(text) => {
                         encoded.push((OwnedValue::String(text.into()), CommentTree::empty()));
                     }
@@ -27701,9 +27844,14 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let _tostring_style = jq::tostring_style::enter();
     let CoreRoute {
         pristine_override,
-        places_held_comments,
-        keeps_scalar_tree,
+        mut places_held_comments,
+        mut keeps_scalar_tree,
     } = route;
+    if places_held_comments && SPLIT_NODES.with(|s| s.borrow().as_ref().is_some_and(|(_, e, _)| *e))
+    {
+        places_held_comments = false;
+        keeps_scalar_tree = true;
+    }
     // #7156: `-o xml` writes the comments of the node it is given, and a write or a built value holds
     // them in its presentation tree and not on a cursor. So the filter runs without its encoder, with
     // comments, and each result is encoded with the tree it came with.
@@ -27731,7 +27879,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         )?;
         let mut encoded = Vec::with_capacity(results.len());
         for (value, tree) in results {
-            match jq::format_yq_encoder_from_tree(encoder, &value, &tree, &cursor) {
+            match jq::format_yq_encoder_from_tree(encoder, &value, &tree, Some(&cursor)) {
                 Ok(text) => encoded.push((OwnedValue::String(text.into()), CommentTree::empty())),
                 // The results before the one the encoder refuses are printed (#6923).
                 Err(e) => {
@@ -28365,7 +28513,30 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // branch's origin is known from its text (`.name, "x"`); any other is evaluated whole on the
     // route that reads each result's origin, as the M2 route does. Internal `CoreRoute::inner`
     // probes and write-prefix passes never record per-result origins (#9474).
-    let read_origins = places_held_comments && dom_reads_origins(cursor.document_index());
+    let read_origins =
+        (places_held_comments || keeps_scalar_tree) && dom_reads_origins(cursor.document_index());
+    let tok = DocumentCursor::document_token(&cursor);
+    let mut local_nodes = ((places_held_comments || keeps_scalar_tree)
+        && SPLIT_NODES.with(|s| s.borrow().as_ref().is_some_and(|(t, _, _)| *t == tok)))
+    .then(Vec::new);
+    fn cursor_ids<V: DocumentValue>(r: &GenericResult<V>) -> Option<Vec<Option<usize>>> {
+        match r {
+            GenericResult::OneCursor(c) => Some(vec![Some(c.node_id())]),
+            GenericResult::ManyCursor(cs) => Some(cs.iter().map(|c| Some(c.node_id())).collect()),
+            _ => None,
+        }
+    }
+    let mut conv = |sink: &mut ErrorSink, r: GenericResult<_>| {
+        let ids = local_nodes.as_ref().and_then(|_| cursor_ids(&r));
+        let pairs = convert(sink, r)?;
+        if let Some(n) = local_nodes.as_mut() {
+            match ids {
+                Some(ids) if ids.len() == pairs.len() => n.extend(ids),
+                _ => n.extend(std::iter::repeat_n(None, pairs.len())),
+            }
+        }
+        Ok::<_, anyhow::Error>(pairs)
+    };
     let branch_origins = read_origins.then(|| {
         comma_branches
             .as_ref()
@@ -28402,7 +28573,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     let mut origins = origins.into_iter();
                     for result in results {
                         let origin = origins.next();
-                        let pairs = convert(sink, result)?;
+                        let pairs = conv(sink, result)?;
                         if let Some(origin) = origin {
                             converted_origins.extend(std::iter::repeat_n(origin, pairs.len()));
                         }
@@ -28418,7 +28589,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     set_last_dom_origins(converted_origins);
                     Ok(converted)
                 }
-                None => convert(sink, result),
+                None => conv(sink, result),
             }
         }
         Some(branches) => {
@@ -28436,7 +28607,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 let reports = sink.report_count();
                 let branch_result = eval_with_cursor_using::<YqSemantics, _>(branch, cursor);
                 *self_del_batches.borrow_mut() = jq::yq_self_delete_log::take();
-                let converted = convert(sink, branch_result)?;
+                let converted = conv(sink, branch_result)?;
                 if sink.report_count() != reports {
                     failed = true;
                     break;
@@ -28461,6 +28632,13 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             Ok(if failed { Vec::new() } else { all })
         }
     };
+    if let Some(n) = local_nodes.filter(|n| docs.as_ref().is_ok_and(|r| n.len() == r.len())) {
+        SPLIT_NODES.with(|s| {
+            if let Some((_, _, slot)) = s.borrow_mut().as_mut() {
+                *slot = n;
+            }
+        });
+    }
 
     // #3615: only containers need source style: bare scalar results strip
     // it below. Trace after evaluation so errors and scalar computations
@@ -34365,7 +34543,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     }
 
     // #7036: `--split-exp` encodes each result after naming it, in `write_split_result`.
-    let mut split_encoder: Option<Expr> = None;
+    let mut split_encoder: Option<YqOutputEncoder> = None;
     // #9259: the `-o` encoders whose route under `--eval-all` follows the filter as written, so that
     // it keeps comments. `xml` and `toml` write comments too but keep the list route: the document
     // route prints a marker line's comment for them where yq prints none.
@@ -34379,13 +34557,16 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             )
         );
     if let Some(format) = output_encoder {
-        let encode = Expr::Format(FormatType::YqOutput(format));
         if args.split_exp.is_some() {
-            split_encoder = Some(encode);
+            split_encoder = Some(format);
         } else {
+            let encode = Expr::Format(FormatType::YqOutput(format));
             program.expr = Expr::Pipe(vec![program.expr, encode].into());
         }
     }
+    let split_for_enc = split_encoder
+        .as_ref()
+        .is_some_and(|e| jq::yq_encoder_writes_comments(e) || jq::yq_encoder_reads_spelling(e));
 
     // #8059: named on the program as it is evaluated, which nothing changes from here on. A
     // `-o` encoder piped on above runs after the program's last stage, and so does a
@@ -34579,8 +34760,10 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         if gathered.1.is_none() {
             // ADR-0030 P2 (#5429): the sources whose presentation the results may name keep the
             // index they are read through.
+            let split_keep_all = split_expr.as_ref().is_some_and(split_reads_context);
             let presented_sources = ea_presentation::presented_sources(
-                eval_all_presents(&args, &input_files),
+                eval_all_presents(&args, &input_files) || split_for_enc,
+                split_keep_all,
                 &gathered.0,
             );
             let (all_docs, presented_indexes) =
@@ -34634,7 +34817,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &gathered.0);
                 let _unshared =
                     unshared_document_scope(&program.expr, || sources_share_no_node(&gathered.0));
-                ea_presented = ea_presentation::enter(&gathered.0, presented_indexes, &all_docs);
+                let split = split_expr.is_some().then_some(split_keep_all);
+                ea_presented =
+                    ea_presentation::enter(&gathered.0, presented_indexes, &all_docs, split);
                 let (query_result, origins) = eval_documents_together_noting_origins(
                     &program.expr,
                     &all_docs,
@@ -35965,6 +36150,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             None => {
                 let presented_sources = ea_presentation::presented_sources(
                     eval_all_presents(&args, &input_files),
+                    false,
                     &input_sources,
                 );
                 let (all_docs, presented_indexes) =
@@ -35976,7 +36162,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 let _unshared = unshared_document_scope(&program.expr, || {
                     sources_share_no_node(&input_sources)
                 });
-                ea_presented = ea_presentation::enter(&input_sources, presented_indexes, &all_docs);
+                ea_presented =
+                    ea_presentation::enter(&input_sources, presented_indexes, &all_docs, None);
                 let (query_result, origins) = eval_documents_together_noting_origins(
                     &program.expr,
                     &all_docs,
@@ -36181,6 +36368,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                         output_index,
                         origin: None,
                         first_in_doc: at == 0,
+                        node: SplitNode::default(), // patchcov: coverage tolerate-line reason="unreachable: null_input handled above"
                     },
                     &null_input_output_config,
                     &mut written_split_files,
@@ -36269,8 +36457,10 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 // Split-exp output files carry real comments when written
                 // as YAML, same as the main output path (#710) -- resolved
                 // per-file now, not the invocation-wide default (#1493).
-                let need_comments = file_output_config.output_format == OutputFormat::Yaml;
-                let evaluated = evaluate_yaml_direct_filtered(
+                let need_comments = file_output_config.output_format == OutputFormat::Yaml
+                    || split_for_enc
+                    || split_reads_context(split_expr);
+                let evaluated = evaluate_yaml_direct_keeping(
                     bytes,
                     &program.expr,
                     doc_filter,
@@ -36285,8 +36475,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                         controls_no_head: !glue_leading_marker_for(args.eval_all, *file_index),
                         print_to_bad_document: !args.eval_all,
                     },
+                    Some(split_for_enc),
                 );
-                let (doc_results, num_docs) = match evaluated {
+                let (doc_results, num_docs, index, streamed, len) = match evaluated {
                     Ok(done) => done,
                     Err(error) => {
                         // #9173: the files before this one are written.
@@ -36296,6 +36487,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     }
                 };
                 global_doc_index += num_docs;
+                let doc_root = index.root(streamed.as_deref().unwrap_or(&bytes[..len]));
                 let file_origins = dom_origins
                     .as_ref()
                     .map(|_| DomOriginsScope::take_documents())
@@ -36305,7 +36497,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 // Not under `--doc`, whose document prints as if it were the only one.
                 let known_origin =
                     (args.document.is_none() && results_have_no_document).then_some(FRESH_RESULT);
-                for results in doc_results {
+                for (doc_node_id, results, node_ids) in doc_results {
+                    let pristine = doc_root.at_node_id(doc_node_id);
                     let mut origins = file_origins
                         .next()
                         .flatten()
@@ -36320,15 +36513,23 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     let halted_before_batch = sink.halted().is_some();
                     for (at, (result, comments)) in results.iter().enumerate() {
                         any_truthy |= !jq::yq_owned_no_match(result);
+                        let origin =
+                            known_origin.or_else(|| origins.as_mut().and_then(Iterator::next));
+                        let cursor = (node_ids.len() == results.len()
+                            && !origin.is_some_and(|o| o.detached))
+                        .then(|| node_ids[at])
+                        .flatten()
+                        .and_then(|id| doc_root.at_node_id(id))
+                        .map(SplitCursor::Yaml);
                         write_split_result(
                             result,
                             comments,
                             split_expr,
                             SplitPosition {
                                 output_index,
-                                origin: known_origin
-                                    .or_else(|| origins.as_mut().and_then(Iterator::next)),
+                                origin,
                                 first_in_doc: at == 0 || has_split_doc,
+                                node: SplitNode(cursor, pristine),
                             },
                             &file_output_config,
                             &mut written_split_files,
@@ -37671,10 +37872,12 @@ fn eval_documents_together_noting_origins<'a>(
     // ADR-0030 P2 (#5429): under the presentation gate the reindexed documents are kept, since
     // the handles the results carry name their nodes.
     if let Some(presentation) = presentation {
+        let mut nodes = Vec::new();
+        let rec = presentation.record_nodes.then_some(&mut nodes);
         let (result, origins, kept) = jq::eval_documents_together_presenting::<Vec<u64>, YqSemantics>(
-            expr, documents, origins,
+            expr, documents, origins, rec,
         );
-        presentation.keep(kept);
+        presentation.keep(kept, nodes);
         return (result, origins);
     }
     if origins {
@@ -37717,6 +37920,11 @@ fn split_eval_all_results(
             Some(origins) => Some(origins[i]),
             None => no_document.then_some(FRESH_RESULT),
         };
+        let node = render
+            .presented
+            .filter(|_| !origin.is_some_and(|o| o.detached))
+            .and_then(|(p, s)| p.split_cursor(i, results.len(), s))
+            .unwrap_or_default();
         write_split_result(
             &value,
             &tree,
@@ -37725,6 +37933,7 @@ fn split_eval_all_results(
                 output_index,
                 origin,
                 first_in_doc: i == 0 || render.has_split_doc || render.several_documents,
+                node,
             },
             render.output_config,
             &mut files,

@@ -9083,25 +9083,30 @@ pub fn format_yq_encoder_from_tree<C: DocumentCursor>(
     encoder: &YqOutputEncoder,
     value: &OwnedValue,
     tree: &CommentTree,
-    pristine: &C,
+    pristine: Option<&C>,
 ) -> Result<String, EvalError> {
     let mut comments = encoder_comments_of_tree(value, tree, 0);
     let respelled = yq_encoder_reads_spelling(encoder)
         .then(|| respelled_by_tree(value, tree))
         .flatten();
     let value = respelled.as_ref().unwrap_or(value);
-    let original = collect_encoder_comments(pristine, 0);
-    let first_key = super::encoder_comments::first_entry_key(&original).map(str::to_owned);
+    let original = pristine.map(|p| collect_encoder_comments(p, 0));
+    let first_key = original
+        .as_ref()
+        .and_then(|o| super::encoder_comments::first_entry_key(o).map(str::to_owned));
     // Only the XML and properties encoders read the line break a blank line leaves under a block.
     if matches!(
         encoder,
         YqOutputEncoder::Xml(_) | YqOutputEncoder::Props { .. }
     ) {
-        restore_comment_breaks(&mut comments, &original);
+        if let Some(original) = &original {
+            restore_comment_breaks(&mut comments, original);
+        }
     }
     let meta = tree.meta();
     let mut leading = String::new();
-    if meta.preamble().is_some() || meta.head_is_header() {
+    if let Some(pristine) = pristine.filter(|_| meta.preamble().is_some() || meta.head_is_header())
+    {
         // Only some encoders print the block; none writes it as a comment of a node.
         if yq_encoder_prints_leading_block(encoder) {
             leading = pristine.yq_leading_content().unwrap_or_default();
@@ -9109,6 +9114,12 @@ pub fn format_yq_encoder_from_tree<C: DocumentCursor>(
             leading = props_leading_block(pristine);
         }
         // What the header holds is not the node's own comment as well.
+        comments.own.head.clear();
+    } else if pristine.is_none()
+        && matches!(encoder, YqOutputEncoder::Props { .. })
+        && !comments.own.head.is_empty()
+    {
+        leading = format!("{}\n", comments.own.head);
         comments.own.head.clear();
     }
     // A TOML file's first entry has its head comment in the leading block; it goes back to that entry.
@@ -44763,6 +44774,7 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
     expr: &Expr,
     documents: &[YqDocument<C>],
     mut origins: Option<&mut Vec<ResultOrigin>>,
+    mut result_nodes: Option<&mut Vec<Option<super::value::SrcRef>>>,
 ) -> GenericResult<C::Value> {
     let _forced = origins.is_some().then(node_origin::force_tracking);
     let _origin_tracking = node_origin::enter_program_tracking_if::<S>(expr);
@@ -44812,6 +44824,17 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
                 _ => None,
             };
             origins.push(pushed_result_origin(cursor_document));
+        }
+        if let Some(nodes) = result_nodes.as_deref_mut() {
+            nodes.push(match &item {
+                GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+                    crate::jq::presentation_src::stamp(
+                        DocumentCursor::document_token(c),
+                        DocumentCursor::node_id(c),
+                    )
+                }
+                _ => None,
+            });
         }
         items.push(item);
         Demand::Continue

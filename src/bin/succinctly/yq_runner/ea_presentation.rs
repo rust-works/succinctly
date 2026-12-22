@@ -120,6 +120,8 @@ pub(super) struct EaPresentation {
     /// (document, copy mapping's node id) -> each of its member values' node id -> the source
     /// member value's, for a mapping asked more than [`WALKS`] times.
     copy_members: RefCell<IdMap<(usize, usize), IdMap<usize, usize>>>,
+    pub(super) record_nodes: bool,
+    result_nodes: Vec<Option<SrcRef>>,
     // Declared last, so that it closes after everything above is dropped.
     _gate: presentation_src::Guard,
 }
@@ -127,13 +129,13 @@ pub(super) struct EaPresentation {
 /// Which of the run's `sources` may hold presentation a result's handles name: each YAML source
 /// whose text spells some, where the output is YAML (`presents`); none otherwise, so that
 /// `-o=json` and plain YAML keep no index and open no gate.
-pub(super) fn presented_sources(presents: bool, sources: &[GatheredSource]) -> Vec<bool> {
-    if !presents {
+pub(super) fn presented_sources(presents: bool, all: bool, srcs: &[GatheredSource]) -> Vec<bool> {
+    if !presents && !all {
         return Vec::new();
     }
-    let marked: Vec<bool> = sources
+    let marked: Vec<bool> = srcs
         .iter()
-        .map(|(bytes, format, ..)| *format == InputFormat::Yaml && spells_presentation(bytes))
+        .map(|(b, f, ..)| *f == InputFormat::Yaml && (all || spells_presentation(b)))
         .collect();
     if marked.contains(&true) {
         marked
@@ -205,8 +207,10 @@ pub(super) fn enter(
     sources: &[GatheredSource],
     indexes: Vec<Option<YamlIndex<Vec<u64>>>>,
     documents: &[(OwnedValue, usize, usize, bool)],
+    split: Option<bool>,
 ) -> Option<EaPresentation> {
-    if documents.is_empty() || indexes.iter().all(Option::is_none) {
+    let all = split == Some(true);
+    if documents.is_empty() || (!all && indexes.iter().all(Option::is_none)) {
         return None;
     }
     let indexes: Vec<Option<SourceIndex>> = indexes
@@ -232,7 +236,8 @@ pub(super) fn enter(
             .or_else(|| sources.iter().position(of_file));
         last = source.unwrap_or(last);
         wanted.push(
-            !json_sourced && source.is_some_and(|at| indexes.get(at).is_some_and(Option::is_some)),
+            all || (!json_sourced
+                && source.is_some_and(|at| indexes.get(at).is_some_and(Option::is_some))),
         );
         places.push((source.unwrap_or(usize::MAX), *document));
     }
@@ -249,20 +254,47 @@ pub(super) fn enter(
         elements: RefCell::default(),
         asked: RefCell::new(Box::new([None; SLOTS])),
         copy_members: RefCell::default(),
+        record_nodes: split.is_some(),
+        result_nodes: Vec::new(),
         _gate: gate,
     })
 }
 
 impl EaPresentation {
     /// Keeps the reindexed copies the evaluation hands back, which the handles name.
-    pub(super) fn keep(&mut self, kept: Vec<Option<ReindexedDoc>>) {
+    pub(super) fn keep(&mut self, kept: Vec<Option<ReindexedDoc>>, nodes: Vec<Option<SrcRef>>) {
         // A run that stamped nothing has nothing to follow: its copies are dropped now, as they
         // were before the gate, rather than held to the end of the output.
         if presentation_src::stamped() {
             self.kept = kept;
+            self.result_nodes = nodes;
         } else {
             self.indexes.clear();
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn split_cursor<'a>(
+        &'a self,
+        index: usize,
+        total: usize,
+        sources: &'a [GatheredSource],
+    ) -> Option<super::SplitNode<'a>> {
+        use super::{SplitCursor, SplitNode};
+        let (at, node) = (self.result_nodes.len() == total)
+            .then(|| presentation_src::resolve_document(self.result_nodes[index]?))??;
+        let copy = self.kept.get(at)?.as_ref()?.root().at_node_id(node)?;
+        let (src, doc) = *self.documents.get(at)?;
+        if let Some((idx, roots)) = self.indexes.get(src).and_then(Option::as_ref) {
+            let root = idx
+                .root(&sources.get(src)?.0)
+                .at_node_id(*roots.get(doc)?)?;
+            if let Some(yn) = self.source_node(at, &copy, &root, 0, false) {
+                return Some(SplitNode(Some(SplitCursor::Yaml(yn)), Some(root)));
+            }
+        }
+        Some(SplitNode(Some(SplitCursor::Json(copy)), None))
     }
 
     /// The presentation tree of `value`, a result of the evaluation, from the handles its arrays
