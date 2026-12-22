@@ -72246,12 +72246,19 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             else {
                 // #2064: the bridge materializes a mapping, collapsing a repeated key before
                 // `sort`/`sort_by` could see it; yq lists every occurrence, so refuse here.
+                // #7141: `[2^63, 2^64)` integers also lose their `!!int` tag across the bridge.
                 if S::TAG == EvalTag::Yq && matches!(builtin, Builtin::Sort | Builtin::SortBy(_)) {
-                    if let Some(err) = value
-                        .as_object()
-                        .and_then(|fields| crate::jq::eval::yq_sort_repeated_key_error(&fields))
+                    if let Some(fields) = value.as_object() {
+                        if let Some(err) = crate::jq::eval::yq_sort_repeated_key_error(&fields) {
+                            return GenericResult::Error(err);
+                        }
+                    } else if value.as_array().is_none()
+                        && !optional
+                        && yq_cursor_int_failure(&value, cursor.as_ref()).is_some()
                     {
-                        return GenericResult::Error(err);
+                        return GenericResult::Error(EvalError::yq_node_not_an_array_or_map(
+                            "!!int",
+                        ));
                     }
                 }
                 return bridge_to_full_evaluator::<S, _>(

@@ -372,9 +372,9 @@ fn u64_int_tag_tostring_json_sort_and_explicit_int_tag_7141() -> Result<()> {
     }
     for &(doc, filter, want) in &[
         (
-            dec,
-            ".a | sort",
-            "Error: node at path [a] is not an array or map (it's a !!int)",
+            "9223372036854775808\n",
+            "sort",
+            "Error: node at path [] is not an array or map (it's a !!int)",
         ),
         ("a: [9223372036854775808, 1]\n", ".a | sort", pi_dec),
         ("a: [9223372036854775808, 1]\n", ".a | min", pi_dec),
