@@ -6928,7 +6928,7 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   `.a = null` over `a: !!null ~` writes `a: !!null null`, as in yq, but `(.a, .b) = null`, `.a += null` and `with(.a; . = null)` leave `a: !!null ~` there.
   A null under a custom tag is a null to `*n` and to a path read inside an update, where yq takes it for no null: `. *n {"a": null}` and `.a |= .b` over `a: !t ~` write `a: !t null`, and yq leaves `a: !t ~`.
   The filter literal `~` is the plain `null`, so `.a = ~` and `.a |= ~` write `a: null`, where yq writes `a: ~`.
-  A mapping key written `~`, `Null` or as nothing is still a key string: `to_entries | .[0] | .key | tag` is `!!str` and `keys | join(",")` writes `~`, where yq reads a `null`.
+  A mapping key written `~`, `Null` or as nothing is still a key string on eager materialization (`keys | join(",")` writes `~`, where yq reads a `null`), while `to_entries | .[0] | .key | tag` reads `!!null` from the live key cursor since [#7062](https://github.com/rust-works/succinctly/issues/7062).
   `sort` and `sort_by` order two nulls by their text, as yq does, in an update too.
   A write whose new value is a `null` from elsewhere is spelled as that `null` was, as in yq ([#9239](https://github.com/rust-works/succinctly/issues/9239), `tests/yq_cli/i9239.rs`): `.a |= parent.c` over `a: ~` and `c: Null` writes `a: Null`, and `.a |= .b`, which reads `.b` inside the null, writes `a: null`.
   Over an alias that is the rebinding recorded for aliases: `.a += null` on `a: *n` writes `a: null`, where yq leaves `a: *n`.
@@ -7235,11 +7235,8 @@ Three residuals, each captured live from v4.53.3:
   type there: `keys`/`to_entries | map(.key)` print `"01"`/`"~"`/`"True"` rather than
   `1`/`null`/`true`. **The gate only reaches eager materialization, not every cursor
   read**, so two different readers of the identical key now answer differently:
-  `keys | map(tag)`/`[keys[] | tag]`/`[.[] | key | tag]` (a `tag` read straight off a
-  still-live *lazy* key cursor, not an already-materialized `OwnedValue`) answers the
-  fully-resolved `!!null`/`!!int`/`!!bool` for a `01`/`~`/`True` key, matching yq -- while
-  `to_entries | map(.key | tag)` (the key is already a plain object field by that point,
-  no cursor left) answers the gated `!!str`. Likewise `[.[] | key]` (array construction
+  `keys | map(tag)`/`[keys[] | tag]`/`[.[] | key | tag]`/`to_entries | map(.key | tag)` (a `tag` read straight off a still-live key cursor, not an already-materialized `OwnedValue`, #7062) answers the fully-resolved `!!null`/`!!int`/`!!bool` for a `01`/`~`/`True` key, matching yq.
+  Likewise `[.[] | key]` (array construction
   directly over `.[] | key`, nothing else reading `key` in between) still prints the
   fully-resolved `null`/`1`/`true`, matching yq, where `keys` on the identical document
   prints the gated string. `select(key == null)` inherits the gated side's answer: real
@@ -7305,8 +7302,7 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   in yq and `null` here. The change applies under `--jq-extensions` too: `first(f)` is a real yq
   builtin, so the flag does not restore jq's meaning (spell it `limit(1; f)`).
 - Metadata through a *constructed* container is the container's, not the key's:
-  `map_values(key | line)` is `a: 1` in yq and `a: 0` here, as are
-  `to_entries[0].key | line` and `[.a | key] | .[0] | line`.
+  `map_values(key | line)` is `a: 1` in yq and `a: 0` here, as is `[.a | key] | .[0] | line` (`to_entries[0].key | line` answers from the key node since [#7062](https://github.com/rust-works/succinctly/issues/7062)).
 - Whether an ordinary owned value that *kept* its position answers metadata from it. #2763
   answered only the key-node case, because only it is what `key` emits. On `a:\n  b: 1\n`,
   `.a | del(.b) | line`, `.a | .b = 3 | line` and `.a | key as $k | . | line` are all `2` in yq

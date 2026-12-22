@@ -420,8 +420,20 @@ pub enum BindSliceSlot {
     None,
 }
 
+/// `'static` source of a yq `to_entries` array bound to an `as` variable (#8488, #7062).
+#[derive(Debug, Clone, PartialEq)]
+pub enum BindEntriesSource {
+    /// `to_entries` over an inner slice or document sequence.
+    Seq(Box<BindSliceMembers>),
+    /// `to_entries` over a document mapping: `(key_node, value_node)` pairs in `document`.
+    Map {
+        document: usize,
+        pairs: Vec<(usize, usize)>,
+    },
+}
+
 /// `'static` description of the element nodes held by a yq slice, collected sequence, or
-/// `to_entries` array bound to an `as` variable (#8488).
+/// `to_entries` array bound to an `as` variable (#8488, #7062).
 #[derive(Debug, Clone, PartialEq)]
 pub enum BindSliceMembers {
     /// Contiguous range `[start..start + len)` of the document sequence at `seq_node`.
@@ -433,10 +445,13 @@ pub enum BindSliceMembers {
     },
     /// Explicit per-slot nodes or nested slices (`[.a[1], .a[2]]`, `[.a[1:], .a[2:]]`).
     Items(Vec<BindSliceSlot>),
-    /// `to_entries` over an inner slice or document sequence.
-    ToEntries(Box<Self>),
-    /// One `{"key": k, "value": v}` entry whose `.value` is `slot`.
-    Entry(BindSliceSlot),
+    /// `to_entries` over a slice, document sequence, or document mapping.
+    ToEntries(BindEntriesSource),
+    /// One `{"key": k, "value": v}` entry whose `.key` and `.value` are live slots.
+    Entry {
+        key: BindSliceSlot,
+        value: BindSliceSlot,
+    },
 }
 
 /// Children of a snapshotted YAML `(line, column)` tree node (#9484, #9462).

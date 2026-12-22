@@ -62075,9 +62075,10 @@ mod typed_key_node_2785 {
     /// resolves straight from the live cursor (`!!null`), because the
     /// canonical-spelling gate lives only at eager materialization, not on
     /// the lazy cursor route these share with ordinary metadata reads.
-    /// `to_entries`'s entries are fully materialized objects with no cursor
-    /// left to fall back to, so `.key`/`.key | tag` both take the gated,
-    /// `"~"`/`!!str` answer.
+    /// `to_entries`'s entries keep each key's live cursor (#7062), so
+    /// `to_entries | map(.key | tag)` resolves `!!null` from the cursor just
+    /// like `keys | map(tag)`, while `to_entries | map(.key)` still takes
+    /// the gated `"~"` answer.
     #[test]
     fn key_keys_and_to_entries_keep_the_type_2785() -> Result<()> {
         const TAGS: &str = "[\"!!int\",\"!!bool\",\"!!null\",\"!!float\",\"!!str\",\"!!null\"]\n";
@@ -62093,12 +62094,7 @@ mod typed_key_node_2785 {
             ("[.[] | key | tag]", TYPED, JSON, TAGS),
             ("keys | map(tag)", TYPED, JSON, TAGS),
             ("[keys[] | tag]", TYPED, JSON, TAGS),
-            (
-                "to_entries | map(.key | tag)",
-                TYPED,
-                JSON,
-                "[\"!!int\",\"!!bool\",\"!!null\",\"!!float\",\"!!str\",\"!!str\"]\n",
-            ),
+            ("to_entries | map(.key | tag)", TYPED, JSON, TAGS),
             // YAML output: `[.[] | key]` keeps the key node's `~` (#5445);
             // `keys`'s own streaming writer takes the gated route (`~` stays
             // quoted, like the pre-existing `"2"`).
