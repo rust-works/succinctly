@@ -2727,6 +2727,7 @@ pub mod alias_identity {
     };
     use crate::jq::expr::{BindStamp, BoundAlias, BoundLink};
     use alloc::borrow::Cow;
+    use alloc::boxed::Box;
     use alloc::rc::Rc;
     use alloc::vec::Vec;
     use std::cell::RefCell;
@@ -3705,8 +3706,8 @@ pub mod alias_identity {
             let rehomed = rehomed_table(self, pre.or(self.pristine.as_ref()), &replaced, None);
             let src = rehomed.as_ref().unwrap_or(self);
 
-            let mut new_groups = Vec::new();
-            for (def, aliases) in &src.groups {
+            let (mut new_groups, mut new_orig_defs) = (Vec::new(), Vec::new());
+            for (orig_def, (def, aliases)) in src.orig_defs.iter().zip(&src.groups) {
                 if let Some(new_def) = strip_prefix(def, &resolved) {
                     let new_aliases: Vec<Vec<OwnedValue>> = aliases
                         .iter()
@@ -3714,6 +3715,7 @@ pub mod alias_identity {
                         .collect();
                     if !new_aliases.is_empty() {
                         new_groups.push((new_def, new_aliases));
+                        new_orig_defs.push(orig_def.clone());
                     }
                 }
             }
@@ -3830,6 +3832,7 @@ pub mod alias_identity {
                 .with_external_groups(new_external_groups)
                 .with_merged(new_merged)
                 .with_merged_mappings(new_mappings);
+            table.orig_defs = new_orig_defs;
             table.external_merged = new_external_merged;
             table.root_is_alias = root_is_alias;
             if !table.merged.is_empty() {
@@ -3878,6 +3881,28 @@ pub mod alias_identity {
                 let par = mm.write_home.split_last()?.1;
                 eq(par).then_some((None, par))
             })
+        }
+        fn live_base_map(&self) -> HashMap<Vec<u8>, &[OwnedValue]> {
+            let mut map = HashMap::new();
+            let mut add = |k: &[OwnedValue], v| {
+                if let Some(key) = position_key(k) {
+                    map.entry(key).or_insert(v);
+                }
+            };
+            for (d, (g, _)) in self.orig_defs.iter().zip(&self.groups) {
+                add(d, g.as_slice());
+            }
+            for p in self.external_groups.iter().filter_map(|m| m.first()) {
+                add(p, p.as_slice());
+            }
+            for s in self.merged_mappings.iter().flat_map(|m| &m.slots) {
+                if let MergedSlot::Merge(ss) = s {
+                    ss.iter()
+                        .filter_map(|s| s.path.as_deref())
+                        .for_each(|p| add(p, p));
+                }
+            }
+            map
         }
     }
 
@@ -7100,14 +7125,18 @@ pub mod alias_identity {
     }
 
     fn bound_aliases_of(tv: &super::Tracked) -> Option<Cow<'_, [BoundAlias]>> {
-        match &tv.yq_bind_slot {
-            Some(YqBindSlot::Live(_, st)) => match &st.link {
+        match tv.yq_bind_slot.as_ref().and_then(YqBindSlot::stamp) {
+            Some(st) => match &st.link {
                 BoundLink::Subtree(sub) => Some(Cow::Borrowed(sub.as_ref())),
                 BoundLink::Alias(def) => Some(Cow::Owned(vec![(Vec::new(), def.clone(), false)])),
                 BoundLink::Unknown => None,
             },
             _ => None,
         }
+    }
+    fn stale_aliases(tv: &super::Tracked) -> Option<Cow<'_, [BoundAlias]>> {
+        (tv.yq_bind_slot.as_ref()?.stamp()?.writes != write_count())
+            .then(|| bound_aliases_of(tv))?
     }
 
     fn resolve_nav_steps(expr: &Expr, pre: Option<&OwnedValue>) -> Option<Vec<OwnedValue>> {
@@ -7218,6 +7247,219 @@ pub mod alias_identity {
             }
             _ => {}
         }
+    }
+
+    fn stamp_subtree(out: Vec<BoundAlias>) -> Option<BindStamp> {
+        (!out.is_empty()).then(|| BindStamp {
+            writes: write_count(),
+            link: BoundLink::Subtree(Rc::from(out)),
+        })
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn bound_stamp_for_expr(expr: &Expr) -> Option<BindStamp> {
+        let mut out = Vec::new();
+        active().then(|| with_table(|t| collect_copied(t, None, expr, &[], &mut out)))??;
+        stamp_subtree(out)
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn descend_bound_stamp(
+        tv: &super::Tracked,
+        steps: &[OwnedValue],
+    ) -> Option<BindStamp> {
+        let mut out = Vec::new();
+        for (rel, orig, m) in active().then(|| bound_aliases_of(tv)).flatten()?.iter() {
+            if path_starts_with(rel, steps) {
+                push_uniq(&mut out, (rel[steps.len()..].to_vec(), orig.clone(), *m));
+            }
+        }
+        stamp_subtree(out)
+    }
+    fn has_var_head(path: &Expr) -> bool {
+        match path {
+            Expr::TrackedVar(_) => true,
+            Expr::Paren(e) | Expr::IndexExpr { target: e, .. } => has_var_head(e),
+            Expr::Pipe(ss) => ss.first().is_some_and(has_var_head),
+            Expr::Comma(bs) => bs.iter().any(has_var_head),
+            _ => false,
+        }
+    }
+    fn push_var_comps(out: &mut Vec<Expr>, expr: &Expr) {
+        let mut raw = Vec::new();
+        push_path_components(&mut raw, expr);
+        for c in raw {
+            match c {
+                Expr::IndexExpr { target, key } if *target != Expr::Identity => {
+                    push_var_comps(out, &target);
+                    out.push(Expr::index_by(Expr::Identity, *key));
+                }
+                other => out.push(other),
+            }
+        }
+    }
+    fn rewrite_var_inner(path: &Expr, through: bool) -> Option<Expr> {
+        if let Expr::Comma(bs) = unwrap_paren(path) {
+            let (mut hit, mut next) = (false, vec_with_capacity(bs.len()));
+            for b in bs {
+                let r = rewrite_var_inner(b, through);
+                hit |= r.is_some();
+                next.push(r.unwrap_or_else(|| b.clone()));
+            }
+            return hit.then_some(Expr::Comma(next));
+        }
+        let mut comps = Vec::new();
+        push_var_comps(&mut comps, path);
+        let (first, tail) = comps.split_first()?;
+        let Expr::TrackedVar(tv) = unwrap_path_component(first).0 else {
+            return None;
+        };
+        let bound = bound_aliases_of(tv)?;
+        with_table(|tbl| {
+            let (mut node, mut rel, mut idx) = (&tv.value, Vec::new(), 0);
+            loop {
+                let rem = &tail[idx..];
+                let down = rem.first().is_some_and(|c| {
+                    matches!(
+                        unwrap_path_component(c).0,
+                        Expr::Field(_)
+                            | Expr::Index { .. }
+                            | Expr::IndexExpr { .. }
+                            | Expr::Iterate
+                            | Expr::RecursiveDescent
+                            | Expr::RecursiveDescentWithKeys
+                    )
+                });
+                for (pos, orig, is_m) in bound.iter() {
+                    if pos == &rel && (*is_m || down || (rem.is_empty() && through)) {
+                        let (_, b) = tbl.live_for_orig(orig)?;
+                        let mut cs: Vec<_> = b.iter().map(step_to_expr).collect::<Option<_>>()?;
+                        if *is_m {
+                            cs.push(step_to_expr(pos.last()?)?);
+                        }
+                        cs.extend(rem.iter().cloned());
+                        return Some(rebuild(cs));
+                    }
+                }
+                let step = resolve_step_for_container(tail.get(idx)?, Some(node), true)?;
+                node = child(Some(node), &step)?;
+                rel.push(step);
+                idx += 1;
+            }
+        })?
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rewrite_var_target(path: &Expr) -> Option<Box<Expr>> {
+        (active() && has_var_head(path))
+            .then(|| rewrite_var_inner(path, false))?
+            .map(Box::new)
+    }
+    fn rewrite_var_write(prefix: &Expr, stage: &Expr, in_update: bool) -> Option<Expr> {
+        let rw = |p: &Expr| rewrite_var_inner(&super::path_below(prefix, p), false).map(Box::new);
+        let rhs = |v: &Expr| {
+            if super::reads_no_input(v) || (!in_update && has_var_head(v)) {
+                Some(Box::new(v.clone()))
+            } else {
+                (!in_update).then(|| Box::new(Expr::Pipe(vec![prefix.clone(), v.clone()].into())))
+            }
+        };
+        Some(match unwrap_paren(stage) {
+            Expr::Assign { path, value } => Expr::Assign {
+                path: rw(path)?,
+                value: rhs(value)?,
+            },
+            Expr::CompoundAssign { op, path, value } => Expr::CompoundAssign {
+                op: *op,
+                path: rw(path)?,
+                value: rhs(value)?,
+            },
+            Expr::Builtin(Builtin::Del(path)) => Expr::Builtin(Builtin::Del(rw(path)?)),
+            Expr::Update { path, filter } if !in_update => {
+                *rewrite_var_update(&super::path_below(prefix, path), filter)?
+            }
+            Expr::Pipe(ss) if in_update => Expr::Pipe(
+                ss.iter()
+                    .map(|s| rewrite_var_write(prefix, s, true))
+                    .collect::<Option<Vec<_>>>()?
+                    .into(),
+            ),
+            _ => return None,
+        })
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rewrite_var_update(path: &Expr, filter: &Expr) -> Option<Box<Expr>> {
+        if !active() || !has_var_head(path) || super::needs_path_context(filter) {
+            return None;
+        }
+        let below = super::writes_only_below_target(filter);
+        rewrite_var_inner(path, below)
+            .map(|t| Expr::Update {
+                path: Box::new(t),
+                filter: Box::new(filter.clone()),
+            })
+            .or_else(|| below.then(|| rewrite_var_write(path, filter, true))?)
+            .map(Box::new)
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rewrite_var_rebind(expr: &Expr, var: &str, body: &Expr) -> Option<Box<Expr>> {
+        let Expr::Pipe(ss) = active().then(|| unwrap_paren(expr))? else {
+            return None;
+        };
+        let [head, write] = ss.as_ref() else {
+            return None;
+        };
+        let head = unwrap_paren(head);
+        let w = matches!(head, Expr::TrackedVar(_))
+            .then(|| rewrite_var_write(head, write, false))??;
+        Some(Box::new(if *body == Expr::Identity {
+            w
+        } else {
+            Expr::Pipe(vec![w, super::substitute_var_expr_yq(body, var, head)].into())
+        }))
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn refresh_tracked(tv: &super::Tracked, doc: &OwnedValue) -> Option<OwnedValue> {
+        let bound = stale_aliases(tv)?;
+        with_table(|tbl| {
+            let (bases, mut seen, mut out) =
+                (tbl.live_base_map(), HashSet::new(), tv.value.clone());
+            let mut entries: Vec<_> = bound.iter().collect();
+            entries.sort_by_key(|e| e.0.len());
+            for (rel, orig, is_m) in entries {
+                let covered = (0..rel.len())
+                    .any(|d| position_key(&rel[..d]).is_some_and(|k| seen.contains(&k)));
+                if let Some(&base) = (!covered).then(|| bases.get(orig.as_slice())).flatten() {
+                    let path = match (*is_m, rel.last()) {
+                        (true, Some(k)) => push_step(base, k.clone()),
+                        _ => base.to_vec(),
+                    };
+                    if let Some(val) = get_value_at_path(doc, &path) {
+                        replace_existing_at_path(&mut out, rel, val);
+                        if !*is_m {
+                            seen.extend(position_key(rel));
+                        }
+                    } else if *is_m {
+                        remove_existing_at_path(&mut out, rel);
+                    }
+                }
+            }
+            out
+        })
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn refresh_tracked_in_json<W: Clone + AsRef<[u64]>>(
+        tv: &super::Tracked,
+        input: &super::StandardJson<'_, W>,
+    ) -> OwnedValue {
+        stale_aliases(tv)
+            .and_then(|_| super::to_owned::<YqSemantics, _>(input).ok())
+            .and_then(|doc| refresh_tracked(tv, &doc))
+            .unwrap_or_else(|| tv.value.clone())
     }
 
     /// Whether `stage` is a pure static field/index navigation chain (`.m`, `.[0]`, `.m.sub`),
@@ -9194,7 +9436,9 @@ pub mod alias_identity {
                 ValueSource::Built
             }
             // A variable bound to a construction is that new node (#9022).
-            Expr::TrackedVar(marker) if marker.yq_bind_slot == Some(YqBindSlot::Built) => {
+            Expr::TrackedVar(marker)
+                if matches!(marker.yq_bind_slot, Some(YqBindSlot::Built(_))) =>
+            {
                 ValueSource::Built
             }
             // A variable reads the node at the slot it was bound from (#9009).
@@ -9890,7 +10134,10 @@ pub mod alias_identity {
                             | B::Join(_),
                     )
             )
-            || matches!(v, Expr::TrackedVar(m) if m.yq_bind_slot == Some(YqBindSlot::Built))
+            || matches!(
+                v,
+                Expr::TrackedVar(m) if matches!(m.yq_bind_slot, Some(YqBindSlot::Built(_)))
+            )
     }
 
     impl LinearRun<'_> {
@@ -11556,7 +11803,9 @@ pub mod alias_identity {
 /// is a no-op (same limitation as `yq_read_only_context`).
 #[cfg(not(feature = "std"))]
 pub mod alias_identity {
-    use super::{Expr, OwnedValue};
+    use super::{Expr, OwnedValue, StandardJson, Tracked};
+    use crate::jq::expr::BindStamp;
+    use alloc::boxed::Box;
     use alloc::string::String;
     use alloc::vec::Vec;
 
@@ -11969,6 +12218,28 @@ pub mod alias_identity {
 
     pub(crate) fn expr_may_write_alias(_: &Expr) -> bool {
         false
+    }
+
+    pub(crate) fn bound_stamp_for_expr(_: &Expr) -> Option<BindStamp> {
+        None
+    }
+    pub(crate) fn descend_bound_stamp(_: &Tracked, _: &[OwnedValue]) -> Option<BindStamp> {
+        None
+    }
+    pub(crate) fn rewrite_var_target(_: &Expr) -> Option<Box<Expr>> {
+        None
+    }
+    pub(crate) fn rewrite_var_update(_: &Expr, _: &Expr) -> Option<Box<Expr>> {
+        None
+    }
+    pub(crate) fn rewrite_var_rebind(_: &Expr, _: &str, _: &Expr) -> Option<Box<Expr>> {
+        None
+    }
+    pub(crate) fn refresh_tracked(_: &Tracked, _: &OwnedValue) -> Option<OwnedValue> {
+        None
+    }
+    pub(crate) fn refresh_tracked_in_json<W>(tv: &Tracked, _: &StandardJson<'_, W>) -> OwnedValue {
+        tv.value.clone()
     }
 
     /// Nothing is an alias without a table.
@@ -15134,7 +15405,13 @@ pub(crate) fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // Outside `path()`/`del()`/assignment resolution this is just an
         // ordinary bound value -- `resolve_node`'s own `Expr::TrackedVar`
         // arm is what actually decides path-trackability.
-        Expr::TrackedVar(v) => QueryResult::Owned(v.value.clone()),
+        Expr::TrackedVar(v) => {
+            QueryResult::Owned(if S::TAG == EvalTag::Yq && alias_identity::active() {
+                alias_identity::refresh_tracked_in_json(v, &value)
+            } else {
+                v.value.clone()
+            })
+        }
         // #3856: this evaluator reads a reindexed copy of the value, which has
         // no node of the original document to resolve a deferred binding
         // against. `deferred_bind_is_sound` keeps a deferred binding out of
@@ -21438,6 +21715,11 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
+    if S::TAG == EvalTag::Yq {
+        if let Some(r) = alias_identity::rewrite_var_rebind(expr, var, body) {
+            return eval_each::<W, S>(&r, value, optional, sink);
+        }
+    }
     let mut bound_any = false;
     let alias_scope = alias_identity::Scope::<S>::enter();
     let previous = super::eval_generic::node_origin::capture_as_scope::<S>();
@@ -62304,6 +62586,8 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if S::TAG == EvalTag::Jq {
         return collect_assign::<W, S>(AssignKind::Set, path_expr, value_expr, input, optional);
     }
+    let var_target = alias_identity::rewrite_var_target(path_expr);
+    let path_expr = var_target.as_deref().unwrap_or(path_expr);
     if S::TAG == EvalTag::Yq {
         if let Some(e) = yq_metadata_builtin_as_assign_path_error(path_expr) {
             return QueryResult::Error(e);
@@ -62479,6 +62763,11 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
     scalar_slice_noop: bool,
 ) -> QueryResult<'a, W> {
+    if S::TAG == EvalTag::Yq {
+        if let Some(r) = alias_identity::rewrite_var_update(path_expr, filter_expr) {
+            return eval_single::<W, S>(&r, input, optional);
+        }
+    }
     // #9357: `T |= explode(P)` explodes `T.P`, and only here is the position known.
     if let Expr::MetaAssign {
         target,
@@ -62674,6 +62963,29 @@ fn body_parts(body: &Expr) -> Option<BodyParts<'_>> {
 
 /// Whether [`update_as_document_updates`] could have an answer for `body`, judged by its form alone.
 #[cfg(feature = "std")]
+fn var_only_writes(e: &Expr, name: &str) -> bool {
+    let vwi = crate::jq::parser::VAR_WRITE_INPUT;
+    let e = match unwrap_paren(e) {
+        Expr::As { expr, var, body } if **expr == Expr::Identity && var == vwi => body.as_ref(),
+        other => other,
+    };
+    let Expr::As { expr, var, body } = unwrap_paren(e) else {
+        return false;
+    };
+    var == name
+        && **body == Expr::Identity
+        && matches!(unwrap_paren(expr), Expr::Pipe(ss) if matches!(ss.as_ref(),
+        [h, w] if matches!(unwrap_paren(h), Expr::Var(n) if n == name) && match unwrap_paren(w) {
+            Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } => matches!(
+                unwrap_paren(value),
+                Expr::Pipe(ps) if matches!(ps.as_ref(), [Expr::Var(n), r] if n == vwi && reads_no_input(r))
+            ),
+            Expr::Builtin(Builtin::Del(_)) => true,
+            _ => false,
+        }))
+}
+
+#[cfg(feature = "std")]
 fn body_may_need_splitting(body: &Expr) -> bool {
     match unwrap_paren(body) {
         Expr::As { .. }
@@ -62740,6 +63052,17 @@ fn update_as_document_updates<S: EvalSemantics>(
             var,
             body: inner,
         } if !super::eval_generic::update_order_is_seen(expr) && !needs_path_context(body) => {
+            if (alias_identity::is_static_nav_stage(expr)
+                || matches!(unwrap_paren(expr), Expr::Identity))
+                && var_only_writes(inner, var)
+                && node().is_some()
+            {
+                return Some(vec![Expr::As {
+                    expr: Box::new(path_below(target, expr)),
+                    var: var.clone(),
+                    body: inner.clone(),
+                }]);
+            }
             let values = {
                 let _iso = alias_identity::isolate_subexpr::<S>();
                 let read = Expr::Pipe(vec![target.clone(), (**expr).clone()].into());
@@ -70588,6 +70911,8 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         let kind = AssignKind::Compound(compound_arith_op(op));
         return collect_assign::<W, S>(kind, path_expr, value_expr, input, optional);
     }
+    let var_target = alias_identity::rewrite_var_target(path_expr);
+    let path_expr = var_target.as_deref().unwrap_or(path_expr);
     // #1233: the RHS-discarding no-op applies uniformly across every compound
     // operator (see `yq_resolve_assign_targets`'s doc comment), unlike the
     // write-level `scalar_noop` gate below (`compound_scalar_noop`), which
@@ -80548,12 +80873,10 @@ fn rewrite_markers<'e>(
 /// Fast precheck before walking cursors or rebuilding pipe tails.
 #[inline(never)]
 pub(crate) fn has_live_yq_bind_slot(expr: &Expr) -> bool {
-    any_subexpr(expr, &mut |e| {
-        matches!(
-            e,
-            Expr::TrackedVar(marker) if matches!(marker.yq_bind_slot, Some(YqBindSlot::Live(..)))
-        )
-    })
+    any_subexpr(
+        expr,
+        &mut |e| matches!(e, Expr::TrackedVar(m) if m.yq_bind_slot.as_ref().and_then(YqBindSlot::stamp).is_some()),
+    )
 }
 
 /// Whether `stage` keeps the document root in place for yq's variable-delete slot tracking
@@ -80626,6 +80949,14 @@ fn yq_static_steps_of_path(path: &Expr) -> Option<Vec<YqBindStep>> {
 /// - Any other `Live(steps)` (an ancestor, the current node itself in a non-update pipe, or a
 ///   sibling) becomes `Detached`: its parent is outside the current subtree, so deleting it leaves
 ///   the current subtree untouched without acting as a parentless stop.
+fn clear_yq_bind_stamp(slot: &YqBindSlot) -> Option<YqBindSlot> {
+    match slot {
+        YqBindSlot::Live(..) | YqBindSlot::Detached(Some(_)) => Some(YqBindSlot::Detached(None)),
+        YqBindSlot::Built(Some(_)) => Some(YqBindSlot::Built(None)),
+        _ => None,
+    }
+}
+
 #[inline(never)]
 pub(crate) fn rebase_yq_bind_slots<'e>(expr: &'e Expr, prefix: &[YqBindStep]) -> Cow<'e, Expr> {
     if prefix.is_empty() {
@@ -80639,10 +80970,10 @@ pub(crate) fn rebase_yq_bind_slots<'e>(expr: &'e Expr, prefix: &[YqBindStep]) ->
                     at.in_scope(),
                 ))
             } else {
-                Some(YqBindSlot::Detached)
+                Some(YqBindSlot::Detached(None))
             }
         }
-        YqBindSlot::Detached | YqBindSlot::PlainAssignInner | YqBindSlot::Built => None,
+        other => clear_yq_bind_stamp(other),
     })
 }
 
@@ -80669,10 +81000,10 @@ fn rebase_yq_update_filter<'e>(filter_expr: &'e Expr, path: &Expr) -> Cow<'e, Ex
                     at.in_scope(),
                 ))
             } else {
-                Some(YqBindSlot::Detached)
+                Some(YqBindSlot::Detached(None))
             }
         }
-        YqBindSlot::Detached | YqBindSlot::PlainAssignInner | YqBindSlot::Built => None,
+        other => clear_yq_bind_stamp(other),
     })
 }
 
@@ -80680,10 +81011,7 @@ fn rebase_yq_update_filter<'e>(filter_expr: &'e Expr, path: &Expr) -> Cow<'e, Ex
 /// unplaced/constructed value (like `5` or `{"a": 9}`) (#8454).
 #[inline(never)]
 pub(crate) fn rebase_yq_bind_slots_unplaced(expr: &Expr) -> Cow<'_, Expr> {
-    rewrite_yq_bind_slots(expr, &|slot| match slot {
-        YqBindSlot::Live(..) => Some(YqBindSlot::Detached),
-        YqBindSlot::Detached | YqBindSlot::PlainAssignInner | YqBindSlot::Built => None,
-    })
+    rewrite_yq_bind_slots(expr, &clear_yq_bind_stamp)
 }
 
 /// Detach live yq bind slots across a slice of pipe stages if any stage holds one (#8454).
@@ -119659,7 +119987,7 @@ pub(crate) fn substitute_bound_var_from_with_yq_slot_and_doc<S: EvalSemantics>(
         (S::TAG == EvalTag::Yq
             && matches!(bound, OwnedValue::Array(_) | OwnedValue::Object(_))
             && is_construction(bind_expr))
-        .then_some(YqBindSlot::Built)
+        .then(|| YqBindSlot::Built(alias_identity::bound_stamp_for_expr(bind_expr)))
     });
     substitute_bound_var_at(
         bind_expr,
@@ -120752,6 +121080,11 @@ fn eval_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    if S::TAG == EvalTag::Yq {
+        if let Some(r) = alias_identity::rewrite_var_rebind(expr, var, body) {
+            return eval_single::<W, S>(&r, value, optional);
+        }
+    }
     // #2650: the source reads under the read-only absent-key rule, so a key it
     // does not find binds nothing (see `yq_as_source_scope`). Dropped before
     // the body runs, which keeps the scope it was entered from.
@@ -123824,7 +124157,10 @@ fn eval_owned_pure_in<S: EvalSemantics>(
         // `detach_from_temp_document` passes through untouched, so unlike
         // a navigated subvalue no spelling can change on the way -- which
         // is why [`produces_fresh_value`] admits it too.
-        Expr::TrackedVar(marker) => Some(Ok(marker.value.clone())),
+        Expr::TrackedVar(marker) => Some(Ok((S::TAG == EvalTag::Yq && alias_identity::active())
+            .then(|| alias_identity::refresh_tracked(marker, input))
+            .flatten()
+            .unwrap_or_else(|| marker.value.clone()))),
         // `eval_not`'s rule: truthiness excludes exactly `null`/`false`, and
         // `OwnedValue::is_truthy` is the same predicate `json_is_truthy`
         // implements over a cursor.
@@ -142195,7 +142531,7 @@ fn yq_del_node_from_tracked(tv: &Tracked) -> YqDelNode {
                 key_state: YqDelKeyState::Normal,
             }
         }
-        Some(YqBindSlot::Detached) => YqDelNode::Detached {
+        Some(YqBindSlot::Detached(_)) => YqDelNode::Detached {
             value: tv.value.clone(),
             slice_origin: None,
             parent: YqDelParent::unknown(),
@@ -142221,7 +142557,7 @@ fn yq_bind_slot_from_del_node(node: &YqDelNode) -> Option<YqBindSlot> {
                     YqDelPathStep::ObjectIntKey(_) => None,
                 })
                 .collect();
-            Some(steps.map_or(YqBindSlot::Detached, |steps| {
+            Some(steps.map_or(YqBindSlot::Detached(None), |steps| {
                 // The del walk does not carry the variable's own stamp (#9039).
                 YqBindSlot::Live(
                     steps,
@@ -142232,7 +142568,7 @@ fn yq_bind_slot_from_del_node(node: &YqDelNode) -> Option<YqBindSlot> {
                 )
             }))
         }
-        YqDelNode::Detached { .. } => Some(YqBindSlot::Detached),
+        YqDelNode::Detached { .. } => Some(YqBindSlot::Detached(None)),
         YqDelNode::Parentless { .. } => None,
     }
 }
@@ -145022,6 +145358,10 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #8728: yq pads and vivifies as it walks each stage of each `del()` target in sequence,
     // resolving later targets over the document earlier targets padded.
     let target = of_input.as_ref().unwrap_or(path_expr);
+    let var_target = (S::TAG == EvalTag::Yq)
+        .then(|| alias_identity::rewrite_var_target(target))
+        .flatten();
+    let target = var_target.as_deref().unwrap_or(target);
     if S::TAG == EvalTag::Yq && yq_del_walk_admitted(target) {
         return yq_del_walk_on_owned::<W>(target, result, optional, input_stays);
     }
@@ -145029,7 +145369,7 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // yq, which pads and vivifies in order with the other targets: `del(.[5], (.x | key))` on
     // `null` raises at `.x` of the array `.[5]` made. The walk declines the readers, so it takes the
     // target as #4476's rewrite reads it, whose soundness checks (#8020) still apply.
-    if S::TAG == EvalTag::Yq && any_subexpr(path_expr, &mut is_yq_slot_reader) {
+    if S::TAG == EvalTag::Yq && any_subexpr(target, &mut is_yq_slot_reader) {
         if let Some(slot_target) = yq_slot_keeping_del_target(target).filter(yq_del_walk_admitted) {
             return yq_del_walk_on_owned::<W>(&slot_target, result, optional, input_stays);
         }
@@ -145039,6 +145379,7 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // installed (never in jq mode).
     let del_pre = (S::TAG == EvalTag::Yq && alias_identity::active()).then(|| result.clone());
     let del_redirect = alias_identity::Redirect::SINGLE;
+    let path_expr = var_target.as_deref().unwrap_or(path_expr);
 
     // #4476: a value derived from a navigated node keeps that node's slot in yq, so it is the
     // node that goes: `del(.b | tostring)` deletes `.b`.

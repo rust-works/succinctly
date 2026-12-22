@@ -33232,7 +33232,7 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
     // #8210 (yq union/with_dtf), #8488 (yq slice binds, including shadowed `YqAsWithOuter`), and
     // #8611 Decision D2-b (jq position extensions): one shared out-of-line branch keeps
     // `each_as_generic`'s debug stack frame at or below ADR-0025's floor.
-    if (S::TAG == EvalTag::Yq && cursor.is_some())
+    if (S::TAG == EvalTag::Yq && (cursor.is_some() || super::eval::alias_identity::active()))
         || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(body))
     {
         if let Some(flow) = each_as_mode_ext::<S, V>(
@@ -34142,6 +34142,10 @@ fn each_as_mode_ext<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Option<Flow> {
     if S::TAG == EvalTag::Yq {
+        if let Some(r) = super::eval::alias_identity::rewrite_var_rebind(expr, var, body) {
+            let v = value.clone();
+            return Some(eval_each_generic::<S, V>(&r, v, optional, cursor, sink));
+        }
         let root = cursor?;
         if !has_outer {
             if let Some(flow) =
@@ -62864,14 +62868,30 @@ fn yq_inherited_bind_slot(expr: &Expr) -> InheritedBindSlot {
         return InheritedBindSlot::NotFromVar;
     };
     let mut slot = tv.yq_bind_slot.clone();
+    let mut steps = Some(Vec::new());
     for stage in &stages[1..] {
+        let s = strip_parens(stage);
         if yq_bind_stage_preserves_slot(stage) {
-            // keeps `slot`
+            if !matches!(s, Expr::Identity | Expr::Builtin(Builtin::Select(_))) {
+                steps = None;
+            }
         } else if yq_bind_stage_steps_child(stage) {
-            slot = Some(YqBindSlot::Detached);
+            match (steps.as_mut(), s) {
+                (Some(v), Expr::Field(n)) => v.push(OwnedValue::String(n.as_str().into())),
+                (Some(v), Expr::Index { idx, key: None }) if *idx >= 0 => {
+                    v.push(OwnedValue::Int(*idx));
+                }
+                _ => steps = None,
+            }
+            slot = Some(YqBindSlot::Detached(None));
         } else {
-            slot = None;
+            (slot, steps) = (None, None);
         }
+    }
+    if let (Some(YqBindSlot::Detached(st)), Some(steps)) =
+        (&mut slot, steps.filter(|s| !s.is_empty()))
+    {
+        *st = crate::jq::eval::alias_identity::descend_bound_stamp(tv, &steps);
     }
     match slot {
         Some(slot) => InheritedBindSlot::Slot(slot),
@@ -62955,7 +62975,8 @@ pub(crate) fn yq_bind_slot_from_origin<C: DocumentCursor>(
 
 fn live_yq_bind_slot(steps: Vec<YqBindStep>) -> Option<YqBindSlot> {
     if steps.is_empty() && !yq_update_self_delete_is_armed() {
-        None
+        crate::jq::eval::alias_identity::bound_stamp_for_expr(&Expr::Identity)
+            .map(|s| YqBindSlot::Built(Some(s)))
     } else {
         let link = crate::jq::eval::alias_identity::bound_link(&steps);
         Some(YqBindSlot::Live(
@@ -62984,7 +63005,7 @@ fn yq_bind_slot_from_origin_inner(
         InheritedBindSlot::NotFromVar => {}
     }
     if yq_expr_yields_detached_child(expr) {
-        return Some(YqBindSlot::Detached);
+        return Some(YqBindSlot::Detached(None));
     }
     match origin {
         Some(BindOrigin::Node { .. }) => {
@@ -62999,7 +63020,7 @@ fn yq_bind_slot_from_origin_inner(
             ..
         }) => {
             if *unplaced {
-                return (!chain.is_empty()).then_some(YqBindSlot::Detached);
+                return (!chain.is_empty()).then_some(YqBindSlot::Detached(None));
             }
             let mut steps = match base {
                 Some(_) => origin_path?,
@@ -76173,7 +76194,13 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
             if S::TAG == EvalTag::Yq {
                 vid.apply_tracked_origin(var);
             }
-            out.push((var.value.clone(), vid));
+            let refreshed = (S::TAG == EvalTag::Yq && super::eval::alias_identity::active())
+                .then(|| super::eval::alias_identity::refresh_tracked(var, value))
+                .flatten();
+            if refreshed.is_some() {
+                vid = vid.rebuilt();
+            }
+            out.push((refreshed.unwrap_or_else(|| var.value.clone()), vid));
             Ok(())
         }
         // The bare `E[K]?` / `E[S:T]?` spelling: its `?` covers the
