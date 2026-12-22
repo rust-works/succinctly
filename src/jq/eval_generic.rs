@@ -1326,8 +1326,8 @@ pub fn to_owned_cursor<S: EvalSemantics, C: DocumentCursor>(
     // #9492: recover a `tostring`-marked string (or a container carrying one) across a
     // re-index bridge so downstream stages keep its `"double"` style.
     if S::TAG == EvalTag::Yq
-        && super::tostring_style::has_marks()
         && super::presentation_bridge::active()
+        && (super::tostring_style::has_any_marks() || super::node_text::active())
     {
         if let Some(shared) = bridged_tostring_value_for_cursor(cursor) {
             return Ok(shared);
@@ -1371,7 +1371,16 @@ pub fn to_owned_cursor<S: EvalSemantics, C: DocumentCursor>(
         }
         return result;
     }
-    to_owned_cursor_unremembered::<S, C>(cursor)
+    let mut result = to_owned_cursor_unremembered::<S, C>(cursor);
+    if S::TAG == EvalTag::Yq
+        && super::node_text::capturing()
+        && !cursor.materializes_members_one_to_one()
+    {
+        if let Ok(value) = &mut result {
+            capture_cursor_node_text::<S, C>(cursor, value);
+        }
+    }
+    result
 }
 
 /// The run's memo just went past [`doc_memo::ENTRIES`] separate subtrees ([`doc_memo::note`]):
@@ -4168,16 +4177,24 @@ fn yq_tostring_overrides_cursor_style<C: DocumentCursor>(value: &OwnedValue, cur
     let OwnedValue::String(s) = value else {
         return false;
     };
-    if !super::tostring_style::is_marked(s) || !cursor.style().is_empty() {
+    if !super::tostring_style::is_marked(s) {
         return false;
     }
-    match cursor.explicit_tag() {
-        None => true,
-        // STYLE-0012: checking whether a tagged target was originally a string; any decode error
-        // falls back conservatively to keeping the cursor's style.
+    if cursor.is_container() {
+        return true;
+    }
+    match cursor
+        .explicit_tag()
+        .filter(|tag| !crate::yaml::is_non_specific_tag(tag))
+    {
+        None => cursor.style().is_empty(),
+        Some("!!str" | "!<tag:yaml.org,2002:str>") => false,
+        Some(tag) if tag.starts_with("!!") || tag.starts_with("!<tag:yaml.org,2002:") => true,
         Some(_) => !matches!(
+            // STYLE-0012: checking whether a custom-tagged target was originally a `!!str`-resolving
+            // string; any decode error falls back conservatively to keeping the cursor's style.
             to_owned_cursor::<YqSemantics, _>(cursor),
-            Ok(OwnedValue::String(_))
+            Ok(OwnedValue::String(text)) if crate::yaml::go_yaml_resolved_tag(&text) == "!!str"
         ),
     }
 }
@@ -4226,14 +4243,14 @@ fn bridged_tostring_value_for_cursor<C: DocumentCursor>(cursor: &C) -> Option<Ow
         return None;
     };
     if let OwnedValue::String(ref marked) = shared {
-        if !super::tostring_style::is_marked(marked) {
+        if !super::tostring_style::has_any_flag(marked) {
             return None;
         }
         let val = cursor.value();
         let decoded = val.as_str()?;
         return (decoded.as_ref() == marked.as_str()).then_some(shared);
     }
-    if !super::tostring_style::carried_by(&shared) {
+    if !super::tostring_style::carried_by_any(&shared) && !super::node_text::carried_by(&shared) {
         return None;
     }
     let fresh = to_owned_cursor_unremembered::<YqSemantics, C>(cursor).ok()?;
@@ -10025,6 +10042,96 @@ fn bridge_to_full_evaluator<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+#[inline]
+fn pipe_node_text_scope<S: EvalSemantics, C: DocumentCursor>(
+    exprs: &[Expr],
+    cursor: Option<C>,
+) -> Option<node_text::PipeScope> {
+    if S::TAG != EvalTag::Yq || exprs.len() < 2 {
+        return None;
+    }
+    let cursor = cursor.filter(|c| !c.materializes_members_one_to_one())?;
+    pipe_node_text_scope_cold(exprs, cursor.document_token(), cursor.node_id())
+}
+
+#[cold]
+#[inline(never)]
+fn pipe_node_text_scope_cold(
+    exprs: &[Expr],
+    doc_token: usize,
+    node_id: usize,
+) -> Option<node_text::PipeScope> {
+    let (first, rest) = exprs.split_first()?;
+    if !rest.iter().any(node_text::expr_encodes) {
+        return None;
+    }
+    let (target, reads) = if matches!(unwrap_paren(first), Expr::Array(_) | Expr::Object(_)) {
+        if super::walk::any_subexpr(first, &mut |e| matches!(e, Expr::MetaAssign { .. })) {
+            return None;
+        }
+        (
+            node_text::PipeTarget::Capture,
+            node_text::Plan::rest_capture_reads(rest),
+        )
+    } else {
+        (
+            node_text::PipeTarget::Node(doc_token, node_id),
+            node_text::Plan::of_stages(exprs),
+        )
+    };
+    (!reads.is_empty())
+        .then(|| node_text::enter_pipe(target, reads))
+        .flatten()
+}
+
+#[cold]
+#[inline(never)]
+fn put_node_texts_vec<S: EvalSemantics, C: DocumentCursor>(
+    value: &mut OwnedValue,
+    cursor: &C,
+    reads: &[node_text::Read],
+    scope: usize,
+) {
+    let refs: Vec<_> = reads.iter().map(|(path, at)| (&path[..], *at)).collect();
+    put_node_texts::<S, C>(value, cursor, &refs, scope);
+}
+
+#[cold]
+#[inline(never)]
+fn capture_cursor_node_text<S: EvalSemantics, C: DocumentCursor>(
+    cursor: &C,
+    value: &mut OwnedValue,
+) {
+    let Some((scope, reads)) = node_text::peek_pipe(node_text::PipeTarget::Capture) else {
+        return; // patchcov: coverage tolerate-line reason="unreachable: caller checks node_text::capturing() before entering"
+    };
+    put_node_texts_vec::<S, C>(value, cursor, &reads, scope);
+}
+
+#[cold]
+#[inline(never)]
+fn attach_as_var_node_texts<S: EvalSemantics, C: DocumentCursor>(
+    body: &Expr,
+    var: &str,
+    bound_val: &mut OwnedValue,
+    origin: &Option<BindOrigin>,
+    cursor: Option<C>,
+) -> Option<node_text::Guard> {
+    if !node_text::accepts(bound_val) {
+        return None;
+    }
+    let bound_c = cursor
+        .and_then(|a| bind_origin_cursor(origin, &a))
+        .filter(|c| !c.materializes_members_one_to_one())?;
+    let reads = node_text::Plan::var_reads(body, var);
+    if reads.is_empty() {
+        return None;
+    }
+    let (scope, guard) = node_text::enter()?;
+    put_node_texts_vec::<S, C>(bound_val, &bound_c, &reads, scope);
+    Some(guard)
+}
+
 /// Put the text of each document node `expr` encodes beside its copy in `owned`, the value of the
 /// node at `cursor`, for the owned evaluation `expr` is about to cross to (#9420, `node_text`). The
 /// guard keeps the texts readable; `None` where there are none.
@@ -10034,17 +10141,23 @@ fn bridge_node_texts<S: EvalSemantics, C: DocumentCursor>(
     cursor: Option<&C>,
     owned: &mut OwnedValue,
 ) -> Option<node_text::Guard> {
-    if S::TAG != EvalTag::Yq || !matches!(owned, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+    if S::TAG != EvalTag::Yq || !node_text::accepts(owned) {
         return None;
     }
     let cursor = cursor?;
+    if let Some((scope, reads)) = node_text::peek_pipe(node_text::PipeTarget::Node(
+        cursor.document_token(),
+        cursor.node_id(),
+    )) {
+        put_node_texts_vec::<S, C>(owned, cursor, &reads, scope);
+        return None;
+    }
     let reads = node_text::Plan::of(expr);
     if reads.is_empty() {
         return None;
     }
     let (scope, guard) = node_text::enter()?;
-    let reads: Vec<_> = reads.iter().map(|(path, at)| (&path[..], *at)).collect();
-    put_node_texts::<S, C>(owned, cursor, &reads, scope);
+    put_node_texts_vec::<S, C>(owned, cursor, &reads, scope);
     Some(guard)
 }
 
@@ -10053,39 +10166,40 @@ fn bridge_node_texts<S: EvalSemantics, C: DocumentCursor>(
 fn put_node_texts<S: EvalSemantics, C: DocumentCursor>(
     value: &mut OwnedValue,
     cursor: &C,
-    reads: &[(&[node_text::Step<'_>], usize)],
+    reads: &[(&[node_text::Step], usize)],
     scope: usize,
 ) {
     use node_text::Step;
+    if let OwnedValue::String(s) = value {
+        if reads.iter().any(|(path, _)| path.is_empty())
+            && yq_string_cursor_is_non_str(cursor, &cursor.value())
+        {
+            super::tostring_style::mark_non_str_source(s);
+        }
+        return;
+    }
+    if !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+        return;
+    }
     let own = value.source_rc().cloned();
-    let mut steps: Vec<Step<'_>> = Vec::new();
+    let mut steps: Vec<&Step> = Vec::new();
     for (path, _) in reads {
         if let Some(step) = path.first().filter(|step| !steps.contains(step)) {
-            steps.push(*step);
+            steps.push(step);
         }
     }
-    for step in &steps {
+    for step in steps {
         let below: Vec<_> = reads
             .iter()
             .filter(|(path, _)| path.first() == Some(step))
             .map(|(path, at)| (&path[1..], *at))
             .collect();
-        let put = |child: &mut OwnedValue, at: &C| {
-            if matches!(child, OwnedValue::Array(_) | OwnedValue::Object(_)) {
-                put_node_texts::<S, C>(child, at, &below, scope);
-            } else if let OwnedValue::String(s) = child {
-                if below.iter().any(|(path, _)| path.is_empty())
-                    && yq_string_cursor_is_non_str(at, &at.value())
-                {
-                    super::tostring_style::mark_non_str_source(s);
-                }
-            }
-        };
+        let put = |child: &mut OwnedValue, at: &C| put_node_texts::<S, C>(child, at, &below, scope);
         match (&mut *value, step) {
             (OwnedValue::Object(map), Step::Field(name)) if !map.has_shadows() => {
                 let at = cursor.value().as_object();
-                let at = at.and_then(|fields| fields.find_cursor(name).ok().flatten());
-                if let (Some(at), Some(child)) = (at, map.get_mut(*name)) {
+                let at = at.and_then(|fields| fields.find_cursor(name.as_str()).ok().flatten());
+                if let (Some(at), Some(child)) = (at, map.get_mut(name.as_str())) {
                     put(child, &at);
                 }
             }
@@ -26525,6 +26639,7 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     //
     // And remembered on the pipe node (#3886), so the walk is paid once per
     // pipe rather than once per dispatch.
+    let _pipe_texts = pipe_node_text_scope::<S, _>(exprs, cursor);
     let needs_path = whole.needs_path_context(exprs);
     if S::TAG == EvalTag::Jq
         && !needs_path
@@ -33106,6 +33221,11 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
             match bound {
                 Bound::Value(mut bound_val, origin) => {
                     bound_any.set(true);
+                    let _var_texts = if S::TAG == EvalTag::Yq && reads_var.reads {
+                        attach_as_var_node_texts::<S, _>(body, var, &mut bound_val, &origin, cursor)
+                    } else {
+                        None
+                    };
                     // #2889: the binding holds this node's `OwnedValue` for the
                     // body's whole dynamic extent, exactly as jq's `. as $x` holds
                     // a reference to `.`'s `jv`. Registering it makes a later
@@ -36570,6 +36690,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     {
         return eval_each_pipe_flattened_yq::<S, V>(exprs, value, optional, cursor, sink);
     }
+    let _pipe_texts = pipe_node_text_scope::<S, _>(exprs, cursor);
     // The pipe's remembered answer when the caller holds the `Expr::Pipe`
     // (#3886); a sub-slice is walked.
     let needs_path = needs_path.unwrap_or_else(|| tail.needs_path_context());

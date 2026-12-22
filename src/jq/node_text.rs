@@ -51,16 +51,36 @@ pub(crate) fn carried_by(value: &OwnedValue) -> bool {
         }
 }
 
+/// Whether `value` can carry node text or a non-`!!str` source mark.
+#[inline]
+pub(crate) fn accepts(value: &OwnedValue) -> bool {
+    matches!(
+        value,
+        OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::String(_)
+    )
+}
+
 /// One step of a path the filter spells out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Step<'a> {
-    Field(&'a str),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Step {
+    Field(String),
     Index(i64),
     Iterate,
 }
 
 /// Where a filter encodes a node: the path to it and the indent it is encoded at.
-pub(crate) type Read<'a> = (Vec<Step<'a>>, usize);
+pub(crate) type Read = (Vec<Step>, usize);
+
+/// Whether `expr` contains a YAML-encoding stage (`tostring`, `to_yaml`, `@yaml`).
+pub(crate) fn expr_encodes(expr: &Expr) -> bool {
+    super::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(Builtin::ToString)
+                | Expr::Format(FormatType::Yaml | FormatType::YqYaml(_))
+        )
+    })
+}
 
 /// How many paths one expression may stand at before the plan gives up on it: nested commas
 /// multiply them.
@@ -69,34 +89,61 @@ const MAX_PATHS: usize = 32;
 /// The nodes an expression encodes, as far as its text says.
 #[derive(Default)]
 pub(crate) struct Plan<'a> {
-    reads: Vec<Read<'a>>,
+    reads: Vec<Read>,
     writes_metadata: bool,
+    var: Option<&'a str>,
 }
 
 impl<'a> Plan<'a> {
-    /// The document nodes `expr` encodes when it runs over the node the paths start at. A node only
-    /// evaluation can find (`.[$k]`, `parent`, a variable's) is left out.
-    pub(crate) fn of(expr: &'a Expr) -> Vec<Read<'a>> {
-        let encodes = super::walk::any_subexpr(expr, &mut |e| {
-            matches!(
-                e,
-                Expr::Builtin(Builtin::ToString)
-                    | Expr::Format(FormatType::Yaml | FormatType::YqYaml(_))
-            )
-        });
-        if !encodes {
+    pub(crate) fn of(expr: &Expr) -> Vec<Read> {
+        Self::of_stages(core::slice::from_ref(expr))
+    }
+
+    pub(crate) fn of_stages(stages: &[Expr]) -> Vec<Read> {
+        if !stages.iter().any(expr_encodes) {
             return Vec::new();
         }
         let mut plan = Self::default();
-        plan.scan(expr, &[Vec::new()]);
-        if plan.writes_metadata {
+        let mut nodes = alloc::vec![Vec::new()];
+        for stage in stages {
+            nodes = plan.scan(stage, &nodes);
+        }
+        plan.finish()
+    }
+
+    pub(crate) fn rest_capture_reads(rest: &[Expr]) -> Vec<Read> {
+        let mut out = Vec::new();
+        for (path, indent) in Self::of_stages(rest) {
+            if let Some((_, sub)) = path.split_first() {
+                let entry = (sub.to_vec(), indent);
+                if !out.contains(&entry) {
+                    out.push(entry);
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn var_reads(body: &Expr, var: &'a str) -> Vec<Read> {
+        if !expr_encodes(body) {
             return Vec::new();
         }
-        plan.reads
+        let mut plan = Self {
+            var: Some(var),
+            ..Self::default()
+        };
+        plan.scan(body, &[]);
+        plan.finish()
+    }
+
+    fn finish(self) -> Vec<Read> {
+        (!self.writes_metadata)
+            .then_some(self.reads)
+            .unwrap_or_default()
     }
 
     /// Notes that the nodes `at` are encoded, to a string that is no node.
-    fn encoded(&mut self, at: &[Vec<Step<'a>>], indent: usize) -> Vec<Vec<Step<'a>>> {
+    fn encoded(&mut self, at: &[Vec<Step>], indent: usize) -> Vec<Vec<Step>> {
         for path in at {
             let read = (path.clone(), indent);
             if !self.reads.contains(&read) {
@@ -107,17 +154,18 @@ impl<'a> Plan<'a> {
     }
 
     /// Reads `expr` as it runs over the nodes `at`, and answers the nodes its outputs are.
-    fn scan(&mut self, expr: &'a Expr, at: &[Vec<Step<'a>>]) -> Vec<Vec<Step<'a>>> {
-        let step = |step: Step<'a>| {
+    fn scan(&mut self, expr: &Expr, at: &[Vec<Step>]) -> Vec<Vec<Step>> {
+        let step = |step: Step| {
             let mut next = at.to_vec();
             for path in &mut next {
-                path.push(step);
+                path.push(step.clone());
             }
             next
         };
         let mut out = match expr {
             Expr::Identity => at.to_vec(),
-            Expr::Field(name) => step(Step::Field(name)),
+            Expr::Var(name) if self.var == Some(name.as_str()) => alloc::vec![Vec::new()],
+            Expr::Field(name) => step(Step::Field(name.clone())),
             Expr::Index { idx, key: None } => step(Step::Index(*idx)),
             Expr::Iterate => step(Step::Iterate),
             Expr::Paren(inner) | Expr::Optional(inner) => self.scan(inner, at),
@@ -135,9 +183,13 @@ impl<'a> Plan<'a> {
                 nodes.extend(self.scan(right, at));
                 nodes
             }
-            Expr::As { expr, body, .. } => {
+            Expr::As { expr, var, body } => {
                 self.scan(expr, at);
-                self.scan(body, at)
+                if self.var == Some(var.as_str()) {
+                    Vec::new()
+                } else {
+                    self.scan(body, at)
+                }
             }
             Expr::Builtin(Builtin::Select(cond)) => {
                 self.scan(cond, at);
@@ -219,16 +271,29 @@ impl<'a> Plan<'a> {
     }
 }
 
-pub(crate) use scope::{enter, Guard};
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PipeTarget {
+    Capture,
+    Node(usize, usize),
+}
+
+pub(crate) use scope::{capturing, enter, enter_pipe, peek_pipe, Guard, PipeScope};
 
 #[cfg(feature = "std")]
 mod scope {
+    use super::{PipeTarget, Read};
     use alloc::vec::Vec;
     use std::cell::{Cell, RefCell};
+
+    type PipeEntry = (usize, PipeTarget, Vec<Read>);
+    const FLAG_ANY: u8 = 1;
+    const FLAG_CAPTURE: u8 = 2;
 
     thread_local! {
         static RUNNING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         static NEXT: Cell<usize> = const { Cell::new(0) };
+        static PIPE_FLAGS: Cell<u8> = const { Cell::new(0) };
+        static PIPES: RefCell<Vec<PipeEntry>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Ends the evaluation [`enter`] began when dropped, however it ends.
@@ -238,6 +303,24 @@ mod scope {
     impl Drop for Guard {
         fn drop(&mut self) {
             RUNNING.with(|r| r.borrow_mut().retain(|&scope| scope != self.0));
+        }
+    }
+
+    /// Keeps a pipe's node-text scope active across all its stages (#6101).
+    #[must_use]
+    pub(crate) struct PipeScope(Guard);
+
+    impl Drop for PipeScope {
+        fn drop(&mut self) {
+            let scope = self.0 .0;
+            PIPES.with(|p| {
+                let mut stack = p.borrow_mut();
+                stack.retain(|(s, _, _)| *s != scope);
+                let any = u8::from(!stack.is_empty());
+                let cap = u8::from(stack.iter().any(|(_, t, _)| *t == PipeTarget::Capture))
+                    * FLAG_CAPTURE;
+                PIPE_FLAGS.with(|f| f.set(any | cap));
+            });
         }
     }
 
@@ -256,12 +339,55 @@ mod scope {
     pub(crate) fn active() -> bool {
         RUNNING.with(|r| !r.borrow().is_empty())
     }
+
+    #[inline]
+    pub(crate) fn capturing() -> bool {
+        PIPE_FLAGS.with(|f| (f.get() & FLAG_CAPTURE) != 0)
+    }
+
+    pub(crate) fn enter_pipe(target: PipeTarget, reads: Vec<Read>) -> Option<PipeScope> {
+        let (scope, guard) = enter()?;
+        PIPES.with(|p| p.borrow_mut().push((scope, target, reads)));
+        let bit = FLAG_ANY | (u8::from(target == PipeTarget::Capture) * FLAG_CAPTURE);
+        PIPE_FLAGS.with(|f| f.set(f.get() | bit));
+        Some(PipeScope(guard))
+    }
+
+    #[inline]
+    pub(crate) fn peek_pipe(target: PipeTarget) -> Option<(usize, Vec<Read>)> {
+        if PIPE_FLAGS.with(|f| (f.get() & FLAG_ANY) == 0) {
+            return None;
+        }
+        PIPES.with(|p| {
+            let mut scope = None;
+            let mut merged: Vec<Read> = Vec::new();
+            for (s, _, reads) in p.borrow().iter().filter(|(_, t, _)| *t == target) {
+                if scope.is_none() {
+                    scope = Some(*s);
+                    merged.clone_from(reads);
+                } else {
+                    for read in reads {
+                        if !merged.contains(read) {
+                            merged.push(read.clone());
+                        }
+                    }
+                }
+            }
+            scope.map(|s| (s, merged))
+        })
+    }
 }
 
 #[cfg(not(feature = "std"))]
 mod scope {
+    use super::{PipeTarget, Read};
+    use alloc::vec::Vec;
+
     #[must_use]
     pub(crate) struct Guard;
+
+    #[must_use]
+    pub(crate) struct PipeScope;
 
     pub(crate) fn enter() -> Option<(usize, Guard)> {
         None
@@ -273,6 +399,20 @@ mod scope {
 
     pub(crate) fn active() -> bool {
         false
+    }
+
+    #[inline]
+    pub(crate) fn capturing() -> bool {
+        false
+    }
+
+    pub(crate) fn enter_pipe(_target: PipeTarget, _reads: Vec<Read>) -> Option<PipeScope> {
+        None
+    }
+
+    #[inline]
+    pub(crate) fn peek_pipe(_target: PipeTarget) -> Option<(usize, Vec<Read>)> {
+        None
     }
 }
 

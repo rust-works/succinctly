@@ -9706,14 +9706,16 @@ fn written_scalar_meta(
     // core tag already names (`!!int "5"` written `6` is `!!int "6"`); or, behind a
     // custom tag, a value of the type the quoted text itself reads as (`!Foo "5"` written
     // `6` is `!Foo "6"`, `!Foo "5x"` written `6` is `!Foo 6`).
-    let keeps_style = now_core == "!!str"
-        || match meta.tag() {
-            Some(tag) if is_custom_tag(tag) => {
-                matches!(before, OwnedValue::String(text) if implicit_core_tag(text) == now_core)
-            }
-            Some(tag) => tag == now_core,
-            None => false,
-        };
+    let keeps_style = match meta.tag() {
+        None => now_core == "!!str",
+        Some(tag) if is_custom_tag(tag) => {
+            matches!(
+                before,
+                OwnedValue::String(text) if go_yaml_resolved_tag(text) == now_core
+            )
+        }
+        Some(tag) => tag == now_core,
+    };
     let meta_now = meta
         .with_style(if keeps_style { meta.style } else { "" })
         .with_spelling(None);
@@ -9759,17 +9761,6 @@ fn core_tag_of(value: &OwnedValue) -> &'static str {
         OwnedValue::String(_) => "!!str",
         OwnedValue::Array(_) => "!!seq",
         OwnedValue::Object(_) => "!!map",
-    }
-}
-
-/// The core tag a plain scalar with this text would resolve to.
-fn implicit_core_tag(text: &str) -> &'static str {
-    match text {
-        "null" | "Null" | "NULL" | "~" | "" => "!!null",
-        "true" | "True" | "TRUE" | "false" | "False" | "FALSE" => "!!bool",
-        _ if text.parse::<i64>().is_ok() => "!!int",
-        _ if text.parse::<f64>().is_ok() => "!!float",
-        _ => "!!str",
     }
 }
 
@@ -31085,12 +31076,18 @@ fn apply_tostring_styles_at_depth(
     }
     match value {
         OwnedValue::String(s) => {
-            if jq::tostring_style::is_marked(s)
-                && comments.meta().style.is_empty()
-                && (comments.meta().tag().is_none()
-                    || !matches!(pristine, Some(OwnedValue::String(_))))
-            {
-                comments.meta_mut().style = "double";
+            if jq::tostring_style::is_marked(s) {
+                let apply = match comments.meta().tag() {
+                    None => comments.meta().style.is_empty(),
+                    Some(tag) if is_custom_tag(tag) => !matches!(
+                        pristine,
+                        Some(OwnedValue::String(text)) if go_yaml_resolved_tag(text) == "!!str"
+                    ),
+                    Some(_) => false,
+                };
+                if apply {
+                    comments.meta_mut().style = "double";
+                }
             }
         }
         OwnedValue::Array(items) => {

@@ -7867,11 +7867,11 @@ unchanged: it JSON-encodes.
 Since [#6901](https://github.com/rust-works/succinctly/issues/6901) a container that is a document node is encoded with its own presentation: a flow container nested in a block one stays flow, and the quote style, trailing comments and the `*a` of an alias the source carried survive into the text.
 The text is indented by the run's `-I` as yq's is (`0` is four spaces, `1` and `10` or more are two), since [#9029](https://github.com/rust-works/succinctly/issues/9029).
 Since [#9420](https://github.com/rust-works/succinctly/issues/9420) so is one that a write encodes on its right side or in an update body: `.l = "\(.l)"` over `l: [3, 4]` writes `"[3, 4]"`.
+Since [#9492](https://github.com/rust-works/succinctly/issues/9492) and [#6101](https://github.com/rust-works/succinctly/issues/6101) `to_string` of any non-string value is double-quoted in YAML output, and flow/comment text also survives across chained writes (`.one = 1 | .two = (.a | to_string)`), variable bindings (`.a as $x | .b = ($x | to_string)`), and built collections piped into encoders (`[.a, .b, .c] | map(to_string)`, `{"x": .a} | .x | to_string`).
 Not matched:
 
-- in a write, a document node that only evaluation finds (a variable's, `parent`'s, `.[$k]`'s), one whose value the same write has already changed, any node in a write after the first of a pipe (`.one = 1 | .two = (.a | tostring)`), and any node when the filter also writes metadata (`style = "flow"`): each takes the block style.
-- a container the filter builds, rebuilt by `with_entries`, behind a write or read under `--eval-all`
-  takes the block style whatever its source, and carries none of the comments, quotes or aliases.
+- in a write, a document node that only evaluation finds (`parent`'s, `.[$k]`'s), one whose value the same write has already changed, and any node when the filter also writes metadata (`style = "flow"`): each takes the block style.
+- a container the filter builds (`[.a] | to_string`), rebuilt by `with_entries`, or read under `--eval-all` across merged documents takes the block style whatever its source, and carries none of the comments, quotes or aliases.
 
 String interpolation matches too (#6092): the slot of `"I \(.m)"` is a `to_string` stage, so a
 mapping or sequence interpolates as the YAML text `to_string` makes of it (`I {an: apple}` over
