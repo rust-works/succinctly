@@ -3670,7 +3670,7 @@ pub mod alias_identity {
                     if let Some(def) = self.anchor_for(&resolved[..cut]) {
                         if cut == resolved.len()
                             && !self.is_rebuilt(&resolved)
-                            && !doc_check.is_some_and(|d| !same_node(d, &resolved, def))
+                            && doc_check.is_none_or(|d| same_node(d, &resolved, def))
                         {
                             root_is_alias = true;
                         }

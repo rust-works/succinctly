@@ -87,10 +87,14 @@ fn write_and_del_through_recursive_descent_stop_at_aliases_and_merges_4223() -> 
     check(SPEC, local_before, &[(q_nav, r#"{"k":15,"p":3,"r":9}"#)])?;
 
     let nested_merge = "a: &a {k: 2}\nb:\n  m:\n    <<: *a\n    z: 10\n";
-    #[rustfmt::skip]
-    check(JSON, nested_merge, &[
-        (r#".b | .m | (.. | select(tag == "!!int")) |= . + 5"#, r#"{"k":2,"z":15}"#),
-    ])
+    check(
+        JSON,
+        nested_merge,
+        &[(
+            r#".b | .m | (.. | select(tag == "!!int")) |= . + 5"#,
+            r#"{"k":2,"z":15}"#,
+        )],
+    )
 }
 
 #[test]
