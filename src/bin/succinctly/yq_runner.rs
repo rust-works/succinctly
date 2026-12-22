@@ -9537,7 +9537,8 @@ fn kind_changed_leaf(
                 pristine_tree.meta().foot_comment().to_vec(),
                 pristine_tree.meta(),
             )
-            .with_value_head(pristine_tree.meta().value_head().to_vec()),
+            .with_value_head(pristine_tree.meta().value_head().to_vec())
+            .with_value_foot(pristine_tree.meta().value_foot().to_vec()),
         Some(container) => meta.with_head_foot_of(
             pristine_tree.meta().head_comment().to_vec(),
             if container {
@@ -16499,10 +16500,11 @@ fn collect_copy_chain(expr: &Expr) -> Option<Vec<CopyStage<'_>>> {
 /// A scalar's quoting and an explicit tag, and a container's tag, are copied by
 /// [`copied_scalar_presentation`] and [`copied_container_tag`] (#5257).
 ///
-/// A sequence item also takes the head and foot lines of the node it copies, and a mapping value
-/// the lines above a deferred value it copies ([`copy_source`], #9041). Never copied: an anchor
-/// declaration, which the target never takes ([`propagate_assign_alias_marks`] owns every alias
-/// mark, so the copy carries none).
+/// A sequence item and a mapping value both take the head and foot lines of the value they copy
+/// ([`copy_source`], #9041, #9045): on a sequence item into `head_comment`/`foot_comment`, and on
+/// a mapping value into `value_head`/`value_foot` so the target key's own comments stay untouched.
+/// Never copied: an anchor declaration, which the target never takes
+/// ([`propagate_assign_alias_marks`] owns every alias mark, so the copy carries none).
 ///
 /// The copy is made only when the finished value at the target equals the value at the source:
 /// a source a later stage rewrites (`.c = .b | .b = 5`) has presentation that no longer
@@ -16687,17 +16689,19 @@ fn propagate_assign_copied_presentation(
                                 copied = Some((copied_node(meta, source, read, old), *read));
                             }
                             if let Some((mut copy, _)) = copied {
-                                // A sequence item takes the head and foot comments of the item it
-                                // copies, each only where the copy has one (#9041); a mapping
-                                // value's are its key's, which stay.
+                                // A copied node takes the source value's own head and foot
+                                // comments, each only where the copy has one (#9041, #9045). On a
+                                // sequence item they live in `head_comment`/`foot_comment`; on a
+                                // mapping value `head_comment`/`foot_comment` belong to its key
+                                // (which stay) and the value's own live in `value_head`/`value_foot`.
+                                let last = |lines: fn(&NodeMeta) -> &[String]| {
+                                    sources
+                                        .iter()
+                                        .rev()
+                                        .map(|(source, _)| lines(source.meta()))
+                                        .find(|lines| !lines.is_empty())
+                                };
                                 if matches!(path_steps.last(), Some(TreeStep::Index(_))) {
-                                    let last = |lines: fn(&NodeMeta) -> &[String]| {
-                                        sources
-                                            .iter()
-                                            .rev()
-                                            .map(|(source, _)| lines(source.meta()))
-                                            .find(|lines| !lines.is_empty())
-                                    };
                                     let head = last(NodeMeta::head_comment)
                                         .unwrap_or_else(|| copy.meta().head_comment())
                                         .to_vec();
@@ -16705,16 +16709,19 @@ fn propagate_assign_copied_presentation(
                                         .unwrap_or_else(|| copy.meta().foot_comment())
                                         .to_vec();
                                     *copy.meta_mut() = copy.meta().with_head_foot(head, foot);
-                                } else if let Some(value_head) = sources
-                                    .iter()
-                                    .rev()
-                                    .map(|(source, _)| source.meta().value_head())
-                                    .find(|lines| !lines.is_empty())
-                                {
-                                    // A mapping value takes the lines above a deferred scalar or
-                                    // flow value it copies.
-                                    *copy.meta_mut() =
-                                        copy.meta().with_value_head(value_head.to_vec());
+                                } else {
+                                    let head = last(NodeMeta::head_comment);
+                                    let foot = last(NodeMeta::foot_comment);
+                                    if head.is_some() || foot.is_some() {
+                                        let mut meta = copy.meta().clone();
+                                        if let Some(head) = head {
+                                            meta = meta.with_value_head(head.to_vec());
+                                        }
+                                        if let Some(foot) = foot {
+                                            meta = meta.with_value_foot(foot.to_vec());
+                                        }
+                                        *copy.meta_mut() = meta;
+                                    }
                                 }
                                 *target = copy;
                             }
@@ -17216,10 +17223,11 @@ fn scalar_arithmetic_node(
     }
 }
 
-/// The node a copy reads at `steps` (#9041). A mapping value's head and foot comments are its
-/// key's, which a copy does not take, but the lines between the key and a scalar or flow value
-/// deferred below it are the value's own (#8783): a copied item takes them as its head, and a
-/// mapping value as its own deferred head. A block value's lines are its first entry's already.
+/// The node a copy reads at `steps` (#9041, #9045). A mapping value's `head_comment` and
+/// `foot_comment` are its key's, which a copy does not take; its own comments live in `value_head`
+/// (deferred lines, #8783, or an earlier item copy, #9045) and `value_foot` (#9045). Normalising
+/// them into `head_comment`/`foot_comment` lets every copy target read the source value's own
+/// comments uniformly.
 fn copy_source(node: &CommentTree, steps: &[TreeStep<'_>]) -> CommentTree {
     let mut node = node.clone();
     let meta = node.meta();
@@ -17227,11 +17235,13 @@ fn copy_source(node: &CommentTree, steps: &[TreeStep<'_>]) -> CommentTree {
         || meta.head_comment().is_empty()
             && meta.foot_comment().is_empty()
             && meta.value_head().is_empty()
+            && meta.value_foot().is_empty()
     {
         return node;
     }
     let value_head = meta.value_head().to_vec();
-    *node.meta_mut() = meta.with_head_foot(value_head.clone(), Vec::new());
+    let value_foot = meta.value_foot().to_vec();
+    *node.meta_mut() = meta.with_head_foot(value_head, value_foot);
     node
 }
 
@@ -24029,9 +24039,27 @@ fn apply_clear(
     if line {
         node.meta_mut().comment = None;
     }
-    let owns_lines = matches!(steps.last(), None | Some(TreeStep::Index(_)));
-    if (head || foot) && owns_lines {
-        clear_head_foot(node, head, foot);
+    if head || foot {
+        if matches!(steps.last(), None | Some(TreeStep::Index(_))) {
+            clear_head_foot(node, head, foot);
+        }
+        if !matches!(steps.last(), Some(TreeStep::Index(_))) {
+            // #9045: on the document root or a mapping value node, clearing
+            // `head_comment`/`foot_comment`/`comments` also drops `value_head`/`value_foot`
+            // (without touching a mapping key's comments).
+            let clear_head = head && !node.meta().value_head().is_empty();
+            let clear_foot = foot && !node.meta().value_foot().is_empty();
+            if clear_head || clear_foot {
+                let mut meta = node.meta().clone();
+                if clear_head {
+                    meta = meta.with_value_head(Vec::new());
+                }
+                if clear_foot {
+                    meta = meta.with_value_foot(Vec::new());
+                }
+                *node.meta_mut() = meta;
+            }
+        }
     }
 }
 
@@ -31558,15 +31586,22 @@ fn write_result<W: Write>(
         // carries any comment written between its key and the deferred value below it in
         // `value_head` (having dropped the key's own `head_comment`). At root (`depth == 0`), a
         // container prints those lines above the value rather than inside flow brackets.
-        let head_lines = if comments.meta().head_comment().is_empty()
-            && matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+        let head = prepend_head_comment_lines(String::new(), comments.meta().head_comment(), "");
+        let head_is_leading = comments.meta().head_is_header();
+        let value_head_lines = if (head_is_leading || head.is_empty())
+            && (matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+                || WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst))
         {
             comments.meta().value_head()
         } else {
-            comments.meta().head_comment()
+            &[]
         };
-        let head = prepend_head_comment_lines(String::new(), head_lines, "");
-        let head_is_leading = comments.meta().head_is_header();
+        let value_head = prepend_head_comment_lines(String::new(), value_head_lines, "");
+        let body = if value_head.is_empty() {
+            body
+        } else {
+            format!("{value_head}{body}")
+        };
         let body = if head_is_leading || head.is_empty() {
             body
         } else {
@@ -31619,6 +31654,11 @@ fn write_result<W: Write>(
         // comment already flagged this as the reason it couldn't match real
         // `yq`'s flow-preserving output, before `CommentTree` carried style
         // data to tell the two cases apart.
+        let root_foot = if comments.meta().foot_comment().is_empty() {
+            comments.meta().value_foot()
+        } else {
+            comments.meta().foot_comment()
+        };
         let (body, trailing) = if matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
             let with_own_comment = if is_flow_safe(value, comments) {
                 with_trailing_comment(body, &trailing_comment_suffix(comments, ""))
@@ -31630,14 +31670,12 @@ fn write_result<W: Write>(
             // roots only, matching the streaming route's own scalar-root
             // exclusion (`# lead\n42\n# foot` keeps `# lead`, drops `# foot`,
             // live-verified against pinned yq; the getter still answers it).
-            let trailing =
-                append_foot_comment_lines(String::new(), comments.meta().foot_comment(), "").0;
+            let trailing = append_foot_comment_lines(String::new(), root_foot, "").0;
             (with_own_comment, trailing)
         } else if WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst) {
             // #7093, #8790: a scalar printed as a node keeps both its line comment (`x # c`) and
             // its own foot comment (`# h\n!foo\n# c`, `42\n# f`).
-            let trailing =
-                append_foot_comment_lines(String::new(), comments.meta().foot_comment(), "").0;
+            let trailing = append_foot_comment_lines(String::new(), root_foot, "").0;
             (
                 with_trailing_comment(body, &trailing_comment_suffix(comments, "")),
                 trailing,
@@ -31987,6 +32025,71 @@ fn append_foot_comment_lines(body: String, foot: &[String], indent: &str) -> (St
         acc
     });
     (out, !foot.is_empty())
+}
+
+/// Layout flags for [`append_mapping_entry_comments`].
+struct MappingEntryCommentFlags {
+    defers_block: bool,
+    is_last: bool,
+    embedded_value_head: bool,
+    next_has_head: bool,
+}
+
+/// Append a block mapping entry's carried block-foot, `value_foot`, key `foot_comment`, and
+/// non-embedded `value_head` comments in go-yaml's order (#8783, #9045): for scalar/flow entries
+/// carried foot -> `value_foot` -> `key_foot` -> `value_head`; for deferred block containers
+/// `key_foot` first, plus `value_foot` below a blank line only on the last entry (non-last block
+/// containers carry `value_foot` onto the following sibling).
+#[cold]
+#[inline(never)]
+fn append_mapping_entry_comments(
+    rendered: String,
+    meta: &NodeMeta,
+    carried_foot: &[String],
+    flags: MappingEntryCommentFlags,
+    indent: &str,
+) -> (String, bool) {
+    let append_block = |base: String, had: bool, lines: &[String], extra_blank: bool| {
+        if lines.is_empty() {
+            (base, had)
+        } else {
+            let base = if had || extra_blank {
+                base + "\n"
+            } else {
+                base
+            };
+            append_foot_comment_lines(base, lines, indent)
+        }
+    };
+    let (rendered, had_foot) = if flags.defers_block {
+        let (rendered, had_key) = append_block(rendered, false, meta.foot_comment(), false);
+        if flags.is_last {
+            append_block(rendered, had_key, meta.value_foot(), true)
+        } else {
+            (rendered, had_key)
+        }
+    } else {
+        let (rendered, had) = append_block(rendered, false, carried_foot, false);
+        let (rendered, had) = append_block(rendered, had, meta.value_foot(), false);
+        append_block(rendered, had, meta.foot_comment(), false)
+    };
+    let value_head = meta.value_head();
+    if !value_head.is_empty() && !flags.embedded_value_head && !flags.next_has_head {
+        let mut out = rendered;
+        if had_foot {
+            out.push('\n');
+        }
+        for line in value_head {
+            out.push('\n');
+            if !line.is_empty() {
+                out.push_str(indent);
+                out.push_str(line);
+            }
+        }
+        (out, false)
+    } else {
+        (rendered, had_foot)
+    }
 }
 
 /// Join block-mapping/-sequence entries with `"\n"`, inserting one extra
@@ -32411,8 +32514,8 @@ fn emit_yaml_value_at_depth(
                         flow_item(item, v, elem_comments)
                     })
                     .collect();
-                // #8783: a flow sequence below its mapping key embeds its head comments inside `[`.
-                if depth > 0 && !in_flow && !comments.meta().value_head().is_empty() {
+                // #8783, #9045: a flow sequence below its mapping key embeds its head comments inside `[`.
+                if depth > 0 && !comments.meta().value_head().is_empty() {
                     if let Some(first) = items.first_mut() {
                         if first.head.is_empty() {
                             first.head = comments.meta().value_head().to_vec();
@@ -32598,8 +32701,8 @@ fn emit_yaml_value_at_depth(
                 .merge_record()
                 .filter(|r| r.folded_keys.is_some());
             if obj.is_empty() && validated_merge.is_none() {
-                if depth > 0 && !in_flow && !comments.meta().value_head().is_empty() {
-                    // #8783: an empty flow mapping below its key embeds its head comments inside `{}`.
+                if depth > 0 && !comments.meta().value_head().is_empty() {
+                    // #8783, #9045: an empty flow mapping below its key embeds its head comments inside `{}`.
                     let ci = flow_continuation(indent, &config.indent_str);
                     let mut rendered = String::from("{");
                     for line in comments.meta().value_head() {
@@ -32664,8 +32767,8 @@ fn emit_yaml_value_at_depth(
                         .map(render_flow_field)
                         .collect(),
                 };
-                // #8783: a flow mapping below its mapping key embeds its head comments inside `{`.
-                if depth > 0 && !in_flow && !comments.meta().value_head().is_empty() {
+                // #8783, #9045: a flow mapping below its mapping key embeds its head comments inside `{`.
+                if depth > 0 && !comments.meta().value_head().is_empty() {
                     if let Some(first) = entries.first_mut() {
                         if first.head.is_empty() {
                             first.head = comments.meta().value_head().to_vec();
@@ -32677,8 +32780,10 @@ fn emit_yaml_value_at_depth(
             } else {
                 // Block style mapping
                 let render_block_field = |(k, v, live, ordinal, note): ObjectEntry<'_>,
-                                          next_has_head: bool|
-                 -> (String, bool) {
+                                          next_has_head: bool,
+                                          is_last: bool,
+                                          carried_foot: &[String]|
+                 -> ((String, bool), Vec<String>) {
                     let kc = key_comments_of(comments, k, live, ordinal);
                     // #1485/#1881: rounded up from the field's own
                     // column -- see `compact_child_indent`.
@@ -32808,7 +32913,18 @@ fn emit_yaml_value_at_depth(
                             &val_indent,
                         );
                         let val = append_own_comment_line(val, field_comments.own(), &val_indent);
-                        let val = prepend_head_comment_lines(val, value_head, &val_indent);
+                        let val = if !value_head.is_empty()
+                            && !val.trim_start_matches([' ', '\t', '\n']).starts_with('#')
+                        {
+                            prepend_head_comment_lines(val, value_head, &val_indent)
+                        } else {
+                            val
+                        };
+                        let val = if carried_foot.is_empty() {
+                            val
+                        } else {
+                            prepend_head_comment_lines(val, carried_foot, indent)
+                        };
                         // `&x` goes before the key's own comment, not
                         // after it: a `#` runs to end of line, so the
                         // reverse order would bury the anchor inside the
@@ -32827,6 +32943,7 @@ fn emit_yaml_value_at_depth(
                             && tag.is_empty()
                             && key_comment_suffix.is_empty()
                             && value_head.is_empty()
+                            && carried_foot.is_empty()
                             && !config.indent_str.starts_with('\t')
                             && room >= 2
                         {
@@ -32866,6 +32983,13 @@ fn emit_yaml_value_at_depth(
                                 &val_indent
                             },
                         );
+                        let val = with_foot_trailing_comma(
+                            val,
+                            field_comments.alias_name().is_none()
+                                && field_comments.style() == "flow"
+                                && matches!(v, OwnedValue::Object(o) if !o.is_empty() || field_comments.meta().has_validated_merge())
+                                && !field_comments.meta().value_foot().is_empty(),
+                        );
                         // The value's own comment takes priority; fall
                         // back to the key's own comment when the value
                         // has none - covers an explicit key's trailing
@@ -32902,37 +33026,33 @@ fn emit_yaml_value_at_depth(
                         };
                         entry_line(indent, &format!("{key}:"), &anchor, val, &comment_suffix)
                     };
-                    let rendered = prepend_head_comment_lines(
-                        rendered,
-                        field_comments.meta().head_comment(),
-                        indent,
-                    );
-                    let (rendered, had_foot) = append_foot_comment_lines(
-                        rendered,
-                        field_comments.meta().foot_comment(),
-                        indent,
-                    );
-                    let embedded_value_head = defers_block
-                        || (field_comments.alias_name().is_none()
-                            && (matches!(v, OwnedValue::Array(a) if !a.is_empty() && is_flow_safe(v, field_comments))
-                                || matches!(v, OwnedValue::Object(o) if o.is_empty() || is_flow_safe(v, field_comments))));
-                    let (rendered, had_foot) =
-                        if !value_head.is_empty() && !embedded_value_head && !next_has_head {
-                            let mut out = rendered;
-                            if had_foot {
-                                out.push('\n');
-                            }
-                            for line in value_head {
-                                out.push('\n');
-                                if !line.is_empty() {
-                                    out.push_str(indent);
-                                    out.push_str(line);
-                                }
-                            }
-                            (out, false)
-                        } else {
-                            (rendered, had_foot)
-                        };
+                    let meta = field_comments.meta();
+                    let rendered =
+                        prepend_head_comment_lines(rendered, meta.head_comment(), indent);
+                    let (rendered, had_foot) = if meta.foot_comment().is_empty()
+                        && meta.value_foot().is_empty()
+                        && value_head.is_empty()
+                        && (defers_block || carried_foot.is_empty())
+                    {
+                        (rendered, false)
+                    } else {
+                        let embedded_value_head = defers_block
+                            || (field_comments.alias_name().is_none()
+                                && (matches!(v, OwnedValue::Array(a) if !a.is_empty() && is_flow_safe(v, field_comments))
+                                    || matches!(v, OwnedValue::Object(o) if o.is_empty() || is_flow_safe(v, field_comments))));
+                        append_mapping_entry_comments(
+                            rendered,
+                            meta,
+                            carried_foot,
+                            MappingEntryCommentFlags {
+                                defers_block,
+                                is_last,
+                                embedded_value_head,
+                                next_has_head,
+                            },
+                            indent,
+                        )
+                    };
                     // #7025 (`-c` at `-I 2`): the foot comment of the sequence's last item is
                     // written at the key's own column, where yq puts a blank line before the
                     // next entry, as it does after an entry's own foot.
@@ -32945,8 +33065,15 @@ fn emit_yaml_value_at_depth(
                                     .meta()
                                     .foot_comment()
                                     .is_empty());
-                    (rendered, had_foot || compact_foot)
+                    let next_carried = if defers_block && !is_last && !meta.value_foot().is_empty()
+                    {
+                        meta.value_foot().to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    ((rendered, had_foot || compact_foot), next_carried)
                 };
+                let mut carried: Vec<String> = Vec::new();
                 let items: Vec<(String, bool)> = match validated_merge {
                     Some(record) => {
                         let emit_items = collect_folded_emit_items(obj, record, config.sort_keys);
@@ -32955,6 +33082,7 @@ fn emit_yaml_value_at_depth(
                             .enumerate()
                             .map(|(entry_idx, item)| match item {
                                 MappedEmitItem::Merge(entry) => {
+                                    carried.clear();
                                     render_block_merge_entry(entry, config, indent)
                                 }
                                 MappedEmitItem::Local(k, v) => {
@@ -32971,10 +33099,14 @@ fn emit_yaml_value_at_depth(
                                             }
                                         },
                                     );
-                                    render_block_field(
+                                    let (out, next) = render_block_field(
                                         (k, v, true, 0, written_note(k, obj.key_note(k))),
                                         next_has_head,
-                                    )
+                                        entry_idx + 1 == emit_items.len(),
+                                        &carried,
+                                    );
+                                    carried = next;
+                                    out
                                 }
                             })
                             .collect()
@@ -32994,7 +33126,14 @@ fn emit_yaml_value_at_depth(
                                             .is_empty()
                                     },
                                 );
-                                render_block_field(entry, next_has_head)
+                                let (out, next) = render_block_field(
+                                    entry,
+                                    next_has_head,
+                                    entry_idx + 1 == entries.len(),
+                                    &carried,
+                                );
+                                carried = next;
+                                out
                             })
                             .collect()
                     }
@@ -33259,12 +33398,11 @@ fn flow_child_indent(continuation: &str, step: &str) -> String {
 }
 
 /// go-yaml writes a `,` before the `}` of a non-empty flow mapping that owns a foot comment
-/// (`- {a: 1,}` with `# c` under it, #5058), which yq reads back as the same mapping. Only for a block
-/// sequence's item (a mapping *value*'s trailing comment is its key's foot in yq, which writes no
-/// comma, and the output's root has the document's), and for a mapping rendered on one line.
-/// `owns_foot` is the item test.
+/// (`- {a: 1,}` with `# c` under it, #5058; or a flow mapping value whose own foot comment came
+/// from a sequence item copy, #9045), which yq reads back as the same mapping. Skips a mapping
+/// whose closing `}` is already on its own line (`{a: 1, # c\n}`). `owns_foot` is the ownership test.
 fn with_foot_trailing_comma(mut rendered: String, owns_foot: bool) -> String {
-    if owns_foot && rendered.ends_with('}') && !rendered.contains('\n') {
+    if owns_foot && rendered.ends_with('}') && !rendered.ends_with("\n}") {
         rendered.insert(rendered.len() - 1, ',');
     }
     rendered

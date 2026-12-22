@@ -4355,10 +4355,16 @@ struct HeadFootComment {
     /// allocations.
     merge_record: Option<MappingMergeRecord>,
     /// Standalone `#` lines written between a mapping key (`a:` or `? k` / `:`) and a deferred
-    /// value below it (#8783). Distinct from `head` (which holds the key's own head comment on a
-    /// mapping field): non-empty flow collections and empty `{}` embed these inside their opening
-    /// bracket, while scalars, aliases and empty `[]` print them below the entry.
+    /// value below it (#8783), or copied from a sequence item onto a mapping value (#9045).
+    /// Distinct from `head` (which holds the key's own head comment on a mapping field):
+    /// non-empty flow collections and empty `{}` embed these inside their opening bracket, block
+    /// collections write them above their first entry, and scalars, aliases and empty `[]` print
+    /// them below the entry.
     value_head: Vec<String>,
+    /// Standalone `#` foot comment lines belonging to a mapping value node itself (copied from a
+    /// sequence item via `.b = .a[0]`, #9045). Distinct from `foot` (which holds the key's own
+    /// foot comment on a mapping field).
+    value_foot: Vec<String>,
 }
 
 /// One `<<: *anchor` or `<<: [*a, *b]` merge entry recorded on a mapping for output folding
@@ -4423,6 +4429,7 @@ impl HeadFootComment {
             && self.alias_flow.is_none()
             && self.merge_record.is_none()
             && self.value_head.is_empty()
+            && self.value_foot.is_empty()
     }
 
     /// `None` when there is no head, foot, tag, spelling or preamble, else boxed --
@@ -4456,6 +4463,7 @@ impl HeadFootComment {
                 alias_flow: None,
                 merge_record: None,
                 value_head: Vec::new(),
+                value_foot: Vec::new(),
             }))
         }
     }
@@ -4593,6 +4601,33 @@ impl NodeMeta {
         self.head_foot_comment
             .get_or_insert_with(Default::default)
             .value_head = value_head;
+    }
+
+    /// Standalone foot comment lines belonging to a mapping value node itself (#9045). Empty for
+    /// every other node.
+    pub fn value_foot(&self) -> &[String] {
+        self.head_foot_comment
+            .as_deref()
+            .map_or(&[], |hf| &hf.value_foot)
+    }
+
+    /// This node's own metadata with its mapping-value foot comment lines replaced, everything
+    /// else kept (#9045).
+    #[must_use]
+    pub fn with_value_foot(&self, value_foot: Vec<String>) -> Self {
+        let mut next = self.clone();
+        if let Some(hf) = next.head_foot_comment.as_mut() {
+            hf.value_foot = value_foot;
+            if hf.is_unset() {
+                next.head_foot_comment = None;
+            }
+        } else if !value_foot.is_empty() {
+            next.head_foot_comment = Some(Box::new(HeadFootComment {
+                value_foot,
+                ..HeadFootComment::default()
+            }));
+        }
+        next
     }
 
     /// [`Self::empty`] with `anchor` overridden — no comment, style or
@@ -8926,7 +8961,7 @@ fn encoder_comments_of_tree(
                     value.own = EncoderNodeComments {
                         head: tree_comment_block(child_meta.value_head()),
                         line: child_meta.comment.clone().unwrap_or_default(),
-                        foot: String::new(),
+                        foot: tree_comment_block(child_meta.value_foot()),
                     };
                     EncoderEntry {
                         key: key.to_owned(),
@@ -8956,11 +8991,16 @@ fn encoder_comments_of_tree(
     } else {
         meta.head_comment()
     };
+    let own_foot = if meta.foot_comment().is_empty() {
+        meta.value_foot()
+    } else {
+        meta.foot_comment()
+    };
     EncoderComments {
         own: EncoderNodeComments {
             head: tree_comment_block(own_head),
             line: meta.comment.clone().unwrap_or_default(),
-            foot: tree_comment_block(meta.foot_comment()),
+            foot: tree_comment_block(own_foot),
         },
         members,
     }
@@ -9043,8 +9083,9 @@ pub fn format_yq_encoder_from_tree<C: DocumentCursor>(
         } else if matches!(encoder, YqOutputEncoder::Props { .. }) {
             leading = props_leading_block(pristine);
         }
-        // What the header holds is not the node's own comment as well.
-        comments.own.head.clear();
+        // What the header holds is not the node's own comment as well; any root `value_head`
+        // copied onto the document root (`. = .a[0]`, #9045) still rides below the header.
+        comments.own.head = tree_comment_block(meta.value_head());
     } else if pristine.is_none()
         && matches!(encoder, YqOutputEncoder::Props { .. })
         && !comments.own.head.is_empty()
