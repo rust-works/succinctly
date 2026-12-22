@@ -121,8 +121,8 @@ fn collect_after_write_scalars_flags_aliases_and_errors_9463() -> Result<()> {
     // Side-effect guard: a write prefix with an effect (`debug`) declines splitting so a
     // zero-document fallback cannot execute the effect twice.
     let (stdout, stderr, code) =
-        run_yq_stdin_with_stderr("del((debug | .)) | [.s]", DOC, &["--jq-extensions"])?;
-    assert_eq!((stdout.as_str(), code), ("[]\n", 0));
+        run_yq_stdin_with_stderr(".s[0] = (debug | empty) | [.s]", DOC, &["--jq-extensions"])?;
+    assert_eq!((stdout.as_str(), code), ("", 0));
     assert_eq!(stderr.matches("DEBUG:").count(), 1, "stderr: {stderr}");
 
     // Errors in either the write prefix or the collecting tail still fail cleanly.
