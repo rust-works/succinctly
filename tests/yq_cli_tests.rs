@@ -58551,7 +58551,7 @@ fn test_alternative_lazy_seq_materializes_before_truthiness_2476() -> Result<()>
 
     let (stdout, stderr, code) = run_yq_stdin_with_stderr(".a | (map(. + 1) // [])", doc, &[])?;
     assert_eq!(code, 0, "stderr: {stderr:?}");
-    assert_eq!(stdout.trim(), "- 2\n- 3\n- 4", "stdout: {stdout:?}");
+    assert_eq!(stdout.trim(), "[2, 3, 4]", "stdout: {stdout:?}");
 
     let (_, stderr, code) = run_yq_stdin_with_stderr(
         ".a | (map(if . == 2 then error(\"boom\") else . end) // [])",

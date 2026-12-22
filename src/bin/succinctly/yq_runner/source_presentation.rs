@@ -53,15 +53,12 @@ fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<
     if let Some(tree) = own_node(value).and_then(|src| node_tree(src, value)) {
         return Some(tree);
     }
-    // Step 5d of ADR-0034 (#6547): a flow collection key materialized from a copied mapping's
-    // `KeyNote::Collection` (`. + {} | to_entries`, `ea`) carries `NodeSource::flow` without a
-    // document node handle. Never override a `node_tree` rejection when `src.node.is_some()`.
-    if value
+    // Step 5d of ADR-0034 (#6547) and #7018: a container carrying `NodeSource::flow` without a
+    // document node handle keeps flow style without discarding any element presentation trees.
+    // Never override a `node_tree` rejection when `src.node.is_some()`.
+    let own_flow = value
         .source()
-        .is_some_and(|src| src.node.is_none() && src.flow)
-    {
-        return Some(CommentTree::leaf(NodeMeta::empty().with_style("flow")));
-    }
+        .is_some_and(|src| src.node.is_none() && src.flow);
     let arr = match value {
         OwnedValue::Array(arr) => arr,
         // A built mapping names, beside each entry copied from a node, that node (`{"k": $x}`,
@@ -93,8 +90,19 @@ fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<
                     trees = Some(first);
                 }
             }
-            return trees
-                .map(|trees| CommentTree::object(NodeMeta::empty(), trees, IndexMap::new()));
+            if trees.is_none() && !own_flow {
+                return None;
+            }
+            let meta = if own_flow {
+                NodeMeta::empty().with_style("flow")
+            } else {
+                NodeMeta::empty()
+            };
+            return Some(CommentTree::object(
+                meta,
+                trees.unwrap_or_default(),
+                IndexMap::new(),
+            ));
         }
         _ => return None,
     };
@@ -116,7 +124,15 @@ fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<
             trees = Some(first);
         }
     }
-    trees.map(|trees| CommentTree::array(NodeMeta::empty(), trees))
+    if trees.is_none() && !own_flow {
+        return None;
+    }
+    let meta = if own_flow {
+        NodeMeta::empty().with_style("flow")
+    } else {
+        NodeMeta::empty()
+    };
+    Some(CommentTree::array(meta, trees.unwrap_or_default()))
 }
 
 /// The node a container is itself a copy of, when one is named beside it.
