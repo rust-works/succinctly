@@ -770,6 +770,13 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     }
 
     /// Whether [`Self::mark_json_sourced`] was called on this index.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_json_sourced(&self) -> bool {
+        self.canonicalize_numbers
+    }
+
+    /// Whether [`Self::mark_json_sourced`] was called on this index.
     #[inline]
     pub(crate) fn canonicalize_numbers(&self) -> bool {
         self.canonicalize_numbers
