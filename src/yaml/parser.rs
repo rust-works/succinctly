@@ -3886,7 +3886,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         };
         match self.last_plain_scalar {
             Some(span) if self.plain_scalar_directly_before(line_start) => indent <= span.owner,
-            _ => self.documents_started > 1 || self.bp_pos > self.document_start_bp_pos,
+            _ => {
+                self.documents_started > 1
+                    || self.bp_pos > self.document_start_bp_pos
+                    || (self.yq_mode && !self.yq_header_slurped)
+            }
         }
     }
 
@@ -4464,7 +4468,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 && self.at_line_start()
                 && self.documents_started <= 1
                 && self.bp_pos == self.document_start_bp_pos
-                && (self.tab_only_line_indent(self.pos).is_some()
+                && (((!self.yq_mode || self.yq_header_slurped)
+                    && self.tab_only_line_indent(self.pos).is_some())
                     || (self.yq_mode
                         && self.tab_comment_line_indent(self.pos).is_some()
                         && self.only_yq_header_lines_before_cursor()))

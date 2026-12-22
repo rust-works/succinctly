@@ -7802,6 +7802,8 @@ A `map_values` there (`with(.s; map_values(. + 1))`) changes the anchor's values
 A write wrapped in `//` (`with(.a; (.z = 1) // 2)`) is dropped here and applied in yq.
 A `del` wrapped so (`with(.a; del(.x) // 1)`) is applied, as in yq, since [#9447](https://github.com/rust-works/succinctly/issues/9447).
 
+`from_yaml` now matches yq v4.53.3 across byte-order mark (`U+FEFF`) header preprocessing, CRLF buffer-boundary marks, lone `\r` marked headers, unseparated second root nodes, inline `<<` merge rendering, and tab-only lines without a slurped header ([#9237](https://github.com/rust-works/succinctly/issues/9237), `tests/yq_cli/i9237.rs`), while unlisted mark-plus-tab shapes remain open on #9237.
+
 `from_yaml` of text the semi-index does not reject still decodes where yq fails: `"--- \n..."` is
 `null` and `"a: !!int x"` is the string `x` (`"a: b: c"` used to be `{"a":"b"}` and is yq's
 `mapping values are not allowed in this context` since #4463) (the general
@@ -8960,7 +8962,7 @@ These differ:
   `12` is a number, `true` a boolean, `{b: fish}` a mapping and `~` a null, an empty value is `not provided`, and the first document of several is the answer, as in yq.
   A timestamp (`2024-01-02`) keeps the tag `!!str` and not `!!timestamp`, and `0b11` stays a string (`from_yaml` shares both, and [#2802](https://github.com/rust-works/succinctly/issues/2802) tracks the spellings).
   A mapping with a repeated key reads as one entry for `length`, where yq counts both.
-  A value with a leading byte-order mark keeps it in its first key (`\ufeffa`), where yq drops it.
+  A value with a leading byte-order mark drops it as yq does ([#9153](https://github.com/rust-works/succinctly/issues/9153), [#9237](https://github.com/rust-works/succinctly/issues/9237)).
   A value nested more than 128 levels deep is refused (`nesting depth exceeds limit of 128`), where yq reads up to 10000.
   `!!binary aGVsbG8=` has the tag `!!str`, not `!!binary`.
   The node keeps no style, anchor or spelling of its own: `[1, 2]` has no `style` (yq: `flow`), an alias reads as its value, and a comment-only value is `null` where yq prints the comment.
