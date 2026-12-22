@@ -16468,9 +16468,29 @@ fn collect_copy_chain(expr: &Expr) -> Option<Vec<CopyStage<'_>>> {
         }
         Expr::Identity => Some(Vec::new()),
         Expr::Paren(inner) | Expr::Optional(inner) => collect_copy_chain(inner),
-        Expr::Pipe(stages) => {
+        Expr::Pipe(_) => {
+            let mut stages = Vec::new();
+            flatten_plain_pipe(expr, &mut stages);
             let mut out = Vec::new();
+            let mut trailing_meta = false;
             for stage in stages {
+                if matches!(
+                    strip_parens(stage),
+                    Expr::MetaAssign {
+                        slot: MetaSlot::Style
+                            | MetaSlot::LineComment
+                            | MetaSlot::HeadComment
+                            | MetaSlot::FootComment
+                            | MetaSlot::Comments,
+                        ..
+                    }
+                ) {
+                    trailing_meta = true;
+                    continue;
+                }
+                if trailing_meta && !matches!(strip_parens(stage), Expr::Identity) {
+                    return None;
+                }
                 out.extend(collect_copy_chain(stage)?);
             }
             Some(out)
@@ -16592,7 +16612,9 @@ fn propagate_assign_copied_presentation(
         let resolved_value = stage_val.and_then(|v| resolve_static_steps(value_expr, v, true));
         let path_expr = resolved_path.as_ref().unwrap_or(path_expr);
         let value_expr = resolved_value.as_ref().unwrap_or(value_expr);
-        let Some(raw_targets) = static_nav_targets(path_expr, true) else {
+        let Some(raw_targets) = static_nav_targets(path_expr, true).or_else(|| {
+            matches!(strip_parens(path_expr), Expr::Identity).then(|| vec![Vec::new()])
+        }) else {
             if track_values {
                 cur_value = None;
                 cur_tree = None;
@@ -16628,7 +16650,10 @@ fn propagate_assign_copied_presentation(
                         .any(|steps| owned_value_at(value, &meta_path_of(steps)) == Some(*read))
                 })
             };
-            if stage == 0 && !lone && !sources.as_deref().is_some_and(has_matching_target) {
+            if stage == 0
+                && (!lone || raw_targets.iter().any(Vec::is_empty))
+                && !sources.as_deref().is_some_and(has_matching_target)
+            {
                 sources = reads
                     .iter()
                     .filter_map(|steps| {
@@ -32027,7 +32052,6 @@ fn append_foot_comment_lines(body: String, foot: &[String], indent: &str) -> (St
     (out, !foot.is_empty())
 }
 
-/// Layout flags for [`append_mapping_entry_comments`].
 struct MappingEntryCommentFlags {
     defers_block: bool,
     is_last: bool,
@@ -32036,10 +32060,7 @@ struct MappingEntryCommentFlags {
 }
 
 /// Append a block mapping entry's carried block-foot, `value_foot`, key `foot_comment`, and
-/// non-embedded `value_head` comments in go-yaml's order (#8783, #9045): for scalar/flow entries
-/// carried foot -> `value_foot` -> `key_foot` -> `value_head`; for deferred block containers
-/// `key_foot` first, plus `value_foot` below a blank line only on the last entry (non-last block
-/// containers carry `value_foot` onto the following sibling).
+/// non-embedded `value_head` in go-yaml's order (#8783, #9045).
 #[cold]
 #[inline(never)]
 fn append_mapping_entry_comments(

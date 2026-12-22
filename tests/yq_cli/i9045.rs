@@ -1,6 +1,4 @@
-//! #9045: a sequence item copied to a mapping value keeps its own head and foot comments on
-//! the value node (`value_head`/`value_foot`), without disturbing the target key's comments.
-//! Every expected output was captured live from yq v4.53.3.
+//! #9045: copied sequence item head/foot comments on mapping values (captured from yq v4.53.3).
 
 use crate::run_yq_stdin;
 use anyhow::Result;
@@ -13,18 +11,17 @@ const ROOT_SEQ: &str = "a:\n  # hx\n  - [1, 2]\n  # fx\n";
 const DOC_HEAD_SEQ: &str = "# doc_head\na:\n  # hx\n  - [1, 2]\n  # fx\n";
 const DOC_HEAD_SCALAR: &str = "# doc_head\na:\n  # hx\n  - 'x'\n  # fx\n";
 
-fn check(rows: &[(&str, &str, &str)]) -> Result<()> {
-    for &(doc, filter, want) in rows {
-        let (out, code) = run_yq_stdin(filter, doc, &[])?;
-        assert_eq!((out.as_str(), code), (want, 0), "{filter} over {doc:?}");
-    }
-    Ok(())
-}
-
 fn check_args(rows: &[(&str, &[&str], &str, &str)]) -> Result<()> {
     for &(doc, args, filter, want) in rows {
         let (out, code) = run_yq_stdin(filter, doc, args)?;
         assert_eq!((out.as_str(), code), (want, 0), "{args:?} {filter}");
+    }
+    Ok(())
+}
+
+fn check(rows: &[(&str, &str, &str)]) -> Result<()> {
+    for &(doc, filter, want) in rows {
+        check_args(&[(doc, &[], filter, want)])?;
     }
     Ok(())
 }
@@ -75,6 +72,7 @@ fn test_9045_copied_item_head_and_foot_on_mapping_value() -> Result<()> {
         (FOOT, ".b = .a[0] | .b foot_comment = \"\"", "a:\n  - x\n  # fx\nb: x\n"),
         (BOTH_KEY, ".b = .a[0] | (.b | key) comments = \"\"", "a:\n  # hx\n  - x # lx\n  # fx\n\n  - y\nb: x # lx\n# fx\n\n# hx\nd: 9\n"),
         ("a:\n  # hx\n  - x # lx\n  # fx\n\n  - y\n", ".c = .a[0] | ... comments = \"\"", "a:\n  - x\n  - y\nc: x\n"),
+        ("a:\n  # hx\n  - x # lx\n  # fx\n", ".a[0] comments = \"\" | .c = .a[0]", "a:\n  - x\nc: x\n"),
     ])
 }
 

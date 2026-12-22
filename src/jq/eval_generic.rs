@@ -4355,15 +4355,11 @@ struct HeadFootComment {
     /// allocations.
     merge_record: Option<MappingMergeRecord>,
     /// Standalone `#` lines written between a mapping key (`a:` or `? k` / `:`) and a deferred
-    /// value below it (#8783), or copied from a sequence item onto a mapping value (#9045).
-    /// Distinct from `head` (which holds the key's own head comment on a mapping field):
-    /// non-empty flow collections and empty `{}` embed these inside their opening bracket, block
-    /// collections write them above their first entry, and scalars, aliases and empty `[]` print
-    /// them below the entry.
+    /// value below it (#8783). Distinct from `head` (which holds the key's own head comment on a
+    /// mapping field): non-empty flow collections and empty `{}` embed these inside their opening
+    /// bracket, while scalars, aliases and empty `[]` print them below the entry.
     value_head: Vec<String>,
-    /// Standalone `#` foot comment lines belonging to a mapping value node itself (copied from a
-    /// sequence item via `.b = .a[0]`, #9045). Distinct from `foot` (which holds the key's own
-    /// foot comment on a mapping field).
+    /// Standalone `#` foot comment lines on a mapping value itself (#9045), distinct from `foot`.
     value_foot: Vec<String>,
 }
 
