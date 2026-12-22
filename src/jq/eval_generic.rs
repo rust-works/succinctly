@@ -18107,14 +18107,6 @@ fn yq_nested_metadata_read_under_position(exprs: &[Expr]) -> bool {
         })
 }
 
-/// Whether a stage reads a node's metadata.
-fn yq_stage_reads_metadata(stage: &Expr) -> bool {
-    any_subexpr(stage, &mut |e| {
-        // `tag` too: a plain timestamp is `!!str` on the value.
-        node_metadata_getter(e).is_some() || matches!(e, Expr::Builtin(Builtin::Tag))
-    })
-}
-
 /// (#9349) Whether a pipe nested as a stage may re-emit over an empty context and a stage reads
 /// the position. The walk runs the nested pipe for its nodes, which are none, so yq's one run over
 /// the empty list was lost: `(.x.* | select(. == "zz") | error("e")) | path` printed nothing. The
@@ -18125,55 +18117,6 @@ fn yq_nested_reemit_under_position<S: EvalSemantics>(exprs: &[Expr]) -> bool {
             .iter()
             .any(|stage| yq_nested_pipe_may_reemit::<S>(stage))
         && exprs.iter().any(expr_reads_structural_path)
-}
-
-/// Whether the group holds a parenthesised pipe or binding that a later stage follows. That stage
-/// reads the position the inner group left, which only the identity route keeps for a missing
-/// member: `((.zz | select(style == "")) | path)` (#9381).
-fn yq_group_holds_an_inner_group_before_a_stage(stage: &Expr) -> bool {
-    match unwrap_paren(stage) {
-        Expr::Pipe(inner) => inner.split_last().is_some_and(|(last, before)| {
-            before.iter().any(|s| {
-                let s = match s {
-                    Expr::Optional(s) => s,
-                    s => s,
-                };
-                matches!(s, Expr::Paren(_))
-                    && matches!(unwrap_paren(s), Expr::Pipe(_) | Expr::As { .. })
-            }) || yq_group_holds_an_inner_group_before_a_stage(last)
-        }),
-        Expr::As { body, .. } => yq_group_holds_an_inner_group_before_a_stage(body),
-        _ => false,
-    }
-}
-
-/// Whether the pipe is one parenthesised pipe or binding that reads a node's metadata and does not
-/// end in that metadata. It runs at the cursor: the identity route holds a copy, whose members have
-/// no style, line or own tag (#9381). A group that ends in the metadata, or has a stage after it,
-/// stays on the identity route, which keeps the position of the computed value. So does a group that
-/// may re-emit over an empty context: yq does that once over every node, the cursor once per node.
-fn yq_group_reads_node_metadata<S: EvalSemantics>(exprs: &[Expr]) -> bool {
-    let [stage] = exprs else {
-        return false;
-    };
-    let mut last = unwrap_paren(stage);
-    loop {
-        last = match last {
-            Expr::Pipe(inner) => match inner.last() {
-                Some(stage) => unwrap_paren(stage),
-                None => return false,
-            },
-            Expr::As { body, .. } => unwrap_paren(body),
-            _ => break,
-        };
-    }
-    if node_metadata_getter(last).is_some() || matches!(last, Expr::Builtin(Builtin::Tag)) {
-        return false;
-    }
-    matches!(unwrap_paren(stage), Expr::Pipe(_) | Expr::As { .. })
-        && !yq_nested_pipe_may_reemit::<S>(stage)
-        && !yq_group_holds_an_inner_group_before_a_stage(stage)
-        && yq_stage_reads_metadata(stage)
 }
 
 /// Whether `expr` reads a structural path position (`key`, `path`, `parent`, `parent(n)`), as
@@ -36651,9 +36594,8 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
             // #8585: in yq mode bare `first` on a live cursor yields the key cursor (mapping) or
             // element-0 cursor (sequence), never an absent position — keep it on the cursor pipe
             // so `path`/`key`/`is_key`/collection keys/key metadata see the key node directly.
-            let yq_stays_at_cursor = matches!(S::TAG, EvalTag::Yq)
-                && (starts_with_bare_first(&exprs[0]) || yq_group_reads_node_metadata::<S>(exprs));
-            if !yq_stays_at_cursor && (var_key_owned || owned_identity_pipe_enters_at_first(exprs))
+            let yq_bare_first_head = S::TAG == EvalTag::Yq && starts_with_bare_first(&exprs[0]);
+            if !yq_bare_first_head && (var_key_owned || owned_identity_pipe_enters_at_first(exprs))
             {
                 // STYLE-0012: an undecodable node is the decode failure the
                 // whole query answers with (#1755), not something this
@@ -65100,19 +65042,20 @@ fn jq_step_identity<S: EvalSemantics, V: DocumentValue>(
             };
             let effective = anchor.unwrap_or(base);
             if let Some(child_c) = step_cursor_by_component::<V>(effective, &component) {
-                if child_c
+                let direct_child = child_c
                     .document_parent()
-                    .is_some_and(|p| p.same_node(&effective))
-                {
-                    let mut next = OwnedIdentity::kept(child_c);
+                    .is_some_and(|p| p.same_node(&effective));
+                if direct_child {
                     if anchor.is_some() {
-                        next.origin_detached = false;
-                        next.origin_src = None;
-                    } else {
-                        next.origin_detached = id.origin_detached;
-                        next.origin_src.clone_from(&id.origin_src);
+                        return OwnedIdentity::kept_crossed(child_c);
                     }
+                    let mut next = OwnedIdentity::kept(child_c);
+                    next.origin_detached = id.origin_detached;
+                    next.origin_src.clone_from(&id.origin_src);
                     return next;
+                }
+                if cursor_climb_reaches_root(&child_c) {
+                    return OwnedIdentity::kept_crossed(child_c);
                 }
             }
         }
@@ -73189,11 +73132,24 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         self.exact && self.ancestors.is_empty() && self.base.is_some()
     }
 
-    /// Live unmodified document cursor for yq exact-node getters (`tag`, `kind`, `type`, #9386):
-    /// either an explicit slice/member `exact_meta_cursor` or an unrebuilt `base` cursor.
+    /// Live document cursor reached after crossing a yq alias or `<<` merge boundary (#9417).
+    fn kept_crossed(base: V::Cursor) -> Self {
+        let mut next = Self::kept(base);
+        next.var_copy = 0;
+        next.placed_items = true;
+        next.origin_detached = false;
+        next.origin_src = None;
+        next
+    }
+
+    /// Live unmodified document cursor for yq exact-node getters (`tag`, `kind`, `type`, #9386,
+    /// #9417): either an explicit slice/member `exact_meta_cursor`, an unrebuilt `base` cursor,
+    /// or a genuine live key cursor for key nodes.
     fn yq_exact_cursor(&self) -> Option<V::Cursor> {
         if self.key_node != KeyNode::None {
-            return None;
+            return (self.exact || self.exact_meta_cursor)
+                .then(|| owned_identity_live_key_node(self))
+                .flatten();
         }
         if self.exact_meta_cursor {
             self.meta_cursor
@@ -73547,6 +73503,20 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                 }
                 if c.document_has_aliases() && c.is_alias() {
                     if let Some(anchor) = c.alias_target_cursor() {
+                        if let Some(next_c) = step_cursor_by_component::<V>(anchor, &component) {
+                            if !next_c
+                                .document_parent()
+                                .is_some_and(|p| p.same_node(&anchor))
+                                && cursor_climb_reaches_root(&next_c)
+                            {
+                                return Self::kept_crossed(next_c);
+                            }
+                            child.meta_cursor = Some(next_c);
+                            child.exact_meta_cursor = true;
+                            child.placed_index = true;
+                            child.placed_items = true;
+                            child.meta = (child.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
+                        }
                         child.base = Some(anchor);
                         child.anchor = Some(anchor);
                         child.ancestors = vec![(Rc::clone(parent), component.clone())];
@@ -73559,17 +73529,15 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                         child.origin_detached = false;
                         child.origin_src = None;
                         child.var_copy = 0;
-                        if let Some(next_c) = step_cursor_by_component::<V>(anchor, &component) {
-                            child.meta_cursor = Some(next_c);
-                            child.exact_meta_cursor = true;
-                            child.placed_index = true;
-                            child.placed_items = true;
-                            child.meta = (child.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
-                        }
                         return child;
                     }
                 }
                 if let Some(next_c) = step_cursor_by_component::<V>(c, &component) {
+                    if !next_c.document_parent().is_some_and(|p| p.same_node(&c))
+                        && cursor_climb_reaches_root(&next_c)
+                    {
+                        return Self::kept_crossed(next_c);
+                    }
                     child.meta_cursor = Some(next_c);
                     child.exact_meta_cursor = true;
                     child.meta = (child.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
@@ -75679,6 +75647,15 @@ fn owned_identity_recurse_step<S: EvalSemantics, V: DocumentValue>(
 ) -> Result<(), Control> {
     guard_nesting_depth(id.ancestors.len()).map_err(Control::Error)?;
     out.push((value.clone(), id.clone()));
+    if S::TAG == EvalTag::Yq {
+        if let Some(c) = id.yq_exact_cursor() {
+            if yq_unexploded_alias(&c)
+                || yq_owned_identity_recurse_object::<S, V>(c, cond, with_keys, value, id, out)?
+            {
+                return Ok(());
+            }
+        }
+    }
     let (children, _suppressed) = owned_nav_children::<S>(&Expr::Iterate, value, true);
     let parent = Rc::new(value.clone());
     let is_obj = with_keys && matches!(value, OwnedValue::Object(_));
@@ -75702,6 +75679,99 @@ fn owned_identity_recurse_step<S: EvalSemantics, V: DocumentValue>(
         owned_identity_recurse_step::<S, V>(cond, with_keys, &child, &child_id, out)?;
     }
     Ok(())
+}
+
+/// Whether climbing [`cursor_parent_and_slot`] from `cursor` reaches the document root.
+///
+/// Mirrors [`merged_member_location`] (#6723): a climb stops short before the document root for a
+/// node hanging off an inline `<<: {k: v}` merge value, because `scan_for_slot` omits `<<` values.
+fn cursor_climb_reaches_root<C: DocumentCursor>(cursor: &C) -> bool {
+    let mut cur = *cursor;
+    while let Ok(Some((parent, _))) = cursor_parent_and_slot(&cur) {
+        cur = parent;
+    }
+    cur.document_parent().is_none()
+}
+
+/// Recursive descent over a live yq mapping cursor (#9417): walks the mapping's own listed
+/// entries (`<<` included, matching [`path_context_step_recurse_each`] / #5000) and attaches real
+/// key cursors for `...` (`with_keys`). Returns `Ok(false)` when `c` is not a mapping.
+#[cold]
+#[inline(never)]
+fn yq_owned_identity_recurse_object<S: EvalSemantics, V: DocumentValue>(
+    c: V::Cursor,
+    cond: Option<&Expr>,
+    with_keys: bool,
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    out: &mut Vec<(OwnedValue, OwnedIdentity<V>)>,
+) -> Result<bool, Control> {
+    let v = c.value();
+    let Some(fields) = v.as_object_listed() else {
+        return Ok(false);
+    };
+    let listed = match empty_fields_tail_gap_ok(&fields, Some(&c)).and_then(|()| {
+        effective_fields_checked_collapsing(&fields, true, S::ITERATION_COLLAPSES_COLLECTION_KEYS)
+    }) {
+        Ok(listed) => listed,
+        Err(e) if e.is_uncatchable_at_value_position() => return Err(Control::Error(e)), // patchcov: coverage tolerate-line reason="uncatchable parse failure in malformed object during recursive descent (#9417)"
+        Err(_) => return Ok(true), // patchcov: coverage tolerate-line reason="catchable error on malformed object during recursive descent (#9417)"
+    };
+    let has_ancestors = !id.ancestors.is_empty();
+    let mut parent: Option<Rc<OwnedValue>> = None;
+    for field in listed {
+        let path_comp = || {
+            let key = key_display_string(&field.key).unwrap_or_default();
+            yq_path_component(key, &field.key_cursor)
+        };
+        if with_keys {
+            let kv = to_owned_cursor::<S, _>(&field.key_cursor).map_err(Control::Error)?;
+            let key_id = if !has_ancestors
+                && cursor_parent_and_slot(&field.key_cursor).is_ok_and(|slot| slot.is_some())
+            {
+                let mut kid = OwnedIdentity::kept(field.key_cursor).with_key_node(true);
+                kid.origin_detached = id.origin_detached;
+                kid.origin_src.clone_from(&id.origin_src);
+                kid
+            } else {
+                let parent = parent.get_or_insert_with(|| Rc::new(value.clone()));
+                let mut kid = id
+                    .child(parent, path_comp())
+                    .without_meta()
+                    .with_key_node(true);
+                kid.meta_cursor = Some(field.key_cursor);
+                kid.exact_meta_cursor = true;
+                kid.meta = (kid.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
+                kid
+            };
+            out.push((kv, key_id));
+        }
+        let child = to_owned_cursor::<S, _>(&field.value_cursor).map_err(Control::Error)?;
+        if let Some(cond) = cond {
+            if !owned_identity_cond_keeps::<S>(cond, &child)? {
+                continue;
+            }
+        }
+        let child_id = if !has_ancestors
+            && cursor_parent_and_slot(&field.value_cursor).is_ok_and(|slot| slot.is_some())
+        {
+            let mut cid = OwnedIdentity::kept(field.value_cursor);
+            cid.origin_detached = id.origin_detached;
+            cid.origin_src.clone_from(&id.origin_src);
+            cid.var_copy = id.var_copy.saturating_add(u16::from(id.var_copy > 0));
+            cid.placed_items = cid.var_copy == 0 || yq_unexploded_alias(&field.value_cursor);
+            cid
+        } else {
+            let parent = parent.get_or_insert_with(|| Rc::new(value.clone()));
+            let mut cid = id.child(parent, path_comp());
+            cid.meta_cursor = Some(field.value_cursor);
+            cid.exact_meta_cursor = true;
+            cid.meta = (cid.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
+            cid
+        };
+        owned_identity_recurse_step::<S, V>(cond, with_keys, &child, &child_id, out)?;
+    }
+    Ok(true)
 }
 
 /// Whether `recurse(.[]?; cond)` keeps `child` on the owned identity route (#4095).
@@ -80000,15 +80070,6 @@ fn collect_owned_identity_over_list<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-/// The outputs of a yq-mode `as` body over one binding when the body's pipe re-emits after an
-/// empty stage (#8052), continued through `rest`; `None` when it does not, the common case.
-///
-/// yq runs the body once per binding as a pipe of its own (`variableLoopSingleChild`), over the one
-/// node the binding was made on, so the pipe's empty-stage rule (#6943,
-/// [`super::eval::yq_reemit_after_empty_stage`]) holds for it: over `{x: 1, y: 2}`,
-/// `.[] | . as $v | select(key == "x") | 3` is `3` for both members, since `3` is built once over
-/// the empty list the `select` left at `y`. This route splices the body into the pipe, which has
-/// no such rule, so the body is asked here, where the generic pipe asks its own.
 #[cold]
 #[inline(never)]
 fn eval_yq_owned_id_comma_branch<S: EvalSemantics, V: DocumentValue>(
@@ -80044,6 +80105,15 @@ fn eval_yq_owned_id_comma_branch<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+/// The outputs of a yq-mode `as` body over one binding when the body's pipe re-emits after an
+/// empty stage (#8052), continued through `rest`; `None` when it does not, the common case.
+///
+/// yq runs the body once per binding as a pipe of its own (`variableLoopSingleChild`), over the one
+/// node the binding was made on, so the pipe's empty-stage rule (#6943,
+/// [`super::eval::yq_reemit_after_empty_stage`]) holds for it: over `{x: 1, y: 2}`,
+/// `.[] | . as $v | select(key == "x") | 3` is `3` for both members, since `3` is built once over
+/// the empty list the `select` left at `y`. This route splices the body into the pipe, which has
+/// no such rule, so the body is asked here, where the generic pipe asks its own.
 #[cold]
 #[inline(never)]
 fn owned_identity_as_body_reemit<S: EvalSemantics, V: DocumentValue>(
@@ -80501,7 +80571,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 // longer *as* the key (`.a.b | key | line | key` is `"b"` in
                 // yq v4.53.3). And a fresh scalar: its own `line` is `0`
                 // (#4696).
-                let mut next = id.clone().with_key_node(false).without_meta();
+                let mut next = id.clone().rebuilt().with_key_node(false).without_meta();
                 next.meta &= META_UNPLACED;
                 if S::TAG == EvalTag::Yq {
                     next.apply_yq_replace_at_parent();
@@ -80528,7 +80598,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             })
             .flatten()
         {
-            let mut next = id.with_key_node(false).without_meta();
+            let mut next = id.rebuilt().with_key_node(false).without_meta();
             next.meta &= META_UNPLACED;
             next.apply_yq_replace_at_parent();
             return eval_owned_identity_stages::<S, V>(
@@ -80672,6 +80742,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                             };
                             let mut kid = id.without_meta().with_key_node(true);
                             kid.meta_cursor = Some(kc);
+                            kid.exact_meta_cursor = true;
                             kid.meta = (kid.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
                             return eval_owned_identity_stages::<S, V>(
                                 rest,
@@ -80747,7 +80818,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 } else {
                     file_index_for_path(&path)
                 };
-                let mut next = id.without_meta();
+                let mut next = id.rebuilt().without_meta().with_key_node(false);
                 if S::TAG == EvalTag::Yq {
                     next.apply_yq_replace_at_parent();
                 }
@@ -80768,7 +80839,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 } else {
                     filename_for_path(&path)
                 };
-                let mut next = id.without_meta();
+                let mut next = id.rebuilt().without_meta().with_key_node(false);
                 if S::TAG == EvalTag::Yq {
                     next.apply_yq_replace_at_parent();
                 }
