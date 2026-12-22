@@ -37643,6 +37643,26 @@ pub(super) fn yq_has_flat_built_once_stage(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `stage` is a yq `{...}` holding at least one bare (`COLLECT_OBJECT`) entry
+/// (#2783, #4184).
+fn yq_object_has_bare_entry(stage: &Expr) -> bool {
+    matches!(
+        unwrap_paren(stage),
+        Expr::Object(entries) if entries.iter().any(|e| matches!(e.key, ObjectKey::Bare))
+    )
+}
+
+/// Whether `expr` is, or is a stage of, a `{...}` holding a bare entry
+/// ([`yq_object_has_bare_entry`]). Looks through parentheses and nested pipes, stopping at an `as`
+/// body as [`yq_has_flat_built_once_stage`] does.
+pub(super) fn yq_has_flat_bare_object(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(inner) => yq_has_flat_bare_object(inner),
+        Expr::Pipe(stages) => stages.iter().any(yq_has_flat_bare_object),
+        other => yq_object_has_bare_entry(other),
+    }
+}
+
 /// Whether `stage` can fan out a single node into several candidates (`.[]`, `.[]?`, `..`), so a
 /// downstream non-closed `omit(keys)` needs the yq context-list walk (#8266).
 fn yq_stage_fans_out(stage: &Expr) -> bool {
@@ -37676,6 +37696,7 @@ fn yq_pipe_has_list_stage(stages: &[Expr], seen: bool) -> bool {
             match unwrap_paren(stage) {
                 Expr::Comma(_) => return true,
                 other if *seen && yq_stage_built_once(other) => return true,
+                other if *seen && yq_object_has_bare_entry(other) => return true,
                 other if *seen && yq_scope_stage(other, false, false).is_some() => return true,
                 other if *seen && yq_error_reads_the_list(other) => return true,
                 other if *fanned_out && yq_omit_stage_needs_list(other) => return true,
@@ -39346,6 +39367,11 @@ enum YqListStage<'a> {
     /// after a fan-out (#8266): real yq's `omitOperator` evaluates `keys` once read-only against
     /// the whole list, takes the first result, and omits those keys from every entry.
     OmitKeys,
+    /// A `{...}` holding at least one bare (`COLLECT_OBJECT`) entry (#4184): real yq evaluates
+    /// every bare entry once over the whole context list and every pair entry as one sequence of
+    /// length `context.len()` (or length `1` on an empty context), then folds the union once with
+    /// `collect_object`.
+    CollectObject,
 }
 
 /// Whether `stage` is a metadata write's `=` ([`YqListStage::MetaEmpty`]; not a key rename, not
@@ -39562,6 +39588,12 @@ fn yq_list_stage_over(
             found = Some((i, YqListStage::BuiltOnce));
             break;
         }
+        // #4184: a `{...}` holding a bare entry collects across the whole context list (empty
+        // included, where a bare entry with no outputs yields `{}` once).
+        if yq_object_has_bare_entry(stage) {
+            found = Some((i, YqListStage::CollectObject));
+            break;
+        }
         // #9398: ahead of the rules for `EvaluateTogether`, which place nothing.
         if yq_fold_keeps_places(&stages[i..]) && yq_reads_node_position(&stages[i + 1..]) {
             found = Some((i, YqListStage::FoldPlaced));
@@ -39758,8 +39790,10 @@ fn yq_list_stage_over(
                 | YqListStage::OmitKeys
                 | YqListStage::FoldPlaced
         )
-        && !(matches!(kind, YqListStage::Union | YqListStage::Scope(..))
-            && stages[..at].iter().all(yq_stage_steps_position))
+        && !(matches!(
+            kind,
+            YqListStage::Union | YqListStage::Scope(..) | YqListStage::CollectObject
+        ) && stages[..at].iter().all(yq_stage_steps_position))
         && !(matches!(kind, YqListStage::Union)
             && !prefix_loses_meta_after_path
             && yq_prefix_binary_leaving_supported(&stages[..at]))
@@ -40599,6 +40633,12 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             drop(declined);
             return eval_yq_omit_keys_stage::<V>(&stages[at..], &context, optional, cur, sink);
         }
+        YqListStage::CollectObject => {
+            match eval_object_collect_context::<V>(&stages[at], &context, optional, cur) {
+                Ok(items) => items,
+                Err(flow) => return flow,
+            }
+        }
     };
     drop(declined);
 
@@ -40618,6 +40658,171 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     }
 
     eval_yq_context_pipe::<S, V>(rest, &produced, optional, cur, sink)
+}
+
+/// A [`YqListStage::CollectObject`] stage over its whole context list (#4184).
+///
+/// Mirrors yq v4.53.3's `COLLECT_OBJECT` over a `UNION` of entries:
+/// - Each bare entry evaluates once over the whole `context` list and contributes every output
+///   node directly to the union.
+/// - Each `key: value` pair evaluates once per item of `context` (or once over the empty context
+///   when `context` is empty), contributing a single union node holding one inner array of maps
+///   per context slot — even when a slot or the whole pair yields no maps.
+/// - Every entry is evaluated before `collect_object` checks node widths or multiplies, so an
+///   error in a later entry still aborts the whole construction.
+#[cold]
+#[inline(never)]
+fn eval_object_collect_context<V: DocumentValue>(
+    stage: &Expr,
+    context: &[YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Result<Vec<YqContextItem<V>>, Flow> {
+    use super::collect_object::UnionEntry;
+
+    let Expr::Object(entries) = unwrap_paren(stage) else {
+        // patchcov: coverage tolerate-line reason="unreachable: yq_list_stage_over selects only Expr::Object with bare entries for CollectObject (#4184)"
+        unreachable!("yq_list_stage_over selects only Expr::Object for CollectObject");
+    };
+    let mut union = vec_with_capacity(entries.len());
+    for entry in entries {
+        if matches!(entry.key, ObjectKey::Bare) {
+            let mut flat: Vec<Expr> = Vec::new();
+            if context.is_empty() {
+                super::eval::yq_flatten_keeping_dotless(
+                    core::slice::from_ref(&entry.value),
+                    &mut flat,
+                );
+            } else {
+                yq_flatten_pipe_stages(core::slice::from_ref(&entry.value), &mut flat);
+            }
+            let items = collect_yq_context::<YqSemantics, V>(&flat, context, optional, cur)
+                .map_err(Flow::Escaped)?;
+            let mut nodes = vec_with_capacity(items.len());
+            for item in items {
+                nodes.push(
+                    generic_item_into_owned::<_, YqSemantics>(item.to_generic_item())
+                        .map_err(Flow::Escaped)?,
+                );
+            }
+            union.push(UnionEntry::Bare(nodes));
+            continue;
+        }
+        let maps_node = if context.is_empty() {
+            let row = collect_object_pair_on_empty::<V>(entry, optional, cur)?;
+            OwnedValue::Array(alloc::vec![OwnedValue::Array(row.into())].into())
+        } else {
+            let entry_obj = Expr::Object(alloc::vec![entry.clone()]);
+            let mut rest = RestPipe::of_tail(RestTail::unowned(core::slice::from_ref(&entry_obj)));
+            let mut rows: Vec<OwnedValue> = vec_with_capacity(context.len());
+            for item in context {
+                cur.set(YqContextTag {
+                    together: false,
+                    origin: item.tag.origin,
+                    detached: item.tag.detached,
+                    at_doc_root: item.tag.at_doc_root,
+                });
+                let mut row: Vec<OwnedValue> = Vec::new();
+                let mut stray: Option<Control> = None;
+                let mut base_cache = None;
+                let flow = {
+                    #[cfg(feature = "std")]
+                    let _item_alias = item.alias_table.enter_guard();
+                    run_yq_stages_over_item_cached::<YqSemantics, V>(
+                        &mut rest,
+                        item,
+                        optional,
+                        cur.primary_anchor(),
+                        &mut base_cache,
+                        &mut |out_item| match generic_item_into_owned::<_, YqSemantics>(out_item) {
+                            Ok(val) => {
+                                row.push(val);
+                                Demand::Continue
+                            }
+                            Err(control) => stop_with_escape(&mut stray, control), // patchcov: coverage tolerate-line reason="unreachable: Expr::Object in yq mode always emits GenericItem::Owned (#4184)"
+                        },
+                    )
+                };
+                match (stray, flow) {
+                    (Some(control), _) | (None, Flow::Escaped(control)) => {
+                        return Err(Flow::Escaped(control));
+                    }
+                    (None, Flow::Exhausted | Flow::Stopped { .. }) => {}
+                }
+                rows.push(OwnedValue::Array(row.into()));
+            }
+            OwnedValue::Array(rows.into())
+        };
+        union.push(UnionEntry::Bare(alloc::vec![maps_node]));
+    }
+    let objects = super::collect_object::collect_object::<YqSemantics>(union)
+        .map_err(|e| Flow::Escaped(Control::Error(e)))?;
+    Ok(objects
+        .into_iter()
+        .map(|val| {
+            let mut item = YqContextItem::new(YqContextNode::Owned(val), YqContextTag::fresh());
+            item.bind_slot_detached = true;
+            item
+        })
+        .collect())
+}
+
+/// Evaluate one `key: value` pair of a [`YqListStage::CollectObject`] over an empty context list
+/// (#4184): literals and self-contained expressions re-emit while field reads yield nothing, so
+/// `select(false) | {"a": .x, "b": 1}` yields `{"b": 1}`.
+#[cold]
+#[inline(never)]
+fn collect_object_pair_on_empty<V: DocumentValue>(
+    entry: &ObjectEntry,
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Result<Vec<OwnedValue>, Flow> {
+    let eval_side = |expr: &Expr| -> Result<Vec<OwnedValue>, Flow> {
+        let mut flat: Vec<Expr> = Vec::new();
+        super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(expr), &mut flat);
+        let items = collect_yq_context::<YqSemantics, V>(&flat, &[], optional, cur)
+            .map_err(Flow::Escaped)?;
+        let mut vals = vec_with_capacity(items.len());
+        for item in items {
+            vals.push(
+                generic_item_into_owned::<_, YqSemantics>(item.to_generic_item())
+                    .map_err(Flow::Escaped)?,
+            );
+        }
+        Ok(vals)
+    };
+    let keys = match &entry.key {
+        ObjectKey::Literal(s) => alloc::vec![OwnedValue::String(s.as_str().into())],
+        ObjectKey::Expr(k) => eval_side(k)?,
+        ObjectKey::Bare => {
+            // patchcov: coverage tolerate-line reason="unreachable: bare entries are handled before collect_object_pair_on_empty (#4184)"
+            unreachable!("bare entry handled before collect_object_pair_on_empty");
+        }
+    };
+    let vals = eval_side(&entry.value)?;
+    let mut maps = Vec::new();
+    for k in &keys {
+        for v in &vals {
+            let key_str = match k {
+                OwnedValue::String(s) => LitKey::of_entry(&entry.key, s.clone()),
+                _ => match yq_construction_key::<YqSemantics>(k) {
+                    Some(s) => LitKey::of_non_string(s),
+                    None => {
+                        return Err(Flow::Escaped(Control::Error(
+                            EvalError::cannot_use_as_object_key(k),
+                        )));
+                    }
+                },
+            };
+            let map = super::eval::object_from_pairs::<YqSemantics, _>(core::iter::once((
+                key_str,
+                v.clone(),
+            )))
+            .map_err(|e| Flow::Escaped(Control::Error(e)))?; // patchcov: coverage tolerate-line reason="unreachable: object_from_pairs only errors on duplicate-key merge, impossible for one pair (#4184)"
+            maps.push(OwnedValue::Object(map));
+        }
+    }
+    Ok(maps)
 }
 
 /// Evaluate a synthetic `%key context` bind (`first(P) as $%key context | B`) once over the whole
