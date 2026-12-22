@@ -7189,7 +7189,7 @@ pub mod alias_identity {
                 let mut redirected: Vec<Expr> =
                     member.write_home.iter().filter_map(step_to_expr).collect();
                 // A number that ends the path stays a number (#8726): `=` writes that key, and
-                // `del` consults `int_mapping_keys` to decide whether the mapping key is int-tagged.
+                // `del` consults the mapping's key notes to decide whether it is int-tagged.
                 let last = &components[i - 1];
                 if i == components.len()
                     && matches!(unwrap_path_component(last).0, Expr::Index { .. })
@@ -10558,6 +10558,7 @@ pub mod alias_identity {
 /// deletions and follows an assignment. What `del` needs to know of a key is the mapping's own note
 /// (ADR-0034, #6547).
 #[cfg(feature = "std")]
+#[allow(dead_code)] // STYLE-0004: removed with mod int_mapping_keys in steps 6e/6f (#6547)
 pub mod int_mapping_keys {
     use alloc::rc::Rc;
     use alloc::string::{String, ToString};
@@ -11330,6 +11331,7 @@ pub mod int_mapping_keys {
 /// `no_std` stand-in for [`int_mapping_keys`]: no thread-local is available without `std`, so
 /// every hook is a no-op (matching [`alias_identity`]).
 #[cfg(not(feature = "std"))]
+#[allow(dead_code)] // STYLE-0004: removed with mod int_mapping_keys in steps 6e/6f (#6547)
 pub mod int_mapping_keys {
     use alloc::string::String;
     use alloc::vec::Vec;
@@ -23704,46 +23706,6 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let yq_leaves_alias = S::TAG == EvalTag::Yq
         && yq_update_target_is_alias::active()
         && !yq_stage_keeps_alias_target(first);
-    let int_keys_active = S::TAG == EvalTag::Yq && int_mapping_keys::has_scope();
-    let int_keys_first_is_root = int_keys_active && yq_stage_first_item_is_doc_root(first);
-    let int_keys_iterate = int_keys_active
-        .then(|| yq_stage_iterate_steps::<W, S>(first, &value))
-        .flatten();
-    let int_keys_comma: Option<&[Expr]> = if int_keys_active {
-        match unwrap_paren(first) {
-            Expr::Comma(branches)
-                if branches.iter().all(|b| {
-                    matches!(
-                        unwrap_paren(b),
-                        Expr::Identity
-                            | Expr::Object(_)
-                            | Expr::Array(_)
-                            | Expr::Field(_)
-                            | Expr::Index { .. }
-                            | Expr::Literal(_)
-                    )
-                }) =>
-            {
-                Some(branches.as_slice())
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let int_keys_stage_leaves = int_keys_active
-        && !int_keys_first_is_root
-        && int_keys_iterate.is_none()
-        && int_keys_comma.is_none()
-        && !int_mapping_keys::stage_keeps_root(first);
-    let int_keys_pre_doc = ((int_keys_stage_leaves || int_keys_comma.is_some())
-        && int_mapping_keys::has_key_nodes())
-    // STYLE-0012: best-effort snapshot for int_mapping_keys path resolution; errors are discarded via .ok().
-    .then(|| to_owned::<S, _>(&value).ok())
-    .flatten();
-    let int_keys_pre_table = (int_keys_active
-        && (int_keys_stage_leaves || int_keys_iterate.is_some() || int_keys_comma.is_some()))
-    .then(int_mapping_keys::take_snapshot);
 
     // Whatever ended the *downstream* stages, recorded out-of-band because the
     // driver closure can only answer `Demand`. A downstream stop or escape has
@@ -23818,27 +23780,6 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             let _at_root_guard = leave_root.then(|| yq_owned_at_doc_root::enter(false));
             let _alias_target_guard =
                 yq_leaves_alias.then(|| yq_update_target_is_alias::enter(false));
-            let _int_keys_guard = if int_keys_first_is_root {
-                (idx > 0).then(int_mapping_keys::enter)
-            } else if let Some(ref steps) = int_keys_iterate {
-                Some(steps.guard_for_from(int_keys_pre_table.as_ref(), idx))
-            } else if let Some(branches) = int_keys_comma {
-                branches.get(idx).and_then(|b| {
-                    int_mapping_keys::enter_after_stage_from(
-                        int_keys_pre_table.as_ref(),
-                        b,
-                        int_keys_pre_doc.as_ref(),
-                    )
-                })
-            } else if int_keys_stage_leaves {
-                int_mapping_keys::enter_after_stage_from(
-                    int_keys_pre_table.as_ref(),
-                    first,
-                    int_keys_pre_doc.as_ref(),
-                )
-            } else {
-                None
-            };
             let mut forward_sink = |out_item: Item<'a, W>| -> Demand {
                 #[cfg(feature = "std")]
                 if export_loaded {
@@ -38242,42 +38183,26 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::Add => builtin_add::<W, S>(value, optional),
         Builtin::Any => builtin_any::<W, S>(value, optional),
         Builtin::AnyF(cond) => {
-            let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || builtin_any_f::<W, S>(cond, value, optional))
         }
         Builtin::AnyCond(gen, cond) => builtin_any_cond::<W, S>(gen, cond, value, optional),
         Builtin::All => builtin_all::<W, S>(value, optional),
         Builtin::AllF(cond) => {
-            let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || builtin_all_f::<W, S>(cond, value, optional))
         }
-        Builtin::AnyC(f, extra) => {
-            let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(int_mapping_keys::enter);
-            yq_owned_at_doc_root::with(false, || {
-                builtin_any_all_c::<W, S>(f, extra.is_some(), value, optional, true)
-            })
-        }
-        Builtin::AllC(f, extra) => {
-            let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(int_mapping_keys::enter);
-            yq_owned_at_doc_root::with(false, || {
-                builtin_any_all_c::<W, S>(f, extra.is_some(), value, optional, false)
-            })
-        }
+        Builtin::AnyC(f, extra) => yq_owned_at_doc_root::with(false, || {
+            builtin_any_all_c::<W, S>(f, extra.is_some(), value, optional, true)
+        }),
+        Builtin::AllC(f, extra) => yq_owned_at_doc_root::with(false, || {
+            builtin_any_all_c::<W, S>(f, extra.is_some(), value, optional, false)
+        }),
         Builtin::AllCond(gen, cond) => builtin_all_cond::<W, S>(gen, cond, value, optional),
         Builtin::Min => builtin_min::<W, S>(value, optional),
         Builtin::Max => builtin_max::<W, S>(value, optional),
         Builtin::MinBy(f) => {
-            let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || builtin_min_by::<W, S>(f, value, optional))
         }
         Builtin::MaxBy(f) => {
-            let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || builtin_max_by::<W, S>(f, value, optional))
         }
 
@@ -38337,39 +38262,25 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             builtin_flatten::<W, S>(value, optional, OwnedValue::Int(1_000_000_000))
         }
         Builtin::FlattenDepth(depth) => builtin_flatten_depth::<W, S>(depth, value, optional),
-        Builtin::GroupBy(f) => {
-            let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(int_mapping_keys::enter);
-            yq_owned_at_doc_root::with(false, || {
-                yq_by_key_at_positions::<W, S>(builtin, f, &value, optional)
-                    .unwrap_or_else(|| builtin_group_by::<W, S>(f, value, optional))
-            })
-        }
+        Builtin::GroupBy(f) => yq_owned_at_doc_root::with(false, || {
+            yq_by_key_at_positions::<W, S>(builtin, f, &value, optional)
+                .unwrap_or_else(|| builtin_group_by::<W, S>(f, value, optional))
+        }),
         Builtin::Unique => builtin_unique::<W, S>(value, optional),
-        Builtin::UniqueBy(f) => {
-            let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(int_mapping_keys::enter);
-            yq_owned_at_doc_root::with(false, || {
-                yq_by_key_at_positions::<W, S>(builtin, f, &value, optional)
-                    .unwrap_or_else(|| builtin_unique_by::<W, S>(f, value, optional))
-            })
-        }
+        Builtin::UniqueBy(f) => yq_owned_at_doc_root::with(false, || {
+            yq_by_key_at_positions::<W, S>(builtin, f, &value, optional)
+                .unwrap_or_else(|| builtin_unique_by::<W, S>(f, value, optional))
+        }),
         Builtin::Sort => builtin_sort::<W, S>(value, optional),
-        Builtin::SortBy(f) => {
-            let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(int_mapping_keys::enter);
-            yq_owned_at_doc_root::with(false, || {
-                yq_by_key_at_positions::<W, S>(builtin, f, &value, optional)
-                    .unwrap_or_else(|| builtin_sort_by::<W, S>(f, value, optional))
-            })
-        }
+        Builtin::SortBy(f) => yq_owned_at_doc_root::with(false, || {
+            yq_by_key_at_positions::<W, S>(builtin, f, &value, optional)
+                .unwrap_or_else(|| builtin_sort_by::<W, S>(f, value, optional))
+        }),
 
         // Phase 5: Object Functions
         Builtin::ToEntries => builtin_to_entries::<W, S>(value, optional),
         Builtin::FromEntries => builtin_from_entries::<W, S>(value, optional),
         Builtin::WithEntries(f) => {
-            let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || builtin_with_entries::<W, S>(f, value, optional))
         }
 
@@ -38462,8 +38373,6 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::RecurseF(f) => builtin_recurse_f::<W, S>(f, value, optional),
         Builtin::RecurseCond(f, cond) => builtin_recurse_cond::<W, S>(f, cond, value, optional),
         Builtin::Walk(f) => {
-            let _int_keys = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(int_mapping_keys::enter);
             yq_owned_at_doc_root::with(false, || builtin_walk::<W, S>(f, value, optional))
         }
         Builtin::IsValid(expr) => builtin_isvalid::<W, S>(expr, value, optional),
@@ -39534,11 +39443,9 @@ fn map_over<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     f: &Expr,
     elements: impl Iterator<Item = StandardJson<'a, W>>,
     optional: bool,
-    int_key_steps: Option<&YqIterateSteps>,
 ) -> QueryResult<'a, W> {
     let mut results = Vec::new();
-    for (idx, elem) in elements.enumerate() {
-        let _int_child = int_key_steps.map(|steps| steps.guard_for(idx));
+    for elem in elements {
         // STYLE-0012: `map(f)` is `[.[] | f]` -- array construction, atomic in
         // jq for the same reason `eval_array_construction` is (this function's
         // own `Partial` arm below already says so). `optional` is forwarded
@@ -39592,15 +39499,11 @@ fn builtin_map<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
     // map(f) is [.[] | f], and .[] over an object iterates its values, so jq
     // accepts an object here as readily as an array (#422).
-    let int_key_steps = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-        .then(|| yq_iterate_child_steps::<W, S>(&value));
     match value {
-        StandardJson::Array(elements) => {
-            map_over::<W, S>(f, elements, optional, int_key_steps.as_ref())
-        }
+        StandardJson::Array(elements) => map_over::<W, S>(f, elements, optional),
         // #8325: the members of the object jq iterates, a repeated key once.
         StandardJson::Object(fields) => match object_values::<W, S>(fields) {
-            Ok(members) => map_over::<W, S>(f, members, optional, int_key_steps.as_ref()),
+            Ok(members) => map_over::<W, S>(f, members, optional),
             Err(e) => QueryResult::Error(e),
         },
         // #1907: real yq no-ops a scalar target for `map` entirely -- `f`
@@ -39856,12 +39759,6 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     }
                     continue;
                 }
-                let _int_child =
-                    (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope()).then(|| {
-                        int_mapping_keys::enter_child_step(&OwnedValue::String(
-                            keyed[i].0.clone().into(),
-                        ))
-                    });
                 let value_to_insert = match rewrite(field.value) {
                     Ok(v) => v,
                     // #8233: yq raises at the last member that raises.
@@ -39922,10 +39819,8 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Err(e) => return suppress_or_raise(e, optional),
             };
             let mut results: Vec<OwnedValue> = vec_with_capacity(cursors.len());
-            let mut cursors_left = cursors.into_iter().enumerate();
-            while let Some((idx, cursor)) = cursors_left.next() {
-                let _int_child = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                    .then(|| int_mapping_keys::enter_child_step(&OwnedValue::Int(idx as i64)));
+            let mut cursors_left = cursors.into_iter();
+            while let Some(cursor) = cursors_left.next() {
                 // `cursor.value()` re-resolves `text_position()` a second
                 // time here -- the same known, documented, not-fixed-here
                 // cost `to_entries`'s own array arm carries (its own doc
@@ -39940,9 +39835,7 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         if S::TAG == EvalTag::Yq
                             && yq_map_values_runs_later_members(f, write_rhs.was_active()) =>
                     {
-                        let later = cursors_left
-                            .rev()
-                            .map(|(_, cursor)| outcome(cursor.value()));
+                        let later = cursors_left.rev().map(|cursor| outcome(cursor.value()));
                         return QueryResult::Error(yq_last_failing_member(first, later));
                     }
                     Err(result) => return result,
@@ -55073,8 +54966,6 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 && super::eval_generic::node_origin::tracking_active()
                 && yq_owned_at_doc_root::active();
             let _at_root_guard = at_root.then(|| yq_owned_at_doc_root::enter(false));
-            let _int_keys_guard = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-                .then(int_mapping_keys::enter);
             let _detach_guard = (at_root && yq_slice_stage_is_root_self(first))
                 .then(|| super::eval_generic::enter_origin_detached(true))
                 .flatten();
@@ -55094,44 +54985,6 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     } else {
         None
     };
-    let int_keys_active =
-        S::TAG == EvalTag::Yq && !rest.is_empty() && int_mapping_keys::has_scope();
-    let int_keys_first_is_root = int_keys_active && yq_stage_first_item_is_doc_root(first);
-    let int_keys_iterate = int_keys_active
-        .then(|| yq_stage_iterate_steps::<W, S>(first, &value))
-        .flatten();
-    let int_keys_comma: Option<&[Expr]> = if int_keys_active {
-        match unwrap_paren(first) {
-            Expr::Comma(branches)
-                if branches.iter().all(|b| {
-                    matches!(
-                        unwrap_paren(b),
-                        Expr::Identity
-                            | Expr::Object(_)
-                            | Expr::Array(_)
-                            | Expr::Field(_)
-                            | Expr::Index { .. }
-                            | Expr::Literal(_)
-                    )
-                }) =>
-            {
-                Some(branches.as_slice())
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let int_keys_stage_leaves = int_keys_active
-        && !int_keys_first_is_root
-        && int_keys_iterate.is_none()
-        && int_keys_comma.is_none()
-        && !int_mapping_keys::stage_keeps_root(first);
-    let int_keys_pre_doc = ((int_keys_stage_leaves || int_keys_comma.is_some())
-        && int_mapping_keys::has_key_nodes())
-    // STYLE-0012: best-effort snapshot for int_mapping_keys path resolution; errors are discarded via .ok().
-    .then(|| to_owned::<S, _>(&value).ok())
-    .flatten();
     #[cfg(feature = "std")]
     let alias_pre = if S::TAG == EvalTag::Yq && alias_identity::PreDescend::needed(first, rest) {
         pre_descend_json::<W, S>(first, &value)
@@ -55178,9 +55031,6 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         && yq_update_target_is_alias::active()
         && !yq_stage_keeps_alias_target(first);
     let _alias_target_guard = yq_leaves_alias.then(|| yq_update_target_is_alias::enter(false));
-    let _int_stage_guard = int_keys_stage_leaves
-        .then(|| int_mapping_keys::enter_after_stage(first, int_keys_pre_doc.as_ref()))
-        .flatten();
     let _detach_guard = if track_yq {
         match unwrap_paren(first) {
             Expr::TrackedVar(var) => var
@@ -55229,17 +55079,6 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             for (idx, v) in values.into_iter().enumerate() {
                 let _child_guard =
                     (yq_first_is_root && idx > 0).then(|| yq_owned_at_doc_root::enter(false));
-                let _int_child_guard = if int_keys_first_is_root {
-                    (idx > 0).then(int_mapping_keys::enter)
-                } else if let Some(ref steps) = int_keys_iterate {
-                    Some(steps.guard_for(idx))
-                } else if let Some(branches) = int_keys_comma {
-                    branches.get(idx).and_then(|b| {
-                        int_mapping_keys::enter_after_stage(b, int_keys_pre_doc.as_ref())
-                    })
-                } else {
-                    None
-                };
                 match eval_pipe::<W, S>(rest_tail, Some(false), Some(false), v, optional)
                     .materialize_cursor()
                 {
@@ -55337,19 +55176,9 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         QueryResult::Break(label) => QueryResult::Break(label),
         QueryResult::Halt(code) => QueryResult::Halt(code),
         QueryResult::Owned(v) => eval_pipe_owned_rest::<W, S>(owned_rest_tail, v, optional),
-        QueryResult::ManyOwned(vs) => pipe_owned_prefix::<S, W>(
-            owned_rest_tail,
-            vs,
-            None,
-            optional,
-            yq_first_is_root,
-            YqPipeItemIntKeys::from_stage(
-                int_keys_first_is_root,
-                int_keys_iterate.as_ref(),
-                int_keys_comma,
-                int_keys_pre_doc.as_ref(),
-            ),
-        ),
+        QueryResult::ManyOwned(vs) => {
+            pipe_owned_prefix::<S, W>(owned_rest_tail, vs, None, optional, yq_first_is_root)
+        }
         // `first`'s own stream produced `vs` before terminating in
         // `outer_control` (#400, #494): pipe each already-produced value
         // through `rest` first — jq's generator still pairs those with the
@@ -55393,12 +55222,6 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Some(outer_control),
             optional,
             yq_first_is_root,
-            YqPipeItemIntKeys::from_stage(
-                int_keys_first_is_root,
-                int_keys_iterate.as_ref(),
-                int_keys_comma,
-                int_keys_pre_doc.as_ref(),
-            ),
         ),
     };
     #[cfg(feature = "std")]
@@ -55414,171 +55237,6 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     out
 }
 
-/// Child steps yielded by `Expr::Iterate` / `.m[]` / `map` in yq mode so `int_mapping_keys`
-/// shifts to each iterated element or mapping value (#8726).
-pub(crate) enum YqIterateSteps {
-    Array(Vec<OwnedValue>),
-    Object(Vec<OwnedValue>, Vec<OwnedValue>),
-    Empty,
-}
-
-impl YqIterateSteps {
-    pub(crate) fn guard_for_from(
-        &self,
-        snap: Option<&int_mapping_keys::Snapshot>,
-        idx: usize,
-    ) -> int_mapping_keys::Guard {
-        match self {
-            Self::Array(prefix) => {
-                int_mapping_keys::enter_prefix_step_from(snap, prefix, &OwnedValue::Int(idx as i64))
-            }
-            Self::Object(prefix, keys) => match keys.get(idx) {
-                Some(step) => int_mapping_keys::enter_prefix_step_from(snap, prefix, step),
-                None => int_mapping_keys::enter(),
-            },
-            Self::Empty => int_mapping_keys::enter(),
-        }
-    }
-
-    pub(crate) fn guard_for(&self, idx: usize) -> int_mapping_keys::Guard {
-        self.guard_for_from(None, idx)
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn yq_iterate_child_steps<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    value: &StandardJson<'_, W>,
-) -> YqIterateSteps {
-    if !int_mapping_keys::has_key_nodes() {
-        return YqIterateSteps::Empty;
-    }
-    match value {
-        StandardJson::Array(_) => YqIterateSteps::Array(Vec::new()),
-        StandardJson::Object(fields) => {
-            let Ok(checked) = effective_fields_checked_iter(fields, S::COLLAPSE_DUPLICATE_KEYS)
-            else {
-                return YqIterateSteps::Empty;
-            };
-            let mut keys = Vec::new();
-            for field in checked {
-                if let Some((k, _)) = key_display_string_kind(&field.key) {
-                    keys.push(OwnedValue::String(k.into_owned().into()));
-                }
-            }
-            YqIterateSteps::Object(Vec::new(), keys)
-        }
-        _ => YqIterateSteps::Empty,
-    }
-}
-
-/// Build [`YqIterateSteps`] from an owned document for `.[]` or a static-prefix iterate stage
-/// (`.m[]`, `.a.b[]`, #8726).
-#[cold]
-#[inline(never)]
-pub(crate) fn yq_iterate_steps_from_owned(
-    stage: &Expr,
-    doc: &OwnedValue,
-) -> Option<YqIterateSteps> {
-    let prefix = match unwrap_paren(stage) {
-        Expr::Iterate => {
-            if !int_mapping_keys::has_key_nodes() {
-                return Some(YqIterateSteps::Empty);
-            }
-            Vec::new()
-        }
-        Expr::Pipe(stages) => {
-            let (last, prefix_stages) = stages.split_last()?;
-            if prefix_stages.is_empty() || !matches!(unwrap_paren(last), Expr::Iterate) {
-                return None;
-            }
-            if !int_mapping_keys::has_key_nodes() {
-                return Some(YqIterateSteps::Empty);
-            }
-            let prefix_expr = Expr::Pipe(prefix_stages.to_vec().into());
-            int_mapping_keys::resolve_static_steps(&prefix_expr, doc)?
-        }
-        _ => return None,
-    };
-    let target = if prefix.is_empty() {
-        Some(doc.clone())
-    } else {
-        get_value_at_path(doc, &prefix)
-    };
-    match target {
-        Some(OwnedValue::Array(_)) => Some(YqIterateSteps::Array(prefix)),
-        Some(OwnedValue::Object(map)) => {
-            let keys = map.keys().map(|k| OwnedValue::String(k.into())).collect();
-            Some(YqIterateSteps::Object(prefix, keys))
-        }
-        _ => Some(YqIterateSteps::Empty),
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn yq_stage_iterate_steps<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    stage: &Expr,
-    value: &StandardJson<'_, W>,
-) -> Option<YqIterateSteps> {
-    match unwrap_paren(stage) {
-        Expr::Iterate => Some(yq_iterate_child_steps::<W, S>(value)),
-        Expr::Pipe(stages) => {
-            let (last, prefix_stages) = stages.split_last()?;
-            if prefix_stages.is_empty() || !matches!(unwrap_paren(last), Expr::Iterate) {
-                return None;
-            }
-            if !int_mapping_keys::has_key_nodes() {
-                return Some(YqIterateSteps::Empty);
-            }
-            // STYLE-0012: best-effort snapshot for int_mapping_keys iterate shifting; errors surface during evaluation.
-            let Ok(doc) = to_owned::<S, _>(value) else {
-                return Some(YqIterateSteps::Empty);
-            };
-            yq_iterate_steps_from_owned(stage, &doc)
-        }
-        _ => None,
-    }
-}
-
-/// Per-item `int_mapping_keys` transition for [`pipe_owned_prefix`] (#8726).
-enum YqPipeItemIntKeys<'a> {
-    None,
-    FirstIsRoot,
-    Iterate(&'a YqIterateSteps),
-    Comma(&'a [Expr], Option<&'a OwnedValue>),
-}
-
-impl<'a> YqPipeItemIntKeys<'a> {
-    fn from_stage(
-        first_is_root: bool,
-        iterate: Option<&'a YqIterateSteps>,
-        comma: Option<&'a [Expr]>,
-        pre_doc: Option<&'a OwnedValue>,
-    ) -> Self {
-        if first_is_root {
-            Self::FirstIsRoot
-        } else if let Some(steps) = iterate {
-            Self::Iterate(steps)
-        } else if let Some(branches) = comma {
-            Self::Comma(branches, pre_doc)
-        } else {
-            Self::None
-        }
-    }
-
-    fn guard_for(&self, idx: usize) -> Option<int_mapping_keys::Guard> {
-        match self {
-            Self::None => None,
-            Self::FirstIsRoot => (idx > 0).then(int_mapping_keys::enter),
-            Self::Iterate(steps) => Some(steps.guard_for(idx)),
-            Self::Comma(branches, pre_doc) => branches
-                .get(idx)
-                .and_then(|b| int_mapping_keys::enter_after_stage(b, *pre_doc)),
-        }
-    }
-}
-
 /// Pipe each of `vs` (already-owned values) through `rest`, accumulating
 /// outputs. If `trailing` is `Some`, it is attached as the terminating
 /// control once every value has been piped through cleanly; a control
@@ -55590,12 +55248,10 @@ fn pipe_owned_prefix<'a, S: EvalSemantics, W>(
     trailing: Option<Control>,
     optional: bool,
     first_is_root: bool,
-    int_keys: YqPipeItemIntKeys<'_>,
 ) -> QueryResult<'a, W> {
     let mut all_results: Vec<OwnedValue> = Vec::new();
     for (idx, v) in vs.into_iter().enumerate() {
         let _child_guard = (first_is_root && idx > 0).then(|| yq_owned_at_doc_root::enter(false));
-        let _int_child_guard = int_keys.guard_for(idx);
         match eval_owned_pipe::<Vec<u64>, S>(rest, v, optional).materialize_cursor() {
             QueryResult::Owned(r) => all_results.push(r),
             QueryResult::OneCursor(_) => unreachable!(),
@@ -70014,22 +69670,12 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
     }
 
-    let merge_int_plan = (S::TAG == EvalTag::Yq
-        && matches!(op, AssignOp::Add | AssignOp::Mul(_))
-        && int_mapping_keys::has_scope())
-    .then(|| {
-        yq_targets.as_ref().and_then(|targets| {
-            int_mapping_keys::prepare_compound_merge(&targets.doc, &targets.paths, value_expr)
-        })
-    })
-    .flatten();
-
     // #1101's whole no-op (slice, field and index step on a scalar) applies to `Add` only; every
     // other operator gets the slice half on an absent (`null`) target (#1390), where real yq's
     // `-=` no-ops for any right side and `*=` for a container one (a scalar `*=` raises the
     // arithmetic's own error) -- see `compound_scalar_noop` and `through_slice`'s seed. Either
     // way `update_path` runs the filter normally and only skips the final write.
-    let out = eval_update_multi::<W, S>(
+    eval_update_multi::<W, S>(
         optional,
         compound_scalar_noop(op),
         rhs_values,
@@ -70047,11 +69693,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             right: Box::new(owned_to_expr(&rhs_value)),
             settle: ArithSettleMemo::default(),
         },
-    );
-    if let (Some(plan), QueryResult::Owned(ref doc)) = (merge_int_plan, &out) {
-        plan.apply(doc);
-    }
-    out
+    )
 }
 
 /// Evaluate alternative assignment: `.path //= value`
