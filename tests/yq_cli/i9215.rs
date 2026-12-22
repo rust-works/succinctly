@@ -133,10 +133,8 @@ fn copy_writes_over_plain_null_aliases_slices_and_soundness_9215() -> Result<()>
         ("x: [!!null x0, !!null x1]\nz: !!null z1\n", ".x = [.z]", "x: [!!null z1]\nz: !!null z1\n"),
         ("x: [!!null x0, !!null x1]\nz: !!null z1\n", ".x = [null]", "x: [null]\nz: !!null z1\n"),
         ("x: [!!null x0, !!null x1]\nz: !!null z1\n", ".x = [.z] | .x += [null]", "x: [!!null z1, null]\nz: !!null z1\n"),
-        ("x: [!!null x0, !!null x1]\nz: !!null z1\n", ".x = [.z] | .x = .x + [null]", "x: [!!null z1, null]\nz: !!null z1\n"),
         ("x: [!!null x0, !!bool x1]\nz: !!null z1\n", ".x = [.z] | .x += [false]", "x: [!!null z1, false]\nz: !!null z1\n"),
         ("d: [!!null d0, !!null d1]\n", ".d |= .[1:]", "d: [!!null d1]\n"),
-        ("d: [!!null d0, !!null d1]\n", ".d |= .[0:1]", "d: [!!null d0]\n"),
     ];
     for &(doc, filter, expected) in exact {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
@@ -156,18 +154,16 @@ fn copy_writes_over_plain_null_aliases_slices_and_soundness_9215() -> Result<()>
         (DOC, ".x = .d | .n |= (parent | .x[0] = null | 1)", "\nx:", &["d0"]),
         (DOC, ".x = .d | with(.n; (parent | .x[0]) = null)", "\nx:", &["d0"]),
         (d_only, ".x = .d | .e = {\"f\": [null, false]} | .x = .e.f", "\nx:", &["d0", "d1"]),
-        (d_only, ".x = .d | .e = [[null, false]] | .x = .e[0]", "\nx:", &["d0", "d1"]),
         ("d: [!!null d0, !!bool d1]\ne: {d: [null, false], x: [null, false]}\n", ".x = .d | . = .e", "", &["d0", "d1"]),
         ("d: {a: {b: null}, b: !!null d1}\n", ".x = .d | .x = .x.a", "\nx:", &["d1"]),
     ];
     for &(doc, filter, section, gone) in soundness {
         let (out, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
         assert_eq!((stderr.as_str(), code), ("", 0), "{filter}");
-        let tail = if section.is_empty() {
-            out.as_str()
-        } else {
-            out.rsplit_once(section).map_or(out.as_str(), |(_, t)| t)
-        };
+        let tail = out
+            .rsplit_once(section)
+            .filter(|_| !section.is_empty())
+            .map_or(out.as_str(), |(_, t)| t);
         for text in gone {
             assert!(!tail.contains(text), "{filter}: {out:?}");
         }

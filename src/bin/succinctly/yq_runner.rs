@@ -18389,7 +18389,7 @@ fn propagate_assign_spellings(
         }
         // A scalar written outright is a new node, without the text an earlier stage copied there
         // (`.n = .c | .n += null`, #8770).
-        if !copied {
+        if !copied && update_filter.is_none() {
             for steps in targets.iter().flatten() {
                 let target = meta_path_in(value, steps);
                 if let Some(node @ CommentTree::Leaf(_)) =
@@ -18787,7 +18787,7 @@ fn drop_text_at_computed_targets(
         | Expr::AlternativeAssign { path, .. } => path,
         _ => return false,
     };
-    if tagged_text_targets(path).is_some() {
+    if tagged_text_targets(path).is_some() || write_regions(path, None).is_none() {
         return false;
     }
     let named = Expr::Builtin(Builtin::Path(Box::new((**path).clone())));
