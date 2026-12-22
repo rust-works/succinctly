@@ -39,7 +39,7 @@ const CASES: &[(&[&str], &str, &str, &str)] = &[
     (&[], AM, ".a.n line_comment = \"c\"", "x: &x {n: 1, # c\n}\ny: &y\n  !!merge <<: *x\n  q: 2\na: *y\n"),
     (&[], S, ".m.sub line_comment = \"c\"", "s: &s {p: 1}\nx: &x {sub: *s, # c\n}\nm: {!!merge <<: *x, z: 3}\n"),
     (&[], S, ".m.sub.p line_comment = \"c\"", "s: &s {p: 1, # c\n}\nx: &x {sub: *s}\nm: {!!merge <<: *x, z: 3}\n"),
-    (&[], "x: &x {k: 1, n: 2}\n<<: *x\nz: 3\n", ".n line_comment = \"c\"", "x: &x {k: 1, n: 2, # c\n}\n!!merge <<: *x\nz: 3\n"),
+    (&["-o=json", "-I=0"], "x: &x {k: 1, n: 2}\n<<: *x\nz: 3\n", ".n tag = \"!!str\"", "{\"x\":{\"k\":1,\"n\":\"2\"},\"k\":1,\"n\":\"2\",\"z\":3}\n"),
     (&[], M, ".m.n = 5 | .m.n line_comment |= .", "x: &x {k: 1, n: 5, # 5\n}\nm:\n  !!merge <<: *x\n  z: 3\n"),
     (&[], M, ".m.w = 4 | .x.w = 99 | .m.w line_comment = \"c\"", "x: &x {k: 1, n: 2, w: 99}\nm:\n  !!merge <<: *x\n  z: 3\n  w: 4 # c\n"),
     (&[], M, "del(.m.n) | .m.k line_comment = \"c\"", "x: &x {k: 1, # c\n}\nm:\n  !!merge <<: *x\n  z: 3\n"),
