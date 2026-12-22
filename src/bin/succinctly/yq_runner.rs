@@ -10067,11 +10067,22 @@ fn values_render_identically(a: &OwnedValue, b: &OwnedValue) -> bool {
 }
 
 /// What an anchor name stands for in [`scan_anchor_soundness`]: a value node,
-/// or (#2598) a mapping key, whose value is the key's own text.
+/// or (#2598, #9263) a mapping key (its text and whether it reads as a string).
 #[derive(Clone, Copy)]
 enum Declared<'v> {
     Node(&'v OwnedValue),
-    Key(&'v str),
+    Key(&'v str, bool),
+}
+
+/// Whether mapping key `key` in `kc` reads back as a string rather than a non-string scalar (#9263).
+fn key_reads_as_string(kc: &CommentTree, key: &str) -> bool {
+    if let Some(tag) = kc.key_tag(key) {
+        if let Some(resolved) = succinctly::yaml::resolve_tagged(key, tag) {
+            return matches!(resolved, ResolvedScalar::Str);
+        }
+    }
+    is_quoted_string_style(kc.key_style(key))
+        || matches!(resolve_plain_yq(key), ResolvedScalar::Str)
 }
 
 impl Declared<'_> {
@@ -10080,9 +10091,11 @@ impl Declared<'_> {
         match self {
             Self::Node(node) => values_render_identically(node, value),
             // An alias to a key reads back as the key node's own scalar, so
-            // `&k 1: x` / `b: *k` is the integer `1`, not the string "1".
-            Self::Key(text) => match value {
-                OwnedValue::String(s) => s.as_ref() == *text,
+            // `&k 1: x` / `b: *k` is the integer `1` and `&k "1": x` / `b: *k`
+            // is the string `"1"` — never the other (#2598, #9263).
+            Self::Key(text, as_string) => match value {
+                OwnedValue::String(s) => *as_string && s.as_ref() == *text,
+                _ if *as_string => false,
                 OwnedValue::Array(_) | OwnedValue::Object(_) => false,
                 OwnedValue::SpelledScalar(_, spelled) => **spelled == **text,
                 scalar => scalar.to_json() == *text,
@@ -10108,7 +10121,7 @@ impl Declared<'_> {
                         scalar,
                     )
             }
-            Self::Key(text) => *text == key,
+            Self::Key(text, _) => *text == key,
         }
     }
 }
@@ -11058,8 +11071,6 @@ fn enforce_anchor_soundness_aliases(
     sort_keys: bool,
     origin: Option<&ReplayOrigin>,
 ) -> Vec<Vec<MetaPathStep>> {
-    // #9254: the scan below does not walk an earlier entry of a repeated key.
-    comments.drop_ambiguous_shadow_anchors();
     // Scoped so the scan's immutable borrow of `*comments` (and the anchor
     // names `declared` keys on, which live in it) has certainly ended
     // before the second pass takes a mutable one. The flagged paths borrow
@@ -11209,6 +11220,13 @@ fn collect_declared_anchors_in_tree<'c>(
                 for (k, v) in fields.iter() {
                     if let Some(name) = node.key_anchor(k) {
                         out.insert(name);
+                    }
+                    if let Some(km) = node.key_meta(k) {
+                        for leaf in km.shadow_keys() {
+                            if let Some(name) = leaf.key_anchor(k) {
+                                out.insert(name);
+                            }
+                        }
                     }
                     stack.push(v);
                 }
@@ -12319,6 +12337,14 @@ fn scan_merge_records<'v, 'c>(
     }
     let mut own_folded_keys: Option<Vec<String>> = None;
     match value {
+        OwnedValue::Object(obj) if obj.has_shadows() => {
+            if comments.meta().merge_record().is_some() {
+                decisions.push((path.clone(), MergeVerdict::Decline));
+            }
+            scan_shadowed_object_merge_records(
+                obj, comments, sort_keys, declared, decisions, path, depth,
+            );
+        }
         OwnedValue::Object(obj) => {
             if let Some(record) = comments.meta().merge_record() {
                 own_folded_keys = scan_merge_record_object(
@@ -12360,6 +12386,41 @@ fn scan_merge_records<'v, 'c>(
                 folded_keys: own_folded_keys,
             },
         );
+    }
+}
+
+/// Shadowed-mapping arm of [`scan_merge_records`], kept out of line so non-shadowed frames stay
+/// small (`i3260_depth_capacity`, #9263). Walks entries in printed order so an earlier key's
+/// `&anchor` shadows any preceding merge source of the same name.
+#[cold]
+#[inline(never)]
+fn scan_shadowed_object_merge_records<'v, 'c>(
+    obj: &'v ObjectMap,
+    comments: &'c CommentTree,
+    sort_keys: bool,
+    declared: &mut IndexMap<&'c str, DeclaredMergeAnchor<'v, 'c>>,
+    decisions: &mut Vec<MergeDecision<'v>>,
+    path: &mut Vec<TreeStep<'v>>,
+    depth: usize,
+) {
+    for (k, v, live, ordinal, _) in ObjectEntries::listed(obj, comments, sort_keys) {
+        let kc = key_comments_of(comments, k, live, ordinal);
+        if let Some(key_anc) = kc.key_anchor(k) {
+            declared.shift_remove(key_anc);
+        }
+        if live {
+            path.push(TreeStep::Key(k));
+            scan_merge_records(
+                v,
+                comments.field(k),
+                sort_keys,
+                declared,
+                decisions,
+                path,
+                depth + 1,
+            );
+            path.pop();
+        }
     }
 }
 
@@ -12483,16 +12544,19 @@ impl ReplayOrigin {
             }
             match value {
                 OwnedValue::Object(fields) => {
-                    for (key, field) in fields {
-                        if let Some(name) = tree.key_alias(key) {
+                    for (key, field, live, ordinal, _) in ObjectEntries::of(fields, tree, false) {
+                        let kc = key_comments_of(tree, key, live, ordinal);
+                        if let Some(name) = kc.key_alias(key) {
                             if let Some(read) = declared.get(name) {
                                 was.entry(name.to_string()).or_default().push(read.clone());
                             }
                         }
-                        if let Some(name) = tree.key_anchor(key) {
+                        if let Some(name) = kc.key_anchor(key) {
                             declared.insert(name.to_string(), OwnedValue::string(key));
                         }
-                        note(field, tree.field(key), declared, was);
+                        if live {
+                            note(field, tree.field(key), declared, was);
+                        }
                     }
                 }
                 OwnedValue::Array(items) => {
@@ -12519,6 +12583,13 @@ impl ReplayOrigin {
                     for (key, field) in fields.iter() {
                         if let Some(name) = tree.key_anchor(key) {
                             *out.entry(name.to_string()).or_default() += 1;
+                        }
+                        if let Some(km) = tree.key_meta(key) {
+                            for leaf in km.shadow_keys() {
+                                if let Some(name) = leaf.key_anchor(key) {
+                                    *out.entry(name.to_string()).or_default() += 1;
+                                }
+                            }
                         }
                         declarations(field, out);
                     }
@@ -12589,6 +12660,17 @@ fn scan_anchor_soundness<'v, 'c>(
         None => {}
     }
     match value {
+        OwnedValue::Object(fields) if fields.has_shadows() => {
+            scan_shadowed_object_soundness(
+                fields,
+                comments,
+                sort_keys,
+                declared,
+                unresolvable,
+                path,
+                depth,
+            );
+        }
         OwnedValue::Object(fields) => {
             // Mirror the mapping arms' own ordering (block and flow both
             // sort under `-S`, #9145), so "emitted before" here means the
@@ -12602,23 +12684,12 @@ fn scan_anchor_soundness<'v, 'c>(
                 // #5469: a key that is an alias is written before its value, so it must
                 // resolve against what came before it.
                 if let Some(name) = comments.key_alias(k) {
-                    // #8273: a key alias of a tree a replay read is judged as a node's.
-                    let keeps = unresolvable.origin.and_then(|origin| {
-                        let reads = |was: &OwnedValue| Declared::Node(was).reads_as_key(k);
-                        origin.keeps(name, reads)
-                    });
-                    // #8285: as for a node's alias, a kept one needs a declaration before it.
-                    let keeps = keeps.map(|kept| kept && declared.contains_key(name));
-                    if !keeps.unwrap_or_else(
-                        || matches!(declared.get(name), Some(d) if d.reads_as_key(k)),
-                    ) {
-                        unresolvable.keys.push((path.clone(), k));
-                    }
+                    check_key_alias_soundness(k, name, declared, unresolvable, path);
                 }
                 // #2598: a key's `&name` is declared before its value is
                 // reached, and stands for the key's own text.
                 if let Some(name) = comments.key_anchor(k) {
-                    declared.insert(name, Declared::Key(k));
+                    declared.insert(name, Declared::Key(k, key_reads_as_string(comments, k)));
                 }
                 path.push(TreeStep::Key(k));
                 scan_anchor_soundness(
@@ -12649,6 +12720,63 @@ fn scan_anchor_soundness<'v, 'c>(
             }
         }
         _ => {}
+    }
+}
+
+/// Check whether key alias `*name` on mapping key `k` resolves against `declared` (#5469, #8273).
+fn check_key_alias_soundness<'v>(
+    k: &'v str,
+    name: &str,
+    declared: &IndexMap<&str, Declared<'v>>,
+    unresolvable: &mut Unresolvable<'v>,
+    path: &[TreeStep<'v>],
+) {
+    // #8273: a key alias of a tree a replay read is judged as a node's.
+    let keeps = unresolvable.origin.and_then(|origin| {
+        let reads = |was: &OwnedValue| Declared::Node(was).reads_as_key(k);
+        origin.keeps(name, reads)
+    });
+    // #8285: as for a node's alias, a kept one needs a declaration before it.
+    let keeps = keeps.map(|kept| kept && declared.contains_key(name));
+    if !keeps.unwrap_or_else(|| matches!(declared.get(name), Some(d) if d.reads_as_key(k))) {
+        unresolvable.keys.push((path.to_vec(), k));
+    }
+}
+
+/// Shadowed-mapping arm of [`scan_anchor_soundness`], kept out of line so non-shadowed frames
+/// stay small (`i3260_depth_capacity`, #9263). Walks entries in printed order.
+#[cold]
+#[inline(never)]
+fn scan_shadowed_object_soundness<'v, 'c>(
+    fields: &'v ObjectMap,
+    comments: &'c CommentTree,
+    sort_keys: bool,
+    declared: &mut IndexMap<&'c str, Declared<'v>>,
+    unresolvable: &mut Unresolvable<'v>,
+    path: &mut Vec<TreeStep<'v>>,
+    depth: usize,
+) {
+    for (k, v, live, ordinal, _) in ObjectEntries::listed(fields, comments, sort_keys) {
+        let kc = key_comments_of(comments, k, live, ordinal);
+        if let Some(name) = kc.key_alias(k) {
+            check_key_alias_soundness(k, name, declared, unresolvable, path);
+        }
+        if let Some(name) = kc.key_anchor(k) {
+            declared.insert(name, Declared::Key(k, key_reads_as_string(kc, k)));
+        }
+        if live {
+            path.push(TreeStep::Key(k));
+            scan_anchor_soundness(
+                v,
+                comments.field(k),
+                sort_keys,
+                declared,
+                unresolvable,
+                path,
+                depth + 1,
+            );
+            path.pop();
+        }
     }
 }
 
@@ -21549,16 +21677,7 @@ fn strip_declared_anchors(root: &mut CommentTree) {
         if node.declared_anchor().is_some() {
             node.meta_mut().anchor = None;
         }
-        if let CommentTree::Object(_, f, _) = &*node {
-            let ks: Vec<_> = f
-                .keys()
-                .filter(|k| node.key_anchor(k).is_some())
-                .cloned()
-                .collect();
-            for k in &ks {
-                node.clear_key_anchor(k);
-            }
-        }
+        node.clear_own_key_anchors(false);
         match node {
             CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
             CommentTree::Array(_, items) => stack.extend(items.iter_mut()),
@@ -22777,6 +22896,7 @@ fn apply_meta_assign_writes(
                 }
                 node.meta_mut().anchor = None;
                 node.meta_mut().clear_merge_record();
+                node.clear_own_key_anchors(true);
             }
             MetaEffect::Alias(name) => {
                 node.meta_mut().anchor = Some(AnchorMark::Aliases(name.clone()));

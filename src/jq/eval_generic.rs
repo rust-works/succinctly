@@ -5263,13 +5263,6 @@ impl KeyMeta {
         }
     }
 
-    /// Whether this key and `other` (`None` for a plain one) are written with the same quoting
-    /// and tag (#9254).
-    fn spelled_like(&self, other: Option<&Self>) -> bool {
-        let (style, tag) = other.map_or(("", None), |other| (other.style, other.tag.as_deref()));
-        self.style == style && self.tag.as_deref() == tag
-    }
-
     /// How many earlier entries this key kept anything about, or 0 (#6335, #9254).
     pub fn shadow_count(&self) -> usize {
         self.shadows.len().max(self.shadow_keys.len())
@@ -5279,6 +5272,12 @@ impl KeyMeta {
     /// document order, or an empty slice (#6335).
     pub fn shadows(&self) -> &[CommentTree] {
         &self.shadows
+    }
+
+    /// The leaves describing how this key's earlier entries' own keys were written, one per shadow
+    /// in document order, or an empty slice (#9263).
+    pub fn shadow_keys(&self) -> &[CommentTree] {
+        &self.shadow_keys
     }
 
     /// The leaf a key keeps for an earlier entry whose tree was `earlier` (the one a later entry
@@ -5684,86 +5683,6 @@ impl CommentTree {
         }
     }
 
-    /// Drop the anchor an earlier entry's key would print (#9254) where the tree declares that
-    /// name anywhere else. The soundness pass walks the live entries alone, so it would take an
-    /// `*alias` behind the earlier key for the declaration it knows, and print YAML where the
-    /// alias reads as that key.
-    pub fn drop_ambiguous_shadow_anchors(&mut self) {
-        let mut counts = BTreeMap::new();
-        let mut shadowed = Vec::new();
-        self.count_anchors(&mut counts, &mut shadowed);
-        shadowed.retain(|name| counts.get(name).is_some_and(|&count| count > 1));
-        if !shadowed.is_empty() {
-            let ambiguous: Vec<String> = shadowed.into_iter().map(ToString::to_string).collect();
-            self.drop_shadow_anchors(&ambiguous);
-        }
-    }
-
-    /// How often the tree declares each anchor name, and the names earlier entries' keys declare.
-    fn count_anchors<'t>(
-        &'t self,
-        counts: &mut BTreeMap<&'t str, usize>,
-        shadowed: &mut Vec<&'t str>,
-    ) {
-        if matches!(self, Self::Silent(_)) {
-            return;
-        }
-        if let Some(name) = self.declared_anchor() {
-            *counts.entry(name).or_default() += 1;
-        }
-        match self {
-            Self::Leaf(_) | Self::Silent(_) => {}
-            Self::Array(_, items) => {
-                for item in items {
-                    item.count_anchors(counts, shadowed);
-                }
-            }
-            Self::Object(_, fields, keys) => {
-                for field in fields.values() {
-                    field.count_anchors(counts, shadowed);
-                }
-                for key in keys.values() {
-                    if let Some(name) = key.anchor.as_deref() {
-                        *counts.entry(name).or_default() += 1;
-                    }
-                    for leaf in &key.shadow_keys {
-                        let Self::Object(_, _, own) = leaf else {
-                            continue;
-                        };
-                        for name in own.values().filter_map(|key| key.anchor.as_deref()) {
-                            *counts.entry(name).or_default() += 1;
-                            shadowed.push(name);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Forget the anchors in `names` that earlier entries' keys declare.
-    fn drop_shadow_anchors(&mut self, names: &[String]) {
-        match self {
-            Self::Leaf(_) | Self::Silent(_) => {}
-            Self::Array(_, items) => items
-                .iter_mut()
-                .for_each(|item| item.drop_shadow_anchors(names)),
-            Self::Object(_, fields, keys) => {
-                fields
-                    .values_mut()
-                    .for_each(|field| field.drop_shadow_anchors(names));
-                for leaf in keys.values_mut().flat_map(|key| &mut key.shadow_keys) {
-                    if let Self::Object(_, _, own) = leaf {
-                        for key in own.values_mut() {
-                            if key.anchor.as_ref().is_some_and(|name| names.contains(name)) {
-                                key.anchor = None;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// Whether this node and everything below it say nothing: no comment, style, anchor, tag,
     /// spelling or key metadata anywhere (what `is_silent` says of one level).
     pub fn says_nothing(&self) -> bool {
@@ -5940,12 +5859,31 @@ impl CommentTree {
         self.key_meta(key).and_then(|k| k.alias.as_deref())
     }
 
-    /// Forget the anchor object field `key`'s key declares, for a copy of the mapping, which
-    /// must not declare the name a second time (#8711).
+    /// Forget the anchor object field `key`'s key declares (including any earlier entry's), for a
+    /// copy of the mapping, which must not declare the name a second time (#8711, #9263).
     pub fn clear_key_anchor(&mut self, key: &str) {
         if let Self::Object(_, _, keys) = self {
             if let Some(meta) = keys.get_mut(key) {
                 meta.anchor = None;
+                for leaf in &mut meta.shadow_keys {
+                    leaf.clear_key_anchor(key);
+                }
+            }
+        }
+    }
+
+    /// Drop every `&anchor` declared on this mapping node's keys (including earlier entries'
+    /// `shadow_keys`), and when `clear_aliases` is true every key `*alias` too (#9263, #9464).
+    pub fn clear_own_key_anchors(&mut self, clear_aliases: bool) {
+        if let Self::Object(_, _, keys) = self {
+            for meta in keys.values_mut() {
+                meta.anchor = None;
+                if clear_aliases {
+                    meta.alias = None;
+                }
+                for leaf in &mut meta.shadow_keys {
+                    leaf.clear_own_key_anchors(clear_aliases);
+                }
             }
         }
     }
@@ -6554,18 +6492,10 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
                 key_alias,
             );
             if repeats {
-                // #9254: the earlier entry's record is its own, and this entry's is what it was
-                // written with, even nothing. An anchor is the exception where the two keys are
-                // spelled alike: it moves to the live entry, where the soundness pass sees it
-                // and keeps its aliases. Spelled differently, it stays with its own key.
-                let mut earlier = key_comment_map.swap_remove(&key);
-                let meta = match &mut earlier {
-                    Some(earlier) if earlier.spelled_like(meta.as_ref()) => {
-                        let anchor = earlier.anchor.take();
-                        meta.or_else(|| KeyMeta::with_anchor(None, false, "", anchor))
-                    }
-                    _ => meta,
-                };
+                // #9254, #9263: the earlier entry's record is its own — quoting, tag, comment and
+                // anchor stay on it in `shadow_keys`, and this entry keeps only what it was
+                // written with.
+                let earlier = key_comment_map.swap_remove(&key);
                 shadow_keys
                     .entry(key.clone())
                     .or_default()
@@ -97125,9 +97055,11 @@ mod tests {
         assert_eq!(comments.field("m").key_alias("xy"), Some("a"));
         // The alias-expanded copy carries no mark of its own.
         assert_eq!(comments.field("n").key_alias("xy"), None);
-        // The repeated key keeps the anchor its first occurrence declared.
-        assert_eq!(comments.field("d").key_anchor("key"), Some("k"));
-        assert_eq!(comments.field("d").key_alias("key"), None);
+        // First occurrence keeps its anchor on shadow_key; the alias stays plain (#9263).
+        let d = comments.field("d");
+        assert_eq!(d.key_anchor("key"), None);
+        assert_eq!(d.shadow_key("key", 0).key_anchor("key"), Some("k"));
+        assert_eq!(d.key_alias("key"), None);
         assert_eq!(comments.key_alias("b"), None);
 
         // Clearing is a no-op on a key with no entry and on a node that is no mapping.

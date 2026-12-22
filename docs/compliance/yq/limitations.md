@@ -1891,10 +1891,9 @@ What is still different, each a place that has not been taught the entries (an e
 - **`sort_keys`** stable-sorts every entry of a repeated key (`a: 1 / a: 2 / b: 3` stays `{"a":1,"a":2,"b":3}`).
   yq copies the last value over the earlier entries (`{"a":2,"a":2,"b":3}`), which would destroy a document value, so this is a recorded divergence (ADR-0018, ADR-0027 P4, #5426).
 - **An anchor on an earlier entry's value** is not carried on the routes that hold a `CommentTree`, which is keyed by key and describes the last entry.
-  An alias to an anchor declared on an earlier entry is written as that entry's value, since the anchor is not.
-  Each entry's own key keeps its quoting, tag, comment and anchor since [#9254](https://github.com/rust-works/succinctly/issues/9254), but an alias to such an anchor is still written as its value (`&q "1": a` / `1: b` / `c: *q` under `.d = 1` prints `c: "1"`, where yq keeps `*q`).
-  Where the document declares that name anywhere else too, the earlier entry's key is written without it, so that no alias can read as the key.
-  Where the two keys are spelled alike the anchor moves to the last one (`&k a: 1` / `a: 2` prints `a: 1` / `&k a: 2`), and an alias used as a repeated key is written as its text (`a: &v x` / `*v : 1` / `x: 2` prints `x: 1` / `x: 2`), all of them tracked in [#9263](https://github.com/rust-works/succinctly/issues/9263).
+  An alias to an anchor declared on an earlier entry's value is written as that entry's value, since the anchor is not.
+  Each entry's own key keeps its quoting, tag, comment and anchor since [#9254](https://github.com/rust-works/succinctly/issues/9254), and since [#9263](https://github.com/rust-works/succinctly/issues/9263) an anchor on an earlier key stays on that key and resolves aliases after it in printed order (`&a k: 1` / `k: 2` / `b: *a` and `&q "1": a` / `1: b` / `c: *q` keep both the anchor and the alias, as yq does).
+  An alias used as a repeated key is still written as its text (`a: &v x` / `*v : 1` / `x: 2` prints `x: 1` / `x: 2`).
   The same holds for an anchor or an alias among the members of an earlier entry that is itself a collection: it prints as its value (`t:` / `  a: &x 1` / `  b: *x` / `t: 2` under `-P .` prints `a: 1` / `b: 1`, where yq prints `a: &x 1` / `b: *x`).
   A merge key or an alias in a shadow expands with the anchored node's own comments, so a comment of the anchor's node can print in both places.
   The comments, quoting and style of those members are kept since #9190 (`t:` / `  p: x` / `  # c1` / `  image: y` / `t: 5` under `-P .`, a write or `-i` keeps `# c1`, as yq does), where they used to print plain.
