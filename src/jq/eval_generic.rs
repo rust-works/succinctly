@@ -62266,13 +62266,9 @@ fn cursor_parent_and_slot<C: DocumentCursor>(
 /// tracking and rebasing pay nothing on other queries.
 #[inline(never)]
 pub(crate) fn may_need_var_slot(expr: &Expr) -> bool {
-    let assigns = super::eval::alias_identity::active();
-    any_subexpr(expr, &mut |e| {
-        matches!(e, Expr::Builtin(Builtin::Del(_)))
-            || (assigns
-                && matches!(e, Expr::Assign { value, .. } | Expr::Update { filter: value, .. }
-                    if any_subexpr(value, &mut |v| matches!(v, Expr::Var(_)))))
-    })
+    (super::eval::alias_identity::active()
+        && super::eval::alias_identity::expr_may_write_alias(expr))
+        || any_subexpr(expr, &mut |e| matches!(e, Expr::Builtin(Builtin::Del(_))))
 }
 
 /// Convert a document cursor into its static path of `Field` / `Index` steps from the document

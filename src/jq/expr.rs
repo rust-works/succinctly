@@ -82,7 +82,7 @@ pub(crate) enum YqBindStep {
 }
 
 /// What a yq `as` binding recorded of its node, for a later write of the variable (#9039, #9051).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BindStamp {
     /// The number of writes the filter had made (`alias_identity::write_count`): while it is
     /// unchanged, nothing can have moved the slot (#9039).
@@ -102,8 +102,11 @@ impl BindStamp {
     }
 }
 
-/// A bound node's alias link as the alias table saw it at the binding (#9051).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Alias or merge-key provenance inside a yq-bound node: `(rel_path, orig_anchor_key, is_merge)` (#9445).
+pub(crate) type BoundAlias = (Vec<OwnedValue>, Vec<u8>, bool);
+
+/// A bound node's alias link as the alias table saw it at the binding (#9051, #9445).
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum BoundLink {
     /// Not known: no table or no anchor in it, a node the table names no alias (its positions
     /// may be stale, so a miss proves nothing), an alias of an anchor outside the scope, an
@@ -112,10 +115,12 @@ pub(crate) enum BoundLink {
     /// An alias of the anchor first read at this position (`alias_identity::position_key` of
     /// its pristine definition, which no rebase moves).
     Alias(Vec<u8>),
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    Subtree(Rc<[BoundAlias]>),
 }
 
 /// A bound variable's slot in the document for yq `del($v)` (#8454).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum YqBindSlot {
     /// Bound to a live node at this concrete path from the current root (empty = document root,
     /// which has no parent in yq and acts as parentless in `del`), with what the binding knew of
