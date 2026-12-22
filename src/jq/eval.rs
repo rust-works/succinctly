@@ -48476,129 +48476,221 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     decode_yaml_text_with_controls::<W, S>(text, optional, false)
 }
 
-/// The text with the byte-order marks yq reads past after the first one (#9158, #9180).
-/// go-yaml's scanner skips a mark at column 0 where a token may start and counts it as a column,
-/// so a second mark is read as the space it takes the place of. Where the text starts with a
-/// header (blank lines, comments, `---` lines), yq's header step drops one mark itself, at the
-/// start of the first line after it, and the scanner then skips a second; `marked` is whether the
-/// decoder already dropped the text's first mark, and `header_step` whether yq's header step runs.
-/// Other text is returned as it was.
-fn skip_scanner_mark<S: EvalSemantics>(
-    text: String,
-    marked: bool,
-    header_step: bool,
-    allow_controls: bool,
-) -> String {
+/// Rewrites `text` containing U+FEFF for `from_yaml`/`env()` in yq mode (#9153..#9192, #9237).
+#[cold]
+#[inline(never)]
+fn prepare_yq_bom_text(text: String, header_preprocess: bool) -> (String, bool, bool) {
     const MARK: char = '\u{feff}';
-    if allow_controls || S::TAG != EvalTag::Yq {
-        return text;
+    if !header_preprocess {
+        return match text.strip_prefix(MARK) {
+            Some(after) if after.starts_with(MARK) => (apply_bom_chunk(after), true, false),
+            Some(after) => (after.to_owned(), true, false),
+            None => (text, false, false),
+        };
     }
-    // The header step is what drops that mark, so it is kept under `--header-preprocess=false`.
-    let (at, header_drops) = match (marked, header_step) {
-        (true, _) => match crlf_header_mark_at(&text) {
-            Some(at) if YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed) => {
-                return format!("{}{}", &text[..at], &text[at + MARK.len_utf8()..]);
-            }
-            _ => (0, false),
-        },
-        (false, true) => match header_mark_at(&text) {
-            Some(at) => (at, true),
-            None => return text,
-        },
-        (false, false) => return text,
+    let (had_header, first_chunk, rest) = process_yq_header_for_bom(&text);
+    if first_chunk.is_empty() {
+        return (String::from("\n"), false, had_header);
+    }
+    let stripped_mark = first_chunk.starts_with(MARK);
+    let first_body = first_chunk.strip_prefix(MARK).unwrap_or(&first_chunk);
+    let leading_mark = !had_header && stripped_mark;
+    if !had_header && !stripped_mark {
+        return (text, false, false);
+    }
+    let mut out = if first_body.starts_with(MARK) {
+        format!("{}{rest}", apply_bom_chunk(first_body))
+    } else if rest.starts_with(MARK) && crlf_empties_chunk(first_body) {
+        format!("{first_body}{}", apply_bom_chunk(rest))
+    } else {
+        format!("{first_body}{rest}")
     };
-    let after = at + if header_drops { MARK.len_utf8() } else { 0 };
-    match text[after..].strip_prefix(MARK) {
-        Some(rest) => format!("{} {rest}", &text[..at]),
-        None if header_drops => format!("{}{}", &text[..at], &text[after..]),
-        None => text,
+    if had_header && out.is_empty() {
+        out.push('\n');
     }
+    (out, leading_mark, had_header)
 }
 
-/// Where yq's header step drops a mark from text that already lost its first one (#9192): the
-/// first line is blank (spaces, or a line break of the scanner's) or a `---` marker with only
-/// blanks after it, it ends in `\r\n`, and a mark starts the second line. A mark after a first
-/// line that ends in `\n` alone, after a comment, or after a second line is kept as text, and a tab
-/// on a blank first line makes yq read no document at all, left to the parser.
-fn crlf_header_mark_at(text: &str) -> Option<usize> {
-    const MARK: char = '\u{feff}';
-    let end = text.find("\r\n")?;
-    let first = &text[..end];
-    let blank = first
-        .chars()
-        .all(|c| matches!(c, ' ' | '\u{2028}' | '\u{2029}' | '\u{85}'));
-    let marker = first
-        .strip_prefix("---")
-        .is_some_and(|rest| rest.chars().all(|c| matches!(c, ' ' | '\t')));
-    let rest = text[end + 2..].strip_prefix(MARK)?;
-    // A line break, a comment (after blanks too), a `?` key or a `---`/`...` right after that mark
-    // is read by yq in ways of its own (the line after it loses a character), so such text keeps
-    // the mark unless nothing follows. An indicator that a plain scalar continues (`?x`, `---x`,
-    // `----`, `...x`) is no indicator: yq drops the mark before it as before any text (#9192).
-    let next = rest.trim_start_matches(' ');
-    let indicator = |lead: &str, at_line_start: bool| {
-        next.strip_prefix(lead).is_some_and(|after| {
-            after.is_empty()
-                || after.starts_with([' ', '\t', '\n', '\r'])
-                // At the very start of the line a `---` or `...` ends at a line break of the
-                // scanner's too, which yq reads as a marker (the text after it is lost).
-                || (at_line_start && after.starts_with(['\u{85}', '\u{2028}', '\u{2029}']))
-        })
-    };
-    let at_start = rest.len() == next.len();
-    let odd = (next.starts_with(['\n', '\r', '#'])
-        || indicator("?", false)
-        || indicator("---", at_start)
-        || indicator("...", at_start))
-        && !yq_reads_no_content(rest);
-    ((blank || marker) && !odd).then_some(end + 2)
-}
-
-/// Where the header yq's header step sets aside from `text` ends, when a byte-order mark stands
-/// there (#9180): at the start of the first line that is not blank, a comment, a `%YAML`
-/// directive or a `---` line with nothing but blanks or a comment after it (the comment set off by
-/// a blank, as `---#` is text), or after the blanks of a `---` line that has the mark where its
-/// text would start. A line ends at `\n`; a lone `\r` ends only a `---` line, as it does in yq, and
-/// runs on through a blank line or a comment.
-fn header_mark_at(text: &str) -> Option<usize> {
-    const MARK: char = '\u{feff}';
-    const BLANKS: [char; 2] = [' ', '\t'];
-    let mut pos = 0;
-    while pos < text.len() {
-        let line_end = text[pos..].find('\n').map_or(text.len(), |at| pos + at);
-        let mut line = &text[pos..line_end];
-        if line_end < text.len() {
-            line = line.strip_suffix('\r').unwrap_or(line);
+/// Simulates yq's `processReadStream` (`decoder_yaml.go`) on `text` containing U+FEFF (#9237).
+#[cold]
+#[inline(never)]
+fn process_yq_header_for_bom(text: &str) -> (bool, String, &str) {
+    let is_re2_ws = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | 0x0c | b'\r');
+    let (mut pos, mut pending, mut had_header) = (0, String::new(), false);
+    loop {
+        if pos == text.len() && pending.is_empty() {
+            return (had_header, String::new(), "");
         }
-        let blank = line.trim_matches(BLANKS);
-        let is_marker = match blank.strip_prefix("---") {
-            Some(rest) => {
-                let tail = rest.trim_start_matches(BLANKS);
-                if tail.starts_with('\r') {
-                    // A lone `\r` ends the marker line: the next line starts after it.
-                    pos += line.find('\r').map_or(line.len(), |at| at + 1);
+        let end = text[pos..].find('\n').map_or(text.len(), |nl| pos + nl + 1);
+        let mut line = core::mem::take(&mut pending);
+        line.push_str(&text[pos..end]);
+        pos = end;
+        let body = line
+            .strip_suffix('\n')
+            .map_or(line.as_str(), |s| s.strip_suffix('\r').unwrap_or(s));
+        let (trimmed, bytes) = (body.trim(), body.as_bytes());
+        let ws = bytes.iter().take_while(|&&byte| is_re2_ws(byte)).count();
+        if trimmed == "---"
+            || bytes[ws..].starts_with(b"#")
+            || bytes[ws..].starts_with(b"%YAML")
+            || trimmed.is_empty()
+        {
+            had_header = true;
+            continue;
+        }
+        if bytes[ws..].starts_with(b"---") && bytes.get(ws + 3).copied().is_some_and(is_re2_ws) {
+            let tail = bytes[ws + 3..]
+                .iter()
+                .take_while(|&&b| is_re2_ws(b))
+                .count();
+            had_header = true;
+            pending.push_str(&body[ws + 3 + tail..]);
+            continue;
+        }
+        return (had_header, line, &text[pos..]);
+    }
+}
+
+fn crlf_empties_chunk(first_chunk: &str) -> bool {
+    first_chunk.strip_suffix("\r\n").is_some_and(|first| {
+        first
+            .chars()
+            .all(|ch| matches!(ch, ' ' | '\u{2028}' | '\u{2029}' | '\u{85}'))
+            || first
+                .strip_prefix("---")
+                .is_some_and(|rest| rest.chars().all(|ch| matches!(ch, ' ' | '\t')))
+    })
+}
+
+fn yaml_break_len(bytes: &[u8]) -> usize {
+    match bytes {
+        [b'\r', b'\n', ..] | [0xC2, 0x85, ..] => 2,
+        [b'\n' | b'\r', ..] => 1,
+        [0xE2, 0x80, 0xA8 | 0xA9, ..] => 3,
+        _ => 0,
+    }
+}
+
+/// Simulates go-yaml v3's `is_bom(buffer, 0)` across lines of `chunk` before the first token.
+#[cold]
+#[inline(never)]
+fn apply_bom_chunk(chunk: &str) -> String {
+    let bytes = chunk.as_bytes();
+    let (mut out, mut at) = (string_with_capacity(chunk.len()), 0);
+    while at < bytes.len() {
+        out.push(' ');
+        at += chunk[at..].chars().next().map_or(0, char::len_utf8);
+        let spaces = bytes[at..].iter().take_while(|&&byte| byte == b' ').count();
+        out.push_str(&chunk[at..at + spaces]);
+        at += spaces;
+        if bytes.get(at) == Some(&b'#') {
+            let start = at;
+            loop {
+                while at < bytes.len() && yaml_break_len(&bytes[at..]) == 0 {
+                    at += 1;
+                }
+                let blen = yaml_break_len(&bytes[at..]);
+                if blen == 0 {
+                    out.push_str(&chunk[start..at]);
+                    return out;
+                }
+                at += blen;
+                let mut probe = at;
+                loop {
+                    probe += bytes[probe..].iter().take_while(|&&b| b == b' ').count();
+                    let next = yaml_break_len(&bytes[probe..]);
+                    if next == 0 {
+                        break;
+                    }
+                    probe += next;
+                }
+                if bytes.get(probe) == Some(&b'#') {
+                    at = probe;
                     continue;
                 }
-                rest.is_empty()
-                    || (rest.starts_with(BLANKS) && (tail.is_empty() || tail.starts_with('#')))
+                out.push_str(&chunk[start..at]);
+                break;
             }
-            None => false,
-        };
-        let is_header =
-            blank.is_empty() || blank.starts_with('#') || blank.starts_with("%YAML ") || is_marker;
-        if !is_header {
-            // `--- ` then the mark: the text of that line starts at the mark.
-            if let Some(rest) = line.strip_prefix("---") {
-                let spaces = rest.len() - rest.trim_start_matches(BLANKS).len();
-                if spaces > 0 && rest[spaces..].starts_with(MARK) {
-                    return Some(pos + 3 + spaces);
-                }
-            }
-            return line.starts_with(MARK).then_some(pos);
+            continue;
         }
-        pos = (line_end + 1).min(text.len());
+        let (blen, rest_slice) = (yaml_break_len(&bytes[at..]), &chunk[at..]);
+        if blen > 0 {
+            out.push_str(&rest_slice[..blen]);
+            at += blen;
+            continue;
+        }
+        out.push_str(rest_slice);
+        return out;
     }
-    None
+    out
+}
+
+/// Offset where an unseparated second document root node starts after the first doc ended (#9237).
+#[cold]
+#[inline(never)]
+fn unseparated_second_root_offset(bytes: &[u8], err: &crate::yaml::YamlError) -> Option<usize> {
+    match *err {
+        crate::yaml::YamlError::UnexpectedCharacter {
+            offset,
+            context: "did not find expected <document start>",
+            ..
+        } if offset > 0 && scalar_ended_before(&bytes[..offset]) => Some(offset),
+        crate::yaml::YamlError::InconsistentIndentation { offset, .. }
+            if offset > 0 && dedented_past_root(bytes, offset) =>
+        {
+            Some(offset)
+        }
+        _ => None,
+    }
+}
+
+fn scalar_ended_before(prefix: &[u8]) -> bool {
+    let blank = |byte: &u8| matches!(byte, b' ' | b'\t');
+    prefix
+        .rsplit(|&byte| matches!(byte, b'\n' | b'\r'))
+        .find_map(|line| {
+            let start = line.iter().position(|byte| !blank(byte))?;
+            let tail = line[start..]
+                .iter()
+                .rev()
+                .take_while(|byte| blank(byte))
+                .count();
+            Some(&line[start..line.len() - tail])
+        })
+        .is_some_and(|line| {
+            line[0] == b'#'
+                || line.windows(2).any(|p| matches!(p, [b' ' | b'\t', b'#']))
+                || matches!(line.last(), Some(b'"' | b'\'' | b']' | b'}'))
+        })
+}
+
+#[cold]
+#[inline(never)]
+fn dedented_past_root(bytes: &[u8], offset: usize) -> bool {
+    if bytes.get(offset) == Some(&b':')
+        && matches!(
+            bytes.get(offset + 1),
+            None | Some(b' ' | b'\t' | b'\n' | b'\r')
+        )
+    {
+        return false;
+    }
+    let offset_indent = bytes[..offset]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b' ')
+        .count();
+    let mut tail = &bytes[..offset - offset_indent];
+    while !tail.is_empty() {
+        let (line, next) = split_yaml_line(tail);
+        tail = next;
+        let indent = line.iter().take_while(|&&byte| byte == b' ').count();
+        let rest = &line[indent..];
+        if !rest.is_empty() && rest[0] != b'#' && !(indent == 0 && is_marker_line(rest)) {
+            return offset_indent < indent;
+        }
+    }
+    false // patchcov: coverage tolerate-line reason="unreachable: InconsistentIndentation requires an open block container on an earlier line (#9237)"
 }
 
 /// Whether `text`, read after a byte-order mark, holds nothing but spaces, line breaks (U+2029
@@ -48620,38 +48712,29 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
     optional: bool,
     allow_controls: bool,
 ) -> QueryResult<'a, W> {
-    // yq's decoder drops one byte-order mark at the start of the text it reads, so `"\u{feff}a" |
-    // from_yaml` is `"a"` and a lone mark is the empty string's `EOF` (#9153). The transcoded
-    // text of `from_props` and the other codecs is not read that way: a mark there is part of a
-    // key.
-    let (text, marked) = match text.strip_prefix('\u{feff}') {
-        Some(rest) if !allow_controls && S::TAG == EvalTag::Yq => (rest.to_owned(), true),
-        _ => (text, false),
-    };
-    // go-yaml's scanner then skips one more mark at column 0 where a token may start, and counts
-    // it as a column (#9158): a second leading mark, and one on the line after a leading `---`
-    // line (where yq drops one itself first), are read as the space they take the place of. A mark
-    // that continues a plain scalar on a later line is text, which this leaves as it was.
-    let header_preprocess =
-        !marked && YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed);
-    let text = skip_scanner_mark::<S>(text, marked, header_preprocess, allow_controls);
+    let raw_header_preprocess = YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed);
+    let (text, marked, header_stripped) =
+        if !allow_controls && S::TAG == EvalTag::Yq && text.contains('\u{feff}') {
+            prepare_yq_bom_text(text, raw_header_preprocess)
+        } else {
+            (text, false, false)
+        };
+    let header_preprocess = raw_header_preprocess && !marked && !header_stripped;
     // Only the empty string is yq's `EOF`: whitespace or a bare comment is a document with no
     // content, which decodes to null. After a mark it is `EOF` too (#9192): the header step that
     // would make a document of it does not run, and under `--header-preprocess=false` it is null
     // again.
-    if text.is_empty()
-        || (marked
-            && YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed)
-            && yq_reads_no_content(&text))
-    {
+    if text.is_empty() || (marked && raw_header_preprocess && yq_reads_no_content(&text)) {
         return suppress_or_raise(EvalError::new("EOF"), optional);
     }
     // The mark also keeps yq's header step off the text, as a BOM-prefixed file has none (#5357):
     // `"\u{feff}--- a\nb" | from_yaml` is `"a b"`, `"\u{feff}--- a\nb: 1"` an error and
     // `"\u{feff}---\n---\nx"` a null document, where the text without the mark is read with its
     // first `--- a` line glued (`"ab"`, `{"ab": 1}`) and its run of markers as one document (`"x"`).
+    // When `prepare_yq_bom_text` already consumed the header prefix (`header_stripped`), the
+    // remainder likewise has no further header to slurp (#9237).
     let build = |input: &[u8]| {
-        if marked {
+        if marked || header_stripped {
             crate::yaml::YamlIndex::build_yq_after_bom(input)
         } else if allow_controls {
             crate::yaml::YamlIndex::build_yq_allow_controls(input, false)
@@ -48753,14 +48836,27 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
                 }
                 Err(_) => Err(e),
             },
+            None => match unseparated_second_root_offset(bytes, &e) {
+                Some(offset)
+                    if content_token_scans(&bytes[offset..])
+                        && second_token_scans(&bytes[offset..]) =>
+                {
+                    bytes = &bytes[..offset];
+                    build(bytes)
+                }
+                _ => Err(e),
+            },
             _ => Err(e),
         },
         built => built,
     };
-    let index = match built {
+    let mut index = match built {
         Ok(index) => index,
         Err(e) => return suppress_or_raise(EvalError::new(format!("yaml: {e}")), optional),
     };
+    if S::TAG == EvalTag::Yq {
+        index.drop_inline_merges_in_owned();
+    }
     let root = index.root(bytes);
     let first = match root.value() {
         crate::yaml::YamlValue::Sequence(docs) => match docs.uncons_cursor() {

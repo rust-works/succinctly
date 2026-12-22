@@ -6908,7 +6908,16 @@ impl<'a, W: AsRef<[u64]>> YamlFields<'a, W> {
     /// list is the iteration (`MergeView::Iteration`: `.[]`, `.[] | key`); a mapping without a merge key reads
     /// the same either way.
     pub(crate) fn rendered(&self) -> Self {
-        self.rendered_as(MergeView::Rendering)
+        let json = matches!(
+            &self.inner,
+            FieldsInner::Merged { first_key, .. }
+                if (**first_key).is_some_and(|key| key.index.owned_merges_aliases_only)
+        );
+        self.rendered_as(if json {
+            MergeView::JsonRendering
+        } else {
+            MergeView::Rendering
+        })
     }
 
     /// [`rendered`](Self::rendered) for a JSON writer (#4987): when the index says so

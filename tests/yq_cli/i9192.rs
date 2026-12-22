@@ -153,19 +153,18 @@ fn test_from_yaml_drops_the_mark_before_text_that_only_looks_like_an_indicator_9
 
 #[test]
 fn test_from_yaml_keeps_the_mark_before_a_real_indicator_after_a_crlf_line_9192() -> Result<()> {
-    // Still different from yq, which drops the mark here and reads the indicator (`{"a":null}` for
-    // `? a`, the text `---` for `---`): the mark stays as text. Pinned so a change to it is a
-    // decision; the rows stay open on #9192.
-    for (tail, ours) in [
-        ("? a", "\u{feff}? a"),
-        ("---", "\u{feff}---"),
-        ("...", "\u{feff}..."),
+    // Fixed in #9237: after a `\r\n` first line, go-yaml skips the second mark and advances column
+    // to 1, so `? a` opens a mapping and `---`/`...` are plain scalars without the mark.
+    for (tail, want) in [
+        ("? a", r#"{"a":null}"#),
+        ("---", r#""---""#),
+        ("...", r#""...""#),
     ] {
         let text = format!("\u{feff}---\\r\\n\u{feff}{tail}");
         let (stdout, code) = decoded(&text, JSON)?;
         assert_eq!(
             (stdout.as_str(), code),
-            (format!("\"{ours}\"\n").as_str(), 0),
+            (format!("{want}\n").as_str(), 0),
             "{text:?}"
         );
     }
@@ -174,24 +173,22 @@ fn test_from_yaml_keeps_the_mark_before_a_real_indicator_after_a_crlf_line_9192(
 
 #[test]
 fn test_from_yaml_keeps_the_mark_before_a_marker_ended_by_a_unicode_break_9192() -> Result<()> {
-    // At the very start of the line after the `\r\n` header, `---` and `...` end at U+0085,
-    // U+2028 and U+2029 too, so the mark stays there: treating the marker as plain text dropped the
-    // mark and then lost everything after the break. Still different from yq v4.53.3, which drops
-    // the mark and keeps the whole text (`---` U+2028 `b`), so this pins what succinctly prints.
+    // Fixed in #9237: the skipped mark advances column to 1, so `---`/`...` ended by U+0085,
+    // U+2028 or U+2029 reads as plain text without the mark, matching yq v4.53.3.
     for head in ["---", ""] {
-        for (tail, ours) in [
-            ("---\u{2028}b", "\u{feff}---\\u2028b"),
-            ("---\u{2029}b", "\u{feff}---\\u2029b"),
-            ("---\u{85}b", "\u{feff}--- b"),
-            ("...\u{2028}b", "\u{feff}...\\u2028b"),
-            ("...\u{2029}", "\u{feff}..."),
-            ("---\u{2028}", "\u{feff}---"),
+        for (tail, want) in [
+            ("---\u{2028}b", "---\\u2028b"),
+            ("---\u{2029}b", "---\\u2029b"),
+            ("---\u{85}b", "--- b"),
+            ("...\u{2028}b", "...\\u2028b"),
+            ("...\u{2029}", "..."),
+            ("---\u{2028}", "---"),
         ] {
             let text = format!("\u{feff}{head}\\r\\n\u{feff}{tail}");
             let (stdout, code) = decoded(&text, JSON)?;
             assert_eq!(
                 (stdout.as_str(), code),
-                (format!("\"{ours}\"\n").as_str(), 0),
+                (format!("\"{want}\"\n").as_str(), 0),
                 "{text:?}"
             );
         }
