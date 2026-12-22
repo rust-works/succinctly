@@ -3890,7 +3890,7 @@ pub mod alias_identity {
         }
         fn live_base_map(&self) -> HashMap<Vec<u8>, &[OwnedValue]> {
             let mut map = HashMap::new();
-            let mut add = |k: &[OwnedValue], v: &[OwnedValue]| {
+            let mut add = |k: &[OwnedValue], v| {
                 if let Some(key) = position_key(k) {
                     map.entry(key).or_insert(v);
                 }
