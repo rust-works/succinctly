@@ -4284,6 +4284,17 @@ fn fanout_int_op<V: DocumentValue, S: EvalSemantics>(
     .flatten()
 }
 
+/// Builds the [`Flow`] that aborts a binary fanout on a `combine` error.
+#[cold]
+#[inline(never)]
+fn fanout_combine_err(optional: bool, e: EvalError) -> Flow {
+    if optional {
+        Flow::Exhausted
+    } else {
+        Flow::Escaped(Control::Error(e))
+    }
+}
+
 /// Evaluates and pushes a yq binary op when either operand is a `!!int` cursor `ParseInt`
 /// refuses (#7141). Out of line and cold so `binary_fanout_each_generic_with`'s closures add
 /// neither locals nor stack temporaries on recursive calls (ADR-0025).
@@ -4329,11 +4340,7 @@ fn yq_int_fanout_push<V: DocumentValue, S: EvalSemantics>(
             let _left = left_snap.enter_with(result_detached, result_at_root);
             sink.push(fanout_result::<V, S>(rules, left_node, outer_val, v, false))
         }
-        Err(e) => abort.stop_with_downstream(
-            optional
-                .then_some(Flow::Exhausted)
-                .unwrap_or(Flow::Escaped(Control::Error(e))),
-        ),
+        Err(e) => abort.stop_with_downstream(fanout_combine_err(optional, e)),
     }
 }
 
@@ -46080,11 +46087,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
                 // fanout rather than skipping just that pairing, whatever was
                 // already pushed stands, and `optional` decides whether the
                 // failure itself survives.
-                Err(e) => abort.stop_with_downstream(if optional {
-                    Flow::Exhausted
-                } else {
-                    Flow::Escaped(Control::Error(e))
-                }),
+                Err(e) => abort.stop_with_downstream(fanout_combine_err(optional, e)),
             }
         };
         let mut inner = {
