@@ -52,10 +52,8 @@ pub(crate) fn carried_by(value: &OwnedValue) -> bool {
 }
 
 pub(crate) fn accepts(v: &OwnedValue) -> bool {
-    matches!(
-        v,
-        OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::String(_)
-    )
+    use OwnedValue::{Array, Object, String};
+    matches!(v, Array(_) | Object(_) | String(_))
 }
 
 /// One step of a path the filter spells out.
@@ -270,6 +268,8 @@ pub(crate) enum PipeTarget {
     Node(usize, usize),
 }
 
+#[cfg(feature = "std")]
+pub(crate) use scope::release;
 pub(crate) use scope::{capturing, enter, enter_pipe, peek_pipe, Guard};
 
 #[cfg(feature = "std")]
@@ -281,6 +281,7 @@ mod scope {
     type PipeEntry = (usize, PipeTarget, Vec<Read>);
     const FLAG_ANY: u8 = 1;
     const FLAG_CAPTURE: u8 = 2;
+    const SCOPE_MASK: usize = usize::MAX >> 1;
 
     thread_local! {
         static RUNNING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
@@ -293,25 +294,35 @@ mod scope {
     #[must_use]
     pub(crate) struct Guard(usize);
 
+    impl Guard {
+        pub(crate) fn into_scope(self) -> usize {
+            let scope = self.0;
+            core::mem::forget(self);
+            scope
+        }
+    }
+
+    pub(crate) fn release(scope: usize) {
+        RUNNING.with(|r| r.borrow_mut().retain(|&s| s != scope));
+        if PIPE_FLAGS.with(Cell::get) != 0 {
+            PIPES.with(|p| {
+                let mut stack = p.borrow_mut();
+                stack.retain(|(s, _, _)| *s != scope);
+                let cap = u8::from(stack.iter().any(|(_, t, _)| *t == PipeTarget::Capture));
+                PIPE_FLAGS.with(|f| f.set(u8::from(!stack.is_empty()) | (cap * FLAG_CAPTURE)));
+            });
+        }
+    }
+
     impl Drop for Guard {
         fn drop(&mut self) {
-            RUNNING.with(|r| r.borrow_mut().retain(|&scope| scope != self.0));
-            if PIPE_FLAGS.with(Cell::get) != 0 {
-                PIPES.with(|p| {
-                    let mut stack = p.borrow_mut();
-                    stack.retain(|(s, _, _)| *s != self.0);
-                    let any = u8::from(!stack.is_empty());
-                    let cap = u8::from(stack.iter().any(|(_, t, _)| *t == PipeTarget::Capture))
-                        * FLAG_CAPTURE;
-                    PIPE_FLAGS.with(|f| f.set(any | cap));
-                });
-            }
+            release(self.0);
         }
     }
 
     /// Begins an evaluation, given with its number, whose texts are read until the guard drops.
     pub(crate) fn enter() -> Option<(usize, Guard)> {
-        let scope = NEXT.with(|n| n.replace(n.get().wrapping_add(1)));
+        let scope = NEXT.with(|n| n.replace(n.get().wrapping_add(1) & SCOPE_MASK));
         RUNNING.with(|r| r.borrow_mut().push(scope));
         Some((scope, Guard(scope)))
     }
@@ -344,17 +355,16 @@ mod scope {
             return None;
         }
         PIPES.with(|p| {
-            let mut scope = None;
-            let mut merged: Vec<Read> = Vec::new();
+            let mut out: Option<(usize, Vec<Read>)> = None;
             for (s, _, reads) in p.borrow().iter().filter(|(_, t, _)| *t == target) {
-                scope.get_or_insert(*s);
+                let (_, merged) = out.get_or_insert_with(|| (*s, Vec::new()));
                 for read in reads {
                     if !merged.contains(read) {
                         merged.push(read.clone());
                     }
                 }
             }
-            scope.map(|s| (s, merged))
+            out
         })
     }
 }
@@ -366,6 +376,12 @@ mod scope {
 
     #[must_use]
     pub(crate) struct Guard;
+
+    impl Guard {
+        pub(crate) fn into_scope(self) -> usize {
+            0
+        }
+    }
 
     pub(crate) fn enter() -> Option<(usize, Guard)> {
         None

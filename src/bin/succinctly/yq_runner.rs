@@ -9708,12 +9708,10 @@ fn written_scalar_meta(
     // `6` is `!Foo "6"`, `!Foo "5x"` written `6` is `!Foo 6`).
     let keeps_style = match meta.tag() {
         None => now_core == "!!str",
-        Some(tag) if is_custom_tag(tag) => {
-            matches!(
-                before,
-                OwnedValue::String(text) if go_yaml_resolved_tag(text) == now_core
-            )
-        }
+        Some(tag) if is_custom_tag(tag) => matches!(
+            before,
+            OwnedValue::String(text) if go_yaml_resolved_tag(text) == now_core
+        ),
         Some(tag) => tag == now_core,
     };
     let meta_now = meta
@@ -31076,18 +31074,17 @@ fn apply_tostring_styles_at_depth(
     }
     match value {
         OwnedValue::String(s) => {
-            if jq::tostring_style::is_marked(s) {
-                let apply = match comments.meta().tag() {
+            if jq::tostring_style::is_marked(s)
+                && match comments.meta().tag() {
                     None => comments.meta().style.is_empty(),
                     Some(tag) if is_custom_tag(tag) => !matches!(
                         pristine,
                         Some(OwnedValue::String(text)) if go_yaml_resolved_tag(text) == "!!str"
                     ),
                     Some(_) => false,
-                };
-                if apply {
-                    comments.meta_mut().style = "double";
                 }
+            {
+                comments.meta_mut().style = "double";
             }
         }
         OwnedValue::Array(items) => {

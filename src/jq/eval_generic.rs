@@ -1371,13 +1371,23 @@ pub fn to_owned_cursor<S: EvalSemantics, C: DocumentCursor>(
         }
         return result;
     }
-    let mut result = to_owned_cursor_unremembered::<S, C>(cursor);
     if S::TAG == EvalTag::Yq
         && super::node_text::capturing()
         && !cursor.materializes_members_one_to_one()
     {
-        if let Ok(value) = &mut result {
-            capture_cursor_node_text::<S, C>(cursor, value);
+        to_owned_cursor_capturing::<C>(cursor)
+    } else {
+        to_owned_cursor_unremembered::<S, C>(cursor)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn to_owned_cursor_capturing<C: DocumentCursor>(cursor: &C) -> Result<OwnedValue, EvalError> {
+    let mut result = to_owned_cursor_unremembered::<YqSemantics, C>(cursor);
+    if let Ok(value) = &mut result {
+        if let Some((scope, reads)) = node_text::peek_pipe(node_text::PipeTarget::Capture) {
+            put_node_texts_vec::<C>(value, cursor, &reads, scope);
         }
     }
     result
@@ -10079,41 +10089,37 @@ fn pipe_node_text_scope_cold(
 
 #[cold]
 #[inline(never)]
-fn put_node_texts_vec<S: EvalSemantics, C: DocumentCursor>(
+fn put_node_texts_vec<C: DocumentCursor>(
     value: &mut OwnedValue,
     cursor: &C,
     reads: &[node_text::Read],
     scope: usize,
 ) {
     let refs: Vec<_> = reads.iter().map(|(path, at)| (&path[..], *at)).collect();
-    put_node_texts::<S, C>(value, cursor, &refs, scope);
+    put_node_texts::<C>(value, cursor, &refs, scope);
 }
 
 #[cold]
 #[inline(never)]
-fn capture_cursor_node_text<S: EvalSemantics, C: DocumentCursor>(
-    cursor: &C,
-    value: &mut OwnedValue,
-) {
-    let Some((scope, reads)) = node_text::peek_pipe(node_text::PipeTarget::Capture) else {
-        return; // patchcov: coverage tolerate-line reason="unreachable: caller checks node_text::capturing() before entering"
-    };
-    put_node_texts_vec::<S, C>(value, cursor, &reads, scope);
-}
-
-#[cold]
-#[inline(never)]
-fn attach_as_var_node_texts<S: EvalSemantics, C: DocumentCursor>(
+fn attach_as_var_node_texts<C: DocumentCursor>(
     body: &Expr,
     var: &str,
     bound_val: &mut OwnedValue,
-    bound_c: Option<C>,
+    origin: Option<&BindOrigin>,
+    anchor: Option<&C>,
 ) -> Option<node_text::Guard> {
-    let bc = bound_c
-        .filter(|c| node_text::accepts(bound_val) && !c.materializes_members_one_to_one())?;
+    let bc = match (origin, anchor) {
+        (Some(BindOrigin::Node { node, document }), Some(a))
+            if node_text::accepts(bound_val) && *document == a.document_token() =>
+        {
+            a.at_node_id(*node)
+        }
+        _ => None,
+    }
+    .filter(|c| !c.materializes_members_one_to_one())?;
     let reads = node_text::Plan::var_reads(body, var);
     let (scope, guard) = (!reads.is_empty()).then(node_text::enter).flatten()?;
-    put_node_texts_vec::<S, C>(bound_val, &bc, &reads, scope);
+    put_node_texts_vec::<C>(bound_val, &bc, &reads, scope);
     Some(guard)
 }
 
@@ -10134,7 +10140,7 @@ fn bridge_node_texts<S: EvalSemantics, C: DocumentCursor>(
         cursor.document_token(),
         cursor.node_id(),
     )) {
-        put_node_texts_vec::<S, C>(owned, cursor, &reads, scope);
+        put_node_texts_vec::<C>(owned, cursor, &reads, scope);
         return None;
     }
     let reads = node_text::Plan::of(expr);
@@ -10142,13 +10148,13 @@ fn bridge_node_texts<S: EvalSemantics, C: DocumentCursor>(
         return None;
     }
     let (scope, guard) = node_text::enter()?;
-    put_node_texts_vec::<S, C>(owned, cursor, &reads, scope);
+    put_node_texts_vec::<C>(owned, cursor, &reads, scope);
     Some(guard)
 }
 
 /// [`bridge_node_texts`] for `value`, the copy of the node at `cursor`, and the paths below it. A
 /// child the copy and the document do not agree on (a repeated or a merged key) gets no text.
-fn put_node_texts<S: EvalSemantics, C: DocumentCursor>(
+fn put_node_texts<C: DocumentCursor>(
     value: &mut OwnedValue,
     cursor: &C,
     reads: &[(&[node_text::Step], usize)],
@@ -10179,7 +10185,7 @@ fn put_node_texts<S: EvalSemantics, C: DocumentCursor>(
             .filter(|(path, _)| path.first() == Some(step))
             .map(|(path, at)| (&path[1..], *at))
             .collect();
-        let put = |child: &mut OwnedValue, at: &C| put_node_texts::<S, C>(child, at, &below, scope);
+        let put = |child: &mut OwnedValue, at: &C| put_node_texts::<C>(child, at, &below, scope);
         match (&mut *value, step) {
             (OwnedValue::Object(map), Step::Field(name)) if !map.has_shadows() => {
                 let at = cursor.value().as_object();
@@ -10235,7 +10241,8 @@ fn put_node_texts<S: EvalSemantics, C: DocumentCursor>(
         .iter()
         .filter(|(path, _)| path.is_empty())
         .filter_map(|(_, at)| {
-            yq_node_yaml_text::<S, C>(Some(cursor), value, *at, false).map(|text| (*at, text))
+            yq_node_yaml_text::<YqSemantics, C>(Some(cursor), value, *at, false)
+                .map(|text| (*at, text))
         })
         .collect();
     // Reaching a child cleared what stood beside `value`, which has not changed.
@@ -18716,6 +18723,12 @@ mod embed_table {
     /// when the body escapes with an error, a `break` or a halt.
     pub struct Guard(usize);
 
+    const NODE_TEXT_BIT: usize = 1 << (usize::BITS - 1);
+
+    pub(crate) fn from_node_text(scope: usize) -> Guard {
+        Guard(scope | NODE_TEXT_BIT)
+    }
+
     // The most entries the table has held since [`reset_peak`], for the tests (#8410).
     #[cfg(test)]
     std::thread_local! {
@@ -18761,6 +18774,10 @@ mod embed_table {
 
     impl Drop for Guard {
         fn drop(&mut self) {
+            if (self.0 & NODE_TEXT_BIT) != 0 {
+                super::node_text::release(self.0 & !NODE_TEXT_BIT);
+                return;
+            }
             // The flag is derived from what the table actually holds after
             // the truncate, not from `self.0 > 0` -- guards are dropped in
             // LIFO order everywhere today, but a future non-LIFO drop
@@ -19152,6 +19169,10 @@ mod embed_table {
     /// Same shape as the `std` guard, but there is nowhere to record a
     /// binding without a `thread_local!`, so it pops nothing.
     pub struct Guard;
+
+    pub(crate) fn from_node_text(_scope: usize) -> Guard {
+        Guard
+    }
 
     /// [`Guard`]'s twin for a deferred bind's lazy entry (#4036).
     pub struct LazyGuard;
@@ -20160,6 +20181,22 @@ fn reads_variable_in_path_position(expr: &Expr) -> bool {
             )
         })
     })
+}
+
+#[inline(never)]
+fn embed_anchor_push_var<S: EvalSemantics, C: DocumentCursor>(
+    origin: Option<&BindOrigin>,
+    value: &mut OwnedValue,
+    anchor: Option<&C>,
+    body: &Expr,
+    var: &str,
+) -> Option<EmbedGuard> {
+    if S::TAG == EvalTag::Yq {
+        attach_as_var_node_texts::<C>(body, var, value, origin, anchor)
+            .map(|g| embed_table::from_node_text(g.into_scope()))
+    } else {
+        embed_anchor_push::<S, C>(origin, value, anchor, body)
+    }
 }
 
 /// Register the **anchor** of a navigated binding the storage clause cannot
@@ -33215,11 +33252,12 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                     let _embed = embed_table_push::<S>(origin.as_ref(), &mut bound_val);
                     // #3134: and, where the storage clause cannot certify it (a
                     // scalar, or a node below a bound ancestor), its anchor.
-                    let _anchor = embed_anchor_push::<S, _>(
+                    let _anchor = embed_anchor_push_var::<S, _>(
                         origin.as_ref(),
-                        &bound_val,
+                        &mut bound_val,
                         cursor.as_ref(),
                         body,
+                        var,
                     );
                     // #7471: a body that does not read `$var` is evaluated as it is.
                     // In jq mode, eligible bodies bind `$var` in the thread-local lexical
@@ -33280,16 +33318,26 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                         };
                         let bound_c = cursor.and_then(|a| bind_origin_cursor(&origin, &a));
                         let origin = yq_unplaced_elem_origin::<S, V>(bound_c, expr_vc).or(origin);
-                        eval_as_substituted_body::<S, V>(
+                        let mut substituted_body = substitute_bound_var_from_with_yq_slot::<S>(
                             expr,
                             body,
                             var,
-                            &mut bound_val,
-                            bound_c,
+                            &bound_val,
                             origin,
                             yq_bind_slot,
-                            &previous,
-                            outer_vc,
+                        );
+                        if S::TAG == EvalTag::Yq {
+                            if let Some(c) = cursor.as_ref() {
+                                materialize_yq_update_origins(&mut substituted_body, c);
+                            }
+                        }
+                        // Restore read-only scope, outer origin, and rootness AFTER
+                        // `substitute_bound_var_from` captured the bound value's origin (#8495, #7180).
+                        let _body_scope = node_origin::restore_as_scope::<S>(&previous);
+                        let _suspend_reemit = yq_empty_reemit::suspend();
+                        let _vc = node_origin::enter_var_copy::<S>(outer_vc);
+                        eval_each_generic::<S, V>(
+                            &substituted_body,
                             value.clone(),
                             optional,
                             cursor,
@@ -44358,46 +44406,6 @@ fn yq_setpath_pipe_check<S: EvalSemantics, V: DocumentValue>(
         Some(control) => Err(control),
         None => Ok(Some(counted)),
     }
-}
-
-/// Out-of-line substituted `as` body evaluation (ADR-0025, keeps `Expr` + `Guard` off frame).
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn eval_as_substituted_body<S: EvalSemantics, V: DocumentValue>(
-    expr: &Expr,
-    body: &Expr,
-    var: &str,
-    bound_val: &mut OwnedValue,
-    bound_c: Option<V::Cursor>,
-    origin: Option<BindOrigin>,
-    yq_bind_slot: Option<YqBindSlot>,
-    previous: &node_origin::AsOuterGuard,
-    outer_vc: u16,
-    value: V,
-    optional: bool,
-    cursor: Option<V::Cursor>,
-    sink: &mut dyn Sink<V>,
-) -> Flow {
-    let _var_texts = (S::TAG == EvalTag::Yq)
-        .then(|| attach_as_var_node_texts::<S, _>(body, var, bound_val, bound_c))
-        .flatten();
-    let mut substituted_body = substitute_bound_var_from_with_yq_slot::<S>(
-        expr,
-        body,
-        var,
-        bound_val,
-        origin,
-        yq_bind_slot,
-    );
-    if S::TAG == EvalTag::Yq {
-        if let Some(c) = cursor.as_ref() {
-            materialize_yq_update_origins(&mut substituted_body, c);
-        }
-    }
-    let _body_scope = node_origin::restore_as_scope::<S>(previous);
-    let _suspend_reemit = yq_empty_reemit::suspend();
-    let _vc = node_origin::enter_var_copy::<S>(outer_vc);
-    eval_each_generic::<S, V>(&substituted_body, value, optional, cursor, sink)
 }
 
 /// `eval_single`'s yq-mode pipe: [`eval_single_pipe`], raising the error yq would (#8294).
