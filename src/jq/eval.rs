@@ -61011,10 +61011,12 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
             matches!(
                 **stage,
                 Expr::Builtin(Builtin::Select(_) | Builtin::Parent | Builtin::ParentN(_))
+                    | Expr::Identity
                     | Expr::Field(_)
                     | Expr::Index { key: None, .. }
                     | Expr::Slice { .. }
                     | Expr::Iterate
+                    | Expr::RecursiveDescent
             )
         })
     {
@@ -70719,9 +70721,32 @@ fn eval_meta_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         | MetaSlot::Tag => {
             let identity = Expr::Identity;
             let target = meta_write_value_target(target);
-            let noted = (S::TAG == EvalTag::Yq && slot == MetaSlot::Explode)
-                .then(alias_identity::note_explode);
-            let out = eval_update::<W, S>(&target, &identity, input, optional, true);
+            let is_explode = slot == MetaSlot::Explode;
+            let noted = (S::TAG == EvalTag::Yq && is_explode).then(alias_identity::note_explode);
+            let out = if S::TAG == EvalTag::Yq
+                && (!is_explode || any_subexpr(&target, &mut |e| matches!(e, Expr::Comma(_))))
+            {
+                // #9314: evaluate branch by branch when a union sits beside `select(...)` or a
+                // built target raises an untracked-navigation / recurse-untracked path error.
+                if meta_target_needs_branch_walk(&target) {
+                    let doc = to_owned_or_suppress!(&input, optional);
+                    eval_meta_assign_branches::<W>(&target, doc, optional, is_explode)
+                } else {
+                    match eval_update::<W, S>(&target, &identity, input.clone(), false, true) {
+                        QueryResult::Error(e)
+                            if e.is_untracked_navigation_error()
+                                || (is_explode && e.is_invalid_path_expression()) =>
+                        {
+                            let doc = to_owned_or_suppress!(&input, optional);
+                            eval_meta_assign_branches::<W>(&target, doc, optional, is_explode)
+                        }
+                        QueryResult::Error(e) => suppress_or_raise(e, optional),
+                        other => other,
+                    }
+                }
+            } else {
+                eval_update::<W, S>(&target, &identity, input, optional, true)
+            };
             if let Some(noted) = noted {
                 record_explode::<S, W>(&target, &out, noted);
             }
@@ -70731,6 +70756,209 @@ fn eval_meta_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         MetaSlot::KeyName => unreachable!("a key rename is evaluated by eval_key_rename"),
         // patchcov: coverage end
     }
+}
+
+/// Flattens nested `Expr::Pipe` (preserving dotless sentinels) and `Expr::Paren` nodes (#9314).
+fn flatten_meta_pipe_parens<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match expr {
+        Expr::Paren(inner) => flatten_meta_pipe_parens(inner, out),
+        Expr::Pipe(stages) if !expr.is_yq_dotless_sentinel() => {
+            stages.iter().for_each(|s| flatten_meta_pipe_parens(s, out));
+        }
+        other => out.push(other),
+    }
+}
+
+/// Appends one expanded stage onto a metadata target branch, preserving dotless sentinels (#9314).
+fn push_meta_pipe_stage(out: &mut Vec<Expr>, stage: Expr) {
+    match stage {
+        Expr::Identity => {}
+        other if other.is_yq_dotless_sentinel() => out.push(other),
+        Expr::Pipe(stages) => {
+            for s in stages.into_vec() {
+                push_meta_pipe_stage(out, s);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+/// Expands a yq metadata-write target into its individual union branches, distributing `Pipe`
+/// over `Comma` up to 64 branches (#9314).
+#[doc(hidden)]
+#[must_use]
+pub fn yq_meta_target_branches(expr: &Expr) -> Vec<Expr> {
+    const MAX_BRANCHES: usize = 64;
+    fn expand(expr: &Expr, cap: usize) -> Option<Vec<Expr>> {
+        match expr {
+            Expr::Paren(inner) => expand(inner, cap),
+            Expr::Comma(items) => {
+                let mut out = Vec::new();
+                for item in items {
+                    let part = expand(item, cap.saturating_sub(out.len()))?;
+                    if out.len() + part.len() > cap {
+                        return None;
+                    }
+                    out.extend(part);
+                }
+                Some(out)
+            }
+            Expr::Pipe(_) if !expr.is_yq_dotless_sentinel() => {
+                let mut flat = Vec::new();
+                flatten_meta_pipe_parens(expr, &mut flat);
+                let mut acc: Vec<Vec<Expr>> = vec![Vec::new()];
+                let mut split = false;
+                for stage in flat {
+                    let parts = expand(stage, cap)?;
+                    if parts.len() == 1 {
+                        let part = parts.into_iter().next().expect("len == 1");
+                        for branch in &mut acc {
+                            push_meta_pipe_stage(branch, part.clone());
+                        }
+                    } else {
+                        if acc.len().saturating_mul(parts.len()) > cap {
+                            return None;
+                        }
+                        split = true;
+                        let mut next = vec_with_capacity(acc.len() * parts.len());
+                        for prefix in &acc {
+                            for part in &parts {
+                                let mut branch = prefix.clone();
+                                push_meta_pipe_stage(&mut branch, part.clone());
+                                next.push(branch);
+                            }
+                        }
+                        acc = next;
+                    }
+                }
+                if !split {
+                    return Some(vec![expr.clone()]);
+                }
+                Some(
+                    acc.into_iter()
+                        .map(|steps| {
+                            if steps.is_empty() {
+                                Expr::Identity
+                            } else {
+                                Expr::pipe(steps)
+                            }
+                        })
+                        .collect(),
+                )
+            }
+            _ => Some(vec![expr.clone()]),
+        }
+    }
+    expand(expr, MAX_BRANCHES).unwrap_or_else(|| vec![expr.clone()])
+}
+
+/// Whether `target` needs branch-by-branch metadata evaluation: either a union beside
+/// `select(...)` or a navigation prefix piped into a value-building stage (#9314).
+fn meta_target_needs_branch_walk(target: &Expr) -> bool {
+    let mut has_comma = false;
+    let mut has_select = false;
+    any_subexpr(target, &mut |e| {
+        has_comma |= matches!(e, Expr::Comma(_));
+        has_select |= matches!(e, Expr::Builtin(Builtin::Select(_)));
+        (has_comma && has_select) || meta_branch_nav_prefix(e, false).is_some()
+    })
+}
+
+/// Leading pure-navigation prefix ahead of a value-building stage (`(.zz | {"a": 1}.a)` -> `.zz`)
+/// or, when `allow_alt`, on the left of `//` (`(.zz // {"a": 1}.a)` -> `.zz`) (#9314).
+fn meta_branch_nav_prefix(branch: &Expr, allow_alt: bool) -> Option<Expr> {
+    let mut flat = Vec::new();
+    let require_built = match unwrap_paren(branch) {
+        e @ Expr::Pipe(_) if !e.is_yq_dotless_sentinel() => {
+            flatten_meta_pipe_parens(e, &mut flat);
+            true
+        }
+        Expr::Alternative(left, _) if allow_alt => {
+            flatten_meta_pipe_parens(left, &mut flat);
+            false
+        }
+        _ => return None,
+    };
+    let nav_end = flat
+        .iter()
+        .copied()
+        .take_while(|s| {
+            matches!(
+                *s,
+                Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate
+            )
+        })
+        .count();
+    if require_built
+        && !matches!(
+            flat.get(nav_end),
+            Some(Expr::Object(_) | Expr::Array(_) | Expr::Literal(_))
+        )
+    {
+        return None;
+    }
+    let nav: Vec<Expr> = flat[..nav_end]
+        .iter()
+        .copied()
+        .filter(|s| !matches!(*s, Expr::Identity))
+        .cloned()
+        .collect();
+    (!nav.is_empty()).then(|| Expr::pipe(nav))
+}
+
+fn eval_meta_assign_branches<'a, W: Clone + AsRef<[u64]>>(
+    target: &Expr,
+    doc: OwnedValue,
+    optional: bool,
+    is_explode: bool,
+) -> QueryResult<'a, W> {
+    match eval_meta_assign_branches_owned(target, doc, is_explode) {
+        Ok(doc) => QueryResult::Owned(doc),
+        Err(EvalEscape::Error(err)) => suppress_or_raise(err, optional),
+        Err(escape) => escape.into(),
+    }
+}
+
+/// Monomorphic branch-by-branch value pass for yq metadata writes (#9314).
+#[cold]
+#[inline(never)]
+fn eval_meta_assign_branches_owned(
+    target: &Expr,
+    mut doc: OwnedValue,
+    is_explode: bool,
+) -> Result<OwnedValue, EvalEscape> {
+    let vivify = |path: Expr, d: &OwnedValue| {
+        let update = Expr::Update {
+            path: Box::new(path),
+            filter: Box::new(Expr::Identity),
+        };
+        eval_owned_multi::<YqSemantics>(&update, d)
+    };
+    for branch in &yq_meta_target_branches(target) {
+        let branch = meta_write_value_target(branch);
+        let step = if let Some(prefix) = meta_branch_nav_prefix(&branch, false) {
+            eval_owned_multi::<YqSemantics>(&branch, &doc).and_then(|_| vivify(prefix, &doc))
+        } else {
+            match vivify(branch.as_ref().clone(), &doc) {
+                Ok(outputs) => Ok(outputs),
+                Err(EvalEscape::Error(e))
+                    if e.is_untracked_navigation_error()
+                        || (is_explode && e.is_invalid_path_expression()) =>
+                {
+                    eval_owned_multi::<YqSemantics>(&branch, &doc).map(|_| {
+                        meta_branch_nav_prefix(&branch, true)
+                            .and_then(|prefix| vivify(prefix, &doc).ok())
+                            .unwrap_or_default()
+                    })
+                }
+                Err(escape) => Err(escape),
+            }
+        }?;
+        if let Some(next) = step.into_iter().last() {
+            doc = next;
+        }
+    }
+    Ok(doc)
 }
 
 /// Records in the alias table what an `explode` of `target`, which gave `out`, separated (#9357).

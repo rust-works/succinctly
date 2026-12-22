@@ -245,6 +245,9 @@ pub use eval::reads_no_input_and_has_no_effect;
 // #9337: it evaluates a metadata `|=` that reads where it stands from the target's document.
 #[doc(hidden)]
 pub use eval::needs_path_context;
+// #9314: it expands a metadata target across unions and pipes around unions.
+#[doc(hidden)]
+pub use eval::yq_meta_target_branches;
 // #8141: the yq CLI driver reads an integer's `tag` as `!!int` in a metadata right side it places.
 #[cfg(feature = "std")]
 #[doc(hidden)]
