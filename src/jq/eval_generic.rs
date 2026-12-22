@@ -33857,7 +33857,10 @@ fn yq_each_as_slice<S: EvalSemantics, V: DocumentValue>(
 /// cursor route names itself (`.b | key` is the key's own node), or a value that stands nowhere.
 fn yq_bind_source_computes(source: &Expr) -> bool {
     match strip_parens(source) {
-        Expr::Pipe(stages) => stages.last().is_some_and(yq_bind_source_computes),
+        Expr::Pipe(stages) => {
+            stages.last().is_some_and(yq_bind_source_computes)
+                || stages.first().is_some_and(yq_stage_starts_with_to_entries)
+        }
         stage => matches!(
             owned_identity_rule(stage),
             Some(
@@ -54268,9 +54271,7 @@ impl<V: DocumentValue> SliceSlot<V> {
 
 /// Source of a yq `to_entries` array's live member cursors (#8488, #7062).
 enum EntriesSource<V: DocumentValue> {
-    /// `to_entries` over a sequence or slice: `.value` steps onto element `i`, `.key` is synthetic.
     Seq(Rc<SliceMembers<V>>),
-    /// `to_entries` over a document mapping: `.key` and `.value` step onto member `i`'s cursors.
     Map(Vec<(V::Cursor, V::Cursor)>),
 }
 
@@ -54297,14 +54298,12 @@ impl<V: DocumentValue> EntriesSource<V> {
             Self::Map(pairs) => pairs.first().map(|(key_c, _)| *key_c),
         }
     }
-
     fn len(&self) -> usize {
         match self {
             Self::Seq(inner) => inner.len(),
             Self::Map(pairs) => pairs.len(),
         }
     }
-
     fn get_entry(&self, index: usize) -> Option<EntrySlots<V>> {
         match self {
             Self::Seq(inner) => match inner.get_slot(index) {
@@ -54320,14 +54319,12 @@ impl<V: DocumentValue> EntriesSource<V> {
             }),
         }
     }
-
     fn range(&self, range: core::ops::Range<usize>) -> Option<Self> {
         match self {
             Self::Seq(inner) => inner.range(range).map(|sub| Self::Seq(Rc::new(sub))),
             Self::Map(pairs) => pairs.get(range).map(|slice| Self::Map(slice.to_vec())),
         }
     }
-
     fn to_bind(&self) -> Option<BindEntriesSource> {
         match self {
             Self::Seq(inner) => inner
@@ -54342,7 +54339,6 @@ impl<V: DocumentValue> EntriesSource<V> {
             }),
         }
     }
-
     fn from_bind(bm: &BindEntriesSource, anchor: &V::Cursor) -> Option<Self> {
         match bm {
             BindEntriesSource::Seq(inner) => {
@@ -66963,6 +66959,16 @@ fn head_slice_needs_meta_walk_without_getter(head: &[Expr]) -> bool {
 /// origin-reading `.[1:] | .[($orig | document_index)] | [., document_index]` from #8495) decline
 /// here so the staged driver reaches the O(1) fused slice reads and `#8495` origin tracking
 /// directly.
+/// Whether `stage` is `to_entries` or a postfix chain starting with it (`to_entries[]`,
+/// `to_entries[0].key`, `to_entries[1:][]`, #7062).
+fn yq_stage_starts_with_to_entries(stage: &Expr) -> bool {
+    match strip_parens(stage) {
+        Expr::Builtin(Builtin::ToEntries) => true,
+        Expr::Pipe(inner) => inner.first().is_some_and(yq_stage_starts_with_to_entries),
+        _ => false,
+    }
+}
+
 fn yq_slice_or_entries_meta_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> {
     if exprs.is_empty() {
         return None;
@@ -66975,8 +66981,7 @@ fn yq_slice_or_entries_meta_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> 
     let head_has_slice = head.iter().any(stage_builds_a_slice);
     let head_ends_in_element =
         head_has_slice && head.last().is_some_and(|last| !stage_builds_a_slice(last));
-    let is_to_entries =
-        rest.len() >= 2 && matches!(strip_parens(&rest[0]), Expr::Builtin(Builtin::ToEntries));
+    let is_to_entries = rest.first().is_some_and(yq_stage_starts_with_to_entries);
     if !head_has_slice && !is_to_entries {
         return None;
     }
@@ -67018,9 +67023,7 @@ fn try_yq_slice_or_entries_meta_sink<S: EvalSemantics, V: DocumentValue>(
         Err(control) => return Some(Flow::Escaped(control)),
     };
     let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
-    let rest_starts_with_to_entries = rest
-        .first()
-        .is_some_and(|stage| matches!(strip_parens(stage), Expr::Builtin(Builtin::ToEntries)));
+    let rest_starts_with_to_entries = rest.first().is_some_and(yq_stage_starts_with_to_entries);
     let rest_uses_owned_identity = (rest_starts_with_to_entries
         || rest.iter().any(expr_reads_any_yq_node_getter))
         && owned_identity_pipe_supported(rest);

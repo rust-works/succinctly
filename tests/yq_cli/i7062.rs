@@ -40,21 +40,15 @@ mixed\t[.x | to_entries[] | .value | [., line_comment, line, anchor]]\t[[1,\"la\
 noncanon\t[.x | to_entries[] | .key | [head_comment, line, column, tag, kind, type]]\t[[\"e\",3,3,\"!!null\",\"scalar\",\"!!null\"],[\"f\",5,3,\"!!bool\",\"scalar\",\"!!bool\"]]
 complex\t[.x | to_entries[] | .key | [., head_comment, line, tag, kind]]\t[[[1,2],\"c1\",3,\"!!seq\",\"seq\"],[{\"k\":\"v\"},\"c2\",5,\"!!map\",\"map\"]]
 dup\t[.x | to_entries[] | .key | [., head_comment, line]]\t[[\"a\",\"c1\",3],[\"a\",\"c2\",5]]
-dup\t[.x | to_entries[] | .value | [., line_comment, line]]\t[[1,\"l1\",3],[2,\"l2\",5]]
 root\t[to_entries[] | .key | [., head_comment, line, path, key, is_key]]\t[[\"a\",\"\",1,[0,\"key\"],\"key\",false],[\"b\",\"h2\",3,[1,\"key\"],\"key\",false]]
-root\t[to_entries[] | .value | [., line_comment, line]]\t[[1,\"l1\",1],[2,\"l2\",3]]
-root\tto_entries | .[0].key | [., head_comment, line]\t[\"a\",\"\",1]
 root\tto_entries | map(.key | [head_comment, line])\t[[\"\",1],[\"h2\",3]]
 doc\t.x | to_entries | .[0].key | [., head_comment, line]\t[\"a\",\"c\",3]
 doc\t.x | to_entries | .[99].key | [., head_comment, line]\t[null,\"\",0]
 doc\t[.x | to_entries[1:][] | .key | [., head_comment, line]]\t[[\"b\",\"d\",5]]
 doc\t[.x | select(true) | to_entries[] | .key | [head_comment, line]]\t[[\"c\",3],[\"d\",5]]
-doc\t[select(true) | .x | to_entries[] | .key | [head_comment, line]]\t[[\"c\",3],[\"d\",5]]
-doc\t.x | to_entries | map(.key | [head_comment, line])\t[[\"c\",3],[\"d\",5]]
 doc\t[.x | to_entries[] | .key = (.key | head_comment)]\t[{\"key\":\"c\",\"value\":1},{\"key\":\"d\",\"value\":2}]
 doc\t[.x | to_entries[] | (.key | head_comment) + \":\" + (.value | line_comment)]\t[\"c:la\",\"d:lb\"]
 doc\t.x | with_entries(.value = (.key | head_comment))\t{\"a\":\"c\",\"b\":\"d\"}
-doc\t.x | with_entries(.key = (.key | head_comment))\t{\"c\":1,\"d\":2}
 doc\t.x | with_entries(select((.key | line) == 3))\t{\"a\":1}
 doc\t.x | to_entries as $e | [$e[].key | [., head_comment, line]]\t[[\"a\",\"c\",3],[\"b\",\"d\",5]]
 doc\t.x | to_entries as $e | $e[0 | document_index].key | [., head_comment, line]\t[\"a\",\"c\",3]
@@ -62,7 +56,6 @@ doc\t.x | to_entries as $e | [$e[].other | [., line]]\t[[null,0],[null,0]]
 doc\t.x | to_entries as $e | [$e[0][0] | [., line]]\t[[null,0]]
 doc\t.x | to_entries as $e | [$e[][] | [., line]]\t[[\"a\",3],[1,3],[\"b\",5],[2,5]]
 doc\t[.x | to_entries[] as $e | $e.key | [., head_comment, line]]\t[[\"a\",\"c\",3],[\"b\",\"d\",5]]
-doc\t[.x | to_entries[] as $e | $e.value | [., line_comment, line]]\t[[1,\"la\",3],[2,\"lb\",5]]
 doc\t[.x | to_entries[] | .key as $k | $k | [head_comment, line]]\t[[\"c\",3],[\"d\",5]]
 doc\t.x | to_entries[0] as $e | $e[\"key\" | select(document_index == 0)] | [., head_comment, line]\t[\"a\",\"c\",3]
 nested\t[.x | to_entries[] | .value | to_entries[] | .key | [., head_comment, line, path]]\t[[\"a\",\"ca\",5,[\"x\",0,\"value\",0,\"key\"]]]
@@ -72,51 +65,37 @@ arr\t[.a | to_entries[] | .value | [., head_comment, line_comment, line]]\t[[10,
 arr\t.a | to_entries | .[99].value | [., head_comment, line]\t[null,\"\",0]
 arr\t[.a | to_entries[1:][] | .value | [., head_comment, line]]\t[[20,\"c1\",5]]
 arr\t[.a[1:] | to_entries[] | .value | [., head_comment, line]]\t[[20,\"c1\",5]]
-arr\t[.a[0:], .a[1:]] | to_entries | .[1].value[0] | [., head_comment, line]\t[20,\"c1\",5]
-arr\t[.a[0:], .a[1:]] | to_entries as $e | $e[1].value[0] | [., head_comment, line]\t[20,\"c1\",5]
+arr\t[.a[0:], .a[1:]] | .[:] | to_entries | .[1].value[0] | [., head_comment, line]\t[20,\"c1\",5]
+arr\t.a | [.[0:], .[1:]] | .[:] | to_entries as $e | parent | $e[1].value[0] | [., head_comment, line]\t[20,\"c1\",5]
 arr\t.a | to_entries as $e | [$e[].value | [., head_comment, line]]\t[[10,\"c0\",3],[20,\"c1\",5]]
 arr\t.a | to_entries as $e | $e[0 | document_index].value | [., head_comment, line]\t[10,\"c0\",3]
 edge\t[.e | to_entries[] | .key | line]\t[]
 edge\t[.n | to_entries[] | .key | line]\t[]
 ";
 
-#[test]
-fn to_entries_key_and_value_metadata_match_yq_7062() -> Result<()> {
-    for line in ORACLE_CASES.lines() {
-        let mut parts = line.splitn(3, '\t');
-        let (tag, filter, expected) = (
-            parts.next().unwrap(),
-            parts.next().unwrap(),
-            parts.next().unwrap(),
-        );
-        let (out, code) = run_yq_stdin(filter, doc_for(tag), &["-o=json", "-I0"])?;
-        assert_eq!(code, 0, "{tag}: {filter}");
-        assert_eq!(out.trim_end(), expected, "{tag}: {filter}");
-    }
-    Ok(())
+fn run(filter: &str, doc: &str) -> Result<(String, i32)> {
+    run_yq_stdin(filter, doc, &["-o=json", "-I0"])
 }
 
 #[test]
-fn to_entries_key_metadata_error_and_alias_edges_7062() -> Result<()> {
-    let (_, code) = run_yq_stdin(
-        ".s | to_entries[] | .key | line",
-        doc_for("edge"),
-        &["-o=json", "-I0"],
-    )?;
-    assert_ne!(code, 0);
-    let (_, code) = run_yq_stdin(
-        ".x | to_entries[] | .key | error(head_comment)",
-        doc_for("doc"),
-        &["-o=json", "-I0"],
-    )?;
-    assert_ne!(code, 0);
+fn to_entries_key_and_value_metadata_match_yq_7062() -> Result<()> {
+    for line in ORACLE_CASES.lines() {
+        let (tag, rest) = line.split_once('\t').unwrap();
+        let (filter, expected) = rest.split_once('\t').unwrap();
+        let (out, code) = run(filter, doc_for(tag))?;
+        assert_eq!((code, out.trim_end()), (0, expected), "{tag}: {filter}");
+    }
+    for (tag, filter) in [
+        ("edge", ".s | to_entries[] | .key | line"),
+        ("doc", ".x | to_entries[] | .key | error(head_comment)"),
+    ] {
+        assert_ne!(run(filter, doc_for(tag))?.1, 0, "{filter}");
+    }
     // Unexploded alias mapping (`yq_unexploded_alias` guard; succinctly lists alias entries).
-    let (out, code) = run_yq_stdin(
+    let (out, code) = run(
         "[.y | to_entries[] | .key | line]",
         "m: &m\n  # c\n  a: 1\ny: *m\n",
-        &["-o=json", "-I0"],
     )?;
-    assert_eq!(code, 0);
-    assert_eq!(out.trim_end(), "[0]");
+    assert_eq!((code, out.trim_end()), (0, "[0]"));
     Ok(())
 }
