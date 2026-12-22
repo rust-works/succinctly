@@ -21652,14 +21652,55 @@ fn raise_meta_assign_without_target(
     false
 }
 
-/// The branches of a union of targets, parentheses and nested commas peeled (#6792): `((.a | key),
-/// .b)` is `(.a | key)` and `.b`, and any other expression is its own one branch.
-fn union_branches(expr: &Expr) -> Vec<&Expr> {
-    match expr {
-        Expr::Paren(inner) => union_branches(inner),
-        Expr::Comma(items) => items.iter().flat_map(union_branches).collect(),
-        other => vec![other],
+/// Validates a metadata write's right-hand side against built (pathless) targets (#9314):
+/// for `|=`, evaluates `value` once per built target (with `.` bound to that target's value);
+/// for `=`, evaluates `value` once against `current` when no document path was resolved.
+/// Returns `false` after reporting via `sink` on validation failure.
+#[cold]
+#[inline(never)]
+fn validate_built_meta_targets(
+    slot: WritableSlot,
+    value: &Expr,
+    form: MetaWriteForm<'_>,
+    built_targets: &[OwnedValue],
+    current: &OwnedValue,
+    sink: &mut ErrorSink,
+) -> bool {
+    let _int_tag = jq::computed_int_tag::enter();
+    let check_style = |s: &str, sink: &mut ErrorSink| {
+        if matches!(slot, WritableSlot::Style) && validate_style(s).is_none() {
+            sink.report(
+                DiagStyle::Yq,
+                &EvalError::new(format!("unknown style {s}")),
+                &no_location(),
+            );
+            return false;
+        }
+        true
+    };
+    if form.update {
+        for candidate in built_targets {
+            let Some(answer) = meta_rhs_answer(candidate, value, AliasRead::default(), sink) else {
+                return false;
+            };
+            let s = match answer {
+                MetaRhsAnswer::Text(s) => s,
+                MetaRhsAnswer::NoNode => String::new(),
+            };
+            if !check_style(&s, sink) {
+                return false;
+            }
+        }
+        return true;
     }
+    let at = AliasRead {
+        tree: form.aliases,
+        base: &[],
+    };
+    let Some(s) = meta_rhs_text(current, value, at, sink) else {
+        return false;
+    };
+    check_style(&s, sink)
 }
 
 #[derive(Clone)]
@@ -22181,10 +22222,10 @@ fn resolve_one_meta_assign(
     let with_keys = matches!(target, Expr::RecursiveDescentWithKeys);
     // `(PATH | key)` addresses the key node of the member `PATH` names (#2796).
     let key_prefix = target.key_node_prefix();
-    // A union of targets (`((.a | key), .b)`) takes each branch on its own (#6792): a `(PATH | key)`
-    // branch names key nodes, the others values, and a branch must not be lost for being
-    // spelled inside a comma, where the whole target is no `(PATH | key)`.
-    let branches = union_branches(target);
+    // A union of targets (`((.a | key), .b)`), including one inside a pipe
+    // (`(.m | (., {"a": 1}.a))`, `((.n, {"a": 1}.a) | .)`, `(.n, ({"a": 1}, {"a": 2}).a)`),
+    // takes each branch on its own (#6792, #9314).
+    let branches = jq::yq_meta_target_branches(target);
     let mixed_keys = key_prefix.is_none()
         && !with_keys
         && branches.len() > 1
@@ -22215,31 +22256,47 @@ fn resolve_one_meta_assign(
     // A key target keeps the members only: the key of a sequence item is its index, not a node.
     let key_target = key_prefix.is_some() || mixed_keys;
     let mut paths: Vec<(Vec<MetaPathStep>, bool)> = Vec::new();
+    let mut built_targets: Vec<OwnedValue> = Vec::new();
+    let mut saw_built_branch = false;
     for branch in &branches {
-        let branch_prefix = if mixed_keys {
-            branch.key_node_prefix()
-        } else {
-            key_prefix.clone()
-        };
+        let branch_prefix = (!with_keys).then(|| branch.key_node_prefix()).flatten();
         let path_target = if with_keys {
             Expr::RecursiveDescent
         } else if let Some(prefix) = &branch_prefix {
             prefix.clone()
         } else {
-            (*branch).clone()
+            branch.clone()
         };
         let path_expr = Expr::Builtin(Builtin::Path(Box::new(path_target)));
         // A branch that cannot be evaluated leaves the whole target unresolved: the real
         // evaluation reports it, and nothing is written for the rest.
         let Some(found) = evaluate_input_quiet(current, &path_expr) else {
-            // #9293: a branch the filter built (`{"a": 1}.a`) has a value and no path. It is no
-            // node of the document, so yq writes the other branches.
-            if branch_prefix.is_none() && evaluate_input_quiet(current, branch).is_some() {
+            // #9293, #9314: a branch the filter built (`{"a": 1}.a`) has a value and no path.
+            // It is no node of the document, so yq writes the other branches and still checks
+            // the right-hand side against it.
+            if let Some(values) = evaluate_input_quiet(current, branch) {
+                saw_built_branch = true;
+                built_targets.extend(values);
                 continue;
             }
             return true;
         };
         let is_key = branch_prefix.is_some();
+        if found.is_empty() && !with_keys && !is_key {
+            // #9314: `path()` skips terminal untracked values (`"x"`, `{"a": 1}`) in yq mode,
+            // so an empty path list may still hold built targets whose right-hand side yq checks.
+            if let Some(values) = evaluate_input_quiet(current, branch) {
+                if !values.is_empty()
+                    || jq::walk::any_subexpr(branch, &mut |e| {
+                        matches!(e, Expr::Array(_) | Expr::Object(_))
+                    })
+                {
+                    saw_built_branch = true;
+                    built_targets.extend(values);
+                }
+            }
+            continue;
+        }
         paths.extend(
             found
                 .iter()
@@ -22249,6 +22306,9 @@ fn resolve_one_meta_assign(
         );
     }
     if paths.is_empty() {
+        if saw_built_branch && !with_keys {
+            return validate_built_meta_targets(slot, value, form, &built_targets, current, sink);
+        }
         return is_update
             || key_target
             || with_keys
@@ -22600,6 +22660,9 @@ fn resolve_one_meta_assign(
             on_key,
             effect,
         });
+    }
+    if is_update && !built_targets.is_empty() {
+        return validate_built_meta_targets(slot, value, form, &built_targets, current, sink);
     }
     true
 }
