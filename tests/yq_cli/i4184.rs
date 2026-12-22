@@ -29,7 +29,7 @@ fn test_bare_object_collects_across_context_4184() -> Result<()> {
         (r#"{"a":1}"#, "select(false) | {1}", ""),
         (
             r#"{"a":1}"#,
-            r#"select(false) | {"a": .x, "b": 1}"#,
+            r#"select(false) | {"a": .x, "b": 1, .k}"#,
             "{\"b\":1}\n",
         ),
         (
@@ -39,7 +39,7 @@ fn test_bare_object_collects_across_context_4184() -> Result<()> {
         ),
         (
             r#"{"a":1}"#,
-            r#"select(false) | {"x": (.k | select(false)), "y": 1}"#,
+            r#"select(false) | {"x": (.k | select(false)), "y": 1, .k}"#,
             "{\"y\":1}\n",
         ),
         (
