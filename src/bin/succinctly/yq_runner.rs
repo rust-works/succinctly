@@ -7797,23 +7797,17 @@ fn has_fresh_set_here(targets: &[RelTarget<'_>]) -> bool {
         .any(|(steps, kind, fresh, ..)| steps.is_empty() && *kind == WriteKind::Set && *fresh)
 }
 
-/// Drop an `Aliases` mark when a closed-literal write rebound this node with no later copy write
-/// to restore an alias reference (#7236).
+/// Drop an `Aliases` mark when the last write landing at this node itself wrote a closed literal
+/// (#7236), leaving an alias intact if a later non-fresh write (`.c |= $x`, `.b = .c`) restored
+/// it (#9051).
 fn clear_rebound_alias(meta: &mut NodeMeta, targets: &[RelTarget<'_>]) {
-    if !matches!(meta.anchor, Some(AnchorMark::Aliases(_))) {
-        return;
-    }
-    let Some(fresh_stage) = targets
-        .iter()
-        .filter(|(steps, kind, fresh, ..)| steps.is_empty() && *kind == WriteKind::Set && *fresh)
-        .map(|(.., stage)| *stage)
-        .max()
-    else {
-        return;
-    };
-    if !targets.iter().any(|(steps, kind, _, copies, _, stage)| {
-        steps.is_empty() && *kind == WriteKind::Set && *copies && *stage > fresh_stage
-    }) {
+    if matches!(meta.anchor, Some(AnchorMark::Aliases(_)))
+        && targets
+            .iter()
+            .filter(|(steps, kind, ..)| steps.is_empty() && *kind == WriteKind::Set)
+            .max_by_key(|(.., stage)| *stage)
+            .is_some_and(|(_, _, fresh, ..)| *fresh)
+    {
         meta.anchor = None;
     }
 }
@@ -7876,6 +7870,11 @@ impl<'t, K: Ord + Copy> StepTargets<'t, K> {
         self.named[from..]
             .iter()
             .take_while(move |(named, ..)| *named == key)
+    }
+
+    /// The targets that explicitly name `key` (excluding `PathStep::Each`), in write order.
+    fn named_at(&self, key: K) -> Vec<RelTarget<'t>> {
+        self.naming(key).map(|(_, _, target)| *target).collect()
     }
 
     /// The targets of `key`, in the order they were written.
@@ -9522,7 +9521,12 @@ fn reconcile_presentation_at_depth(
                 // (verified: `yq '.o = {"b": .o.b, "a": .o.a}'` keeps each
                 // field's own comment with its own key). See this function's
                 // doc comment for the object-side gap this leaves open.
-                let child_targets = key_targets.at(k);
+                // A YAML `<<` merge entry is not an iterated member of `.[]` (#9288).
+                let child_targets = if k == "<<" && is_tree_merge_key(pristine_tree) {
+                    key_targets.named_at(k)
+                } else {
+                    key_targets.at(k)
+                };
                 // #4113: a key this filter removed and wrote again is a new node, not the old
                 // one: it keeps none of the old key's properties (below) and nothing beneath
                 // it, unless the write copied another node onto it (`= .j`, `= $x`), whose own
