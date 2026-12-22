@@ -62532,15 +62532,27 @@ fn scan_for_slot<C: DocumentCursor>(c: &C, parent: &C) -> Result<Option<CursorSl
             if let Some(slot) = member_slot_resumable(c, parent, &fields)? {
                 return Ok(Some(slot));
             }
-            // #8585: a raw `<<` merge key (reached via bare `first`) is omitted by merge-resolved
-            // `as_object()`, so check the first entry of `as_object_listed()` only on a miss.
-            if let Some(listed) = parent_value.as_object_listed() {
-                if let Some((field, _)) = listed.uncons() {
-                    if field.key_cursor.same_node(c) {
+            // #8585, #9417: raw `<<` merge entries (key nodes and `<<: *alias` values reached via
+            // bare `first` / `..` / `...`) are omitted by merge-resolved `as_object()`, so scan
+            // `as_object_listed()` on a miss. Non-alias merge values (inline `<<: {k: v}`) stay
+            // omitted so #6723 keeps the mapping's own path for inline-merged members.
+            if let Some(mut listed) = parent_value.as_object_listed() {
+                while let Some((field, rest)) = listed.uncons() {
+                    let is_key = field.key_cursor.same_node(c);
+                    if is_key || (c.is_alias() && field.value_cursor.same_node(c)) {
                         if let Some(key) = key_display_string(&field.key) {
-                            return Ok(Some(CursorSlot::Key(OwnedValue::String(key.into()))));
+                            let key = OwnedValue::String(key.into());
+                            return Ok(Some(if is_key {
+                                CursorSlot::Key(key)
+                            } else {
+                                CursorSlot::Value {
+                                    key,
+                                    key_cursor: field.key_cursor,
+                                }
+                            }));
                         }
                     }
+                    listed = rest;
                 }
             }
             return Ok(None);
@@ -75719,6 +75731,12 @@ fn yq_owned_identity_recurse_object<S: EvalSemantics, V: DocumentValue>(
     };
     let has_ancestors = !id.ancestors.is_empty();
     let mut parent: Option<Rc<OwnedValue>> = None;
+    let attach_meta = |mut cid: OwnedIdentity<V>, cursor: V::Cursor| {
+        cid.meta_cursor = Some(cursor);
+        cid.exact_meta_cursor = true;
+        cid.meta = (cid.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
+        cid
+    };
     for field in listed {
         let path_comp = || {
             let key = key_display_string(&field.key).unwrap_or_default();
@@ -75726,23 +75744,19 @@ fn yq_owned_identity_recurse_object<S: EvalSemantics, V: DocumentValue>(
         };
         if with_keys {
             let kv = to_owned_cursor::<S, _>(&field.key_cursor).map_err(Control::Error)?;
-            let key_id = if !has_ancestors
-                && cursor_parent_and_slot(&field.key_cursor).is_ok_and(|slot| slot.is_some())
-            {
+            let key_id = if !has_ancestors {
                 let mut kid = OwnedIdentity::kept(field.key_cursor).with_key_node(true);
                 kid.origin_detached = id.origin_detached;
                 kid.origin_src.clone_from(&id.origin_src);
                 kid
             } else {
                 let parent = parent.get_or_insert_with(|| Rc::new(value.clone()));
-                let mut kid = id
-                    .child(parent, path_comp())
-                    .without_meta()
-                    .with_key_node(true);
-                kid.meta_cursor = Some(field.key_cursor);
-                kid.exact_meta_cursor = true;
-                kid.meta = (kid.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
-                kid
+                attach_meta(
+                    id.child(parent, path_comp())
+                        .without_meta()
+                        .with_key_node(true),
+                    field.key_cursor,
+                )
             };
             out.push((kv, key_id));
         }
@@ -75763,11 +75777,7 @@ fn yq_owned_identity_recurse_object<S: EvalSemantics, V: DocumentValue>(
             cid
         } else {
             let parent = parent.get_or_insert_with(|| Rc::new(value.clone()));
-            let mut cid = id.child(parent, path_comp());
-            cid.meta_cursor = Some(field.value_cursor);
-            cid.exact_meta_cursor = true;
-            cid.meta = (cid.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
-            cid
+            attach_meta(id.child(parent, path_comp()), field.value_cursor)
         };
         owned_identity_recurse_step::<S, V>(cond, with_keys, &child, &child_id, out)?;
     }
