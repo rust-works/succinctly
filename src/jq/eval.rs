@@ -48411,22 +48411,32 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
         .flatten();
     let mut bytes: &[u8] = glued.as_deref().unwrap_or(text.as_bytes());
     let built = match build(bytes) {
-        // yq decodes the first document alone, so text that a later document refuses is never
-        // reached (`"a\n--- |\nfoo" | from_yaml` is `"a"`, #8239): read what comes before it. go-yaml's
-        // scanner still reads the first token of that text, so only one that scans is passed.
-        Err(crate::yaml::YamlError::DocumentStartBelowBlockScalar { offset, .. })
-            if first_token_scans(&bytes[offset..]) =>
-        {
-            // In the first document the refusal is #8253's, which `from_yaml` keeps out of: the
-            // text is read on as before, as the documents after it, and their error is the answer
-            // (`"--- | #\n#c\n---x\nx: 1\n" | from_yaml` fails in yq).
-            if holds_one_document(&bytes[..offset]) {
-                if let Err(e) = build(&bytes[offset..]) {
-                    return suppress_or_raise(EvalError::new(format!("yaml: {e}")), optional);
+        // yq decodes the first document alone, so a refusal below a later document's `--- |` is
+        // reached or not as `next_document_token_scans` says (`"a\n---\n--- |\n x\n@x"` and
+        // `"a\n--- |\n x\n# c\n\"q\nr\""` are `"a"`, #8239, #9272). In the first document (#8253)
+        // the scanner still reads the token at `offset` and `from_yaml` keeps out of the refusal,
+        // reading the tail on so its error stands (`"--- | #\n#c\n---x\nx: 1\n"` fails).
+        Err(e @ crate::yaml::YamlError::DocumentStartBelowBlockScalar { offset, .. }) => {
+            match first_of_several_documents(bytes, offset) {
+                Some(first) if next_document_token_scans(&bytes[first.len()..]) => {
+                    bytes = first;
+                    build(bytes)
                 }
+                Some(_) => Err(e),
+                None if content_token_scans(&bytes[offset..]) => {
+                    if holds_one_document(&bytes[..offset]) {
+                        if let Err(tail) = build(&bytes[offset..]) {
+                            return suppress_or_raise(
+                                EvalError::new(format!("yaml: {tail}")),
+                                optional,
+                            );
+                        }
+                    }
+                    bytes = &bytes[..offset];
+                    build(bytes)
+                }
+                None => Err(e),
             }
-            bytes = &bytes[..offset];
-            build(bytes)
         }
         // `,`, `]` and `}` scan as tokens, so in a later document they are the parser's to refuse,
         // after the decoder has returned the first one (`"a\n---\n,x" | from_yaml` is `"a"`, #8905).
@@ -48465,8 +48475,6 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
                 }
             }
         }
-        // A refusal #8239 made and left, whose first token does not scan, is yq's error too.
-        Err(e @ crate::yaml::YamlError::DocumentStartBelowBlockScalar { .. }) => Err(e),
         // Any other refusal past the first document is one yq never reaches either (#9100): its
         // decoder stops after that document, and only its scanner reads on, by one token. The
         // text in front of the marker has to read on its own, which it does not when the marker
@@ -48566,14 +48574,11 @@ fn next_document_token_scans(rest: &[u8]) -> bool {
     let mut tokens = 0;
     // Whether a directive still waits for its `---`.
     let mut directive_open = false;
-    let mut start = 0;
-    for line in rest.split_inclusive(|&b| matches!(b, b'\n' | b'\r')) {
-        let at = start;
-        start = at + line.len();
-        let line = line
-            .strip_suffix(b"\n")
-            .or_else(|| line.strip_suffix(b"\r"))
-            .unwrap_or(line);
+    let mut tail = rest;
+    while !tail.is_empty() {
+        let from_line = tail;
+        let (line, next) = split_yaml_line(tail);
+        tail = next;
         let marker =
             (line.starts_with(b"---") || line.starts_with(b"...")) && line.get(3).is_none_or(blank);
         tokens += usize::from(marker);
@@ -48584,7 +48589,7 @@ fn next_document_token_scans(rest: &[u8]) -> bool {
             .take_while(|&&b| b == b' ' || (marker && b == b'\t'))
             .count();
         let token = &text[indent..];
-        if token.iter().all(blank) || token.first() == Some(&b'#') {
+        if token.is_empty() || token.first() == Some(&b'#') {
             continue;
         }
         // A token behind a byte-order mark reads, whatever it is, unless it is on the first
@@ -48604,7 +48609,7 @@ fn next_document_token_scans(rest: &[u8]) -> bool {
             continue;
         }
         // The text from the content's first token on.
-        let from = &rest[at + line.len() - token.len()..];
+        let from = &from_line[line.len() - token.len()..];
         // Content straight after a directive is an error only where the scanner sees it at once.
         if directive_open {
             return !is_block_indicator(token) && content_token_scans(from);
@@ -48613,7 +48618,7 @@ fn next_document_token_scans(rest: &[u8]) -> bool {
             0 | 1 => {
                 !(marker && opens_block_collection(token))
                     && content_token_scans(from)
-                    && second_token_scans(past_unicode_breaks(from))
+                    && second_token_scans(from)
             }
             2 => !(marker && is_block_indicator(token)) && content_token_scans(from),
             _ => true,
@@ -48685,18 +48690,41 @@ fn flow_open_scans(text: &[u8]) -> bool {
         return true;
     };
     let mut rest = rest;
+    let mut at_line_start = false;
     while !rest.is_empty() {
-        let line = line_of(rest);
+        let (line, next) = split_yaml_line(rest);
         let indent = line
             .iter()
             .take_while(|&&b| matches!(b, b' ' | b'\t'))
             .count();
         if let Some(&first) = line.get(indent).filter(|&&b| b != b'#') {
-            return matches!(first, b']' | b'}' | b',') || content_token_scans(&rest[indent..]);
+            // go-yaml scans `%` at column 0 as a directive even inside flow, and refuses `|`/`>`
+            // in flow (`flow_level > 0`, #9272).
+            return matches!(first, b']' | b'}' | b',')
+                || (at_line_start && indent == 0 && is_directive(line))
+                || (!matches!(first, b'|' | b'>') && content_token_scans(&rest[indent..]));
         }
-        rest = rest.get(line.len() + 1..).unwrap_or_default();
+        rest = next;
+        at_line_start = true;
     }
     true
+}
+
+/// Splits `text` at the first YAML line break (`\n`, `\r`, U+0085, U+2028 or U+2029), returning
+/// the line without its break and the text after the break (#9272).
+#[cold]
+#[inline(never)]
+fn split_yaml_line(text: &[u8]) -> (&[u8], &[u8]) {
+    let mut at = 0;
+    while at < text.len() {
+        match text[at..] {
+            [b'\n' | b'\r', ..] => return (&text[..at], &text[at + 1..]),
+            [0xC2, 0x85, ..] => return (&text[..at], &text[at + 2..]),
+            [0xE2, 0x80, 0xA8 | 0xA9, ..] => return (&text[..at], &text[at + 3..]),
+            _ => at += 1,
+        }
+    }
+    (text, &[])
 }
 
 /// The line that starts `text`, without its break.
@@ -48749,7 +48777,7 @@ fn second_token_scans(text: &[u8]) -> bool {
 fn next_line_token_scans(mut text: &[u8]) -> bool {
     let mut commented = false;
     while !text.is_empty() {
-        let line = line_of(text);
+        let (line, next) = split_yaml_line(text);
         let indent = line
             .iter()
             .take_while(|&&b| matches!(b, b' ' | b'\t'))
@@ -48762,7 +48790,7 @@ fn next_line_token_scans(mut text: &[u8]) -> bool {
         if first.is_some() && !commented {
             return (indent == 0 && is_directive(line)) || content_token_scans(&text[indent..]);
         }
-        text = text.get(line.len() + 1..).unwrap_or_default();
+        text = next;
     }
     true
 }

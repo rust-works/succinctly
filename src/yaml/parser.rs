@@ -11694,9 +11694,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 while matches!(self.peek(), Some(b' ' | b'\t')) {
                     self.advance();
                 }
-                // If it's a flow structure, that's allowed
+                // If it's a flow structure, that's allowed in YAML 1.2 (Q5MG, 6CA3) and JSON,
+                // while go-yaml refuses any tab that starts a block-context line (#9272).
                 match self.peek() {
-                    Some(b'{' | b'[') => {
+                    Some(b'{' | b'[') if !self.yq_mode => {
                         self.close_deeper_indents(0);
                         self.parse_value(0)?;
                         // Move to next line if we haven't already
@@ -11733,10 +11734,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
 
         // The cursor is past the line's spaces: only a line whose next byte is the tab can be the one.
-        // A tab after a closing quote or an alias is no line of its own (#6937).
+        // A tab after a closing quote or an alias is no line of its own (#6937). In yq mode,
+        // go-yaml skips no tab at the start of a block-context line (`simple_key_allowed` is true),
+        // so any spaces-then-tab line reaching here is refused (#9272).
         if entered_at_line_start
             && self.peek() == Some(b'\t')
-            && self.tab_only_line_is_refused(line_start)
+            && (self.yq_mode || self.tab_only_line_is_refused(line_start))
         {
             return Err(YamlError::TabIndentation {
                 line: self.current_line(),
