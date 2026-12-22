@@ -624,6 +624,7 @@ fn rebuilt_mappings_keep_key_tag_and_text_8262() -> Result<()> {
             ".m | pick([(keys | .[0])])",
             "{\"0x0\":\"a\"}\n{\"0x0\":\"d\"}\n",
         ),
+        (".m | pick(select(false))", "{}\n{}\n"),
     ] {
         let got = run_yq_stdin(filter, ea_docs, EA_JSON)?;
         assert_eq!(got, (expected.to_string(), 0), "ea {filter}");
