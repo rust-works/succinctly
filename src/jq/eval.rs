@@ -7418,10 +7418,8 @@ pub mod alias_identity {
     }
     #[cold]
     #[inline(never)]
-    pub(crate) fn refresh_tracked_in_owned(tv: &super::Tracked, doc: &OwnedValue) -> OwnedValue {
-        let Some(bound) = stale_aliases(tv) else {
-            return tv.value.clone();
-        };
+    pub(crate) fn refresh_tracked(tv: &super::Tracked, doc: &OwnedValue) -> Option<OwnedValue> {
+        let bound = stale_aliases(tv)?;
         with_table(|tbl| {
             let (bases, mut seen, mut out) =
                 (tbl.live_base_map(), HashSet::new(), tv.value.clone());
@@ -7447,7 +7445,6 @@ pub mod alias_identity {
             }
             out
         })
-        .unwrap_or_else(|| tv.value.clone())
     }
     #[cold]
     #[inline(never)]
@@ -7455,10 +7452,10 @@ pub mod alias_identity {
         tv: &super::Tracked,
         input: &super::StandardJson<'_, W>,
     ) -> OwnedValue {
-        match stale_aliases(tv).and_then(|_| super::to_owned::<YqSemantics, _>(input).ok()) {
-            Some(doc) => refresh_tracked_in_owned(tv, &doc),
-            None => tv.value.clone(),
-        }
+        stale_aliases(tv)
+            .and_then(|_| super::to_owned::<YqSemantics, _>(input).ok())
+            .and_then(|doc| refresh_tracked(tv, &doc))
+            .unwrap_or_else(|| tv.value.clone())
     }
 
     /// Whether `stage` is a pure static field/index navigation chain (`.m`, `.[0]`, `.m.sub`),
@@ -12234,8 +12231,8 @@ pub mod alias_identity {
     pub(crate) fn rewrite_var_rebind(_: &Expr, _: &str, _: &Expr) -> Option<Box<Expr>> {
         None
     }
-    pub(crate) fn refresh_tracked_in_owned(tv: &Tracked, _: &OwnedValue) -> OwnedValue {
-        tv.value.clone()
+    pub(crate) fn refresh_tracked(_: &Tracked, _: &OwnedValue) -> Option<OwnedValue> {
+        None
     }
     pub(crate) fn refresh_tracked_in_json<W>(tv: &Tracked, _: &StandardJson<'_, W>) -> OwnedValue {
         tv.value.clone()
@@ -124156,13 +124153,10 @@ fn eval_owned_pure_in<S: EvalSemantics>(
         // `detach_from_temp_document` passes through untouched, so unlike
         // a navigated subvalue no spelling can change on the way -- which
         // is why [`produces_fresh_value`] admits it too.
-        Expr::TrackedVar(marker) => {
-            Some(Ok(if S::TAG == EvalTag::Yq && alias_identity::active() {
-                alias_identity::refresh_tracked_in_owned(marker, input)
-            } else {
-                marker.value.clone()
-            }))
-        }
+        Expr::TrackedVar(marker) => Some(Ok((S::TAG == EvalTag::Yq && alias_identity::active())
+            .then(|| alias_identity::refresh_tracked(marker, input))
+            .flatten()
+            .unwrap_or_else(|| marker.value.clone()))),
         // `eval_not`'s rule: truthiness excludes exactly `null`/`false`, and
         // `OwnedValue::is_truthy` is the same predicate `json_is_truthy`
         // implements over a cursor.

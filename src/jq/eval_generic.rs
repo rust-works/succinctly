@@ -75989,10 +75989,15 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
             if S::TAG == EvalTag::Yq {
                 vid.apply_tracked_origin(var);
             }
-            let val = if S::TAG == EvalTag::Yq && super::eval::alias_identity::active() {
-                super::eval::alias_identity::refresh_tracked_in_owned(var, value)
-            } else {
-                var.value.clone()
+            let val = match (S::TAG == EvalTag::Yq && super::eval::alias_identity::active())
+                .then(|| super::eval::alias_identity::refresh_tracked(var, value))
+                .flatten()
+            {
+                Some(v) => {
+                    vid = vid.rebuilt();
+                    v
+                }
+                None => var.value.clone(),
             };
             out.push((val, vid));
             Ok(())
