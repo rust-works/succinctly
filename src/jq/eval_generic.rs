@@ -4205,7 +4205,9 @@ fn yq_cursor_json_int_error<V: DocumentValue>(v: &V, c: Option<&V::Cursor>) -> O
                 children.push(val_c);
                 walk = rest;
             }
-            stack.extend(children.drain(..).rev().map(|ch| (depth + 1, ch)));
+            while let Some(ch) = children.pop() {
+                stack.push((depth + 1, ch));
+            }
         }
     }
     None
