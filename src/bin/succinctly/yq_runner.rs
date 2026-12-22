@@ -6459,6 +6459,7 @@ fn collect_write_targets_with_aliases_and_int_keys(
             | Expr::Builtin(
                 Builtin::Select(_) | Builtin::Empty | Builtin::Debug | Builtin::DebugMsg(_),
             ) => true,
+            Expr::MetaAssign { slot, .. } if *slot != MetaSlot::KeyName => true,
             Expr::Paren(inner) | Expr::Optional(inner) => walk(inner, scope, out),
             Expr::Shared(inner) => walk(inner, scope, out),
             Expr::Pipe(stages) => stages.iter().all(|s| walk(s, scope, out)),
@@ -20984,12 +20985,8 @@ fn strip_declared_anchors(root: &mut CommentTree) {
         if node.declared_anchor().is_some() {
             node.meta_mut().anchor = None;
         }
-        if let CommentTree::Object(_, f, _) = &*node {
-            let ks: Vec<_> = f
-                .keys()
-                .filter(|k| node.key_anchor(k).is_some())
-                .cloned()
-                .collect();
+        if let CommentTree::Object(_, _, keys) = &*node {
+            let ks: Vec<_> = keys.keys().cloned().collect();
             for k in &ks {
                 node.clear_key_anchor(k);
             }
@@ -21240,10 +21237,8 @@ impl SharedNodes {
                         }
                     }
                 } else if let (false, Some((MetaPathStep::Key(k), p))) = (is_del, to.split_last()) {
-                    if k != "<<" {
-                        if let Some(&i) = self.merge_of.get(p) {
-                            self.merges[i].2.push(SharedMergeSlot::Local(k.clone()));
-                        }
+                    if let Some(&i) = self.merge_of.get(p).filter(|_| k != "<<") {
+                        self.merges[i].2.push(SharedMergeSlot::Local(k.clone()));
                     }
                 }
             }
@@ -21300,8 +21295,8 @@ impl SharedNodes {
             .collect();
     }
 
-    /// Live aliases and merged members whose value or presentation follows an anchor reached by
-    /// `writes` (#9414, #9464).
+    /// Live aliases (on retypes) and merged members whose value or presentation follows an anchor
+    /// reached by `writes` (#9414, #9464).
     #[cold]
     #[inline(never)]
     fn following(
@@ -21309,8 +21304,13 @@ impl SharedNodes {
         writes: &[ResolvedMetaWrite],
         value: &OwnedValue,
         tree: &CommentTree,
+        has_retype: bool,
     ) -> Self {
-        let mut touched: Vec<&[MetaPathStep]> = writes
+        fn hits<'a>(ts: &BTreeSet<&'a [MetaPathStep]>, a: &'a [MetaPathStep]) -> bool {
+            ts.range(a..).next().is_some_and(|p| p.starts_with(a))
+                || (0..a.len()).any(|l| ts.contains(&a[..l]))
+        }
+        let mut touched: BTreeSet<&[MetaPathStep]> = writes
             .iter()
             .filter(|w| !matches!(w.effect, MetaEffect::Explode))
             .map(|w| w.path.as_slice())
@@ -21328,7 +21328,7 @@ impl SharedNodes {
                 for (k, mv) in mm {
                     let Some(a) = self
                         .merge_owner_of(i, k, value, true)
-                        .filter(|a| touched.iter().any(|p| p.starts_with(a) || a.starts_with(p)))
+                        .filter(|a| hits(&touched, a))
                     else {
                         continue;
                     };
@@ -21346,18 +21346,18 @@ impl SharedNodes {
                 }
             }
             if found.merged_followers.len() > before {
-                touched.push(merge.0.as_slice());
+                touched.insert(merge.0.as_slice());
             }
         }
-        for (alias, anchor) in &self.aliases {
-            if touched
-                .iter()
-                .any(|p| p.starts_with(anchor) || anchor.starts_with(p))
-                && owned_value_at(value, alias)
-                    .is_some_and(|c| Some(c) == owned_value_at(value, anchor))
-            {
-                found.aliases.push((alias.clone(), anchor.clone()));
-                touched.push(alias.as_slice());
+        if has_retype {
+            for (alias, anchor) in &self.aliases {
+                if hits(&touched, anchor.as_slice())
+                    && owned_value_at(value, alias)
+                        .is_some_and(|c| Some(c) == owned_value_at(value, anchor))
+                {
+                    found.aliases.push((alias.clone(), anchor.clone()));
+                    touched.insert(alias.as_slice());
+                }
             }
         }
         found
@@ -21990,9 +21990,13 @@ fn apply_meta_assign_writes(
     {
         collect_declared_anchors(tree, &mut declared_anchors);
     }
-    // #9414, #9464: keep aliases and merging mappings synchronized with mutated anchors.
-    let mut following = if holds_alias_mark(tree) || holds_merge_record(tree) {
-        SharedNodes::of(tree).following(writes, value, tree)
+    // #9414, #9464: keep aliases (on retypes) and merging mappings synchronized with mutated anchors.
+    let retypes = |write: &ResolvedMetaWrite| {
+        matches!(write.effect, MetaEffect::Style(_) | MetaEffect::Tag(_))
+    };
+    let has_retype = writes.iter().any(retypes);
+    let mut following = if holds_merge_record(tree) || (has_retype && holds_alias_mark(tree)) {
+        SharedNodes::of(tree).following(writes, value, tree, has_retype)
     } else {
         SharedNodes::default()
     };
