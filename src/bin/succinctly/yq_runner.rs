@@ -10809,12 +10809,35 @@ fn has_non_merge_double_lt(value: &OwnedValue, tree: &CommentTree) -> bool {
     }
 }
 
+/// Whether `merge_tree` (the `"<<"` child of a mapping's `CommentTree`) is this mapping's own
+/// `!!merge <<` entry rather than one copied in from a merged source anchor (#9354).
+fn own_merge_entry_matches(entry: &MergeEntryRecord, merge_tree: &CommentTree) -> bool {
+    if entry.is_sequence {
+        matches!(
+            merge_tree,
+            CommentTree::Array(_, items)
+                if items.len() == entry.anchors.len()
+                    && items
+                        .iter()
+                        .zip(&entry.anchors)
+                        .all(|(item, name)| item.alias_name() == Some(name.as_str()))
+        )
+    } else {
+        entry
+            .anchors
+            .first()
+            .is_some_and(|name| merge_tree.alias_name() == Some(name.as_str()))
+    }
+}
+
 /// Whether `tree`'s `"<<"` entry should be expanded or dropped in owned default-mode `-o=json`:
 /// - Any non-`!!merge` `"<<"` key (`"<<": ...`, `'<<': ...`, `!!str <<: ...`) expands or drops by
 ///   key text (#8740).
 /// - A `!!merge <<` entry copied from a merged source anchor that is itself declared in the same
 ///   output document (e.g. `mid: &mid {<<: *base, r: 3}` then `a[0]: {<<: *mid, z: 9}`, #8503)
 ///   also expands, matching yq's in-place explosion of `&mid` before `a[0]` merges it.
+/// - A mapping's own `!!merge <<` entry kept by `MergeView::Rendering` only because its merge
+///   source(s) are empty (`base: &b {}` / `m: {<<: *b, z: 3}`, #9354) drops in JSON rendering.
 fn should_expand_double_lt_for_json(tree: &CommentTree, anchors: &DeclaredAnchorMeta) -> bool {
     if !matches!(tree, CommentTree::Object(..)) {
         return false;
@@ -10822,12 +10845,16 @@ fn should_expand_double_lt_for_json(tree: &CommentTree, anchors: &DeclaredAnchor
     if !is_tree_merge_key(tree) {
         return true;
     }
+    let merge_tree = tree.field("<<");
     tree.meta().merge_record().is_some_and(|record| {
         record.slots.iter().any(|slot| match slot {
-            MergeSlotRecord::Merge(entry) => entry
-                .anchors
-                .iter()
-                .any(|a| anchors.get(a).is_some_and(|info| info.has_merge)),
+            MergeSlotRecord::Merge(entry) => {
+                entry
+                    .anchors
+                    .iter()
+                    .any(|a| anchors.get(a).is_some_and(|info| info.has_merge))
+                    || own_merge_entry_matches(entry, merge_tree)
+            }
             MergeSlotRecord::Local(_) => false,
         })
     })
@@ -28881,7 +28908,17 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             && succinctly::yaml::may_hold_merge_keys(cursor))
         || jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Keys | Builtin::KeysUnsorted))
     {
-        split_trailing_static_nav(expr)
+        split_trailing_static_nav(expr).filter(|(prefix, _, _)| {
+            if !cursor.index().has_aliases() {
+                return true;
+            }
+            let mut head_stages = Vec::new();
+            flatten_plain_pipe(prefix, &mut head_stages);
+            !head_stages.last().is_some_and(|last| {
+                matches!(strip_parens(last), Expr::Builtin(Builtin::Select(_)))
+                    && !tail_reads_stream_context(last)
+            })
+        })
     } else {
         None
     };

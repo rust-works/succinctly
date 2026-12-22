@@ -93,8 +93,20 @@ fn part2_alias_length_keys_and_tag_after_write_9354() -> Result<()> {
     let stream_rows: &[(&str, &str)] = &[
         (".s[].env.X = 9 | [document_index, .common.X, .z.X]", "[0,9,9]\n[1,9,9]"),
         (".s[].env.X = 9 | select(document_index == 1) | [.common.X, .z.X]", "[]\n[9,9]"),
+        (".s[].env.X = 9 | select(document_index == 1) | .common.X", "9"),
     ];
     check(JSON, mdoc, stream_rows)?;
+
+    // Deleting the last key of a merge source drops its empty own `<<` in default-mode JSON.
+    let seq_merge = "base: &b {k: 1}\nm: {<<: [*b], z: 3}\n";
+    check(
+        JSON,
+        seq_merge,
+        &[(
+            "del(.base.k) | (., .m)",
+            "{\"base\":{},\"m\":{\"z\":3}}\n{\"z\":3}",
+        )],
+    )?;
 
     // Empty-stream prefixes fall back so `[...]` still collects `[]` and side effects run once.
     #[rustfmt::skip]
