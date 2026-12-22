@@ -24632,6 +24632,9 @@ fn only_reads(expr: &Expr) -> bool {
             | Builtin::KeysUnsorted
             | Builtin::ToEntries
             | Builtin::Tag
+            | Builtin::Key
+            | Builtin::Line
+            | Builtin::Column
             | Builtin::Add
             | Builtin::Min
             | Builtin::Max
