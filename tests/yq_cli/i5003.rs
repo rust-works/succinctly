@@ -243,6 +243,7 @@ fn test_5003_d_a_document_past_the_replay_bound_keeps_value_presentation_without
 }
 
 const DOC: &str = "a: | # c\n  x\nb: 2\n";
+const DOC_NESTED: &str = "a:\n  x: | # c\n    hi\nb: 2\n";
 const SEQ: &str = "- | # c1\n  x\n- |+ # c2\n  y\n\n";
 
 /// #5003: `pick(...)` and `omit(...)` inside larger filters (array/object constructions, variable
@@ -257,9 +258,11 @@ const NESTED_ROWS: &[(&str, &str, &[&str], &str)] = &[
     (DOC, "pick([\"a\"]) as $p | [$p]", &[], "- a: | # c\n    x\n"),
     (DOC, "pick([\"a\"]) as $p | {\"z\": $p}", &[], "z:\n  a: | # c\n    x\n"),
     (DOC, "[pick([\"a\"])] | .[0]", &[], "a: | # c\n  x\n"),
-    (DOC, "[pick([\"a\"]) | .a]", &[], "- | # c\n  x\n"),
-    (DOC, "pick([\"a\"]) | [.a]", &[], "- | # c\n  x\n"),
-    (DOC, "[pick([\"a\"])] | [.[0].a]", &[], "- | # c\n  x\n"),
+    (DOC_NESTED, "[pick([\"a\"]) | .a]", &[], "- x: | # c\n    hi\n"),
+    (DOC_NESTED, "pick([\"a\"]) | [.a]", &[], "- x: | # c\n    hi\n"),
+    (DOC_NESTED, "[pick([\"a\"])] | [.[0].a]", &[], "- x: | # c\n    hi\n"),
+    (DOC, "[pick([\"a\"]) | to_entries]", &[], "- - key: a\n    value: | # c\n      x\n"),
+    (DOC, "pick([\"a\"]) | with_entries(.)", &[], "a: | # c\n  x\n"),
     (DOC, "[pick([\"b\"])]", &[], "- b: 2\n"),
     (DOC, "[pick([])]", &[], "- {}\n"),
     (DOC, "[pick([\"z\", \"a\"])]", &[], "- a: | # c\n    x\n"),

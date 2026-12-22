@@ -122465,6 +122465,37 @@ pub(super) fn lookup_owned_object_field<'a, S: EvalSemantics>(
     }
 }
 
+/// Carry a built mapping's per-entry source handle onto a container field read out of it
+/// (`[pick(["a"]) | .a]`, ADR-0030 P2, #5003), matching `presented_for_value` without reindexing.
+#[inline]
+fn owned_field_with_node<S: EvalSemantics>(
+    map: &ObjectMap,
+    name: &str,
+    value: OwnedValue,
+) -> OwnedValue {
+    if S::TAG == EvalTag::Yq && map.source().is_some() {
+        owned_field_with_node_cold(map, name, value)
+    } else {
+        value
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn owned_field_with_node_cold(map: &ObjectMap, name: &str, value: OwnedValue) -> OwnedValue {
+    if matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+        if let Some(src) = map
+            .source()
+            .filter(|_| !map.has_shadows())
+            .and_then(|s| s.elem_refs(map.len()))
+            .and_then(|elems| map.get_index_of(name).and_then(|at| elems[at]))
+        {
+            return super::presentation_bridge::with_own_node(value, src);
+        }
+    }
+    value
+}
+
 /// The `Identity`/`Field`/`Index` arms of [`eval_owned_fast_path`], factored
 /// out (#2201 review follow-up to #2048) so [`eval_owned_pure`]'s own
 /// navigation arm can call them directly instead of round-tripping through
@@ -122515,7 +122546,7 @@ fn eval_owned_navigation<S: EvalSemantics>(
         // its cursor-based sibling `index_object_by_name` applies.
         Expr::Field(name) => Some(match input {
             OwnedValue::Object(map) => Ok(match lookup_owned_object_field::<S>(map, name) {
-                Some(v) => Some(v.clone()),
+                Some(v) => Some(owned_field_with_node::<S>(map, name, v.clone())),
                 None if yq_absent_key_read_is_empty::<S>() => None,
                 None => Some(OwnedValue::Null),
             }),
