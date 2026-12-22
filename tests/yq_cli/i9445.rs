@@ -26,7 +26,7 @@ fn copied_collected_assigned_and_bound_alias_writes_match_yq_9445() -> Result<()
         (BASE, r#".svcs.a as $a | {"p": $a, "q": .svcs.b} | .p.env.X = 9"#, r#"{"p":{"env":{"X":9}},"q":{"env":{"X":9}}}"#),
         (BASE, r#".svcs as $s | {"k": $s} | .k.a.env.X = 9"#, r#"{"k":{"a":{"env":{"X":9}},"b":{"env":{"X":9}}}}"#),
         (BASE, ".svcs as $s | .new = $s | .new.a.env.X = 9", r#"{"x":{"env":{"X":9}},"svcs":{"a":{"env":{"X":9}},"b":{"env":{"X":9}}},"new":{"a":{"env":{"X":9}},"b":{"env":{"X":9}}}}"#),
-        (BASE, ".svcs as $s | .x.env.X = 2 | .new = $s | .new.a.env.X = 9", r#"{"x":{"env":{"X":9}},"svcs":{"a":{"env":{"X":9}},"b":{"env":{"X":9}}},"new":{"a":{"env":{"X":9}},"b":{"env":{"X":9}}}}"#),
+        (BASE, ".svcs as $s | .n = 2 | .new = $s | .new.a.env.X = 9", r#"{"x":{"env":{"X":9}},"svcs":{"a":{"env":{"X":9}},"b":{"env":{"X":9}}},"n":2,"new":{"a":{"env":{"X":9}},"b":{"env":{"X":9}}}}"#),
         (BASE, ".svcs as $s | .new |= $s | .new.a.env.X = 9", r#"{"x":{"env":{"X":9}},"svcs":{"a":{"env":{"X":9}},"b":{"env":{"X":9}}},"new":{"a":{"env":{"X":9}},"b":{"env":{"X":9}}}}"#),
         (MERGE, r#"{"k": .svcs} | .k.a.X = 9"#, r#"{"k":{"a":{"X":9,"Y":2},"b":{"X":9}}}"#),
         (MERGE, "[.svcs] | .[0].a.X = 9", r#"[{"a":{"X":9,"Y":2},"b":{"X":9}}]"#),

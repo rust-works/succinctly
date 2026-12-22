@@ -29419,7 +29419,8 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         && !before_reads
         && (alias_identity::is_branching_alias_write(expr)
             || navigated_write_may_share(expr, cursor)
-            || alias_identity::is_copied_or_bound_alias_write(expr))
+            || alias_identity::copied_or_bound_alias_write(expr)
+                .is_some_and(|src| src.is_none_or(|s| answers_hold_an_alias(s, cursor, true))))
         && aliases_expand_within_bounds(&cursor);
     let alias_ctx = match (has_aliases
         && (alias_sensitive || before_reads || branching_alias_write))

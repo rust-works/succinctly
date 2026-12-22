@@ -6894,20 +6894,19 @@ pub mod alias_identity {
                 groups.push((orig, vec![rel.clone()], false));
             }
         }
-        let (mut lent, mut merged, mut homes): (_, _, Vec<MergeHome<'_>>) =
-            (Vec::new(), Vec::new(), Vec::new());
+        let (mut lent, mut merged) = (Vec::new(), Vec::new());
+        let mut homes: Vec<MergeHome<'_>> = Vec::new();
         for (mem, src, _) in bound.iter().filter(|entry| entry.2) {
             if let Some((key, parent)) = mem.split_last() {
-                if let Some(grp) = groups.iter_mut().find(|grp| grp.0 == src.as_slice()) {
+                if let Some(grp) = groups.iter_mut().find(|g| g.0 == src.as_slice()) {
                     grp.2 = true;
                     push_uniq(&mut lent, grp.1[0].clone());
                     let home = push_step(&grp.1[0], key.clone());
                     merged.push(merged_member(mem.clone(), home));
-                } else if let Some((_, _, home_parent, home)) = homes
-                    .iter()
-                    .find(|entry| entry.0 == src.as_slice() && entry.1 == key)
+                } else if let Some((_, _, par, home)) =
+                    homes.iter().find(|h| h.0 == src.as_slice() && h.1 == key)
                 {
-                    push_uniq(&mut lent, home_parent.to_vec());
+                    push_uniq(&mut lent, par.to_vec());
                     merged.push(merged_member(mem.clone(), home.to_vec()));
                 } else {
                     homes.push((src.as_slice(), key, parent, mem.as_slice()));
@@ -6930,18 +6929,30 @@ pub mod alias_identity {
         Some(tbl)
     }
 
-    /// Whether `expr` constructs (`{...}`, `[...]`) or binds (`as $v`) a node before a write (#9445).
-    pub fn is_copied_or_bound_alias_write(expr: &Expr) -> bool {
+    /// Whether a construction (`{...}`, `[...]`) or `as` binding precedes a write in `expr`,
+    /// returning `Some(Some(source))` for a leading bind or `Some(None)` for a construction (#9445).
+    #[allow(clippy::option_option)]
+    pub fn copied_or_bound_alias_write(expr: &Expr) -> Option<Option<&Expr>> {
         let mut flat = Vec::new();
         flatten_stages(core::slice::from_ref(expr), &mut flat);
-        !flat
+        if flat
             .iter()
             .any(|s| explodes_unrecorded(core::slice::from_ref(*s)))
-            && expr_may_write_alias(expr)
-            && any_subexpr(expr, &mut |sub| {
-                matches!(sub, Expr::Object(_) | Expr::Array(_) | Expr::As { .. })
-                    || matches!(sub, Expr::AsPattern { .. } | Expr::YqAsWithOuter(_))
-            })
+        {
+            return None;
+        }
+        flat.iter().enumerate().find_map(|(idx, stage)| {
+            match super::unwrap_bind_source(unwrap_path_component(stage).0) {
+                Expr::As { expr, body, .. } | Expr::AsPattern { expr, body, .. } => {
+                    expr_may_write_alias(body).then_some(Some(expr.as_ref()))
+                }
+                Expr::Object(_) | Expr::Array(_) => flat[idx + 1..]
+                    .iter()
+                    .any(|s| expr_may_write_alias(s))
+                    .then_some(None),
+                _ => None,
+            }
+        })
     }
 
     fn stage_may_carry_aliases(stage: &Expr) -> bool {
@@ -8520,15 +8531,15 @@ pub mod alias_identity {
                     BoundLink::Subtree(_) => ValueSource::Built,
                 }
             };
+            let copy_rhs = match step.rebind {
+                Rebind::Assign(rhs) => Some(rhs),
+                Rebind::Update(rhs) => {
+                    matches!(unwrap_paren(rhs), Expr::TrackedVar(_)).then_some(rhs)
+                }
+            };
             let mut copied = Vec::new();
-            match step.rebind {
-                Rebind::Assign(rhs) => {
-                    collect_copied(table, Some(step.source_doc), rhs, &[], &mut copied);
-                }
-                Rebind::Update(rhs) if matches!(unwrap_paren(rhs), Expr::TrackedVar(_)) => {
-                    collect_copied(table, Some(step.source_doc), rhs, &[], &mut copied);
-                }
-                Rebind::Update(_) => {}
+            if let Some(rhs) = copy_rhs {
+                collect_copied(table, Some(step.source_doc), rhs, &[], &mut copied);
             }
             let (source, arith_src) = match step.rebind {
                 // A variable is a node of the document wherever the filter runs, which `|=` then
@@ -8599,18 +8610,18 @@ pub mod alias_identity {
                         cut.insert(key);
                     }
                 }
-                if !matches!(source.as_ref(), Some(ValueSource::Read(Some(src))) if src == &steps) {
+                if copy_rhs.is_some()
+                    && !matches!(source.as_ref(), Some(ValueSource::Read(Some(src))) if src == &steps)
+                {
                     let below =
                         |p: &[OwnedValue]| p.len() > steps.len() && path_starts_with(p, &steps);
                     let all = table
                         .groups
                         .iter()
+                        .filter(|(def, _)| !below(def))
                         .flat_map(|(_, ms)| ms)
                         .chain(table.external_groups.iter().flatten());
-                    cut.extend(
-                        all.filter(|pos| below(pos))
-                            .filter_map(|pos| position_key(pos)),
-                    );
+                    cut.extend(all.filter(|p| below(p)).filter_map(|p| position_key(p)));
                     if table.merged.iter().any(|mm| below(&mm.member)) {
                         cut_m.push(steps.clone());
                     }
@@ -8621,7 +8632,8 @@ pub mod alias_identity {
                                 (true, Some(key), _) => {
                                     add_m.push(merged_member(dst, push_step(base, key.clone())));
                                 }
-                                (false, Some(_), Some(to)) if base != dst.as_slice() => {
+                                (false, Some(_), Some(to)) if !matches!(to, AliasLink::Group(i) if table.groups[i].0 == dst) =>
+                                {
                                     link.push((to, dst));
                                 }
                                 _ => {}
