@@ -15045,36 +15045,56 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                     .collect(),
             ))
         }
-        // Arithmetic needs every operand to re-emit, see `reemit_operands`.
+        // Arithmetic needs every operand to re-emit, see `reemit_operands`. Over an empty context,
+        // `+` yields nothing when either operand empties (`#9184`), see `reemit_guard_add`.
         Expr::Arithmetic {
             op, left, right, ..
         } => {
             let (left, right) = reemit_operands(left, right, scope)?;
-            Some(Expr::Arithmetic {
-                op: *op,
-                left: Box::new(left),
-                right: Box::new(right),
-                settle: ArithSettleMemo::default(),
-            })
+            if *op == ArithOp::Add
+                && (!reemit_always_answers(&left) || !reemit_always_answers(&right))
+            {
+                let arith = Expr::Arithmetic {
+                    op: *op,
+                    left: Box::new(left.clone()),
+                    right: Box::new(right.clone()),
+                    settle: ArithSettleMemo::default(),
+                };
+                reemit_guard_add(&left, &right, arith, scope)
+            } else {
+                Some(Expr::Arithmetic {
+                    op: *op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    settle: ArithSettleMemo::default(),
+                })
+            }
         }
         // #8035, #8286: comparisons, `and`, `or` and `//` only need the left operand to re-emit
-        // and answer something; see `reemit_left_driven`.
-        Expr::Compare { op, left, right } => {
-            reemit_left_driven(left, right, scope, |left, right| Expr::Compare {
+        // and answer something; see `reemit_left_driven`. `!=`, `and` and `or` evaluate operands
+        // read-only in yq (`#7179`, `#9184`).
+        Expr::Compare { op, left, right } => reemit_left_driven(
+            left,
+            right,
+            matches!(op, CompareOp::Ne),
+            scope,
+            |left, right| Expr::Compare {
                 op: *op,
                 left: Box::new(left),
                 right: Box::new(right),
-            })
-        }
-        Expr::And(left, right) => reemit_left_driven(left, right, scope, |left, right| {
+            },
+        ),
+        Expr::And(left, right) => reemit_left_driven(left, right, true, scope, |left, right| {
             Expr::And(Box::new(left), Box::new(right))
         }),
-        Expr::Or(left, right) => reemit_left_driven(left, right, scope, |left, right| {
+        Expr::Or(left, right) => reemit_left_driven(left, right, true, scope, |left, right| {
             Expr::Or(Box::new(left), Box::new(right))
         }),
-        Expr::Alternative(left, right) => reemit_left_driven(left, right, scope, |left, right| {
-            Expr::Alternative(Box::new(left), Box::new(right))
-        }),
+        Expr::Alternative(left, right) => {
+            reemit_left_driven(left, right, false, scope, |left, right| {
+                Expr::Alternative(Box::new(left), Box::new(right))
+            })
+        }
         Expr::Pipe(stages) => {
             let mut found = None;
             for (i, stage) in stages.iter().enumerate() {
@@ -15540,13 +15560,16 @@ fn yq_reemit_after_empty_stage_as(
             return None;
         }
         // A postfix index is part of the term in yq, so `select(false) | [key][0]` is nothing there
-        // and not `[] | .[0]`: a candidate that reads path context, and any in a positioned filter,
-        // leaves the next one to re-emit where the splat is empty, on a write's right side too, and
-        // the first kind declines where it may not be. An explicit `[key] | .[0]`, which the parser
-        // does not mark (#8053), is `null` (#9373).
+        // and not `[] | .[0]`: a candidate that reads path context, any in a positioned filter, or
+        // any evaluated unplaced (`LaterPositionRead::Allow`, #9184, #9392) leaves the next one to
+        // re-emit where the splat is empty, on a write's right side too, and the first kind
+        // declines where it may not be. An explicit `[key] | .[0]`, which the parser does not mark
+        // (#8053), is `null` (#9373).
         let after = &written_flat[at + 1..];
         let reads_position = needs_path_context_outside_errors(&written_flat[at]);
-        if (reads_position || as_written.is_some()) && yq_splat_holds_nothing(&head, after) {
+        if (reads_position || as_written.is_some() || later_pos == LaterPositionRead::Allow)
+            && yq_splat_holds_nothing(&head, after)
+        {
             continue;
         }
         if reads_position && yq_dotless_splat_follows(after) {
@@ -15882,6 +15905,66 @@ fn reemit_operands(left: &Expr, right: &Expr, scope: ReemitScope<'_>) -> Option<
     ))
 }
 
+/// Whether `expr` cannot raise on its own, so [`reemit_guard_add`] may probe a right operand
+/// before it without hiding a left-operand error (`error("boom") + $v.zz`, #9184).
+fn reemit_error_free(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal(_) | Expr::Var(_) | Expr::TrackedVar(_) | Expr::DeferredVar(_)
+    )
+}
+
+/// Probe `probe` inside yq's read-only context (`select(probe | type)`): yields nothing when
+/// `probe` produces zero outputs there (including an absent key on a bound variable, `$v.zz`),
+/// and emits at most once (under yq's `SELECT_EMITS_ONCE_IF_ANY_TRUTHY`) while still draining
+/// `probe` so a trailing error (`(1, error("boom")) + $v.zz`) raises rather than being swallowed.
+fn reemit_read_only_probe(probe: Expr) -> Expr {
+    Expr::Builtin(Builtin::Select(Box::new(Expr::pipe(vec![
+        probe,
+        Expr::Builtin(Builtin::Type),
+    ]))))
+}
+
+/// Guard `body` so that when `probe` yields nothing under yq's read-only context, the whole
+/// expression yields nothing (#9184). Uses `select(...) | type` as the `if` condition (always a
+/// truthy string when `probe` answers, empty otherwise) so `body` is written only once.
+fn reemit_read_only_guard(probe: &Expr, body: Expr, scope: ReemitScope<'_>) -> Option<Expr> {
+    if !scope.charge(reemit_nodes(probe)) {
+        return None;
+    }
+    let cond = Expr::pipe(vec![
+        reemit_read_only_probe(probe.clone()),
+        Expr::Builtin(Builtin::Type),
+    ]);
+    Some(Expr::If {
+        cond: Box::new(cond),
+        then_branch: Box::new(body),
+        else_branch: Box::new(Expr::Builtin(Builtin::Empty)),
+    })
+}
+
+/// Guard a re-emitted `+` over an empty context (#9184): unlike `-`/`*`/`/`/`%`, `+` falls back to
+/// its other operand over a non-empty context (`empty + 1` -> `1`), whereas over an empty context
+/// yq yields nothing whenever either operand produces no nodes (and skips the right operand when
+/// the left is empty). Caller ensures at least one operand may empty.
+fn reemit_guard_add(
+    left: &Expr,
+    right: &Expr,
+    arith: Expr,
+    scope: ReemitScope<'_>,
+) -> Option<Expr> {
+    let left_always = reemit_always_answers(left);
+    let right_always = reemit_always_answers(right);
+    let mut guarded = arith;
+    if !right_always {
+        guarded = reemit_read_only_guard(right, guarded, scope)?;
+    }
+    if !left_always || (!right_always && !reemit_error_free(left)) {
+        guarded = reemit_read_only_guard(left, guarded, scope)?;
+    }
+    Some(guarded)
+}
+
 /// The operands of a binary operator yq evaluates from its left side over an empty context
 /// (`==`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `//`; #8035, #8286): only the left operand has
 /// to re-emit, and a right operand that yields nothing there becomes `empty`, which yq's
@@ -15895,10 +15978,13 @@ fn reemit_operands(left: &Expr, right: &Expr, scope: ReemitScope<'_>) -> Option<
 /// or the empty-operand table. A left rewrite that may answer nothing is asked first, as the
 /// condition of an `if` whose two branches are the operator: no answer is no branch. Not as a pipe
 /// stage before the operator, which the pipe's own rule would re-emit after that stage emptied,
-/// forever.
+/// forever. When `read_only` is true (`!=`, `and`, `or`, #9184), the emptiness probe runs inside
+/// yq's read-only context so an absent key on a bound variable (`$v.zz`) yields nothing as yq
+/// does.
 fn reemit_left_driven(
     left: &Expr,
     right: &Expr,
+    read_only: bool,
     scope: ReemitScope<'_>,
     build: impl FnOnce(Expr, Expr) -> Expr,
 ) -> Option<Expr> {
@@ -15914,8 +16000,13 @@ fn reemit_left_driven(
         return None;
     }
     let operator = build(left.clone(), right);
+    let cond = if read_only {
+        Expr::FirstExpr(Box::new(reemit_read_only_probe(left)))
+    } else {
+        Expr::FirstExpr(Box::new(left))
+    };
     Some(Expr::If {
-        cond: Box::new(Expr::FirstExpr(Box::new(left))),
+        cond: Box::new(cond),
         then_branch: Box::new(operator.clone()),
         else_branch: Box::new(operator),
     })
@@ -77937,7 +78028,17 @@ fn eval_placed_multi_first<S: EvalSemantics>(
 ) -> Result<Option<OwnedValue>, EvalEscape> {
     // yq's empty-stage rule for a pipe nested in the filter (#9116) is not one this route knows.
     // Where it answered (`(select(false) | [path]) // 1` is `[]`), the run over the value stands.
-    if nested_pipe_may_reemit(expr) && has_no_effect(expr) {
+    // Skip when the filter binds a variable (#9184): the unplaced run strips target ancestors from
+    // `. as $v`, whereas `eval_placed_update_body` preserves `$v`'s position across re-emits.
+    if nested_pipe_may_reemit(expr)
+        && has_no_effect(expr)
+        && !any_subexpr(expr, &mut |e| {
+            matches!(
+                e,
+                Expr::As { .. } | Expr::YqAsWithOuter(_) | Expr::AsPattern { .. }
+            )
+        })
+    {
         let (ruled, reemitted) =
             yq_empty_reemit::track(|| eval_owned_multi_first::<S>(expr, input, reentry));
         if reemitted {
@@ -173844,6 +173945,14 @@ mod tests {
         for src in ["key", "key == 4", "key or true", "\"k=\\(key)\""] {
             assert!(yq_later_stage_declines_reemit(&yq(src)), "`{src}`");
         }
+        // #9184: `+` over an empty context guards operands that may empty within the copy budget.
+        let guarded_add = yq("(1 | select(false)) + 2");
+        let probe_nodes = reemit_nodes(&yq("1 | select(false)"));
+        assert!(reemit_with_budget(&guarded_add, true, probe_nodes).is_some());
+        assert_eq!(
+            reemit_with_budget(&guarded_add, true, probe_nodes - 1),
+            None
+        );
     }
 
     /// #1755 (now against `collect_rhs_outputs`, #1778's replacement for
