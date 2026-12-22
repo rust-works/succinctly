@@ -16346,7 +16346,10 @@ fn propagate_assign_copied_presentation(
     let stage_count = stages.len();
     let lone = stage_count == 1;
     let has_merge_stage = stages.iter().any(|s| match s {
-        CopyStage::Assign(_, value_expr) => is_assign_merge_rhs(value_expr),
+        CopyStage::Assign(_, value_expr) => {
+            is_assign_merge_rhs(value_expr)
+                || reshape_presentation::assign_entries_rhs_supported(value_expr)
+        }
         CopyStage::AddSub(AssignOp::Add, _, value_expr) => is_assign_merge_rhs(value_expr),
         _ => false,
     });
@@ -16620,6 +16623,25 @@ fn propagate_assign_copied_presentation(
                     }
                 }
             }
+        } else if compound_op.is_none()
+            && reshape_presentation::assign_entries_rhs_supported(value_expr)
+        {
+            let base = if stage == 0 {
+                Some((pristine_value, pristine))
+            } else {
+                cur_value.as_ref().zip(cur_tree.as_ref())
+            };
+            if let Some(base) = base {
+                stage_traced = propagate_assign_entries_rhs(
+                    value_expr,
+                    &raw_targets,
+                    value,
+                    pristine_value,
+                    pristine,
+                    base,
+                    tree,
+                );
+            }
         }
         if stage + 1 < stage_count {
             advance_stage_state(
@@ -16631,6 +16653,53 @@ fn propagate_assign_copied_presentation(
             );
         }
     }
+}
+
+/// Replay an assignment whose right side builds an entry or key list (`.r = (to_entries |
+/// reverse)`, `.r = [to_entries]`, `.r = {"k": to_entries}`, #9258): yq vivifies an absent
+/// target path as `null` before evaluating the right side.
+#[cold]
+#[inline(never)]
+fn propagate_assign_entries_rhs(
+    value_expr: &Expr,
+    raw_targets: &[Vec<TreeStep<'_>>],
+    value: &OwnedValue,
+    pristine_value: &OwnedValue,
+    pristine: &CommentTree,
+    base: (&OwnedValue, &CommentTree),
+    tree: &mut CommentTree,
+) -> Option<OwnedValue> {
+    let mut last_traced = None;
+    for path_steps in raw_targets {
+        let target_path = meta_path_of(path_steps);
+        let Some(target_val) = owned_value_at(value, &target_path) else {
+            continue;
+        };
+        let mut viv_val = base.0.clone();
+        if owned_value_at(&viv_val, &target_path).is_none()
+            && set_owned_at(
+                &mut viv_val,
+                &tree_steps_to_path_steps(path_steps),
+                OwnedValue::Null,
+            )
+            .is_none()
+        {
+            continue; // patchcov: coverage tolerate-line reason="unreachable: `value` already holds a value at `target_path`, so vivifying it on `base` cannot fail through a scalar (#9258)"
+        }
+        let Some((_, traced_tree)) =
+            reshape_presentation::trace(value_expr, &(viv_val, base.1.clone()))
+                .filter(|(tv, _)| target_val == tv)
+        else {
+            continue;
+        };
+        if let Some(target) = comment_tree_at_path_or_create_mut(tree, path_steps) {
+            let old = comment_tree_at_path(pristine, path_steps)
+                .zip(owned_value_at(pristine_value, &target_path));
+            *target = copied_node(target.meta().clone(), &traced_tree, target_val, old);
+        } // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#9258)"
+        last_traced = Some(target_val.clone());
+    }
+    last_traced
 }
 
 fn is_mul_expr(expr: &Expr) -> bool {
@@ -25829,7 +25898,9 @@ fn eval_prefix_as_seq_with_tree_at_depth<W: AsRef<[u64]> + Clone>(
         {
             let (traced, tree) =
                 reshape_presentation::trace_navigation_construction(prefix, &cursor)?;
-            (traced == auth_val).then_some((auth_val, tree))
+            (traced == auth_val
+                || reshape_presentation::matches_listed_keys(&auth_val, &traced, &tree))
+            .then_some((auth_val, tree))
         }
         _ => None,
     }
@@ -29539,7 +29610,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 if let Some((traced, tree)) =
                     reshape_presentation::trace_navigation_construction(expr, &cursor)
                 {
-                    if results[0].0 == traced {
+                    if results[0].0 == traced
+                        || reshape_presentation::matches_listed_keys(&results[0].0, &traced, &tree)
+                    {
                         results[0].1 = tree;
                         if holds_write(expr) {
                             reconciles = true;
