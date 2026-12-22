@@ -18226,94 +18226,12 @@ fn yq_nested_metadata_read_under_position(exprs: &[Expr]) -> bool {
         })
 }
 
-/// Whether `stage` is an `as` binding, or a pipe holding one, through any parentheses.
-fn yq_stage_nests_binding(stage: &Expr) -> bool {
-    match unwrap_paren(stage) {
-        Expr::As { .. } => true,
-        Expr::Pipe(inner) => inner.iter().any(yq_stage_nests_binding),
-        _ => false,
-    }
-}
-
-/// Whether `stage` hands on what it makes of each node on its own, so it answers the same run once
-/// over every result of a binding or once per bound value. A collect, a comma, `//`, an
-/// interpolation or a fold does not: after `(("a","b") as $k | .x[$k])` it sees both members.
-fn yq_stage_runs_per_node(stage: &Expr) -> bool {
-    match stage {
-        Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
-        Expr::Builtin(
-            Builtin::Select(_)
-            | Builtin::Key
-            | Builtin::IsKey
-            | Builtin::PathNoArg
-            | Builtin::Parent
-            | Builtin::ParentN(_),
-        ) => true,
-        Expr::Paren(inner) | Expr::Optional(inner) => yq_stage_runs_per_node(inner),
-        Expr::Pipe(inner) => inner.iter().all(yq_stage_runs_per_node),
-        _ => false,
-    }
-}
-
 /// Whether a stage reads a node's metadata.
 fn yq_stage_reads_metadata(stage: &Expr) -> bool {
     any_subexpr(stage, &mut |e| {
         // `tag` too: a plain timestamp is `!!str` on the value.
         node_metadata_getter(e).is_some() || matches!(e, Expr::Builtin(Builtin::Tag))
     })
-}
-
-/// Where among the flat stages a parenthesised `as` binding sits that has to take the later stages
-/// into its body (#9350): one of them reads the position, the binding or a later stage reads a
-/// node's metadata, and none reads the bound variable. The walk runs a binding's body on values, so
-/// `("a" as $k | .x.*) | select(line == 1) | key` had no line to test. The later stages may move
-/// only where that keeps what they see, so each has to run per node: a binding that comes first
-/// here may still be run once for each of several nodes flowing in.
-fn yq_binding_to_hoist(flat: &[Expr]) -> Option<usize> {
-    let at = flat.iter().position(|s| matches!(s, Expr::As { .. }))?;
-    let Expr::As { var, .. } = &flat[at] else {
-        return None;
-    };
-    let rest = &flat[at + 1..];
-    (rest.iter().any(expr_reads_structural_path)
-        && rest.iter().all(yq_stage_runs_per_node)
-        && !crate::jq::parser::is_yq_key_context_var(var)
-        && !crate::jq::parser::is_value_arg_var(var)
-        && !rest
-            .iter()
-            .any(|s| crate::jq::deferred_bind::mentions_var(s, var))
-        && flat[at..].iter().any(yq_stage_reads_metadata))
-    .then_some(at)
-}
-
-/// Whether [`yq_hoist_binding`] would rewrite this pipe.
-#[inline(never)]
-fn yq_pipe_binding_under_position(exprs: &[Expr]) -> bool {
-    // The borrowed stages first: a pipe that runs per element would copy them each time.
-    if !(exprs.iter().any(yq_stage_nests_binding)
-        && exprs.iter().any(expr_reads_structural_path)
-        && exprs.iter().any(yq_stage_reads_metadata))
-    {
-        return false;
-    }
-    let mut flat: Vec<Expr> = Vec::new();
-    super::eval::yq_flatten_keeping_dotless(exprs, &mut flat);
-    yq_binding_to_hoist(&flat).is_some()
-}
-
-/// Rewrite `(E as $k | A) | B` as `E as $k | (A | B)` on flat stages, the unparenthesised form,
-/// which the walk already runs with each node's position (#9350).
-fn yq_hoist_binding(flat: &mut Vec<Expr>) {
-    let Some(at) = yq_binding_to_hoist(flat) else {
-        return;
-    };
-    let rest = flat.split_off(at + 1);
-    if let Some(Expr::As { body, .. }) = flat.last_mut() {
-        let mut stages: Vec<Expr> = Vec::new();
-        super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(&**body), &mut stages);
-        stages.extend(rest);
-        **body = Expr::Pipe(stages.into());
-    }
 }
 
 /// (#9349) Whether a pipe nested as a stage may re-emit over an empty context and a stage reads
@@ -26718,12 +26636,11 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     // cursors.
     if S::TAG == EvalTag::Yq
         && exprs.len() > 1
-        && ((yq_pipe_has_flattenable_stage(exprs)
-            && (ambient_origin_detached()
-                || exprs.iter().any(expr_has_slice)
-                || yq_nested_metadata_read_under_position(exprs)
-                || reads_node_metadata(exprs) & META_POS != 0))
-            || yq_pipe_binding_under_position(exprs))
+        && yq_pipe_has_flattenable_stage(exprs)
+        && (ambient_origin_detached()
+            || exprs.iter().any(expr_has_slice)
+            || yq_nested_metadata_read_under_position(exprs)
+            || reads_node_metadata(exprs) & META_POS != 0)
     {
         return eval_single_pipe_flattened_yq::<S, V>(exprs, value, optional, cursor);
     }
@@ -32803,10 +32720,10 @@ fn identity_from_origin<V: DocumentValue>(
                 key_node: *key_node,
                 exact: *exact,
                 root: *root,
-                meta: if *unplaced {
+                meta: if exact_meta_cursor {
+                    (*meta & META_UNPLACED) | META_ALL
+                } else if *unplaced {
                     META_UNPLACED
-                } else if exact_meta_cursor {
-                    META_ALL
                 } else {
                     *meta & (META_POS | META_CHILD)
                 },
@@ -36722,12 +36639,11 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     // navigation chain and preserve live alias cursors.
     if S::TAG == EvalTag::Yq
         && exprs.len() > 1
-        && ((yq_pipe_has_flattenable_stage(exprs)
-            && (ambient_origin_detached()
-                || exprs.iter().any(expr_has_slice)
-                || yq_nested_metadata_read_under_position(exprs)
-                || reads_node_metadata(exprs) & META_POS != 0))
-            || yq_pipe_binding_under_position(exprs))
+        && yq_pipe_has_flattenable_stage(exprs)
+        && (ambient_origin_detached()
+            || exprs.iter().any(expr_has_slice)
+            || yq_nested_metadata_read_under_position(exprs)
+            || reads_node_metadata(exprs) & META_POS != 0)
     {
         return eval_each_pipe_flattened_yq::<S, V>(exprs, value, optional, cursor, sink);
     }
@@ -51652,11 +51568,6 @@ fn eval_single_pipe_flattened_yq<S: EvalSemantics, V: DocumentValue>(
 ) -> GenericResult<V> {
     let mut flat: Vec<Expr> = Vec::new();
     super::eval::yq_flatten_keeping_dotless(exprs, &mut flat);
-    yq_hoist_binding(&mut flat);
-    // A lone binding is no pipe: one has its path bridged on values.
-    if let [only] = flat.as_slice() {
-        return eval_single::<S, V>(only, value, optional, cursor);
-    }
     eval_single_pipe_stages::<S, V>(&flat, &PipeWhole::rebuilt(), value, optional, cursor)
 }
 
@@ -51672,10 +51583,6 @@ fn eval_each_pipe_flattened_yq<S: EvalSemantics, V: DocumentValue>(
 ) -> Flow {
     let mut flat: Vec<Expr> = Vec::new();
     super::eval::yq_flatten_keeping_dotless(exprs, &mut flat);
-    yq_hoist_binding(&mut flat);
-    if let [only] = flat.as_slice() {
-        return eval_each_generic::<S, V>(only, value, optional, cursor, sink);
-    }
     eval_each_pipe_generic_stages::<S, V>(
         RestTail::unowned(&flat),
         None,
@@ -65242,14 +65149,12 @@ fn yq_eval_node_meta_at<S: EvalSemantics, V: DocumentValue>(
     id: &OwnedIdentity<V>,
 ) -> Result<Option<OwnedValue>, EvalError> {
     if is_yq_exact_node_getter(builtin) {
-        if id.exact_meta_cursor && id.key_node == KeyNode::None {
-            if let Some(c) = id.meta_cursor {
-                return match eval_builtin::<S, V>(builtin, c.value(), false, Some(c)) {
-                    GenericResult::Owned(v) => Ok(Some(v)),
-                    GenericResult::Error(e) => Err(e),
-                    _ => Ok(None),
-                };
-            }
+        if let Some(c) = id.yq_exact_cursor() {
+            return match eval_builtin::<S, V>(builtin, c.value(), false, Some(c)) {
+                GenericResult::Owned(v) => Ok(Some(v)),
+                GenericResult::Error(e) => Err(e), // patchcov: coverage tolerate-line reason="unreachable on valid YAML: Tag/Kind/Type error only on malformed document text (#9386)"
+                _ => Ok(None), // patchcov: coverage tolerate-line reason="unreachable: eval_builtin for Tag/Kind/Type returns only Owned or Error (#9386)"
+            };
         }
         return Ok(None);
     }
@@ -67757,11 +67662,7 @@ fn path_context_resolve_absent_stages<S: EvalSemantics, V: DocumentValue>(
     rest: &[Expr],
     pos: &PathContextPos<V>,
 ) -> Result<Expr, EvalError> {
-    let mut stages = vec_with_capacity(rest.len());
-    for stage in rest {
-        stages.push(path_context_resolve_absent::<S, V>(stage, pos)?);
-    }
-    let resolved = Expr::Pipe(stages.into());
+    let resolved = path_context_resolve_absent::<S, V>(&Expr::Pipe(rest.to_vec().into()), pos)?;
     debug_assert!(
         !needs_path_context(&resolved),
         "path_context_absent_split admitted a stage the resolver leaves unresolved"
@@ -73256,6 +73157,27 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         self.exact && self.ancestors.is_empty() && self.base.is_some()
     }
 
+    /// Live unmodified document cursor for yq exact-node getters (`tag`, `kind`, `type`, #9386):
+    /// either an explicit slice/member `exact_meta_cursor` or an unrebuilt `base` cursor.
+    fn yq_exact_cursor(&self) -> Option<V::Cursor> {
+        if self.key_node != KeyNode::None {
+            return None;
+        }
+        if self.exact_meta_cursor {
+            self.meta_cursor
+        } else if self.exact && self.ancestors.is_empty() {
+            self.base
+        } else {
+            None
+        }
+    }
+
+    /// Whether this identity carries live unmodified document nodes (either itself or as
+    /// slice/collection members) whose yq `tag`/`kind`/`type` getters need the cursor (#9386).
+    fn has_yq_exact_node(&self) -> bool {
+        self.slice_members.is_some() || self.yq_exact_cursor().is_some()
+    }
+
     /// Whether the value stands at no position at all, not even the ambient one an enclosing
     /// update installed ([`META_UNPLACED`]).
     fn is_unplaced(&self) -> bool {
@@ -75790,8 +75712,7 @@ fn owned_identity_resolve_component<S: EvalSemantics, V: DocumentValue>(
     } else {
         needs_path_context(expr)
             || expr_reads_any_node_metadata(expr)
-            || ((id.slice_members.is_some() || id.exact_meta_cursor)
-                && expr_reads_any_yq_node_getter(expr))
+            || (id.has_yq_exact_node() && expr_reads_any_yq_node_getter(expr))
     };
     if !uses_ext {
         return Ok(expr.clone());
@@ -77315,6 +77236,11 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
                     }
                 }
             }
+            if matches!(strip_parens(stage), Expr::Builtin(Builtin::KeysUnsorted)) {
+                if let (Some(c), Some(arr)) = (id.yq_exact_cursor(), output.as_array()) {
+                    out_id.slice_members = yq_keys_slice_members::<S, V>(c, arr);
+                }
+            }
             if out_id.meta & META_POS != 0 {
                 let need = want_pos
                     && id.exact
@@ -77339,6 +77265,30 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
             out_id
         }
     }))
+}
+
+/// Key-node cursors for yq `keys` / `keys_unsorted` over a live mapping cursor (#9386), so
+/// elements of `keys` keep each key's metadata (`anchor`, `style`, `line`, comments) while
+/// standing at their index inside the unplaced keys sequence.
+#[cold]
+#[inline(never)]
+fn yq_keys_slice_members<S: EvalSemantics, V: DocumentValue>(
+    c: V::Cursor,
+    arr: &[OwnedValue],
+) -> Option<Rc<SliceMembers<V>>> {
+    let fields = listed_object::<S, V>(&c.value()).filter(|_| !yq_unexploded_alias(&c))?;
+    let mut items = vec_with_capacity(arr.len());
+    for (kv, kc) in DistinctKeyCursors::new(&fields, S::COLLAPSE_DUPLICATE_KEYS) {
+        let name = key_display_string(&kv)?;
+        if !matches!(
+            arr.get(items.len()),
+            Some(OwnedValue::String(s)) if s.as_ref() == name.as_ref()
+        ) {
+            return None;
+        }
+        items.push(SliceSlot::Cursor(kc));
+    }
+    (items.len() == arr.len()).then(|| Rc::new(SliceMembers::Items(items)))
 }
 
 /// Which of the node's metadata ([`OwnedIdentity::meta`] bits) the value `stage` hands on keeps:
@@ -77935,7 +77885,17 @@ fn yq_body_position_reads(body: &Expr, var: &str, pos: bool) -> Option<YqPositio
             }
             for (i, &stage) in flat.iter().enumerate().filter(|(_, stage)| is_var(stage)) {
                 let after = &flat[i + 1..];
-                let steps = after.iter().take_while(|s| is_plain_navigation(s)).count();
+                let steps = after
+                    .iter()
+                    .take_while(|s| {
+                        is_plain_navigation(s)
+                            || matches!(
+                                unwrap_paren(s),
+                                Expr::Builtin(Builtin::Select(cond))
+                                    if !crate::jq::deferred_bind::mentions_var(cond, var)
+                            )
+                    })
+                    .count();
                 if after.get(steps).is_some_and(|s| {
                     yq_reads_only_position(s)
                         || (pos && matches!(s, Expr::Builtin(Builtin::Line | Builtin::Column)))
@@ -79392,6 +79352,7 @@ fn eval_owned_identity_any_all<S: EvalSemantics, V: DocumentValue>(
     gen: &Expr,
     cond: &Expr,
     target_truthy: bool,
+    read_only: bool,
     rest: &[Expr],
     value: Cow<'_, OwnedValue>,
     id: OwnedIdentity<V>,
@@ -79404,6 +79365,16 @@ fn eval_owned_identity_any_all<S: EvalSemantics, V: DocumentValue>(
     // escape are stashes, not bare locals.
     let probe_escape = StashedEscape::new();
     let rest_flow = StashedVerdict::<Flow>::new();
+    let out_id = |id: OwnedIdentity<V>| {
+        if S::TAG == EvalTag::Yq {
+            let mut next = id.rebuilt().without_meta().with_key_node(false);
+            next.meta &= META_UNPLACED;
+            next.apply_yq_replace_at_parent();
+            next
+        } else {
+            id
+        }
+    };
     let flow = eval_owned_identity_stages::<S, V>(
         owned_identity_body_stages(gen),
         Cow::Borrowed(&value),
@@ -79413,6 +79384,7 @@ fn eval_owned_identity_any_all<S: EvalSemantics, V: DocumentValue>(
             probe_escape.begin();
             rest_flow.begin();
             let mut hit = false;
+            let ro = read_only.then(yq_read_only_context::enter);
             let probe = eval_owned_identity_stages::<S, V>(
                 owned_identity_body_stages(cond),
                 v,
@@ -79427,13 +79399,14 @@ fn eval_owned_identity_any_all<S: EvalSemantics, V: DocumentValue>(
                     }
                 }),
             );
+            drop(ro);
             if hit {
                 // The decisive answer continues into `rest` now, before
                 // `gen` is stopped -- `rest`'s own verdict outranks ours.
                 rest_flow.stop_with_downstream(eval_owned_identity_stages::<S, V>(
                     rest,
                     Cow::Owned(OwnedValue::Bool(target_truthy)),
-                    id.clone(),
+                    out_id(id.clone()),
                     optional,
                     tail.reborrow(),
                 ));
@@ -79461,7 +79434,7 @@ fn eval_owned_identity_any_all<S: EvalSemantics, V: DocumentValue>(
         Flow::Exhausted => eval_owned_identity_stages::<S, V>(
             rest,
             Cow::Owned(OwnedValue::Bool(!target_truthy)),
-            id,
+            out_id(id),
             optional,
             tail,
         ),
@@ -79598,8 +79571,7 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
     } else {
         needs_path_context(stage)
             || expr_reads_any_node_metadata(stage)
-            || ((id.slice_members.is_some() || id.exact_meta_cursor)
-                && expr_reads_any_yq_node_getter(stage))
+            || (id.has_yq_exact_node() && expr_reads_any_yq_node_getter(stage))
     };
     if !needs {
         return Ok(stage.clone());
@@ -80080,13 +80052,16 @@ fn is_yq_exact_node_getter(b: &Builtin) -> bool {
 }
 
 /// Whether `expr` reads any yq node-metadata getter or exact-node getter (`tag`/`kind`/`type`)
-/// anywhere in its tree (#8488).
+/// anywhere in its tree (#8488). Synthetic wildcard keys (`is_yq_wildcard_key`) are skipped,
+/// matching `path_context_reads`: their internal `type == "!!str"` reads each iterated key, never
+/// the enclosing node.
 fn expr_reads_any_yq_node_getter(expr: &Expr) -> bool {
     expr_reads_any_node_metadata(expr)
-        || crate::jq::walk::any_subexpr(
-            expr,
-            &mut |n| matches!(n, Expr::Builtin(b) if is_yq_exact_node_getter(b)),
-        )
+        || crate::jq::walk::search_subexpr(expr, &mut |n| match n {
+            _ if n.is_yq_wildcard_key() => crate::jq::walk::Visit::Skip,
+            Expr::Builtin(b) if is_yq_exact_node_getter(b) => crate::jq::walk::Visit::Found,
+            _ => crate::jq::walk::Visit::Descend,
+        })
 }
 
 /// Like [`expr_reads_any_yq_node_getter`], excluding `line`/`column` (`META_POS`) (#9484).
@@ -80431,10 +80406,10 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             );
         }
     }
-    if S::TAG == EvalTag::Yq && id.exact_meta_cursor && id.key_node == KeyNode::None {
+    if S::TAG == EvalTag::Yq {
         if let Expr::Builtin(builtin) = strip_parens(stage) {
             if is_yq_exact_node_getter(builtin) {
-                if let Some(c) = id.meta_cursor {
+                if let Some(c) = id.yq_exact_cursor() {
                     let outputs = eval_builtin::<S, V>(builtin, c.value(), optional, Some(c));
                     let mut downstream: Option<Flow> = None;
                     let flow = drain_result_generic::<V>(outputs, &mut |item| {
@@ -80548,7 +80523,10 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             // #8488: a yq mapping member inside `map(...)` or a slice-member mapping field still
             // has a real mapping key node whose metadata (`line`, `line_comment`, `style`) survives
             // `key | (. + "x") | line`, while a synthetic sequence/slice index has no key node.
-            if id.key_node == KeyNode::None && S::TAG == EvalTag::Yq {
+            if id.key_node == KeyNode::None
+                && S::TAG == EvalTag::Yq
+                && matches!(id.ancestors.last(), Some((parent, _)) if parent.as_object().is_some())
+            {
                 if let Some(vc) = owned_identity_member_cursor(&id) {
                     match resolve_key_cursor(vc) {
                         Ok(Some(kc)) => {
@@ -80919,22 +80897,24 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(cond))
                 || (S::TAG == EvalTag::Yq
                     && (expr_reads_any_node_metadata(cond)
-                        || ((id.slice_members.is_some() || id.exact_meta_cursor)
-                            && expr_reads_any_yq_node_getter(cond))))
+                        || (id.has_yq_exact_node() && expr_reads_any_yq_node_getter(cond))))
                 || (S::CONSUMERS_DRIVE_PREFETCHED_BODY && any_all_gen_prefetches(gen, cond)) =>
         {
-            eval_owned_identity_any_all::<S, V>(gen, cond, true, rest, value, id, optional, tail)
+            eval_owned_identity_any_all::<S, V>(
+                gen, cond, true, false, rest, value, id, optional, tail,
+            )
         }
         Expr::Builtin(Builtin::AllCond(gen, cond))
             if needs_path_context(cond)
                 || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(cond))
                 || (S::TAG == EvalTag::Yq
                     && (expr_reads_any_node_metadata(cond)
-                        || ((id.slice_members.is_some() || id.exact_meta_cursor)
-                            && expr_reads_any_yq_node_getter(cond))))
+                        || (id.has_yq_exact_node() && expr_reads_any_yq_node_getter(cond))))
                 || (S::CONSUMERS_DRIVE_PREFETCHED_BODY && any_all_gen_prefetches(gen, cond)) =>
         {
-            eval_owned_identity_any_all::<S, V>(gen, cond, false, rest, value, id, optional, tail)
+            eval_owned_identity_any_all::<S, V>(
+                gen, cond, false, false, rest, value, id, optional, tail,
+            )
         }
         // #2658: `any(cond)`/`all(cond)` over a container are the same
         // stage with `.[]` as `gen`. A scalar input is answered here too,
@@ -80947,8 +80927,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(cond))
                 || (S::TAG == EvalTag::Yq
                     && (expr_reads_any_node_metadata(cond)
-                        || ((id.slice_members.is_some() || id.exact_meta_cursor)
-                            && expr_reads_any_yq_node_getter(cond)))) =>
+                        || (id.has_yq_exact_node() && expr_reads_any_yq_node_getter(cond)))) =>
         {
             let target_truthy = matches!(stage, Expr::Builtin(Builtin::AnyF(_)));
             if !matches!(&*value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
@@ -80965,6 +80944,28 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 &Expr::Iterate,
                 cond,
                 target_truthy,
+                false,
+                rest,
+                value,
+                id,
+                optional,
+                tail,
+            )
+        }
+        Expr::Builtin(Builtin::AnyC(f, extra) | Builtin::AllC(f, extra))
+            if S::TAG == EvalTag::Yq
+                && matches!(&*value, OwnedValue::Array(_))
+                && (expr_reads_any_node_metadata(f)
+                    || (id.has_yq_exact_node() && expr_reads_any_yq_node_getter(f)))
+                && owned_identity_pipe_supported(owned_identity_body_stages(f)) =>
+        {
+            let target_truthy = matches!(strip_parens(stage), Expr::Builtin(Builtin::AnyC(..)));
+            let cond = crate::jq::eval::any_c_predicate(f, extra.is_some());
+            eval_owned_identity_any_all::<S, V>(
+                &Expr::Iterate,
+                &cond,
+                target_truthy,
+                true,
                 rest,
                 value,
                 id,
@@ -81136,8 +81137,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(message))
                 || (S::TAG == EvalTag::Yq
                     && (expr_reads_any_node_metadata(message)
-                        || ((id.slice_members.is_some() || id.exact_meta_cursor)
-                            && expr_reads_any_yq_node_getter(message)))) =>
+                        || (id.has_yq_exact_node() && expr_reads_any_yq_node_getter(message)))) =>
         {
             let escaped = core::cell::RefCell::new(None);
             let resolved =
@@ -81216,8 +81216,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             } else {
                 needs_path_context(stage)
                     || expr_reads_any_node_metadata(stage)
-                    || ((id.slice_members.is_some() || id.exact_meta_cursor)
-                        && expr_reads_any_yq_node_getter(stage))
+                    || (id.has_yq_exact_node() && expr_reads_any_yq_node_getter(stage))
             };
             let stage_expr = if stage_needs_ext {
                 // An assignment's right side is evaluated the way
@@ -81416,9 +81415,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             let positioned = with_owned_identity_origin::<S, V, _>(&id, || {
                 map_family_positioned_in::<S>(stage)
                     .or_else(|| {
-                        if S::TAG == EvalTag::Yq
-                            && (id.slice_members.is_some() || id.exact_meta_cursor)
-                        {
+                        if S::TAG == EvalTag::Yq && id.has_yq_exact_node() {
                             if let Expr::Builtin(builtin) = strip_parens(stage) {
                                 let (family, f) = map_family_body(builtin)?;
                                 return (expr_reads_any_yq_node_getter(f)
@@ -81441,7 +81438,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                             return None;
                         }
                         let (builtin, f) = by_key_positioned(stage).or_else(|| {
-                            (id.slice_members.is_some() || id.exact_meta_cursor)
+                            id.has_yq_exact_node()
                                 .then(|| by_key_filter(stage))
                                 .flatten()
                                 .filter(|(_, f)| {
