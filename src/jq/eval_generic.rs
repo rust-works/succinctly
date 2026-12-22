@@ -10058,6 +10058,7 @@ fn pipe_node_text_scope_cold(
     doc_token: usize,
     node_id: usize,
 ) -> Option<node_text::Guard> {
+    use node_text::{PipeTarget, Plan};
     let (first, rest) = exprs.split_first()?;
     if !rest.iter().any(node_text::expr_encodes) {
         return None;
@@ -10066,19 +10067,14 @@ fn pipe_node_text_scope_cold(
         if super::walk::any_subexpr(first, &mut |e| matches!(e, Expr::MetaAssign { .. })) {
             return None;
         }
-        (
-            node_text::PipeTarget::Capture,
-            node_text::Plan::rest_capture_reads(rest),
-        )
+        (PipeTarget::Capture, Plan::rest_capture_reads(rest))
     } else {
-        (
-            node_text::PipeTarget::Node(doc_token, node_id),
-            node_text::Plan::of_stages(exprs),
-        )
+        (PipeTarget::Node(doc_token, node_id), Plan::of_stages(exprs))
     };
-    (!reads.is_empty())
-        .then(|| node_text::enter_pipe(target, reads))
-        .flatten()
+    if reads.is_empty() {
+        return None;
+    }
+    node_text::enter_pipe(target, reads)
 }
 
 #[cold]
@@ -10111,22 +10107,14 @@ fn attach_as_var_node_texts<S: EvalSemantics, C: DocumentCursor>(
     body: &Expr,
     var: &str,
     bound_val: &mut OwnedValue,
-    origin: &Option<BindOrigin>,
-    cursor: Option<C>,
-) {
-    let Some(scope) = node_text::current_scope().filter(|_| node_text::accepts(bound_val)) else {
-        return;
-    };
-    let Some(bc) = cursor
-        .and_then(|a| bind_origin_cursor(origin, &a))
-        .filter(|c| !c.materializes_members_one_to_one())
-    else {
-        return;
-    };
+    bound_c: Option<C>,
+) -> Option<node_text::Guard> {
+    let bc = bound_c
+        .filter(|c| node_text::accepts(bound_val) && !c.materializes_members_one_to_one())?;
     let reads = node_text::Plan::var_reads(body, var);
-    if !reads.is_empty() {
-        put_node_texts_vec::<S, C>(bound_val, &bc, &reads, scope);
-    }
+    let (scope, guard) = (!reads.is_empty()).then(node_text::enter).flatten()?;
+    put_node_texts_vec::<S, C>(bound_val, &bc, &reads, scope);
+    Some(guard)
 }
 
 /// Put the text of each document node `expr` encodes beside its copy in `owned`, the value of the
@@ -29230,13 +29218,7 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             expr: bind,
             var,
             body,
-        } => {
-            if S::TAG == EvalTag::Yq && node_text::expr_encodes(body) {
-                each_yq_as_generic::<S, V>(expr, bind, var, body, value, optional, cursor, sink)
-            } else {
-                each_as_generic::<S, V>(expr, bind, var, body, None, value, optional, cursor, sink)
-            }
-        }
+        } => each_as_generic::<S, V>(expr, bind, var, body, None, value, optional, cursor, sink),
         Expr::YqAsWithOuter(b) => each_as_generic::<S, V>(
             expr,
             &b.expr,
@@ -33223,15 +33205,6 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
             match bound {
                 Bound::Value(mut bound_val, origin) => {
                     bound_any.set(true);
-                    if S::TAG == EvalTag::Yq && reads_var.reads {
-                        attach_as_var_node_texts::<S, _>(
-                            body,
-                            var,
-                            &mut bound_val,
-                            &origin,
-                            cursor,
-                        );
-                    }
                     // #2889: the binding holds this node's `OwnedValue` for the
                     // body's whole dynamic extent, exactly as jq's `. as $x` holds
                     // a reference to `.`'s `jv`. Registering it makes a later
@@ -33307,26 +33280,16 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                         };
                         let bound_c = cursor.and_then(|a| bind_origin_cursor(&origin, &a));
                         let origin = yq_unplaced_elem_origin::<S, V>(bound_c, expr_vc).or(origin);
-                        let mut substituted_body = substitute_bound_var_from_with_yq_slot::<S>(
+                        eval_as_substituted_body::<S, V>(
                             expr,
                             body,
                             var,
-                            &bound_val,
+                            &mut bound_val,
+                            bound_c,
                             origin,
                             yq_bind_slot,
-                        );
-                        if S::TAG == EvalTag::Yq {
-                            if let Some(c) = cursor.as_ref() {
-                                materialize_yq_update_origins(&mut substituted_body, c);
-                            }
-                        }
-                        // Restore read-only scope, outer origin, and rootness AFTER
-                        // `substitute_bound_var_from` captured the bound value's origin (#8495, #7180).
-                        let _body_scope = node_origin::restore_as_scope::<S>(&previous);
-                        let _suspend_reemit = yq_empty_reemit::suspend();
-                        let _vc = node_origin::enter_var_copy::<S>(outer_vc);
-                        eval_each_generic::<S, V>(
-                            &substituted_body,
+                            &previous,
+                            outer_vc,
                             value.clone(),
                             optional,
                             cursor,
@@ -44397,21 +44360,44 @@ fn yq_setpath_pipe_check<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-#[cold]
+/// Out-of-line substituted `as` body evaluation (ADR-0025, keeps `Expr` + `Guard` off frame).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn each_yq_as_generic<S: EvalSemantics, V: DocumentValue>(
-    whole: &Expr,
+fn eval_as_substituted_body<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
-    var: &str,
     body: &Expr,
+    var: &str,
+    bound_val: &mut OwnedValue,
+    bound_c: Option<V::Cursor>,
+    origin: Option<BindOrigin>,
+    yq_bind_slot: Option<YqBindSlot>,
+    previous: &node_origin::AsOuterGuard,
+    outer_vc: u16,
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    let _guard = node_text::enter();
-    each_as_generic::<S, V>(whole, expr, var, body, None, value, optional, cursor, sink)
+    let _var_texts = (S::TAG == EvalTag::Yq)
+        .then(|| attach_as_var_node_texts::<S, _>(body, var, bound_val, bound_c))
+        .flatten();
+    let mut substituted_body = substitute_bound_var_from_with_yq_slot::<S>(
+        expr,
+        body,
+        var,
+        bound_val,
+        origin,
+        yq_bind_slot,
+    );
+    if S::TAG == EvalTag::Yq {
+        if let Some(c) = cursor.as_ref() {
+            materialize_yq_update_origins(&mut substituted_body, c);
+        }
+    }
+    let _body_scope = node_origin::restore_as_scope::<S>(previous);
+    let _suspend_reemit = yq_empty_reemit::suspend();
+    let _vc = node_origin::enter_var_copy::<S>(outer_vc);
+    eval_each_generic::<S, V>(&substituted_body, value, optional, cursor, sink)
 }
 
 /// `eval_single`'s yq-mode pipe: [`eval_single_pipe`], raising the error yq would (#8294).

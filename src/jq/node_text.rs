@@ -51,7 +51,6 @@ pub(crate) fn carried_by(value: &OwnedValue) -> bool {
         }
 }
 
-#[inline]
 pub(crate) fn accepts(v: &OwnedValue) -> bool {
     matches!(
         v,
@@ -98,15 +97,7 @@ impl<'a> Plan<'a> {
     }
 
     pub(crate) fn of_stages(stages: &[Expr]) -> Vec<Read> {
-        if !stages.iter().any(expr_encodes) {
-            return Vec::new();
-        }
-        let mut plan = Self::default();
-        let mut nodes = alloc::vec![Vec::new()];
-        for stage in stages {
-            nodes = plan.scan(stage, &nodes);
-        }
-        plan.finish()
+        Self::default().run(stages, alloc::vec![Vec::new()])
     }
 
     pub(crate) fn rest_capture_reads(rest: &[Expr]) -> Vec<Read> {
@@ -123,15 +114,20 @@ impl<'a> Plan<'a> {
     }
 
     pub(crate) fn var_reads(body: &Expr, var: &'a str) -> Vec<Read> {
-        let mut plan = Self {
+        Self {
             var: Some(var),
             ..Self::default()
-        };
-        plan.scan(body, &[]);
-        plan.finish()
+        }
+        .run(core::slice::from_ref(body), Vec::new())
     }
 
-    fn finish(self) -> Vec<Read> {
+    fn run(mut self, stages: &[Expr], mut nodes: Vec<Vec<Step>>) -> Vec<Read> {
+        if !stages.iter().any(expr_encodes) {
+            return Vec::new();
+        }
+        for stage in stages {
+            nodes = self.scan(stage, &nodes);
+        }
         if self.writes_metadata {
             Vec::new()
         } else {
@@ -274,7 +270,7 @@ pub(crate) enum PipeTarget {
     Node(usize, usize),
 }
 
-pub(crate) use scope::{capturing, current_scope, enter, enter_pipe, peek_pipe, Guard};
+pub(crate) use scope::{capturing, enter, enter_pipe, peek_pipe, Guard};
 
 #[cfg(feature = "std")]
 mod scope {
@@ -327,11 +323,6 @@ mod scope {
     /// Whether an evaluation with texts is running.
     pub(crate) fn active() -> bool {
         RUNNING.with(|r| !r.borrow().is_empty())
-    }
-
-    #[inline]
-    pub(crate) fn current_scope() -> Option<usize> {
-        RUNNING.with(|r| r.borrow().last().copied())
     }
 
     #[inline]
@@ -388,12 +379,6 @@ mod scope {
         false
     }
 
-    #[inline]
-    pub(crate) fn current_scope() -> Option<usize> {
-        None
-    }
-
-    #[inline]
     pub(crate) fn capturing() -> bool {
         false
     }
@@ -402,7 +387,6 @@ mod scope {
         None
     }
 
-    #[inline]
     pub(crate) fn peek_pipe(_target: PipeTarget) -> Option<(usize, Vec<Read>)> {
         None
     }
