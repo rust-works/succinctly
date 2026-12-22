@@ -69560,8 +69560,13 @@ fn yq_omit_pick_of_document_object<V: DocumentValue>(
 ) -> Option<GenericResult<V>> {
     let cursor = cursor?;
     // A mapping that came over the reindex bridge carries what its keys are (#6547): `eval.rs`
-    // matches by them.
-    if cursor.bridged_key_note("").is_some() {
+    // matches by them. Under `--eval-all` (`is_open_for_documents`), a note-free reindexed
+    // document has only string keys and stamps its presentation handles directly here (#5003),
+    // because falling through would rebuild a throwaway copy outside `presentation_src`.
+    if cursor.bridged_key_note("").is_some()
+        && (cursor.word_keys_may_have_notes()
+            || !crate::jq::presentation_src::is_open_for_documents())
+    {
         return None;
     }
     // For `pick` on an unexploded alias node (`.r | pick([0x0])`), yq raises after evaluating keys.
@@ -69630,7 +69635,8 @@ fn yq_omit_pick_of_document_object<V: DocumentValue>(
                     && display == "<<"
                     && val_cursor.is_alias())
         };
-    let pushed = if surviving.iter().any(is_expanding_merge) {
+    let expanding_merge = surviving.iter().any(is_expanding_merge);
+    let pushed = if expanding_merge {
         yq_push_surviving_with_merges::<V>(&surviving, &mut result)
     } else {
         let kept = surviving.iter().zip(&selected);
@@ -69652,7 +69658,93 @@ fn yq_omit_pick_of_document_object<V: DocumentValue>(
             GenericResult::Error(e)
         });
     }
-    Some(GenericResult::Owned(OwnedValue::Object(result.finish())))
+    let mut object = result.finish();
+    if !expanding_merge && crate::jq::presentation_src::is_open() {
+        object = stamp_surviving_object_entries(object, &surviving);
+    }
+    Some(GenericResult::Owned(OwnedValue::Object(object)))
+}
+
+/// Attach per-entry presentation handles from `surviving` to a `pick`/`omit` mapping
+/// (ADR-0030 P2, #5003).
+#[cold]
+#[inline(never)]
+fn stamp_surviving_object_entries<C: DocumentCursor>(
+    object: ObjectMapOf<OwnedValue>,
+    surviving: &[(String, crate::jq::YqMatchNode<'static>, C)],
+) -> ObjectMapOf<OwnedValue> {
+    if object.has_shadows()
+        || object.len() != surviving.len()
+        || plain_document(surviving.len(), surviving.first().map(|(_, _, c)| c))
+    {
+        return object;
+    }
+    let refs: Vec<Option<SrcRef>> = surviving.iter().map(|(_, _, c)| stamp_cursor(c)).collect();
+    if refs.iter().all(Option::is_none) {
+        return object;
+    }
+    object.with_source(Rc::new(NodeSource::origin(0, 0).with_elems(refs.into())))
+}
+
+/// Attach per-element presentation handles from `cursors` to a `pick`/`omit` sequence
+/// (ADR-0030 P2, #5003).
+#[cold]
+#[inline(never)]
+fn stamp_array_cursors<C: DocumentCursor>(array: OwnedValue, cursors: &[C]) -> OwnedValue {
+    if plain_document(cursors.len(), cursors.first()) {
+        return array;
+    }
+    with_elem_sources(array, cursors.iter().map(stamp_cursor).collect())
+}
+
+/// Evaluate yq's `pick(keys)` over a document sequence under the presentation gate, stamping each
+/// kept element's document handle (ADR-0030 P2, #5003). Falls back to `None` (the bridge) for
+/// aliases, path-context keys, malformed sequences, or non-index keys so diagnostics stay identical.
+#[cold]
+#[inline(never)]
+fn yq_pick_of_document_sequence<V: DocumentValue>(
+    keys_expr: &Expr,
+    value: &V,
+    optional: bool,
+    cursor: Option<&V::Cursor>,
+) -> Option<GenericResult<V>> {
+    let cursor = cursor?;
+    if yq_unexploded_alias(cursor) || !value.is_array() {
+        return None;
+    }
+    let lowered = crate::jq::eval::yq_lower_omit_keys_meta(keys_expr);
+    let keys_expr = lowered.as_ref();
+    if needs_path_context(keys_expr) || crate::jq::eval::has_pattern_alternatives(keys_expr) {
+        return None;
+    }
+    // STYLE-0012: `.ok()?` hands malformed-sequence failures to the reindex bridge via `None`.
+    let items = value.as_array()?.collect_cursors_checked().ok()?;
+    let keys_owned =
+        match eval_single::<YqSemantics, V>(keys_expr, value.clone(), optional, Some(*cursor)) {
+            GenericResult::Owned(v) => v,
+            // STYLE-0012: `.ok()?` hands decode failures to the reindex bridge via `None`.
+            GenericResult::OneCursor(c) => to_owned_cursor::<YqSemantics, _>(&c).ok()?,
+            GenericResult::LazySeq(seq) => seq.materialize_atomic::<YqSemantics>().ok()?,
+            _ => return None,
+        };
+    let OwnedValue::Array(keys) = keys_owned else {
+        return None;
+    };
+    let mut picked = vec_with_capacity(keys.len());
+    let mut kept_cursors: Vec<V::Cursor> = vec_with_capacity(keys.len());
+    for key in &keys {
+        let idx = crate::jq::eval::yq_pick_index(key)?;
+        if let Some(item) = usize::try_from(idx).ok().and_then(|at| items.get(at)) {
+            // STYLE-0012: `.ok()?` hands decode failures to the reindex bridge via `None`.
+            picked.push(to_owned_cursor::<YqSemantics, _>(item).ok()?);
+            kept_cursors.push(*item);
+        }
+    }
+    let array = OwnedValue::array_from(picked);
+    Some(GenericResult::Owned(stamp_array_cursors(
+        array,
+        &kept_cursors,
+    )))
 }
 
 /// Whether the keys expression of an `omit` reads nothing but literals and bound variables (#8266):
@@ -70173,18 +70265,26 @@ fn yq_omit_of_document_sequence<S: EvalSemantics, V: DocumentValue>(
     if args.iter().all(Option::is_none) {
         return Some(GenericResult::OneCursor(*cursor));
     }
+    let stamp = crate::jq::presentation_src::is_open();
     let mut kept = vec_with_capacity(items.len());
+    let mut kept_cursors: Vec<V::Cursor> = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let text = index.to_string();
         let node = YqScalarNode::of_document(&text, Some("!!int"), true);
         if !args.iter().flatten().any(|arg| arg.matches(&node)) {
             // STYLE-0012: `.ok()?` hands decode failures to the bridge, as above.
             kept.push(to_owned_cursor::<S, _>(item).ok()?);
+            if stamp {
+                kept_cursors.push(*item);
+            }
         }
     }
-    Some(GenericResult::Owned(OwnedValue::Array(
-        kept.into_iter().collect(),
-    )))
+    let array = OwnedValue::array_from(kept);
+    Some(GenericResult::Owned(if stamp {
+        stamp_array_cursors(array, &kept_cursors)
+    } else {
+        array
+    }))
 }
 
 fn eval_builtin<S: EvalSemantics, V: DocumentValue>(
@@ -72821,6 +72921,18 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                         cursor.as_ref(),
                     ) {
                         return answer;
+                    }
+                }
+                if let Builtin::Pick(keys) = builtin {
+                    if crate::jq::presentation_src::is_open() {
+                        if let Some(answer) = yq_pick_of_document_sequence::<V>(
+                            keys,
+                            &value,
+                            optional,
+                            cursor.as_ref(),
+                        ) {
+                            return answer;
+                        }
                     }
                 }
             }

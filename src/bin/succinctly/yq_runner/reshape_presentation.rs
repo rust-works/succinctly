@@ -521,6 +521,7 @@ pub(super) fn contains_pick(expr: &Expr) -> bool {
         Expr::Builtin(Builtin::Pick(_) | Builtin::Omit(_)) => true,
         Expr::Paren(inner) => contains_pick(inner),
         Expr::Pipe(parts) => parts.iter().any(contains_pick),
+        Expr::Update { filter, .. } => contains_pick(filter),
         _ => false,
     }
 }
@@ -781,9 +782,10 @@ pub(super) fn assign_rhs_supported(expr: &Expr) -> bool {
         && !expr_mutates(expr)
 }
 
-/// Whether `expr` is a pure entry-list or key-list expression (optionally wrapped in `[...]` or
-/// `{...}`) whose presentation [`trace`] can replay as the right side of an assignment
-/// (`.r = (to_entries | reverse)`, `.r = [to_entries]`, `.r = {"k": to_entries}`, #9258).
+/// Whether `expr` is a pure entry-list, key-list, or `pick` expression (optionally wrapped in
+/// `[...]` or `{...}`) whose presentation [`trace`] can replay as the right side of an
+/// assignment (`.r = (to_entries | reverse)`, `.r = [to_entries]`, `.r = {"k": to_entries}`,
+/// `.c = pick(["a"])`, #9258, #5003).
 pub(super) fn assign_entries_rhs_supported(expr: &Expr) -> bool {
     fn shape_ok(expr: &Expr) -> bool {
         match super::strip_parens(expr) {
@@ -791,13 +793,13 @@ pub(super) fn assign_entries_rhs_supported(expr: &Expr) -> bool {
             Expr::Object(entries) => entries
                 .iter()
                 .all(|entry| matches!(&entry.key, ObjectKey::Literal(_)) && shape_ok(&entry.value)),
-            other => assign_rhs_supported(other),
+            other => pure_tail_stage(other) && !expr_mutates(other) && omit_is_rooted(other),
         }
     }
     succinctly::jq::walk::contains_builtin(expr, |b| {
         matches!(
             b,
-            Builtin::ToEntries | Builtin::Keys | Builtin::KeysUnsorted
+            Builtin::ToEntries | Builtin::Keys | Builtin::KeysUnsorted | Builtin::Pick(_)
         )
     }) && shape_ok(expr)
 }
@@ -2149,6 +2151,10 @@ fn is_group_by(expr: &Expr) -> bool {
     matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::GroupBy(_)))
 }
 
+fn is_pick(expr: &Expr) -> bool {
+    matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::Pick(_)))
+}
+
 fn is_write_stage(expr: &Expr) -> bool {
     matches!(
         unwrap_paren_expr(expr),
@@ -2179,7 +2185,8 @@ fn has_reshape(expr: &Expr) -> bool {
         Expr::CompoundAssign { value, .. } | Expr::Assign { value, .. } => is_load(value),
         // #8009: `.a |= env(X)` writes the decoded node, whatever `.a` was.
         // #9480: `.a |= group_by(f)` keeps each member's presentation without value matching.
-        Expr::Update { filter, .. } => is_env(filter) || is_group_by(filter),
+        // #5003: `.a |= pick(keys)` keeps each kept member's presentation (including reordered indices).
+        Expr::Update { filter, .. } => is_env(filter) || is_group_by(filter) || is_pick(filter),
         _ => false,
     }
 }
@@ -3452,10 +3459,10 @@ fn trace_at_depth(
             )?;
             (created.0 == result).then_some(created)
         }
-        // #9480: `. |= group_by(f)` and `.a.b |= group_by(f)` preserve each member's presentation
-        // by input index and keep the target sequence's own metadata (head/foot comments, flow
-        // style, anchor, tag), as yq updates the target node in place.
-        Expr::Update { path, filter } if is_group_by(filter) => {
+        // #9480, #5003: `. |= group_by(f)` / `. |= pick(keys)` and `.a.b |= ...` preserve each
+        // kept member's presentation by position and keep the target container's own metadata
+        // (head/foot comments, flow style, anchor, tag), as yq updates the target node in place.
+        Expr::Update { path, filter } if is_group_by(filter) || is_pick(filter) => {
             if matches!(unwrap_paren_expr(path), Expr::Identity) {
                 let (grouped_val, mut grouped_tree) = next(filter, input)?;
                 *grouped_tree.meta_mut() = tree.meta().clone();
@@ -3517,7 +3524,19 @@ fn trace_at_depth(
     }
 }
 
-/// Replay an array construction (`[to_entries]`, `[to_entries | reverse]`) (#9258).
+/// Drop a document-level leading header or `---` preamble carried by a traced node before placing
+/// it inside a constructed array or mapping (`.c = [pick(["a"])]`, `.c = {"k": pick(["a"])}`, #5003).
+fn strip_document_leading(tree: &mut CommentTree) {
+    if tree.meta().head_is_header() {
+        drop_head_comment(tree);
+    }
+    if tree.meta().preamble().is_some() {
+        let cleared = tree.meta().with_preamble(None);
+        tree.set_meta(cleared);
+    }
+}
+
+/// Replay an array construction (`[to_entries]`, `[to_entries | reverse]`, `[pick(["a"])]`) (#9258, #5003).
 #[cold]
 #[inline(never)]
 fn trace_array(
@@ -3529,7 +3548,8 @@ fn trace_array(
     let mut values = Vec::with_capacity(operands.len());
     let mut trees = Vec::with_capacity(operands.len());
     for operand in operands {
-        let (v, t) = trace_at_depth(operand, input, &[], depth + 1)?;
+        let (v, mut t) = trace_at_depth(operand, input, &[], depth + 1)?;
+        strip_document_leading(&mut t);
         values.push(v);
         trees.push(t);
     }
@@ -3573,6 +3593,7 @@ fn trace_object(
             return None;
         }
         let (v, mut t) = trace_at_depth(&entry.value, input, &[], depth + 1)?;
+        strip_document_leading(&mut t);
         as_mapping_entry(position, &v, &mut t);
         if is_string {
             mark_string_key(&mut keys, &key_text);

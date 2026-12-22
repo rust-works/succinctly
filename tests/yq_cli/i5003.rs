@@ -221,18 +221,119 @@ fn test_5003_c_recorded_differences() -> Result<()> {
     Ok(())
 }
 
-/// Past 1 MiB the replay is not made (it converts the whole document, where the plain route reads
-/// only what is picked), so `pick` prints the result without the kept nodes' comments.
+/// Past 1 MiB the whole-document replay is skipped (so document-level `# head` and key quoting are
+/// not replayed), while O(1) ADR-0030 source handles still preserve each kept value's presentation
+/// (`# ac`) without converting the whole document.
 #[test]
-fn test_5003_d_a_document_past_the_replay_bound_prints_plain() -> Result<()> {
+fn test_5003_d_a_document_past_the_replay_bound_keeps_value_presentation_without_full_replay(
+) -> Result<()> {
     let padding = "pad: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
         .repeat(13_000);
-    let input = format!("a: x # ac\n{padding}");
+    let input = format!("# head\n\"a\": x # ac\n{padding}");
     assert!(input.len() > 1 << 20);
     let (out, code) = run_yq_stdin("pick([\"a\"])", &input, &[])?;
-    assert_eq!((out.as_str(), code), ("a: x\n", 0));
-    let small = format!("a: x # ac\n{}", &padding[..padding.len() / 13_000 * 10]);
-    let (out, code) = run_yq_stdin("pick([\"a\"])", &small, &[])?;
     assert_eq!((out.as_str(), code), ("a: x # ac\n", 0));
+    let small = format!(
+        "# head\n\"a\": x # ac\n{}",
+        &padding[..padding.len() / 13_000 * 10]
+    );
+    let (out, code) = run_yq_stdin("pick([\"a\"])", &small, &[])?;
+    assert_eq!((out.as_str(), code), ("# head\n\"a\": x # ac\n", 0));
+    Ok(())
+}
+
+const DOC: &str = "a: | # c\n  x\nb: 2\n";
+const DOC_NESTED: &str = "a:\n  x: | # c\n    hi\nb: 2\n";
+const SEQ: &str = "- | # c1\n  x\n- |+ # c2\n  y\n\n";
+
+/// #5003: `pick(...)` and `omit(...)` inside larger filters (array/object constructions, variable
+/// bindings, pipes, `map`, `--eval-all`, chained picks across the reindex bridge, assignments, and
+/// updates) preserve block-scalar header comments and node presentation, as do the original #5003
+/// variable, `*d`, slice, and root shapes. Every output is captured live from yq v4.53.3.
+#[rustfmt::skip]
+const NESTED_ROWS: &[(&str, &str, &[&str], &str)] = &[
+    // Core #5003 nested pick on mapping with block-scalar header comment.
+    (DOC, "[pick([\"a\"])]", &[], "- a: | # c\n    x\n"),
+    (DOC, "{\"k\": pick([\"a\"])}", &[], "k:\n  a: | # c\n    x\n"),
+    (DOC, "pick([\"a\"]) as $p | [$p]", &[], "- a: | # c\n    x\n"),
+    (DOC, "pick([\"a\"]) as $p | {\"z\": $p}", &[], "z:\n  a: | # c\n    x\n"),
+    (DOC, "[pick([\"a\"])] | .[0]", &[], "a: | # c\n  x\n"),
+    (DOC_NESTED, "[pick([\"a\"]) | .a]", &[], "- x: | # c\n    hi\n"),
+    (DOC_NESTED, "pick([\"a\"]) | [.a]", &[], "- x: | # c\n    hi\n"),
+    (DOC_NESTED, "[pick([\"a\"])] | [.[0].a]", &[], "- x: | # c\n    hi\n"),
+    (DOC, "[pick([\"a\"]) | to_entries]", &[], "- - key: a\n    value: | # c\n      x\n"),
+    (DOC, "pick([\"a\"]) | with_entries(.)", &[], "a: | # c\n  x\n"),
+    (DOC, "[pick([\"b\"])]", &[], "- b: 2\n"),
+    (DOC, "[pick([])]", &[], "- {}\n"),
+    (DOC, "[pick([\"z\", \"a\"])]", &[], "- a: | # c\n    x\n"),
+    (DOC, "[select(.b == 2) | pick([\"a\"])]", &[], "- a: | # c\n    x\n"),
+    (DOC, "[omit([\"b\"])]", &[], "- a: | # c\n    x\n"),
+    (DOC, "[pick([\"a\"])]", &["-P"], "- a: | # c\n    x\n"),
+    (DOC, "[pick([\"a\"])]", &["-o=json", "-I=0"], "[{\"a\":\"x\\n\"}]\n"),
+    (DOC, "[pick([\"a\"])]", &["ea"], "- a: | # c\n    x\n"),
+    // Multiple block-scalar styles, commas, nested mapping, `map(pick(...))`, anchors & tags.
+    ("a: | # c1\n  x\nb: >- # c2\n  y\nc: |+ # c3\n  z\n\nd: 4\n", "[pick([\"c\", \"b\", \"a\"])]", &[], "- c: |+ # c3\n    z\n\n  b: >- # c2\n    y\n  a: | # c1\n    x\n"),
+    ("a: | # c1\n  x\nb: |- # c2\n  y\n", "pick([\"a\"]), pick([\"b\"])", &[], "a: | # c1\n  x\nb: |- # c2\n  y\n"),
+    ("outer:\n  a: | # c\n    x\n  b: 2\n", "[.outer | pick([\"a\"])]", &[], "- a: | # c\n    x\n"),
+    ("- a: | # c1\n    x\n  b: 1\n- a: >- # c2\n    y\n  b: 2\n", "map(pick([\"a\"]))", &[], "- a: | # c1\n    x\n- a: >- # c2\n    y\n"),
+    ("a: &anc !foo | # c\n  x\nb: *anc\n", "[pick([\"a\", \"b\"])]", &[], "- a: &anc !foo | # c\n    x\n  b: *anc\n"),
+    // Chained `pick` and `omit` across the reindex bridge (leading/trailing/none/present handles).
+    ("a: | # c\n  x\nb: 2\nc: 3\n", "pick([\"a\", \"b\"]) | [pick([\"a\"])]", &[], "- a: | # c\n    x\n"),
+    (DOC, "{\"z\": 1, \"a\": .a} | [pick([\"z\", \"a\"])]", &[], "- z: 1\n  a: | # c\n    x\n"),
+    (DOC, "{\"a\": .a, \"z\": 1} | [pick([\"a\", \"z\"])]", &[], "- a: | # c\n    x\n  z: 1\n"),
+    ("a: 1\nb: 2\n", "{\"z\": 1} | [pick([\"z\"])]", &[], "- z: 1\n"),
+    ("a: | # c\n  x\nb: 2\nc: 3\n", "omit([\"c\"]) | [omit([\"b\"])]", &[], "- a: | # c\n    x\n"),
+    (DOC, "[pick([\"a\", \"a\"])]", &["-o=json", "-I=0"], "[{\"a\":\"x\\n\",\"a\":\"x\\n\"}]\n"),
+    // Sequence `pick` and `omit` inside constructions, with literal, lazy, cursor, and bridged inputs.
+    (SEQ, "[pick([0])]", &[], "- - | # c1\n    x\n"),
+    (SEQ, "[pick([1, 0])]", &[], "- - |+ # c2\n    y\n\n  - | # c1\n    x\n"),
+    (SEQ, "{\"s\": pick([0])}", &[], "s:\n  - | # c1\n    x\n"),
+    (SEQ, "[pick([(length - 1)])]", &[], "- - |+ # c2\n    y\n\n"),
+    ("- [1]\n- | # c1\n  x\n", "[pick(.[0])]", &[], "- - | # c1\n    x\n"),
+    ("- | # c1\n  x\n", "[pick(1)]", &[], "- []\n"),
+    ("- | # c1\n  x\n", "[pick(select(false))]", &[], "- []\n"),
+    (SEQ, "pick([0, 1]) | [pick([1])]", &[], "- - |+ # c2\n    y\n\n"),
+    (SEQ, "pick([0, 1]) | [omit([0])]", &[], "- - |+ # c2\n    y\n\n"),
+    (SEQ, "[omit([0])]", &[], "- - |+ # c2\n    y\n\n"),
+    ("- x\n- y\n", "[pick([file_index])]", &[], "- - x\n"),
+    // Assignments and updates with `pick`.
+    (DOC, ".b = pick([\"a\"])", &[], "a: | # c\n  x\nb:\n  a: | # c\n    x\n"),
+    ("# head\n\"a\": | # c\n  x\nb: 2\n", ".c = pick([\"a\"])", &[], "# head\n\"a\": | # c\n  x\nb: 2\nc:\n  \"a\": | # c\n    x\n"),
+    ("# head\na: | # c\n  x\nb: 2\n", ".c = [pick([\"a\"])]", &[], "# head\na: | # c\n  x\nb: 2\nc:\n  - a: | # c\n      x\n"),
+    ("---\n# head\na: | # c\n  x\nb: 2\n", ".c = [pick([\"a\"])]", &[], "---\n# head\na: | # c\n  x\nb: 2\nc:\n  - a: | # c\n      x\n"),
+    ("---\n# head\na: | # c\n  x\nb: 2\n", ".c = {\"k\": pick([\"a\"])}", &[], "---\n# head\na: | # c\n  x\nb: 2\nc:\n  k:\n    a: | # c\n      x\n"),
+    ("m:\n  a: | # c\n    x\n  b: 2\n", ".n = (.m | pick([\"a\"]))", &[], "m:\n  a: | # c\n    x\n  b: 2\nn:\n  a: | # c\n    x\n"),
+    ("a:\n  - | # c1\n    x\n  - |+ # c2\n    y\n\n", ".b = (.a | pick([1]))", &[], "a:\n  - | # c1\n    x\n  - |+ # c2\n    y\n\nb:\n  - |+ # c2\n    y\n\n"),
+    ("m:\n  a: 1\n  b: | # c\n    x\n", ".m |= pick([\"b\"])", &[], "m:\n  b: | # c\n    x\n"),
+    ("m:\n  - y\n  - | # c\n    x\n", ".m |= pick([1])", &[], "m:\n  - | # c\n    x\n"),
+    ("# head\na: | # c\n  x\nb: 2\n", ". |= pick([\"a\"])", &[], "# head\na: | # c\n  x\n"),
+    ("m: {a: 1, b: 2} # mc\n", ".m |= pick([\"b\"])", &[], "m: {b: 2} # mc\n"),
+    // Original #5003 rows (variable copy, `*d` recursive merge, slice, root block scalar).
+    ("a: | # c\n  x\n", ". as $v | {\"z\": $v}", &[], "z:\n  a: | # c\n    x\n"),
+    ("a: | # c\n  x\nb: 1\n", ". *d {\"a\": \"n\"}", &[], "a: |- # c\n  n\nb: 1\n"),
+    ("- | # c\n  x\n- y\n", ".[0:1]", &[], "- | # c\n  x\n"),
+    ("| # c\n  x\n", "[.]", &[], "- | # c\n  x\n"),
+];
+
+#[test]
+fn test_5003_e_nested_pick_and_block_header_comments_keep_presentation() -> Result<()> {
+    for (input, filter, args, want) in NESTED_ROWS {
+        let (out, code) = run_yq_stdin(filter, input, args)?;
+        assert_eq!(code, 0, "{filter} {args:?} on {input:?}");
+        assert_eq!(&out, want, "{filter} {args:?} on {input:?}");
+    }
+    // Long plain sequence (> PER_NODE_PRESENTATION_MAX) takes the unstamped fast path.
+    let plain_seq = "- x\n".repeat(70);
+    let want_plain = format!("- - x\n{}", "  - x\n".repeat(69));
+    let (out, code) = run_yq_stdin("[omit([99])]", &plain_seq, &[])?;
+    assert_eq!((out.as_str(), code), (want_plain.as_str(), 0));
+    // Scalar and unexploded-alias `pick` still refuse in YAML mode (fallback to bridge).
+    for (input, filter) in [
+        ("5\n", "pick([\"a\"])"),
+        ("a: &a [1, 2]\nb: *a\n", "[.b | pick([0])]"),
+    ] {
+        let (_, code) = run_yq_stdin(filter, input, &[])?;
+        assert_ne!(code, 0, "{filter} on {input:?}");
+    }
     Ok(())
 }
