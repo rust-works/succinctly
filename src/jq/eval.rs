@@ -5518,7 +5518,8 @@ pub mod alias_identity {
         }
 
         // A replaced source orders and adds no more keys, as one a `del` removed (#8482, #9001).
-        let mut new_merged_mappings = vec_with_capacity(table.merged_mappings.len());
+        let mut new_merged_mappings: Vec<MergedMapping> =
+            vec_with_capacity(table.merged_mappings.len());
         for orig_mm in &table.merged_mappings {
             let mut mm = orig_mm.clone();
             for slot in &mut mm.slots {
