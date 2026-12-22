@@ -29988,7 +29988,10 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         .filter(|_| !cursor.index().is_json_sourced() && pristine_override.is_none())
     {
         let rewritten = reorder_read_as_write(cursor, &inner);
-        if rewritten.is_some() || reshape_presentation::needed(&inner) {
+        if rewritten.is_some()
+            || reshape_presentation::needed(&inner)
+            || matches!(split_reorder_read(&inner), Some((None, _)))
+        {
             let run_expr = rewritten.as_ref().unwrap_or(&inner);
             let reports_before = sink.report_count();
             let results = if rewritten.is_some() {
