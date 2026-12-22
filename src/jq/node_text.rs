@@ -51,11 +51,10 @@ pub(crate) fn carried_by(value: &OwnedValue) -> bool {
         }
 }
 
-/// Whether `value` can carry node text or a non-`!!str` source mark.
 #[inline]
-pub(crate) fn accepts(value: &OwnedValue) -> bool {
+pub(crate) fn accepts(v: &OwnedValue) -> bool {
     matches!(
-        value,
+        v,
         OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::String(_)
     )
 }
@@ -71,7 +70,6 @@ pub(crate) enum Step {
 /// Where a filter encodes a node: the path to it and the indent it is encoded at.
 pub(crate) type Read = (Vec<Step>, usize);
 
-/// Whether `expr` contains a YAML-encoding stage (`tostring`, `to_yaml`, `@yaml`).
 pub(crate) fn expr_encodes(expr: &Expr) -> bool {
     super::walk::any_subexpr(expr, &mut |e| {
         matches!(
@@ -125,9 +123,6 @@ impl<'a> Plan<'a> {
     }
 
     pub(crate) fn var_reads(body: &Expr, var: &'a str) -> Vec<Read> {
-        if !expr_encodes(body) {
-            return Vec::new();
-        }
         let mut plan = Self {
             var: Some(var),
             ..Self::default()
@@ -279,7 +274,7 @@ pub(crate) enum PipeTarget {
     Node(usize, usize),
 }
 
-pub(crate) use scope::{capturing, enter, enter_pipe, peek_pipe, Guard, PipeScope};
+pub(crate) use scope::{capturing, current_scope, enter, enter_pipe, peek_pipe, Guard};
 
 #[cfg(feature = "std")]
 mod scope {
@@ -305,24 +300,16 @@ mod scope {
     impl Drop for Guard {
         fn drop(&mut self) {
             RUNNING.with(|r| r.borrow_mut().retain(|&scope| scope != self.0));
-        }
-    }
-
-    /// Keeps a pipe's node-text scope active across all its stages (#6101).
-    #[must_use]
-    pub(crate) struct PipeScope(Guard);
-
-    impl Drop for PipeScope {
-        fn drop(&mut self) {
-            let scope = self.0 .0;
-            PIPES.with(|p| {
-                let mut stack = p.borrow_mut();
-                stack.retain(|(s, _, _)| *s != scope);
-                let any = u8::from(!stack.is_empty());
-                let cap = u8::from(stack.iter().any(|(_, t, _)| *t == PipeTarget::Capture))
-                    * FLAG_CAPTURE;
-                PIPE_FLAGS.with(|f| f.set(any | cap));
-            });
+            if PIPE_FLAGS.with(Cell::get) != 0 {
+                PIPES.with(|p| {
+                    let mut stack = p.borrow_mut();
+                    stack.retain(|(s, _, _)| *s != self.0);
+                    let any = u8::from(!stack.is_empty());
+                    let cap = u8::from(stack.iter().any(|(_, t, _)| *t == PipeTarget::Capture))
+                        * FLAG_CAPTURE;
+                    PIPE_FLAGS.with(|f| f.set(any | cap));
+                });
+            }
         }
     }
 
@@ -343,16 +330,21 @@ mod scope {
     }
 
     #[inline]
+    pub(crate) fn current_scope() -> Option<usize> {
+        RUNNING.with(|r| r.borrow().last().copied())
+    }
+
+    #[inline]
     pub(crate) fn capturing() -> bool {
         PIPE_FLAGS.with(|f| (f.get() & FLAG_CAPTURE) != 0)
     }
 
-    pub(crate) fn enter_pipe(target: PipeTarget, reads: Vec<Read>) -> Option<PipeScope> {
+    pub(crate) fn enter_pipe(target: PipeTarget, reads: Vec<Read>) -> Option<Guard> {
         let (scope, guard) = enter()?;
         PIPES.with(|p| p.borrow_mut().push((scope, target, reads)));
         let bit = FLAG_ANY | (u8::from(target == PipeTarget::Capture) * FLAG_CAPTURE);
         PIPE_FLAGS.with(|f| f.set(f.get() | bit));
-        Some(PipeScope(guard))
+        Some(guard)
     }
 
     #[inline]
@@ -364,14 +356,10 @@ mod scope {
             let mut scope = None;
             let mut merged: Vec<Read> = Vec::new();
             for (s, _, reads) in p.borrow().iter().filter(|(_, t, _)| *t == target) {
-                if scope.is_none() {
-                    scope = Some(*s);
-                    merged.clone_from(reads);
-                } else {
-                    for read in reads {
-                        if !merged.contains(read) {
-                            merged.push(read.clone());
-                        }
+                scope.get_or_insert(*s);
+                for read in reads {
+                    if !merged.contains(read) {
+                        merged.push(read.clone());
                     }
                 }
             }
@@ -388,9 +376,6 @@ mod scope {
     #[must_use]
     pub(crate) struct Guard;
 
-    #[must_use]
-    pub(crate) struct PipeScope;
-
     pub(crate) fn enter() -> Option<(usize, Guard)> {
         None
     }
@@ -404,11 +389,16 @@ mod scope {
     }
 
     #[inline]
+    pub(crate) fn current_scope() -> Option<usize> {
+        None
+    }
+
+    #[inline]
     pub(crate) fn capturing() -> bool {
         false
     }
 
-    pub(crate) fn enter_pipe(_target: PipeTarget, _reads: Vec<Read>) -> Option<PipeScope> {
+    pub(crate) fn enter_pipe(_target: PipeTarget, _reads: Vec<Read>) -> Option<Guard> {
         None
     }
 

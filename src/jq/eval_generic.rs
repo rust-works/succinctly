@@ -10043,14 +10043,11 @@ fn bridge_to_full_evaluator<S: EvalSemantics, V: DocumentValue>(
 }
 
 #[inline]
-fn pipe_node_text_scope<S: EvalSemantics, C: DocumentCursor>(
+fn pipe_node_text_scope<C: DocumentCursor>(
     exprs: &[Expr],
     cursor: Option<C>,
-) -> Option<node_text::PipeScope> {
-    if S::TAG != EvalTag::Yq || exprs.len() < 2 {
-        return None;
-    }
-    let cursor = cursor.filter(|c| !c.materializes_members_one_to_one())?;
+) -> Option<node_text::Guard> {
+    let cursor = cursor.filter(|c| exprs.len() >= 2 && !c.materializes_members_one_to_one())?;
     pipe_node_text_scope_cold(exprs, cursor.document_token(), cursor.node_id())
 }
 
@@ -10060,7 +10057,7 @@ fn pipe_node_text_scope_cold(
     exprs: &[Expr],
     doc_token: usize,
     node_id: usize,
-) -> Option<node_text::PipeScope> {
+) -> Option<node_text::Guard> {
     let (first, rest) = exprs.split_first()?;
     if !rest.iter().any(node_text::expr_encodes) {
         return None;
@@ -10116,20 +10113,20 @@ fn attach_as_var_node_texts<S: EvalSemantics, C: DocumentCursor>(
     bound_val: &mut OwnedValue,
     origin: &Option<BindOrigin>,
     cursor: Option<C>,
-) -> Option<node_text::Guard> {
-    if !node_text::accepts(bound_val) {
-        return None;
-    }
-    let bound_c = cursor
+) {
+    let Some(scope) = node_text::current_scope().filter(|_| node_text::accepts(bound_val)) else {
+        return;
+    };
+    let Some(bc) = cursor
         .and_then(|a| bind_origin_cursor(origin, &a))
-        .filter(|c| !c.materializes_members_one_to_one())?;
+        .filter(|c| !c.materializes_members_one_to_one())
+    else {
+        return;
+    };
     let reads = node_text::Plan::var_reads(body, var);
-    if reads.is_empty() {
-        return None;
+    if !reads.is_empty() {
+        put_node_texts_vec::<S, C>(bound_val, &bc, &reads, scope);
     }
-    let (scope, guard) = node_text::enter()?;
-    put_node_texts_vec::<S, C>(bound_val, &bound_c, &reads, scope);
-    Some(guard)
 }
 
 /// Put the text of each document node `expr` encodes beside its copy in `owned`, the value of the
@@ -26639,7 +26636,6 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     //
     // And remembered on the pipe node (#3886), so the walk is paid once per
     // pipe rather than once per dispatch.
-    let _pipe_texts = pipe_node_text_scope::<S, _>(exprs, cursor);
     let needs_path = whole.needs_path_context(exprs);
     if S::TAG == EvalTag::Jq
         && !needs_path
@@ -29234,7 +29230,13 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             expr: bind,
             var,
             body,
-        } => each_as_generic::<S, V>(expr, bind, var, body, None, value, optional, cursor, sink),
+        } => {
+            if S::TAG == EvalTag::Yq && node_text::expr_encodes(body) {
+                each_yq_as_generic::<S, V>(expr, bind, var, body, value, optional, cursor, sink)
+            } else {
+                each_as_generic::<S, V>(expr, bind, var, body, None, value, optional, cursor, sink)
+            }
+        }
         Expr::YqAsWithOuter(b) => each_as_generic::<S, V>(
             expr,
             &b.expr,
@@ -33221,11 +33223,15 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
             match bound {
                 Bound::Value(mut bound_val, origin) => {
                     bound_any.set(true);
-                    let _var_texts = if S::TAG == EvalTag::Yq && reads_var.reads {
-                        attach_as_var_node_texts::<S, _>(body, var, &mut bound_val, &origin, cursor)
-                    } else {
-                        None
-                    };
+                    if S::TAG == EvalTag::Yq && reads_var.reads {
+                        attach_as_var_node_texts::<S, _>(
+                            body,
+                            var,
+                            &mut bound_val,
+                            &origin,
+                            cursor,
+                        );
+                    }
                     // #2889: the binding holds this node's `OwnedValue` for the
                     // body's whole dynamic extent, exactly as jq's `. as $x` holds
                     // a reference to `.`'s `jv`. Registering it makes a later
@@ -36690,7 +36696,6 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     {
         return eval_each_pipe_flattened_yq::<S, V>(exprs, value, optional, cursor, sink);
     }
-    let _pipe_texts = pipe_node_text_scope::<S, _>(exprs, cursor);
     // The pipe's remembered answer when the caller holds the `Expr::Pipe`
     // (#3886); a sub-slice is walked.
     let needs_path = needs_path.unwrap_or_else(|| tail.needs_path_context());
@@ -44392,6 +44397,23 @@ fn yq_setpath_pipe_check<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn each_yq_as_generic<S: EvalSemantics, V: DocumentValue>(
+    whole: &Expr,
+    expr: &Expr,
+    var: &str,
+    body: &Expr,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let _guard = node_text::enter();
+    each_as_generic::<S, V>(whole, expr, var, body, None, value, optional, cursor, sink)
+}
+
 /// `eval_single`'s yq-mode pipe: [`eval_single_pipe`], raising the error yq would (#8294).
 #[inline(never)]
 fn eval_single_yq_pipe<S: EvalSemantics, V: DocumentValue>(
@@ -44401,6 +44423,7 @@ fn eval_single_yq_pipe<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> GenericResult<V> {
+    let _pipe_texts = pipe_node_text_scope(exprs, cursor);
     let whole = PipeWhole::given(expr);
     match eval_single_pipe::<S, V>(exprs, &whole, value.clone(), optional, cursor) {
         GenericResult::Error(e) => {
@@ -44424,6 +44447,7 @@ fn eval_each_yq_pipe<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    let _pipe_texts = pipe_node_text_scope(exprs, cursor);
     let flow = eval_each_pipe_generic::<S, V>(
         RestTail::whole(exprs),
         Some(pipe_needs_path_context(exprs)),
