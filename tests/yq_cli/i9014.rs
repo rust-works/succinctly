@@ -599,22 +599,20 @@ fn relink_and_equal_value_rebind_with_replaced_anchors_9014() -> Result<()> {
 }
 
 /// The limitations.md examples #9014 rewrote (`docs/compliance/yq/limitations.md`, the replaced
-/// container gaps of #9000): the gaps are pinned at succinctly's answer, with yq v4.53.3's after
-/// each, and the old equal-value example, which now matches yq.
+/// container gaps of #9000): the `+` rows now match yq v4.53.3 (#9491); the literal equal-value
+/// row stays pinned at succinctly's answer.
 #[test]
 fn rewritten_replaced_container_examples_9014() -> Result<()> {
     check(
         "items: [&p {n: 1}, *p]\nq: *p\n",
         &[
-            // yq: {"items":[{"n":5},{"n":1},{"n":3}],"q":{"n":3}}.
             (
                 r#".items = [{"n": 5}] + .items | .q.n = 3"#,
-                r#"{"items":[{"n":5},{"n":1},{"n":1}],"q":{"n":3}}"#,
+                r#"{"items":[{"n":5},{"n":1},{"n":3}],"q":{"n":3}}"#,
             ),
-            // yq: {"items":[{"n":1},{"n":4},{"n":5}],"q":{"n":4}}.
             (
                 r#".items += [{"n": 5}] | .q.n = 4"#,
-                r#"{"items":[{"n":1},{"n":1},{"n":5}],"q":{"n":4}}"#,
+                r#"{"items":[{"n":1},{"n":4},{"n":5}],"q":{"n":4}}"#,
             ),
         ],
     )?;

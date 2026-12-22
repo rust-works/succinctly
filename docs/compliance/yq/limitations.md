@@ -166,7 +166,7 @@ A write *above* an anchor or merge source, with a right side or update filter th
 In a multi-target replacing write that both replaces a container above an anchor or merge source and writes through an alias or merged key of it (`.[][] = {"k": {"n": 5}}`, `(.l[0], .q.n) = 5`, `(.q.n, .l[0]) = 5`, `.[][] += 1`, `with(.[][]; . = 5)`), each target detaches replaced containers and re-homes remaining targets onto the surviving node in turn, so later targets reach the aliases without writing into the newly replaced container ([#9014](https://github.com/rust-works/succinctly/issues/9014)).
 Three shapes still differ, each because succinctly follows a node by its position:
 
-- an alias inside the replaced container (whether moved or left at its index, such as `items[1]` under `.items = [{"n": 5}] + .items | .q.n = 3` or `.items += [..] | .q.n = 4` over `items: [&p {n: 1}, *p]` and `q: *p`) does not follow a later write (position tracking is [#2501](https://github.com/rust-works/succinctly/issues/2501));
+- an alias inside a container rebuilt by `*`, `map`, or another non-`+`/`-` operation does not follow a later write, whereas `+` and `-` (`+=`, `-=`, `=`, `|=`, `with`) detach rebuilt anchors while preserving and shifting surviving aliases ([#9491](https://github.com/rust-works/succinctly/issues/9491));
 - a new container value identical to the one it replaces is not told apart from it (`.s = {"a": {"n": 1}, "b": {"n": 1}} | .q.n = 3` over `s: {a: &p {n: 1}, b: *p}` writes the new `.s.a` too, yq writes only `q`);
 - a right side that holds any write keeps the older rule, which copies what stands at the anchor's position (`.items = [{"n": 5}] + (.items | .[0].n = 9)`).
 
@@ -209,7 +209,7 @@ consequences are recorded divergences/limitations rather than matches:
   An alias inside the removed node follows it to the positions the node lives on at, also when a write replaced the node instead ([#9269](https://github.com/rust-works/succinctly/issues/9269)).
   Only the YAML text differs: yq prints `b: *x` / `c: *x` with no `&x` anywhere (the unreadable-output case above), and here the value is written out at each position.
   So does a mapping that merged a mapping which itself merges the removed one ([#9288](https://github.com/rust-works/succinctly/issues/9288)), including an alias of that intermediate merging mapping (`c: [*x, *y]` over `e: &y {<<: *x}`) and a replaced source that itself merges (`.e = {"p": 6} | .m.p = 9` over `m: {<<: *y}`, [#9491](https://github.com/rust-works/succinctly/issues/9491)).
-  Rebuilding a container with `+`, `-`, `*`, or `map` still differs ([#9491](https://github.com/rust-works/succinctly/issues/9491)): appending to the sequence that holds the aliases ends their sharing once the declaration is gone (`del(.l[0]) | .l += [1] | .z.p = 9` over `l: [&x {p: 1}, *x]`, `z: *x` changes `z` only, where yq changes `.l[0]` too).
+  Rebuilding a container with `+` or `-` now detaches rebuilt anchors while keeping surviving aliases shared even when the value is unchanged (including `del(.l[0]) | .l += [1] | .z.p = 9`), while `*`, `map`, and merges inside rebuilt containers still differ ([#9491](https://github.com/rust-works/succinctly/issues/9491)).
   `del` and `delpaths` rebase the alias table, merged members, and write targets past removed sequence items
   ([#8762](https://github.com/rust-works/succinctly/issues/8762)), so `del(.items[0]) | .items[0].n = 9`,
   `del(.s[0]) | .s[1].k = 2`, `del(.s[0, 2])`, and multi-path `delpaths([["s",0],["x",0]])`
