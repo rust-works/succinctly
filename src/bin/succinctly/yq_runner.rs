@@ -20985,8 +20985,12 @@ fn strip_declared_anchors(root: &mut CommentTree) {
         if node.declared_anchor().is_some() {
             node.meta_mut().anchor = None;
         }
-        if let CommentTree::Object(_, _, keys) = &*node {
-            let ks: Vec<_> = keys.keys().cloned().collect();
+        if let CommentTree::Object(_, f, _) = &*node {
+            let ks: Vec<_> = f
+                .keys()
+                .filter(|k| node.key_anchor(k).is_some())
+                .cloned()
+                .collect();
             for k in &ks {
                 node.clear_key_anchor(k);
             }
