@@ -3837,9 +3837,6 @@ pub mod alias_identity {
         pre: Option<Rc<AliasTable>>,
         saved_source: Option<Option<Rc<AliasTable>>>,
         last_body: Option<Option<Rc<AliasTable>>>,
-        pre_int: Option<Rc<super::int_mapping_keys::IntKeyTable>>,
-        saved_source_int: Option<Option<Rc<super::int_mapping_keys::IntKeyTable>>>,
-        last_body_int: Option<Option<Rc<super::int_mapping_keys::IntKeyTable>>>,
         saved_load_depth: usize,
         saved_pending_loaded: LoadedTable,
         saved_branch_default: Option<LoadedTable>,
@@ -5331,9 +5328,7 @@ pub mod alias_identity {
     impl<S: super::EvalSemantics> Scope<S> {
         #[inline(always)]
         pub(crate) fn enter() -> Self {
-            if S::TAG == super::EvalTag::Yq
-                && (active() || super::int_mapping_keys::has_scope() || accepting_loaded())
-            {
+            if S::TAG == super::EvalTag::Yq && (active() || accepting_loaded()) {
                 Self(scope_push_slow(), core::marker::PhantomData)
             } else {
                 Self(SCOPE_INACTIVE, core::marker::PhantomData)
@@ -5342,10 +5337,7 @@ pub mod alias_identity {
 
         #[inline(always)]
         pub(crate) fn enter_if(cond: bool) -> Self {
-            if S::TAG == super::EvalTag::Yq
-                && cond
-                && (active() || super::int_mapping_keys::has_scope() || accepting_loaded())
-            {
+            if S::TAG == super::EvalTag::Yq && cond && (active() || accepting_loaded()) {
                 Self(scope_push_slow(), core::marker::PhantomData)
             } else {
                 Self(SCOPE_INACTIVE, core::marker::PhantomData)
@@ -5415,8 +5407,7 @@ pub mod alias_identity {
     #[inline(never)]
     fn scope_push_slow() -> u32 {
         let pre = TABLE.with(|t| t.borrow().clone());
-        let pre_int = super::int_mapping_keys::snapshot();
-        if pre.is_none() && pre_int.is_none() && !accepting_loaded() {
+        if pre.is_none() && !accepting_loaded() {
             return SCOPE_INACTIVE;
         }
         SCOPES.with(|s| {
@@ -5426,9 +5417,6 @@ pub mod alias_identity {
                 pre,
                 saved_source: None,
                 last_body: None,
-                pre_int,
-                saved_source_int: None,
-                last_body_int: None,
                 saved_load_depth: 0,
                 saved_pending_loaded: LoadedTable::None,
                 saved_branch_default: None,
@@ -5441,7 +5429,6 @@ pub mod alias_identity {
     #[inline(never)]
     fn scope_push_isolated_slow() -> u32 {
         let pre = TABLE.with(|t| t.borrow().clone());
-        let pre_int = super::int_mapping_keys::snapshot();
         let saved_load_depth = LOAD_CONSUMER_DEPTH.with(|d| d.replace(0));
         let (saved_pending_loaded, saved_branch_default) = if saved_load_depth > 0 {
             (
@@ -5455,7 +5442,7 @@ pub mod alias_identity {
         } else {
             (LoadedTable::None, None)
         };
-        if pre.is_none() && pre_int.is_none() && saved_load_depth == 0 {
+        if pre.is_none() && saved_load_depth == 0 {
             return SCOPE_INACTIVE;
         }
         SCOPES.with(|s| {
@@ -5465,9 +5452,6 @@ pub mod alias_identity {
                 pre,
                 saved_source: None,
                 last_body: None,
-                pre_int,
-                saved_source_int: None,
-                last_body_int: None,
                 saved_load_depth,
                 saved_pending_loaded,
                 saved_branch_default,
@@ -5480,18 +5464,15 @@ pub mod alias_identity {
     #[inline(never)]
     fn scope_enter_body_slow(idx: u32) {
         let cur = TABLE.with(|t| t.borrow().clone());
-        let cur_int = super::int_mapping_keys::snapshot();
-        let (pre, pre_int) = SCOPES.with(|s| {
+        let pre = SCOPES.with(|s| {
             let mut scopes = s.borrow_mut();
             let frame = &mut scopes[idx as usize];
             frame.saved_source = Some(cur);
-            frame.saved_source_int = Some(cur_int);
             frame.saved_branch_default = None;
-            (frame.pre.clone(), frame.pre_int.clone())
+            frame.pre.clone()
         });
         HAS_TABLE.with(|a| a.set(pre.is_some()));
         TABLE.with(|t| *t.borrow_mut() = pre);
-        super::int_mapping_keys::restore(pre_int);
         clear_pending_loaded();
     }
 
@@ -5520,17 +5501,11 @@ pub mod alias_identity {
     #[inline(never)]
     fn scope_exit_body_slow(idx: u32) {
         let body = TABLE.with(|t| t.borrow().clone());
-        let body_int = super::int_mapping_keys::snapshot();
-        let (src, src_int, prev_default) = SCOPES.with(|s| {
+        let (src, prev_default) = SCOPES.with(|s| {
             let mut scopes = s.borrow_mut();
             let frame = &mut scopes[idx as usize];
             frame.last_body = Some(body);
-            frame.last_body_int = Some(body_int);
-            (
-                frame.saved_source.take(),
-                frame.saved_source_int.take(),
-                frame.saved_branch_default.take(),
-            )
+            (frame.saved_source.take(), frame.saved_branch_default.take())
         });
         if let Some(prev_default) = prev_default {
             let active_default =
@@ -5548,22 +5523,15 @@ pub mod alias_identity {
             HAS_TABLE.with(|a| a.set(src.is_some()));
             TABLE.with(|t| *t.borrow_mut() = src);
         }
-        if let Some(src_int) = src_int {
-            super::int_mapping_keys::restore(src_int);
-        }
     }
 
     #[cold]
     #[inline(never)]
     fn scope_exit_body_discard_slow(idx: u32) {
-        let (src, src_int, prev_default) = SCOPES.with(|s| {
+        let (src, prev_default) = SCOPES.with(|s| {
             let mut scopes = s.borrow_mut();
             let frame = &mut scopes[idx as usize];
-            (
-                frame.saved_source.take(),
-                frame.saved_source_int.take(),
-                frame.saved_branch_default.take(),
-            )
+            (frame.saved_source.take(), frame.saved_branch_default.take())
         });
         if let Some(prev_default) = prev_default {
             BRANCH_DEFAULT.with(|b| *b.borrow_mut() = prev_default);
@@ -5572,51 +5540,38 @@ pub mod alias_identity {
             HAS_TABLE.with(|a| a.set(src.is_some()));
             TABLE.with(|t| *t.borrow_mut() = src);
         }
-        if let Some(src_int) = src_int {
-            super::int_mapping_keys::restore(src_int);
-        }
     }
 
     #[cold]
     #[inline(never)]
     fn scope_record_current_slow(idx: u32) {
         let cur = TABLE.with(|t| t.borrow().clone());
-        let cur_int = super::int_mapping_keys::snapshot();
         SCOPES.with(|s| {
             let mut scopes = s.borrow_mut();
             let frame = &mut scopes[idx as usize];
             frame.last_body = Some(cur);
-            frame.last_body_int = Some(cur_int);
         });
     }
 
     #[cold]
     #[inline(never)]
     fn scope_pop_slow(idx: u32) {
-        let (
-            restore,
-            restore_int,
-            had_body,
-            saved_load_depth,
-            saved_pending_loaded,
-            saved_branch_default,
-        ) = SCOPES.with(|s| {
-            let mut scopes = s.borrow_mut();
-            debug_assert_eq!(scopes.len(), idx as usize + 1);
-            let frame = scopes.pop().expect("balanced alias scope");
-            let had_body = frame.last_body.is_some();
-            (
-                frame.last_body.unwrap_or(frame.pre),
-                frame.last_body_int.unwrap_or(frame.pre_int),
-                had_body,
-                frame.saved_load_depth,
-                frame.saved_pending_loaded,
-                frame.saved_branch_default,
-            )
-        });
+        let (restore, had_body, saved_load_depth, saved_pending_loaded, saved_branch_default) =
+            SCOPES.with(|s| {
+                let mut scopes = s.borrow_mut();
+                debug_assert_eq!(scopes.len(), idx as usize + 1);
+                let frame = scopes.pop().expect("balanced alias scope");
+                let had_body = frame.last_body.is_some();
+                (
+                    frame.last_body.unwrap_or(frame.pre),
+                    had_body,
+                    frame.saved_load_depth,
+                    frame.saved_pending_loaded,
+                    frame.saved_branch_default,
+                )
+            });
         HAS_TABLE.with(|a| a.set(restore.is_some()));
         TABLE.with(|t| *t.borrow_mut() = restore);
-        super::int_mapping_keys::restore(restore_int);
         if saved_load_depth > 0 {
             LOAD_CONSUMER_DEPTH.with(|d| d.set(saved_load_depth));
             PENDING_LOADED.with(|p| *p.borrow_mut() = saved_pending_loaded);
@@ -5635,9 +5590,7 @@ pub mod alias_identity {
     /// the outer table. Zero-cost for `JqSemantics`.
     #[inline(always)]
     pub(crate) fn isolate_subexpr<S: super::EvalSemantics>() -> Scope<S> {
-        if S::TAG == super::EvalTag::Yq
-            && (active() || super::int_mapping_keys::has_scope() || accepting_loaded())
-        {
+        if S::TAG == super::EvalTag::Yq && (active() || accepting_loaded()) {
             Scope(scope_push_isolated_slow(), core::marker::PhantomData)
         } else {
             Scope(SCOPE_INACTIVE, core::marker::PhantomData)
@@ -7407,71 +7360,6 @@ pub mod alias_identity {
             }
             _ => None,
         }
-    }
-
-    /// Return alias-sibling copies of `path` whenever `path` lies strictly below an anchor or
-    /// live alias in the active table (#8726), so int-keyed mapping entries created or replaced
-    /// inside an anchored node also survive at every `*alias` if the anchor is later deleted.
-    pub(super) fn sibling_paths_for(doc: &OwnedValue, path: &[OwnedValue]) -> Vec<Vec<OwnedValue>> {
-        if !active() || path.is_empty() {
-            return Vec::new();
-        }
-        TABLE.with(|t| {
-            let borrow = t.borrow();
-            let Some(table) = borrow.as_ref() else {
-                return Vec::new();
-            };
-            let mut out = Vec::new();
-            for (anchor, aliases) in &table.groups {
-                if path.len() > anchor.len() && path[..anchor.len()] == anchor[..] {
-                    let suffix = &path[anchor.len()..];
-                    for alias in aliases {
-                        if same_node(doc, alias, anchor) {
-                            let mut moved = vec_with_capacity(alias.len() + suffix.len());
-                            moved.extend_from_slice(alias);
-                            moved.extend_from_slice(suffix);
-                            out.push(moved);
-                        }
-                    }
-                } else if let Some(matched) = aliases
-                    .iter()
-                    .find(|alias| path.len() > alias.len() && path[..alias.len()] == alias[..])
-                {
-                    if same_node(doc, matched, anchor) {
-                        let suffix = &path[matched.len()..];
-                        let mut moved = vec_with_capacity(anchor.len() + suffix.len());
-                        moved.extend_from_slice(anchor);
-                        moved.extend_from_slice(suffix);
-                        out.push(moved);
-                        for alias in aliases {
-                            if alias != matched && same_node(doc, alias, anchor) {
-                                let mut sib = vec_with_capacity(alias.len() + suffix.len());
-                                sib.extend_from_slice(alias);
-                                sib.extend_from_slice(suffix);
-                                out.push(sib);
-                            }
-                        }
-                    }
-                }
-            }
-            for members in &table.external_groups {
-                if let Some(matched) = members
-                    .iter()
-                    .find(|member| path.len() > member.len() && path[..member.len()] == member[..])
-                {
-                    let suffix = &path[matched.len()..];
-                    for member in members {
-                        if member != matched && same_node(doc, matched, member) {
-                            let mut sib = vec_with_capacity(member.len() + suffix.len());
-                            sib.extend_from_slice(member);
-                            sib.extend_from_slice(suffix);
-                            out.push(sib);
-                        }
-                    }
-                }
-            }
-            out
-        })
     }
 
     /// Walks `rest` from a slice member at `position`, emitting collapsed paths for branches that
@@ -10595,8 +10483,8 @@ pub mod int_mapping_keys {
     use super::alias_identity;
     use super::{
         arith_combine, get_value_at_path, literal_to_owned, push_path_components, unwrap_paren,
-        unwrap_path_component, vec_with_capacity, ArithOp, AssignOp, Builtin, Expr, NumberRepr,
-        ObjectKey, OwnedValue, YqMatchNode, YqScalarNode, YqSemantics,
+        unwrap_path_component, vec_with_capacity, Builtin, Expr, NumberRepr, ObjectKey, OwnedValue,
+        YqMatchNode, YqScalarNode, YqSemantics,
     };
 
     /// Ordered `(display_key, YqMatchNode)` list for one YAML mapping (#8262).
@@ -11064,293 +10952,6 @@ pub mod int_mapping_keys {
                 }
             }
         }
-    }
-
-    /// Merge key-node entries from `rhs` onto `base` for object `+`/`*`/`+=`/`*=` (#8262).
-    #[cold]
-    #[inline(never)]
-    fn merge_key_node_lists(base: &mut MapKeyNodeList, rhs: &[(String, YqMatchNode<'static>)]) {
-        let orig_len = base.len();
-        for (rk, rnode) in rhs {
-            if let Some(slot) = base[..orig_len]
-                .iter_mut()
-                .find(|(_, bnode)| bnode.matches(rnode))
-            {
-                slot.0.clone_from(rk);
-                slot.1.clone_from(rnode);
-            } else if let Some(slot) = base[..orig_len].iter_mut().rev().find(|(bk, _)| bk == rk) {
-                slot.1.clone_from(rnode);
-            } else {
-                base.push((rk.clone(), rnode.clone()));
-            }
-        }
-    }
-
-    /// Merge relative key-node entries `rhs_kn` into `table` under `target` (#8262).
-    ///
-    /// Mirrors updates into alias siblings when `post` is provided.
-    #[cold]
-    #[inline(never)]
-    fn merge_key_nodes_into_table(
-        table: &mut IntKeyTable,
-        target: &[OwnedValue],
-        rhs_kn: &[(Vec<OwnedValue>, MapKeyNodeList)],
-        post: Option<&OwnedValue>,
-    ) {
-        for (rel_path, rhs_list) in rhs_kn {
-            let mut full = vec_with_capacity(target.len() + rel_path.len());
-            full.extend_from_slice(target);
-            full.extend_from_slice(rel_path);
-            let apply_at = |table: &mut IntKeyTable, path: Vec<OwnedValue>| {
-                if let Some(pkey) = alias_identity::position_key(&path) {
-                    if let Some(&idx) = table.key_nodes_by_path.get(&pkey) {
-                        merge_key_node_lists(&mut table.key_nodes[idx].1, rhs_list);
-                        return;
-                    }
-                }
-                table.set_key_nodes(path, rhs_list.clone());
-            };
-            if let Some(doc) = post {
-                for sib in alias_identity::sibling_paths_for(doc, &full) {
-                    apply_at(table, sib);
-                }
-            }
-            apply_at(table, full);
-        }
-    }
-
-    /// Compute the mapping key-node entries describing the output of `stage` (#8262).
-    #[cold]
-    #[inline(never)]
-    fn key_nodes_for_expr(
-        stage: &Expr,
-        doc: Option<&OwnedValue>,
-        src_key_nodes: &[(Vec<OwnedValue>, MapKeyNodeList)],
-    ) -> MapKeyNodeEntries {
-        let stage = last_branch_expr(stage);
-        match stage {
-            Expr::Object(_) | Expr::Array(_) => {
-                let mut out = Vec::new();
-                let mut prefix = Vec::new();
-                collect_expr_key_nodes(stage, doc, src_key_nodes, &mut prefix, &mut out);
-                out
-            }
-            Expr::Arithmetic {
-                op: ArithOp::Add | ArithOp::Mul(_),
-                left,
-                right,
-                ..
-            } => {
-                let left_kn = key_nodes_for_expr(left, doc, src_key_nodes);
-                let right_kn = key_nodes_for_expr(right, doc, src_key_nodes);
-                if right_kn.is_empty() {
-                    return left_kn;
-                }
-                if left_kn.is_empty() {
-                    return right_kn;
-                }
-                let mut table = IntKeyTable::new(left_kn, None);
-                merge_key_nodes_into_table(&mut table, &[], &right_kn, None);
-                table.key_nodes
-            }
-            Expr::Pipe(stages) if !stages.is_empty() => {
-                if !src_key_nodes.is_empty() {
-                    if let Some(src) = static_steps_opt(stage, doc) {
-                        let mut out = Vec::new();
-                        shift_key_nodes_under(src_key_nodes, &src, &[], &mut out);
-                        return out;
-                    }
-                }
-                let mut cur_kn = src_key_nodes.to_vec();
-                let mut cur_doc = doc.cloned();
-                for sub in stages {
-                    match unwrap_paren(sub) {
-                        Expr::Assign { path, value } => {
-                            let mut table = IntKeyTable::new(cur_kn, None);
-                            let rhs_rel =
-                                key_nodes_for_expr(value, cur_doc.as_ref(), &table.key_nodes);
-                            if let Some(target) = static_steps_opt(path, cur_doc.as_ref()) {
-                                table.drop_under(&target);
-                                for (rel_path, list) in rhs_rel {
-                                    let mut moved =
-                                        vec_with_capacity(target.len() + rel_path.len());
-                                    moved.extend_from_slice(&target);
-                                    moved.extend_from_slice(&rel_path);
-                                    table.set_key_nodes(moved, list);
-                                }
-                            }
-                            cur_kn = table.key_nodes;
-                            cur_doc = None;
-                        }
-                        Expr::CompoundAssign {
-                            path,
-                            op: AssignOp::Add | AssignOp::Mul(_),
-                            value,
-                        } => {
-                            let mut table = IntKeyTable::new(cur_kn, None);
-                            let rhs_rel =
-                                key_nodes_for_expr(value, cur_doc.as_ref(), &table.key_nodes);
-                            if let Some(target) = static_steps_opt(path, cur_doc.as_ref()) {
-                                merge_key_nodes_into_table(&mut table, &target, &rhs_rel, None);
-                            }
-                            cur_kn = table.key_nodes;
-                            cur_doc = None;
-                        }
-                        Expr::CompoundAssign { .. } => {
-                            cur_doc = None;
-                        }
-                        _ if stage_keeps_root(sub) => {}
-                        _ => {
-                            let next_doc = cur_doc.as_ref().and_then(|d| {
-                                let steps = static_steps_opt(sub, Some(d))?;
-                                get_value_at_path(d, &steps)
-                            });
-                            cur_kn = key_nodes_for_expr(sub, cur_doc.as_ref(), &cur_kn);
-                            cur_doc = next_doc;
-                        }
-                    }
-                }
-                cur_kn
-            }
-            _ => {
-                if !src_key_nodes.is_empty() {
-                    if let Some(src) = static_steps_opt(stage, doc) {
-                        let mut out = Vec::new();
-                        shift_key_nodes_under(src_key_nodes, &src, &[], &mut out);
-                        return out;
-                    }
-                }
-                Vec::new()
-            }
-        }
-    }
-
-    /// Compute the post-`stage` [`Snapshot`] relative to `snap` (or the live table when `snap` is
-    /// `None`) for a non-root-preserving stage (`{"0": 2}`, `{0: 1}`, `[., {"0": 2}]`, `.m[0]`).
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn snapshot_after_stage(
-        snap: Option<&Snapshot>,
-        stage: &Expr,
-        doc: Option<&OwnedValue>,
-    ) -> Snapshot {
-        let key_nodes = if let Some(Snapshot(src)) = snap {
-            let src_kn: &[(Vec<OwnedValue>, MapKeyNodeList)] =
-                src.as_ref().map_or(&[], |table| table.key_nodes.as_slice());
-            key_nodes_for_expr(stage, doc, src_kn)
-        } else {
-            TABLE.with(|t| {
-                let borrow = t.borrow();
-                let src_kn: &[(Vec<OwnedValue>, MapKeyNodeList)] = borrow
-                    .as_ref()
-                    .map_or(&[], |table| table.key_nodes.as_slice());
-                key_nodes_for_expr(stage, doc, src_kn)
-            })
-        };
-        Snapshot(Some(Rc::new(IntKeyTable::new(key_nodes, None))))
-    }
-
-    /// Transition `int_mapping_keys` past a pipe `stage` relative to `snap` (or the live table
-    /// when `snap` is `None`): keeps the live table when `stage` stays at the current root, builds
-    /// an exact child table for object/array constructions and static paths, and clears it for any
-    /// other non-root value so stale root keys cannot leak into later stages (#8726).
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn enter_after_stage_from(
-        snap: Option<&Snapshot>,
-        stage: &Expr,
-        doc: Option<&OwnedValue>,
-    ) -> Option<Guard> {
-        if !has_scope() || stage_keeps_root(stage) {
-            return None;
-        }
-        Some(enter_snapshot(&snapshot_after_stage(snap, stage, doc)))
-    }
-
-    /// Transition `int_mapping_keys` past a pipe `stage` that produced an owned/computed value.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn enter_after_stage(stage: &Expr, doc: Option<&OwnedValue>) -> Option<Guard> {
-        enter_after_stage_from(None, stage, doc)
-    }
-
-    /// Precomputed compound merge (`+=` / `*=`) plan resolved against pre-merge `pristine` (#8726).
-    pub(crate) struct CompoundMergePlan<'e> {
-        targets: Vec<Vec<OwnedValue>>,
-        src_key_nodes: MapKeyNodeEntries,
-        src_doc: Option<OwnedValue>,
-        value_expr: &'e Expr,
-    }
-
-    /// Prepare a [`CompoundMergePlan`] for `+=` / `*=` when RHS is an object literal or static path.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn prepare_compound_merge<'e>(
-        pre: &OwnedValue,
-        paths: &[Expr],
-        value_expr: &'e Expr,
-    ) -> Option<CompoundMergePlan<'e>> {
-        if !has_scope() {
-            return None;
-        }
-        let rhs = last_branch_expr(value_expr);
-        let is_obj_literal = matches!(rhs, Expr::Object(_));
-        if !is_obj_literal && !has_key_nodes() {
-            return None;
-        }
-        let targets: Vec<Vec<OwnedValue>> = paths
-            .iter()
-            .filter_map(|path| alias_identity::concrete_steps(path, pre))
-            .collect();
-        if targets.is_empty() {
-            return None;
-        }
-        let src_key_nodes = TABLE.with(|t| {
-            t.borrow()
-                .as_ref()
-                .map(|table| table.key_nodes.clone())
-                .unwrap_or_default()
-        });
-        let src_doc = (!src_key_nodes.is_empty()).then(|| pre.clone());
-        Some(CompoundMergePlan {
-            targets,
-            src_key_nodes,
-            src_doc,
-            value_expr,
-        })
-    }
-
-    impl CompoundMergePlan<'_> {
-        /// Apply the prepared compound merge plan to the live table after `eval_update_multi`.
-        #[cold]
-        #[inline(never)]
-        pub(crate) fn apply(self, post: &OwnedValue) {
-            let rhs_kn =
-                key_nodes_for_expr(self.value_expr, self.src_doc.as_ref(), &self.src_key_nodes);
-            mutate_table(|table| {
-                for target in &self.targets {
-                    if !rhs_kn.is_empty() {
-                        merge_key_nodes_into_table(table, target, &rhs_kn, Some(post));
-                    }
-                }
-                table.owner_node_id = None;
-            });
-        }
-    }
-
-    fn mutate_table(f: impl FnOnce(&mut IntKeyTable)) {
-        TABLE.with(|t| {
-            let mut borrow = t.borrow_mut();
-            let Some(cur) = borrow.as_ref() else {
-                return;
-            };
-            let mut next = (**cur).clone();
-            f(&mut next);
-            let next_rc = Rc::new(next);
-            let next_state = state_of(&Some(Rc::clone(&next_rc)));
-            *borrow = Some(next_rc);
-            STATE.with(|s| s.set(next_state));
-        });
     }
 }
 
