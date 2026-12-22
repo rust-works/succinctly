@@ -8473,8 +8473,7 @@ pub mod alias_identity {
         let Some(table) = TABLE.with(|t| t.borrow().clone()) else {
             return;
         };
-        let removals = ops;
-        let ops = &RemovalIndex::new(removals);
+        let ops = &RemovalIndex::new(ops);
         // #2501: a removed anchor's node lives on in the aliases and merges that still name it.
         let removed = |pos: &[OwnedValue]| rebase_path(pos, ops).is_none();
         let replaced = Replaced {
@@ -8492,7 +8491,6 @@ pub mod alias_identity {
         super::propagate_anchor_writes_rebased(pre, post, &table.mirror_groups(pre), ops);
         let rebased = Rc::new(table.rebase(ops, pre, post));
         TABLE.with(|t| *t.borrow_mut() = Some(rebased));
-        super::int_mapping_keys::rebase(removals);
     }
 
     /// Mirrors an in-place walk pad (array extension or `null` vivification during `del()`, #8728)
@@ -10571,7 +10569,7 @@ pub mod int_mapping_keys {
     use super::{
         arith_combine, get_value_at_path, literal_to_owned, push_path_components, unwrap_paren,
         unwrap_path_component, vec_with_capacity, ArithOp, AssignOp, Builtin, Expr, NumberRepr,
-        ObjectKey, OwnedValue, RemovalOp, YqMatchNode, YqScalarNode, YqSemantics,
+        ObjectKey, OwnedValue, YqMatchNode, YqScalarNode, YqSemantics,
     };
 
     /// Ordered `(display_key, YqMatchNode)` list for one YAML mapping (#8262).
@@ -11272,232 +11270,6 @@ pub mod int_mapping_keys {
         enter_after_stage_from(None, stage, doc)
     }
 
-    /// RAII guard for a `|=` update body scoped under `prefix` (#8726): restores the outer table on
-    /// abort/no-op, or folds post-body mutations back under `prefix` via [`Self::commit`].
-    #[must_use]
-    pub(crate) struct SubpathGuard {
-        prev: Option<Rc<IntKeyTable>>,
-        prefix: Option<Vec<OwnedValue>>,
-        pre_target: Option<OwnedValue>,
-        armed: bool,
-    }
-
-    impl Drop for SubpathGuard {
-        fn drop(&mut self) {
-            if self.armed {
-                restore(self.prev.take());
-            }
-        }
-    }
-
-    impl SubpathGuard {
-        /// Fold the post-body `int_mapping_keys` state (and any literal/merge result from
-        /// `filter_expr`) back into the outer table under `self.prefix`, disarming `Drop`.
-        #[cold]
-        #[inline(never)]
-        pub(crate) fn commit(
-            mut self,
-            filter_expr: &Expr,
-            pre_target: Option<&OwnedValue>,
-            post_doc: &OwnedValue,
-        ) {
-            self.armed = false;
-            let Some(prev) = self.prev.take() else {
-                restore(None);
-                return;
-            };
-            let Some(prefix) = self.prefix.take() else {
-                restore(Some(prev));
-                return;
-            };
-            let target_doc = pre_target.or(self.pre_target.as_ref());
-            let child_kn = TABLE.with(|t| {
-                let borrow = t.borrow();
-                let cur_kn: &[(Vec<OwnedValue>, MapKeyNodeList)] = borrow
-                    .as_ref()
-                    .map_or(&[], |table| table.key_nodes.as_slice());
-                if stage_keeps_root(filter_expr) {
-                    cur_kn.to_vec()
-                } else {
-                    key_nodes_for_expr(filter_expr, target_doc, cur_kn)
-                }
-            });
-            let mut next = (*prev).clone();
-            next.drop_under(&prefix);
-            let prefix_siblings = alias_identity::sibling_paths_for(post_doc, &prefix);
-            for sib in &prefix_siblings {
-                next.drop_under(sib);
-            }
-            for (rel_path, list) in child_kn {
-                let mut full = vec_with_capacity(prefix.len() + rel_path.len());
-                full.extend_from_slice(&prefix);
-                full.extend_from_slice(&rel_path);
-                for sib in alias_identity::sibling_paths_for(post_doc, &full) {
-                    next.set_key_nodes(sib, list.clone());
-                }
-                next.set_key_nodes(full, list);
-            }
-            restore(Some(Rc::new(next)));
-        }
-    }
-
-    /// Enter a sub-table scoped to `path` on `doc` (for `.m |= del(.[0])`): shifts every entry
-    /// strictly under `path` down so the update body sees them relative to its input.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn enter_subpath_expr(path: &Expr, doc: &OwnedValue) -> SubpathGuard {
-        let prefix = alias_identity::concrete_steps(path, doc);
-        let mut shifted = Vec::new();
-        if let Some(prefix) = prefix.as_ref().filter(|_| has_key_nodes()) {
-            TABLE.with(|t| {
-                if let Some(table) = t.borrow().as_ref() {
-                    shift_key_nodes_under(&table.key_nodes, prefix, &[], &mut shifted);
-                }
-            });
-        }
-        let pre_target = prefix.as_ref().and_then(|p| get_value_at_path(doc, p));
-        let next = Some(Rc::new(IntKeyTable::new(shifted, None)));
-        let next_state = state_of(&next);
-        let prev = TABLE.with(|t| core::mem::replace(&mut *t.borrow_mut(), next));
-        STATE.with(|s| s.set(next_state));
-        SubpathGuard {
-            prev,
-            prefix,
-            pre_target,
-            armed: true,
-        }
-    }
-
-    /// Update the live table after a root update (`. |= filter_expr`) succeeds (#8726).
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn commit_root_update(filter_expr: &Expr, pre_doc: &OwnedValue) {
-        if !has_scope() || stage_keeps_root(filter_expr) {
-            return;
-        }
-        mutate_table(|table| {
-            let next = key_nodes_for_expr(filter_expr, Some(pre_doc), &table.key_nodes);
-            *table = IntKeyTable::new(next, None);
-        });
-    }
-
-    /// Rebase the recorded key-node lists past `ops`.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn rebase(ops: &[RemovalOp]) {
-        if ops.is_empty() || !has_key_nodes() {
-            return;
-        }
-        let next = TABLE.with(|t| {
-            let borrow = t.borrow();
-            let table = borrow.as_ref()?;
-            // Each removal on its own, built once: the mappings below all ask the same ones.
-            let each: Vec<_> = ops
-                .iter()
-                .map(|op| alias_identity::RemovalIndex::new(core::slice::from_ref(op)))
-                .collect();
-            let mut rebased_kn: MapKeyNodeEntries = vec_with_capacity(table.key_nodes.len());
-            for (path, list) in &table.key_nodes {
-                let mut cur_path = path.clone();
-                let mut cur_list = list.clone();
-                let mut alive = true;
-                for (op, removal) in ops.iter().zip(&each) {
-                    match op {
-                        RemovalOp::ObjectKeys(container, keys)
-                            if container.as_slice() == cur_path.as_slice() =>
-                        {
-                            cur_list.retain(|(d, _)| !keys.iter().any(|k| k == d));
-                        }
-                        _ => match alias_identity::rebase_path(&cur_path, removal) {
-                            Some(moved) => cur_path = moved,
-                            None => {
-                                alive = false;
-                                break;
-                            }
-                        },
-                    }
-                }
-                if alive && !cur_list.is_empty() {
-                    rebased_kn.push((cur_path, cur_list));
-                }
-            }
-            Some(Rc::new(IntKeyTable::new(rebased_kn, None)))
-        });
-        if let Some(next) = next {
-            let next_state = state_of(&Some(Rc::clone(&next)));
-            TABLE.with(|t| *t.borrow_mut() = Some(next));
-            STATE.with(|s| s.set(next_state));
-        }
-    }
-
-    /// Precomputed subtree assignment plan resolved against pre-assignment `pristine` so
-    /// self-overwriting paths (`.a = .a[0]`, `.a = .a[-1]`) and multi-path assigns (`(.a, .b) = .a`)
-    /// read pre-assignment coordinates and key nodes (#8726).
-    pub(crate) struct SubtreeAssignPlan {
-        targets: Vec<Vec<OwnedValue>>,
-        rhs_key_nodes: MapKeyNodeEntries,
-    }
-
-    /// Prepare a [`SubtreeAssignPlan`] against `pre` before `fork_rhs_over_paths` mutates it.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn prepare_subtree_assign(
-        pre: &OwnedValue,
-        paths: &[Expr],
-        value_expr: &Expr,
-    ) -> Option<SubtreeAssignPlan> {
-        if !has_scope() {
-            return None;
-        }
-        let targets: Vec<Vec<OwnedValue>> = paths
-            .iter()
-            .filter_map(|path| alias_identity::concrete_steps(path, pre))
-            .collect();
-        if targets.is_empty() {
-            return None;
-        }
-        let rhs_key_nodes = TABLE.with(|t| {
-            let borrow = t.borrow();
-            let src_kn: &[(Vec<OwnedValue>, MapKeyNodeList)] = borrow
-                .as_ref()
-                .map_or(&[], |table| table.key_nodes.as_slice());
-            key_nodes_for_expr(value_expr, Some(pre), src_kn)
-        });
-        if !has_key_nodes() && rhs_key_nodes.is_empty() {
-            return None;
-        }
-        Some(SubtreeAssignPlan {
-            targets,
-            rhs_key_nodes,
-        })
-    }
-
-    impl SubtreeAssignPlan {
-        /// Apply the prepared subtree assignment plan to the live table after assignment succeeds.
-        #[cold]
-        #[inline(never)]
-        pub(crate) fn apply(self, post: &OwnedValue) {
-            mutate_table(|table| {
-                for target in &self.targets {
-                    table.drop_under(target);
-                    for sib in alias_identity::sibling_paths_for(post, target) {
-                        table.drop_under(&sib);
-                    }
-                    for (rel_path, list) in &self.rhs_key_nodes {
-                        let mut moved = vec_with_capacity(target.len() + rel_path.len());
-                        moved.extend_from_slice(target);
-                        moved.extend_from_slice(rel_path);
-                        for sib in alias_identity::sibling_paths_for(post, &moved) {
-                            table.set_key_nodes(sib, list.clone());
-                        }
-                        table.set_key_nodes(moved, list.clone());
-                    }
-                }
-                table.owner_node_id = None;
-            });
-        }
-    }
-
     /// Precomputed compound merge (`+=` / `*=`) plan resolved against pre-merge `pristine` (#8726).
     pub(crate) struct CompoundMergePlan<'e> {
         targets: Vec<Vec<OwnedValue>>,
@@ -11585,7 +11357,7 @@ pub mod int_mapping_keys {
     use alloc::string::String;
     use alloc::vec::Vec;
 
-    use super::{Expr, OwnedValue, RemovalOp, YqMatchNode};
+    use super::{Expr, OwnedValue, YqMatchNode};
 
     /// Ordered `(display_key, YqMatchNode)` list for one YAML mapping (#8262).
     pub type MapKeyNodeList = Vec<(String, YqMatchNode<'static>)>;
@@ -11599,27 +11371,6 @@ pub mod int_mapping_keys {
     /// No-op RAII guard for `--eval-all` key-node snapshots on `no_std` builds.
     #[must_use]
     pub struct EvalAllKeyNodesGuard;
-
-    /// No-op subpath RAII guard for `no_std` builds.
-    #[must_use]
-    pub(crate) struct SubpathGuard;
-
-    impl SubpathGuard {
-        pub(crate) fn commit(
-            self,
-            _filter_expr: &Expr,
-            _pre_target: Option<&OwnedValue>,
-            _post_doc: &OwnedValue,
-        ) {
-        }
-    }
-
-    /// No-op subtree assignment plan for `no_std` builds.
-    pub(crate) struct SubtreeAssignPlan;
-
-    impl SubtreeAssignPlan {
-        pub(crate) fn apply(self, _post: &OwnedValue) {}
-    }
 
     /// No-op compound merge plan for `no_std` builds.
     pub(crate) struct CompoundMergePlan<'e>(core::marker::PhantomData<&'e Expr>);
@@ -11721,22 +11472,6 @@ pub mod int_mapping_keys {
     }
 
     pub(crate) fn enter_after_stage(_stage: &Expr, _doc: Option<&OwnedValue>) -> Option<Guard> {
-        None
-    }
-
-    pub(crate) fn enter_subpath_expr(_path: &Expr, _doc: &OwnedValue) -> SubpathGuard {
-        SubpathGuard
-    }
-
-    pub(crate) fn commit_root_update(_filter_expr: &Expr, _pre_doc: &OwnedValue) {}
-
-    pub(crate) fn rebase(_ops: &[RemovalOp]) {}
-
-    pub(crate) fn prepare_subtree_assign(
-        _pre: &OwnedValue,
-        _paths: &[Expr],
-        _value_expr: &Expr,
-    ) -> Option<SubtreeAssignPlan> {
         None
     }
 
@@ -62075,9 +61810,6 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // container no-op flags are simply `S::TAG == EvalTag::Yq` here, unlike
     // `eval_update`'s operator-gated `scalar_noop`).
     let yq_noop = S::TAG == EvalTag::Yq;
-    let assign_int_plan = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
-        .then(|| int_mapping_keys::prepare_subtree_assign(&pristine, &paths, value_expr))
-        .flatten();
     let reread = |doc: &OwnedValue| yq_reread_rhs::<W, S>(value_expr, &input, doc, optional);
     let again = if of_the_list {
         None
@@ -62092,7 +61824,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             &reread,
         )
     };
-    let out = fork_rhs_over_paths::<W, _>(
+    fork_rhs_over_paths::<W, _>(
         pristine,
         &paths,
         rhs_values,
@@ -62115,11 +61847,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             set_path::<S>(result, path, value, ScalarNoop::from(yq_noop), yq_noop)
                 .map_err(EvalEscape::from)
         },
-    );
-    if let (Some(plan), QueryResult::Owned(ref doc)) = (assign_int_plan, &out) {
-        plan.apply(doc);
-    }
-    out
+    )
 }
 
 /// Evaluate update assignment: `.path |= filter`
@@ -63360,10 +63088,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let defer_deletes = S::TAG == EvalTag::Jq && paths.len() > 1;
     let mut deletes = DeferredUpdateDeletes::default();
     let mut self_del_log = (S::TAG == EvalTag::Yq
-        && (paths.len() > 1
-            || pre.is_some()
-            || yq_self_delete_log::is_recording()
-            || int_mapping_keys::has_key_nodes()))
+        && (paths.len() > 1 || pre.is_some() || yq_self_delete_log::is_recording()))
     .then(DeleteRemovals::default);
     let mut untouched = true;
     let mut last_rebased_idx = 0usize;
@@ -63469,17 +63194,6 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // #8462: capture alias status before entering `_body` (which disables `alias_identity`).
         let alias_slice = yq_alias_slice_split::<S>(&result, path);
         let target_is_alias = S::TAG == EvalTag::Yq && !root_path && target_was_alias[idx];
-        let pre_root_for_int = (S::TAG == EvalTag::Yq
-            && root_path
-            && alias_slice.is_none()
-            && int_mapping_keys::has_scope()
-            && !int_mapping_keys::stage_keeps_root(filter_expr))
-        .then(|| result.clone());
-        let mut int_sub = (S::TAG == EvalTag::Yq
-            && !root_path
-            && alias_slice.is_none()
-            && int_mapping_keys::has_scope())
-        .then(|| int_mapping_keys::enter_subpath_expr(path, &result));
         let mut slice_handled = false;
         let outcome = if let Some((prefix, tail)) = alias_slice {
             let _body = pre.is_some().then(alias_identity::enter_update_body);
@@ -63549,15 +63263,6 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 {
                     yq_update_self_delete::mark_deleted();
                 }
-                if step == UpdateStep::Wrote {
-                    if let Some(sub) = int_sub.take() {
-                        sub.commit(filter_expr, None, pre.as_ref().unwrap_or(&result));
-                    } else if let Some(pre_root) = pre_root_for_int {
-                        int_mapping_keys::commit_root_update(filter_expr, &pre_root);
-                    }
-                } else {
-                    drop(int_sub.take());
-                }
                 if step.wrote() {
                     untouched = false;
                 }
@@ -63575,9 +63280,6 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         }
                         if idx + 1 < paths.len() {
                             rebase_remaining_update_paths(&mut paths[idx + 1..], &step_ops);
-                        }
-                        if int_mapping_keys::has_key_nodes() {
-                            int_mapping_keys::rebase(&step_ops);
                         }
                         if let Some(prev) = pre.as_mut() {
                             let flushed = if last_rebased_idx <= idx {
@@ -63802,8 +63504,6 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                 at_anchor,
             } => {
                 for live_path in &live_paths {
-                    let mut int_sub = int_mapping_keys::has_scope()
-                        .then(|| int_mapping_keys::enter_subpath_expr(live_path, &result));
                     let outcome = {
                         let _body = alias_identity::enter_update_body();
                         let _suspend_log = yq_self_delete_log::suspend();
@@ -63826,13 +63526,6 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                             {
                                 yq_update_self_delete::mark_deleted();
                             }
-                            if step == UpdateStep::Wrote {
-                                if let Some(sub) = int_sub.take() {
-                                    sub.commit(cfg.filter_expr, None, &step_pre);
-                                }
-                            } else {
-                                drop(int_sub.take());
-                            }
                             if step.wrote() {
                                 untouched = false;
                             }
@@ -63854,9 +63547,6 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                     }
                     if idx + 1 < paths.len() {
                         rebase_remaining_update_paths(&mut paths[idx + 1..], &step_ops);
-                    }
-                    if int_mapping_keys::has_key_nodes() {
-                        int_mapping_keys::rebase(&step_ops);
                     }
                     alias_identity::mirror_and_rebase_after_del(&step_pre, &mut result, &step_ops);
                 } else {
@@ -63889,14 +63579,6 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                 let root_path = is_root_path(path);
                 let alias_slice = yq_alias_slice_split::<S>(&result, path);
                 let target_is_alias = !root_path && target_was_alias[idx];
-                let pre_root_for_int = (root_path
-                    && alias_slice.is_none()
-                    && int_mapping_keys::has_scope()
-                    && !int_mapping_keys::stage_keeps_root(cfg.filter_expr))
-                .then(|| result.clone());
-                let mut int_sub =
-                    (!root_path && alias_slice.is_none() && int_mapping_keys::has_scope())
-                        .then(|| int_mapping_keys::enter_subpath_expr(path, &result));
                 let outcome = if let Some((prefix, tail)) = alias_slice {
                     let _body = alias_identity::enter_update_body();
                     let _suspend_log = (!prefix.is_empty()).then(yq_self_delete_log::suspend);
@@ -63962,15 +63644,6 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                         if step == UpdateStep::SelfDeleted && yq_update_self_delete::is_armed() {
                             yq_update_self_delete::mark_deleted();
                         }
-                        if step == UpdateStep::Wrote {
-                            if let Some(sub) = int_sub.take() {
-                                sub.commit(cfg.filter_expr, None, &step_pre);
-                            } else if let Some(pre_root) = pre_root_for_int {
-                                int_mapping_keys::commit_root_update(cfg.filter_expr, &pre_root);
-                            }
-                        } else {
-                            drop(int_sub.take());
-                        }
                         if step.wrote() {
                             untouched = false;
                         }
@@ -63984,9 +63657,6 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                             }
                             if idx + 1 < paths.len() {
                                 rebase_remaining_update_paths(&mut paths[idx + 1..], &step_ops);
-                            }
-                            if int_mapping_keys::has_key_nodes() {
-                                int_mapping_keys::rebase(&step_ops);
                             }
                             alias_identity::mirror_and_rebase_after_del(
                                 &step_pre,
@@ -138093,9 +137763,7 @@ fn delete_redirected_paths(
             if trie.root_is_terminal() {
                 return Ok(OwnedValue::Null);
             }
-            let mut log = (alias_identity::active()
-                || (yq_mode && int_mapping_keys::has_key_nodes()))
-            .then(DeleteRemovals::default);
+            let mut log = alias_identity::active().then(DeleteRemovals::default);
             let mut doc =
                 delete_trie_apply_recording(doc, &trie, DELETE_TRIE_ROOT, yq_mode, log.as_mut())?;
             if let Some(log) = &mut log {
@@ -138104,12 +137772,7 @@ fn delete_redirected_paths(
                 }
             }
             match log {
-                Some(log) if alias_identity::active() => {
-                    alias_identity::mirror_and_rebase_after_del(pre, &mut doc, &log.ops);
-                }
-                Some(log) => {
-                    int_mapping_keys::rebase(&log.ops);
-                }
+                Some(log) => alias_identity::mirror_and_rebase_after_del(pre, &mut doc, &log.ops),
                 None => alias_identity::mirror_after_write(pre, &mut doc),
             }
             Ok(doc)
@@ -144074,14 +143737,8 @@ fn yq_del_walk_on_owned<'a, W: Clone + AsRef<[u64]>>(
         }
     }
     let trie = builder.finish();
-    let mut log = int_mapping_keys::has_key_nodes().then(DeleteRemovals::default);
-    match delete_trie_apply_recording(result, &trie, DELETE_TRIE_ROOT, true, log.as_mut()) {
-        Ok(doc) => {
-            if let Some(log) = log {
-                int_mapping_keys::rebase(&log.ops);
-            }
-            QueryResult::Owned(doc)
-        }
+    match delete_trie_apply(result, &trie, DELETE_TRIE_ROOT, true) {
+        Ok(doc) => QueryResult::Owned(doc),
         Err(e) => suppress_or_raise(e, optional),
     }
 }
@@ -144492,20 +144149,10 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         drop(resolved);
         drop(chains);
         let yq_mode = S::TAG == EvalTag::Yq;
-        let mut log = (yq_mode && int_mapping_keys::has_key_nodes()).then(DeleteRemovals::default);
-        return match delete_trie_apply_recording(
-            result,
-            &trie,
-            DELETE_TRIE_ROOT,
-            yq_mode,
-            log.as_mut(),
-        ) {
+        return match delete_trie_apply(result, &trie, DELETE_TRIE_ROOT, yq_mode) {
             Ok(mut result) => {
                 if let Some(pre) = &del_pre {
                     alias_identity::mirror_after_write(pre, &mut result);
-                }
-                if let Some(log) = log {
-                    int_mapping_keys::rebase(&log.ops);
                 }
                 QueryResult::Owned(result)
             }
@@ -144629,11 +144276,9 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 _ => {}
             }
         }
-        if S::TAG == EvalTag::Yq && (del_pre.is_some() || int_mapping_keys::has_key_nodes()) {
-            if del_pre.is_some() {
-                if let Some(container) = extract_merge_delete_container(effective_path) {
-                    clear_merge_keys_at(&mut result, container, &mut del_ops);
-                }
+        if del_pre.is_some() {
+            if let Some(container) = extract_merge_delete_container(effective_path) {
+                clear_merge_keys_at(&mut result, container, &mut del_ops);
             }
             collect_single_del_removals(&result, effective_path, &mut del_ops);
         }
@@ -144651,12 +144296,8 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             };
         }
     }
-    if S::TAG == EvalTag::Yq {
-        if let Some(pre) = &del_pre {
-            alias_identity::mirror_and_rebase_after_del(pre, &mut result, &del_ops);
-        } else if !del_ops.is_empty() {
-            int_mapping_keys::rebase(&del_ops);
-        }
+    if let Some(pre) = &del_pre {
+        alias_identity::mirror_and_rebase_after_del(pre, &mut result, &del_ops);
     }
     QueryResult::Owned(result)
 }
@@ -151835,8 +151476,6 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         }
                     }
                     collect_delpath_removals(pre, path, &mut ops);
-                } else if int_mapping_keys::has_key_nodes() {
-                    collect_delpath_removals(&v, path, &mut ops);
                 }
                 v = if path.is_empty() {
                     root_deleted = true;
@@ -151854,8 +151493,6 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 };
                 if let Some(pre) = &pre {
                     alias_identity::mirror_and_rebase_after_del(pre, &mut v, &ops);
-                } else if !ops.is_empty() {
-                    int_mapping_keys::rebase(&ops);
                 }
             }
             Ok(v)
