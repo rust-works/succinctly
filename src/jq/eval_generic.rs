@@ -33229,6 +33229,11 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    if S::TAG == EvalTag::Yq {
+        if let Some(r) = super::eval::alias_identity::rewrite_var_rebind(expr, var, body) {
+            return eval_each_generic::<S, V>(&r, value, optional, cursor, sink);
+        }
+    }
     // #8210 (yq union/with_dtf), #8488 (yq slice binds, including shadowed `YqAsWithOuter`), and
     // #8611 Decision D2-b (jq position extensions): one shared out-of-line branch keeps
     // `each_as_generic`'s debug stack frame at or below ADR-0025's floor.
@@ -62659,31 +62664,28 @@ fn yq_inherited_bind_slot(expr: &Expr) -> InheritedBindSlot {
         return InheritedBindSlot::NotFromVar;
     };
     let mut slot = tv.yq_bind_slot.clone();
-    let mut child_steps = Some(Vec::new());
+    let mut steps = Some(Vec::new());
     for stage in &stages[1..] {
+        let s = strip_parens(stage);
         if yq_bind_stage_preserves_slot(stage) {
-            if !matches!(
-                strip_parens(stage),
-                Expr::Identity | Expr::Builtin(Builtin::Select(_))
-            ) {
-                child_steps = None;
+            if !matches!(s, Expr::Identity | Expr::Builtin(Builtin::Select(_))) {
+                steps = None;
             }
         } else if yq_bind_stage_steps_child(stage) {
-            match (child_steps.as_mut(), strip_parens(stage)) {
-                (Some(s), Expr::Field(n)) => s.push(OwnedValue::String(n.as_str().into())),
-                (Some(s), Expr::Index { idx, key: None }) if *idx >= 0 => {
-                    s.push(OwnedValue::Int(*idx));
+            match (steps.as_mut(), s) {
+                (Some(v), Expr::Field(n)) => v.push(OwnedValue::String(n.as_str().into())),
+                (Some(v), Expr::Index { idx, key: None }) if *idx >= 0 => {
+                    v.push(OwnedValue::Int(*idx));
                 }
-                _ => child_steps = None,
+                _ => steps = None,
             }
             slot = Some(YqBindSlot::Detached(None));
         } else {
-            slot = None;
-            child_steps = None;
+            (slot, steps) = (None, None);
         }
     }
     if let (Some(YqBindSlot::Detached(st)), Some(steps)) =
-        (&mut slot, child_steps.filter(|s| !s.is_empty()))
+        (&mut slot, steps.filter(|s| !s.is_empty()))
     {
         *st = crate::jq::eval::alias_identity::descend_bound_stamp(tv, &steps);
     }
@@ -62768,15 +62770,18 @@ pub(crate) fn yq_bind_slot_from_origin<C: DocumentCursor>(
 }
 
 fn live_yq_bind_slot(steps: Vec<YqBindStep>) -> Option<YqBindSlot> {
-    let stamp = super::expr::BindStamp {
-        writes: crate::jq::eval::alias_identity::write_count(),
-        link: crate::jq::eval::alias_identity::bound_link(&steps),
-    };
     if steps.is_empty() && !yq_update_self_delete_is_armed() {
-        (!matches!(stamp.link, super::expr::BoundLink::Unknown))
-            .then(|| YqBindSlot::Built(Some(stamp)))
+        crate::jq::eval::alias_identity::bound_stamp_for_expr(&Expr::Identity)
+            .map(|s| YqBindSlot::Built(Some(s)))
     } else {
-        Some(YqBindSlot::Live(steps, stamp))
+        let link = crate::jq::eval::alias_identity::bound_link(&steps);
+        Some(YqBindSlot::Live(
+            steps,
+            super::expr::BindStamp {
+                writes: crate::jq::eval::alias_identity::write_count(),
+                link,
+            },
+        ))
     }
 }
 

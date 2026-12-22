@@ -5979,7 +5979,7 @@ pub fn is_yq_map_over_the_list(head: &Expr, last: &Expr) -> bool {
 /// against it (#2643). Not a name the parser produces (`$` followed by an identifier), like
 /// [`JOIN_IDX_VAR`] and [`VALUE_ARG_VAR`], so it never collides with a user variable; a nest of
 /// such rebinds shadows it lexically, innermost first.
-const VAR_WRITE_INPUT: &str = "#in";
+pub(crate) const VAR_WRITE_INPUT: &str = "#in";
 
 /// The path of a var-rooted write target, after the variable: `$y.b` is `.b`, `$y[0].c` is
 /// `[0].c`, a bare `$y` is `.`, and a comma of such paths (`$y.a, $y.b`) is a comma of their
