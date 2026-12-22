@@ -29773,7 +29773,7 @@ fn single_interpolation_slot(expr: &Expr) -> Option<&Expr> {
     let [succinctly::jq::StringPart::Expr(slot)] = parts.as_slice() else {
         return None;
     };
-    match slot {
+    match slot.as_ref() {
         Expr::Pipe(stages)
             if matches!(
                 stages.as_slice(),
@@ -29783,7 +29783,7 @@ fn single_interpolation_slot(expr: &Expr) -> Option<&Expr> {
                 ]
             ) =>
         {
-            Some(slot)
+            Some(slot.as_ref())
         }
         _ => None,
     }
