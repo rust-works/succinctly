@@ -47,7 +47,7 @@ fn copied_collected_assigned_and_bound_alias_writes_match_yq_9445() -> Result<()
         (BASE, ".svcs.a as $a | ($a.env.X = 9) | .x", r#"{"env":{"X":9}}"#),
         (BASE, ".svcs as $s | ($s.a.env.X, .n) += 1 | [.x.env.X, .n]", "[2,1]"),
         (BASE, r#".svcs as $s | "env" as $k | ($s.a[$k].X = 9) | .x"#, r#"{"env":{"X":9}}"#),
-        (BASE, r#".svcs as $s | "env" as $k | ($s.a[$k] |= (.X = 9)) | .x"#, r#"{"env":{"X":9}}"#),
+        (BASE, r#".svcs as $s | "env" as $k | ($s.a[$k], .n) |= (.X = 9) | .x"#, r#"{"env":{"X":9}}"#),
         (BASE, ".svcs as $s | del($s.a | select(true)) | .x", r#"{"env":{"X":1}}"#),
         (BASE, r#".svcs as $s | del($s.a.env.X | select(key == "X"), .n) | $s"#, r#"{"a":{"env":{}},"b":{"env":{}}}"#),
         (BASE, ".svcs as $s | ($s.a |= (.env.X = 9)) | .x", r#"{"env":{"X":9}}"#),

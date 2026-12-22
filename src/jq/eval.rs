@@ -3893,9 +3893,6 @@ pub mod alias_identity {
             for p in self.external_groups.iter().filter_map(|m| m.first()) {
                 add(p, p.as_slice());
             }
-            for (_, p) in self.merged.iter().filter_map(|m| m.write_home.split_last()) {
-                add(p, p);
-            }
             for s in self.merged_mappings.iter().flat_map(|m| &m.slots) {
                 if let MergedSlot::Merge(ss) = s {
                     ss.iter()
@@ -7286,6 +7283,19 @@ pub mod alias_identity {
             _ => false,
         }
     }
+    fn push_var_comps(out: &mut Vec<Expr>, expr: &Expr) {
+        let mut raw = Vec::new();
+        push_path_components(&mut raw, expr);
+        for c in raw {
+            match c {
+                Expr::IndexExpr { target, key } if *target != Expr::Identity => {
+                    push_var_comps(out, &target);
+                    out.push(Expr::index_by(Expr::Identity, *key));
+                }
+                other => out.push(other),
+            }
+        }
+    }
     fn rewrite_var_inner(path: &Expr, through: bool) -> Option<Expr> {
         if let Expr::Comma(bs) = unwrap_paren(path) {
             let (mut hit, mut next) = (false, vec_with_capacity(bs.len()));
@@ -7297,18 +7307,10 @@ pub mod alias_identity {
             return hit.then_some(Expr::Comma(next));
         }
         let mut comps = Vec::new();
-        push_path_components(&mut comps, path);
+        push_var_comps(&mut comps, path);
         let (first, tail) = comps.split_first()?;
-        let tv = match unwrap_path_component(first).0 {
-            Expr::TrackedVar(tv) => tv,
-            Expr::IndexExpr { target, key } => {
-                let h = Expr::IndexExpr {
-                    target: Box::new(rewrite_var_inner(target, true)?),
-                    key: key.clone(),
-                };
-                return Some(rebuild([core::slice::from_ref(&h), tail].concat()));
-            }
-            _ => return None,
+        let Expr::TrackedVar(tv) = unwrap_path_component(first).0 else {
+            return None;
         };
         let bound = bound_aliases_of(tv)?;
         with_table(|tbl| {
@@ -7390,13 +7392,13 @@ pub mod alias_identity {
             return None;
         }
         let below = super::writes_only_below_target(filter);
-        let out = rewrite_var_inner(path, below)
+        rewrite_var_inner(path, below)
             .map(|t| Expr::Update {
                 path: Box::new(t),
                 filter: Box::new(filter.clone()),
             })
-            .or_else(|| below.then(|| rewrite_var_write(path, filter, true))?)?;
-        Some(Box::new(out))
+            .or_else(|| below.then(|| rewrite_var_write(path, filter, true))?)
+            .map(Box::new)
     }
     #[cold]
     #[inline(never)]
