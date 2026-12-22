@@ -5073,7 +5073,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 let start = self.pos;
                 // #6295: after a `...` the gap is not yq's header (its slurp only takes the head of the
                 // input), so a tab-only line there is go-yaml's refused one, not an empty line.
-                if self.documents_started >= 1
+                if (self.documents_started >= 1 || (self.yq_mode && !self.yq_header_slurped))
                     && self.is_line_start_at(start)
                     && self.tab_only_line_indent(start).is_some()
                 {

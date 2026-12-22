@@ -1,7 +1,4 @@
-//! #9237: `from_yaml` around byte-order marks (`U+FEFF`): indicators/markers after a CRLF header
-//! mark, lone `\r` in marked headers, skipped marks before `---`/`...`, unseparated second root
-//! nodes, inline `<<` merge rendering, and tab-only lines without a slurped header. Every row was
-//! verified live against yq v4.53.3 (`strenv(V) | from_yaml`, `-n -o=json -I=0`).
+//! #9237: `from_yaml` around byte-order marks (`U+FEFF`), verified live against yq v4.53.3.
 
 use std::process::Command;
 
@@ -13,8 +10,10 @@ fn yq(args: &[&str], text: &str) -> Result<(String, Option<i32>)> {
         .args(args)
         .env("V", text)
         .output()?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    Ok((stdout, out.status.code()))
+    Ok((
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        out.status.code(),
+    ))
 }
 
 #[test]
