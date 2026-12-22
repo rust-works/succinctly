@@ -60971,7 +60971,7 @@ fn yq_flatten_with_sources(
             out.0.extend_from_slice(items);
             match srcs {
                 Some(srcs) => out.1.extend_from_slice(srcs),
-                None => out.1.extend(core::iter::repeat(None).take(items.len())),
+                None => out.1.extend(core::iter::repeat_n(None, items.len())),
             }
             return;
         }
