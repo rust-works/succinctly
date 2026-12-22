@@ -16613,7 +16613,10 @@ fn propagate_assign_copied_presentation(
         let path_expr = resolved_path.as_ref().unwrap_or(path_expr);
         let value_expr = resolved_value.as_ref().unwrap_or(value_expr);
         let Some(raw_targets) = static_nav_targets(path_expr, true).or_else(|| {
-            matches!(strip_parens(path_expr), Expr::Identity).then(|| vec![Vec::new()])
+            (matches!(strip_parens(path_expr), Expr::Identity)
+                && compound_op.is_none()
+                && copied_reads(value_expr, lone, &[Vec::new()]).is_some())
+            .then(|| vec![Vec::new()])
         }) else {
             if track_values {
                 cur_value = None;
