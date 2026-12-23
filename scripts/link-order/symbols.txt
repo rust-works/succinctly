@@ -243,7 +243,7 @@ succinctly::text::utf8::is_utf8
 <succinctly::cli::output::StreamFault>::new::<succinctly::cli::jq_runner::run_jq_on_stack_floor::{closure#31}>
 succinctly::jq::path_mode::route
 core::ptr::drop_glue::<succinctly::jq::path_mode::Route>
-succinctly::cli::jq_runner::split_json_values
+succinctly::cli::jq_runner::json_split::split_json_values
 <succinctly::cli::jq_runner::seams::Seam as core::clone::Clone>::clone
 <succinctly::cli::jq_runner::seams::ValueLocator>::with_lines_before
 core::ptr::drop_glue::<core::iter::adapters::peekable::Peekable<alloc::vec::into_iter::IntoIter<(usize, alloc::string::String)>>>
@@ -314,7 +314,7 @@ core::core_arch::x86::xsave::_xgetbv
 succinctly::cli::jq_runner::input_files::input_display_name
 <succinctly::jq::parser::Parser>::skip_ws_after_dot
 succinctly::json::light::container_end
-succinctly::cli::jq_runner::scan_one_json_token
+succinctly::cli::jq_runner::json_split::scan_one_json_token
 <alloc::raw_vec::RawVec<core::option::Option<alloc::sync::Arc<str>>>>::grow_one
 <std::path::Components as core::iter::traits::iterator::Iterator>::next
 succinctly::cli::jq_runner::windowed_sources::regular_file
@@ -990,7 +990,7 @@ succinctly::jq::eval::holds_unshareable_construct::{closure#0}
 <succinctly::jq::parser::Parser>::parse_format_string
 <clap_builder::output::usage::Usage>::get_required_usage_from
 succinctly::jq::eval::loop_var_can_be_compared_in::{closure#2}
-succinctly::cli::jq_runner::spans_with_room
+succinctly::cli::jq_runner::json_split::spans_with_room
 <succinctly::cli::jq_runner::window::WindowedFiles>::seq_pipe_blocks
 succinctly::cli::jq_runner::lazy_tail::lazy_tail_items
 succinctly::jq::array_index::memo::element::<succinctly::json::light::JsonElements>
