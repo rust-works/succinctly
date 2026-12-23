@@ -16852,10 +16852,14 @@ mod update_pos {
         ) -> Option<(usize, usize)> {
             let mut cur = self;
             let mut key_pos = None;
-            for (_, step) in ancestors {
+            for (parent, step) in ancestors {
                 let (next, kp) = match (&cur.children, step) {
                     (PosChildren::Seq(items), OwnedValue::Int(i)) => {
-                        (items.get(usize::try_from(*i).ok()?)?, None)
+                        // `.a[-1]` counts from the end of the value: an append leaves the tree short.
+                        let i = usize::try_from(*i)
+                            .ok()
+                            .or_else(|| seq_idx(parent.as_array()?.len(), *i))?;
+                        (items.get(i)?, None)
                     }
                     (PosChildren::Map(entries), OwnedValue::String(k)) => {
                         let (_, kp, c) = entries.iter().rev().find(|(n, _, _)| n == k.as_str())?;
@@ -16889,7 +16893,16 @@ mod update_pos {
                         .rev()
                         .find_map(|(n, _, c)| (n == &*k).then_some(c))
                 }
-                PosChildren::None => None,
+                PosChildren::None | PosChildren::Truncated => None,
+            }
+        }
+
+        fn is_whole(&self) -> bool {
+            match &self.children {
+                PosChildren::None => true,
+                PosChildren::Truncated => false,
+                PosChildren::Seq(items) => items.iter().all(Self::is_whole),
+                PosChildren::Map(entries) => entries.iter().all(|(_, _, c)| c.is_whole()),
             }
         }
 
@@ -17088,6 +17101,12 @@ mod update_pos {
         tree.lookup(ancestors, at_key)
     }
 
+    /// Whether `tree` holds every node of its document, so that a position it does not have is `0`
+    /// in yq too (#4712).
+    pub(super) fn is_whole(tree: &PosNode) -> bool {
+        tree.is_whole()
+    }
+
     thread_local! {
         static THROWAWAY: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         static POS_STACK: RefCell<Vec<Option<PosNode>>> = const { RefCell::new(Vec::new()) };
@@ -17162,7 +17181,7 @@ mod update_pos {
         let pos = ambient_source_position::<YqSemantics, C>(cursor)
             .unwrap_or_else(|| (cursor.line(), cursor.column()));
         let children = if depth >= MAX_NESTING_DEPTH || *budget == 0 {
-            PosChildren::None
+            PosChildren::Truncated
         } else {
             *budget -= 1;
             let val = cursor.value();
@@ -17256,6 +17275,9 @@ mod update_pos {
     }
     pub(super) fn build_if_sourced<C: DocumentCursor>(_: &C) -> Option<NodePos> {
         None
+    }
+    pub(super) fn is_whole(_: &NodePos) -> bool {
+        false
     }
     pub(super) fn transform_at(
         t: NodePos,
@@ -83773,13 +83795,14 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
             || (id.has_yq_exact_node() && expr_reads_any_yq_node_getter(p))
     };
     let resolve = |p: &Expr| resolve_yq_write_path_expr(p, value, id, optional, escaped);
+    let select = |p: &Expr, asked| resolve_yq_selected_target(p, value, id, asked, escaped);
     let resolved = match raw {
-        Expr::Assign { path, value: rhs } if has_meta(path) => {
-            resolve(path)?.map(|path| Expr::Assign {
+        Expr::Assign { path, value: rhs } if has_meta(path) => select(path, false)
+            .map_or_else(|| resolve(path), |t| Ok(Some(t)))?
+            .map(|path| Expr::Assign {
                 path: Box::new(path),
                 value: rhs.clone(),
-            })
-        }
+            }),
         Expr::CompoundAssign {
             op,
             path,
@@ -83795,12 +83818,145 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
                 filter: filter.clone(),
             })
         }
-        Expr::Builtin(Builtin::Del(path)) if has_meta(path) => {
-            resolve(path)?.map(|path| Expr::Builtin(Builtin::Del(Box::new(path))))
+        Expr::Builtin(Builtin::Del(path)) if has_meta(path) => select(path, false)
+            .map_or_else(|| resolve(path), |t| Ok(Some(t)))?
+            .map(|path| Expr::Builtin(Builtin::Del(Box::new(path)))),
+        // The comment passes ask which nodes a `=` or `del` writes with its target in parentheses,
+        // and with none for a `|=`, which runs as written.
+        Expr::Builtin(Builtin::Path(path)) if matches!(**path, Expr::Paren(_)) => {
+            select(path, true).map(|path| Expr::Builtin(Builtin::Path(Box::new(path))))
         }
         _ => return Ok(None),
     };
     Ok(resolved.map(Box::new))
+}
+
+/// The target of a `=` or `del` after an earlier write, `.a[] | select(line == 3) | .x`, as the
+/// paths it selects, `.a[1] | .x` (#4712). The write itself runs over a value, where every line is
+/// `0`: `del(.a[0]) | del(.a[] | select(line < 2))` would delete each element.
+///
+/// `None`, to run as written, unless writing those paths is the same write: the positions of the
+/// whole document are known, it has no anchor, the target only steps down by fields, `[]` and a
+/// last `..` (the comment passes follow no index after an earlier write) and selects on a node's
+/// own position, with at most one field after that, and each selected node is there,
+/// below the input, under a name that can be spelled as a literal. A node below another selected one is left out:
+/// yq writes it too, where the write above it has already replaced or removed it. `asked`: for
+/// `path(..)`, which is not to raise where nothing is selected.
+#[cold]
+#[inline(never)]
+fn resolve_yq_selected_target<V: DocumentValue>(
+    path: &Expr,
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    asked: bool,
+    escaped: &core::cell::RefCell<Option<Control>>,
+) -> Option<Expr> {
+    fn reads_pos(e: &Expr) -> bool {
+        expr_node_metadata_bits(e) & META_POS != 0
+    }
+    // Whether each `line` and `column` of a condition is that of the node it is asked of.
+    fn asks_own_pos(cond: &Expr) -> bool {
+        match strip_parens(cond) {
+            cond if !reads_pos(cond) => true,
+            Expr::Builtin(Builtin::Line | Builtin::Column) => true,
+            Expr::Compare { left, right, .. }
+            | Expr::Arithmetic { left, right, .. }
+            | Expr::And(left, right)
+            | Expr::Or(left, right) => asks_own_pos(left) && asks_own_pos(right),
+            Expr::Pipe(stages) => stages
+                .split_first()
+                .is_some_and(|(head, rest)| asks_own_pos(head) && !rest.iter().any(reads_pos)),
+            _ => false,
+        }
+    }
+    let known = id.pos_tree.as_deref().is_some_and(update_pos::is_whole)
+        && id.base.is_some_and(|c| !c.document_has_anchors());
+    if !known {
+        return None;
+    }
+    let mut stages = Vec::new();
+    super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(path), &mut stages);
+    let first = stages.iter().position(reads_pos)?;
+    let last = stages.iter().rposition(reads_pos)?;
+    let (selecting, rest) = stages.split_at(last + 1);
+    let mut descended = false;
+    let resolvable = matches!(rest, [] | [Expr::Field(_)])
+        && selecting.iter().all(|stage| match stage {
+            Expr::Identity => true,
+            // Not after a `..`, below which a step gives parents after what is below them.
+            Expr::Field(_) | Expr::Iterate => !descended,
+            Expr::RecursiveDescent => !core::mem::replace(&mut descended, true),
+            Expr::Builtin(Builtin::Select(cond)) => {
+                expr_node_metadata_bits(cond) & !META_POS == 0
+                    && asks_own_pos(cond)
+                    && owned_identity_pipe_supported(core::slice::from_ref(stage))
+            }
+            _ => false,
+        });
+    if !resolvable {
+        return None;
+    }
+    let spelled = |(parent, step): &(Rc<OwnedValue>, OwnedValue)| match (&**parent, step) {
+        (OwnedValue::Array(items), OwnedValue::Int(i)) => {
+            usize::try_from(*i).is_ok_and(|i| i < items.len())
+        }
+        (OwnedValue::Object(fields), OwnedValue::String(name)) => {
+            let name = name.as_str();
+            !fields.has_shadows() && fields.contains_key(name) && !name.contains(['*', '?'])
+        }
+        _ => false,
+    };
+    let mut selected: Vec<Vec<OwnedValue>> = Vec::new();
+    let mut exact = true;
+    let flow = with_owned_identity_origin::<YqSemantics, V, _>(id, || {
+        eval_owned_identity_stages::<YqSemantics, V>(
+            selecting,
+            Cow::Borrowed(value),
+            id.clone(),
+            false,
+            OwnedIdentityTail::Pairs(&mut |node, at| {
+                let below = at.ancestors.get(id.ancestors.len()..).unwrap_or_default();
+                exact &= !below.is_empty()
+                    && below.iter().all(&spelled)
+                    && (rest.is_empty() || matches!(*node, OwnedValue::Object(_)));
+                let steps: Vec<OwnedValue> = below.iter().map(|(_, step)| step.clone()).collect();
+                // Parents come before what is below them.
+                let covered = selected
+                    .last()
+                    .is_some_and(|above| steps.starts_with(above));
+                if covered && !rest.is_empty() {
+                    exact = false;
+                } else if !covered {
+                    selected.push(steps);
+                }
+                Flow::Exhausted
+            }),
+        )
+    });
+    if let Flow::Escaped(control) = flow {
+        *escaped.borrow_mut() = Some(control);
+        return Some(path.clone());
+    }
+    if !exact {
+        return None;
+    }
+    if selected.is_empty() {
+        if asked {
+            return Some(Expr::Builtin(Builtin::Empty));
+        }
+        // The steps before the selection still create what they miss, as in yq
+        // (`(.zz[] | select(line == 3)) = 9` leaves `zz: []`).
+        let mut none = stages[..first].to_vec();
+        let never = Expr::Literal(Literal::Bool(false));
+        none.push(Expr::Builtin(Builtin::Select(Box::new(never))));
+        return Some(Expr::pipe(none));
+    }
+    let paths = selected.into_iter().map(OwnedValue::array_from);
+    let paths = paths.map(|steps| super::eval::static_path_expr(&steps));
+    let paths = Expr::comma(paths.collect::<Option<Vec<_>>>()?);
+    let mut target = vec![Expr::Paren(Box::new(paths))];
+    target.extend_from_slice(rest);
+    Some(Expr::pipe(target))
 }
 
 /// Structurally walk a yq write target `path`, resolving metadata getters only inside bracket keys
