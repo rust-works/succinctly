@@ -59705,6 +59705,10 @@ fn path_context_step_bounded_each<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+type PathContextSink<'s, V> = &'s mut dyn FnMut(PathContextPos<V>) -> Demand;
+type PathContextDriverBody<'b, V> =
+    &'b mut dyn FnMut(OwnedValue, PathContextSink<'_, V>) -> Result<Demand, Control>;
+
 /// Drive a position-walk wrapper (`if`, `limit`, `skip`) whose generator
 /// `driver` (the condition or count) yields values one at a time, streaming
 /// each branch's positions directly into `sink` (#5505).
@@ -59716,11 +59720,8 @@ fn path_context_step_bounded_each<S: EvalSemantics, V: DocumentValue>(
 fn path_context_step_driver_each<S: EvalSemantics, V: DocumentValue>(
     driver: &Expr,
     pos: &PathContextPos<V>,
-    sink: &mut dyn FnMut(PathContextPos<V>) -> Demand,
-    body: &mut dyn FnMut(
-        OwnedValue,
-        &mut dyn FnMut(PathContextPos<V>) -> Demand,
-    ) -> Result<Demand, Control>,
+    sink: PathContextSink<'_, V>,
+    body: PathContextDriverBody<'_, V>,
 ) -> Result<Demand, Control> {
     let was_read_only = yq_read_only_context::active();
     let verdict: StashedVerdict<Flow> = StashedVerdict::new();
