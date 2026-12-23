@@ -3440,6 +3440,17 @@ fn yq_alternative_target(target: &Expr) -> Option<(Expr, Expr)> {
     Some((writes, target))
 }
 
+/// Whether `expr` is a path of fixed steps (`.b`, `.b[0]`, `.[]`, `.b[1:]`, `.b?`), whose keys read
+/// nothing: what [`Parser::hoist_yq_min_max_traversal`] moves.
+fn is_fixed_traversal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate | Expr::Slice { .. } => true,
+        Expr::Optional(inner) => is_fixed_traversal(inner),
+        Expr::Pipe(steps) => steps.iter().all(is_fixed_traversal),
+        _ => false,
+    }
+}
+
 /// Whether `expr` only walks to nodes of the document (`.b`, `.[0]`, `.[]`, `.a.b`, `.a?`).
 fn is_navigation_expr(expr: &Expr) -> bool {
     match expr {
@@ -4168,6 +4179,10 @@ struct Parser<'a> {
     /// Where the last `()` after a yq operator ended (0: none yet): an assignment to a metadata
     /// getter written with it is not the refused getter assignment (#9093).
     yq_parens_end: usize,
+    /// The traversal after a `min()` or `max()` that was moved before its pipe stage
+    /// ([`Self::hoist_yq_min_max_traversal`], #9176): where its `.` is (0 once it was skipped) and
+    /// where it ends.
+    yq_min_max_traversal: (usize, usize),
     /// Current `Expr` recursion depth; see [`MAX_EXPR_DEPTH`].
     expr_depth: usize,
     /// The native stack this thread has room for when the parser starts, which a jq program's
@@ -4741,7 +4756,8 @@ const YQ_BARE_ENDS_THE_TERM: &[&str] = &[
 ];
 
 /// The operators of [`YQ_BARE_ENDS_THE_TERM`] whose `OP().b` is refused too (#9176). yq reads
-/// `X | min().b` as `X.b | min` (its `min` and `max` bind looser than its `.`) and has no `add` or
+/// `X | min().b` as `X.b | min` (its `min` and `max` bind looser than its `.`), which is read only
+/// where [`Parser::hoist_yq_min_max_traversal`] can write it that way, and has no `add` or
 /// `env()`; a write through `root().b` would be dropped here, where yq makes it.
 const YQ_PARENS_END_THE_TERM: &[&str] = &["min", "max", "add", "env", "root"];
 
@@ -6893,6 +6909,7 @@ impl<'a> Parser<'a> {
             interp_depth: 0,
             yq_field_name_end: 0,
             yq_parens_end: 0,
+            yq_min_max_traversal: (0, 0),
             expr_depth: 0,
             stack_room: if mode == ParserMode::Jq {
                 super::eval::native_stack_room()
@@ -11508,6 +11525,7 @@ impl<'a> Parser<'a> {
         self.next();
         self.skip_ws();
         let target = self.parse_expr()?;
+        self.refuse_yq_min_max_target(start_pos)?;
         self.skip_ws();
         if self.peek() != Some(')') {
             return self.wrong_arity_or_expect(start_pos, ')', vec![target]);
@@ -11551,6 +11569,7 @@ impl<'a> Parser<'a> {
         // #5460/#9369: a path argument, so a kept key after a `+`/`*` head reads as the dotless
         // bracket step it was.
         let path = Self::fold_sum_or_merge_key(self.parse_expr()?, true);
+        self.refuse_yq_min_max_target(start_pos)?;
         self.skip_ws();
         if matches!(path, Expr::Comma(_)) {
             return Err(ParseError::new(
@@ -14019,6 +14038,7 @@ impl<'a> Parser<'a> {
                 return Ok(Some(Builtin::SortKeys(None)));
             }
             let path = self.parse_expr()?;
+            self.refuse_yq_min_max_target(keyword_start)?;
             self.skip_ws();
             // yq mode accepts (and ignores) any further `; expr` arguments
             // -- confirmed live against yq v4.53.3: `sort_keys(.; .; .)`
@@ -14885,6 +14905,9 @@ impl<'a> Parser<'a> {
             self.keep_bracket_keys = self.mode == ParserMode::Yq;
             let arg = self.parse_required_single_arg(keyword_start);
             self.keep_bracket_keys = outer;
+            if arg.is_ok() {
+                self.refuse_yq_min_max_target(keyword_start)?;
+            }
             // #5460: a `del()` argument is a path, so a key kept as computed after a `+`/`*`
             // head reads as the path step it was before it was kept.
             let yq = self.mode == ParserMode::Yq;
@@ -15984,6 +16007,11 @@ impl<'a> Parser<'a> {
         let after_word = self.pos;
         self.skip_ws();
         let parens = self.skip_yq_empty_parens();
+        // Already read, as a stage of its own (`Self::hoist_yq_min_max_traversal`).
+        if parens && self.pos == self.yq_min_max_traversal.0 {
+            self.yq_min_max_traversal.0 = 0;
+            self.pos = self.yq_min_max_traversal.1;
+        }
         // yq reads `X | length().b` as `X | length | .b` (#9176), but applies a bracket straight
         // after `length()` or `parent()` to `X`: that is not modelled, so it is refused like the
         // bare spelling.
@@ -16006,6 +16034,72 @@ impl<'a> Parser<'a> {
             self.pos = after_word;
         }
         Ok(parens)
+    }
+
+    /// yq mode, at the start of a pipe stage that follows another: when the stage is `min().b` or
+    /// `max().b`, alone or first in parentheses (`(min().b, 7)`), push the stage `.b` and leave the
+    /// cursor where it was, for the caller to read the stage as `min` ([`Self::yq_min_max_traversal`]
+    /// has [`Self::read_after_yq_bare_operator`] skip the `.b`).
+    ///
+    /// yq's `min` and `max` have precedence 40, under the 45 of the `.` operator, so the `.b`
+    /// applies to the last operand already read: `X | min().b` is `X | .b | min`, and
+    /// `X | (min().b, C)` is `X | .b | (min, C)` (#9176). An operator of precedence 40 or more after
+    /// the traversal (`min().b + 1`, `min().b as $x`) goes inside `min` too: that is left alone,
+    /// and refused, as is a key that is computed.
+    #[inline(never)]
+    fn hoist_yq_min_max_traversal(&mut self, stages: &mut Vec<Expr>) -> Result<(), ParseError> {
+        let start = self.pos;
+        while self.peek() == Some('(') {
+            self.next();
+            self.skip_ws();
+        }
+        let operator = ["min", "max"]
+            .into_iter()
+            .find(|name| self.matches_keyword(name));
+        if let Some(name) = operator {
+            self.consume_keyword(name);
+            self.skip_ws();
+            if self.skip_yq_empty_parens() && self.peek() == Some('.') {
+                let dot = self.pos;
+                let traversal = self.parse_primary()?;
+                self.skip_ws();
+                let ends_the_operand = match self.peek() {
+                    None | Some(',' | ')' | ']' | '}' | ';') => true,
+                    Some('|') => self.peek_str(2) != "|=",
+                    _ => self.matches_keyword("and") || self.matches_keyword("or"),
+                };
+                if ends_the_operand && is_fixed_traversal(&traversal) {
+                    self.yq_min_max_traversal = (dot, self.pos);
+                    push_pipe_stage(stages, traversal, true);
+                }
+            }
+        }
+        self.pos = start;
+        Ok(())
+    }
+
+    /// Refuse a write's target, read from `start` on, that holds a `min().b` (#9176): a write
+    /// through `min` is dropped here, where yq makes it.
+    fn refuse_yq_min_max_target(&self, start: usize) -> Result<(), ParseError> {
+        // One past the cursor was read by an attempt the parser has since backed out of.
+        let end = self.yq_min_max_traversal.1;
+        if end <= start || end > self.pos {
+            return Ok(());
+        }
+        Err(ParseError::new(
+            "bad expression, please check expression syntax: a traversal after min() or max() in the target of a write",
+            self.pos,
+        ))
+    }
+
+    /// yq mode, after an operand: whether an assignment follows, to the node or to its metadata
+    /// (`style = "x"`).
+    fn at_yq_write(&self) -> bool {
+        (self.at_assignment_operator() && !self.at_comparison_op())
+            || (self.peek().is_some_and(is_ident_start_char)
+                && !["and", "or", "as"]
+                    .iter()
+                    .any(|word| self.matches_keyword(word)))
     }
 
     /// Whether `left`, an assignment's target, is a metadata getter that was written with empty
@@ -16641,6 +16735,7 @@ impl<'a> Parser<'a> {
     /// folded afterwards, so its length costs [`Self::check_expr_nesting`] and not stack.
     #[inline(never)]
     fn parse_yq_arithmetic(&mut self) -> Result<Expr, ParseError> {
+        let start = self.pos;
         let mut operands = vec![self.parse_operand()?];
         let mut links = Vec::new();
         let mut claimed = false;
@@ -16656,6 +16751,9 @@ impl<'a> Parser<'a> {
                     self.yq_op_at,
                 ));
             }
+            if matches!(link, YqArithLink::MulAssign(_)) {
+                self.refuse_yq_min_max_target(start)?;
+            }
             if links.is_empty() {
                 claimed = self.claim_yq_minus_owner(YqMinusOwner::Token(self.yq_op_at));
             }
@@ -16664,6 +16762,9 @@ impl<'a> Parser<'a> {
             operands.push(self.parse_operand()?);
         }
         self.release_yq_minus_owner(claimed);
+        if self.at_yq_write() {
+            self.refuse_yq_min_max_target(start)?;
+        }
         let mut folded = operands.pop().unwrap_or(Expr::Identity);
         while let (Some(link), Some(left)) = (links.pop(), operands.pop()) {
             folded = match link {
@@ -18031,6 +18132,9 @@ impl<'a> Parser<'a> {
         while self.peek() == Some('|') {
             self.next();
             self.skip_ws();
+            if yq && !self.jq_extensions && matches!(self.peek(), Some('(' | 'm')) {
+                self.hoist_yq_min_max_traversal(&mut exprs)?;
+            }
             let stage = self.parse_binding()?;
             push_pipe_stage(&mut exprs, stage, yq);
             self.skip_ws();

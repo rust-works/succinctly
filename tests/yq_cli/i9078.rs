@@ -73,8 +73,6 @@ fn a_bare_operator_that_nothing_traverses_9078() -> Result<()> {
         ".a | parent()[0]",
         ".a | to_xml()[\"b\"]",
         ".a | to_json().b",
-        ".a | min().b",
-        ".a | max() .b",
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
         assert!(stdout.is_empty() && code != 0, "{filter}: {stderr}");
