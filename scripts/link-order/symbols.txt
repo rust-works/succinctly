@@ -910,7 +910,7 @@ succinctly::jq::jv_parse::find_string_special
 succinctly::jq::eval::fold_env::lookup_slow
 <succinctly::json::light::JsonElements as core::iter::traits::iterator::Iterator>::next
 succinctly::jq::eval_generic::group_by_array_generic::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>
-succinctly::cli::jq_runner::slurp_documents
+succinctly::cli::jq_runner::json_values::slurp_documents
 succinctly::jq::eval_generic::eval_each_owned_input_in::{closure#0}
 <succinctly::jq::value::object_map::ObjectMapIntoIter<succinctly::jq::value::OwnedValue> as core::iter::traits::iterator::Iterator>::next
 <succinctly::jq::value::OwnedValue>::number_str
@@ -1021,7 +1021,7 @@ succinctly::jq::walk::search_subexpr::<succinctly::jq::eval::loop_var_can_be_com
 <&str as core::convert::Into<clap_builder::builder::styled_str::StyledStr>>::into
 succinctly::jq::eval::fold_operand_can_use_env::{closure#0}
 <hashbrown::raw::RawTable<(alloc::string::String, ())>>::reserve_rehash::<hashbrown::map::make_hasher<alloc::string::String, (), std::hash::random::RandomState>::{closure#0}>
-succinctly::cli::jq_runner::trim_json_whitespace
+succinctly::cli::jq_runner::json_values::trim_json_whitespace
 succinctly::cli::jq_runner::input_files::read_head::<std::fs::File>
 <succinctly::jq::value::field_map::FieldIndex>::with_capacity
 succinctly::cli::jq_runner::open_failures::report_reached_open_failures
@@ -1120,7 +1120,7 @@ succinctly::jq::eval::eval_owned_door_arm::<succinctly::jq::eval::JqSemantics>
 succinctly::jq::value::normalize_extreme_literal_mantissa
 succinctly::jq::eval::owned_regex_test::<succinctly::jq::eval::JqSemantics>
 <memchr::arch::x86_64::avx2::packedpair::Finder>::find_impl
-succinctly::cli::jq_runner::parse_json_stream_strict
+succinctly::cli::jq_runner::json_values::parse_json_stream_strict
 aho_corasick::automaton::try_find_fwd::<&aho_corasick::dfa::DFA>
 succinctly::jq::eval_generic::add_cursors_generic::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>
 <succinctly::jq::eval::JqRegex>::is_match
@@ -1222,7 +1222,7 @@ core::ptr::drop_glue::<succinctly::jq::eval::JqRegex>
 <alloc::sync::Arc<dyn aho_corasick::ahocorasick::AcAutomaton>>::drop_slow
 <alloc::sync::Arc<dyn aho_corasick::util::prefilter::PrefilterI>>::drop_slow
 succinctly::cli::jq_runner::pop_finished_source_carrying
-succinctly::cli::jq_runner::parse_json_stream
+succinctly::cli::jq_runner::json_values::parse_json_stream
 succinctly::cli::jq_runner::windowed_sources::bom_cut_across_files
 core::ptr::drop_glue::<aho_corasick::nfa::noncontiguous::NFA>
 <aho_corasick::nfa::noncontiguous::Compiler>::init_unanchored_start_state
@@ -1241,7 +1241,7 @@ succinctly::json::validate::jq_special_number
 <alloc::collections::vec_deque::VecDeque<aho_corasick::util::primitives::StateID>>::grow
 <aho_corasick::nfa::noncontiguous::Compiler>::close_start_state_loop_for_leftmost
 core::ptr::drop_glue::<succinctly::cli::jq_runner::lazy_tail::lazy_raw_producer_windowed::{closure#0}>
-succinctly::cli::jq_runner::parse_json_file
+succinctly::cli::jq_runner::json_values::parse_json_file
 <alloc::rc::Rc<succinctly::jq::eval::JqRegex>>::drop_slow
 std::sys::thread_local::native::eager::destroy::<core::cell::RefCell<succinctly::jq::eval::RegexCache>>
 <succinctly::jq::value::ArrayOf<succinctly::jq::value::OwnedValue>>::make_vec
@@ -1387,7 +1387,7 @@ succinctly::jq::eval_generic::eval_limit_generic::<succinctly::jq::eval::JqSeman
 <succinctly::jq::eval_generic::WithBudget<succinctly::jq::eval_generic::limit_with_n_generic<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#0}> as succinctly::jq::eval_generic::Sink<succinctly::json::light::StandardJson>>::push
 succinctly::jq::eval::delete_path_steps_inner
 <alloc::collections::vec_deque::VecDeque<succinctly::cli::jq_stream_errors::Yielded>>::grow
-succinctly::cli::jq_runner::parse_json_value
+succinctly::cli::jq_runner::json_values::parse_json_value
 succinctly::jq::eval::eval_owned_many_doors_flow_answer::<succinctly::jq::eval::JqSemantics>
 succinctly::jq::eval::set_path::<succinctly::jq::eval::JqSemantics>
 <succinctly::jq::value::field_map::Iter<succinctly::jq::value::OwnedValue> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::all::check<(&str, &succinctly::jq::value::OwnedValue), succinctly::jq::value::owned_value_eq_at_depth_generic<succinctly::jq::eval::JqSemantics>::{closure#1}>::{closure#0}, core::ops::control_flow::ControlFlow<()>>
