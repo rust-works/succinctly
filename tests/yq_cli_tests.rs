@@ -6746,23 +6746,12 @@ fn test_ascii_output_compact_and_pretty_preserve_duplicate_keys_1700() -> Result
 /// missed the wrap would stream raw UTF-8 under the flag rather than fail
 /// loudly, so this walks the ones a real invocation can actually take.
 ///
-/// **That is three of the six `json_ascii!` sites, not all six** -- established
-/// by probing each site under every case below, not inferred from the call
-/// graph. The three live ones are both `stream_cursor!` arms (identity and
-/// evaluated) and `--slurp`'s `stream_json_sequence`. Every non-`--slurp` case
-/// here reaches the identity arm, `--inplace` and `-C` included: the file,
-/// multi-document, in-place and colored cases below pin behaviour that a
-/// future re-routing could break, but they do *not* exercise distinct sites
-/// today.
-///
-/// The other three wraps -- the two `stream_json_document` calls and
-/// `--inplace`'s direct `FmtWriter` -- sit in the `_ =>` arms `yq_runner.rs`
-/// itself labels "Defensive fallback only: the root cursor (bp_pos 0) always
-/// reports the virtual document sequence". No input reaches them, so no test
-/// can pin them; they are wrapped as insurance, which is the right call given
-/// that `docs/compliance/yq/limitations.md`'s standing lesson is that routes
-/// move (#757) -- an arm that is unreachable today going live is exactly what
-/// the wrap is there for.
+/// **There are three `json_ascii!` sites**: both `stream_cursor!` arms
+/// (identity and evaluated) and `--slurp`'s `stream_json_sequence`. Every
+/// non-`--slurp` case here but `.a` reaches the identity arm, `--inplace` and
+/// `-C` included: the file, multi-document, in-place and colored cases below
+/// pin behaviour that a future re-routing could break (#757), but they do
+/// *not* exercise distinct sites today.
 #[test]
 fn test_ascii_output_covers_every_live_json_route_1700() -> Result<()> {
     let yaml = "a: \"h\u{e9}llo\"\n";
@@ -6780,8 +6769,7 @@ fn test_ascii_output_covers_every_live_json_route_1700() -> Result<()> {
     assert_eq!(code, 0);
     assert_eq!(out, "\"h\\u00e9llo\"\n");
 
-    // File input rather than stdin. Routes to the identity arm above (the
-    // single-document `stream_json_document` fallback is unreachable); pinned
+    // File input rather than stdin. Routes to the identity arm above; pinned
     // so a change that split the two inputs apart would be caught.
     let mut file = NamedTempFile::new()?;
     write!(file, "{yaml}")?;
@@ -6807,8 +6795,7 @@ fn test_ascii_output_covers_every_live_json_route_1700() -> Result<()> {
     assert_eq!(out, "[{\"a\":\"h\\u00e9llo\"}]\n");
 
     // `--inplace`: writes through its own buffer with no `ColorSink` at all,
-    // but still via `stream_cursor!`'s identity arm -- the direct `FmtWriter`
-    // site is in the same unreachable fallback arm as the two above.
+    // but still via `stream_cursor!`'s identity arm.
     let mut inplace = NamedTempFile::new()?;
     write!(inplace, "{yaml}")?;
     let status = Command::new(env!("CARGO_BIN_EXE_succinctly"))
@@ -7946,9 +7933,8 @@ fn test_inplace_field_navigation_still_works() -> Result<()> {
 }
 
 /// #478: the `--inplace` fast path's per-file loop iterates the root's
-/// virtual document sequence directly (`docs.uncons_cursor()`), rather than
-/// the `first_child()` single-document fallback the other `--inplace` tests
-/// above exercise implicitly. A multi-document file with a non-identity
+/// virtual document sequence (`docs.uncons_cursor()`), which the
+/// single-document `--inplace` tests above enter once. A multi-document file with a non-identity
 /// filter drives that loop through more than one `stream_cursor!` call.
 #[test]
 fn test_inplace_multi_doc_field_navigation() -> Result<()> {
