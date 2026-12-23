@@ -304,26 +304,10 @@ fn sort_key_filter(f: &Expr) -> bool {
 }
 
 /// Whether `op` is one whose result tree is built by [`merge_tree`]: `+`, a plain `*`, and a `*`
-/// with exactly one of the merge flags `+`, `?`, `n` or `d` (#6900), whose rules it follows. A
-/// combination of flags and `c` (clobber custom tags) are not, and keep the route that carries no
-/// presentation.
+/// with any combination of the merge flags `+`, `?`, `n` or `d` (#6900, #6674), whose rules it
+/// follows. `c` (clobber custom tags) is not, and keeps the route that carries no presentation.
 fn plain_op(op: &ArithOp) -> bool {
-    match op {
-        ArithOp::Mul(flags) => {
-            !flags.clobber_tags
-                && [
-                    flags.append_arrays,
-                    flags.only_existing,
-                    flags.only_new,
-                    flags.deep_merge_arrays,
-                ]
-                .into_iter()
-                .filter(|set| *set)
-                .count()
-                    <= 1
-        }
-        _ => true,
-    }
+    !matches!(op, ArithOp::Mul(flags) if flags.clobber_tags)
 }
 
 /// Whether `value` is a scalar: not a sequence or a mapping.
@@ -3937,37 +3921,42 @@ fn pick_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithCommen
     };
     match value {
         OwnedValue::Object(members) => {
-            let mut picked = IndexMap::new();
-            let mut fields = IndexMap::new();
-            let mut key_metas = IndexMap::new();
-            for key in keys {
-                // The first member whose key node matches the listed one (#8262).
-                let Some(wanted) = YqScalarNode::of_owned(key) else {
-                    continue;
-                };
-                let Some((key, member)) = members.iter().find(|(name, _)| {
-                    tree_key_node(tree, name).is_some_and(|k| k.matches(&wanted))
-                }) else {
-                    continue;
-                };
-                // A member picked twice is printed twice, which a mapping cannot hold.
-                if picked.insert(key.to_owned(), member.clone()).is_some() {
-                    return None;
+            let (mut out, tree) = if members.has_shadows() {
+                pick_object_with_shadows(keys, members, tree)?
+            } else {
+                let mut picked = IndexMap::new();
+                let mut fields = IndexMap::new();
+                let mut key_metas = IndexMap::new();
+                for key in keys {
+                    // The first member whose key node matches the listed one (#8262).
+                    let Some(wanted) = YqScalarNode::of_owned(key) else {
+                        continue;
+                    };
+                    let Some((key, member)) = members.iter().find(|(name, _)| {
+                        tree_key_node(tree, name).is_some_and(|k| k.matches(&wanted))
+                    }) else {
+                        continue;
+                    };
+                    // A member picked twice is printed twice, which a mapping cannot hold.
+                    if picked.insert(key.to_owned(), member.clone()).is_some() {
+                        return None;
+                    }
+                    fields.insert(key.to_owned(), tree.field(key).clone());
+                    if let Some(meta) = tree.key_meta(key) {
+                        key_metas.insert(key.to_owned(), meta.clone());
+                    }
                 }
-                fields.insert(key.to_owned(), tree.field(key).clone());
-                if let Some(meta) = tree.key_meta(key) {
-                    key_metas.insert(key.to_owned(), meta.clone());
-                }
-            }
-            let mut out: ObjectMap = picked.into();
-            keep_key_notes(&mut out, members);
+                let mut out: ObjectMap = picked.into();
+                keep_key_notes(&mut out, members);
+                (
+                    out,
+                    CommentTree::object(tree.meta().clone(), fields, key_metas),
+                )
+            };
             if members.has_copied_merge() && out.contains_key("<<") {
                 out.set_copied_merge(true);
             }
-            Some((
-                OwnedValue::Object(out),
-                CommentTree::object(tree.meta().clone(), fields, key_metas),
-            ))
+            Some((OwnedValue::Object(out), tree))
         }
         OwnedValue::Array(items) => {
             let mut picked = Vec::new();
@@ -3992,6 +3981,86 @@ fn pick_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithCommen
         }
         _ => None,
     }
+}
+
+/// [`pick_pair`] for a mapping with repeated keys (#6674): walk every occurrence in document
+/// order so the first matching entry keeps its own value, key node and presentation without
+/// carrying shadows from unpicked occurrences.
+#[cold]
+#[inline(never)]
+fn pick_object_with_shadows(
+    keys: &[OwnedValue],
+    members: &ObjectMap,
+    tree: &CommentTree,
+) -> Option<(ObjectMap, CommentTree)> {
+    let mut totals = KeyCounts::default();
+    for (name, _) in members.occurrences() {
+        totals.bump(name);
+    }
+    let notes = members.occurrence_notes();
+    let mut picked = IndexMap::new();
+    let mut fields = IndexMap::new();
+    let mut key_metas = IndexMap::new();
+    let mut picked_notes = KeyNotes::new();
+    for key in keys {
+        let Some(wanted) = YqScalarNode::of_owned(key) else {
+            continue;
+        };
+        let mut seen = KeyCounts::default();
+        for (idx, (name, member)) in members.occurrences().enumerate() {
+            let ordinal = seen.bump(name);
+            let total = totals.of(name);
+            let (own_key_tree, val_tree) = if ordinal + 1 < total {
+                if tree.key_meta(name).map_or(0, KeyMeta::shadow_count) == total - 1 {
+                    (
+                        tree.shadow_key(name, ordinal),
+                        tree.shadow_field(name, ordinal),
+                    )
+                } else {
+                    (CommentTree::shared_empty(), CommentTree::shared_empty())
+                }
+            } else {
+                (tree, tree.field(name))
+            };
+            if matches!(
+                notes.get(idx).copied().flatten(),
+                Some(KeyNote::Alias | KeyNote::Collection(_))
+            ) {
+                continue;
+            }
+            if !tree_key_node(own_key_tree, name).is_some_and(|k| k.matches(&wanted)) {
+                continue;
+            }
+            // A member picked twice is printed twice, which a mapping cannot hold.
+            if picked.insert(name.to_owned(), member.clone()).is_some() {
+                return None;
+            }
+            fields.insert(name.to_owned(), val_tree.clone());
+            // Strip shadows so the picked single occurrence never inherits unpicked siblings.
+            if let Some(meta) = KeyMeta::with_alias(
+                own_key_tree.key_comment(name).map(str::to_string),
+                own_key_tree.key_comment_if_value_absent(name).is_some(),
+                own_key_tree.key_style(name),
+                own_key_tree.key_anchor(name).map(str::to_string),
+                own_key_tree.key_tag(name).map(str::to_string),
+                own_key_tree.key_alias(name).map(str::to_string),
+            ) {
+                key_metas.insert(name.to_owned(), meta);
+            }
+            if !notes.is_empty() {
+                picked_notes.push(name, notes[idx].cloned());
+            }
+            break;
+        }
+    }
+    let mut out: ObjectMap = picked.into();
+    if !notes.is_empty() {
+        out.set_key_notes(picked_notes);
+    }
+    Some((
+        out,
+        CommentTree::object(tree.meta().clone(), fields, key_metas),
+    ))
 }
 
 /// The node of the mapping key `key` as yq's `omit`/`pick` compare it (#8262): the key's text under
@@ -4450,6 +4519,10 @@ fn merge_tree(
         if deep && l.is_empty() && !flags.only_new && !flags.only_existing {
             return (result == rv).then(|| rt.clone());
         }
+        // `n` keeps an existing array when `+` disables `d` (`*n`, `*+n`, `*+dn`, `*+n?`, `*+dn?`).
+        if deep && flags.only_new && (!flags.deep_merge_arrays || flags.append_arrays) {
+            return (result == lv).then(|| lt.clone());
+        }
         if !deep || flags.append_arrays {
             // `+`, and `*+` (#6900): the result is the left items and then the right ones. They append
             // to the left node, which keeps its `&anchor`; a merge that replaces or rebuilds one does not.
@@ -4493,19 +4566,23 @@ fn merge_tree(
                         depth + 1,
                     )?,
                     (Some(_), None) => lt.at_index(i).clone(),
+                    (None, Some(rvalue)) if flags.only_existing && value != rvalue => {
+                        CommentTree::empty()
+                    }
                     (None, Some(_)) => rt.at_index(i).clone(),
                     (None, None) => return None,
                 });
             }
-            return Some(CommentTree::array(
-                lt.meta().without_declared_anchor(),
-                children,
-            ));
-        }
-        // `*n` keeps the left array that is there: its tree, and no replay when the result is not
-        // that array. `*?` replaces it as `*` does, below.
-        if flags.only_new {
-            return (result == lv).then(|| lt.clone());
+            let mut meta = if flags.only_new {
+                lt.meta().clone()
+            } else {
+                lt.meta().without_declared_anchor()
+            };
+            if l.is_empty() && !out.is_empty() && meta.style == "flow" {
+                meta.style = "";
+                meta.comment = None;
+            }
+            return Some(CommentTree::array(meta, children));
         }
         // An array the merge replaces keeps the left node's own presentation (a flow style, a
         // comment) around the right items, whose presentation they bring along.
@@ -4633,10 +4710,24 @@ fn merge_tree(
             };
             // A right value that replaces the left one, or a merge of the two, leaves the left key's
             // head and foot comments and the value's line comment where the right ones are empty.
-            let mut child = if deep && !flags.only_new && lvalue.is_some() && rvalue.is_some() {
-                with_assigned_comments(child, lt.field(key).meta(), rt.field(key).meta())
-            } else {
-                child
+            let mut child = match (deep && !flags.only_new, lvalue, rvalue) {
+                (true, Some(_), Some(_))
+                    if matches!(value, OwnedValue::Array(a) if !a.is_empty())
+                        && child.style() != "flow" =>
+                {
+                    let assigned = assigned_comments(lt.field(key).meta(), rt.field(key).meta());
+                    let meta = child.meta().with_head_foot_of(
+                        assigned.head_comment().to_vec(),
+                        assigned.foot_comment().to_vec(),
+                        &assigned,
+                    );
+                    *child.meta_mut() = meta;
+                    child
+                }
+                (true, Some(_), Some(_)) => {
+                    with_assigned_comments(child, lt.field(key).meta(), rt.field(key).meta())
+                }
+                _ => child,
             };
             if merge_dropped && matches!(child.meta().anchor, Some(AnchorMark::Aliases(_))) {
                 child.meta_mut().anchor = None;
@@ -4678,7 +4769,9 @@ fn merge_tree(
                 ),
             };
             let value_absent = value.is_null()
-                && if rvalue.is_some() && (!flags.only_new || lvalue == Some(&OwnedValue::Null)) {
+                && if rvalue.is_some()
+                    && (!flags.only_new || lvalue.is_some_and(OwnedValue::is_null))
+                {
                     rt.key_comment_if_value_absent(key).is_some()
                 } else {
                     key_tree.key_comment_if_value_absent(key).is_some()
@@ -4719,7 +4812,7 @@ fn merge_tree(
         let right_spelling = || rt.meta().spelling().map(str::to_string);
         Some(CommentTree::leaf(if flags.only_new {
             if lv.is_null() {
-                lt.meta().with_spelling(right_spelling())
+                assigned_comments(lt.meta(), rt.meta()).with_spelling(right_spelling())
             } else {
                 lt.meta().clone()
             }
@@ -4738,7 +4831,7 @@ fn merge_tree(
         } else {
             assigned_scalar(lt.meta(), rt.meta())
         }))
-    } else if flags.only_new && *lv != OwnedValue::Null {
+    } else if flags.only_new && !lv.is_null() {
         // `*n` (#6900): a left value that is there stays, whatever the right one is.
         Some(lt.clone())
     } else if let (false, OwnedValue::Array(l), OwnedValue::Array(out), OwnedValue::Object(_)) =
@@ -4768,6 +4861,19 @@ fn merge_tree(
             meta.comment = None;
         }
         Some(CommentTree::array(meta, children))
+    } else if deep && flags.only_existing && result != rv {
+        let mut meta = assigned_comments(lt.meta(), rt.meta())
+            .without_declared_anchor()
+            .with_style("")
+            .with_tag(None)
+            .with_spelling(None);
+        Some(match result {
+            OwnedValue::Object(_) => CommentTree::object(meta, IndexMap::new(), IndexMap::new()),
+            _ => {
+                meta.comment = None;
+                CommentTree::array(meta, Vec::new())
+            }
+        })
     } else {
         // Replaced arrays take the RHS children, unlike recursive mapping
         // merges. Kind changes likewise have no left child provenance.
@@ -4787,7 +4893,6 @@ mod tests {
             "with_entries(.value = now)",
             "to_entries | map(.value = env(HOME))",
             "to_entries | map(error(\"stop\"))",
-            ".a *+d .b",
             ".a *c .b",
         ] {
             let expr =
