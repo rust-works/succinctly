@@ -630,7 +630,7 @@ fn metadata_assignments_inside_map_apply_7069() -> Result<()> {
     c("a: null # c\n", fa, "a: [] # c\n")?;
     c("a: &n null\n", fa, "a: &n []\n")?;
     c("5\n", m, "5\n")?;
-    c(d1, r#"map(.a line_comment = (.a | style))"#, d1)?;
+    c(d1, "map(.a line_comment = (.a | style))", d1)?;
     c(d1, r#"[map(.a style="double")]"#, "- - a: hi\n")?;
     let (jf, jd) = (r#"map(.a tag="!!str")"#, "- a: 1\n- a: 2\n");
     let jw = ("[{\"a\":\"1\"},{\"a\":\"2\"}]\n".into(), 0);
