@@ -1879,6 +1879,8 @@ Any other body is still read once per node, which answers the same.
 Navigation, `.[]`, `map_values` and every write through a path act on the last entry, as yq does; `del` removes every entry; `+` overwrites the first; `to_entries`, `with_entries`, `from_entries`, `omit` and the writers see all of them.
 A key rename of a member of a mapping that repeats a key is refused since #8070 (`(.m[1] | key) = "q"` over `1: int` / `"1": str`), where yq renames the last entry and keeps the earlier ones; it used to drop the earlier entries, or rename nothing through an integer bracket. The #6089 section below has the detail.
 The 68 oracle rows in `tests/yq_cli/i1344.rs` pin it against yq v4.53.3, on a plain run and under `--eval-all`.
+The comment-writing encoders (`-o=props`, `-o=xml` and the rest) keep each entry's own comments, after a write too (#9489).
+`-o=props` writes one property per path, so where entries share a path the last one's comments win, a mapping or sequence entry's included ([#9210](https://github.com/rust-works/succinctly/issues/9210)): `a: 1 # x` / `a: [1]` prints `a = 1` with no comment, as yq does.
 What is still different, each a place that has not been taught the entries (an earlier entry survives until something copies the map through a raw `IndexMap` borrow, which keeps only the last):
 
 - **`sort_keys`** stable-sorts every entry of a repeated key (`a: 1 / a: 2 / b: 3` stays `{"a":1,"a":2,"b":3}`).

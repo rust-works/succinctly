@@ -9265,7 +9265,9 @@ fn owned_from_standard_json_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
 /// head and line comment and then its value's; a sequence item's is its own. yq strips the first `#`
 /// of each and joins them with nothing between, so `# h` above `a: 1 # c` is ` h c`. The head is
 /// [`DocumentCursor::head_comment_yq_raw`], which carries the comment after a bare `-` and the
-/// break a blank line leaves (#7034). A container's own comments name no property, so yq drops them.
+/// break a blank line leaves (#7034). A container's comments are set on its path as a scalar's are, and
+/// name no property unless a scalar shares the path (a repeated key, or `a.b` beside `a: {b: 1}`),
+/// where the later of the two wins (#9210).
 fn collect_props_comments<C: DocumentCursor>(
     cursor: &C,
     prefix: &str,
@@ -9313,12 +9315,13 @@ fn collect_props_comments<C: DocumentCursor>(
             } else {
                 format!("{prefix}.{key}")
             };
+            let mut comment = String::new();
+            own_comment(&key_cursor, &mut comment);
+            own_comment(&value_cursor, &mut comment);
             if is_container(&value_cursor.value()) {
+                insert_comment(out, path.clone(), comment);
                 collect_props_comments(&value_cursor, &path, array_brackets, out, depth + 1);
             } else {
-                let mut comment = String::new();
-                own_comment(&key_cursor, &mut comment);
-                own_comment(&value_cursor, &mut comment);
                 insert_comment(out, path, comment);
             }
         }
@@ -9334,11 +9337,12 @@ fn collect_props_comments<C: DocumentCursor>(
                 format!("{prefix}.{index}")
             };
             index += 1;
+            let mut comment = String::new();
+            own_comment(&element, &mut comment);
             if is_container(&element.value()) {
+                insert_comment(out, path.clone(), comment);
                 collect_props_comments(&element, &path, array_brackets, out, depth + 1);
             } else {
-                let mut comment = String::new();
-                own_comment(&element, &mut comment);
                 insert_comment(out, path, comment);
             }
         }
