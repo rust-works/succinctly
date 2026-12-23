@@ -15561,6 +15561,7 @@ fn construction_alias_slots<'t, 'e>(
                     };
                     let mut at = prefix.to_vec();
                     at.push(TreeStep::Key(key.as_str()));
+                    out.retain(|(path, _)| !path.starts_with(&at));
                     member(tree, &entry.value, &at, &mut out)?;
                 }
             }
@@ -15736,7 +15737,8 @@ fn has_unbindable_shape(expr: &Expr) -> bool {
 }
 
 /// [`resolve_computed_assign_value`] for a chain with no `as` binding (#5249): resolves only the
-/// first plain or `+=`/`-=` assignment when its value operand is a computed read of one node.
+/// first plain or `+=`/`-=` assignment when its value operand is a computed read of one node, a
+/// construction containing such reads (#2505), or (for `=`) a comma containing them.
 fn resolve_first_computed_assign_value(
     expr: &Expr,
     root: &OwnedValue,
@@ -15744,10 +15746,7 @@ fn resolve_first_computed_assign_value(
 ) -> Option<Expr> {
     match expr {
         Expr::Assign { path, value } => {
-            if static_nav_steps(value).is_some() || !may_name_a_node(value) {
-                return None;
-            }
-            let read = static_read_of(value, root, tree)?;
+            let read = resolve_assign_rhs(value, root, tree, true)?;
             Some(Expr::Assign {
                 path: path.clone(),
                 value: Box::new(read),
@@ -15758,10 +15757,7 @@ fn resolve_first_computed_assign_value(
             path,
             value,
         } => {
-            if static_nav_steps(value).is_some() || !may_name_a_node(value) {
-                return None;
-            }
-            let read = static_read_of(value, root, tree)?;
+            let read = resolve_assign_rhs(value, root, tree, false)?;
             Some(Expr::CompoundAssign {
                 op: *op,
                 path: path.clone(),
@@ -15778,6 +15774,129 @@ fn resolve_first_computed_assign_value(
             Some(Expr::pipe(stages))
         }
         _ => None,
+    }
+}
+
+/// Resolve computed single-node reads on an assignment's right side, including inside array/object
+/// constructions (`[(.b // 0)]`, `{"z": (.b | select(true))}`) and, when `allow_comma` is true,
+/// comma right sides (`(.d, (.b // 0))`, #2505).
+#[cold]
+#[inline(never)]
+fn resolve_assign_rhs(
+    value: &Expr,
+    root: &OwnedValue,
+    tree: &CommentTree,
+    allow_comma: bool,
+) -> Option<Expr> {
+    if static_nav_steps(value).is_some() {
+        return None;
+    }
+    if may_name_a_node(value) {
+        return static_read_of(value, root, tree);
+    }
+    match value {
+        Expr::Paren(inner) => resolve_assign_rhs(inner, root, tree, allow_comma).map(Expr::paren),
+        Expr::Array(_) | Expr::Object(_) => resolve_rhs_member(value, root, tree),
+        Expr::Comma(items) if allow_comma => {
+            let mut changed = false;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let should_try =
+                    may_name_a_node(item) || matches!(strip_parens(item), Expr::Comma(_));
+                if should_try {
+                    if let Some(resolved) = resolve_assign_rhs(item, root, tree, true) {
+                        out.push(resolved);
+                        changed = true;
+                        continue;
+                    }
+                }
+                out.push(item.clone());
+            }
+            changed.then(|| Expr::comma(out))
+        }
+        _ => None,
+    }
+}
+
+/// Resolve computed single-node reads inside an array or literal-keyed object construction member
+/// without touching iterators (`.b[]`), commas, or dynamic keys (#2505).
+#[cold]
+#[inline(never)]
+fn resolve_rhs_member(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Option<Expr> {
+    match expr {
+        Expr::Paren(inner) => {
+            if matches!(strip_parens(inner), Expr::Array(_) | Expr::Object(_)) {
+                return resolve_rhs_member(inner, root, tree).map(Expr::paren);
+            }
+            if is_static_read(expr) || !is_single_node_read_shape(expr) {
+                return None;
+            }
+            static_read_of(expr, root, tree)
+        }
+        Expr::Array(inner) => match inner.as_ref() {
+            Expr::Comma(items) => {
+                let mut changed = false;
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    if let Some(resolved) = resolve_rhs_member(item, root, tree) {
+                        out.push(resolved);
+                        changed = true;
+                    } else {
+                        out.push(item.clone());
+                    }
+                }
+                changed.then(|| Expr::array(Expr::comma(out)))
+            }
+            one => resolve_rhs_member(one, root, tree).map(Expr::array),
+        },
+        Expr::Object(entries) => {
+            if !entries
+                .iter()
+                .all(|entry| matches!(entry.key, ObjectKey::Literal(_)))
+            {
+                return None;
+            }
+            let mut changed = false;
+            let mut out = Vec::with_capacity(entries.len());
+            for entry in entries {
+                if let Some(resolved) = resolve_rhs_member(&entry.value, root, tree) {
+                    out.push(jq::ObjectEntry {
+                        key: entry.key.clone(),
+                        value: resolved,
+                    });
+                    changed = true;
+                } else {
+                    out.push(entry.clone());
+                }
+            }
+            changed.then(|| Expr::object(out))
+        }
+        _ if !is_static_read(expr) && is_single_node_read_shape(expr) => {
+            static_read_of(expr, root, tree)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `expr` can only name at most one document node (never an iterator, slice, or comma),
+/// so resolving it inside a construction cannot change the construction's slot count (#2505).
+#[cold]
+#[inline(never)]
+fn is_single_node_read_shape(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(inner) => is_single_node_read_shape(inner),
+        Expr::Field(_) | Expr::Index { .. } | Expr::Identity => true,
+        Expr::IndexExpr { .. } => expr
+            .spelled_int_bracket()
+            .is_some_and(|(t, ..)| is_single_node_read_shape(t)),
+        Expr::Alternative(left, right) => {
+            is_single_node_read_shape(left)
+                && (matches!(right.as_ref(), Expr::Literal(_)) || is_single_node_read_shape(right))
+        }
+        Expr::Pipe(stages) => stages.iter().all(|s| {
+            is_single_node_read_shape(s) || matches!(s, Expr::Builtin(Builtin::Select(_)))
+        }),
+        _ => false,
     }
 }
 
