@@ -51,6 +51,7 @@ pub(super) fn supported(expr: &Expr) -> bool {
             supported(part)
                 || (sliced_write(part) && parts.iter().any(split_rename))
                 || (entry_selection(part) && after_entry_list(parts, i))
+                || (key_listing_seq_op(part) && after_key_listing(parts, i))
         }),
         Expr::Arithmetic {
             op, left, right, ..
@@ -58,9 +59,11 @@ pub(super) fn supported(expr: &Expr) -> bool {
         Expr::Builtin(
             Builtin::Keys | Builtin::KeysUnsorted | Builtin::ToEntries | Builtin::FromEntries,
         ) => true,
-        Expr::Builtin(Builtin::WithEntries(f) | Builtin::Map(f)) => {
-            supported(f) || select_condition(f).is_some()
+        Expr::Builtin(Builtin::WithEntries(f)) => supported(f) || select_condition(f).is_some(),
+        Expr::Builtin(Builtin::Map(f)) => {
+            supported(f) || select_condition(f).is_some() || is_key_expr(f)
         }
+        Expr::Array(_) => key_array_nav_parts(expr).is_some(),
         Expr::Builtin(Builtin::MapValues(f)) => supported(f),
         Expr::Builtin(Builtin::SortBy(f)) => supported(f) || sort_key_filter(f),
         Expr::Builtin(Builtin::GroupBy(f)) => supported(f),
@@ -173,6 +176,181 @@ fn after_entry_list(parts: &[Expr], i: usize) -> bool {
             Expr::Builtin(Builtin::ToEntries | Builtin::Keys | Builtin::KeysUnsorted)
         )
     })
+}
+
+/// Whether `expr` is `key` (possibly parenthesized) (#5450).
+fn is_key_expr(expr: &Expr) -> bool {
+    matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::Key))
+}
+
+/// If `expr` is `[NAV | .[] | key]` for an optional static navigation `NAV`, return `NAV` (#5450).
+fn key_array_nav_parts(expr: &Expr) -> Option<Vec<&Expr>> {
+    let Expr::Array(inner) = unwrap_paren_expr(expr) else {
+        return None;
+    };
+    let mut parts = Vec::new();
+    flatten_pipe(inner, &mut parts);
+    let key = parts.pop()?;
+    let iter = parts.pop()?;
+    (is_key_expr(key)
+        && matches!(unwrap_paren_expr(iter), Expr::Iterate)
+        && parts.iter().copied().all(static_path))
+    .then_some(parts)
+}
+
+/// Whether `expr` is `map(key)` or `[NAV | .[] | key]` (#5450).
+pub(super) fn is_key_listing_stage(expr: &Expr) -> bool {
+    matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::Map(f)) if is_key_expr(f))
+        || key_array_nav_parts(expr).is_some()
+}
+
+/// Whether stage `i` of a pipe follows a key-node listing stage (#5450).
+fn after_key_listing(parts: &[Expr], i: usize) -> bool {
+    parts[..i].iter().any(is_key_listing_stage)
+}
+
+/// Sequence stages replayed on a key-node listing while keeping each key's presentation (#5450).
+fn key_listing_seq_op(expr: &Expr) -> bool {
+    match unwrap_paren_expr(expr) {
+        Expr::Builtin(Builtin::Reverse | Builtin::Sort | Builtin::Unique) | Expr::Slice { .. } => {
+            true
+        }
+        Expr::Builtin(Builtin::SortBy(f) | Builtin::UniqueBy(f)) => pure_condition(f),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a pure key-node listing query whose single-document `--eval-all` result
+/// matches the plain per-document route (#5450).
+pub(super) fn is_key_listing_query(expr: &Expr) -> bool {
+    fn has_listing(expr: &Expr) -> bool {
+        match unwrap_paren_expr(expr) {
+            Expr::Pipe(parts) => parts.iter().any(has_listing),
+            Expr::Arithmetic {
+                op: ArithOp::Add,
+                left,
+                right,
+                ..
+            } => has_listing(left) || has_listing(right),
+            other => is_key_listing_stage(other),
+        }
+    }
+    has_listing(expr) && pure_tail_stage(expr) && !expr_mutates(expr)
+}
+
+/// Reorder, deduplicate, or slice a key-node sequence from `map(key)` or `[.[] | key]` (#5450).
+#[cold]
+#[inline(never)]
+fn reorder_or_dedup_key_seq(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
+    let (OwnedValue::Array(items), tree) = input else {
+        return None;
+    };
+    let positions: Vec<usize> = match unwrap_paren_expr(expr) {
+        Expr::Slice { .. } => return selected_entries(expr, input),
+        Expr::Builtin(Builtin::Reverse) => (0..items.len()).rev().collect(),
+        Expr::Builtin(op)
+            if matches!(op, Builtin::Sort | Builtin::Unique)
+                || matches!(op, Builtin::SortBy(f) | Builtin::UniqueBy(f) if pure_condition(f)) =>
+        {
+            let OwnedValue::Array(out) = evaluated(expr, &input.0)? else {
+                return None; // patchcov: coverage tolerate-line reason="unreachable: sort/unique on an Array always returns an Array (#5450)"
+            };
+            let mut unclaimed: IndexMap<Cow<'_, str>, Vec<usize>> = IndexMap::new();
+            for (i, item) in items.iter().enumerate() {
+                unclaimed.entry(listed_key_text(item)?).or_default().push(i);
+            }
+            out.iter()
+                .map(|item| {
+                    let held = unclaimed.get_mut(&*listed_key_text(item)?)?;
+                    let at = held.iter().position(|&i| items.get(i) == Some(item))?;
+                    Some(held.remove(at))
+                })
+                .collect::<Option<Vec<_>>>()?
+        }
+        _ => return None,
+    };
+    let values = positions
+        .iter()
+        .map(|&i| items.get(i).cloned())
+        .collect::<Option<Vec<_>>>()?;
+    let trees = positions
+        .into_iter()
+        .map(|i| tree.at_index(i).clone())
+        .collect();
+    Some((
+        OwnedValue::Array(values.into()),
+        CommentTree::array(tree.meta().clone(), trees),
+    ))
+}
+
+/// Build the key-node metadata carried by `keys`, `to_entries`, `map(key)`, and `[.[] | key]`
+/// (#5469, #5450).
+fn key_node_meta(own_key: &CommentTree, key: &str, typed: bool) -> NodeMeta {
+    let raw_style = own_key.key_style(key);
+    let (entry_style, fallback_tag) = if raw_style == KEY_STYLE_PLAIN_MERGE {
+        ("", Some("!!merge"))
+    } else {
+        (raw_style, None)
+    };
+    let mut key_meta = NodeMeta::from_comment_and_style(None, entry_style).with_tag(
+        own_key
+            .key_tag(key)
+            .filter(|t| !typed && !succinctly::yaml::is_non_specific_tag(t))
+            .or(fallback_tag)
+            .map(str::to_string),
+    );
+    key_meta.anchor = own_key
+        .key_anchor(key)
+        .map(|n| AnchorMark::Declares(n.to_string()))
+        .or_else(|| {
+            own_key
+                .key_alias(key)
+                .map(|n| AnchorMark::Aliases(n.to_string()))
+        });
+    key_meta.comment = own_key.key_comment(key).map(str::to_string);
+    key_meta
+}
+
+/// Key-node sequence for `map(key)` (`is_map = true`) or `[.[] | key]` over a mapping (#5450).
+#[cold]
+#[inline(never)]
+fn key_nodes_pair(input: &ResultWithComments, is_map: bool) -> Option<ResultWithComments> {
+    let (OwnedValue::Object(members), tree) = input else {
+        return None;
+    };
+    if members.is_empty() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(members.len());
+    let mut trees = Vec::with_capacity(members.len());
+    for key in members.keys() {
+        let mut key_meta = key_node_meta(tree, key, false);
+        let vm = tree.field(key).meta();
+        if !vm.head_comment().is_empty() || !vm.foot_comment().is_empty() {
+            key_meta =
+                key_meta.with_head_foot(vm.head_comment().to_vec(), vm.foot_comment().to_vec());
+        }
+        values.push(OwnedValue::string(key));
+        trees.push(CommentTree::leaf(key_meta));
+    }
+    let meta = if is_map {
+        let m = NodeMeta::from_comment_and_style(None, tree.style());
+        if tree
+            .meta()
+            .tag()
+            .is_some_and(|t| !succinctly::yaml::is_non_specific_tag(t))
+        {
+            m.with_tag(Some("!!seq".to_string()))
+        } else {
+            m
+        }
+    } else {
+        NodeMeta::empty()
+    };
+    Some((
+        OwnedValue::Array(values.into()),
+        CommentTree::array(meta, trees),
+    ))
 }
 
 /// The list [`entry_selection`] `expr` leaves of `input`, each item keeping the node it had (#6674).
@@ -2191,6 +2369,7 @@ fn has_reshape(expr: &Expr) -> bool {
         // #9480: `.a |= group_by(f)` keeps each member's presentation without value matching.
         // #5003: `.a |= pick(keys)` keeps each kept member's presentation (including reordered indices).
         Expr::Update { filter, .. } => is_env(filter) || is_group_by(filter) || is_pick(filter),
+        Expr::Array(_) => key_array_nav_parts(expr).is_some(),
         _ => false,
     }
 }
@@ -2984,9 +3163,13 @@ fn trace_at_depth(
                 let groups = loaded_groups.as_deref().unwrap_or(active_groups);
                 // Not every such stage still reads a list (`to_entries | from_entries |
                 // sort_by(.)` sorts the mapping): the ordinary replay answers those.
-                let selected = (entry_selection(part) && after_entry_list(parts, i))
-                    .then(|| selected_entries(part, &pair))
-                    .flatten();
+                let selected = if entry_selection(part) && after_entry_list(parts, i) {
+                    selected_entries(part, &pair)
+                } else if after_key_listing(parts, i) {
+                    reorder_or_dedup_key_seq(part, &pair)
+                } else {
+                    None
+                };
                 pair = match selected {
                     Some(selected) => selected,
                     None => trace_at_depth(part, &pair, groups, depth + 1)?,
@@ -3090,29 +3273,7 @@ fn trace_at_depth(
                         // its `&anchor` rides along (`key: &k key`, #2598), and so
                         // does an alias used as the key (`key: *a`, #5469).
                         // And its explicit tag (`!foo q`, #5469), as the `keys` writers give it.
-                        let raw_style = own_key.key_style(key);
-                        let (entry_style, fallback_tag) = if raw_style == KEY_STYLE_PLAIN_MERGE {
-                            ("", Some("!!merge"))
-                        } else {
-                            (raw_style, None)
-                        };
-                        let mut key_meta = NodeMeta::from_comment_and_style(None, entry_style)
-                            .with_tag(
-                                own_key
-                                    .key_tag(key)
-                                    .filter(|t| !typed && !succinctly::yaml::is_non_specific_tag(t))
-                                    .or(fallback_tag)
-                                    .map(str::to_string),
-                            );
-                        // Each entry carries only its own key's anchor or alias (#9263).
-                        key_meta.anchor = own_key
-                            .key_anchor(key)
-                            .map(|name| AnchorMark::Declares(name.to_string()))
-                            .or_else(|| {
-                                own_key
-                                    .key_alias(key)
-                                    .map(|name| AnchorMark::Aliases(name.to_string()))
-                            });
+                        let mut key_meta = key_node_meta(own_key, key, typed);
                         let mut value_tree = match (shadow, aligned) {
                             (None, _) => tree.field(key).clone(),
                             (Some(_), Some((ordinal, _))) => {
@@ -3136,9 +3297,6 @@ fn trace_at_depth(
                             } else {
                                 key_meta = key_meta.with_head_foot(key_head, key_foot);
                             }
-                        }
-                        if let Some(key_line) = own_key.key_comment(key) {
-                            key_meta.comment = Some(key_line.to_string());
                         }
                         (CommentTree::leaf(key_meta), value_tree)
                     }
@@ -3375,6 +3533,7 @@ fn trace_at_depth(
         // #6102: `pivot` moves each cell into a new sequence or mapping, with its comment, style,
         // anchor and tag, and pads a short row with an empty node, which yq prints as nothing.
         Expr::Builtin(Builtin::Pivot) => pivot_pair(expr, input),
+        Expr::Builtin(Builtin::Map(f)) if is_key_expr(f) => key_nodes_pair(input, true),
         Expr::Builtin(Builtin::Map(f)) => trace_map_seq(f, input, depth, true),
         Expr::Arithmetic {
             op, left, right, ..
@@ -3544,7 +3703,17 @@ fn trace_at_depth(
             Some((result, tree))
         }
         Expr::Object(entries) if !is_closed_literal(expr) => trace_object(entries, input, depth),
-        Expr::Array(inner) if !is_closed_literal(expr) => trace_array(inner, input, depth),
+        Expr::Array(inner) if !is_closed_literal(expr) => {
+            if let Some(nav) = key_array_nav_parts(expr) {
+                let mut target = input.clone();
+                for step in nav {
+                    target = next(step, &target)?;
+                }
+                key_nodes_pair(&target, false)
+            } else {
+                trace_array(inner, input, depth)
+            }
+        }
         _ if is_closed_literal(expr) => closed_literal_pair(expr),
         _ => None,
     }

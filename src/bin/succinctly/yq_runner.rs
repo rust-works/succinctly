@@ -27872,7 +27872,11 @@ fn split_leading_seq_then_reshape(expr: &Expr) -> Option<LeadingSeqReshapeSplit<
         }
         let prefix_stages = &stages[..split];
         let prefix = pipe_of(prefix_stages);
-        if !is_seq_presentation_prefix(prefix_stages, &prefix) {
+        // #5450: leave `[NAV | .[] | key] | ...` to `reshape_presentation`, which keeps key
+        // head/foot comments that `sequence_of_nodes` drops from key cursors.
+        if !is_seq_presentation_prefix(prefix_stages, &prefix)
+            || reshape_presentation::is_key_listing_stage(stages[split - 1])
+        {
             continue;
         }
         let reshape_end = idx - usize::from(iterate_tail);
@@ -37276,7 +37280,14 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                         | OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _),
                     ..
                 )]
-            ) {
+            ) || (all_docs.len() == 1
+                && !args.inplace
+                && split_expr.is_none()
+                && eval_all_presents(&args, &input_files)
+                && gathered.0.len() == 1
+                && gathered.0[0].1 == InputFormat::Yaml
+                && reshape_presentation::is_key_listing_query(&program.expr))
+            {
                 eval_all_per_document = true;
             } else {
                 let reported = sink.report_count();
