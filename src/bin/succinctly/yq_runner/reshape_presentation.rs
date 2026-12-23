@@ -1216,7 +1216,10 @@ fn node_pair_with<C: DocumentCursor>(
     // A mapping member's standalone comments live on its key, which a construction does not carry:
     // `d:` / `  x: 2` / `# f` read as `[.d]` leaves `# f` (the key's foot) behind, while a comment
     // inside the container (`  # f`) is a foot of one of its own keys and rides in the tree (#865).
-    // A document root returned as the top-level result keeps its header comment (#7099).
+    // A document root returned as the top-level result keeps its header comment (#7099), and
+    // behind a byte-order mark yq sets no header aside, so a scalar root's leading comment stays
+    // with the copy in a constructed collection (`[.]` over `# lead` / `5` is `# lead` / `- 5`,
+    // `{"x": .}` is `x: 5` / `# lead`, #7089).
     if element {
         if node.document_has_standalone_comments() {
             // A sequence element keeps the standalone comments around it, which the walk of a lone
@@ -1247,8 +1250,15 @@ fn node_pair_with<C: DocumentCursor>(
                 attach_dash_comment(tree, &value, comment)
             };
         }
-    } else if !(keep_root_header && node.is_document_content()) {
-        drop_head_comment(&mut tree);
+    } else {
+        let keep_head = (keep_root_header && node.is_document_content())
+            || (!tree.meta().head_comment().is_empty()
+                && is_scalar(&value)
+                && node.is_first_document_content()
+                && node.follows_byte_order_mark());
+        if !keep_head {
+            drop_head_comment(&mut tree);
+        }
     }
     Ok((value, tree))
 }

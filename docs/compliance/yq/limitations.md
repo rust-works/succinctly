@@ -885,10 +885,11 @@ These shapes still differ from yq after a mark, each captured from v4.53.3:
   `--unwrapScalar=false` prints the scalar as the node it is, head comment included, in yq and since [#8178](https://github.com/rust-works/succinctly/issues/8178) here: `# lead` / `5` and `. = 6` over it.
   A scalar that starts on its `---` line (`--- |`, `--- !!str x`) keeps the old answer.
   Output and `-i` alike still differ from yq where it also prints the foot comment below the scalar.
-  Still different: a collection built from the scalar root keeps the comment in yq (`[.]` over `# lead` / `5` is `# lead` / `- 5`, here `- 5`), a comment-only document written into a collection (`# lead` alone, `.a = 1`: yq prints no comment), and a `null` root merged into a mapping (`. * {"z": 1}`: yq keeps it).
+  A collection built from a scalar root after a byte-order mark keeps the comment the mark left on the node, as in yq (`[.]` over `# lead` / `5` is `# lead` / `- 5`, `{"x": .}` is `x: 5` / `# lead`, `tests/yq_cli/i7089.rs`), a `null` root merged into a mapping keeps it (`. * {"z": 1}`, fixed by [#7240](https://github.com/rust-works/succinctly/issues/7240) and pinned in `tests/yq_cli/i7089.rs`), and a comment-only document with no `---` or `...` line after a mark decodes to no document at all (`# lead` alone, `.` is a blank line and `.a = 1` is `a: 1`, unlike `--header-preprocess=false`).
+  Still different: `{"x": .}` over a scalar root with both a head and a foot comment (`# lead` / `5` / `# foot`, where yq prints `x: 5` / `# foot` / blank / `# lead` instead of `# lead` before `# foot`), `{"x": ., "b": 2}` (an extra blank line before `b: 2`), `-o=props` and `-o=kyaml` over `{"x": .}` (which drop `# lead`), `[., .]` over a scalar root (where yq emits one item), `{"z": 1} * .` over a `null` root (where yq prints `z: 1` with no comment), and a comment-only document with a `---` marker written into a collection (`# lead` / `---`, `.a = 1`: yq puts `# lead` after `a: 1`).
 - A first document written on its marker line (`--- # c`, `--- !!map`, `--- |`) is not read as yq reads it: `--- # c` / `a: 1` prints `# c` / `a: 1` in yq, `--- !!map` / `a: 1` prints `!!map` / `a: 1`, and `--- |` / `  x` is a parse error here.
 - `%YAML 1.2` as the first line is an error in yq (`found incompatible YAML document`), and is read here.
-- A text with only a comment prints a blank line on the streaming routes, as in yq, and still prints the comment (or, for a write, keeps it above the result) on the DOM routes.
+- Under `--header-preprocess=false`, a text with only a comment after a byte-order mark keeps the mark inside the comment text in yq (`# \u{feff}# lead`), while here it is stripped.
 
 ### `--front-matter` splits as yq does; four rows still differ (#6910)
 

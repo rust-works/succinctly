@@ -11862,6 +11862,11 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         self.bp_pos == FIRST_DOCUMENT_BP && YamlCursor::is_document_content(self)
     }
 
+    #[inline]
+    fn follows_byte_order_mark(&self) -> bool {
+        YamlCursor::follows_byte_order_mark(self)
+    }
+
     fn is_sequence_item_with_comments(&self) -> bool {
         self.resolve_bare_seq_item()
             .sequence_item_wrapper()
@@ -11910,8 +11915,12 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
     }
 
     fn props_leading_content(&self) -> Option<String> {
-        // After a byte-order mark yq sets no header aside (#6762).
-        if !self.is_first_document_content() || self.index.after_bom() {
+        // After a byte-order mark yq sets no header aside (#6762). A synthesized empty document's
+        // line break is not a blank line of the input (#7089).
+        if !self.is_first_document_content()
+            || self.index.after_bom()
+            || self.index.synthesized_empty()
+        {
             return None;
         }
         let mut out = String::new();
@@ -15783,9 +15792,15 @@ where
                         cursor.bp_pos,
                         wrapper_comment_span,
                     )?;
-                } else if !cursor.is_document_content() {
+                } else if !cursor.is_document_content()
+                    || (document_foot
+                        && cursor.bp_pos == FIRST_DOCUMENT_BP
+                        && cursor.follows_byte_order_mark())
+                {
                     // #8783: `[.a]` over a value written below its key keeps the value's own head
                     // comments above its `- ` entry.
+                    // #7089: behind a byte-order mark yq sets no header aside, so `[.]` over a
+                    // scalar (or flow-collection) root keeps the comment the mark left on the node.
                     cursor.write_head_comments_at(out, &level_indent, cursor.bp_pos)?;
                 }
                 out.write_char('-')?;
