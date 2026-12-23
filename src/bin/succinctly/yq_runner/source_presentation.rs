@@ -162,6 +162,21 @@ pub(super) fn node_tree_of<C: DocumentCursor>(node: &C, item: &OwnedValue) -> Op
     node_tree_where(node, item, same_scalar)
 }
 
+/// Whether `item` still matches the decoded `source` value (O(1) check, ADR-0030 P2 point 6).
+pub(super) fn values_hold(
+    item: &OwnedValue,
+    source: &OwnedValue,
+    scalar_holds: fn(&OwnedValue, &OwnedValue) -> bool,
+) -> bool {
+    match (item, source) {
+        (OwnedValue::Array(x), OwnedValue::Array(y)) => x.len() == y.len(),
+        (OwnedValue::Object(x), OwnedValue::Object(y)) => {
+            x.len() == y.len() && x.has_shadows() == y.has_shadows()
+        }
+        (x, y) => scalar_holds(x, y),
+    }
+}
+
 /// [`node_tree_of`], with `scalar_holds` telling whether a scalar `item` is the node's own value.
 pub(super) fn node_tree_where<C: DocumentCursor>(
     node: &C,
@@ -169,14 +184,7 @@ pub(super) fn node_tree_where<C: DocumentCursor>(
     scalar_holds: fn(&OwnedValue, &OwnedValue) -> bool,
 ) -> Option<CommentTree> {
     let (value, tree) = reshape_presentation::node_pair_pruned(node).ok()?;
-    let holds = match (item, &value) {
-        (OwnedValue::Array(x), OwnedValue::Array(y)) => x.len() == y.len(),
-        (OwnedValue::Object(x), OwnedValue::Object(y)) => {
-            x.len() == y.len() && x.has_shadows() == y.has_shadows()
-        }
-        (x, y) => scalar_holds(x, y),
-    };
-    holds.then_some(tree)
+    values_hold(item, &value, scalar_holds).then_some(tree)
 }
 
 #[cfg(test)]

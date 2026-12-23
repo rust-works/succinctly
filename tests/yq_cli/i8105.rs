@@ -203,9 +203,8 @@ fn an_eval_all_inplace_delete_writes_the_kept_documents_8105() -> Result<()> {
     Ok(())
 }
 
-/// A known limitation: the kept documents go through the `--eval-all` owned-value route (#4380),
-/// which writes no comment, anchor or flow style. yq v4.53.3 writes
-/// `# lead\nx: &a {p: 1} # tail\ny: *a\nz: [1, 2]\n` here; the values are the same.
+/// Kept documents emitted directly as document nodes preserve their comments, anchors and flow
+/// style under `--eval-all` (#4380), matching yq v4.53.3.
 #[test]
 fn an_eval_all_inplace_delete_drops_the_kept_presentation_8105() -> Result<()> {
     let inputs = files(&["# lead\nx: &a {p: 1}  # tail\ny: *a\nz: [1, 2]\n---\nq: 1\n"])?;
@@ -214,7 +213,7 @@ fn an_eval_all_inplace_delete_drops_the_kept_presentation_8105() -> Result<()> {
     assert_eq!((out.as_str(), code), ("", 0), "{err}");
     assert_eq!(
         std::fs::read_to_string(paths[0])?,
-        "x:\n  p: 1\ny:\n  p: 1\nz:\n  - 1\n  - 2\n"
+        "# lead\nx: &a {p: 1} # tail\ny: *a\nz: [1, 2]\n"
     );
     Ok(())
 }
