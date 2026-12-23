@@ -4914,7 +4914,7 @@ impl NodeMeta {
         });
     }
 
-    /// Transform any stored [`AliasTarget`] `(style, tag)` and drop `flow_comment` (#8521, #2651).
+    /// Transform any stored `AliasTarget` `(style, tag)` and drop `flow_comment` (#8521, #2651).
     #[must_use]
     pub fn map_alias_target(
         mut self,
@@ -4939,7 +4939,7 @@ impl NodeMeta {
 
     /// Copy the `*alias` mark and target note from `src` onto `self` (#2651).
     pub fn copy_alias_from(&mut self, src: &Self) {
-        self.anchor = src.anchor.clone();
+        self.anchor.clone_from(&src.anchor);
         match src
             .head_foot_comment
             .as_deref()
@@ -4954,7 +4954,7 @@ impl NodeMeta {
         }
     }
 
-    /// Clear `anchor` and any stored [`AliasTarget`] without applying it (#2651).
+    /// Clear `anchor` and any stored `AliasTarget` without applying it (#2651).
     pub fn clear_alias_mark(&mut self) {
         self.anchor = None;
         self.clear_alias_mark_target();
