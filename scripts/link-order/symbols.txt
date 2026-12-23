@@ -659,7 +659,7 @@ succinctly::jq::eval::collapse_vec::<succinctly::jq::value::OwnedValue, succinct
 <std::thread::local::LocalKey<core::cell::RefCell<alloc::vec::Vec<std::path::PathBuf>>>>::with::<succinctly::cli::stdin_offset::restore::{closure#0}, bool>
 std::sys::thread_local::native::eager::destroy::<core::cell::RefCell<core::option::Option<alloc::string::String>>>
 std::sys::thread_local::native::eager::destroy::<core::cell::RefCell<core::option::Option<succinctly::cli::jq_runner::WalkedSeqInputs>>>
-std::sys::thread_local::native::eager::destroy::<core::cell::RefCell<core::option::Option<alloc::collections::vec_deque::VecDeque<succinctly::cli::jq_runner::LazyJsonInputs>>>>
+std::sys::thread_local::native::eager::destroy::<core::cell::RefCell<core::option::Option<alloc::collections::vec_deque::VecDeque<succinctly::cli::jq_runner::lazy_start::LazyJsonInputs>>>>
 std::sys::thread_local::native::eager::destroy::<core::cell::RefCell<core::option::Option<succinctly::cli::jq_runner::LazySeqInputs>>>
 std::sys::thread_local::native::eager::destroy::<core::cell::RefCell<core::option::Option<succinctly::cli::jq_runner::LazyStreamInputs>>>
 std::sys::thread_local::native::eager::destroy::<core::cell::RefCell<core::option::Option<alloc::vec::Vec<core::option::Option<succinctly::cli::jq_runner::window::LineWindows>>>>>
@@ -982,7 +982,7 @@ core::ptr::drop_glue::<clap_builder::builder::command::Command>
 <clap_builder::builder::command::Command>::_do_parse
 <clap_builder::parser::validator::Conflicts>::gather_conflicts
 <core::slice::iter::Iter<clap_builder::builder::arg::Arg> as core::iter::traits::iterator::Iterator>::find::<succinctly::cli::read_jq_argv<std::ffi::os_str::OsString>::{closure#2}::{closure#0}>
-succinctly::cli::jq_runner::defer_windowed_lazy_sources
+succinctly::cli::jq_runner::lazy_start::defer_windowed_lazy_sources
 core::ptr::drop_glue::<clap_builder::parser::matches::arg_matches::ArgMatches>
 succinctly::cli::read_jq_argv::<std::ffi::os_str::OsString>::{closure#5}
 succinctly::cli::jq_runner::lazy_tail::seed_input_queue
@@ -1039,10 +1039,10 @@ succinctly::jq::path_mode::is_static_target
 <alloc::collections::btree::map::entry::Entry<(core::option::Option<usize>, alloc::string::String), usize>>::or_insert
 <clap_builder::parser::error::MatchesError>::unwrap::<core::option::Option<clap_builder::parser::matches::arg_matches::Values<std::ffi::os_str::OsString>>>
 succinctly::jq::eval::each_reduce::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>::{closure#1}
-core::ptr::drop_glue::<alloc::collections::vec_deque::VecDeque<succinctly::cli::jq_runner::LazyJsonInputs>>
+core::ptr::drop_glue::<alloc::collections::vec_deque::VecDeque<succinctly::cli::jq_runner::lazy_start::LazyJsonInputs>>
 succinctly::jq::eval::each_reduce::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>::{closure#0}
 <core::io::write::default_write_fmt::Adapter<std::io::stdio::StderrLock> as core::fmt::Write>::write_str
-core::ptr::drop_glue::<succinctly::cli::jq_runner::LazyMore>
+core::ptr::drop_glue::<succinctly::cli::jq_runner::lazy_start::LazyMore>
 core::ptr::drop_glue::<succinctly::cli::jq_runner::model_seq::SeqRegion>
 <std::fs::File>::metadata
 succinctly::jq::eval::eval_full_unrouted::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>
@@ -1058,7 +1058,7 @@ core::ptr::drop_glue::<alloc::vec::Vec<core::option::Option<succinctly::cli::jq_
 <clap_builder::parser::arg_matcher::ArgMatcher>::fill_in_global_values
 <clap_builder::builder::arg::Arg>::long_help::<&str>
 <clap_builder::builder::arg::Arg>::help::<&str>
-core::ptr::drop_glue::<succinctly::cli::jq_runner::LazyJsonInputs>
+core::ptr::drop_glue::<succinctly::cli::jq_runner::lazy_start::LazyJsonInputs>
 <succinctly::jq::parser::Parser>::try_parse_builtin::{closure#15}
 <alloc::collections::btree::map::BTreeMap<(core::option::Option<usize>, alloc::string::String), usize>>::entry
 <clap_builder::parser::matches::arg_matches::ArgMatches>::try_remove_one::<i8>
@@ -1068,10 +1068,10 @@ succinctly::jq::eval_generic::reads_variable_in_path_position::{closure#0}::{clo
 <clap_builder::parser::matches::arg_matches::ArgMatches>::try_remove_one::<char>
 <alloc::raw_vec::RawVec<succinctly::jq::eval::ParamSubst>>::grow_one
 <alloc::raw_vec::RawVec<alloc::boxed::Box<dyn core::ops::function::FnOnce<(), Output = core::result::Result<alloc::boxed::Box<dyn alloc::io::buf_read::BufRead>, core::io::error::Error>>>>>::grow_one
-<alloc::raw_vec::RawVec<succinctly::cli::jq_runner::LazyJsonInputs>>::grow_one
+<alloc::raw_vec::RawVec<succinctly::cli::jq_runner::lazy_start::LazyJsonInputs>>::grow_one
 <alloc::raw_vec::RawVec<clap_builder::builder::arg_group::ArgGroup>>::grow_one
 <succinctly::jq::parser::Parser>::expect_or_none::<succinctly::jq::expr::Builtin>
-core::ptr::drop_glue::<[(alloc::string::String, alloc::vec::Vec<(usize, usize)>, succinctly::cli::jq_runner::LazyRest, usize)]>
+core::ptr::drop_glue::<[(alloc::string::String, alloc::vec::Vec<(usize, usize)>, succinctly::cli::jq_runner::lazy_start::LazyRest, usize)]>
 core::ptr::drop_glue::<succinctly::cli::jq_runner::model_lazy::Carry>
 <clap_builder::parser::error::MatchesError>::unwrap::<core::option::Option<clap_builder::parser::matches::arg_matches::Values<std::path::PathBuf>>>
 <succinctly::cli::output::StreamFault>::new::<succinctly::cli::jq_runner::run_jq_on_stack_floor::{closure#32}>
@@ -1084,7 +1084,7 @@ succinctly::jq::eval::each_reduce::<alloc::vec::Vec<u64>, succinctly::jq::eval::
 core::ptr::drop_glue::<succinctly::cli::jq_runner::lazy_tail::LazyTail>
 <succinctly::jq::value::ArrayOf<succinctly::jq::value::OwnedValue>>::own_storage
 core::ptr::drop_glue::<core::option::Option<alloc::boxed::Box<dyn core::ops::function::FnMut<(), Output = succinctly::jq::eval::ProducedInput>>>>
-<alloc::collections::vec_deque::VecDeque<succinctly::cli::jq_runner::LazyJsonInputs>>::grow
+<alloc::collections::vec_deque::VecDeque<succinctly::cli::jq_runner::lazy_start::LazyJsonInputs>>::grow
 <alloc::rc::Rc<core::cell::RefCell<core::option::Option<succinctly::cli::jq_runner::window::SeqTail>>>>::drop_slow
 succinctly::jq::eval::loop_var_can_reach_output::{closure#0}::{closure#0}
 <alloc::sync::Arc<succinctly::cli::jq_runner::window::SeenShared>>::drop_slow
