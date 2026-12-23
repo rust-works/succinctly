@@ -2480,7 +2480,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         // zero-based output index) instead of stdout. `--front-matter` is
         // rejected in combination above, so no extraction step is needed
         // here; the input-gathering below otherwise mirrors the standard
-        // path at the bottom of this function.
+        // path (`run_documents::run`).
         let mut output_index: i64 = 0;
         let mut written_split_files = SplitFiles::new(split_exp_format, split_encoder.clone());
 

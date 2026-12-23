@@ -43,8 +43,7 @@ pub(super) fn run(
     // Collect input sources with their bytes and formats. `--front-matter`
     // is applied before validation, since the raw file bytes (e.g.
     // Markdown) aren't valid standalone YAML; `process` mode's body is
-    // carried alongside each source for reattachment in the output loop
-    // below.
+    // carried alongside each source for reattachment in `print_results`.
     let (input_sources, validate_exit_code) = match pregathered {
         Some(gathered) => gathered,
         None => gather_input_sources(
@@ -58,7 +57,7 @@ pub(super) fn run(
         )?,
     };
     // #1564: each file's results are collected/emitted independently
-    // of the others (the two loops below) -- process whatever passed
+    // of the others (the two calls below) -- process whatever passed
     // and report the failure once done, instead of losing every
     // earlier file's already-valid output the way this path used to.
     let collected = collect_results(input, &input_sources, sink)?;
@@ -98,7 +97,7 @@ fn collect_results(
     let mut global_doc_index: usize = 0;
     'collect: for (bytes, format, _, after_bom, file_index) in input_sources {
         enter_gathered_front_matter(*file_index);
-        // #2839: see the `'m2_files` loop.
+        // #2839: see the `'m2_files` loop of `run_yq_inner`.
         if stream_tail_error_pending() {
             break;
         }
@@ -114,7 +113,7 @@ fn collect_results(
 
         // Yaml/Auto and Json both go through the same cursor-native
         // evaluator now (#1398) -- see the matching comment on the
-        // `--split-exp` loop above for why (JSON is a YAML subset;
+        // `--split-exp` loop of `run_yq_inner` for why (JSON is a YAML subset;
         // routing it through `YamlIndex`/`mark_json_sourced` keeps
         // duplicate-key handling format-independent, unlike the old
         // `parse_input`/`evaluate_input` eager-`OwnedValue` path).
@@ -219,11 +218,11 @@ fn print_results(
     // Yaml` for real, since any invocation that would have hit it
     // before either took the M2 fast path instead (which already
     // tracks this correctly, see `yaml_doc_streamed` in the fast-path
-    // arm above) or -- for `-o=auto` specifically, pre-#1493 -- never
+    // arm of `run_yq_inner`) or -- for `-o=auto` specifically, pre-#1493 -- never
     // satisfied the `Yaml` check here at all).
     // For --front-matter=process: each file's own leading/closing ---
     // fences wrap its transformed front matter, followed by its
-    // untouched body (carried alongside `input_sources`, gathered above).
+    // untouched body (carried alongside `input_sources`).
     let mut split_doc_state = SplitDocState::new(has_split_doc);
     let mut any_yaml_doc_output = false;
     // A front matter that a closing line ends is printed with its body, and without origins.
@@ -300,7 +299,7 @@ fn print_results(
                 && any_yaml_doc_output;
             // #1709 code review: deferred to `output_value` itself
             // under `-0`, same reason as the `--eval-all`/`--inplace`
-            // arms above -- an eager write here can't yet know whether
+            // arms -- an eager write here can't yet know whether
             // this document's own first result will survive
             // `output_value`'s NUL check.
             let defer_to_nul_check = wants_doc_separator && file_output_config.nul_output;
