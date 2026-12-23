@@ -268,3 +268,97 @@ fn select_keeps_each_surviving_item_as_written_6674() -> Result<()> {
     }
     Ok(())
 }
+
+/// #6674: `pick` over a mapping with repeated keys keeps the first matching entry's spelling,
+/// comments, quoting, tag and nested fields, captured from yq v4.53.3.
+#[test]
+fn pick_of_repeated_keys_keeps_first_entry_6674() -> Result<()> {
+    for (doc, filter, expected) in [
+        (
+            "a:\na: 2\nb: 3 # keep\n",
+            "pick([\"a\", \"b\"])",
+            "a:\nb: 3 # keep\n",
+        ),
+        (
+            "a: ~\na: 2\nb: 3 # keep\n",
+            "pick([\"a\", \"b\"])",
+            "a: ~\nb: 3 # keep\n",
+        ),
+        ("a: True\na: false\n", "pick([\"a\"])", "a: True\n"),
+        (
+            "a: 1 # first\na: 2 # second\n",
+            "pick([\"a\"])",
+            "a: 1 # first\n",
+        ),
+        (
+            "a: 1 # first\na: 1 # second\n",
+            "pick([\"a\"])",
+            "a: 1 # first\n",
+        ),
+        (
+            "a: \"x\" # first\na: 'x' # second\n",
+            "pick([\"a\"])",
+            "a: \"x\" # first\n",
+        ),
+        (
+            "a:\n  x: 1 # x1\na: 2\nb: 3 # keep\n",
+            "pick([\"a\", \"b\"])",
+            "a:\n  x: 1 # x1\nb: 3 # keep\n",
+        ),
+        (
+            "a: 1\na: 2\nb: 3 # keep\n",
+            "pick([\"a\", \"b\"])",
+            "a: 1\nb: 3 # keep\n",
+        ),
+        ("a: 1\nb: 2\na: 3\n", "pick([\"a\", \"b\"])", "a: 1\nb: 2\n"),
+        (
+            "!!str 1: first # s\n1: second # n\n",
+            "pick([\"1\"])",
+            "!!str 1: first # s\n",
+        ),
+        (
+            "!!str 1: first # s\n1: second # n\n",
+            "pick([1])",
+            "1: second # n\n",
+        ),
+        ("m:\n  a:\n  a: 2\n", ".m | pick([\"a\"])", "a:\n"),
+        ("a: 1\na: 2\n", "pick([\"a\", \"a\"])", "a: 1\na: 1\n"),
+        ("a: 1 # one\na: 2 # two\n", "pick([\"missing\"])", "{}\n"),
+        ("a: 1\na: 2\n", "pick([[\"x\"]])", "{}\n"),
+        (
+            "b: &k a\n*k : 1 # alias-comment\na: 1 # real-comment\n",
+            "pick([\"a\"])",
+            "a: 1 # real-comment\n",
+        ),
+        ("{a: 1, a: 2}\n", "pick([\"a\"])", "{a: 1}\n"),
+        (
+            "a: # key-line-1\n  x: 1\na: 2 # live\n",
+            "pick([\"a\"])",
+            "a: # key-line-1\n  x: 1\n",
+        ),
+        (
+            "a: 1 # one\na: 2 # two\n",
+            "pick({\"a\": \"x\"})",
+            "a: 1 # one\n",
+        ),
+        (
+            "a: ~\nb: 1\n",
+            ". as $x | .y = $x",
+            "a: ~\nb: 1\ny:\n  a: ~\n  b: 1\n",
+        ),
+        (
+            "a:\nb: 1\n",
+            ". as $x | .y = $x",
+            "a:\nb: 1\ny:\n  a:\n  b: 1\n",
+        ),
+        (
+            "a: True\nb: 1\n",
+            ". as $x | .y = $x",
+            "a: True\nb: 1\ny:\n  a: True\n  b: 1\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!((out.as_str(), code), (expected, 0), "{filter} over {doc:?}");
+    }
+    Ok(())
+}

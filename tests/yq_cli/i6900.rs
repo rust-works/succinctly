@@ -1,14 +1,15 @@
-//! #6900: a `*` with one merge flag (`*+`, `*d`, `*?`, `*n`) keeps the presentation of the document
-//! it merges into, as the plain `*` does and as yq does for all of them: the head and line comments,
-//! the flow style of a collection, the left node's own style around an array the merge replaces
-//! (plain `*` and `*?`), and the `&anchor` a merge that rebuilds a container drops (`*+` keeps it). A combination of flags (`*+d`) keeps the route that carries none, so its row
-//! is the control that is still different from yq. Every other row is captured from yq v4.53.3.
+//! #6900: a `*` with one or more merge flags (`*+`, `*d`, `*?`, `*n` and their combinations) keeps
+//! the presentation of the document it merges into, as the plain `*` does and as yq does for all
+//! of them: the head and line comments, the flow style of a collection, the left node's own style
+//! around an array the merge replaces (plain `*` and `*?`), and the `&anchor` a merge that
+//! rebuilds a container drops (`*+` keeps it). `*c` keeps the route that carries none. Every row is
+//! captured from yq v4.53.3.
 
 use anyhow::Result;
 
 use crate::run_yq_stdin;
 
-/// `(document, filter, output)`; the last row is `*+d`, whose output yq and this build differ on.
+/// `(document, filter, output)`, captured from yq v4.53.3.
 const ROWS: &[(&str, &str, &str)] = &[
     ("# main\nname: web\nports:\n  - a: 1 # one\n  - a: 2\nenv: [x]\n", ". *+ {\"ports\": [{\"a\": 3}]}", "# main\nname: web\nports:\n  - a: 1 # one\n  - a: 2\n  - a: 3\nenv: [x]\n"),
     ("# main\nname: web\nports:\n  - a: 1 # one\n  - a: 2\nenv: [x]\n", ". *d {\"ports\": [{\"a\": 9}]}", "# main\nname: web\nports:\n  - a: 9 # one\n  - a: 2\nenv: [x]\n"),
@@ -52,24 +53,46 @@ const ROWS: &[(&str, &str, &str)] = &[
     ("# top\na: ~ # c1\nb: &x [2, 1] # cb\nc: {k: 1}\nd: [1, 2, 3]\ne: []\nf: &y {p: 1}\n", ". *n {\"c\": {\"k\": 5, \"z\": 1}}", "# top\na: ~ # c1\nb: &x [2, 1] # cb\nc: {k: 1, z: 1}\nd: [1, 2, 3]\ne: []\nf: &y {p: 1}\n"),
     ("# top\na: ~ # c1\nb: &x [2, 1] # cb\nc: {k: 1}\nd: [1, 2, 3]\ne: []\nf: &y {p: 1}\n", ". * {\"a\": 5}", "# top\na: 5 # c1\nb: &x [2, 1] # cb\nc: {k: 1}\nd: [1, 2, 3]\ne: []\nf: &y {p: 1}\n"),
     ("# top\nname: web # nm\nlabels: {app: a, tier: t} # lb\nports:\n  - {a: 1} # one\n  - a: 2\nenv: [x, y] # ev\nnest:\n  list: [1, 2, 3]\n  deep:\n    k: v # kc\n", ". *+d {\"labels\": {\"x\": 1}}", "# top\nname: web # nm\nlabels: {app: a, tier: t, x: 1} # lb\nports:\n  - {a: 1} # one\n  - a: 2\nenv: [x, y] # ev\nnest:\n  list: [1, 2, 3]\n  deep:\n    k: v # kc\n"),
+    ("# h\na: ~\nb: 1\n", ". *+d {\"q\": 1}", "# h\na: ~\nb: 1\nq: 1\n"),
+    ("# h\na:\nb: 1\n", ". *+d {\"q\": 1}", "# h\na:\nb: 1\nq: 1\n"),
+    ("a: [1, 2] # seq\n", ". *+n {\"a\": [3], \"c\": 4}", "a: [1, 2] # seq\nc: 4\n"),
+    ("a: [1, 2] # seq\n", ". *+dn {\"a\": [3], \"c\": 4}", "a: [1, 2] # seq\nc: 4\n"),
+    ("a: [1, 2] # seq\n", ". *+n? {\"a\": [3], \"c\": 4}", "a: [1, 2] # seq\n"),
+    ("a: [1, 2] # seq\n", ". *+? {\"a\": [3], \"c\": 4}", "a: [1, 2, 3] # seq\n"),
+    ("a: [1, 2] # seq\n", ". *dn {\"a\": [3, 4, 5], \"c\": 4}", "a: [1, 2, 5] # seq\nc: 4\n"),
+    ("a: [1, 2] # seq\n", ". *dn? {\"a\": [3, 4, 5], \"c\": 4}", "a: [1, 2, 5] # seq\n"),
+    ("a: [] # empty\n", ". *d? {\"a\": [{\"z\": 3}]}", "a:\n  - {}\n"),
+    ("a:\n  - p: 1 # p\n", ". *d? {\"a\": [{\"p\": 9, \"q\": 2}, {\"z\": 3}]}", "a:\n  - p: 9 # p\n  - {}\n"),
+    ("a:\n  - p: 1 # p\n", ". *d? {\"a\": [{\"p\": 9}, [{\"z\": 3}]]}", "a:\n  - p: 9 # p\n  - - {}\n"),
+    ("# top\nb: 2 # two\na: 1 # one\n", ". *? {\"a\": {\"x\": 1}}", "# top\nb: 2 # two\na: {} # one\n"),
+    ("# top\nb: 2 # two\na: ~ # one\n", ". *n? {\"a\": {\"x\": 1}}", "# top\nb: 2 # two\na: {} # one\n"),
+    ("# top\nb: 2 # two\na: 1 # one\n", ". *d? {\"a\": [{\"x\": 1}]}", "# top\nb: 2 # two\na:\n  - {}\n"),
+    ("a: null # one\n", ". *n? {\"a\": 5}", "a: 5 # one\n"),
+    ("a: 1 # one\n", ". *n? {\"a\": 5}", "a: 1 # one\n"),
+    ("a:\n  - 1 # one\n", ". *d? {\"a\": [{\"x\": 1}]}", "a:\n  - {} # one\n"),
+    ("b: 2\n# head-a\na: ~ # one\n", ". *n? {\"a\": {\"x\": 1}}", "b: 2\n# head-a\na: {} # one\n"),
+    ("b: 2\n# head-a\na: 1 # one\n", ". *d? {\"a\": [{\"x\": 1}]}", "b: 2\n# head-a\na:\n  - {}\n"),
+    ("l:\n  a: ~ # left\nr:\n  a: 2 # right\n", ".l *n .r", "a: 2 # right\n"),
+    ("l:\n  a: ~ # left\nr:\n  a: 2 # right\n", ".l *n? .r", "a: 2 # right\n"),
+    ("l:\n  a: ~ # left\nr:\n  a: {x: 1} # right\n", ".l *n? .r", "a: {} # right\n"),
+    ("l:\n  a: 1 # left\nr:\n  a: {x: 1} # right\n", ".l *? .r", "a: {} # right\n"),
+    ("a: [] # empty\n", ". *d? {\"a\": [3]}", "a:\n  - 3\n"),
+    ("a: [] # empty\n", ". *+? {\"a\": [3]}", "a:\n  - 3\n"),
+    ("l:\n  a: [1] # left\nr:\n  a: [3, 4] # right\n", ".l *d? .r", "a: [3, 4] # right\n"),
+    ("a: &anc [1, 2] # seq\n", ". *dn {\"a\": [9, 8, 7]}", "a: &anc [1, 2, 7] # seq\n"),
+    ("a: &anc [1, 2] # seq\n", ". *dn? {\"a\": [9, 8, 7]}", "a: &anc [1, 2, 7] # seq\n"),
+    ("a: &anc [1, 2] # seq\n", ". *d? {\"a\": [9, 8, 7]}", "a: [9, 8, 7] # seq\n"),
+    ("# h\na: ~\nb: 1\n", ". *+d? {\"a\": 5, \"q\": 1}", "# h\na: 5\nb: 1\n"),
+    ("# h\na: ~\nb: 1\n", ". *+dn? {\"a\": 5, \"q\": 1}", "# h\na: 5\nb: 1\n"),
+    ("a: ~\nb: 1\n", ". *n {\"a\": 5}", "a: 5\nb: 1\n"),
 ];
 
 #[test]
 fn test_a_flagged_merge_keeps_the_left_documents_presentation_6900() -> Result<()> {
-    let (flagged_both, rows) = ROWS.split_last().expect("rows");
-    for (doc, filter, want) in rows {
+    for (doc, filter, want) in ROWS {
         let (stdout, code) = run_yq_stdin(filter, doc, &[])?;
         assert_eq!(code, 0, "exit code of {filter:?}");
         assert_eq!(&stdout, want, "{filter:?} over {doc:?}");
     }
-    // `*+d` is the same data as yq's and still loses the presentation (recorded).
-    let (doc, filter, yq) = flagged_both;
-    let (stdout, code) = run_yq_stdin(filter, doc, &[])?;
-    assert_eq!(code, 0, "exit code of {filter:?}");
-    assert_ne!(
-        &stdout, yq,
-        "{filter:?} now matches yq: drop it from the limitations"
-    );
-    assert!(!stdout.contains("# top"), "{stdout}");
     Ok(())
 }
