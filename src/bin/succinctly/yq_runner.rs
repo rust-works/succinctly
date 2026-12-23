@@ -11774,7 +11774,7 @@ fn enforce_anchor_soundness_aliases(
     for steps in &unresolvable {
         if let Some(node) = comment_tree_at_path_mut(comments, steps) {
             let node_val = owned_value_at(value, &meta_path_of(steps));
-            sanitize_alias_target_for_value(node.meta_mut(), node_val);
+            sanitize_alias_target_for_value(&mut node.meta_mut(), node_val);
             node.meta_mut().drop_alias(steps.is_empty());
         }
     }
