@@ -20193,6 +20193,298 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
     }
 }
 
+/// Resolve a yq `ireduce` fold used as a write/`del()` target to plain document path(s) up front
+/// (#8057), so every presentation, anchor/comment, `= null`, `parent`, multi-doc, and `-i` pass
+/// sees an ordinary path write.
+///
+/// Only folds whose provenance stays on genuine document nodes are rewritten (never arithmetic,
+/// literals, or constructed values). Errors, `break`/`halt`, side effects, and `def` calls are
+/// left untouched so `#8036` error ordering and control flow stay identical.
+fn resolve_fold_write_targets<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+) -> Option<Expr> {
+    if !jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::Reduce { .. })) {
+        return None;
+    }
+    resolve_fold_write_targets_in(cursor, expr)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_fold_write_targets_in<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+) -> Option<Expr> {
+    match strip_parens(expr) {
+        Expr::Array(body) => {
+            resolve_fold_write_targets_in(cursor, body).map(|body| Expr::Array(Box::new(body)))
+        }
+        Expr::As { expr, var, body }
+            if !holds_write(expr)
+                && !jq::walk::any_subexpr(body, &mut |e| matches!(e, Expr::Var(v) if v == var)) =>
+        {
+            resolve_fold_write_targets_in(cursor, body).map(|body| Expr::As {
+                expr: expr.clone(),
+                var: var.clone(),
+                body: Box::new(body),
+            })
+        }
+        Expr::Pipe(stages) => match &stages[..] {
+            [Expr::Identity, rest @ ..] if !rest.is_empty() => {
+                resolve_fold_write_targets_in(cursor, &Expr::pipe(rest.to_vec()))
+                    .map(|rest| Expr::Pipe(vec![Expr::Identity, rest].into()))
+            }
+            _ => {
+                let first = stages.first()?;
+                let first = resolve_fold_write_targets_in(cursor, first)?;
+                let mut stages: Vec<Expr> = stages.iter().cloned().collect();
+                stages[0] = first;
+                Some(Expr::Pipe(stages.into()))
+            }
+        },
+        write => {
+            let is_assign = matches!(strip_parens(write), Expr::Assign { .. });
+            retarget_write(write, &mut |target| {
+                resolve_fold_target(cursor, target, is_assign)
+            })
+        }
+    }
+}
+
+/// Resolve a single write/`del()` target (or comma members) containing a document-node `ireduce`
+/// fold to plain path navigation(s), or `empty` when the fold yields no document node (#8057).
+#[cold]
+#[inline(never)]
+fn resolve_fold_target<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    target: &Expr,
+    is_assign: bool,
+) -> Option<Expr> {
+    if let Expr::Comma(members) = strip_parens(target) {
+        let mut changed = false;
+        let members = members
+            .iter()
+            .map(|member| {
+                let resolved = resolve_fold_target(cursor, member, is_assign);
+                changed |= resolved.is_some();
+                resolved.unwrap_or_else(|| member.clone())
+            })
+            .collect();
+        return changed.then(|| Expr::Paren(Box::new(Expr::Comma(members))));
+    }
+    let fold = strip_parens(target);
+    let Expr::Reduce {
+        input,
+        patterns,
+        init,
+        update,
+    } = fold
+    else {
+        return None;
+    };
+    if (is_assign && !cursor.is_container())
+        || condition_has_effect(target)
+        || calls_a_def(target)
+        || holds_write(target)
+        || jq::walk::any_subexpr(target, &mut |e| {
+            matches!(e, Expr::Break(_) | Expr::Label { .. } | Expr::Error(_))
+        })
+    {
+        return None;
+    }
+    let resolved_init = if matches!(strip_parens(init), Expr::Reduce { .. }) {
+        Some(resolve_fold_target(cursor, init, is_assign)?)
+    } else {
+        None
+    };
+    let effective_init = resolved_init.as_ref().unwrap_or(init);
+    if !fold_returns_doc_node(input, patterns, effective_init, update, true, None, &[]) {
+        return None;
+    }
+    let rewritten_fold = resolved_init.map(|init| Expr::Reduce {
+        input: input.clone(),
+        patterns: patterns.clone(),
+        init: Box::new(init),
+        update: update.clone(),
+    });
+    let probe_fold = rewritten_fold.as_ref().unwrap_or(fold);
+    let probe = |ask: Builtin| -> Option<Vec<OwnedValue>> {
+        let query = Expr::Pipe(vec![probe_fold.clone(), Expr::Builtin(ask)].into());
+        let mut scratch = ErrorSink::silent();
+        let results = evaluate_yaml_cursor_core(
+            cursor,
+            &query,
+            &mut scratch,
+            false,
+            false,
+            false,
+            CoreRoute::inner(None),
+        )
+        .ok()?;
+        (!scratch.hit()).then(|| results.into_iter().map(|(v, _)| v).collect())
+    };
+    let paths = probe(Builtin::PathNoArg)?;
+    if paths.is_empty() {
+        return Some(Expr::Builtin(Builtin::Empty));
+    }
+    let lines = probe(Builtin::Line)?;
+    if paths.len() != lines.len() {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: a fold emits one line per path"
+    }
+    let mut matched = Vec::with_capacity(paths.len());
+    for (path, line_val) in paths.iter().zip(lines.iter()) {
+        let OwnedValue::Int(line) = *line_val else {
+            return None; // patchcov: coverage tolerate-line reason="unreachable: Builtin::Line always emits an integer"
+        };
+        let nav = navigation_for(path)?;
+        let at_root = matches!(nav, Expr::Identity);
+        // A non-document node (e.g. `0` left behind over an empty source) reports path `[]` and
+        // line `0`; only a real root node has line >= 1.
+        if at_root && line == 0 {
+            continue;
+        }
+        // In yq v4.53.3, `=` on a missing node created inside UPDATE leaves it `null` instead of
+        // writing the RHS; conservatively decline rather than overwrite with the wrong value.
+        if is_assign
+            && line == 0
+            && !at_root
+            && !matches!(strip_parens(update), Expr::Identity | Expr::Var(_))
+        {
+            return None;
+        }
+        matched.push(nav);
+    }
+    Some(match matched.len() {
+        0 => Expr::Builtin(Builtin::Empty),
+        1 => matched.remove(0),
+        _ => Expr::Paren(Box::new(Expr::Comma(matched))),
+    })
+}
+
+type FoldTargetParts<'a> = (&'a Expr, &'a str, Vec<(&'a str, &'a Expr)>);
+
+/// Extract `(source, loop_var, hoisted_reads)` from a single-variable `ireduce` pattern
+/// (including the parser's `#6088` node-read tuple rewrite `(SRC) | [., [READ], ...]`).
+fn fold_target_parts<'a>(
+    input: &'a Expr,
+    patterns: &'a [succinctly::jq::Pattern],
+) -> Option<FoldTargetParts<'a>> {
+    use succinctly::jq::Pattern;
+    match (patterns, strip_parens(input)) {
+        ([Pattern::Var(name)], _) if name != "_" && !name.starts_with("// ") => {
+            Some((input, name.as_str(), Vec::new()))
+        }
+        ([Pattern::Array(vars)], Expr::Pipe(stages)) => {
+            let [source, tuple] = &stages[..] else {
+                return None; // patchcov: coverage tolerate-line reason="defensive: a #6088 tuple source is always a 2-stage pipe"
+            };
+            let (Pattern::Var(name), rest) = vars.split_first()? else {
+                return None; // patchcov: coverage tolerate-line reason="defensive: a #6088 tuple pattern always begins with Pattern::Var"
+            };
+            if name == "_"
+                || rest.is_empty()
+                || !rest
+                    .iter()
+                    .all(|v| matches!(v, Pattern::Var(n) if n.contains('\u{1}')))
+            {
+                return None;
+            }
+            let Expr::Array(items) = strip_parens(tuple) else {
+                return None; // patchcov: coverage tolerate-line reason="unreachable: #6088 tuple is always an array construction"
+            };
+            let Expr::Comma(items) = &**items else {
+                return None; // patchcov: coverage tolerate-line reason="unreachable: #6088 tuple holds `.` and at least one read"
+            };
+            let reads = rest
+                .iter()
+                .zip(items.iter().skip(1))
+                .filter_map(|(var, read)| match (var, read) {
+                    (Pattern::Var(bound), Expr::Array(read)) => Some((bound.as_str(), &**read)),
+                    _ => None, // patchcov: coverage tolerate-line reason="unreachable: each hoisted read is bound to a var as [READ]"
+                })
+                .collect();
+            Some((source, name.as_str(), reads))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `expr` returns only nodes originating from the document (never arithmetic, literals, or
+/// constructed values).
+fn expr_returns_doc_node(
+    expr: &Expr,
+    allow_dot: bool,
+    var: Option<&str>,
+    hoisted: &[&str],
+) -> bool {
+    match strip_parens(expr) {
+        Expr::Optional(inner) => expr_returns_doc_node(inner, allow_dot, var, hoisted),
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Iterate
+        | Expr::RecursiveDescent
+        | Expr::Builtin(
+            Builtin::Select(_) | Builtin::Empty | Builtin::Parent | Builtin::ParentN(_),
+        ) => allow_dot,
+        Expr::Var(name) => var.is_some_and(|v| v == name),
+        Expr::Pipe(stages) => match &stages[..] {
+            [Expr::Var(bound), Expr::Iterate, rest @ ..] if hoisted.contains(&bound.as_str()) => {
+                rest.iter()
+                    .all(|s| expr_returns_doc_node(s, true, var, hoisted))
+            }
+            [first, rest @ ..] => {
+                expr_returns_doc_node(first, allow_dot, var, hoisted)
+                    && rest
+                        .iter()
+                        .all(|s| expr_returns_doc_node(s, true, var, hoisted))
+            }
+            [] => false, // patchcov: coverage tolerate-line reason="unreachable: Expr::Pipe is never empty"
+        },
+        Expr::Comma(items) => {
+            !items.is_empty()
+                && items
+                    .iter()
+                    .all(|i| expr_returns_doc_node(i, allow_dot, var, hoisted))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `input as $var ireduce (init; update)` returns only genuine document nodes.
+fn fold_returns_doc_node(
+    input: &Expr,
+    patterns: &[succinctly::jq::Pattern],
+    init: &Expr,
+    update: &Expr,
+    allow_dot: bool,
+    outer_var: Option<&str>,
+    outer_hoisted: &[&str],
+) -> bool {
+    let Some((source, var, reads)) = fold_target_parts(input, patterns) else {
+        return false;
+    };
+    let src_is_node = expr_returns_doc_node(source, allow_dot, outer_var, outer_hoisted);
+    let init_is_node = expr_returns_doc_node(init, allow_dot, outer_var, outer_hoisted);
+    let inner_var = src_is_node.then_some(var);
+    let hoisted: Vec<&str> = reads
+        .into_iter()
+        .filter_map(|(bound, read)| {
+            (src_is_node && expr_returns_doc_node(read, true, outer_var, outer_hoisted))
+                .then_some(bound)
+        })
+        .collect();
+    // On a non-node INIT (e.g. `0`), require a guaranteed path-empty literal/`empty` so an empty
+    // source can never expose a constructed node's non-empty path (e.g. `{"a": 1} | .a`).
+    let init_path_empty = matches!(
+        strip_parens(init),
+        Expr::Literal(_) | Expr::Builtin(Builtin::Empty)
+    );
+    (src_is_node && init_path_empty && expr_returns_doc_node(update, false, Some(var), &hoisted))
+        || (init_is_node && expr_returns_doc_node(update, true, inner_var, &hoisted))
+}
+
 /// `stages` with the `del(Q)` that follows writes to other keys resolved on the document
 /// (`.z = 1 | del(.x[] | select(style == ""))`, #9297): those writes leave every node `Q` can
 /// reach as it was parsed, so it selects the same ones before them as after.
@@ -28828,6 +29120,16 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             sort_keys,
         );
     }
+    if let Some(resolved) = resolve_fold_write_targets(cursor, expr) {
+        return evaluate_yaml_cursor_in_document(
+            cursor,
+            &resolved,
+            sink,
+            need_comments,
+            strip_style,
+            sort_keys,
+        );
+    }
     // #6877: a reorder of a flow-style sequence, answered through its write form so the node keeps
     // the flow style and the comments yq keeps when it reorders it in place.
     if need_comments {
@@ -29352,6 +29654,8 @@ fn program_for_document<W: AsRef<[u64]> + Clone>(
     let mut program = expr.clone();
     loop {
         if let Some(resolved) = resolve_metadata_write_targets(document, &program) {
+            program = resolved; // patchcov: coverage tolerate-line reason="unreachable today: only a program split_leading_filtering_nav takes gets here, and the resolution rewrites a write that is the program or its first stage, never one behind a leading navigation; kept so the run judges what each document runs if that changes"
+        } else if let Some(resolved) = resolve_fold_write_targets(document, &program) {
             program = resolved; // patchcov: coverage tolerate-line reason="unreachable today: only a program split_leading_filtering_nav takes gets here, and the resolution rewrites a write that is the program or its first stage, never one behind a leading navigation; kept so the run judges what each document runs if that changes"
         } else if let Some(written) = need_comments
             .then(|| reorder_read_as_write(document, &program))
