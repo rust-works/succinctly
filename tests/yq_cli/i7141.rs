@@ -456,3 +456,141 @@ fn u64_int_arith_cmp_and_container_json_7141() -> Result<()> {
     assert_eq!(code, 1, "cyclic merge key must terminate with error");
     Ok(())
 }
+
+#[test]
+fn u64_int_explicit_tag_underscored_floats_and_inputs_7141() -> Result<()> {
+    let jf: &[&str] = &["-o", "json", "-I=0"];
+    let w = "Error: json: error calling MarshalJSON for type *yqlib.CandidateNode: ";
+    let pi = |q: &str, why: &str| format!("Error: strconv.ParseInt: parsing \"{q}\": {why}");
+    let pf = |q: &str| format!("Error: strconv.ParseFloat: parsing \"{q}\": invalid syntax");
+    let bad_f = "a: 9223372036854775808__0\n";
+    let pf_f = pf("9223372036854775808__0");
+    let pf_h = pf("0x8000000000000000");
+    let pi_d = pi("9223372036854775808", "value out of range");
+    let pi_h = pi("8000000000000000", "value out of range");
+    let b64_f = "Error: cannot encode !!float as base64, can only operate on strings";
+    let b64_i = "Error: cannot encode !!int as base64, can only operate on strings";
+    let mj = |tail: &str| format!("{w}{tail}");
+
+    for s in [
+        "9223372036854775808__0",
+        "1__0.5",
+        "1.5_",
+        "1_e5",
+        "1_.2",
+        "1._2",
+        "1e_2",
+        "08_",
+        "09_",
+        "1._",
+        "1_.",
+        "-9223372036854775808__0",
+        "+9223372036854775808__0",
+        "09__1",
+        "08__0",
+    ] {
+        let doc = format!("a: {s}\n");
+        let want_err = mj(&pf(s)[7..]);
+        let (out, _, code) = run_yq_stdin_with_stderr(".a | tag", &doc, &[])?;
+        assert_eq!((out.as_str(), code), ("!!float\n", 0), "{s} tag");
+        let (_, err, code) = run_yq_stdin_with_stderr(".a", &doc, jf)?;
+        assert_eq!((error_line(&err), code), (want_err.as_str(), 1), "{s} json");
+    }
+
+    #[rustfmt::skip]
+    let errs: &[(&str, &str, &[&str], String)] = &[
+        (bad_f, ".a | @base64", &[], b64_f.into()),
+        (bad_f, ".a | to_json", &[], mj(&pf_f[7..])),
+        (bad_f, ".a | @json", &[], mj(&pf_f[7..])),
+        (bad_f, ".", jf, format!("{w}{}", &mj(&pf_f[7..])[7..])),
+        (bad_f, ".a + 1", &[], pf_f.clone()), (bad_f, "1 + .a", &[], pf_f.clone()),
+        (bad_f, ".a + 1.5", &[], pf_f.clone()), (bad_f, ".a - 1", &[], pf_f.clone()),
+        (bad_f, ".a * 2", &[], pf_f.clone()), (bad_f, ".a / 2", &[], pf_f.clone()),
+        (bad_f, ".a % 2", &[], pf_f.clone()), (bad_f, ".a < 1", &[], pf_f.clone()),
+        (bad_f, "1 < .a", &[], pf_f.clone()), (bad_f, ".a < 1.5", &[], pf_f.clone()),
+        (bad_f, ".a * \"x\"", &[], "Error: cannot multiply !!float with !!str".into()),
+        (bad_f, "\"x\" * .a", &[], "Error: cannot multiply !!str with !!float".into()),
+        (bad_f, ".a + null", &[], "Error: !!float cannot be added to !!null".into()),
+        (bad_f, ".a - null", &[], "Error: !!float cannot be added to !!null".into()),
+        (bad_f, "null * .a", &[], "Error: cannot multiply !!null with !!float".into()),
+        (bad_f, ".a / \"x\"", &[], "Error: !!float cannot be divided by !!str".into()),
+        (bad_f, ".a % \"x\"", &[], "Error: !!float cannot modulo by !!str".into()),
+        (bad_f, ".a < \"x\"", &[], "Error: !!float not yet supported for comparison".into()),
+        (bad_f, "\"x\" < .a", &[], "Error: !!str not yet supported for comparison".into()),
+        ("9223372036854775808__0\n", "sort", &[], "Error: node at path [] is not an array or map (it's a !!float)".into()),
+        ("a: [9223372036854775808__0, 1]\n", ".a | sort", &[], pf_f.clone()),
+        ("a: [9223372036854775808__0, 1.0]\n", ".a | sort", &[], pf_f.clone()),
+        ("a: [0x8000000000000000, 9223372036854775808__0]\n", ".a | sort", &[], pf_f.clone()),
+        ("a: 0x8000000000000000\nb: 9223372036854775808__0\n", ".a + .b", &[], pf_h),
+        ("a: 9223372036854775808__0\nb: 0x8000000000000000\n", ".a + .b", &[], pf_f.clone()),
+        ("a: !!int \"9223372036854775808\"\n", ".a + 1", &[], pi_d.clone()),
+        ("a: !!int \"9223372036854775808\"\n", ".a < 1", &[], pi_d.clone()),
+        ("a: !!int \"9223372036854775808\"\n", ".a | to_json", &[], mj(&pi_d[7..])),
+        ("a: !!int \"9223372036854775808\"\n", ".a | @json", &[], mj(&pi_d[7..])),
+        ("a: !!int \"9223372036854775808\"\n", ".a | @base64", &[], b64_i.into()),
+        ("a: !!int 0x8000000000000000\n", ".a", jf, mj(&pi_h[7..])),
+        ("a: !!int 0o1000000000000000000000\n", ".a", jf, mj(&pi("1000000000000000000000", "value out of range")[7..])),
+        ("a: !!int 0O1000000000000000000000\n", ".a + 1", &[], pi("0O1000000000000000000000", "invalid syntax")),
+        ("a: !!int 0b1000000000000000000000000000000000000000000000000000000000000000\n", ".a + 1", &[], pi("0b1000000000000000000000000000000000000000000000000000000000000000", "invalid syntax")),
+        ("a: !!int 1.5\n", ".a | to_json", &[], mj(&pi("1.5", "invalid syntax")[7..])),
+        ("a: !!int 0x8000__000000000000\n", ".a", jf, mj(&pi_h[7..])),
+        ("a: !!int 9223372036854775808__0\n", ".a", jf, mj(&pi("92233720368547758080", "value out of range")[7..])),
+        (bad_f, ".a | tonumber", jf, mj(&pf_f[7..])),
+        ("a: 9223372036854775808\n", ".a | tonumber", jf, mj(&pi_d[7..])),
+        ("a: !!int \"9223372036854775808\"\n", ".a | tonumber", jf, mj(&pi_d[7..])),
+        ("id\n9223372036854775808\n", ".[0].id", &["-p", "tsv", "-o=json", "-I=0"], mj(&pi_d[7..])),
+        ("id\n18446744073709551615\n", ".[0].id", &["-p", "tsv", "-o=json", "-I=0"], mj(&pi("18446744073709551615", "value out of range")[7..])),
+        ("id\n0x8000000000000000\n", ".[0].id + 1", &["-p", "tsv"], pi_h.clone()),
+        ("id\n9223372036854775808\n", ".[0].id < 1", &["-p", "tsv", "--tsv-auto-parse=false"], pi_d.clone()),
+        ("id\n9223372036854775808__0\n", ".[0].id", &["-p", "tsv", "-o=json", "-I=0"], mj(&pf_f[7..])),
+        ("id\n9223372036854775808\n", ".[0].id", &["-p", "csv", "-o=json", "-I=0"], mj(&pi_d[7..])),
+        ("id\n0x8000000000000000\n", ".[0].id", &["-p", "csv", "--csv-auto-parse=false", "-o=json", "-I=0"], mj(&pi_h[7..])),
+    ];
+    for (doc, filter, flags, want) in errs {
+        let (_, err, code) = run_yq_stdin_with_stderr(filter, doc, flags)?;
+        assert_eq!(
+            (error_line(&err), code),
+            (want.as_str(), 1),
+            "{doc:?} {filter} {flags:?}"
+        );
+    }
+
+    #[rustfmt::skip]
+    let oks: &[(&str, &str, &[&str], &str)] = &[
+        (bad_f, ".a | tostring", &[], "9223372036854775808__0\n"),
+        (bad_f, "[.a | tostring]", &[], "- \"9223372036854775808__0\"\n"),
+        (bad_f, ".a + \"x\"", &[], "9223372036854775808__0x\n"),
+        (bad_f, "null + .a", &[], "9223372036854775808__0\n"),
+        (bad_f, ".a < null", &[], "false\n"),
+        (bad_f, ".a == 1", &[], "false\n"),
+        (bad_f, ".a == \"9223372036854775808__0\"", &[], "true\n"),
+        ("a: [9223372036854775808__0, \"x\"]\n", ".a | sort", &[], "[9223372036854775808__0, \"x\"]\n"),
+        ("a: -0_\n", ".a | tag", &[], "!!int\n"),
+        ("a: -0_\n", ".a", jf, "0\n"),
+        ("a: !!int \"9223372036854775808\"\n", ".a + 1.5", &[], "9.223372036854776e+18\n"),
+        ("a: !!int \"9223372036854775808\"\n", ".a == 1", &[], "false\n"),
+        ("id\n9223372036854775808\n", ".[0].id | tag", &["-p", "tsv"], "!!int\n"),
+        ("id\n9223372036854775808\n", ".[0].id | tostring", &["-p", "tsv"], "9223372036854775808\n"),
+        ("id\n18446744073709551616\n", ".[0].id | tag", &["-p", "tsv"], "!!float\n"),
+        ("id\n9223372036854775807\n", ".[0].id", &["-p", "tsv", "-o=json", "-I=0"], "9223372036854775807\n"),
+        ("id\n9223372036854775808__0\n", ".[0].id | tag", &["-p", "tsv"], "!!float\n"),
+        ("id\n9223372036854775808\n", ".[0].id | tag", &["-p", "csv"], "!!int\n"),
+        ("id = 9223372036854775808\n", ".id | tag", &["-p", "props"], "!!str\n"),
+        ("id = 9223372036854775808\n", ".id", &["-p", "props", "-o=json", "-I=0"], "\"9223372036854775808\"\n"),
+        ("{\"id\":18446744073709551615}\n", ".id | tag", &["-p", "json"], "!!float\n"),
+        (bad_f, ".a | tonumber", &[], "9223372036854775808__0\n"),
+        ("a: 9223372036854775808\n", ".a | tonumber", &[], "9223372036854775808\n"),
+        ("a: 0x8000000000000000\n", ".a | tonumber | tag", &[], "!!int\n"),
+        ("a: !!int \"9223372036854775808\"\n", ".a | tonumber | tag", &[], "!!int\n"),
+        ("a: !!int abc\n", ".a | tonumber | tag", &[], "!!int\n"),
+    ];
+    for &(doc, filter, flags, want) in oks {
+        let (out, _, code) = run_yq_stdin_with_stderr(filter, doc, flags)?;
+        assert_eq!(
+            (out.as_str(), code),
+            (want, 0),
+            "{doc:?} {filter} {flags:?}"
+        );
+    }
+    Ok(())
+}

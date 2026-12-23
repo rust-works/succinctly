@@ -9031,12 +9031,13 @@ These now match yq v4.53.3 on document cursors (`tests/yq_cli/i7141.rs`):
 - `tostring` keeps the source spelling (double-quoted when wrapped in a collection);
 - scalar and container `to_json`, `to_json(N)`, and `@json` match yq's `MarshalJSON`-wrapped `ParseInt` failures depth-first, and document-array `sort`/`min`/`max` match yq's `ParseInt`/`ParseFloat` failures;
 - arithmetic (`+`, `-`, `*`, `/`, `%`) and comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) match yq's `ParseInt`/`ParseFloat`/text rules on document cursors (including `null` passthrough, string concatenation, division via `ParseFloat`, and text-only `==`/`!=`);
-- explicit `!!int` scalars that `ParseInt` rejects (`!!int 9223372036854775808`, `!!int 18446744073709551616`, `!!int abc`, `!!int ""`, bare `!!int`) fail in `-o=json` and document-cursor ops as in yq.
+- explicit `!!int` scalars that `ParseInt` rejects (`!!int 9223372036854775808`, `!!int "9223372036854775808"`, `!!int 18446744073709551616`, `!!int 0x8000000000000000`, `!!int 0o1000000000000000000000`, `!!int 0O1000000000000000000000`, `!!int 0b1000...`, `!!int 1.5`, `!!int abc`, `!!int ""`, bare `!!int`) fail in `-o=json` and document-cursor ops as in yq;
+- plain underscore-run floats go-yaml tags `!!float` and `ParseFloat` rejects (`9223372036854775808__0`, `1__0.5`, `1.5_`, `1_e5`, `1_.2`, `1._2`, `1e_2`, `08_`, `09_`, `1._`, `1_.`, `09__1`, `08__0`) match yq in `-o=json`, `tag`, `type`, `tostring`, `@base64`, `to_json`/`@json`, arithmetic, comparisons, and `sort`;
+- `-p tsv`, `-p csv` (with or without `--tsv-auto-parse=false` / `--csv-auto-parse=false`), `-p props`, and `-p json` match yq on `[2^63, 2^64)` integers and underscore-run floats.
 These still differ:
-- a value the filter builds from it (`[.a]`, `{"k": .a}`), and every route that evaluates on owned values (`--eval-all`, `--slurp`), still lose the `!!int` tag;
-- an alias node read directly (`.b | to_json` over `a: &a 9223372036854775808` / `b: *a`) skips the alias target's `!!int` failure;
-- `sort` on a document array exits 1 with `Error:` here where yq panics (exit 2);
-- an underscore run that go-yaml still reads as a float (`9223372036854775808__0`) fails as `ParseFloat` in yq and is a string here.
+- a value the filter builds from such a scalar (including plain underscore-run `!!float` scalars: `[.a]`, `{"k": .a}`), and every route that evaluates on owned values (`--eval-all`, `--slurp`), still lose the `!!int` or `!!float` tag;
+- an alias node read directly (`.b | to_json` over `a: &a 9223372036854775808` / `b: *a`, or the same with a plain underscore-run `!!float` scalar) skips the alias target's `ParseInt`/`ParseFloat` failure;
+- `sort` on a document array exits 1 with `Error:` here where yq panics (exit 2).
 
 ### `-o props|shell|csv|tsv|base64|uri` — the first slice of yq's output formats; six rows still differ ([#6850](https://github.com/rust-works/succinctly/issues/6850))
 

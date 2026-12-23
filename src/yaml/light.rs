@@ -3613,16 +3613,17 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         }
                     }
                 }
-                // #7141: an integer go-yaml types `!!int` that does not fit `i64` is yq's encoding
-                // failure. Checked on the source bytes first (a plain scalar of 18 bytes or more that
-                // opens with a digit, 18 for `0x8000000000000000`), ahead of the direct transcoding, which writes a `0x` spelling
-                // as the string it is here.
+                // #7141: an integer go-yaml types `!!int` that does not fit `i64`, or a plain
+                // underscore-run `!!float` Go's `ParseFloat` rejects, is yq's encoding failure.
+                // Checked on the source bytes first, ahead of direct transcoding.
                 if matches!(s, YamlString::Unquoted { .. })
-                    && may_spell_a_large_integer(s.raw_bytes())
                     && !self.index.canonicalize_numbers()
+                    && (may_spell_a_large_integer(s.raw_bytes())
+                        || may_spell_bad_underscored_float(s.raw_bytes()))
                 {
                     if let Ok(text) = s.as_str() {
                         reject_int_past_i64(&text)?;
+                        reject_underscored_float(&text)?;
                     }
                 }
                 // Direct transcoding optimization
@@ -6561,6 +6562,40 @@ pub(crate) fn int_past_i64_failure(text: &str) -> Option<String> {
 #[inline]
 fn reject_int_past_i64(text: &str) -> Result<(), StreamFailure> {
     match int_past_i64_failure(text) {
+        Some(message) => Err(StreamFailure::Decode(EvalError::decode_failure(message))),
+        None => Ok(()),
+    }
+}
+
+/// Prefilter for [`underscored_float_failure`] (#7141): the shortest rejected spelling is 3 bytes
+/// (`08_`, `1._`, `1_.`), opens with a digit or sign, and holds an underscore.
+#[inline]
+fn may_spell_bad_underscored_float(bytes: &[u8]) -> bool {
+    bytes.len() >= 3 && matches!(bytes[0], b'0'..=b'9' | b'+' | b'-') && bytes.contains(&b'_')
+}
+
+/// The failure yq's `ParseFloat` raises for a plain scalar go-yaml types `!!float` whose
+/// underscore placement Go's `strconv.ParseFloat` rejects (`9223372036854775808__0`, `1_.2`,
+/// `1._2`, `1_e5`, `1.5_`, `08_`), or `None` for any other text (#7141).
+#[cold]
+#[inline(never)]
+pub(crate) fn underscored_float_failure(text: &str) -> Option<String> {
+    if !may_spell_bad_underscored_float(text.as_bytes())
+        || super::scalar::underscores_sit_between_digits(text)
+        || super::encode_style::go_yaml_resolved_tag(text) != "!!float"
+    {
+        return None;
+    }
+    let quoted = crate::jq::go_quote_bytes(text.as_bytes());
+    Some(alloc::format!(
+        "{PARSE_FLOAT_FAILURE}{quoted}: invalid syntax"
+    ))
+}
+
+/// [`underscored_float_failure`] as the writer's failure.
+#[inline]
+fn reject_underscored_float(text: &str) -> Result<(), StreamFailure> {
+    match underscored_float_failure(text) {
         Some(message) => Err(StreamFailure::Decode(EvalError::decode_failure(message))),
         None => Ok(()),
     }

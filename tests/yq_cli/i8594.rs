@@ -66,11 +66,10 @@ fn test_go_yaml_number_spellings_are_numbers_8594() -> Result<()> {
 }
 
 /// yq tags these as numbers or leaves them strings, and calculates with none of them.
+/// Underscore-run floats (`1__0.5`, `1.5_`, `1_e5`) now fail as `ParseFloat` in `i7141.rs`.
 #[test]
 fn test_spellings_yq_cannot_calculate_with_stay_strings_8594() -> Result<()> {
-    for spelling in [
-        "0b101", "0O17", "-0x2A", "+0o17", "-0X2A", "1__0.5", "1.5_", "1_e5", "_1", "1_000:00",
-    ] {
+    for spelling in ["0b101", "0O17", "-0x2A", "+0o17", "-0X2A", "_1", "1_000:00"] {
         let doc = format!("a: {spelling}\n");
         let (stdout, code) = run_yq_stdin(".a", &doc, JSON)?;
         assert_eq!(

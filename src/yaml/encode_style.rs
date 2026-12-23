@@ -748,7 +748,7 @@ pub fn go_yaml_resolved_tag(s: &str) -> &'static str {
             // yaml.v3 strips every underscore before it tries an integer or a
             // float, so `1_000` and `0x1_f` are numbers.
             let plain = without_underscores(s);
-            if plain == "-0" {
+            if s == "-0" {
                 "!!float"
             } else if is_go_int(&plain) {
                 "!!int"

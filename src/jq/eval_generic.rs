@@ -4073,11 +4073,15 @@ fn yq_node_tag<V: DocumentValue>(value: &V, cursor: Option<V::Cursor>) -> Option
         if plain_timestamp(&c, value) {
             return Some("!!timestamp".to_string());
         }
-        // #7141: go-yaml types an unsigned integer in `[2^63, 2^64)` as `!!int`.
+        // #7141: go-yaml types an unsigned integer in `[2^63, 2^64)` as `!!int`, and an
+        // underscore-run float `ParseFloat` rejects as `!!float`.
         if !c.canonicalize_numbers() {
             if let Some(text) = c.plain_scalar_source(value) {
                 if crate::yaml::int_past_i64_failure(&text).is_some() {
                     return Some("!!int".to_string());
+                }
+                if crate::yaml::underscored_float_failure(&text).is_some() {
+                    return Some("!!float".to_string());
                 }
             }
         }
@@ -4085,14 +4089,27 @@ fn yq_node_tag<V: DocumentValue>(value: &V, cursor: Option<V::Cursor>) -> Option
     None
 }
 
-/// Source text and `strconv.ParseInt` error for a YAML `!!int` scalar `ParseInt` refuses (#7141).
+/// Source text, tag, and `strconv.ParseInt`/`ParseFloat` error for a YAML scalar yq's number
+/// parser refuses (#7141).
 struct YqIntFailure {
     text: String,
     parse_int: String,
+    is_float: bool,
 }
 
 impl YqIntFailure {
+    fn tag(&self) -> &'static str {
+        if self.is_float {
+            "!!float"
+        } else {
+            "!!int"
+        }
+    }
+
     fn parse_float_value(&self) -> Result<f64, String> {
+        if self.is_float {
+            return Err(self.parse_int.clone());
+        }
         let q = || crate::jq::go_quote_bytes(self.text.as_bytes());
         let plain = self.text.strip_prefix(['+', '-']).unwrap_or(&self.text);
         let dec_like = !plain.is_empty()
@@ -4119,7 +4136,8 @@ impl YqIntFailure {
     }
 }
 
-/// Returns [`YqIntFailure`] for a plain YAML integer in `[2^63, 2^64)` or an invalid `!!int` tag.
+/// Returns [`YqIntFailure`] for a plain YAML integer in `[2^63, 2^64)`, an invalid `!!int` tag,
+/// or a plain underscore-run `!!float` `ParseFloat` rejects.
 fn yq_cursor_int_failure<V: DocumentValue>(v: &V, c: Option<&V::Cursor>) -> Option<YqIntFailure> {
     let c = c?;
     if c.is_alias() {
@@ -4141,16 +4159,28 @@ fn yq_cursor_int_failure<V: DocumentValue>(v: &V, c: Option<&V::Cursor>) -> Opti
             bad.then(|| s.into_owned())?
         };
         let parse_int = crate::yaml::tagged_int_failure(&text);
-        return Some(YqIntFailure { text, parse_int });
+        return Some(YqIntFailure {
+            text,
+            parse_int,
+            is_float: false,
+        });
     }
     if c.canonicalize_numbers() {
         return None;
     }
     let text = c.plain_scalar_source(v)?;
-    let parse_int = crate::yaml::int_past_i64_failure(&text)?;
+    if let Some(parse_int) = crate::yaml::int_past_i64_failure(&text) {
+        return Some(YqIntFailure {
+            text: text.into_owned(),
+            parse_int,
+            is_float: false,
+        });
+    }
+    let parse_int = crate::yaml::underscored_float_failure(&text)?;
     Some(YqIntFailure {
         text: text.into_owned(),
         parse_int,
+        is_float: true,
     })
 }
 
@@ -4213,36 +4243,39 @@ fn yq_cursor_json_int_error<V: DocumentValue>(v: &V, c: Option<&V::Cursor>) -> O
     None
 }
 
-/// Checks a document array in yq `sort`/`min`/`max` for a `!!int` `ParseInt` failure (#7141).
+/// Checks a document array in yq `sort`/`min`/`max` for a `!!int`/`!!float` parse failure (#7141).
 #[cold]
 #[inline(never)]
 fn yq_array_int_error<V: DocumentValue>(cursors: &[V::Cursor]) -> Option<EvalError> {
-    let (mut last, mut has_int, mut has_float) = (None, false, false);
+    let (mut last_int, mut last_float, mut ints, mut floats) = (None, None, 0u8, 0u8);
     for c in cursors {
         let v = c.value();
         if let Some(fail) = yq_cursor_int_failure(&v, Some(c)) {
-            if last.replace(fail).is_some() {
-                has_int = true;
+            if fail.is_float {
+                floats = floats.saturating_add(1);
+                last_float = Some(fail);
+            } else {
+                ints = ints.saturating_add(1);
+                last_int = Some(fail);
             }
         } else {
             match yq_type_tag(&v, Some(*c)).as_str() {
-                "!!int" => has_int = true,
-                "!!float" => has_float = true,
+                "!!int" => ints = ints.saturating_add(1),
+                "!!float" => floats = floats.saturating_add(1),
                 _ => {}
             }
         }
     }
-    let fail = last?;
-    if has_int {
+    if let Some(fail) = last_int.as_ref().filter(|_| ints >= 2) {
+        return Some(EvalError::decode_failure(fail.parse_int.clone()));
+    }
+    if let Some(fail) = last_float.filter(|_| ints >= 1 || floats >= 2) {
         return Some(EvalError::decode_failure(fail.parse_int));
     }
-    has_float
-        .then(|| {
-            fail.parse_float_value()
-                .err()
-                .map(EvalError::decode_failure)
-        })
-        .flatten()
+    last_int
+        .filter(|_| floats >= 1)
+        .and_then(|fail| fail.parse_float_value().err())
+        .map(EvalError::decode_failure)
 }
 
 /// Returns whether `v`/`c` is a YAML `!!int` scalar `ParseInt` refuses (#7141).
@@ -4356,47 +4389,45 @@ fn yq_int_binary_op(
     ri: Option<&YqIntFailure>,
 ) -> Result<OwnedValue, EvalError> {
     let is_int = |v: &OwnedValue, f: Option<&YqIntFailure>| {
-        f.is_some()
-            || matches!(
-                v,
-                OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _)
-            )
+        f.is_some_and(|x| !x.is_float)
+            || (f.is_none()
+                && matches!(
+                    v,
+                    OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _)
+                ))
     };
     let is_str = |v: &OwnedValue, f: Option<&YqIntFailure>| {
         f.is_none() && matches!(v, OwnedValue::String(_))
     };
-    let as_f64 = |v: &OwnedValue, f: Option<&YqIntFailure>| {
-        if f.is_some() {
-            return None;
-        }
-        match v {
-            OwnedValue::Float(x) | OwnedValue::NumberLiteral(NumberRepr::Float(x), _) => Some(*x),
-            _ => None,
-        }
+    let is_f64 = |v: &OwnedValue, f: Option<&YqIntFailure>| {
+        f.is_none()
+            && matches!(
+                v,
+                OwnedValue::Float(_) | OwnedValue::NumberLiteral(NumberRepr::Float(_), _)
+            )
     };
-    let zero_if_int = |v: &OwnedValue, f: Option<&YqIntFailure>| {
-        if f.is_some() {
-            OwnedValue::Int(0)
-        } else {
-            v.clone()
-        }
+    let is_any_float =
+        |v: &OwnedValue, f: Option<&YqIntFailure>| f.is_some_and(|x| x.is_float) || is_f64(v, f);
+    let is_any_num = |v: &OwnedValue, f: Option<&YqIntFailure>| is_int(v, f) || is_any_float(v, f);
+    let zero_if_int = |v: &OwnedValue, f: Option<&YqIntFailure>| match f {
+        Some(x) if x.is_float => OwnedValue::Float(0.0),
+        Some(_) => OwnedValue::Int(0),
+        None => v.clone(),
     };
     let float_pair = || -> Result<Option<(OwnedValue, OwnedValue)>, EvalError> {
-        let (a, b) = match (li, ri, as_f64(left_val, li), as_f64(right_val, ri)) {
-            (Some(f), _, _, Some(_)) => (
-                f.parse_float_value().map(OwnedValue::Float),
-                Ok(right_val.clone()),
-            ),
-            (_, Some(f), Some(_), _) => (
-                Ok(left_val.clone()),
-                f.parse_float_value().map(OwnedValue::Float),
-            ),
-            _ => return Ok(None),
+        if !(is_any_float(left_val, li) && is_any_num(right_val, ri)
+            || is_any_num(left_val, li) && is_any_float(right_val, ri))
+        {
+            return Ok(None);
+        }
+        let to_f = |v: &OwnedValue, f: Option<&YqIntFailure>| match f {
+            Some(fail) => fail
+                .parse_float_value()
+                .map(OwnedValue::Float)
+                .map_err(EvalError::new),
+            None => Ok(v.clone()),
         };
-        Ok(Some((
-            a.map_err(EvalError::new)?,
-            b.map_err(EvalError::new)?,
-        )))
+        Ok(Some((to_f(left_val, li)?, to_f(right_val, ri)?)))
     };
     let parse_int_err = || {
         Err(EvalError::new(
@@ -4443,7 +4474,10 @@ fn yq_int_binary_op(
         EmptyOperandOp::Arith(ArithOp::Add) if matches!(left_val, OwnedValue::Array(_)) => {
             arith_combine::<YqSemantics>(ArithOp::Add, left_val.clone(), right_val.clone())
         }
-        EmptyOperandOp::Arith(ArithOp::Mul(_)) if is_str(left_val, li) || is_str(right_val, ri) => {
+        EmptyOperandOp::Arith(ArithOp::Mul(_))
+            if (is_str(left_val, li) && is_int(right_val, ri))
+                || (is_int(left_val, li) && is_str(right_val, ri)) =>
+        {
             parse_int_err()
         }
         EmptyOperandOp::Arith(ArithOp::Div) => {
@@ -4451,7 +4485,7 @@ fn yq_int_binary_op(
                 if let Some(fail) = f {
                     Some(fail.parse_float_value().map(OwnedValue::Float))
                 } else {
-                    (is_int(v, None) || as_f64(v, None).is_some()).then(|| Ok(v.clone()))
+                    is_any_num(v, None).then(|| Ok(v.clone()))
                 }
             };
             let (l, r) = match (div_num(left_val, li), div_num(right_val, ri)) {
@@ -53188,7 +53222,9 @@ fn tag_forced_text<S: EvalSemantics, C: DocumentCursor>(
     }
     if !cursor.canonicalize_numbers() && cursor.explicit_tag().is_none() {
         if let Some(text) = cursor.plain_scalar_source(value) {
-            if crate::yaml::int_past_i64_failure(&text).is_some() {
+            if crate::yaml::int_past_i64_failure(&text).is_some()
+                || crate::yaml::underscored_float_failure(&text).is_some()
+            {
                 return Some(text.into_owned().into());
             }
         }
@@ -73034,13 +73070,12 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                         if let Some(err) = crate::jq::eval::yq_sort_repeated_key_error(&fields) {
                             return GenericResult::Error(err);
                         }
-                    } else if value.as_array().is_none()
-                        && !optional
-                        && yq_cursor_int_failure(&value, cursor.as_ref()).is_some()
-                    {
-                        return GenericResult::Error(EvalError::yq_node_not_an_array_or_map(
-                            "!!int",
-                        ));
+                    } else if value.as_array().is_none() && !optional {
+                        if let Some(fail) = yq_cursor_int_failure(&value, cursor.as_ref()) {
+                            return GenericResult::Error(EvalError::yq_node_not_an_array_or_map(
+                                fail.tag(),
+                            ));
+                        }
                     }
                 }
                 return bridge_to_full_evaluator::<S, _>(
@@ -73606,6 +73641,11 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 GenericResult::Owned(OwnedValue::Int(i))
             } else if let Some(f) = value.bridge_computed_float() {
                 GenericResult::Owned(OwnedValue::Float(f))
+            } else if let Some(c) =
+                cursor.filter(|c| S::TAG == EvalTag::Yq && yq_has_cursor_int_failure(&value, c))
+            {
+                // #7141: `tonumber` is a no-op on `!!int` and underscore-run `!!float` nodes.
+                GenericResult::OneCursor(c)
             } else if S::TAG == EvalTag::Jq && value.number_literal().is_some() {
                 // jq mode: the document's own number, through the embed
                 // table like any materialization, so a bound number literal
