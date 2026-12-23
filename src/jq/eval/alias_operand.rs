@@ -1,8 +1,6 @@
 //! yq's `+` and `-` refuse an alias node on their right (#9511).
-//!
 //! yq reads the alias itself, which has no tag. It accepts one after a `null`, after an alias, and
 //! where a sequence appends it.
-//!
 //! The generic evaluator sees the alias on its cursor. A write's right side runs on a value that has
 //! none, so [`refused`] asks the alias table instead, before the right side runs.
 

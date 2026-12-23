@@ -610,7 +610,6 @@ mod changed_ancestor;
 // #9395: the right side of a yq `=` or `op=`, read again where an earlier target changed it.
 mod rhs_reread;
 
-// #9511: yq's `+` and `-` refuse an alias node on their right.
 mod alias_operand;
 pub(crate) use alias_operand::alias_operand_error;
 
