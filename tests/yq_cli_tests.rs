@@ -46346,11 +46346,11 @@ fn test_absent_position_keeps_path_context_2416() -> Result<()> {
 /// other one -- with the same #2435 divergence on `parent` (succinctly prints
 /// the deepest real ancestor, `{"b":1}`; yq vivifies, `{"b":1,"x":null}`).
 /// (Superseded by #2435: absent `parent` rows below now match yq.)
+#[rustfmt::skip]
 #[test]
 fn test_absent_position_owned_identity_2472() -> Result<()> {
     let args = &["-o=json", "-I=0"];
     let doc = "a:\n  b: 1\n";
-    #[rustfmt::skip]
     for (filter, expected) in [
         // Shape 1: `parent`/`parent(n)` from a possibly-absent position
         // inside a non-navigational stage.
@@ -46386,7 +46386,6 @@ fn test_absent_position_owned_identity_2472() -> Result<()> {
         assert_eq!(output.trim(), expected, "`{filter}`");
     }
     // An absent *index* pads the sequence with `null` up to the indexed slot (#2435).
-    #[rustfmt::skip]
     for (filter, expected) in [
         (".a[5] | parent", "[1,null,null,null,null,null]"),
         (".a[5] | [path, parent, key]", r#"[["a",5],[1,null,null,null,null,null],5]"#),
