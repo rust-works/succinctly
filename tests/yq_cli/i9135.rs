@@ -51,6 +51,17 @@ fn test_9135_a_copied_alias_keeps_its_comment_past_a_last_write_through_the_grou
 }
 
 #[test]
+fn test_9135_a_second_untouched_group_is_left_as_it_is() -> Result<()> {
+    check(
+        "a: &a {d: 1}\nb: &b {d: 2}\nc: *b # cc\nc2: *b\ne: *a\n",
+        &[(
+            ".x = 5 | .c as $v | .c2 = $v | .a.d = 9",
+            "a: &a {d: 9}\nb: &b {d: 2}\nc: *b # cc\nc2: *b # cc\ne: *a\nx: 5\n",
+        )],
+    )
+}
+
+#[test]
 fn test_9135_an_alias_copied_to_an_old_and_a_new_position_links_both() -> Result<()> {
     check(
         DOC,
