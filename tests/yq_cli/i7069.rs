@@ -549,3 +549,110 @@ fn a_metadata_assignment_in_a_with_body_behind_a_navigation_is_refused_7069() ->
     );
     Ok(())
 }
+
+/// #7069 (map metadata slice): live yq v4.53.3 captures for metadata writes inside `map(...)`.
+#[test]
+fn metadata_assignments_inside_map_apply_7069() -> Result<()> {
+    let (d1, w1) = ("- a: hi\n", "- a: \"hi\"\n");
+    let (d2, w2) = ("- a: hi\n- a: bye\n", "- a: \"hi\"\n- a: \"bye\"\n");
+    let d2b = "- a: hi\n  b: 1\n- a: bye\n  b: 2\n";
+    let (di, wi) = ("items:\n  - a: hi\n", "items:\n  - a: \"hi\"\n");
+    let m = r#"map(.a style="double")"#;
+    let um = r#".items |= map(.a style="double")"#;
+    let c = |d: &str, f: &str, w: &str| -> Result<()> {
+        let (out, code) = run_yq_stdin(f, d, &[])?;
+        assert_eq!((out.as_str(), code), (w, 0), "{f} on {d:?}");
+        assert_eq!(run_yq_stdin(".", &out, &["-o=json", "-I0"])?.1, 0);
+        Ok(())
+    };
+    c(d2, m, w2)?;
+    c(d1, r#"map(.a line_comment="c")"#, "- a: hi # c\n")?;
+    c(d1, r#"map(.a head_comment="h")"#, "- a: hi\n  # h\n")?;
+    c(d1, r#"map(.a foot_comment="f")"#, "- a: hi\n  # f\n")?;
+    c("- a: hi # c\n", r#"map(.a comments="")"#, d1)?;
+    c("- a: 1\n", r#"map(.a tag="!!str")"#, "- a: \"1\"\n")?;
+    c(d1, r#"map(.a anchor="x")"#, "- a: &x hi\n")?;
+    c(d1, r#"map(. style="flow")"#, "- {a: hi}\n")?;
+    c(d1, r#"map(.a = "x" | .a style="double")"#, "- a: \"x\"\n")?;
+    c(d2, r#"map(select(.a == "hi") | .a style="double")"#, w1)?;
+    let fs = r#"map(select(.b == 1) | .a style="double" | .b = 9)"#;
+    c(d2b, fs, "- a: \"hi\"\n  b: 9\n")?;
+    let wl = "- a: hi # 1\n  b: 1\n- a: bye # 1\n  b: 2\n";
+    c(d2b, "map(.a line_comment = .b)", wl)?;
+    let fs2 = "map(select(.b == 2) | .a line_comment = .b)";
+    c(d2b, fs2, "- a: bye # 2\n  b: 2\n")?;
+    let dm = "- a: hi\n- a: bye\n  b: 2\n";
+    c(
+        dm,
+        "map(.a line_comment = .b)",
+        "- a: hi # 2\n- a: bye # 2\n  b: 2\n",
+    )?;
+    let ds = "- a: hi\n  s: single\n- a: bye\n  s: double\n";
+    let w_s = "- a: 'hi'\n  s: single\n- a: 'bye'\n  s: double\n";
+    c(ds, "map(.a style = .s)", w_s)?;
+    let dt = "- a: 1\n  t: \"!!float\"\n- a: 2\n  t: \"!!str\"\n";
+    let w_t = "- a: !!float 1\n  t: \"!!float\"\n- a: !!float 2\n  t: \"!!str\"\n";
+    c(dt, "map(.a tag = .t)", w_t)?;
+    c(d1, r#"map(with(.a; . style="double"))"#, w1)?;
+    let (du, wu) = ("- a: hi # old\n", "- a: hi # hi!\n");
+    c(du, r#"map(.a line_comment |= . + "!")"#, wu)?;
+    let (dx, wx) = ("- &x {a: hi}\n- *x\n", "- {a: hi}\n- {a: hi}\n");
+    c(dx, "map(explode(.))", wx)?;
+    c("x:\n  a: hi\n", m, w1)?;
+    c("[hi]\n", r#"map(. style="double")"#, "[\"hi\"]\n")?;
+    c("!custom\n- a: 1\n", m, "!!seq\n- a: \"1\"\n")?;
+    c(di, r#".items | map(.a style="double")"#, w1)?;
+    c(di, um, wi)?;
+    let fr = r#".ref |= map(.a style="double") | .ref"#;
+    c("b: &l\n  - a: hi\nref: *l\n", fr, w1)?;
+    let f0 = r#".[0].items |= map(.a style="double")"#;
+    c("- items:\n    - a: hi\n", f0, "- items:\n    - a: \"hi\"\n")?;
+    let dmd = "items:\n  - a: hi\n---\nitems:\n  - a: bye\n";
+    c(dmd, r#".items | map(.a style="double")"#, w2)?;
+    let wc = "items: !custom\n  - {a: \"hi\"}\n";
+    c("items: !custom\n  x: {a: hi}\n", um, wc)?;
+    let (dl, wl2) = ("items: &l\n  - x: 1\n", "items: &l\n  - x: \"1\"\n");
+    c(dl, r#".items |= map(.x style="double")"#, wl2)?;
+    c("other: 1\n", um, "other: 1\nitems: []\n")?;
+    c(d1, r#". |= map(.a style="double")"#, w1)?;
+    c(d2, r#"map(.a style="double") | .[0]"#, "a: \"hi\"\n")?;
+    let fz = r#"map(.a style="double") | map(.a line_comment="z")"#;
+    c(d1, fz, "- a: \"hi\" # z\n")?;
+    let fm = r#"map(map(.a style="double"))"#;
+    c("- - a: hi\n", fm, "- - a: \"hi\"\n")?;
+    let (dg, wg) = ("g:\n  - - a: hi\n", "g:\n  - - a: \"hi\"\n");
+    c(dg, r#".g[] |= map(.a style="double")"#, wg)?;
+    c("[]\n", r#"map(.a style="bogus")"#, "[]\n")?;
+    c("{}\n", r#"map(.a style="bogus")"#, "{}\n")?;
+    c("null\n", m, "[]\n")?;
+    let fa = r#".a |= map(. style="double")"#;
+    c("a: !custom null\n", fa, "a: !custom null\n")?;
+    c("a: null # c\n", fa, "a: [] # c\n")?;
+    c("a: &n null\n", fa, "a: &n []\n")?;
+    c("5\n", m, "5\n")?;
+    c(d1, "map(.a line_comment = (.a | style))", d1)?;
+    c(d1, r#"[map(.a style="double")]"#, "- - a: hi\n")?;
+    let (jf, jd) = (r#"map(.a tag="!!str")"#, "- a: 1\n- a: 2\n");
+    let jw = ("[{\"a\":\"1\"},{\"a\":\"2\"}]\n".into(), 0);
+    assert_eq!(run_yq_stdin(jf, jd, &["-o=json", "-I0"])?, jw);
+    assert_eq!(run_yq_stdin(m, d2, &["-P"])?, (d2.to_string(), 0));
+    let ef = r#"map(select(false) | .a line_comment = error("boom"))"#;
+    let ub = "unknown style bogus";
+    let e2 = r#"map(.a line_comment = (.b // error("boom")))"#;
+    for (doc, f, e) in [
+        (d2, r#"map(.a style="bogus")"#, ub),
+        (d2, r#"map(.a line_comment = error("boom"))"#, "boom"),
+        (d2, ef, "boom"),
+        (di, r#".items |= map(.a style="bogus")"#, ub),
+        (d1, r#"error("pre") | map(.a style="double")"#, "pre"),
+        (d1, r#"map(error("boom") | .a line_comment = .b)"#, "boom"),
+        ("- a: hi\n  b: 1\n- a: bye\n", e2, "boom"),
+    ] {
+        let (out, stderr, code) = run_yq_stdin_with_stderr(f, doc, &[])?;
+        assert_eq!((out.as_str(), code), ("", 1), "{f}: {stderr}");
+        assert!(stderr.contains(e), "{f}: {stderr}");
+    }
+    let uq = r#".. |= map(.a style="double")"#;
+    assert_eq!(run_yq_stdin(uq, d1, &[])?.1, 1);
+    Ok(())
+}
