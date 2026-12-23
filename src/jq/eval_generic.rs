@@ -4189,9 +4189,13 @@ const YQ_MARSHAL_JSON_WRAP: &str =
 
 /// Walks a YAML cursor depth-first for a `!!int` `ParseInt` failure on `to_json`/`@json`,
 /// wrapping `MarshalJSON` once per node up to the root (#7141).
+#[doc(hidden)]
 #[cold]
 #[inline(never)]
-fn yq_cursor_json_int_error<V: DocumentValue>(v: &V, c: Option<&V::Cursor>) -> Option<EvalError> {
+pub fn yq_cursor_json_int_error<V: DocumentValue>(
+    v: &V,
+    c: Option<&V::Cursor>,
+) -> Option<EvalError> {
     let c = c?;
     if c.canonicalize_numbers() {
         return None;
@@ -4241,35 +4245,6 @@ fn yq_cursor_json_int_error<V: DocumentValue>(v: &V, c: Option<&V::Cursor>) -> O
         }
     }
     None
-}
-
-/// Returns yq's `MarshalJSON`-wrapped `ParseInt`/`ParseFloat` error for a DOM-materialized
-/// YAML scalar whose `CommentTree` preserved its source spelling or explicit `!!int` tag (#7141).
-#[doc(hidden)]
-#[cold]
-#[inline(never)]
-pub fn yq_dom_json_int_error(value: &OwnedValue, tree: &CommentTree) -> Option<String> {
-    let meta = tree.meta();
-    let tag = meta.tag();
-    let err = match value {
-        OwnedValue::String(s) if matches!(tag, Some("!!int" | "!<tag:yaml.org,2002:int>")) => {
-            crate::yaml::tagged_int_failure(s)
-        }
-        OwnedValue::String(s)
-            if tag.is_none_or(crate::yaml::is_non_specific_tag)
-                && meta.spelling() == Some(s.as_str()) =>
-        {
-            crate::yaml::int_past_i64_failure(s)
-                .or_else(|| crate::yaml::underscored_float_failure(s))?
-        }
-        OwnedValue::Float(_) | OwnedValue::NumberLiteral(NumberRepr::Float(_), _)
-            if tag.is_none_or(crate::yaml::is_non_specific_tag) =>
-        {
-            crate::yaml::int_past_i64_failure(meta.spelling()?)?
-        }
-        _ => return None,
-    };
-    Some(format!("{YQ_MARSHAL_JSON_WRAP}{err}"))
 }
 
 /// Checks a document array in yq `sort`/`min`/`max` for a `!!int`/`!!float` parse failure (#7141).
@@ -7142,18 +7117,6 @@ fn source_spelling<C: DocumentCursor>(
     raw: &C::Value,
     value: &OwnedValue,
 ) -> Option<String> {
-    // #7141: keep plain `[2^63, 2^64)` / underscore-run `!!float` spellings on DOM strings so
-    // `write_result_with_comments` can raise yq's `MarshalJSON` error under `-o=json`.
-    if let OwnedValue::String(s) = value {
-        if cursor.canonicalize_numbers() || cursor.explicit_tag().is_some() {
-            return None;
-        }
-        let text = cursor.plain_scalar_source(raw)?;
-        let hit = text.as_ref() == s.as_str()
-            && (crate::yaml::int_past_i64_failure(&text).is_some()
-                || crate::yaml::underscored_float_failure(&text).is_some());
-        return hit.then(|| text.into_owned());
-    }
     // The cheap, allocation-free answers first: the overwhelmingly common scalar is
     // spelled the canonical way, and most of them are decided by one comparison.
     if !matches!(
@@ -7214,10 +7177,9 @@ fn source_spelling<C: DocumentCursor>(
         {
             false
         }
-        // #1356: and so does a spelled float (`+2.0`, `.5`), or a `[2^63, 2^64)` decimal (#7141).
+        // #1356: and so does a spelled float (`+2.0`, `.5`).
         OwnedValue::NumberLiteral(NumberRepr::Float(_), literal)
-            if crate::yaml::is_spelled_float(literal)
-                || crate::yaml::int_past_i64_failure(literal).is_some() =>
+            if crate::yaml::is_spelled_float(literal) =>
         {
             false
         }
