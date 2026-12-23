@@ -9135,6 +9135,333 @@ fn reconcile_presentation_by_stage(
     (value == *result_value).then_some(tree)
 }
 
+/// The static target path of a non-fresh wholesale `=` or `|=` write that reads that same path
+/// (e.g. prepend `["n"] + .arr[1]`, append `.arr[1] + ["m"]`, `|= reverse`, `|= sort`), or `None`
+/// for closed literals, self-deleting updates, and unrelated copies (#5431).
+fn array_rewrite_target(stage: &Expr) -> Option<Vec<PathStep>> {
+    let (path, rhs, is_update) = match strip_parens(stage) {
+        Expr::Assign { path, value } => (path, value, false),
+        Expr::Update { path, filter } => (path, filter, true),
+        _ => return None,
+    };
+    if is_closed_literal(rhs) || builds_bool(rhs) || is_self_deleting_update_filter(rhs) {
+        return None;
+    }
+    let mut steps = Vec::new();
+    if !static_path_steps(path, &mut steps) {
+        return None;
+    }
+    let reads_self = is_update
+        || jq::walk::any_subexpr(rhs, &mut |e| {
+            let mut s = Vec::new();
+            static_path_steps(e, &mut s) && s == steps
+        });
+    reads_self.then_some(steps)
+}
+
+/// Whether `target` is strictly below `prefix`, treating negative array indices on either side
+/// as wildcards since different pipe stages can see different array lengths (#5431).
+fn path_prefix_may_overlap(target: &[PathStep], prefix: &[PathStep]) -> bool {
+    target.len() > prefix.len()
+        && target.iter().zip(prefix).all(|(a, b)| {
+            a == b
+                || matches!(
+                    (a, b),
+                    (PathStep::Index(i), PathStep::Index(j)) if *i < 0 || *j < 0
+                )
+        })
+}
+
+/// Split `expr` into top-level pipe stages (peeling only `Paren` and `Pipe`, never bindings or
+/// `def`s), returning `Some` when a later stage performs a non-fresh wholesale write reading a
+/// static path `P` that an earlier stage wrote or deleted strictly inside (#5431).
+#[inline(never)]
+fn array_rewrite_pipe<'e>(expr: &'e Expr, pristine: &OwnedValue) -> Option<Vec<&'e Expr>> {
+    fn flat<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::Paren(inner) => flat(inner, out),
+            Expr::Pipe(stages) => stages.iter().for_each(|s| flat(s, out)),
+            _ => out.push(expr),
+        }
+    }
+    if !matches!(strip_parens(expr), Expr::Pipe(_)) {
+        return None;
+    }
+    let mut stages = Vec::new();
+    flat(expr, &mut stages);
+    let mut rewrites = Vec::new();
+    for (i, stage) in stages.iter().enumerate().skip(1) {
+        if let Some(path) = array_rewrite_target(stage) {
+            rewrites.push((i, path));
+        }
+    }
+    if rewrites.is_empty() {
+        return None;
+    }
+    let overlaps = stages.iter().enumerate().any(|(j, stage)| {
+        let Some(targets) = collect_write_targets(stage, (j == 0).then_some(pristine)) else {
+            return false;
+        };
+        rewrites.iter().any(|(i, rewrite_path)| {
+            j < *i
+                && targets
+                    .iter()
+                    .any(|t| path_prefix_may_overlap(&t.path, rewrite_path))
+        })
+    });
+    overlaps.then_some(stages)
+}
+
+/// Build presentation trees for the `offset` elements prepended by `left` in `P = left + P` or
+/// `P |= left + .` (#5431), along with whether `left` is a flow array and its line comment.
+fn prepend_prefix_trees(
+    left: &Expr,
+    is_update: bool,
+    steps: &[TreeStep<'_>],
+    offset: usize,
+    cur_val: &OwnedValue,
+    cur_tree: &CommentTree,
+) -> (Vec<CommentTree>, bool, Option<String>) {
+    fn resolve<'a>(
+        expr: &Expr,
+        is_update: bool,
+        steps: &[TreeStep<'a>],
+        cur_val: &OwnedValue,
+        buf: &'a mut Vec<PathStep>,
+    ) -> Option<Vec<TreeStep<'a>>> {
+        if is_update && matches!(expr, Expr::Identity) {
+            Some(steps.to_vec())
+        } else if static_path_steps(expr, buf) {
+            resolved_tree_steps(cur_val, buf)
+        } else {
+            None
+        }
+    }
+    let left = strip_parens(left);
+    let mut src_steps = Vec::new();
+    if let Some(src_steps) = resolve(left, is_update, steps, cur_val, &mut src_steps) {
+        let meta_path = meta_path_of(&src_steps);
+        if let Some(OwnedValue::Array(src_items)) = owned_value_at(cur_val, &meta_path) {
+            if src_items.len() == offset {
+                let src_node = comment_tree_at_path(cur_tree, &src_steps);
+                let left_is_flow = src_node.is_some_and(|n| n.style() == "flow");
+                let left_comment = src_node
+                    .and_then(|n| n.meta().comment.clone())
+                    .filter(|_| !matches!(left, Expr::Identity));
+                let trees = (0..offset)
+                    .map(|i| src_node.map_or_else(CommentTree::empty, |n| n.at_index(i).clone()))
+                    .collect();
+                return (trees, left_is_flow, left_comment);
+            }
+        }
+    }
+    if let Expr::Array(inner) = left {
+        let items = array_literal_items(inner);
+        if items.len() == offset {
+            let trees = items
+                .into_iter()
+                .map(|item| {
+                    let mut buf = Vec::new();
+                    let Some((item_steps, mut node)) =
+                        resolve(strip_parens(item), is_update, steps, cur_val, &mut buf).and_then(
+                            |s| comment_tree_at_path(cur_tree, &s).map(|n| (s, n.clone())),
+                        )
+                    else {
+                        return CommentTree::empty();
+                    };
+                    if matches!(item_steps.last(), Some(TreeStep::Key(_))) {
+                        *node.meta_mut() = node.meta().with_head_foot(Vec::new(), Vec::new());
+                    }
+                    node
+                })
+                .collect();
+            return (trees, false, None);
+        }
+    }
+    (vec![CommentTree::empty(); offset], false, None)
+}
+
+/// Shift tracked int-key mapping paths strictly inside the prepended array at `steps` (#5431).
+fn shift_int_keys_for_prepend(
+    live_int_keys: &mut [Vec<OwnedValue>],
+    steps: &[TreeStep<'_>],
+    offset: usize,
+) {
+    for entry in live_int_keys {
+        let matches = entry.len() > steps.len()
+            && steps.iter().zip(entry.iter()).all(|(p, e)| match (p, e) {
+                (TreeStep::Key(k), OwnedValue::String(s)) => s.as_str() == *k,
+                (TreeStep::Index(i), OwnedValue::Int(j)) => *j == *i as i64,
+                _ => false,
+            });
+        if matches {
+            if let OwnedValue::Int(slot) = &mut entry[steps.len()] {
+                *slot += offset as i64;
+            }
+        }
+    }
+}
+
+/// Exact reconciliation for an array prepend `P = EXPR + P` or `P |= EXPR + .` when `EXPR` holds
+/// no writes: surviving elements shift right by `offset`, so duplicate values keep their own
+/// presentation and deleted items' metadata is never resurrected (#5431).
+#[cold]
+#[inline(never)]
+fn reconcile_array_prepend_at(
+    stage: &Expr,
+    cur_val: &OwnedValue,
+    next_val: &OwnedValue,
+    cur_tree: &mut CommentTree,
+    live_int_keys: &mut [Vec<OwnedValue>],
+) -> Option<()> {
+    let (lhs_steps, left, is_update) = match strip_parens(stage) {
+        Expr::Assign { path, value } => match strip_parens(value) {
+            Expr::Arithmetic {
+                op: ArithOp::Add,
+                left,
+                right,
+                ..
+            } if !holds_a_write(left) => {
+                let mut lhs = Vec::new();
+                let mut rhs = Vec::new();
+                (static_path_steps(path, &mut lhs)
+                    && static_path_steps(right, &mut rhs)
+                    && lhs == rhs)
+                    .then_some((lhs, left.as_ref(), false))?
+            }
+            _ => return None,
+        },
+        Expr::Update { path, filter } => match strip_parens(filter) {
+            Expr::Arithmetic {
+                op: ArithOp::Add,
+                left,
+                right,
+                ..
+            } if !holds_a_write(left) && matches!(strip_parens(right), Expr::Identity) => {
+                let mut lhs = Vec::new();
+                static_path_steps(path, &mut lhs).then_some((lhs, left.as_ref(), true))?
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let steps = resolved_tree_steps(cur_val, &lhs_steps)?;
+    let meta_path = meta_path_of(&steps);
+    let (Some(OwnedValue::Array(p_items)), Some(OwnedValue::Array(r_items))) = (
+        owned_value_at(cur_val, &meta_path),
+        owned_value_at(next_val, &meta_path),
+    ) else {
+        return None;
+    };
+    let offset = r_items
+        .len()
+        .checked_sub(p_items.len())
+        .filter(|&o| r_items[o..] == p_items[..])?;
+    let (mut items, left_is_flow, left_comment) =
+        prepend_prefix_trees(left, is_update, &steps, offset, cur_val, cur_tree);
+    let old_node = comment_tree_at_path_mut(cur_tree, &steps)?;
+    let mut own_meta = grown_container_meta(
+        old_node.meta(),
+        p_items.is_empty() && !r_items.is_empty() && !left_is_flow,
+    );
+    if left_is_flow {
+        own_meta = own_meta.with_style("flow");
+    }
+    if let Some(comment) = left_comment {
+        own_meta.comment = Some(comment);
+    }
+    items.reserve(p_items.len());
+    for j in 0..p_items.len() {
+        items.push(old_node.at_index(j).clone());
+    }
+    *old_node = CommentTree::array(own_meta, items);
+    if offset > 0 && !live_int_keys.is_empty() {
+        shift_int_keys_for_prepend(live_int_keys, &steps, offset);
+    }
+    Some(())
+}
+
+/// Reconcile a pipe that modifies or deletes elements inside an array before rewriting that array
+/// whole (#5431), evaluating and reconciling one stage at a time so modified elements keep their
+/// own metadata and deleted elements' metadata is dropped before the rewrite runs. Declines with
+/// `None` if any stage emits != 1 value, fails, or diverges from `result_value`.
+#[cold]
+#[inline(never)]
+fn reconcile_array_rewrites_by_stage(
+    pristine_value: &OwnedValue,
+    pristine_tree: &CommentTree,
+    result_value: &OwnedValue,
+    stages: &[&Expr],
+    int_keys: &[Vec<OwnedValue>],
+) -> Option<CommentTree> {
+    let mut cur_val = pristine_value.clone();
+    let mut cur_tree = pristine_tree.clone();
+    let mut live_int_keys: Vec<Vec<OwnedValue>> = int_keys.to_vec();
+    let mut saw_array_rewrite = false;
+    for (idx, stage) in stages.iter().enumerate() {
+        let [next_val] =
+            <[OwnedValue; 1]>::try_from(evaluate_input_quiet(&cur_val, stage)?).ok()?;
+        if idx > 0 && !saw_array_rewrite {
+            saw_array_rewrite = array_rewrite_target(stage).is_some_and(|path| {
+                matches!(read_owned_at(&cur_val, &path), Some(OwnedValue::Array(_)))
+            });
+        }
+        if reconcile_array_prepend_at(
+            stage,
+            &cur_val,
+            &next_val,
+            &mut cur_tree,
+            &mut live_int_keys,
+        )
+        .is_none()
+        {
+            let stage_targets = collect_write_targets_with_aliases_and_int_keys(
+                stage,
+                Some(&cur_val),
+                &[],
+                &live_int_keys,
+            )?;
+            let mut next_tree =
+                reconcile_presentation(&cur_val, &cur_tree, &next_val, &stage_targets);
+            mark_string_keys(&cur_val, &next_val, &mut next_tree, &stage_targets, || true);
+            propagate_assign_copied_presentation(
+                stage,
+                &next_val,
+                &cur_val,
+                &cur_tree,
+                &mut next_tree,
+            );
+            if !propagate_appended_copy_presentation(
+                stage,
+                &next_val,
+                &cur_val,
+                &cur_tree,
+                &mut next_tree,
+            ) {
+                drop_replaced_tagged_text(stage, stage, Some(&cur_val), &mut next_tree);
+                propagate_assign_spellings(
+                    stage,
+                    stage,
+                    &next_val,
+                    &cur_val,
+                    &cur_tree,
+                    &mut next_tree,
+                );
+            }
+            if !live_int_keys.is_empty() {
+                let ops: Vec<(&[PathStep], WriteKind, bool)> = stage_targets
+                    .iter()
+                    .map(|t| (t.path.as_slice(), t.kind, t.fresh || t.copies))
+                    .collect();
+                advance_live_int_keys(&ops, &mut live_int_keys);
+            }
+            cur_tree = next_tree;
+        }
+        cur_val = next_val;
+    }
+    (saw_array_rewrite && cur_val == *result_value).then_some(cur_tree)
+}
+
 /// Sync scalar spellings and mis-tagged text for one replayed [`ChainStage`] (#9215).
 #[cold]
 #[inline(never)]
@@ -30479,6 +30806,12 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         .as_ref()
         .filter(|_| !has_aliases)
         .and_then(|_| chained_write_stages(pass_expr, &write_targets));
+    // #5431: stage-by-stage reconcile when a pipe modifies or deletes inside an array and then
+    // rewrites that array whole (prepend, append, reverse, sort, ...).
+    let array_rewrite_stages = presentation_sync_ctx
+        .as_ref()
+        .filter(|_| !has_aliases)
+        .and_then(|(pristine, _)| array_rewrite_pipe(pass_expr, pristine));
     let staged = std::cell::Cell::new(false);
     // #8137: a value the filter constructs outright (`{"1": 5}`) has string keys, which a key
     // spelled like another type shows by being quoted. Only worked out when some key needs it.
@@ -30497,9 +30830,28 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             presentation_sync_ctx
                 .as_ref()
                 .map_or_else(CommentTree::empty, |(pristine, tree)| {
-                    let by_stage = chained_stages.as_deref().and_then(|stages| {
-                        reconcile_presentation_by_stage(pristine, tree, &v, stages, int_keys_slice)
-                    });
+                    let by_stage = array_rewrite_stages
+                        .as_deref()
+                        .and_then(|stages| {
+                            reconcile_array_rewrites_by_stage(
+                                pristine,
+                                tree,
+                                &v,
+                                stages,
+                                int_keys_slice,
+                            )
+                        })
+                        .or_else(|| {
+                            chained_stages.as_deref().and_then(|stages| {
+                                reconcile_presentation_by_stage(
+                                    pristine,
+                                    tree,
+                                    &v,
+                                    stages,
+                                    int_keys_slice,
+                                )
+                            })
+                        });
                     staged.set(staged.get() || by_stage.is_some());
                     by_stage.unwrap_or_else(|| {
                         let batches = self_del_batches.borrow();
