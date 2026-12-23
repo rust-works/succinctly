@@ -9618,7 +9618,7 @@ fn owned_is_match<S: EvalSemantics>(owned: &OwnedValue, falsy: bool) -> bool {
 /// `tree`, the presentation tree that goes with `value`, in the shape of the value (#7156). A mapping
 /// entry's head and foot lines are its key's, its trailing comment the value's and the comment on a
 /// key whose value follows on the next line the key's; a sequence item has its own.
-fn encoder_comments_of_tree(
+pub(crate) fn encoder_comments_of_tree(
     value: &OwnedValue,
     tree: &CommentTree,
     depth: usize,

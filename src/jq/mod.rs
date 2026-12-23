@@ -288,10 +288,11 @@ pub use eval::{substitute_var_expr_yq, substitute_vars_yq};
 #[doc(hidden)]
 pub use eval::enter_program_effects_scope;
 #[doc(hidden)]
+pub use eval::format_yq_props_from_tree;
+#[doc(hidden)]
 pub use eval::{
     yq_encoder_prints_leading_block, yq_encoder_reads_spelling, yq_encoder_writes_comments,
 };
-#[doc(hidden)]
 pub use eval_generic::format_yq_encoder_from_tree;
 // #6925: Go's `strconv.Quote` and `url.QueryUnescape` over bytes, for the CLI's `-p uri`.
 #[doc(hidden)]
