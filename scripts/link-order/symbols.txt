@@ -247,7 +247,7 @@ succinctly::cli::jq_runner::json_split::split_json_values
 <succinctly::cli::jq_runner::seams::Seam as core::clone::Clone>::clone
 <succinctly::cli::jq_runner::seams::ValueLocator>::with_lines_before
 core::ptr::drop_glue::<core::iter::adapters::peekable::Peekable<alloc::vec::into_iter::IntoIter<(usize, alloc::string::String)>>>
-core::ptr::drop_glue::<core::option::Option<succinctly::cli::jq_runner::LazyBatch>>
+core::ptr::drop_glue::<core::option::Option<succinctly::cli::jq_runner::lazy_windows::LazyBatch>>
 core::ptr::drop_glue::<succinctly::cli::jq_runner::seams::ValueLocator>
 core::ptr::drop_glue::<succinctly::cli::jq_runner::seams::Seam>
 core::ptr::drop_glue::<core::option::Option<(succinctly::cli::jq_runner::seams::Seam, (usize, usize))>>
@@ -604,13 +604,13 @@ succinctly::jq::document::empty_elements_tail_gap_ok::<succinctly::json::light::
 succinctly::jq::eval::eval_each_owned_past_front_doors_in::<succinctly::jq::eval::JqSemantics>
 <alloc::rc::Rc<succinctly::jq::value::field_map::FieldMap<succinctly::jq::value::OwnedValue>>>::make_mut
 succinctly::jq::eval::embed_peel_step::<succinctly::jq::eval::JqSemantics>
-<succinctly::cli::jq_runner::LazyBatch>::build
+<succinctly::cli::jq_runner::lazy_windows::LazyBatch>::build
 succinctly::cli::jq_runner::run_jq_on_stack_floor::{closure#43}
 succinctly::jq::eval::owned_answers_nothing
 succinctly::jq::eval_generic::embed_witness_of
 succinctly::jq::eval::owned_swallowing_boundary::<succinctly::jq::eval::JqSemantics>
 succinctly::jq::eval::owned_alternative_to_empty::<succinctly::jq::eval::JqSemantics>
-<succinctly::cli::jq_runner::LazyBatch>::build_primary
+<succinctly::cli::jq_runner::lazy_windows::LazyBatch>::build_primary
 <succinctly::jq::eval_generic::LazySeq<succinctly::json::light::StandardJson>>::drain_atomic
 <succinctly::cli::jq_runner::write_output::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>> as core::fmt::Write>::write_str
 core::slice::sort::shared::pivot::median3_rec::<usize, <usize as core::cmp::PartialOrd>::lt>
@@ -899,7 +899,7 @@ succinctly::jq::key_index::find_cursors_memoized::<succinctly::json::light::Json
 <std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&str>
 <succinctly::jq::eval_generic::AddFold>::step::<succinctly::jq::eval::JqSemantics, succinctly::json::light::JsonCursor>
 <succinctly::jq::json_fast::Skip>::value
-succinctly::cli::jq_runner::lazy_json_producer_then::{closure#0}
+succinctly::cli::jq_runner::lazy_windows::lazy_json_producer_then::{closure#0}
 succinctly::jq::eval::format_owned::<succinctly::jq::eval::JqSemantics>
 <succinctly::cli::jq_runner::window::WindowedFile>::read_seq_by_model
 <succinctly::jq::value::OwnedValue>::from_json_number::<succinctly::jq::eval::JqSemantics>
@@ -1053,7 +1053,7 @@ succinctly::jq::eval::eval_builtin::<alloc::vec::Vec<u64>, succinctly::jq::eval:
 core::ptr::drop_glue::<succinctly::cli::jq_runner::run_jq_on_stack_floor::{closure#32}>
 clap_builder::parser::matches::arg_matches::unwrap_downcast_into::<std::ffi::os_str::OsString>::{shim:reify#0}
 succinctly::jq::eval_generic::query_result_to_generic::<succinctly::json::light::StandardJson, succinctly::jq::eval::JqSemantics>
-core::ptr::drop_glue::<succinctly::cli::jq_runner::lazy_json_producer_then::{closure#0}>
+core::ptr::drop_glue::<succinctly::cli::jq_runner::lazy_windows::lazy_json_producer_then::{closure#0}>
 core::ptr::drop_glue::<alloc::vec::Vec<core::option::Option<succinctly::cli::jq_runner::input_locations::LossySource>>>
 <clap_builder::parser::arg_matcher::ArgMatcher>::fill_in_global_values
 <clap_builder::builder::arg::Arg>::long_help::<&str>
@@ -1079,7 +1079,7 @@ core::ptr::drop_glue::<alloc::vec::into_iter::IntoIter<succinctly::jq::value::Ow
 core::ptr::drop_glue::<alloc::vec::into_iter::IntoIter<(usize, succinctly::cli::jq_runner::input_reader::TrailingParseError)>>
 <std::thread::local::LocalKey<core::cell::RefCell<core::option::Option<alloc::vec::Vec<(u32, alloc::string::String)>>>>>::with::<succinctly::cli::jq_runner::run_jq_on_stack_floor::{closure#59}, core::option::Option<alloc::vec::Vec<(u32, alloc::string::String)>>>
 succinctly::jq::eval::drive_lazy::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>::{closure#0}
-core::ptr::drop_glue::<succinctly::cli::jq_runner::LazyCursor>
+core::ptr::drop_glue::<succinctly::cli::jq_runner::lazy_windows::LazyCursor>
 succinctly::jq::eval::each_reduce::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>::{closure#2}
 core::ptr::drop_glue::<succinctly::cli::jq_runner::lazy_tail::LazyTail>
 <succinctly::jq::value::ArrayOf<succinctly::jq::value::OwnedValue>>::own_storage
@@ -1147,7 +1147,7 @@ succinctly::jq::value::assemble_scientific
 <aho_corasick::nfa::noncontiguous::Compiler>::densify
 <succinctly::jq::document::DistinctKeyCursors<succinctly::json::light::JsonFields> as core::iter::traits::iterator::Iterator>::next
 <aho_corasick::nfa::noncontiguous::Compiler>::set_anchored_start_state
-succinctly::cli::jq_runner::lazy_scan_on
+succinctly::cli::jq_runner::lazy_windows::lazy_scan_on
 <aho_corasick::nfa::noncontiguous::Compiler>::fill_failure_transitions
 succinctly::jq::document::sorted_effective_keys_shared::<succinctly::json::light::JsonFields>
 core::num::imp::dec2flt::lemire::compute_float::<f64>
@@ -1174,7 +1174,7 @@ succinctly::yaml::scalar::nonfinite_literal_index
 <succinctly::jq::eval::LiteralEngine>::new
 succinctly::jq::eval_generic::fold_generic_owned_values::<succinctly::json::light::StandardJson, succinctly::jq::eval::JqSemantics>
 succinctly::jq::eval_generic::push_generic_owned_elems::<succinctly::json::light::StandardJson, succinctly::jq::eval::JqSemantics>::{closure#0}
-succinctly::cli::jq_runner::read_lazy_window
+succinctly::cli::jq_runner::lazy_windows::read_lazy_window
 <aho_corasick::util::prefilter::Builder>::build
 core::num::imp::flt2dec::strategy::grisu::format_shortest_opt
 succinctly::jq::eval::collect_tostream_events
@@ -1184,12 +1184,12 @@ succinctly::jq::eval::eval_owned_many_doors_answer::<succinctly::jq::eval::JqSem
 <alloc::raw_vec::RawVec<aho_corasick::nfa::noncontiguous::Transition>>::grow_one
 core::slice::sort::unstable::ipnsort::<succinctly::jq::value::SharableString, <succinctly::jq::value::SharableString as core::cmp::PartialOrd>::lt>
 <alloc::raw_vec::RawVecInner>::shrink
-alloc::vec::in_place_collect::from_iter_in_place::<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<succinctly::cli::jq_runner::seams::Seam>, succinctly::cli::jq_runner::slide_lazy_window::{closure#4}>, succinctly::cli::jq_runner::seams::Seam>
+alloc::vec::in_place_collect::from_iter_in_place::<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<succinctly::cli::jq_runner::seams::Seam>, succinctly::cli::jq_runner::lazy_windows::slide_lazy_window::{closure#4}>, succinctly::cli::jq_runner::seams::Seam>
 <alloc::rc::Rc<alloc::string::String>>::make_mut
 <aho_corasick::nfa::noncontiguous::NFA>::copy_matches
 <succinctly::jq::value::field_map::FieldIndex>::rebuild::<succinctly::jq::value::OwnedValue>
 succinctly::jq::walk::map_subexprs
-succinctly::cli::jq_runner::slide_lazy_window::{closure#5}
+succinctly::cli::jq_runner::lazy_windows::slide_lazy_window::{closure#5}
 <aho_corasick::nfa::noncontiguous::NFA>::alloc_state
 <aho_corasick::nfa::noncontiguous::Compiler>::new
 succinctly::jq::eval::owned_to_expr_at_depth
@@ -1221,7 +1221,7 @@ succinctly::jq::value::shortest_decimal_is_wrong_tie
 core::ptr::drop_glue::<succinctly::jq::eval::JqRegex>
 <alloc::sync::Arc<dyn aho_corasick::ahocorasick::AcAutomaton>>::drop_slow
 <alloc::sync::Arc<dyn aho_corasick::util::prefilter::PrefilterI>>::drop_slow
-succinctly::cli::jq_runner::pop_finished_source_carrying
+succinctly::cli::jq_runner::lazy_windows::pop_finished_source_carrying
 succinctly::cli::jq_runner::json_values::parse_json_stream
 succinctly::cli::jq_runner::windowed_sources::bom_cut_across_files
 core::ptr::drop_glue::<aho_corasick::nfa::noncontiguous::NFA>
@@ -1252,7 +1252,7 @@ core::ptr::drop_glue::<core::option::Option<succinctly::cli::jq_runner::seams::L
 succinctly::jq::eval_generic::to_owned_all_cursors::<succinctly::jq::eval::JqSemantics, succinctly::json::light::JsonCursor, &[succinctly::json::light::JsonCursor]>
 <std::thread::local::LocalKey<core::cell::RefCell<core::option::Option<alloc::vec::Vec<core::option::Option<succinctly::cli::jq_runner::window::LineWindows>>>>>>::with::<succinctly::cli::jq_runner::run_jq_on_stack_floor::{closure#60}, core::option::Option<alloc::vec::Vec<core::option::Option<succinctly::cli::jq_runner::window::LineWindows>>>>
 core::ptr::drop_glue::<succinctly::jq::eval::CachedRegex>
-succinctly::cli::jq_runner::lossy_stream_end
+succinctly::cli::jq_runner::lazy_windows::lossy_stream_end
 succinctly::jq::eval_generic::bridge_input_over::<succinctly::json::light::StandardJson, succinctly::jq::eval::JqSemantics>
 core::ptr::drop_glue::<core::iter::sources::from_fn::FromFn<succinctly::cli::jq_runner::run_jq_on_stack_floor::{closure#61}>>
 core::ptr::drop_glue::<aho_corasick::util::prefilter::Memmem>
