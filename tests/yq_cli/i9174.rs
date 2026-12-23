@@ -163,6 +163,15 @@ fn test_sort_keys_keeps_value_aliases_of_a_sorted_mapping_9174() -> Result<()> {
         ],
         &[],
     )?;
+    // A sequence under the re-ordered mapping still compares equal, so the alias is kept.
+    check(
+        "n: &n zz\na: &m {p: [1, {q: 2}], *n : 2}\nb: *m\n",
+        &[(
+            "sort_keys(.a)",
+            "n: &n zz\na: &m {*n: 2, p: [1, {q: 2}]}\nb: *m\n",
+        )],
+        &[],
+    )?;
     // A value written over the alias is kept, though `==` takes `1.0` for the anchor's `1`.
     check(
         "n: &n k\na: &m {p: 1, *n : 2}\nb: *m\n",
