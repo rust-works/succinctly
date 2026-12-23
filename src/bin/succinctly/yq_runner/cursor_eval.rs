@@ -2352,7 +2352,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             None => jq::format_yq_props_from_tree(v, &tree),
         })
     };
-    let mut docs = match comma_branches {
+    let mut docs: Vec<ResultWithComments> = match comma_branches {
         None => {
             let self_del_guard = presentation_sync_ctx
                 .is_some()
@@ -2453,8 +2453,8 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             }
             Ok(if failed { Vec::new() } else { all })
         }
-    };
-    if let Some(n) = local_nodes.filter(|n| docs.as_ref().is_ok_and(|r| n.len() == r.len())) {
+    }?;
+    if let Some(n) = local_nodes.filter(|n| n.len() == docs.len()) {
         SPLIT_NODES.with(|s| {
             if let Some((_, _, slot)) = s.borrow_mut().as_mut() {
                 *slot = n;
@@ -2471,21 +2471,19 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let mut document_tree: Option<CommentTree> = None;
     if (need_comments || keep_merge_tree) && reshape_presentation::navigation_construction(expr) {
         // #865: a construction of plain reads is replayed from the nodes it names.
-        if let Ok(results) = &mut docs {
-            if results.len() == 1
-                && (keeps_scalar_tree
-                    || matches!(results[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
+        if docs.len() == 1
+            && (keeps_scalar_tree
+                || matches!(docs[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
+        {
+            if let Some((traced, tree)) =
+                reshape_presentation::trace_navigation_construction(expr, &cursor)
             {
-                if let Some((traced, tree)) =
-                    reshape_presentation::trace_navigation_construction(expr, &cursor)
+                if docs[0].0 == traced
+                    || reshape_presentation::matches_listed_keys(&docs[0].0, &traced, &tree)
                 {
-                    if results[0].0 == traced
-                        || reshape_presentation::matches_listed_keys(&results[0].0, &traced, &tree)
-                    {
-                        results[0].1 = tree;
-                        if holds_write(expr) {
-                            reconciles = true;
-                        }
+                    docs[0].1 = tree;
+                    if holds_write(expr) {
+                        reconciles = true;
                     }
                 }
             }
@@ -2494,65 +2492,59 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         || (!need_comments && keep_merge_tree && reshape_presentation::needed_for_merge_tree(expr)))
         && (cursor.text().len() <= PICK_REPLAY_MAX_BYTES
             || !reshape_presentation::contains_pick(expr))
+        && docs.len() == 1
+        && (keeps_scalar_tree || matches!(docs[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
     {
-        if let Ok(results) = &mut docs {
-            if results.len() == 1
-                && (keeps_scalar_tree
-                    || matches!(results[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
-            {
-                let input =
-                    to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok();
-                let _trace_alias_guard =
-                    alias_ctx
-                        .as_ref()
-                        .map(|(pristine, groups, merged, merged_mappings)| {
-                            alias_identity::enter(
-                                alias_identity::AliasTable::from_groups(groups.clone())
-                                    .with_merged(merged.clone())
-                                    .with_merged_mappings(merged_mappings.clone())
-                                    .with_pristine(pristine.clone()),
-                            )
-                        });
-                let reshaped = input.as_ref().and_then(|input| {
-                    reshape_presentation::trace_with_aliases(expr, input, alias_groups)
+        let input = to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok();
+        let _trace_alias_guard =
+            alias_ctx
+                .as_ref()
+                .map(|(pristine, groups, merged, merged_mappings)| {
+                    alias_identity::enter(
+                        alias_identity::AliasTable::from_groups(groups.clone())
+                            .with_merged(merged.clone())
+                            .with_merged_mappings(merged_mappings.clone())
+                            .with_pristine(pristine.clone()),
+                    )
                 });
-                drop(_trace_alias_guard);
-                if let Some((traced, tree)) = reshaped {
-                    if results[0].0 == traced
-                        || reshape_presentation::matches_listed_keys(&results[0].0, &traced, &tree)
-                    {
-                        // #8273, #8281: a replay can carry `*alias` marks or `<<: *anchor` merge
-                        // records from a `load`ed document even when the outer input has no
-                        // aliases; run anchor/merge soundness whenever the replayed tree holds
-                        // either. `ReplayOrigin` is still consulted for key aliases when no
-                        // arithmetic/merge operator ran and no anchor name is redeclared.
-                        if need_comments && !has_aliases {
-                            let has_alias = holds_alias_mark(&tree);
-                            if has_alias && !computes(expr) {
-                                let mut sources: Vec<ResultWithComments> = loaded_files(expr)
-                                    .iter()
-                                    .filter_map(|name| load_document_pair(name))
-                                    .collect();
-                                sources.extend(input.iter().cloned());
-                                replay_origin = ReplayOrigin::new(&sources, &tree);
-                            }
-                            if has_alias || holds_merge_record(&tree) {
-                                replay_needs_soundness = true;
-                            }
-                        }
-                        results[0].1 = tree;
-                        reconciles = true;
+        let reshaped = input
+            .as_ref()
+            .and_then(|input| reshape_presentation::trace_with_aliases(expr, input, alias_groups));
+        drop(_trace_alias_guard);
+        if let Some((traced, tree)) = reshaped {
+            if docs[0].0 == traced
+                || reshape_presentation::matches_listed_keys(&docs[0].0, &traced, &tree)
+            {
+                // #8273, #8281: a replay can carry `*alias` marks or `<<: *anchor` merge
+                // records from a `load`ed document even when the outer input has no
+                // aliases; run anchor/merge soundness whenever the replayed tree holds
+                // either. `ReplayOrigin` is still consulted for key aliases when no
+                // arithmetic/merge operator ran and no anchor name is redeclared.
+                if need_comments && !has_aliases {
+                    let has_alias = holds_alias_mark(&tree);
+                    if has_alias && !computes(expr) {
+                        let mut sources: Vec<ResultWithComments> = loaded_files(expr)
+                            .iter()
+                            .filter_map(|name| load_document_pair(name))
+                            .collect();
+                        sources.extend(input.iter().cloned());
+                        replay_origin = ReplayOrigin::new(&sources, &tree);
+                    }
+                    if has_alias || holds_merge_record(&tree) {
+                        replay_needs_soundness = true;
                     }
                 }
-                // #7081: the document's own tree, for what yq prints before it, is the one just read.
-                document_tree = input.map(|(_, tree)| tree);
+                docs[0].1 = tree;
+                reconciles = true;
             }
         }
+        // #7081: the document's own tree, for what yq prints before it, is the one just read.
+        document_tree = input.map(|(_, tree)| tree);
     }
 
     // #8137: after the replays above, which give a construction of reads its tree.
-    if let (Some(shape), Ok(results)) = (&constructed_keys, &mut docs) {
-        for (value, tree) in results.iter_mut() {
+    if let Some(shape) = &constructed_keys {
+        for (value, tree) in &mut docs {
             shape.mark(value, tree, None, KeyWrite::Replace);
         }
     }
@@ -2578,29 +2570,23 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         && (reshape_presentation::carries_document_leading(expr)
             || matches!(split_reorder_read(expr), Some((None, _)))
             || scalar_document_leading)
+        && docs.len() == 1
+        && (scalar_document_leading
+            || matches!(docs[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
     {
-        if let Ok(results) = &mut docs {
-            if results.len() == 1
-                && (scalar_document_leading
-                    || matches!(results[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
-            {
-                let root = document_tree.take().or_else(|| {
-                    to_owned_with_comments_pruned::<_, YqSemantics>(&cursor.value(), Some(&cursor))
-                        .ok()
-                        .map(|(_, tree)| tree)
-                });
-                if let Some(root) = root {
-                    reshape_presentation::carry_document_leading(&mut results[0].1, &root);
-                }
-            }
+        let root = document_tree.take().or_else(|| {
+            to_owned_with_comments_pruned::<_, YqSemantics>(&cursor.value(), Some(&cursor))
+                .ok()
+                .map(|(_, tree)| tree)
+        });
+        if let Some(root) = root {
+            reshape_presentation::carry_document_leading(&mut docs[0].1, &root);
         }
     }
 
     // #6986: a `map` over a flow-style node prints in flow, whatever its body, as in yq.
     if need_comments {
-        if let Ok(results) = &mut docs {
-            restyle_flow_map_result(expr, cursor, results);
-        }
+        restyle_flow_map_result(expr, cursor, &mut docs);
     }
 
     // When `alias_identity` rebased past a `del`/`delpaths` during evaluation (#8762), every write
@@ -2609,13 +2595,11 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // anchor's old index.
     if !alias_rebased {
         if let Some((pristine, groups, merged, _)) = alias_sync_ctx {
-            if let Ok(docs) = &mut docs {
-                for (value, _comments) in docs.iter_mut() {
-                    let merged = detached.as_ref().map_or(merged, |d| &d.merged);
-                    sync_merged_members(value, pristine, merged);
-                    let groups = detached.as_ref().map_or(groups, |d| &d.groups);
-                    sync_aliased_paths(value, pristine, groups);
-                }
+            for (value, _comments) in &mut docs {
+                let merged = detached.as_ref().map_or(merged, |d| &d.merged);
+                sync_merged_members(value, pristine, merged);
+                let groups = detached.as_ref().map_or(groups, |d| &d.groups);
+                sync_aliased_paths(value, pristine, groups);
             }
         }
     }
@@ -2625,7 +2609,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // so that pass stays the one place an alias mark is decided.
     let mut appended_all = true;
     if let Some((pristine_value, pristine)) = presentation_sync_ctx.as_ref() {
-        for (value, comments) in docs.iter_mut().flatten() {
+        for (value, comments) in &mut docs {
             if !staged.get() {
                 propagate_assign_copied_presentation(
                     pass_expr,
@@ -2669,73 +2653,26 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // `enforce_anchor_soundness` below, which is what actually decides
     // whether the mark this pass adds is safe to keep.
     if has_aliases && presentation_sync_ctx.is_some() {
-        if let Ok(docs) = &mut docs {
-            let pristine_ctx = presentation_sync_ctx
-                .as_ref()
-                .map(|(value, tree)| (value, tree));
-            for (value, comments) in docs.iter_mut() {
-                if !self_del_batches.borrow().is_empty()
-                    && !rebased_groups.is_empty()
-                    && !staged.get()
-                {
-                    if let Some((_, pristine_tree)) = pristine_ctx {
-                        restore_rebased_alias_marks(
-                            pass_expr,
-                            value,
-                            pristine_tree,
-                            comments,
-                            &rebased_groups,
-                        );
-                    }
-                }
-                propagate_assign_alias_marks(
-                    pass_expr,
-                    value,
-                    pristine_ctx,
-                    alias_groups,
-                    comments,
-                );
-                if !pristine_var_copies.is_empty() {
-                    if let Some((pristine_value, pristine_tree)) = pristine_ctx {
-                        apply_pristine_var_copy_aliases(
-                            pristine_var_copies,
-                            value,
-                            pristine_value,
-                            pristine_tree,
-                            comments,
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    // The same for a scalar's source spelling (#2875): not gated on `has_aliases`, since a
-    // document with no alias in it still holds `a:` and `a: ~`.
-    if let Some((pristine_value, pristine_tree)) = presentation_sync_ctx.as_ref() {
-        let unfollowed = has_unfollowed_write(written);
-        if let Ok(docs) = &mut docs {
-            for (value, comments) in docs.iter_mut() {
-                if !staged.get() || unfollowed {
-                    if !appended_all || unfollowed {
-                        drop_replaced_tagged_text(
-                            written,
-                            drop_expr,
-                            Some(pristine_value),
-                            comments,
-                        );
-                    }
-                    propagate_assign_spellings(
-                        written,
+        let pristine_ctx = presentation_sync_ctx
+            .as_ref()
+            .map(|(value, tree)| (value, tree));
+        for (value, comments) in &mut docs {
+            if !self_del_batches.borrow().is_empty() && !rebased_groups.is_empty() && !staged.get()
+            {
+                if let Some((_, pristine_tree)) = pristine_ctx {
+                    restore_rebased_alias_marks(
                         pass_expr,
                         value,
-                        pristine_value,
                         pristine_tree,
                         comments,
+                        &rebased_groups,
                     );
                 }
-                if !pristine_var_copies.is_empty() {
-                    apply_pristine_var_copy_spellings(
+            }
+            propagate_assign_alias_marks(pass_expr, value, pristine_ctx, alias_groups, comments);
+            if !pristine_var_copies.is_empty() {
+                if let Some((pristine_value, pristine_tree)) = pristine_ctx {
+                    apply_pristine_var_copy_aliases(
                         pristine_var_copies,
                         value,
                         pristine_value,
@@ -2747,16 +2684,44 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     }
 
+    // The same for a scalar's source spelling (#2875): not gated on `has_aliases`, since a
+    // document with no alias in it still holds `a:` and `a: ~`.
+    if let Some((pristine_value, pristine_tree)) = presentation_sync_ctx.as_ref() {
+        let unfollowed = has_unfollowed_write(written);
+        for (value, comments) in &mut docs {
+            if !staged.get() || unfollowed {
+                if !appended_all || unfollowed {
+                    drop_replaced_tagged_text(written, drop_expr, Some(pristine_value), comments);
+                }
+                propagate_assign_spellings(
+                    written,
+                    pass_expr,
+                    value,
+                    pristine_value,
+                    pristine_tree,
+                    comments,
+                );
+            }
+            if !pristine_var_copies.is_empty() {
+                apply_pristine_var_copy_spellings(
+                    pristine_var_copies,
+                    value,
+                    pristine_value,
+                    pristine_tree,
+                    comments,
+                );
+            }
+        }
+    }
+
     // #5469: overlay key-node presentation onto targets written by resolved `keys` writes
     // (`.c |= keys`, `. |= keys`, `.d = (.c | keys)`, ...), keeping each target's reconciled
     // container metadata (`&anchor`, `!tag`, head/foot/key comments) before metadata writes,
     // held-comment placement, `-P` style stripping, and anchor soundness run.
     if need_comments && !keys_write_overlays.is_empty() {
-        if let Ok(docs) = &mut docs {
-            let pristine_value = presentation_sync_ctx.as_ref().map(|(pv, _)| pv);
-            for (value, comments) in docs.iter_mut() {
-                apply_keys_write_overlays(&keys_write_overlays, value, pristine_value, comments);
-            }
+        let pristine_value = presentation_sync_ctx.as_ref().map(|(pv, _)| pv);
+        for (value, comments) in &mut docs {
+            apply_keys_write_overlays(&keys_write_overlays, value, pristine_value, comments);
         }
     }
 
@@ -2764,11 +2729,9 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // Placed before metadata writes, bare-scalar unwrapping, and `-P` style stripping so each
     // overrides or clears `"double"` as yq does.
     if jq::tostring_style::has_marks() {
-        if let Ok(docs) = &mut docs {
-            let pristine_value = presentation_sync_ctx.as_ref().map(|(pv, _)| pv);
-            for (value, comments) in docs.iter_mut() {
-                apply_tostring_styles(value, pristine_value, comments);
-            }
+        let pristine_value = presentation_sync_ctx.as_ref().map(|(pv, _)| pv);
+        for (value, comments) in &mut docs {
+            apply_tostring_styles(value, pristine_value, comments);
         }
     }
 
@@ -2778,21 +2741,16 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // just above, and independent of `has_aliases`: a metadata write matters
     // whether or not the document has any `&anchor`/`*alias` in it at all.
     if !resolved_meta_writes.is_empty() {
-        if let Ok(docs) = &mut docs {
-            for (value, comments) in docs.iter_mut() {
-                if let Err(refusal) = apply_meta_assign_writes(
-                    &resolved_meta_writes,
-                    value,
-                    comments,
-                    keep_merge_tree,
-                ) {
-                    // A write the comment tree cannot place exactly (#2796): no document is
-                    // printed, as for any other metadata write that fails.
-                    sink.report(DiagStyle::Yq, &refusal, &no_location());
-                    return Ok(Vec::new());
-                }
+        for (value, comments) in &mut docs {
+            if let Err(refusal) =
+                apply_meta_assign_writes(&resolved_meta_writes, value, comments, keep_merge_tree)
+            {
+                // A write the comment tree cannot place exactly (#2796): no document is
+                // printed, as for any other metadata write that fails.
+                sink.report(DiagStyle::Yq, &refusal, &no_location());
+                return Ok(Vec::new());
             }
-        } // patchcov: coverage tolerate-line reason="unreachable: every arm of the `match result { .. }` above that assigns `docs` (L3492-3622) constructs `Ok(..)` -- none ever produces `Err`, so this `if let`'s implicit else can't be taken; symmetric to L1625's `?` (#798)"
+        }
     }
 
     // A bare top-level/navigated scalar result drops all its own styling,
@@ -2824,11 +2782,9 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // #7093: not for `--unwrapScalar=false`, where the scalar is a node and keeps them.
     let unwrap_bare_scalars =
         !keeps_scalar_tree && !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
-    if let Ok(docs) = &mut docs {
-        for (value, comments) in docs.iter_mut() {
-            if unwrap_bare_scalars {
-                unwrap_bare_scalar_tree(value, comments, true);
-            }
+    for (value, comments) in &mut docs {
+        if unwrap_bare_scalars {
+            unwrap_bare_scalar_tree(value, comments, true);
         }
     }
 
@@ -2844,39 +2800,35 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             || cursor.index().has_line_comments()
             || !resolved_meta_writes.is_empty())
     {
-        if let Ok(docs) = &mut docs {
-            for (value, comments) in docs.iter_mut() {
-                defer_held_line_comments(value, comments, strip_style);
-            }
+        for (value, comments) in &mut docs {
+            defer_held_line_comments(value, comments, strip_style);
         }
     }
 
     // #8721: drop merge records on mappings whose `<<` key was deleted (`del(.y["<<"])`,
     // `delpaths`, `(.y) |= del(.["<<"])`), even when all merged keys had local overrides.
     if !cleared_merges.is_empty() {
-        if let Ok(docs) = &mut docs {
-            for (_value, comments) in docs.iter_mut() {
-                for path in &cleared_merges {
-                    let steps: Option<Vec<TreeStep<'_>>> = path
-                        .iter()
-                        .map(|step| match step {
-                            OwnedValue::String(k) => Some(TreeStep::Key(k.as_str())),
-                            OwnedValue::Int(i) => usize::try_from(*i).ok().map(TreeStep::Index),
-                            _ => None,
-                        })
-                        .collect();
-                    if let Some(steps) = steps {
-                        if let Some(node) = comment_tree_at_path_mut(comments, &steps) {
-                            node.meta_mut().clear_merge_record();
-                        }
+        for (_value, comments) in &mut docs {
+            for path in &cleared_merges {
+                let steps: Option<Vec<TreeStep<'_>>> = path
+                    .iter()
+                    .map(|step| match step {
+                        OwnedValue::String(k) => Some(TreeStep::Key(k.as_str())),
+                        OwnedValue::Int(i) => usize::try_from(*i).ok().map(TreeStep::Index),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(steps) = steps {
+                    if let Some(node) = comment_tree_at_path_mut(comments, &steps) {
+                        node.meta_mut().clear_merge_record();
                     }
                 }
             }
         }
     }
 
-    if let (false, Ok(docs)) = (trimmed_merges.is_empty(), &mut docs) {
-        for (_, comments) in docs {
+    if !trimmed_merges.is_empty() {
+        for (_, comments) in &mut docs {
             for (path, indices) in &trimmed_merges {
                 let steps: Option<Vec<_>> = path
                     .iter()
@@ -2917,10 +2869,8 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // `yq -P '.'` does keep `&x`/`*x`), so this only touches the style slot
     // of every node, not the tree shape.
     if strip_style {
-        if let Ok(docs) = &mut docs {
-            for (value, comments) in docs.iter_mut() {
-                *comments = strip_presentation_style(value, comments);
-            }
+        for (value, comments) in &mut docs {
+            *comments = strip_presentation_style(value, comments);
         }
     }
 
@@ -2953,25 +2903,23 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // `&anchor`/`*alias` syntax, and default-mode JSON merge expansion (#8740, #8262) needs `*alias`
     // marks preserved on navigated/omitted subtrees whose anchor lies outside the result.
     if need_comments {
-        if let Ok(docs) = &mut docs {
-            if has_aliases || writes_alias(expr) {
-                for (value, comments) in docs.iter_mut() {
-                    settle(value, comments, None);
-                }
-            } else if replay_needs_soundness {
-                // #8273, #8281: validate `*alias` marks (consulting `replay_origin` for key
-                // aliases when available, and falling back to full anchor soundness after
-                // arithmetic/merge operators or redeclared anchors) and recorded `<<: *anchor`
-                // merges on a replayed document even when the outer input has no aliases.
-                let origin = replay_origin.as_ref();
-                for (value, comments) in docs.iter_mut() {
-                    settle(value, comments, origin);
-                }
+        if has_aliases || writes_alias(expr) {
+            for (value, comments) in &mut docs {
+                settle(value, comments, None);
+            }
+        } else if replay_needs_soundness {
+            // #8273, #8281: validate `*alias` marks (consulting `replay_origin` for key
+            // aliases when available, and falling back to full anchor soundness after
+            // arithmetic/merge operators or redeclared anchors) and recorded `<<: *anchor`
+            // merges on a replayed document even when the outer input has no aliases.
+            let origin = replay_origin.as_ref();
+            for (value, comments) in &mut docs {
+                settle(value, comments, origin);
             }
         }
     }
 
-    docs
+    Ok(docs)
 }
 
 /// Overlay key-node presentation trees produced by [`reshape_presentation::resolve_keys_writes`]
