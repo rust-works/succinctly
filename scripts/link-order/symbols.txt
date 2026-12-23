@@ -922,7 +922,7 @@ succinctly::jq::eval::builtin_add::<alloc::vec::Vec<u64>, succinctly::jq::eval::
 <succinctly::json::light::JsonNumber>::bridge_spelling
 <std::thread::local::LocalKey<core::cell::RefCell<alloc::vec::Vec<succinctly::jq::eval::fold_env::Frame>>>>::with::<succinctly::jq::eval::fold_env::enter_single::{closure#0}, ()>
 <succinctly::jq::value::ArrayOf<succinctly::jq::value::OwnedValue> as core::iter::traits::collect::IntoIterator>::into_iter
-succinctly::cli::jq_runner::lazy_json_scan_chunk
+succinctly::cli::jq_runner::lazy_scan::lazy_json_scan_chunk
 <succinctly::json::light::JsonNumber>::bridge_value
 succinctly::jq::parse_message::is_number_token
 core::ptr::drop_glue::<succinctly::jq::value::ArrayIntoIter<succinctly::jq::value::OwnedValue>>
