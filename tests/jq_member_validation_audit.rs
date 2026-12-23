@@ -113,6 +113,10 @@ const SOURCES: &[(&str, &str)] = &[
         "src/bin/succinctly/jq_runner.rs",
         include_str!("../src/bin/succinctly/jq_runner.rs"),
     ),
+    (
+        "src/bin/succinctly/jq_runner/json_checks.rs",
+        include_str!("../src/bin/succinctly/jq_runner/json_checks.rs"),
+    ),
 ];
 
 /// The primitives `DocumentField::checked_key` and
