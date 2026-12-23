@@ -82,6 +82,7 @@ use succinctly::text::stream_region::{current_region, StreamRegion};
 mod ea_presentation;
 mod fold_copies;
 mod reshape_presentation;
+mod run_eval_all;
 mod source_positions;
 mod source_presentation;
 
@@ -487,6 +488,21 @@ static HEADER_PREPROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// splits every file before it indexes any.
 static FRONT_MATTER_AFTER_BOM: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// How an arm of [`run_yq_inner`] that is a function of its own ended.
+struct ArmEnd {
+    /// Whether the arm printed a match, for `-e`.
+    any_truthy: bool,
+    exit: ArmExit,
+}
+
+/// What [`run_yq_inner`] does after an arm.
+enum ArmExit {
+    /// Go on to the run's tail: the final flush, then the exit code.
+    Finish,
+    /// Return this code at once, past the final flush and the exit code logic.
+    ReturnNow(i32),
+}
 
 fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>) -> Result<i32> {
     jq::clear_toml_decoder_comments();
@@ -1166,7 +1182,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             || matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto))
         && !results_have_no_document
         && !contains_split_doc(&program.expr);
-    let mut eval_all_result_origins: Option<Vec<jq::ResultOrigin>> = None;
     let m2_file_index = Cell::new(0usize);
     // #5450: `.a | [.[] | key]` is `[.a[] | key]`, whose key nodes keep their presentation. Not under
     // `--eval-all`, where an array collects every document's results into one (#4380).
@@ -1331,21 +1346,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // Check if expression contains split_doc - if so, each result is a separate document
     let has_split_doc = contains_split_doc(&program.expr);
 
-    // #4380: `--eval-all` evaluates through the owned-value route, which
-    // carries no `CommentTree`, so it drops every comment, anchor and style
-    // even for `.`. For a filter real yq answers the same either way
-    // (`eval_all_matches_per_document`) the run is rerouted through the plain
-    // per-document route, which keeps all three -- once the owned-value route has
-    // shown it would have succeeded. That evaluation is the contract being kept:
-    // the bridge's nesting-depth, colliding-key and stray-comma refusals, a source
-    // failing `--validate` ending the run before any output (#1564), and an
-    // erroring document printing nothing at all, where the plain route would
-    // print the documents before it. A run it fails hands its results and its
-    // gathered sources on to the `--eval-all` branch below unchanged.
-    //
-    // Left on that branch regardless: JSON-sourced input (no comment or anchor to
-    // keep, and the plain route spells `1e19` where `--eval-all` gives `1e+19`,
-    // #2902).
     // `--eval-all` evaluates through the owned-value route, which runs no metadata pass: a
     // `tag =` there would be dropped without a word (#2796).
     if args.eval_all && writes_tag(&program.expr) {
@@ -1353,15 +1353,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     }
     let _tostring_style_run =
         (args.eval_all || args.slurp || args.raw_input).then(jq::tostring_style::enter);
-    let mut eval_all_pregathered: Option<(Vec<GatheredSource>, Option<i32>)> = None;
-    let mut eval_all_results: Option<Vec<OwnedValue>> = None;
-    // #8506: how many documents the list route read, so its printer knows whether a `---` can mark a
-    // change of document.
-    let mut eval_all_document_count: Option<usize> = None;
-    let mut eval_all_per_document = false;
-    // ADR-0030 P2 (#5429): the presentation gate of the `--eval-all` evaluation, open from the
-    // evaluation to the output of its results.
-    let mut ea_presented: Option<ea_presentation::EaPresentation> = None;
     // The filter as written: an `-o` encoder piped on above is yq's printer, which takes no part
     // in how the filter runs over the documents (#9259). Not under `-i`, which stays on the list
     // route: that changes what is written over the input files, and is left to #4380.
@@ -1369,132 +1360,16 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         Expr::Pipe(stages) if encoder_piped && !args.inplace => &stages[0],
         expr => expr,
     };
-    // #8234: a lone write whose right side is no literal answers each document on its own where
-    // yq reads that right side in none of them (the documents are checked once read, below).
-    let per_document_by_shape = eval_all_matches_per_document(filter_expr)
-        || eval_all_metadata_write_per_document(filter_expr);
-    // #8132: a lone key rename to a string answers each document on its own too, where the list
-    // is not empty (checked once read, below).
-    let key_rename = eval_all_key_rename_per_document(filter_expr);
-    // #8054: or a `del()` of its own that selects by node metadata, which the owned value
-    // answers with defaults and the per-document route resolves on each document's cursor.
-    let by_shape = resolve_run_input_format(args.input_format, &input_files) == InputFormat::Yaml
-        && (per_document_by_shape || key_rename || is_lone_write(filter_expr));
-    // `-i` writes the one evaluation's results to the first file (#7042). With one file that is the
-    // file the per-document route writes back, so a filter of a per-document shape takes the
-    // rewrite too (#8748); with several files, or another filter, it never does. Every run without
-    // `-i` is read here, whatever its filter, because a list that holds one null document takes
-    // the plain route too (#5721, below); a run that does not hands its sources and its results on
-    // to the `--eval-all` branch, which evaluates them the same way.
-    let one_file_rewrite = input_files.len() == 1 && by_shape && per_document_by_shape;
-    // The reports before any evaluation: `-i` keeps the file when one is added (#8748).
-    let reports_before_eval_all = sink.report_count();
-    if args.eval_all && (!args.inplace || one_file_rewrite) {
-        let gathered = gather_input_sources(
-            &input_files,
-            args.input_format,
-            args.front_matter,
-            args.validate,
-            args.output_format,
-            args.eval_all,
-            false,
-        )?;
-        if gathered.1.is_none() {
-            // ADR-0030 P2 (#5429): the sources whose presentation the results may name keep the
-            // index they are read through.
-            let split_keep_all = split_expr.as_ref().is_some_and(split_reads_context);
-            let presented_sources = ea_presentation::presented_sources(
-                eval_all_presents(&args, &input_files) || split_for_enc,
-                split_keep_all,
-                &gathered.0,
-            );
-            let (all_docs, presented_indexes, alias_tables) =
-                eval_all_documents_keeping(&gathered.0, args.document, &presented_sources, true)?;
-            eval_all_document_count = Some(all_docs.len());
-            // #8234: every document skips the right side, so none reads the list. A source with an
-            // anchor or an alias keeps the list route: the write there follows the alias table,
-            // which this check does not install (a byte scan, as `eval_all_documents_with_trees`).
-            let source_has = |mark: u8| gathered.0.iter().any(|(bytes, ..)| bytes.contains(&mark));
-            // #8132: a key rename keeps the list route over a source with an alias: renaming a key
-            // inside an anchored node leaves the alias's copy with the old key on the document
-            // route, where yq's alias follows the anchor.
-            // #8497: a multi-document write with a computed index key reads its key across the
-            // whole document list, so it stays on the list route rather than rerouting per doc.
-            let multi_doc_computed_key = all_docs.len() > 1
-                && jq::walk::any_subexpr(&program.expr, &mut |e| {
-                    matches!(e, Expr::IndexExpr { .. })
-                });
-            let per_document_by_list = by_shape
-                && (per_document_by_shape
-                    || (key_rename && !all_docs.is_empty() && !source_has(b'*'))
-                    || (!all_docs.is_empty()
-                        && !multi_doc_computed_key
-                        && !source_has(b'&')
-                        && !source_has(b'*')
-                        && all_docs
-                            .iter()
-                            .all(|(doc, ..)| jq::yq_unread_rhs_write(filter_expr, doc).is_some())));
-            // #5721: yq evaluates a list of one document as it evaluates that document alone, so
-            // the plain route's answer is `ea`'s whatever the filter. It is taken for a null
-            // document, which is how the owned value reads an empty input (an empty stdin or
-            // `-n`, an empty or comment-only file, a lone `---`, empty JSON or XML): only the plain
-            // route spells it as yq does, as nothing (`[.]` is `-`, `select(true)` a blank line,
-            // and a comment-only file prints its comments), where the owned value can only print
-            // `null`. The list is not evaluated first, as it is for the shapes above: the filter
-            // would run twice, and a `system` or `debug` in it act twice, for an answer the plain
-            // route gives in any case, an error included.
-            if matches!(
-                all_docs.as_slice(),
-                [(
-                    OwnedValue::Null
-                        | OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _),
-                    ..
-                )]
-            ) || (all_docs.len() == 1
-                && !args.inplace
-                && split_expr.is_none()
-                && eval_all_presents(&args, &input_files)
-                && gathered.0.len() == 1
-                && gathered.0[0].1 == InputFormat::Yaml
-                && reshape_presentation::is_key_listing_query(&program.expr))
-            {
-                eval_all_per_document = true;
-            } else {
-                let reported = sink.report_count();
-                let _positions = source_positions::enter(&program.expr, &gathered.0);
-                let _names = eval_all_names_scope();
-                let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &gathered.0);
-                let _unshared =
-                    unshared_document_scope(&program.expr, || sources_share_no_node(&gathered.0));
-                ea_presented = ea_presentation::enter(
-                    &gathered.0,
-                    presented_indexes,
-                    &all_docs,
-                    split_keep_all,
-                );
-                let (query_result, origins) = eval_documents_together_noting_origins(
-                    &program.expr,
-                    &all_docs,
-                    eval_all_origins,
-                    ea_presented.as_mut(),
-                    alias_tables,
-                );
-                let results = query_result_to_owned_values(query_result, &mut sink);
-                eval_all_result_origins = origins;
-                if per_document_by_list
-                    && sink.report_count() == reported
-                    && sink.halted().is_none()
-                {
-                    eval_all_per_document = true;
-                    ea_presented = None;
-                } else {
-                    eval_all_results = Some(results);
-                }
-            }
-        }
-        eval_all_pregathered = Some(gathered);
-    }
-    let per_document_output = !args.eval_all || eval_all_per_document;
+    let eval_all_input = run_eval_all::EvalAllInput {
+        args: &args,
+        expr: &program.expr,
+        input_files: &input_files,
+        split_expr: split_expr.as_ref(),
+        eval_all_origins,
+    };
+    let mut eval_all =
+        run_eval_all::gather_and_evaluate(eval_all_input, filter_expr, split_for_enc, &mut sink)?;
+    let per_document_output = !args.eval_all || eval_all.per_document;
     let results_are_input_documents = per_document_output && files_share_output;
     let per_result_origin = per_document_output && results_need_origins;
 
@@ -2577,263 +2452,25 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 }
             }
         }
-    } else if args.eval_all && !eval_all_per_document {
-        // Handle --eval-all: evaluate the filter once over the list of every
-        // document of every file, exposing `file_index`/`fileIndex`/`fi`
-        // (#715). Input-gathering mirrors --slurp's DOM path (all_docs
-        // collection), but tracks each document's origin file and
-        // within-file document index alongside it, and evaluates via
-        // `eval_documents_together` -- which builds one context-list entry
-        // per document rather than handing the expression an array of them
-        // (#2427). `--front-matter` is rejected in combination above, so
-        // every gathered body is `None` here.
-        let (input_sources, validate_exit_code) = match eval_all_pregathered.take() {
-            Some(gathered) => gathered,
-            None => gather_input_sources(
-                &input_files,
-                args.input_format,
-                args.front_matter,
-                args.validate,
-                args.output_format,
-                args.eval_all,
-                false,
-            )?,
-        };
-        if let Some(code) = validate_exit_code {
-            // #1564: --eval-all combines every source into one evaluation
-            // (see below), so a partial set missing the file that failed
-            // (and everything after it) can't stand in for "every file
-            // combined" -- bail before evaluating anything, unlike the
-            // per-file-independent paths this issue actually fixes.
+    } else if args.eval_all && !eval_all.per_document {
+        let end = run_eval_all::finish(
+            eval_all_input,
+            run_eval_all::EvalAllPrint {
+                output_config: &output_config,
+                split_encoder: split_encoder.as_ref(),
+                split_exp_format,
+                has_split_doc,
+                results_have_no_document,
+                check_inplace_yaml_readback,
+            },
+            &mut eval_all,
+            &mut writer,
+            &mut sink,
+        )?;
+        if let ArmExit::ReturnNow(code) = end.exit {
             return Ok(code);
         }
-
-        // #1493 review: this branch was missed by the original fix --
-        // every other output-producing branch resolves `Auto` per-source,
-        // but `--eval-all` combines every source into one evaluation the
-        // same way `--slurp` does, so it gets the identical "uniform
-        // format across every source, falling back to Yaml if they
-        // disagree" treatment `--slurp`'s own fix already established
-        // (see that branch's own comment for the real-yq-mismatch
-        // rationale on the mixed-format case).
-        let mut source_formats = input_sources
-            .iter()
-            .map(|(_, format, ..)| output_basis_format(&args, &input_files, *format));
-        let uniform_format = match source_formats.next() {
-            Some(first) if source_formats.all(|f| f == first) => first,
-            _ => InputFormat::Yaml,
-        };
-        let output_config = output_config.for_source(&args, uniform_format);
-
-        // #2427: the document *list*, not a slurped array. Real `ea` is the
-        // ordinary evaluator with the initial context set to every document
-        // of every file, each one flagged `EvaluateTogether`
-        // (`pkg/yqlib/utils.go:85`) -- so `.name`, `keys`, `length` and
-        // `del(.name)` all apply per document, while `[.]` collects across
-        // the whole list. Each entry carries its own `(file, document)`
-        // origin, which is what `file_index`/`document_index` read back.
-        // A run that reached here from the per-document gate (#4380) has already
-        // evaluated the list and failed; it hands the results over rather than
-        // evaluating, and reporting, a second time.
-        // #8212: the documents a lone key rename was evaluated over, kept to find the keys it renamed.
-        let is_key_rename = matches!(
-            strip_parens(&program.expr),
-            Expr::MetaAssign {
-                slot: MetaSlot::KeyName,
-                ..
-            }
-        );
-        let mut renamed_docs = None;
-        let results = match eval_all_results.take() {
-            Some(results) => results,
-            None => {
-                let presented_sources = ea_presentation::presented_sources(
-                    eval_all_presents(&args, &input_files),
-                    false,
-                    &input_sources,
-                );
-                let (all_docs, presented_indexes, alias_tables) = eval_all_documents_keeping(
-                    &input_sources,
-                    args.document,
-                    &presented_sources,
-                    true,
-                )?;
-                eval_all_document_count = Some(all_docs.len());
-                let _positions = source_positions::enter(&program.expr, &input_sources);
-                let _names = eval_all_names_scope();
-                let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &input_sources);
-                let _unshared = unshared_document_scope(&program.expr, || {
-                    sources_share_no_node(&input_sources)
-                });
-                ea_presented =
-                    ea_presentation::enter(&input_sources, presented_indexes, &all_docs, false);
-                let (query_result, origins) = eval_documents_together_noting_origins(
-                    &program.expr,
-                    &all_docs,
-                    eval_all_origins,
-                    ea_presented.as_mut(),
-                    alias_tables,
-                );
-                let results = query_result_to_owned_values(query_result, &mut sink);
-                eval_all_result_origins = origins;
-                if is_key_rename {
-                    renamed_docs = Some(all_docs);
-                }
-                results
-            }
-        };
-
-        // #4380: a merge of the documents (`. as $x ireduce ({}; . * $x)`) keeps what each document
-        // says about its nodes; the replay is used when it gives the value the evaluator gave.
-        let merged_tree = (results.len() == 1 && args.document.is_none())
-            .then_some(())
-            .filter(|()| reshape_presentation::merge_idiom(&program.expr))
-            .and_then(|()| eval_all_documents_with_trees(&input_sources))
-            .and_then(|docs| reshape_presentation::trace_eval_all_merge(&program.expr, &docs))
-            .filter(|(value, _)| *value == results[0])
-            // The comments only: a merge keeps the left node's style and takes the right's in places that
-            // are not modelled here, and the printer without a tree was block style throughout.
-            .map(|(value, tree)| {
-                strip_presentation_style(
-                    &value,
-                    &reshape_presentation::without_flow_collection_comments(tree),
-                )
-            });
-        // #8212: a lone key rename marks the new string keys of each document's result, so a key
-        // that reads as another type is quoted as yq quotes it (`"123": 2`).
-        // The documents carry no tags, so a source that may tag a key (`!foo 7: 3`, which yq keeps
-        // bare) marks nothing.
-        let rename_trees = (is_key_rename
-            && merged_tree.is_none()
-            && !input_sources.iter().any(|source| source.0.contains(&b'!')))
-        .then(|| {
-            reshape_presentation::eval_all_rename_trees(
-                &program.expr,
-                || {
-                    let docs = match renamed_docs.take() {
-                        Some(docs) => docs,
-                        None => eval_all_documents(&input_sources, args.document).ok()?,
-                    };
-                    Some(docs.into_iter().map(|(doc, ..)| doc).collect())
-                },
-                &results,
-            )
-        })
-        .flatten();
-        // #8506: yq prints `---` between two results when the document they come from changes, not
-        // between any two results. An owned result does not say which document it came from, so a
-        // run over at most one document, where no result can change it, prints none (`.a | .[] | . + 1`
-        // over `a: [1, 2]` is `2` / `3`). Over several documents the separator stays between every pair
-        // of results.
-        let several_documents = results.len() > 1
-            && !has_split_doc
-            // Both routes to here count the documents they read; none counted keeps the separator.
-            && eval_all_document_count.is_none_or(|count| count > 1);
-        let eval_all_render = EvalAllRender {
-            origins: eval_all_result_origins
-                .as_deref()
-                .filter(|origins| origins.len() == results.len()),
-            merged_tree: merged_tree.as_ref(),
-            rename_trees: rename_trees.as_deref(),
-            presented: ea_presented
-                .as_ref()
-                .map(|presented| (presented, &input_sources[..])),
-            output_config: &output_config,
-            has_split_doc,
-            several_documents,
-            strip_style: args.pretty_print,
-        };
-        let eval_all_outcome = match split_expr.as_ref() {
-            Some(split_expr) => EvalAllRenderOutcome {
-                any_truthy: split_eval_all_results(
-                    &results,
-                    &eval_all_render,
-                    split_expr,
-                    SplitFiles::new(split_exp_format, split_encoder.clone()),
-                    results_have_no_document,
-                    &mut sink,
-                )?,
-                emitted_string: false,
-            },
-            None => render_eval_all_results(&mut writer, &results, &eval_all_render)?,
-        };
-        any_truthy |= eval_all_outcome.any_truthy;
-        // #7042: `-i` with `--eval-all` writes the results of the one evaluation to the first file and
-        // leaves the others as they are, as yq does. A halt or a reported error keeps the file as it
-        // was (#1615), as does an `-e` run that found no match (#8171), and so does a YAML file with a
-        // complex mapping key (#3463) that would be written back without it.
-        if args.inplace {
-            let Some(first) = input_files.first() else {
-                anyhow::bail!("--inplace requires at least one file argument");
-            };
-            let mut output = writer.take_buffered()?;
-            if sink.halted().is_none()
-                && sink.report_count() == reports_before_eval_all
-                && !found_no_match(args.exit_status, any_truthy)
-            {
-                let format = resolve_run_input_format(args.input_format, &input_files);
-                if format != InputFormat::Json {
-                    let mut original = std::fs::read(first)
-                        .with_context(|| format!("failed to read file: {first}"))?;
-                    let bom_len = front_matter::leading_bom_len(&original);
-                    original.drain(..bom_len);
-                    let after_bom = bom_len > 0;
-                    if !after_bom && HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed) {
-                        if let Some(glued) =
-                            succinctly::yaml::glue_after_leading_marker_text(&original)
-                        {
-                            original = glued;
-                        }
-                    }
-                    // #8177: two first files the walk would refuse, where yq writes the run's
-                    // results into them: an empty YAML one, and a transcoded one (TOML, XML, ...,
-                    // which reads as `Yaml` here too), whose text is not YAML and holds no complex
-                    // key. A transcoded file that is empty or has no document, or that may hold a
-                    // comment `--eval-all` would drop (#4380), keeps the walk.
-                    let skip_walk = match transcoded_input() {
-                        Some(input) => {
-                            !original.is_empty()
-                                && !may_hold_comment(input, &original)
-                                && input_sources
-                                    .first()
-                                    .is_some_and(|source| source.4 == 0 && !source.0.is_empty())
-                        }
-                        None => original.is_empty() && format == InputFormat::Yaml,
-                    };
-                    if !skip_walk {
-                        refuse_yaml_complex_keys_for_inplace(&original, first, after_bom)?;
-                    }
-                }
-                // #8172: a first file holding no document `--doc` selects keeps its bytes.
-                let first_holds_selected_doc = args.document.is_none()
-                    || match input_sources.first() {
-                        Some(source) if source.4 == 0 => {
-                            !eval_all_documents(std::slice::from_ref(source), args.document)?
-                                .is_empty()
-                        }
-                        _ => false,
-                    };
-                if first_holds_selected_doc {
-                    if check_inplace_yaml_readback
-                        && eval_all_outcome.emitted_string
-                        && !output.is_empty()
-                        && YamlIndex::build_yq(&output).is_err()
-                    {
-                        let _wrap_guard = WrapScalarsGuard::enable();
-                        let mut rewritten = Vec::new();
-                        render_eval_all_results(&mut rewritten, &results, &eval_all_render)?;
-                        if let Err(err) = YamlIndex::build_yq(&rewritten) {
-                            anyhow::bail!(
-                                "cannot write in-place output to {first}: rendered YAML does not read back even with --unwrapScalar=false ({err})"
-                            );
-                        }
-                        output = rewritten;
-                    }
-                    std::fs::write(first, &output)
-                        .with_context(|| format!("failed to write to file: {first}"))?;
-                }
-            }
-        }
+        any_truthy |= end.any_truthy;
     } else if let Some(split_expr) = split_expr.as_ref() {
         // Handle --split-exp: write each result to its own file (named by
         // evaluating `split_expr` against it, with `$index` bound to its
@@ -2846,7 +2483,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
 
         // `--front-matter` is rejected in combination above, so every
         // gathered body is `None` here.
-        let (input_sources, validate_exit_code) = match eval_all_pregathered.take() {
+        let (input_sources, validate_exit_code) = match eval_all.pregathered.take() {
             Some(gathered) => gathered,
             None => gather_input_sources(
                 &input_files,
@@ -3771,7 +3408,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         // Markdown) aren't valid standalone YAML; `process` mode's body is
         // carried alongside each source for reattachment in the output loop
         // below.
-        let (input_sources, validate_exit_code) = match eval_all_pregathered.take() {
+        let (input_sources, validate_exit_code) = match eval_all.pregathered.take() {
             Some(gathered) => gathered,
             None => gather_input_sources(
                 &input_files,
