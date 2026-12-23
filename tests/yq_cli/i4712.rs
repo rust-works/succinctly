@@ -789,3 +789,272 @@ fn test_ea_absent_path_and_key_inside_comma_with_downstream_line_4712() -> Resul
     }
     Ok(())
 }
+
+/// #4712: `parent` / `parent(n)` in a binding source preserves metadata getters (`line`, `column`,
+/// `style`, `anchor`, `key`, `line_comment`, `head_comment`, `foot_comment`) in both default and
+/// `ea` modes, including after an earlier `del`. Captured live from yq v4.53.3.
+#[test]
+fn test_parent_in_binding_source_keeps_metadata_4712() -> Result<()> {
+    let doc = "m: {a: {k: [a1, n], a1: 1}, b: {k: [a1, n], a1: 3}}\n";
+    let marked = "# hm\nm: {a: &aa {k: 1}  # lca\n}\n";
+    let rows: &[(&str, &str, &str)] = &[
+        (doc, "(.m.a | parent | .a | line) as $x | $x", "1\n"),
+        (doc, "(.m.a | parent | .a | column) as $x | $x", "8\n"),
+        (doc, "(.m.a | parent | .a | key) as $x | $x", "\"a\"\n"),
+        (doc, "(.m.a | parent(2) | .m | line) as $x | $x", "1\n"),
+        (doc, "(.m.a | parent | .b | line) as $x | $x", "1\n"),
+        (doc, "(.m.a | parent | line) as $x | $x", "1\n"),
+        (doc, "(.m.a | parent | .a) as $x | ($x | line)", "1\n"),
+        (doc, "(.m.a | parent | .a) as $x | ($x | column)", "8\n"),
+        (doc, "(.m.a | parent | .a) as $x | ($x | key)", "\"a\"\n"),
+        (doc, "(.m.a | parent | .a | .a1 | line) as $x | $x", "1\n"),
+        (doc, "(.m.a | parent | .a[\"a1\"] | line) as $x | $x", "1\n"),
+        (doc, "(.m.a[\"a1\"] | line) as $x | $x", "1\n"),
+        (
+            doc,
+            "del(.m.b) | (.m.a | parent | .a | line) as $x | $x",
+            "1\n",
+        ),
+        (
+            doc,
+            "del(.m.b) | (.m.a | parent | .a.a1 | line) as $x | $x",
+            "1\n",
+        ),
+        (
+            doc,
+            "del(.m.b) | (.m.a | parent | .b | line) as $x | $x",
+            "",
+        ),
+        (
+            marked,
+            "(.m.a | parent | [line, column, key]) as $x | $x",
+            "[1,4,\"m\"]\n",
+        ),
+    ];
+    for &(input, filter, expected) in rows {
+        for args in [&["-o=json", "-I=0"][..], &["ea", "-o=json", "-I=0"][..]] {
+            let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, args)?;
+            assert_eq!(
+                (code, stdout.as_str()),
+                (0, expected),
+                "`{filter}` ({args:?}): {stderr:?}"
+            );
+        }
+    }
+
+    // `ea` reindexes through JSON (`ReindexedDoc`), which keeps `line`/`column`/aliases via
+    // `source_positions` but not `style`/`anchor`/comments; pin those on the default route.
+    let meta_rows: &[(&str, &str, &str)] = &[
+        (doc, "(.m.a | parent | .a | style) as $x | $x", "\"flow\"\n"),
+        (doc, "(.m.a | parent | .a | anchor) as $x | $x", "\"\"\n"),
+        (
+            doc,
+            "(.m.a | parent | .a | line_comment) as $x | $x",
+            "\"\"\n",
+        ),
+        (
+            doc,
+            "(.m.a | parent | .a | head_comment) as $x | $x",
+            "\"\"\n",
+        ),
+        (
+            doc,
+            "(.m.a | parent | .a | foot_comment) as $x | $x",
+            "\"\"\n",
+        ),
+        (
+            marked,
+            "(.m.a | parent | .a | [line, column, style, anchor, key, line_comment]) as $x | $x",
+            "[1,8,\"flow\",\"aa\",\"a\",\"lca\"]\n",
+        ),
+    ];
+    for &(input, filter, expected) in meta_rows {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (code, stdout.as_str()),
+            (0, expected),
+            "`{filter}`: {stderr:?}"
+        );
+    }
+    Ok(())
+}
+
+/// #4712: computed write target paths reading node metadata after an earlier write or `del`
+/// resolve against the pre-write position tree instead of falling back to `0` and overwriting
+/// element `0`, while deleted/created/overwritten children never misreport stale positions.
+/// Captured live from yq v4.53.3.
+#[test]
+fn test_write_target_metadata_and_child_positions_after_writes_4712() -> Result<()> {
+    let doc = "a: [1, [2, 3], {b: 4}]\nn: 0\nk: b\n";
+    let nested = "a:\n  b: &bx 1 # bc\n  c: 2\n  d:\n    e: 3\n";
+    let rows: &[(&str, &str, &str)] = &[
+        (
+            doc,
+            "del(.n) | .a[.k | line] = 5",
+            "{\"a\":[1,[2,3],{\"b\":4},5],\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            "del(.n) | .a[(.k | line) - 1] = 5",
+            "{\"a\":[1,[2,3],5],\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            "del(.n) | (.a[] | select(line >= 0)) = 99",
+            "{\"a\":[99,99,99],\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            "del(.n) | .a[(.k | line) - 1].b = 9",
+            "{\"a\":[1,[2,3],{\"b\":9}],\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            "del(.n) | .a[(.k | line) - 1][\"b\"] = 9",
+            "{\"a\":[1,[2,3],{\"b\":9}],\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            "del(.k) | .a[.k | line] = 5",
+            "{\"a\":[5,5,5],\"n\":0}\n",
+        ),
+        (
+            doc,
+            "del(.n) | .a[(.k | line) - 2] += [9]",
+            "{\"a\":[1,[2,3,9],{\"b\":4}],\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            "del(.n) | .a[(.k | line) - 2]? = 9",
+            "{\"a\":[1,9,{\"b\":4}],\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            "del(.n) | (.a[(.k | line) - 1]) = 9",
+            "{\"a\":[1,[2,3],9],\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            "del(.n) | (.a[(.k | line) - 2], .a[0]) = 9",
+            "{\"a\":[9,9,{\"b\":4}],\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            "del(.n) | .a[0] = (.k | line)",
+            "{\"a\":[3,[2,3],{\"b\":4}],\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            "del(.n) | .a[.n] = (.k | line)",
+            "{\"a\":[3,3,3],\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            "del(.n) | .a[.k | column] = 5",
+            "{\"a\":[1,[2,3],{\"b\":4},null,5],\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            "del(.n) | .a[(.k | line) - 1][.k] = 9",
+            "{\"a\":[1,[2,3],{\"b\":9}],\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            "del(.n) | (.a[(.k | line) - 2], .a[.n]) = 9",
+            "{\"a\":[9,9,9],\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            "del(.n) | .a[.k | line] |= 5",
+            "{\"a\":[1,[2,3],{\"b\":4},5],\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            "del(.n) | del(.a[(.k | line) - 1])",
+            "{\"a\":[1,[2,3]],\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            ".n = 9 | .a[.k | line] = 5",
+            "{\"a\":[1,[2,3],{\"b\":4},5],\"n\":9,\"k\":\"b\"}\n",
+        ),
+        (
+            doc,
+            "del(.n) | .a[.k | line] = (.k | line)",
+            "{\"a\":[1,[2,3],{\"b\":4},3],\"k\":\"b\"}\n",
+        ),
+        (doc, "del(.n) | .a[.k | line] = 5 | .a[0] | line", "1\n"),
+        (doc, "del(.n) | .a[.k | line] = 5 | .a[3] | line", "0\n"),
+        (doc, "del(.n) | .a[.k | line] = 5 | .k | line", "3\n"),
+        (
+            doc,
+            "del(.n) | .a[(.k | line) - 2] = 5 | .a[1] | line",
+            "1\n",
+        ),
+        (
+            doc,
+            "del(.n) | .a[(.k | line) - 2] = 5 | .a[1][0] | line",
+            "",
+        ),
+        (
+            doc,
+            "del(.n) | .a[(.k | line) - 2] = 5 | .a[2].b | line",
+            "1\n",
+        ),
+        (doc, "del(.n) | .k | line", "3\n"),
+        (doc, "del(.n) | .k | column", "4\n"),
+        (
+            doc,
+            "del(.n) | .k | [line, column, style, line_comment]",
+            "[3,4,\"\",\"\"]\n",
+        ),
+        (doc, "del(.n) | .n | line", "0\n"),
+        (doc, ".n = 9 | .k | line", "3\n"),
+        (doc, ".n = 9 | .n | line", "2\n"),
+        (doc, ".n = 9 | .missing | line", "0\n"),
+        (
+            doc,
+            "del(.n) | .x = (.x | line)",
+            "{\"a\":[1,[2,3],{\"b\":4}],\"k\":\"b\",\"x\":0}\n",
+        ),
+        (
+            doc,
+            "del(.n) | .k = (.k | line)",
+            "{\"a\":[1,[2,3],{\"b\":4}],\"k\":3}\n",
+        ),
+        (
+            doc,
+            "del(.n) | .n = (.n | line)",
+            "{\"a\":[1,[2,3],{\"b\":4}],\"k\":\"b\",\"n\":0}\n",
+        ),
+        (nested, ".a | del(.b) | .c | line", "3\n"),
+        (nested, ".a | del(.b) | .b | line", "0\n"),
+        (nested, ".a | (.b = 3 | .b) | line", "2\n"),
+        (nested, ".a | (.b = 3 | .c) | line", "3\n"),
+        (nested, ".a | .d = {\"e\": 9} | .d | line", "5\n"),
+        (nested, ".a | .d = {\"e\": 9} | .d.e | line", "0\n"),
+        (nested, ".a | . + {\"b\": 9} | .b | line", "0\n"),
+    ];
+    for &(input, filter, expected) in rows {
+        for args in [&["-o=json", "-I=0"][..], &["ea", "-o=json", "-I=0"][..]] {
+            let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, args)?;
+            assert_eq!(
+                (code, stdout.as_str()),
+                (0, expected),
+                "`{filter}` ({args:?}): {stderr:?}"
+            );
+        }
+    }
+
+    let (_, stderr, code) =
+        run_yq_stdin_with_stderr("del(.n) | .a[.k | style] = 5", doc, &["-o=json", "-I=0"])?;
+    assert_eq!(code, 1, "expected error for string index: {stderr:?}");
+    let (_, stderr, code) = run_yq_stdin_with_stderr(
+        "del(.n) | .a[(.k | line) | error(\"boom\")] = 5",
+        doc,
+        &["-o=json", "-I=0"],
+    )?;
+    assert_eq!(code, 1, "expected error from key escape: {stderr:?}");
+    assert!(stderr.contains("boom"), "{stderr:?}");
+    Ok(())
+}

@@ -7324,7 +7324,8 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   `{}`, `. * {}` and `-` keep it), and the merge `*`/`*=` drops the anchor.
   `succinctly jq` is unchanged (`line` and the rest are not jq's).
   Nested reads of those getters on a kept value — in a comma (`(line, column)`), array/object literal, arithmetic, comparison, interpolation, `select`, `//`, `as` binding, or nested pipe — now answer from the kept node too (Part of [#4712](https://github.com/rust-works/succinctly/issues/4712)).
-  What is still `0`/`""` here and not in yq: the style of `tostring` (`double`) and of `map` over a non-empty flow container (yq keeps it), and the child of a written value (`.a | (.b = 3 | .b) | line` is `4` in yq; remaining under [#4712](https://github.com/rust-works/succinctly/issues/4712)).
+  Direct and nested child `line`/`column` after writes or `del`, and root-level write-target bracket keys reading node metadata (such as `del(.n) | .a[.k | line] = 5`), now resolve from the position tree.
+  What is still `0`/`""` here and not in yq: the style of `tostring` (`double`) and of `map` over a non-empty flow container (yq keeps it), `map(line)` after a write (`.a | del(.b) | map(line)`), non-position child metadata after writes, nested-stage write paths, and untouched fields of a `+` sum (remaining under [#4712](https://github.com/rust-works/succinctly/issues/4712)).
 
 ### Standalone comments print on both routes now (#2795, #798)
 
