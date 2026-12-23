@@ -4410,7 +4410,7 @@ fn yq_int_binary_op(
         |v: &OwnedValue, f: Option<&YqIntFailure>| f.is_some_and(|x| x.is_float) || is_f64(v, f);
     let is_any_num = |v: &OwnedValue, f: Option<&YqIntFailure>| is_int(v, f) || is_any_float(v, f);
     let zero_if_int = |v: &OwnedValue, f: Option<&YqIntFailure>| match f {
-        Some(x) if x.is_float => OwnedValue::Float(0.0),
+        Some(x) if x.is_float => OwnedValue::Float(0.5),
         Some(_) => OwnedValue::Int(0),
         None => v.clone(),
     };
