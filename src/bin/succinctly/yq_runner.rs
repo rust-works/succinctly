@@ -28843,8 +28843,19 @@ fn resolve_data_dels<W: AsRef<[u64]> + Clone>(
         {
             return None;
         }
+        // Parentheses say that the write resolves a `line` of its target after an earlier write, as
+        // `=` and `del` do and `|=` does not (#4712).
+        let reads_position = at > 0
+            && jq::walk::contains_builtin(path, |builtin| {
+                matches!(builtin, Builtin::Line | Builtin::Column)
+            });
         // The stages before it as already resolved, which delete the same nodes.
         let ask = |path: Expr| {
+            let path = match kind {
+                _ if !reads_position => path,
+                DataStage::Update(..) => strip_parens(&path).clone(),
+                _ => Expr::Paren(Box::new(path)),
+            };
             let mut asked = out[..at].to_vec();
             asked.push(Expr::Builtin(Builtin::Path(Box::new(path))));
             match jq::with_stderr_muted(|| {

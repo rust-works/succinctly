@@ -472,6 +472,8 @@ pub enum BindSliceMembers {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodePosChildren {
     None,
+    /// Left out: the document is larger than the tree may be (#4712).
+    Truncated,
     Seq(Vec<NodePos>),
     Map(Vec<(String, (usize, usize), NodePos)>),
 }

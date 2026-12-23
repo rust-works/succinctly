@@ -28526,7 +28526,7 @@ fn write_target_mut(head: &mut Expr) -> Option<&mut Box<Expr>> {
 /// with its exact key (#3302); a slice descriptor is re-spelled as the index
 /// key it is (#3300). An integral float too large to be exact is not
 /// re-spelled.
-fn static_path_expr(path: &OwnedValue) -> Option<Expr> {
+pub(crate) fn static_path_expr(path: &OwnedValue) -> Option<Expr> {
     let OwnedValue::Array(components) = path else {
         return None; // patchcov: coverage tolerate-line reason="unreachable: every value path_over_owned hands back is a path() output, which is always an array (#3188)"
     };

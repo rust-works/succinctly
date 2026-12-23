@@ -4989,7 +4989,8 @@ the write replaced the field's value (`c: &x 2 # t` with `.c = 3`: `.c | anchor`
 removed and a field of a sum (`. + {"c": 9} | .c`, the right operand's node) have none. `0` is
 still deliberate rather than the position in the re-indexed text (`1`), which would look right
 and be wrong; `test_dom_route_cursor_metadata_is_positionless_3479` pins it.
-What remains: sequence elements a `.[]` fans out to after a write, a field of a field (`.d.e`, `.c[0]` after a write; yq answers `0` where a container was overwritten by a container, so it is not safe to read the document's), and the untouched fields of a sum ([#4712](https://github.com/rust-works/succinctly/issues/4712); nested getters on the kept value itself, such as `(line, column)` and `line + 1`, and mapping fields a `.[]` fans out to after a write, now answer from the kept node).
+Sequence elements a `.[]` fans out to and fields of fields answer from the positions the write left, `0` where a container was overwritten.
+What remains is listed under [#4712](https://github.com/rust-works/succinctly/issues/4712) below.
 
 ### An `and`/`or` operand's evaluation context -- resolved as precedence ([#2506](https://github.com/rust-works/succinctly/issues/2506)); a literal against an empty context remains a residual gap
 
@@ -7362,7 +7363,14 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   `succinctly jq` is unchanged (`line` and the rest are not jq's).
   Nested reads of those getters on a kept value — in a comma (`(line, column)`), array/object literal, arithmetic, comparison, interpolation, `select`, `//`, `as` binding, or nested pipe — now answer from the kept node too (Part of [#4712](https://github.com/rust-works/succinctly/issues/4712)).
   Direct and nested child `line`/`column` after writes or `del`, and root-level write-target bracket keys reading node metadata (such as `del(.n) | .a[.k | line] = 5`), now resolve from the position tree.
-  What is still `0`/`""` here and not in yq: the style of `tostring` (`double`) and of `map` over a non-empty flow container (yq keeps it), `map(line)` after a write (`.a | del(.b) | map(line)`), non-position child metadata after writes, nested-stage write paths, and untouched fields of a `+` sum (remaining under [#4712](https://github.com/rust-works/succinctly/issues/4712)).
+  What is still `0`/`""` here and not in yq: the style of `tostring` (`double`) and of `map` over a non-empty flow container (yq keeps it), `map(line)` after a write (`.a | del(.b) | map(line)`), non-position child metadata after writes, and untouched fields of a `+` sum (remaining under [#4712](https://github.com/rust-works/succinctly/issues/4712)).
+  A later `=` or `del` whose target steps down and selects on a node's own line or column (`del(.a[0]) | del(.a[] | select(line < 2))`) now selects by the positions the earlier write left.
+  Every other target still reads `0` in a `select` after an earlier write: that of `|=`, `+=` and the other compound assignments; one with a comma, `[]?`, an index, a slice, a variable or `getpath` in its pipe, or a step after `..`; and one whose condition moves before it reads (`select((.x | line) == 3)`).
+  So does one over a document with an anchor, one that selects the input itself, a key with `*` or `?` in its name or a member of a mapping with a repeated key, and one over a document of more than 65,536 nodes.
+  Where a resolved target selects only some of the nodes, what yq creates on the way to the others is not created.
+  In yq `(.a[] | .k | select(line == 2)) = 9` also gives each mapping in `a` without a `k` a `k: null`, `(.a[] | .k[] | select(line == 2)) = 9` turns each `k` that is null or missing into `[]`, and an index past the end of a sequence pads it.
+  Comments can still move to another item where two `del`s of items run in a pipe with a stage that is no write (`del(.a[0]) | del(.a[] | select(line == 6)) | select(.b == 0)`), or where the later one takes an index (`del(.a[0]) | del(.a[0] | select(line == 6))`), as they do for a condition on the value.
+  The body of `map`, `sort_by` and the like still reads `0` after a write, and the body of a `|=` after a write can read the line of another element (`del(.a[0]) | .a[] |= line`).
 
 ### Standalone comments print on both routes now (#2795, #798)
 

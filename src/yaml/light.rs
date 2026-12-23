@@ -11979,6 +11979,11 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
     }
 
     #[inline]
+    fn document_has_anchors(&self) -> bool {
+        self.index.has_anchors()
+    }
+
+    #[inline]
     fn word_keys_may_have_notes(&self) -> bool {
         self.index.has_aliases() || self.index.has_explicit_tags()
     }

@@ -1058,6 +1058,11 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         false
     }
 
+    /// Whether the document has an anchor, and so may have an alias.
+    fn document_has_anchors(&self) -> bool {
+        false
+    }
+
     /// Whether this cursor's *document* has any standalone head/foot
     /// comment at all.
     ///
