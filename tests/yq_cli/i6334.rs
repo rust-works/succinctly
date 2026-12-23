@@ -768,14 +768,14 @@ fn test_flow_comment_after_a_single_pair_or_an_empty_value_6334() -> Result<()> 
 #[test]
 fn test_flow_comments_that_still_differ_from_yq_6334() -> Result<()> {
     for (doc, expected, yq_prints) in [
-        // A comment after a comma that follows own-line comments, before the closing bracket, is written by yq
-        // after the collection.
+        // A comment after a trailing comma following own-line comments inside a nested flow collection is
+        // still dropped here; yq attaches it to the closing nested collection.
         (
-            "v: [a, b\n# f\n,\n# g\n]\nw: 1\n",
-            "v: [a, b]\nw: 1\n",
-            "v: [a, b]\n# g\n\nw: 1\n",
+            "v: [[a, b\n# f\n,\n# g\n], 2]\n",
+            "v: [[a, b], 2]\n",
+            "v: [[a, b]\n  # g\n, 2]\n",
         ),
-        // yq writes an empty line before the first comment of a collection after a sibling with a foot.
+        // yq writes an empty line before the first comment of a collection after a sibling mapping with a foot.
         (
             "v: [{k: 1\n  # c\n  }, [1,\n  # d\n  2]]\n",
             "v: [{k: 1,\n    # c\n}, [1,\n    # d\n    2]]\n",
@@ -786,15 +786,251 @@ fn test_flow_comments_that_still_differ_from_yq_6334() -> Result<()> {
         assert_eq!((stdout.as_str(), code), (expected, 0), "{doc:?}");
         assert_ne!(stdout, yq_prints, "{doc:?} now matches yq");
     }
-    // Under -P yq writes the foot of a last element that is a collection after the key line that follows it.
-    let doc = "v: [{a: 1} # c\n  # f\n  ]\nw: [1] # z\ny: 2\n";
-    let (stdout, code) = run_yq_stdin(".", doc, &["-P"])?;
-    assert_eq!(
-        (stdout.as_str(), code),
-        ("v:\n  - a: 1\n\n# f\nw: # c\n  - 1\ny: 2 # z\n", 0),
-        "-P on {doc:?}"
-    );
-    assert_ne!(stdout, "v:\n  - a: 1\nw: # c\n# f\n  - 1\ny: 2 # z\n");
+    Ok(())
+}
+
+/// Comments after a trailing comma that followed own-line comments become the closing collection's
+/// foot for a top-level flow collection, and under `-P` a sequence's last collection element's foot
+/// is carried after the next mapping entry line. Every row was captured from yq v4.53.3.
+#[test]
+fn test_trailing_comma_foot_and_pretty_carried_foot_6334() -> Result<()> {
+    let rows: &[(&str, &str, &[&str], &str)] = &[
+        (
+            "v: [a, b\n# f\n,\n# g\n]\nw: 1\n",
+            ".",
+            &[],
+            "v: [a, b]\n# g\n\nw: 1\n",
+        ),
+        (
+            "v: [a, b\n# f\n,\n# g\n]\nw: 1\n",
+            ".zz = 1",
+            &[],
+            "v: [a, b]\n# g\n\nw: 1\nzz: 1\n",
+        ),
+        (
+            "v: [a, b\n# f\n,\n# g\n]\nw: 1\n",
+            ".",
+            &["-P"],
+            "v:\n  - a\n  - b\n# g\n\nw: 1\n",
+        ),
+        ("v: [a, b\n# f\n,\n# g\n]\nw: 1\n", ".v", &[], "[a, b]\n"),
+        (
+            "v: [a, b\n# f\n,\n# g\n]\nw: 1\n",
+            ".v | key | foot_comment",
+            &[],
+            "g\n",
+        ),
+        (
+            "v: [a, b\n# f\n,\n# g\n]\nw: 1\n",
+            ".v | foot_comment",
+            &[],
+            "\n",
+        ),
+        (
+            "v: [a, b\n# f\n,\n# g\n]\nw: 1\n",
+            ".",
+            &["-o=json", "-I=0"],
+            "{\"v\":[\"a\",\"b\"],\"w\":1}\n",
+        ),
+        ("v: [a, b\n# f\n,\n]\nw: 1\n", ".", &[], "v: [a, b]\nw: 1\n"),
+        (
+            "v: [a, b\n# f\n,\n# g1\n# g2\n]\nw: 1\n",
+            ".",
+            &[],
+            "v: [a, b]\n# g1\n# g2\n\nw: 1\n",
+        ),
+        ("v: [a, b\n# f\n,\n# g\n]\n", ".", &[], "v: [a, b]\n# g\n"),
+        (
+            "v: [a, b\n# f\n,\n# g\n]\n",
+            ".",
+            &["-P"],
+            "v:\n  - a\n  - b\n# g\n",
+        ),
+        (
+            "v: [a, b\n# f\n, # c\n# g\n]\nw: 1\n",
+            ".",
+            &[],
+            "v: [a, b] # c\n# g\n\nw: 1\n",
+        ),
+        (
+            "v: [a, b\n# f\n,\n# g\n] # end\nw: 1\n",
+            ".",
+            &[],
+            "v: [a, b] # end\n# g\n\nw: 1\n",
+        ),
+        (
+            "v: [a, b # bc\n# f\n,\n# g\n]\nw: 1\n",
+            ".",
+            &[],
+            "v: [a, b, # bc\n]\n# g\n\nw: 1\n",
+        ),
+        (
+            "v: [a, b\n# f\n,\n# g\n]\n# vfoot\nw: 1\n",
+            ".",
+            &[],
+            "v: [a, b]\n# g\n\n# vfoot\nw: 1\n",
+        ),
+        (
+            "v: {a: 1\n# f\n,\n# g\n}\nw: 1\n",
+            ".",
+            &[],
+            "v: {a: 1}\n# g\n\nw: 1\n",
+        ),
+        (
+            "v: {a: 1\n# f\n,\n# g\n}\nw: 1\n",
+            ".",
+            &["-P"],
+            "v:\n  a: 1\n# g\n\nw: 1\n",
+        ),
+        (
+            "v: {a: 1\n# f\n, # c\n# g\n}\nw: 1\n",
+            ".",
+            &[],
+            "v: {a: 1} # c\n# g\n\nw: 1\n",
+        ),
+        (
+            "- [a, b\n  # f\n  ,\n  # g\n  ]\n- 2\n",
+            ".",
+            &[],
+            "- [a, b]\n# g\n\n- 2\n",
+        ),
+        (
+            "- {a: 1\n  # f\n  ,\n  # g\n  }\n- 2\n",
+            ".",
+            &[],
+            "- {a: 1,}\n# g\n\n- 2\n",
+        ),
+        ("[a, b\n# f\n,\n# g\n]\n", ".", &[], "[a, b]\n# g\n"),
+        ("{a: 1\n# f\n,\n# g\n}\n", ".", &[], "{a: 1}\n# g\n"),
+        (
+            "v: [{a: 1} # c\n  # f\n  ]\nw: [1] # z\ny: 2\n",
+            ".",
+            &["-P"],
+            "v:\n  - a: 1\nw: # c\n# f\n  - 1\ny: 2 # z\n",
+        ),
+        (
+            "v: [{a: 1} # c\n  # f\n  ]\nw: [1] # z\ny: 2\n",
+            ".zz = 1",
+            &["-P"],
+            "v:\n  - a: 1\nw: # c\n# f\n  - 1\ny: 2 # z\nzz: 1\n",
+        ),
+        (
+            "v: [{a: 1} # c\n  # f\n  ]\nw: [1] # z\ny: 2\n",
+            ".",
+            &["-P", "-I4"],
+            "v:\n    - a: 1\nw: # c\n# f\n    - 1\ny: 2 # z\n",
+        ),
+        (
+            "v: [{a: 1} # c\n  # f\n  ]\nw: [1] # z\ny: 2\n",
+            ".",
+            &["-o=json", "-I=0"],
+            "{\"v\":[{\"a\":1}],\"w\":[1],\"y\":2}\n",
+        ),
+        (
+            "v: [{a: 1}\n  # f\n  ]\nw: [1] # z\ny: 2\n",
+            ".",
+            &["-P"],
+            "v:\n  - a: 1\nw:\n# f\n  - 1\ny: 2 # z\n",
+        ),
+        (
+            "v: [[1] # c\n  # f\n  ]\nw: [1] # z\ny: 2\n",
+            ".",
+            &["-P"],
+            "v:\n  - - 1\nw: # c\n# f\n  - 1\ny: 2 # z\n",
+        ),
+        (
+            "v: [{a: 1} # c\n  # f\n  ]\nw: 1\ny: 2\n",
+            ".",
+            &["-P"],
+            "v:\n  - a: 1\nw: 1 # c\n# f\n\ny: 2\n",
+        ),
+        (
+            "v: [{a: 1} # c\n  # f\n  ]\nw: 1 # wc\ny: 2\n",
+            ".",
+            &["-P"],
+            "v:\n  - a: 1\nw: 1 # wc\n# f\n\ny: 2 # c\n",
+        ),
+        (
+            "v: [{a: 1} # c\n  # f\n  ]\nw: 1\n# wf\ny: 2\n",
+            ".",
+            &["-P"],
+            "v:\n  - a: 1\nw: 1 # c\n# f\n\n# wf\ny: 2\n",
+        ),
+        (
+            "v: [{a: 1} # c\n  # f\n  ]\nw: # wc\n  - 1\ny: 2\n",
+            ".",
+            &["-P"],
+            "v:\n  - a: 1\nw: # wc\n# f\n  - 1\ny: 2\n",
+        ),
+        (
+            "a:\n  v: [{x: 1} # c\n    # f\n    ]\n  w: [1]\nb: 2\n",
+            ".",
+            &["-P"],
+            "a:\n  v:\n    - x: 1\n  w: # c\n  # f\n    - 1\nb: 2\n",
+        ),
+        (
+            "a:\n  v: [{x: 1} # c\n    # f\n    ]\nb: 2\n",
+            ".",
+            &["-P"],
+            "a:\n  v:\n    - x: 1\nb: 2 # c\n# f\n",
+        ),
+        (
+            "v: [[{a: 1} # c\n  # f\n  ]]\nw: 1\n",
+            ".",
+            &["-P"],
+            "v:\n  - - a: 1\nw: 1 # c\n# f\n",
+        ),
+        (
+            "v: [{a: 1} # c\n  # f1\n  # f2\n  ]\nw: [1]\n",
+            ".",
+            &["-P"],
+            "v:\n  - a: 1\nw: # c\n# f1\n# f2\n  - 1\n",
+        ),
+        (
+            "v: [{a: 1} # c\n  # f\n  ]\n",
+            ".",
+            &["-P"],
+            "v:\n  - a: 1\n\n# f\n",
+        ),
+        (
+            "v: [[{a: 1} # c\n  # f1\n  ] # c2\n  # f2\n  ]\nw: 1\n",
+            ".",
+            &["-P"],
+            "v:\n  - - a: 1\nw: 1 # c2\n# f2\n",
+        ),
+        (
+            "- 1\n- &x\n  [a, b\n  # f\n  ,\n  # g\n  ]\n- 2\n",
+            ".",
+            &[],
+            "- 1\n- &x [a, b]\n# g\n\n- 2\n",
+        ),
+        (
+            "? - 1\n: [a, b\n  # f\n  ,\n  # g\n  ]\nw: 2\n",
+            ".",
+            &[],
+            "? - 1\n: [a, b]\n# g\n\nw: 2\n",
+        ),
+        (
+            "a: 1\n? [x, y\n  # f\n  ,\n  # g\n  ]\n: 2\nb: 3\n",
+            ".",
+            &[],
+            "a: 1\n? [x, y]\n: 2\nb: 3\n",
+        ),
+        (
+            "s: [[{a: 1}\n  # f\n  ]\n  # vf\n  ]\nv: 0\nw: 1\n",
+            ".v = .s[0]",
+            &["-P"],
+            "s:\n  - - a: 1\nv:\n# vf\n  - a: 1\nw: 1\n# vf\n",
+        ),
+    ];
+    for &(doc, filter, flags, expected) in rows {
+        let (stdout, code) = run_yq_stdin(filter, doc, flags)?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (expected, 0),
+            "{flags:?} {filter} on {doc:?}"
+        );
+    }
     Ok(())
 }
 

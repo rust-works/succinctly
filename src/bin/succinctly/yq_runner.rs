@@ -32246,11 +32246,11 @@ fn apply_keys_write_overlays(
 /// (docs/compliance/yq/limitations.md).
 fn defer_held_line_comments(value: &OwnedValue, tree: &mut CommentTree, pretty: bool) {
     let mut held = HeldComments::default();
-    defer_held_line_comments_at(value, tree, pretty, &mut held, 0);
+    defer_held_line_comments_at(value, tree, pretty, &mut held, 0, false);
 }
 
-/// The two slots go-yaml's emitter holds a line comment in until a line takes it, for
-/// [`defer_held_line_comments`].
+/// The slots go-yaml's emitter holds a line comment (and, under `-P`, a sequence's trailing
+/// collection foot comment, #6334) in until a line takes it, for [`defer_held_line_comments`].
 #[derive(Default)]
 struct HeldComments {
     /// `emitter.LineComment`: the next line that ends writes it, and a node that brings a comment
@@ -32259,6 +32259,9 @@ struct HeldComments {
     /// `emitter.key_line_comment`: the pending comment a block mapping key moved aside, for the
     /// next mapping value that can take it. The next key that finds a pending comment replaces it.
     key: Option<String>,
+    /// A foot comment from the last element of a block sequence when that element is itself a
+    /// non-empty collection, carried to the next mapping entry line under `-P` (#6334).
+    foot: Option<Vec<String>>,
 }
 
 /// Whether `value` is a collection with members, the only kind a line comment is held after.
@@ -32418,6 +32421,7 @@ fn defer_held_line_comments_at(
     pretty: bool,
     held: &mut HeldComments,
     depth: usize,
+    next_has_key: bool,
 ) {
     assert_value_tree_depth(depth);
     if !is_written_as_block(value, tree, pretty) {
@@ -32446,7 +32450,8 @@ fn defer_held_line_comments_at(
     }
     match (value, &mut *tree) {
         (OwnedValue::Object(members), CommentTree::Object(..)) => {
-            for (key, child) in members {
+            let last_idx = members.len().saturating_sub(1);
+            for (idx, (key, child)) in members.iter().enumerate() {
                 let own_key_comment = tree.key_comment(key).map(str::to_owned);
                 if own_key_comment.is_some() {
                     // The key's own comment replaces both held ones.
@@ -32488,7 +32493,21 @@ fn defer_held_line_comments_at(
                         }
                     }
                 }
-                defer_held_line_comments_at(child, slot, pretty, held, depth + 1);
+                defer_held_line_comments_at(
+                    child,
+                    slot,
+                    pretty,
+                    held,
+                    depth + 1,
+                    next_has_key || idx < last_idx,
+                );
+                if idx < last_idx {
+                    if let Some(foot) = held.foot.take() {
+                        if slot.meta().value_foot().is_empty() {
+                            *slot.meta_mut() = slot.meta().with_value_foot(foot);
+                        }
+                    }
+                }
                 if clear_key {
                     tree.clear_key_comment(key);
                 } else if let Some(comment) = on_key {
@@ -32516,7 +32535,27 @@ fn defer_held_line_comments_at(
                         head_comment_first_member(&mut slots[i], child, comment);
                     }
                 }
-                defer_held_line_comments_at(child, &mut slots[i], pretty, held, depth + 1);
+                defer_held_line_comments_at(
+                    child,
+                    &mut slots[i],
+                    pretty,
+                    held,
+                    depth + 1,
+                    next_has_key && i + 1 == items.len(),
+                );
+                // #6334: under `-P`, go-yaml holds the foot of a sequence's last element when that
+                // element is a non-empty collection and prints it after the next mapping entry line.
+                if pretty
+                    && next_has_key
+                    && i + 1 == items.len()
+                    && is_written_as_block(child, &slots[i], pretty)
+                    && !slots[i].meta().foot_comment().is_empty()
+                {
+                    let head = slots[i].meta().head_comment().to_vec();
+                    let foot = slots[i].meta().foot_comment().to_vec();
+                    *slots[i].meta_mut() = slots[i].meta().with_head_foot(head, Vec::new());
+                    held.foot = Some(foot);
+                }
             }
         }
         _ => {}

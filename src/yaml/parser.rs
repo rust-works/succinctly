@@ -8328,6 +8328,33 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
     }
 
+    /// After own-line comments before a trailing comma were dropped, any own-line comments after
+    /// the comma become the closing collection's foot (its key's foot in a block mapping, or the
+    /// collection itself at a block sequence item or document root) (#6334).
+    #[cold]
+    #[inline(never)]
+    fn give_flow_trailing_foot(&mut self, container_bp: usize) {
+        if self.flow_depth == 1 {
+            let target = if self.current_type == Some(NodeType::Mapping) {
+                let key_bp = self
+                    .frame_key_bp
+                    .get(self.indent_stack.len().saturating_sub(1))
+                    .copied()
+                    .filter(|&bp| bp != usize::MAX);
+                if key_bp.is_some_and(|bp| bp + 1 == container_bp) {
+                    self.flow_own_comments.clear();
+                    return;
+                }
+                key_bp.unwrap_or(container_bp)
+            } else {
+                container_bp
+            };
+            self.give_flow_foot(Some(target));
+        } else {
+            self.flow_own_comments.clear();
+        }
+    }
+
     /// Check if current position starts an implicit mapping entry in flow context.
     /// Returns true if there's a `key : value` pattern (colon followed by space).
     /// This is used to detect patterns like `[ YAML : separate ]`.
@@ -8918,6 +8945,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let mut element_end = self.pos;
         // Whether that element is a single pair.
         let mut after_pair = false;
+        // Whether a trailing comma followed own-line comments, leaving any own-line comments
+        // after the comma to become the closing collection's foot (#6334).
+        let mut dropped_trailing_comma = false;
         while self.peek() != Some(b']') {
             if self.peek().is_none() {
                 return Err(YamlError::UnexpectedEof {
@@ -8953,6 +8983,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     on_comma_line
                 };
                 self.advance(); // Skip `,`
+                let own_before_comma = self.flow_own_comments.len();
                 self.skip_flow_whitespace_noting_line_comment(prev_element, on_comma_line);
 
                 // #2279: `[1,,2]` -- a second `,` where an element belongs
@@ -8973,10 +9004,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                             self.err_unexpected_char(comma_pos, "trailing ',' in JSON array")
                         );
                     }
-                    // yq reads comments on lines of their own before a trailing comma as nothing at
-                    // all, and with them those after the comma (#6334).
+                    // yq drops comments on lines of their own before a trailing comma, while those
+                    // after the comma become the closing collection's foot (#6334).
                     if on_comma_line == CommaLine::Drop {
-                        self.flow_own_comments.clear();
+                        self.flow_own_comments.drain(..own_before_comma);
+                        dropped_trailing_comma = true;
                     }
                     break;
                 }
@@ -9030,7 +9062,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             element_end = self.pos;
             self.skip_flow_whitespace_noting_line_comment(prev_element, CommaLine::Own);
         }
-        self.give_flow_foot(last_element);
+        if dropped_trailing_comma {
+            self.give_flow_trailing_foot(container_bp_pos);
+        } else {
+            self.give_flow_foot(last_element);
+        }
         let deferred = self.flow_deferred_comment.take();
 
         // Skip `]`
@@ -9091,7 +9127,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if self.json_strict {
             self.parse_json_strict_flow_mapping_entries()?;
         } else {
-            self.parse_yaml_flow_mapping_entries()?;
+            self.parse_yaml_flow_mapping_entries(container_bp_pos)?;
         }
 
         let deferred = self.flow_deferred_comment.take();
@@ -9295,7 +9331,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// genuine YAML input and reused as-is for a JSON-sourced flow
     /// *sequence's* nested object values are not affected since arrays
     /// always route into [`Self::parse_flow_sequence_inner`], not here.
-    fn parse_yaml_flow_mapping_entries(&mut self) -> Result<(), YamlError> {
+    fn parse_yaml_flow_mapping_entries(
+        &mut self,
+        container_bp_pos: usize,
+    ) -> Result<(), YamlError> {
         // Parse key-value pairs
         let mut first = true;
         // What a comment on the line the cursor is on belongs to (#6334).
@@ -9303,6 +9342,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // The last entry's key and where the entry ended, as in a flow sequence (#6334).
         let mut last_key: Option<usize> = None;
         let mut entry_end = self.pos;
+        let mut dropped_trailing_comma = false;
         while self.peek() != Some(b'}') {
             if self.peek().is_none() {
                 return Err(YamlError::UnexpectedEof {
@@ -9326,6 +9366,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 }
                 let on_comma_line = self.comma_line(prev_value.node(), entry_end, self.pos);
                 self.advance(); // Skip `,`
+                let own_before_comma = self.flow_own_comments.len();
                 self.skip_flow_whitespace_noting_line_comment(prev_value, on_comma_line);
 
                 // `{a: 1,,b: 2}` -- a second `,` where an entry belongs.
@@ -9336,7 +9377,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // Allow trailing comma
                 if self.peek() == Some(b'}') {
                     if on_comma_line == CommaLine::Drop {
-                        self.flow_own_comments.clear();
+                        self.flow_own_comments.drain(..own_before_comma);
+                        dropped_trailing_comma = true;
                     }
                     break;
                 }
@@ -9463,7 +9505,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             entry_end = self.pos;
             self.skip_flow_whitespace_noting_line_comment(prev_value, CommaLine::Own);
         }
-        self.give_flow_foot(last_key);
+        if dropped_trailing_comma {
+            self.give_flow_trailing_foot(container_bp_pos);
+        } else {
+            self.give_flow_foot(last_key);
+        }
 
         Ok(())
     }
