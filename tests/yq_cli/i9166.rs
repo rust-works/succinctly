@@ -14,6 +14,8 @@ type Row = (&'static str, &'static str, &'static str);
 const PLAIN: &str = "k:\n  x: [\"s\", 't']\n  z: [0]\n";
 const MARKED: &str = "k:\n  b:\n    - 'one' # c1\n    - two # c2\n    - \"three\"\n    - !!str 6 # c6\n  m: {p: 'pp', q: \"qq\"}\n  r:\n    - n: 'n1' # r1\n      o: 1\n    - n: \"n2\"\n      o: [1, \"z\"]\n  q: 'old' # qc\n  z:\n    - 0 # zc\n  e: []\n  s: str\nn: 1 # nc\n";
 const ALIASED: &str = "a: &a \"s\"\nl: &l [0]\nk:\n  x: [*a, \"t\"]\n  z: [0]\n  w: *l\n";
+const ANCHORED: &str = "k:\n  l: &l 'q' # q\n  x: [\"p\", *l]\n  y: *l\nend: *l\n";
+const ABOVE: &str = "k:\n  l: &l {m: 'q'}\n  y: *l\nend: *l\n";
 
 /// Folds and bindings whose write copies the bound node.
 #[rustfmt::skip]
@@ -35,6 +37,7 @@ const COPIES: &[Row] = &[
     (MARKED, ".k |= (.m[] as $v ireduce (.; .b[1] = $v))", "k:\n  b:\n    - 'one' # c1\n    - 'qq' # c2\n    - \"three\"\n    - !!str 6 # c6\n  m: {p: 'pp', q: \"qq\"}\n  r:\n    - n: 'n1' # r1\n      o: 1\n    - n: \"n2\"\n      o: [1, \"z\"]\n  q: 'old' # qc\n  z:\n    - 0 # zc\n  e: []\n  s: str\nn: 1 # nc\n"),
     (MARKED, "with(.k; .b[] as $v | .z += [$v])", "k:\n  b:\n    - 'one' # c1\n    - two # c2\n    - \"three\"\n    - !!str 6 # c6\n  m: {p: 'pp', q: \"qq\"}\n  r:\n    - n: 'n1' # r1\n      o: 1\n    - n: \"n2\"\n      o: [1, \"z\"]\n  q: 'old' # qc\n  z:\n    - 0 # zc\n    - 'one' # c1\n    - two # c2\n    - \"three\"\n    - !!str 6 # c6\n  e: []\n  s: str\nn: 1 # nc\n"),
     (ALIASED, ".k |= (.x[] as $v ireduce (.; .z += [$v]))", "a: &a \"s\"\nl: &l [0]\nk:\n  x: [*a, \"t\"]\n  z: [0, *a, \"t\"]\n  w: *l\n"),
+    (ALIASED, ".k |= (.x[0] as $v | .y = $v)", "a: &a \"s\"\nl: &l [0]\nk:\n  x: [*a, \"t\"]\n  z: [0]\n  w: *l\n  y: *a\n"),
 ];
 
 /// Writes that are no such copy, or whose copy no path names: each keeps its own answer.
@@ -61,6 +64,17 @@ const OTHERS: &[Row] = &[
     (ALIASED, ".k |= (.z[] as $v ireduce (.; .w[0] = $v))", "a: &a \"s\"\nl: &l [0]\nk:\n  x: [*a, \"t\"]\n  z: [0]\n  w: *l\n"),
 ];
 
+/// Assignments that meet an alias and stay as they were: yq writes the alias over its own anchor
+/// (`l: *l`), which it cannot read back. (stdin, filter, succinctly's stdout.)
+#[rustfmt::skip]
+const ALIAS_READS: &[Row] = &[
+    (ANCHORED, "with(.k; .x[] as $v | .l = $v)", "k:\n  l: &l 'q' # q\n  x: [\"p\", *l]\n  y: *l\nend: *l\n"),
+    (ANCHORED, ".k |= (.x[] as $v ireduce (.; .l = $v))", "k:\n  l: &l 'q' # q\n  x: [\"p\", *l]\n  y: *l\nend: *l\n"),
+    (ANCHORED, ".k |= (.y as $v | .l = $v)", "k:\n  l: &l 'q' # q\n  x: [\"p\", *l]\n  y: *l\nend: *l\n"),
+    (ABOVE, ".k |= (.y as $v | .l.m = $v)", "k:\n  l: &l {m: {m: q}}\n  y: *l\nend: *l\n"),
+    (ALIASED, ".k |= (.x[] as $v ireduce (.; .y = $v))", "a: &a \"s\"\nl: &l [0]\nk:\n  x: [*a, \"t\"]\n  z: [0]\n  w: *l\n  y: t\n"),
+];
+
 fn check(rows: &[Row]) -> Result<()> {
     for (input, filter, expected) in rows {
         let (stdout, status) = run_yq_stdin(filter, input, &[])?;
@@ -81,6 +95,11 @@ fn a_fold_writing_its_loop_variable_copies_the_node_9166() -> Result<()> {
 #[test]
 fn a_fold_writing_anything_else_is_unchanged_9166() -> Result<()> {
     check(OTHERS)
+}
+
+#[test]
+fn a_fold_assigning_an_alias_keeps_the_anchor_9166() -> Result<()> {
+    check(ALIAS_READS)
 }
 
 /// yq raises here too: a sequence is not appended to a string.

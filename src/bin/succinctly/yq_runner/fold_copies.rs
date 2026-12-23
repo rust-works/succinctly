@@ -10,11 +10,14 @@
 //! It is for the analysis of the write's presentation only: the evaluation runs the fold as
 //! written, and a pass copies a node only where the result holds the node's value.
 
+use std::collections::BTreeSet;
+
 use succinctly::jq::{ArithOp, AssignOp, Expr, OwnedValue, Pattern};
 
 use super::{
-    comment_tree_at_path, meta_path_to_tree_steps, nav_expr_of, owned_value_at, resolved_index,
-    static_path_steps, static_path_steps_each, strip_parens, CommentTree, MetaPathStep, PathStep,
+    collect_declared_anchors_in_tree, comment_tree_at_path, contains_alias_mark,
+    meta_path_to_tree_steps, nav_expr_of, owned_value_at, resolved_index, static_path_steps,
+    static_path_steps_each, strip_parens, CommentTree, MetaPathStep, PathStep,
 };
 
 /// A `PATH |= FOLD` whose every step writes one node of the bound value to one target.
@@ -143,7 +146,7 @@ fn sole_item(expr: &Expr) -> Option<&Expr> {
 ///
 /// `None` for any other expression, and where a path is not there to be read, a target takes no
 /// append, a node on the way is an alias (a write through one lands elsewhere), or an assignment
-/// writes a node the fold reads.
+/// writes a node the fold reads or [`may_lose_an_anchor`].
 #[cold]
 #[inline(never)]
 pub(super) fn as_one_write(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Option<Expr> {
@@ -169,14 +172,12 @@ pub(super) fn as_one_write(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -
             PathStep::Each | PathStep::Spelled(..) => return None,
         });
     }
-    let steps = meta_path_to_tree_steps(&target);
-    if (0..=steps.len()).any(|end| {
-        comment_tree_at_path(tree, &steps[..end]).is_some_and(|node| node.alias_name().is_some())
-    }) {
-        return None;
-    }
     let overlaps = |read: &Vec<MetaPathStep>| read.starts_with(&target) || target.starts_with(read);
-    if reads.is_empty() || (!fold.appends && reads.iter().any(overlaps)) {
+    if reads.is_empty()
+        || passes_an_alias(tree, &target)
+        || (!fold.appends
+            && (reads.iter().any(overlaps) || may_lose_an_anchor(tree, &reads, &target)))
+    {
         return None;
     }
     let path = Box::new(nav_expr_of(&target)?);
@@ -203,6 +204,49 @@ pub(super) fn as_one_write(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -
         }),
         Some(_) => None,
     }
+}
+
+/// The nodes of `tree` on the way to `path`, the root and the node there included.
+fn nodes_on<'t>(tree: &'t CommentTree, path: &[MetaPathStep]) -> Vec<&'t CommentTree> {
+    let steps = meta_path_to_tree_steps(path);
+    (0..=steps.len())
+        .map_while(|end| comment_tree_at_path(tree, &steps[..end]))
+        .collect()
+}
+
+/// Whether `path` ends at an alias or passes through one.
+fn passes_an_alias(tree: &CommentTree, path: &[MetaPathStep]) -> bool {
+    nodes_on(tree, path)
+        .iter()
+        .any(|node| node.alias_name().is_some())
+}
+
+/// Whether an assignment of the nodes at `reads` to `target` meets an alias it cannot copy: one
+/// whose anchor may be the target's own, above it or below it (`.l = $v` of `*l` over `l: &l q`
+/// would drop the anchor, and expand every alias of it), or one among several values, whose quoting
+/// the later ones would take.
+fn may_lose_an_anchor(
+    tree: &CommentTree,
+    reads: &[Vec<MetaPathStep>],
+    target: &[MetaPathStep],
+) -> bool {
+    let node_at =
+        |path: &[MetaPathStep]| comment_tree_at_path(tree, &meta_path_to_tree_steps(path));
+    let meets_alias = |read: &Vec<MetaPathStep>| {
+        passes_an_alias(tree, read) || node_at(read).is_some_and(contains_alias_mark)
+    };
+    if !reads.iter().any(meets_alias) {
+        return false;
+    }
+    let mut declared = BTreeSet::new();
+    if let Some(node) = node_at(target) {
+        collect_declared_anchors_in_tree(node, &mut declared);
+    }
+    reads.len() > 1
+        || !declared.is_empty()
+        || nodes_on(tree, target)
+            .iter()
+            .any(|node| node.declared_anchor().is_some())
 }
 
 /// The path of every node `steps` names in `root`, in order; `None` where one is not there.
