@@ -25368,7 +25368,7 @@ fn apply_meta_assign_writes(
                     node.meta_mut().style = final_style;
                 }
             }
-            MetaEffect::KeyStyle { style, keys } => restyle_keys(node_value, node, *style, keys)?,
+            MetaEffect::KeyStyle { style, keys } => restyle_keys(node_value, node, style, keys)?,
             MetaEffect::Anchor(name) => match name {
                 Some(name) => {
                     node.meta_mut().clear_alias_mark();
