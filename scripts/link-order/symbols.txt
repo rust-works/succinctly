@@ -152,7 +152,7 @@ succinctly::cli::jq_runner::evaluate_input_streaming_via::{closure#2}::{closure#
 succinctly::cli::jq_runner::run_jq_on_stack_floor::{closure#64}
 succinctly::cli::jq_runner::write_output_owned_value::<succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>
 succinctly::cli::jq_runner::write_output_raw_prologue::<succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>
-succinctly::cli::jq_runner::print_owned_json::<succinctly::cli::jq_runner::JqCompatFormatter, succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>
+succinctly::cli::jq_runner::json_printer::print_owned_json::<succinctly::cli::jq_runner::json_printer::JqCompatFormatter, succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>
 succinctly::jq::value::is_jq_canonical_number
 core::ptr::drop_glue::<succinctly::jq::value::OwnedValue>
 core::ptr::drop_glue::<succinctly::jq::eval_generic::slot_memo::Guard>
@@ -697,7 +697,7 @@ succinctly::jq::value::jq_identical::<succinctly::jq::eval::JqSemantics>
 <alloc::rc::Rc<alloc::string::String>>::drop_slow
 succinctly::jq::eval_generic::move_computed_run::<succinctly::json::light::StandardJson, succinctly::json::light::JsonCursor>
 succinctly::json::light::pairwise_overflow
-succinctly::cli::jq_runner::print_json::<succinctly::cli::jq_runner::JqCompatFormatter, alloc::vec::Vec<u8>, alloc::vec::Vec<u64>>
+succinctly::cli::jq_runner::json_printer::print_json::<succinctly::cli::jq_runner::json_printer::JqCompatFormatter, alloc::vec::Vec<u8>, alloc::vec::Vec<u64>>
 core::iter::adapters::try_process::<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<succinctly::jq::eval_generic::LazyElem<succinctly::json::light::StandardJson>>, succinctly::cli::jq_runner::emit_generic_result<alloc::vec::Vec<u64>, succinctly::cli::jq_runner::evaluate_bytes_streaming_cursor::{closure#0}::{closure#0}>::{closure#1}>, succinctly::jq::lazy::JqValue, core::result::Result<core::convert::Infallible, succinctly::jq::error::EvalError>, <core::result::Result<alloc::vec::Vec<succinctly::jq::lazy::JqValue>, succinctly::jq::error::EvalError> as core::iter::traits::collect::FromIterator<core::result::Result<succinctly::jq::lazy::JqValue, succinctly::jq::error::EvalError>>>::from_iter<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<succinctly::jq::eval_generic::LazyElem<succinctly::json::light::StandardJson>>, succinctly::cli::jq_runner::emit_generic_result<alloc::vec::Vec<u64>, succinctly::cli::jq_runner::evaluate_bytes_streaming_cursor::{closure#0}::{closure#0}>::{closure#1}>>::{closure#0}, alloc::vec::Vec<succinctly::jq::lazy::JqValue>>
 <alloc::vec::Vec<u8>>::append_elements
 <succinctly::jq::parser::Parser>::parse_string_or_interpolation
@@ -1346,7 +1346,7 @@ core::ptr::drop_glue::<(succinctly::jq::value::SharableString, succinctly::jq::l
 <succinctly::jq::value::array_block::Block<succinctly::jq::value::OwnedValue>>::from_array::<1>
 core::slice::sort::shared::smallsort::sort4_stable::<succinctly::jq::value::SharableString, <succinctly::jq::value::SharableString as core::cmp::PartialOrd>::lt>
 core::ptr::drop_glue::<succinctly::jq::value::field_map::Repr<succinctly::jq::lazy::JqValue>>
-<succinctly::cli::jq_runner::JqCompatFormatter as succinctly::cli::jq_runner::LiteralFormatter>::write_raw_number::<alloc::vec::Vec<u8>>
+<succinctly::cli::jq_runner::json_printer::JqCompatFormatter as succinctly::cli::jq_runner::json_printer::LiteralFormatter>::write_raw_number::<alloc::vec::Vec<u8>>
 <succinctly::jq::value::ArrayOf<succinctly::jq::value::OwnedValue> as core::iter::traits::collect::FromIterator<succinctly::jq::value::OwnedValue>>::from_iter::<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<succinctly::jq::value::SharableString>, succinctly::jq::value::OwnedValue::String>>
 succinctly::jq::eval::eval_owned_single_arg::<succinctly::jq::eval::JqSemantics>
 <alloc::vec::Vec<succinctly::jq::value::OwnedValue> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<succinctly::jq::value::OwnedValue, core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<succinctly::jq::value::SharableString>, succinctly::jq::value::OwnedValue::String>>>::from_iter
