@@ -1,6 +1,5 @@
-//! #9421: in a `|=` body where a pipe answered for an empty stage, the reads of the position around
-//! it answered nothing, so `.a |= {"w": (.zz[]? | [key]), "x": key}` lost the write without an
-//! error. Every expected output was captured from yq v4.53.3.
+//! #9421: a pipe answering for an empty stage lost the other reads of a `|=` body and their writes.
+//! Every expected output was captured from yq v4.53.3.
 
 use anyhow::Result;
 
@@ -62,7 +61,7 @@ const COMMA: &[(&str, &str)] = &[
     (".l |= ([select(false) | (3, key)], .)", r#"{"a":{"n":1,"o":{"p":2}},"l":[3]}"#),
     (".a |= ((select(false) | (key, 3)), .)", r#"{"a":3,"l":[3,4]}"#),
     (".a.n |= ((select(false) | (key, 3)), key)", r#"{"a":{"n":3,"o":{"p":2}},"l":[3,4]}"#),
-    (".a.n |= [select(false) | (key, key)]", r#"{"a":{"n":[],"o":{"p":2}},"l":[3,4]}"#),
+    ("with(.a; . = (select(false) | (3, key)))", r#"{"a":3,"l":[3,4]}"#),
     (".a.n |= [(select(false) | (3, key)), 1]", r#"{"a":{"n":[3,1],"o":{"p":2}},"l":[3,4]}"#),
     (".a.n |= [select(false) | (3, key) | . + 1]", r#"{"a":{"n":[4],"o":{"p":2}},"l":[3,4]}"#),
     (".a.n |= [select(true) | (key, 3)]", r#"{"a":{"n":["n",3],"o":{"p":2}},"l":[3,4]}"#),
