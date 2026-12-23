@@ -44,10 +44,10 @@ std::sys::env::unix::getenv::{closure#0}
 std::sys::thread_local::destructors::linux_like::register
 <std::sync::once::Once>::call_once::<succinctly::cli::jq_runner::silence_depth_guard_panic_line::{closure#0}>::{closure#0}
 std::panicking::set_hook
-succinctly::cli::jq_runner::get_input_files
-succinctly::cli::jq_runner::build_context
+succinctly::cli::jq_runner::args::get_input_files
+succinctly::cli::jq_runner::args::build_context
 std::sys::random::linux::hashmap_random_keys
-core::ptr::drop_glue::<succinctly::cli::jq_runner::CheckedJson>
+core::ptr::drop_glue::<succinctly::cli::jq_runner::args::CheckedJson>
 core::ptr::drop_glue::<alloc::collections::vec_deque::VecDeque<(usize, succinctly::jq::value::OwnedValue)>>
 __rustc::__rust_alloc
 succinctly::cli::jq_runner::run_jq_on_stack_floor::{closure#3}
@@ -90,8 +90,8 @@ succinctly::cli::jq_runner::run_jq_on_stack_floor::{closure#4}
 std::sys::fs::metadata
 std::sys::fs::unix::try_statx
 succinctly::jq::walk::search_subexpr::<succinctly::jq::walk::any_subexpr::{closure#0}>
-succinctly::cli::jq_runner::names_args_variable::{closure#0}
-succinctly::cli::jq_runner::args_var_if_named
+succinctly::cli::jq_runner::args::names_args_variable::{closure#0}
+succinctly::cli::jq_runner::args::args_var_if_named
 <alloc::vec::Vec<(&str, &succinctly::jq::value::OwnedValue)>>::extend_trusted::<core::option::IntoIter<(&str, &succinctly::jq::value::OwnedValue)>>
 <alloc::vec::Vec<(&str, &succinctly::jq::value::OwnedValue)>>::extend_desugared::<core::iter::adapters::map::Map<indexmap::map::iter::Iter<alloc::string::String, succinctly::jq::value::OwnedValue>, succinctly::cli::jq_runner::run_jq_on_stack_floor::{closure#7}>>
 <succinctly::jq::path_mode::SentinelNote>::of::<core::iter::adapters::map::Map<core::slice::iter::Iter<(&str, &succinctly::jq::value::OwnedValue)>, succinctly::cli::jq_runner::run_jq_on_stack_floor::{closure#8}>, succinctly::cli::jq_runner::run_jq_on_stack_floor::{closure#9}>::{closure#0}
@@ -971,7 +971,7 @@ clap_builder::parser::validator::gather_direct_conflicts
 <clap_builder::builder::value_parser::BoolValueParser as clap_builder::builder::value_parser::TypedValueParser>::parse_ref
 <alloc::raw_vec::RawVec<clap_builder::util::id::Id>>::grow_one
 <alloc::sync::Arc<dyn core::any::Any + core::marker::Send + core::marker::Sync>>::drop_slow
-succinctly::cli::jq_runner::named_flag_order_of
+succinctly::cli::jq_runner::args::named_flag_order_of
 <clap_builder::builder::value_parser::BoolValueParser as clap_builder::builder::value_parser::AnyValueParser>::parse_ref_
 <clap_builder::parser::parser::Parser>::resolve_pending
 <alloc::raw_vec::RawVec<clap_builder::mkeymap::Key>>::grow_one
@@ -1378,7 +1378,7 @@ succinctly::jq::eval_generic::items_to_generic_result::<succinctly::json::light:
 <succinctly::jq::parser::Parser>::parse_limit_expr
 succinctly::jq::eval::set_path_steps::<succinctly::jq::eval::JqSemantics>
 <succinctly::jq::expr::PipeStages as core::iter::traits::collect::FromIterator<succinctly::jq::expr::Expr>>::from_iter::<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<succinctly::jq::eval::StepKey>, <succinctly::jq::eval::StepKey>::into_component>>
-<succinctly::cli::jq_runner::CheckedJson>::check
+<succinctly::cli::jq_runner::args::CheckedJson>::check
 <alloc::vec::Vec<succinctly::jq::expr::ObjectEntry> as core::clone::Clone>::clone
 <succinctly::jq::eval_generic::fanout_arg_generic<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson, succinctly::jq::eval_generic::eval_limit_generic<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#0}>::{closure#0} as succinctly::jq::eval_generic::Sink<succinctly::json::light::StandardJson>>::push
 succinctly::jq::eval::fold_loop_var_projection::<succinctly::jq::eval::JqSemantics>
