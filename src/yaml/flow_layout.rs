@@ -147,6 +147,9 @@ pub fn render_flow(
         foot = item.foot;
         last_is_container = item.container;
     }
+    if foot.last().is_some_and(String::is_empty) {
+        foot.pop();
+    }
     if !foot.is_empty() {
         // go-yaml writes a trailing comma before the foot of a mapping's entry and a sequence's
         // scalar (after a line comment's own), and none after a sequence's collection.
@@ -159,8 +162,10 @@ pub fn render_flow(
         }
         for line in &foot {
             out.push('\n');
-            out.push_str(continuation);
-            out.push_str(line);
+            if !line.is_empty() {
+                out.push_str(continuation);
+                out.push_str(line);
+            }
         }
         pending = Pending::AfterScalar;
     }

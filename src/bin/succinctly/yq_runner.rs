@@ -33487,6 +33487,14 @@ fn prepend_head_comment_lines(body: String, head: &[String], indent: &str) -> St
 /// reproduce that route's rule of a blank line between a foot and a
 /// following sibling in the same collection.
 fn append_foot_comment_lines(body: String, foot: &[String], indent: &str) -> (String, bool) {
+    // A single trailing empty entry records a blank line after the block for `foot_comment`
+    // (#5053); the caller writes the blank line before a following sibling, and EOF / `---` take
+    // none.
+    let foot = if foot.last().is_some_and(String::is_empty) {
+        &foot[..foot.len() - 1]
+    } else {
+        foot
+    };
     let out = foot.iter().fold(body, |mut acc, line| {
         acc.push('\n');
         if !line.is_empty() {

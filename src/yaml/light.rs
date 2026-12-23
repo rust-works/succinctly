@@ -14977,6 +14977,13 @@ fn write_foot_comment_lines<Out: core::fmt::Write>(
     text: &[u8],
     ranges: &[(u32, u32)],
 ) -> Result<bool, core::fmt::Error> {
+    // A single trailing empty range records a blank line after the block for `foot_comment`
+    // (#5053); the caller writes the blank line before a following sibling, and EOF / `---` take
+    // none.
+    let ranges = match ranges.last() {
+        Some(&(start, end)) if start == end => &ranges[..ranges.len() - 1],
+        _ => ranges,
+    };
     let mut wrote = false;
     for &(start, end) in ranges {
         let Ok(line) = core::str::from_utf8(&text[start as usize..end as usize]) else {
