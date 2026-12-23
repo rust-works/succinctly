@@ -18,7 +18,7 @@
 //! stamped a handle.
 //!
 //! A handle is used only where the source's node still holds the element's value
-//! (`source_presentation::node_tree_of`), so a step that leads elsewhere (a merge key the copy
+//! (`source_presentation::node_tree_where`), so a step that leads elsewhere (a merge key the copy
 //! expanded, a duplicate key) loses presentation rather than taking another node's. An alias the
 //! result cannot resolve is dropped by the soundness pass every printed tree goes through.
 

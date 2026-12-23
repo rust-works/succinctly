@@ -27,7 +27,11 @@ pub(super) fn tree_of<C: DocumentCursor>(value: &OwnedValue, root: &C) -> Option
     if !presentation_src::stamped() {
         return None;
     }
-    tree_at(value, &|src, item| node_tree(src, item, root), 0)
+    tree_at(
+        value,
+        &|src, item, as_root| node_tree(src, item, root, as_root),
+        0,
+    )
 }
 
 /// [`tree_of`] for a result whose handles name nodes of several documents (`--eval-all`, #5429):
@@ -39,10 +43,10 @@ pub(super) fn tree_with(
     if !presentation_src::stamped() {
         return None;
     }
-    tree_at(value, node_tree, 0)
+    tree_at(value, &|src, item, _| node_tree(src, item), 0)
 }
 
-type NodeTree<'a> = &'a dyn Fn(SrcRef, &OwnedValue) -> Option<CommentTree>;
+type NodeTree<'a> = &'a dyn Fn(SrcRef, &OwnedValue, bool) -> Option<CommentTree>;
 
 fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<CommentTree> {
     if depth >= MAX_VALUE_TREE_DEPTH {
@@ -50,7 +54,7 @@ fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<
     }
     // A container read out of a built value at a place its table named a node (`[.b] | [.[0]]`)
     // carries that node as its own handle, and is that node's copy as a table entry is.
-    if let Some(tree) = own_node(value).and_then(|src| node_tree(src, value)) {
+    if let Some(tree) = own_node(value).and_then(|src| node_tree(src, value, depth == 0)) {
         return Some(tree);
     }
     // Step 5d of ADR-0034 (#6547) and #7018: a container carrying `NodeSource::flow` without a
@@ -73,7 +77,7 @@ fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<
             for (at, (key, item)) in map.iter().enumerate() {
                 let tree = entries
                     .and_then(|entries| entries[at])
-                    .and_then(|src| node_tree(src, item))
+                    .and_then(|src| node_tree(src, item, false))
                     .map(|mut tree| {
                         reshape_presentation::as_mapping_entry(at, item, &mut tree);
                         tree
@@ -113,7 +117,7 @@ fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<
     for (at, item) in arr.iter().enumerate() {
         let tree = elems
             .and_then(|elems| elems[at])
-            .and_then(|src| node_tree(src, item))
+            .and_then(|src| node_tree(src, item, false))
             .or_else(|| tree_at(item, node_tree, depth + 1));
         if let Some(trees) = trees.as_mut() {
             trees.push(tree.unwrap_or_else(CommentTree::empty));
@@ -152,14 +156,15 @@ fn own_node(value: &OwnedValue) -> Option<SrcRef> {
 /// the array that holds it clears the array's handles with it, so a collection that still has one
 /// is that node's unchanged copy. The check turns a handle a stage failed to clear into lost
 /// presentation rather than another value's.
-fn node_tree<C: DocumentCursor>(src: SrcRef, item: &OwnedValue, root: &C) -> Option<CommentTree> {
+fn node_tree<C: DocumentCursor>(
+    src: SrcRef,
+    item: &OwnedValue,
+    root: &C,
+    as_root: bool,
+) -> Option<CommentTree> {
     let node = root.at_node_id(presentation_src::resolve(src, root.document_token())?)?;
-    node_tree_of(&node, item)
-}
-
-/// The presentation tree of `node`, when it still holds `item` ([`node_tree`]'s check).
-pub(super) fn node_tree_of<C: DocumentCursor>(node: &C, item: &OwnedValue) -> Option<CommentTree> {
-    node_tree_where(node, item, same_scalar)
+    let (value, tree) = reshape_presentation::node_pair_pruned(&node, as_root).ok()?;
+    values_hold(item, &value, same_scalar).then_some(tree)
 }
 
 /// Whether `item` still matches the decoded `source` value (O(1) check, ADR-0030 P2 point 6).
@@ -177,13 +182,14 @@ pub(super) fn values_hold(
     }
 }
 
-/// [`node_tree_of`], with `scalar_holds` telling whether a scalar `item` is the node's own value.
+/// The presentation tree of `node`, when it still holds `item`, with `scalar_holds` telling
+/// whether a scalar `item` is the node's own value ([`node_tree`]'s check).
 pub(super) fn node_tree_where<C: DocumentCursor>(
     node: &C,
     item: &OwnedValue,
     scalar_holds: fn(&OwnedValue, &OwnedValue) -> bool,
 ) -> Option<CommentTree> {
-    let (value, tree) = reshape_presentation::node_pair_pruned(node).ok()?;
+    let (value, tree) = reshape_presentation::node_pair_pruned(node, false).ok()?;
     values_hold(item, &value, scalar_holds).then_some(tree)
 }
 
