@@ -107,10 +107,8 @@ fn test_absent_path_parent_vivifies_2435() -> Result<()> {
         let (s, c) = run_yq_stdin(filter, doc, ARGS)?;
         assert_eq!((s.trim(), c), (*want, 0), "{filter:?} on {doc:?}");
     }
-    let (s, c) = run_yq_stdin(".a.b | parent", "a: {k: 1}\n---\nz: {}\n", &["ea", "-o=json", "-I=0"])?;
-    assert_eq!((s.as_str(), c), ("{\"k\":1,\"b\":null}\n{\"b\":null}\n", 0));
-    let (s, c) = run_yq_stdin(".a.b | parent", base, &[])?;
-    assert_eq!((s.as_str(), c), ("b: null\n", 0));
+    assert_eq!(run_yq_stdin(".a.b | parent", "a: {k: 1}\n---\nz: {}\n", &["ea", "-o=json", "-I=0"])?, ("{\"k\":1,\"b\":null}\n{\"b\":null}\n".into(), 0));
+    assert_eq!(run_yq_stdin(".a.b | parent", base, &[])?, ("b: null\n".into(), 0));
     for (f, err) in [(".z[-5] | parent", "[-5] out of range, array size is 1"), (".a.b[-1] | parent", "[-1] out of range, array size is 0")] {
         let (s, e, c) = run_yq_stdin_with_stderr(f, base, ARGS)?;
         assert!((s.is_empty(), c) == (true, 1) && e.contains(err), "{f}: {e}");

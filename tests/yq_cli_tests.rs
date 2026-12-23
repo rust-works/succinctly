@@ -43445,7 +43445,6 @@ fn test_path_context_cursor_walk_falls_back_2061() -> Result<()> {
         // parent (`{"a":null}`), which needs vivification machinery
         // succinctly doesn't have yet, so the bridge now answers with the
         // real, un-vivified root (`{}`) rather than the old stub `null`.
-        // (Superseded by #2435.)
         (".a | key", "{}", r#""a""#),
         (".a.b | key", "{}", r#""b""#),
         (".missing | path", r#"{"a":1}"#, r#"["missing"]"#),
@@ -46267,7 +46266,6 @@ fn test_block_sequence_item_key_path_parent_through_generic_route_2455() -> Resu
 /// $ yq -o=json -I=0 '.a.x.y | parent'        {"y":null}         succinctly: null
 /// $ yq -o=json -I=0 '.a.x.y | parent(2)'     {"b":1,"x":{"y":null}}  succinctly: {"b":1}
 /// ```
-/// (Superseded by #2435: the three `parent` rows below now match yq.)
 ///
 /// `test_absent_position_owned_identity_2472` carries the shapes this
 /// constant route declines and #2472 moved to the owned identity pipe.
@@ -46289,7 +46287,7 @@ fn test_absent_position_keeps_path_context_2416() -> Result<()> {
         (".a.x | file_index", "0"),
         (".a.x[] | key", ""),
         (".q[0].r | path", "[\"q\",0,\"r\"]"),
-        // #2435: absent `parent` matches yq v4.53.3.
+        // succinctly's own answer; see the doc comment for yq's.
         (".a.x | parent", r#"{"b":1,"x":null}"#),
         (".a.x.y | parent", r#"{"y":null}"#),
         (".a.x.y | parent(2)", r#"{"b":1,"x":{"y":null}}"#),
@@ -46345,8 +46343,6 @@ fn test_absent_position_keeps_path_context_2416() -> Result<()> {
 /// half, so the row below is now resolved at the absent position like every
 /// other one -- with the same #2435 divergence on `parent` (succinctly prints
 /// the deepest real ancestor, `{"b":1}`; yq vivifies, `{"b":1,"x":null}`).
-/// (Superseded by #2435: absent `parent` rows below now match yq.)
-#[rustfmt::skip]
 #[test]
 fn test_absent_position_owned_identity_2472() -> Result<()> {
     let args = &["-o=json", "-I=0"];
@@ -46356,14 +46352,22 @@ fn test_absent_position_owned_identity_2472() -> Result<()> {
         // inside a non-navigational stage.
         (".a.x.y | [path, parent]", r#"[["a","x","y"],{"y":null}]"#),
         (".a.x.y | [path, parent(0)]", "[[\"a\",\"x\",\"y\"],null]"),
-        (".a.x.y | [path, parent(2)]", r#"[["a","x","y"],{"b":1,"x":{"y":null}}]"#),
-        (".a.x.y | [path, parent(3)]", r#"[["a","x","y"],{"a":{"b":1,"x":{"y":null}}}]"#),
+        (
+            ".a.x.y | [path, parent(2)]",
+            r#"[["a","x","y"],{"b":1,"x":{"y":null}}]"#,
+        ),
+        (
+            ".a.x.y | [path, parent(3)]",
+            r#"[["a","x","y"],{"a":{"b":1,"x":{"y":null}}}]"#,
+        ),
         // Above the document root is nothing at all, the same answer a bare
         // `parent` gives there (#2421).
         (".a.x.y | [path, parent(4)]", "[[\"a\",\"x\",\"y\"]]"),
         (".a.x | [path, parent]", r#"[["a","x"],{"b":1,"x":null}]"#),
         (".a.x | select(parent != null) | key", "\"x\""),
-        // #2435: absent `parent` is `{"y":null}`, not `null`.
+        // succinctly's absent `parent` is `null` where yq's is `{"y":null}`,
+        // so this `select` passes here and fails there -- the same #2435
+        // divergence, seen through a predicate.
         (".a.x.y | select(parent == null) | path", ""),
         // Shape 2: navigation after a non-navigational stage.
         (".a.x | select(true) | .c | key", "\"c\""),
@@ -46377,19 +46381,33 @@ fn test_absent_position_owned_identity_2472() -> Result<()> {
         (".a.x | tostring | parent | key", "\"a\""),
         (".a.x | length | key", "\"x\""),
         (".a.x.y | tostring | parent(2) | key", "\"a\""),
-        // #1332's object-construction gap, closed by #2473, with #2435
-        // vivification matching yq's `{"p":{"b":1,"x":null},"k":"x"}`.
-        (".a.x | {\"p\": parent, \"k\": key}", r#"{"p":{"b":1,"x":null},"k":"x"}"#),
+        // #1332's object-construction gap, closed by #2473: `needs_path_context`
+        // descends into `Expr::Object` now, so this pipe is seen as a
+        // path-context pipe and the absent position is resolved inside the
+        // construction. `parent` is the deepest real ancestor, the same
+        // #2435 divergence from yq's vivified `{"b":1,"x":null}` that the
+        // `[path, parent]` rows above already record.
+        (
+            ".a.x | {\"p\": parent, \"k\": key}",
+            r#"{"p":{"b":1,"x":null},"k":"x"}"#,
+        ),
     ] {
         let (output, code) = run_yq_stdin(filter, doc, args)?;
         assert_eq!(code, 0, "`{filter}`: {output:?}");
         assert_eq!(output.trim(), expected, "`{filter}`");
     }
-    // An absent *index* pads the sequence with `null` up to the indexed slot (#2435).
+    // An absent *index* hangs under a real sequence, so the chain's deepest
+    // real ancestor is that sequence and `parent` is the sequence itself.
     for (filter, expected) in [
         (".a[5] | parent", "[1,null,null,null,null,null]"),
-        (".a[5] | [path, parent, key]", r#"[["a",5],[1,null,null,null,null,null],5]"#),
-        (".a[5] | [path, parent(2)]", r#"[["a",5],{"a":[1,null,null,null,null,null]}]"#),
+        (
+            ".a[5] | [path, parent, key]",
+            r#"[["a",5],[1,null,null,null,null,null],5]"#,
+        ),
+        (
+            ".a[5] | [path, parent(2)]",
+            r#"[["a",5],{"a":[1,null,null,null,null,null]}]"#,
+        ),
     ] {
         let (output, code) = run_yq_stdin(filter, "a: [1]\n", args)?;
         assert_eq!(code, 0, "`{filter}`: {output:?}");
@@ -47011,8 +47029,10 @@ fn test_fold_and_loop_path_context_2473() -> Result<()> {
 /// $ yq '.a.zz | {"p": parent, "k": key}'        {"p":{"b":1,"zz":null},"k":"zz"}
 /// ```
 ///
-/// Every row matches byte for byte, including the last since #2435
-/// synthesized vivified parents for absent positions.
+/// Every row matches byte for byte except the last, which is the #2435
+/// vivification divergence `test_absent_position_owned_identity_2472` already
+/// records: succinctly prints the deepest real ancestor for an absent
+/// `parent`, yq materializes the missing key into it.
 #[test]
 fn test_object_construction_keeps_path_context_2473() -> Result<()> {
     let args = &["-o=json", "-I=0"];
@@ -47042,10 +47062,11 @@ fn test_object_construction_keeps_path_context_2473() -> Result<()> {
             "{\"k\":\"b\",\"p\":{\"b\":1}}",
         ),
         (".a | {\"k\": (key + \"!\")}", "{\"k\":\"a!\"}"),
-        // #2435: yq vivifies the missing key into the parent it returns.
+        // #2435: yq vivifies the missing key into the parent it returns
+        // (`{"b":1,"zz":null}`); succinctly prints the deepest real ancestor.
         (
             ".a.zz | {\"p\": parent, \"k\": key}",
-            "{\"p\":{\"b\":1,\"zz\":null},\"k\":\"zz\"}",
+            r#"{"p":{"b":1,"zz":null},"k":"zz"}"#,
         ),
     ] {
         let (output, code) = run_yq_stdin(filter, doc, args)?;

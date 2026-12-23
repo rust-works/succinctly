@@ -38089,7 +38089,7 @@ impl<V: DocumentValue> YqContextItem<V> {
                     }
                 }
                 let mut id = path_context_absent_identity::<V, S>(pos, base_cache)?;
-                if !matches!(pos.node, PathNode::At(_)) {
+                if !matches!(pos.node, PathNode::At(_)) && !is_meta_node(&pos.node) {
                     id = id.without_meta();
                 }
                 id.origin_detached = pos.detached_origin;
@@ -58000,13 +58000,14 @@ fn path_context_items_to_result<V: DocumentValue, S: EvalSemantics>(
     }
 }
 
-#[inline]
-fn is_slice<V: DocumentValue>(node: &PathNode<V>) -> bool {
-    matches!(node, PathNode::Owned(_, Some(m)) if !matches!(m.as_ref(), SliceMembers::Meta(_)))
+fn is_meta_node<V: DocumentValue>(n: &PathNode<V>) -> bool {
+    matches!(n, PathNode::Owned(_, Some(m)) if matches!(m.as_ref(), SliceMembers::Meta(_)))
 }
-#[inline]
+fn is_slice<V: DocumentValue>(n: &PathNode<V>) -> bool {
+    matches!(n, PathNode::Owned(_, Some(_))) && !is_meta_node(n)
+}
 fn id_for_owned_pos<V: DocumentValue>(n: &PathNode<V>, id: OwnedIdentity<V>) -> OwnedIdentity<V> {
-    if matches!(n, PathNode::Owned(_, Some(m)) if matches!(m.as_ref(), SliceMembers::Meta(_))) {
+    if is_meta_node(n) {
         id
     } else {
         id.without_node_meta()
@@ -58017,19 +58018,17 @@ fn apply_owned_meta<V: DocumentValue, S: EvalSemantics>(
     members: Option<&Rc<SliceMembers<V>>>,
     is_pos_node: bool,
 ) {
-    if S::TAG == EvalTag::Yq {
-        id.meta &= META_UNPLACED | META_JQ_EXT;
-        if let Some(SliceMembers::Meta(c)) = members.map(Rc::as_ref) {
-            (id.slice_members, id.meta_cursor, id.exact_meta_cursor) = (None, Some(*c), true);
-            id.meta |= META_ALL;
-        } else if is_pos_node {
-            if let Some(m) = members {
-                id.slice_members = Some(Rc::clone(m));
-            }
-        } else {
-            (id.slice_members, id.meta_cursor, id.exact_meta_cursor) =
-                (members.cloned(), None, false);
-        }
+    if S::TAG != EvalTag::Yq {
+        return;
+    }
+    id.meta &= META_UNPLACED | META_JQ_EXT;
+    if let Some(SliceMembers::Meta(c)) = members.map(Rc::as_ref) {
+        (id.slice_members, id.meta_cursor, id.exact_meta_cursor) = (None, Some(*c), false);
+        id.meta |= META_ALL;
+    } else if !is_pos_node {
+        (id.slice_members, id.meta_cursor, id.exact_meta_cursor) = (members.cloned(), None, false);
+    } else if let Some(m) = members {
+        id.slice_members = Some(Rc::clone(m));
     }
 }
 /// Synthesize a yq-vivified container by inserting `child` at `comp` into `base` (#2435).
@@ -58040,8 +58039,7 @@ fn yq_vivify_container(
     comp: &OwnedValue,
     child: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
-    let is_null = base.is_null();
-    if matches!(base, OwnedValue::Array(_)) || is_null {
+    if matches!(base, OwnedValue::Array(_)) || base.is_null() {
         if let OwnedValue::Int(i) | OwnedValue::NumberLiteral(NumberRepr::Int(i), _) = comp {
             let len = base.as_array().map_or(0, <[OwnedValue]>::len);
             if *i < 0 {
@@ -58049,11 +58047,9 @@ fn yq_vivify_container(
             }
             let idx = usize::try_from(*i)
                 .map_err(|_| crate::jq::eval::array_too_large(*i as u64, true))?; // patchcov: coverage tolerate-line reason="unreachable on 64-bit targets: non-negative i64 always fits in usize"
-            let mut out = if is_null {
-                OwnedValue::array()
-            } else {
-                base.clone()
-            };
+            let mut out = base
+                .as_array()
+                .map_or_else(OwnedValue::array, |_| base.clone());
             if let Some(mut v) = out.as_array_mut() {
                 if idx >= v.len() {
                     crate::jq::eval::pad_with_nulls(&mut v, idx, true)?;
@@ -58063,7 +58059,7 @@ fn yq_vivify_container(
             return Ok(out);
         }
     }
-    if matches!(base, OwnedValue::Object(_)) || is_null {
+    if matches!(base, OwnedValue::Object(_)) || base.is_null() {
         if let Some(k) = yq_scalar_text::<YqSemantics>(comp).map(Cow::into_owned) {
             let mut out = match base {
                 OwnedValue::Object(m) => m.clone(),
@@ -58091,37 +58087,36 @@ fn yq_vivify_absent_hop<V: DocumentValue>(
         .iter()
         .position(|l| is_slice(&l.from))
         .map_or(links.len(), |i| i + 1);
-    let mut viv: Vec<Rc<OwnedValue>> = vec_with_capacity(viv_len);
+    let mut nodes: Vec<PathNode<V>> = vec_with_capacity(links.len());
     let mut child = OwnedValue::Null;
-    for (idx, link) in links[..viv_len].iter().enumerate() {
-        let base = match &link.from {
-            PathNode::At(c) => to_owned_cursor::<YqSemantics, _>(c)?,
-            PathNode::Owned(v, _) => (**v).clone(),
-            PathNode::Absent => OwnedValue::Null,
+    for (idx, link) in links.iter().enumerate() {
+        let node = if idx < viv_len {
+            let (base, meta) = match &link.from {
+                PathNode::At(c) => (
+                    to_owned_cursor::<YqSemantics, _>(c)?,
+                    Some(Rc::new(SliceMembers::Meta(*c))),
+                ),
+                PathNode::Owned(v, _) => ((**v).clone(), None),
+                PathNode::Absent => (OwnedValue::Null, None),
+            };
+            let c = yq_vivify_container(&base, &link.component, child)?;
+            child = if idx + 1 < viv_len {
+                c.clone()
+            } else {
+                OwnedValue::Null
+            };
+            PathNode::Owned(Rc::new(c), meta)
+        } else {
+            link.from.clone()
         };
-        let c = yq_vivify_container(&base, &link.component, child)?;
-        child = OwnedValue::Null;
-        if idx + 1 < viv_len {
-            child = c.clone();
-        }
-        viv.push(Rc::new(c));
+        nodes.push(node);
     }
-    let node_at = |k: usize| -> PathNode<V> {
-        if k >= viv_len {
-            return links[k].from.clone();
-        }
-        let meta = match &links[k].from {
-            PathNode::At(c) => Some(Rc::new(SliceMembers::Meta(*c))),
-            _ => None,
-        };
-        PathNode::Owned(Rc::clone(&viv[k]), meta)
-    };
     let mut trail = PathContextTrail::root();
     for k in (n..links.len()).rev() {
-        trail = trail.extend_from(links[k].component.clone(), &node_at(k));
+        trail = trail.extend_from(links[k].component.clone(), &nodes[k]);
     }
     Ok(Some(PathContextPos {
-        node: node_at(n - 1),
+        node: nodes.swap_remove(n - 1),
         trail,
         at_key: false,
         detached_origin: pos.detached_origin,
@@ -58141,15 +58136,24 @@ fn path_context_hop_for<S: EvalSemantics, V: DocumentValue>(
 /// Vivify an absent position's `OwnedIdentity::ancestors` suffix bottom-up (#2435).
 #[cold]
 #[inline(never)]
-fn yq_vivify_absent_ancestors(anc: &mut [(Rc<OwnedValue>, OwnedValue)]) -> Result<(), EvalError> {
-    let (mut child, len) = (OwnedValue::Null, anc.len());
-    for (idx, (slot, comp)) in anc.iter_mut().rev().enumerate() {
+fn yq_vivify_absent_ancestors<V: DocumentValue>(
+    id: &mut OwnedIdentity<V>,
+    below: &[&PathContextStep<V>],
+) -> Result<(), EvalError> {
+    let vivify_from = below.iter().rposition(|l| is_slice(&l.from));
+    let (start, len) = (vivify_from.unwrap_or(0), id.ancestors.len());
+    let mut child = OwnedValue::Null;
+    for (idx, (slot, comp)) in id.ancestors[start..].iter_mut().rev().enumerate() {
         let v = yq_vivify_container(slot, comp, child)?;
-        child = OwnedValue::Null;
-        if idx + 1 < len {
-            child = v.clone();
-        }
+        child = if idx + 1 < len - start {
+            v.clone()
+        } else {
+            OwnedValue::Null
+        };
         *slot = Rc::new(v);
+    }
+    if vivify_from.is_none() && id.base.is_some() {
+        id.vivified_base = Some(Rc::clone(&id.ancestors[0].0));
     }
     Ok(())
 }
@@ -65227,6 +65231,37 @@ fn eval_path_context_walk_and_rest<S: EvalSemantics, V: DocumentValue>(
     }
     let mut downstream: Option<Flow> = None;
     let mut rest_pipe = RestPipe::new(rest);
+    if S::TAG == EvalTag::Yq
+        && !rest.is_empty()
+        && matches!(
+            walked.last().map(strip_parens),
+            Some(Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)))
+        )
+        && rest.iter().any(expr_reads_any_yq_node_getter)
+        && owned_identity_pipe_supported(rest)
+    {
+        let mut base_cache = None;
+        let walked_result = path_context_step_pipe_each::<S, V>(walked, pos, &mut |out| {
+            match eval_pos_absent_rest::<S, V>(
+                &out,
+                rest,
+                AbsentRestRoute::OwnedIdentity,
+                true,
+                false,
+                &mut base_cache,
+                sink,
+            ) {
+                Flow::Exhausted => Demand::Continue,
+                other => stop_with_downstream(&mut downstream, other), // patchcov: coverage tolerate-line reason="defensive: mirrors downstream stop propagation below"
+            }
+        });
+        return match (walked_result, downstream) {
+            (_, Some(flow)) => flow, // patchcov: coverage tolerate-line reason="defensive: mirrors downstream flow return below"
+            (Ok(Demand::Stop), None) => Flow::Stopped { pending: None }, // patchcov: coverage tolerate-line reason="defensive: mirrors walk stop below"
+            (Ok(Demand::Continue), None) => Flow::Exhausted,
+            (Err(control), None) => Flow::Escaped(control),
+        };
+    }
     let walked_result = path_context_walk_pipe::<S, V>(walked, pos, &mut |item| {
         if rest.is_empty() {
             return sink.push(item);
@@ -66053,13 +66088,7 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
             }
             PathNode::Absent if S::TAG == EvalTag::Yq => {
                 id.meta &= META_UNPLACED | META_JQ_EXT;
-                let start = below
-                    .iter()
-                    .rposition(|link| is_slice(&link.from))
-                    .unwrap_or(0);
-                if start < id.ancestors.len() {
-                    yq_vivify_absent_ancestors(&mut id.ancestors[start..])?;
-                }
+                yq_vivify_absent_ancestors(&mut id, &below)?;
             }
             _ => {}
         }
@@ -66119,14 +66148,7 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
         }
         PathNode::Absent if S::TAG == EvalTag::Yq => {
             id.meta &= META_UNPLACED | META_JQ_EXT;
-            let vivify_from = below.iter().rposition(|link| is_slice(&link.from));
-            let start = vivify_from.unwrap_or(0);
-            if start < id.ancestors.len() {
-                yq_vivify_absent_ancestors(&mut id.ancestors[start..])?;
-                if vivify_from.is_none() && id.base.is_some() {
-                    id.vivified_base = Some(Rc::clone(&id.ancestors[0].0));
-                }
-            }
+            yq_vivify_absent_ancestors(&mut id, &below)?;
         }
         _ => {}
     }
@@ -75028,14 +75050,12 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             return child;
         }
         if self.exact_meta_cursor
-            || (self.exact && self.ancestors.is_empty() && self.key_node == KeyNode::None)
+            || (self.key_node == KeyNode::None
+                && ((self.exact && self.ancestors.is_empty())
+                    || (self.meta_cursor.is_some() && self.meta & META_ALL == META_ALL)))
         {
-            if let Some(c) = if self.exact_meta_cursor {
-                self.meta_cursor
-            } else {
-                self.base
-            } {
-                if !self.exact_meta_cursor {
+            if let Some(c) = self.meta_cursor.or(self.base) {
+                if !self.exact_meta_cursor && self.meta_cursor.is_none() {
                     child.ancestor_slice_meta = Some(vec![AncestorSliceMeta {
                         slice_members: None,
                         meta_cursor: Some(c),
@@ -75081,7 +75101,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                         return Self::kept_crossed(next_c);
                     }
                     child.meta_cursor = Some(next_c);
-                    child.exact_meta_cursor = true;
+                    child.exact_meta_cursor = self.exact_meta_cursor || self.exact;
                     child.meta = (child.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
                 }
                 return child;
