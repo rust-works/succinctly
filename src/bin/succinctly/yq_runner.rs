@@ -23310,10 +23310,10 @@ fn resolve_meta_assign_writes(
     if !resolve_pipeline_writes(&stages, root_value, true, true, nodes, sink, &mut out) {
         return None;
     }
-    if out
-        .iter()
-        .any(|write| matches!(write.effect, MetaEffect::KeyStyle { .. }))
-        && !keeps_restyled_keys(&stages, &mut 0)
+    // `""` and `"flow"` keep each key's type, so only a quoting style is held to this.
+    if out.iter().any(|write| {
+        matches!(write.effect, MetaEffect::KeyStyle { style, .. } if !matches!(style, "" | "flow"))
+    }) && !keeps_restyled_keys(&stages, &mut 0)
     {
         sink.report(
             DiagStyle::Yq,

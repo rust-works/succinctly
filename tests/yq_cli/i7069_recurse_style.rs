@@ -9,6 +9,9 @@ use crate::{run_yq_stdin, run_yq_stdin_with_stderr};
 /// `(document, filter, yq's output)`.
 #[rustfmt::skip]
 const ROWS: &[(&str, &str, &str)] = &[
+    ("\"a\": \"x\"\n\"f\": {\"g\": 1}\n", "... style=\"\" | .a |= \"y\"", "a: y\nf:\n  g: 1\n"),
+    ("\"a\": \"x\"\n\"f\": {\"g\": 1}\n", "... style=\"\" | .f.g += 1", "a: x\nf:\n  g: 2\n"),
+    ("\"a\": \"x\"\n\"f\": {\"g\": 1}\n", "with(.f; ... style=\"\") | .f.g += 1", "\"a\": \"x\"\n\"f\":\n  g: 2\n"),
     ("\"a\": \"x\"\n\"f\": {\"g\": \"h\"}\n", "... style=\"\"", "a: x\nf:\n  g: h\n"),
     ("1: a\n\"2\": b\ntrue: c\n\"false\": d\n~: e\n\"a: b\": f\n\"yes\": g\n\"\": h\n", "... style=\"\"", "1: a\n\"2\": b\ntrue: c\n\"false\": d\n~: e\n'a: b': f\nyes: g\n\"\": h\n"),
     ("\"a\": \"x\"\n\"f\": {\"g\": \"h\"}\n", "... style=\"flow\"", "{a: x, f: {g: h}}\n"),
