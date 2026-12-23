@@ -64257,7 +64257,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         }
                     }
                 }
-                if let Some(plan) = ext_plan {
+                if let Some(plan) = ext_plan.as_deref() {
                     if let Some(prev) = pre.as_mut() {
                         if last_rebased_idx <= idx {
                             let rb = (alias_identity::Rebind::Update(step_filter), first_write);
