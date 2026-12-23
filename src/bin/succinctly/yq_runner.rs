@@ -53,7 +53,7 @@ use succinctly::yaml::{
     go_yaml_explicit_key_scalar, go_yaml_forces_double_quotes, go_yaml_key_is_simple,
     go_yaml_resolved_tag, go_yaml_single_quoted_line_feed, go_yaml_tagged_str_scalar,
     go_yaml_unicode_separator_scalar, opens_block_scalar, resolve_plain_yq, stream_json_sequence,
-    stream_yaml_sequence, ResolvedScalar, YamlCursor, YamlIndex, YamlValue,
+    stream_yaml_sequence, ResolvedScalar, YamlCursor, YamlElements, YamlIndex, YamlValue,
 };
 
 use super::m2_gate::{
@@ -101,7 +101,7 @@ use sinks::*;
 ///
 /// Why the `dyn`: #1983's first version wrapped each sink in a concrete
 /// `AsciiEscapeWriter`, which monomorphized every streamer a second time across
-/// the six use sites — +108 KB (+1.3%) of release binary on arm64 and +123 KB
+/// what were then six use sites — +108 KB (+1.3%) of release binary on arm64 and +123 KB
 /// (+1.1%) on x86_64, and an interleaved A/B of the *default* path reading
 /// +0.49% median with all 8 rows slower on a 7950X (`.` and `.[]` over 1 MB and
 /// 10 MB `users`/`navigation`, against a control floor of −0.00% / 4-of-8). The
@@ -110,10 +110,9 @@ use sinks::*;
 /// control floor; the M4 Pro reads +0.18% against a −0.41% floor. The price is a
 /// virtual call per write on the `--ascii-output` path itself, +0.8% (M4 Pro)
 /// and +0.9% (7950X) median there, which the flag's rarity accepts. The
-/// distinct sink types (`ColorSink` five times, the `--inplace` `FmtWriter`
-/// once) still each instantiate the default arm, which is the pre-#1983 count;
-/// folding the escaping into `ColorSink` itself would remove the rest, at the
-/// cost of a branch in every `write_str` of the default path. See
+/// default arm still streams through the concrete `ColorSink`; folding the
+/// escaping into `ColorSink` itself would remove that second copy, at the cost
+/// of a branch in every `write_str` of the default path. See
 /// `docs/parsing/yaml.md` (O13).
 ///
 /// Escaping the *sink* rather than teaching the streamers an `ascii` flag is
@@ -126,17 +125,13 @@ use sinks::*;
 /// no longer excludes `--ascii-output`, a route that skipped it would stream
 /// raw UTF-8 under the flag.
 ///
-/// Three of the six use sites are reachable — both arms of `stream_cursor!`
-/// and `--slurp`'s `stream_json_sequence` — and
+/// There are three use sites — both arms of `stream_cursor!` and `--slurp`'s
+/// `stream_json_sequence` — and
 /// `test_ascii_output_covers_every_live_json_route_1700` in
-/// `tests/yq_cli_tests.rs` pins those against exactly that failure. The other
-/// three (the two `stream_json_document` calls and `--inplace`'s direct
-/// `FmtWriter`) are in `_ =>` arms this file documents as defensive fallbacks
-/// no input reaches, so they carry the wrap without a test to hold it: a
-/// probe at each of the six sites showed every non-`--slurp` invocation —
-/// file, multi-document, `--inplace` and `-C` alike — landing on the identity
-/// arm. Wrap them anyway; #757's lesson in `docs/compliance/yq/limitations.md`
-/// is that routes move, and this is the loss such a move would cause.
+/// `tests/yq_cli_tests.rs` pins them against exactly that failure. A route
+/// added later has to wrap its streamer too; #757's lesson in
+/// `docs/compliance/yq/limitations.md` is that routes move, and this is the
+/// loss such a move would cause.
 macro_rules! json_ascii {
     ($ascii:expr, $sink:expr, |$out:ident| $body:expr) => {{
         let sink = $sink;
@@ -1149,7 +1144,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // first file's first, whose results are all of document 0 and file 0.
     // Not under `--doc`, succinctly's own flag, whose document prints as if it were the only one.
     let results_need_origins = !args.inplace
-        && !args.null_input
         && args.document.is_none()
         && matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto)
         && !results_have_no_document
@@ -1161,7 +1155,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // results that are all nodes of the input documents are read one by one too.
     let eval_all_origins = args.eval_all
         && !args.inplace
-        && !args.null_input
         && args.document.is_none()
         && (args.split_exp.is_some()
             || matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto))
@@ -1319,9 +1312,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // identifier inside a `macro_rules!` resolves against definition-site
     // scope -- the same reason `sink` itself lives out here.
     // A `Cell`, not a plain `bool`: `stream_cursor!` expands in several
-    // places where nothing downstream reads the flag (the `--inplace`
-    // single-document arm has no loop to break out of), and a plain
-    // assignment there is a dead store -- `unused_assignments` fires, which
+    // places, and in one where nothing downstream reads the flag a plain
+    // assignment is a dead store -- `unused_assignments` fires, which
     // `-D warnings` turns into a CI failure. `Cell::set` is a method call, so
     // the lint does not apply, and the flag stays one shared value.
     let stream_truncated = core::cell::Cell::new(false);
@@ -1391,7 +1383,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     let one_file_rewrite = input_files.len() == 1 && by_shape && per_document_by_shape;
     // The reports before any evaluation: `-i` keeps the file when one is added (#8748).
     let reports_before_eval_all = sink.report_count();
-    if args.eval_all && (!args.inplace || one_file_rewrite) && !args.null_input {
+    if args.eval_all && (!args.inplace || one_file_rewrite) {
         let gathered = gather_input_sources(
             &input_files,
             args.input_format,
@@ -1731,7 +1723,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     let can_json_fast_path = (is_m2_streamable || streams_nodes || is_m2_streamable_comma)
         && can_stream_json_output_style
         && output_config.output_format == OutputFormat::Json
-        && !args.null_input
         && !args.raw_input
         && !args.slurp
         && !args.inplace
@@ -1752,7 +1743,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     let can_yaml_fast_path = (is_m2_streamable || streams_nodes || is_m2_streamable_comma)
         && can_stream_pretty_or_colored
         && output_config.output_format == OutputFormat::Yaml
-        && !args.null_input
         && !args.raw_input
         && !args.slurp
         && !args.inplace
@@ -1788,7 +1778,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         && fast_path_json_comma_safe
         && can_stream_json_output_style
         && output_config.output_format == OutputFormat::Json
-        && !args.null_input
         && !args.raw_input
         && args.inplace
         && args.front_matter.is_none()
@@ -1799,7 +1788,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         && fast_path_json_comma_safe
         && can_stream_pretty_or_colored
         && output_config.output_format == OutputFormat::Yaml
-        && !args.null_input
         && !args.raw_input
         && args.inplace
         && args.front_matter.is_none()
@@ -1834,7 +1822,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             OutputFormat::Yaml => can_stream_pretty_or_colored,
             _ => false,
         }
-        && !args.null_input
         && !args.raw_input
         && args.front_matter.is_none()
         && context.named.is_empty();
@@ -2388,103 +2375,39 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 return Ok(run_exit_code(&sink, args.exit_status, any_truthy));
             }
 
-            let root = index.root(&yaml_bytes);
-
             // Output each document using M2 streaming
-            match root.value() {
-                YamlValue::Sequence(mut docs) => {
-                    while let Some((cursor, rest)) = docs.uncons_cursor() {
-                        // Apply --doc filter if specified
-                        let should_process = args
-                            .document
-                            .is_none_or(|target| global_doc_index == target);
-                        if should_process {
-                            stream_cursor!(
-                                cursor,
-                                &mut writer,
-                                can_yaml_fast_path,
-                                &mut yaml_doc_streamed,
-                                output_config.use_color,
-                                output_config
-                            );
-                            // #1615: a truncated identity render has no
-                            // newline closing it, so continuing would weld the
-                            // next document's `---` onto the cut-off line --
-                            // producing output that reads back as valid YAML
-                            // with a fabricated value (`b: ---`), which is
-                            // worse than the silent `null` this change
-                            // replaces. Real yq aborts the whole run on this
-                            // input anyway.
-                            if sink.halted().is_some() || stream_truncated.get() {
-                                break;
-                            }
-                            if eval_error_ends_run!() {
-                                break;
-                            }
-                        }
-                        global_doc_index += 1;
-                        docs = rest;
+            let mut docs = source_documents(&index, &yaml_bytes);
+            while let Some((cursor, rest)) = docs.uncons_cursor() {
+                // Apply --doc filter if specified
+                let should_process = args
+                    .document
+                    .is_none_or(|target| global_doc_index == target);
+                if should_process {
+                    stream_cursor!(
+                        cursor,
+                        &mut writer,
+                        can_yaml_fast_path,
+                        &mut yaml_doc_streamed,
+                        output_config.use_color,
+                        output_config
+                    );
+                    // #1615: a truncated identity render has no
+                    // newline closing it, so continuing would weld the
+                    // next document's `---` onto the cut-off line --
+                    // producing output that reads back as valid YAML
+                    // with a fabricated value (`b: ---`), which is
+                    // worse than the silent `null` this change
+                    // replaces. Real yq aborts the whole run on this
+                    // input anyway.
+                    if sink.halted().is_some() || stream_truncated.get() {
+                        break;
+                    }
+                    if eval_error_ends_run!() {
+                        break;
                     }
                 }
-                _ => {
-                    // Single document case. Defensive fallback only: the root
-                    // cursor (bp_pos 0) always reports the virtual document
-                    // sequence, so documents — including #175 `---` separator
-                    // handling — go through the Sequence arm above.
-                    if args.document.is_none() || args.document == Some(0) {
-                        if is_identity {
-                            // P9 path for identity on single doc
-                            let streamed_ok = if can_yaml_fast_path {
-                                // patchcov: coverage tolerate-line reason="unreachable: this whole `_ =>` arm is dead code, see the tolerated lines below"
-                                // No result ended here -- `write_terminator`
-                                // below writes directly, after the colored text (#1708).
-                                stream_or_report(
-                                    &mut writer,
-                                    output_config.use_color,
-                                    terminator_from_config(&output_config),
-                                    &mut sink,
-                                    ColorSyntax::Yaml, // patchcov: coverage tolerate-line reason="unreachable: this whole `_ =>` arm is dead code -- `root.value()` always reports the virtual document sequence, so single-document YAML never falls through here (see the tolerated arm below)"
-                                    |out| root.stream_yaml_document(out, yaml_indent, sort_keys),
-                                )?
-                            } else {
-                                stream_or_report(
-                                    &mut writer,
-                                    output_config.use_color,
-                                    terminator_from_config(&output_config),
-                                    &mut sink,
-                                    ColorSyntax::Json, // patchcov: coverage tolerate-line reason="unreachable: this whole `_ =>` arm is dead code -- `root.value()` always reports the virtual document sequence, so single-document YAML never falls through here (see the tolerated arm below)"
-                                    |sink| {
-                                        json_ascii!(output_config.ascii_output, sink, |out| {
-                                            root.stream_json_document(out, json_indent, sort_keys)
-                                        })
-                                    },
-                                )?
-                            };
-                            if streamed_ok {
-                                write_terminator(&mut writer, &output_config)?;
-                                // `root` is the virtual document sequence; falsiness
-                                // lives on the actual document value (#178).
-                                if args.exit_status {
-                                    // patchcov: coverage tolerate reason="unreachable: this whole `_ =>` arm is dead code -- `root.value()` always reports the virtual document sequence, so single-document YAML never falls through here (documented above, verified in d4c03a6ca); only the formatting changed when `is_falsy()` dropped its `JsonConvention` parameter (#3222)"
-                                    any_truthy |= root.first_child().is_some_and(|c| !c.is_falsy());
-                                    // patchcov: coverage end
-                                }
-                            }
-                        } else {
-                            // M2 path: need to get the actual document cursor
-                            if let Some(doc_cursor) = root.first_child() {
-                                stream_cursor!(
-                                    doc_cursor,
-                                    &mut writer,
-                                    can_yaml_fast_path,
-                                    &mut yaml_doc_streamed,
-                                    output_config.use_color,
-                                    output_config
-                                );
-                            }
-                        }
-                    }
-                }
+                global_doc_index += 1;
+                docs = rest;
             }
         } else {
             let run_input_format = resolve_run_input_format(args.input_format, &input_files);
@@ -2612,124 +2535,39 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     continue 'm2_files;
                 }
 
-                let root = index.root(&yaml_bytes);
-
-                match root.value() {
-                    YamlValue::Sequence(mut docs) => {
-                        while let Some((cursor, rest)) = docs.uncons_cursor() {
-                            // Apply --doc filter if specified
-                            let should_process = args
-                                .document
-                                .is_none_or(|target| global_doc_index == target);
-                            if should_process {
-                                stream_cursor!(
-                                    cursor,
-                                    &mut writer,
-                                    can_yaml_fast_path,
-                                    &mut yaml_doc_streamed,
-                                    output_config.use_color,
-                                    output_config
-                                );
-                                // Halt outranks every remaining document and
-                                // file (#791): without this, a `halt` nested
-                                // inside `first(...)`/`last(...)`/a computed
-                                // index — the only shapes that reach the M2
-                                // path with a halt at all, see
-                                // `can_use_m2_streaming` — would keep
-                                // streaming further documents and files
-                                // instead of stopping immediately.
-                                // #1615: see the `Sequence` arm's note above.
-                                if sink.halted().is_some()
-                                    || stream_truncated.get()
-                                    || eval_error_ends_run!()
-                                {
-                                    break 'm2_files;
-                                }
-                            }
-                            global_doc_index += 1;
-                            docs = rest;
+                let mut docs = source_documents(&index, &yaml_bytes);
+                while let Some((cursor, rest)) = docs.uncons_cursor() {
+                    // Apply --doc filter if specified
+                    let should_process = args
+                        .document
+                        .is_none_or(|target| global_doc_index == target);
+                    if should_process {
+                        stream_cursor!(
+                            cursor,
+                            &mut writer,
+                            can_yaml_fast_path,
+                            &mut yaml_doc_streamed,
+                            output_config.use_color,
+                            output_config
+                        );
+                        // Halt outranks every remaining document and
+                        // file (#791): without this, a `halt` nested
+                        // inside `first(...)`/`last(...)`/a computed
+                        // index — the only shapes that reach the M2
+                        // path with a halt at all, see
+                        // `can_use_m2_streaming` — would keep
+                        // streaming further documents and files
+                        // instead of stopping immediately.
+                        // #1615: see the `Sequence` arm's note above.
+                        if sink.halted().is_some()
+                            || stream_truncated.get()
+                            || eval_error_ends_run!()
+                        {
+                            break 'm2_files;
                         }
                     }
-                    _ => {
-                        // Single document case. Defensive fallback only: the
-                        // root cursor (bp_pos 0) always reports the virtual
-                        // document sequence, so documents — including #175
-                        // `---` separator handling — go through the Sequence
-                        // arm above.
-                        let should_process = args
-                            .document
-                            .is_none_or(|target| global_doc_index == target);
-                        if should_process {
-                            if is_identity {
-                                // P9 path for identity on single doc
-                                let streamed_ok = if can_yaml_fast_path {
-                                    // patchcov: coverage tolerate-line reason="unreachable: this whole `_ =>` arm is dead code, see the tolerated lines below"
-                                    // No result ended here -- `write_terminator`
-                                    // below writes directly, after the colored text (#1708).
-                                    stream_or_report(
-                                        &mut writer,
-                                        output_config.use_color,
-                                        terminator_from_config(&output_config),
-                                        &mut sink,
-                                        ColorSyntax::Yaml, // patchcov: coverage tolerate-line reason="unreachable: this whole `_ =>` arm is dead code -- `root.value()` always reports the virtual document sequence, so single-document YAML never falls through here (see the tolerated arm below)"
-                                        |out| {
-                                            root.stream_yaml_document(out, yaml_indent, sort_keys)
-                                        },
-                                    )?
-                                } else {
-                                    stream_or_report(
-                                        &mut writer,
-                                        output_config.use_color,
-                                        terminator_from_config(&output_config),
-                                        &mut sink,
-                                        ColorSyntax::Json, // patchcov: coverage tolerate-line reason="unreachable: this whole `_ =>` arm is dead code -- `root.value()` always reports the virtual document sequence, so single-document YAML never falls through here (see the tolerated arm below)"
-                                        |sink| {
-                                            json_ascii!(output_config.ascii_output, sink, |out| {
-                                                root.stream_json_document(
-                                                    out,
-                                                    json_indent,
-                                                    sort_keys,
-                                                )
-                                            })
-                                        },
-                                    )?
-                                };
-                                if streamed_ok {
-                                    write_terminator(&mut writer, &output_config)?;
-                                    // `root` is the virtual document sequence;
-                                    // falsiness lives on the actual document
-                                    // value (#178).
-                                    // patchcov: coverage tolerate reason="unreachable: this whole `_ =>` arm is dead code -- `root.value()` always reports the virtual document sequence, so single-document YAML never falls through here (documented above, verified in d4c03a6ca); only the formatting changed when `is_falsy()` dropped its `JsonConvention` parameter (#3222)"
-                                    if args.exit_status {
-                                        any_truthy |=
-                                            root.first_child().is_some_and(|c| !c.is_falsy());
-                                    }
-                                    // patchcov: coverage end
-                                }
-                            } else {
-                                // M2 path: need to get the actual document cursor
-                                if let Some(doc_cursor) = root.first_child() {
-                                    stream_cursor!(
-                                        doc_cursor,
-                                        &mut writer,
-                                        can_yaml_fast_path,
-                                        &mut yaml_doc_streamed,
-                                        output_config.use_color,
-                                        output_config
-                                    );
-                                    // See the matching check in the `Sequence` arm above.
-                                    // #1615 adds the truncation term.
-                                    if sink.halted().is_some()
-                                        || stream_truncated.get()
-                                        || eval_error_ends_run!()
-                                    {
-                                        break 'm2_files;
-                                    }
-                                }
-                            }
-                        }
-                        global_doc_index += 1;
-                    }
+                    global_doc_index += 1;
+                    docs = rest;
                 }
             }
         }
@@ -2841,7 +2679,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
 
         // #4380: a merge of the documents (`. as $x ireduce ({}; . * $x)`) keeps what each document
         // says about its nodes; the replay is used when it gives the value the evaluator gave.
-        let merged_tree = (results.len() == 1 && args.document.is_none() && !args.null_input)
+        let merged_tree = (results.len() == 1 && args.document.is_none())
             .then_some(())
             .filter(|()| reshape_presentation::merge_idiom(&program.expr))
             .and_then(|()| eval_all_documents_with_trees(&input_sources))
@@ -2918,7 +2756,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         // leaves the others as they are, as yq does. A halt or a reported error keeps the file as it
         // was (#1615), as does an `-e` run that found no match (#8171), and so does a YAML file with a
         // complex mapping key (#3463) that would be written back without it.
-        if args.inplace && !args.null_input {
+        if args.inplace {
             let Some(first) = input_files.first() else {
                 anyhow::bail!("--inplace requires at least one file argument");
             };
@@ -3000,275 +2838,182 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         let mut output_index: i64 = 0;
         let mut written_split_files = SplitFiles::new(split_exp_format, split_encoder.clone());
 
-        if args.null_input {
-            let unshared = unshared_document_scope(&program.expr, || true);
-            let results = evaluate_input(&OwnedValue::Null, &program.expr, &mut sink)?;
-            drop(unshared);
-            // Snapshotted before the loop: if the *main* filter already
-            // halted after producing several values (e.g. `1,2,3,halt`),
-            // `results` is the full legitimate pre-halt prefix and every
-            // element still owes its file — `sink.halted()` must not be
-            // misread as "this iteration halted" until a *new* halt (from
-            // this batch's own split-filename evaluation) actually occurs
-            // (#791, mirrors `write_split_result`'s own `halted_before`).
-            let halted_before_batch = sink.halted().is_some();
-            // No source to match against `--null-input` (#1493): real yq's
-            // own `-o=auto` here still defaults to Yaml (confirmed live),
-            // matching `Self::for_source`'s own "nothing to match" arm.
-            let null_input_output_config = output_config.for_source(&args, InputFormat::Yaml);
-            for (at, result) in results.iter().enumerate() {
-                any_truthy |= !jq::yq_owned_no_match(result); // patchcov: coverage tolerate-line reason="unreachable: run_yq_inner clears args.null_input before this branch (#7052: -n runs as an empty stdin), so this --null-input route has no caller"
+        // `--front-matter` is rejected in combination above, so every
+        // gathered body is `None` here.
+        let (input_sources, validate_exit_code) = match eval_all_pregathered.take() {
+            Some(gathered) => gathered,
+            None => gather_input_sources(
+                &input_files,
+                args.input_format,
+                args.front_matter,
+                args.validate,
+                args.output_format,
+                args.eval_all,
+                !args.eval_all,
+            )?,
+        };
+        // #1564: unlike --eval-all/--slurp, each file's split output is
+        // already written independently of the others (the loop below)
+        // -- process whatever passed and report the failure once done,
+        // instead of losing every earlier file's already-valid output.
+        deferred_validate_exit_code = validate_exit_code;
 
-                // #7053: the results of a null input are one document's.
-                write_split_result(
-                    result,
-                    &CommentTree::empty(),
-                    split_expr,
-                    SplitPosition {
-                        output_index,
-                        origin: None,
-                        first_in_doc: at == 0,
-                        node: SplitNode::default(), // patchcov: coverage tolerate-line reason="unreachable: null_input handled above"
-                    },
-                    &null_input_output_config,
-                    &mut written_split_files,
-                    &mut sink,
-                )?;
-                output_index += 1;
-                // #7036: see the `'files` loop below.
-                if written_split_files.run_ended {
-                    break;
-                }
-                // halt/halt_error (#791) outranks writing any further split
-                // files, but only once introduced during this batch.
-                if !halted_before_batch && sink.halted().is_some() {
-                    break;
-                }
+        let mut global_doc_index: usize = 0;
+        'files: for (bytes, format, _, after_bom, file_index) in &input_sources {
+            enter_gathered_front_matter(*file_index);
+            // #2839: see the `'m2_files` loop.
+            if stream_tail_error_pending() {
+                break;
             }
-        } else {
-            // `--front-matter` is rejected in combination above, so every
-            // gathered body is `None` here.
-            let (input_sources, validate_exit_code) = match eval_all_pregathered.take() {
-                Some(gathered) => gathered,
-                None => gather_input_sources(
-                    &input_files,
-                    args.input_format,
-                    args.front_matter,
-                    args.validate,
-                    args.output_format,
-                    args.eval_all,
-                    !args.eval_all,
-                )?,
-            };
-            // #1564: unlike --eval-all/--slurp, each file's split output is
-            // already written independently of the others (the loop below)
-            // -- process whatever passed and report the failure once done,
-            // instead of losing every earlier file's already-valid output.
-            deferred_validate_exit_code = validate_exit_code;
-
-            let mut global_doc_index: usize = 0;
-            'files: for (bytes, format, _, after_bom, file_index) in &input_sources {
-                enter_gathered_front_matter(*file_index);
-                // #2839: see the `'m2_files` loop.
-                if stream_tail_error_pending() {
-                    break;
-                }
-                // #2427: `file_index` is a per-file constant on this path -- each
-                // file is evaluated independently, so there is no combined
-                // array whose top-level index could stand in for it. Real yq
-                // stamps the number on every node as it decodes the file
-                // (`pkg/yqlib/utils.go:60-89`); this scope is succinctly's
-                // equivalent, and `yq 'file_index' f1 f2` prints `0` then `1`
-                // on both binaries because of it.
-                let _file_index_scope = file_index_scope_for(*file_index);
-                // Record every result's `(document, file, detached)` origin on the per-file
-                // `--split-exp` route (#9399, #9474), preserving real document indices even when
-                // earlier documents yield no results. Not under `--doc`, whose document prints as
-                // if it were the only one.
-                let dom_origins =
-                    if args.document.is_none() && !has_split_doc && !results_have_no_document {
-                        Some(if input_document_results {
-                            DomOriginsScope::enter_local(*file_index)
-                        } else {
-                            DomOriginsScope::enter_all(*file_index)
-                        })
+            // #2427: `file_index` is a per-file constant on this path -- each
+            // file is evaluated independently, so there is no combined
+            // array whose top-level index could stand in for it. Real yq
+            // stamps the number on every node as it decodes the file
+            // (`pkg/yqlib/utils.go:60-89`); this scope is succinctly's
+            // equivalent, and `yq 'file_index' f1 f2` prints `0` then `1`
+            // on both binaries because of it.
+            let _file_index_scope = file_index_scope_for(*file_index);
+            // Record every result's `(document, file, detached)` origin on the per-file
+            // `--split-exp` route (#9399, #9474), preserving real document indices even when
+            // earlier documents yield no results. Not under `--doc`, whose document prints as
+            // if it were the only one.
+            let dom_origins =
+                if args.document.is_none() && !has_split_doc && !results_have_no_document {
+                    Some(if input_document_results {
+                        DomOriginsScope::enter_local(*file_index)
                     } else {
-                        None
-                    };
+                        DomOriginsScope::enter_all(*file_index)
+                    })
+                } else {
+                    None
+                };
 
-                // Yaml/Auto and Json both go through the same cursor-native
-                // evaluator now (#1398) -- JSON is a YAML subset, and
-                // routing it through `YamlIndex`/`mark_json_sourced` here
-                // (rather than `parse_input`'s eager `OwnedValue`
-                // materialization) is what keeps duplicate-key handling
-                // consistent regardless of which format the same logical
-                // document arrived as. `--slurp`/`--eval-all`/`--inplace`'s
-                // DOM fallback still use the old `parse_input`/
-                // `evaluate_input` pair for both formats -- a separate,
-                // already-tracked issue (#1343), not touched here.
-                let doc_filter = args.document.map(|target| (target, global_doc_index));
-                // Per-file `OutputConfig` (#978/#1398's `json_sourced_floats`,
-                // #1493's `Auto` resolution) -- both need this specific
-                // source's own `InputFormat`, not the invocation-wide
-                // default, since `--input-format auto` can mix JSON and
-                // YAML sources in one run.
-                let file_output_config = output_config
-                    .for_source(&args, output_basis_format(&args, &input_files, *format));
-                // Split-exp output files carry real comments when written
-                // as YAML, same as the main output path (#710) -- resolved
-                // per-file now, not the invocation-wide default (#1493).
-                let need_comments = file_output_config.output_format == OutputFormat::Yaml
-                    || split_for_enc
-                    || split_reads_context(split_expr);
-                let _json_out = JsonOutputModeGuard::enter(
-                    file_output_config.output_format == OutputFormat::Json,
-                );
-                let evaluated = evaluate_yaml_direct_keeping(
-                    bytes,
-                    &program.expr,
-                    doc_filter,
-                    &mut sink,
-                    DirectEvalOptions {
-                        need_comments,
-                        strip_style: args.pretty_print,
-                        sort_keys: output_config.sort_keys,
-                        mark_json_sourced: *format == InputFormat::Json,
-                        stop_at_error: true,
-                        after_bom: *after_bom,
-                        controls_no_head: !glue_leading_marker_for(args.eval_all, *file_index),
-                        print_to_bad_document: !args.eval_all,
-                    },
-                    Some(split_for_enc),
-                );
-                drop(_json_out);
-                let (doc_results, num_docs, index, streamed, len) = match evaluated {
-                    Ok(done) => done,
-                    Err(error) => {
-                        // #9173: the files before this one are written.
-                        let file = input_files.get(*file_index).map(String::as_str);
-                        defer_later_file_error(error, file, output_index > 0)?;
+            // Yaml/Auto and Json both go through the same cursor-native
+            // evaluator now (#1398) -- JSON is a YAML subset, and
+            // routing it through `YamlIndex`/`mark_json_sourced` here
+            // (rather than `parse_input`'s eager `OwnedValue`
+            // materialization) is what keeps duplicate-key handling
+            // consistent regardless of which format the same logical
+            // document arrived as. `--slurp`/`--eval-all`/`--inplace`'s
+            // DOM fallback still use the old `parse_input`/
+            // `evaluate_input` pair for both formats -- a separate,
+            // already-tracked issue (#1343), not touched here.
+            let doc_filter = args.document.map(|target| (target, global_doc_index));
+            // Per-file `OutputConfig` (#978/#1398's `json_sourced_floats`,
+            // #1493's `Auto` resolution) -- both need this specific
+            // source's own `InputFormat`, not the invocation-wide
+            // default, since `--input-format auto` can mix JSON and
+            // YAML sources in one run.
+            let file_output_config =
+                output_config.for_source(&args, output_basis_format(&args, &input_files, *format));
+            // Split-exp output files carry real comments when written
+            // as YAML, same as the main output path (#710) -- resolved
+            // per-file now, not the invocation-wide default (#1493).
+            let need_comments = file_output_config.output_format == OutputFormat::Yaml
+                || split_for_enc
+                || split_reads_context(split_expr);
+            let _json_out =
+                JsonOutputModeGuard::enter(file_output_config.output_format == OutputFormat::Json);
+            let evaluated = evaluate_yaml_direct_keeping(
+                bytes,
+                &program.expr,
+                doc_filter,
+                &mut sink,
+                DirectEvalOptions {
+                    need_comments,
+                    strip_style: args.pretty_print,
+                    sort_keys: output_config.sort_keys,
+                    mark_json_sourced: *format == InputFormat::Json,
+                    stop_at_error: true,
+                    after_bom: *after_bom,
+                    controls_no_head: !glue_leading_marker_for(args.eval_all, *file_index),
+                    print_to_bad_document: !args.eval_all,
+                },
+                Some(split_for_enc),
+            );
+            drop(_json_out);
+            let (doc_results, num_docs, index, streamed, len) = match evaluated {
+                Ok(done) => done,
+                Err(error) => {
+                    // #9173: the files before this one are written.
+                    let file = input_files.get(*file_index).map(String::as_str);
+                    defer_later_file_error(error, file, output_index > 0)?;
+                    break 'files;
+                }
+            };
+            global_doc_index += num_docs;
+            let doc_root = index.root(streamed.as_deref().unwrap_or(&bytes[..len]));
+            let file_origins = dom_origins
+                .as_ref()
+                .map(|_| DomOriginsScope::take_documents())
+                .unwrap_or_default();
+            let mut file_origins = file_origins.iter();
+            // A filter whose every result is freshly built has no document or file (#9399).
+            // Not under `--doc`, whose document prints as if it were the only one.
+            let known_origin =
+                (args.document.is_none() && results_have_no_document).then_some(FRESH_RESULT);
+            for (doc_node_id, results, node_ids) in doc_results {
+                let pristine = doc_root.at_node_id(doc_node_id);
+                let mut origins = file_origins
+                    .next()
+                    .flatten()
+                    .filter(|origins| origins.len() == results.len());
+                // A halt already present when this document's batch starts means every element
+                // of `results` is a legitimate pre-halt prefix that still owes its file, so
+                // only a *new* halt (from this batch's own split-filename evaluation) should
+                // stop the loop early (#791).
+                let halted_before_batch = sink.halted().is_some();
+                for (at, (result, comments)) in results.iter().enumerate() {
+                    any_truthy |= !jq::yq_owned_no_match(result);
+                    let origin = known_origin.or_else(|| origins.as_mut().and_then(Iterator::next));
+                    let cursor = (node_ids.len() == results.len()
+                        && !origin.is_some_and(|o| o.detached))
+                    .then(|| node_ids[at])
+                    .flatten()
+                    .and_then(|id| doc_root.at_node_id(id))
+                    .map(SplitCursor::Yaml);
+                    write_split_result(
+                        result,
+                        comments,
+                        split_expr,
+                        SplitPosition {
+                            output_index,
+                            origin,
+                            first_in_doc: at == 0 || has_split_doc,
+                            node: SplitNode(cursor, pristine),
+                        },
+                        &file_output_config,
+                        &mut written_split_files,
+                        &mut sink,
+                    )?;
+                    output_index += 1;
+                    // #7036: the result is encoded while it is written, so an error the encoder
+                    // raises ends the run here as one the program raised does (#2810): yq opens
+                    // the file, fails on it and writes no later one.
+                    if written_split_files.run_ended {
                         break 'files;
                     }
-                };
-                global_doc_index += num_docs;
-                let doc_root = index.root(streamed.as_deref().unwrap_or(&bytes[..len]));
-                let file_origins = dom_origins
-                    .as_ref()
-                    .map(|_| DomOriginsScope::take_documents())
-                    .unwrap_or_default();
-                let mut file_origins = file_origins.iter();
-                // A filter whose every result is freshly built has no document or file (#9399).
-                // Not under `--doc`, whose document prints as if it were the only one.
-                let known_origin =
-                    (args.document.is_none() && results_have_no_document).then_some(FRESH_RESULT);
-                for (doc_node_id, results, node_ids) in doc_results {
-                    let pristine = doc_root.at_node_id(doc_node_id);
-                    let mut origins = file_origins
-                        .next()
-                        .flatten()
-                        .filter(|origins| origins.len() == results.len());
-                    // See the --null-input arm above: a halt already
-                    // present when this document's batch starts
-                    // means every element of `results` is a
-                    // legitimate pre-halt prefix that still owes its
-                    // file, so only a *new* halt (from this batch's
-                    // own split-filename evaluation) should stop the
-                    // loop early (#791).
-                    let halted_before_batch = sink.halted().is_some();
-                    for (at, (result, comments)) in results.iter().enumerate() {
-                        any_truthy |= !jq::yq_owned_no_match(result);
-                        let origin =
-                            known_origin.or_else(|| origins.as_mut().and_then(Iterator::next));
-                        let cursor = (node_ids.len() == results.len()
-                            && !origin.is_some_and(|o| o.detached))
-                        .then(|| node_ids[at])
-                        .flatten()
-                        .and_then(|id| doc_root.at_node_id(id))
-                        .map(SplitCursor::Yaml);
-                        write_split_result(
-                            result,
-                            comments,
-                            split_expr,
-                            SplitPosition {
-                                output_index,
-                                origin,
-                                first_in_doc: at == 0 || has_split_doc,
-                                node: SplitNode(cursor, pristine),
-                            },
-                            &file_output_config,
-                            &mut written_split_files,
-                            &mut sink,
-                        )?;
-                        output_index += 1;
-                        // #7036: the result is encoded while it is written, so an error the encoder
-                        // raises ends the run here as one the program raised does (#2810): yq opens
-                        // the file, fails on it and writes no later one.
-                        if written_split_files.run_ended {
-                            break 'files;
-                        }
-                        // halt/halt_error (#791) outranks writing any
-                        // further split files or evaluating any
-                        // further documents/inputs/files.
-                        if !halted_before_batch && sink.halted().is_some() {
-                            break 'files;
-                        }
+                    // halt/halt_error (#791) outranks writing any
+                    // further split files or evaluating any
+                    // further documents/inputs/files.
+                    if !halted_before_batch && sink.halted().is_some() {
+                        break 'files;
                     }
                 }
-                if sink.halted().is_some() {
-                    break 'files;
-                }
-                // #2810: yq stops writing at the first error, so a later file is not read.
-                if sink.ends_run_since(0) {
-                    break 'files;
-                }
             }
-            report_unreadable_file_after(&sink);
-        }
-    } else if args.null_input {
-        // Handle --null-input. No source to resolve `Auto` against
-        // (#1493): real yq's own `-o=auto` here still defaults to Yaml
-        // (confirmed live), matching `Self::for_source`'s "nothing to
-        // match" arm.
-        let output_config = output_config.for_source(&args, InputFormat::Yaml);
-        let mut split_doc_state = SplitDocState::new(has_split_doc);
-        let unshared = unshared_document_scope(&program.expr, || true);
-        let results = evaluate_input(&OwnedValue::Null, &program.expr, &mut sink)?;
-        drop(unshared);
-        // #5439: a `load` over a null input still prints what the file it read looked like.
-        let null_tree = (results.len() == 1
-            && matches!(results[0], OwnedValue::Array(_) | OwnedValue::Object(_))
-            && reshape_presentation::needed(&program.expr))
-        .then(|| {
-            reshape_presentation::trace(&program.expr, &(OwnedValue::Null, CommentTree::empty()))
-        })
-        .flatten()
-        .filter(|(traced, _)| *traced == results[0])
-        // patchcov: coverage tolerate reason="unreachable: run_yq_inner clears args.null_input before this branch (#7052: -n runs as an empty stdin), so this --null-input route has no caller"
-        .map(|(_, mut tree)| {
-            // #8273: as `evaluate_yaml_cursor_core` holds a replayed tree's aliases.
-            if holds_alias_mark(&tree) {
-                enforce_anchor_soundness(&results[0], &mut tree, output_config.sort_keys);
+            if sink.halted().is_some() {
+                break 'files;
             }
-            tree
-        });
-        // patchcov: coverage end
-        for result in results {
-            let split_separator =
-                split_doc_state.write_separator(&mut writer, &output_config, false)?;
-            any_truthy |= !jq::yq_owned_no_match(&result); // patchcov: coverage tolerate-line reason="unreachable: run_yq_inner clears args.null_input before this branch (#7052: -n runs as an empty stdin), so this --null-input route has no caller"
-            output_value(
-                &mut writer,
-                &result,
-                null_tree.as_ref().unwrap_or(&CommentTree::empty()),
-                &output_config,
-                split_separator,
-            )?;
+            // #2810: yq stops writing at the first error, so a later file is not read.
+            if sink.ends_run_since(0) {
+                break 'files;
+            }
         }
+        report_unreadable_file_after(&sink);
     } else if args.raw_input {
         // Handle --raw-input: read each line as a string instead of
-        // parsing as YAML. Same "nothing to resolve `Auto` against" case
-        // as `--null-input` above (#1493) -- a raw line is never
-        // parsed/detected as YAML or JSON.
+        // parsing as YAML. There is no source to resolve `Auto` against
+        // (#1493) -- a raw line is never parsed/detected as YAML or JSON.
         let output_config = output_config.for_source(&args, InputFormat::Yaml);
         let input_content = if input_files.is_empty() {
             read_stdin_string()?
@@ -3379,35 +3124,16 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             let mut cursors = Vec::new();
             let mut global_doc_index: usize = 0;
             for (bytes, index) in &parsed_sources {
-                let root = index.root(bytes);
-                match root.value() {
-                    YamlValue::Sequence(mut docs) => {
-                        while let Some((cursor, rest)) = docs.uncons_cursor() {
-                            let should_process = args
-                                .document
-                                .is_none_or(|target| global_doc_index == target);
-                            if should_process {
-                                cursors.push(cursor);
-                            }
-                            global_doc_index += 1;
-                            docs = rest;
-                        }
+                let mut docs = source_documents(index, bytes);
+                while let Some((cursor, rest)) = docs.uncons_cursor() {
+                    let should_process = args
+                        .document
+                        .is_none_or(|target| global_doc_index == target);
+                    if should_process {
+                        cursors.push(cursor);
                     }
-                    _ => {
-                        // Defensive fallback only, matching the stdout/inplace
-                        // M2 paths: the root cursor always reports the virtual
-                        // document sequence, so real documents go through the
-                        // Sequence arm above.
-                        let should_process = args
-                            .document
-                            .is_none_or(|target| global_doc_index == target);
-                        if should_process {
-                            if let Some(doc_cursor) = root.first_child() {
-                                cursors.push(doc_cursor);
-                            }
-                        }
-                        global_doc_index += 1;
-                    }
+                    global_doc_index += 1;
+                    docs = rest;
                 }
             }
 
@@ -3479,7 +3205,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             // source, if they all agree (confirmed live: an all-JSON slurp
             // renders JSON, an all-YAML slurp renders YAML). A genuinely
             // mixed-format slurp falls back to Yaml, the same "nothing
-            // single to match" treatment as `--null-input` above -- real
+            // single to match" treatment as `--raw-input` above -- real
             // yq's own mixed-format `-o=auto --slurp` renders each element
             // in its own source format, a much deeper per-element behavior
             // this fix doesn't attempt to replicate (pinned as a known gap
@@ -3684,7 +3410,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 .map_err(|e| anyhow::anyhow!("YAML parse error in {file_path}: {e}"))?;
                 index.render_merges_through_aliases_only(); // #4987, see the stdin site
                 note_synthesized_empty(&mut index); // #5008
-                let root = index.root(&input_bytes);
 
                 {
                     let mut buf_writer = BufWriter::new(&mut output_buffer);
@@ -3692,113 +3417,47 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     // stdout path where they persist across all input files.
                     let mut yaml_doc_streamed = false;
 
-                    match root.value() {
-                        YamlValue::Sequence(mut docs) => {
-                            while let Some((cursor, rest)) = docs.uncons_cursor() {
-                                let should_process = args
-                                    .document
-                                    .is_none_or(|target| global_doc_index == target);
-                                // Counted before the breaks below, so a halted document is this
-                                // file's for the `--doc` check at the write-back (#8172).
-                                global_doc_index += 1;
-                                if should_process {
-                                    stream_cursor!(
-                                        cursor,
-                                        &mut buf_writer,
-                                        can_inplace_yaml_fast_path,
-                                        &mut yaml_doc_streamed,
-                                        false,
-                                        output_config
-                                    );
-                                    // halt/halt_error (#791): matches the DOM
-                                    // `--inplace` branch below — stop
-                                    // streaming further documents into this
-                                    // file, but still let the shared
-                                    // write-back logic after this `if`/`else` run, so
-                                    // the prefix already streamed is still
-                                    // committed to disk.
-                                    if sink.halted().is_some() {
-                                        break;
-                                    }
-                                    // #1615: same reasoning as the halt break
-                                    // above. Once a document has been cut off
-                                    // mid-value there is no newline to close
-                                    // it, so continuing would weld the next
-                                    // document's `---` onto the truncated
-                                    // line. The buffer is discarded by the
-                                    // write-back guard either way; stopping
-                                    // keeps it from growing a fabricated
-                                    // value first.
-                                    if stream_truncated.get() {
-                                        break;
-                                    }
-                                }
-                                docs = rest;
+                    let mut docs = source_documents(&index, &input_bytes);
+                    while let Some((cursor, rest)) = docs.uncons_cursor() {
+                        let should_process = args
+                            .document
+                            .is_none_or(|target| global_doc_index == target);
+                        // Counted before the breaks below, so a halted document is this
+                        // file's for the `--doc` check at the write-back (#8172).
+                        global_doc_index += 1;
+                        if should_process {
+                            stream_cursor!(
+                                cursor,
+                                &mut buf_writer,
+                                can_inplace_yaml_fast_path,
+                                &mut yaml_doc_streamed,
+                                false,
+                                output_config
+                            );
+                            // halt/halt_error (#791): matches the DOM
+                            // `--inplace` branch below — stop
+                            // streaming further documents into this
+                            // file, but still let the shared
+                            // write-back logic after this `if`/`else` run, so
+                            // the prefix already streamed is still
+                            // committed to disk.
+                            if sink.halted().is_some() {
+                                break;
+                            }
+                            // #1615: same reasoning as the halt break
+                            // above. Once a document has been cut off
+                            // mid-value there is no newline to close
+                            // it, so continuing would weld the next
+                            // document's `---` onto the truncated
+                            // line. The buffer is discarded by the
+                            // write-back guard either way; stopping
+                            // keeps it from growing a fabricated
+                            // value first.
+                            if stream_truncated.get() {
+                                break;
                             }
                         }
-                        _ => {
-                            // Single document case. See the stdout M2 path's
-                            // identical fallback above: the root cursor
-                            // always reports the virtual document sequence,
-                            // so real documents go through the Sequence arm.
-                            let should_process = args
-                                .document
-                                .is_none_or(|target| global_doc_index == target);
-                            if should_process {
-                                if is_identity {
-                                    // #1615: a bare `map_err(|_| "Write
-                                    // error")` here would collapse a `Decode`
-                                    // into exactly the message-less error
-                                    // `StreamFailure` exists to escape -- and
-                                    // would leave `sink` unmarked, so the
-                                    // write-back guard above would still
-                                    // commit the truncated buffer.
-                                    let streamed = if can_inplace_yaml_fast_path {
-                                        root.stream_yaml_document(
-                                            &mut FmtWriter(&mut buf_writer),
-                                            yaml_indent,
-                                            sort_keys,
-                                        )
-                                    } else {
-                                        json_ascii!(
-                                            output_config.ascii_output,
-                                            &mut FmtWriter(&mut buf_writer),
-                                            |out| root.stream_json_document(
-                                                out,
-                                                json_indent,
-                                                sort_keys
-                                            )
-                                        )
-                                    };
-                                    match streamed {
-                                        Ok(()) => {}
-                                        Err(StreamFailure::Decode(e)) => {
-                                            report_stream_decode_failure(&mut sink, &e);
-                                        }
-                                        Err(StreamFailure::Fmt) => {
-                                            anyhow::bail!("Write error")
-                                        }
-                                    }
-                                    write_terminator(&mut buf_writer, &output_config)?;
-                                    // patchcov: coverage tolerate reason="unreachable: this whole `_ =>` arm is dead code -- `root.value()` always reports the virtual document sequence, so single-document YAML never falls through here (documented above, verified in d4c03a6ca); only the formatting changed when `is_falsy()` dropped its `JsonConvention` parameter (#3222)"
-                                    if args.exit_status {
-                                        any_truthy |=
-                                            root.first_child().is_some_and(|c| !c.is_falsy());
-                                    }
-                                    // patchcov: coverage end
-                                } else if let Some(doc_cursor) = root.first_child() {
-                                    stream_cursor!(
-                                        doc_cursor,
-                                        &mut buf_writer,
-                                        can_inplace_yaml_fast_path,
-                                        &mut yaml_doc_streamed,
-                                        false,
-                                        output_config
-                                    );
-                                }
-                            }
-                            global_doc_index += 1;
-                        }
+                        docs = rest;
                     }
                     buf_writer.flush()?;
                 }

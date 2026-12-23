@@ -186,8 +186,7 @@ pub(super) fn evaluate_yaml_direct_keeping(
             anyhow::Ok((doc_results, local_idx))
         }
         _ => {
-            // Defensive fallback only, same as the inplace fast path's
-            // identical `_ =>` arm below: `root.value()` always reports the
+            // Defensive fallback only: `root.value()` always reports the
             // virtual document sequence (single documents included), so
             // this arm is unreachable through any real input today.
             let should_eval = match doc_filter {
@@ -458,6 +457,15 @@ fn maps_a_commented_flow_collection(expr: &Expr, index: &YamlIndex, bytes: &[u8]
     any_document(index, bytes, |doc| {
         flow_collection_target(nav.as_ref(), doc).is_some_and(|target| target.has_comment_below())
     })
+}
+
+/// The documents of `text`, which `index` was built from. The root (`bp_pos` 0) is always the
+/// virtual document sequence, whatever the text holds.
+pub(super) fn source_documents<'a>(index: &'a YamlIndex, text: &'a [u8]) -> YamlElements<'a> {
+    let YamlValue::Sequence(docs) = index.root(text).value() else {
+        panic!("root is always the virtual document sequence"); // patchcov: coverage tolerate-line reason="unreachable: `YamlCursor::value` returns `Sequence` unconditionally at bp_pos 0"
+    };
+    docs
 }
 
 /// Whether `test` holds for some document of `bytes`.

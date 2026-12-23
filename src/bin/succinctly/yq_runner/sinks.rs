@@ -764,14 +764,6 @@ impl<W: Write> AsciiSink for AsciiEscapeWriter<'_, ColorSink<'_, W>> {
     }
 }
 
-/// `--inplace`'s direct writer has no `ColorSink` to buffer or flush, so a terminator is a plain
-/// (ASCII, hence escape-free) write, as `ColorSink::Direct` does.
-impl<W: Write> AsciiSink for AsciiEscapeWriter<'_, FmtWriter<W>> {
-    fn terminate(&mut self, terminator: Terminator) -> core::fmt::Result {
-        terminator.write_fmt(self.inner_mut())
-    }
-}
-
 impl DispatchResultTerminator for &mut dyn AsciiSink {
     fn dispatch_result_terminator(&mut self, terminator: Terminator) -> core::fmt::Result {
         self.terminate(terminator)
