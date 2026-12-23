@@ -5338,7 +5338,7 @@ impl ArrayWriteShape {
             Self::Indices(indices) => {
                 Some(indices.iter().map(|&idx| resolve_index(idx, len)).collect())
             }
-            Self::None | Self::AppendsString => None,
+            Self::None | Self::AppendsString | Self::PipeLiteral => None,
         }
     }
 }

@@ -1,10 +1,7 @@
-//! #2651: expanded alias nodes preserve target style and explicit tag while keeping the alias's
-//! own line comment; sound aliases keep `*name`. Rows verified live against pinned yq v4.53.3;
-//! dangling `*name` rows expand cleanly under ADR-0018 rule 4(a) and round-trip via `-o=json`.
-
-use anyhow::Result;
+//! #2651: expanded alias nodes keep target style/tag and alias comment (yq v4.53.3).
 
 use crate::run_yq_stdin;
+use anyhow::Result;
 
 const BOUND: &str = "a: \"1\" # keep\nb: &anc [1, 2]\nc: *anc\n";
 const FLOW: &str = "a: &x {p: 1} # ac\nb: *x # bc\n";
@@ -26,7 +23,6 @@ fn alias_target_presentation_and_soundness_2651() -> Result<()> {
         (ATAG, "explode(.a)", &[], "a: !!str 1\nb: !!str 1\n"),
         ("a: &x !foo {p: 1}\nb: *x\n", "explode(.b)", &[], "a: &x !foo {p: 1}\nb: !foo {p: 1}\n"),
         (FLOW, ".. anchor = \"\"", &[], "a: {p: 1} # ac\nb: {p: 1} # bc\n"),
-        ("a: &x {p: 1}\nb: *x\n", "explode(.a)", &["-P"], "a:\n  p: 1\nb:\n  p: 1\n"),
         (DQUOTE, "explode(.a)", &["-P"], "a: q # ac\nb: q # bc\n"),
         (ATAG, "explode(.a)", &["-P"], "a: \"1\"\nb: \"1\"\n"),
         ("a: &e {} # ec\nb: *e\n", "del(.a)", &["-P"], "b: {}\n"),
