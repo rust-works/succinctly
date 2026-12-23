@@ -106,6 +106,7 @@ fn a_removed_item_leaves_no_text_on_a_survivor_9219() -> Result<()> {
     for (filter, gone) in [
         (".d[.n] = .n + 1 | del(.d[1])", &["d0", "d1"]),
         (".n |= . + 1 | .d[.n] = null | del(.d[0])", &["d0", "d1"]),
+        (".n = .n + 1 | .d[.n] = .z | del(.d[\"0\"])", &["d0", "d1"]),
     ] {
         let (out, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
         assert_eq!((stderr.as_str(), code), ("", 0), "{filter}");

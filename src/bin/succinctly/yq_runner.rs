@@ -16032,6 +16032,8 @@ fn name_computed_targets(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> 
         || tree_has_anchor_or_alias(tree)
         || has_update_by_writes(expr)
         || (has_merge_write(expr) && may_move_items(expr))
+        // The copy passes would read the named form where a `del` names its item by a string index.
+        || (may_move_items(expr) && collect_copy_chain(expr).is_some())
         || jq::walk::any_subexpr(expr, &mut from_end)
     {
         return None;
