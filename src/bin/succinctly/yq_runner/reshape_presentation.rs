@@ -1176,14 +1176,22 @@ fn node_pair_as<C: DocumentCursor>(
     node: &C,
     element: bool,
 ) -> Result<ResultWithComments, EvalError> {
-    node_pair_with(node, element, to_owned_with_comments::<_, YqSemantics>)
+    node_pair_with(
+        node,
+        element,
+        to_owned_with_comments::<_, YqSemantics>,
+        false,
+    )
 }
 
 /// [`node_pair`] with one word for each subtree that says nothing
 /// ([`to_owned_with_comments_pruned`], #6880), for a caller that only prints the tree (ADR-0030
-/// P2, #5429): a node's plain subtrees cost no tree nodes.
+/// P2, #5429): a node's plain subtrees cost no tree nodes. When `keep_root_header` is true and
+/// `node` is a document's own root content, its header comment is kept for top-level output
+/// (`{"x": .} | .x`, `[.] | .[0]`, #7099).
 pub(super) fn node_pair_pruned<C: DocumentCursor>(
     node: &C,
+    keep_root_header: bool,
 ) -> Result<ResultWithComments, EvalError> {
     let element = node
         .document_parent()
@@ -1195,21 +1203,21 @@ pub(super) fn node_pair_pruned<C: DocumentCursor>(
     } else {
         to_owned_with_comments_pruned::<_, YqSemantics>
     };
-    node_pair_with(node, element, convert)
+    node_pair_with(node, element, convert, keep_root_header)
 }
 
 fn node_pair_with<C: DocumentCursor>(
     node: &C,
     element: bool,
     convert: fn(&C::Value, Option<&C>) -> Result<ResultWithComments, EvalError>,
+    keep_root_header: bool,
 ) -> Result<ResultWithComments, EvalError> {
     let (value, mut tree) = convert(&node.value(), Some(node))?;
     // A mapping member's standalone comments live on its key, which a construction does not carry:
     // `d:` / `  x: 2` / `# f` read as `[.d]` leaves `# f` (the key's foot) behind, while a comment
     // inside the container (`  # f`) is a foot of one of its own keys and rides in the tree (#865).
-    if !element {
-        drop_head_comment(&mut tree);
-    } else {
+    // A document root returned as the top-level result keeps its header comment (#7099).
+    if element {
         if node.document_has_standalone_comments() {
             // A sequence element keeps the standalone comments around it, which the walk of a lone
             // scalar clears (#5429, #8484).
@@ -1239,6 +1247,8 @@ fn node_pair_with<C: DocumentCursor>(
                 attach_dash_comment(tree, &value, comment)
             };
         }
+    } else if !(keep_root_header && node.is_document_content()) {
+        drop_head_comment(&mut tree);
     }
     Ok((value, tree))
 }
@@ -2996,6 +3006,46 @@ pub(super) fn carries_scalar_document_leading(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` constructs a literal object or array holding the document root at its read
+/// position and reads that exact value back (`{"x": .} | .x`, `[.] | .[0]`, `[., .] | .[0]`,
+/// `[{"a": .}] | .[0].a`), keeping a scalar document's leading content as yq does (#7099).
+/// Only the first entry of an object inherits it in yq, and a shadowed key does not.
+pub(super) fn carries_scalar_root_roundtrip(expr: &Expr) -> bool {
+    fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::Paren(inner) => flatten(inner, out),
+            Expr::Pipe(parts) => parts.iter().for_each(|p| flatten(p, out)),
+            Expr::Identity => {}
+            other => out.push(other),
+        }
+    }
+    fn matches_root(head: &Expr, rest: &[&Expr]) -> bool {
+        match (unwrap_paren_expr(head), rest) {
+            (Expr::Identity, []) => true,
+            (Expr::Object(entries), [Expr::Field(want), tail @ ..]) => {
+                entries.split_first().is_some_and(|(first, others)| {
+                    matches!(&first.key, ObjectKey::Literal(key) if key == want)
+                        && !others
+                            .iter()
+                            .any(|e| matches!(&e.key, ObjectKey::Literal(k) if k == want))
+                        && matches_root(&first.value, tail)
+                })
+            }
+            (Expr::Array(inner), [Expr::Index { idx: 0, key: None }, tail @ ..]) => {
+                array_operands(inner)
+                    .first()
+                    .is_some_and(|first| matches_root(first, tail))
+            }
+            _ => false,
+        }
+    }
+    let mut parts = Vec::new();
+    flatten(expr, &mut parts);
+    parts.split_first().is_some_and(|(head, tail)| {
+        matches!(head, Expr::Object(_) | Expr::Array(_)) && matches_root(head, tail)
+    })
+}
+
 /// Puts the head comment of the document `root` and the marker and comments before it on `rebuilt`,
 /// the root of an entries operator's result (#7081).
 pub(super) fn carry_document_leading(rebuilt: &mut CommentTree, root: &CommentTree) {
@@ -3055,6 +3105,7 @@ fn trace_map_seq(
     if is_map && !input_empty {
         meta.comment = None;
         meta.anchor = None;
+        meta = meta.with_preamble(None);
         if meta.tag().is_some() {
             meta = meta.with_tag(Some("!!seq".to_string()));
         }

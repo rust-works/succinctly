@@ -30515,6 +30515,18 @@ fn single_interpolation_slot<'e, W: AsRef<[u64]> + Clone>(
     }
 }
 
+/// Returns `preamble` with explicit `---` marker lines stripped when `no_doc` is true (#4086).
+fn preamble_for_output(preamble: &str, no_doc: bool) -> String {
+    if no_doc {
+        preamble
+            .split_inclusive('\n')
+            .filter(|line| line.trim_end_matches(['\n', '\r', ' ', '\t']) != "---")
+            .collect()
+    } else {
+        preamble.to_string()
+    }
+}
+
 /// Renders a YAML container with its presentation tree for `to_yaml`, `@yaml` or `tostring`
 /// (#6933).
 fn format_yaml_value_from_tree(
@@ -30559,6 +30571,11 @@ fn format_yaml_value_from_tree(
     let head = prepend_head_comment_lines(String::new(), tree.meta().head_comment(), "");
     if !head.is_empty() {
         text = format!("{head}{text}");
+    }
+    if let Some(preamble) = tree.meta().preamble() {
+        let leading =
+            preamble_for_output(preamble, NO_DOC.load(std::sync::atomic::Ordering::SeqCst));
+        text = format!("{leading}{text}");
     }
     text = if is_flow_safe(value, tree) {
         with_trailing_comment(text, &trailing_comment_suffix(tree, ""))
@@ -31718,7 +31735,8 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // in place (the streaming route's `stream_reordered_sequence_head`).
     // #7099: so do `map`, `map_values` and `omit` over a scalar or null document, whose result is a
     // scalar or the `[]` a null becomes.
-    let scalar_document_leading = reshape_presentation::carries_scalar_document_leading(expr)
+    let scalar_document_leading = (reshape_presentation::carries_scalar_document_leading(expr)
+        || reshape_presentation::carries_scalar_root_roundtrip(expr))
         && !cursor.index().synthesized_empty()
         && !matches!(
             cursor.value(),
@@ -33085,17 +33103,7 @@ fn write_result<W: Write>(
         // before the document apart from the document when it colors (#5416). A head comment
         // written by the filter is part of the document's text, and colored with it.
         let leading = match comments.meta().preamble() {
-            Some(preamble) => {
-                let preamble: String = if config.no_doc_flag {
-                    preamble
-                        .split_inclusive('\n')
-                        .filter(|line| line.trim_end_matches(['\n', '\r', ' ', '\t']) != "---")
-                        .collect()
-                } else {
-                    preamble.to_string()
-                };
-                preamble
-            }
+            Some(preamble) => preamble_for_output(preamble, config.no_doc_flag),
             None => String::new(),
         };
         let leading = if head_is_leading {
