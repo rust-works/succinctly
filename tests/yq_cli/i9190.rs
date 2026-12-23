@@ -54,16 +54,9 @@ fn every_shadow_of_a_key_prints_its_own_9190() -> Result<()> {
     check_unchanged("t:\n  a: 1 # first\nt:\n  b: 2 # second\nt:\n  c: 3 # third\n")
 }
 
-/// An anchor in a shadow is not kept, where yq keeps it: the soundness pass walks the by-key
-/// tree only, so a shadow that kept one could print an alias nothing declares (ADR-0027). The
-/// member's value is what prints, and the rest of the shadow keeps its presentation.
+/// Since #5426, an anchor and its alias inside a shadow are kept and checked by the soundness
+/// pass in printed order, matching yq v4.53.3.
 #[test]
-fn an_anchor_in_a_shadow_prints_as_its_value_9190() -> Result<()> {
-    let input = "t:\n  a: &x 1 # c\n  b: *x\nt: 2\n";
-    let (stdout, code) = run_yq_stdin(".", input, &["-P"])?;
-    assert_eq!(
-        (stdout.as_str(), code),
-        ("t:\n  a: 1 # c\n  b: 1\nt: 2\n", 0)
-    );
-    Ok(())
+fn an_anchor_in_a_shadow_is_kept_9190() -> Result<()> {
+    check_unchanged("t:\n  a: &x 1 # c\n  b: *x\nt: 2\n")
 }

@@ -52,7 +52,7 @@ fn earlier_duplicate_key_anchor_stays_and_resolves_9263() -> Result<()> {
         (flow, "{&a k: 1, k: 2, b: *a, zz: 1}\n"),
         (bang, "&q 1: a\n\"1\": b\nc: *q\nzz: 1\n"),
         ("a: &v x\n*v : 1\nx: 2\n", "a: &v x\nx: 1\nx: 2\nzz: 1\n"),
-        ("k: &a 1\nk: 2\nb: *a\n", "k: 1\nk: 2\nb: 1\nzz: 1\n"),
+        ("k: &a 1\nk: 2\nb: *a\n", "k: &a 1\nk: 2\nb: *a\nzz: 1\n"),
     ] {
         rt(E, W, doc, out)?;
     }
