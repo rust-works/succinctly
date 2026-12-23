@@ -66,7 +66,27 @@ const COMMA: &[(&str, &str)] = &[
     (".a.n |= [(select(false) | (3, key)), 1]", r#"{"a":{"n":[3,1],"o":{"p":2}},"l":[3,4]}"#),
     (".a.n |= [select(false) | (3, key) | . + 1]", r#"{"a":{"n":[4],"o":{"p":2}},"l":[3,4]}"#),
     (".a.n |= [select(true) | (key, 3)]", r#"{"a":{"n":["n",3],"o":{"p":2}},"l":[3,4]}"#),
+    (r#".a |= [select(false) | (key + "x", {"k": key}, "k\(key)", 3)]"#, r#"{"a":["k",3],"l":[3,4]}"#),
     (".a |= [(select(.n), select(.o)) | (key, 3)]", r#"{"a":["a","a",3,3],"l":[3,4]}"#),
+];
+
+/// A union after a stage with several outputs runs each branch over them all, whatever a branch re-emits.
+#[rustfmt::skip]
+const ORDER: &[(&str, &str)] = &[
+    (".l |= [(select(true), select(true)) | (key, [select(false) | 5])]", r#"{"a":{"n":1,"o":{"p":2}},"l":["l","l",[5],[5]]}"#),
+    (".a |= [(key, 3) | (., [select(false) | 5])]", r#"{"a":["a",3,[5],[5]],"l":[3,4]}"#),
+    (".a |= [(select(.n), select(.o)) | (key, [.zz[]? | 7])]", r#"{"a":["a","a",[7],[7]],"l":[3,4]}"#),
+    (".a |= [(key, 3) | (., (select(false) | 5))]", r#"{"a":["a",3,5],"l":[3,4]}"#),
+    (".a |= [(select(.n), select(.o)) | (key, [select(false) | (3, key)])]", r#"{"a":["a","a",[3],[3]],"l":[3,4]}"#),
+];
+
+/// What a nested update re-emitted is no answer of the filter around it, and it reads from where it stands.
+#[rustfmt::skip]
+const NESTED: &[(&str, &str)] = &[
+    (".a |= (.o |= [(select(false) | 5), (.p | key)] | [.o, (.n | path)])", r#"{"a":[[5,"p"],["a","n"]],"l":[3,4]}"#),
+    (".a |= (.o |= [(select(false) | 5), (.p | key)] | [.o, (.n | path), key])", r#"{"a":[[5,"p"],["a","n"],"a"],"l":[3,4]}"#),
+    (r#".a |= (.o |= [(select(false) | 5), (.p | key)] | {"o": .o, "k": (.n | path), "me": key})"#, r#"{"a":{"o":[5,"p"],"k":["a","n"],"me":"a"},"l":[3,4]}"#),
+    (".a |= [(select(false) | 5), (.n | key), (.o |= path)]", r#"{"a":[5,"n",{"n":1,"o":["a","o"]}],"l":[3,4]}"#),
 ];
 
 fn check(rows: &[(&str, &str)]) -> Result<()> {
@@ -99,6 +119,24 @@ fn so_does_one_in_a_later_stage_or_a_nested_update_9421() -> Result<()> {
 #[test]
 fn a_union_of_a_read_and_a_literal_reemits_the_literal_alone_9421() -> Result<()> {
     check(COMMA)
+}
+
+#[test]
+fn a_union_keeps_its_branch_order_over_a_list_9421() -> Result<()> {
+    check(ORDER)
+}
+
+#[test]
+fn a_nested_update_that_reemitted_leaves_the_filter_around_it_alone_9421() -> Result<()> {
+    check(NESTED)
+}
+
+#[test]
+fn an_error_in_a_union_after_an_empty_stage_still_raises_9421() -> Result<()> {
+    let filter = ".a |= [select(false) | (error(key), 3)]";
+    let (stdout, _, code) = run_yq_stdin_with_stderr(filter, DOC, &["-o=json", "-I=0"])?;
+    assert_eq!((stdout.as_str(), code), ("", 1));
+    Ok(())
 }
 
 #[test]

@@ -24652,44 +24652,8 @@ fn eval_each_yq_read_only_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// holds the `Expr::Pipe`, or `None` for a sub-slice, which is walked.
 /// A pipe [`super::eval_generic::yq_owned_pipe_walks`] admits, through the context-list walk
 /// (#8111).
-///
-/// The walk re-emits a stage as it stands, so in a positioned filter it would write a `key` that
-/// became a literal (`.a |= [select(false) | (3, key)]` is `[3]` in yq, #9421). Where it re-emitted
-/// in such a pipe, the pipe runs again by the route that decides it as written.
 #[inline(never)]
 fn eval_each_walked_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    exprs: &PipeStages,
-    value: StandardJson<'a, W>,
-    optional: bool,
-    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
-) -> Flow {
-    let reads_position = matches!(
-        yq_rhs_reemit::as_written(exprs),
-        Ok(Some(written)) if needs_path_context(&written)
-    );
-    if !reads_position {
-        return walk_pipe::<W, S>(exprs, value, optional, sink);
-    }
-    let mut items = Vec::new();
-    let (flow, reemitted) = yq_empty_reemit::track(|| {
-        walk_pipe::<W, S>(exprs, value.clone(), optional, &mut |item| {
-            items.push(item);
-            Demand::Continue
-        })
-    });
-    if reemitted {
-        return eval_each_yq_ordered_pipe::<W, S>(exprs, value, optional, sink);
-    }
-    for item in items {
-        if matches!(sink(item), Demand::Stop) {
-            return Flow::Stopped { pending: None }; // patchcov: coverage tolerate-line reason="an update's filter is read to its end in yq mode, so no consumer around it stops"
-        }
-    }
-    flow
-}
-
-/// The walk of [`eval_each_walked_pipe`].
-fn walk_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     exprs: &[Expr],
     value: StandardJson<'a, W>,
     optional: bool,
@@ -74433,6 +74397,22 @@ impl UpdatePos<'_> {
         at
     }
 
+    /// Where the updates nested in `filter`, which stands here, take their own positions from.
+    fn nested_base(&self, filter: &Expr) -> Vec<OwnedValue> {
+        match self.alias {
+            // #9352: an update below an alias stands where the anchor does.
+            Some(target) if !updates_its_own_input(filter) => self.at(&target.anchor).path,
+            _ => self.path.clone(),
+        }
+    }
+
+    /// [`pre`](Self::pre) for those updates, where one of them climbs.
+    fn shared_pre(&self) -> Option<(Rc<OwnedValue>, usize)> {
+        self.pre
+            .filter(|_| self.shares_pre)
+            .map(|pre| (Rc::clone(pre), self.base_len))
+    }
+
     /// The position of `component` inside the value this one describes.
     fn child(&self, component: OwnedValue) -> Self {
         let mut path = vec_with_capacity(self.path.len() + 1);
@@ -75155,7 +75135,13 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     // One that cannot be placed runs over its target as if that were the document.
     let pos = pos.filter(|pos| !pos.placed || ancestors.is_some());
     let first_output = |body: &Expr, as_written: Option<&Expr>| match &ancestors {
-        Some((pos, ancestors)) => eval_placed_multi_first::<S>(body, root, ancestors, pos, reentry),
+        // An empty stage in this filter is no concern of a filter around it, which asks the same.
+        Some((pos, ancestors)) => {
+            yq_empty_reemit::track(|| {
+                eval_placed_multi_first::<S>(body, root, ancestors, pos, reentry)
+            })
+            .0
+        }
         None => eval_owned_multi_first_as::<S>(body, as_written, root, reentry),
     };
     let run = || {
@@ -75173,15 +75159,12 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     let output = match pos {
         Some(pos) => super::eval_generic::with_absolute_update_base(
             // A placed filter's own positions are absolute, and its nested updates extend those.
-            match pos.alias {
-                _ if pos.placed => Vec::new(),
-                // #9352: an update below an alias stands where the anchor does.
-                Some(target) if !updates_its_own_input(filter_expr) => pos.at(&target.anchor).path,
-                _ => pos.path.clone(),
+            if pos.placed {
+                Vec::new()
+            } else {
+                pos.nested_base(filter_expr)
             },
-            pos.pre
-                .filter(|_| pos.shares_pre)
-                .map(|pre| (Rc::clone(pre), pos.base_len)),
+            pos.shared_pre(),
             run,
         )?,
         // #8039: an update that names no position for a filter that reads one leaves the prefix
@@ -79449,11 +79432,17 @@ impl PlacedFilter<'_> {
         let positioned = position_filter_at::<YqSemantics>(&written, pos).ok()?;
         let positioned = reroot_positioned_filter::<YqSemantics>(positioned, self.input, reentry);
         let _scope = yq_rhs_reemit::enter_positioned(&positioned, &written);
-        Some(eval_owned_multi_first_as::<YqSemantics>(
-            &positioned,
-            Some(&written),
-            self.input,
-            reentry,
+        Some(super::eval_generic::with_absolute_update_base(
+            pos.nested_base(&written),
+            pos.shared_pre(),
+            || {
+                eval_owned_multi_first_as::<YqSemantics>(
+                    &positioned,
+                    Some(&written),
+                    self.input,
+                    reentry,
+                )
+            },
         ))
     }
 
