@@ -5572,9 +5572,15 @@ fn is_string_literal(expr: &Expr) -> bool {
 /// owns, so the burden of proof sits on the destructive answer.
 /// Whether an `Expr::Update` body replaces its target with a fresh literal (#6861, #8462).
 fn update_replaces_with_literal(expr: &Expr) -> bool {
-    let id_lit = |e: &Expr| {
-        matches!(strip_parens(e), Expr::Assign { path, value }
-            if matches!(strip_parens(path), Expr::Identity) && is_closed_literal(value))
+    let id_lit = |e: &Expr| match strip_parens(e) {
+        Expr::Assign { path, value } => {
+            matches!(strip_parens(path), Expr::Identity) && is_closed_literal(value)
+        }
+        Expr::Builtin(Builtin::SetPath(p, v)) => {
+            matches!(strip_parens(p), Expr::Array(i) if array_literal_items(i).is_empty())
+                && is_closed_literal(v)
+        }
+        _ => false,
     };
     match strip_parens(expr) {
         Expr::Pipe(stages) => is_closed_literal(expr) || stages.iter().any(id_lit),
