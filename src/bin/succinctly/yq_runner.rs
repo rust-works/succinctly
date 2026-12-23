@@ -20362,6 +20362,12 @@ enum MetaEffect {
     /// on `a: 1 # x` => `a: 1`).
     LineComment(Option<String>),
     Style(&'static str),
+    /// `... style = "x"` on the keys of the mapping at the write's path (#7069), those it had when
+    /// the write ran: see [`restyle_keys`].
+    KeyStyle {
+        style: &'static str,
+        keys: Vec<String>,
+    },
     /// `tag = "!!str"` (#2796): the text the right-hand side gave, applied as go-yaml's encoder
     /// does ([`apply_tag`]): written unless it is the tag the scalar resolves to anyway, and
     /// `!!str` quotes a scalar that would read back as another type. An empty text clears the tag.
@@ -20420,7 +20426,8 @@ struct ResolvedMetaWrite {
     batch: usize,
     path: Vec<MetaPathStep>,
     /// The write addresses the mapping *key* node of the member at `path` (`...` visits those;
-    /// `..` and a path do not) rather than its value (#2796).
+    /// `..` and a path do not) rather than its value (#2796). For [`MetaEffect::KeyStyle`] it is
+    /// every key of the mapping at `path` (#7069).
     on_key: bool,
     effect: MetaEffect,
 }
@@ -23458,7 +23465,84 @@ fn resolve_meta_assign_writes(
             .map_or_else(SharedNodes::default, SharedNodes::of)
             .into(),
     };
-    resolve_pipeline_writes(&stages, root_value, true, true, nodes, sink, &mut out).then_some(out)
+    if !resolve_pipeline_writes(&stages, root_value, true, true, nodes, sink, &mut out) {
+        return None;
+    }
+    // `""` and `"flow"` keep each key's type, so only a quoting style is held to this.
+    if out.iter().any(|write| {
+        matches!(write.effect, MetaEffect::KeyStyle { style, .. } if !matches!(style, "" | "flow"))
+    }) && !keeps_restyled_keys(&stages, &mut 0)
+    {
+        sink.report(
+            DiagStyle::Yq,
+            &keys_style_unsupported(
+                "a later stage other than a navigation, a `select`, `PATH.key = SCALAR` or \
+                 `del(PATH.key)`",
+            ),
+            &no_location(),
+        );
+        return None;
+    }
+    Some(out)
+}
+
+/// Whether every stage after a `... style = "x"` leaves each mapping it restyled its own keys
+/// (#7069). Those are restyled by their text once the whole filter has run, so a stage that can put
+/// another key of the same text there would hand it the style, and a quoted `1` is no longer `1`.
+///
+/// `reached` is 0 up to that write, 1 after it, 2 after a `PATH.key = SCALAR`, from where only a
+/// one-step write surely makes no new mapping, and 3 after a `del` or a navigation, from where none
+/// does.
+#[cold]
+#[inline(never)]
+fn keeps_restyled_keys(stages: &[&Expr], reached: &mut u8) -> bool {
+    fn names_a_key(path: &Expr) -> bool {
+        match path {
+            Expr::Field(_) => true,
+            Expr::Paren(inner) => names_a_key(inner),
+            Expr::Pipe(steps) => lands_on_a_node(path) && steps.last().is_some_and(names_a_key),
+            _ => false,
+        }
+    }
+    stages.iter().all(|stage| {
+        let stage = strip_parens(stage);
+        let kept = match stage {
+            Expr::MetaAssign { target, slot, .. } => {
+                let branches = jq::yq_meta_target_branches(target);
+                if matches!(slot, MetaSlot::Style)
+                    && branches.iter().any(|b| values_under_dots(b).is_some())
+                {
+                    *reached = (*reached).max(1);
+                }
+                !matches!(slot, MetaSlot::KeyName)
+            }
+            Expr::As { body, .. } if reachable_meta_assigns(&[stage]) > 0 => {
+                let mut inner = Vec::new();
+                flatten_pipe_stages(body, &mut inner);
+                keeps_restyled_keys(&inner, reached)
+            }
+            // The binding's body is not looked into.
+            Expr::YqAsWithOuter(_) if reachable_meta_assigns(&[stage]) > 0 => return false,
+            Expr::Assign { path, value } => {
+                let one_step = matches!(strip_parens(path), Expr::Field(_));
+                let kept = matches!(strip_parens(value), Expr::Literal(_))
+                    && names_a_key(path)
+                    && *reached < if one_step { 3 } else { 2 };
+                *reached = if *reached == 1 { 2 } else { *reached };
+                kept
+            }
+            Expr::Builtin(Builtin::Select(_) | Builtin::SortKeys(_)) => true,
+            _ if is_value_identity_stage(stage) => true,
+            _ => {
+                *reached = if *reached > 0 { 3 } else { 0 };
+                match stage {
+                    Expr::Builtin(Builtin::Del(path)) => names_a_key(path),
+                    _ => lands_on_a_node(stage),
+                }
+            }
+        };
+        kept || *reached == 0
+    })
 }
 
 /// Whether `expr` asks which document or file it is on.
@@ -24300,6 +24384,34 @@ impl SharedNodes {
         at
     }
 
+    /// Those of `found`, what a descent names parents first, that are nodes of the collection above
+    /// them: `...` stops at an alias, and does not visit what a `<<` brings in (#7069).
+    #[cold]
+    #[inline(never)]
+    fn own_nodes(
+        &self,
+        found: Vec<(Vec<MetaPathStep>, bool)>,
+        value: &OwnedValue,
+    ) -> Vec<(Vec<MetaPathStep>, bool)> {
+        let all: BTreeSet<Vec<MetaPathStep>> = found.iter().map(|(path, _)| path.clone()).collect();
+        let mut shared: BTreeSet<Vec<MetaPathStep>> = BTreeSet::new();
+        let mut own = Vec::with_capacity(found.len());
+        for (path, on_key) in found {
+            if let Some((step, above)) = path.split_last() {
+                if all.contains(above) {
+                    let mut here = self.node_at(above.to_vec(), value);
+                    here.push(step.clone());
+                    if shared.contains(above) || self.node_at(path.clone(), value) != here {
+                        shared.insert(path);
+                        continue;
+                    }
+                }
+            }
+            own.push((path, on_key));
+        }
+        own
+    }
+
     /// Forget what `stage`, run over `before`, no longer leaves where it was. A value write takes the
     /// aliases at or under its targets and those whose anchor is under one, `explode` the aliases at
     /// or under its targets, and a `del` what it removes, with all that moves up in a list it
@@ -24492,12 +24604,20 @@ impl SharedNodes {
             if let (Some(s), Some(c)) = (shared, owned_value_at_mut(value, &dst)) {
                 *c = s;
             }
+            let note = match owned_value_at(value, anchor) {
+                Some(OwnedValue::Object(source)) => source.key_note(key).cloned(),
+                _ => None,
+            };
+            if let Some(OwnedValue::Object(members)) = owned_value_at_mut(value, mapping) {
+                members.set_key_note(key, note);
+            }
             let snap = comment_tree_at_path(tree, &tree_steps_of(anchor)).map(|ap| {
                 let mut child = ap.field(key).clone();
                 strip_declared_anchors(&mut child);
-                (child, ap.key_comment(key).map(str::to_owned))
+                let written = ap.key_meta(key).cloned();
+                (child, ap.key_comment(key).map(str::to_owned), written)
             });
-            if let (Some((child, kc)), Some(mp)) = (
+            if let (Some((child, kc, written)), Some(mp)) = (
                 snap,
                 comment_tree_at_path_mut(tree, &tree_steps_of(mapping)),
             ) {
@@ -24508,6 +24628,7 @@ impl SharedNodes {
                     Some(c) => mp.set_key_comment(key, c),
                     None => mp.clear_key_comment(key),
                 }
+                mp.copy_key_style(key, written.as_ref());
             }
         }
         for (alias, anchor) in &self.aliases {
@@ -24580,6 +24701,25 @@ struct MetaWriteForm<'t> {
     own_nodes: bool,
 }
 
+/// The value nodes a target that ends in `...` visits, as a target of its own: `.a | ...` is
+/// `.a | ..` (#7069), and so is `.a | ... | .`. `None` for any other target.
+fn values_under_dots(target: &Expr) -> Option<Expr> {
+    match target {
+        Expr::Paren(inner) => values_under_dots(inner),
+        Expr::RecursiveDescentWithKeys => Some(Expr::RecursiveDescent),
+        Expr::Pipe(stages) => {
+            let (last, prefix) = stages.split_last()?;
+            if matches!(strip_parens(last), Expr::Identity) {
+                return values_under_dots(&Expr::pipe(prefix.to_vec()));
+            }
+            let mut stages = prefix.to_vec();
+            stages.push(values_under_dots(last)?);
+            Some(Expr::pipe(stages))
+        }
+        _ => None,
+    }
+}
+
 /// Resolve one `Expr::MetaAssign` stage against `current`, the document it
 /// runs on, pushing one [`ResolvedMetaWrite`] per candidate onto `out`.
 /// Returns `false` (after reporting via `sink`) only on a genuine
@@ -24606,20 +24746,24 @@ fn resolve_one_meta_assign(
     // `...` (#2796) names the same value positions `..` does, plus the key node of every
     // mapping member: those are the candidates a clearing write needs for the comments above
     // and below an entry (`# mid\nb: 2`), which yq keeps on the key.
-    let with_keys = matches!(target, Expr::RecursiveDescentWithKeys);
+    let bare_dots = matches!(target, Expr::RecursiveDescentWithKeys);
     // `(PATH | key)` addresses the key node of the member `PATH` names (#2796).
     let key_prefix = target.key_node_prefix();
     // A union of targets (`((.a | key), .b)`), including one inside a pipe
     // (`(.m | (., {"a": 1}.a))`, `((.n, {"a": 1}.a) | .)`, `(.n, ({"a": 1}, {"a": 2}).a)`),
     // takes each branch on its own (#6792, #9314).
     let branches = jq::yq_meta_target_branches(target);
+    // `... style = "x"`, `(.a | ...) style = "x"` and `(.b, ...) style = "x"` restyle the keys of
+    // each mapping `...` visits (#7069).
+    let restyles_keys = matches!(slot, WritableSlot::Style)
+        && branches.iter().any(|b| values_under_dots(b).is_some());
+    let with_keys = bare_dots || restyles_keys;
     let mixed_keys = key_prefix.is_none()
-        && !with_keys
         && branches.len() > 1
         && branches
             .iter()
             .any(|branch| branch.key_node_prefix().is_some());
-    if (with_keys || key_prefix.is_some() || mixed_keys)
+    if ((bare_dots && !restyles_keys) || key_prefix.is_some() || mixed_keys)
         && matches!(
             slot,
             WritableSlot::Style
@@ -24640,6 +24784,15 @@ fn resolve_one_meta_assign(
         );
         return false;
     }
+    if restyles_keys && form.update && !is_closed_literal(value) {
+        // The right side would be read on each key node, which the key's text does not stand for.
+        sink.report(
+            DiagStyle::Yq,
+            &keys_style_unsupported("`|=` with a right side that is not a literal"),
+            &no_location(),
+        );
+        return false;
+    }
     // A key target keeps the members only: the key of a sequence item is its index, not a node.
     let key_target = key_prefix.is_some() || mixed_keys;
     let mut paths: Vec<(Vec<MetaPathStep>, bool)> = Vec::new();
@@ -24647,8 +24800,9 @@ fn resolve_one_meta_assign(
     let mut saw_built_branch = false;
     for branch in &branches {
         let branch_prefix = (!with_keys).then(|| branch.key_node_prefix()).flatten();
-        let path_target = if with_keys {
-            Expr::RecursiveDescent
+        let under_dots = with_keys.then(|| values_under_dots(branch)).flatten();
+        let path_target = if let Some(values) = &under_dots {
+            values.clone()
         } else if let Some(prefix) = &branch_prefix {
             prefix.clone()
         } else {
@@ -24684,6 +24838,7 @@ fn resolve_one_meta_assign(
             }
             continue;
         }
+        let found_from = paths.len();
         paths.extend(
             found
                 .iter()
@@ -24691,6 +24846,22 @@ fn resolve_one_meta_assign(
                 .filter(|path| !is_key || matches!(path.last(), Some(MetaPathStep::Key(_))))
                 .map(|path| (path, is_key)),
         );
+        if restyles_keys && under_dots.is_some() {
+            if !form.positions.is_empty() {
+                let own = form
+                    .positions
+                    .own_nodes(paths.split_off(found_from), current);
+                paths.extend(own);
+            }
+            let mappings: Vec<_> = paths[found_from..]
+                .iter()
+                .filter(|(path, _)| {
+                    matches!(owned_value_at(current, path), Some(OwnedValue::Object(_)))
+                })
+                .map(|(path, _)| (path.clone(), true))
+                .collect();
+            paths.extend(mappings);
+        }
     }
     if paths.is_empty() {
         if saw_built_branch && !with_keys {
@@ -24701,7 +24872,7 @@ fn resolve_one_meta_assign(
             || with_keys
             || !raise_meta_assign_without_target(slot, value, current, sink);
     }
-    if with_keys {
+    if bare_dots && !restyles_keys {
         let mut keys = Vec::new();
         for (path, _) in &paths {
             if let Some(OwnedValue::Object(obj)) = owned_value_at(current, path) {
@@ -25008,6 +25179,21 @@ fn resolve_one_meta_assign(
                 }
             }
             WritableSlot::Style => match validate_style(&s) {
+                Some("tagged") if on_key => {
+                    sink.report(
+                        DiagStyle::Yq,
+                        &keys_style_unsupported("the style `tagged`"),
+                        &no_location(),
+                    );
+                    return false;
+                }
+                Some(style) if on_key => {
+                    let mut keys = Vec::new();
+                    if let Some(OwnedValue::Object(members)) = owned_value_at(current, &path) {
+                        keys.extend(members.keys().map(str::to_owned));
+                    }
+                    MetaEffect::KeyStyle { style, keys }
+                }
                 Some(style) => MetaEffect::Style(style),
                 None => {
                     sink.report(
@@ -25131,7 +25317,10 @@ fn apply_meta_assign_writes(
     }
     // #9414, #9464: keep aliases (on retypes) and merging mappings synchronized with mutated anchors.
     let retypes = |write: &ResolvedMetaWrite| {
-        matches!(write.effect, MetaEffect::Style(_) | MetaEffect::Tag(_))
+        matches!(
+            write.effect,
+            MetaEffect::Style(_) | MetaEffect::KeyStyle { .. } | MetaEffect::Tag(_)
+        )
     };
     let has_retype = writes.iter().any(retypes);
     let mut following = if holds_merge_record(tree) || (has_retype && holds_alias_mark(tree)) {
@@ -25337,6 +25526,7 @@ fn apply_meta_assign_writes(
                     node.meta_mut().style = final_style;
                 }
             }
+            MetaEffect::KeyStyle { style, keys } => restyle_keys(node_value, node, style, keys)?,
             MetaEffect::Anchor(name) => match name {
                 Some(name) => {
                     node.meta_mut().clear_alias_mark();
@@ -25369,6 +25559,111 @@ fn apply_meta_assign_writes(
     }
     if followers_dirty {
         following.follow(value, tree);
+    }
+    Ok(())
+}
+
+/// The error of a `... style = "x"` whose keys this cannot write as yq does (#7069).
+fn keys_style_unsupported(what: &str) -> EvalError {
+    EvalError::new(format!(
+        "`... style = ...` is not yet supported for the mapping keys with {what} (#7069)"
+    ))
+}
+
+/// `... style = STYLE` on `keys`, the keys of the mapping `value` (`node` is its tree), as go-yaml
+/// writes a key of that style (#7069).
+///
+/// - `""` and `"flow"` strip the quoting, which is `-P`'s rule but for the YAML 1.1 bool words
+///   (`"yes"` is `yes` here): a key that would read as another type stays quoted.
+/// - `"double"` and `"single"` quote every key, a number or a bool included.
+/// - `"literal"` and `"folded"` are double quotes, since a simple key cannot be a block scalar.
+///
+/// The earlier entries of a repeated key are left alone, as `...` visits the last one only, and so
+/// are an alias key and the members a `<<` brings in, which are the anchor's nodes.
+#[cold]
+#[inline(never)]
+fn restyle_keys(
+    value: &mut OwnedValue,
+    node: &mut CommentTree,
+    style: &'static str,
+    keys: &[String],
+) -> Result<(), EvalError> {
+    let OwnedValue::Object(members) = value else {
+        return Ok(());
+    };
+    if node.alias_name().is_some() {
+        return Ok(());
+    }
+    let quote = match style {
+        "single" => "single",
+        "double" | "literal" | "folded" => "double",
+        _ => "",
+    };
+    let local: Option<BTreeSet<String>> = node.meta().merge_record().map(|record| {
+        let slots = record.slots.iter();
+        slots
+            .filter_map(|slot| match slot {
+                MergeSlotRecord::Local(key) => Some(key.clone()),
+                MergeSlotRecord::Merge(_) => None,
+            })
+            .collect()
+    });
+    if !quote.is_empty() && (local.is_some() || node.key_style("<<") == KEY_STYLE_PLAIN_MERGE) {
+        return Err(keys_style_unsupported(
+            "a quoted style and a `<<` merge key",
+        ));
+    }
+    if local.is_some() && style != "flow" {
+        // `...` visits the `[*a, *b]` of a merge key too.
+        let meta = node.meta().clone().with_merge_block_style();
+        *node.meta_mut() = meta;
+    }
+    for key in keys {
+        if !members.contains_key(key)
+            || node.key_alias(key).is_some()
+            || local.as_ref().is_some_and(|local| !local.contains(key))
+        {
+            continue;
+        }
+        let refused = if matches!(members.key_note(key), Some(KeyNote::Collection(_))) {
+            "a list or a mapping as a key"
+        } else if !quote.is_empty()
+            && node.key_anchor(key).is_some()
+            && !key_reads_as_string(node, key)
+        {
+            // An alias of the key would be the string too, which the value of its node is not.
+            "a quoted style and an anchor on a key that is not a string"
+        } else if quote != "double" && key.contains(['\u{85}', '\u{2028}', '\u{2029}']) {
+            // Bare, the key does not read back, and in single quotes it reads back as another.
+            "a Unicode line break in a key"
+        } else if quote == "single" && !can_single_quote(key) {
+            "the style `single` and a character single quotes cannot hold"
+        } else if matches!(style, "literal" | "folded") && !go_yaml_key_is_simple(key) {
+            "a block scalar style and a key that holds a line break or is over 128 bytes"
+        } else {
+            ""
+        };
+        if !refused.is_empty() {
+            return Err(keys_style_unsupported(refused));
+        }
+        node.restyle_key(key, quote);
+        // The key's note says which entry of a repeated key the record above is of, and what the
+        // key reads as: quoted, `1` is the string `"1"`, and `!!int 1` without its tag is `1`.
+        let untagged = node.key_tag(key).is_none();
+        match members.key_note(key) {
+            Some(KeyNote::Plain) if !quote.is_empty() => {
+                members.set_key_note(key, Some(KeyNote::Str));
+            }
+            Some(KeyNote::Tagged(_)) if untagged => {
+                let note = if quote.is_empty() {
+                    KeyNote::Plain
+                } else {
+                    KeyNote::Str
+                };
+                members.set_key_note(key, Some(note));
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
