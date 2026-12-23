@@ -6625,6 +6625,7 @@ ruled out), even though real yq supports every one of them:
   The text stays on the alias line in every such document, also where yq would not lose it (`k: # q` above a block `k`).
   The alias refusals of the bullet above are unchanged: an alias with a line comment of its own, and an alias that names a mapping or sequence, where yq writes `k: c # q`.
   This covers a write only: a line comment the source document has on such a key is still held for a later line, as in yq ([#8999](https://github.com/rust-works/succinctly/issues/8999)).
+  Where a write replaces such a comment, the old text is still printed on the later line, where yq drops it.
 - **The clearing forms are written** ([#2796](https://github.com/rust-works/succinctly/issues/2796),
   part 1): `head_comment = ""`, `foot_comment = ""`, `comments = ""` and `line_comment = ""`,
   `=` or `|=`, on any target, and `...` (yq's recursive descent that also visits mapping
@@ -7827,6 +7828,7 @@ too ([#4384](https://github.com/rust-works/succinctly/issues/4384)): a scalar, q
 or empty `? b # own` shows it ahead of its own on every route, and a key that is itself a
 collection (`? [1, 2]`) does not take it, as in yq, but still reads as `""`.
 Since [#8999](https://github.com/rust-works/succinctly/issues/8999), a key line comment whose value is a flow collection (empty or non-empty), an alias, or a scalar with its own line comment is held in go-yaml's `key_line_comment` slot on both routes — moving both comments onto the next eligible mapping entry (`b: {c: 1}` / `d: 3 # floated` / `# own`), or dropping them when nothing follows — matching yq v4.53.3.
+A key line comment that a filter writes on an alias member stays on the alias line instead ([#9348](https://github.com/rust-works/succinctly/issues/9348)).
 A node's tag and quoting style are lost only on the routes that rebuild a sequence or mapping from document nodes and keep none of its presentation, which
 [#9171](https://github.com/rust-works/succinctly/issues/9171) still tracks (a write to a built sequence, a built-mapping write outside the replay, an entry with several values, arithmetic that changes a bound scalar's value, a further slice after a stage that reads a slice, an element read out of a slice into a construction).
 Within a sequence or mapping built from nodes, an earlier occurrence of a repeated key (ADR-0027) keeps its own value's comment, tag and quoting since ADR-0030 P2's fifth slice (`.m as $x | [$x]` over `a: 1 # first` / `a: 2 # second` prints `a: 1 # first`, as yq does), the presentation of the members of an earlier occurrence that is itself a collection since #9190 (`k:` / `  a: 1 # lc` / `  # c2` / `k: 2` through `. as $m | [$m]` keeps both comments), and its value's anchors and aliases (including inside nested container members) since #5426 (`k: &a 1` / `j: *a` / `k: 2` through `. as $m | [$m]` prints `k: &a 1` / `j: *a`, as yq does).
