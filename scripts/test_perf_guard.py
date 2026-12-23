@@ -382,7 +382,7 @@ class SyntheticFixtureRowTests(unittest.TestCase):
                                  self.read(pattern), pattern)
 
     def test_the_records_are_past_the_lazy_prefix(self):
-        # 256 KiB is `LAZY_PREFIX_BYTES` (src/bin/succinctly/jq_runner.rs): a shorter file is read
+        # 256 KiB is `LAZY_PREFIX_BYTES` (src/bin/succinctly/jq_runner/lazy_start.rs): a shorter file is read
         # whole, where a 10 MB file of records is read a window at a time.
         (ndjson,) = self.read("records-ndjson")
         self.assertGreater(len(ndjson), 256 * 1024)

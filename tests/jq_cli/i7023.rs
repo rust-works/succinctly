@@ -6,7 +6,7 @@
 //!
 //! The files are over 4 MiB (the smallest `-R` reads in windows; the lazy route takes anything past
 //! its 256 KiB front). Which runs take the routes, and that they hold a window and not the file, is
-//! pinned in `jq_runner.rs` (`a_lone_source_read_in_windows_*_7023`, `raw_lines_read_in_windows_*_7023`).
+//! pinned in `jq_runner/tests.rs` (`a_lone_source_read_in_windows_*_7023`, `raw_lines_read_in_windows_*_7023`).
 
 use anyhow::Result;
 

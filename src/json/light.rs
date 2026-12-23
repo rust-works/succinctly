@@ -3799,7 +3799,7 @@ fn decode_json_key_yq(s: &JsonString<'_>) -> Result<String, JsonError> {
 /// than accepting `1`. All confirmed live against jq 1.7.1.
 ///
 /// **Only used for top-level document splitting** (the CLI's own
-/// `find_json_values`, `src/bin/succinctly/jq_runner.rs`) -- a
+/// `find_json_values`, `src/bin/succinctly/jq_runner/json_split.rs`) -- a
 /// malformed *top-level* input must error (#1171), matching real jq's
 /// own behavior. Do **not** reuse this for a number reached while
 /// materializing an already-recognized container's *nested* value: that
@@ -3900,7 +3900,7 @@ pub fn number_literal_end(text: &[u8], start: usize) -> Option<usize> {
 /// Companion to [`number_literal_end`], and used by the same **top-level
 /// document splitting** caller (`find_json_values` /
 /// `scan_one_json_token` / [`container_end`], in
-/// `src/bin/succinctly/jq_runner.rs`), for the same reason: one validated
+/// `src/bin/succinctly/jq_runner/json_split.rs`), for the same reason: one validated
 /// implementation instead of independently-maintained copies. It lives in
 /// the library rather than beside its caller because `crate::util` is
 /// `pub(crate)`, so the SIMD scanner below is not reachable from the binary.
@@ -4032,7 +4032,7 @@ fn next_string_special<const PREFIX: usize>(bytes: &[u8], i: usize) -> usize {
 /// `U+0000`-`U+001F` byte.
 ///
 /// This is the top-level document splitter's container walk
-/// (`find_json_values`, `src/bin/succinctly/jq_runner.rs`). It is structural,
+/// (`find_json_values`, `src/bin/succinctly/jq_runner/json_split.rs`). It is structural,
 /// not a validator: only this container's own `open`/`close` pair moves the
 /// depth (a `]` inside `{...}` is ignored), and string contents are skipped by
 /// exactly [`string_literal_end`]'s rule -- the string ends at the first
@@ -4490,7 +4490,7 @@ fn jq_literal_run_end(text: &[u8], start: usize) -> usize {
 /// Where the number token starting at `start` ends, under jq 1.7.1's own
 /// reader, for the **top-level document splitter** (#2877).
 ///
-/// The caller is `scan_one_json_token` (`src/bin/succinctly/jq_runner.rs`,
+/// The caller is `scan_one_json_token` (`src/bin/succinctly/jq_runner/json_split.rs`,
 /// and through it `--seq`). The answer is either [`number_literal_end`]'s
 /// decimal grammar, or -- when that finds no number -- one of decNumber's
 /// special values. `None` when the bytes at `start` are neither, so a
@@ -4895,7 +4895,7 @@ fn json_decode_failure(e: JsonError) -> StreamFailure {
 /// (`,`/`:`), skipping whitespace, with nothing else in between.
 ///
 /// Originally the CLI-only heart of #1643's `print_json` check
-/// (`src/bin/succinctly/jq_runner.rs`); relocated here for #1677 so
+/// (`src/bin/succinctly/jq_runner/json_printer.rs`); relocated here for #1677 so
 /// [`DocumentCursor::preceding_delimiter_ok`] (below) and the CLI printer
 /// share one definition instead of drifting into two.
 ///
@@ -4919,7 +4919,7 @@ fn json_decode_failure(e: JsonError) -> StreamFailure {
 ///
 /// `pub`, not `pub(crate)`: the CLI binary (`src/bin/succinctly/`) is a
 /// separate crate that only sees this library's public surface, and it is
-/// the other caller of this exact check (`jq_runner.rs`'s `print_json`).
+/// the other caller of this exact check (`jq_runner/json_printer.rs`'s `print_json`).
 /// Not re-exported from the crate root -- an internal detail for this
 /// crate's own two evaluators, not part of the supported library API.
 pub fn preceding_gap_ok(text: &[u8], child_start: usize, expected: Option<u8>) -> bool {
@@ -5075,7 +5075,7 @@ fn last_open_before(words: &[u64], end: usize) -> Option<usize> {
 
 /// Whether nothing but whitespace separates `gap_start` (a container's last
 /// scalar child's own already-known span end) from `close_char` (`]`/`}`) --
-/// #1576/#1676, mirroring `src/bin/succinctly/jq_runner.rs`'s own
+/// #1576/#1676, mirroring `src/bin/succinctly/jq_runner/json_checks.rs`'s own
 /// `trailing_gap_ok`/`validate_json_delimiters`. Catches a trailing `,`
 /// (`[1,2,]`, `{"a":1,}`) that [`stream_json_pretty`]'s own leading-delimiter
 /// check (run *before* each child) can't: there is no next child to run it
@@ -5195,7 +5195,7 @@ fn scalar_end_pos<W: AsRef<[u64]> + Clone>(
 ///   [`write_json_string_pretty`]'s `write_json_body_jq` arm, never the
 ///   `_ascii` writer (see that function, `src/json/light.rs`). ASCII
 ///   output is produced by an entirely separate route in
-///   `src/bin/succinctly/jq_runner.rs` (`format_json`/`write_output_jq_value`)
+///   `src/bin/succinctly/jq_runner/` (`format_json`/`write_output_jq_value`)
 ///   that materializes an `OwnedValue` and never calls `stream_json` at
 ///   all when `-a` is set -- confirmed at both of `stream_json`'s two
 ///   callers in that file: the M2 fast path's own gate excludes
@@ -5219,7 +5219,7 @@ fn scalar_end_pos<W: AsRef<[u64]> + Clone>(
 ///   this scan *accepts*: an invalid-UTF-8 key has no decoded form to be
 ///   confused about, and the caller's own `from_utf8` rejects the whole
 ///   span before anything is echoed. Two tiers, on the same threshold
-///   `src/bin/succinctly/jq_runner.rs`'s own `spans_repeat` splits on
+///   `src/bin/succinctly/jq_runner/object_fields.rs`'s own `spans_repeat` splits on
 ///   (#2919 review; one shared [`PAIRWISE_SPAN_SCAN_LIMIT`] and one shared
 ///   [`key_span_fingerprint`] since #2608's review, both in
 ///   `src/jq/document.rs` beside the [`KeyHashes`] the two sites already
@@ -5791,7 +5791,7 @@ fn scan_canonical_number(bytes: &[u8], pos: usize) -> Option<usize> {
 ///
 /// The library cannot simply assume it: [`JsonIndex::build`] does no UTF-8
 /// validation at all, and only the CLI substitutes invalid input ahead of
-/// indexing (`utf8_lossy_document`, `src/bin/succinctly/jq_runner.rs`), so a
+/// indexing (`utf8_lossy_document`, `src/bin/succinctly/jq_runner/input_locations.rs`), so a
 /// library caller can hand a `JsonCursor` a buffer with any byte in it.
 fn scan_json_string_span(
     bytes: &[u8],
@@ -6378,7 +6378,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for JsonCursor<'a, W> {
 
     /// #2211: reuses the same `trailing_gap_ok` primitive this module's own
     /// `empty_container_gap_ok` free function already runs for
-    /// `stream_json`/`stream_json_pretty`, and `jq_runner.rs`'s copy already
+    /// `stream_json`/`stream_json_pretty`, and `jq_runner/json_printer.rs`'s copy already
     /// runs for `print_json` -- one gap-scanning definition, three entry
     /// points shaped for what each caller already has in hand (this one:
     /// only the container's own cursor and which bracket closes it, no
@@ -7849,7 +7849,7 @@ fn stream_json_pretty<W: AsRef<[u64]> + Clone, Out: core::fmt::Write>(
     // `to_owned_at_depth`/`to_owned_cursor_at_depth`, so it doesn't get
     // either of those functions' own `assert_nesting_depth` guard for
     // free. Matches `print_json`'s own choice (`src/bin/succinctly/
-    // jq_runner.rs`, its own doc comment explains why in detail) rather
+    // jq_runner/json_printer.rs`, its own doc comment explains why in detail) rather
     // than `to_owned_at_depth`'s: this writer, like `print_json`, already
     // streams partial output before a leaf can fail, so a catchable error
     // is required, not a panic -- and `MAX_VALUE_TREE_DEPTH` (384), not
@@ -8903,7 +8903,7 @@ fn stream_json_field<W: AsRef<[u64]> + Clone, Out: core::fmt::Write>(
 /// pre-escaped with a `\` and so never reach this fast path at all).
 /// `del_unsafe` below is what keeps such a span containing a raw DEL byte
 /// off this path (#2591/#2985 -- the three sibling call sites in
-/// `src/bin/succinctly/jq_runner.rs`'s own `print_json`, tracked in #2592,
+/// `src/bin/succinctly/jq_runner/json_printer.rs`'s own `print_json`, tracked in #2592,
 /// and this function's own `JqPreserveInput` gap, tracked in #2985, are
 /// both fixed now too).
 fn write_json_string_pretty<Out: core::fmt::Write>(
@@ -8969,7 +8969,7 @@ fn write_json_string_pretty<Out: core::fmt::Write>(
 /// `stream_owned_value_json_with`'s infinite-value handling.
 ///
 /// #1576 review: mirrors `JqCompatFormatter`/`PreserveFormatter::
-/// format_raw_number` (`src/bin/succinctly/jq_runner.rs`) exactly, rather
+/// format_raw_number` (`src/bin/succinctly/jq_runner/json_printer.rs`) exactly, rather
 /// than the narrower `is_valid_number`-only gate an earlier revision of
 /// this function used -- that gate rejected a leading-dot span (`.500`)
 /// outright, where real jq (and this crate's own `print_json`) accepts it

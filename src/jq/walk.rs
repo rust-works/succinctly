@@ -336,7 +336,7 @@ pub fn builtin_kids(builtin: &Builtin) -> BuiltinKids<'_> {
 /// sub-expressions (if any) are declared, keeping this function honest
 /// alongside `builtin_kids` as the set grows, rather than silently treating
 /// a new variant as a leaf. `rewrite_namespaced_calls`
-/// (`src/bin/succinctly/jq_runner.rs`) is exactly this shape's motivating
+/// (`src/bin/succinctly/jq_runner/module_loader.rs`) is exactly this shape's motivating
 /// caller (#1505): before it existed, that function's own `Builtin`
 /// traversal ended in `Expr::Builtin(_) => expr`, so a namespaced call
 /// inside any of the 82 sub-expression-carrying builtins (`map`, `select`,
@@ -1175,7 +1175,7 @@ pub fn map_subexprs(expr: &Expr, mut f: &mut dyn FnMut(&Expr) -> Expr) -> Expr {
 /// For a def body sourced from an `include`d module or `~/.jq` (#2774) --
 /// the parser itself has no notion of which file it is reading, so every
 /// `Loc` it builds starts with `file: None`, and `ModuleLoader` (in
-/// `src/bin/succinctly/jq_runner.rs`) calls this once per module-sourced def
+/// `src/bin/succinctly/jq_runner/module_loader.rs`) calls this once per module-sourced def
 /// body after parsing, with that module's own canonical path.
 ///
 /// Built on [`map_subexprs`] rather than a dedicated match, so a future

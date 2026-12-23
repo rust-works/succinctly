@@ -58,9 +58,9 @@ impl Terminator {
 
     /// Write this terminator to an `io::Write` sink. `write_all` rather
     /// than `writeln!(writer)` for the newline case -- this is
-    /// jq_runner.rs's own default-output-path terminator write, not just
+    /// jq_runner/write_output.rs's own default-output-path terminator write, not just
     /// yq's occasional doc-separator one, so it keeps the exact zero-
-    /// formatting-overhead shape jq_runner.rs used before this hoist
+    /// formatting-overhead shape jq_runner/write_output.rs used before this hoist
     /// rather than detouring through `fmt::Arguments` machinery on every
     /// value.
     pub fn write_io<W: std::io::Write>(self, writer: &mut W) -> std::io::Result<()> {
@@ -2872,7 +2872,7 @@ mod tests {
         // NaN has no fallback text and stays "null" in jq mode; a computed
         // Infinity (no source literal) renders jq's own DBL_MAX text
         // instead, matching #1087's fix to `value.rs`'s `to_json` and
-        // `jq_runner.rs`'s CLI formatters -- this is the third formatter
+        // `jq_runner/json_printer.rs`'s CLI formatters -- this is the third formatter
         // that needed the identical split.
         let opts = JsonFormatOpts {
             mark_nan_for_color: false,

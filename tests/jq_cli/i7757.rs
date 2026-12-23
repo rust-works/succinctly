@@ -5,7 +5,7 @@
 //! document, so `printf '[2,]\n' | succinctly jq -c -e '.,1'` printed the parse error and then `1`
 //! (jq: the error only), `.,.` reported the fault twice, and a string the run without `-e`
 //! forwards (#5308) raised. Every route now records an output's truthiness through one function
-//! after the write (`observe_exit_status` in `jq_runner.rs`), so the two runs cannot part.
+//! after the write (`observe_exit_status` in `jq_runner/write_output.rs`), so the two runs cannot part.
 //!
 //! The rows were captured from jq 1.7.1 (`/usr/bin/jq` on macOS and on Linux) and jq 1.8.2, which
 //! agree on every one: with and without `-e` they print the same stdout and stderr, and `-e` maps

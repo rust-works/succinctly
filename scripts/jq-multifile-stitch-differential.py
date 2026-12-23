@@ -5,7 +5,7 @@ a parse error caught by `try input catch`, and the lines `input_line_number` nam
 
 jq reads its input files as ONE concatenated byte stream, with a line count and 4095-byte reads
 per file; succinctly indexes each file on its own and stitches an open token onto the next file
-(`stitch_json_file_seams` in `src/bin/succinctly/jq_runner.rs`). Every seam bug found so far came
+(`stitch_json_file_seams` in `src/bin/succinctly/jq_runner/seams.rs`). Every seam bug found so far came
 from a stream no hand-written row had: a value split across files with a newline inside it, an
 invalid UTF-8 byte in the moved bytes, a malformed container that closes, a number run into a
 keyword, a fault met in bytes that came from the previous file. This generates such streams,

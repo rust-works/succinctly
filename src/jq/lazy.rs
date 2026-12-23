@@ -577,7 +577,7 @@ impl<'a, W: Clone + AsRef<[u64]>> JqValue<'a, W> {
     /// pattern.
     ///
     /// For a **CLI-output-boundary** call site (`write_output_jq_value`'s
-    /// materialize arm, `jq_runner.rs`; `-e`'s exit-status check was the
+    /// materialize arm, `jq_runner/write_output.rs`; `-e`'s exit-status check was the
     /// other until #7757, which made it read only truthiness) rather
     /// than the evaluator's own hot recursion, where a panic stays deliberate
     /// -- the identical split [`super::eval_generic::check_nesting_depth`]
@@ -2002,7 +2002,7 @@ mod tests {
     /// [`materialize_panics_past_nesting_depth_limit_1021`]'s checked twin.
     /// Reports past `MAX_VALUE_TREE_DEPTH` as an ordinary `Err` instead of
     /// panicking, the way a CLI-output-boundary call site
-    /// (`jq_runner.rs`'s `write_output_jq_value` and `-e`'s exit-status
+    /// (`jq_runner/write_output.rs`'s `write_output_jq_value` and `-e`'s exit-status
     /// check) needs -- confirmed live before this fix that `-e` alone on
     /// deeply-nested input leaked Rust's raw panic backtrace to stderr
     /// ahead of the clean, correctly exit-5'd diagnostic.
@@ -2457,7 +2457,7 @@ mod tests {
     /// cases at depth > 0 -- e.g. `[keys_unsorted]`/`{x: keys_unsorted}`
     /// forced to materialize by `--sort-keys`/`-C` at the CLI boundary
     /// (`write_output_jq_value`'s "complex output" branch in
-    /// `jq_runner.rs`), rather than `lazy_keys_array_to_owned` being called
+    /// `jq_runner/write_output.rs`), rather than `lazy_keys_array_to_owned` being called
     /// on a bare top-level `keys_unsorted` result.
     #[test]
     fn test_lazy_keys_array_nested_materialize_and_into_owned_1642() {
@@ -2602,7 +2602,7 @@ mod tests {
             .expect_err("a missing delimiter is not well-formed JSON");
     }
 
-    /// #1194: sibling of `jq_runner.rs`'s `standard_json_to_jq_value` and its
+    /// #1194: sibling of `jq_runner/json_checks.rs`'s `standard_json_to_jq_value` and its
     /// own `test_standard_json_to_jq_value_raises_on_malformed_top_level_value_1194`
     /// -- a bareword garbage token (`StandardJson::Error`, not a decode
     /// failure) raises through the cursor materializer's scalar fallback

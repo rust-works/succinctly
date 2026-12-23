@@ -2,7 +2,7 @@
 //! lazy route's 256 KiB front starts on that front all the same: the start reads on until the document
 //! ends and the rest is read a window at a time, where it used to read the whole source. Every row was
 //! checked against jq 1.7.1 on the same bytes (jq 1.8.2 answers the same). That the run holds a window
-//! and not the file is pinned in `jq_runner.rs`
+//! and not the file is pinned in `jq_runner/tests.rs`
 //! (`a_first_document_longer_than_the_front_still_starts_on_it_7447`).
 
 use anyhow::Result;

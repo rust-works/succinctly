@@ -7389,7 +7389,7 @@ fn test_json_input_quoted_numeric_looking_string_not_corrupted_996() -> Result<(
 /// `.[0]` which #442 already routed through the M2 cursor-streaming fast
 /// path. `eval_generic.rs` itself threads `GenericResult::OneCursor`/
 /// `ManyCursor` through these shapes correctly since #607 — but that alone
-/// wasn't enough for `yq`: unlike `jq_runner.rs`'s
+/// wasn't enough for `yq`: unlike `jq_runner/evaluation.rs`'s
 /// `generic_result_to_jq_values`, `evaluate_yaml_cursor` never special-cased
 /// cursor results, so `yq` kept collapsing duplicate keys. Fixed by widening
 /// `can_use_m2_streaming` so these shapes stream through the same fast path

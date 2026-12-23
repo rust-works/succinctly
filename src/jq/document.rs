@@ -656,7 +656,7 @@ pub trait DocumentCursor: Sized + Copy + Clone {
     /// `expected` is `None` (a container's first child), otherwise exactly
     /// one byte matching `expected` (`,` before a later array element or
     /// object key, `:` before an object field's value) — #1677, extending
-    /// #1643's CLI-only check (`jq_runner.rs`'s `print_json`) into the
+    /// #1643's CLI-only check (`jq_runner/json_printer.rs`'s `print_json`) into the
     /// evaluator itself, so `.[]`/`length`/`keys`/`add`/`to_entries`/plain
     /// field access all raise on a malformed delimiter too, not just a
     /// filter that re-serializes the container whole.
@@ -3274,7 +3274,7 @@ pub(crate) fn colon_after_key_end_ok<F: DocumentFields>(
 /// every pair of key spans.
 ///
 /// What it switches to instead is the caller's own business: a sort of one
-/// hash per key (`spans_repeat`, `src/bin/succinctly/jq_runner.rs`), or one
+/// hash per key (`spans_repeat`, `src/bin/succinctly/jq_runner/object_fields.rs`), or one
 /// [`KeyHashes::has_repeat`] table over the collected hashes
 /// (`scan_canonical_object_wide`, `src/json/light.rs`, #3333).
 ///
@@ -3307,7 +3307,7 @@ pub const PAIRWISE_SPAN_SCAN_LIMIT: usize = 16;
 /// content bytes into one word.
 ///
 /// That input contract is the whole of it, and both callers satisfy it
-/// verbatim: `jq_runner.rs`'s `PreparedField::raw` ("the key's raw source
+/// verbatim: `jq_runner/object_fields.rs`'s `PreparedField::raw` ("the key's raw source
 /// span, quotes included") and `light.rs`'s `bytes[i..after_key]` slice of
 /// the span its own `scan_json_string_span` just accepted.
 /// Nothing is decoded, so an escaped and an unescaped spelling of the same
@@ -3823,7 +3823,7 @@ fn repeated_hashes(mut hashes: Vec<u64>) -> (Vec<u64>, usize) {
 
 /// The values that occur more than once in `hashes`, sorted ascending and
 /// deduplicated: [`repeated_hashes`]'s list, for the printer's collapse
-/// (`jq_runner.rs`), which decodes only the keys that carry one (#7311).
+/// (`jq_runner/object_fields.rs`), which decodes only the keys that carry one (#7311).
 #[doc(hidden)]
 pub fn shared_key_hashes(hashes: Vec<u64>) -> Vec<u64> {
     repeated_hashes(hashes).0
@@ -4555,7 +4555,7 @@ fn keys_repeat_with<V: DocumentValue, C: DocumentCursor>(
 /// needs neither.
 ///
 /// It sorts every hash rather than asking [`any_hash_repeats`], which its
-/// siblings [`keys_repeat`] and `spans_repeat` (`jq_runner.rs`) do (#4169).
+/// siblings [`keys_repeat`] and `spans_repeat` (`jq_runner/object_fields.rs`) do (#4169).
 /// Measured on `keys_unsorted` over `wide` objects of 1.0 M to 2.0 M keys
 /// (this function only runs past the 786,432-key saturation point), the
 /// prefilter cut instructions by 6.5% but read -2.5% to +4.1% wall-clock on

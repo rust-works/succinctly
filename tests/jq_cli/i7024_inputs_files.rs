@@ -8,7 +8,7 @@
 //! first window of the third file are a fault, a bad escape and a document too deep for jq's parser
 //! (whose message names where in jq's input it is, counted past the files before it). A second set has
 //! the files meet inside a document and inside a number, which hands the rest of the stream to the eager
-//! reader. The unit differential in `jq_runner.rs` (`several_files_read_in_windows_read_as_read_whole_7024`)
+//! reader. The unit differential in `jq_runner/tests.rs` (`several_files_read_in_windows_read_as_read_whole_7024`)
 //! cuts streams at every byte; these rows are the end-to-end check at the route's real sizes.
 
 #![cfg(unix)]

@@ -905,7 +905,7 @@ pub enum Expr {
     /// a def sourced from an `include`d module or `~/.jq` (#2774) -- stamped
     /// onto every `Loc` in a module's parsed body by
     /// `ModuleLoader::ensure_module_loaded` and `ModuleLoader::new`
-    /// (`src/bin/succinctly/jq_runner.rs`), since the parser itself has no
+    /// (`src/bin/succinctly/jq_runner/module_loader.rs`), since the parser itself has no
     /// notion of which file it is reading.
     Loc {
         /// 1-based line number in the jq source

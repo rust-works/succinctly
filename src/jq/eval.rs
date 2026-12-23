@@ -298,7 +298,7 @@ pub trait EvalSemantics: Copy + Default {
     /// live-verified against jq 1.7.1 (`\xe0\x80\x80` -> one U+FFFD, not
     /// three). Document/raw-input decode (#1617) uses this same rule too,
     /// via a direct, unconditional call to `substitute_invalid_utf8_jq_style`
-    /// in the jq-only `jq_runner.rs` binary -- not gated on this const,
+    /// in the jq-only `jq_runner/input_reader.rs` binary -- not gated on this const,
     /// since that file has no `S: EvalSemantics` generic to read it from,
     /// but it agrees with `S = JqSemantics`'s value here by construction
     /// (jq-only binary, jq-only behavior).
@@ -319,7 +319,7 @@ pub trait EvalSemantics: Copy + Default {
     /// `@base64d`/`@urid` decode to. That rule is granularity-independent
     /// (it only asks how many bytes remain in the slice it was handed), so
     /// *what a caller passes* decides where the quirk fires, and every
-    /// caller now passes what real jq passes: `jq_runner.rs`'s
+    /// caller now passes what real jq passes: `jq_runner/input_reader.rs`'s
     /// `--raw-input` decode splits on `\n` first (#1742), and its JSON
     /// document/`--slurp`/`--seq` decode goes through
     /// `jq::utf8_document::substitute_invalid_utf8_jq_document`, which
@@ -147574,7 +147574,7 @@ mod remaining_inputs {
 
     /// Marks a queued document as having no real line to report -- jq's own
     /// parser lost its EOF position entirely for it (e.g. `--seq -s`'s
-    /// trailing-record drop, #1542). The CLI driver (`jq_runner.rs`) owns
+    /// trailing-record drop, #1542). The CLI driver (`jq_runner/input_locations.rs`) owns
     /// the *only* other place this same "no real position" concept exists
     /// (its own `UNKNOWN_LINE`, used to resolve the `(at ...)` error marker)
     /// -- shared here so both sides agree on one value instead of each

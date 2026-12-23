@@ -5658,7 +5658,7 @@ fn test_default_json_output_escapes_raw_del_byte_in_value_2591() -> Result<()> {
 
 /// #2591: same bug, but for an *object key* rather than a string value --
 /// a distinct fast-path call site (`PreparedField`'s own zero-copy check
-/// in `src/bin/succinctly/jq_runner.rs`) with the same shape of fix.
+/// in `src/bin/succinctly/jq_runner/object_fields.rs`) with the same shape of fix.
 #[test]
 fn test_default_json_output_escapes_raw_del_byte_in_key_2591() -> Result<()> {
     let input = "{\"xy\": 1}";
@@ -10598,7 +10598,7 @@ fn test_computed_index_target_error_after_pending_halt_still_streams_prefix() ->
 #[test]
 fn test_693_optional_around_stream_stops_at_the_first_error() -> Result<()> {
     // The `jq`/`yq` CLIs' default path evaluates through `eval_generic`'s
-    // native cursor-based evaluator (`jq_runner.rs`'s `evaluate_input`/
+    // native cursor-based evaluator (`jq_runner/evaluation.rs`'s `evaluate_input`/
     // `evaluate_bytes_streaming`), not the `eval.rs`-level `eval()` API
     // directly — so a fix that only touched `eval.rs` would leave this
     // reachable through the shipped binary. Verified against jq 1.7.1: `jq -n '[1,2,3]
@@ -15245,7 +15245,7 @@ fn test_keys_unsorted_lazy_output_140() -> Result<()> {
 /// decoding or sorting, while bare `keys`/`.[]`/`.[n]`/`first`/`last` stay
 /// byte-identical to today's eager-sorted output (`JqValue::LazyKeysArray`
 /// is document-order-only, so a sorted result never reaches it -- see the
-/// `generic_result_to_jq_values` fix in `jq_runner.rs`).
+/// `generic_result_to_jq_values` fix in `jq_runner/evaluation.rs`).
 #[test]
 fn test_keys_lazy_length_output_683() -> Result<()> {
     let input = r#"{"b":1,"a":2,"c":3}"#;
@@ -15462,7 +15462,7 @@ fn test_array_keys_unsorted_lazy_fallback_paths_684() -> Result<()> {
     Ok(())
 }
 
-/// The "original"/serde_json path (`evaluate_input` in `jq_runner.rs`,
+/// The "original"/serde_json path (`evaluate_input` in `jq_runner/evaluation.rs`,
 /// forced whenever `--sort-keys` disables the lazy-bytes path) has its own
 /// `GenericResult::LazyIndexRange` arm distinct from the lazy path's --
 /// exercise it directly rather than relying on incidental coverage from
@@ -15480,7 +15480,7 @@ fn test_array_keys_unsorted_sort_keys_path_684() -> Result<()> {
 }
 
 /// The top-level materializing boundary on the *lazy-bytes* path
-/// (`generic_result_to_jq_values` in `jq_runner.rs`) has its own
+/// (`generic_result_to_jq_values` in `jq_runner/evaluation.rs`) has its own
 /// `GenericResult::LazySeq` arm, reached only when the whole parsed query is
 /// itself `map(f)`/`keys_unsorted | map(f)` -- with no further pipe stage to
 /// resolve it into a narrower shape first (#725). Exercise the success and
@@ -15605,7 +15605,7 @@ fn test_input_dsv_streaming_halt_aborts_remaining_rows() -> Result<()> {
 fn test_lazyseq_map_halt_propagates_through_evaluate_input_sort_keys_path() -> Result<()> {
     // `evaluate_input`'s `GenericResult::LazySeq(seq) => match
     // seq.materialize_atomic() { ... Err(jq::Control::Halt(code)) =>
-    // sink.request_halt(code) ... }` arm (jq_runner.rs) is the non-lazy CLI
+    // sink.request_halt(code) ... }` arm (jq_runner/evaluation.rs) is the non-lazy CLI
     // path used whenever `-S`/`-s`/`-R`/`--color-output`/`--ascii-output`/
     // `--input-dsv` is set -- a separate copy of this match from the
     // default lazy-bytes path's own (see the next test). `keys_unsorted |
@@ -15634,7 +15634,7 @@ fn test_lazyseq_map_halt_propagates_through_evaluate_input_sort_keys_path() -> R
 fn test_lazyseq_map_halt_propagates_through_default_lazy_path() -> Result<()> {
     // `generic_result_to_jq_values`'s `GenericResult::LazySeq(seq) => match
     // seq.materialize_atomic() { ... Err(jq::Control::Halt(code)) =>
-    // sink.request_halt(code) ... }` arm (jq_runner.rs) is reached from the
+    // sink.request_halt(code) ... }` arm (jq_runner/evaluation.rs) is reached from the
     // *default* streaming-bytes CLI path (`evaluate_bytes_streaming`, used
     // for plain stdin/file input with none of -S/-s/-R/--color-output/
     // --ascii-output/--input-dsv set) -- a distinct site from `evaluate_input`'s own copy
@@ -25252,7 +25252,7 @@ fn test_valid_numbers_unaffected_by_966_validity_gate() -> Result<()> {
 
 /// #966 code review found the fix above didn't reach the CLI's actual
 /// *default* output path: `print_json`'s `JqCompatFormatter::format_raw_number`
-/// (`src/bin/succinctly/jq_runner.rs`) is what plain field access, `.[]`,
+/// (`src/bin/succinctly/jq_runner/json_printer.rs`) is what plain field access, `.[]`,
 /// and `select(...)` print through, completely bypassing `[.a]`-style
 /// materialization -- so `.a` alone was still echoing invalid JSON after
 /// the original fix. Now fixed at that call site directly (same
@@ -27909,7 +27909,7 @@ cover(1)"#,
 /// and the wording is jq's own. Captured from the pinned oracle
 /// (`/usr/bin/jq`, jq-1.7.1), which emits exactly these three lines --
 /// modulo trailing padding on the echoed source line, see
-/// `report_unresolved_calls` (`src/bin/succinctly/jq_runner.rs`).
+/// `report_unresolved_calls` (`src/bin/succinctly/jq_runner/compile_errors.rs`).
 #[test]
 fn test_func_call_arity_mismatch_reports_clean_error_1016() -> Result<()> {
     let (stdout, stderr, code) = run_jq_full(&["-c", "def f(x): x; f(1;2)"], Some("null"))?;
@@ -30310,7 +30310,7 @@ fn test_top_level_error_skips_site_in_unreferenced_def_3085() -> Result<()> {
 
 /// The variable twin of the test above -- an unreferenced `def`'s own `$x`
 /// reference must not steal the failing `$x`'s occurrence slot either.
-/// Closed by #3107 (`jq_runner.rs`'s `report_unbound_var` call site for the
+/// Closed by #3107 (`jq_runner/compile_errors.rs`'s `report_unbound_var` call site for the
 /// main filter used to keep its own failures-only counter instead of
 /// consuming `UnboundVar`'s already scope-aware `occurrence` field, which
 /// `check`'s unreferenced-def walk, #3085, already counts correctly).
@@ -32124,7 +32124,7 @@ fn test_transitive_include_chain_does_not_blow_up_2865() -> Result<()> {
 /// regardless (the issue's 14 x 4 x 2 chain: 680 MB peak RSS against jq's
 /// 2.5 MB, in release). Linking each dependency module once makes the
 /// processed program linear -- the unit test `link_size_guard_2955` in
-/// `jq_runner.rs` counts the nodes -- and this is the end-to-end row: the
+/// `jq_runner/tests.rs` counts the nodes -- and this is the end-to-end row: the
 /// issue's own two shapes, completing with jq's answers (both captured
 /// live). Modest on purpose: evaluation itself still visits `F^L` calls,
 /// as jq does, so a wall-clock bound would flake on a loaded CI box.
@@ -34507,7 +34507,7 @@ fn test_jq_tostring_special_floats_unaffected_by_yq_mode_fix_1060() -> Result<()
 /// #1087: a computed Infinity's direct `-c`/pretty JSON output (not just
 /// `tostring`'s *text*-format path, already correct since #1075) was
 /// `null` regardless of sign -- `JqCompatFormatter` (the default) and
-/// `PreserveFormatter` (`--preserve-input`) in `jq_runner.rs` both
+/// `PreserveFormatter` (`--preserve-input`) in `jq_runner/json_printer.rs` both
 /// hand-rolled the same `is_nan() || is_infinite() => "null"` collapse.
 /// Confirmed live against jq 1.7.1: `null | infinite` is
 /// `1.7976931348623157e+308`, not `null`; only NaN has no such
@@ -35801,7 +35801,7 @@ fn test_jq_bare_iterate_over_malformed_object_errors_1641() -> Result<()> {
     Ok(())
 }
 
-/// #1641: `print_json`'s `StandardJson::Error` arm (`jq_runner.rs`) now
+/// #1641: `print_json`'s `StandardJson::Error` arm (`jq_runner/json_printer.rs`) now
 /// raises through the same `MalformedJsonError` convention the sibling
 /// object-member check above it already uses, instead of silently printing
 /// `null`. This test used to pin the well-formed prefix the writer had
@@ -36043,7 +36043,7 @@ fn test_identity_writer_streams_or_materializes_by_gate_2720() -> Result<()> {
 /// whether after the last real child (`{"a":1,}`, `[1,2,]`) or inside an
 /// apparently-empty container (`{,}`, `[,]`). Was previously silently
 /// accepted (exit 0, comma dropped); see `trailing_gap_ok`'s doc comment in
-/// `jq_runner.rs` for the scoped fix. Verified against `/usr/bin/jq` 1.7.1,
+/// `src/json/light.rs` for the scoped fix. Verified against `/usr/bin/jq` 1.7.1,
 /// which rejects every one of these at exit 5.
 #[test]
 fn test_jq_trailing_leading_comma_now_rejected_1676() -> Result<()> {
@@ -36346,7 +36346,7 @@ fn test_jq_lazy_array_iterate_trailing_comma_streams_confirmed_prefix_first_2261
 }
 
 /// #2261: bare `keys_unsorted` over `{"a":1,}` -- the CLI's own
-/// `JqValue::LazyKeysArray` writer (`jq_runner.rs`) walks the keys with no
+/// `JqValue::LazyKeysArray` writer (`jq_runner/json_printer.rs`) walks the keys with no
 /// `Vec<String>` (#685), and the `bail_if_keys_malformed` check this fix
 /// extended only runs once that walk exhausts. It used to leave a truncated
 /// `["a"` on stdout. Since #3265 the record renders into a buffer first, so
@@ -39979,7 +39979,7 @@ fn test_jq_input_inside_included_module_seeds_the_queue_1309() -> Result<()> {
     Ok(())
 }
 
-// #1505: `rewrite_namespaced_calls` (`src/bin/succinctly/jq_runner.rs`) ended
+// #1505: `rewrite_namespaced_calls` (`src/bin/succinctly/jq_runner/module_loader.rs`) ended
 // its `Expr` traversal in `Expr::Builtin(_) => expr`, so a namespaced call
 // nested inside any of the 82 sub-expression-carrying builtins never got
 // rewritten from `Expr::NamespacedCall` to `Expr::FuncCall`, and evaluation
@@ -40121,7 +40121,7 @@ fn namespaced_pattern_key_module_dir() -> Result<tempfile::TempDir> {
     Ok(dir)
 }
 
-/// #2957: `rewrite_namespaced_calls` (`src/bin/succinctly/jq_runner.rs`) did
+/// #2957: `rewrite_namespaced_calls` (`src/bin/succinctly/jq_runner/module_loader.rs`) did
 /// not descend into `Expr::Reduce`/`Expr::Foreach`/`Expr::AsPattern`'s
 /// `Vec<Pattern>`, so a namespaced call reachable only from a computed
 /// destructuring key reached evaluation as a raw `Expr::NamespacedCall`
@@ -48594,7 +48594,7 @@ fn test_fromjson_lone_high_surrogate_key_no_longer_silently_collapses_2013() {
 }
 
 /// #2012: `--argjson`/`--jsonargs`' own value parser (`parse_json_value`,
-/// `src/bin/succinctly/jq_runner.rs`) is a *third*, independent surrogate
+/// `src/bin/succinctly/jq_runner/json_values.rs`) is a *third*, independent surrogate
 /// decoder from the two #2008 already fixed above -- it validates via
 /// `serde_json` first, which rejects a lone low surrogate outright, before
 /// this crate's own leniency (`json_bytes_to_owned_value_checked`, #2295)
@@ -54290,7 +54290,7 @@ fn test_unbound_variable_position_is_not_confused_by_a_string_literal_2734() -> 
 /// identical call-site shape mis-locating to the first, harmless occurrence,
 /// #2635/#2734) -- true when written, but stale once #2635 gave calls a
 /// resolver-computed `occurrence_index` and #3107 did the same for
-/// variables (`jq_runner.rs`'s `report_unbound_var` call site used to keep
+/// variables (`jq_runner/compile_errors.rs`'s `report_unbound_var` call site used to keep
 /// its own failures-only counter instead of consuming `UnboundVar`'s already
 /// scope-aware `occurrence` field, #3085). Both sides are byte-for-byte
 /// correct against the pinned oracle now, on the exact program structure
@@ -113536,7 +113536,7 @@ fn test_canonical_echo_stops_at_the_root_value_2608() -> Result<()> {
 /// re-render when it fails rather than raising an error of its own.
 ///
 /// The CLI cannot actually hand the gate invalid UTF-8 -- `utf8_lossy_document`
-/// (`src/bin/succinctly/jq_runner.rs`) substitutes U+FFFD before indexing,
+/// (`src/bin/succinctly/jq_runner/input_locations.rs`) substitutes U+FFFD before indexing,
 /// which is jq's own behaviour -- so what this pins is that the substitution
 /// still lands byte-for-byte where it did, through a gate that now has no
 /// opinion about UTF-8 of its own. Every expectation is captured live from
