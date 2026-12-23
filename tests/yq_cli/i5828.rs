@@ -159,6 +159,10 @@ fn literal_and_metadata_targets_propagate_errors_5828() -> Result<()> {
         (r#"style() = error("z")"#, TWO),
         (r#"style() += error("z")"#, TWO),
         (r#"(.a, style()) |= error("z")"#, TWO),
+        (r#"(style(), .a) |= error("z")"#, TWO),
+        (r#"(.a, 1) |= error("z")"#, TWO),
+        (r#"(1, .a) |= error("z")"#, TWO),
+        (r#"(1, 2) |= error("z")"#, TWO),
         (r#"(.a | style) |= error("z")"#, TWO),
         (r#"(.a | line) |= error("z")"#, TWO),
         (r#"(.a | style()) |= error("z")"#, TWO),
@@ -238,7 +242,7 @@ fn literal_and_metadata_targets_noop_when_rhs_succeeds_or_empty_5828() -> Result
     for &(filter, input) in &[
         ("1 |= 5", TWO),
         ("style() |= 5", TWO),
-        ("(.a | length) |= 5", "a: [1]\n---\na: [2]\n"),
+        ("(.a | length) |= 5", "a:\n  - 1\n---\na:\n  - 2\n"),
         ("((.a + 1) | style()) |= 5", TWO),
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &["--eval-all"])?;

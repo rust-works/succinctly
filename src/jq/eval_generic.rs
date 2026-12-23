@@ -44074,7 +44074,7 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                     }
                     for branch in branches.into_iter().rev() {
                         let update = Expr::Update {
-                            path: Box::new(branch.clone()),
+                            path: Box::new(super::eval::yq_union_branch_path(branch)),
                             filter: filter.clone(),
                         };
                         for state in states.iter_mut().rev() {

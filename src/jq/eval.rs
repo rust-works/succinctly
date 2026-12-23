@@ -72314,6 +72314,18 @@ fn yq_metadata_builtin_as_assign_path_error(path_expr: &Expr) -> Option<EvalErro
     .then(|| EvalError::new("'|' expects 2 args but there is 1"))
 }
 
+/// A branch split out of a union target (`(.a, style()) |= ...`) is never the bare metadata
+/// setter syntax yq refuses (`style |= ...`), so route it through `.` when `--eval-all` replays
+/// the union's branches (#5828).
+#[inline(never)]
+pub(crate) fn yq_union_branch_path(branch: &Expr) -> Expr {
+    if yq_metadata_builtin_as_assign_path_error(branch).is_some() {
+        Expr::Pipe(vec![Expr::Identity, branch.clone()].into())
+    } else {
+        branch.clone()
+    }
+}
+
 /// Turn `root` into a fresh empty object if it is `Null`, otherwise leave it
 /// untouched.
 ///
