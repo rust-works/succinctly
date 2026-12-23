@@ -2258,7 +2258,7 @@ fn yq_mantissa_end(bytes: &[u8], at: usize) -> Option<usize> {
 ///
 /// This is read where the parser would otherwise refuse at the literal itself: `1 -1e999` and
 /// `to_json(1e999)` are refused for the literal, where `1 -1` and `to_json(1.5)` are a bad
-/// expression. [`yq_first_number_error`] finds a literal anywhere else.
+/// expression. [`yq_first_lexer_error`] finds a literal anywhere else.
 /// The token is yq's (`-?[0-9]+(\.[0-9]+)?`, with an exponent only after one non-zero digit), and
 /// an exponent after any other mantissa is yq's lexer error at its `e` (`1 -12e5`, #9084); with no
 /// digit at `at` it is `None`.
@@ -2287,22 +2287,77 @@ fn yq_hex_out_of_range(digits: &str, at: usize) -> ParseError {
     )
 }
 
-/// The first number literal yq's lexer cannot read (#9083).
+/// The word alternatives of yq's lexer rules, in rule order, the first match winning
+/// (`lexer_participle.go`, v4.53.3; `_?` is an optional `_`). `as` shadows `ascii_upcase`, as it
+/// does in yq.
+const YQ_WORD_RULES: &str = "line_?comment lineComment head_?comment headComment \
+    foot_?comment footComment as ref length line column eval to_?number map_?values map filter \
+    pick omit flatten format_datetime now tz from_?unix to_?unix with_dtf error shuffle sortKeys \
+    sort_?keys array_?to_?map root from_?yaml from_?json to_?yaml to_?json from_?props \
+    to_?props from_?xml to_?xml from_?csv to_?csv from_?tsv to_?tsv load_?xml xml_?load \
+    load_?base64 load_?props load_?str str_?load load system splitDoc split_?doc select has \
+    unique_?by unique group_?by explode or and not ireduce join sub match capture test sort_?by \
+    sort first reverse any_c any all_c all contains split parents parent keys key is_?key \
+    file_?name fileName file_?index fileIndex fi path set_?path del_?paths to_?entries toEntries \
+    from_?entries fromEntries with_?entries withEntries with collect del style tag type kind \
+    anchor alias comments documentIndex document_?index di upcase ascii_?upcase downcase \
+    ascii_?downcase trim to_?string envsubst min max pivot";
+
+/// How many bytes of `rest` yq's lexer takes as one word token; `None` when no rule starts there.
+/// `env(..)` and `strenv(..)` are one token through the `)`, and `true`, `false` and `null` match
+/// in any case.
+#[cold]
+#[inline(never)]
+fn yq_word_token_len(rest: &str) -> Option<usize> {
+    let rule_len = |pattern: &str| {
+        let mut len = 0;
+        for (i, part) in pattern.split("_?").enumerate() {
+            len += usize::from(i > 0 && rest[len..].starts_with('_'));
+            if !rest[len..].starts_with(part) {
+                return None;
+            }
+            len += part.len();
+        }
+        Some(len)
+    };
+    let constant = ["true", "false", "null"].into_iter().find(|word| {
+        rest.get(..word.len())
+            .is_some_and(|text| text.eq_ignore_ascii_case(word))
+    });
+    if let Some(word) = constant {
+        return Some(word.len());
+    }
+    if rest.starts_with("env(") || rest.starts_with("strenv(") {
+        return rest
+            .find(')')
+            .filter(|&close| !rest[..close].ends_with('('))
+            .map(|close| close + 1);
+    }
+    YQ_WORD_RULES.split_ascii_whitespace().find_map(rule_len)
+}
+
+/// The first number literal yq's lexer cannot read (#9083), or the first text after a number or
+/// in a name with a digit that none of its rules takes (#9098: `1_000`, `12abc`, `x1e999`).
 ///
 /// yq lexes the whole program before it builds a tree, so this is reported ahead of a parse error
 /// anywhere in it. `input` is walked by yq's token rules only as far as they decide where a number
-/// can start: not in a comment, a string, a path element or a name. It is read for a program that
+/// can start and end: not in a comment, a string, a path element or a name. A name with no digit
+/// that does not follow a number is not judged, and `--jq-extensions` judges no name, as it reads
+/// jq's. It is read for a program that
 /// has already failed to parse, so it chooses among errors and never refuses a program.
 #[cold]
 #[inline(never)]
-fn yq_first_number_error(input: &str, jq_extensions: bool) -> Option<ParseError> {
+fn yq_first_lexer_error(input: &str, jq_extensions: bool) -> Option<ParseError> {
     let bytes = input.as_bytes();
     let run = |from: usize, keep: fn(u8) -> bool| {
         from + bytes[from..].iter().take_while(|&&b| keep(b)).count()
     };
     let is_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     let mut at = 0;
+    // Whether `at` follows a number token with only word tokens between.
+    let mut after_number = false;
     while at < bytes.len() {
+        let follows_number = core::mem::take(&mut after_number);
         match bytes[at] {
             b'#' => at = run(at, |b| b != b'\n'),
             b'"' => {
@@ -2323,17 +2378,38 @@ fn yq_first_number_error(input: &str, jq_extensions: bool) -> Option<ParseError>
                     .map(char::len_utf8)
                     .sum::<usize>();
             }
-            b'$' => at = run(at + 1, is_name),
-            b'0' if matches!(bytes.get(at + 1), Some(b'x' | b'X')) => {
+            // `@base64d` is a format name, and the `c`s and flags of `=c` and `*=nd` are part
+            // of the operator.
+            b'$' | b'@' => at = run(at + 1, is_name),
+            b'=' if bytes.get(at + 1) == Some(&b'=') => at += 2,
+            b'=' => at = run(at + 1, |b| b == b'c'),
+            b'*' => {
+                at += 1 + usize::from(bytes.get(at + 1) == Some(&b'='));
+                at = run(at, |b| b"+|?cdn".contains(&b));
+            }
+            b'0' if matches!(bytes.get(at + 1), Some(b'x' | b'X'))
+                && bytes.get(at + 2).is_some_and(u8::is_ascii_hexdigit) =>
+            {
                 let end = run(at + 2, |b| b.is_ascii_hexdigit());
                 let digits = &input[at + 2..end];
-                if !digits.is_empty() && i64::from_str_radix(digits, 16).is_err() {
+                if i64::from_str_radix(digits, 16).is_err() {
                     return Some(yq_hex_out_of_range(digits, at));
                 }
                 at = end;
+                after_number = true;
             }
             b if b.is_ascii_alphabetic() || b == b'_' => {
                 let end = run(at, is_name);
+                if !jq_extensions
+                    && (follows_number || bytes[at..end].iter().any(u8::is_ascii_digit))
+                {
+                    let Some(len) = yq_word_token_len(&input[at..]) else {
+                        return Some(yq_invalid_input_text(input, at));
+                    };
+                    at += len;
+                    after_number = follows_number;
+                    continue;
+                }
                 // `env(..)` and `strenv(..)` are one token: the name runs to the `)`.
                 let names_a_variable =
                     matches!(&input[at..end], "env" | "strenv") && bytes.get(end) == Some(&b'(');
@@ -2357,6 +2433,7 @@ fn yq_first_number_error(input: &str, jq_extensions: bool) -> Option<ParseError>
                         return error;
                     }
                     at = end;
+                    after_number = true;
                 }
                 None => at += 1,
             },
@@ -2366,7 +2443,7 @@ fn yq_first_number_error(input: &str, jq_extensions: bool) -> Option<ParseError>
 }
 
 /// The error yq reports for a program that stopped at `stopped`: its lexer's, if that has one no
-/// later in the program ([`yq_first_number_error`]).
+/// later in the program ([`yq_first_lexer_error`]).
 #[cold]
 #[inline(never)]
 fn yq_lexer_error_first(input: &str, stopped: ParseError, jq_extensions: bool) -> ParseError {
@@ -2374,7 +2451,7 @@ fn yq_lexer_error_first(input: &str, stopped: ParseError, jq_extensions: bool) -
     let lexed = stopped.message.starts_with("lexer: ")
         || stopped.message.starts_with("strconv.")
         || stopped.message.contains("is not part of yq's syntax");
-    match yq_first_number_error(input, jq_extensions) {
+    match yq_first_lexer_error(input, jq_extensions) {
         Some(found) if !lexed || found.position < stopped.position => found,
         _ => stopped,
     }
