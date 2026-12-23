@@ -2328,9 +2328,11 @@ fn yq_word_token_len(rest: &str) -> Option<usize> {
         return Some(word.len());
     }
     if rest.starts_with("env(") || rest.starts_with("strenv(") {
+        // The name between the parentheses is not empty, and may be a `(`.
+        let name_at = rest.find('(')? + 1;
         return rest
             .find(')')
-            .filter(|&close| !rest[..close].ends_with('('))
+            .filter(|&close| close > name_at)
             .map(|close| close + 1);
     }
     YQ_WORD_RULES.split_ascii_whitespace().find_map(rule_len)
@@ -2368,7 +2370,9 @@ fn yq_first_lexer_error(input: &str, jq_extensions: bool) -> Option<ParseError> 
                 at += 1;
             }
             // `..` and `...` are tokens of their own, with no key after them.
-            b'.' if bytes.get(at + 1) == Some(&b'.') => at = run(at, |b| b == b'.'),
+            b'.' if bytes.get(at + 1) == Some(&b'.') => {
+                at += 2 + usize::from(bytes.get(at + 2) == Some(&b'.'));
+            }
             // `.a1e999`, `.5`: a key. `."..."` is left to the string arm.
             b'.' if bytes.get(at + 1) != Some(&b'"') => {
                 at += 1;
@@ -2381,7 +2385,7 @@ fn yq_first_lexer_error(input: &str, jq_extensions: bool) -> Option<ParseError> 
             // `@base64d` is a format name, and the `c`s and flags of `=c` and `*=nd` are part
             // of the operator.
             b'$' | b'@' => at = run(at + 1, is_name),
-            b'=' if bytes.get(at + 1) == Some(&b'=') => at += 2,
+            b'=' | b'!' | b'<' | b'>' | b'+' | b'-' if bytes.get(at + 1) == Some(&b'=') => at += 2,
             b'=' => at = run(at + 1, |b| b == b'c'),
             b'*' => {
                 at += 1 + usize::from(bytes.get(at + 1) == Some(&b'='));
@@ -2399,7 +2403,14 @@ fn yq_first_lexer_error(input: &str, jq_extensions: bool) -> Option<ParseError> 
                 after_number = true;
             }
             b if b.is_ascii_alphabetic() || b == b'_' => {
-                let end = run(at, is_name);
+                // A name after a number is judged a token at a time, so its end is not read:
+                // reading it at each token of `1andandand..` would be quadratic.
+                let judged_after_number = follows_number && !jq_extensions;
+                let end = if judged_after_number {
+                    at
+                } else {
+                    run(at, is_name)
+                };
                 if !jq_extensions
                     && (follows_number || bytes[at..end].iter().any(u8::is_ascii_digit))
                 {
@@ -2407,12 +2418,14 @@ fn yq_first_lexer_error(input: &str, jq_extensions: bool) -> Option<ParseError> 
                         return Some(yq_invalid_input_text(input, at));
                     };
                     at += len;
-                    after_number = follows_number;
+                    // yq lexes on from here, so the rest of the name is judged too.
+                    after_number = true;
                     continue;
                 }
                 // `env(..)` and `strenv(..)` are one token: the name runs to the `)`.
+                // yq reads the `env(..)` of `notenv(a1)` after the `not`.
                 let names_a_variable =
-                    matches!(&input[at..end], "env" | "strenv") && bytes.get(end) == Some(&b'(');
+                    input[at..end].ends_with("env") && bytes.get(end) == Some(&b'(');
                 at = if names_a_variable {
                     run(end, |b| b != b')')
                 } else {

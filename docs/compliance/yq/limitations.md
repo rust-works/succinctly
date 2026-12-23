@@ -6943,6 +6943,8 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   `1e20`, `1.5e300` and a computed float in a bracket name the key of their own text in both.
   An earlier parse error does not hide it: as yq lexes the whole filter first, `1 -1 | 1e999` refuses the literal ([#9083](https://github.com/rust-works/succinctly/issues/9083)).
   The same holds for text after a number, or in a name with a digit, that no yq token takes (`1_000`, `12abc`, `x1e999` are `lexer: invalid input text`, [#9098](https://github.com/rust-works/succinctly/issues/9098)); `--jq-extensions` judges no name.
+  This applies only to a filter that already fails to parse here: `x1e999` alone parses, and is refused as an undefined function.
+  Where refused text that is not judged comes before judged text (`1 -1 | x ]a1`), the later one is reported here (`a1`), where yq reports the earlier one (`x`); both exit 1.
   Other text yq's lexer refuses, a name with no digit that does not follow a number among it (`1 -1 | abc`), still loses to an earlier parse error here; both exit 1.
   An exponent after any mantissa but one non-zero digit (`12e5`, `0e5`, `0.5e5`, `012e5`) is refused at its `e` as yq's lexer refuses it (`lexer: invalid input text "e5"`, [#9084](https://github.com/rust-works/succinctly/issues/9084)); `--jq-extensions` reads it as jq does.
   A `~` bracket key names the key spelled `~` since #8107, as in yq, where it used to read as `null` and reach a `null:` or `"null":` key: `.m[~] = 5` over `"null": c` adds `~: 5`, and `del(.m[~])`, `key`, `path` and a key rename through it reach the `~:` or `"~":` key alone.
@@ -8226,7 +8228,7 @@ Pinned in `tests/yq_cli/i6699.rs` and `tests/jq_cli/i6699.rs`.
 **Resolved ([#7998](https://github.com/rust-works/succinctly/issues/7998)):** a `-` directly followed by a digit is the sign of a number token.
 yq's lexer tries its number tokens (`-?\d+`, `-?\d+(\.\d+)`, `-?[1-9](\.\d+)?[Ee][-+]?\d+`) before `Subtract`, so `1 -16`, `1-16`, `.a -1` and `(1) -2` are a value and a negative number side by side, which yq refuses as `bad expression, please check expression syntax` (exit 1), and `succinctly yq` now refuses them with the same words where it subtracted before.
 A `-` before a space, a newline, a comment, `(`, `.` or another `-` is still a subtraction (`1 - 16`, `1 -.a`, `.a - -1`), a negative number where a value may start is unchanged (`1 + -1`, `[1,-1]`, `.[1:-1]`), and `succinctly jq` still subtracts (`1 -16` is `-15` in jq).
-Where yq's lexer fails first, on `-0` followed by `x1` or `e3` (`1 -0x1`, `1 -0e3`: `lexer: invalid input text "x1"`), the refusal here is the `bad expression` one; both exit 1.
+Where yq's lexer fails first, on `-0` followed by `x1` or `e3` (`1 -0x1`, `1 -0e3`: `lexer: invalid input text "x1"` and `"e3"`), the refusal here is the lexer's too since [#9098](https://github.com/rust-works/succinctly/issues/9098); under `--jq-extensions` `1 -0x1` is the `bad expression` one.
 Inside a pair group (`{("a": 1 -1)}`), the refusal makes the group be read again as a parenthesised expression, so it is reported at the `:` (`expected ')', found ':'`) where yq says `bad expression`; both exit 1.
 An unspaced keyword form (`length-1`, `true-1`, `null-1`) is read as a hyphenated name here (#1890), so it reports `length-1/0 is not defined` where yq says `bad expression`; both exit 1.
 Pinned in `tests/yq_cli/i7998.rs`.

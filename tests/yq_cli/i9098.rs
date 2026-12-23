@@ -29,6 +29,13 @@ fn a_number_suffix_no_rule_takes_is_the_lexer_error_9098() -> Result<()> {
         ("1 -1 | 1.5_0", "_0"),
         // `and` is a token of its own, and what follows it is judged next.
         ("1 -1 | 1andx", "x"),
+        ("1 -1 | and1andx", "x"),
+        // The `c` of `!=c..`, `>=c..` and the like is part of no operator.
+        ("1 -1 | .b >=col2", "col2"),
+        ("1 -1 | .b -=col2", "col2"),
+        // `...` and `..`, then a name.
+        ("1 -1 | .....x1", "x1"),
+        ("1 -0x1", "x1"),
         ("1 -1 | 1and2_", "_"),
         ("1 -1 | 1env", "env"),
         ("1 -1 | 1env()", "env()"),
@@ -64,6 +71,10 @@ fn text_yq_lexes_leaves_the_parse_error_9098() -> Result<()> {
         "1 -1 | .a *=nd .b",
         "1 -1 | .a =c 1",
         "1 -1 | .a == 1",
+        "1 -1 | .a !=column-1",
+        "1 -1 | 1env(()",
+        "1 -1 | ....x1",
+        "1 -1 | notenv(a1)",
         "1 -1 | env(x1e999) | strenv(a1b)",
     ] {
         refused_with(
