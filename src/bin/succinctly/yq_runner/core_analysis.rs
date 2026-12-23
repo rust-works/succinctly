@@ -1,0 +1,332 @@
+//! What [`evaluate_yaml_cursor_core`] works out about a program before it evaluates it: the
+//! document's aliases, the metadata writes, and which nodes a write touches.
+//!
+//! The write analysis has two halves, [`Rewrites`] and [`WriteAnalysis`], because the core enters
+//! the alias table between them: the first must not see it, and the second must.
+
+use super::*;
+
+/// The document before evaluation, for the alias table.
+pub(super) struct AliasContext {
+    pub(super) pristine: OwnedValue,
+    pub(super) groups: Vec<alias_identity::AliasGroup>,
+    pub(super) merged: Vec<jq::MergedMember>,
+    merged_mappings: Vec<jq::MergedMapping>,
+}
+
+impl AliasContext {
+    /// The context of the document at `cursor`, whose value is `pristine`.
+    pub(super) fn new<W: AsRef<[u64]> + Clone>(
+        pristine: OwnedValue,
+        cursor: YamlCursor<'_, W>,
+    ) -> Self {
+        let (merged, merged_mappings) = succinctly::yaml::collect_merge_info(cursor);
+        Self {
+            pristine,
+            groups: collect_alias_groups(cursor),
+            merged,
+            merged_mappings,
+        }
+    }
+
+    /// The table the evaluator's write entry points read.
+    pub(super) fn table(&self) -> alias_identity::AliasTable {
+        alias_identity::AliasTable::from_groups(self.groups.clone())
+            .with_merged(self.merged.clone())
+            .with_merged_mappings(self.merged_mappings.clone())
+            .with_pristine(self.pristine.clone())
+    }
+}
+
+/// Whether evaluating `expr` can write through an alias, so that it needs an [`AliasContext`].
+pub(super) fn needs_alias_context<W: AsRef<[u64]> + Clone>(
+    expr: &Expr,
+    cursor: YamlCursor<'_, W>,
+    has_aliases: bool,
+    alias_sensitive: bool,
+) -> bool {
+    let before_reads = has_aliases && !alias_sensitive && writes_before_reads(expr);
+    let branching_alias_write = has_aliases
+        && !alias_sensitive
+        && !before_reads
+        && (alias_identity::is_branching_alias_write(expr)
+            || navigated_write_may_share(expr, cursor)
+            || alias_identity::copied_or_bound_alias_write(expr)
+                .is_some_and(|src| src.is_none_or(|s| answers_hold_an_alias(s, cursor, true))))
+        && aliases_expand_within_bounds(&cursor);
+    has_aliases && (alias_sensitive || before_reads || branching_alias_write)
+}
+
+/// What the evaluation did to the alias table.
+pub(super) struct AliasOutcome {
+    pub(super) rebased: bool,
+    pub(super) rebased_groups: Vec<alias_identity::RebasedAliasGroup>,
+    pub(super) cleared_merges: Vec<Vec<OwnedValue>>,
+    pub(super) trimmed_merges: Vec<(Vec<OwnedValue>, Vec<usize>)>,
+    /// #9000, #9001: a write that replaced a container above an anchor or a merge source took the
+    /// sharing apart.
+    pub(super) detached: Option<alias_identity::DetachedTables>,
+}
+
+impl AliasOutcome {
+    /// Read the installed table, so it must be called before the guard that holds it is dropped.
+    pub(super) fn read() -> Self {
+        Self {
+            rebased: alias_identity::was_rebased(),
+            rebased_groups: alias_identity::rebased_groups(),
+            cleared_merges: alias_identity::cleared_merges(),
+            trimmed_merges: alias_identity::trimmed_merge_lists(),
+            detached: alias_identity::detached_tables(),
+        }
+    }
+}
+
+/// Resolve every `PATH <slot> = value` / `PATH <slot> |= filter` (#798) in `expr`.
+///
+/// This happens before evaluation begins, starting from the pristine
+/// document and re-evaluating each earlier pipe stage to reach the
+/// document each write actually sees -- comment/style/anchor never
+/// depend on which result document is being produced (unlike a real
+/// `set_path` write), so there's exactly one answer to compute
+/// regardless of how many results `expr` yields, and computing it now
+/// lets a validation failure (`unknown style bogus`) suppress the whole
+/// result the same way the core's own `sink.materialize` early returns
+/// already do, matching real yq's own "error, no document
+/// printed" contract for this case.
+///
+/// `None` is a write that was refused and reported.
+pub(super) fn meta_writes<W: AsRef<[u64]> + Clone>(
+    expr: &Expr,
+    cursor: YamlCursor<'_, W>,
+    presentation_sync_ctx: Option<&ResultWithComments>,
+    sink: &mut ErrorSink,
+    need_comments: bool,
+    has_aliases: bool,
+    allow_nav_meta_fallthrough: bool,
+) -> Option<Vec<ResolvedMetaWrite>> {
+    match presentation_sync_ctx {
+        Some((pristine, pristine_tree))
+            if need_comments || writes_tag(expr) || writes_explode(expr) =>
+        {
+            resolve_meta_assign_writes(
+                expr,
+                pristine,
+                || {
+                    has_aliases
+                        || cursor.index().has_explicit_tags()
+                        || succinctly::yaml::may_hold_merge_keys(cursor)
+                },
+                Some(pristine_tree),
+                sink,
+            )
+        }
+        Some(_) => Some(Vec::new()),
+        // A route that keeps no comments of its own (several results, a constructed value, a
+        // bind) cannot place a head, foot or `comments` write, and before #2796 raised for them
+        // from the evaluator: say so instead of printing without it. A route with no use for
+        // comments at all (`-o json`) has nothing to lose.
+        None if need_comments && writes_head_foot_or_comments(expr) => {
+            sink.report(
+                DiagStyle::Yq,
+                &EvalError::new(
+                    "head_comment/foot_comment/comments = ... is only supported as a top-level \
+                     pipe stage of a plain write (#2796)",
+                ),
+                &no_location(),
+            );
+            None
+        }
+        // The same refusal for a write behind a navigation (#2679) that
+        // `evaluate_yaml_cursor` did not take (a path to one existing node whose write reads no
+        // context of its own): `.[] | .b line_comment = "x"` places the comment on a node of a
+        // *navigated* subtree, which this route has no tree for, and it was dropped without a
+        // word -- the outcome #798's own triage ruled out. Only that shape: a write that a
+        // later stage replaces (`.a style = "double" | .a + 1`) has nothing to lose.
+        None if need_comments
+            && !allow_nav_meta_fallthrough
+            && meta_write_behind_navigation(expr) =>
+        {
+            sink.report(
+                DiagStyle::Yq,
+                &EvalError::new(
+                    "metadata assignment (line_comment/style/anchor = ...) is not supported \
+                     behind a navigation that is not a path to one existing node (`.a.b`, \
+                     `.[0]`), one that reads the node's own context (`key`, `path`, `line`, a \
+                     comment), a document with an alias in it, or a stage that calls a \
+                     `def` (#2679)",
+                ),
+                &no_location(),
+            );
+            None
+        }
+        // `tag =` has a value effect even under `-o json`, so a route that places no metadata
+        // write (a comma, a construction, a bind) refuses it too (#2796).
+        None if writes_tag(expr) => {
+            sink.report(
+                DiagStyle::Yq,
+                &EvalError::new(
+                    "tag = ... is only supported as a top-level pipe stage of a plain write \
+                     (#2796)",
+                ),
+                &no_location(),
+            );
+            None
+        }
+        None => Some(Vec::new()),
+    }
+}
+
+/// The program as the presentation passes read it, which is not always as it was written.
+pub(super) struct Rewrites<'e> {
+    expr: &'e Expr,
+    fold_write: Option<Expr>,
+    resolved_del: Option<Expr>,
+    resolved_chain: Option<ResolvedAssignChain>,
+}
+
+impl<'e> Rewrites<'e> {
+    /// Resolve the rewrites of `expr`. Must run before the alias table is entered.
+    pub(super) fn resolve<W: AsRef<[u64]> + Clone>(
+        expr: &'e Expr,
+        cursor: YamlCursor<'_, W>,
+        presentation_sync_ctx: Option<&ResultWithComments>,
+        alias_groups: &[alias_identity::AliasGroup],
+        int_keys_slice: &[Vec<OwnedValue>],
+        need_comments: bool,
+        has_aliases: bool,
+    ) -> Self {
+        // #9166: a fold that copies document nodes is read by the passes as the one write that
+        // copies them all. Not beside a `<<`, through which a path reaches another mapping's node.
+        let fold_write = presentation_sync_ctx
+            .filter(|_| need_comments && !succinctly::yaml::may_hold_merge_keys(cursor))
+            .and_then(|(pristine_value, tree)| {
+                fold_copies::as_one_write(expr, pristine_value, tree)
+            });
+        let mut rewrites = Self {
+            expr,
+            fold_write,
+            resolved_del: None,
+            resolved_chain: None,
+        };
+
+        // A value operand that is computed but still names one node (`.b // 0`, `select(true)`) or
+        // runs under `as` bindings (#5249, #8516, #8742) is resolved into static reads for staged
+        // reconciliation and the core's three presentation passes. Resolved before `alias_identity`
+        // is entered so probes run without mutating alias-sync state; skipped when `!need_comments`
+        // (e.g. `-o=json`) because no presentation is emitted.
+        rewrites.resolved_del =
+            presentation_sync_ctx
+                .filter(|_| need_comments)
+                .and_then(|(pristine_value, _)| {
+                    resolve_data_dels(rewrites.written(), cursor, pristine_value, has_aliases)
+                });
+        rewrites.resolved_chain = if need_comments {
+            presentation_sync_ctx.and_then(|(pristine_value, pristine)| {
+                resolve_computed_assign_value(
+                    rewrites.analysed(),
+                    pristine_value,
+                    pristine,
+                    alias_groups,
+                    int_keys_slice,
+                    succinctly::yaml::may_hold_merge_keys(cursor),
+                )
+            })
+        } else {
+            None
+        };
+        rewrites
+    }
+
+    /// The filter with a copying fold read as one write.
+    pub(super) fn written(&self) -> &Expr {
+        self.fold_write.as_ref().unwrap_or(self.expr)
+    }
+
+    /// [`Self::written`] with the `del`s that depend on the document's data resolved.
+    fn analysed(&self) -> &Expr {
+        self.resolved_del.as_ref().unwrap_or_else(|| self.written())
+    }
+
+    /// [`Self::analysed`] with computed right sides and `as` bindings resolved.
+    pub(super) fn pass_expr(&self) -> &Expr {
+        self.resolved_chain
+            .as_ref()
+            .map_or_else(|| self.analysed(), |r| &r.expr)
+    }
+
+    /// [`Self::pass_expr`] as [`drop_replaced_tagged_text`] reads it.
+    pub(super) fn drop_expr(&self) -> &Expr {
+        self.resolved_chain
+            .as_ref()
+            .map_or_else(|| self.analysed(), ResolvedAssignChain::drop_expr)
+    }
+
+    /// The copies of document nodes that `as` bindings carry.
+    pub(super) fn pristine_var_copies(&self) -> &[PristineVarCopy] {
+        self.resolved_chain
+            .as_ref()
+            .map_or(&[][..], |r| r.pristine_copies.as_slice())
+    }
+}
+
+/// Which nodes a write touches, and the stages it is reconciled in when once is not enough.
+pub(super) struct WriteAnalysis<'e> {
+    pub(super) write_targets: Vec<WriteTarget>,
+    pub(super) chained_stages: Option<Vec<ChainStage<'e>>>,
+    pub(super) array_rewrite_stages: Option<Vec<&'e Expr>>,
+}
+
+impl<'e> WriteAnalysis<'e> {
+    /// Analyse the program behind `rewrites`. Must run while the alias table is entered.
+    pub(super) fn of(
+        rewrites: &'e Rewrites<'_>,
+        presentation_sync_ctx: Option<&ResultWithComments>,
+        alias_groups: &[alias_identity::AliasGroup],
+        int_keys_slice: &[Vec<OwnedValue>],
+        has_aliases: bool,
+    ) -> Self {
+        // Which paths this write actually touches (#870), resolved from the AST alone. Computed
+        // only when there is a pristine tree to reconcile against at all, so a plain read pays
+        // nothing; `None` (a non-static path) reconciles exactly as it did before #870.
+        // #8234: a write whose right side yq never reads leaves the document as `PATH = null` does,
+        // so where its own targets cannot be told (a right side that is no literal, past a `[]`),
+        // the nodes it creates are those of that write (`.r["0"][] = error("m")` creates the string
+        // key `"0"`). Asked under the alias table, as the evaluator asks it.
+        let write_targets = presentation_sync_ctx
+            .and_then(|(pristine, _)| {
+                collect_write_targets_with_aliases_and_int_keys(
+                    rewrites.analysed(),
+                    Some(pristine),
+                    alias_groups,
+                    int_keys_slice,
+                )
+                .or_else(|| {
+                    let placeholder = jq::yq_unread_rhs_write(rewrites.expr, pristine)?;
+                    collect_write_targets_with_aliases_and_int_keys(
+                        &placeholder,
+                        Some(pristine),
+                        alias_groups,
+                        int_keys_slice,
+                    )
+                })
+            })
+            .unwrap_or_default();
+        // #7231: a chain that writes one node twice is reconciled a stage at a time, the
+        // presentation a copy brings included (the core's `staged` then keeps the whole-query copy
+        // pass from running). Not for a document with aliases, whose writes the evaluator redirects
+        // through them.
+        let chained_stages = presentation_sync_ctx
+            .filter(|_| !has_aliases)
+            .and_then(|_| chained_write_stages(rewrites.pass_expr(), &write_targets));
+        // #5431: stage-by-stage reconcile when a pipe modifies or deletes inside an array and then
+        // rewrites that array whole (prepend, append, reverse, sort, ...).
+        let array_rewrite_stages = presentation_sync_ctx
+            .filter(|_| !has_aliases)
+            .and_then(|(pristine, _)| array_rewrite_pipe(rewrites.pass_expr(), pristine));
+        Self {
+            write_targets,
+            chained_stages,
+            array_rewrite_stages,
+        }
+    }
+}

@@ -10,15 +10,6 @@ use super::*;
 /// they did before.
 const PICK_REPLAY_MAX_BYTES: usize = 1 << 20;
 
-/// The document before evaluation, for the alias table: its value, its alias groups, and its merged
-/// members and mappings.
-pub(super) type AliasSnapshot = (
-    OwnedValue,
-    Vec<alias_identity::AliasGroup>,
-    Vec<jq::MergedMember>,
-    Vec<jq::MergedMapping>,
-);
-
 /// What [`replay_presentation`] reads besides the results and the document.
 #[derive(Clone, Copy)]
 pub(super) struct ReplayInputs<'a> {
@@ -27,7 +18,7 @@ pub(super) struct ReplayInputs<'a> {
     pub(super) keep_merge_tree: bool,
     pub(super) keeps_scalar_tree: bool,
     pub(super) has_aliases: bool,
-    pub(super) alias_ctx: Option<&'a AliasSnapshot>,
+    pub(super) alias_ctx: Option<&'a AliasContext>,
     pub(super) alias_groups: &'a [alias_identity::AliasGroup],
 }
 
@@ -99,14 +90,7 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
         && (keeps_scalar_tree || matches!(docs[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
     {
         let input = to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok();
-        let _trace_alias_guard = alias_ctx.map(|(pristine, groups, merged, merged_mappings)| {
-            alias_identity::enter(
-                alias_identity::AliasTable::from_groups(groups.clone())
-                    .with_merged(merged.clone())
-                    .with_merged_mappings(merged_mappings.clone())
-                    .with_pristine(pristine.clone()),
-            )
-        });
+        let _trace_alias_guard = alias_ctx.map(|ctx| alias_identity::enter(ctx.table()));
         let reshaped = input
             .as_ref()
             .and_then(|input| reshape_presentation::trace_with_aliases(expr, input, alias_groups));
