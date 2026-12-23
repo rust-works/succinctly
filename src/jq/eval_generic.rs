@@ -68066,7 +68066,7 @@ fn try_yq_slice_array_meta_sink<S: EvalSemantics, V: DocumentValue>(
                 Some(*c),
                 sink,
             ),
-            PathNode::Owned(v, None) => {
+            PathNode::Owned(v, _) => {
                 let mut rest_pipe = RestPipe::new(rest);
                 continue_owned_pipe_generic::<S, V>(&mut rest_pipe, (**v).clone(), optional, sink)
             }
@@ -75023,6 +75023,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                         }
                     }
                 }
+                SliceMembers::Meta(_) => {} // patchcov: coverage tolerate-line reason="unreachable: SliceMembers::Meta is never stored in OwnedIdentity::slice_members"
             }
             return child;
         }
