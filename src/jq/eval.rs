@@ -61783,7 +61783,9 @@ pub fn enter_shared_nodes_scope(shares: bool) -> SharedNodesScope {
 pub struct SharedNodesScope(#[allow(dead_code)] super::eval_generic::SharedNodesGuard);
 
 /// Let yq's `with_entries` over an alias node raise where `program` reads that node as yq does,
-/// until the returned guard is dropped (#8174). Without this scope it reads the anchored value.
+/// until the returned guard is dropped (#8174).
+///
+/// Without this scope it reads the anchored value.
 /// `None` keeps that and lets no `+` or `-` refuse an alias, for a `--split-exp` name (#9511).
 ///
 /// The setting belongs to the calling thread, as the file-names table does.
