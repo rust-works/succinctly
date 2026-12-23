@@ -243,3 +243,276 @@ fn test_negative_index_source_aliases_the_element_read_when_a_later_stage_grows_
     assert_eq!(output, "a: &x 1\nc: &y 2\nb: [*x, *y, 1]\nd: *y\n");
     Ok(())
 }
+
+/// Computed single-node reads inside array/object constructions and comma right sides keep
+/// their alias marks (and array comments/flow style) in the first assignment of a pipe, while
+/// dynamic keys, empty filters, and comma-in-array elements stay plain.
+/// Rows match yq v4.53.3 except the "stay plain" limitation rows (dynamic key, empty filter,
+/// comma-in-array, absent fallback end, iterator-alt), the duplicate-anchor `.a` rows (which
+/// avoid duplicating `&x`), and the anchor-soundness cases below (where yq emits a dangling or
+/// forward `*x`).
+#[test]
+fn test_alias_mark_kept_for_computed_reads_in_constructions_and_commas_2505() -> Result<()> {
+    const SCALAR: &str = "a: &x 1\nb: *x\n";
+    const MAPPING: &str = "a: &x {p: 1}\nb: *x\n";
+    const WITH_D: &str = "a: &x 1\nb: *x\nd: 2\n";
+    let cases = [
+        (SCALAR, ".c = [(.b // 0)]", "a: &x 1\nb: *x\nc:\n  - *x\n"),
+        (SCALAR, ".c = [.b // 0]", "a: &x 1\nb: *x\nc:\n  - *x\n"),
+        (SCALAR, ".c = ([(.b // 0)])", "a: &x 1\nb: *x\nc:\n  - *x\n"),
+        (
+            SCALAR,
+            ".c = [([(.b // 0)])]",
+            "a: &x 1\nb: *x\nc:\n  - - *x\n",
+        ),
+        (
+            SCALAR,
+            ".c = [(.b | select(true))]",
+            "a: &x 1\nb: *x\nc:\n  - *x\n",
+        ),
+        (SCALAR, ".c = [(.b | .)]", "a: &x 1\nb: *x\nc:\n  - *x\n"),
+        (
+            SCALAR,
+            ".c = [(.nope // (.b // 0))]",
+            "a: &x 1\nb: *x\nc:\n  - *x\n",
+        ),
+        (
+            SCALAR,
+            ".c = [9, (.b // 0)]",
+            "a: &x 1\nb: *x\nc:\n  - 9\n  - *x\n",
+        ),
+        (
+            SCALAR,
+            r#".c = {"z": (.b // 0)}"#,
+            "a: &x 1\nb: *x\nc:\n  z: *x\n",
+        ),
+        (
+            SCALAR,
+            r#".c = ({"z": (.b // 0)})"#,
+            "a: &x 1\nb: *x\nc:\n  z: *x\n",
+        ),
+        (
+            SCALAR,
+            r#".c = {"k": 9, "z": (.b // 0)}"#,
+            "a: &x 1\nb: *x\nc:\n  k: 9\n  z: *x\n",
+        ),
+        (
+            SCALAR,
+            r#".c = {"p": [(.b // 0)], "q": {"r": (.b | select(true))}}"#,
+            "a: &x 1\nb: *x\nc:\n  p:\n    - *x\n  q:\n    r: *x\n",
+        ),
+        (
+            MAPPING,
+            ".c = [(.b // 0)]",
+            "a: &x {p: 1}\nb: *x\nc:\n  - *x\n",
+        ),
+        (
+            MAPPING,
+            r#".c = {"z": (.b // 0)}"#,
+            "a: &x {p: 1}\nb: *x\nc:\n  z: *x\n",
+        ),
+        (
+            "a: &x 1\nm:\n  k: *x\n",
+            r#".c = [(.m["k"] // 0)]"#,
+            "a: &x 1\nm:\n  k: *x\nc:\n  - *x\n",
+        ),
+        (
+            "a: &x 1\nm:\n  \"0x1\": *x\n",
+            ".c = [(.m[0x1] // 0)]",
+            "a: &x 1\nm:\n  \"0x1\": *x\nc:\n  - *x\n",
+        ),
+        (
+            "a: &x 1\nc: &y 2\nb: [*x, *y]\n",
+            ".d = [(.b[-1] // 0)]",
+            "a: &x 1\nc: &y 2\nb: [*x, *y]\nd:\n  - *y\n",
+        ),
+        (
+            "a: &x 1\nb: *x # bc\n",
+            ".c = [(.b // 0)]",
+            "a: &x 1\nb: *x # bc\nc:\n  - *x # bc\n",
+        ),
+        (
+            "a: &x 1\nb: [*x] # bc\n",
+            ".c = [(.b // 0)]",
+            "a: &x 1\nb: [*x] # bc\nc:\n  - [*x] # bc\n",
+        ),
+        (SCALAR, ".c += [(.b // 0)]", "a: &x 1\nb: *x\nc:\n  - *x\n"),
+        (
+            SCALAR,
+            r#".c += {"z": (.b // 0)}"#,
+            "a: &x 1\nb: *x\nc:\n  z: *x\n",
+        ),
+        (
+            SCALAR,
+            "(.c, .d) = [(.b // 0)]",
+            "a: &x 1\nb: *x\nc:\n  - *x\nd:\n  - *x\n",
+        ),
+        (
+            SCALAR,
+            ".c.e = [(.b // 0)]",
+            "a: &x 1\nb: *x\nc:\n  e:\n    - *x\n",
+        ),
+        (
+            SCALAR,
+            ".c = [(.b // 0)] | .d = 1",
+            "a: &x 1\nb: *x\nc:\n  - *x\nd: 1\n",
+        ),
+        (
+            SCALAR,
+            ".c = [(.b // 0)] | .c[0] = 9",
+            "a: &x 1\nb: *x\nc:\n  - 9\n",
+        ),
+        (
+            "a: &x 1\nb: *x\nc: [*x]\n",
+            ".c = [(.a | select(true))]",
+            "a: &x 1\nb: *x\nc: [1]\n",
+        ),
+        (
+            "a: &x 1\nb: *x\nc:\n  z: *x\n",
+            r#".c = {"z": (.a | select(true))}"#,
+            "a: &x 1\nb: *x\nc:\n  z: 1\n",
+        ),
+        (
+            WITH_D,
+            ".c = (.d, (.b // 0))",
+            "a: &x 1\nb: *x\nd: 2\nc: *x\n",
+        ),
+        (
+            WITH_D,
+            ".c = ((.b // 0), .d)",
+            "a: &x 1\nb: *x\nd: 2\nc: 2\n",
+        ),
+        (
+            WITH_D,
+            ".c = ((.d, (.b // 0)))",
+            "a: &x 1\nb: *x\nd: 2\nc: *x\n",
+        ),
+        (
+            WITH_D,
+            ".c = (.d, (.a, (.b // 0)))",
+            "a: &x 1\nb: *x\nd: 2\nc: *x\n",
+        ),
+        (
+            SCALAR,
+            ".c = ((.nope // .a), (.nope // .b))",
+            "a: &x 1\nb: *x\nc: *x\n",
+        ),
+        (
+            SCALAR,
+            ".c = (.b, (.a | select(true)))",
+            "a: &x 1\nb: *x\nc: 1\n",
+        ),
+        (
+            WITH_D,
+            "(.c, .e) = (.d, (.b // 0))",
+            "a: &x 1\nb: *x\nd: 2\nc: *x\ne: *x\n",
+        ),
+        (SCALAR, ".c = (1, (.b // 0))", "a: &x 1\nb: *x\nc: *x\n"),
+        (
+            "a: &x 1\nb: [*x]\n",
+            ".c = [(.b[0x0] // 0)]",
+            "a: &x 1\nb: [*x]\nc:\n  - *x\n",
+        ),
+        // Duplicate object keys overwrite any earlier alias slot under that key.
+        (
+            SCALAR,
+            r#".c = {"z": (.b // 0), "z": 1}"#,
+            "a: &x 1\nb: *x\nc:\n  z: 1\n",
+        ),
+        (
+            WITH_D,
+            r#".c = {"z": (.b // 0), "z": .d}"#,
+            "a: &x 1\nb: *x\nd: 2\nc:\n  z: 2\n",
+        ),
+        (
+            SCALAR,
+            r#".c = {"z": {"k": (.b // 0)}, "z": {"k": 1}}"#,
+            "a: &x 1\nb: *x\nc:\n  z:\n    k: 1\n",
+        ),
+        // Non-constant width, dynamic keys, empty filters, and comma-in-array stay plain.
+        (
+            SCALAR,
+            r#".c = {("k"): (.b // 0)}"#,
+            "a: &x 1\nb: *x\nc:\n  k: 1\n",
+        ),
+        (
+            SCALAR,
+            ".c = [(.a | select(false)), (.b // 0)]",
+            "a: &x 1\nb: *x\nc:\n  - 1\n",
+        ),
+        (SCALAR, ".c = [(.b)]", "a: &x 1\nb: *x\nc:\n  - *x\n"),
+        (
+            SCALAR,
+            ".c = [(.a, (.b // 0))]",
+            "a: &x 1\nb: *x\nc:\n  - 1\n  - 1\n",
+        ),
+        (
+            SCALAR,
+            ".c = (.b, (.nope // .nope))",
+            "a: &x 1\nb: *x\nc: 1\n",
+        ),
+        (
+            "a: &x 1\nb: [*x]\n",
+            ".c = [.b[] // 0]",
+            "a: &x 1\nb: [*x]\nc:\n  - 1\n",
+        ),
+        // Negative index source followed by a deletion that shrinks the array.
+        (
+            "a: &x 1\nc: &y 2\nb: [*x, *y]\n",
+            ".d = .b[-1] | del(.b[0])",
+            "a: &x 1\nc: &y 2\nb: [*y]\nd: *y\n",
+        ),
+    ];
+    for (input, filter, expected) in cases {
+        let (output, exit_code) = run_yq_stdin(filter, input, &[])?;
+        assert_eq!(exit_code, 0, "filter: {filter} on {input:?}");
+        assert_eq!(output, expected, "filter: {filter} on {input:?}");
+        let (plain, exit_code) = run_yq_stdin(filter, input, &["-o=json", "-I=0"])?;
+        assert_eq!(exit_code, 0, "-o=json filter: {filter} on {input:?}");
+        let (roundtrip, exit_code) = run_yq_stdin(".", &output, &["-o=json", "-I=0"])?;
+        assert_eq!(exit_code, 0, "roundtrip filter: {filter} on {input:?}");
+        assert_eq!(
+            plain, roundtrip,
+            "roundtrip mismatch: {filter} on {input:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Anchor soundness and flag compatibility for computed single-node reads inside constructions
+/// (ADR-0018 rule 4(a)): deleting the anchor drops dangling `*x`, and a target before `&x`
+/// expands the forward `*x` to its value.
+#[test]
+fn test_alias_mark_construction_computed_soundness_and_flags_2505() -> Result<()> {
+    for (input, filter, args, expected) in [
+        (
+            "a: &x 1\nb: *x\n",
+            ".c = [(.b // 0)] | del(.a)",
+            &[][..],
+            "b: 1\nc:\n  - 1\n",
+        ),
+        (
+            "c: null\na: &x 1\nb: *x\n",
+            ".c = [(.b // 0)]",
+            &[][..],
+            "c:\n  - 1\na: &x 1\nb: *x\n",
+        ),
+        (
+            "a: &x 1\nb: *x\n",
+            ".c = [(.b // 0)]",
+            &["-P"][..],
+            "a: &x 1\nb: *x\nc:\n  - *x\n",
+        ),
+        (
+            "a: &x 1\nb: *x\n",
+            ".c = [(.b // 0)]",
+            &["-N"][..],
+            "a: &x 1\nb: *x\nc:\n  - *x\n",
+        ),
+    ] {
+        let (output, exit_code) = run_yq_stdin(filter, input, args)?;
+        assert_eq!(exit_code, 0, "filter: {filter} args: {args:?}");
+        assert_eq!(output, expected, "filter: {filter} args: {args:?}");
+    }
+    Ok(())
+}
