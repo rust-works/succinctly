@@ -48037,7 +48037,12 @@ fn format_kyaml_commented(
     // The root's foot comment is printed as leading content is.
     if !comments.own.foot.is_empty() {
         out.push('\n');
-        leading_content(&mut out, &comments.own.foot, separators);
+        let foot = comments
+            .own
+            .foot
+            .strip_suffix('\n')
+            .unwrap_or(&comments.own.foot);
+        leading_content(&mut out, foot, separators);
     }
     out
 }

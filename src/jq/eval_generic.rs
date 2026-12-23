@@ -9776,7 +9776,11 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
     }
     // A scalar document's own foot comment, which the container writer prints itself.
     if own_lines || (alias.is_none() && !container) {
-        for line in cursor.foot_comment_raw() {
+        let mut foot = cursor.foot_comment_raw();
+        if foot.last().is_some_and(String::is_empty) {
+            foot.pop();
+        }
+        for line in foot {
             text.push('\n');
             text.push_str(&line);
         }

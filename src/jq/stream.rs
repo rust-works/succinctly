@@ -1568,8 +1568,12 @@ fn write_yaml_key_trailing_comments<C: DocumentCursor>(
         out.write_char(if idx == 0 { ' ' } else { '\n' })?;
         out.write_str(&comment)?;
     }
+    let mut foot = cursor.foot_comment_raw();
+    if foot.last().is_some_and(String::is_empty) {
+        foot.pop();
+    }
     let mut wrote_foot = false;
-    for line in cursor.foot_comment_raw() {
+    for line in foot {
         out.write_char('\n')?;
         out.write_str(&line)?;
         wrote_foot = true;

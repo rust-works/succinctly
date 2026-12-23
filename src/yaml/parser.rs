@@ -1774,7 +1774,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 self.pending_head_lines.clear();
             }
             None if self.saw_head_foot_node || self.documents_started > 1 => {
-                self.mark_blank_runs_in_pending();
+                self.mark_blank_runs_in_pending(self.input.len());
                 self.drain_pending_into_foot(root);
             }
             None => {
@@ -1794,7 +1794,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             .or_else(|| self.positional_boundary_foot_target())
             .unwrap_or(old_root);
         if owner.is_some() || target == old_root {
-            self.mark_blank_runs_in_pending();
+            self.mark_blank_runs_in_pending(self.pos);
         }
         self.drain_pending_into_foot(target);
     }
@@ -1802,7 +1802,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// Drain the pending blocks into the foot of the key that owns the blocks a run's first block closed
     /// (#5053), keeping the blank line between them as a document's foot does (#5052).
     fn drain_pending_into_owner_foot(&mut self, owner: usize) {
-        self.mark_blank_runs_in_pending();
+        self.mark_blank_runs_in_pending(self.pos);
         self.drain_pending_into_foot(owner);
     }
 
@@ -1840,7 +1840,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
     /// Whether the pending block is the second of a run that a blank line split, and the node opening now is
     /// an item of a sequence that the block is deeper than: yq makes it the foot of that item's first key, not of
-    /// an outer key (#5053); a block at or left of the item's column is placed by that column.
+    /// an outer key (#5053), and drops it before a flow collection item; a block at or left of the item's column
+    /// is placed by that column.
     /// GitHub's default CodeQL workflow has `languages:` / block / blank / block / blank / `- name:`.
     fn defers_foot_to_next_item(&self, next_column: usize) -> bool {
         // Like `outer_key_of_settled_foot`: the node must dedent past the column the first block closed.
@@ -1849,8 +1850,6 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             .is_some_and(|closed_at| next_column < closed_at)
             && self.current_type == Some(NodeType::SequenceItem)
             && self.pending_block.column > next_column
-            // yq drops the block before a flow collection item, which succinctly does not reproduce.
-            && !self.opens_flow_collection(self.pos, false)
     }
 
     /// The pending head lines that start at or before `pos`: the run's head, since lines are
@@ -1864,8 +1863,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// block it would make that node's foot (#5053, #7044). Indentation is passed over. With
     /// `past_lines`, so are line breaks, `- ` indicators and node properties (`&x`, `!!seq`), so a
     /// value written on a later line, a sequence whose first item is a flow collection (`- [1]`), a
-    /// propertied one (`&x [1]`) and a key written as one (`[1]: 2`) all read as one; without it the
-    /// byte after the indentation decides, as #5053's next-item check has always read it.
+    /// propertied one (`&x [1]`) and a key written as one (`[1]: 2`) all read as one; without it only
+    /// the byte after the indentation is checked.
     fn opens_flow_collection(&self, from: usize, past_lines: bool) -> bool {
         let separates = |b: Option<&u8>| matches!(b, None | Some(b' ' | b'\t' | b'\n' | b'\r'));
         let mut at = from.min(self.input.len());
@@ -1886,9 +1885,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     }
 
     /// Hand the pending block to the first key of the item opening now, keeping the blank lines between its
-    /// lines (see [`Self::defers_foot_to_next_item`]).
+    /// lines and after it, or drop it when the item opens a flow collection, as yq does (see
+    /// [`Self::defers_foot_to_next_item`]).
     fn defer_pending_foot_to_next_item(&mut self) {
-        self.mark_blank_runs_in_pending();
+        if self.opens_flow_collection(self.pos, true) {
+            self.pending_head_lines.clear();
+            return;
+        }
+        self.mark_blank_runs_in_pending(self.pos);
         let pending = &mut self.pending_head_lines;
         self.deferred_foot_lines.append(pending);
     }
@@ -2095,15 +2099,15 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     }
 
     /// Put one empty line between the pending comment lines wherever a blank line (or a run of them)
-    /// separates them in the input (#5052): a document's foot keeps that one blank line between its
-    /// blocks in yq (`a: 1` / blank / `# A` / blank / `# B` answers `. | foot_comment` as `"A\n\nB"`
-    /// and prints the blank back). The empty line is an empty range at the next line's start, which
-    /// the emitters write as a bare line break.
-    fn mark_blank_runs_in_pending(&mut self) {
+    /// separates them in the input (#5052), and after the last line when a blank line stands between it
+    /// and `after` (the following node, marker, or end of input) (#5053): a document's foot keeps that
+    /// one blank line between its blocks in yq (`a: 1` / blank / `# A` / blank / `# B` answers
+    /// `. | foot_comment` as `"A\n\nB"` and prints the blank back), and a block with a blank line after
+    /// it answers `foot_comment` with a trailing newline (`"c2\n"`). Each empty line is an empty range
+    /// at its boundary; the emitters write internal ones as bare line breaks and skip a single trailing
+    /// one so no extra blank line is printed before a sibling, a marker, or end of input.
+    fn mark_blank_runs_in_pending(&mut self, after: usize) {
         let lines = &self.pending_head_lines;
-        if lines.len() < 2 {
-            return;
-        }
         let mut marked = Vec::with_capacity(lines.len() * 2);
         marked.push(lines[0]);
         for pair in lines.windows(2) {
@@ -2112,6 +2116,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 marked.push((start, start));
             }
             marked.push(pair[1]);
+        }
+        let last_end = lines[lines.len() - 1].1;
+        if self.blank_line_between(last_end as usize, after) {
+            marked.push((last_end, last_end));
         }
         self.pending_head_lines = marked;
     }
@@ -2133,7 +2141,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             && self.pending_block.column != next_column
             && !prev_has_foot
         {
-            self.mark_blank_runs_in_pending();
+            self.mark_blank_runs_in_pending(self.pos);
             self.drain_pending_into_foot(prev);
             return true;
         }
@@ -6065,7 +6073,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// and when the dash line has no comment of its own
     /// (both checked by the caller); a blank line between the dash and the block keeps the whole run
     /// the head. Before a flow collection yq drops the block, which this does not reproduce: the
-    /// block stays the collection's head, as for the run [`Self::defers_foot_to_next_item`] places.
+    /// block stays the collection's head.
     ///
     /// The block goes to [`Self::deferred_foot_lines`], which the first key's or scalar's hook
     /// claims. Lines are told apart from those above the dash by position (`dash_line_end`), not
