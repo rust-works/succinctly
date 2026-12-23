@@ -3085,7 +3085,7 @@ fn check(expr: &mut Expr, cx: &mut CheckCtx, reachable: &BTreeSet<usize>) {
             // -- `occurrences` is one shared map across the whole merged
             // tree (main filter plus every inlined module), but each
             // origin's own `call_sites` table is independently re-parsed
-            // from that origin's own text alone (`jq_runner.rs`). Without
+            // from that origin's own text alone (`jq_runner/compile_errors.rs`). Without
             // this, a module's own earlier occurrence of `(name, arity)`
             // inflated the main filter's own count for the same pair (or
             // vice versa), landing `.nth(occurrence_index)` on the wrong
@@ -3229,7 +3229,7 @@ fn check(expr: &mut Expr, cx: &mut CheckCtx, reachable: &BTreeSet<usize>) {
         // rewrite needs to reach (`map(length)` where `length` is
         // shadowed, say), so each sub-expression is cloned, checked (which
         // may substitute it), and used to rebuild the builtin -- the same
-        // clone-and-rebuild shape `jq_runner.rs`'s `rewrite_namespaced_calls`
+        // clone-and-rebuild shape `jq_runner/module_loader.rs`'s `rewrite_namespaced_calls`
         // already uses for its own builtin arm, reusing this function's
         // existing, tested infrastructure rather than hand-writing a
         // second, mutable 207-arm match beside `builtin_kids`.
@@ -4810,7 +4810,7 @@ mod tests {
         }
 
         /// `Expr::NamespacedCall` (a bare `ns::name` the parser produces
-        /// directly, before `jq_runner.rs`'s own `rewrite_namespaced_calls`
+        /// directly, before `jq_runner/module_loader.rs`'s own `rewrite_namespaced_calls`
         /// ever sees it -- these tests call [`resolve_all`] straight off
         /// [`parse`], with no rewrite pass in between) still has its own
         /// arguments checked even though the call itself is left to

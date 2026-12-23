@@ -3804,7 +3804,7 @@ const SUITE_SIZES: &[(&str, usize)] = &[
 /// Validates that self-generated `json` is well-formed, via `serde_json::Value` --
 /// shared by `json generate --verify` and `json generate-suite --verify`'s own
 /// generator-self-check (#1212, following #1163's identical consolidation for
-/// `jq_runner.rs`'s CLI-arg validation). Neither caller wants the parsed tree for its
+/// `jq_runner/json_values.rs`'s CLI-arg validation). Neither caller wants the parsed tree for its
 /// own sake (both are checking "did the generator itself produce valid JSON", not
 /// materializing a value) -- but `generate --verify --pretty` needs to immediately
 /// re-parse the same string to pretty-print it, so `keep_parsed` lets that one caller

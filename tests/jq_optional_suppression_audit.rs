@@ -107,7 +107,7 @@ const MATERIALIZER_FN_PREFIX: &str = "to_owned";
 ///   `assert_nesting_depth`'s panic for a *catchable* `check_nesting_depth`
 ///   error -- the one member of the family that genuinely can raise a
 ///   non-decode-failure. It has a single call site, `materialize_stream_item`
-///   in the CLI crate's `jq_runner.rs`, which has no `optional` in scope and is
+///   in the CLI crate's `jq_runner/evaluation.rs`, which has no `optional` in scope and is
 ///   not one of the files scanned here. Leaving it out keeps the premise
 ///   `debug_assert_materialization_error` pins ("this family raises only decode
 ///   failures") true of exactly the set the audit covers -- enforced by
@@ -824,7 +824,7 @@ fn test_style_0012_exemption_spellings_are_still_in_use_2334() {
 /// through `debug_assert_materialization_error` would misfire on exactly the
 /// nesting-depth error they exist to return, not a bug. That exclusion is
 /// sound only because the family's one call site,
-/// `jq_runner.rs::materialize_stream_item`, sits outside both evaluators
+/// `jq_runner/evaluation.rs::materialize_stream_item`, sits outside both evaluators
 /// scanned here and has no live `optional` in scope. Neither half of the
 /// STYLE-0012 guard would notice a second call site appearing inside
 /// `eval.rs`/`eval_generic.rs`: the exclusion list keeps it invisible to the
@@ -954,7 +954,7 @@ fn test_to_owned_checked_has_no_call_sites_outside_its_own_definition_2367() {
          STYLE-0012 guard (see `MATERIALIZER_FN_EXCLUSIONS`'s doc comment) \
          because it is the one member of the materialization family that can \
          raise a non-decode-failure error, and its only sanctioned call site \
-         (`jq_runner.rs::materialize_stream_item`) is outside both evaluators. \
+         (`jq_runner/evaluation.rs::materialize_stream_item`) is outside both evaluators. \
          A new call site inside `eval.rs`/`eval_generic.rs` invalidates that \
          exclusion -- see issue #2367 for what to do instead (route it through \
          the main audit like any other materializer, or give it its own \

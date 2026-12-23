@@ -443,7 +443,7 @@ pub(super) fn evaluate_input_streaming_via(
             expr,
             cursor,
             &mut |result| {
-                // Mirror `evaluate_bytes_streaming`: a conversion failure (#5785) or `halt`/
+                // Mirror `evaluate_bytes_streaming_cursor`: a conversion failure (#5785) or `halt`/
                 // `halt_error` (#8534) inside a lazy item stops the generator once any value
                 // produced before it is delivered, without counting what `on_value` reports.
                 let reports_before = sink.report_count();
@@ -636,7 +636,7 @@ fn write_result_newline<W: core::fmt::Write>(w: &mut W) -> core::fmt::Result {
 /// Whether `expr` is guaranteed to produce *at most one* top-level result
 /// (#1576) -- the extra condition `can_json_fast_path` requires on top of
 /// `can_use_m2_streaming`'s own AST whitelist, jq-only. See
-/// `evaluate_m2_fast_path`'s own doc comment for why this matters: that
+/// `evaluate_m2_fast_path_cursor`'s own doc comment for why this matters: that
 /// function falls back to the general path on any detected malformation,
 /// which is only safe when a *later* result's failure can't follow
 /// already-written earlier ones. "Safe" here means no *stdout* written
@@ -711,7 +711,7 @@ pub(super) fn m2_json_fallback_safe(expr: &Expr) -> bool {
 /// Whether `expr` contains a builtin whose effect lands on stderr as it runs:
 /// `stderr`, `debug`, `debug(msg)` (#3470).
 ///
-/// [`evaluate_m2_fast_path`] falls back to the general path on *any* detected
+/// [`evaluate_m2_fast_path_cursor`] falls back to the general path on *any* detected
 /// error, and re-evaluates the whole document there. [`m2_json_fallback_safe`]
 /// only guarantees that nothing reached stdout before the failure; it says
 /// nothing about stderr, so a shape it admits (`first(.[("x"|stderr)])`,
@@ -826,7 +826,7 @@ pub(super) fn colored_stream_safe(json: &[u8]) -> bool {
 /// Evaluate one JSON document through the M2 fast path (#1576): stream
 /// straight from `GenericResult`'s cursors instead of the materializing
 /// `generic_result_to_jq_values`/`print_json` stack that feeds
-/// [`evaluate_bytes_streaming`]. Only reached when the caller's own
+/// [`evaluate_bytes_streaming_cursor`]. Only reached when the caller's own
 /// `can_json_fast_path` (AST shape + flags) already holds -- which,
 /// crucially, only admits expressions [`m2_json_fallback_safe`] confirms
 /// produce *at most one* top-level result (`map`/`sort`/etc., plain
@@ -837,7 +837,7 @@ pub(super) fn colored_stream_safe(json: &[u8]) -> bool {
 /// `halt_error` was requested) and the caller should move to the next
 /// document; `Ok(false)` when this path detected a malformed/undecodable
 /// document and deliberately wrote *nothing*, so the caller should fall
-/// back to the general [`evaluate_bytes_streaming`] path for this one
+/// back to the general [`evaluate_bytes_streaming_cursor`] path for this one
 /// document instead of reporting from here.
 ///
 /// **Why fall back rather than report directly** (#1576 review): jq's own

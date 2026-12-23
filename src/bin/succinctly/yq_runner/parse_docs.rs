@@ -90,7 +90,7 @@ pub(super) fn to_owned_canonicalizing_numbers_at_depth<V: DocumentValue>(
     // JSON text for `--slurp`/
     // `--eval-all`/`--inplace`. That's CLI-level input parsing, not the
     // evaluator's own hot recursion over an already-parsed value -- the
-    // same distinction `jq_runner.rs`'s `json_bytes_to_owned_value_checked`
+    // same distinction `jq_runner/json_checks.rs`'s `json_bytes_to_owned_value_checked`
     // (#1818) already draws for jq mode's own analogous pre-filter parse
     // path, converting an identical panic into a catchable error there for
     // the identical reason. `--slurp`/`--inplace` never reach this call at

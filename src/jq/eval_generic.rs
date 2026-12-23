@@ -217,7 +217,7 @@ use super::walk::any_subexpr;
 /// copies of this same constant had already drifted apart in wording, if
 /// not value, before this consolidation).
 ///
-/// `jq_runner.rs`'s `print_json` also imports this constant, but only for an
+/// `jq_runner/json_printer.rs`'s `print_json` also imports this constant, but only for an
 /// unrelated purpose: recognizing `to_owned_cursor_at_depth`'s own panic
 /// message text (see `nesting_depth_panic_message`) so it can be
 /// distinguished from an unrelated panic. `print_json`'s *own* recursion
@@ -259,7 +259,7 @@ pub fn assert_nesting_depth(depth: usize) {
 /// panic -- for a caller that isn't the evaluator's own hot recursion
 /// (where a panic is deliberate, see `to_owned`'s own doc comment on why an
 /// `EvalError` there would make a stack-overflow guard catchable by
-/// `try`/`catch`) but a CLI-level input-validation walk (`jq_runner.rs`'s
+/// `try`/`catch`) but a CLI-level input-validation walk (`jq_runner/json_checks.rs`'s
 /// `validate_json_delimiters`, reached before any user filter runs) that
 /// already threads a `Result` and has no such concern.
 pub fn check_nesting_depth(depth: usize) -> Result<(), EvalError> {
@@ -796,7 +796,7 @@ fn document_float_to_owned<S: EvalSemantics, V: DocumentValue>(value: &V, f: f64
 /// `assert_nesting_depth` (panic).
 ///
 /// For the one call site (`materialize_stream_item`'s CLI-output boundary,
-/// `jq_runner.rs`) that isn't the evaluator's own hot-path recursion and
+/// `jq_runner/evaluation.rs`) that isn't the evaluator's own hot-path recursion and
 /// already threads a `Result` to receive a clean error on instead of a
 /// panic. A fused, single-walk duplicate rather than a lightweight
 /// depth-only pre-check run ahead of `to_owned` (an earlier revision of

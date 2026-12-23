@@ -7,7 +7,7 @@
 //!
 //! Ignored by default: the fixtures are 8 GiB on disk and a run holds about 9 GB. Run with
 //! `cargo test --features cli --test jq_cli_tests i7425 -- --ignored`. The routing decision and the
-//! reader are covered without such a file by the unit tests beside them in `jq_runner.rs`.
+//! reader are covered without such a file by the unit tests beside them in `jq_runner/tests.rs`.
 
 use std::io::Write;
 use std::path::Path;

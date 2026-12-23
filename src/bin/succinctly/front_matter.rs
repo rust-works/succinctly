@@ -22,7 +22,7 @@ pub struct FrontMatter<'a> {
 /// A leading UTF-8 BOM, if present, sits before the `---` fence rather than
 /// inside it -- common in Markdown files saved by Windows editors.
 ///
-/// `pub(crate)` rather than private: `jq_runner.rs`'s own `--seq` "no RS
+/// `pub(crate)` rather than private: `jq_runner/json_values.rs`'s own `--seq` "no RS
 /// byte anywhere" diagnostic (#1525) strips the same 3 bytes before its
 /// own line/column count, matching real jq's identical BOM-stripping
 /// there.
@@ -44,7 +44,7 @@ pub(crate) fn leading_bom_len(bytes: &[u8]) -> usize {
 /// has no text and no fault: it is empty input (`printf '\357' | jq .` prints nothing, exit 0). A
 /// mark that breaks off before the end is `Malformed BOM`, which this is not.
 ///
-/// Only the windowed route asks (`first_with_bytes_is_a_cut_bom` in `jq_runner.rs`), which is unix
+/// Only the windowed route asks (`first_with_bytes_is_a_cut_bom` in `jq_runner/windowed_sources.rs`), which is unix
 /// only, so no other build compiles it (#7388).
 #[cfg(any(unix, test))]
 pub(crate) fn truncated_bom_len(bytes: &[u8]) -> usize {

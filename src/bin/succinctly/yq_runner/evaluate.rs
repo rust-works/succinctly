@@ -647,7 +647,7 @@ pub(super) fn stream_yaml_sort_keys_alias_fallback<W: Write>(
 /// Variables (`--arg`/`--argjson`, and `$ARGS` under `--jq-extensions`, #7616) are substituted
 /// into `expr` up front in `run_yq`, so this function needs no evaluation context (#284).
 ///
-/// This is `yq_runner.rs`'s own function (`jq_runner.rs` has an unrelated,
+/// This is `yq_runner.rs`'s own function (`jq_runner/evaluation.rs` has an unrelated,
 /// separate `evaluate_input` for jq mode). It always *evaluates* with
 /// `YqSemantics` below, but the round-trip's own formatter deliberately
 /// stays `to_json_for_reindex::<JqSemantics>()`, not `<YqSemantics>` or

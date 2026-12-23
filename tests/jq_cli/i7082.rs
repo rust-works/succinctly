@@ -7,7 +7,7 @@
 //!
 //! The files are over four windows (4 MiB on the 1 MiB window this file was written for, 256 KiB
 //! on the 64 KiB debug window via `small_window`, #7376; a release build runs the shipped 256 KiB
-//! window); `windowed_seq_file_takes_only_framed_streams_7082` in `jq_runner.rs` pins which runs
+//! window); `windowed_seq_file_takes_only_framed_streams_7082` in `jq_runner/tests.rs` pins which runs
 //! take it.
 
 use anyhow::Result;

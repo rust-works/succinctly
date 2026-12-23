@@ -4516,7 +4516,7 @@ pub struct VarSite {
 /// comment records the identical shape for calls, closed there by #2635's
 /// `occurrence_index`; `UnboundVar` (`resolve.rs`) carries the same
 /// scope-aware count in its own `occurrence` field, computed the same way
-/// (#3085) -- #3107 was the reporter side (`jq_runner.rs`'s
+/// (#3085) -- #3107 was the reporter side (`jq_runner/compile_errors.rs`'s
 /// `report_unbound_var` call site) not consuming it yet, indexing this table
 /// with a failures-only counter instead. This table also closes the more
 /// common and more misleading case on its own: a name that merely spells
@@ -12508,7 +12508,7 @@ impl<'a> Parser<'a> {
     /// search that could match an unrelated same-spelling occurrence. `name`
     /// is the diagnostic's own spelling -- a plain call's bare name, or
     /// (#3010) a namespaced call's joined `namespace::name` form, matching
-    /// `rewrite_namespaced_calls`'s (`jq_runner.rs`) join for the same call.
+    /// `rewrite_namespaced_calls`'s (`jq_runner/module_loader.rs`) join for the same call.
     fn record_call_site(&mut self, name: String, arity: usize, offset: usize) {
         self.call_sites.push(CallSite {
             name,
@@ -18424,7 +18424,7 @@ impl<'a> Parser<'a> {
         };
 
         // #3010: record this call site under its `namespace::name` spelling
-        // -- the same form `rewrite_namespaced_calls` (jq_runner.rs) joins an
+        // -- the same form `rewrite_namespaced_calls` (jq_runner/module_loader.rs) joins an
         // unresolved namespaced call's diagnostic name into -- so
         // `report_unresolved_call` can find its real position via this table
         // instead of falling back to `locate_identifier_from`'s comment/

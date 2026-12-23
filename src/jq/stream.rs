@@ -1994,7 +1994,7 @@ mod tests {
     /// API-only completeness fix" shape `test_stream_lazy_keys_honors_
     /// collapse_1514` already documents for this function: `succinctly jq`
     /// excludes bare `Builtin::KeysUnsorted` from its own M2 fast-path gate
-    /// unconditionally (`m2_json_fallback_safe`, `jq_runner.rs`, since
+    /// unconditionally (`m2_json_fallback_safe`, `jq_runner/evaluation.rs`, since
     /// #1679 -- this writer's own malformed-key detection wasn't
     /// established when that gate was written), so this function is never
     /// invoked from `succinctly jq` regardless of AST shape; `succinctly
@@ -2026,7 +2026,7 @@ mod tests {
         assert_eq!(
             json_out, r#"["a"]"#,
             "the one real key written before the fault stays written, closing bracket \
-             included -- unlike jq_runner.rs's own `JqValue::LazyKeysArray` writer, this \
+             included -- unlike jq_runner/json_printer.rs's own `JqValue::LazyKeysArray` writer, this \
              function always finishes the bracket and lets `error` (not a truncated `[`) \
              signal the fault to its caller, matching test_stream_lazy_keys_raises_on_non_\
              string_key_1679's identical convention"

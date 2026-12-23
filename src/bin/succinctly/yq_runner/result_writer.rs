@@ -86,7 +86,7 @@ impl SplitDocState {
 /// yq-mode's own thin wrapper onto [`output::Terminator::from_flags`] --
 /// see that function's own doc for the NUL/newline/join precedence rule
 /// and its jq-vs-yq oracle verification. Exists only because
-/// jq_runner.rs's own `OutputConfig` names the same flag `raw_output0`
+/// jq_runner/write_output.rs's own `OutputConfig` names the same flag `raw_output0`
 /// rather than `nul_output` (#1711), so the two runners can't share one
 /// `from_config`-style call; reading both fields once here means no call
 /// site in this file can transpose them.

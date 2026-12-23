@@ -862,7 +862,7 @@ pub fn format_byte(byte: u8) -> String {
 ///
 /// Every caller is therefore scoped the way jq scopes it:
 /// `@base64d`/`@urid` are already handed one decoded string (#1719),
-/// `jq_runner.rs`'s `--raw-input` decode splits on `\n` first (#1742),
+/// `jq_runner/input_reader.rs`'s `--raw-input` decode splits on `\n` first (#1742),
 /// and JSON document input goes through
 /// [`substitute_invalid_utf8_jq_document`](crate::jq::utf8_document::substitute_invalid_utf8_jq_document),
 /// which segments the document and calls this function once per JSON

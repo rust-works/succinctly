@@ -92,7 +92,8 @@ use syn::visit::{self, Visit};
 /// Its walks now live in submodules (#9619), each with its own entry here: a
 /// walk moved to a file that is not listed leaves the audit silently.
 ///
-/// `jq_runner.rs` (its JSON-only sibling, also `succinctly-cli`) hand-rolls
+/// `jq_runner` (its JSON-only sibling, also `succinctly-cli`; in
+/// `jq_runner/json_checks.rs` and `jq_runner/json_printer.rs`) hand-rolls
 /// the same `,`/`:` checks via `preceding_gap_ok` across four functions
 /// (`standard_json_to_jq_value`, `check_preceding_delimiter`,
 /// `validate_json_delimiters`, `print_json`), each with its own

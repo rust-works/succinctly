@@ -4,7 +4,7 @@
 //! the eager reader, which turned every later document into a value before the first was read (995 MiB
 //! for 100 MB). Every row was captured from jq 1.7.1 on the same files (jq 1.8.2 answers the same, but
 //! for the read past the end after the last row's fault, which names the last file there). That the run
-//! hands nothing over and holds a window is pinned in `jq_runner.rs`
+//! hands nothing over and holds a window is pinned in `jq_runner/tests.rs`
 //! (`a_document_cut_across_files_is_carried_on_lazily_7480`); these rows pin what it reads.
 
 use anyhow::Result;

@@ -155,7 +155,7 @@ MID_WIDTH_KEYS = 512
 #
 # The records are `RECORDS_COUNT` small objects (`id`, `name`, `age`, `active`, `score`, ~64 bytes
 # each, ~290 KB): small, so what a run pays per record is a large share of it, and past
-# `LAZY_PREFIX_BYTES` (256 KiB, `src/bin/succinctly/jq_runner.rs`), so NDJSON of them takes the lazy
+# `LAZY_PREFIX_BYTES` (256 KiB, `src/bin/succinctly/jq_runner/lazy_start.rs`), so NDJSON of them takes the lazy
 # route a 10 MB file does, a window at a time, rather than the read-it-whole route of a short file.
 # The escape-heavy NDJSON is past it too (`ESCAPES_BYTES`).
 RECORDS_COUNT = 4500
