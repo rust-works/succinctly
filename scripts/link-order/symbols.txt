@@ -642,7 +642,7 @@ succinctly::cli::jq_runner::read_inputs
 <succinctly::json::light::ChunkedWrite<succinctly::cli::jq_runner::write_output::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>>>::pass_on_with
 <succinctly::jq::parser::Parser>::current_line
 succinctly::cli::jq_runner::windowed_seq_file
-succinctly::cli::jq_runner::defer_open_failures
+succinctly::cli::jq_runner::open_failures::defer_open_failures
 succinctly::jq::parser::dollar_var_expr
 <alloc::vec::Vec<succinctly::jq::parser::VarSite>>::push_mut
 succinctly::cli::jq_runner::regular_stdin_left
@@ -879,7 +879,7 @@ succinctly::jq::eval::yields_at_most_one_value
 succinctly::jq::eval::reroot_for_reentry::<succinctly::jq::eval::JqSemantics>
 succinctly::jq::eval::finish_fork_flow
 succinctly::jq::parser::binds_at_most_one_value
-succinctly::cli::jq_runner::open_failures_reached
+succinctly::cli::jq_runner::open_failures::open_failures_reached
 <alloc::collections::vec_deque::VecDeque<(succinctly::jq::value::OwnedValue, u32, u32)>>::truncate
 <alloc::collections::vec_deque::VecDeque<(usize, succinctly::jq::error::EvalError, (u32, u64))>>::truncate
 core::ptr::drop_glue::<alloc::vec::Vec<alloc::string::String>>
@@ -1024,7 +1024,7 @@ succinctly::jq::eval::fold_operand_can_use_env::{closure#0}
 succinctly::cli::jq_runner::trim_json_whitespace
 succinctly::cli::jq_runner::read_head::<std::fs::File>
 <succinctly::jq::value::field_map::FieldIndex>::with_capacity
-succinctly::cli::jq_runner::report_reached_open_failures
+succinctly::cli::jq_runner::open_failures::report_reached_open_failures
 succinctly::jq::eval::loop_var_can_reach_output::{closure#3}
 succinctly::jq::eval::each_reduce::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>
 succinctly::jq::array_index::get_cursor_memoized::<succinctly::json::light::JsonElements>
@@ -1489,7 +1489,7 @@ succinctly::jq::eval_generic::rest_streams_before_last::<succinctly::jq::eval::J
 succinctly::jq::eval::expr_preserves_obj_or_null
 core::ptr::drop_glue::<succinctly::jq::value::field_map::FieldMap<()>>
 <core::iter::adapters::skip::Skip<core::slice::iter::Iter<(core::option::Option<usize>, alloc::string::String)>> as core::iter::traits::iterator::Iterator>::fold::<usize, core::iter::adapters::map::map_fold<&(core::option::Option<usize>, alloc::string::String), usize, usize, succinctly::cli::jq_runner::read_inputs::{closure#81}, <usize as core::iter::traits::accum::Sum>::sum<core::iter::adapters::map::Map<core::iter::adapters::skip::Skip<core::slice::iter::Iter<(core::option::Option<usize>, alloc::string::String)>>, succinctly::cli::jq_runner::read_inputs::{closure#81}>>::{closure#0}>::{closure#0}>
-std::sys::thread_local::native::eager::destroy::<core::cell::RefCell<core::option::Option<succinctly::cli::jq_runner::SeqPreread>>>
+std::sys::thread_local::native::eager::destroy::<core::cell::RefCell<core::option::Option<succinctly::cli::jq_runner::open_failures::SeqPreread>>>
 succinctly::jq::eval::index_component_value
 succinctly::jq::eval_generic::plain_shape_may_be_answered
 <alloc::string::String>::try_reserve_exact
@@ -1499,7 +1499,7 @@ succinctly::jq::eval::owned_del_path_shape
 <alloc::collections::vec_deque::VecDeque<(usize, succinctly::jq::value::OwnedValue)>>::grow
 core::ptr::drop_glue::<succinctly::cli::jq_runner::stream_reader_producer::{closure#0}>
 core::ptr::drop_glue::<[alloc::boxed::Box<dyn core::ops::function::FnOnce<(), Output = ()>>]>
-succinctly::cli::jq_runner::install_open_failure_hook
+succinctly::cli::jq_runner::open_failures::install_open_failure_hook
 succinctly::jq::eval::owned_grows_in_place
 core::ptr::drop_glue::<core::option::Option<succinctly::cli::jq_runner::TrailingParseError>>
 succinctly::cli::jq_runner::end_producer_at
@@ -1507,7 +1507,7 @@ core::ptr::drop_glue::<core::io::util::Chain<core::io::cursor::Cursor<alloc::vec
 succinctly::jq::eval_generic::collect_together::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#0}
 <succinctly::jq::eval_generic::CheckOnly as succinctly::jq::eval_generic::CursorWalkOutput>::object
 core::ptr::drop_glue::<core::option::Option<succinctly::jq::value::ArrayOf<succinctly::jq::value::OwnedValue>>>
-succinctly::cli::jq_runner::last_directory_left_to_reads
+succinctly::cli::jq_runner::open_failures::last_directory_left_to_reads
 succinctly::cli::jq_runner::seq_slurp_defers_failures
 <succinctly::cli::jq_stream_errors::ChunkedSources as succinctly::cli::jq_runner::reader_model::Source>::open_fails
 succinctly::jq::eval::generator_runs_depth_first::<succinctly::jq::eval::JqSemantics>
