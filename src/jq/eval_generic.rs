@@ -6617,6 +6617,22 @@ fn kept_style<C: DocumentCursor>(cursor: &C, string: &'static str) -> &'static s
     }
 }
 
+/// Every raw (`#`-prefixed) trailing line comment on `cursor`, newline-joined (#2806, #6334).
+fn joined_line_comments_raw<C: DocumentCursor>(cursor: &C) -> Option<String> {
+    let mut comments = DocumentCursor::line_comments_raw(cursor).into_iter();
+    comments
+        .next()
+        .map(|first| {
+            comments.fold(first, |mut joined, next| {
+                joined.push('\n');
+                joined.push_str(&next);
+                joined
+            })
+        })
+        // Fall back to `line_comment_raw` for #8585's explicit flow-collection key wrapper.
+        .or_else(|| DocumentCursor::line_comment_raw(cursor))
+}
+
 /// `under_alias`: whether some ancestor on the path from the root is itself
 /// an alias node -- i.e. whether the node currently being converted was
 /// only reached by resolving through a `YamlValue::Alias` to its target's
@@ -6645,7 +6661,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
     guard_nesting_depth(depth)?;
     // The raw (`#`-prefixed) form, not the stripped `line_comment` builtin
     // getter: the write path re-emits this verbatim after one space.
-    let own_comment = cursor.and_then(DocumentCursor::line_comment_raw);
+    let own_comment = cursor.and_then(joined_line_comments_raw);
     let own_style = cursor.map_or("", |c| kept_style(c, VALUE_STYLE_STRING));
     // `&anchor`/`*alias` (#763). Checked alias-first: `anchor()` already
     // returns `None` on an alias node, so the order can't actually
@@ -6873,16 +6889,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             // #2806: every comment the key holds, not the first only -- a comment floated
             // onto it from an earlier anchor's deferred value, then its own -- stored
             // newline-joined, the shape a `line_comment = "a\nb"` write stores.
-            let key_comment = {
-                let mut comments = DocumentCursor::line_comments_raw(&key_cursor).into_iter();
-                comments.next().map(|first| {
-                    comments.fold(first, |mut joined, next| {
-                        joined.push('\n');
-                        joined.push_str(&next);
-                        joined
-                    })
-                })
-            };
+            let key_comment = joined_line_comments_raw(&key_cursor);
             let value_absent = key_comment.is_some()
                 && field_value.is_null()
                 && field_value.as_str().is_none_or(|s| s.is_empty());
@@ -9221,7 +9228,7 @@ fn props_leading_block<C: DocumentCursor>(cursor: &C) -> String {
 fn encoder_node_comments<C: DocumentCursor>(node: &C) -> EncoderNodeComments {
     EncoderNodeComments {
         head: node.head_comment_yq_raw().join("\n"),
-        line: node.line_comment_raw().unwrap_or_default(),
+        line: joined_line_comments_raw(node).unwrap_or_default(),
         foot: node.foot_comment_raw().join("\n"),
     }
 }

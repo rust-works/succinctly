@@ -131,7 +131,12 @@ enum CommaLine {
     /// The comma starts a line and the element has a line comment already: yq reads the comment
     /// as the head of what follows.
     Head,
-    /// Comments on lines of their own came before the comma: yq reads the comment as nothing.
+    /// The comma starts a line after a single pair in a flow sequence that has a line comment
+    /// already: yq appends the comment to that pair's line comment.
+    Append,
+    /// Comments on lines of their own came before the comma: yq defers a comment on the comma's
+    /// line to the next value (or closing collection) while dropping the own-line comments before
+    /// a trailing comma.
     Drop,
 }
 
@@ -3016,6 +3021,20 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     fn take_pending_head_comment(&mut self, owner_bp_pos: usize) {
         if let Some(range) = self.pending_head_comment.take() {
             self.push_line_comment(owner_bp_pos, range);
+        }
+    }
+
+    /// Claim a deferred anchor comment only when `owner_bp_pos` has none of its own (#2806).
+    #[inline]
+    fn take_pending_head_comment_if_empty(&mut self, owner_bp_pos: usize) {
+        if let Some(range) = self.pending_head_comment.take() {
+            if self
+                .comments
+                .get(&owner_bp_pos)
+                .is_none_or(|c| c.line.is_empty())
+            {
+                self.push_line_comment(owner_bp_pos, range);
+            }
         }
     }
 
@@ -6646,7 +6665,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // whose first line is itself a compact mapping with an
                     // inline scalar (`a: &anc # comment\n  - key: 1`) - `1`
                     // is this exact arm.
-                    self.take_pending_head_comment(self.last_open_bp_pos);
+                    self.take_pending_head_comment_if_empty(self.last_open_bp_pos);
                     self.write_bp_close();
                 }
             }
@@ -7076,7 +7095,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // issue's own repro work: `a: &anc # comment\n  b: 1`
                     // resolves `a`'s deferred value to this exact scalar arm
                     // for key `b`'s own value `1`, not a nested structure.
-                    self.take_pending_head_comment(self.last_open_bp_pos);
+                    self.take_pending_head_comment_if_empty(self.last_open_bp_pos);
                     self.write_bp_close();
                 }
             }
@@ -8158,15 +8177,24 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 b'#' if !self.json_strict => {
                     let start = self.pos;
                     match (owner, on_comma_line) {
-                        (FlowOwner::Node(bp), CommaLine::Own) if same_line => {
-                            // Replaces one deferred to this node, as yq's later comment does.
-                            if let Some(comments) = self.comments.get_mut(&bp) {
-                                comments.line.clear();
+                        (FlowOwner::Node(bp), CommaLine::Own | CommaLine::Append) if same_line => {
+                            // Replaces one deferred to this node, as yq's later comment does;
+                            // after a single pair in a flow sequence, a later comma-line comment
+                            // appends to it instead.
+                            if on_comma_line == CommaLine::Own {
+                                if let Some(comments) = self.comments.get_mut(&bp) {
+                                    comments.line.clear();
+                                }
+                                if self.flow_inherited_comment == Some(bp) {
+                                    self.flow_inherited_comment = None;
+                                }
                             }
                             self.maybe_capture_line_comment(bp);
                             self.skip_to_eol();
                         }
-                        (FlowOwner::NextValue, CommaLine::Own) if same_line => {
+                        (FlowOwner::NextValue, CommaLine::Own) | (_, CommaLine::Drop)
+                            if same_line =>
+                        {
                             self.skip_to_eol();
                             self.flow_deferred_comment = Some((start as u32, self.pos as u32));
                         }
@@ -8187,8 +8215,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
     /// What a comment on the line of the comma at `comma_pos` is, after the element at `owner` that
     /// ended at `element_end` (#6334): the element's line comment, unless own-line comments came
-    /// before the comma (yq reads it as nothing), or the comma starts a line of its own and the
-    /// element has a line comment already (the head of what follows).
+    /// before the comma (deferred to the next value or closing collection, like [`FlowOwner::NextValue`]),
+    /// or the comma starts a line of its own and the element has a line comment already (the head
+    /// of what follows, or appended after a single pair in a flow sequence).
     fn comma_line(&self, owner: Option<usize>, element_end: usize, comma_pos: usize) -> CommaLine {
         if !self.flow_own_comments.is_empty() {
             return CommaLine::Drop;
@@ -8602,9 +8631,23 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let had_property = self.parse_flow_node_properties()?;
         let value_bp = self.bp_pos;
         if !matches!(self.peek(), Some(b',' | b']' | b'}') | None) {
+            let from_before_key = self.flow_deferred_comment.is_none() && carried.is_some();
             self.carry_flow_deferred(carried);
             self.parse_flow_value_node()?;
+            let had_line_comment = self
+                .comments
+                .get(&value_bp)
+                .is_some_and(|c| !c.line.is_empty());
             self.take_flow_deferred(value_bp);
+            if from_before_key
+                && !had_line_comment
+                && self
+                    .comments
+                    .get(&value_bp)
+                    .is_some_and(|c| !c.line.is_empty())
+            {
+                self.flow_inherited_comment = Some(value_bp);
+            }
             return Ok(FlowOwner::Node(value_bp));
         }
         if had_property {
@@ -8894,13 +8937,15 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 }
                 let comma_pos = self.pos;
                 let on_comma_line = self.comma_line(prev_element.node(), element_end, comma_pos);
-                // yq keeps a later one inside a single pair's braces, which is not done here.
-                let (comma_owner, on_comma_line) = match on_comma_line {
-                    CommaLine::Head if after_pair => (FlowOwner::Nobody, CommaLine::Own),
-                    other => (prev_element, other),
+                // yq appends a later comma-line comment to a single pair's own comment inside its
+                // braces (#6334).
+                let on_comma_line = if matches!(on_comma_line, CommaLine::Head) && after_pair {
+                    CommaLine::Append
+                } else {
+                    on_comma_line
                 };
                 self.advance(); // Skip `,`
-                self.skip_flow_whitespace_noting_line_comment(comma_owner, on_comma_line);
+                self.skip_flow_whitespace_noting_line_comment(prev_element, on_comma_line);
 
                 // #2279: `[1,,2]` -- a second `,` where an element belongs
                 // (#2886: in YAML input too, as in go-yaml).
