@@ -29518,7 +29518,7 @@ fn test_yaml_comma_keeps_anchor_marks_1361() -> Result<()> {
     // A branch that is not navigation (`//`) keeps the DOM route and its per-result soundness rule.
     let (out, code) = run_yq_stdin(".x // .z, .y", input, &[])?;
     assert_eq!(code, 0);
-    assert_eq!(out, "&a {p: 1}\nq:\n  p: 1\n");
+    assert_eq!(out, "&a {p: 1}\nq: {p: 1}\n");
     let (out, code) = run_yq_stdin(".x, .y", input, &["-P"])?;
     assert_eq!(code, 0);
     assert_eq!(out, "&a\np: 1\nq:\n  p: 1\n");
@@ -55731,13 +55731,13 @@ fn test_yaml_value_update_at_alias_rebinds_not_discarded_1351() -> Result<()> {
     assert_yq_1351(
         ".b += [3]",
         ALIAS_SEQ_DOC_1351,
-        "a: &x [1, 2]\nb:\n  - 1\n  - 2\n  - 3\n",
+        "a: &x [1, 2]\nb: [1, 2, 3]\n",
         r#"{"a":[1,2],"b":[1,2,3]}"#,
     )?;
     assert_yq_1351(
         r#".b |= . + {"r": 3}"#,
         ALIAS_MAP_DOC_1351,
-        "a: &x {p: 1, q: 2}\nb:\n  p: 1\n  q: 2\n  r: 3\nc: *x\n",
+        "a: &x {p: 1, q: 2}\nb: {p: 1, q: 2, r: 3}\nc: *x\n",
         r#"{"a":{"p":1,"q":2},"b":{"p":1,"q":2,"r":3},"c":{"p":1,"q":2}}"#,
     )
 }

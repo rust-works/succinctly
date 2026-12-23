@@ -5246,6 +5246,8 @@ enum ArrayWriteShape {
     /// Builds a sequence directly from static indices of the sequence itself: `|= [.[1], .[0]]`
     /// or `= [.a[1], .a[0]]` (#7236).
     Indices(Box<[i64]>),
+    /// Pipe update containing a bare closed-literal stage (`|= (... | [7, 8, 9] | ...)`, #8462).
+    PipeLiteral,
 }
 
 impl ArrayWriteShape {
@@ -5568,6 +5570,18 @@ fn is_string_literal(expr: &Expr) -> bool {
 /// anything not on this list answers `false` even when it happens to be
 /// closed. A false `true` would *discard* presentation the document really
 /// owns, so the burden of proof sits on the destructive answer.
+/// Whether an `Expr::Update` body replaces its target with a fresh literal (#6861, #8462).
+fn update_replaces_with_literal(expr: &Expr) -> bool {
+    let id_lit = |e: &Expr| {
+        matches!(strip_parens(e), Expr::Assign { path, value }
+            if matches!(strip_parens(path), Expr::Identity) && is_closed_literal(value))
+    };
+    match strip_parens(expr) {
+        Expr::Pipe(stages) => is_closed_literal(expr) || stages.iter().any(id_lit),
+        other => is_closed_literal(other) || builds_bool(other) || id_lit(other),
+    }
+}
+
 fn is_closed_literal(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) => true,
@@ -6524,13 +6538,18 @@ fn collect_write_targets_with_aliases_and_int_keys(
                     {
                         ArrayWriteShape::AppendsString
                     }
-                    _ => ArrayWriteShape::of_reshape(filter),
+                    _ => match ArrayWriteShape::of_reshape(filter) {
+                        ArrayWriteShape::None if matches!(strip_parens(filter), Expr::Pipe(s) if s.iter().any(is_closed_literal)) => {
+                            ArrayWriteShape::PipeLiteral
+                        }
+                        shape => shape,
+                    },
                 };
                 let before = out.len();
                 push_with_shape(
                     path,
                     WriteKind::Set,
-                    (is_closed_literal(filter) || builds_bool(filter), false),
+                    (update_replaces_with_literal(filter), false),
                     array_shape,
                     out,
                 ) && attach_literal_keys(&mut out[before..], filter, KeyWrite::Replace)
@@ -7826,14 +7845,18 @@ fn has_fresh_set_here(targets: &[RelTarget<'_>]) -> bool {
 /// (#7236), leaving an alias intact if a later non-fresh write (`.c |= $x`, `.b = .c`) restored
 /// it (#9051).
 fn clear_rebound_alias(meta: &mut NodeMeta, targets: &[RelTarget<'_>]) {
-    if matches!(meta.anchor, Some(AnchorMark::Aliases(_)))
-        && targets
+    if matches!(meta.anchor, Some(AnchorMark::Aliases(_))) {
+        if let Some((_, _, fresh, _, shape, _)) = targets
             .iter()
             .filter(|(steps, kind, ..)| steps.is_empty() && *kind == WriteKind::Set)
             .max_by_key(|(.., stage)| *stage)
-            .is_some_and(|(_, _, fresh, ..)| *fresh)
-    {
-        meta.clear_alias_mark();
+        {
+            if *fresh {
+                meta.clear_alias_mark();
+            } else if matches!(shape, ArrayWriteShape::PipeLiteral) {
+                meta.clear_alias_mark_target();
+            }
+        }
     }
 }
 

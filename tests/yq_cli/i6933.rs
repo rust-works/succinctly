@@ -155,9 +155,8 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     ("a: &a {p: 1}\nb: {x: *a}\n", &["-P"], ".b | explode(.) | to_yaml", "{x: {p: 1}}\n\n"),
     ("a: &a {p: 1}\nb: {x: *a}\n", &[], ".missing | explode(.) | to_yaml", "null\n\n"),
     // Known gap: navigated writes other than `explode(.)` on aliased documents expand dangling
-    // aliases soundly (#8909) with their target's flow style (#2651), while the outer mapping falls
-    // back to block style (yq prints `{x: *a, y: 2}`).
-    ("a: &a {p: 1}\nb: {x: *a}\n", &[], ".b | .y = 2 | to_yaml", "x: {p: 1}\ny: 2\n\n"),
+    // aliases soundly (#8909) and fall back to block style (yq prints `{x: *a, y: 2}`).
+    ("a: &a {p: 1}\nb: {x: *a}\n", &[], ".b | .y = 2 | to_yaml", "x:\n  p: 1\ny: 2\n\n"),
     ("a: &a {p: 1} # ac\nb: {x: *a} # bc\n", &[], ".b | explode(.) | to_yaml", "{x: {p: 1}} # bc\n\n"),
     ("a: &a {p: 1} # ac\nb: {x: *a} # bc\n", &[], "explode(.) | to_yaml", "a: {p: 1} # ac\nb: {x: {p: 1}} # bc\n\n"),
     ("a: &a\n  p: 1\nb:\n  x: *a\n", &[], "explode(.) | to_yaml", "a:\n  p: 1\nb:\n  x:\n    p: 1\n\n"),

@@ -4964,7 +4964,8 @@ impl NodeMeta {
         self.clear_alias_mark_target();
     }
 
-    fn clear_alias_mark_target(&mut self) {
+    /// Clear any stored `AliasTarget` while keeping `anchor` intact (#2651).
+    pub fn clear_alias_mark_target(&mut self) {
         if let Some(hf) = self.head_foot_comment.as_mut() {
             hf.alias_target = None;
             if hf.is_unset() {
