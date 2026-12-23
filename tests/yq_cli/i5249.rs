@@ -682,17 +682,8 @@ fn test_compound_assign_into_empty_target_copies_presentation_5249() -> Result<(
             ".c += (.b // 0)",
             "b: [1] # t\nc: [1] # t\n",
         ),
-        // Existing scalar targets combine arithmetically and must not copy `*x` or `# bc`.
-        (
-            "c: 2\nx: &x 1\nb: *x\n",
-            ".c += .b",
-            "c: 3\nx: &x 1\nb: *x\n",
-        ),
-        (
-            "c: 0\nx: &x 2\nb: *x\n",
-            ".c += .b",
-            "c: 2\nx: &x 2\nb: *x\n",
-        ),
+        // Existing scalar targets combine arithmetically and must not copy `# bc` (an alias on the
+        // right is refused there, #9511).
         (
             "c: 1 # cc\nb: 2 # bc\n",
             ".c += .b",

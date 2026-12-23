@@ -55,6 +55,9 @@ const ROWS: &[Row] = &[
     (&["--split-exp=fi + \"-\" + di"], ".", &["a.yaml", "b.yaml"], 0, &[("0-0.yml", "# h\na: x # c\nb: &q 1\nc: *q\n"), ("1-0.yml", "---\na: y\n"), ("1-1.yml", "---\na: z\n")]),
     (&["--split-exp=fi + \"-\" + di", "-o=json", "-I=0"], ".l[]", &["l.yaml"], 0, &[("0-0.json", "2\n"), ("0-1.json", "4\n")]),
     (&["--split-exp=fi + \"-\" + di"], "[.a]", &["b.yaml", "l.yaml"], 0, &[("0-0.yml", "- w\n")]),
+    // #9511: an alias in the name's `+`, after the JSON encoder or the name's own write replaced it.
+    (&["--split-exp=\"x\" + .", "-o=json"], ".c", &["a.yaml"], 0, &[("x1.json", "1\n")]),
+    (&["--split-exp=select(.c = 1) | .a + .c", "-o=json", "-I=0"], ".", &["a.yaml"], 0, &[("x1.json", "{\"a\":\"x\",\"b\":1,\"c\":1}\n")]),
 ];
 
 #[test]
