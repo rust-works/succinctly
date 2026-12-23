@@ -33266,6 +33266,13 @@ fn write_result<W: Write>(
         value
     };
     let _ = output::take_non_finite_json_write();
+    // #7141: DOM results such as `.a | tonumber` bypass `stream_yaml_to_json`; raise yq's
+    // `MarshalJSON` error when the node preserved a failing `!!int` tag or source spelling.
+    if !config.json_sourced_floats {
+        if let Some(message) = succinctly::jq::yq_dom_json_int_error(json_value, comments) {
+            anyhow::bail!("{message}");
+        }
+    }
     let json_str = output::format_json(
         json_value,
         &JsonFormatOpts {
