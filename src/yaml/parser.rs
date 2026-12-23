@@ -3024,6 +3024,20 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
     }
 
+    /// Claim a deferred anchor comment only when `owner_bp_pos` has none of its own (#2806).
+    #[inline]
+    fn take_pending_head_comment_if_empty(&mut self, owner_bp_pos: usize) {
+        if let Some(range) = self.pending_head_comment.take() {
+            if self
+                .comments
+                .get(&owner_bp_pos)
+                .is_none_or(|c| c.line.is_empty())
+            {
+                self.push_line_comment(owner_bp_pos, range);
+            }
+        }
+    }
+
     /// Drop a [`Self::pending_head_comment`] that survived one full
     /// document-line dispatch completely untouched — neither consumed by
     /// [`Self::take_pending_head_comment`] nor replaced by a fresh
@@ -6651,7 +6665,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // whose first line is itself a compact mapping with an
                     // inline scalar (`a: &anc # comment\n  - key: 1`) - `1`
                     // is this exact arm.
-                    self.take_pending_head_comment(self.last_open_bp_pos);
+                    self.take_pending_head_comment_if_empty(self.last_open_bp_pos);
                     self.write_bp_close();
                 }
             }
@@ -7081,7 +7095,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // issue's own repro work: `a: &anc # comment\n  b: 1`
                     // resolves `a`'s deferred value to this exact scalar arm
                     // for key `b`'s own value `1`, not a nested structure.
-                    self.take_pending_head_comment(self.last_open_bp_pos);
+                    self.take_pending_head_comment_if_empty(self.last_open_bp_pos);
                     self.write_bp_close();
                 }
             }
