@@ -153,13 +153,13 @@ fn reverse_over_slice_or_collected_seq_keeps_presentation_and_soundness_8485() -
     assert_yaml_and_roundtrip(
         SEQ,
         ".a[1:] | reverse",
-        "- [3, 4]\n# foot of a\n\n- !!str 3 # tagged\n- p: 1\n  # line of alias\n# head of two\n- two # line of two\n",
+        "- [3, 4]\n# foot of a\n\n- !!str 3 # tagged\n- {p: 1} # line of alias\n# head of two\n- two # line of two\n",
         "[[3,4],\"3\",{\"p\":1},\"two\"]\n",
     )?;
     assert_yaml_and_roundtrip(
         SEQ,
         "[.a[]] | reverse",
-        "- [3, 4]\n# foot of a\n\n- !!str 3 # tagged\n- p: 1\n  # line of alias\n# head of two\n- two # line of two\n- &one {p: 1} # line of one\n",
+        "- [3, 4]\n# foot of a\n\n- !!str 3 # tagged\n- {p: 1} # line of alias\n# head of two\n- two # line of two\n- &one {p: 1} # line of one\n",
         "[[3,4],\"3\",{\"p\":1},\"two\",{\"p\":1}]\n",
     )?;
 
@@ -167,7 +167,7 @@ fn reverse_over_slice_or_collected_seq_keeps_presentation_and_soundness_8485() -
     assert_yaml_and_roundtrip(
         DASH_ALIAS,
         ".a[0:] | reverse",
-        "- 3\n# d2\n- p: 1\n- &one {p: 1} # line of one\n",
+        "- 3\n# d2\n- {p: 1}\n- &one {p: 1} # line of one\n",
         "[3,{\"p\":1},{\"p\":1}]\n",
     )?;
 
@@ -229,7 +229,7 @@ fn sort_and_sort_by_over_slice_or_collected_seq_keep_presentation_8485() -> Resu
     assert_yaml_and_roundtrip(
         SEQ,
         ".a[1:] | sort_by(.)",
-        "- p: 1\n  # line of alias\n- [3, 4]\n# foot of a\n\n- !!str 3 # tagged\n# head of two\n- two # line of two\n",
+        "- {p: 1} # line of alias\n- [3, 4]\n# foot of a\n\n- !!str 3 # tagged\n# head of two\n- two # line of two\n",
         "[{\"p\":1},[3,4],\"3\",\"two\"]\n",
     )?;
     assert_yaml_and_roundtrip(
@@ -314,7 +314,7 @@ fn second_slice_and_nested_flow_index_keep_presentation_8485() -> Result<()> {
         assert_yaml_and_roundtrip(
             SEQ,
             filter,
-            "- p: 1\n  # line of alias\n- !!str 3 # tagged\n",
+            "- {p: 1} # line of alias\n- !!str 3 # tagged\n",
             "[{\"p\":1},\"3\"]\n",
         )?;
     }
@@ -324,13 +324,13 @@ fn second_slice_and_nested_flow_index_keep_presentation_8485() -> Result<()> {
     assert_yaml_and_roundtrip(
         SEQ,
         ".a[1:] | .[0:(length - 2)]",
-        "# head of two\n- two # line of two\n- p: 1\n  # line of alias\n",
+        "# head of two\n- two # line of two\n- {p: 1} # line of alias\n",
         "[\"two\",{\"p\":1}]\n",
     )?;
     assert_yaml_and_roundtrip(
         SEQ,
         "[.a[]] | .[1:3]",
-        "# head of two\n- two # line of two\n- p: 1\n  # line of alias\n",
+        "# head of two\n- two # line of two\n- {p: 1} # line of alias\n",
         "[\"two\",{\"p\":1}]\n",
     )?;
     assert_yaml_and_roundtrip(SEQ, "[.a[]] | .[1:3] | .[0]", "two\n", "\"two\"\n")?;

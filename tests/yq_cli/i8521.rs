@@ -30,11 +30,11 @@ fn a_bound_read_of_an_alias_is_written_as_the_unbound_read_is_8521() -> Result<(
     ] {
         assert_eq!(yq(DOC, filter, args)?, want, "{filter} {args:?}");
     }
-    assert_eq!(yq(DOC, "[.a[4]]", &[])?, "- p: 1\n");
+    assert_eq!(yq(DOC, "[.a[4]]", &[])?, "- {p: 1}\n");
     // `-P` writes no flow style: the collection is block, and keeps the comment `-P` gives any
     // flow collection (it waits for a later line, so none here).
     assert_eq!(yq(DOC, ".a[4]", &["-P"])?, "p: 1\n");
-    assert_eq!(yq(DOC, "{\"k\": .a[4]}", &[])?, "k:\n  p: 1\n");
+    assert_eq!(yq(DOC, "{\"k\": .a[4]}", &[])?, "k: {p: 1}\n");
     Ok(())
 }
 
@@ -71,14 +71,14 @@ fn only_a_flow_collection_changes_8521() -> Result<()> {
     Ok(())
 }
 
-/// Only a result that is the alias itself is written in flow style with the collection's comment.
-/// An alias nested in a result keeps the block style the DOM routes always wrote there.
+/// A dropped alias keeps its target's flow style even when nested in a result, while only a
+/// root result inherits the flow collection's line comment (#8521, #2651).
 #[test]
-fn a_nested_alias_stays_block_style_8521() -> Result<()> {
+fn a_nested_alias_keeps_target_flow_style_without_target_comment_8521() -> Result<()> {
     let block = "a: &a {x: 1} # ac\nb:\n  - *a\n  - 2\n";
-    assert_eq!(yq(block, "1 as $i | .b", &[])?, "- x: 1\n- 2\n");
+    assert_eq!(yq(block, "1 as $i | .b", &[])?, "- {x: 1}\n- 2\n");
     let alias = "a: &a {x: 1} # ac\nb: *a\n";
     assert_eq!(yq(alias, ".b", &[])?, "{x: 1} # ac\n");
-    assert_eq!(yq(alias, "del(.a)", &[])?, "b:\n  x: 1\n");
+    assert_eq!(yq(alias, "del(.a)", &[])?, "b: {x: 1}\n");
     Ok(())
 }

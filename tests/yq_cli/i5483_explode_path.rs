@@ -105,7 +105,7 @@ fn test_explode_of_a_path_keeps_merges_outside_it_5483() -> Result<()> {
     assert_eq!(code, 0);
     assert!(out.contains("m:\n  !!merge <<: *x\n  q: 2\n"), "{out}");
     assert!(out.contains("a: &x {p: 1}\n"), "{out}");
-    assert!(out.contains("n:\n  p: 1\n"), "{out}");
+    assert!(out.contains("n: {p: 1}\n"), "{out}");
     Ok(())
 }
 

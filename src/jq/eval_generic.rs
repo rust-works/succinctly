@@ -4766,11 +4766,8 @@ struct HeadFootComment {
     /// prints them apart from the document when it colors, and any other head comment as part
     /// of the document's text (#5416).
     head_is_header: bool,
-    /// On an `*alias` node whose target is a flow collection: the target's line comment (#8521).
-    /// The alias is written as `*name` and does not use it, but an alias the output cannot resolve
-    /// is dropped for the value it stood for, which is written as the target is. Same box, same
-    /// reason as `tag`.
-    alias_flow: Option<AliasFlow>,
+    /// On an `*alias` node: the target's style, explicit tag, and flow line comment (#8521, #2651).
+    alias_target: Option<AliasTarget>,
     /// On a mapping that held a `<<: *anchor` (or `<<: [*a, *b]`) merge key: the raw merge layout
     /// needed to fold the merge back on YAML output (#8721). Kept inside this already-boxed slot
     /// so `NodeMeta` and `CommentTree` stay unchanged in size and merge-free documents pay zero
@@ -4829,11 +4826,12 @@ pub struct MappingMergeRecord {
     pub folded_keys: Option<Vec<String>>,
 }
 
-/// What [`HeadFootComment::alias_flow`] notes of a flow collection an alias names (#8521).
+/// What [`HeadFootComment::alias_target`] notes of an `*alias` target (#8521, #2651).
 #[derive(Debug, Clone, Default)]
-struct AliasFlow {
-    /// The collection's own line comment.
-    comment: Option<String>,
+struct AliasTarget {
+    style: &'static str,
+    tag: Option<String>,
+    flow_comment: Option<String>,
 }
 
 impl HeadFootComment {
@@ -4844,7 +4842,7 @@ impl HeadFootComment {
             && self.tag.is_none()
             && self.spelling.is_none()
             && self.preamble.is_none()
-            && self.alias_flow.is_none()
+            && self.alias_target.is_none()
             && self.merge_record.is_none()
             && self.value_head.is_empty()
             && self.value_foot.is_empty()
@@ -4878,7 +4876,7 @@ impl HeadFootComment {
                 spelling,
                 preamble,
                 head_is_header,
-                alias_flow: None,
+                alias_target: None,
                 merge_record: None,
                 value_head: Vec::new(),
                 value_foot: Vec::new(),
@@ -4900,42 +4898,88 @@ impl NodeMeta {
         }
     }
 
-    /// Note, on an `*alias` node, that its target is a flow collection with this line comment
-    /// (#8521): what [`Self::drop_alias`] writes in when the alias goes.
-    fn note_alias_target_flow(&mut self, comment: Option<String>) {
-        let hf = self.head_foot_comment.get_or_insert_with(Default::default);
-        hf.alias_flow = Some(AliasFlow { comment });
+    /// Note an `*alias` target's style, explicit tag, and flow line comment (#8521, #2651).
+    fn note_alias_target(
+        &mut self,
+        style: &'static str,
+        tag: Option<String>,
+        flow_comment: Option<String>,
+    ) {
+        self.head_foot_comment
+            .get_or_insert_with(Default::default)
+            .alias_target = Some(AliasTarget {
+            style,
+            tag,
+            flow_comment,
+        });
     }
 
-    /// This node without the note `note_alias_target_flow` left (#8521): `-P` writes no flow
-    /// style, so an alias it drops is written as a block collection, as before the note.
+    /// Transform any stored [`AliasTarget`] `(style, tag)` and drop `flow_comment` (#8521, #2651).
     #[must_use]
-    pub fn forgetting_alias_flow(mut self) -> Self {
+    pub fn map_alias_target(
+        mut self,
+        f: impl FnOnce(&'static str, Option<String>) -> (&'static str, Option<String>),
+    ) -> Self {
         if let Some(hf) = self.head_foot_comment.as_mut() {
-            hf.alias_flow = None;
-            if hf.is_unset() {
-                self.head_foot_comment = None;
+            if let Some(t) = hf.alias_target.take() {
+                let (style, tag) = f(t.style, t.tag);
+                if !style.is_empty() || tag.is_some() {
+                    hf.alias_target = Some(AliasTarget {
+                        style,
+                        tag,
+                        flow_comment: None,
+                    });
+                } else if hf.is_unset() {
+                    self.head_foot_comment = None;
+                }
             }
         }
         self
     }
 
-    /// Drop the `*alias` mark of this node, leaving the value it stood for to be written (#8521).
-    ///
-    /// When `root` (the alias is the whole result) and it names a flow collection, the value is
-    /// written as a cursor read of the alias writes it: in flow style, with the collection's line
-    /// comment unless the alias has one of its own. An alias nested in a result, and a mark that is
-    /// no alias, are only cleared (the value is written in block style, as before #8521).
+    /// Copy the `*alias` mark and target note from `src` onto `self` (#2651).
+    pub fn copy_alias_from(&mut self, src: &Self) {
+        self.anchor = src.anchor.clone();
+        match src
+            .head_foot_comment
+            .as_deref()
+            .and_then(|hf| hf.alias_target.clone())
+        {
+            Some(t) => {
+                self.head_foot_comment
+                    .get_or_insert_with(Default::default)
+                    .alias_target = Some(t);
+            }
+            None => self.clear_alias_mark_target(),
+        }
+    }
+
+    /// Clear `anchor` and any stored [`AliasTarget`] without applying it (#2651).
+    pub fn clear_alias_mark(&mut self) {
+        self.anchor = None;
+        self.clear_alias_mark_target();
+    }
+
+    fn clear_alias_mark_target(&mut self) {
+        if let Some(hf) = self.head_foot_comment.as_mut() {
+            hf.alias_target = None;
+            if hf.is_unset() {
+                self.head_foot_comment = None;
+            }
+        }
+    }
+
+    /// Drop the `*alias` mark, applying its target's style/tag (and root flow comment, #8521, #2651).
     pub fn drop_alias(&mut self, root: bool) {
         let alias = matches!(self.anchor, Some(AnchorMark::Aliases(_)));
         self.anchor = None;
         if !alias {
             return;
         }
-        let flow = self
+        let target = self
             .head_foot_comment
             .as_mut()
-            .and_then(|hf| hf.alias_flow.take());
+            .and_then(|hf| hf.alias_target.take());
         if self
             .head_foot_comment
             .as_ref()
@@ -4943,10 +4987,15 @@ impl NodeMeta {
         {
             self.head_foot_comment = None;
         }
-        if let Some(flow) = flow.filter(|_| root) {
-            self.style = "flow";
-            if self.comment.is_none() {
-                self.comment = flow.comment;
+        if let Some(t) = target {
+            self.style = t.style;
+            if let Some(tag) = t.tag.filter(|_| self.tag().is_none()) {
+                self.head_foot_comment
+                    .get_or_insert_with(Default::default)
+                    .tag = Some(tag);
+            }
+            if root && t.style == "flow" && self.comment.is_none() {
+                self.comment = t.flow_comment;
             }
         }
     }
@@ -6118,7 +6167,7 @@ impl CommentTree {
         if matches!(self, Self::Silent(_)) {
             return;
         }
-        self.meta_mut().anchor = None;
+        self.meta_mut().clear_alias_mark();
         self.meta_mut().clear_merge_record();
         match self {
             Self::Leaf(_) | Self::Silent(_) => {}
@@ -6745,11 +6794,17 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             head_is_header,
         ),
     };
-    // #8521: an alias the output cannot resolve is written as its target is spelled.
+    // #8521, #2651: an alias the output cannot resolve (or `explode` expands) is written with its
+    // target's style, explicit tag, and (when root flow collection) line comment.
     if matches!(own_meta.anchor, Some(AnchorMark::Aliases(_))) {
         if let Some(target) = cursor.and_then(DocumentCursor::alias_target_cursor) {
-            if kept_style(&target, VALUE_STYLE_STRING) == "flow" {
-                own_meta.note_alias_target_flow(target.line_comment_raw());
+            let style = kept_style(&target, VALUE_STYLE_STRING);
+            let tag = target.explicit_tag_of_non_alias().map(str::to_string);
+            let flow_comment = (style == "flow")
+                .then(|| target.line_comment_raw())
+                .flatten();
+            if !style.is_empty() || tag.is_some() || flow_comment.is_some() {
+                own_meta.note_alias_target(style, tag, flow_comment);
             }
         }
     }

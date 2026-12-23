@@ -63,7 +63,7 @@ fn write_into_slice_or_collected_seq_keeps_presentation_and_anchor_soundness_848
     // `.a[1:] | .[0] = "w"` and `[.a[1:][]] | .[0] = "w"`: `&one` is outside the slice, so `*one`
     // expands soundly to its value while keeping `# line of alias`, `# head of two`,
     // `# line of two`, `!!str 3 # tagged`, `[3, 4]`, and `# foot of a`.
-    let slice_write_yaml = "# head of two\n- w # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n";
+    let slice_write_yaml = "# head of two\n- w # line of two\n- {p: 1} # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n";
     let slice_write_json = "[\"w\",{\"p\":1},\"3\",[3,4]]\n";
     for filter in [
         r#".a[1:] | .[0] = "w""#,
@@ -79,7 +79,7 @@ fn write_into_slice_or_collected_seq_keeps_presentation_and_anchor_soundness_848
     // `[.a[]] | .[0] = "w"` and `.a[0:] | .[0] = "w"`: `.[0]` keeps `&one` and `# line of one`,
     // while `.[2]` drops `*one` (its value is `{p: 1}`, whereas `&one` now holds `"w"`) so the
     // YAML reads back to the exact same value as `-o=json`.
-    let full_overwrite_yaml = "- &one w # line of one\n# head of two\n- two # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n";
+    let full_overwrite_yaml = "- &one w # line of one\n# head of two\n- two # line of two\n- {p: 1} # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n";
     let full_overwrite_json = "[\"w\",\"two\",{\"p\":1},\"3\",[3,4]]\n";
     for filter in [r#"[.a[]] | .[0] = "w""#, r#".a[0:] | .[0] = "w""#] {
         assert_yaml_and_roundtrip(SEQ, filter, full_overwrite_yaml, full_overwrite_json)?;
@@ -96,7 +96,7 @@ fn write_into_slice_or_collected_seq_keeps_presentation_and_anchor_soundness_848
     )?;
 
     // Nested write into `&one {p: 1}` updates `.[0]` in flow style while `.[2]` expands soundly.
-    let nested_anchor_yaml = "- &one {p: 2} # line of one\n# head of two\n- two # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n";
+    let nested_anchor_yaml = "- &one {p: 2} # line of one\n# head of two\n- two # line of two\n- {p: 1} # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n";
     let nested_anchor_json = "[{\"p\":2},\"two\",{\"p\":1},\"3\",[3,4]]\n";
     for filter in ["[.a[]] | .[0].p = 2", ".a[0:] | .[0].p = 2"] {
         assert_yaml_and_roundtrip(SEQ, filter, nested_anchor_yaml, nested_anchor_json)?;
@@ -113,7 +113,7 @@ fn write_into_slice_or_collected_seq_keeps_presentation_and_anchor_soundness_848
     assert_yaml_and_roundtrip(
         DASH_ALIAS,
         ".a[1:] | .[1] = 9",
-        "# d2\n- p: 1\n- 9\n",
+        "# d2\n- {p: 1}\n- 9\n",
         "[{\"p\":1},9]\n",
     )?;
 
@@ -155,12 +155,12 @@ fn write_operators_chained_writes_and_collected_shapes_8484() -> Result<()> {
         (
             SEQ,
             r#".a[1:] | .[0] |= . + "!""#,
-            "# head of two\n- two! # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+            "# head of two\n- two! # line of two\n- {p: 1} # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
         ),
         (
             SEQ,
             r#".a[1:] | .[0] += "!""#,
-            "# head of two\n- two! # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+            "# head of two\n- two! # line of two\n- {p: 1} # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
         ),
         // `del(...)` on a slice
         (
@@ -177,18 +177,18 @@ fn write_operators_chained_writes_and_collected_shapes_8484() -> Result<()> {
         (
             SEQ,
             ".a[1:] | .[3][0] = 9",
-            "# head of two\n- two # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [9, 4]\n# foot of a\n",
+            "# head of two\n- two # line of two\n- {p: 1} # line of alias\n- !!str 3 # tagged\n- [9, 4]\n# foot of a\n",
         ),
         // Chained writes and sub-slices
         (
             SEQ,
             r#".a[1:] | .[0] = "w" | .[3] = "z""#,
-            "# head of two\n- w # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- z\n# foot of a\n",
+            "# head of two\n- w # line of two\n- {p: 1} # line of alias\n- !!str 3 # tagged\n- z\n# foot of a\n",
         ),
         (
             SEQ,
             r#".a[1:3] | .[0] = "w""#,
-            "# head of two\n- w # line of two\n- p: 1\n  # line of alias\n",
+            "# head of two\n- w # line of two\n- {p: 1} # line of alias\n",
         ),
         (
             SEQ,
@@ -220,17 +220,17 @@ fn write_operators_chained_writes_and_collected_shapes_8484() -> Result<()> {
         (
             SEQ,
             r#".a[1:] | .[0] = "w" | .[0] = "z""#,
-            "# head of two\n- z # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+            "# head of two\n- z # line of two\n- {p: 1} # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
         ),
         (
             SEQ,
             ".a[1:] | with(.[0]; del(.))",
-            "- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+            "- {p: 1} # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
         ),
         (
             SEQ,
             ".a[1:] | .[0] = .[2]",
-            "# head of two\n- !!str 3 # tagged\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+            "# head of two\n- !!str 3 # tagged\n- {p: 1} # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
         ),
         (
             SEQ,
@@ -244,12 +244,12 @@ fn write_operators_chained_writes_and_collected_shapes_8484() -> Result<()> {
         (
             SEQ,
             ".k as $v | .a[1:] | .[0] = $v",
-            "# head of two\n- 1 # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+            "# head of two\n- 1 # line of two\n- {p: 1} # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
         ),
         (
             SEQ,
             r#".a[1:] | .[0] |= (select(false) | . = "w")"#,
-            "# head of two\n- two # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+            "# head of two\n- two # line of two\n- {p: 1} # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
         ),
         // Trailing static nav to a bare scalar keeps its source spelling (`0x1F`, `~`)
         ("a:\n  - 0\n  - 0x1F\n  - 2\n", ".a[1:] | .[1] = 9 | .[0]", "0x1F\n"),
@@ -260,18 +260,18 @@ fn write_operators_chained_writes_and_collected_shapes_8484() -> Result<()> {
         (
             SEQ,
             r#".a[1:] | .[2] = "w""#,
-            "# head of two\n- two # line of two\n- p: 1\n  # line of alias\n- !!str w # tagged\n- [3, 4]\n# foot of a\n",
+            "# head of two\n- two # line of two\n- {p: 1} # line of alias\n- !!str w # tagged\n- [3, 4]\n# foot of a\n",
         ),
         (
             SEQ,
             ".a[1:] | .[2] = 99",
-            "# head of two\n- two # line of two\n- p: 1\n  # line of alias\n- 99 # tagged\n- [3, 4]\n# foot of a\n",
+            "# head of two\n- two # line of two\n- {p: 1} # line of alias\n- 99 # tagged\n- [3, 4]\n# foot of a\n",
         ),
         // Appending and out-of-bounds padding
         (
             SEQ,
             r#".a[1:] | . += ["x"]"#,
-            "# head of two\n- two # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n\n- x\n",
+            "# head of two\n- two # line of two\n- {p: 1} # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n\n- x\n",
         ),
         // Trailing static navigation after write
         (SEQ, r#".a[1:] | .[0] = "w" | .[3]"#, "[3, 4]\n# foot of a\n"),
@@ -280,12 +280,12 @@ fn write_operators_chained_writes_and_collected_shapes_8484() -> Result<()> {
         (
             SEQ,
             r#".a[1:] | .[0] line_comment = "new""#,
-            "# head of two\n- two # new\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+            "# head of two\n- two # new\n- {p: 1} # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
         ),
         (
             SEQ,
             r#".a[1:] | .[0] style = "double""#,
-            "# head of two\n- \"two\" # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+            "# head of two\n- \"two\" # line of two\n- {p: 1} # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
         ),
         // Quoting and custom tags
         (
@@ -427,7 +427,7 @@ fn filtered_dynamic_and_combined_deletes_never_steal_presentation_8484() -> Resu
         assert_yaml_and_roundtrip(
             alias_doc,
             filter,
-            "- p: 1\n  # c1\n- two # c2\n- !Ref Foo # c3\n",
+            "- {p: 1} # c1\n- two # c2\n- !Ref Foo # c3\n",
             "[{\"p\":1},\"two\",\"Foo\"]\n",
         )?;
     }
@@ -437,7 +437,7 @@ fn filtered_dynamic_and_combined_deletes_never_steal_presentation_8484() -> Resu
     assert_yaml_and_roundtrip(
         alias_doc,
         r#".a[0:] | del(.[0]) | . += ["z"]"#,
-        "- p: 1\n  # c1\n- two # c2\n- !Ref Foo # c3\n- z\n",
+        "- {p: 1} # c1\n- two # c2\n- !Ref Foo # c3\n- z\n",
         "[{\"p\":1},\"two\",\"Foo\",\"z\"]\n",
     )?;
 
@@ -458,7 +458,7 @@ fn filtered_dynamic_and_combined_deletes_never_steal_presentation_8484() -> Resu
     assert_yaml_and_roundtrip(
         alias_doc,
         r#".a[0:] | del(.[0]) | . |= . + ["tail"]"#,
-        "- p: 1\n  # c1\n- two # c2\n- !Ref Foo # c3\n- tail\n",
+        "- {p: 1} # c1\n- two # c2\n- !Ref Foo # c3\n- tail\n",
         "[{\"p\":1},\"two\",\"Foo\",\"tail\"]\n",
     )?;
 

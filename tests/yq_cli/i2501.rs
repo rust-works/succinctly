@@ -315,17 +315,17 @@ fn the_yaml_output_writes_the_shared_value_out_2501() -> Result<()> {
         (
             "s: [&p {a: 1}, *p, &q {a: 2}]\nt: *q\nu: *p\n",
             "del(.s[0]) | .s[0].a = 7",
-            "s: [{a: 7}, &q {a: 2}]\nt: *q\nu:\n  a: 7\n",
+            "s: [{a: 7}, &q {a: 2}]\nt: *q\nu: {a: 7}\n",
         ),
         (
             "a: &x\n  p: 1\n  i: &i {v: 2}\nb: *x\nc: *x\nj: *i\nk: *i\n",
             "del(.a.i) | .j.v = 9",
-            "a: &x\n  p: 1\nb: *x\nc: *x\nj:\n  v: 9\nk:\n  v: 9\n",
+            "a: &x\n  p: 1\nb: *x\nc: *x\nj: {v: 9}\nk: {v: 9}\n",
         ),
         (
             "a: &x {p: 1}\nm: {<<: *x, z: 3}\nn: {<<: *x}\nb: *x\nc: *x\n",
             "del(.a) | .m.p = 9",
-            "m: {p: 9, z: 3}\nn: {p: 9}\nb:\n  p: 9\nc:\n  p: 9\n",
+            "m: {p: 9, z: 3}\nn: {p: 9}\nb: {p: 9}\nc: {p: 9}\n",
         ),
     ] {
         let (stdout, code) = run_yq_stdin(filter, doc, &[])?;

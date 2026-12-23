@@ -38085,18 +38085,13 @@ fn test_yaml_assign_alias_onto_anchor_drops_both_2497() -> Result<()> {
 
     // Container variant: real yq's node-copy bug is identical here -- it
     // prints `a: *x\nb: *x\n`, an alias with no `&x` anywhere (verified
-    // against the pinned binary), not the flow-style object either name
-    // ever held. succinctly drops both marks the same way as the scalar
-    // case, but because it never replaces `.a`'s own `CommentTree` node
-    // wholesale (only its `anchor` field), `.a` keeps the flow style its
-    // *own* pristine node carried (`{p: 1}`); `.b` was always an alias
-    // syntactically and never had a container style of its own to keep, so
-    // it falls back to the emitter's default block style once its mark is
-    // gone.
+    // against the pinned binary). succinctly drops both marks the same way
+    // as the scalar case, and both `.a` and `.b` keep the target's flow
+    // style (`{p: 1}`, #2651).
     let input = "a: &x {p: 1}\nb: *x\n";
     let (output, exit_code) = run_yq_stdin(".a = .b", input, &[])?;
     assert_eq!(exit_code, 0);
-    assert_eq!(output, "a: {p: 1}\nb:\n  p: 1\n");
+    assert_eq!(output, "a: {p: 1}\nb: {p: 1}\n");
 
     let (round_tripped, exit_code) = run_yq_stdin(".", &output, &[])?;
     assert_eq!(

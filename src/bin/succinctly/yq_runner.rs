@@ -7823,17 +7823,17 @@ fn has_fresh_set_here(targets: &[RelTarget<'_>]) -> bool {
 }
 
 /// Drop an `Aliases` mark when the last write landing at this node itself wrote a closed literal
-/// (#7236), leaving an alias intact if a later non-fresh write (`.c |= $x`, `.b = .c`) restored
-/// it (#9051).
-fn clear_rebound_alias(meta: &mut NodeMeta, targets: &[RelTarget<'_>]) {
+/// (#7236) or changed the node's value (e.g. multi-target `(.b, .c) = .x`), leaving an alias
+/// intact if a later non-fresh write (`.c |= $x`, `.b = .c`) kept or restored it (#9051).
+fn clear_rebound_alias(meta: &mut NodeMeta, targets: &[RelTarget<'_>], changed: bool) {
     if matches!(meta.anchor, Some(AnchorMark::Aliases(_)))
         && targets
             .iter()
             .filter(|(steps, kind, ..)| steps.is_empty() && *kind == WriteKind::Set)
             .max_by_key(|(.., stage)| *stage)
-            .is_some_and(|(_, _, fresh, ..)| *fresh)
+            .is_some_and(|(_, _, fresh, ..)| *fresh || changed)
     {
-        meta.anchor = None;
+        meta.clear_alias_mark();
     }
 }
 
@@ -9853,7 +9853,7 @@ fn reconcile_presentation_at_depth(
             // have inherited anything: real yq prints `.o = {"a": "1"}` with
             // no comment on `a`, even where the value is unchanged.
             let fresh_write = has_fresh_set_here(targets);
-            clear_rebound_alias(&mut own_meta, targets);
+            clear_rebound_alias(&mut own_meta, targets, p_fields != r_fields);
             // #8721: replacing the mapping or explicitly deleting `<<` drops any recorded merge;
             // deleting a local override key (`del(.y.r)`) removes it from the local slot list so
             // the uncovered merged key can fold back into `<<`.
@@ -9933,7 +9933,7 @@ fn reconcile_presentation_at_depth(
                     && !r_items.is_empty()
                     && !has_copy_here(targets),
             );
-            clear_rebound_alias(&mut own_meta, targets);
+            clear_rebound_alias(&mut own_meta, targets, p_items != r_items);
             // #870: which pristine slot each result slot really came from —
             // identity unless a write at this node moved things.
             let sources = array_sources(p_items, r_items, targets);
@@ -10152,16 +10152,17 @@ fn written_scalar_leaf(
     pristine_value: &OwnedValue,
     result_value: &OwnedValue,
 ) -> CommentTree {
+    let changed = !same_scalar(pristine_value, result_value);
     let mut meta = written_scalar_meta(
         pristine_tree.meta(),
-        !same_scalar(pristine_value, result_value),
+        changed,
         // A closed literal written right here (`.a = true`) brings its own text, even
         // when the value is the one the node already had (#3028).
         has_fresh_set_here(targets),
         pristine_value,
         result_value,
     );
-    clear_rebound_alias(&mut meta, targets);
+    clear_rebound_alias(&mut meta, targets, changed);
     CommentTree::leaf(meta)
 }
 
@@ -10188,7 +10189,7 @@ fn written_scalar_meta(
     // core tag already names (`!!int "5"` written `6` is `!!int "6"`); or, behind a
     // custom tag, a value of the type the quoted text itself reads as (`!Foo "5"` written
     // `6` is `!Foo "6"`, `!Foo "5x"` written `6` is `!Foo 6`).
-    let keeps_style = match meta.tag() {
+    let keeps = |tag: Option<&str>| match tag {
         None => now_core == "!!str",
         Some(tag) if is_custom_tag(tag) => matches!(
             before,
@@ -10197,8 +10198,13 @@ fn written_scalar_meta(
         Some(tag) => tag == now_core,
     };
     let meta_now = meta
-        .with_style(if keeps_style { meta.style } else { "" })
-        .with_spelling(None);
+        .with_style(if keeps(meta.tag()) { meta.style } else { "" })
+        .with_spelling(None)
+        .map_alias_target(|ts, ttag| {
+            let style = if keeps(ttag.as_deref()) { ts } else { "" };
+            let tag = ttag.filter(|tag| is_custom_tag(tag) || tag == now_core);
+            (style, tag)
+        });
     match meta.tag() {
         Some(tag) if !is_custom_tag(tag) && tag != now_core => meta_now.with_tag(None),
         _ => meta_now,
@@ -11718,6 +11724,23 @@ fn enforce_anchor_soundness_from(
     merges
 }
 
+#[cold]
+#[inline(never)]
+fn sanitize_alias_target_for_value(meta: &mut NodeMeta, value: Option<&OwnedValue>) {
+    if let Some(value) = value {
+        let is_c = matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_));
+        let is_s = matches!(value, OwnedValue::String(_));
+        let core = core_tag_of(value);
+        *meta = core::mem::replace(meta, NodeMeta::empty()).map_alias_target(|ts, tt| {
+            let keep = (is_c && ts == "flow") || (!is_c && is_s && ts != "flow");
+            (
+                if keep { ts } else { "" },
+                tt.filter(|t| is_custom_tag(t) || t == core),
+            )
+        });
+    }
+}
+
 /// Alias-mark soundness half of [`enforce_anchor_soundness_from`], run before
 /// [`validate_merge_records`] (and before/after [`splice_unresolved_merges`] on the printed route).
 fn enforce_anchor_soundness_aliases(
@@ -11750,6 +11773,8 @@ fn enforce_anchor_soundness_aliases(
     };
     for steps in &unresolvable {
         if let Some(node) = comment_tree_at_path_mut(comments, steps) {
+            let node_val = owned_value_at(value, &meta_path_of(steps));
+            sanitize_alias_target_for_value(node.meta_mut(), node_val);
             node.meta_mut().drop_alias(steps.is_empty());
         }
     }
@@ -13927,7 +13952,7 @@ fn apply_resolved_alias_marks(
                 if let Some(node) = comment_tree_at_path_or_create_mut(tree, &full) {
                     clear_alias_marks(node);
                     if src.alias_name().is_some() {
-                        node.meta_mut().anchor = src.anchor_mark().cloned();
+                        node.meta_mut().copy_alias_from(src.meta());
                     }
                     copy_alias_marks(src, node);
                 }
@@ -13941,7 +13966,7 @@ fn apply_resolved_alias_marks(
             // the write made it under a parent the tree has no node for (`.c.d = .b`, #2505).
             Some(src) if src.alias_name().is_some() => {
                 if let Some(node) = comment_tree_at_path_or_create_mut(tree, path_steps) {
-                    node.meta_mut().anchor = src.anchor_mark().cloned();
+                    node.meta_mut().copy_alias_from(src.meta());
                 }
             }
             // A container holding aliases is copied whole by go-yaml's `Set`, so each
@@ -13961,7 +13986,7 @@ fn apply_resolved_alias_marks(
                     if clear_descendants {
                         clear_alias_marks(node);
                     } else if matches!(node.anchor_mark(), Some(AnchorMark::Aliases(_))) {
-                        node.meta_mut().anchor = None;
+                        node.meta_mut().clear_alias_mark();
                     }
                 }
             }
@@ -14712,7 +14737,7 @@ fn restore_rebased_alias_marks(
                 .any(|assigned| path_matches_owned(assigned, alias_path))
             {
                 if let Some(node) = comment_tree_at_path_mut(comments, &alias_steps) {
-                    node.meta_mut().anchor = None;
+                    node.meta_mut().clear_alias_mark();
                     node.meta_mut().style = "";
                 }
                 continue;
@@ -15614,7 +15639,7 @@ fn contains_alias_mark(node: &CommentTree) -> bool {
 /// the node those marks named.
 fn clear_alias_marks(node: &mut CommentTree) {
     if node.alias_name().is_some() {
-        node.meta_mut().anchor = None;
+        node.meta_mut().clear_alias_mark();
     }
     match node {
         CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
@@ -15628,7 +15653,7 @@ fn clear_alias_marks(node: &mut CommentTree) {
 /// whatever the reconciled tree gave it.
 fn copy_alias_marks(src: &CommentTree, dst: &mut CommentTree) {
     if src.alias_name().is_some() {
-        dst.meta_mut().anchor = src.anchor_mark().cloned();
+        dst.meta_mut().copy_alias_from(src.meta());
     }
     match src {
         CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
@@ -18768,7 +18793,7 @@ fn copied_container_tag(
 
 /// Drop every anchor declaration and alias mark at or under `node`.
 fn strip_anchor_marks(node: &mut CommentTree) {
-    node.meta_mut().anchor = None;
+    node.meta_mut().clear_alias_mark();
     match node {
         CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
         CommentTree::Array(_, items) => items.iter_mut().for_each(strip_anchor_marks),
@@ -24411,20 +24436,25 @@ fn apply_meta_assign_writes(
                     node.meta_mut().style = final_style;
                 }
             }
-            MetaEffect::Anchor(name) => {
-                node.meta_mut().anchor = name.clone().map(AnchorMark::Declares);
-            }
+            MetaEffect::Anchor(name) => match name {
+                Some(name) => {
+                    node.meta_mut().clear_alias_mark();
+                    node.meta_mut().anchor = Some(AnchorMark::Declares(name.clone()));
+                }
+                None => node.meta_mut().drop_alias(write.path.is_empty()),
+            },
             MetaEffect::Explode => {
                 if expand_default_merges {
                     if let OwnedValue::Object(map) = node_value {
                         explode_default_merge_at_node(map, node, &declared_anchors)?;
                     }
                 }
-                node.meta_mut().anchor = None;
+                node.meta_mut().drop_alias(write.path.is_empty());
                 node.meta_mut().clear_merge_record();
                 node.clear_own_key_anchors(true);
             }
             MetaEffect::Alias(name) => {
+                node.meta_mut().clear_alias_mark();
                 node.meta_mut().anchor = Some(AnchorMark::Aliases(name.clone()));
             }
             MetaEffect::Tag(tag) => apply_tag(tag, node_value, node),
@@ -32596,6 +32626,31 @@ fn strip_core_tag(meta: NodeMeta, restates: Option<&str>) -> NodeMeta {
 /// Walks `value` alongside `tree` (#3614): a node's quoting is kept when its string is a YAML 1.1
 /// bool spelling ([`is_yaml_11_bool_word`]), which the tree alone cannot say. A `value` that does
 /// not match the tree's shape contributes `null`, so the node's style is stripped as before.
+/// Strip a leaf node's stored `AliasTarget` under `-P` out of line (ADR-0025 stack hygiene, #2651).
+#[cold]
+#[inline(never)]
+fn strip_leaf_alias_target(meta: NodeMeta, value: &OwnedValue, depth: usize) -> NodeMeta {
+    meta.map_alias_target(|ts, ttag| {
+        // `probe` carries no `alias_target`, so reusing `depth` recurses at most once.
+        let probe = CommentTree::leaf(NodeMeta::empty().with_style(ts).with_tag(ttag));
+        let stripped = strip_presentation_style_at_depth(value, &probe, depth);
+        (stripped.style(), stripped.meta().tag().map(str::to_string))
+    })
+}
+
+/// Apply `-P` style/tag stripping to any stored `AliasTarget` on a container node (#2651).
+fn strip_container_alias_target(
+    meta: NodeMeta,
+    is_empty: bool,
+    restates: &'static str,
+) -> NodeMeta {
+    meta.map_alias_target(|ts, ttag| {
+        let style = if is_empty && ts == "flow" { "flow" } else { "" };
+        let tag = ttag.filter(|t| t != "!!null" && t != restates);
+        (style, tag)
+    })
+}
+
 fn strip_presentation_style_at_depth(
     value: &OwnedValue,
     tree: &CommentTree,
@@ -32646,7 +32701,7 @@ fn strip_presentation_style_at_depth(
                 Some(_) => ("", false),
                 _ => (style, false),
             };
-            let next = meta.with_style(style).forgetting_alias_flow();
+            let next = strip_leaf_alias_target(meta.with_style(style), value, depth);
             // `!!float 0X2A` is text yq cannot compute with, which without its tag would be
             // quoted as a string that reads back as a number (#8594). yq keeps the tag.
             let keeps_number_tag = matches!(
@@ -32676,16 +32731,17 @@ fn strip_presentation_style_at_depth(
                 OwnedValue::Array(elements) => Some(elements),
                 _ => None,
             };
+            let is_empty = elements.is_some_and(|e| e.is_empty());
             // An empty collection has only one spelling, `[]`, so `-P` leaves its flow style (and
             // with it the comment beside it) alone (#4377).
-            let style = if elements.is_some_and(|e| e.is_empty()) && meta.style == "flow" {
+            let style = if is_empty && meta.style == "flow" {
                 "flow"
             } else {
                 ""
             };
             CommentTree::array(
                 strip_core_tag(
-                    meta.with_style(style).forgetting_alias_flow(),
+                    strip_container_alias_target(meta.with_style(style), is_empty, "!!seq"),
                     Some("!!seq"),
                 ),
                 items
@@ -32703,19 +32759,19 @@ fn strip_presentation_style_at_depth(
                 OwnedValue::Object(members) => Some(members),
                 _ => None,
             };
-            let style = if members.is_some_and(|m| m.is_empty())
-                && meta.merge_record().is_none()
-                && meta.style == "flow"
-            {
+            let is_empty = members.is_some_and(|m| m.is_empty());
+            let style = if is_empty && meta.merge_record().is_none() && meta.style == "flow" {
                 "flow"
             } else {
                 ""
             };
             CommentTree::object(
                 strip_core_tag(
-                    meta.with_style(style)
-                        .forgetting_alias_flow()
-                        .with_merge_block_style(),
+                    strip_container_alias_target(
+                        meta.with_style(style).with_merge_block_style(),
+                        is_empty,
+                        "!!map",
+                    ),
                     Some("!!map"),
                 ),
                 fields
