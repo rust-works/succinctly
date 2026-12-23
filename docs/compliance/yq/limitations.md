@@ -8264,6 +8264,7 @@ An operator yq itself traverses without the parentheses (`keys()[0]`, `sort()[0]
 `min().b` and `max().b` are refused too, since yq reads `.a | min().b` as `.a.b | min`.
 So are `root().b`, through which a write would be dropped here where yq makes it, and `to_json().b`, `to_yaml().b` and `to_xml().b`, which answer nothing in yq; write `root | .b`.
 A write through the traversal of a value the operator built (`(.a | from_entries().b) = 5`, `del(.a | from_yaml().b)`, `.a | tag().b = "x"`) leaves the document unchanged in yq and is an `Invalid path expression` error here, as it is through `from_entries | .b`.
+Through `length()`, `key()` and `to_string()` the write is a no-op here too, except that yq adds a missing `.zz` as `null`; yq's `to_props()`, `@json()` and `array_to_map()` also rewrite their input (aliases expanded, `null` to `[]`).
 Pinned in `tests/yq_cli/i9078.rs` and `tests/yq_cli/i9176.rs`.
 
 A wildcard key costs one pass over the mapping's keys plus one keyed lookup per match, and
