@@ -141,8 +141,8 @@ fn test_construction_outside_the_replay_prints_plain_865() -> Result<()> {
         (r#"{"q": (.a, .b)}"#, "q: single\nq: double\n"),
         (r#"{"a": .a, "a": .b}"#, "a: double\n"),
         ("[.[]] | length", "5\n"),
-        // A construction a later stage reshapes is not followed through it.
-        (r#"{"a": .a} | .b = 1"#, "a: single\nb: 1\n"),
+        // Built-mapping writes keep presentation since #9171 (pinned in `tests/yq_cli/i9171.rs`).
+        (r#"{"a": .a} | .b = 1"#, "a: 'single' # ca\nb: 1\n"),
     ] {
         let (stdout, code) = run_yq_stdin(filter, DOC, &[])?;
         assert_eq!((stdout.as_str(), code), (expected, 0), "{filter}");
