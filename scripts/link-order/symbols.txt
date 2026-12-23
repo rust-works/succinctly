@@ -123,7 +123,7 @@ succinctly::jq::walk::contains_builtin::<succinctly::jq::walk::can_halt::{closur
 succinctly::jq::walk::contains_builtin::<succinctly::jq::walk::is_cursor_metadata_builtin>::{closure#0}
 succinctly::jq::eval::program_holds_an_effect::{closure#0}
 succinctly::jq::eval::enter_program_effects_scope
-<succinctly::cli::jq_runner::OutputConfig>::from_args
+<succinctly::cli::jq_runner::write_output::OutputConfig>::from_args
 <std::sync::once_lock::OnceLock<std::sync::reentrant_lock::ReentrantLock<core::cell::RefCell<alloc::io::buffered::linewriter::LineWriter<std::io::stdio::StdoutRaw>>>>>::initialize::<<std::sync::once_lock::OnceLock<std::sync::reentrant_lock::ReentrantLock<core::cell::RefCell<alloc::io::buffered::linewriter::LineWriter<std::io::stdio::StdoutRaw>>>>>::get_or_init<std::io::stdio::stdout::{closure#0}>::{closure#0}, !>
 <std::sync::once::Once>::call_once_force::<<std::sync::once_lock::OnceLock<std::sync::reentrant_lock::ReentrantLock<core::cell::RefCell<alloc::io::buffered::linewriter::LineWriter<std::io::stdio::StdoutRaw>>>>>::initialize<<std::sync::once_lock::OnceLock<std::sync::reentrant_lock::ReentrantLock<core::cell::RefCell<alloc::io::buffered::linewriter::LineWriter<std::io::stdio::StdoutRaw>>>>>::get_or_init<std::io::stdio::stdout::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0}
 succinctly::cli::m2_gate::streams
@@ -150,8 +150,8 @@ succinctly::jq::eval_generic::drain_result_generic::<succinctly::json::light::St
 <succinctly::jq::eval_generic::eval_each_with_cursor_shipped<succinctly::jq::eval::JqSemantics, succinctly::json::light::JsonCursor>::{closure#1} as succinctly::jq::eval_generic::Sink<succinctly::json::light::StandardJson>>::push
 succinctly::cli::jq_runner::evaluate_input_streaming_via::{closure#2}::{closure#3}
 succinctly::cli::jq_runner::run_jq_on_stack_floor::{closure#64}
-succinctly::cli::jq_runner::write_output_owned_value::<succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>
-succinctly::cli::jq_runner::write_output_raw_prologue::<succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>
+succinctly::cli::jq_runner::write_output::write_output_owned_value::<succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>
+succinctly::cli::jq_runner::write_output::write_output_raw_prologue::<succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>
 succinctly::cli::jq_runner::json_printer::print_owned_json::<succinctly::cli::jq_runner::json_printer::JqCompatFormatter, succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>
 succinctly::jq::value::is_jq_canonical_number
 core::ptr::drop_glue::<succinctly::jq::value::OwnedValue>
@@ -170,7 +170,7 @@ succinctly::cli::jq_runner::jq_exit_code
 core::ptr::drop_glue::<core::option::Option<(alloc::vec::Vec<std::path::PathBuf>, succinctly::cli::jq_runner::window::WindowedFiles, alloc::rc::Rc<succinctly::cli::jq_runner::window::Reread>)>>
 core::ptr::drop_glue::<succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>
 core::ptr::drop_glue::<succinctly::cli::output::ColorScheme>
-core::ptr::drop_glue::<succinctly::cli::jq_runner::OutputConfig>
+core::ptr::drop_glue::<succinctly::cli::jq_runner::write_output::OutputConfig>
 core::ptr::drop_glue::<succinctly::jq::path_mode::RoutePin>
 core::ptr::drop_glue::<alloc::vec::Vec<succinctly::jq::resolve::ResolveError>>
 core::ptr::drop_glue::<alloc::vec::Vec<succinctly::jq::expr::Import>>
@@ -437,7 +437,7 @@ succinctly::jq::eval::pipe_effect_before_last
 core::ptr::drop_glue::<succinctly::jq::eval_generic::PipeWhole>
 succinctly::jq::eval_generic::expr_reads_any_node_metadata
 succinctly::jq::eval::stage_may_have_effect::{closure#1}
-succinctly::json::light::try_write_canonical_identity_pre_index::<succinctly::cli::jq_runner::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>>
+succinctly::json::light::try_write_canonical_identity_pre_index::<succinctly::cli::jq_runner::write_output::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>>
 succinctly::jq::document::prefilter_candidates
 <succinctly::jq::value::SharableString>::drop_heap
 <succinctly::jq::eval_generic::LoopState<succinctly::json::light::StandardJson>>::each::<succinctly::jq::eval::JqSemantics>::{closure#0}
@@ -488,7 +488,7 @@ succinctly::jq::document::key_hash_and_end_of::<succinctly::json::light::Standar
 succinctly::jq::document::hash_walk::<succinctly::json::light::JsonFields>
 succinctly::jq::eval::eval_owned_value_doors::<succinctly::jq::eval::JqSemantics>
 succinctly::cli::jq_runner::evaluate_m2_fast_path_cursor::<succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>
-<succinctly::json::light::JsonCursor>::stream_json_from_scan::<succinctly::cli::jq_runner::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>>
+<succinctly::json::light::JsonCursor>::stream_json_from_scan::<succinctly::cli::jq_runner::write_output::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>>
 std::panicking::catch_unwind::do_call::<core::panic::unwind_safe::AssertUnwindSafe<succinctly::cli::jq_runner::run_jq_on_stack_floor::{closure#49}>, core::result::Result<bool, anyhow::Error>>
 <succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout> as core::io::write::Write>::write_all
 <succinctly::cli::output::JqStdout as core::io::write::Write>::write_all
@@ -587,7 +587,7 @@ succinctly::jq::resolve::permute_spans
 <succinctly::jq::resolve::CheckCtx>::reorder
 core::ptr::drop_glue::<alloc::boxed::Box<succinctly::jq::eval_generic::LazySeq<succinctly::json::light::StandardJson>>>
 <succinctly::cli::jq_runner::window::Reread>::new
-<succinctly::json::light::ChunkedWrite<succinctly::cli::jq_runner::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>>>::finish
+<succinctly::json::light::ChunkedWrite<succinctly::cli::jq_runner::write_output::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>>>::finish
 <f64 as core::str::traits::FromStr>::from_str
 succinctly::jq::document::keys_repeat_with::<succinctly::json::light::StandardJson, succinctly::json::light::JsonCursor>
 succinctly::jq::document::effective_fields_checked_collapsing::<succinctly::json::light::JsonFields>
@@ -612,17 +612,17 @@ succinctly::jq::eval::owned_swallowing_boundary::<succinctly::jq::eval::JqSemant
 succinctly::jq::eval::owned_alternative_to_empty::<succinctly::jq::eval::JqSemantics>
 <succinctly::cli::jq_runner::LazyBatch>::build_primary
 <succinctly::jq::eval_generic::LazySeq<succinctly::json::light::StandardJson>>::drain_atomic
-<succinctly::cli::jq_runner::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>> as core::fmt::Write>::write_str
+<succinctly::cli::jq_runner::write_output::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>> as core::fmt::Write>::write_str
 core::slice::sort::shared::pivot::median3_rec::<usize, <usize as core::cmp::PartialOrd>::lt>
 succinctly::jq::eval::reentry_can_observe::{closure#2}
 <succinctly::jq::parser::Parser>::parse_qualified_ident
 succinctly::jq::resolve::check_operator_operands
 <core::ops::range::RangeInclusive<usize> as core::slice::index::SliceIndex<str>>::index
-<succinctly::json::light::ChunkedWrite<succinctly::cli::jq_runner::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>> as core::fmt::Write>::write_str
-succinctly::json::light::write_reindented_at::<succinctly::json::light::ChunkedWrite<succinctly::cli::jq_runner::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>>>::{closure#0}
+<succinctly::json::light::ChunkedWrite<succinctly::cli::jq_runner::write_output::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>> as core::fmt::Write>::write_str
+succinctly::json::light::write_reindented_at::<succinctly::json::light::ChunkedWrite<succinctly::cli::jq_runner::write_output::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>>>::{closure#0}
 <succinctly::jq::json_fast::Reader>::array_many
 succinctly::jq::value::jq_literal_text_to_f64
-<succinctly::json::light::ChunkedWrite<succinctly::cli::jq_runner::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>> as core::fmt::Write>::write_char
+<succinctly::json::light::ChunkedWrite<succinctly::cli::jq_runner::write_output::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>> as core::fmt::Write>::write_char
 succinctly::jq::eval::projection_peel::<succinctly::jq::eval::JqSemantics>
 <succinctly::jq::value::SharableString>::from_str_heap
 <succinctly::jq::value::OwnedValue>::write_json_for_reindex::<succinctly::jq::eval::JqSemantics, false>
@@ -638,8 +638,8 @@ succinctly::jq::eval::owned_fromjson_door::<succinctly::jq::eval::JqSemantics>
 succinctly::json::light::decode_escapes
 succinctly::jq::document::container_tail_gap_ok::<succinctly::json::light::JsonCursor>
 succinctly::cli::jq_runner::read_inputs
-<succinctly::json::light::ChunkedWrite<succinctly::cli::jq_runner::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>>>::pass_on
-<succinctly::json::light::ChunkedWrite<succinctly::cli::jq_runner::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>>>::pass_on_with
+<succinctly::json::light::ChunkedWrite<succinctly::cli::jq_runner::write_output::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>>>::pass_on
+<succinctly::json::light::ChunkedWrite<succinctly::cli::jq_runner::write_output::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>>>::pass_on_with
 <succinctly::jq::parser::Parser>::current_line
 succinctly::cli::jq_runner::windowed_seq_file
 succinctly::cli::jq_runner::defer_open_failures
@@ -683,13 +683,13 @@ succinctly::jq::json_fast::parse_plain_sized
 <succinctly::json::light::JsonCursor>::canonical_compact_scan
 succinctly::jq::eval_generic::eval_with_cursor_shipped::<succinctly::jq::eval::JqSemantics, succinctly::json::light::JsonCursor>
 succinctly::jq::eval_generic::eval_with_cursor_prechecked::<succinctly::jq::eval::JqSemantics, succinctly::json::light::JsonCursor>::{closure#0}
-<succinctly::json::light::JsonCursor as succinctly::jq::document::DocumentCursor>::stream_json::<succinctly::cli::jq_runner::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>>
+<succinctly::json::light::JsonCursor as succinctly::jq::document::DocumentCursor>::stream_json::<succinctly::cli::jq_runner::write_output::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>>
 succinctly::jq::eval_generic::is_direct_grammar::<succinctly::jq::eval::JqSemantics>
 <succinctly::jq::eval_generic::collect_drive_generic<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson, succinctly::jq::eval_generic::eval_index_expr<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#0}>::{closure#0} as succinctly::jq::eval_generic::Sink<succinctly::json::light::StandardJson>>::push
 succinctly::jq::eval_generic::each_iterate_generic::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>
 succinctly::jq::eval_generic::into_lazy_items::<succinctly::json::light::StandardJson, succinctly::jq::eval::JqSemantics>
 <succinctly::json::light::JsonCursor as succinctly::jq::document::DocumentCursor>::is_falsy
-<succinctly::cli::jq_runner::write_result_newline<succinctly::cli::jq_runner::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>> as core::ops::function::FnMut<(&mut succinctly::cli::jq_runner::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>,)>>::call_mut
+<succinctly::cli::jq_runner::write_result_newline<succinctly::cli::jq_runner::write_output::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>> as core::ops::function::FnMut<(&mut succinctly::cli::jq_runner::write_output::FmtWriter<&mut succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>,)>>::call_mut
 core::ptr::drop_glue::<succinctly::jq::resolve::LabelScope>
 succinctly::cli::jq_runner::evaluate_m2_fast_path_cursor::<succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>::{closure#1}
 succinctly::jq::eval::owned_stream_items
