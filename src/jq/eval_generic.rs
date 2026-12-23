@@ -4914,20 +4914,24 @@ impl NodeMeta {
         });
     }
 
-    /// Transform any stored `AliasTarget` `(style, tag)` and drop `flow_comment` (#8521, #2651).
+    /// Transform any stored `AliasTarget` `(style, tag)` (#8521, #2651).
     #[must_use]
     pub fn map_alias_target(
         mut self,
+        keep_flow_comment: bool,
         f: impl FnOnce(&'static str, Option<String>) -> (&'static str, Option<String>),
     ) -> Self {
         if let Some(hf) = self.head_foot_comment.as_mut() {
             if let Some(t) = hf.alias_target.take() {
                 let (style, tag) = f(t.style, t.tag);
-                if !style.is_empty() || tag.is_some() {
+                let flow_comment = t
+                    .flow_comment
+                    .filter(|_| keep_flow_comment && style == "flow");
+                if !style.is_empty() || tag.is_some() || flow_comment.is_some() {
                     hf.alias_target = Some(AliasTarget {
                         style,
                         tag,
-                        flow_comment: None,
+                        flow_comment,
                     });
                 } else if hf.is_unset() {
                     self.head_foot_comment = None;

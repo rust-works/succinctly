@@ -195,7 +195,7 @@ fn a_replaced_anchor_is_not_written_back_with_the_new_value_9000() -> Result<()>
         // yq writes `q: *p` here, with no `&p` left to name.
         (
             r#".items = [{"n": 5}, {"n": 1}]"#,
-            "items: [{n: 5}, {n: 1}]\nq:\n  n: 1\n",
+            "items: [{n: 5}, {n: 1}]\nq: {n: 1}\n",
         ),
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, SEQUENCE, &[])?;

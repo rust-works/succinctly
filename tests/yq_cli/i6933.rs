@@ -78,8 +78,8 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     (ALIAS, &[], "{\"k\": .a} | to_yaml", "k: &a {p: 1}\n\n"),
     (ALIAS, &[], "{\"k\": .a} | .k | to_yaml", "&a {p: 1}\n\n"),
     ("a: &a\n  p: 1\n", &[], "{\"k\": .a} | .k | to_yaml", "&a\np: 1\n\n"),
-    (ALIAS, &[], "[.b] | to_yaml", "- p: 1\n\n"),
-    (ALIAS, &[], "{\"k\": .b} | to_yaml", "k:\n  p: 1\n\n"),
+    (ALIAS, &[], "[.b] | to_yaml", "- {p: 1}\n\n"),
+    (ALIAS, &[], "{\"k\": .b} | to_yaml", "k: {p: 1}\n\n"),
     (ALIAS, &[], "{\"k\": .b} | .k | to_yaml", "*a\n\n"),
     (ALIAS, &[], "[.a, .b] | to_yaml", "- &a {p: 1}\n- *a\n\n"),
     // `-p json` keeps block style (no YAML flow style to preserve).

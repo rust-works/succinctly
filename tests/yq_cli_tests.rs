@@ -29505,7 +29505,7 @@ fn test_yaml_comma_keeps_anchor_marks_1361() -> Result<()> {
     // The DOM route (`--arg` forces it) still expands an alias whose `&a` is in another result.
     let (via_dom, code) = run_yq_stdin(".[]", input, &["--arg", "z", "1"])?;
     assert_eq!(code, 0);
-    assert_eq!(via_dom, "&a {p: 1}\nq:\n  p: 1\n");
+    assert_eq!(via_dom, "&a {p: 1}\nq: {p: 1}\n");
     // The comma streams its branches (#5283) and so no longer takes the DOM route; since #8492
     // the streamed route judges each result on its own too, and writes the node where yq prints
     // `q: *a` with its `&a` in another result.
@@ -55945,7 +55945,7 @@ fn test_yaml_deleted_declaration_leaves_its_node_shared_1351() -> Result<()> {
     // cannot read back, rule 4(a)), so the values are written out.
     let (output, exit_code) = run_yq_stdin("del(.a) | .b.p = 9", ALIAS_MAP_DOC_1351, &[])?;
     assert_eq!(exit_code, 0);
-    assert_eq!(output, "b:\n  p: 9\n  q: 2\nc:\n  p: 9\n  q: 2\n");
+    assert_eq!(output, "b: {p: 9, q: 2}\nc: {p: 9, q: 2}\n");
     Ok(())
 }
 

@@ -61,7 +61,7 @@ const SAME: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&[], "load(\"f.yaml\") + {\"c\": 2}", None, "b: &a 1\nc: 2\n"),
     (&[], "load(\"f.yaml\") | . *= {\"c\": 2}", None, "b: &a 1\nc: 2\n"),
     (&[], "load(\"f.yaml\") | . += {\"c\": 2}", None, "b: &a 1\nc: 2\n"),
-    (&[], "load(\"g.yaml\") * {\"c\": {\"d\": 2}}", None, "b: &x {d: 1}\nc:\n  d: 2\n"),
+    (&[], "load(\"g.yaml\") * {\"c\": {\"d\": 2}}", None, "b: &x {d: 1}\nc: {d: 2}\n"),
     (&[], "load(\"m.yaml\") | .f = 9", None, "b: &a 1\nc: *a\nd: *a\ne: &a 2\nf: 9\n"),
     (&[], "load(\"m.yaml\") | .b = 9", None, "b: &a 9\nc: *a\nd: *a\ne: &a 2\nf: *a\n"),
     (&[], "load(\"m.yaml\") | .e = 9", None, "b: &a 1\nc: *a\nd: *a\ne: &a 9\nf: *a\n"),
@@ -98,7 +98,7 @@ const DIFFERENT: &[Row] = &[
     // Adding to the loaded document detaches alias identity, so `.b.q = 9` mutates only `b`; yq
     // still prints `b: *x` (which reads back with `q: 2`, silently discarding the write), while
     // succinctly drops the stale alias so the YAML reads back as its `-o json` value (ADR-0018).
-    (&[], "(load(\"f1.yaml\") + {\"z\": 1}) | .b.q = 9", None, "a: &x {p: 1, q: 2}\nb:\n  p: 1\n  q: 9\nz: 1\n", "a: &x {p: 1, q: 2}\nb: *x\nz: 1\n"),
+    (&[], "(load(\"f1.yaml\") + {\"z\": 1}) | .b.q = 9", None, "a: &x {p: 1, q: 2}\nb: {p: 1, q: 9}\nz: 1\n", "a: &x {p: 1, q: 2}\nb: *x\nz: 1\n"),
     // Redeclared anchor names with `pick`: yq emits an unanchored or mis-bound `*a` (ADR-0018).
     (&[], "load(\"m.yaml\") | pick([\"c\"])", None, "c: 1\n", "c: *a\n"),
     (&[], "load(\"m.yaml\") | pick([\"b\", \"f\"])", None, "b: &a 1\nf: 2\n", "b: &a 1\nf: *a\n"),

@@ -248,12 +248,12 @@ fn literal_replaced_quoted_and_inline_merge_keys_are_not_spliced_8766() -> Resul
     // merge key, so a write after navigation must not splice it into `p: 1, q: 2`.
     let quoted_in_source =
         "base: &base {p: 1, q: 2}\nmid: &mid\n  \"<<\": *base\n  r: 3\na:\n  - <<: *mid\n    z: 3\n";
-    for (args, want) in [
-        (&[][..], "\"<<\": {p: 1, q: 2}\nr: 3\nz: 9\n"),
-        (&["-P"][..], "\"<<\":\n  p: 1\n  q: 2\nr: 3\nz: 9\n"),
-    ] {
+    for args in [&[][..], &["-P"][..]] {
         let out = yq(quoted_in_source, ".a[0] | .z = 9", args)?;
-        assert_eq!(out, want, "quoted source key {args:?}");
+        assert_eq!(
+            out, "\"<<\":\n  p: 1\n  q: 2\nr: 3\nz: 9\n",
+            "quoted source key {args:?}"
+        );
     }
 
     // An inline `<<: {p: 1}` (no alias) inside a merge source merges nothing and is not spliced.

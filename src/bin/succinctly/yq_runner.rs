@@ -7823,15 +7823,15 @@ fn has_fresh_set_here(targets: &[RelTarget<'_>]) -> bool {
 }
 
 /// Drop an `Aliases` mark when the last write landing at this node itself wrote a closed literal
-/// (#7236) or changed the node's value (e.g. multi-target `(.b, .c) = .x`), leaving an alias
-/// intact if a later non-fresh write (`.c |= $x`, `.b = .c`) kept or restored it (#9051).
-fn clear_rebound_alias(meta: &mut NodeMeta, targets: &[RelTarget<'_>], changed: bool) {
+/// (#7236), leaving an alias intact if a later non-fresh write (`.c |= $x`, `.b = .c`) restored
+/// it (#9051).
+fn clear_rebound_alias(meta: &mut NodeMeta, targets: &[RelTarget<'_>]) {
     if matches!(meta.anchor, Some(AnchorMark::Aliases(_)))
         && targets
             .iter()
             .filter(|(steps, kind, ..)| steps.is_empty() && *kind == WriteKind::Set)
             .max_by_key(|(.., stage)| *stage)
-            .is_some_and(|(_, _, fresh, ..)| *fresh || changed)
+            .is_some_and(|(_, _, fresh, ..)| *fresh)
     {
         meta.clear_alias_mark();
     }
@@ -9853,7 +9853,7 @@ fn reconcile_presentation_at_depth(
             // have inherited anything: real yq prints `.o = {"a": "1"}` with
             // no comment on `a`, even where the value is unchanged.
             let fresh_write = has_fresh_set_here(targets);
-            clear_rebound_alias(&mut own_meta, targets, p_fields != r_fields);
+            clear_rebound_alias(&mut own_meta, targets);
             // #8721: replacing the mapping or explicitly deleting `<<` drops any recorded merge;
             // deleting a local override key (`del(.y.r)`) removes it from the local slot list so
             // the uncovered merged key can fold back into `<<`.
@@ -9933,7 +9933,7 @@ fn reconcile_presentation_at_depth(
                     && !r_items.is_empty()
                     && !has_copy_here(targets),
             );
-            clear_rebound_alias(&mut own_meta, targets, p_items != r_items);
+            clear_rebound_alias(&mut own_meta, targets);
             // #870: which pristine slot each result slot really came from —
             // identity unless a write at this node moved things.
             let sources = array_sources(p_items, r_items, targets);
@@ -10152,17 +10152,16 @@ fn written_scalar_leaf(
     pristine_value: &OwnedValue,
     result_value: &OwnedValue,
 ) -> CommentTree {
-    let changed = !same_scalar(pristine_value, result_value);
     let mut meta = written_scalar_meta(
         pristine_tree.meta(),
-        changed,
+        !same_scalar(pristine_value, result_value),
         // A closed literal written right here (`.a = true`) brings its own text, even
         // when the value is the one the node already had (#3028).
         has_fresh_set_here(targets),
         pristine_value,
         result_value,
     );
-    clear_rebound_alias(&mut meta, targets, changed);
+    clear_rebound_alias(&mut meta, targets);
     CommentTree::leaf(meta)
 }
 
@@ -10200,7 +10199,7 @@ fn written_scalar_meta(
     let meta_now = meta
         .with_style(if keeps(meta.tag()) { meta.style } else { "" })
         .with_spelling(None)
-        .map_alias_target(|ts, ttag| {
+        .map_alias_target(false, |ts, ttag| {
             let style = if keeps(ttag.as_deref()) { ts } else { "" };
             let tag = ttag.filter(|tag| is_custom_tag(tag) || tag == now_core);
             (style, tag)
@@ -11731,7 +11730,7 @@ fn sanitize_alias_target_for_value(meta: &mut NodeMeta, value: Option<&OwnedValu
         let is_c = matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_));
         let is_s = matches!(value, OwnedValue::String(_));
         let core = core_tag_of(value);
-        *meta = core::mem::replace(meta, NodeMeta::empty()).map_alias_target(|ts, tt| {
+        *meta = core::mem::replace(meta, NodeMeta::empty()).map_alias_target(true, |ts, tt| {
             let keep = (is_c && ts == "flow") || (!is_c && is_s && ts != "flow");
             (
                 if keep { ts } else { "" },
@@ -32630,7 +32629,7 @@ fn strip_core_tag(meta: NodeMeta, restates: Option<&str>) -> NodeMeta {
 #[cold]
 #[inline(never)]
 fn strip_leaf_alias_target(meta: NodeMeta, value: &OwnedValue, depth: usize) -> NodeMeta {
-    meta.map_alias_target(|ts, ttag| {
+    meta.map_alias_target(false, |ts, ttag| {
         // `probe` carries no `alias_target`, so reusing `depth` recurses at most once.
         let probe = CommentTree::leaf(NodeMeta::empty().with_style(ts).with_tag(ttag));
         let stripped = strip_presentation_style_at_depth(value, &probe, depth);
@@ -32644,7 +32643,7 @@ fn strip_container_alias_target(
     is_empty: bool,
     restates: &'static str,
 ) -> NodeMeta {
-    meta.map_alias_target(|ts, ttag| {
+    meta.map_alias_target(false, |ts, ttag| {
         let style = if is_empty && ts == "flow" { "flow" } else { "" };
         let tag = ttag.filter(|t| t != "!!null" && t != restates);
         (style, tag)
