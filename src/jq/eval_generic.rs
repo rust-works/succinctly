@@ -4092,15 +4092,30 @@ struct YqIntFailure {
 }
 
 impl YqIntFailure {
-    fn parse_float(&self) -> Option<String> {
-        let dec = !self.text.is_empty()
-            && self.text.bytes().all(|b| b.is_ascii_digit())
-            && self.text.parse::<f64>().is_ok_and(f64::is_finite);
-        if dec || crate::yaml::underscored_float_value(&self.text).is_some() {
-            return None;
+    fn parse_float_value(&self) -> Result<f64, String> {
+        let q = || crate::jq::go_quote_bytes(self.text.as_bytes());
+        let plain = self.text.strip_prefix(['+', '-']).unwrap_or(&self.text);
+        let dec_like = !plain.is_empty()
+            && plain
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'));
+        if let Some(f) = dec_like.then(|| self.text.parse::<f64>().ok()).flatten() {
+            return if f.is_finite() {
+                Ok(f)
+            } else {
+                Err(format!(
+                    "strconv.ParseFloat: parsing {}: value out of range",
+                    q()
+                ))
+            };
         }
-        let q = crate::jq::go_quote_bytes(self.text.as_bytes());
-        Some(format!("strconv.ParseFloat: parsing {q}: invalid syntax"))
+        if let Some(f) = crate::yaml::underscored_float_value(&self.text) {
+            return Ok(f);
+        }
+        Err(format!(
+            "strconv.ParseFloat: parsing {}: invalid syntax",
+            q()
+        ))
     }
 }
 
@@ -4139,15 +4154,63 @@ fn yq_cursor_int_failure<V: DocumentValue>(v: &V, c: Option<&V::Cursor>) -> Opti
     })
 }
 
-/// Checks a YAML scalar cursor for a `!!int` `ParseInt` failure on `to_json`/`@json` (#7141).
+const YQ_MARSHAL_JSON_WRAP: &str =
+    "json: error calling MarshalJSON for type *yqlib.CandidateNode: ";
+
+/// Walks a YAML cursor depth-first for a `!!int` `ParseInt` failure on `to_json`/`@json`,
+/// wrapping `MarshalJSON` once per node up to the root (#7141).
 #[cold]
 #[inline(never)]
 fn yq_cursor_json_int_error<V: DocumentValue>(v: &V, c: Option<&V::Cursor>) -> Option<EvalError> {
-    let fail = yq_cursor_int_failure(v, c)?;
-    Some(EvalError::decode_failure(format!(
-        "json: error calling MarshalJSON for type *yqlib.CandidateNode: {}",
-        fail.parse_int
-    )))
+    let c = c?;
+    if c.canonicalize_numbers() {
+        return None;
+    }
+    if !c.is_container() {
+        let fail = yq_cursor_int_failure(v, Some(c))?;
+        return Some(EvalError::decode_failure(format!(
+            "{YQ_MARSHAL_JSON_WRAP}{}",
+            fail.parse_int
+        )));
+    }
+    let mut stack: Vec<(usize, V::Cursor)> = alloc::vec![(1, *c)];
+    let mut children: Vec<V::Cursor> = Vec::new();
+    while let Some((depth, node)) = stack.pop() {
+        if depth > MAX_PATH_WALK_DEPTH {
+            return None;
+        }
+        let nv = node.value();
+        if !node.is_container() {
+            if let Some(fail) = yq_cursor_int_failure(&nv, Some(&node)) {
+                let mut msg = crate::jq::eval::string_with_capacity(
+                    YQ_MARSHAL_JSON_WRAP.len() * depth + fail.parse_int.len(),
+                );
+                for _ in 0..depth {
+                    msg.push_str(YQ_MARSHAL_JSON_WRAP);
+                }
+                msg.push_str(&fail.parse_int);
+                return Some(EvalError::decode_failure(msg));
+            }
+        } else if let Some(arr) = nv.as_array() {
+            stack.extend(
+                arr.collect_cursors()
+                    .into_iter()
+                    .rev()
+                    .map(|ch| (depth + 1, ch)),
+            );
+        } else if let Some(obj) = nv.as_object() {
+            children.clear();
+            let mut walk = obj;
+            while let Some((_, val_c, rest)) = walk.uncons_cursors() {
+                children.push(val_c);
+                walk = rest;
+            }
+            while let Some(ch) = children.pop() {
+                stack.push((depth + 1, ch));
+            }
+        }
+    }
+    None
 }
 
 /// Checks a document array in yq `sort`/`min`/`max` for a `!!int` `ParseInt` failure (#7141).
@@ -4174,8 +4237,240 @@ fn yq_array_int_error<V: DocumentValue>(cursors: &[V::Cursor]) -> Option<EvalErr
         return Some(EvalError::decode_failure(fail.parse_int));
     }
     has_float
-        .then(|| fail.parse_float().map(EvalError::decode_failure))
+        .then(|| {
+            fail.parse_float_value()
+                .err()
+                .map(EvalError::decode_failure)
+        })
         .flatten()
+}
+
+/// Returns whether `v`/`c` is a YAML `!!int` scalar `ParseInt` refuses (#7141).
+/// Kept out of line so hot recursive paths (`direct_cond_verdict_with`) hold no
+/// `Option<YqIntFailure>` temporary in debug builds (ADR-0025).
+#[cold]
+#[inline(never)]
+fn yq_has_cursor_int_failure<V: DocumentValue>(v: &V, c: &V::Cursor) -> bool {
+    yq_cursor_int_failure(v, Some(c)).is_some()
+}
+
+/// Keeps the cursor of a YAML `!!int` scalar `ParseInt` refuses in `S::KeptNode` (0 bytes in jq).
+/// Out of line like [`fanout_left_node`] so `binary_fanout_each_generic_with`'s closures hold no
+/// `Option<V::Cursor>` temporary in debug builds (ADR-0025).
+#[inline(never)]
+fn fanout_int_node<V: DocumentValue, S: EvalSemantics>(
+    item: &GenericItem<V>,
+) -> S::KeptNode<V::Cursor> {
+    let node = if S::TAG == EvalTag::Yq {
+        scalar_node_of(item).filter(|c| yq_has_cursor_int_failure(&c.value(), c))
+    } else {
+        None
+    };
+    <S::KeptNode<V::Cursor> as super::eval::KeptNode<V::Cursor>>::keep(node)
+}
+
+/// Returns the yq binary op when either fanout operand is a `!!int` cursor `ParseInt` refuses
+/// (#7141). Out of line so `on_inner` stays flat in debug builds (ADR-0025).
+#[inline(never)]
+fn fanout_int_op<V: DocumentValue, S: EvalSemantics>(
+    rules: &BinaryFanoutRules,
+    left: S::KeptNode<V::Cursor>,
+    right: S::KeptNode<V::Cursor>,
+) -> Option<EmptyOperandOp> {
+    (S::TAG == EvalTag::Yq
+        && (super::eval::KeptNode::node(left).is_some()
+            || super::eval::KeptNode::node(right).is_some()))
+    .then_some(rules.empty)
+    .flatten()
+}
+
+/// Builds the [`Flow`] that aborts a binary fanout on a `combine` error.
+#[cold]
+#[inline(never)]
+fn fanout_combine_err(optional: bool, e: EvalError) -> Flow {
+    if optional {
+        Flow::Exhausted
+    } else {
+        Flow::Escaped(Control::Error(e))
+    }
+}
+
+/// Evaluates and pushes a yq binary op when either operand is a `!!int` cursor `ParseInt`
+/// refuses (#7141). Out of line and cold so `binary_fanout_each_generic_with`'s closures add
+/// neither locals nor stack temporaries on recursive calls (ADR-0025).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)] // STYLE-0004: avoids temporary arg tuples in on_inner (ADR-0025)
+fn yq_int_fanout_push<V: DocumentValue, S: EvalSemantics>(
+    rules: &BinaryFanoutRules,
+    op: EmptyOperandOp,
+    outer_int: S::KeptNode<V::Cursor>,
+    inner_int: S::KeptNode<V::Cursor>,
+    left_node: S::KeptNode<V::Cursor>,
+    outer_val: &OwnedValue,
+    inner_val: &OwnedValue,
+    left_snap: &node_origin::OriginSnapshot,
+    result_detached: bool,
+    result_at_root: bool,
+    optional: bool,
+    abort: &StashedVerdict<Flow>,
+    sink: &mut dyn Sink<V>,
+) -> Demand {
+    debug_assert!(rules.left_major);
+    let lc = super::eval::KeptNode::node(outer_int);
+    let rc = super::eval::KeptNode::node(inner_int);
+    let passthrough = match op {
+        EmptyOperandOp::Arith(ArithOp::Add | ArithOp::Sub) if outer_val.is_null() => rc,
+        EmptyOperandOp::Arith(ArithOp::Mul(_)) if inner_val.is_null() => lc,
+        _ => None,
+    };
+    if let Some(node) = passthrough {
+        #[cfg(feature = "std")]
+        crate::jq::eval::alias_identity::clear_pending_loaded();
+        let _left = left_snap.enter_with(result_detached, result_at_root);
+        return sink.push(GenericItem::OneCursor(node));
+    }
+    let li = lc.and_then(|c| yq_cursor_int_failure(&c.value(), Some(&c)));
+    let ri = rc.and_then(|c| yq_cursor_int_failure(&c.value(), Some(&c)));
+    let res = yq_int_binary_op(op, outer_val, inner_val, li.as_ref(), ri.as_ref());
+    #[cfg(feature = "std")]
+    crate::jq::eval::alias_identity::clear_pending_loaded();
+    match res {
+        Ok(v) => {
+            let _left = left_snap.enter_with(result_detached, result_at_root);
+            sink.push(fanout_result::<V, S>(rules, left_node, outer_val, v, false))
+        }
+        Err(e) => abort.stop_with_downstream(fanout_combine_err(optional, e)),
+    }
+}
+
+/// Evaluates yq binary arithmetic or comparison when either operand is a `!!int` scalar `ParseInt`
+/// refuses (#7141), matching live yq v4.53.3 without monomorphizing over `S`/`V`.
+#[cold]
+#[inline(never)]
+fn yq_int_binary_op(
+    op: EmptyOperandOp,
+    left_val: &OwnedValue,
+    right_val: &OwnedValue,
+    li: Option<&YqIntFailure>,
+    ri: Option<&YqIntFailure>,
+) -> Result<OwnedValue, EvalError> {
+    let is_int = |v: &OwnedValue, f: Option<&YqIntFailure>| {
+        f.is_some()
+            || matches!(
+                v,
+                OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _)
+            )
+    };
+    let is_str = |v: &OwnedValue, f: Option<&YqIntFailure>| {
+        f.is_none() && matches!(v, OwnedValue::String(_))
+    };
+    let as_f64 = |v: &OwnedValue, f: Option<&YqIntFailure>| {
+        if f.is_some() {
+            return None;
+        }
+        match v {
+            OwnedValue::Float(x) | OwnedValue::NumberLiteral(NumberRepr::Float(x), _) => Some(*x),
+            _ => None,
+        }
+    };
+    let zero_if_int = |v: &OwnedValue, f: Option<&YqIntFailure>| {
+        if f.is_some() {
+            OwnedValue::Int(0)
+        } else {
+            v.clone()
+        }
+    };
+    let float_pair = || -> Result<Option<(OwnedValue, OwnedValue)>, EvalError> {
+        let (a, b) = match (li, ri, as_f64(left_val, li), as_f64(right_val, ri)) {
+            (Some(f), _, _, Some(_)) => (
+                f.parse_float_value().map(OwnedValue::Float),
+                Ok(right_val.clone()),
+            ),
+            (_, Some(f), Some(_), _) => (
+                Ok(left_val.clone()),
+                f.parse_float_value().map(OwnedValue::Float),
+            ),
+            _ => return Ok(None),
+        };
+        Ok(Some((
+            a.map_err(EvalError::new)?,
+            b.map_err(EvalError::new)?,
+        )))
+    };
+    let parse_int_err = || {
+        Err(EvalError::new(
+            li.or(ri).map_or("", |f| f.parse_int.as_str()),
+        ))
+    };
+    match op {
+        EmptyOperandOp::Compare(cmp @ (CompareOp::Eq | CompareOp::Ne)) => {
+            let text_l = li.map(|f| OwnedValue::String(f.text.as_str().into()));
+            let text_r = ri.map(|f| OwnedValue::String(f.text.as_str().into()));
+            let l = text_l.as_ref().unwrap_or(left_val);
+            let r = text_r.as_ref().unwrap_or(right_val);
+            let eq = crate::jq::eval::yq_scalar_text_eq::<YqSemantics>(cmp, l, r).unwrap_or(false);
+            Ok(OwnedValue::Bool(eq))
+        }
+        EmptyOperandOp::Compare(cmp) => {
+            if is_int(left_val, li) && is_int(right_val, ri) {
+                return parse_int_err();
+            }
+            if let Some((l, r)) = float_pair()? {
+                return crate::jq::eval::try_compare_op::<YqSemantics>(cmp, &l, &r)
+                    .map(OwnedValue::Bool);
+            }
+            if left_val.is_null() || right_val.is_null() {
+                return Ok(OwnedValue::Bool(false));
+            }
+            crate::jq::eval::try_compare_op::<YqSemantics>(
+                cmp,
+                &zero_if_int(left_val, li),
+                &zero_if_int(right_val, ri),
+            )
+            .map(OwnedValue::Bool)
+        }
+        EmptyOperandOp::Arith(ArithOp::Add) if is_str(left_val, li) || is_str(right_val, ri) => {
+            let text_or = |v: &OwnedValue, f: Option<&YqIntFailure>| {
+                f.map_or_else(|| v.clone(), |x| OwnedValue::String(x.text.as_str().into()))
+            };
+            arith_combine::<YqSemantics>(
+                ArithOp::Add,
+                text_or(left_val, li),
+                text_or(right_val, ri),
+            )
+        }
+        EmptyOperandOp::Arith(ArithOp::Add) if matches!(left_val, OwnedValue::Array(_)) => {
+            arith_combine::<YqSemantics>(ArithOp::Add, left_val.clone(), right_val.clone())
+        }
+        EmptyOperandOp::Arith(ArithOp::Mul(_)) if is_str(left_val, li) || is_str(right_val, ri) => {
+            parse_int_err()
+        }
+        EmptyOperandOp::Arith(ArithOp::Div) => {
+            let div_num = |v: &OwnedValue, f: Option<&YqIntFailure>| {
+                if let Some(fail) = f {
+                    Some(fail.parse_float_value().map(OwnedValue::Float))
+                } else {
+                    (is_int(v, None) || as_f64(v, None).is_some()).then(|| Ok(v.clone()))
+                }
+            };
+            let (l, r) = match (div_num(left_val, li), div_num(right_val, ri)) {
+                (Some(l), Some(r)) => (l.map_err(EvalError::new)?, r.map_err(EvalError::new)?),
+                _ => (zero_if_int(left_val, li), zero_if_int(right_val, ri)),
+            };
+            arith_combine::<YqSemantics>(ArithOp::Div, l, r)
+        }
+        EmptyOperandOp::Arith(arith) => {
+            if is_int(left_val, li) && is_int(right_val, ri) {
+                return parse_int_err();
+            }
+            let (l, r) = float_pair()?
+                .unwrap_or_else(|| (zero_if_int(left_val, li), zero_if_int(right_val, ri)));
+            arith_combine::<YqSemantics>(arith, l, r)
+        }
+        // patchcov: coverage tolerate-line reason="unreachable: Boolean never enters binary_fanout_each_generic_with"
+        EmptyOperandOp::Boolean => unreachable!("Boolean never reaches binary fanout"),
+    }
 }
 
 /// Whether a flow sequence cursor triggers a yq `sort` `!!int` parse error (#7141).
@@ -31660,6 +31955,9 @@ fn direct_cond_verdict_with<S: EvalSemantics, V: DocumentValue>(
                     return matches!(op, CompareOp::Eq | CompareOp::Ne)
                         .then_some(matches!(op, CompareOp::Ne));
                 }
+                if S::TAG == EvalTag::Yq && yq_has_cursor_int_failure(&node, cursor) {
+                    return None;
+                }
                 // A node that cannot be copied (a decode failure) raises on the general route.
                 owned
                     .get_or_init(|| to_owned_cursor::<S, _>(cursor).ok())
@@ -45879,6 +46177,9 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
         // ADR-0030 P2 (#5429): the left operand's scalar node, which a result equal to it is
         // handed on as (see [`BinaryFanoutRules::keeps_left_node`]); `None` in jq mode.
         let left_node = fanout_left_node::<V, S>(&rules, &outer_item);
+        // #7141: keep the cursor node for `[2^63, 2^64)` and invalid `!!int` scalars via
+        // `S::KeptNode` (0 bytes in jq mode) before `generic_item_into_owned` discards it.
+        let outer_int = fanout_int_node::<V, S>(&outer_item);
         let outer_val = match generic_item_into_owned::<_, S>(outer_item) {
             Ok(v) => v,
             Err(control) => return abort.stop_with_downstream(Flow::Escaped(control)),
@@ -45888,10 +46189,28 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
         let mut on_inner = |inner_item: GenericItem<V>| {
             abort.begin();
             inner_seen.set(inner_seen.get() + 1);
+            let inner_int = fanout_int_node::<V, S>(&inner_item);
             let inner_val = match generic_item_into_owned::<_, S>(inner_item) {
                 Ok(v) => v,
                 Err(control) => return abort.stop_with_downstream(Flow::Escaped(control)),
             };
+            if let Some(op) = fanout_int_op::<V, S>(&rules, outer_int, inner_int) {
+                return yq_int_fanout_push::<V, S>(
+                    &rules,
+                    op,
+                    outer_int,
+                    inner_int,
+                    left_node,
+                    &outer_val,
+                    &inner_val,
+                    &left_snap,
+                    result_detached,
+                    result_at_root,
+                    optional,
+                    &abort,
+                    sink,
+                );
+            }
             match combine(&outer_val, inner_val, rules.left_major) {
                 Ok(v) => {
                     let _left = left_snap.enter_with(result_detached, result_at_root);
@@ -45910,11 +46229,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
                 // fanout rather than skipping just that pairing, whatever was
                 // already pushed stands, and `optional` decides whether the
                 // failure itself survives.
-                Err(e) => abort.stop_with_downstream(if optional {
-                    Flow::Exhausted
-                } else {
-                    Flow::Escaped(Control::Error(e))
-                }),
+                Err(e) => abort.stop_with_downstream(fanout_combine_err(optional, e)),
             }
         };
         let mut inner = {

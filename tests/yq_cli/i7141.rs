@@ -7,8 +7,8 @@
 //! A sign, `.0`, 2^64 and above, and the YAML and props encoders are not affected, as in yq.
 //!
 //! Every row was captured from yq v4.53.3. What still differs, listed in `limitations.md`:
-//! arithmetic and comparisons, values the filter builds (`[.a]`), container-level `to_json`/`@json`,
-//! `sort` exit 1 vs panic, and the owned routes.
+//! values the filter builds (`[.a]`, `{"k": .a}`), direct alias reads (`.b | to_json`),
+//! `sort` exit 1 vs panic, and the owned routes (`--eval-all`, `--slurp`).
 
 use anyhow::Result;
 
@@ -339,5 +339,120 @@ fn u64_int_tag_tostring_json_sort_and_explicit_int_tag_7141() -> Result<()> {
         let (out, _, code) = run_yq_stdin_with_stderr(filter, doc, flags)?;
         assert_eq!((out.as_str(), code), (want, 0), "{doc:?} {filter}");
     }
+    Ok(())
+}
+
+#[test]
+fn u64_int_arith_cmp_and_container_json_7141() -> Result<()> {
+    let dec = "a: 9223372036854775808\n";
+    let hex = "a: 0x8000000000000000\n";
+    let oct = "a: 01000000000000000000000\n";
+    let und = "a: 9_223_372_036_854_775_808\n";
+    let pi = |q: &str, why: &str| format!("Error: strconv.ParseInt: parsing \"{q}\": {why}");
+    let pf = |q: &str| format!("Error: strconv.ParseFloat: parsing \"{q}\": invalid syntax");
+    let pi_d = pi("9223372036854775808", "value out of range");
+    let pi_h = pi("8000000000000000", "value out of range");
+    let pf_h = pf("0x8000000000000000");
+    let w = "json: error calling MarshalJSON for type *yqlib.CandidateNode: ";
+    let mj = |n: usize, tail: &str| format!("Error: {}{tail}", w.repeat(n));
+    #[rustfmt::skip]
+    let errs: &[(&str, &str, String)] = &[
+        (dec, ".a + 1", pi_d.clone()), (dec, "1 + .a", pi_d.clone()),
+        (dec, ".a - 1", pi_d.clone()), (dec, "0 - .a", pi_d.clone()),
+        (dec, ".a * 2", pi_d.clone()), (dec, "2 * .a", pi_d.clone()),
+        (dec, ".a % 2", pi_d.clone()), (dec, ".a % 0", pi_d.clone()),
+        (dec, ".a * \"x\"", pi_d.clone()), (dec, "\"x\" * .a", pi_d.clone()),
+        (dec, ".a < 1", pi_d.clone()), (dec, "1 < .a", pi_d.clone()),
+        ("9223372036854775808\n", "select(. < 1)", pi_d.clone()),
+        ("a: 18446744073709551615\n", ".a + 1", pi("18446744073709551615", "value out of range")),
+        (und, ".a + 1", pi_d.clone()), (oct, ".a + 1", pi("01000000000000000000000", "value out of range")),
+        (hex, ".a + 1", pi_h.clone()), (hex, "1 + .a", pi_h.clone()),
+        (hex, ".a + 1.5", pf_h.clone()), (hex, "1.5 + .a", pf_h.clone()),
+        (hex, ".a / 2", pf_h.clone()), (hex, ".a < 1.5", pf_h.clone()),
+        (hex, ".a * 1.5", pf_h.clone()), (hex, "1.5 * .a", pf_h),
+        ("a: 0x8000000000000000\nb: 0x8000000000000000\n", ".a + .b", pi_h.clone()),
+        ("a: 0x8000000000000000\nb: 0x8000000000000000\n", ".a * .b", pi_h.clone()),
+        ("a: !!int 1e309\n", ".a + 1.5", "Error: strconv.ParseFloat: parsing \"1e309\": value out of range".into()),
+        ("a: 9223372036854775808\nb: .inf\n", ".a < .b", pf(".inf")),
+        ("a: 9223372036854775808\nb: .inf\n", ".a + .b", pf(".inf")),
+        ("a: 0o1000000000000000000000\n", ".a + 1", pi("1000000000000000000000", "value out of range")),
+        ("a: 0O1777777777777777777777\n", ".a + 1", pi("0O1777777777777777777777", "invalid syntax")),
+        ("a: 0b1000000000000000000000000000000000000000000000000000000000000000\n", ".a / 2", pf("0b1000000000000000000000000000000000000000000000000000000000000000")),
+        ("a: !!int 9223372036854775808\n", ".a + 1", pi_d.clone()),
+        ("a: !!int abc\n", ".a + 1.5", pf("abc")),
+        ("a: !!int\n", ".a + 1", pi("", "invalid syntax")),
+        ("a: !!int -9223372036854775809\n", ".a + 1", pi("-9223372036854775809", "value out of range")),
+        ("a: 9223372036854775808\nb: 0x8000000000000000\n", ".a + .b", pi_d.clone()),
+        ("a: 9223372036854775808\nb: 0x8000000000000000\n", ".b < .a", pi_h),
+        (dec, ".a + null", "Error: !!int cannot be added to !!null".into()),
+        (dec, ".a - null", "Error: !!int cannot be added to !!null".into()),
+        (dec, "null * .a", "Error: cannot multiply !!null with !!int".into()),
+        (dec, ".a / \"x\"", "Error: !!int cannot be divided by !!str".into()),
+        (dec, ".a % \"x\"", "Error: !!int cannot modulo by !!str".into()),
+        (dec, ".a < \"x\"", "Error: !!int not yet supported for comparison".into()),
+        (dec, "\"x\" < .a", "Error: !!str not yet supported for comparison".into()),
+        (dec, ". | to_json", mj(2, &pi_d[7..])),
+        (dec, ". | to_json(0)", mj(2, &pi_d[7..])),
+        (dec, ". | @json", mj(2, &pi_d[7..])),
+        ("a: [1, 9223372036854775808]\n", ".a | to_json", mj(2, &pi_d[7..])),
+        ("a: [1, 9223372036854775808]\n", ". | @json", mj(3, &pi_d[7..])),
+        ("k:\n  m:\n    - 9223372036854775808\n", ". | to_json", mj(4, &pi_d[7..])),
+        ("a: 9223372036854775808\nb: 18446744073709551615\n", ". | to_json", mj(2, &pi_d[7..])),
+        ("a: &a 9223372036854775808\nb: *a\n", ". | to_json", mj(2, &pi_d[7..])),
+        ("a: !!int abc\n", ". | to_json", mj(2, "strconv.ParseInt: parsing \"abc\": invalid syntax")),
+    ];
+    for (doc, filter, want) in errs {
+        let (_, err, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        assert_eq!(
+            (error_line(&err), code),
+            (want.as_str(), 1),
+            "{doc:?} {filter}"
+        );
+    }
+    #[rustfmt::skip]
+    let oks: &[(&str, &str, &[&str], &str)] = &[
+        (dec, ".a + 1.5", &[], "9.223372036854776e+18\n"),
+        (dec, "1.5 - .a", &[], "-9.223372036854776e+18\n"),
+        (dec, ".a * 1.5", &[], "1.3835058055282164e+19\n"),
+        (dec, ".a / 2", &[], "4.611686018427388e+18\n"),
+        (dec, ".a / 0", &[], "+Inf\n"),
+        (dec, ".a / .a", &[], "1\n"),
+        (dec, ".a % 1.5", &[], "0.5\n"),
+        (dec, "1.5 % .a", &[], "1.5\n"),
+        (dec, ".a + \"x\"", &[], "9223372036854775808x\n"),
+        (dec, "\"x\" + .a", &[], "x9223372036854775808\n"),
+        (hex, ".a + \"x\"", &[], "0x8000000000000000x\n"),
+        (dec, "null + .a", &[], "9223372036854775808\n"),
+        (dec, "null - .a", &[], "9223372036854775808\n"),
+        (dec, ".a * null", &[], "9223372036854775808\n"),
+        (hex, "(null + .a) | tag", &[], "!!int\n"),
+        (hex, "(.a * null) | tag", &[], "!!int\n"),
+        (und, ".a + 1.5", &[], "9.223372036854776e+18\n"),
+        (oct, ".a + 1.5", &[], "1e+21\n"),
+        (oct, ".a / 2", &[], "5e+20\n"),
+        (oct, ".a < 1e22", &[], "true\n"),
+        ("a: !!int -9223372036854775809\n", ".a + 1.5", &[], "-9.223372036854776e+18\n"),
+        ("a: !!int 1.5\n", ".a + 1.5", &[], "3\n"),
+        ("a: !!int 1e5\n", ".a / 2", &[], "50000\n"),
+        (dec, "([] + .a) | length", &[], "1\n"),
+        (dec, ".a < 1.5", &[], "false\n"), (dec, ".a <= 9223372036854775808.0", &[], "true\n"),
+        (dec, ".a > 1.5", &[], "true\n"), (dec, ".a >= 9223372036854775808.0", &[], "true\n"),
+        (dec, ".a < null", &[], "false\n"), (dec, "null < .a", &[], "false\n"),
+        (dec, ".a == \"9223372036854775808\"", &[], "true\n"),
+        (dec, ".a == 9223372036854775808.0", &[], "false\n"),
+        (dec, ".a == 1", &[], "false\n"), (dec, ".a != null", &[], "true\n"),
+        ("9223372036854775808\n", "select(. == \"9223372036854775808\")", &[], "9223372036854775808\n"),
+        ("a: 9223372036854775808\nb: 0x8000000000000000\n", ".a == .b", &[], "false\n"),
+        ("a: 9223372036854775808\nb: 9223372036854775808\n", ".a == .b", &[], "true\n"),
+        ("a: 18446744073709551616\n", ". | to_json(0)", &[], "{\"a\":18446744073709552000.0}\n"),
+        ("a: 9223372036854775807\n", ". | to_json(0)", &[], "{\"a\":9223372036854775807}\n"),
+        ("{\"a\":9223372036854775808}\n", ". | to_json(0)", &["-p", "json"], "{\"a\":9223372036854775807}\n"),
+    ];
+    for &(doc, filter, flags, want) in oks {
+        let (out, _, code) = run_yq_stdin_with_stderr(filter, doc, flags)?;
+        assert_eq!((out.as_str(), code), (want, 0), "{doc:?} {filter}");
+    }
+    let (_, _, code) = run_yq_stdin_with_stderr(". | to_json", "a: &a\n  sub:\n    <<: *a\n", &[])?;
+    assert_eq!(code, 1, "cyclic merge key must terminate with error");
     Ok(())
 }
