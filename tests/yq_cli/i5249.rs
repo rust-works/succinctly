@@ -927,7 +927,7 @@ fn test_compound_assign_as_a_pipe_stage_5249() -> Result<()> {
         (
             "x: &x [1]\nb: *x\n",
             ".c += .b | del(.x)",
-            "b:\n  - 1\nc:\n  - 1\n",
+            "b: [1]\nc: [1]\n",
         ),
         // Existing sequence target inside a longer pipe.
         (
@@ -1085,7 +1085,7 @@ fn test_compound_assign_forward_alias_expands_soundly_5249() -> Result<()> {
         (
             "c: null\nx: &x [1]\nb: *x\n",
             ".c += .b",
-            "c:\n  - 1\nx: &x [1]\nb: *x\n",
+            "c: [1]\nx: &x [1]\nb: *x\n",
         ),
         (
             "c: null\nx: &x [1]\nb: [*x]\n",

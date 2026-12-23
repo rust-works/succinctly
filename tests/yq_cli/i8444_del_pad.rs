@@ -494,11 +494,11 @@ fn a_comma_del_that_deletes_the_anchor_keeps_the_alias_writes_8444() -> Result<(
         );
     }
     for (filter, doc, out) in [
-        ("del(.x, .y[0])", pair, "y:\n  - 2\n"),
+        ("del(.x, .y[0])", pair, "y: [2]\n"),
         (
             "del(.x, .y.k[3].q[1:])",
             mapping,
-            "y:\n  k: [1, 2, null, null]\n",
+            "y: {k: [1, 2, null, null]}\n",
         ),
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;

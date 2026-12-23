@@ -269,7 +269,7 @@ fn the_yaml_output_keeps_the_aliases_it_can_9269() -> Result<()> {
         (
             "m: &m {p: 1}\na: &n {q: *m, k: 2}\nb: *n\nc: *n\nd: *m\n",
             "del(.a) | .d.p = 9",
-            "m: &m {p: 9}\nb:\n  q: *m\n  k: 2\nc:\n  q: *m\n  k: 2\nd: *m\n",
+            "m: &m {p: 9}\nb: {q: *m, k: 2}\nc: {q: *m, k: 2}\nd: *m\n",
         ),
         (
             "m: &m {p: 1}\ns: [&n [*m, 2], *n, *n]\nd: *m\n",
@@ -279,7 +279,7 @@ fn the_yaml_output_keeps_the_aliases_it_can_9269() -> Result<()> {
         (
             "a: &n {r: &m {p: 1}, q: *m}\nb: *n\nc: *n\nd: *m\n",
             "del(.a) | .d.p = 9",
-            "b:\n  r: {p: 9}\n  q:\n    p: 9\nc:\n  r: {p: 9}\n  q:\n    p: 9\nd:\n  p: 9\n",
+            "b: {r: {p: 9}, q: {p: 9}}\nc: {r: {p: 9}, q: {p: 9}}\nd: {p: 9}\n",
         ),
     ] {
         let (stdout, code) = run_yq_stdin(filter, doc, &[])?;

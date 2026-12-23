@@ -78,8 +78,8 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     (ALIAS, &[], "{\"k\": .a} | to_yaml", "k: &a {p: 1}\n\n"),
     (ALIAS, &[], "{\"k\": .a} | .k | to_yaml", "&a {p: 1}\n\n"),
     ("a: &a\n  p: 1\n", &[], "{\"k\": .a} | .k | to_yaml", "&a\np: 1\n\n"),
-    (ALIAS, &[], "[.b] | to_yaml", "- p: 1\n\n"),
-    (ALIAS, &[], "{\"k\": .b} | to_yaml", "k:\n  p: 1\n\n"),
+    (ALIAS, &[], "[.b] | to_yaml", "- {p: 1}\n\n"),
+    (ALIAS, &[], "{\"k\": .b} | to_yaml", "k: {p: 1}\n\n"),
     (ALIAS, &[], "{\"k\": .b} | .k | to_yaml", "*a\n\n"),
     (ALIAS, &[], "[.a, .b] | to_yaml", "- &a {p: 1}\n- *a\n\n"),
     // `-p json` keeps block style (no YAML flow style to preserve).
@@ -161,9 +161,8 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     ("a: &a {p: 1} # ac\nb: {x: *a} # bc\n", &[], "explode(.) | to_yaml", "a: {p: 1} # ac\nb: {x: {p: 1}} # bc\n\n"),
     ("a: &a\n  p: 1\nb:\n  x: *a\n", &[], "explode(.) | to_yaml", "a:\n  p: 1\nb:\n  x:\n    p: 1\n\n"),
     ("a: &a\n  p: 1\nb: {x: *a}\n", &[], ".b | explode(.) | to_yaml", "{x: {p: 1}}\n\n"),
-    // Known gap: `explode(.)` on a bare alias clears `*a` without promoting the target's flow
-    // style (yq prints `{p: 1}`).
-    (ALIAS, &[], ".b | explode(.) | to_yaml", "p: 1\n\n"),
+    // `explode(.)` on a bare alias promotes the target's flow style (#2651).
+    (ALIAS, &[], ".b | explode(.) | to_yaml", "{p: 1}\n\n"),
     ("a: 1\n", &[], ".a | .p = 5 | to_yaml", "1\n\n"),
     ("a: 1\n", &[], ".a | explode(.) | to_yaml", "1\n\n"),
     ("a: &a 1\nb: *a\n", &[], ".b | explode(.) | to_yaml", "1\n\n"),

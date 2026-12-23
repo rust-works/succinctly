@@ -127,7 +127,7 @@ fn test_an_alias_whose_anchor_is_not_in_the_array_is_expanded_3475() -> Result<(
     // YAML it cannot read back (CLAUDE.md, ADR-0018 rule 4(a)), so the DOM route expands it.
     let doc = "base: &b {x: 1}\nitems:\n  - *b\n  - y: 2\n";
     let (out, code) = run_yq_stdin("[.items[]]", doc, &[])?;
-    assert_eq!((out.as_str(), code), ("- x: 1\n- y: 2\n", 0));
+    assert_eq!((out.as_str(), code), ("- {x: 1}\n- y: 2\n", 0));
     let compose = "x-common: &common {restart: always}\nservices:\n  web: {<<: *common, image: nginx}\n  db: {image: pg}\n";
     let (out, code) = run_yq_stdin("[.services[]]", compose, &[])?;
     assert_eq!(code, 0);

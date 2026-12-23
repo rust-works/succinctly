@@ -346,7 +346,7 @@ fn out_of_scope_alias_expands_soundly_keeping_line_comment_and_flow_style_8483()
     assert_yaml_and_roundtrip(
         SEQ,
         "[.a[1], .a[2]]",
-        "# head of two\n- two # line of two\n- p: 1\n  # line of alias\n",
+        "# head of two\n- two # line of two\n- {p: 1} # line of alias\n",
         "[\"two\",{\"p\":1}]\n",
     )?;
     assert_yaml_and_roundtrip(

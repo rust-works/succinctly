@@ -29505,7 +29505,7 @@ fn test_yaml_comma_keeps_anchor_marks_1361() -> Result<()> {
     // The DOM route (`--arg` forces it) still expands an alias whose `&a` is in another result.
     let (via_dom, code) = run_yq_stdin(".[]", input, &["--arg", "z", "1"])?;
     assert_eq!(code, 0);
-    assert_eq!(via_dom, "&a {p: 1}\nq:\n  p: 1\n");
+    assert_eq!(via_dom, "&a {p: 1}\nq: {p: 1}\n");
     // The comma streams its branches (#5283) and so no longer takes the DOM route; since #8492
     // the streamed route judges each result on its own too, and writes the node where yq prints
     // `q: *a` with its `&a` in another result.
@@ -29518,7 +29518,7 @@ fn test_yaml_comma_keeps_anchor_marks_1361() -> Result<()> {
     // A branch that is not navigation (`//`) keeps the DOM route and its per-result soundness rule.
     let (out, code) = run_yq_stdin(".x // .z, .y", input, &[])?;
     assert_eq!(code, 0);
-    assert_eq!(out, "&a {p: 1}\nq:\n  p: 1\n");
+    assert_eq!(out, "&a {p: 1}\nq: {p: 1}\n");
     let (out, code) = run_yq_stdin(".x, .y", input, &["-P"])?;
     assert_eq!(code, 0);
     assert_eq!(out, "&a\np: 1\nq:\n  p: 1\n");
@@ -38085,18 +38085,13 @@ fn test_yaml_assign_alias_onto_anchor_drops_both_2497() -> Result<()> {
 
     // Container variant: real yq's node-copy bug is identical here -- it
     // prints `a: *x\nb: *x\n`, an alias with no `&x` anywhere (verified
-    // against the pinned binary), not the flow-style object either name
-    // ever held. succinctly drops both marks the same way as the scalar
-    // case, but because it never replaces `.a`'s own `CommentTree` node
-    // wholesale (only its `anchor` field), `.a` keeps the flow style its
-    // *own* pristine node carried (`{p: 1}`); `.b` was always an alias
-    // syntactically and never had a container style of its own to keep, so
-    // it falls back to the emitter's default block style once its mark is
-    // gone.
+    // against the pinned binary). succinctly drops both marks the same way
+    // as the scalar case, and both `.a` and `.b` keep the target's flow
+    // style (`{p: 1}`, #2651).
     let input = "a: &x {p: 1}\nb: *x\n";
     let (output, exit_code) = run_yq_stdin(".a = .b", input, &[])?;
     assert_eq!(exit_code, 0);
-    assert_eq!(output, "a: {p: 1}\nb:\n  p: 1\n");
+    assert_eq!(output, "a: {p: 1}\nb: {p: 1}\n");
 
     let (round_tripped, exit_code) = run_yq_stdin(".", &output, &[])?;
     assert_eq!(
@@ -55736,13 +55731,13 @@ fn test_yaml_value_update_at_alias_rebinds_not_discarded_1351() -> Result<()> {
     assert_yq_1351(
         ".b += [3]",
         ALIAS_SEQ_DOC_1351,
-        "a: &x [1, 2]\nb:\n  - 1\n  - 2\n  - 3\n",
+        "a: &x [1, 2]\nb: [1, 2, 3]\n",
         r#"{"a":[1,2],"b":[1,2,3]}"#,
     )?;
     assert_yq_1351(
         r#".b |= . + {"r": 3}"#,
         ALIAS_MAP_DOC_1351,
-        "a: &x {p: 1, q: 2}\nb:\n  p: 1\n  q: 2\n  r: 3\nc: *x\n",
+        "a: &x {p: 1, q: 2}\nb: {p: 1, q: 2, r: 3}\nc: *x\n",
         r#"{"a":{"p":1,"q":2},"b":{"p":1,"q":2,"r":3},"c":{"p":1,"q":2}}"#,
     )
 }
@@ -55950,7 +55945,7 @@ fn test_yaml_deleted_declaration_leaves_its_node_shared_1351() -> Result<()> {
     // cannot read back, rule 4(a)), so the values are written out.
     let (output, exit_code) = run_yq_stdin("del(.a) | .b.p = 9", ALIAS_MAP_DOC_1351, &[])?;
     assert_eq!(exit_code, 0);
-    assert_eq!(output, "b:\n  p: 9\n  q: 2\nc:\n  p: 9\n  q: 2\n");
+    assert_eq!(output, "b: {p: 9, q: 2}\nc: {p: 9, q: 2}\n");
     Ok(())
 }
 

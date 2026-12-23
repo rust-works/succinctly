@@ -152,11 +152,7 @@ fn a_slice_delete_through_an_alias_removes_the_alias_8444() -> Result<()> {
 #[test]
 fn a_slice_delete_of_the_anchor_keeps_the_document_readable_8444() -> Result<()> {
     check(
-        &[(
-            "del(.a[1:])",
-            "a: &s [1, 2, 3]\nb: *s\n",
-            "b:\n  - 1\n  - 2\n  - 3\n",
-        )],
+        &[("del(.a[1:])", "a: &s [1, 2, 3]\nb: *s\n", "b: [1, 2, 3]\n")],
         &[],
     )
 }

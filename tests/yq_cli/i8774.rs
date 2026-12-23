@@ -66,6 +66,6 @@ fn a_write_that_replaces_or_moves_a_shared_node_leaves_the_read_alone_8774() -> 
 #[test]
 fn a_constructed_result_is_written_with_the_new_value_8774() -> anyhow::Result<()> {
     let (out, code) = run_yq_stdin(".a.p = 2 | [.b]", SHARED, &[])?;
-    assert_eq!((out.as_str(), code), ("- p: 2\n", 0));
+    assert_eq!((out.as_str(), code), ("- {p: 2}\n", 0));
     Ok(())
 }

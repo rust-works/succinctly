@@ -117,9 +117,9 @@ fn test_eval_all_keeps_resolvable_aliases_across_documents_5429() -> Result<()> 
             ("[.[]]", "- &x [1, 2] # ac\n- *x\n- *x\n- !!str 5\n"),
             ("[.a, .c]", "- &x [1, 2] # ac\n- *x\n"),
             // yq prints `- *x`, which no reader resolves: the alias is written as its value.
-            ("[.b]", "- - 1\n  - 2\n"),
+            ("[.b]", "- [1, 2]\n"),
             // yq prints `- *x`, as above.
-            ("[.c]", "- - 1\n  - 2\n"),
+            ("[.c]", "- [1, 2]\n"),
         ],
     )
 }

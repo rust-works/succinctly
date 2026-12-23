@@ -141,7 +141,7 @@ fn test_the_comments_between_items_follow_the_indent_and_the_other_callers_6736(
     // An alias takes the DOM route over a comment, which expands it and keeps the comment.
     let aliased = "# c\nbase: &b {x: 1}\nitems:\n  - *b\n  # between\n  - y: 2\n";
     let (out, code) = run_yq_stdin("[.items[]]", aliased, &[])?;
-    assert_eq!((out.as_str(), code), ("- x: 1\n# between\n- y: 2\n", 0));
+    assert_eq!((out.as_str(), code), ("- {x: 1}\n# between\n- y: 2\n", 0));
     Ok(())
 }
 

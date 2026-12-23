@@ -77,7 +77,12 @@ fn soundness_sort_del_explode_merges_entries_and_load_9263() -> Result<()> {
     let cpo = "b:\n  &k x: 1\n  x: 2\n  c: *k\nx:\n  - x: 1\n    x: 2\n    c: *k\n";
     for (fl, f, doc, out) in [
         (E, "del(.c)", c2, C2O),
-        (S, "del(.c)", c2, "&q1 1: x\n&q0 !t x: ~\n&q0 \"x\": *q1\n"),
+        (
+            S,
+            "del(.c)",
+            c2,
+            "&q1 1: !t x\n&q0 !t x: ~\n&q0 \"x\": *q1\n",
+        ),
         (S, W, KB, "b: k\n&a k: 1\nk: 2\nzz: 1\n"),
         (S, W, kz, "&a k: 1\nk: 2\nz: *a\nzz: 1\n"),
         (S, W, sq, "&q \"1\": a\n&q 1: b\nz: \"1\"\nzz: 1\n"),

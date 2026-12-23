@@ -1,0 +1,35 @@
+//! #2651: expanded alias nodes keep target style/tag and alias comment (yq v4.53.3).
+
+use crate::run_yq_stdin;
+use anyhow::Result;
+
+const BOUND: &str = "a: \"1\" # keep\nb: &anc [1, 2]\nc: *anc\n";
+const FLOW: &str = "a: &x {p: 1} # ac\nb: *x # bc\n";
+const DQUOTE: &str = "a: &s \"q\" # ac\nb: *s # bc\n";
+const ATAG: &str = "a: &x !!str 1\nb: *x\n";
+
+#[test]
+fn alias_target_presentation_and_soundness_2651() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &[&str], &str)] = &[
+        (BOUND, ".c as $x | [$x]", &[], "- [1, 2]\n"),
+        (BOUND, ".c as $x | .a = $x", &[], "a: [1, 2] # keep\nb: &anc [1, 2]\nc: *anc\n"),
+        (BOUND, "[.c, .b]", &[], "- [1, 2]\n- &anc [1, 2]\n"),
+        (BOUND, "[.b, .c]", &[], "- &anc [1, 2]\n- *anc\n"),
+        ("a: \"1\"\nb: &s \"hi\"\nc: *s\n", ".c as $x | .a = $x", &[], "a: \"hi\"\nb: &s \"hi\"\nc: *s\n"),
+        ("a: \"1\"\nb: &t !!str 1\nc: *t\n", ".c as $x | [$x]", &[], "- !!str 1\n"),
+        (FLOW, "explode(.)", &[], "a: {p: 1} # ac\nb: {p: 1} # bc\n"),
+        (DQUOTE, "explode(.)", &[], "a: \"q\" # ac\nb: \"q\" # bc\n"),
+        (ATAG, "explode(.a)", &[], "a: !!str 1\nb: !!str 1\n"),
+        ("a: &x !foo {p: 1}\nb: *x\n", "explode(.b)", &[], "a: &x !foo {p: 1}\nb: !foo {p: 1}\n"),
+        (DQUOTE, "explode(.a)", &["-P"], "a: q # ac\nb: q # bc\n"),
+        (ATAG, "explode(.a)", &["-P"], "a: \"1\"\nb: \"1\"\n"),
+        ("a: &x 1\nb: 1\n", ".b alias = \"missing\"", &[], "a: &x 1\nb: 1\n"),
+    ];
+    for (input, filter, args, want) in rows {
+        let (out, code) = run_yq_stdin(filter, input, args)?;
+        assert_eq!((out.as_str(), code), (*want, 0), "{filter} {args:?}");
+        assert_eq!(run_yq_stdin(".", &out, &["-o=json"])?.1, 0);
+    }
+    Ok(())
+}

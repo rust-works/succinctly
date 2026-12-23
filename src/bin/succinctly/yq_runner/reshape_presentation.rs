@@ -3114,7 +3114,7 @@ fn trace_map_seq(
     };
     if is_map && !input_empty {
         meta.comment = None;
-        meta.anchor = None;
+        meta.clear_alias_mark();
         meta = meta.with_preamble(None);
         if meta.tag().is_some() {
             meta = meta.with_tag(Some("!!seq".to_string()));
@@ -3520,7 +3520,7 @@ fn trace_at_depth(
                         merge_preserved = true;
                     }
                     if merge_replaced && matches!(t.meta().anchor, Some(AnchorMark::Aliases(_))) {
-                        t.meta_mut().anchor = None;
+                        t.meta_mut().clear_alias_mark();
                     }
                     values.insert(key.to_owned(), v);
                     fields.insert(key.to_owned(), t);
@@ -4898,7 +4898,7 @@ fn merge_tree(
                 added_entries_tree(key, entries, left, right, out.key_notes().is_some())
             }) {
                 if merge_dropped && matches!(child.meta().anchor, Some(AnchorMark::Aliases(_))) {
-                    child.meta_mut().anchor = None;
+                    child.meta_mut().clear_alias_mark();
                 }
                 fields.insert(key.to_owned(), child);
                 for (key, record) in record {
@@ -4960,7 +4960,7 @@ fn merge_tree(
                 _ => child,
             };
             if merge_dropped && matches!(child.meta().anchor, Some(AnchorMark::Aliases(_))) {
-                child.meta_mut().anchor = None;
+                child.meta_mut().clear_alias_mark();
             }
             fields.insert(key.to_owned(), child);
             let key_tree = if lvalue.is_some() { lt } else { rt };
