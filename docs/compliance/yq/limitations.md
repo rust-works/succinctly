@@ -4374,34 +4374,22 @@ What stays different is the rest of go-yaml's decoding, which this hand-written 
 - Escaped solidus `\/` in JSON strings is rejected by real `yq` v4.53.3 in both `fromjson` and `load("f.json")` because yq routes them through go-yaml (`found unknown escape character`).
   `succinctly yq` refuses it in `load("f.json")` too since [#9194](https://github.com/rust-works/succinctly/issues/9194) (`load` reads every file as YAML), and continues to accept it in `fromjson` (#3032), which uses a JSON parser ([#8802](https://github.com/rust-works/succinctly/issues/8802), out of scope for YAML-mode escape validation).
 
-### `parent` doesn't auto-vivify the missing node it navigated through
+### `parent` auto-vivifies the missing node it navigated through (synthesized view, [#2435](https://github.com/rust-works/succinctly/issues/2435))
 
-[#2146](https://github.com/rust-works/succinctly/issues/2146) (defect 3, still open --
-defects 1 and 2 there were fixed by
-[#2213](https://github.com/rust-works/succinctly/issues/2213)). `key`/`parent`/`path`/
-`file_index` are real yq builtins with no jq counterpart, so real yq v4.53.3 is the only
-oracle for them. Navigating through a missing object key or an out-of-bounds array index is
-"not an error, propagate `null`" in both tools -- but real yq's `parent` goes one step
-further and auto-vivifies the missing node *into the object it returns*, as if the write had
-already happened:
+[#2146](https://github.com/rust-works/succinctly/issues/2146) (defect 3) and [#2435](https://github.com/rust-works/succinctly/issues/2435) tracked that `parent` and `parent(n)` returned the un-vivified ancestor after navigating through a missing key or an out-of-bounds array index.
+Since [#2435](https://github.com/rust-works/succinctly/issues/2435), `parent` and `parent(n)` on an absent path synthesize the vivified owned container view matching yq v4.53.3 across both the path-context walk and the owned identity route:
 
 ```bash
 $ echo '{}' | yq            -o=json -I=0 '.a | parent'
 {"a":null}
 $ echo '{}' | succinctly yq -o=json -I=0 '.a | parent'
-{}
+{"a":null}
 ```
 
-succinctly has no vivification machinery anywhere in the codebase -- `parent`'s return value
-is always a real node already present in the document, walked to via the accumulated path.
-Post-#2213, that's the *un-vivified* ancestor (`{}`, the actual root) rather than the
-pre-#2213 stub (`null`, `key`/`path`/`parent`'s shared fallback for any path-tracking
-failure) -- a real improvement, since `{}` is at least a genuine document node consistent
-with what `path()`/`key` now report for the same navigation, but still short of yq's
-synthetic `{"a":null}`. Implementing this needs `parent`/`parent(n)` to be able to construct
-a value that isn't a snapshot of anything in the document -- a different kind of change than
-#2213's path-threading fix, which only ever continues with a value already known to be
-correct (`Null`, jq's own answer for what the missing/OOB read itself evaluates to).
+The source document stays immutable, so three narrower differences remain:
+- **Sibling branches do not observe vivification:** `(.a.b | parent), .a` over `a: {}` emits `{"b":null}` then `{}` here, whereas yq mutates the in-memory node so both branches emit `{"b":null}`.
+- **YAML presentation is not preserved on the synthesized parent:** comments and flow styles on ancestors reconstructed from an absent position are dropped in YAML output, and metadata getters (`anchor`, `style`, `line`, `column`, `*_comment`) on synthesized parents read empty or `0`.
+- **Separate routes outside absent-path `parent`:** missing-key reads on owned objects (`(.m.aa // .m.ab)["zz"] | parent | keys` in `tests/yq_cli/i9496.rs`) and `parent` inside update bodies (`tests/yq_cli/i8039.rs`) still return the un-vivified snapshot.
 
 ### An absent key read inside a read-only context — resolved (#2470); two neighbouring shapes remain
 

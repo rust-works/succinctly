@@ -33382,6 +33382,7 @@ fn identity_from_origin<V: DocumentValue>(
                 origin_src: None,
                 placed_index: false,
                 placed_items: false,
+                vivified_base: None,
                 var_copy: 0,
                 alias_home: None,
                 pos_tree: pos_tree.clone(),
@@ -33452,6 +33453,7 @@ fn identity_from_origin<V: DocumentValue>(
                 origin_src: None,
                 placed_index: false,
                 placed_items: false,
+                vivified_base: None,
                 var_copy: 0,
                 alias_home: None,
                 pos_tree: pos_tree.clone(),
@@ -57998,6 +58000,191 @@ fn path_context_items_to_result<V: DocumentValue, S: EvalSemantics>(
     }
 }
 
+/// Synthesize a yq-vivified parent container obtained by inserting `child` at `component`
+/// into `base` (#2435).
+#[cold]
+#[inline(never)]
+fn yq_vivify_container(
+    base: &OwnedValue,
+    component: &OwnedValue,
+    child: OwnedValue,
+) -> Result<OwnedValue, EvalError> {
+    match base {
+        OwnedValue::Array(arr) => {
+            if let Some(slot) = yq_vivify_array_slot(component, arr.len())? {
+                let mut padded = arr.clone();
+                {
+                    let mut vec = padded.make_vec();
+                    if slot >= vec.len() {
+                        crate::jq::eval::pad_with_nulls(&mut vec, slot, true)?;
+                    }
+                    vec[slot] = child;
+                }
+                return Ok(OwnedValue::Array(padded));
+            }
+        }
+        OwnedValue::Object(map) => {
+            if let Some(key) = yq_vivify_object_key(component) {
+                let mut out = map.clone();
+                out.insert(key, child);
+                return Ok(OwnedValue::Object(out));
+            }
+        }
+        v if v.is_null() => {
+            if let Some(slot) = yq_vivify_array_slot(component, 0)? {
+                let mut arr = OwnedValue::array();
+                if let Some(mut vec) = arr.as_array_mut() {
+                    crate::jq::eval::pad_with_nulls(&mut vec, slot, true)?;
+                    vec[slot] = child;
+                }
+                return Ok(arr);
+            }
+            if let Some(key) = yq_vivify_object_key(component) {
+                let mut map = FieldMap::new();
+                map.insert(key, child);
+                return Ok(OwnedValue::Object(map.into()));
+            }
+        }
+        _ => {}
+    }
+    Ok(base.clone()) // patchcov: coverage tolerate-line reason="defensive: absent path components over containers and null always resolve to a slot or scalar key"
+}
+
+fn yq_vivify_array_slot(component: &OwnedValue, len: usize) -> Result<Option<usize>, EvalError> {
+    let (OwnedValue::Int(i) | OwnedValue::NumberLiteral(NumberRepr::Int(i), _)) = component else {
+        return Ok(None);
+    };
+    if *i < 0 {
+        return Err(EvalError::yq_negative_index_out_of_range(*i, len));
+    }
+    usize::try_from(*i)
+        .map(Some)
+        .map_err(|_| crate::jq::eval::array_too_large(*i as u64, true)) // patchcov: coverage tolerate-line reason="unreachable on 64-bit targets: non-negative i64 always fits in usize"
+}
+
+fn yq_vivify_object_key(component: &OwnedValue) -> Option<String> {
+    yq_scalar_text::<YqSemantics>(component).map(Cow::into_owned)
+}
+
+/// Vivify ancestors along `pos`'s trail from `PathNode::Absent` upward up to any slice boundary
+/// and return the position `n` levels up with the rebuilt trail (#2435). Decode errors propagate
+/// (STYLE-0012).
+#[cold]
+#[inline(never)]
+fn yq_vivify_absent_hop<V: DocumentValue>(
+    pos: &PathContextPos<V>,
+    n: usize,
+) -> Result<Option<PathContextPos<V>>, EvalError> {
+    let links: Vec<&PathContextStep<V>> = pos.trail.links().collect();
+    if n > links.len() {
+        return Ok(None);
+    }
+    // Stop at the innermost slice boundary so sliced-off elements above it stay untouched.
+    let vivify_len = links
+        .iter()
+        .position(|link| matches!(link.from, PathNode::Owned(_, Some(_))))
+        .map_or(links.len(), |idx| idx + 1);
+    let mut vivified: Vec<Rc<OwnedValue>> = vec_with_capacity(vivify_len);
+    let mut child = OwnedValue::Null;
+    for (idx, link) in links[..vivify_len].iter().enumerate() {
+        let base = match &link.from {
+            PathNode::At(c) => to_owned_cursor::<YqSemantics, _>(c)?,
+            PathNode::Owned(v, _) => (**v).clone(),
+            PathNode::Absent => OwnedValue::Null,
+        };
+        let container = yq_vivify_container(&base, &link.component, child)?;
+        child = if idx + 1 < vivify_len {
+            container.clone()
+        } else {
+            OwnedValue::Null
+        };
+        vivified.push(Rc::new(container));
+    }
+    let node_at = |k: usize| -> PathNode<V> {
+        if k < vivify_len {
+            PathNode::Owned(Rc::clone(&vivified[k]), None)
+        } else {
+            links[k].from.clone()
+        }
+    };
+    let mut trail = PathContextTrail::root();
+    for k in (n..links.len()).rev() {
+        trail = trail.extend_from(links[k].component.clone(), &node_at(k));
+    }
+    Ok(Some(PathContextPos {
+        node: node_at(n - 1),
+        trail,
+        at_key: false,
+        detached_origin: pos.detached_origin,
+        trail_overrides_cursor_path: pos.trail_overrides_cursor_path,
+    }))
+}
+
+#[inline]
+fn path_context_hop_for<S: EvalSemantics, V: DocumentValue>(
+    pos: &PathContextPos<V>,
+    n: usize,
+) -> Result<Option<PathContextPos<V>>, EvalError> {
+    if S::TAG == EvalTag::Yq && n > 0 && matches!(pos.node, PathNode::Absent) {
+        return yq_vivify_absent_hop::<V>(pos, n);
+    }
+    Ok(path_context_hop(pos, n))
+}
+
+/// Vivify each ancestor entry in an absent position's `OwnedIdentity::ancestors` suffix bottom-up
+/// so `parent`/`parent(n)` reports the yq-vivified containers (#2435).
+#[cold]
+#[inline(never)]
+fn yq_vivify_absent_ancestors(
+    ancestors: &mut [(Rc<OwnedValue>, OwnedValue)],
+) -> Result<(), EvalError> {
+    let mut child = OwnedValue::Null;
+    let len = ancestors.len();
+    for (idx, (slot, component)) in ancestors.iter_mut().rev().enumerate() {
+        let vivified = yq_vivify_container(slot, component, child)?;
+        child = if idx + 1 < len {
+            vivified.clone()
+        } else {
+            OwnedValue::Null
+        };
+        *slot = Rc::new(vivified);
+    }
+    Ok(())
+}
+
+/// Climb `remaining` levels above `base`, vivifying each live ancestor container with `child`
+/// (#2435). Decode errors propagate (STYLE-0012).
+#[cold]
+#[inline(never)]
+fn yq_vivify_above_base<V: DocumentValue>(
+    child: &OwnedValue,
+    base: V::Cursor,
+    id: &OwnedIdentity<V>,
+    remaining: usize,
+) -> Result<OwnedAncestor<V>, EvalError> {
+    let mut cur_val = child.clone();
+    let mut cur_cursor = base;
+    for _ in 0..remaining {
+        let Some((parent_c, slot)) = cursor_parent_and_slot(&cur_cursor)? else {
+            return Ok(OwnedAncestor::None);
+        };
+        let component = match slot {
+            CursorSlot::Value { key, .. } => key,
+            CursorSlot::Element(i) => OwnedValue::Int(i),
+            CursorSlot::Key(_) => return Ok(OwnedAncestor::None), // patchcov: coverage tolerate-line reason="unreachable: an absent path cannot descend through a mapping key node"
+        };
+        let parent_val = to_owned_cursor::<YqSemantics, _>(&parent_c)?;
+        cur_val = yq_vivify_container(&parent_val, &component, cur_val)?;
+        cur_cursor = parent_c;
+    }
+    let cur_rc = Rc::new(cur_val.clone());
+    let mut at_id = OwnedIdentity::kept(cur_cursor);
+    at_id.exact = false;
+    at_id.vivified_base = Some(cur_rc);
+    at_id.origin_detached = id.origin_detached;
+    Ok(OwnedAncestor::Owned(cur_val, at_id))
+}
+
 /// Hop `n` levels up, or `None` above the root.
 ///
 /// Real yq emits *nothing* for `parent` at or above the document root
@@ -58204,7 +58391,7 @@ fn path_context_step_generic<S: EvalSemantics, V: DocumentValue>(
         })
         .map(|_| ()),
         Expr::Builtin(Builtin::Parent) => {
-            out.extend(path_context_hop(pos, 1));
+            out.extend(path_context_hop_for::<S, V>(pos, 1).map_err(Control::Error)?);
             Ok(())
         }
         // spine 2416 (walk residue): `n` is evaluated at the position like
@@ -58220,7 +58407,7 @@ fn path_context_step_generic<S: EvalSemantics, V: DocumentValue>(
             for n_value in counts {
                 let n =
                     classify_parent_n::<S>(&n_value, pos.trail.depth()).map_err(Control::Error)?;
-                out.extend(path_context_hop(pos, n));
+                out.extend(path_context_hop_for::<S, V>(pos, n).map_err(Control::Error)?);
             }
             control.map_or(Ok(()), |c| {
                 Err(path_context_component_escape::<S, V>(out, produced_from, c))
@@ -61192,7 +61379,9 @@ fn path_context_step_each<S: EvalSemantics, V: DocumentValue>(
         return Ok(Demand::Continue);
     }
     if matches!(expr, Expr::Builtin(Builtin::Parent)) {
-        return Ok(path_context_hop(pos, 1).map_or(Demand::Continue, sink));
+        return Ok(path_context_hop_for::<S, V>(pos, 1)
+            .map_err(Control::Error)?
+            .map_or(Demand::Continue, sink));
     }
     // A nested pipe is streamed too (#4014): each stage of it still decides
     // for itself whether to collect (yq's component rollback), so streaming
@@ -65780,13 +65969,8 @@ fn path_context_absent_rest_route(rest: &[Expr]) -> Option<AbsentRestRoute> {
 /// sum) has no real ancestor: its identity is detached and carries the
 /// components over the owned values they were taken from (#3019).
 ///
-/// `parent` then pops the chain, which is what the walk's own answers
-/// already are: on `a: {b: 1}`, `.a.x.y | parent` is `null` (the absent
-/// `.a.x`) and `parent(2)` is the real `.a`. Real yq *vivifies* the missing
-/// keys and prints `{"y":null}` / `{"b":1,"x":{"y":null}}` there; that
-/// divergence is #2435's, recorded in `docs/compliance/yq/limitations.md`,
-/// and this route reproduces succinctly's side of it rather than changing
-/// it.
+/// `parent` then pops the chain, synthesizing the yq-vivified containers
+/// from any absent suffix in yq mode (#2435) while keeping jq mode untouched.
 ///
 /// `base_cache` holds the last base decoded and its value: a caller that asks for many positions
 /// under one base (the elements of a slice, #8439) decodes it once.
@@ -65875,6 +66059,13 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
             }
             PathNode::Absent if S::TAG == EvalTag::Yq => {
                 id.meta &= META_UNPLACED | META_JQ_EXT;
+                let start = below
+                    .iter()
+                    .rposition(|link| matches!(link.from, PathNode::Owned(_, Some(_))))
+                    .unwrap_or(0);
+                if start < id.ancestors.len() {
+                    yq_vivify_absent_ancestors(&mut id.ancestors[start..])?;
+                }
             }
             _ => {}
         }
@@ -65938,6 +66129,16 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
         }
         PathNode::Absent if S::TAG == EvalTag::Yq => {
             id.meta &= META_UNPLACED | META_JQ_EXT;
+            let vivify_from = below
+                .iter()
+                .rposition(|link| matches!(link.from, PathNode::Owned(_, Some(_))));
+            let start = vivify_from.unwrap_or(0);
+            if start < id.ancestors.len() {
+                yq_vivify_absent_ancestors(&mut id.ancestors[start..])?;
+                if vivify_from.is_none() && id.base.is_some() {
+                    id.vivified_base = Some(Rc::clone(&id.ancestors[0].0));
+                }
+            }
         }
         _ => {}
     }
@@ -74297,6 +74498,10 @@ struct OwnedIdentity<V: DocumentValue> {
     placed_index: bool,
     /// The same for the items of this list. Any rebuild but `del` clears it.
     placed_items: bool,
+    /// In yq mode, the vivified container standing at `base` after navigating through an absent
+    /// path (#2435), so climbing above `base` vivifies `base`'s own live ancestors without
+    /// depending on the current piped value.
+    vivified_base: Option<Rc<OwnedValue>>,
     var_copy: u16,
     /// For a value that stands at an alias, the chain to its anchor: yq reads the alias's own
     /// position there and the anchor's below it (#9352).
@@ -74394,6 +74599,7 @@ impl<V: DocumentValue> Clone for OwnedIdentity<V> {
             origin_src: self.origin_src.clone(),
             placed_index: self.placed_index,
             placed_items: self.placed_items,
+            vivified_base: self.vivified_base.clone(),
             var_copy: self.var_copy,
             alias_home: self.alias_home.clone(),
             pos_tree: self.pos_tree.clone(),
@@ -74429,6 +74635,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_src: None,
             placed_index: false,
             placed_items: vc == 0 || yq_unexploded_alias(&base),
+            vivified_base: None,
             var_copy: vc,
             alias_home: None,
             pos_tree: None,
@@ -74536,6 +74743,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_src: None,
             placed_index: false,
             placed_items: false,
+            vivified_base: None,
             var_copy: 0,
             alias_home: None,
             pos_tree: None,
@@ -74765,6 +74973,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             origin_src: self.origin_src.clone(),
             placed_index: placed,
             placed_items: placed,
+            vivified_base: self.vivified_base.clone(),
             var_copy: self.var_copy.saturating_add(u16::from(self.var_copy > 0)),
             alias_home: None,
             pos_tree: self.pos_tree.clone(),
@@ -75432,21 +75641,26 @@ fn owned_identity_ancestor<S: EvalSemantics, V: DocumentValue>(
     value: &OwnedValue,
     id: &OwnedIdentity<V>,
     n: usize,
-) -> OwnedAncestor<V> {
+) -> Result<OwnedAncestor<V>, EvalError> {
     let mut current = (value.clone(), id.clone());
     for climbed in 0..n {
+        if S::TAG == EvalTag::Yq && current.1.ancestors.is_empty() {
+            if let (Some(c), Some(vbase)) = (current.1.base, current.1.vivified_base.as_deref()) {
+                return yq_vivify_above_base::<V>(vbase, c, &current.1, n - climbed);
+            }
+        }
         match current.1.parent_in::<S>() {
             Some(OwnedParent::Owned(v, vid)) => current = (v, vid),
             Some(OwnedParent::Node(c)) => {
-                return match cursor_ancestor(&c, n - climbed - 1) {
+                return Ok(match cursor_ancestor(&c, n - climbed - 1) {
                     Some(a) => OwnedAncestor::Node(a),
                     None => OwnedAncestor::None,
-                };
+                });
             }
-            None => return OwnedAncestor::None,
+            None => return Ok(OwnedAncestor::None),
         }
     }
-    OwnedAncestor::Owned(current.0, current.1)
+    Ok(OwnedAncestor::Owned(current.0, current.1))
 }
 
 /// How a stage that leaves the cursor domain positions its output (#2416
@@ -79854,10 +80068,10 @@ fn continue_owned_identity_ancestor<S: EvalSemantics, V: DocumentValue>(
 ) -> Flow {
     let _vc = node_origin::enter_var_copy::<S>(id.var_copy.saturating_sub(n.min(65535) as u16));
     match owned_identity_ancestor::<S, V>(value, id, n) {
-        OwnedAncestor::Owned(v, vid) => {
+        Ok(OwnedAncestor::Owned(v, vid)) => {
             eval_owned_identity_stages::<S, V>(rest, Cow::Owned(v), vid, optional, tail)
         }
-        OwnedAncestor::Node(c) => match tail {
+        Ok(OwnedAncestor::Node(c)) => match tail {
             OwnedIdentityTail::Sink(sink) => eval_each_pipe_generic::<S, V>(
                 RestTail::unowned(rest),
                 None,
@@ -79889,7 +80103,8 @@ fn continue_owned_identity_ancestor<S: EvalSemantics, V: DocumentValue>(
                 Err(e) => Flow::Escaped(Control::Error(e)),
             },
         },
-        OwnedAncestor::None => Flow::Exhausted,
+        Ok(OwnedAncestor::None) => Flow::Exhausted,
+        Err(e) => Flow::Escaped(Control::Error(e)), // patchcov: coverage tolerate-line reason="defensive: decode errors from yq_vivify_above_base propagate (STYLE-0012)"
     }
 }
 
@@ -81113,7 +81328,7 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
     let key = id.key::<S>()?;
     let path = id.path_of::<S>(value)?;
     let parent_of = |n: usize| -> Result<Option<OwnedValue>, EvalError> {
-        Ok(match owned_identity_ancestor::<S, V>(value, id, n) {
+        Ok(match owned_identity_ancestor::<S, V>(value, id, n)? {
             OwnedAncestor::Owned(v, _) => Some(v),
             // STYLE-0012: a decode failure while materializing the ancestor
             // `parent` answers with raises whatever `optional` says, exactly
