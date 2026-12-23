@@ -1,0 +1,195 @@
+//! The presentation [`evaluate_yaml_cursor_core`] replays onto a result after the evaluation: the
+//! tree of a construction or a reshape of reads, and what yq prints before the document.
+
+use super::*;
+
+/// The largest document a `pick` or an `omit` replays the presentation of (#5003, #6906). The
+/// replay converts the whole document with its comments, where the plain route reads only what is
+/// picked: on a 10 MB document that was 2.7x the time and 3x the memory for the same output. Past
+/// this size they print their result without the comments and styles of the nodes they kept, as
+/// they did before.
+const PICK_REPLAY_MAX_BYTES: usize = 1 << 20;
+
+/// The document before evaluation, for the alias table: its value, its alias groups, and its merged
+/// members and mappings.
+pub(super) type AliasSnapshot = (
+    OwnedValue,
+    Vec<alias_identity::AliasGroup>,
+    Vec<jq::MergedMember>,
+    Vec<jq::MergedMapping>,
+);
+
+/// What [`replay_presentation`] reads besides the results and the document.
+#[derive(Clone, Copy)]
+pub(super) struct ReplayInputs<'a> {
+    pub(super) expr: &'a Expr,
+    pub(super) need_comments: bool,
+    pub(super) keep_merge_tree: bool,
+    pub(super) keeps_scalar_tree: bool,
+    pub(super) has_aliases: bool,
+    pub(super) alias_ctx: Option<&'a AliasSnapshot>,
+    pub(super) alias_groups: &'a [alias_identity::AliasGroup],
+}
+
+/// What [`replay_presentation`] found besides the tree it gave the result.
+pub(super) struct Replay {
+    /// The document's own tree, where the replay read it.
+    pub(super) document_tree: Option<CommentTree>,
+    /// What the trees the replay read said, where it gave the result a tree with an `*alias`
+    /// mark (#8273).
+    pub(super) origin: Option<ReplayOrigin>,
+    /// Whether the replay produced a tree carrying an `*alias` mark or a `<<: *anchor` merge
+    /// record that needs anchor/merge soundness validation when the outer input has no aliases
+    /// (#8273, #8281).
+    pub(super) needs_soundness: bool,
+    /// Whether the replay's tree can hold a comment a write moved off its line (#7230).
+    pub(super) reconciles: bool,
+}
+
+/// Give a construction or a reshape of reads the presentation of the nodes it reads.
+///
+/// #3615: only containers need source style: the core strips it from bare
+/// scalar results later. Trace after evaluation so errors and scalar computations
+/// pay no presentation snapshot cost. The source cursor is immutable.
+/// The allowlist excludes effects and context-sensitive expressions.
+/// The generic evaluator owns semantics, including typed/duplicate keys;
+/// a mismatching trace must not supply a guessed tree.
+pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
+    docs: &mut [ResultWithComments],
+    cursor: YamlCursor<'_, W>,
+    inputs: ReplayInputs<'_>,
+) -> Replay {
+    let ReplayInputs {
+        expr,
+        need_comments,
+        keep_merge_tree,
+        keeps_scalar_tree,
+        has_aliases,
+        alias_ctx,
+        alias_groups,
+    } = inputs;
+    let mut reconciles = false;
+    let mut replay_origin: Option<ReplayOrigin> = None;
+    let mut replay_needs_soundness = false;
+    let mut document_tree: Option<CommentTree> = None;
+    if (need_comments || keep_merge_tree) && reshape_presentation::navigation_construction(expr) {
+        // #865: a construction of plain reads is replayed from the nodes it names.
+        if docs.len() == 1
+            && (keeps_scalar_tree
+                || matches!(docs[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
+        {
+            if let Some((traced, tree)) =
+                reshape_presentation::trace_navigation_construction(expr, &cursor)
+            {
+                if docs[0].0 == traced
+                    || reshape_presentation::matches_listed_keys(&docs[0].0, &traced, &tree)
+                {
+                    docs[0].1 = tree;
+                    if holds_write(expr) {
+                        reconciles = true;
+                    }
+                }
+            }
+        }
+    } else if ((need_comments && reshape_presentation::needed(expr))
+        || (!need_comments && keep_merge_tree && reshape_presentation::needed_for_merge_tree(expr)))
+        && (cursor.text().len() <= PICK_REPLAY_MAX_BYTES
+            || !reshape_presentation::contains_pick(expr))
+        && docs.len() == 1
+        && (keeps_scalar_tree || matches!(docs[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
+    {
+        let input = to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok();
+        let _trace_alias_guard = alias_ctx.map(|(pristine, groups, merged, merged_mappings)| {
+            alias_identity::enter(
+                alias_identity::AliasTable::from_groups(groups.clone())
+                    .with_merged(merged.clone())
+                    .with_merged_mappings(merged_mappings.clone())
+                    .with_pristine(pristine.clone()),
+            )
+        });
+        let reshaped = input
+            .as_ref()
+            .and_then(|input| reshape_presentation::trace_with_aliases(expr, input, alias_groups));
+        drop(_trace_alias_guard);
+        if let Some((traced, tree)) = reshaped {
+            if docs[0].0 == traced
+                || reshape_presentation::matches_listed_keys(&docs[0].0, &traced, &tree)
+            {
+                // #8273, #8281: a replay can carry `*alias` marks or `<<: *anchor` merge
+                // records from a `load`ed document even when the outer input has no
+                // aliases; run anchor/merge soundness whenever the replayed tree holds
+                // either. `ReplayOrigin` is still consulted for key aliases when no
+                // arithmetic/merge operator ran and no anchor name is redeclared.
+                if need_comments && !has_aliases {
+                    let has_alias = holds_alias_mark(&tree);
+                    if has_alias && !computes(expr) {
+                        let mut sources: Vec<ResultWithComments> = loaded_files(expr)
+                            .iter()
+                            .filter_map(|name| load_document_pair(name))
+                            .collect();
+                        sources.extend(input.iter().cloned());
+                        replay_origin = ReplayOrigin::new(&sources, &tree);
+                    }
+                    if has_alias || holds_merge_record(&tree) {
+                        replay_needs_soundness = true;
+                    }
+                }
+                docs[0].1 = tree;
+                reconciles = true;
+            }
+        }
+        // #7081: the document's own tree, for what yq prints before it, is the one just read.
+        document_tree = input.map(|(_, tree)| tree);
+    }
+    Replay {
+        document_tree,
+        origin: replay_origin,
+        needs_soundness: replay_needs_soundness,
+        reconciles,
+    }
+}
+
+/// Carry what yq prints before the document to a result that keeps it.
+///
+/// #7081: what yq prints before the document (the comments above it and an explicit `---`, and the
+/// root's head comment) comes with the result of an entries operator over the whole document,
+/// whether or not the replay above could place the rest of its comments. Not after a byte-order
+/// mark, where yq reads the comments above the first node as that node's (#6762, #7084): their
+/// place in an entries result is the first entry's (#7089).
+/// #7240: so does a `sort`, `reverse` or `unique` of the document's own sequence, which yq reorders
+/// in place (the streaming route's `stream_reordered_sequence_head`).
+/// #7099: so do `map`, `map_values` and `omit` over a scalar or null document, whose result is a
+/// scalar or the `[]` a null becomes.
+pub(super) fn carry_leading_presentation<W: AsRef<[u64]> + Clone>(
+    docs: &mut [ResultWithComments],
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+    need_comments: bool,
+    document_tree: &mut Option<CommentTree>,
+) {
+    let scalar_document_leading = (reshape_presentation::carries_scalar_document_leading(expr)
+        || reshape_presentation::carries_scalar_root_roundtrip(expr))
+        && !cursor.index().synthesized_empty()
+        && !matches!(
+            cursor.value(),
+            YamlValue::Mapping(_) | YamlValue::Sequence(_)
+        );
+    if need_comments
+        && !cursor.index().after_bom()
+        && (reshape_presentation::carries_document_leading(expr)
+            || matches!(split_reorder_read(expr), Some((None, _)))
+            || scalar_document_leading)
+        && docs.len() == 1
+        && (scalar_document_leading
+            || matches!(docs[0].0, OwnedValue::Array(_) | OwnedValue::Object(_)))
+    {
+        let root = document_tree.take().or_else(|| {
+            to_owned_with_comments_pruned::<_, YqSemantics>(&cursor.value(), Some(&cursor))
+                .ok()
+                .map(|(_, tree)| tree)
+        });
+        if let Some(root) = root {
+            reshape_presentation::carry_document_leading(&mut docs[0].1, &root);
+        }
+    }
+}

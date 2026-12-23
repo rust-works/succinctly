@@ -225,6 +225,9 @@ use cursor_eval::*;
 mod core_passes;
 use core_passes::*;
 
+mod core_replay;
+use core_replay::*;
+
 mod held_comments;
 use held_comments::*;
 
