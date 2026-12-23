@@ -46532,7 +46532,8 @@ pub fn yq_encoder_prints_leading_block(encoder: &YqOutputEncoder) -> bool {
 /// The comment yq's properties encoder writes above each scalar of `value`, by property path, from the
 /// comments tree of the nodes it came from, as `collect_props_comments` reads them off a cursor (#7166): a
 /// mapping entry's is its key's head and line comment and then its value's, a sequence item's is its own,
-/// each without its first `#`. A container's own comments name no property.
+/// each without its first `#`. A container's comments are set on its path too, and replace (or, when it
+/// has none, remove) those of a scalar that shares the path (#9210).
 fn props_comments_of(
     value: &OwnedValue,
     comments: &super::encoder_comments::EncoderComments,
@@ -46567,12 +46568,13 @@ fn props_comments_of(
                 } else {
                     format!("{prefix}.{key}")
                 };
+                let mut comment = String::new();
+                own(key_comments, &mut comment);
+                own(&value_comments.own, &mut comment);
                 if is_container(entry) {
+                    insert(out, path.clone(), comment);
                     props_comments_of(entry, value_comments, &path, array_brackets, out, depth + 1);
                 } else {
-                    let mut comment = String::new();
-                    own(key_comments, &mut comment);
-                    own(&value_comments.own, &mut comment);
                     insert(out, path, comment);
                 }
             }
@@ -46587,11 +46589,12 @@ fn props_comments_of(
                     format!("{prefix}.{index}")
                 };
                 let item_comments = comments.item(index);
+                let mut comment = String::new();
+                own(&item_comments.own, &mut comment);
                 if is_container(item) {
+                    insert(out, path.clone(), comment);
                     props_comments_of(item, item_comments, &path, array_brackets, out, depth + 1);
                 } else {
-                    let mut comment = String::new();
-                    own(&item_comments.own, &mut comment);
                     insert(out, path, comment);
                 }
             }
