@@ -83,6 +83,7 @@ mod ea_presentation;
 mod fold_copies;
 mod reshape_presentation;
 mod run_eval_all;
+mod sort_alias_keys;
 mod source_positions;
 mod source_presentation;
 

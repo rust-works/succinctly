@@ -2591,6 +2591,12 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     }
 
+    // #9174: `sort_keys` orders an alias key by its anchor's name, which only the trees hold.
+    // Before the held comments are placed, which goes by the order the nodes print in.
+    if need_comments && has_aliases {
+        sort_alias_keys::sort_alias_keys(expr, &mut docs);
+    }
+
     // A line comment yq's encoder cannot write on its node's line waits for a later one (#4377,
     // #7230, #8999): the comment of a flow collection `-P` writes in block style, of a scalar a
     // write replaced with a block collection, and of a key whose value is a flow collection,
