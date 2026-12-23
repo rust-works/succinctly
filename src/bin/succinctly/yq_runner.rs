@@ -11143,9 +11143,14 @@ fn collect_declared_anchors(tree: &CommentTree, out: &mut DeclaredAnchorMeta) {
                 collect_declared_anchors(item, out);
             }
         }
-        CommentTree::Object(_, fields, _) => {
+        CommentTree::Object(_, fields, keys) => {
             for child in fields.values() {
                 collect_declared_anchors(child, out);
+            }
+            for km in keys.values() {
+                for shadow in km.shadows() {
+                    collect_declared_anchors(shadow, out);
+                }
             }
         }
     }
@@ -11803,7 +11808,7 @@ fn enforce_anchor_soundness_aliases(
     // names `declared` keys on, which live in it) has certainly ended
     // before the second pass takes a mutable one. The flagged paths borrow
     // only from `value`, which the second pass never touches.
-    let (unresolvable, unresolvable_keys) = {
+    let (unresolvable, unresolvable_shadows, unresolvable_keys) = {
         let mut declared: IndexMap<&str, Declared<'_>> = IndexMap::new();
         let mut unresolvable = Unresolvable {
             origin,
@@ -11819,7 +11824,11 @@ fn enforce_anchor_soundness_aliases(
             &mut path,
             0,
         );
-        (unresolvable.nodes, unresolvable.keys)
+        (
+            unresolvable.nodes,
+            unresolvable.shadow_nodes,
+            unresolvable.keys,
+        )
     };
     for steps in &unresolvable {
         if let Some(node) = comment_tree_at_path_mut(comments, steps) {
@@ -11828,8 +11837,15 @@ fn enforce_anchor_soundness_aliases(
             node.meta_mut().drop_alias(steps.is_empty());
         }
     }
+    for steps in &unresolvable_shadows {
+        if let Some(node) = comment_tree_at_soundness_path_mut(comments, steps) {
+            let node_val = owned_value_at_soundness_path(value, steps);
+            sanitize_alias_target_for_value(&mut node.meta_mut(), node_val);
+            node.meta_mut().drop_alias(false);
+        }
+    }
     for (steps, key) in &unresolvable_keys {
-        if let Some(node) = comment_tree_at_path_mut(comments, steps) {
+        if let Some(node) = comment_tree_at_soundness_path_mut(comments, steps) {
             node.clear_key_alias(key);
         }
     }
@@ -11957,6 +11973,7 @@ fn collect_declared_anchors_in_tree<'c>(
                                 out.insert(name);
                             }
                         }
+                        stack.extend(km.shadows().iter());
                     }
                     stack.push(v);
                 }
@@ -13119,6 +13136,39 @@ fn scan_merge_records<'v, 'c>(
     }
 }
 
+/// Remove every `&anchor` declared on `root` or any descendant (value or key) from `declared`
+/// (#5426), iteratively.
+#[cold]
+#[inline(never)]
+fn shift_remove_declared_anchors_in_tree(
+    root: &CommentTree,
+    declared: &mut IndexMap<&str, DeclaredMergeAnchor<'_, '_>>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let Some(name) = node.declared_anchor() {
+            declared.shift_remove(name);
+        }
+        if node.alias_name().is_some() {
+            continue;
+        }
+        match node {
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
+            CommentTree::Array(_, items) => stack.extend(items.iter()),
+            CommentTree::Object(_, fields, keys) => {
+                for (k, km) in keys.iter() {
+                    if let Some(name) = node.key_anchor(k) {
+                        declared.shift_remove(name);
+                    }
+                    stack.extend(km.shadows().iter());
+                    stack.extend(km.shadow_keys().iter());
+                }
+                stack.extend(fields.values());
+            }
+        }
+    }
+}
+
 /// Shadowed-mapping arm of [`scan_merge_records`], kept out of line so non-shadowed frames stay
 /// small (`i3260_depth_capacity`, #9263). Walks entries in printed order so an earlier key's
 /// `&anchor` shadows any preceding merge source of the same name.
@@ -13150,6 +13200,11 @@ fn scan_shadowed_object_merge_records<'v, 'c>(
                 depth + 1,
             );
             path.pop();
+        } else if ordinal != usize::MAX {
+            let shadow = comments.shadow_field(k, ordinal);
+            if !shadow.says_nothing() {
+                shift_remove_declared_anchors_in_tree(shadow, declared);
+            }
         }
     }
 }
@@ -13207,9 +13262,14 @@ fn holds_alias_mark(node: &CommentTree) -> bool {
         || match node {
             CommentTree::Leaf(_) | CommentTree::Silent(_) => false,
             CommentTree::Array(_, items) => items.iter().any(holds_alias_mark),
-            CommentTree::Object(_, fields, _) => fields
-                .iter()
-                .any(|(key, field)| node.key_alias(key).is_some() || holds_alias_mark(field)),
+            CommentTree::Object(_, fields, keys) => {
+                fields
+                    .iter()
+                    .any(|(key, field)| node.key_alias(key).is_some() || holds_alias_mark(field))
+                    || keys
+                        .values()
+                        .any(|km| km.shadows().iter().any(holds_alias_mark))
+            }
         }
 }
 
@@ -13223,15 +13283,89 @@ fn holds_merge_record(node: &CommentTree) -> bool {
         }
 }
 
+/// One step along a [`scan_anchor_soundness`] path, extending [`TreeStep`] with earlier
+/// repeated-key shadow entries without widening [`TreeStep`] across unrelated walkers (#5426).
+#[derive(Clone, Copy)]
+enum SoundnessStep<'a> {
+    Key(&'a str),
+    Shadow(&'a str, usize),
+    Index(usize),
+}
+
+fn soundness_as_tree_steps<'v>(path: &[SoundnessStep<'v>]) -> Option<Vec<TreeStep<'v>>> {
+    path.iter()
+        .map(|step| match *step {
+            SoundnessStep::Key(k) => Some(TreeStep::Key(k)),
+            SoundnessStep::Index(i) => Some(TreeStep::Index(i)),
+            SoundnessStep::Shadow(..) => None,
+        })
+        .collect()
+}
+
+#[cold]
+#[inline(never)]
+fn comment_tree_at_soundness_path_mut<'t>(
+    mut node: &'t mut CommentTree,
+    steps: &[SoundnessStep<'_>],
+) -> Option<&'t mut CommentTree> {
+    for step in steps {
+        node = match (node, *step) {
+            (CommentTree::Object(_, fields, _), SoundnessStep::Key(k)) => fields.get_mut(k)?,
+            (CommentTree::Object(_, _, keys), SoundnessStep::Shadow(k, ord)) => {
+                keys.get_mut(k)?.shadows_mut().get_mut(ord)?
+            }
+            (CommentTree::Array(_, items), SoundnessStep::Index(i)) => items.get_mut(i)?,
+            _ => return None,
+        };
+    }
+    Some(node)
+}
+
+#[cold]
+#[inline(never)]
+fn owned_value_at_soundness_path<'v>(
+    mut node: &'v OwnedValue,
+    steps: &[SoundnessStep<'_>],
+) -> Option<&'v OwnedValue> {
+    for step in steps {
+        node = match (node, *step) {
+            (OwnedValue::Object(map), SoundnessStep::Key(k)) => map.get(k)?,
+            (OwnedValue::Object(map), SoundnessStep::Shadow(k, ord)) => {
+                map.occurrences()
+                    .flagged()
+                    .filter(|(ok, _, live)| !live && *ok == k)
+                    .nth(ord)?
+                    .1
+            }
+            (OwnedValue::Array(items), SoundnessStep::Index(i)) => items.get(i)?,
+            _ => return None,
+        };
+    }
+    Some(node)
+}
+
 /// The aliases [`scan_anchor_soundness`] found unresolvable: the path of each node whose own
 /// `*name` mark fails, and (#5469) the path of each mapping holding a key that is such an alias,
 /// with that key.
 #[derive(Default)]
 struct Unresolvable<'v> {
     nodes: Vec<Vec<TreeStep<'v>>>,
-    keys: Vec<(Vec<TreeStep<'v>>, &'v str)>,
+    shadow_nodes: Vec<Vec<SoundnessStep<'v>>>,
+    keys: Vec<(Vec<SoundnessStep<'v>>, &'v str)>,
     /// The trees a replay read, for [`ReplayOrigin::keeps`].
     origin: Option<&'v ReplayOrigin>,
+}
+
+impl<'v> Unresolvable<'v> {
+    #[cold]
+    #[inline(never)]
+    fn push_node(&mut self, path: &[SoundnessStep<'v>]) {
+        if let Some(tree_steps) = soundness_as_tree_steps(path) {
+            self.nodes.push(tree_steps);
+        } else {
+            self.shadow_nodes.push(path.to_vec());
+        }
+    }
 }
 
 /// What the aliases of the trees a `reshape_presentation` replay read stood for when they were read
@@ -13286,6 +13420,8 @@ impl ReplayOrigin {
                         }
                         if live {
                             note(field, tree.field(key), declared, was);
+                        } else if ordinal != usize::MAX {
+                            note(field, tree.shadow_field(key, ordinal), declared, was);
                         }
                     }
                 }
@@ -13319,6 +13455,9 @@ impl ReplayOrigin {
                                 if let Some(name) = leaf.key_anchor(key) {
                                     *out.entry(name.to_string()).or_default() += 1;
                                 }
+                            }
+                            for leaf in km.shadows() {
+                                declarations(leaf, out);
                             }
                         }
                         declarations(field, out);
@@ -13362,7 +13501,7 @@ fn scan_anchor_soundness<'v, 'c>(
     sort_keys: bool,
     declared: &mut IndexMap<&'c str, Declared<'v>>,
     unresolvable: &mut Unresolvable<'v>,
-    path: &mut Vec<TreeStep<'v>>,
+    path: &mut Vec<SoundnessStep<'v>>,
     depth: usize,
 ) {
     assert_value_tree_depth(depth);
@@ -13384,7 +13523,7 @@ fn scan_anchor_soundness<'v, 'c>(
         // check as outer documents (key aliases below still consult `origin`).
         Some(AnchorMark::Aliases(name)) if !matches!(declared.get(name.as_str()), Some(d) if d.identical(value)) =>
         {
-            unresolvable.nodes.push(path.clone());
+            unresolvable.push_node(path);
         }
         Some(AnchorMark::Aliases(_)) => {}
         None => {}
@@ -13421,7 +13560,7 @@ fn scan_anchor_soundness<'v, 'c>(
                 if let Some(name) = comments.key_anchor(k) {
                     declared.insert(name, Declared::Key(k, key_reads_as_string(comments, k)));
                 }
-                path.push(TreeStep::Key(k));
+                path.push(SoundnessStep::Key(k));
                 scan_anchor_soundness(
                     v,
                     comments.field(k),
@@ -13436,7 +13575,7 @@ fn scan_anchor_soundness<'v, 'c>(
         }
         OwnedValue::Array(items) => {
             for (i, v) in items.iter().enumerate() {
-                path.push(TreeStep::Index(i));
+                path.push(SoundnessStep::Index(i));
                 scan_anchor_soundness(
                     v,
                     comments.at_index(i),
@@ -13459,7 +13598,7 @@ fn check_key_alias_soundness<'v>(
     name: &str,
     declared: &IndexMap<&str, Declared<'v>>,
     unresolvable: &mut Unresolvable<'v>,
-    path: &[TreeStep<'v>],
+    path: &[SoundnessStep<'v>],
 ) {
     // #8273: a key alias of a tree a replay read is judged as a node's.
     let keeps = unresolvable.origin.and_then(|origin| {
@@ -13483,7 +13622,7 @@ fn scan_shadowed_object_soundness<'v, 'c>(
     sort_keys: bool,
     declared: &mut IndexMap<&'c str, Declared<'v>>,
     unresolvable: &mut Unresolvable<'v>,
-    path: &mut Vec<TreeStep<'v>>,
+    path: &mut Vec<SoundnessStep<'v>>,
     depth: usize,
 ) {
     for (k, v, live, ordinal, _) in ObjectEntries::listed(fields, comments, sort_keys) {
@@ -13495,7 +13634,7 @@ fn scan_shadowed_object_soundness<'v, 'c>(
             declared.insert(name, Declared::Key(k, key_reads_as_string(kc, k)));
         }
         if live {
-            path.push(TreeStep::Key(k));
+            path.push(SoundnessStep::Key(k));
             scan_anchor_soundness(
                 v,
                 comments.field(k),
@@ -13506,6 +13645,21 @@ fn scan_shadowed_object_soundness<'v, 'c>(
                 depth + 1,
             );
             path.pop();
+        } else if ordinal != usize::MAX {
+            let shadow = comments.shadow_field(k, ordinal);
+            if !shadow.says_nothing() {
+                path.push(SoundnessStep::Shadow(k, ordinal));
+                scan_anchor_soundness(
+                    v,
+                    shadow,
+                    sort_keys,
+                    declared,
+                    unresolvable,
+                    path,
+                    depth + 1,
+                );
+                path.pop();
+            }
         }
     }
 }
@@ -15682,7 +15836,12 @@ fn contains_alias_mark(node: &CommentTree) -> bool {
         || match node {
             CommentTree::Leaf(_) | CommentTree::Silent(_) => false,
             CommentTree::Array(_, items) => items.iter().any(contains_alias_mark),
-            CommentTree::Object(_, fields, _) => fields.values().any(contains_alias_mark),
+            CommentTree::Object(_, fields, keys) => {
+                fields.values().any(contains_alias_mark)
+                    || keys
+                        .values()
+                        .any(|km| km.shadows().iter().any(contains_alias_mark))
+            }
         }
 }
 
@@ -15695,7 +15854,12 @@ fn clear_alias_marks(node: &mut CommentTree) {
     match node {
         CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
         CommentTree::Array(_, items) => items.iter_mut().for_each(clear_alias_marks),
-        CommentTree::Object(_, fields, _) => fields.values_mut().for_each(clear_alias_marks),
+        CommentTree::Object(_, fields, keys) => {
+            fields.values_mut().for_each(clear_alias_marks);
+            for km in keys.values_mut() {
+                km.shadows_mut().iter_mut().for_each(clear_alias_marks);
+            }
+        }
     }
 }
 
@@ -15719,13 +15883,25 @@ fn copy_alias_marks(src: &CommentTree, dst: &mut CommentTree) {
                 }
             }
         }
-        CommentTree::Object(_, fields, _) => {
+        CommentTree::Object(_, fields, keys) => {
             for (key, field) in fields.iter() {
                 if contains_alias_mark(field) {
                     if let Some(child) =
                         comment_tree_at_path_or_create_mut(dst, &[TreeStep::Key(key.as_str())])
                     {
                         copy_alias_marks(field, child);
+                    }
+                }
+            }
+            for (key, km) in keys.iter() {
+                for (ord, shadow) in km.shadows().iter().enumerate() {
+                    if contains_alias_mark(shadow) {
+                        if let Some(dst_shadow) = comment_tree_at_soundness_path_mut(
+                            dst,
+                            &[SoundnessStep::Shadow(key.as_str(), ord)],
+                        ) {
+                            copy_alias_marks(shadow, dst_shadow);
+                        }
                     }
                 }
             }
@@ -18962,11 +19138,18 @@ fn copied_container_tag(
 
 /// Drop every anchor declaration and alias mark at or under `node`.
 fn strip_anchor_marks(node: &mut CommentTree) {
-    node.meta_mut().clear_alias_mark();
+    if node.anchor_mark().is_some() {
+        node.meta_mut().clear_alias_mark();
+    }
     match node {
         CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
         CommentTree::Array(_, items) => items.iter_mut().for_each(strip_anchor_marks),
-        CommentTree::Object(_, fields, _) => fields.values_mut().for_each(strip_anchor_marks),
+        CommentTree::Object(_, fields, keys) => {
+            fields.values_mut().for_each(strip_anchor_marks);
+            for km in keys.values_mut() {
+                km.shadows_mut().iter_mut().for_each(strip_anchor_marks);
+            }
+        }
     }
 }
 
@@ -23749,7 +23932,12 @@ fn strip_declared_anchors(root: &mut CommentTree) {
         match node {
             CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
             CommentTree::Array(_, items) => stack.extend(items.iter_mut()),
-            CommentTree::Object(_, fields, _) => stack.extend(fields.values_mut()),
+            CommentTree::Object(_, fields, keys) => {
+                stack.extend(fields.values_mut());
+                for km in keys.values_mut() {
+                    stack.extend(km.shadows_mut().iter_mut());
+                }
+            }
         }
     }
 }
@@ -24991,6 +25179,7 @@ fn apply_meta_assign_writes(
                 node.meta_mut().drop_alias(write.path.is_empty());
                 node.meta_mut().clear_merge_record();
                 node.clear_own_key_anchors(true);
+                node.clear_shadow_anchor_marks();
             }
             MetaEffect::Alias(name) => {
                 node.meta_mut().clear_alias_mark();
@@ -34443,7 +34632,7 @@ fn key_comments_of<'a>(
 /// wears its sibling's comments, anchor and style. It gets the leaf the key kept for it, found
 /// by its `ordinal` among the key's earlier entries: how its value was spelled (`a:` as an empty
 /// value, `~`, `True`, #6335) and its own comment, tag and quoting (#5429), and the same of
-/// what sits below the value (#9190), never an anchor. A key with no tree for it prints it plain.
+/// what sits below the value (#9190), and its anchors and aliases (#5426). A key with no tree for it prints it plain.
 fn field_comments_of<'a>(
     comments: &'a CommentTree,
     key: &str,

@@ -5596,8 +5596,8 @@ pub struct KeyMeta {
     /// describes the live (last) entry only; a shadow's own spelling (`a:` as the empty value,
     /// `~`, `True`, #6335) and, since ADR-0030 P2 (#5429), its comment, tag and quoting have
     /// nowhere else to live. Empty unless some shadow kept any of them; each leaf is
-    /// [`KeyMeta::shadow_leaf`]'s: the earlier entry's whole subtree (#9190), with no anchor or
-    /// alias mark anywhere in it.
+    /// [`KeyMeta::shadow_leaf`]'s: the earlier entry's whole subtree (#9190), keeping its anchors
+    /// and aliases (#5426) but with no merge record anywhere in it.
     shadows: Vec<CommentTree>,
     /// How the key's earlier entries were themselves written (quoting, tag, comment, anchor),
     /// one per shadow in document order (#9254): `"1": a` / `1: b` is two keys of one text, and
@@ -5781,6 +5781,11 @@ impl KeyMeta {
         &self.shadows
     }
 
+    /// Mutable view of [`Self::shadows`] (#5426).
+    pub fn shadows_mut(&mut self) -> &mut [CommentTree] {
+        &mut self.shadows
+    }
+
     /// The leaves describing how this key's earlier entries' own keys were written, one per shadow
     /// in document order, or an empty slice (#9263).
     pub fn shadow_keys(&self) -> &[CommentTree] {
@@ -5794,16 +5799,14 @@ impl KeyMeta {
     /// occurrence-aligned table for repeated keys, ADR-0027).
     ///
     /// What sits below the value is kept too (#9190): the comments, quoting and style of a
-    /// repeated key's earlier container's members, as yq prints them. Not an anchor, alias or
-    /// merge record, at the node or anywhere below it: the soundness pass that checks every
-    /// printed `*alias` against an earlier equal `&anchor` walks the by-key tree and never a
-    /// shadow, so a shadow that kept one could print an alias nothing declares. An alias in a
-    /// shadow prints as the value it stands for, as every shadow's did before.
+    /// repeated key's earlier container's members, as yq prints them, and its anchors and aliases
+    /// (#5426), which the soundness pass now checks in printed order. Merge records are still
+    /// cleared: a shadowed mapping does not fold `<<`.
     ///
     /// Takes the tree by value and clears it in place: both callers own the earlier entry's tree
     /// and drop it after the call, so no subtree is copied, however deep repeated keys nest.
     pub fn shadow_leaf(mut earlier: CommentTree) -> CommentTree {
-        earlier.clear_anchor_marks();
+        earlier.clear_merge_records();
         if earlier.says_nothing() {
             return CommentTree::empty();
         }
@@ -6182,10 +6185,40 @@ impl CommentTree {
                 for key in keys.values_mut() {
                     key.anchor = None;
                     key.alias = None;
+                    key.shadows.iter_mut().for_each(Self::clear_anchor_marks);
                     key.shadow_keys
                         .iter_mut()
                         .for_each(Self::clear_anchor_marks);
                 }
+            }
+        }
+    }
+
+    /// Drop every recorded `<<: *anchor` merge at or under this node (#5426).
+    pub fn clear_merge_records(&mut self) {
+        if matches!(self, Self::Silent(_)) {
+            return;
+        }
+        if self.meta().merge_record().is_some() {
+            self.meta_mut().clear_merge_record();
+        }
+        match self {
+            Self::Leaf(_) | Self::Silent(_) => {}
+            Self::Array(_, items) => items.iter_mut().for_each(Self::clear_merge_records),
+            Self::Object(_, fields, keys) => {
+                fields.values_mut().for_each(Self::clear_merge_records);
+                for key in keys.values_mut() {
+                    key.shadows.iter_mut().for_each(Self::clear_merge_records);
+                }
+            }
+        }
+    }
+
+    /// Drop every anchor, alias and merge record inside this mapping's shadow value leaves (#5426).
+    pub fn clear_shadow_anchor_marks(&mut self) {
+        if let Self::Object(_, _, keys) = self {
+            for key in keys.values_mut() {
+                key.shadows.iter_mut().for_each(Self::clear_anchor_marks);
             }
         }
     }
