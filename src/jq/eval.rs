@@ -4263,9 +4263,8 @@ pub mod alias_identity {
         with_table(|table| !table.exploded.get()).unwrap_or(false)
     }
 
-    /// Whether the table is of a node of the document and shows what yq reads there (#9511). One made
-    /// for a constructed value has no source, and a merged member's value here may be another
-    /// source's (`.n.j` over `n: {<<: [*m, *o]}`).
+    /// Whether the table is of a node of the document and shows what yq reads there (#9511): a merged
+    /// member's value here may be another source's (`.n.j` over `n: {<<: [*m, *o]}`).
     pub(crate) fn shows_what_yq_reads() -> bool {
         with_table(|table| table.pristine.is_some() && !table.has_merges).unwrap_or(false)
     }
@@ -61784,8 +61783,7 @@ pub struct SharedNodesScope(#[allow(dead_code)] super::eval_generic::SharedNodes
 /// Let yq's `with_entries` over an alias node raise where `program` reads that node as yq does,
 /// until the returned guard is dropped (#8174).
 ///
-/// Without this scope it reads the anchored value.
-/// `None` keeps that and lets no `+` or `-` refuse an alias, for a `--split-exp` name (#9511).
+/// Without this scope it reads the anchored value. `None` keeps that and lets no `+` or `-` refuse an alias, for a `--split-exp` name (#9511).
 ///
 /// The setting belongs to the calling thread, as the file-names table does.
 #[must_use = "the scope ends when the guard is dropped"]

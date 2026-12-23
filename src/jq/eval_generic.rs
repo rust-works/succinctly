@@ -60,10 +60,11 @@ use super::document::{
 use super::element_run::ElementRun;
 use super::encoder_comments::{EncoderComments, EncoderEntry, EncoderMembers, EncoderNodeComments};
 use super::error::EvalEscape;
+use super::eval::alias_operand_error;
 use super::eval::YqSetpathUncounted;
 use super::eval::{
-    alias_operand_error, apply_compare_op, arith_combine, as_var_refs, binary_fanout_rules,
-    bind_def, bind_def_call, boolean_fanout_bools, boolean_fanout_each, bound_shape, by_key_scope,
+    apply_compare_op, arith_combine, as_var_refs, binary_fanout_rules, bind_def, bind_def_call,
+    boolean_fanout_bools, boolean_fanout_each, bound_shape, by_key_scope,
     cannot_reserve_cross_product, classify_limit_n, classify_nth_n, classify_parent_n,
     classify_skip_n, clear_nonretryable_stop, collapse_vec, collect_pattern_var_names,
     compare_key_arrays, compare_values, debug_assert_materialization_error, def_spine_len,
@@ -4291,87 +4292,60 @@ fn yq_has_cursor_int_failure<V: DocumentValue>(v: &V, c: &V::Cursor) -> bool {
     yq_cursor_int_failure(v, Some(c)).is_some()
 }
 
-/// Keeps the cursor of a YAML `!!int` scalar `ParseInt` refuses in `S::KeptNode` (0 bytes in jq).
+/// Keeps the cursor of a YAML `!!int` scalar `ParseInt` refuses in `S::KeptNode` (0 bytes in jq),
+/// and any cursor of a document with aliases where the program may refuse one (#9511).
 /// Out of line like [`fanout_left_node`] so `binary_fanout_each_generic_with`'s closures hold no
 /// `Option<V::Cursor>` temporary in debug builds (ADR-0025).
 #[inline(never)]
 fn fanout_int_node<V: DocumentValue, S: EvalSemantics>(
     item: &GenericItem<V>,
 ) -> S::KeptNode<V::Cursor> {
-    let node = if S::TAG == EvalTag::Yq {
-        scalar_node_of(item).filter(|c| yq_has_cursor_int_failure(&c.value(), c))
-    } else {
-        None
+    let keeps = |c: &V::Cursor| {
+        (yq_alias_operands() >= AliasOperands::AfterNode && c.document_has_aliases())
+            || yq_has_cursor_int_failure(&c.value(), c)
+    };
+    let node = match item {
+        GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _)
+            if S::TAG == EvalTag::Yq && keeps(c) =>
+        {
+            Some(*c)
+        }
+        _ => None,
     };
     <S::KeptNode<V::Cursor> as super::eval::KeptNode<V::Cursor>>::keep(node)
 }
 
 /// Returns the yq binary op when either fanout operand is a `!!int` cursor `ParseInt` refuses
-/// (#7141). Out of line so `on_inner` stays flat in debug builds (ADR-0025).
+/// (#7141), or the right one an alias node (#9511).
+/// Out of line so `on_inner` stays flat in debug builds (ADR-0025).
 #[inline(never)]
 fn fanout_int_op<V: DocumentValue, S: EvalSemantics>(
     rules: &BinaryFanoutRules,
     left: S::KeptNode<V::Cursor>,
     right: S::KeptNode<V::Cursor>,
 ) -> Option<EmptyOperandOp> {
-    (S::TAG == EvalTag::Yq
-        && (super::eval::KeptNode::node(left).is_some()
-            || super::eval::KeptNode::node(right).is_some()))
-    .then_some(rules.empty)
-    .flatten()
+    let left = super::eval::KeptNode::node(left);
+    let right = super::eval::KeptNode::node(right);
+    let fails = |c: V::Cursor| yq_has_cursor_int_failure(&c.value(), &c);
+    rules.empty.filter(|op| {
+        S::TAG == EvalTag::Yq
+            && (left.is_some_and(fails)
+                || right.is_some_and(fails)
+                || alias_operand_op(*op, left, right).is_some())
+    })
 }
 
-/// Whether the node `item` stands on is an alias (#9511), `None` for a computed value. Out of
-/// line for the reason [`fanout_int_node`] is, and only asked in yq mode.
-#[inline(never)]
-fn fanout_alias_node<V: DocumentValue>(item: &GenericItem<V>) -> Option<bool> {
-    match item {
-        GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
-            Some(c.document_has_aliases() && c.is_alias())
-        }
-        _ => None,
-    }
-}
-
-/// Stops a binary fanout whose right operand is an alias node yq refuses (#9511), and says whether
-/// it did. `left_alias` is [`fanout_alias_node`]'s answer for the left operand, which yq hands on
-/// where it is an alias. Both operands must navigate (or the left one be written out): what another
-/// expression passes on may be an alias in yq and not here (`(.b + 0) + .b`). A program that writes
-/// may have given the alias a node of its own by now, which this cursor does not show.
-#[cold]
-#[inline(never)]
-fn yq_alias_operand_stops(
-    rules: &BinaryFanoutRules,
-    left: &Expr,
-    left_alias: Option<bool>,
-    left_val: &OwnedValue,
-    right: &Expr,
-    optional: bool,
-    abort: &StashedVerdict<Flow>,
-) -> bool {
-    let navigates = |operand: &Expr| match unwrap_paren(operand) {
-        Expr::Comma(parts) => parts.iter().all(is_navigation),
-        operand => is_navigation(operand),
+/// The `+` or `-` whose right operand is an alias node, and left one is none (#9511).
+fn alias_operand_op<C: DocumentCursor>(
+    op: EmptyOperandOp,
+    left: Option<C>,
+    right: Option<C>,
+) -> Option<ArithOp> {
+    let EmptyOperandOp::Arith(op @ (ArithOp::Add | ArithOp::Sub)) = op else {
+        return None;
     };
-    let left_is_no_alias = match left_alias {
-        Some(alias) => !alias && navigates(left),
-        None => matches!(
-            unwrap_paren(left),
-            Expr::Literal(_) | Expr::Array(_) | Expr::Object(_)
-        ),
-    };
-    let Some(EmptyOperandOp::Arith(op)) = rules.empty else {
-        return false;
-    };
-    if yq_alias_writes() != Some(0) || !left_is_no_alias || !navigates(right) {
-        return false;
-    }
-    let refusal = alias_operand_error(op, left_val);
-    let stops = refusal.is_some();
-    if let Some(e) = refusal {
-        abort.stop_with_downstream(fanout_combine_err(optional, e));
-    }
-    stops
+    let after_any = yq_alias_operands() == AliasOperands::AfterAny;
+    (right?.is_alias() && left.map_or(after_any, |c| !c.is_alias())).then_some(op)
 }
 
 /// Builds the [`Flow`] that aborts a binary fanout on a `combine` error.
@@ -4386,8 +4360,9 @@ fn fanout_combine_err(optional: bool, e: EvalError) -> Flow {
 }
 
 /// Evaluates and pushes a yq binary op when either operand is a `!!int` cursor `ParseInt`
-/// refuses (#7141). Out of line and cold so `binary_fanout_each_generic_with`'s closures add
-/// neither locals nor stack temporaries on recursive calls (ADR-0025).
+/// refuses (#7141), or the right one an alias node (#9511).
+/// Out of line and cold so `binary_fanout_each_generic_with`'s closures add neither locals
+/// nor stack temporaries on recursive calls (ADR-0025).
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)] // STYLE-0004: avoids temporary arg tuples in on_inner (ADR-0025)
@@ -4409,7 +4384,12 @@ fn yq_int_fanout_push<V: DocumentValue, S: EvalSemantics>(
     debug_assert!(rules.left_major);
     let lc = super::eval::KeptNode::node(outer_int);
     let rc = super::eval::KeptNode::node(inner_int);
+    let alias_op = alias_operand_op(op, lc, rc);
+    if let Some(e) = alias_op.and_then(|op| alias_operand_error(op, outer_val)) {
+        return abort.stop_with_downstream(fanout_combine_err(optional, e));
+    }
     let passthrough = match op {
+        _ if alias_op.is_some() => None,
         EmptyOperandOp::Arith(ArithOp::Add | ArithOp::Sub) if outer_val.is_null() => rc,
         EmptyOperandOp::Arith(ArithOp::Mul(_)) if inner_val.is_null() => lc,
         _ => None,
@@ -16123,26 +16103,27 @@ pub(crate) type EveryDocumentReadGuard = every_document_read::Guard;
 
 /// yq's `with_entries` over an unexploded alias node is `has no keys` (#8174): whether the run's
 /// program may raise it. `std` only, like [`file_names`]; the CLI driver sets it, and without it
-/// `with_entries` reads the anchored value. Beside it, [`writes_beside_reads`]'s answer (#9511),
-/// `None` too where no program was asked: then no alias operand is refused.
+/// `with_entries` reads the anchored value. Beside it, the program's [`AliasOperands`].
 #[cfg(any(feature = "std", test))]
 mod alias_refusal {
+    use super::AliasOperands;
     use std::cell::Cell;
 
     thread_local! {
-        static CURRENT: Cell<(bool, Option<usize>)> = const { Cell::new((false, None)) };
+        static CURRENT: Cell<(bool, AliasOperands)> =
+            const { Cell::new((false, AliasOperands::Read)) };
     }
 
     pub(crate) fn get() -> bool {
         CURRENT.with(Cell::get).0
     }
 
-    pub(crate) fn writes() -> Option<usize> {
+    pub(crate) fn operands() -> AliasOperands {
         CURRENT.with(Cell::get).1
     }
 
     /// Restores the previous setting when dropped.
-    pub struct Guard((bool, Option<usize>));
+    pub struct Guard((bool, AliasOperands));
 
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -16150,8 +16131,8 @@ mod alias_refusal {
         }
     }
 
-    pub(crate) fn enter(allowed: bool, writes: Option<usize>) -> Guard {
-        Guard(CURRENT.with(|c| c.replace((allowed, writes))))
+    pub(crate) fn enter(allowed: bool, operands: AliasOperands) -> Guard {
+        Guard(CURRENT.with(|c| c.replace((allowed, operands))))
     }
 }
 
@@ -16161,39 +16142,92 @@ mod alias_refusal {
         false
     }
 
-    pub(crate) fn writes() -> Option<usize> {
-        None
+    pub(crate) fn operands() -> super::AliasOperands {
+        super::AliasOperands::Read
     }
 
     pub struct Guard;
 
-    pub(crate) fn enter(_allowed: bool, _writes: Option<usize>) -> Guard {
+    pub(crate) fn enter(_allowed: bool, _operands: super::AliasOperands) -> Guard {
         Guard
     }
 }
 
-/// The running program's [`writes_beside_reads`].
-pub(crate) fn yq_alias_writes() -> Option<usize> {
-    alias_refusal::writes()
+/// Which alias nodes on the right of a program's `+` and `-` are refused (#9511): none, those in its
+/// only write, those after a node of the document, or those after a written-out operand too.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum AliasOperands {
+    Read,
+    InTheWrite,
+    AfterNode,
+    AfterAny,
 }
 
-/// How many `=` and `op=` `program` holds, or `None` where it holds anything else but reads that
-/// leave every alias node as it is in yq (#9511): `explode` and an encoder (`tojson`) replace them
-/// in place, and `eval` runs a program this does not see.
-fn writes_beside_reads(program: &Expr) -> Option<usize> {
+/// The running program's [`alias_operands`].
+pub(crate) use alias_refusal::operands as yq_alias_operands;
+
+/// The [`AliasOperands`] of `program`: `Read` where it holds more than one `=` or `op=`, or
+/// anything but reads that leave every alias node as it is in yq (#9511).
+///
+/// `explode` and an encoder (`tojson`) replace them, and `eval` runs a program this does not see.
+fn alias_operands(program: &Expr) -> AliasOperands {
     let mut writes = 0;
+    let mut reads = AliasOperands::AfterAny;
     let in_doubt = any_subexpr(program, &mut |e| match e {
         Expr::Assign { .. } | Expr::CompoundAssign { .. } => {
             writes += 1;
             false
         }
-        Expr::Array(_) | Expr::Object(_) | Expr::Arithmetic { .. } | Expr::Compare { .. } => false,
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => {
+            reads = reads.min(operands_of(*op, left, right));
+            false
+        }
+        Expr::Array(_) | Expr::Object(_) | Expr::Compare { .. } => false,
         Expr::As { .. } | Expr::YqAsWithOuter(_) | Expr::Var(_) | Expr::Literal(_) => false,
         Expr::Pipe(_) | Expr::Comma(_) | Expr::Paren(_) | Expr::And(..) | Expr::Or(..) => false,
         Expr::Builtin(Builtin::Select(_) | Builtin::Length) => false,
         other => !is_navigation(other),
     });
-    (!in_doubt).then_some(writes)
+    match writes {
+        0 if !in_doubt => reads,
+        1 if !in_doubt => AliasOperands::InTheWrite,
+        _ => AliasOperands::Read,
+    }
+}
+
+/// [`alias_operands`] for one operator, whose operands the fanout sees only as items.
+///
+/// Arithmetic hands on its leftmost node, but yq's `*` may answer its right one (`(.a * .b) + .b`).
+fn operands_of(op: ArithOp, left: &Expr, right: &Expr) -> AliasOperands {
+    fn leftmost(expr: &Expr, mul: bool) -> &Expr {
+        match expr {
+            Expr::Paren(inner) => leftmost(inner, mul),
+            Expr::Arithmetic { op, left, .. } if mul || !matches!(op, ArithOp::Mul(_)) => {
+                leftmost(left, mul)
+            }
+            _ => expr,
+        }
+    }
+    let navigates = |operand: &Expr| match operand {
+        Expr::Comma(parts) => parts.iter().all(is_navigation),
+        operand => is_navigation(operand),
+    };
+    match leftmost(right, true) {
+        _ if !matches!(op, ArithOp::Add | ArithOp::Sub) => return AliasOperands::AfterAny,
+        Expr::Literal(_) | Expr::Array(_) | Expr::Object(_) => return AliasOperands::AfterAny,
+        right if !navigates(right) => return AliasOperands::Read,
+        _ => {}
+    }
+    match leftmost(left, false) {
+        Expr::Object(_) if matches!(unwrap_paren(left), Expr::Object(_)) => AliasOperands::AfterAny,
+        // `(null + .b) + .b` has an alias on the left in yq, and `{}` may answer nothing.
+        Expr::Literal(Literal::Null) | Expr::Object(_) => AliasOperands::AfterNode,
+        Expr::Literal(_) | Expr::Array(_) => AliasOperands::AfterAny,
+        left if navigates(left) => AliasOperands::AfterNode,
+        _ => AliasOperands::Read,
+    }
 }
 
 /// Decide for `program` whether `with_entries` over an alias node raises, until the returned guard
@@ -16201,7 +16235,7 @@ fn writes_beside_reads(program: &Expr) -> Option<usize> {
 pub(crate) fn enter_alias_refusal(program: Option<&Expr>) -> AliasRefusalGuard {
     alias_refusal::enter(
         program.map_or_else(alias_refusal::get, alias_nodes_stay_as_read),
-        program.and_then(writes_beside_reads),
+        program.map_or(AliasOperands::Read, alias_operands),
     )
 }
 
@@ -46411,11 +46445,6 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
         // #7141: keep the cursor node for `[2^63, 2^64)` and invalid `!!int` scalars via
         // `S::KeptNode` (0 bytes in jq mode) before `generic_item_into_owned` discards it.
         let outer_int = fanout_int_node::<V, S>(&outer_item);
-        let outer_alias = if S::TAG == EvalTag::Yq {
-            fanout_alias_node(&outer_item)
-        } else {
-            None
-        };
         let outer_val = match generic_item_into_owned::<_, S>(outer_item) {
             Ok(v) => v,
             Err(control) => return abort.stop_with_downstream(Flow::Escaped(control)),
@@ -46425,21 +46454,6 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
         let mut on_inner = |inner_item: GenericItem<V>| {
             abort.begin();
             inner_seen.set(inner_seen.get() + 1);
-            // #9511: yq's `+` and `-` refuse an alias node on their right.
-            if S::TAG == EvalTag::Yq
-                && fanout_alias_node(&inner_item) == Some(true)
-                && yq_alias_operand_stops(
-                    &rules,
-                    left,
-                    outer_alias,
-                    &outer_val,
-                    right,
-                    optional,
-                    &abort,
-                )
-            {
-                return Demand::Stop;
-            }
             let inner_int = fanout_int_node::<V, S>(&inner_item);
             let inner_val = match generic_item_into_owned::<_, S>(inner_item) {
                 Ok(v) => v,
