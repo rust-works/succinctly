@@ -72,6 +72,7 @@ fn a_computed_target_in_a_chain_is_read_at_its_own_stage_9219() -> Result<()> {
         (DOC, ".d[.n] = .z | .d[0] = null", "n: 0\nd: [!!null null, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n"),
         (DOC, ".d[-1] = .z | .d[.n] = null", "n: 0\nd: [!!null null, !!null z1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n"),
         (DOC, ".d[.n] = .z | .d[.n + 1] = .z", "n: 0\nd: [!!null z1, !!null z1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n"),
+        (DOC, ".m[.n] = .z", "n: 0\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1, 0: !!null z1}\nz: !!null z1\n"),
         (DOC, "del(.d[0]) | .d[.n] = .z", "n: 0\nd: [!!null z1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n"),
         (DOC, ".d += [1] | .d[-1] = .z", "n: 0\nd: [!!null d0, !!bool d1, !!null z1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n"),
     ];
@@ -85,7 +86,6 @@ fn an_uncertain_computed_target_takes_no_text_9219() -> Result<()> {
     for (filter, text, times) in [
         ("(.d[] | select(. == null)) = .z", "z1", 1),
         ("(.d[], .n) = .z", "z1", 1),
-        (".m[.n] = .z", "z1", 1),
         (".d[.n] = .d", "d0", 0),
         (".q[] = .z", "z1", 1),
         (".d[.n] = (.m.u = null | .z)", "u1", 0),
