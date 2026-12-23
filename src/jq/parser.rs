@@ -2300,12 +2300,14 @@ const YQ_WORD_RULES: &str = "line_?comment lineComment head_?comment headComment
     sort first reverse any_c any all_c all contains split parents parent keys key is_?key \
     file_?name fileName file_?index fileIndex fi path set_?path del_?paths to_?entries toEntries \
     from_?entries fromEntries with_?entries withEntries with collect del style tag type kind \
-    anchor alias comments documentIndex document_?index di upcase ascii_?upcase downcase \
-    ascii_?downcase trim to_?string envsubst min max pivot";
+    anchor alias documentIndex document_?index di upcase ascii_?upcase downcase \
+    ascii_?downcase trim to_?string envsubst min max pivot @yamld @jsond @yaml @json @propsd \
+    @props @xmld @xml @csvd @csv @tsvd @tsv @base64d @base64 @urid @uri @sh";
 
 /// How many bytes of `rest` yq's lexer takes as one word token; `None` when no rule starts there.
 /// `env(..)` and `strenv(..)` are one token through the `)`, and `true`, `false` and `null` match
-/// in any case.
+/// in any case. So are `envsubst(..)` with options, and `comments` only with the `=` or `|=`
+/// after it: yq has no bare `comments`. The `@` formats are in [`YQ_WORD_RULES`] with the words.
 #[cold]
 #[inline(never)]
 fn yq_word_token_len(rest: &str) -> Option<usize> {
@@ -2335,18 +2337,44 @@ fn yq_word_token_len(rest: &str) -> Option<usize> {
             .filter(|&close| close > name_at)
             .map(|close| close + 1);
     }
+    if let Some(tail) = rest.strip_prefix("comments") {
+        // `\s` in yq's regular expression; `|=` or `=` is part of the token.
+        let after = tail.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
+        let op = after.strip_prefix('|').unwrap_or(after).strip_prefix('=');
+        return op.map(|left| rest.len() - left.len());
+    }
+    if let Some(mut options) = rest.strip_prefix("envsubst(") {
+        let all = options.len();
+        while let Some(left) = ["ne", "nu", "ff", " ", ","]
+            .iter()
+            .find_map(|option| options.strip_prefix(option))
+        {
+            options = left;
+        }
+        // Without a `)` after at least one option, `envsubst` is the word and `(` follows it.
+        if options.len() < all && options.starts_with(')') {
+            return Some(rest.len() - options.len() + 1);
+        }
+    }
     YQ_WORD_RULES.split_ascii_whitespace().find_map(rule_len)
 }
 
-/// The first number literal yq's lexer cannot read (#9083), or the first text after a number or
-/// in a name with a digit that none of its rules takes (#9098: `1_000`, `12abc`, `x1e999`).
+/// Whether `byte`, where no name, number, string, comment or longer operator starts, is text
+/// yq's lexer takes. A carriage return and a form feed are taken only beside some operators, so
+/// they are not judged.
+fn yq_lexes_punctuation(byte: u8) -> bool {
+    b"()[]{}.,;:|/%+-<>~ \t\n\r\x0c".contains(&byte)
+}
+
+/// The first number literal yq's lexer cannot read (#9083), or the first other text none of its
+/// rules takes (#9098: `abc`, `1_000`, `@zzz`, the `y` of `lengthy`, a stray `?`).
 ///
 /// yq lexes the whole program before it builds a tree, so this is reported ahead of a parse error
-/// anywhere in it. `input` is walked by yq's token rules only as far as they decide where a number
-/// can start and end: not in a comment, a string, a path element or a name. A name with no digit
-/// that does not follow a number is not judged, and `--jq-extensions` judges no name, as it reads
-/// jq's. It is read for a program that
-/// has already failed to parse, so it chooses among errors and never refuses a program.
+/// anywhere in it. `input` is walked by yq's token rules as far as they decide where a name or a
+/// number can start and end: not in a comment, a string, a path element or a variable.
+/// `--jq-extensions` judges only numbers, as it reads jq's names and punctuation. It is read
+/// for a program that has already failed to parse, so it chooses among errors and never refuses
+/// a program.
 #[cold]
 #[inline(never)]
 fn yq_first_lexer_error(input: &str, jq_extensions: bool) -> Option<ParseError> {
@@ -2356,16 +2384,22 @@ fn yq_first_lexer_error(input: &str, jq_extensions: bool) -> Option<ParseError> 
     };
     let is_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     let mut at = 0;
-    // Whether `at` follows a number token with only word tokens between.
-    let mut after_number = false;
     while at < bytes.len() {
-        let follows_number = core::mem::take(&mut after_number);
         match bytes[at] {
             b'#' => at = run(at, |b| b != b'\n'),
+            // A `\` takes any character but a newline, so one before a newline leaves yq no
+            // string token.
             b'"' => {
+                let quote = at;
+                let mut escaped_newline = false;
                 at += 1;
                 while at < bytes.len() && bytes[at] != b'"' {
-                    at += 1 + usize::from(bytes[at] == b'\\');
+                    let escape = bytes[at] == b'\\';
+                    escaped_newline |= escape && bytes.get(at + 1) == Some(&b'\n');
+                    at += 1 + usize::from(escape);
+                }
+                if (at >= bytes.len() || escaped_newline) && !jq_extensions {
+                    return Some(yq_invalid_input_text(input, quote));
                 }
                 at += 1;
             }
@@ -2373,20 +2407,34 @@ fn yq_first_lexer_error(input: &str, jq_extensions: bool) -> Option<ParseError> 
             b'.' if bytes.get(at + 1) == Some(&b'.') => {
                 at += 2 + usize::from(bytes.get(at + 2) == Some(&b'.'));
             }
-            // `.a1e999`, `.5`: a key. `."..."` is left to the string arm.
-            b'.' if bytes.get(at + 1) != Some(&b'"') => {
+            // `.a1e999`, `.5`: a key. `."a"?` is one token too, but only with no space in the
+            // name: `."a b"` is the key `"a` and then `b"`. jq's `."a b"` is left to the string
+            // arm.
+            b'.' if !jq_extensions || bytes.get(at + 1) != Some(&b'"') => {
                 at += 1;
-                at += input[at..]
-                    .chars()
-                    .take_while(|&c| is_yq_path_element_char(c))
-                    .map(char::len_utf8)
-                    .sum::<usize>();
+                let quoted = bytes[at..].strip_prefix(b"\"").and_then(|name| {
+                    let len = name.iter().position(|&b| b == b' ' || b == b'"')?;
+                    (len > 0 && name[len] == b'"').then_some(len + 2)
+                });
+                if let Some(len) = quoted {
+                    at += len;
+                    at += usize::from(bytes.get(at) == Some(&b'?'));
+                } else {
+                    at += input[at..]
+                        .chars()
+                        .take_while(|&c| is_yq_path_element_char(c))
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                }
             }
-            // `@base64d` is a format name, and the `c`s and flags of `=c` and `*=nd` are part
-            // of the operator.
-            b'$' | b'@' => at = run(at + 1, is_name),
+            // The `c`s and flags of `=c` and `*=nd` are part of the operator, and `?` of `]?`.
+            b']' => at += 1 + usize::from(bytes.get(at + 1) == Some(&b'?')),
+            // A `$` with no name after it is left to the last arm.
+            b'$' if bytes.get(at + 1).is_some_and(|&b| is_name(b)) => at = run(at + 1, is_name),
             b'=' | b'!' | b'<' | b'>' | b'+' | b'-' if bytes.get(at + 1) == Some(&b'=') => at += 2,
             b'=' => at = run(at + 1, |b| b == b'c'),
+            // `|=` is one operator, so `|==c` is `|=` and then `=c`.
+            b'|' if bytes.get(at + 1) == Some(&b'=') => at = run(at + 2, |b| b == b'c'),
             b'*' => {
                 at += 1 + usize::from(bytes.get(at + 1) == Some(&b'='));
                 at = run(at, |b| b"+|?cdn".contains(&b));
@@ -2400,30 +2448,18 @@ fn yq_first_lexer_error(input: &str, jq_extensions: bool) -> Option<ParseError> 
                     return Some(yq_hex_out_of_range(digits, at));
                 }
                 at = end;
-                after_number = true;
             }
-            b if b.is_ascii_alphabetic() || b == b'_' => {
-                // A name after a number is judged a token at a time, so its end is not read:
-                // reading it at each token of `1andandand..` would be quadratic.
-                let judged_after_number = follows_number && !jq_extensions;
-                let end = if judged_after_number {
-                    at
-                } else {
-                    run(at, is_name)
+            // yq takes one token at a time (`lengthy` is `length` and `y`), so the end of a name
+            // is not read: that would be quadratic over `andandand..`.
+            b if !jq_extensions && (b.is_ascii_alphabetic() || b == b'_' || b == b'@') => {
+                let Some(len) = yq_word_token_len(&input[at..]) else {
+                    return Some(yq_invalid_input_text(input, at));
                 };
-                if !jq_extensions
-                    && (follows_number || bytes[at..end].iter().any(u8::is_ascii_digit))
-                {
-                    let Some(len) = yq_word_token_len(&input[at..]) else {
-                        return Some(yq_invalid_input_text(input, at));
-                    };
-                    at += len;
-                    // yq lexes on from here, so the rest of the name is judged too.
-                    after_number = true;
-                    continue;
-                }
+                at += len;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' || b == b'@' => {
+                let end = run(at + 1, is_name);
                 // `env(..)` and `strenv(..)` are one token: the name runs to the `)`.
-                // yq reads the `env(..)` of `notenv(a1)` after the `not`.
                 let names_a_variable =
                     input[at..end].ends_with("env") && bytes.get(end) == Some(&b'(');
                 at = if names_a_variable {
@@ -2446,9 +2482,9 @@ fn yq_first_lexer_error(input: &str, jq_extensions: bool) -> Option<ParseError> 
                         return error;
                     }
                     at = end;
-                    after_number = true;
                 }
-                None => at += 1,
+                None if jq_extensions || yq_lexes_punctuation(bytes[at]) => at += 1,
+                None => return Some(yq_invalid_input_text(input, at)),
             },
         }
     }
@@ -2463,7 +2499,8 @@ fn yq_lexer_error_first(input: &str, stopped: ParseError, jq_extensions: bool) -
     // The refusal of a jq-only name is where yq's lexer stops too.
     let lexed = stopped.message.starts_with("lexer: ")
         || stopped.message.starts_with("strconv.")
-        || stopped.message.contains("is not part of yq's syntax");
+        || stopped.message.contains("is not part of yq's syntax")
+        || stopped.message.ends_with("is not supported in yq mode");
     match yq_first_lexer_error(input, jq_extensions) {
         Some(found) if !lexed || found.position < stopped.position => found,
         _ => stopped,

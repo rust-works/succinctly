@@ -6983,10 +6983,10 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
   A decimal integer literal past `i64` (`.m[99999999999999999999]`, `9223372036854775808`) and a float literal past `f64` (`1e999`) are refused as yq refuses them, with `strconv.ParseInt` or `strconv.ParseFloat`'s `value out of range` behind the `parse error at position N:` prefix (#9069).
   `1e20`, `1.5e300` and a computed float in a bracket name the key of their own text in both.
   An earlier parse error does not hide it: as yq lexes the whole filter first, `1 -1 | 1e999` refuses the literal ([#9083](https://github.com/rust-works/succinctly/issues/9083)).
-  The same holds for text after a number, or in a name with a digit, that no yq token takes (`1_000`, `12abc`, `x1e999` are `lexer: invalid input text`, [#9098](https://github.com/rust-works/succinctly/issues/9098)); `--jq-extensions` judges no name.
+  The same holds for any name, `@` format or character that no yq token takes (`abc`, `1_000`, `@zzz`, the `y` of `lengthy`, a stray `?` are `lexer: invalid input text`, [#9098](https://github.com/rust-works/succinctly/issues/9098)); `--jq-extensions` judges only numbers.
+  It applies to text succinctly reads and yq's lexer does not: in a filter that fails to parse here, `{a: 1}` is `lexer: invalid input text "a: 1}"`.
   This applies only to a filter that already fails to parse here: `x1e999` alone parses, and is refused as an undefined function.
-  Where refused text that is not judged comes before judged text (`1 -1 | x ]a1`), the later one is reported here (`a1`), where yq reports the earlier one (`x`); both exit 1.
-  Other text yq's lexer refuses, a name with no digit that does not follow a number among it (`1 -1 | abc`), still loses to an earlier parse error here; both exit 1.
+  A carriage return or a form feed, which yq takes only beside some operators, is not judged, so an earlier parse error wins over it; both exit 1.
   An exponent after any mantissa but one non-zero digit (`12e5`, `0e5`, `0.5e5`, `012e5`) is refused at its `e` as yq's lexer refuses it (`lexer: invalid input text "e5"`, [#9084](https://github.com/rust-works/succinctly/issues/9084)); `--jq-extensions` reads it as jq does.
   A `~` bracket key names the key spelled `~` since #8107, as in yq, where it used to read as `null` and reach a `null:` or `"null":` key: `.m[~] = 5` over `"null": c` adds `~: 5`, and `del(.m[~])`, `key`, `path` and a key rename through it reach the `~:` or `"~":` key alone.
   On a mapping that lacks the key, `.m[~] | key` is the string `"~"` here (`!!str`, `"~"` under `-o json`), where yq answers the bracket's own null node (`!!null`, `null` under `-o json`); YAML output prints `~` in both.
@@ -8289,7 +8289,8 @@ A string interpolation is parsed on its own in yq, so `.a | "\(-.b)"` names `'-'
 `eval("-.a")` is refused too, but with the `bad expression, please check expression syntax` that `eval` here gives every parse error of its text, where yq names the operator (`'-'`); both exit 1.
 `--jq-extensions` does not bring jq's unary minus back: it stands for jq surface yq's lexer rejects (#1512), and yq's lexer takes `-.a` (its tree builder refuses it), so with the flag the refusal is the same.
 A negative number where a value may start (`-1`, `.a | -1`, `1 - -1`, `[.a, -1]`) and a subtraction (`1 -.a`, `.a -(1)`) are unchanged, and `succinctly jq` keeps jq's unary minus (`-(1)` is `-1`, `1 | -.` is `-1`).
-yq lexes the whole filter first, so where the filter also holds a token its lexer rejects (`if -.a then 1 else 2 end`: `lexer: invalid input text`) yq reports that, and so does this parser where it refuses the token before it reaches the `-` (`"if" is not part of yq's syntax`); both exit 1.
+yq lexes the whole filter first, so where the filter also holds a token its lexer rejects (`-.a | abc`, `if -.a then 1 else 2 end`: `lexer: invalid input text`) yq reports that.
+So does this parser since [#9098](https://github.com/rust-works/succinctly/issues/9098), except that a jq-only name it refuses first keeps its own wording (`"if" is not part of yq's syntax`) and that `--jq-extensions` judges only numbers; all exit 1.
 With one `-` short inside `ireduce`'s arguments both tools name `'ireduce'` (`.a as $x ireduce (0; -$x)`, `(-$x; 0)`, `(0; . + -$x)`, `(0; . | -$x)`), since #8444; before it `succinctly yq` named the operator inside the argument, or `'-'` when there was none.
 Two positions name a different operator; both exit 1 in both tools.
 With two shortfalls yq names the inner operator and this the outer one (`.a | [-.b, -.c]` is `','` in yq and `'|'` here; see #8444's bare `first`).
@@ -9573,7 +9574,8 @@ In jq mode (`env(VAR)` is succinctly's extension there) the argument stays an id
 - **`strenv (X)` with a blank before the `(` is accepted here.**
   yq's lexer refuses it (`invalid input text "strenv (PLAIN)"`).
 - **The wording of the errors differs.**
-  An empty argument (`strenv()`, `env()`) and an extra `)` (`strenv(a(b))`) fail in both; yq says `invalid input text "strenv()"` and `bad expression, got close brackets without matching opening bracket`, this says `parse error ... expected identifier, found ')'` and `unexpected character ')'`.
+  An extra `)` (`strenv(a(b))`) fails in both; yq says `bad expression, got close brackets without matching opening bracket`, this says `unexpected character ')'`.
+  An empty argument (`strenv()`, `env()`) is yq's `lexer: invalid input text "strenv()"` here too since [#9098](https://github.com/rust-works/succinctly/issues/9098), and `expected identifier, found ')'` under `--jq-extensions`.
 
 ## A scalar appended to a sequence takes the first element's style, in a construction and in a write ([#7070](https://github.com/rust-works/succinctly/issues/7070))
 

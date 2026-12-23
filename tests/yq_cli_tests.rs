@@ -43213,24 +43213,17 @@ fn test_yq_namespaced_call_arguments_are_still_resolved_1473() -> Result<()> {
 }
 
 /// #3116: real yq v4.53.3 rejects whitespace around the `::` in a namespaced
-/// call outright (`1:1: lexer: invalid input text`), and now that the
-/// white-space-tolerant `skip_ws()` calls are gone from the shared
+/// call outright, and now that the white-space-tolerant `skip_ws()` calls are
+/// gone from the shared
 /// `Parser::parse_func_call_or_error`/`parse_namespaced_call`, succinctly yq
 /// rejects it as a parse error too — before any "module not loaded"
-/// resolution can run. Pinned against succinctly's own wording (a
-/// pre-existing, separate divergence from real yq's wording, same as the
-/// #2110/#2237 tests above).
+/// resolution can run. Since #9098 the message is yq's lexer error.
 #[test]
 fn test_yq_namespaced_call_whitespace_around_colons_is_a_syntax_error() -> Result<()> {
-    for (filter, fragment) in [
-        ("mymod :: func", "unexpected character ':'"),
-        ("mymod:: func", "expected identifier, found ' '"),
-    ] {
+    for filter in ["mymod :: func", "mymod:: func"] {
         let (_out, stderr, code) = run_yq_stdin_with_stderr(filter, "a: 1\n", &[])?;
-        assert!(
-            stderr.contains("parse error") && stderr.contains(fragment),
-            "{filter:?} stderr: {stderr}"
-        );
+        let fragment = format!("lexer: invalid input text \"{filter}\"");
+        assert!(stderr.contains(&fragment), "{filter:?} stderr: {stderr}");
         assert_eq!(code, 1, "{filter:?} stderr: {stderr}");
     }
 
