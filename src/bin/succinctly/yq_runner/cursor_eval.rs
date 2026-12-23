@@ -2616,10 +2616,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
 
     // What a write carries over from the document: copies, then alias marks (only a document with
     // aliases has any), then scalar spellings.
-    let mut appended_all = true;
-    if let Some(view) = write_view {
-        appended_all = carry_copied_presentation(&mut docs, view);
-    }
+    let appended_all = write_view.is_none_or(|view| carry_copied_presentation(&mut docs, view));
     if let Some(view) = write_view.filter(|_| has_aliases) {
         carry_alias_marks(&mut docs, view, self_deletes, &rebased_groups);
     }
