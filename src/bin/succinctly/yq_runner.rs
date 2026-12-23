@@ -16313,6 +16313,20 @@ enum Rebound {
     Read(Vec<MetaPathStep>),
 }
 
+/// What the unbinder knows of the evaluator's alias links (#9135).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupLinks {
+    /// Each is in [`UnbindState::alias_groups`] or [`UnbindState::linked`].
+    Known,
+    /// As `Known`, after a write [`UnbindState::admit`] let pass: a write that would make them
+    /// unknown gives the chain up, as that write did before.
+    Admitted,
+    /// A write went through a group, which `cur_doc` does not follow: no other write is read.
+    Closed,
+    /// The evaluator may have a link the unbinder does not know.
+    Unknown,
+}
+
 /// Outcome of resolving a bare variable or variable-rooted navigation (`$v`, `$d.b`, `$d.a[$i]`).
 enum VarNav {
     Absent,
@@ -16323,6 +16337,9 @@ struct UnbindState<'a, 'e> {
     tree: &'a CommentTree,
     cur_doc: OwnedValue,
     alias_groups: Vec<(Vec<MetaPathStep>, Vec<Vec<MetaPathStep>>)>,
+    links: GroupLinks,
+    /// Positions outside `alias_groups` that took an alias after an earlier write (#9135).
+    linked: Vec<Vec<MetaPathStep>>,
     bail_on_mutation: bool,
     live_int_keys: Vec<Vec<OwnedValue>>,
     mutated_paths: Vec<Vec<MetaPathStep>>,
@@ -16403,8 +16420,7 @@ impl<'e> UnbindState<'_, 'e> {
         if is_closed_literal(value) {
             return (!after_write).then_some(Rebound::Built);
         }
-        let reads = static_nav_steps(value).is_some() || matches!(value, Expr::Var(_));
-        let source = meta_path_of(&reads.then(|| static_nav_steps(rhs)).flatten()?);
+        let source = Self::static_source(value, rhs)?;
         let links = || {
             self.alias_groups.iter().any(|(anchor, aliases)| {
                 (anchor.len() > source.len() && anchor.starts_with(&source))
@@ -16419,6 +16435,111 @@ impl<'e> UnbindState<'_, 'e> {
             })
         };
         (!after_write || !links() || stays_in_group()).then_some(Rebound::Read(source))
+    }
+
+    /// The position the bare variable or static navigation `value` reads, resolved to `rhs`.
+    fn static_source(value: &Expr, rhs: &Expr) -> Option<Vec<MetaPathStep>> {
+        let reads = static_nav_steps(value).is_some() || matches!(value, Expr::Var(_));
+        Some(meta_path_of(
+            &reads.then(|| static_nav_steps(rhs)).flatten()?,
+        ))
+    }
+
+    /// The alias a plain `=` reads whole, where neither it nor another target overlaps a target: the
+    /// evaluator then links each target to the anchor of that alias, and nothing else (#9135).
+    fn alias_read(
+        &self,
+        value_expr: &Expr,
+        rhs: &Expr,
+        targets: &[Vec<MetaPathStep>],
+    ) -> Option<Vec<MetaPathStep>> {
+        let source = Self::static_source(strip_parens(value_expr), rhs)?;
+        let disjoint = targets.iter().enumerate().all(|(at, target)| {
+            !meta_paths_overlap(target, &source)
+                && !targets[..at]
+                    .iter()
+                    .any(|other| meta_paths_overlap(other, target))
+        });
+        let aliased = || {
+            self.alias_groups
+                .iter()
+                .any(|(_, aliases)| aliases.contains(&source))
+        };
+        (disjoint && aliased()).then_some(source)
+    }
+
+    /// Note a write that may link a position the unbinder does not know. `None` after a write that
+    /// [`Self::admit`] let pass: the chain is given up, as it was at that write before #9135.
+    fn forget_links(&mut self) -> Option<()> {
+        match self.links {
+            GroupLinks::Known | GroupLinks::Unknown => {
+                self.links = GroupLinks::Unknown;
+                Some(())
+            }
+            GroupLinks::Admitted | GroupLinks::Closed => None,
+        }
+    }
+
+    /// Let a plain `=` that [`Self::ensure_can_write`] refuses pass where every write so far set a
+    /// scalar literal or an alias read whole, so that `cur_doc` and the links are the evaluator's
+    /// (#9135):
+    /// - a copy of `alias` onto aliases of the same anchor and positions outside every group, which
+    ///   all join the group;
+    /// - a scalar literal below a group's position. `cur_doc` does not follow it to the others, so
+    ///   it has to be the last write.
+    #[cold]
+    #[inline(never)]
+    fn admit(
+        &mut self,
+        targets: &[Vec<MetaPathStep>],
+        alias: Option<Vec<MetaPathStep>>,
+        rebound: &mut Option<Rebound>,
+    ) -> Option<()> {
+        if self.bail_on_mutation || self.links == GroupLinks::Unknown {
+            return None;
+        }
+        if let Some(source) = alias {
+            let (_, aliases) = self
+                .alias_groups
+                .iter()
+                .find(|(_, aliases)| aliases.contains(&source))?;
+            if !targets
+                .iter()
+                .all(|target| aliases.contains(target) || !self.touches_alias_group(target, false))
+            {
+                return None;
+            }
+            self.links = GroupLinks::Admitted;
+            *rebound = Some(Rebound::Read(source));
+            return Some(());
+        }
+        let [written] = targets else {
+            return None;
+        };
+        for (anchor, aliases) in &self.alias_groups {
+            let touched: Vec<&Vec<MetaPathStep>> = std::iter::once(anchor)
+                .chain(aliases)
+                .filter(|path| meta_paths_overlap(path, written))
+                .collect();
+            if touched.is_empty() {
+                continue;
+            }
+            // Of an anchored node that holds an alias or an anchor, the write may replace a position
+            // that a group has under another name.
+            let nested = |path: &Vec<MetaPathStep>| {
+                path.len() > anchor.len() && path.starts_with(anchor.as_slice())
+            };
+            let holds_position = || {
+                self.alias_groups
+                    .iter()
+                    .any(|(other, aliases)| nested(other) || aliases.iter().any(nested))
+            };
+            if touched.iter().any(|path| path.len() >= written.len()) || holds_position() {
+                return None;
+            }
+        }
+        self.links = GroupLinks::Closed;
+        Some(())
     }
 
     /// After a plain `=` that put `rebound` at `targets`, as `alias_identity::sever_rebound` does:
@@ -16937,6 +17058,9 @@ impl<'e> UnbindState<'_, 'e> {
         path_expr: &'e Expr,
         value_expr: &'e Expr,
     ) -> Option<()> {
+        if self.links == GroupLinks::Closed {
+            return None;
+        }
         let (resolved_path, target_meta_paths) = self.resolve_target_path(path_expr)?;
         if target_meta_paths.is_empty() {
             return Some(());
@@ -16944,6 +17068,7 @@ impl<'e> UnbindState<'_, 'e> {
         let resolved_rhs = self.resolve_assign_rhs(value_expr, compound_op.is_some())?;
         match resolved_rhs {
             ResolvedRhs::Absent => {
+                self.forget_links()?;
                 for target in &target_meta_paths {
                     if owned_value_at(&self.cur_doc, target).is_none() {
                         self.ensure_can_mutate(std::slice::from_ref(target))?;
@@ -16955,11 +17080,32 @@ impl<'e> UnbindState<'_, 'e> {
                 Some(())
             }
             ResolvedRhs::Expr(rhs_expr) => {
-                let rebound = compound_op
+                let alias = compound_op
+                    .is_none()
+                    .then(|| self.alias_read(value_expr, &rhs_expr, &target_meta_paths))
+                    .flatten();
+                let scalar =
+                    compound_op.is_none() && matches!(strip_parens(value_expr), Expr::Literal(_));
+                let over_linked = target_meta_paths.iter().any(|target| {
+                    self.linked
+                        .iter()
+                        .any(|linked| meta_paths_overlap(linked, target))
+                });
+                if over_linked || !(scalar || alias.is_some()) {
+                    self.forget_links()?;
+                }
+                let mut rebound = compound_op
                     .is_none()
                     .then(|| self.rebound_of(value_expr, &rhs_expr, &target_meta_paths))
                     .flatten();
-                self.ensure_can_write(&target_meta_paths, rebound.is_some())?;
+                if self
+                    .ensure_can_write(&target_meta_paths, rebound.is_some())
+                    .is_none()
+                {
+                    self.admit(&target_meta_paths, alias, &mut rebound)?;
+                } else if alias.is_some() && rebound.is_none() {
+                    self.linked.extend(target_meta_paths.iter().cloned());
+                }
                 let stage_expr = match compound_op {
                     None => Expr::Assign {
                         path: Box::new(resolved_path),
@@ -16985,6 +17131,7 @@ impl<'e> UnbindState<'_, 'e> {
                 Some(())
             }
             ResolvedRhs::PristineCopy { literal, source } => {
+                self.forget_links()?;
                 self.ensure_can_mutate(&target_meta_paths)?;
                 let stage_expr = match compound_op {
                     None => Expr::Assign {
@@ -17085,6 +17232,7 @@ impl<'e> UnbindState<'_, 'e> {
                 {
                     return Some(());
                 }
+                self.forget_links()?;
                 self.ensure_can_mutate(std::slice::from_ref(&meta))?;
                 del_owned_at(&mut self.cur_doc, &steps)?;
                 if !self.live_int_keys.is_empty() {
@@ -17137,6 +17285,8 @@ fn unbound_assign_chain(
         tree,
         cur_doc: root.clone(),
         alias_groups: meta_alias_groups,
+        links: GroupLinks::Known,
+        linked: Vec::new(),
         bail_on_mutation,
         live_int_keys: int_keys.to_vec(),
         mutated_paths: Vec::new(),

@@ -191,9 +191,10 @@ It does so only while the anchor still has an alias and holds the bound value: o
 A variable bound to a node that is no alias leaves the table as it was after such a write, since the table's positions may no longer name that node (`.b as $v | .x = 5 | .c = $v | .c.d = 9` writes `b.d` too, where yq makes `c` a copy).
 A variable bound to any other value at no document position (the result of a function) is not told apart at all.
 Either leaves the table as it was, so a later write through `b` reaches `a` where yq leaves it.
-In the YAML output, an `as` chain that rebinds an alias and then writes the anchor or another alias (`.a as $v | .b = $v | .a.p = 9`) keeps the right values but leaves the rebound position's own comment as a foot comment, and a position linked through a variable (`.b as $v | .x = $v`) prints its value where yq prints an alias.
-So does a position a variable relinks after a write when the relink is a `|=` or a later write goes through the anchor or another alias (`.c = 5 | .c2 as $v | .c = $v | .c2.d = 9`).
-A position that takes a copy of an alias through a variable after an earlier write does not take the alias's comment when a later write goes through the anchor or an alias (`.x = 5 | .c as $v | .c2 = $v | .c2.d = 9` prints `c2: *b` where yq prints `c2: *b # cc`, [#9135](https://github.com/rust-works/succinctly/issues/9135)).
+In the YAML output, an `as` chain that rebinds an alias to a node that is no alias and then writes the anchor or another alias (`.a as $v | .b = $v | .a.p = 9`) keeps the right values but leaves the rebound position's own comment as a foot comment.
+A position that takes an alias through a variable (`.c2 = $v`) is printed as that alias, with its comment, also when a write through the anchor or an alias follows, but only where that write is the last one, a plain `=` of a scalar literal at one path, and every write before it set a scalar literal or copied an alias whole (`.x = 5 | .c as $v | .c2 = $v | .c2.d = 9`, [#9135](https://github.com/rust-works/succinctly/issues/9135)).
+In most other chains that write through the anchor or an alias after the copy, the comment is missing (`c2: *b` for yq's `c2: *b # cc`) or a newly linked position prints its value (`.x = 5 | .c as $v | .c2 = $v | .c2.d = 9 | .x = 6`, `.c2.d += 1` or `.c2.d = .x` as the last write).
+The same goes for a copy made with `|=`, for a later write that replaces an alias whole (`.c = 7`), and for a write through an anchored node that itself holds an alias or an anchor.
 The written value is never affected, only which other positions follow it. Two further
 consequences are recorded divergences/limitations rather than matches:
 
