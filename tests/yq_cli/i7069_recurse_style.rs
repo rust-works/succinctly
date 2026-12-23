@@ -57,6 +57,16 @@ const ROWS: &[(&str, &str, &str)] = &[
     ("\"a\": \"x\"\n\"f\": {\"g\": \"h\"}\n", "... style=\"double\" | del(.a)", "\"f\":\n  \"g\": \"h\"\n"),
     ("\"a\": \"x\"\n\"f\": {\"g\": \"h\"}\n", "... style=\"\" | ... comments=\"\"", "a: x\nf:\n  g: h\n"),
     ("\"a\": \"x\"\n\"f\": {\"g\": \"h\"}\n", "... style=\"double\" | ... style=\"\"", "a: x\nf:\n  g: h\n"),
+    ("1: 5\n!!int 1: !foo x # c\n", "... style=\"\"", "1: 5\n1: !foo x # c\n"),
+    ("1: 5\n!!int 1: !foo x # c\n", "... style=\"double\"", "1: 5\n\"1\": !foo \"x\" # c\n"),
+    ("\"a\\Lb\": 7\n", "... style=\"double\"", "? \"a\\Lb\"\n: \"7\"\n"),
+    ("a: &a {\"q\": {\"z\": \"s\"}}\nc: {<<: *a}\n", "(.a | ...) style=\"\"", "a: &a\n  q:\n    z: s\nc: {!!merge <<: *a}\n"),
+    ("a: &a {1: 2}\nc: {<<: *a}\n", "(.a | ...) style=\"double\" | explode(.)", "a:\n  \"1\": \"2\"\nc: {\"1\": \"2\"}\n"),
+    ("\"a\": \"x\"\n\"f\": {\"g\": \"h\"}\n", "(... | .) style=\"\"", "a: x\nf:\n  g: h\n"),
+    ("\"a\": \"x\"\n\"f\": {\"g\": \"h\"}\n", "(.f | ... | .) style=\"\"", "\"a\": \"x\"\n\"f\":\n  g: h\n"),
+    ("\"a\": \"x\"\n\"f\": {\"g\": \"h\"}\n", "... style=\"double\" | .z = 1 | .y = 2", "\"a\": \"x\"\n\"f\":\n  \"g\": \"h\"\nz: 1\ny: 2\n"),
+    ("\"a\": \"x\"\n\"f\": {\"g\": \"h\"}\n", "\"\" as $s | ... style=$s | .f.g = 1", "a: x\nf:\n  g: 1\n"),
+    ("\"a\": \"x\"\n\"f\": {\"g\": \"h\"}\n", "... style=\"\" | sort_keys(.) | select(.a) | .f", "g: h\n"),
 ];
 
 #[test]
@@ -74,51 +84,35 @@ fn dots_style_restyles_values_and_keys_7069() -> Result<()> {
     Ok(())
 }
 
-/// What yq writes and this cannot yet is refused with nothing printed.
+/// `(document, filter, what the error says)`: what this cannot write as yq does yet.
+#[rustfmt::skip]
+const REFUSED: &[(&str, &str, &str)] = &[
+    ("a: x\n", r#"... style="tagged""#, "the style `tagged`"),
+    ("a: x\n", r#"... style="bogus""#, "unknown style bogus"),
+    ("a: x\n", "... style |= .", "not a literal"),
+    ("? [1]\n: x\n", r#"... style="""#, "a list or a mapping as a key"),
+    ("&k 1: x\nb: *k\n", r#"... style="double""#, "an anchor on a key"),
+    ("\"a\\tb\": x\n", r#"... style="single""#, "the style `single`"),
+    ("? \"a\\nb\"\n: x\n", r#"... style="literal""#, "a block scalar style"),
+    ("a: &a {q: 1}\nd: {<<: *a}\n", r#"... style="double""#, "a `<<` merge key"),
+    ("a: x\n", r#"((.a | key), ...) style="double""#, "only supported with the comment slots"),
+    ("\"a\\Lb\": 7\n", r#"... style="flow""#, "a Unicode line break"),
+    ("\"a\\Nb\": 7\n", r#"... style="""#, "a Unicode line break"),
+    ("\"a\\Nb\": 7\n", r#"... style="single""#, "a Unicode line break"),
+    ("f: {1: x}\n", r#"... style="double" | .f = {1: 2}"#, "a later stage"),
+    ("f: {1: x}\n", r#"... style="double" | .f |= {1: 2}"#, "a later stage"),
+    ("f: {g: x}\n", r#"... style="double" | .f = null | .f.g = 2"#, "a later stage"),
+    ("a: 1\n", r#"... style="double" | del(.a) | .a = 2"#, "a later stage"),
+    ("- a: 1\n", r#"... style="double" | del(.[0])"#, "a later stage"),
+    ("a: 1\n", r#""double" as $s | ... style=$s | .a = [1]"#, "a later stage"),
+];
+
+/// Nothing is printed beside the error.
 #[test]
-fn dots_style_refuses_the_keys_it_cannot_write_7069() -> Result<()> {
-    let long = format!("{}: x\n", "k".repeat(130));
-    for (doc, filter, needle) in [
-        ("a: x\n", r#"... style="tagged""#, "the style `tagged`"),
-        ("a: x\n", r#"... style="bogus""#, "unknown style bogus"),
-        ("a: x\n", "... style |= .", "not a literal"),
-        (
-            "? [1]\n: x\n",
-            r#"... style="""#,
-            "a list or a mapping as a key",
-        ),
-        (
-            "&k 1: x\nb: *k\n",
-            r#"... style="double""#,
-            "an anchor on a key",
-        ),
-        (
-            "\"a\\tb\": x\n",
-            r#"... style="single""#,
-            "the style `single`",
-        ),
-        (
-            long.as_str(),
-            r#"... style="literal""#,
-            "a block scalar style",
-        ),
-        (
-            "a: &a {q: 1}\nd: {<<: *a}\n",
-            r#"... style="double""#,
-            "a `<<` merge key",
-        ),
-        (
-            "a: x\n",
-            r#"((.a | key), ...) style="double""#,
-            "only supported with the comment slots",
-        ),
-    ] {
+fn dots_style_refuses_what_it_cannot_write_7069() -> Result<()> {
+    for (doc, filter, needle) in REFUSED {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
-        assert_eq!(
-            (out.as_str(), code),
-            ("", 1),
-            "{filter} over {doc:?}: {err}"
-        );
+        assert_eq!((out.as_str(), code), ("", 1), "{filter}: {err}");
         assert!(err.contains(needle), "{filter} over {doc:?}: {err}");
     }
     Ok(())

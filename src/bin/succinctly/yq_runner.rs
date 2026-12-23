@@ -23307,7 +23307,84 @@ fn resolve_meta_assign_writes(
             .map_or_else(SharedNodes::default, SharedNodes::of)
             .into(),
     };
-    resolve_pipeline_writes(&stages, root_value, true, true, nodes, sink, &mut out).then_some(out)
+    if !resolve_pipeline_writes(&stages, root_value, true, true, nodes, sink, &mut out) {
+        return None;
+    }
+    if out
+        .iter()
+        .any(|write| matches!(write.effect, MetaEffect::KeyStyle { .. }))
+        && !keeps_restyled_keys(&stages, &mut 0)
+    {
+        sink.report(
+            DiagStyle::Yq,
+            &keys_style_unsupported(
+                "a later stage other than a navigation, a `select`, `PATH.key = SCALAR` or \
+                 `del(PATH.key)`",
+            ),
+            &no_location(),
+        );
+        return None;
+    }
+    Some(out)
+}
+
+/// Whether every stage after a `... style = "x"` leaves each mapping it restyled its own keys
+/// (#7069). Those are restyled by their text once the whole filter has run, so a stage that can put
+/// another key of the same text there would hand it the style, and a quoted `1` is no longer `1`.
+///
+/// `reached` is 0 up to that write, 1 after it, 2 after a `PATH.key = SCALAR`, from where only a
+/// one-step write surely makes no new mapping, and 3 after a `del` or a navigation, from where none
+/// does.
+#[cold]
+#[inline(never)]
+fn keeps_restyled_keys(stages: &[&Expr], reached: &mut u8) -> bool {
+    fn names_a_key(path: &Expr) -> bool {
+        match path {
+            Expr::Field(_) => true,
+            Expr::Paren(inner) => names_a_key(inner),
+            Expr::Pipe(steps) => lands_on_a_node(path) && steps.last().is_some_and(names_a_key),
+            _ => false,
+        }
+    }
+    stages.iter().all(|stage| {
+        let stage = strip_parens(stage);
+        let kept = match stage {
+            Expr::MetaAssign { target, slot, .. } => {
+                let branches = jq::yq_meta_target_branches(target);
+                if matches!(slot, MetaSlot::Style)
+                    && branches.iter().any(|b| values_under_dots(b).is_some())
+                {
+                    *reached = (*reached).max(1);
+                }
+                !matches!(slot, MetaSlot::KeyName)
+            }
+            Expr::As { body, .. } if reachable_meta_assigns(&[stage]) > 0 => {
+                let mut inner = Vec::new();
+                flatten_pipe_stages(body, &mut inner);
+                keeps_restyled_keys(&inner, reached)
+            }
+            // The binding's body is not looked into.
+            Expr::YqAsWithOuter(_) if reachable_meta_assigns(&[stage]) > 0 => return false,
+            Expr::Assign { path, value } => {
+                let one_step = matches!(strip_parens(path), Expr::Field(_));
+                let kept = matches!(strip_parens(value), Expr::Literal(_))
+                    && names_a_key(path)
+                    && *reached < if one_step { 3 } else { 2 };
+                *reached = if *reached == 1 { 2 } else { *reached };
+                kept
+            }
+            Expr::Builtin(Builtin::Select(_) | Builtin::SortKeys(_)) => true,
+            _ if is_value_identity_stage(stage) => true,
+            _ => {
+                *reached = if *reached > 0 { 3 } else { 0 };
+                match stage {
+                    Expr::Builtin(Builtin::Del(path)) => names_a_key(path),
+                    _ => lands_on_a_node(stage),
+                }
+            }
+        };
+        kept || *reached == 0
+    })
 }
 
 /// Whether `expr` asks which document or file it is on.
@@ -24369,6 +24446,13 @@ impl SharedNodes {
             if let (Some(s), Some(c)) = (shared, owned_value_at_mut(value, &dst)) {
                 *c = s;
             }
+            let note = match owned_value_at(value, anchor) {
+                Some(OwnedValue::Object(source)) => source.key_note(key).cloned(),
+                _ => None,
+            };
+            if let Some(OwnedValue::Object(members)) = owned_value_at_mut(value, mapping) {
+                members.set_key_note(key, note);
+            }
             let snap = comment_tree_at_path(tree, &tree_steps_of(anchor)).map(|ap| {
                 let mut child = ap.field(key).clone();
                 strip_declared_anchors(&mut child);
@@ -24460,13 +24544,16 @@ struct MetaWriteForm<'t> {
 }
 
 /// The value nodes a target that ends in `...` visits, as a target of its own: `.a | ...` is
-/// `.a | ..` (#7069). `None` for any other target.
+/// `.a | ..` (#7069), and so is `.a | ... | .`. `None` for any other target.
 fn values_under_dots(target: &Expr) -> Option<Expr> {
     match target {
         Expr::Paren(inner) => values_under_dots(inner),
         Expr::RecursiveDescentWithKeys => Some(Expr::RecursiveDescent),
         Expr::Pipe(stages) => {
             let (last, prefix) = stages.split_last()?;
+            if matches!(strip_parens(last), Expr::Identity) {
+                return values_under_dots(&Expr::pipe(prefix.to_vec()));
+            }
             let mut stages = prefix.to_vec();
             stages.push(values_under_dots(last)?);
             Some(Expr::pipe(stages))
@@ -25380,30 +25467,45 @@ fn restyle_keys(
         {
             continue;
         }
-        if matches!(members.key_note(key), Some(KeyNote::Collection(_))) {
-            return Err(keys_style_unsupported("a list or a mapping as a key"));
-        }
-        if !quote.is_empty() && node.key_anchor(key).is_some() && !key_reads_as_string(node, key) {
+        let refused = if matches!(members.key_note(key), Some(KeyNote::Collection(_))) {
+            "a list or a mapping as a key"
+        } else if !quote.is_empty()
+            && node.key_anchor(key).is_some()
+            && !key_reads_as_string(node, key)
+        {
             // An alias of the key would be the string too, which the value of its node is not.
-            return Err(keys_style_unsupported(
-                "a quoted style and an anchor on a key that is not a string",
-            ));
-        }
-        if quote == "single" && !can_single_quote(key) {
-            return Err(keys_style_unsupported(
-                "the style `single` and a character single quotes cannot hold",
-            ));
-        }
-        if matches!(style, "literal" | "folded") && !go_yaml_key_is_simple(key) {
-            return Err(keys_style_unsupported(
-                "a block scalar style and a key that holds a line break or is over 128 bytes",
-            ));
-        }
-        if !quote.is_empty() && members.key_note(key) == Some(&KeyNote::Plain) {
-            // Quoted, `1` is the string `"1"`.
-            members.set_key_note(key, Some(KeyNote::Str));
+            "a quoted style and an anchor on a key that is not a string"
+        } else if quote != "double" && key.contains(['\u{85}', '\u{2028}', '\u{2029}']) {
+            // Bare, the key does not read back, and in single quotes it reads back as another.
+            "a Unicode line break in a key"
+        } else if quote == "single" && !can_single_quote(key) {
+            "the style `single` and a character single quotes cannot hold"
+        } else if matches!(style, "literal" | "folded") && !go_yaml_key_is_simple(key) {
+            "a block scalar style and a key that holds a line break or is over 128 bytes"
+        } else {
+            ""
+        };
+        if !refused.is_empty() {
+            return Err(keys_style_unsupported(refused));
         }
         node.restyle_key(key, quote);
+        // The key's note says which entry of a repeated key the record above is of, and what the
+        // key reads as: quoted, `1` is the string `"1"`, and `!!int 1` without its tag is `1`.
+        let untagged = node.key_tag(key).is_none();
+        match members.key_note(key) {
+            Some(KeyNote::Plain) if !quote.is_empty() => {
+                members.set_key_note(key, Some(KeyNote::Str));
+            }
+            Some(KeyNote::Tagged(_)) if untagged => {
+                let note = if quote.is_empty() {
+                    KeyNote::Plain
+                } else {
+                    KeyNote::Str
+                };
+                members.set_key_note(key, Some(note));
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
