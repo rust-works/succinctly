@@ -1046,7 +1046,7 @@ core::ptr::drop_glue::<succinctly::cli::jq_runner::LazyMore>
 core::ptr::drop_glue::<succinctly::cli::jq_runner::model_seq::SeqRegion>
 <std::fs::File>::metadata
 succinctly::jq::eval::eval_full_unrouted::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>
-succinctly::cli::jq_runner::read_arg_file
+succinctly::cli::jq_runner::module_loader::read_arg_file
 <succinctly::jq::eval_generic::LazySeq<succinctly::json::light::StandardJson>>::skip_is_observable::<succinctly::jq::eval::JqSemantics>
 succinctly::jq::walk::search_subexpr::<succinctly::jq::eval::loop_var_can_reach_output::{closure#3}>
 succinctly::jq::eval::eval_builtin::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>
@@ -1457,7 +1457,7 @@ succinctly::jq::eval::del_once::<succinctly::jq::eval::JqSemantics>
 succinctly::jq::eval_generic::finish_fork_generic::<succinctly::json::light::StandardJson>
 succinctly::jq::document::census::<succinctly::json::light::JsonFields>
 succinctly::jq::eval::has_pattern_alternatives::{closure#0}
-succinctly::cli::jq_runner::jq_raw_file_text
+succinctly::cli::jq_runner::module_loader::jq_raw_file_text
 core::ptr::drop_glue::<alloc::collections::vec_deque::VecDeque<succinctly::cli::jq_stream_errors::Yielded>>
 <succinctly::jq::value::OwnedValue>::array
 succinctly::jq::eval_generic::eval_single::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>::{closure#15}
