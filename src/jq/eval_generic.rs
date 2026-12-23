@@ -6336,6 +6336,41 @@ impl CommentTree {
         }
     }
 
+    /// Write object field `key`'s key in the style `quote` (#7069): `"single"`, `"double"`, or
+    /// `""` for the plain spelling `-P` gives it ([`KeyMeta::with_style_stripped_for`]). A tag that
+    /// only restates what the text resolves to goes, as go-yaml drops it.
+    pub fn restyle_key(&mut self, key: &str, quote: &'static str) {
+        if !quote.is_empty() {
+            self.as_object_tree();
+        }
+        if let Self::Object(_, _, keys) = self {
+            if !quote.is_empty() {
+                keys.entry_or_default(key.to_string());
+            }
+            if let Some(meta) = keys.get_mut(key) {
+                let mut restyled = meta.with_style_stripped_for(key);
+                if !quote.is_empty() {
+                    restyled.style = quote;
+                }
+                *meta = restyled;
+            }
+        }
+    }
+
+    /// Give object field `key`'s key the quoting and tag of `from`, the same key's record in the
+    /// mapping a `<<` merge took the member from (#7069).
+    pub fn copy_key_style(&mut self, key: &str, from: Option<&KeyMeta>) {
+        if let Self::Object(_, _, keys) = self {
+            if from.is_some_and(|from| !from.style.is_empty() || from.tag.is_some()) {
+                keys.entry_or_default(key.to_string());
+            }
+            if let Some(meta) = keys.get_mut(key) {
+                meta.style = from.map_or("", |from| from.style);
+                meta.tag = from.and_then(|from| from.tag.clone());
+            }
+        }
+    }
+
     /// Record that object field `key`'s key is a string a filter wrote (#8137), the same fact
     /// [`KEY_STYLE_STRING`] records for a quoted key `-P` stripped, so a key spelled like
     /// another type (`"1"`, `"true"`) is quoted and reads back as a string. A key that already
