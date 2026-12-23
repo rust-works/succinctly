@@ -1257,7 +1257,7 @@ mod tests {
             ("-0x2A", Str),
             ("1__0.5", Str),
             ("_1", Str),
-            ("-_0", Str),
+            ("-_0", Int(0)),
             ("2024_01_02x", Str),
         ] {
             assert_eq!(resolve_plain_yq(s), yq, "{s:?}");
