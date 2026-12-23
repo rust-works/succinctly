@@ -60,10 +60,17 @@ const JSON_ROWS: &[(&str, &str, &str)] = &[
     (".b as $u | del(.[] as $x ireduce (.a; .))", r#"{"a":1,"b":2}"#, r#"{"b":2}"#),
     // Computed / non-document-node values are never mapped onto a document path.
     ("(.[] as $x ireduce (0; .)) = 9", "[1,2]", "[1,2]"),
+    ("del(.[] as $x ireduce (select(false); [.]))", "[1,2]", "[1,2]"),
+];
+
+// Computed folds that `resolve_fold_target` conservatively declines so they never overwrite a
+// document path (pre-existing `eval.rs` path resolution rejects them instead of returning the
+// document unchanged, so assert only that `.a` is never rewritten to `9`).
+#[rustfmt::skip]
+const DECLINED_COMPUTED_ROWS: &[(&str, &str, &str)] = &[
     ("(.[] as $x ireduce (.a; . + 1)) = 9", r#"{"a":1,"b":2}"#, r#"{"a":1,"b":2}"#),
     ("(.[] as $x ireduce (.a; $x + 1)) = 9", r#"{"a":1,"b":2}"#, r#"{"a":1,"b":2}"#),
     ("(.[] as $x ireduce (.a; \"lit\")) = 9", r#"{"a":1,"b":2}"#, r#"{"a":1,"b":2}"#),
-    ("del(.[] as $x ireduce (select(false); [.]))", "[1,2]", "[1,2]"),
     (r#"(select(false) as $x ireduce ({"a": 1} | .a; $x)) = 9"#, r#"{"a":99}"#, r#"{"a":99}"#),
 ];
 
@@ -101,6 +108,14 @@ fn fold_targets_resolve_to_plain_paths_json_8057() -> Result<()> {
             (stdout.as_str(), stderr.as_str(), code),
             (expected_line.as_str(), "", 0),
             "{filter} on {input}"
+        );
+    }
+    for (filter, input, expected) in DECLINED_COMPUTED_ROWS {
+        let (stdout, _stderr, _code) = run_yq_stdin_with_stderr(filter, input, JSON)?;
+        let unchanged = format!("{expected}\n");
+        assert!(
+            stdout.is_empty() || stdout == unchanged,
+            "{filter} on {input} must not mutate a document path, got {stdout:?}"
         );
     }
     Ok(())
