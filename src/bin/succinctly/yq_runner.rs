@@ -20265,12 +20265,27 @@ fn resolve_fold_target<W: AsRef<[u64]> + Clone>(
         || jq::walk::any_subexpr(target, &mut |e| {
             matches!(e, Expr::Break(_) | Expr::Label { .. } | Expr::Error(_))
         })
-        || !fold_returns_doc_node(input, patterns, init, update, true, None, &[])
     {
         return None;
     }
+    let resolved_init = if matches!(strip_parens(init), Expr::Reduce { .. }) {
+        Some(resolve_fold_target(cursor, init, is_assign)?)
+    } else {
+        None
+    };
+    let effective_init = resolved_init.as_ref().unwrap_or(init);
+    if !fold_returns_doc_node(input, patterns, effective_init, update, true, None, &[]) {
+        return None;
+    }
+    let rewritten_fold = resolved_init.map(|init| Expr::Reduce {
+        input: input.clone(),
+        patterns: patterns.clone(),
+        init: Box::new(init),
+        update: update.clone(),
+    });
+    let probe_fold = rewritten_fold.as_ref().unwrap_or(fold);
     let probe = |ask: Builtin| -> Option<Vec<OwnedValue>> {
-        let query = Expr::Pipe(vec![fold.clone(), Expr::Builtin(ask)].into());
+        let query = Expr::Pipe(vec![probe_fold.clone(), Expr::Builtin(ask)].into());
         let mut scratch = ErrorSink::silent();
         let results = evaluate_yaml_cursor_core(
             cursor,
@@ -20408,12 +20423,6 @@ fn expr_returns_doc_node(
                     .iter()
                     .all(|i| expr_returns_doc_node(i, allow_dot, var, hoisted))
         }
-        Expr::Reduce {
-            input,
-            patterns,
-            init,
-            update,
-        } => fold_returns_doc_node(input, patterns, init, update, allow_dot, var, hoisted),
         _ => false,
     }
 }
