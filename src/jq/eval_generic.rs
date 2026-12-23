@@ -17773,7 +17773,11 @@ pub(crate) fn resolve_path_context_at<S: EvalSemantics>(
             prefetch_catch_break: None,
             jq_meta: None,
             resolving: None,
-            tracked_key: false,
+            key_as: if S::TAG == EvalTag::Yq {
+                KeyAs::LiteralOutsideUnions
+            } else {
+                KeyAs::Literal
+            },
         },
     )
 }
@@ -66488,7 +66492,7 @@ fn path_context_resolve_absent<S: EvalSemantics, V: DocumentValue>(
                 None
             },
             resolving: None,
-            tracked_key: false,
+            key_as: KeyAs::Literal,
         },
     )
 }
@@ -66546,10 +66550,27 @@ struct PathContextAt<'a> {
     /// The top-level stage currently being resolved by [`owned_identity_resolve_at`]: `other =>`
     /// never re-enters `prefetch` on the same pointer, preventing infinite recursion (#8611).
     resolving: Option<*const Expr>,
-    /// A `key` here stays a read, which yields nothing behind a `select` that matched nothing
+    /// [`KeyAs::Tracked`]: a `key` here stays a read, which yields nothing behind a `select` that matched nothing
     /// where a literal would re-emit: the position is an ancestor a `parent` stage climbed to
     /// (yq, #9343), or the rewrite stands in a fold source (#9353).
-    tracked_key: bool,
+    key_as: KeyAs,
+}
+
+/// What a `key` is rewritten to ([`PathContextAt::key_as`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyAs {
+    /// A literal, which re-emits after a stage that matched nothing unless the caller decides
+    /// that as the filter was written.
+    Literal,
+    /// [`Self::Literal`], and [`Self::PerNode`] in a branch of a union (a yq update's filter): a
+    /// union over a list goes through the context-list walk, which has only the rewritten stages
+    /// to decide by (#9421).
+    LiteralOutsideUnions,
+    /// A value the read answers for each node, and not over an empty list: `if true then KEY else
+    /// empty end`. [`Self::Tracked`] answers once for the whole list, as a variable does.
+    PerNode,
+    /// A frozen value.
+    Tracked,
 }
 
 /// Memoized jq-mode position-extension check over a [`RestTail`] (#8611): reads
@@ -66887,8 +66908,15 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         Expr::Builtin(Builtin::Key) => match key {
             // #9343/#9353: a tracked `key` is a read, like `path` below, so behind a `select`
             // that matched nothing it gives nothing where a literal would re-emit.
-            Some(component) if at.tracked_key => Expr::tracked_value(component.clone()),
-            Some(component) => path_component_literal(component),
+            Some(component) => match at.key_as {
+                KeyAs::Tracked => Expr::tracked_value(component.clone()),
+                KeyAs::PerNode => Expr::If {
+                    cond: Box::new(Expr::Literal(Literal::Bool(true))),
+                    then_branch: Box::new(path_component_literal(component)),
+                    else_branch: Box::new(Expr::Builtin(Builtin::Empty)),
+                },
+                KeyAs::Literal | KeyAs::LiteralOutsideUnions => path_component_literal(component),
+            },
             None => Expr::Builtin(Builtin::Empty),
         },
         // #7154: `path`, `file_index` and `filename` are reads of the node, so they resolve to a
@@ -67022,7 +67050,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         Expr::Comma(exprs) => Expr::Comma(
             exprs
                 .iter()
-                .map(|e| path_context_resolve_constants::<S>(e, at))
+                .map(|e| path_context_resolve_branch::<S>(e, at))
                 .collect::<Result<Vec<_>, _>>()?,
         ),
         // A pipe that moves before it reads cannot be rewritten against
@@ -67315,7 +67343,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                     at.jq_meta
                 },
                 resolving: at.resolving,
-                tracked_key: at.tracked_key,
+                key_as: at.key_as,
             };
             Expr::Try {
                 expr: boxed(expr)?,
@@ -67448,7 +67476,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             // later stages reading position on the re-emitted unplaced node.
             let input = if S::TAG == EvalTag::Yq {
                 let source_at = PathContextAt {
-                    tracked_key: true,
+                    key_as: KeyAs::Tracked,
                     prefetch: at.prefetch_fold.or(at.prefetch),
                     ..*at
                 };
@@ -67686,9 +67714,28 @@ fn path_context_resolve_climbed<S: EvalSemantics>(
         prefetch_catch_break: None,
         jq_meta: None,
         resolving: at.resolving,
-        tracked_key: true,
+        key_as: KeyAs::Tracked,
     };
     path_context_resolve_constants::<S>(expr, &stage_at)
+}
+
+/// [`path_context_resolve_constants`] of one branch of a union ([`KeyAs::LiteralOutsideUnions`]).
+/// A branch with an `error` keeps the literal: `error(key)` raises the key it was given.
+#[inline(never)]
+fn path_context_resolve_branch<S: EvalSemantics>(
+    branch: &Expr,
+    at: &PathContextAt<'_>,
+) -> Result<Expr, EvalError> {
+    if at.key_as != KeyAs::LiteralOutsideUnions
+        || crate::jq::walk::any_subexpr(branch, &mut |e| matches!(e, Expr::Error(_)))
+    {
+        return path_context_resolve_constants::<S>(branch, at);
+    }
+    let branch_at = PathContextAt {
+        key_as: KeyAs::PerNode,
+        ..*at
+    };
+    path_context_resolve_constants::<S>(branch, &branch_at)
 }
 
 /// The literal `parent(n)` answers with at `at`, for
@@ -77693,7 +77740,7 @@ fn owned_identity_resolve_component<S: EvalSemantics, V: DocumentValue>(
             prefetch_catch_break: None,
             jq_meta: Some(&node_meta),
             resolving: None,
-            tracked_key: false,
+            key_as: KeyAs::Literal,
         },
     )
 }
@@ -81651,7 +81698,7 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
             prefetch_catch_break: Some(&prefetch_catch_break),
             jq_meta: Some(&node_meta),
             resolving: Some(core::ptr::from_ref::<Expr>(stage)),
-            tracked_key: false,
+            key_as: KeyAs::Literal,
         },
     )
 }
@@ -87938,7 +87985,7 @@ mod tests {
                     prefetch_escaped: None,
                     prefetch_catch_break: None,
                     resolving: None,
-                    tracked_key: false,
+                    key_as: KeyAs::Literal,
                 },
             )
             .unwrap()

@@ -24438,6 +24438,22 @@ mod yq_rhs_reemit {
         }
     }
 
+    /// Runs `f` as if no positioned filter were running, for the filter of an update nested in one:
+    /// positioning leaves that filter as it was written, so its pipes read as they stand (#9421).
+    pub(super) fn unpositioned<R>(f: impl FnOnce() -> R) -> R {
+        #[cfg(feature = "std")]
+        let _restore = {
+            struct Restore(usize);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    POSITIONED.with(|count| count.set(self.0));
+                }
+            }
+            Restore(POSITIONED.with(|count| count.replace(0)))
+        };
+        f()
+    }
+
     /// Each pipe of `positioned` that may re-emit, with the pipe it was written as. A filter inside
     /// another positioned one was written as the outer one was.
     #[cfg(feature = "std")]
@@ -74384,6 +74400,22 @@ impl UpdatePos<'_> {
         at
     }
 
+    /// Where the updates nested in `filter`, which stands here, take their own positions from.
+    fn nested_base(&self, filter: &Expr) -> Vec<OwnedValue> {
+        match self.alias {
+            // #9352: an update below an alias stands where the anchor does.
+            Some(target) if !updates_its_own_input(filter) => self.at(&target.anchor).path,
+            _ => self.path.clone(),
+        }
+    }
+
+    /// [`pre`](Self::pre) for those updates, where one of them climbs.
+    fn shared_pre(&self) -> Option<(Rc<OwnedValue>, usize)> {
+        self.pre
+            .filter(|_| self.shares_pre)
+            .map(|pre| (Rc::clone(pre), self.base_len))
+    }
+
     /// The position of `component` inside the value this one describes.
     fn child(&self, component: OwnedValue) -> Self {
         let mut path = vec_with_capacity(self.path.len() + 1);
@@ -74700,6 +74732,14 @@ fn position_update_filter<S: EvalSemantics>(
     if pos.placed || !needs_path_context(filter_expr) {
         return Ok(None);
     }
+    position_filter_at::<S>(filter_expr, pos).map(Some)
+}
+
+/// `filter_expr` with every read of the position `pos` rewritten to what it answers there.
+fn position_filter_at<S: EvalSemantics>(
+    filter_expr: &Expr,
+    pos: &UpdatePos<'_>,
+) -> Result<Expr, EvalError> {
     let at_alias = pos.alias.map(|target| pos.at(&target.alias));
     let pos = at_alias.as_ref().unwrap_or(pos);
     let parent_of = |n: usize| -> Result<Option<OwnedValue>, EvalError> { Ok(pos.ancestor(n)) };
@@ -74709,7 +74749,21 @@ fn position_update_filter<S: EvalSemantics>(
         &pos.path,
         &parent_of,
     )
-    .map(Some)
+}
+
+/// `filter` as the evaluation over `root` rewrites it first: the snapshots a `path` or `parent`
+/// became are checked against `root`. That copies the filter, so it is done before the pipes of the
+/// filter are noted (#9373).
+fn reroot_positioned_filter<S: EvalSemantics>(
+    filter: Expr,
+    root: &OwnedValue,
+    reentry: Reentry,
+) -> Expr {
+    let copied = match reentry.witnessed_by::<S>(root).reroot::<S>(&filter) {
+        Cow::Owned(copy) if S::TAG == EvalTag::Yq => Some(copy),
+        _ => None,
+    };
+    copied.unwrap_or(filter)
 }
 
 /// Names `program`'s tail write for #8059.
@@ -75058,15 +75112,7 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     let filter_expr = names_target.as_ref().unwrap_or(filter_expr);
     let _in_body = (S::TAG == EvalTag::Yq).then(|| yq_update_self_delete::enter_slot(false));
     let positioned = position_update_filter::<S>(filter_expr, pos)?;
-    // What the evaluation below does first to the snapshots a `path` or `parent` became. It copies
-    // the filter, so it runs before the pipes of the filter are noted (#9373).
-    let positioned = positioned.map(|filter| {
-        let copied = match reentry.witnessed_by::<S>(root).reroot::<S>(&filter) {
-            Cow::Owned(copy) if S::TAG == EvalTag::Yq => Some(copy),
-            _ => None,
-        };
-        copied.unwrap_or(filter)
-    });
+    let positioned = positioned.map(|filter| reroot_positioned_filter::<S>(filter, root, reentry));
     // #9089: a positioned filter's `key` reads are literals here, which would re-emit after an
     // empty stage where the read as written yields nothing; its pipes are decided as written
     // (#9373).
@@ -75088,11 +75134,17 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     let filter_expr = positioned.as_ref().unwrap_or(filter_expr);
     let ancestors = pos
         .filter(|pos| pos.placed)
-        .and_then(|pos| pos.ancestors(filter_expr));
+        .and_then(|pos| Some((pos, pos.ancestors(filter_expr)?)));
     // One that cannot be placed runs over its target as if that were the document.
     let pos = pos.filter(|pos| !pos.placed || ancestors.is_some());
     let first_output = |body: &Expr, as_written: Option<&Expr>| match &ancestors {
-        Some(ancestors) => eval_placed_multi_first::<S>(body, root, ancestors, reentry),
+        // An empty stage in this filter is no concern of a filter around it, which asks the same.
+        Some((pos, ancestors)) => {
+            yq_empty_reemit::track(|| {
+                eval_placed_multi_first::<S>(body, root, ancestors, pos, reentry)
+            })
+            .0
+        }
         None => eval_owned_multi_first_as::<S>(body, as_written, root, reentry),
     };
     let run = || {
@@ -75110,15 +75162,12 @@ fn update_root_with_filter_step<S: EvalSemantics>(
     let output = match pos {
         Some(pos) => super::eval_generic::with_absolute_update_base(
             // A placed filter's own positions are absolute, and its nested updates extend those.
-            match pos.alias {
-                _ if pos.placed => Vec::new(),
-                // #9352: an update below an alias stands where the anchor does.
-                Some(target) if !updates_its_own_input(filter_expr) => pos.at(&target.anchor).path,
-                _ => pos.path.clone(),
+            if pos.placed {
+                Vec::new()
+            } else {
+                pos.nested_base(filter_expr)
             },
-            pos.pre
-                .filter(|_| pos.shares_pre)
-                .map(|pre| (Rc::clone(pre), pos.base_len)),
+            pos.shared_pre(),
             run,
         )?,
         // #8039: an update that names no position for a filter that reads one leaves the prefix
@@ -79303,10 +79352,13 @@ fn eval_placed_multi_first<S: EvalSemantics>(
     expr: &Expr,
     input: &OwnedValue,
     ancestors: &(AncestorChain, Option<Rc<AncestorChain>>),
+    pos: &UpdatePos<'_>,
     reentry: Reentry,
 ) -> Result<Option<OwnedValue>, EvalEscape> {
     // yq's empty-stage rule for a pipe nested in the filter (#9116) is not one this route knows.
-    // Where it answered (`(select(false) | [path]) // 1` is `[]`), the run over the value stands.
+    // Where it answered (`(select(false) | [path]) // 1` is `[]`), the filter runs over the value
+    // with its reads resolved at the target ([`PlacedFilter::eval_settled`], #9421), or, where one
+    // cannot be, as it stands.
     // Skip when the filter binds a variable (#9184): the unplaced run strips target ancestors from
     // `. as $v`, whereas `eval_placed_update_body` preserves `$v`'s position across re-emits.
     if nested_pipe_may_reemit(expr)
@@ -79318,10 +79370,14 @@ fn eval_placed_multi_first<S: EvalSemantics>(
             )
         })
     {
-        let (ruled, reemitted) =
-            yq_empty_reemit::track(|| eval_owned_multi_first::<S>(expr, input, reentry));
-        if reemitted {
-            return ruled;
+        let answer = yq_rhs_reemit::unpositioned(|| {
+            let (ruled, reemitted) =
+                yq_empty_reemit::track(|| eval_owned_multi_first::<S>(expr, input, reentry));
+            let placed = PlacedFilter { input, ancestors };
+            reemitted.then(|| placed.eval_settled(expr, pos, reentry).unwrap_or(ruled))
+        });
+        if let Some(answer) = answer {
+            return answer;
         }
     }
     let mut first: Option<OwnedValue> = None;
@@ -79346,6 +79402,170 @@ fn eval_placed_multi_first<S: EvalSemantics>(
             }
         }
         _ => Ok(first),
+    }
+}
+
+/// Where a yq update filter that navigates before it reads its position runs
+/// ([`eval_placed_multi_first`]).
+struct PlacedFilter<'a> {
+    input: &'a OwnedValue,
+    ancestors: &'a (AncestorChain, Option<Rc<AncestorChain>>),
+}
+
+impl PlacedFilter<'_> {
+    /// The filter `expr`, a pipe of which re-emitted after an empty stage, with every read of a
+    /// position answered (#9421): over the value alone the reads beside that pipe gave nothing, and
+    /// `.a |= {"w": (.zz[]? | [key]), "x": key}` lost the write. `None` where one cannot be.
+    ///
+    /// Each pipe that moves before it reads is replaced by what it answers at the target
+    /// ([`settle`](Self::settle)); what is left reads only the target's own position, which is
+    /// rewritten as for any other filter ([`position_filter_at`]).
+    #[cold]
+    #[inline(never)]
+    fn eval_settled(
+        &self,
+        expr: &Expr,
+        pos: &UpdatePos<'_>,
+        reentry: Reentry,
+    ) -> Option<Result<Option<OwnedValue>, EvalEscape>> {
+        let written = self.settle(expr)?;
+        if !super::eval_generic::path_context_at_resolvable_past_writes(&written) {
+            return None;
+        }
+        let positioned = position_filter_at::<YqSemantics>(&written, pos).ok()?;
+        let positioned = reroot_positioned_filter::<YqSemantics>(positioned, self.input, reentry);
+        let _scope = yq_rhs_reemit::enter_positioned(&positioned, &written);
+        Some(super::eval_generic::with_absolute_update_base(
+            pos.nested_base(&written),
+            pos.shared_pre(),
+            || {
+                eval_owned_multi_first_as::<YqSemantics>(
+                    &positioned,
+                    Some(&written),
+                    self.input,
+                    reentry,
+                )
+            },
+        ))
+    }
+
+    /// `expr`, which stands at the target, with each pipe in it that reads a position other than
+    /// the target's replaced by its answers.
+    fn settle(&self, expr: &Expr) -> Option<Expr> {
+        if super::eval_generic::path_context_at_resolvable_past_writes(expr) {
+            return Some(expr.clone());
+        }
+        match expr {
+            Expr::Pipe(stages) => self.settle_pipe(expr, stages),
+            Expr::Paren(_)
+            | Expr::Array(_)
+            | Expr::Object(_)
+            | Expr::Comma(_)
+            | Expr::StringInterpolation(_)
+            | Expr::Arithmetic { .. }
+            | Expr::Negate(_)
+            | Expr::Compare { .. }
+            | Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Alternative(..) => {
+                let mut complete = true;
+                let settled = map_subexprs(expr, &mut |part| {
+                    self.settle(part).unwrap_or_else(|| {
+                        complete = false;
+                        part.clone()
+                    })
+                });
+                complete.then_some(settled)
+            }
+            _ => None,
+        }
+    }
+
+    /// [`settle`](Self::settle) for a pipe. One that holds another pipe that may re-emit is not
+    /// one answer: its first stage after the `select`s that head it, which stands at the target
+    /// too, is settled in place, if no later stage reads a position.
+    fn settle_pipe(&self, pipe: &Expr, stages: &[Expr]) -> Option<Expr> {
+        if !super::eval_generic::update_body_can_be_placed(pipe) {
+            return None; // patchcov: coverage tolerate-line reason="defensive: the whole filter can be placed, which admits a pipe in it that moves before it reads only where the pipe can be too"
+        }
+        if !nested_pipe_may_reemit(pipe) {
+            return self.answers(pipe);
+        }
+        let at = stages.iter().position(|stage| {
+            !matches!(
+                unwrap_paren(stage),
+                Expr::Identity | Expr::Builtin(Builtin::Select(_))
+            )
+        })?;
+        let (head, rest) = stages.split_at(at);
+        // What a settled stage holds is a value, which would re-emit after a `select` that matched
+        // nothing.
+        if !head.is_empty() && !self.yields(&Expr::pipe(head.to_vec()))? {
+            return self.answers(pipe);
+        }
+        let (stage, later) = rest.split_first()?;
+        if later.iter().any(needs_path_context) {
+            return None;
+        }
+        let mut settled = head.to_vec();
+        settled.push(self.settle(stage)?);
+        settled.extend_from_slice(later);
+        Some(Expr::pipe(settled))
+    }
+
+    /// What `pipe` answers at the target, yq's empty-stage rule included, as an expression that
+    /// holds the values; `None` where it raises.
+    fn answers(&self, pipe: &Expr) -> Option<Expr> {
+        let mut values = Vec::new();
+        let mut flow = self.run(pipe, &mut |value| {
+            values.push(Expr::tracked_value(value));
+            Demand::Continue
+        });
+        if values.is_empty() && matches!(flow, Flow::Exhausted) {
+            let reemitted =
+                yq_reemit_after_empty_stage_for_fold(pipe, &mut |prefix| self.yields(prefix));
+            if let Some(reemitted) = reemitted {
+                // A stage that re-emits stands nowhere, and so do the stages after it.
+                let _reemit = yq_empty_reemit::enter();
+                flow = eval_each_owned::<YqSemantics>(
+                    &reemitted,
+                    &OwnedValue::Null,
+                    false,
+                    Reentry::REBUILT,
+                    &mut |value| {
+                        values.push(Expr::tracked_value(value));
+                        Demand::Continue
+                    },
+                );
+            }
+        }
+        if !matches!(flow, Flow::Exhausted) {
+            return None;
+        }
+        Some(if values.is_empty() {
+            Expr::Builtin(Builtin::Empty)
+        } else {
+            Expr::comma(values)
+        })
+    }
+
+    /// Whether `pipe` answers anything at the target; `None` where it raises.
+    fn yields(&self, pipe: &Expr) -> Option<bool> {
+        let mut seen = false;
+        let flow = self.run(pipe, &mut |_| {
+            seen = true;
+            Demand::Stop
+        });
+        (!matches!(flow, Flow::Escaped(_))).then_some(seen)
+    }
+
+    fn run(&self, pipe: &Expr, sink: &mut dyn FnMut(OwnedValue) -> Demand) -> Flow {
+        super::eval_generic::eval_placed_update_body::<YqSemantics>(
+            pipe,
+            self.input,
+            self.ancestors,
+            sink,
+        )
     }
 }
 
