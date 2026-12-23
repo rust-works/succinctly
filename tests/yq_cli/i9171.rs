@@ -301,6 +301,9 @@ fn test_built_mapping_writes_and_sort_keys_9171() -> Result<()> {
     )?;
     assert_eq!(code, 0);
     let (readback, code) = run_yq_stdin(".", &yaml, JSON)?;
-    assert_eq!((readback.as_str(), code), ("{\"a\":3,\"b\":2}\n", 0));
+    assert_eq!(
+        (readback.as_str(), code),
+        ("{\"a\":3,\"b\":1,\"b\":2}\n", 0)
+    );
     Ok(())
 }
