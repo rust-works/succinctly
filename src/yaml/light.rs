@@ -15401,9 +15401,17 @@ fn flow_item_of<W: AsRef<[u64]>>(
     shape: YamlCursor<'_, W>,
     marked: YamlCursor<'_, W>,
 ) -> FlowItem {
+    let mut comments = commented.line_comments_raw();
+    let comment = comments.next().map(|first| {
+        comments.fold(String::from(first), |mut joined, next| {
+            joined.push('\n');
+            joined.push_str(next);
+            joined
+        })
+    });
     FlowItem {
         text,
-        comment: commented.line_comment_raw().map(String::from),
+        comment,
         head: marked.head_comment_raw().map(String::from).collect(),
         foot: marked.foot_comment_raw().map(String::from).collect(),
         container: !shape.is_alias()
