@@ -117,7 +117,7 @@ fn eval_all_as_binding_and_union_keep_multifile_presentation_4380() -> Result<()
         (&[f0, f1_pre], &["-0"], ". as $d | $d", "# h0\na: 1 # c0\0---\n# pre1\n# h1\nb: 2 # c1\0"),
         // Dangling alias across documents is expanded to its value (ADR-0018).
         (&["a: &x [1, 2] # ac\nb: *x\n---\nc: *x\n"], &[], ". as $d | $d", "a: &x [1, 2] # ac\nb: *x\n---\nc:\n  - 1\n  - 2\n"),
-        (&["a: &x [1, 2] # ac\nb: *x\n---\nc: *x\n"], &[], ".b, .a", "- 1\n- 2\n---\nnull\n---\n&x [1, 2] # ac\n---\nnull\n"),
+        (&["a: &x [1, 2] # ac\nb: *x\n---\nc: *x\n"], &[], ".b, .a", "[1, 2] # ac\n---\nnull\n---\n&x [1, 2] # ac\n---\nnull\n"),
     ];
     check(
         FILES,

@@ -140,14 +140,15 @@ fn other_shapes_keep_the_answer_they_had_8176() -> Result<()> {
     )?;
     assert_eq!(got.files, ["", "", "<c>3</c>\n"]);
     // A union's later branch sees the earlier one's writes in yq, which prints `a: 1`, `a: 1` and
-    // `b: {c: 2}` with `a: 1`; the writes here are made to a copy of the list.
+    // `b: {c: 2}` with `a: 1`; the writes here are made to a copy of the list, while `b: {c: 2}`
+    // keeps its flow style (#4380).
     let got = run(
         &[],
         "(.a = 1 | del(.)), .",
         "yaml",
         &["a: 1\n", "b: {c: 2}\n"],
     )?;
-    assert_eq!(got.stdout, "a: 1\n---\nb:\n  c: 2\n");
+    assert_eq!(got.stdout, "a: 1\n---\nb: {c: 2}\n");
     Ok(())
 }
 

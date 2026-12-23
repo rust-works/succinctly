@@ -356,8 +356,12 @@ fn marker_comments_that_keep_mains_answer_8201() -> Result<()> {
         &[A, "--- # c\nb: 2\n"],
         "a = 1\n# c\nb = 2\n",
     )?;
-    // yq writes `# c` above `b: 2`.
-    check_inplace(&["ea", "-i"], &[A, "--- # c\nb: 2\n"], "a: 1\n---\nb: 2\n")
+    // Now matches yq (#4380): keeps `# c` above `b: 2`.
+    check_inplace(
+        &["ea", "-i"],
+        &[A, "--- # c\nb: 2\n"],
+        "a: 1\n---\n# c\nb: 2\n",
+    )
 }
 
 #[test]
