@@ -8399,6 +8399,8 @@ does, and differs where one does not: `-o=kyaml` prints a blank line ahead of th
 `filename` is empty over it, as in yq ([#5721](https://github.com/rust-works/succinctly/issues/5721)).
 `-n` is this document too (#7052): `yq -n .` prints a blank line, and every row above differs under `-n` as it does for an empty input.
 An assignment to a literal target (`1 = 5`, `"a" |= 5`, `(1, 2) = 5`) selects no node and returns its context, so `yq -n '1 = 5'` is a blank line as in yq ([#5828](https://github.com/rust-works/succinctly/issues/5828)).
+The update filter or right-hand side still runs on literal and metadata-getter targets (including `style()`, `tag()`, `anchor()`, `alias()`, `line_comment()`, `head_comment()`, `foot_comment()`, `line`, `column`, and under `--eval-all`), propagating errors while leaving the document unchanged on success.
+Because `run_yq_built_collection_update_filter` evaluates those targets on an `OwnedValue` without a YAML cursor, `line` and `column` read `0` and `style()`, `anchor()`, and `*_comment()` read `""` during that check (so e.g. `line |= (1 % .)` on `a: 2` raises modulo-by-zero where yq returns `a: 2`).
 It stays the empty node when it is built into something, as in yq: `[1 = 5]` is a bare `-` and `{"a": (1 = 5)}` is `a:` ([#9106](https://github.com/rust-works/succinctly/issues/9106)).
 `.a == (1 = 5)` is `true` here and `false` in yq, which tells its empty node from the `null` of an absent key.
 `-n -o=xml .` prints nothing in yq and `<!--` / `-->` / `null` here.

@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 
-use crate::run_yq_stdin;
+use crate::{run_jq_stdin_with_stderr, run_yq_stdin, run_yq_stdin_with_stderr};
 
 /// `(filter, stdout)` of `yq -n FILTER`, which `succinctly yq` answers as yq does.
 const ROWS: &[(&str, &str)] = &[
@@ -90,5 +90,193 @@ fn literal_target_assignment_built_into_a_value_stays_empty_5828() -> Result<()>
         let (stdout, code) = run(filter)?;
         assert_eq!((stdout.as_str(), code), (here, 0), "yq -n {filter:?}");
     }
+    Ok(())
+}
+
+/// Literal targets (`1`, `"a"`, `true`, `null`, `[1]`, `{"a": 1}`) and metadata-reader targets
+/// (`style()`, `tag()`, `anchor()`, `alias()`, `line_comment()`, `head_comment()`, `foot_comment()`,
+/// `line`, `column`, `kind`, `is_key`, `document_index`, `file_index`, `filename`, `path`) still
+/// run their update filter or assignment RHS and propagate errors, matching yq v4.53.3.
+#[test]
+fn literal_and_metadata_targets_propagate_errors_5828() -> Result<()> {
+    const DOC: &str = "a: 1\n";
+    const TWO: &str = "a: 1\n---\nb: 2\n";
+    const TWO_LIST: &str = "a: [1]\n---\na: [2]\n";
+    const MODES: &[(&str, &[&str])] = &[(DOC, &[]), (DOC, &["-o=json", "-I=0"]), (DOC, &["-n"])];
+    const ERROR_Z: &[&str] = &[
+        r#"1 |= error("z")"#,
+        r#""a" |= error("z")"#,
+        r#"true |= error("z")"#,
+        r#"null |= error("z")"#,
+        r#"[1] |= error("z")"#,
+        r#"{"a": 1} |= error("z")"#,
+        r#"1 = error("z")"#,
+        r#"1 += error("z")"#,
+        r#"(1, 2) |= error("z")"#,
+        r#"(1, .a) |= error("z")"#,
+        r#"(.a, 1) |= error("z")"#,
+        r#"style() |= error("z")"#,
+        r#"tag() |= error("z")"#,
+        r#"anchor() |= error("z")"#,
+        r#"alias() |= error("z")"#,
+        r#"line_comment() |= error("z")"#,
+        r#"head_comment() |= error("z")"#,
+        r#"foot_comment() |= error("z")"#,
+        r#"style() = error("z")"#,
+        r#"style() += error("z")"#,
+        r#"(.a, style()) |= error("z")"#,
+        r#"(style(), .a) |= error("z")"#,
+        r#"(.a | style) |= error("z")"#,
+        r#"line |= error("z")"#,
+        r#"column |= error("z")"#,
+        r#"kind |= error("z")"#,
+        r#"is_key |= error("z")"#,
+        r#"document_index |= error("z")"#,
+        r#"file_index |= error("z")"#,
+        r#"filename |= error("z")"#,
+        r#"path |= error("z")"#,
+    ];
+    for &filter in ERROR_Z {
+        for &(input, flags) in MODES {
+            let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, flags)?;
+            assert_eq!((stdout.as_str(), code), ("", 1), "{flags:?} {filter}");
+            assert!(stderr.contains('z'), "{flags:?} {filter}: {stderr}");
+        }
+    }
+    // Under `--eval-all`, literal and metadata-reader targets (including navigated pipes) still
+    // run their filter/RHS.
+    for &(filter, input) in &[
+        (r#"1 |= error("z")"#, TWO),
+        (r#""a" |= error("z")"#, TWO),
+        (r#"true |= error("z")"#, TWO),
+        (r#"null |= error("z")"#, TWO),
+        (r#"[1] |= error("z")"#, TWO),
+        (r#"{"a": 1} |= error("z")"#, TWO),
+        (r#"1 = error("z")"#, TWO),
+        (r#"1 += error("z")"#, TWO),
+        (r#"style() |= error("z")"#, TWO),
+        (r#"tag() |= error("z")"#, TWO),
+        (r#"style() = error("z")"#, TWO),
+        (r#"style() += error("z")"#, TWO),
+        (r#"(.a, style()) |= error("z")"#, TWO),
+        (r#"(style(), .a) |= error("z")"#, TWO),
+        (r#"(.a, 1) |= error("z")"#, TWO),
+        (r#"(1, .a) |= error("z")"#, TWO),
+        (r#"(1, 2) |= error("z")"#, TWO),
+        (r#"(.a | style) |= error("z")"#, TWO),
+        (r#"(.a | line) |= error("z")"#, TWO),
+        (r#"(.a | style()) |= error("z")"#, TWO),
+        (r#"(.a | tag()) |= error("z")"#, TWO),
+        (r#"(. | . | style()) |= error("z")"#, TWO),
+        (r#"(.a[0] | style()) |= error("z")"#, TWO_LIST),
+        (r#"(.a[] | style()) |= error("z")"#, TWO_LIST),
+        (r#"line |= error("z")"#, TWO),
+        (r#"column |= error("z")"#, TWO),
+        (r#"kind |= error("z")"#, TWO),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &["--eval-all"])?;
+        assert_eq!((stdout.as_str(), code), ("", 1), "--eval-all {filter}");
+        assert!(stderr.contains('z'), "--eval-all {filter}: {stderr}");
+    }
+    // Bare `style` stays refused as expecting 2 args.
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(r#"style |= error("z")"#, DOC, &[])?;
+    assert_eq!((stdout.as_str(), code), ("", 1), "style |= error(\"z\")");
+    assert!(stderr.contains("expects 2 args"), "{stderr}");
+    // Arithmetic type errors propagate from detached literal and metadata targets.
+    for filter in [
+        r#"1 |= . - "bad""#,
+        r#"1 -= "bad""#,
+        "style() |= . - 1",
+        "style() -= 1",
+        r#"line -= "a""#,
+        r#"column -= "a""#,
+    ] {
+        for &(input, flags) in MODES {
+            let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, flags)?;
+            assert_eq!((stdout.as_str(), code), ("", 1), "{flags:?} {filter}");
+            assert!(!stderr.is_empty(), "{flags:?} {filter}: empty stderr");
+        }
+    }
+    for filter in [
+        r#"1 -= "bad""#,
+        "style() -= 1",
+        r#"line -= "a""#,
+        r#"column -= "a""#,
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, TWO, &["--eval-all"])?;
+        assert_eq!((stdout.as_str(), code), ("", 1), "--eval-all {filter}");
+        assert!(!stderr.is_empty(), "--eval-all {filter}: empty stderr");
+    }
+    Ok(())
+}
+
+/// Successful updates/assignments on literal and metadata-reader targets leave the document
+/// unchanged (and `key` at root / `select(false)` emit zero targets so RHS errors do not fire),
+/// matching yq v4.53.3.
+#[test]
+fn literal_and_metadata_targets_noop_when_rhs_succeeds_or_empty_5828() -> Result<()> {
+    const DOC: &str = "a: 1\n";
+    const TWO: &str = "a: 1\n---\nb: 2\n";
+    for &(filter, expected) in &[
+        (r#"1 |= . + "x""#, DOC),
+        ("style() |= . + 1", DOC),
+        (r#"style() |= . + "x""#, DOC),
+        ("style() = 5", DOC),
+        ("style() |= 5", DOC),
+        ("style() += 5", DOC),
+        (r#"key |= error("z")"#, DOC),
+        (r#"select(false) |= error("z")"#, DOC),
+        ("(.a, style()) |= 5", "a: 5\n"),
+        ("(style(), .a) |= 5", "a: 5\n"),
+        ("(.a, 1) |= 5", "a: 5\n"),
+        ("(1, .a) |= . + 1", "a: 2\n"),
+        ("1 |= (.a = 9) | .a", "1\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+    for &(filter, input) in &[
+        ("1 |= 5", TWO),
+        ("style() |= 5", TWO),
+        ("(.a | length) |= 5", "a:\n  - 1\n---\na:\n  - 2\n"),
+        ("((.a + 1) | style()) |= 5", TWO),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &["--eval-all"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (input, "", 0),
+            "--eval-all {filter}"
+        );
+    }
+    // `jq` mode stays untouched: literal `|=` targets raise `Invalid path expression`.
+    for filter in [
+        r#"1 |= error("z")"#,
+        r#""a" |= error("z")"#,
+        r#"[1] |= error("z")"#,
+        r#"{"a":1} |= error("z")"#,
+    ] {
+        let (stdout, stderr, code) = run_jq_stdin_with_stderr(filter, "null", &[])?;
+        assert_eq!((stdout.as_str(), code), ("", 5), "jq {filter}: {stderr}");
+        assert!(
+            stderr.contains("Invalid path expression"),
+            "jq {filter}: {stderr}"
+        );
+    }
+    for filter in [r#"1 = error("z")"#, r#"1 += error("z")"#] {
+        let (stdout, stderr, code) = run_jq_stdin_with_stderr(filter, "null", &[])?;
+        assert_eq!((stdout.as_str(), code), ("", 5), "jq {filter}: {stderr}");
+        assert!(stderr.contains('z'), "jq {filter}: {stderr}");
+    }
+    let (stdout, stderr, code) =
+        run_jq_stdin_with_stderr(r#"select(false) |= error("z")"#, "null", &[])?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("null\n", "", 0),
+        "jq select(false)"
+    );
     Ok(())
 }
