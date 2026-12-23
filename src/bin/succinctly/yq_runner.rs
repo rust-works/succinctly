@@ -15960,6 +15960,9 @@ struct ResolvedAssignChain {
 /// contains one or more `as` bindings (at the start or part-way through), [`unbound_assign_chain`]
 /// walks the chain stage by stage, tracking lexical bindings and document mutations so later
 /// assignments reading bound variables or computed indices keep their source presentation too.
+///
+/// Without `as`, [`name_computed_targets`] also names the targets of an assignment to a computed
+/// path (`.m[] = .z`), where the document has mis-tagged scalars to keep the text of (#9219).
 fn resolve_computed_assign_value(
     expr: &Expr,
     root: &OwnedValue,
@@ -15971,10 +15974,119 @@ fn resolve_computed_assign_value(
     if has_top_level_as(expr) {
         return unbound_assign_chain(expr, root, tree, alias_groups, int_keys, bail_on_mutation);
     }
-    resolve_first_computed_assign_value(expr, root, tree).map(|expr| ResolvedAssignChain {
+    let valued = resolve_first_computed_assign_value(expr, root, tree);
+    // Asked of the filter as written: a write in a right side is not in the read it resolves to.
+    let named = (!bail_on_mutation && !has_unfollowed_write(expr))
+        .then(|| name_computed_targets(valued.as_ref().unwrap_or(expr), root, tree))
+        .flatten();
+    named.or(valued).map(|expr| ResolvedAssignChain {
         expr,
         pristine_copies: Vec::new(),
     })
+}
+
+/// The path and right side of `stage` where it is an assignment whose path is not static.
+fn computed_target(stage: &Expr) -> Option<(&Expr, &Expr)> {
+    match strip_parens(stage) {
+        Expr::Assign { path, value } if tagged_text_targets(path).is_none() => {
+            Some((path.as_ref(), value.as_ref()))
+        }
+        _ => None,
+    }
+}
+
+/// `expr` with each assignment to a computed path (`.d[.n] = .z`, `.m[] = .z`) rewritten as the
+/// same assignment to the nodes that path names (`.d[0] = .z`, `(.m.t, .m.u) = .z`), so that the
+/// presentation passes follow it as they follow a static one (#9219). Each path is read in the
+/// document the stages before it leave. Only for a document with mis-tagged scalars, whose text
+/// those passes otherwise lose, and with no anchor or alias, through which a write reaches nodes
+/// its path does not name. `None` where one of the paths cannot be told ([`name_targets`]).
+#[cold]
+#[inline(never)]
+fn name_computed_targets(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Option<Expr> {
+    let stages: &[Expr] = match strip_parens(expr) {
+        Expr::Pipe(stages) => &stages[..],
+        lone => std::slice::from_ref(lone),
+    };
+    let last = stages
+        .iter()
+        .rposition(|stage| computed_target(stage).is_some())?;
+    if !tree_has_any_mistagged_spelling(tree) || tree_has_anchor_or_alias(tree) {
+        return None;
+    }
+    // A later stage is checked against every target copied to before it.
+    let most = if stages.len() == 1 { usize::MAX } else { 1024 };
+    let mut named = stages.to_vec();
+    let mut doc = std::borrow::Cow::Borrowed(root);
+    for (at, stage) in stages[..=last].iter().enumerate() {
+        if let Some((path, value)) = computed_target(stage) {
+            named[at] = Expr::Assign {
+                path: Box::new(name_targets(path, value, &doc, most)?),
+                value: Box::new(value.clone()),
+            };
+        }
+        if at < last {
+            let [next] = <[OwnedValue; 1]>::try_from(evaluate_input_quiet(&doc, stage)?).ok()?;
+            doc = std::borrow::Cow::Owned(next);
+        }
+    }
+    Some(Expr::pipe(named))
+}
+
+/// The static targets `path`, assigned `value`, names in `doc`. `None` where that is not certain to
+/// be what the write reaches, or a static path would not say the same: a step that may read more
+/// than values (`select(line_comment == "x")`: `doc` holds no presentation), a number naming a
+/// mapping's key (`.m[.n]`, no string key), and a target around or inside another or the node
+/// `value` reads (`.d[.n] = .d`), which the write changes under the copy. All targets have to be at
+/// one depth, so that none can hold another, and no more than `most`.
+fn name_targets(path: &Expr, value: &Expr, doc: &OwnedValue, most: usize) -> Option<Expr> {
+    let reads_more_than_values = jq::walk::any_subexpr(path, &mut |e| {
+        !matches!(
+            e,
+            Expr::Identity
+                | Expr::Field(_)
+                | Expr::Index { .. }
+                | Expr::IndexExpr { .. }
+                | Expr::Iterate
+                | Expr::Literal(_)
+                | Expr::Arithmetic { .. }
+                | Expr::Paren(_)
+                | Expr::Optional(_)
+                | Expr::Pipe(_)
+                | Expr::Comma(_)
+        )
+    });
+    if reads_more_than_values || strip_parens(path) == strip_parens(value) {
+        return None;
+    }
+    let asked = Expr::Builtin(Builtin::Path(Box::new(path.clone())));
+    let targets = evaluate_input_quiet(doc, &asked)?
+        .iter()
+        .map(|found| {
+            let target = meta_path_from_value(found, doc)?;
+            let keys_are_strings = matches!(found, OwnedValue::Array(steps)
+            if steps.iter().zip(&target).all(|(step, named)| {
+                matches!(step, OwnedValue::String(_)) == matches!(named, MetaPathStep::Key(_))
+            }));
+            keys_are_strings.then_some(target)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let depth = targets.first()?.len();
+    let source = static_nav_steps(value).map(|steps| meta_path_of(&steps));
+    let nested = |target: &Vec<MetaPathStep>| {
+        target.len() != depth
+            || source
+                .as_ref()
+                .is_some_and(|source| source.len() != depth && same_node_or_under(source, target))
+    };
+    if targets.len() > most || targets.iter().any(nested) {
+        return None;
+    }
+    targets
+        .iter()
+        .map(|target| nav_expr_of(target))
+        .collect::<Option<Vec<_>>>()
+        .map(Expr::comma)
 }
 
 /// Whether `expr`'s top-level pipeline contains any `as` binding (at the start, part-way through a
@@ -19781,7 +19893,7 @@ fn may_move_items(expr: &Expr) -> bool {
 }
 
 /// How many nodes the writes and `del`s of `expr` name through a sequence item or a key yq can read
-/// as one. Only static paths are counted: any other path gives up the whole tree's text anyway.
+/// as one. Only static paths are counted: any other gives up all text under the steps it starts with.
 fn item_write_count(expr: &Expr) -> usize {
     let mut count = 0;
     jq::walk::any_subexpr(expr, &mut |e| {
