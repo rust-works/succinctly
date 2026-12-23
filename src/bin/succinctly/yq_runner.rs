@@ -20258,7 +20258,8 @@ fn resolve_fold_target<W: AsRef<[u64]> + Clone>(
     else {
         return None;
     };
-    if condition_has_effect(target)
+    if (is_assign && !cursor.is_container())
+        || condition_has_effect(target)
         || calls_a_def(target)
         || holds_write(target)
         || jq::walk::any_subexpr(target, &mut |e| {

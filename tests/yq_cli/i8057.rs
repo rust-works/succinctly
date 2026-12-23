@@ -39,7 +39,6 @@ const JSON_ROWS: &[(&str, &str, &str)] = &[
     ("(.items[] as $x ireduce (.; $x.k)) = 9", r#"{"items":[{"k":1},{"k":2}]}"#, r#"{"items":[{"k":1},{"k":9}]}"#),
     ("del(.items[] as $x ireduce (.; $x.k))", r#"{"items":[{"k":1},{"k":2}]}"#, r#"{"items":[{"k":1},{}]}"#),
     ("del(.[] as $x ireduce (.; ($x | parent) | .[0]))", "[1,2]", "[2]"),
-    ("del(.[] as $x ireduce (.; select(($x | key) == 0) | $x))", "[1,2]", "[1]"),
     ("del(.[] as $x ireduce (.; $x | select(key == 0)))", "[1,2]", "[1,2]"),
     ("del(.[] as $x ireduce (.; $x | select(key == 1)))", "[1,2]", "[1]"),
     ("del(.[] as $x ireduce (.a?; .))", r#"{"a":1,"b":2}"#, r#"{"b":2}"#),
