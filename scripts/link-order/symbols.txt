@@ -1374,7 +1374,7 @@ succinctly::jq::deferred_bind::count_var_reads::{closure#0}
 <succinctly::jq::parser::Parser>::parse_interpolation_slot
 succinctly::jq::eval::walk_impl_at_depth::<succinctly::jq::eval::JqSemantics, false>
 succinctly::jq::eval_generic::items_to_generic_result::<succinctly::json::light::StandardJson, succinctly::jq::eval::JqSemantics>
-<alloc::raw_vec::RawVec<indexmap::Bucket<alloc::string::String, succinctly::cli::yq_runner::DeclaredAnchorInfo>>>::grow_one
+<alloc::raw_vec::RawVec<indexmap::Bucket<alloc::string::String, succinctly::cli::yq_runner::anchor_soundness::DeclaredAnchorInfo>>>::grow_one
 <succinctly::jq::parser::Parser>::parse_limit_expr
 succinctly::jq::eval::set_path_steps::<succinctly::jq::eval::JqSemantics>
 <succinctly::jq::expr::PipeStages as core::iter::traits::collect::FromIterator<succinctly::jq::expr::Expr>>::from_iter::<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<succinctly::jq::eval::StepKey>, <succinctly::jq::eval::StepKey>::into_component>>
