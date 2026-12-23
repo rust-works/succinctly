@@ -101,7 +101,7 @@ fn literal_target_assignment_built_into_a_value_stays_empty_5828() -> Result<()>
 fn literal_and_metadata_targets_propagate_errors_5828() -> Result<()> {
     const DOC: &str = "a: 1\n";
     const TWO: &str = "a: 1\n---\nb: 2\n";
-    const TWO_LIST: &str = "a: [1]\n---\nb: 2\n";
+    const TWO_LIST: &str = "a: [1]\n---\na: [2]\n";
     const MODES: &[(&str, &[&str])] = &[(DOC, &[]), (DOC, &["-o=json", "-I=0"]), (DOC, &["-n"])];
     const ERROR_Z: &[&str] = &[
         r#"1 |= error("z")"#,
