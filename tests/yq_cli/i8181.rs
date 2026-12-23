@@ -632,9 +632,8 @@ fn lua_over_a_custom_tag_is_a_match_here_where_yq_refuses_8181() -> Result<()> {
     Ok(())
 }
 
-/// `parent` after a document's head comment answers a null node here, so `-i -e -o xml '.a | parent'`
-/// reports no match and leaves the file, where yq reads the document, exits 0 and writes it (main
-/// counted the null as a match through the encoder).
+/// Since #2435, `.a | parent` after a document's head comment vivifies to `{"a":null}`, so
+/// `-i -e -o xml '.a | parent'` matches (exit 0) and writes `<a>null</a>`, as yq v4.53.3 does.
 #[test]
 fn parent_after_a_document_comment_is_no_match_here_8181() -> Result<()> {
     const DOC: &str = "--- # c\na: !!null ''\n";
@@ -642,8 +641,8 @@ fn parent_after_a_document_comment_is_no_match_here_8181() -> Result<()> {
         &["-e", "-i", "-o", "xml", ".a | parent", "f.yaml"],
         &[("f.yaml", DOC)],
     )?;
-    assert_eq!(run.code, Some(1), "{}", run.stderr);
-    assert_eq!(run.stderr, NO_MATCH);
-    assert_eq!(run.read("f.yaml")?, DOC);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.stderr, "");
+    assert!(run.read("f.yaml")?.contains("<a>null</a>"));
     Ok(())
 }

@@ -43443,7 +43443,7 @@ fn test_path_context_cursor_walk_falls_back_2061() -> Result<()> {
         (".a | key", "{}", r#""a""#),
         (".a.b | key", "{}", r#""b""#),
         (".missing | path", r#"{"a":1}"#, r#"["missing"]"#),
-        (".a | parent", "{}", "{}"),
+        (".a | parent", "{}", r#"{"a":null}"#),
         // `parent` back at the root would materialize the whole document --
         // exactly what the bridge already does, and the walk would pay its
         // validity gate on top for a net loss.
@@ -46283,9 +46283,9 @@ fn test_absent_position_keeps_path_context_2416() -> Result<()> {
         (".a.x[] | key", ""),
         (".q[0].r | path", "[\"q\",0,\"r\"]"),
         // succinctly's own answer; see the doc comment for yq's.
-        (".a.x | parent", "{\"b\":1}"),
-        (".a.x.y | parent", "null"),
-        (".a.x.y | parent(2)", "{\"b\":1}"),
+        (".a.x | parent", r#"{"b":1,"x":null}"#),
+        (".a.x.y | parent", r#"{"y":null}"#),
+        (".a.x.y | parent(2)", r#"{"b":1,"x":{"y":null}}"#),
     ] {
         let (output, code) = run_yq_stdin(filter, doc, args)?;
         assert_eq!(code, 0, "`{filter}`: {output:?}");
@@ -46345,28 +46345,25 @@ fn test_absent_position_owned_identity_2472() -> Result<()> {
     for (filter, expected) in [
         // Shape 1: `parent`/`parent(n)` from a possibly-absent position
         // inside a non-navigational stage.
-        (".a.x.y | [path, parent]", "[[\"a\",\"x\",\"y\"],null]"),
+        (".a.x.y | [path, parent]", r#"[["a","x","y"],{"y":null}]"#),
         (".a.x.y | [path, parent(0)]", "[[\"a\",\"x\",\"y\"],null]"),
         (
             ".a.x.y | [path, parent(2)]",
-            "[[\"a\",\"x\",\"y\"],{\"b\":1}]",
+            r#"[["a","x","y"],{"b":1,"x":{"y":null}}]"#,
         ),
         (
             ".a.x.y | [path, parent(3)]",
-            "[[\"a\",\"x\",\"y\"],{\"a\":{\"b\":1}}]",
+            r#"[["a","x","y"],{"a":{"b":1,"x":{"y":null}}}]"#,
         ),
         // Above the document root is nothing at all, the same answer a bare
         // `parent` gives there (#2421).
         (".a.x.y | [path, parent(4)]", "[[\"a\",\"x\",\"y\"]]"),
-        (".a.x | [path, parent]", "[[\"a\",\"x\"],{\"b\":1}]"),
+        (".a.x | [path, parent]", r#"[["a","x"],{"b":1,"x":null}]"#),
         (".a.x | select(parent != null) | key", "\"x\""),
         // succinctly's absent `parent` is `null` where yq's is `{"y":null}`,
         // so this `select` passes here and fails there -- the same #2435
         // divergence, seen through a predicate.
-        (
-            ".a.x.y | select(parent == null) | path",
-            "[\"a\",\"x\",\"y\"]",
-        ),
+        (".a.x.y | select(parent == null) | path", ""),
         // Shape 2: navigation after a non-navigational stage.
         (".a.x | select(true) | .c | key", "\"c\""),
         (".a.x | select(true) | .c | path", "[\"a\",\"x\",\"c\"]"),
@@ -46387,7 +46384,7 @@ fn test_absent_position_owned_identity_2472() -> Result<()> {
         // `[path, parent]` rows above already record.
         (
             ".a.x | {\"p\": parent, \"k\": key}",
-            "{\"p\":{\"b\":1},\"k\":\"x\"}",
+            r#"{"p":{"b":1,"x":null},"k":"x"}"#,
         ),
     ] {
         let (output, code) = run_yq_stdin(filter, doc, args)?;
@@ -46397,9 +46394,15 @@ fn test_absent_position_owned_identity_2472() -> Result<()> {
     // An absent *index* hangs under a real sequence, so the chain's deepest
     // real ancestor is that sequence and `parent` is the sequence itself.
     for (filter, expected) in [
-        (".a[5] | parent", "[1]"),
-        (".a[5] | [path, parent, key]", "[[\"a\",5],[1],5]"),
-        (".a[5] | [path, parent(2)]", "[[\"a\",5],{\"a\":[1]}]"),
+        (".a[5] | parent", "[1,null,null,null,null,null]"),
+        (
+            ".a[5] | [path, parent, key]",
+            r#"[["a",5],[1,null,null,null,null,null],5]"#,
+        ),
+        (
+            ".a[5] | [path, parent(2)]",
+            r#"[["a",5],{"a":[1,null,null,null,null,null]}]"#,
+        ),
     ] {
         let (output, code) = run_yq_stdin(filter, "a: [1]\n", args)?;
         assert_eq!(code, 0, "`{filter}`: {output:?}");
@@ -47058,7 +47061,7 @@ fn test_object_construction_keeps_path_context_2473() -> Result<()> {
         // (`{"b":1,"zz":null}`); succinctly prints the deepest real ancestor.
         (
             ".a.zz | {\"p\": parent, \"k\": key}",
-            "{\"p\":{\"b\":1},\"k\":\"zz\"}",
+            r#"{"p":{"b":1,"zz":null},"k":"zz"}"#,
         ),
     ] {
         let (output, code) = run_yq_stdin(filter, doc, args)?;

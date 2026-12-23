@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 
-use crate::run_yq_stdin;
+use crate::{run_yq_stdin, run_yq_stdin_with_stderr};
 
 const DOC: &str = "a: {k: 1, \"5\": five}\nb: {k: 1}\nq: {\"5\": five, 7: seven, 0x10: h, \"x\": y}\nf: {1.5: x, 1.0: y, 1e3: z}\nt: {!!str 5: s, !!int \"6\": i}\n";
 const ARGS: &[&str] = &["-o=json", "-I=0"];
@@ -76,6 +76,42 @@ fn test_a_computed_mappings_key_types_stay_recorded_2435() -> Result<()> {
             ours, yq,
             "{filter:?} now matches yq: drop it from the limitations"
         );
+    }
+    Ok(())
+}
+
+/// #2435: absent-path `parent`/`parent(n)` vivification (pinned yq v4.53.3).
+#[rustfmt::skip]
+#[test]
+fn test_absent_path_parent_vivifies_2435() -> Result<()> {
+    let base = "a: {}\nz: [1]\n";
+    let rows: &[(&str, &str, &str)] = &[
+        (base, ".a.b | parent | parent", r#"{"a":{"b":null},"z":[1]}"#),
+        (base, ".a.b.c | parent(3)", r#"{"a":{"b":{"c":null}},"z":[1]}"#),
+        (base, ".x.y | parent | parent", r#"{"a":{},"z":[1],"x":{"y":null}}"#),
+        (base, ".z[3].foo | parent | parent", r#"[1,null,null,{"foo":null}]"#),
+        (base, ".a.b | parent | [key, path]", r#"["a",["a"]]"#),
+        (base, ".a.b | parent | .b | parent", r#"{"b":null}"#),
+        (base, ".a.b[2] | parent | parent | parent", r#"{"a":{"b":[null,null,null]},"z":[1]}"#),
+        ("a: {x: 1}\n", ".a[5] | [path, parent, key]", r#"[["a",5],{"x":1,"5":null},5]"#),
+        ("a: 1\n", ".a.b | parent", ""),
+        ("a: ~\n", ".a.b | parent | parent", r#"{"a":{"b":null}}"#),
+        ("a:\n", ".a.b | parent | parent", r#"{"a":{"b":null}}"#),
+        ("a: {b: 1}\n", ".a.x.y | tostring | parent(3)", r#"{"a":{"b":1,"x":{"y":null}}}"#),
+        ("a: {b: 1}\n", "(.a.x | parent) | tostring | parent", r#"{"a":{"b":1,"x":null}}"#),
+        ("a: {b: 1}\n", "(.a.x | parent) | key | parent", r#"{"a":{"b":1,"x":null}}"#),
+        ("a: [{b: 1}]\n", ".a[0].x | [path, parent(2)]", r#"[["a",0,"x"],[{"b":1,"x":null}]]"#),
+        ("a: [{b: 1}, {c: 2}]\n", ".a[1:][0].missing | [path, parent, parent(2), parent(3)]", r#"[["a",0,"missing"],{"c":2,"missing":null},[{"c":2,"missing":null}],{"a":[{"b":1},{"c":2}]}]"#),
+    ];
+    for (doc, filter, want) in rows {
+        let (s, c) = run_yq_stdin(filter, doc, ARGS)?;
+        assert_eq!((s.trim(), c), (*want, 0), "{filter:?} on {doc:?}");
+    }
+    assert_eq!(run_yq_stdin(".a.b | parent", "a: {k: 1}\n---\nz: {}\n", &["ea", "-o=json", "-I=0"])?, ("{\"k\":1,\"b\":null}\n{\"b\":null}\n".into(), 0));
+    assert_eq!(run_yq_stdin(".a.b | parent", base, &[])?, ("b: null\n".into(), 0));
+    for (f, err) in [(".z[-5] | parent", "[-5] out of range, array size is 1"), (".a.b[-1] | parent", "[-1] out of range, array size is 0")] {
+        let (s, e, c) = run_yq_stdin_with_stderr(f, base, ARGS)?;
+        assert!((s.is_empty(), c) == (true, 1) && e.contains(err), "{f}: {e}");
     }
     Ok(())
 }
