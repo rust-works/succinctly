@@ -158,9 +158,18 @@ fn test_sort_keys_keeps_value_aliases_of_a_sorted_mapping_9174() -> Result<()> {
             ("sort_keys(.a)", SORTED),
             // The root is sorted too, which moves `a` above `n`.
             ("sort_keys(..)", "a: &m {zz: 2, p: 1}\nb: *m\nn: &n zz\n"),
-            // yq leaves a sort of the alias itself alone.
+            // Sorting through the alias changes nothing.
             ("sort_keys(.b)", "n: &n zz\na: &m {p: 1, *n: 2}\nb: *m\n"),
         ],
+        &[],
+    )?;
+    // A value written over the alias is kept, though `==` takes `1.0` for the anchor's `1`.
+    check(
+        "n: &n k\na: &m {p: 1, *n : 2}\nb: *m\n",
+        &[(
+            r#".b |= (. | {"p":1.0,"k":2}) | sort_keys(.a)"#,
+            "n: &n k\na: &m {*n: 2, p: 1}\nb:\n  p: 1.0\n  k: 2\n",
+        )],
         &[],
     )?;
     check(

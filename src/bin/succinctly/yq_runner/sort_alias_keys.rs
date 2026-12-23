@@ -49,8 +49,9 @@ fn follow_anchors<'t>(
     }
     if let Some(AnchorMark::Aliases(name)) = tree.anchor_mark() {
         if let Some(anchor) = anchors.get(name.as_str()) {
-            // `==` ignores key order.
-            if *value == *anchor && !values_render_identically(anchor, value) {
+            if equal_but_for_key_order(value, anchor, 0)
+                && !values_render_identically(anchor, value)
+            {
                 *value = anchor.clone();
             }
         }
@@ -80,6 +81,32 @@ fn follow_anchors<'t>(
     if let Some(name) = declared {
         // A redeclaration inside this node is the later one.
         anchors.entry(name).or_insert_with(|| value.clone());
+    }
+}
+
+/// [`values_render_identically`], but for the order of a mapping's keys. `==` would not do: it
+/// takes `1` for `1.0`, so the anchor's value would overwrite one the filter wrote.
+fn equal_but_for_key_order(a: &OwnedValue, b: &OwnedValue, depth: usize) -> bool {
+    if depth >= MAX_VALUE_TREE_DEPTH {
+        return false; // patchcov: coverage tolerate-line reason="defensive: OwnedValue nesting is bounded by MAX_VALUE_TREE_DEPTH (#9174)"
+    }
+    match (a, b) {
+        (OwnedValue::Object(a), OwnedValue::Object(b)) => {
+            a.len() == b.len()
+                && !a.has_shadows()
+                && !b.has_shadows()
+                && a.iter().all(|(key, x)| {
+                    b.get(key)
+                        .is_some_and(|y| equal_but_for_key_order(x, y, depth + 1))
+                })
+        }
+        (OwnedValue::Array(a), OwnedValue::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| equal_but_for_key_order(x, y, depth + 1))
+        }
+        _ => values_render_identically(a, b),
     }
 }
 
