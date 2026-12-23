@@ -1,7 +1,7 @@
-//! #9171 (part 1): scalars copied out of a built sequence or mapping into a new sequence, mapping,
-//! binding, concatenation, `unique`, `flatten`/`flatten(n)` or `map_values(.)` keep their tags,
-//! comments, anchors, quoting and spellings. Every output is captured from yq v4.53.3 and read
-//! back by it.
+//! #9171 (parts 1 and 2): scalars copied out of a built sequence or mapping keep their tags,
+//! comments, anchors, quoting and spellings (part 1), and `with_entries` with `sort_keys`/`del`
+//! plus static writes and `sort_keys(.)`/`sort_keys(..)` after built mappings keep entry
+//! presentation (part 2). Every output is captured from yq v4.53.3 and read back by it.
 
 use anyhow::Result;
 
@@ -149,5 +149,158 @@ fn test_spelled_scalars_anchors_and_soundness_9171() -> Result<()> {
     )?;
     let (stdout, code) = run_yq_stdin("[.c[]] | [.[]]", D, JSON)?;
     assert_eq!((stdout.as_str(), code), ("[1,\"two\",3]\n", 0));
+    Ok(())
+}
+
+/// `with_entries` combined with `sort_keys` or `del` keeps key tags, quotes, comments, and value
+/// presentation without misattributing duplicate keys or dangling aliases (#9171 part 2).
+#[test]
+fn test_with_entries_and_sort_keys_or_del_9171() -> Result<()> {
+    check(
+        "!!int \"1\": b\n",
+        &[
+            ("with_entries(.) | sort_keys(.)", "!!int \"1\": b\n"),
+            ("sort_keys(.) | with_entries(.)", "!!int \"1\": b\n"),
+        ],
+    )?;
+    check(
+        "b: \"1\"\na: 'x' # c\n",
+        &[
+            ("with_entries(.) | sort_keys(.)", "a: 'x' # c\nb: \"1\"\n"),
+            ("sort_keys(.) | with_entries(.)", "a: 'x' # c\nb: \"1\"\n"),
+            ("with_entries(.) | del(.b)", "a: 'x' # c\n"),
+        ],
+    )?;
+    check(
+        "c: 3 # cc\nb: \"1\" # cb\na: 'x' # ca\n",
+        &[
+            (
+                "with_entries(select(.key != \"b\")) | sort_keys(.)",
+                "a: 'x' # ca\nc: 3 # cc\n",
+            ),
+            (
+                "sort_keys(.) | with_entries(select(.key != \"b\"))",
+                "a: 'x' # ca\nc: 3 # cc\n",
+            ),
+        ],
+    )?;
+    check(
+        "b: # kb\n  x: 1 # cx\na: 2 # ca\n",
+        &[
+            (
+                "with_entries(.) | sort_keys(.)",
+                "a: 2 # ca\nb: # kb\n  x: 1 # cx\n",
+            ),
+            (
+                "sort_keys(.) | with_entries(.)",
+                "a: 2 # ca\nb: # kb\n  x: 1 # cx\n",
+            ),
+        ],
+    )?;
+    check(
+        "b:\n  z: \"1\" # cz\n  y: 'x' # cy\na: 2 # ca\n",
+        &[(
+            "with_entries(.) | sort_keys(..)",
+            "a: 2 # ca\nb:\n  y: 'x' # cy\n  z: \"1\" # cz\n",
+        )],
+    )?;
+    check(
+        "b: \"1\" # cb\na: 'x' # ca\n",
+        &[(
+            "with_entries(.key = \"a\" + .key) | sort_keys(.)",
+            "aa: 'x' # ca\nab: \"1\" # cb\n",
+        )],
+    )?;
+    // Non-mapping and `-o=json` stay intact.
+    check(
+        "- a\n- b\n",
+        &[("with_entries(.) | sort_keys(.)", "0: a\n1: b\n")],
+    )?;
+    let (stdout, code) = run_yq_stdin("with_entries(.) | sort_keys(.)", "b: 1\na: 2\n", JSON)?;
+    assert_eq!((stdout.as_str(), code), ("{\"a\":2,\"b\":1}\n", 0));
+    Ok(())
+}
+
+/// Writes and key reorders after a built mapping keep untouched entries' presentation and update
+/// modified entries following yq's rules (#9171 part 2).
+#[test]
+fn test_built_mapping_writes_and_sort_keys_9171() -> Result<()> {
+    let pq = "p: 1 # cp\nq: 'two' # cq\n";
+    let ba = "a: 'x' # ca\nb: \"1\" # cb\n";
+    check(
+        pq,
+        &[
+            ("{\"p\": .p, \"q\": .q} | del(.p)", "q: 'two' # cq\n"),
+            (
+                "{\"p\": .p, \"q\": .q} | .p = 9",
+                "p: 9 # cp\nq: 'two' # cq\n",
+            ),
+            (
+                "{\"p\": .p, \"q\": .q} | .r = 3",
+                "p: 1 # cp\nq: 'two' # cq\nr: 3\n",
+            ),
+            ("{\"p\": .p, \"q\": .q} | del(.p, .q)", "{}\n"),
+            (
+                "{\"p\": .p, \"q\": .q} | .p |= . + 1",
+                "p: 2 # cp\nq: 'two' # cq\n",
+            ),
+        ],
+    )?;
+    check(
+        "n: 1 # cn\nq: 'two' # cq\n",
+        &[(
+            "{\"n\": .n, \"q\": .q} | .n += 1",
+            "n: 2 # cn\nq: 'two' # cq\n",
+        )],
+    )?;
+    check(
+        ba,
+        &[
+            (
+                "{\"b\": .b, \"a\": .a} | sort_keys(.)",
+                "a: 'x' # ca\nb: \"1\" # cb\n",
+            ),
+            (
+                "{\"b\": .b, \"a\": .a} | del(.b) | sort_keys(.)",
+                "a: 'x' # ca\n",
+            ),
+            ("{\"a\": .a} | .b = 1", "a: 'x' # ca\nb: 1\n"),
+        ],
+    )?;
+    check(
+        "a: {z: 1, y: 2}\nb: \"3\" # cb\n",
+        &[(
+            "{\"a\": .a, \"b\": .b} | sort_keys(..)",
+            "a: {y: 2, z: 1}\nb: \"3\" # cb\n",
+        )],
+    )?;
+    check(
+        "l:\n  - z: 1 # cz\n    y: 2 # cy\n",
+        &[(
+            "{\"l\": .l} | sort_keys(..)",
+            "l:\n  - y: 2 # cy\n    z: 1 # cz\n",
+        )],
+    )?;
+    check(
+        "b: \"1\" # cb\n",
+        &[("{\"a\": {\"b\": .b}} | del(.a.b)", "a: {}\n")],
+    )?;
+    // Rebuilding drops outer alias identity cleanly; soundness drops the mismatched `*a`.
+    check(
+        "p: &a 1 # cp\nq: *a\n",
+        &[
+            ("{\"p\": .p, \"q\": .q} | .p = 9", "p: &a 9 # cp\nq: 1\n"),
+            ("{\"p\": .p, \"q\": .q} | del(.p)", "q: 1\n"),
+        ],
+    )?;
+    // Duplicate-key `sort_keys(.)` declines replay in YAML mode and stays readable (ADR-0027 P4).
+    let (yaml, code) = run_yq_stdin(
+        "sort_keys(.) | with_entries(.)",
+        "b: 1\n\"b\": 2 # dup\na: 3\n",
+        &[],
+    )?;
+    assert_eq!(code, 0);
+    let (readback, code) = run_yq_stdin(".", &yaml, JSON)?;
+    assert_eq!((readback.as_str(), code), ("{\"a\":3,\"b\":2}\n", 0));
     Ok(())
 }

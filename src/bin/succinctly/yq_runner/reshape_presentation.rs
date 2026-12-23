@@ -47,12 +47,15 @@ pub(super) fn supported(expr: &Expr) -> bool {
             .is_some_and(|(target, ..)| supported(target)),
         Expr::Paren(inner) => supported(inner),
         // #8140: the value writes of a split comma target may go past a slice.
-        Expr::Pipe(parts) => parts.iter().enumerate().all(|(i, part)| {
-            supported(part)
-                || (sliced_write(part) && parts.iter().any(split_rename))
-                || (entry_selection(part) && after_entry_list(parts, i))
-                || (key_listing_seq_op(part) && after_key_listing(parts, i))
-        }),
+        Expr::Pipe(parts) => {
+            built_mapping_pipe(parts)
+                || parts.iter().enumerate().all(|(i, part)| {
+                    supported(part)
+                        || (sliced_write(part) && parts.iter().any(split_rename))
+                        || (entry_selection(part) && after_entry_list(parts, i))
+                        || (key_listing_seq_op(part) && after_key_listing(parts, i))
+                })
+        }
         Expr::Arithmetic {
             op, left, right, ..
         } => plain_op(op) && operand_supported(left) && operand_supported(right),
@@ -68,6 +71,8 @@ pub(super) fn supported(expr: &Expr) -> bool {
         Expr::Builtin(Builtin::SortBy(f)) => supported(f) || sort_key_filter(f),
         Expr::Builtin(Builtin::GroupBy(f)) => supported(f),
         Expr::Builtin(Builtin::Sort | Builtin::Flatten | Builtin::Pivot) => true,
+        Expr::Builtin(Builtin::SortKeys(Some(path))) => sort_keys_path_ok(path),
+        Expr::Builtin(Builtin::Del(path)) => static_del_path(path),
         Expr::Builtin(Builtin::FlattenDepth(depth)) => is_closed_literal(depth),
         // Paths given as a literal or pure computed keys (such as `[(length - 1)]`, `[]`,
         // non-array/mapping keys, and styled key literals) for `pick` and `omit` (#8266, #8262).
@@ -2351,11 +2356,68 @@ fn is_write_stage(expr: &Expr) -> bool {
     )
 }
 
+/// Whether `path` is a `sort_keys` target replayed here: `.` or `..` (#9171).
+fn sort_keys_path_ok(path: &Expr) -> bool {
+    matches!(
+        unwrap_paren_expr(path),
+        Expr::Identity | Expr::RecursiveDescent
+    )
+}
+
+/// Whether `path` is a non-root static `del` target or comma of them (#9171).
+fn static_del_path(path: &Expr) -> bool {
+    match unwrap_paren_expr(path) {
+        Expr::Comma(parts) => !parts.is_empty() && parts.iter().all(static_del_path),
+        Expr::Identity => false,
+        other => static_path(other),
+    }
+}
+
+/// Whether `expr` constructs a mapping from literal keys and replayable values, without hijacking
+/// `{...} | to_entries` from `source_presentation` (#9171, #9299).
+fn built_object_head(expr: &Expr) -> bool {
+    match unwrap_paren_expr(expr) {
+        Expr::Object(entries) => {
+            !is_closed_literal(expr)
+                && entries.iter().all(|e| {
+                    matches!(e.key, ObjectKey::Literal(_))
+                        && (supported(&e.value) || built_object_head(&e.value))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a mapping write or key reorder stage following a built mapping (#9171).
+fn is_mapping_write_stage(expr: &Expr) -> bool {
+    match unwrap_paren_expr(expr) {
+        Expr::Builtin(Builtin::SortKeys(Some(path))) => sort_keys_path_ok(path),
+        Expr::Builtin(Builtin::Del(path)) => static_del_path(path),
+        Expr::Assign { path, value } => static_path(path) && is_closed_literal(value),
+        Expr::Update { path, filter } => static_path(path) && supported(filter),
+        Expr::CompoundAssign { path, op, value } => {
+            !matches!(op, AssignOp::Mul(flags) if flags.clobber_tags)
+                && !matches!(unwrap_paren_expr(path), Expr::Identity)
+                && static_path(path)
+                && is_closed_literal(value)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `parts` is a built mapping piped into writes or `sort_keys` (#9171).
+fn built_mapping_pipe(parts: &[Expr]) -> bool {
+    parts.len() >= 2
+        && built_object_head(&parts[0])
+        && parts[1..].iter().all(is_mapping_write_stage)
+}
+
 fn has_reshape(expr: &Expr) -> bool {
     match expr {
         // Read-only `group_by` carries per-element handles via `source_presentation` (#9480);
         // only writes combined with `group_by` need whole-tree replay here.
-        Expr::Builtin(Builtin::GroupBy(_)) => false,
+        // Bare `del`/`sort_keys` already reconcile directly without replay (#9171).
+        Expr::Builtin(Builtin::GroupBy(_) | Builtin::Del(_) | Builtin::SortKeys(_)) => false,
         Expr::Builtin(_)
         | Expr::Arithmetic { .. }
         | Expr::MetaAssign {
@@ -2364,6 +2426,7 @@ fn has_reshape(expr: &Expr) -> bool {
         } => true,
         Expr::Pipe(parts) => {
             parts.iter().any(has_reshape)
+                || built_mapping_pipe(parts)
                 || (parts.iter().any(is_group_by) && parts.iter().any(is_write_stage))
         }
         Expr::Paren(inner) => has_reshape(inner),
@@ -3129,7 +3192,7 @@ fn trace_map_seq(
 fn trace_at_depth(
     expr: &Expr,
     input: &ResultWithComments,
-    active_groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+    mut active_groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
     depth: usize,
 ) -> Option<ResultWithComments> {
     if depth >= MAX_VALUE_TREE_DEPTH {
@@ -3225,14 +3288,18 @@ fn trace_at_depth(
                         Expr::Identity
                             | Expr::Assign { .. }
                             | Expr::Update { .. }
+                            | Expr::CompoundAssign { .. }
                             | Expr::MetaAssign {
                                 slot: MetaSlot::KeyName,
                                 ..
                             }
+                            | Expr::Builtin(Builtin::SortKeys(_))
                     )
                 {
                     loaded_groups = None;
-                    alias_guard = None;
+                    active_groups = &[];
+                    drop(alias_guard.take());
+                    alias_guard = Some(succinctly::jq::alias_identity::enter_cleared());
                 }
             }
             drop(alias_guard);
@@ -3487,6 +3554,14 @@ fn trace_at_depth(
         // #9480: `group_by(f)` groups by input index so duplicate values keep their own member
         // presentation (comments, flow style, anchors, tags) without value matching.
         Expr::Builtin(Builtin::GroupBy(f)) => group_by_pair(f, input),
+        // #9171: `sort_keys(.)` and `sort_keys(..)` reorder each mapping's entries while keeping
+        // each entry's key metadata and value tree; duplicate-key mappings decline.
+        Expr::Builtin(Builtin::SortKeys(Some(path))) if sort_keys_path_ok(path) => {
+            let mut result = evaluated(expr, value)?;
+            let recursive = matches!(unwrap_paren_expr(path), Expr::RecursiveDescent);
+            let tree = sort_keys_mapping(value, &mut result, tree, recursive, depth + 1)?;
+            Some((result, tree))
+        }
         // #5003: a picked entry is the document's own node, key and all: its comments, style,
         // anchor and tag come with it, as do the document's head comment and the key's.
         Expr::Builtin(Builtin::Pick(keys)) => pick_pair(keys, input),
@@ -3632,6 +3707,14 @@ fn trace_at_depth(
             let (result, tree) = next(&merged, input)?;
             (evaluated(expr, value)? == result).then_some((result, tree))
         }
+        Expr::CompoundAssign { path, .. }
+            if static_path(path) && !matches!(unwrap_paren_expr(path), Expr::Identity) =>
+        {
+            reconcile_write_pair(expr, input, &[])
+        }
+        Expr::Builtin(Builtin::Del(path)) if static_del_path(path) => {
+            reconcile_write_pair(expr, input, active_groups)
+        }
         // #5439: the node `load` read keeps its presentation where it is written. #8009: so does the
         // node `env(NAME)` decoded, which `|=` writes as `=` does, since it reads nothing of `.a`.
         Expr::Assign { path, value: rhs } | Expr::Update { path, filter: rhs }
@@ -3728,14 +3811,7 @@ fn trace_at_depth(
             Some((result, with_node_at(&base, &names, grouped_tree)?))
         }
         Expr::Assign { .. } | Expr::Update { .. } => {
-            let result = evaluated(expr, value)?;
-            let targets = if active_groups.is_empty() {
-                collect_write_targets(expr, Some(value))?
-            } else {
-                super::collect_write_targets_with_aliases(expr, Some(value), active_groups)?
-            };
-            let meta = reconcile_presentation(value, tree, &result, &targets);
-            Some((result, meta))
+            reconcile_write_pair(expr, input, active_groups)
         }
         // #6089: a renamed key keeps its node: its quoting, anchor and comments move to the new name,
         // and the value under it is untouched.
@@ -3762,6 +3838,90 @@ fn trace_at_depth(
         _ if is_closed_literal(expr) => closed_literal_pair(expr),
         _ => None,
     }
+}
+
+/// Reorder one mapping (or recursively under `..`) to match `result` while keeping each key's
+/// metadata, `copied_merge`, `key_notes`, and value presentation; duplicate-key mappings decline
+/// (#9171).
+#[cold]
+#[inline(never)]
+fn sort_keys_mapping(
+    value: &OwnedValue,
+    result: &mut OwnedValue,
+    tree: &CommentTree,
+    recursive: bool,
+    depth: usize,
+) -> Option<CommentTree> {
+    if depth >= MAX_VALUE_TREE_DEPTH {
+        return None; // patchcov: coverage tolerate-line reason="defensive: OwnedValue nesting is bounded by MAX_VALUE_TREE_DEPTH (#9171)"
+    }
+    match (value, result) {
+        (OwnedValue::Object(before), OwnedValue::Object(sorted)) => {
+            if before.has_shadows() || sorted.has_shadows() || before.len() != sorted.len() {
+                return None;
+            }
+            if before.has_copied_merge() && sorted.contains_key("<<") {
+                sorted.set_copied_merge(true);
+            }
+            keep_key_notes(sorted, before);
+            let mut fields = IndexMap::with_capacity(sorted.len());
+            let mut keys = IndexMap::new();
+            for (key, new_v) in sorted.iter_mut() {
+                let old_v = before.get(key)?;
+                let child = if recursive {
+                    sort_keys_mapping(old_v, new_v, tree.field(key), true, depth + 1)?
+                } else {
+                    tree.field(key).clone()
+                };
+                fields.insert(key.to_owned(), child);
+                if let Some(meta) = tree.key_meta(key) {
+                    keys.insert(key.to_owned(), meta.clone());
+                }
+            }
+            Some(CommentTree::object(tree.meta().clone(), fields, keys))
+        }
+        (OwnedValue::Array(before), OwnedValue::Array(sorted)) if recursive => {
+            let mut items = Vec::with_capacity(sorted.len());
+            for (i, (old_v, new_v)) in before.iter().zip(sorted.make_vec().iter_mut()).enumerate() {
+                items.push(sort_keys_mapping(
+                    old_v,
+                    new_v,
+                    tree.at_index(i),
+                    true,
+                    depth + 1,
+                )?);
+            }
+            Some(CommentTree::array(tree.meta().clone(), items))
+        }
+        _ => Some(tree.clone()),
+    }
+}
+
+/// Replay a static write (`=`, `|=`, `del`, or field compound assignment) via
+/// `reconcile_presentation`, reusing `active_groups` while the tree stays aligned with them (#9171).
+#[cold]
+#[inline(never)]
+fn reconcile_write_pair(
+    expr: &Expr,
+    input: &ResultWithComments,
+    active_groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+) -> Option<ResultWithComments> {
+    let (value, tree) = input;
+    let mut result = evaluated(expr, value)?;
+    if matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::Del(_))) {
+        if let (OwnedValue::Object(before), OwnedValue::Object(after)) = (value, &mut result) {
+            if before.has_copied_merge() && after.contains_key("<<") {
+                after.set_copied_merge(true);
+            }
+        }
+    }
+    let targets = if active_groups.is_empty() {
+        collect_write_targets(expr, Some(value))?
+    } else {
+        super::collect_write_targets_with_aliases(expr, Some(value), active_groups)?
+    };
+    let meta = reconcile_presentation(value, tree, &result, &targets);
+    Some((result, meta))
 }
 
 /// Drop a document-level leading header or `---` preamble carried by a traced node before placing
