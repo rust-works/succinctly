@@ -949,7 +949,7 @@ core::ptr::drop_glue::<alloc::vec::into_iter::IntoIter<(succinctly::jq::value::S
 <clap_builder::parser::parser::Parser>::start_custom_arg
 <clap_builder::builder::command::Command>::_build_self
 <clap_builder::parser::arg_matcher::ArgMatcher>::add_val_to
-succinctly::cli::jq_runner::write_json_string_escaped::<succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>
+succinctly::cli::jq_runner::object_fields::write_json_string_escaped::<succinctly::cli::output::LoudFlushWriter<succinctly::cli::output::JqStdout>>
 <clap_builder::util::flat_map::FlatMap<clap_builder::util::id::Id, clap_builder::parser::matches::matched_arg::MatchedArg>>::remove_entry::<str>
 <clap_builder::parser::parser::Parser>::add_defaults
 succinctly::jq::eval::eval_each_pipe::<alloc::vec::Vec<u64>, succinctly::jq::eval::JqSemantics>
@@ -1328,7 +1328,7 @@ core::slice::sort::shared::smallsort::sort8_stable::<usize, <[usize]>::sort_by<s
 succinctly::jq::eval_generic::iterate_plain_groups::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>
 core::slice::sort::shared::smallsort::small_sort_general::<(&str, u32), <[(&str, u32)]>::sort_unstable_by<succinctly::util::sort::sort_str_pairs::{closure#0}>::{closure#0}>
 succinctly::jq::eval_generic::group_construct::<succinctly::jq::eval::JqSemantics, succinctly::json::light::StandardJson>
-succinctly::cli::jq_runner::write_json_string_escaped::<alloc::vec::Vec<u8>>
+succinctly::cli::jq_runner::object_fields::write_json_string_escaped::<alloc::vec::Vec<u8>>
 <succinctly::jq::value::field_map::FieldMap<succinctly::jq::lazy::JqValue>>::insert_shared_full
 <alloc::vec::Vec<u64> as alloc::vec::spec_extend::SpecExtend<u64, core::iter::adapters::filter_map::FilterMap<alloc::vec::drain::Drain<succinctly::json::light::StandardJson>, succinctly::jq::document::effective_value_cursors_checked<succinctly::json::light::JsonFields>::{closure#2}>>>::spec_extend
 succinctly::jq::eval::value_has_nan_with_stack
