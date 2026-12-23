@@ -117033,23 +117033,46 @@ fn yq_has_built_collection_head_member(path_expr: &Expr) -> bool {
 }
 
 /// Pure yq builtins whose output is a freshly computed value rather than a document node
-/// (#9298, #9369).
+/// (#9298, #9369), including metadata readers (#5828).
 fn yq_computing_builtin(builtin: &Builtin) -> bool {
-    matches!(
-        builtin,
-        Builtin::Length
-            | Builtin::Keys
-            | Builtin::KeysUnsorted
-            | Builtin::ToEntries
-            | Builtin::ToString
-            | Builtin::Sort
-            | Builtin::Reverse
-            | Builtin::Unique
-            | Builtin::Split(_)
-            | Builtin::Upcase
-            | Builtin::Downcase
-            | Builtin::Trim
-    )
+    is_yq_metadata_reader_builtin(builtin)
+        || matches!(
+            builtin,
+            Builtin::Length
+                | Builtin::Keys
+                | Builtin::KeysUnsorted
+                | Builtin::ToEntries
+                | Builtin::ToString
+                | Builtin::Sort
+                | Builtin::Reverse
+                | Builtin::Unique
+                | Builtin::Split(_)
+                | Builtin::Upcase
+                | Builtin::Downcase
+                | Builtin::Trim
+        )
+}
+
+/// Whether `expr` is a literal or a metadata reader (bare or after single-document navigation),
+/// which does not combine across documents, so `--eval-all` updates run their filter on it too
+/// (#5828).
+fn is_yq_literal_or_meta_target(expr: &Expr) -> bool {
+    let is_reader =
+        |e: &Expr| matches!(unwrap_paren(e), Expr::Builtin(b) if is_yq_metadata_reader_builtin(b));
+    fn all_nav(expr: &Expr) -> bool {
+        match unwrap_paren(expr) {
+            Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+            Expr::Pipe(stages) => stages.iter().all(all_nav),
+            _ => false,
+        }
+    }
+    match unwrap_paren(expr) {
+        Expr::Literal(_) => true,
+        Expr::Pipe(stages) => stages
+            .split_last()
+            .is_some_and(|(last, prefix)| is_reader(last) && prefix.iter().all(all_nav)),
+        other => is_reader(other),
+    }
 }
 
 /// Whether `expr` computes a detached value in yq (#9298, #9369).
@@ -117120,7 +117143,7 @@ fn is_yq_computed_update_target_with(expr: &Expr, allow_bare_flatten: bool) -> b
             },
             Some(Expr::Builtin(Builtin::Flatten | Builtin::FlattenDepth(_)))
         );
-    !super::eval_generic::yq_documents_together()
+    (!super::eval_generic::yq_documents_together() || is_yq_literal_or_meta_target(expr))
         && (yq_expr_computes(expr) || bare_flatten)
         && subexpr_ok(expr, bare_flatten, false)
 }
