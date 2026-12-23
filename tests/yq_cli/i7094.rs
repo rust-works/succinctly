@@ -255,13 +255,18 @@ const ROWS: &[(&str, &str, &str)] = &[
         "with(.k; (.x[] as $v | .y += $v) | .z = 2)",
         "x: [1, 2]\nk:\n  y: null\n  z: 2\n",
     ),
+    // The bound node's comment is copied with it (#9166).
+    (
+        "k:\n  x:\n    - \"1\"\n    - \"2\" # two\n",
+        "with(.k; .x[] as $v | .y = $v)",
+        "k:\n  x:\n    - \"1\"\n    - \"2\" # two\n  y: \"2\" # two\n",
+    ),
 ];
 
 /// Recorded differences (`docs/compliance/yq/limitations.md`): the values are the source's as the
 /// node stood before the first write, where yq copies each bound node when its turn comes, so a
-/// write to a node a later value is bound to is seen in yq and not here; and a bound value loses its
-/// comment on the way, as `[.[]]` does (#5429). (input, filter, succinctly's stdout; yq's is in the
-/// comment.)
+/// write to a node a later value is bound to is seen in yq and not here. (input, filter,
+/// succinctly's stdout; yq's is in the comment.)
 const RESIDUAL_ROWS: &[(&str, &str, &str)] = &[
     // yq: "k: {x: [21, 22], y: [1, 12]}\n"
     (
@@ -280,12 +285,6 @@ const RESIDUAL_ROWS: &[(&str, &str, &str)] = &[
         "k: {x: [1, 2]}\n",
         "with(.k; .x[] as $v | .y += [$v] | .x[1] = 9)",
         "k: {x: [1, 9], y: [1, 2]}\n",
-    ),
-    // yq: "k:\n  x:\n    - \"1\"\n    - \"2\" # two\n  y: \"2\" # two\n"
-    (
-        "k:\n  x:\n    - \"1\"\n    - \"2\" # two\n",
-        "with(.k; .x[] as $v | .y = $v)",
-        "k:\n  x:\n    - \"1\"\n    - \"2\" # two\n  y: \"2\"\n",
     ),
 ];
 

@@ -80,6 +80,7 @@ use go_yaml_color::YamlColorizer;
 use input_decode::{TranscodeOptions, TranscodedInput};
 use succinctly::text::stream_region::{current_region, StreamRegion};
 mod ea_presentation;
+mod fold_copies;
 mod reshape_presentation;
 mod source_positions;
 mod source_presentation;
@@ -9826,7 +9827,12 @@ fn assign_reads_tree_by_shape(expr: &Expr) -> bool {
                 static_path_steps(inner, &mut steps)
                     && matches!(steps.last(), Some(PathStep::Key(_)))
             }
-            Expr::Update { .. } | Expr::Identity => true,
+            // A fold that copies nodes is analysed as the write that copies them (#9166).
+            Expr::Update { .. } => {
+                *reads |= fold_copies::is_fold_copy(expr);
+                true
+            }
+            Expr::Identity => true,
             Expr::Paren(inner) | Expr::Optional(inner) | Expr::As { body: inner, .. } => {
                 walk(inner, reads)
             }
@@ -31813,6 +31819,14 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let int_keys_slice = int_mapping_keys.as_deref().unwrap_or(&[]);
     let alias_groups = alias_sync_ctx.map_or(&[][..], |(_, groups, _, _)| groups.as_slice());
 
+    // #9166: a fold that copies document nodes is read by the passes as the one write that copies
+    // them all. Not beside a `<<`, through which a path reaches another mapping's node.
+    let fold_write = presentation_sync_ctx
+        .as_ref()
+        .filter(|_| need_comments && !succinctly::yaml::may_hold_merge_keys(cursor))
+        .and_then(|(pristine_value, tree)| fold_copies::as_one_write(expr, pristine_value, tree));
+    let written = fold_write.as_ref().unwrap_or(expr);
+
     // A value operand that is computed but still names one node (`.b // 0`, `select(true)`) or
     // runs under `as` bindings (#5249, #8516, #8742) is resolved into static reads for staged
     // reconciliation and the three presentation passes below. Resolved before `alias_identity` is
@@ -31822,9 +31836,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         .as_ref()
         .filter(|_| need_comments)
         .and_then(|(pristine_value, _)| {
-            resolve_data_dels(expr, cursor, pristine_value, has_aliases)
+            resolve_data_dels(written, cursor, pristine_value, has_aliases)
         });
-    let analysed = resolved_del.as_ref().unwrap_or(expr);
+    let analysed = resolved_del.as_ref().unwrap_or(written);
     let resolved_chain = if need_comments {
         presentation_sync_ctx
             .as_ref()
@@ -32665,15 +32679,20 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // The same for a scalar's source spelling (#2875): not gated on `has_aliases`, since a
     // document with no alias in it still holds `a:` and `a: ~`.
     if let Some((pristine_value, pristine_tree)) = presentation_sync_ctx.as_ref() {
-        let unfollowed = has_unfollowed_write(expr);
+        let unfollowed = has_unfollowed_write(written);
         if let Ok(docs) = &mut docs {
             for (value, comments) in docs.iter_mut() {
                 if !staged.get() || unfollowed {
                     if !appended_all || unfollowed {
-                        drop_replaced_tagged_text(expr, pass_expr, Some(pristine_value), comments);
+                        drop_replaced_tagged_text(
+                            written,
+                            pass_expr,
+                            Some(pristine_value),
+                            comments,
+                        );
                     }
                     propagate_assign_spellings(
-                        expr,
+                        written,
                         pass_expr,
                         value,
                         pristine_value,
