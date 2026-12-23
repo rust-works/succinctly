@@ -5,10 +5,12 @@
 //! them. Only the run of `sort_keys` stages the filter ends with is covered: a later stage may add a
 //! key, which yq leaves where the write put it.
 
-use succinctly::jq::eval_generic::CommentTree;
+use std::collections::HashMap;
+
+use succinctly::jq::eval_generic::{AnchorMark, CommentTree};
 use succinctly::jq::{Builtin, Expr, ObjectMap, OwnedValue, MAX_VALUE_TREE_DEPTH};
 
-use super::ResultWithComments;
+use super::{values_render_identically, ResultWithComments};
 
 /// Puts each mapping that a trailing `sort_keys` of `expr` sorted into yq's order.
 #[cold]
@@ -22,10 +24,62 @@ pub(super) fn sort_alias_keys(expr: &Expr, docs: &mut [ResultWithComments]) {
         Expr::Pipe(parts) => &parts[..],
         other => std::slice::from_ref(other),
     };
-    for steps in stages.iter().rev().map_while(sorted_target) {
-        for (value, tree) in docs.iter_mut() {
-            walk(value, tree, &steps, 0);
+    let targets: Vec<_> = stages.iter().rev().map_while(sorted_target).collect();
+    for (value, tree) in docs.iter_mut() {
+        let mut changed = false;
+        for steps in &targets {
+            walk(value, tree, steps, &mut changed, 0);
         }
+        if changed {
+            follow_anchors(value, tree, &mut HashMap::new(), 0);
+        }
+    }
+}
+
+/// Gives each alias that differs from its anchor only in key order the anchor's value, in one pass
+/// in document order. The soundness pass drops an alias whose entries are ordered differently.
+fn follow_anchors<'t>(
+    value: &mut OwnedValue,
+    tree: &'t CommentTree,
+    anchors: &mut HashMap<&'t str, OwnedValue>,
+    depth: usize,
+) {
+    if depth >= MAX_VALUE_TREE_DEPTH {
+        return; // patchcov: coverage tolerate-line reason="defensive: OwnedValue nesting is bounded by MAX_VALUE_TREE_DEPTH (#9174)"
+    }
+    if let Some(AnchorMark::Aliases(name)) = tree.anchor_mark() {
+        if let Some(anchor) = anchors.get(name.as_str()) {
+            // `==` ignores key order.
+            if *value == *anchor && !values_render_identically(anchor, value) {
+                *value = anchor.clone();
+            }
+        }
+        return;
+    }
+    let declared = tree.declared_anchor();
+    if let Some(name) = declared {
+        anchors.remove(name);
+    }
+    match value {
+        OwnedValue::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                // A key's `&name` shadows an earlier value's.
+                if let Some(name) = tree.key_anchor(key) {
+                    anchors.remove(name);
+                }
+                follow_anchors(child, tree.field(key), anchors, depth + 1);
+            }
+        }
+        OwnedValue::Array(items) => {
+            for (i, child) in items.make_vec().iter_mut().enumerate() {
+                follow_anchors(child, tree.at_index(i), anchors, depth + 1);
+            }
+        }
+        _ => {}
+    }
+    if let Some(name) = declared {
+        // A redeclaration inside this node is the later one.
+        anchors.entry(name).or_insert_with(|| value.clone());
     }
 }
 
@@ -66,14 +120,21 @@ fn push_steps<'e>(path: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
     }
 }
 
-/// Reorders each mapping `steps` reach from `value`, whose presentation is `tree`.
-fn walk(value: &mut OwnedValue, tree: &CommentTree, steps: &[&Expr], depth: usize) {
+/// Reorders each mapping `steps` reach from `value`, whose presentation is `tree`, and sets
+/// `changed` if one may have moved.
+fn walk(
+    value: &mut OwnedValue,
+    tree: &CommentTree,
+    steps: &[&Expr],
+    changed: &mut bool,
+    depth: usize,
+) {
     if depth >= MAX_VALUE_TREE_DEPTH {
         return; // patchcov: coverage tolerate-line reason="defensive: OwnedValue nesting is bounded by MAX_VALUE_TREE_DEPTH (#9174)"
     }
     let Some((step, rest)) = steps.split_first() else {
         if let OwnedValue::Object(map) = value {
-            reorder(map, tree);
+            *changed |= reorder(map, tree);
         }
         return;
     };
@@ -81,13 +142,13 @@ fn walk(value: &mut OwnedValue, tree: &CommentTree, steps: &[&Expr], depth: usiz
         Expr::Field(name) => {
             if let OwnedValue::Object(map) = value {
                 if let Some(child) = map.get_mut(name.as_str()) {
-                    walk(child, tree.field(name), rest, depth + 1);
+                    walk(child, tree.field(name), rest, changed, depth + 1);
                 }
             }
         }
         Expr::Index { idx, .. } => {
             if let OwnedValue::Array(items) = value {
-                let items = items.make_vec();
+                let mut items = items.make_vec();
                 let back = usize::try_from(idx.unsigned_abs()).unwrap_or(usize::MAX);
                 let at = if *idx < 0 {
                     items.len().checked_sub(back)
@@ -96,20 +157,20 @@ fn walk(value: &mut OwnedValue, tree: &CommentTree, steps: &[&Expr], depth: usiz
                 };
                 if let Some(at) = at {
                     if let Some(child) = items.get_mut(at) {
-                        walk(child, tree.at_index(at), rest, depth + 1);
+                        walk(child, tree.at_index(at), rest, changed, depth + 1);
                     }
                 }
             }
         }
         Expr::Iterate => for_each_child(value, tree, |child, sub| {
-            walk(child, sub, rest, depth + 1);
+            walk(child, sub, rest, changed, depth + 1);
         }),
         // `..` or `...`: the node itself, then the same from each child.
         _ => {
             for_each_child(value, tree, |child, sub| {
-                walk(child, sub, steps, depth + 1);
+                walk(child, sub, steps, changed, depth + 1);
             });
-            walk(value, tree, rest, depth + 1);
+            walk(value, tree, rest, changed, depth + 1);
         }
     }
 }
@@ -136,10 +197,10 @@ fn for_each_child(
 
 /// Sorts `map` by each key's anchor name where `tree` writes it as an alias, else by its text. yq
 /// writes one entry over another where two names are equal; every entry is kept here. A mapping
-/// with a repeated key is left in the evaluator's order.
-fn reorder(map: &mut ObjectMap, tree: &CommentTree) {
+/// with a repeated key is left in the evaluator's order. `true` if the mapping was re-sorted.
+fn reorder(map: &mut ObjectMap, tree: &CommentTree) -> bool {
     if map.has_shadows() || !map.keys().any(|key| tree.key_alias(key).is_some()) {
-        return;
+        return false;
     }
     let copied_merge = map.has_copied_merge();
     let key_notes = map.key_notes().cloned();
@@ -157,4 +218,5 @@ fn reorder(map: &mut ObjectMap, tree: &CommentTree) {
     if let Some(key_notes) = key_notes {
         map.set_key_notes(key_notes);
     }
+    true
 }

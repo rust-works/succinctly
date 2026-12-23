@@ -146,3 +146,45 @@ fn test_sort_keys_through_a_select_with_an_alias_key_9174() -> Result<()> {
         &[],
     )
 }
+
+/// A value alias of a re-sorted mapping takes the anchor's order and stays an alias.
+#[test]
+fn test_sort_keys_keeps_value_aliases_of_a_sorted_mapping_9174() -> Result<()> {
+    const DOC: &str = "n: &n zz\na: &m {p: 1, *n : 2}\nb: *m\n";
+    const SORTED: &str = "n: &n zz\na: &m {*n: 2, p: 1}\nb: *m\n";
+    check(
+        DOC,
+        &[
+            ("sort_keys(.a)", SORTED),
+            // The root is sorted too, which moves `a` above `n`.
+            ("sort_keys(..)", "a: &m {zz: 2, p: 1}\nb: *m\nn: &n zz\n"),
+            // yq leaves a sort of the alias itself alone.
+            ("sort_keys(.b)", "n: &n zz\na: &m {p: 1, *n: 2}\nb: *m\n"),
+        ],
+        &[],
+    )?;
+    check(
+        DOC,
+        &[(
+            "sort_keys(.a)",
+            "n = zz\na.zz = 2\na.p = 1\nb.zz = 2\nb.p = 1\n",
+        )],
+        &["-o", "props"],
+    )?;
+    check(
+        "n: &n zz\na: &m {x: {p: 1, *n : 2}}\nb: *m\n",
+        &[(
+            ".a.x |= sort_keys(.)",
+            "n: &n zz\na: &m {x: {*n: 2, p: 1}}\nb: *m\n",
+        )],
+        &[],
+    )?;
+    check(
+        "n: &n zz\na: &m {p: 1, *n : 2}\nl: [*m, 3]\nc: &m {r: 3, q: 4}\nd: *m\n",
+        &[(
+            "sort_keys(.a)",
+            "n: &n zz\na: &m {*n: 2, p: 1}\nl: [*m, 3]\nc: &m {r: 3, q: 4}\nd: *m\n",
+        )],
+        &[],
+    )
+}
