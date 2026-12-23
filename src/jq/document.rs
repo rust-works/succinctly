@@ -962,6 +962,12 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         false
     }
 
+    /// Whether this cursor's document was read with no header set aside, as after a byte-order
+    /// mark (#7089). `false` for formats with no such mode.
+    fn follows_byte_order_mark(&self) -> bool {
+        false
+    }
+
     /// Whether this cursor is an element of a sequence in a document that holds comments, whose
     /// head and foot comments [`Self::stream_yaml_as_document`] writes for a container (#8498).
     /// `false` for formats with no comments.
@@ -7947,6 +7953,9 @@ mod element_index_defaults_tests {
         let json = br"null";
         let index = JsonIndex::build(json);
         assert!(!super::DocumentCursor::is_header_only_document(
+            &index.root(json)
+        ));
+        assert!(!super::DocumentCursor::follows_byte_order_mark(
             &index.root(json)
         ));
     }

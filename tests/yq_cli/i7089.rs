@@ -11,7 +11,7 @@
 
 use anyhow::Result;
 
-use crate::run_yq_stdin;
+use crate::{run_yq_files, run_yq_stdin};
 
 const F: &str = r#"[head_comment, foot_comment] + [.. | select(tag=="!!map") | keys[] | [head_comment, foot_comment]] + [.. | select(tag=="!!seq") | .[] | [head_comment, foot_comment]]"#;
 
@@ -1037,6 +1037,356 @@ fn scalar_and_flow_root_two_block_head_writes_unwrap_and_no_header_7089() -> Res
             &["--header-preprocess=false", "--unwrapScalar=false"],
             ".",
             "# c1# c2\n5\n",
+        ),
+    ];
+    for &(bom, text, flags, filter, expected) in rows {
+        let input = if bom {
+            format!("\u{feff}{text}")
+        } else {
+            text.to_string()
+        };
+        let (out, status) = run_yq_stdin(filter, &input, flags)?;
+        assert_eq!(
+            (out.as_str(), status),
+            (expected, 0),
+            "{filter} {flags:?} on {text:?} (bom: {bom})"
+        );
+    }
+    Ok(())
+}
+
+/// Collections built from a BOM-prefixed scalar root keep the head comment the mark left on the
+/// node (`[.]` -> `# lead` / `- 5`, `{"x": .}` -> `x: 5` / `# lead`), while inputs without a mark
+/// drop it. Rows are captured live from yq v4.53.3.
+#[test]
+fn collection_built_from_bom_scalar_root_keeps_head_comment_7089() -> Result<()> {
+    let rows: &[(bool, &str, &[&str], &str, &str)] = &[
+        (true, "# lead\n5\n", &[], "[.]", "# lead\n- 5\n"),
+        (true, "# lead\n5\n", &["-P"], "[.]", "# lead\n- 5\n"),
+        (true, "# lead\n5\n", &["-N"], "[.]", "# lead\n- 5\n"),
+        (true, "# lead\n5\n", &["-o=json", "-I0"], "[.]", "[5]\n"),
+        (
+            true,
+            "# lead\n5\n",
+            &["--unwrapScalar=false"],
+            "[.]",
+            "# lead\n- 5\n",
+        ),
+        (true, "# lead\n5\n", &[], "[., 6]", "# lead\n- 5\n- 6\n"),
+        (true, "# lead\n5\n", &[], "[., 5]", "# lead\n- 5\n- 5\n"),
+        (true, "# lead\n5\n", &[], "{\"x\": .}", "x: 5\n# lead\n"),
+        (true, "# lead\n5\n", &["-P"], "{\"x\": .}", "x: 5\n# lead\n"),
+        (true, "# lead\n5\n", &[], ". | [.]", "# lead\n- 5\n"),
+        (true, "# lead\n5\n", &[], "[1, .]", "- 1\n# lead\n- 5\n"),
+        (
+            true,
+            "# lead\n5\n",
+            &[],
+            "{\"a\": 1, \"x\": .}",
+            "a: 1\nx: 5\n# lead\n",
+        ),
+        (true, "# lead\n5\n", &[], "[. + 1]", "# lead\n- 6\n"),
+        (true, "# lead\n5\n", &[], "[.] | to_yaml", "# lead\n- 5\n\n"),
+        (
+            true,
+            "# lead\n5\n",
+            &[],
+            "{\"x\": .} | to_yaml",
+            "x: 5\n# lead\n\n",
+        ),
+        (true, "# lead\n5\n", &[], "{\"x\": .} | .x", "5\n"),
+        (true, "# lead\n5\n", &[], "[.] | .[0]", "5\n"),
+        (true, "# lead\n5\n", &["-o=props"], "[.]", "# lead\n0 = 5\n"),
+        (
+            true,
+            "# lead\n5\n",
+            &["-o=kyaml"],
+            "[.]",
+            "[\n  # lead\n  5,\n]\n",
+        ),
+        (true, "# lead\n\"s\"\n", &[], "[.]", "# lead\n- \"s\"\n"),
+        (true, "# lead\n\"s\"\n", &["-P"], "[.]", "# lead\n- s\n"),
+        (
+            true,
+            "# lead\n\"s\"\n",
+            &[],
+            "{\"x\": .}",
+            "x: \"s\"\n# lead\n",
+        ),
+        (
+            true,
+            "# lead\n\"s\"\n",
+            &["-P"],
+            "{\"x\": .}",
+            "x: s\n# lead\n",
+        ),
+        (true, "# lead\ntrue\n", &[], "[.]", "# lead\n- true\n"),
+        (true, "# lead\nnull\n", &[], "[.]", "# lead\n- null\n"),
+        (
+            true,
+            "# lead\nnull\n",
+            &[],
+            "{\"x\": .}",
+            "x: null\n# lead\n",
+        ),
+        (
+            true,
+            "# lead\n5\n# foot\n",
+            &[],
+            "[.]",
+            "# lead\n- 5\n# foot\n",
+        ),
+        (
+            true,
+            "# lead\n5 # line\n",
+            &[],
+            "[.]",
+            "# lead\n- 5 # line\n",
+        ),
+        (
+            true,
+            "# lead\n5 # line\n",
+            &[],
+            "{\"x\": .}",
+            "x: 5 # line\n# lead\n",
+        ),
+        (true, "# lead\n---\n5\n", &[], "[.]", "# lead\n- 5\n"),
+        (true, "---\n# lead\n5\n", &[], "[.]", "# lead\n- 5\n"),
+        (true, "# lead\n\n5\n", &[], "[.]", "# lead\n- 5\n"),
+        (true, "# c1\n\n# c2\n5\n", &[], "[.]", "# c1# c2\n- 5\n"),
+        (
+            true,
+            "# c1\n\n# c2\n5\n",
+            &[],
+            "{\"x\": .}",
+            "x: 5\n# c1# c2\n",
+        ),
+        (
+            true,
+            "# c1\n---\n# c2\n\n5\n",
+            &[],
+            "[.]",
+            "# c1\n- 5\n# c2\n",
+        ),
+        (
+            true,
+            "# lead\n5\n",
+            &["-o=json", "-I0"],
+            "[.] | head_comment",
+            "\"\"\n",
+        ),
+        // Non-BOM controls: header preprocessing leaves the constructed collection bare.
+        (false, "# lead\n5\n", &[], "[.]", "- 5\n"),
+        (false, "# lead\n5\n", &["-P"], "[.]", "- 5\n"),
+        (false, "# lead\n5\n", &[], "{\"x\": .}", "x: 5\n"),
+        (false, "# lead\n5\n", &[], "[., 6]", "- 5\n- 6\n"),
+        (false, "# lead\nnull\n", &[], "[.]", "- null\n"),
+        (false, "# lead\nnull\n", &[], "{\"x\": .}", "x: null\n"),
+    ];
+    for &(bom, text, flags, filter, expected) in rows {
+        let input = if bom {
+            format!("\u{feff}{text}")
+        } else {
+            text.to_string()
+        };
+        let (out, status) = run_yq_stdin(filter, &input, flags)?;
+        assert_eq!(
+            (out.as_str(), status),
+            (expected, 0),
+            "{filter} {flags:?} on {text:?} (bom: {bom})"
+        );
+    }
+    Ok(())
+}
+
+/// Behind a byte-order mark, a YAML text holding only comments and blank lines (no `---` or `...`
+/// line) decodes to no document at all, matching the synthesized empty document across reads,
+/// writes, constructions, and metadata getters. Non-BOM inputs and `--header-preprocess=false`
+/// keep their comments. Rows are captured live from yq v4.53.3.
+#[test]
+fn comment_only_bom_document_is_empty_7089() -> Result<()> {
+    let rows: &[(bool, &str, &[&str], &str, &str)] = &[
+        (true, "# lead\n", &[], ".", "\n"),
+        (true, "# lead\n", &["-P"], ".", "\n"),
+        (true, "# lead\n", &["--unwrapScalar=false"], ".", "\n"),
+        (true, "# lead\n", &["-N"], ".", "\n"),
+        (true, "# lead\n", &["-o=props"], ".", "\n"),
+        (true, "# lead\n", &["-o=json", "-I0"], ".", "null\n"),
+        (true, "# lead\n", &[], ".a = 1", "a: 1\n"),
+        (true, "# lead\n", &[], ".[0] = 1", "- 1\n"),
+        (true, "# lead\n", &[], ". * {\"z\": 1}", "z: 1\n"),
+        (true, "# lead\n", &[], ". *+ {\"z\": 1}", "z: 1\n"),
+        (true, "# lead\n", &[], ". = 5", "5\n"),
+        (true, "# lead\n", &[], ". = {\"a\": 1}", "a: 1\n"),
+        (true, "# lead\n", &[], ". = [1]", "- 1\n"),
+        (true, "# lead\n", &[], "[.]", "-\n"),
+        (true, "# lead\n", &[], "{\"x\": .}", "x:\n"),
+        (
+            true,
+            "# lead\n",
+            &["-o=json", "-I0"],
+            "head_comment",
+            "\"\"\n",
+        ),
+        (true, "# lead\n", &["-o=json", "-I0"], "tag", "\"!!null\"\n"),
+        (true, "# lead\n", &["-o=json", "-I0"], "line", "0\n"),
+        (true, "# lead\n", &["-o=json", "-I0"], "column", "0\n"),
+        (true, "# a\n# b\n", &[], ".a = 1", "a: 1\n"),
+        (true, "# c1\n\n# c2\n", &[], ".a = 1", "a: 1\n"),
+        (true, "# lead", &[], ".a = 1", "a: 1\n"),
+        (true, "# lead\n\n", &[], ".a = 1", "a: 1\n"),
+        (true, "\n# lead\n", &[], ".a = 1", "a: 1\n"),
+        (true, "# lead\n\t\n#2\n", &[], ".a = 1", "a: 1\n"),
+        (true, "\u{feff}# lead\n", &[], ".a = 1", "a: 1\n"),
+        (true, "# lead\n---\n", &[], ".", "\n"),
+        // Non-BOM and `--header-preprocess=false` controls keep their comments.
+        (false, "# lead\n", &[], ".", "# lead\n"),
+        (false, "# lead\n", &[], ".a = 1", "# lead\na: 1\n"),
+        (
+            false,
+            "# lead\n",
+            &["--header-preprocess=false"],
+            ".",
+            "# lead\n",
+        ),
+        (
+            false,
+            "# lead\n",
+            &["--header-preprocess=false"],
+            ".a = 1",
+            "# lead\na: 1\n",
+        ),
+    ];
+    for &(bom, text, flags, filter, expected) in rows {
+        let input = if bom {
+            format!("\u{feff}{text}")
+        } else {
+            text.to_string()
+        };
+        let (out, status) = run_yq_stdin(filter, &input, flags)?;
+        assert_eq!(
+            (out.as_str(), status),
+            (expected, 0),
+            "{filter} {flags:?} on {text:?} (bom: {bom})"
+        );
+    }
+    let (out, status) = run_yq_stdin(".", "\u{feff}# lead\n", &["-e"])?;
+    assert_eq!((out.as_str(), status), ("\n", 1));
+    // Inputs yq rejects are not cleared as comment-only documents.
+    for bad in ["# lead\n...\n", "# lead\n\t\n"] {
+        let (_, status) = run_yq_stdin(".", &format!("\u{feff}{bad}"), &[])?;
+        assert_ne!(status, 0, "expected error on {bad:?}");
+    }
+    Ok(())
+}
+
+/// Multi-file runs treat BOM comment-only files like empty files (so a run of only empty,
+/// BOM-only, and BOM comment-only files emits one empty document, while a non-BOM comment-only
+/// file keeps its document). Rows are captured live from yq v4.53.3.
+#[test]
+fn multi_file_comment_only_bom_documents_are_empty_7089() -> Result<()> {
+    let dir = tempfile::TempDir::new()?;
+    let write = |name: &str, bytes: &[u8]| -> Result<std::path::PathBuf> {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes)?;
+        Ok(path)
+    };
+    let bom_c = write("bom_c.yaml", "\u{feff}# lead\n".as_bytes())?;
+    let bom_c2 = write("bom_c2.yaml", "\u{feff}# other\n".as_bytes())?;
+    let empty = write("empty.yaml", b"")?;
+    let bom_only = write("bom_only.yaml", "\u{feff}".as_bytes())?;
+    let a1 = write("a1.yaml", b"a: 1\n")?;
+    let non_bom_c = write("non_bom_c.yaml", b"# lead\n")?;
+    for (files, filter, want) in [
+        ([&bom_c, &bom_c2], ".", "\n"),
+        ([&bom_c, &bom_c2], ".a = 1", "a: 1\n"),
+        ([&empty, &bom_c], ".", "\n"),
+        ([&bom_c, &a1], ".", "a: 1\n"),
+        ([&bom_c, &bom_only], ".", "\n"),
+        ([&non_bom_c, &a1], ".", "# lead\n---\na: 1\n"),
+    ] {
+        let refs = [files[0].as_path(), files[1].as_path()];
+        let (out, err, status) = run_yq_files(filter, &refs, &[])?;
+        assert_eq!(
+            (out.as_str(), status),
+            (want, 0),
+            "{filter} {refs:?}: {err}"
+        );
+    }
+    Ok(())
+}
+
+/// A BOM-prefixed `null` root merged into a mapping or sequence keeps its leading comment (and
+/// foot comment), matching yq v4.53.3 (fixed by #7240 and pinned here for #7089).
+#[test]
+fn bom_null_root_merged_keeps_head_comment_7089() -> Result<()> {
+    let rows: &[(bool, &str, &[&str], &str, &str)] = &[
+        (
+            true,
+            "# lead\nnull\n",
+            &[],
+            ". * {\"z\": 1}",
+            "# lead\nz: 1\n",
+        ),
+        (
+            true,
+            "# lead\nnull\n",
+            &["-P"],
+            ". * {\"z\": 1}",
+            "# lead\nz: 1\n",
+        ),
+        (
+            true,
+            "# lead\nnull\n",
+            &[],
+            ". *+ {\"z\": 1}",
+            "# lead\nz: 1\n",
+        ),
+        (
+            true,
+            "# lead\nnull\n",
+            &[],
+            ". *n {\"z\": 1}",
+            "# lead\nz: 1\n",
+        ),
+        (
+            true,
+            "# lead\nnull\n",
+            &[],
+            ". *? {\"z\": 1}",
+            "# lead\n{}\n",
+        ),
+        (true, "# lead\nnull\n", &[], ". * [1]", "# lead\n- 1\n"),
+        (true, "# lead\nnull\n", &[], ".a = 1", "# lead\na: 1\n"),
+        (true, "# lead\nnull\n", &[], ".[0] = 1", "# lead\n- 1\n"),
+        (true, "# lead\n~\n", &[], ". * {\"z\": 1}", "# lead\nz: 1\n"),
+        (
+            true,
+            "# c1\n\n# c2\nnull\n",
+            &[],
+            ". * {\"z\": 1}",
+            "# c1# c2\nz: 1\n",
+        ),
+        (
+            true,
+            "# lead\nnull\n# foot\n",
+            &[],
+            ". * {\"z\": 1}",
+            "# lead\nz: 1\n# foot\n",
+        ),
+        (
+            false,
+            "# lead\nnull\n",
+            &[],
+            ". * {\"z\": 1}",
+            "# lead\nz: 1\n",
+        ),
+        (
+            false,
+            "# lead\nnull\n",
+            &[],
+            ". *+ {\"z\": 1}",
+            "# lead\nz: 1\n",
         ),
     ];
     for &(bom, text, flags, filter, expected) in rows {

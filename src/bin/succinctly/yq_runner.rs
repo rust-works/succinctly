@@ -2065,6 +2065,19 @@ fn empty_input_reads_as(
             bytes.truncate(nul);
         }
     }
+    // #7089: after a byte-order mark yq sets no header aside, so a YAML text holding only
+    // comments and blank lines (no `---` or `...` line) decodes to no document at all -- the same
+    // synthesized empty document as an empty file (unlike `--header-preprocess=false`, which prints
+    // comments back).
+    if !front_matter
+        && had_bom
+        && !header_off
+        && transcoded_input().is_none()
+        && matches!(format, InputFormat::Yaml | InputFormat::Kyaml)
+        && yaml_reads_no_document(&bytes)
+    {
+        bytes.clear();
+    }
     if !holds_no_document(&bytes, format) || front_matter {
         // Under `--front-matter` the extraction reads the input first, and a BOM there was not
         // captured: it keeps the header model it had.
@@ -2192,9 +2205,18 @@ fn input_file_holds_no_document_bytes(file: &str, format: InputFormat) -> bool {
         });
     }
     metadata.len() == 0
-        || (metadata.len() == crate::cli::front_matter::UTF8_BOM.len() as u64
-            && std::fs::read(file).is_ok_and(|bytes| {
-                crate::cli::front_matter::leading_bom_len(&bytes) == bytes.len()
+        || (metadata.len() >= crate::cli::front_matter::UTF8_BOM.len() as u64
+            && std::fs::File::open(file).is_ok_and(|mut f| {
+                let mut prefix = [0u8; 3];
+                f.read_exact(&mut prefix).is_ok()
+                    && prefix == crate::cli::front_matter::UTF8_BOM
+                    && (metadata.len() == prefix.len() as u64
+                        || (HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed)
+                            && matches!(format, InputFormat::Yaml | InputFormat::Kyaml)
+                            && {
+                                let mut rest = Vec::new();
+                                f.read_to_end(&mut rest).is_ok() && yaml_reads_no_document(&rest)
+                            }))
             }))
 }
 
