@@ -4681,7 +4681,7 @@ fn merge_tree(
                 }
                 continue;
             }
-            let child = match (lvalue, rvalue) {
+            let mut child = match (lvalue, rvalue) {
                 (Some(lvalue), Some(rvalue)) if deep => merge_tree(
                     &(lvalue.clone(), lt.field(key).clone()),
                     &(rvalue.clone(), rt.field(key).clone()),
