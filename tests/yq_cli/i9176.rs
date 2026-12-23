@@ -111,9 +111,6 @@ fn what_is_not_modelled_stays_refused_9176() -> Result<()> {
         ".l | parent()[0]",
         ".l | @json()[0]",
         ".l | from_entries()[0].b",
-        // yq: `.t.b | min`.
-        ".t | min().b",
-        ".t | max().b",
         ".t | root().b",
         "del(.t | root().b)",
         // Refused by yq too.
