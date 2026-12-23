@@ -322,6 +322,8 @@ pub use eval::yq_unread_rhs_write;
 #[doc(hidden)]
 pub use eval_generic::collect_int_mapping_keys;
 #[doc(hidden)]
+pub use eval_generic::yq_cursor_json_int_error;
+#[doc(hidden)]
 pub use glob::yq_match_key;
 // #6560: the CLI's switch for reading `$ENV` once; `std` only, like the `thread_local!` behind it.
 #[cfg(feature = "std")]

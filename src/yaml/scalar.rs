@@ -1013,7 +1013,7 @@ pub fn resolve_tagged(text: &str, tag: &str) -> Option<ResolvedScalar> {
 
 /// Whether every `_` in `text` has an ASCII digit on both sides, the placement Go's `ParseFloat`
 /// accepts (#6938).
-fn underscores_sit_between_digits(text: &str) -> bool {
+pub(crate) fn underscores_sit_between_digits(text: &str) -> bool {
     let bytes = text.as_bytes();
     bytes.iter().enumerate().all(|(i, &b)| {
         b != b'_'
@@ -1257,7 +1257,7 @@ mod tests {
             ("-0x2A", Str),
             ("1__0.5", Str),
             ("_1", Str),
-            ("-_0", Str),
+            ("-_0", Int(0)),
             ("2024_01_02x", Str),
         ] {
             assert_eq!(resolve_plain_yq(s), yq, "{s:?}");

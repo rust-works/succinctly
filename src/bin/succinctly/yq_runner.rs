@@ -10448,6 +10448,22 @@ impl Drop for SplitNodesGuard {
     }
 }
 
+thread_local! {
+    static JSON_OUTPUT_MODE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+struct JsonOutputModeGuard(bool);
+impl JsonOutputModeGuard {
+    fn enter(active: bool) -> Self {
+        Self(JSON_OUTPUT_MODE.with(|s| s.replace(active)))
+    }
+}
+impl Drop for JsonOutputModeGuard {
+    fn drop(&mut self) {
+        JSON_OUTPUT_MODE.with(|s| s.set(self.0));
+    }
+}
+
 /// Where a result stands in a `--split-exp` run (#7053, #9427).
 struct SplitPosition<'a> {
     /// Its zero-based output index, which `$index` is bound to.
@@ -31254,6 +31270,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         mut places_held_comments,
         mut keeps_scalar_tree,
     } = route;
+    let check_json_ints = places_held_comments && JSON_OUTPUT_MODE.with(core::cell::Cell::get);
     if places_held_comments && SPLIT_NODES.with(|s| s.borrow().as_ref().is_some_and(|(_, e, _)| *e))
     {
         places_held_comments = false;
@@ -31816,6 +31833,11 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // the string `"5"` under `-P -o json` exactly as it does under `-P`'s
     // YAML output, which already went through the cursor-aware path.
     let owned_with_comments = |c: &YamlCursor<'_, W>| {
+        if check_json_ints {
+            if let Some(err) = succinctly::jq::yq_cursor_json_int_error(&c.value(), Some(c)) {
+                return Err(err);
+            }
+        }
         if need_comments || keep_merge_tree {
             // The document-root/first-document/scalar-vs-collection gating
             // for a bare result's standalone head/foot now lives in
@@ -40257,6 +40279,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 let need_comments = file_output_config.output_format == OutputFormat::Yaml
                     || split_for_enc
                     || split_reads_context(split_expr);
+                let _json_out = JsonOutputModeGuard::enter(
+                    file_output_config.output_format == OutputFormat::Json,
+                );
                 let evaluated = evaluate_yaml_direct_keeping(
                     bytes,
                     &program.expr,
@@ -40274,6 +40299,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     },
                     Some(split_for_enc),
                 );
+                drop(_json_out);
                 let (doc_results, num_docs, index, streamed, len) = match evaluated {
                     Ok(done) => done,
                     Err(error) => {
@@ -41032,6 +41058,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     // 2.1x slower and 2.9x peak RSS on a 5 MB file.
                     validate_yaml_display_keys(&input_bytes, had_bom)?;
 
+                    let _json_out = JsonOutputModeGuard::enter(
+                        output_config.output_format == OutputFormat::Json,
+                    );
                     let (collected, num_docs) = evaluate_yaml_direct_filtered(
                         &input_bytes,
                         &program.expr,
@@ -41295,8 +41324,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             // `output_value`'s JSON branch), so don't build one (#710) --
             // resolved per-source, not the invocation-wide default (#1493:
             // `Auto` must match this source's own format).
-            let need_comments =
-                resolve_output_format(output_config.output_format, *format) == OutputFormat::Yaml;
+            let output_format = resolve_output_format(output_config.output_format, *format);
+            let need_comments = output_format == OutputFormat::Yaml;
+            let _json_out = JsonOutputModeGuard::enter(output_format == OutputFormat::Json);
             let evaluated = evaluate_yaml_direct_filtered(
                 bytes,
                 &program.expr,
