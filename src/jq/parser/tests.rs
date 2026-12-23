@@ -4063,11 +4063,14 @@ fn test_parse_error_paths() {
     // #3357: an unknown @format is no longer a jq-mode parse error --
     // jq's own grammar defers that check to runtime. See
     // test_unknown_format_defers_to_runtime_in_jq_mode_3357 for the
-    // full behavior; yq mode still rejects it here, unchanged.
-    assert!(parse_with_mode("@foobar", ParserMode::Yq)
-        .unwrap_err()
-        .message
-        .contains("unknown format"));
+    // full behavior; yq mode still rejects it here, with yq's lexer
+    // error (#9098).
+    assert_eq!(
+        parse_with_mode("@foobar", ParserMode::Yq)
+            .unwrap_err()
+            .message,
+        "lexer: invalid input text \"@foobar\""
+    );
     // Invalid escape inside a string literal: jq's JSON decoder's message for the run (#7445).
     assert_eq!(
         parse(r#""\q""#).unwrap_err().message,
