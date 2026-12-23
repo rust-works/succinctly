@@ -227,6 +227,9 @@ use nav_helpers::*;
 mod cursor_eval;
 use cursor_eval::*;
 
+mod core_passes;
+use core_passes::*;
+
 mod held_comments;
 use held_comments::*;
 

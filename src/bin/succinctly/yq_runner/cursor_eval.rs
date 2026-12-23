@@ -2589,129 +2589,42 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         restyle_flow_map_result(expr, cursor, &mut docs);
     }
 
+    // What the passes below share. No code after the evaluation sets `staged` or `self_del_batches`.
+    let write_view = presentation_sync_ctx
+        .as_ref()
+        .map(|(pristine_value, pristine_tree)| WriteView {
+            pristine_value,
+            pristine_tree,
+            written,
+            pass_expr,
+            drop_expr,
+            pristine_var_copies,
+            alias_groups,
+            staged: staged.get(),
+        });
+    let self_deletes = !self_del_batches.borrow().is_empty();
+
     // When `alias_identity` rebased past a `del`/`delpaths` during evaluation (#8762), every write
     // has already been mirrored against the live rebased positions; running the pristine-coordinate
     // fallback here would read stale positions and risk overwriting an item that shifted into an
     // anchor's old index.
     if !alias_rebased {
         if let Some((pristine, groups, merged, _)) = alias_sync_ctx {
-            for (value, _comments) in &mut docs {
-                let merged = detached.as_ref().map_or(merged, |d| &d.merged);
-                sync_merged_members(value, pristine, merged);
-                let groups = detached.as_ref().map_or(groups, |d| &d.groups);
-                sync_aliased_paths(value, pristine, groups);
-            }
+            sync_alias_values(&mut docs, pristine, groups, merged, detached.as_ref());
         }
     }
 
-    // Copy the source's trailing comment and flow style through a plain assignment from a static
-    // read (#5249). It comes before the alias pass below and carries no anchor mark of its own,
-    // so that pass stays the one place an alias mark is decided.
+    // What a write carries over from the document: copies, then alias marks (only a document with
+    // aliases has any), then scalar spellings.
     let mut appended_all = true;
-    if let Some((pristine_value, pristine)) = presentation_sync_ctx.as_ref() {
-        for (value, comments) in &mut docs {
-            if !staged.get() {
-                propagate_assign_copied_presentation(
-                    pass_expr,
-                    value,
-                    pristine_value,
-                    pristine,
-                    comments,
-                );
-            }
-            // After a stage-by-stage reconcile too: it checks each slot against the value (#8793).
-            appended_all &= propagate_appended_copy_presentation(
-                pass_expr,
-                value,
-                pristine_value,
-                pristine,
-                comments,
-            );
-            if !pristine_var_copies.is_empty() {
-                apply_pristine_var_copies(
-                    pristine_var_copies,
-                    value,
-                    pristine_value,
-                    pristine,
-                    comments,
-                );
-            }
-        }
+    if let Some(view) = write_view {
+        appended_all = carry_copied_presentation(&mut docs, view);
     }
-
-    // Propagate an alias mark through a plain assignment whose value is a
-    // static read of an aliased node (#2497): see
-    // `propagate_assign_alias_marks`'s own doc comment for the full
-    // rationale. Gated on `presentation_sync_ctx` (exactly "there is a
-    // reconciled `CommentTree` here worth revisiting") and `has_aliases`
-    // (mirroring the gate below on `enforce_anchor_soundness`, the only
-    // thing that can act on a mark this pass sets or clears): an
-    // alias-free document has no `Aliases` mark anywhere to copy or drop,
-    // so there is nothing for this pass to do. Must run after
-    // `reconcile_presentation` has produced each result document's tree
-    // (via `no_comments`/`owned_with_comments` above) and before
-    // `enforce_anchor_soundness` below, which is what actually decides
-    // whether the mark this pass adds is safe to keep.
-    if has_aliases && presentation_sync_ctx.is_some() {
-        let pristine_ctx = presentation_sync_ctx
-            .as_ref()
-            .map(|(value, tree)| (value, tree));
-        for (value, comments) in &mut docs {
-            if !self_del_batches.borrow().is_empty() && !rebased_groups.is_empty() && !staged.get()
-            {
-                if let Some((_, pristine_tree)) = pristine_ctx {
-                    restore_rebased_alias_marks(
-                        pass_expr,
-                        value,
-                        pristine_tree,
-                        comments,
-                        &rebased_groups,
-                    );
-                }
-            }
-            propagate_assign_alias_marks(pass_expr, value, pristine_ctx, alias_groups, comments);
-            if !pristine_var_copies.is_empty() {
-                if let Some((pristine_value, pristine_tree)) = pristine_ctx {
-                    apply_pristine_var_copy_aliases(
-                        pristine_var_copies,
-                        value,
-                        pristine_value,
-                        pristine_tree,
-                        comments,
-                    );
-                }
-            }
-        }
+    if let Some(view) = write_view.filter(|_| has_aliases) {
+        carry_alias_marks(&mut docs, view, self_deletes, &rebased_groups);
     }
-
-    // The same for a scalar's source spelling (#2875): not gated on `has_aliases`, since a
-    // document with no alias in it still holds `a:` and `a: ~`.
-    if let Some((pristine_value, pristine_tree)) = presentation_sync_ctx.as_ref() {
-        let unfollowed = has_unfollowed_write(written);
-        for (value, comments) in &mut docs {
-            if !staged.get() || unfollowed {
-                if !appended_all || unfollowed {
-                    drop_replaced_tagged_text(written, drop_expr, Some(pristine_value), comments);
-                }
-                propagate_assign_spellings(
-                    written,
-                    pass_expr,
-                    value,
-                    pristine_value,
-                    pristine_tree,
-                    comments,
-                );
-            }
-            if !pristine_var_copies.is_empty() {
-                apply_pristine_var_copy_spellings(
-                    pristine_var_copies,
-                    value,
-                    pristine_value,
-                    pristine_tree,
-                    comments,
-                );
-            }
-        }
+    if let Some(view) = write_view {
+        carry_spellings(&mut docs, view, appended_all);
     }
 
     // #5469: overlay key-node presentation onto targets written by resolved `keys` writes
@@ -2805,62 +2718,8 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     }
 
-    // #8721: drop merge records on mappings whose `<<` key was deleted (`del(.y["<<"])`,
-    // `delpaths`, `(.y) |= del(.["<<"])`), even when all merged keys had local overrides.
-    if !cleared_merges.is_empty() {
-        for (_value, comments) in &mut docs {
-            for path in &cleared_merges {
-                let steps: Option<Vec<TreeStep<'_>>> = path
-                    .iter()
-                    .map(|step| match step {
-                        OwnedValue::String(k) => Some(TreeStep::Key(k.as_str())),
-                        OwnedValue::Int(i) => usize::try_from(*i).ok().map(TreeStep::Index),
-                        _ => None,
-                    })
-                    .collect();
-                if let Some(steps) = steps {
-                    if let Some(node) = comment_tree_at_path_mut(comments, &steps) {
-                        node.meta_mut().clear_merge_record();
-                    }
-                }
-            }
-        }
-    }
-
-    if !trimmed_merges.is_empty() {
-        for (_, comments) in &mut docs {
-            for (path, indices) in &trimmed_merges {
-                let steps: Option<Vec<_>> = path
-                    .iter()
-                    .map(|s| {
-                        s.as_str()
-                            .map(TreeStep::Key)
-                            .or_else(|| usize::try_from(s.as_i64()?).ok().map(TreeStep::Index))
-                    })
-                    .collect();
-                if let Some(mut meta) = steps
-                    .as_deref()
-                    .and_then(|s| comment_tree_at_path_mut(comments, s))
-                    .map(CommentTree::meta_mut)
-                {
-                    if let Some(MergeSlotRecord::Merge(e)) = meta.merge_record_mut().and_then(|r| {
-                        r.slots
-                            .iter_mut()
-                            .find(|s| matches!(s, MergeSlotRecord::Merge(e) if e.is_sequence))
-                    }) {
-                        if indices.is_empty() {
-                            e.anchors.clear();
-                        } else {
-                            let n = e.anchors.len();
-                            for &i in indices.iter().rev().filter(|&&i| i < n) {
-                                e.anchors.remove(i);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    clear_merge_records(&mut docs, &cleared_merges);
+    trim_merge_lists(&mut docs, &trimmed_merges);
 
     // `-P`/`--pretty-print` (#705) forces block/plain style regardless of
     // source — a real style-clearing step, not just "there's no style data
@@ -2891,32 +2750,18 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // #8502: only a document printed as YAML here has its dropped `<<` aliases resolved; a result
     // another encoder writes, or one navigated into first, is not.
     let printed = need_comments && places_held_comments;
-    let settle =
-        |value: &mut OwnedValue, comments: &mut CommentTree, origin: Option<&ReplayOrigin>| {
-            if printed {
-                enforce_anchor_soundness_printed(value, comments, sort_keys, origin);
-            } else {
-                enforce_anchor_soundness_from(value, comments, sort_keys, origin);
-            }
-        };
     // Anchor soundness is a YAML-emission rule (#763): non-YAML output (e.g. `-o=json`) emits no
     // `&anchor`/`*alias` syntax, and default-mode JSON merge expansion (#8740, #8262) needs `*alias`
     // marks preserved on navigated/omitted subtrees whose anchor lies outside the result.
     if need_comments {
-        if has_aliases || writes_alias(expr) {
-            for (value, comments) in &mut docs {
-                settle(value, comments, None);
-            }
-        } else if replay_needs_soundness {
-            // #8273, #8281: validate `*alias` marks (consulting `replay_origin` for key
-            // aliases when available, and falling back to full anchor soundness after
-            // arithmetic/merge operators or redeclared anchors) and recorded `<<: *anchor`
-            // merges on a replayed document even when the outer input has no aliases.
-            let origin = replay_origin.as_ref();
-            for (value, comments) in &mut docs {
-                settle(value, comments, origin);
-            }
-        }
+        let ctx = SoundnessInputs {
+            expr,
+            has_aliases,
+            replay_needs_soundness,
+            replay_origin: replay_origin.as_ref(),
+            sort_keys,
+        };
+        settle_soundness(&mut docs, printed, ctx);
     }
 
     Ok(docs)
