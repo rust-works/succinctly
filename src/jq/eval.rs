@@ -46511,9 +46511,10 @@ pub(crate) fn format_yq_props_commented(
     text
 }
 
-/// yq's `@props` / `to_props` text of `value`, a copied or constructed value whose presentation
-/// tree is `tree`: each property has the comments of the node it came from (#6933). The tree's
-/// root comments are not written.
+/// yq's `@props` / `to_props` text of a copied or constructed value (#6933).
+///
+/// `tree` is the presentation tree of `value`: each property has the comments of the node it came
+/// from. The tree's root comments are not written.
 #[cold]
 #[inline(never)]
 #[must_use]

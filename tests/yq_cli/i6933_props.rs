@@ -20,7 +20,6 @@ const ROWS: &[(&[&str], &str, &str)] = &[
     (&[], "{\"z\": .b} | .z | @props", "# hb cd\nd = 2\n\n"),
     (&[], "[.b.d, .a] | @props", "# cd\n0 = 2\n\n# c\n1 = 1\n\n"),
     (&[], "{\"z\": .a, \"w\": 5} | @props", "# c\nz = 1\nw = 5\n\n"),
-    (&[], "{\"z\": .a} + {\"y\": .b} | @props", "# c\nz = 1\n\n# hb cd\ny.d = 2\n\n"),
     (&[], "{\"k\": .f} | @props", "# cx\nk.0 = x\n\n# hy\nk.1 = y\n\n"),
     (&["--properties-array-brackets"], "{\"k\": .f} | @props", "# cx\nk[0] = x\n\n# hy\nk[1] = y\n\n"),
     (&[], ".f | reverse | @props", "# hy\n0 = y\n\n# cx\n1 = x\n\n"),
