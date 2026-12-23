@@ -4634,8 +4634,9 @@ fn collect_sites<'a, T>(
 const SHADOW_RETRY_BUDGET: usize = 64;
 
 /// yq's zero-argument operators, written bare, that its parser lets nothing traverse (#9078):
-/// `length.b` and `tag[0]` are `bad expression`. `length().b`, `(length).b` and `length | .b` are
-/// read. Probed one by one against yq v4.53.3.
+/// `length.b` and `tag[0]` are `bad expression`. `length().b` (but for
+/// [`YQ_PARENS_END_THE_TERM`]), `(length).b` and `length | .b` are read. Probed one by one against
+/// yq v4.53.3.
 const YQ_BARE_ENDS_THE_TERM: &[&str] = &[
     "length",
     "type",
@@ -4738,6 +4739,11 @@ const YQ_BARE_ENDS_THE_TERM: &[&str] = &[
     "@csvd",
     "@tsvd",
 ];
+
+/// The operators of [`YQ_BARE_ENDS_THE_TERM`] whose `OP().b` is refused too (#9176). yq reads
+/// `X | min().b` as `X.b | min` (its `min` and `max` bind looser than its `.`) and has no `add` or
+/// `env()`; a write through `root().b` would be dropped here, where yq makes it.
+const YQ_PARENS_END_THE_TERM: &[&str] = &["min", "max", "add", "env", "root"];
 
 /// yq's other zero-argument operators, which take a traversal as well as empty parentheses.
 const YQ_BARE_TAKES_A_TRAVERSAL: &[&str] = &[
@@ -15963,25 +15969,29 @@ impl<'a> Parser<'a> {
     }
 
     /// What yq allows straight after a zero-argument operator written bare (#9078): empty
-    /// parentheses, which this consumes, and after most of them no traversal at all.
-    fn read_after_yq_bare_operator(&mut self) -> Result<(), ParseError> {
+    /// parentheses, which this consumes, and after most of them no traversal at all. Whether it
+    /// consumed any.
+    fn read_after_yq_bare_operator(&mut self) -> Result<bool, ParseError> {
         // A field name may end in any word (`.my-key`, `.a?length`, `.a+keys`).
         if self.mode != ParserMode::Yq || self.pos == self.yq_field_name_end {
-            return Ok(());
+            return Ok(false);
         }
         let ends_the_term = self.just_read_word(YQ_BARE_ENDS_THE_TERM);
         let Some(name) = ends_the_term.or_else(|| self.just_read_word(YQ_BARE_TAKES_A_TRAVERSAL))
         else {
-            return Ok(());
+            return Ok(false);
         };
         let after_word = self.pos;
         self.skip_ws();
         let parens = self.skip_yq_empty_parens();
-        // yq applies what follows `length()` to the input first, and `parent()[0]` likewise;
-        // neither is modelled, so both are refused like the bare spelling.
+        // yq reads `X | length().b` as `X | length | .b` (#9176), but applies a bracket straight
+        // after `length()` or `parent()` to `X`: that is not modelled, so it is refused like the
+        // bare spelling.
         let refused = match self.peek() {
             Some('[') => ends_the_term.is_some() || (parens && name == "parent"),
-            Some('.') => ends_the_term.is_some(),
+            Some('.') => {
+                ends_the_term.is_some() && (!parens || YQ_PARENS_END_THE_TERM.contains(&name))
+            }
             _ => false,
         };
         if refused && !self.jq_extensions {
@@ -15995,7 +16005,7 @@ impl<'a> Parser<'a> {
         } else {
             self.pos = after_word;
         }
-        Ok(())
+        Ok(parens)
     }
 
     /// Whether `left`, an assignment's target, is a metadata getter that was written with empty
@@ -16036,7 +16046,9 @@ impl<'a> Parser<'a> {
             self.parse_postfix(expr)
         } else {
             // `@json()`, `@base64().b`: the yq-mode rules for a bare operator apply here too.
-            self.read_after_yq_bare_operator()?;
+            if self.read_after_yq_bare_operator()? && self.peek() == Some('.') {
+                return self.parse_postfix(expr);
+            }
             Ok(expr)
         }
     }
