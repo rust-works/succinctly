@@ -82851,12 +82851,32 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             // rewrite cannot reach is prefetched through this same pipe.
             let escaped = core::cell::RefCell::new(None);
             let resolved;
-            let stage_needs_ext = if S::TAG == EvalTag::Jq {
+            let path_resolved;
+            let mut stage_needs_ext = if S::TAG == EvalTag::Jq {
                 expr_uses_jq_position_ext(stage)
             } else {
                 needs_path_context(stage)
                     || expr_reads_any_node_metadata(stage)
                     || (id.has_yq_exact_node() && expr_reads_any_yq_node_getter(stage))
+            };
+            let stage = if S::TAG == EvalTag::Yq && stage_needs_ext {
+                match resolve_yq_write_path_meta::<V>(stage, &value, &id, optional, &escaped) {
+                    Ok(Some(rewritten)) => {
+                        if let Some(control) = escaped.borrow_mut().take() {
+                            return Flow::Escaped(control);
+                        }
+                        path_resolved = rewritten;
+                        stage_needs_ext = needs_path_context(&path_resolved)
+                            || expr_reads_any_node_metadata(&path_resolved)
+                            || (id.has_yq_exact_node()
+                                && expr_reads_any_yq_node_getter(&path_resolved));
+                        path_resolved.as_ref()
+                    }
+                    Ok(None) => stage,
+                    Err(e) => return Flow::Escaped(Control::Error(e)), // patchcov: coverage tolerate-line reason="defensive: owned_identity_resolve_at only errors on an undecodable document node, already materialized to reach this stage (#4712)"
+                }
+            } else {
+                stage
             };
             let stage_expr = if stage_needs_ext {
                 // An assignment's right side is evaluated the way
@@ -83193,6 +83213,130 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 None => owned_identity_after_prefetch(upstream, escaped),
             }
         }
+    }
+}
+
+/// Resolve node-metadata getters inside a yq write stage's root-positioned bracket keys against
+/// the pre-write `(value, id)` before `yq_assign_rhs_document` or `eval_each_owned` runs (#4712).
+/// Returns a boxed expression so `eval_owned_identity_stages` keeps only an 8-byte slot on its
+/// debug stack frame (ADR-0025).
+#[cold]
+#[inline(never)]
+fn resolve_yq_write_path_meta<V: DocumentValue>(
+    stage: &Expr,
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    optional: bool,
+    escaped: &core::cell::RefCell<Option<Control>>,
+) -> Result<Option<Box<Expr>>, EvalError> {
+    let raw = strip_parens(stage);
+    let has_meta = |p: &Expr| {
+        expr_reads_any_node_metadata(p)
+            || (id.has_yq_exact_node() && expr_reads_any_yq_node_getter(p))
+    };
+    let resolve = |p: &Expr| resolve_yq_write_path_expr(p, value, id, optional, escaped);
+    let resolved = match raw {
+        Expr::Assign { path, value: rhs } if has_meta(path) => {
+            resolve(path)?.map(|path| Expr::Assign {
+                path: Box::new(path),
+                value: rhs.clone(),
+            })
+        }
+        Expr::CompoundAssign {
+            op,
+            path,
+            value: rhs,
+        } if has_meta(path) => resolve(path)?.map(|path| Expr::CompoundAssign {
+            op: *op,
+            path: Box::new(path),
+            value: rhs.clone(),
+        }),
+        Expr::Update { path, filter } if has_meta(path) => {
+            resolve(path)?.map(|path| Expr::Update {
+                path: Box::new(path),
+                filter: filter.clone(),
+            })
+        }
+        Expr::Builtin(Builtin::Del(path)) if has_meta(path) => {
+            resolve(path)?.map(|path| Expr::Builtin(Builtin::Del(Box::new(path))))
+        }
+        _ => return Ok(None),
+    };
+    Ok(resolved.map(Box::new))
+}
+
+/// Structurally walk a yq write target `path`, resolving metadata getters only inside bracket keys
+/// rooted at the stage's input (under `yq_read_only_context`, so an absent/deleted key yields
+/// empty and splats as yq does) while leaving later pipe stages (e.g. `.a[] | select(line >= 0)`)
+/// untouched (#4712).
+#[cold]
+#[inline(never)]
+fn resolve_yq_write_path_expr<V: DocumentValue>(
+    path: &Expr,
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    optional: bool,
+    escaped: &core::cell::RefCell<Option<Control>>,
+) -> Result<Option<Expr>, EvalError> {
+    let has_meta = |p: &Expr| {
+        expr_reads_any_node_metadata(p)
+            || (id.has_yq_exact_node() && expr_reads_any_yq_node_getter(p))
+    };
+    match path {
+        Expr::Paren(inner) => Ok(
+            resolve_yq_write_path_expr(inner, value, id, optional, escaped)?
+                .map(|inner| Expr::Paren(Box::new(inner))),
+        ),
+        Expr::Optional(inner) => Ok(resolve_yq_write_path_expr(
+            inner, value, id, optional, escaped,
+        )?
+        .map(|inner| Expr::Optional(Box::new(inner)))),
+        Expr::Comma(items) => {
+            let mut changed = false;
+            let mut out = vec_with_capacity(items.len());
+            for item in items {
+                match resolve_yq_write_path_expr(item, value, id, optional, escaped)? {
+                    Some(rewritten) => {
+                        changed = true;
+                        out.push(rewritten);
+                    }
+                    None => out.push(item.clone()),
+                }
+            }
+            Ok(changed.then_some(Expr::Comma(out)))
+        }
+        Expr::Pipe(stages) => {
+            let Some((first, rest)) = stages.split_first() else {
+                return Ok(None); // patchcov: coverage tolerate-line reason="defensive: the parser never produces an empty Expr::Pipe (#4712)"
+            };
+            let Some(rewritten) = resolve_yq_write_path_expr(first, value, id, optional, escaped)?
+            else {
+                return Ok(None);
+            };
+            let mut out = vec_with_capacity(stages.len());
+            out.push(rewritten);
+            out.extend_from_slice(rest);
+            Ok(Some(Expr::Pipe(out.into())))
+        }
+        Expr::IndexExpr { target, key } => {
+            let new_target = resolve_yq_write_path_expr(target, value, id, optional, escaped)?;
+            let new_key = if has_meta(key) {
+                let _ro = yq_read_only_context::enter();
+                Some(with_owned_identity_origin::<YqSemantics, V, _>(id, || {
+                    owned_identity_resolve_at::<YqSemantics, V>(key, value, id, optional, escaped)
+                })?)
+            } else {
+                None
+            };
+            if new_target.is_none() && new_key.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(Expr::IndexExpr {
+                target: new_target.map_or_else(|| target.clone(), Box::new),
+                key: new_key.map_or_else(|| key.clone(), Box::new),
+            }))
+        }
+        _ => Ok(None),
     }
 }
 
