@@ -174,8 +174,8 @@ fn repeated_key_shadow_presentation_and_anchors_5426() -> Result<()> {
     assert!(!out.contains("<<: *x") && out.contains("z: 1\n"), "{out:?}");
     let (rt, rc) = run_yq_stdin(".c", &out, &["-o=json", "-I0"])?;
     assert_eq!((rt.as_str(), rc), ("{\"p\":9,\"q\":2}\n", 0));
-    // Non-mapping anchor in a shadow used by `<<` is refused on explode(.) (matches yq v4.53.3).
-    let (out, err, code) = crate::run_yq_stdin_with_stderr("explode(.)", "a: &x !foo 1\na: 2\nb:\n  <<: *x\n", E)?;
+    // Non-mapping anchor in a shadow used by quoted `"<<"` is refused on explode(.) (matches yq v4.53.3).
+    let (out, err, code) = crate::run_yq_stdin_with_stderr("explode(.)", "a: &x !foo 1\na: 2\nb:\n  \"<<\": *x\n", E)?;
     assert_eq!((out.as_str(), code), ("", 1));
     assert!(err.contains("sequence containing !foo"), "{err:?}");
     Ok(())
