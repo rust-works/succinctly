@@ -6618,6 +6618,16 @@ ruled out), even though real yq supports every one of them:
   Checked by 11 `meta_assign_key_*_2796` goldens, 9 `meta_assign_keys_*_6792` ones (two of them the refused mixed shapes) and, for #2796, a differential fuzz of ~7,200 accepted writes over
   random documents with and without comments (none differed; ~2,000 more were refused, counting several key targets, which #6792 writes).
   A 224-row matrix of key targets against yq has 116 rows that match, and none silently different (before: 120 rows exited 0 with a different result).
+- **A line comment written to the key of an alias member stays on the alias line** ([#9348](https://github.com/rust-works/succinctly/issues/9348), ADR-0018 rule 4(b)).
+  Over `n: &z a` / `m: *z` / `k: c`, `(.m | key) line_comment = "q"` prints `m: *z # q` here, where yq v4.53.3 holds the text for a later line and prints `m: *z` / `k: c # q`, which both tools read back as the comment of `k`.
+  Holding it as yq does would silently discard the write in ordinary documents.
+  Over `n: &z a` / `m: *z` with nothing after it, yq prints the document unchanged, and over `k: c # old` it prints `k: c # old`: the text is gone in both, where this build prints `m: *z # q`.
+  `comments = "q"` differs in the same way for its line comment only.
+  With two key targets, `((.m | key), (.k | key)) line_comment |= .` prints `m: *z # m` / `k: c # k` here, and yq keeps `k: c # k` alone.
+  The text stays on the alias line in every such document, also where yq would not lose it (`k: # q` above a block `k`).
+  The alias refusals of the bullet above are unchanged: an alias with a line comment of its own, and an alias that names a mapping or sequence, where yq writes `k: c # q`.
+  This covers a write only: a line comment the source document has on such a key is still held for a later line, as in yq ([#8999](https://github.com/rust-works/succinctly/issues/8999)).
+  Where a write replaces such a comment, the old text is still printed on the later line, where yq drops it.
 - **The clearing forms are written** ([#2796](https://github.com/rust-works/succinctly/issues/2796),
   part 1): `head_comment = ""`, `foot_comment = ""`, `comments = ""` and `line_comment = ""`,
   `=` or `|=`, on any target, and `...` (yq's recursive descent that also visits mapping
@@ -7820,6 +7830,7 @@ too ([#4384](https://github.com/rust-works/succinctly/issues/4384)): a scalar, q
 or empty `? b # own` shows it ahead of its own on every route, and a key that is itself a
 collection (`? [1, 2]`) does not take it, as in yq, but still reads as `""`.
 Since [#8999](https://github.com/rust-works/succinctly/issues/8999), a key line comment whose value is a flow collection (empty or non-empty), an alias, or a scalar with its own line comment is held in go-yaml's `key_line_comment` slot on both routes — moving both comments onto the next eligible mapping entry (`b: {c: 1}` / `d: 3 # floated` / `# own`), or dropping them when nothing follows — matching yq v4.53.3.
+A key line comment that a filter writes on an alias member stays on the alias line instead ([#9348](https://github.com/rust-works/succinctly/issues/9348)).
 A node's tag and quoting style are lost only on the routes that rebuild a sequence or mapping from document nodes and keep none of its presentation, which
 [#9171](https://github.com/rust-works/succinctly/issues/9171) still tracks (a write to a built sequence, a built-mapping write outside the replay, an entry with several values, arithmetic that changes a bound scalar's value, a further slice after a stage that reads a slice, an element read out of a slice into a construction).
 Within a sequence or mapping built from nodes, an earlier occurrence of a repeated key (ADR-0027) keeps its own value's comment, tag and quoting since ADR-0030 P2's fifth slice (`.m as $x | [$x]` over `a: 1 # first` / `a: 2 # second` prints `a: 1 # first`, as yq does), the presentation of the members of an earlier occurrence that is itself a collection since #9190 (`k:` / `  a: 1 # lc` / `  # c2` / `k: 2` through `. as $m | [$m]` keeps both comments), and its value's anchors and aliases (including inside nested container members) since #5426 (`k: &a 1` / `j: *a` / `k: 2` through `. as $m | [$m]` prints `k: &a 1` / `j: *a`, as yq does).
