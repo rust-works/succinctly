@@ -6485,8 +6485,9 @@ Still different, each in yq v4.53.3 against `succinctly yq`:
   `(.a as $y | .c | $y.b) = 5` over `a: {b: 1}` (where `.c` is absent) creates `c: null` in yq, and leaves the document unchanged here.
 - **Climbing back to the live document via `parent` in a variable-rooted write target.**
   `(.a as $y | .c | $y | parent) = 5` replaces the document with `5` in yq, and leaves the document unchanged here.
-- **Mutating a sibling subtree through `with(...)` or `|=`.**
-  `.a.b as $v | with(.c; del($v))` and `.a as $y | .c |= del($y)` mutate `.a` in place in yq, while `succinctly yq` evaluates the update body on `.c` alone and leaves `.a` unchanged.
+- **Mutating a sibling subtree through `with(...)` or `|=` in shapes outside static `del($y)` extraction.**
+  Since [#2643](https://github.com/rust-works/succinctly/issues/2643), `del($y)` inside a `P |= body` or `with(P; body)` update body deletes `$y`'s live slot from the document even when it sits outside `P` (including siblings, nested siblings, ancestors, batched array-index deletions, back-to-front parentless stops such as `del($y, 1)`, mixed commas such as `del($y, .b)`, pipes, and top-level static nested updates, pinned in `tests/yq_cli/i2643c.rs`).
+  Update bodies that read position context (`parent`, `key`, `line`, `path`, `eval`, etc.), non-static targets (`.c[0:1]`), comma bodies, and conditional or filtered nested updates still leave the sibling unchanged here.
 - **`.[] as $y | del($y)`.**
   Both results are the one mutated root in yq (`{}` twice), where each binding here has its own copy.
 - **Unadmitted collection transforms after `$x` inside `del(...)`.**

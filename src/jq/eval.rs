@@ -64136,6 +64136,15 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // so a later root filter still sees `$x`'s own node.
         let path = &paths[idx];
         let root_path = is_root_path(path);
+        // #2643: yq's `del($y)` inside `P |= body` / `with(P; body)` deletes `$y`'s live slot
+        // from the document even when it sits outside `P` (`.a as $y | .c |= del($y)`).
+        let ext_plan = if S::TAG == EvalTag::Yq && !root_path {
+            let target_path = target_aliases[idx].as_ref().unwrap_or(path);
+            split_external_yq_var_dels(filter_expr, target_path, &result)
+        } else {
+            None
+        };
+        let step_filter = ext_plan.as_deref().map_or(filter_expr, |p| &p.local);
         // #8462: capture alias status before entering `_body` (which disables `alias_identity`).
         let alias_slice = yq_alias_slice_split::<S>(&result, path);
         let target_is_alias = S::TAG == EvalTag::Yq && !root_path && target_was_alias[idx];
@@ -64151,7 +64160,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             match update_path_steps_impl::<S>(
                 &mut throwaway,
                 &tail,
-                filter_expr,
+                step_filter,
                 false,
                 scalar_noop,
                 None,
@@ -64184,7 +64193,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             eval_update_default_step::<S>(
                 &mut result,
                 path,
-                filter_expr,
+                step_filter,
                 root_path,
                 target_is_alias,
                 scalar_noop,
@@ -64235,17 +64244,39 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                             flush_alias_update_range(
                                 prev,
                                 &mut result,
-                                filter_expr,
+                                step_filter,
                                 flushed,
                                 &step_ops,
                                 (S::TAG == EvalTag::Yq).then_some((
-                                    alias_identity::Rebind::Update(filter_expr),
+                                    alias_identity::Rebind::Update(step_filter),
                                     first_write,
                                 )),
                             );
                             *prev = result.clone();
                             last_rebased_idx = idx + 1;
                         }
+                    }
+                }
+                if let Some(plan) = ext_plan {
+                    if let Some(prev) = pre.as_mut() {
+                        if last_rebased_idx <= idx {
+                            let rb = (alias_identity::Rebind::Update(step_filter), first_write);
+                            let fl = &paths[last_rebased_idx..=idx];
+                            flush_alias_update_range(
+                                prev,
+                                &mut result,
+                                step_filter,
+                                fl,
+                                &[],
+                                Some(rb),
+                            );
+                        }
+                    }
+                    let rem = paths.get_mut(idx + 1..).unwrap_or(&mut []);
+                    result = apply_external_yq_var_dels(result, &plan.batches, rem);
+                    if let Some(prev) = pre.as_mut() {
+                        *prev = result.clone();
+                        last_rebased_idx = idx + 1;
                     }
                 }
             }
@@ -81005,6 +81036,201 @@ fn rebase_yq_update_filter<'e>(filter_expr: &'e Expr, path: &Expr) -> Cow<'e, Ex
         }
         other => clear_yq_bind_stamp(other),
     })
+}
+
+/// Boxed plan returned by [`split_external_yq_var_dels`] to keep `eval_update_impl`'s frame small.
+struct ExternalYqVarDels {
+    local: Expr,
+    batches: Vec<Vec<Vec<YqBindStep>>>,
+}
+
+fn external_yq_live_steps(expr: &Expr, prefix: &[YqBindStep]) -> Option<Vec<YqBindStep>> {
+    let Expr::TrackedVar(tv) = unwrap_paren(expr) else {
+        return None;
+    };
+    match &tv.yq_bind_slot {
+        Some(YqBindSlot::Live(s, _)) if !s.is_empty() && !s.starts_with(prefix) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn is_simple_local_or_self_del_target(expr: &Expr, prefix: &[YqBindStep]) -> bool {
+    yq_static_steps_of_path(expr).is_some()
+        || matches!(
+            unwrap_paren(expr),
+            Expr::TrackedVar(tv)
+                if matches!(&tv.yq_bind_slot, Some(YqBindSlot::Live(s, _)) if s.starts_with(prefix))
+        )
+}
+
+fn yq_value_at_steps<'v>(
+    mut cur: &'v OwnedValue,
+    steps: &[YqBindStep],
+    null_ok: bool,
+) -> Option<&'v OwnedValue> {
+    for step in steps {
+        match (step, cur) {
+            (YqBindStep::Field(n), OwnedValue::Object(m)) => {
+                cur = m
+                    .get(n.as_str())
+                    .or_else(|| null_ok.then_some(&OwnedValue::Null))?
+            }
+            (YqBindStep::Index(i), OwnedValue::Array(a)) => {
+                cur = a.get(*i).or_else(|| null_ok.then_some(&OwnedValue::Null))?
+            }
+            (_, OwnedValue::Null) if null_ok => {}
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+fn strip_external_yq_var_dels(
+    expr: &Expr,
+    prefix: &[YqBindStep],
+    target: Option<&OwnedValue>,
+    allow_update: bool,
+    batches: &mut Vec<Vec<Vec<YqBindStep>>>,
+) -> Option<Expr> {
+    match expr {
+        Expr::Paren(inner) => {
+            strip_external_yq_var_dels(inner, prefix, target, allow_update, batches)
+                .map(|r| Expr::Paren(Box::new(r)))
+        }
+        Expr::Builtin(Builtin::Del(del_target)) => {
+            if let Some(steps) = external_yq_live_steps(del_target, prefix) {
+                batches.push(alloc::vec![steps]);
+                return None;
+            }
+            if let Expr::Comma(items) = unwrap_paren(del_target) {
+                let (mut kept, mut batch, mut stopped) = (Vec::new(), Vec::new(), false);
+                for item in items.iter().rev() {
+                    if !stopped {
+                        if let Some(steps) = external_yq_live_steps(item, prefix) {
+                            batch.push(steps);
+                            continue;
+                        }
+                        stopped = !is_simple_local_or_self_del_target(item, prefix);
+                    }
+                    kept.push(item.clone());
+                }
+                if !batch.is_empty() {
+                    batch.reverse();
+                    batches.push(batch);
+                    kept.reverse();
+                    return match kept.len() {
+                        0 => None,
+                        1 => Some(Expr::Builtin(Builtin::Del(Box::new(kept.remove(0))))),
+                        _ => Some(Expr::Builtin(Builtin::Del(Box::new(Expr::Comma(kept))))),
+                    };
+                }
+            }
+            Some(expr.clone())
+        }
+        Expr::Pipe(stages) => {
+            let mut rw: Vec<Expr> = stages
+                .iter()
+                .filter_map(|s| strip_external_yq_var_dels(s, prefix, None, false, batches))
+                .collect();
+            match rw.len() {
+                0 => None,
+                1 => Some(rw.remove(0)),
+                _ => Some(Expr::Pipe(rw.into())),
+            }
+        }
+        Expr::Update { path, filter } if allow_update => {
+            let nested = yq_static_steps_of_path(path);
+            let nt = nested
+                .as_deref()
+                .zip(target)
+                .and_then(|(s, t)| yq_value_at_steps(t, s, true));
+            if let Some(nt) = nt {
+                let inner = strip_external_yq_var_dels(filter, prefix, Some(nt), true, batches)
+                    .unwrap_or(Expr::Identity);
+                return Some(Expr::Update {
+                    path: path.clone(),
+                    filter: Box::new(inner),
+                });
+            }
+            Some(expr.clone())
+        }
+        _ => Some(expr.clone()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn split_external_yq_var_dels(
+    filter: &Expr,
+    path: &Expr,
+    doc: &OwnedValue,
+) -> Option<Box<ExternalYqVarDels>> {
+    if !has_live_yq_bind_slot(filter) || needs_path_context(filter) {
+        return None;
+    }
+    let prefix = yq_static_steps_of_path(path).filter(|p| !p.is_empty())?;
+    let target = yq_value_at_steps(doc, &prefix, false);
+    let mut batches = Vec::new();
+    let local = strip_external_yq_var_dels(filter, &prefix, target, true, &mut batches)
+        .unwrap_or(Expr::Identity);
+    (!batches.is_empty()).then(|| Box::new(ExternalYqVarDels { local, batches }))
+}
+
+#[cold]
+#[inline(never)]
+fn apply_external_yq_var_dels(
+    mut doc: OwnedValue,
+    batches: &[Vec<Vec<YqBindStep>>],
+    remaining: &mut [Expr],
+) -> OwnedValue {
+    let mut all_ops = Vec::new();
+    for batch in batches {
+        let mut exprs: Vec<Expr> = batch
+            .iter()
+            .filter(|steps| yq_value_at_steps(&doc, steps, false).is_some())
+            .map(|steps| {
+                let ds: Vec<YqDelPathStep> = steps
+                    .iter()
+                    .map(|s| match s {
+                        YqBindStep::Field(name) => YqDelPathStep::Field(name.clone()),
+                        YqBindStep::Index(idx) => YqDelPathStep::Index(*idx),
+                    })
+                    .collect();
+                yq_del_steps_to_expr(&ds)
+            })
+            .collect();
+        if exprs.is_empty() {
+            continue;
+        }
+        if alias_identity::active() {
+            let pre_del = doc.clone();
+            alias_identity::redirect_paths(&mut exprs, &doc, alias_identity::Redirect::SINGLE);
+            doc = delete_redirected_paths_recording(doc, exprs, &pre_del, true, Some(&mut all_ops))
+                .expect("validated live slot batch");
+        } else {
+            let mut builder = DeleteTrieBuilder::new(true);
+            for expr in &exprs {
+                let _ = builder.insert_expr(expr);
+            }
+            let mut log = DeleteRemovals::default();
+            doc = delete_trie_apply_recording(
+                doc,
+                &builder.finish(),
+                DELETE_TRIE_ROOT,
+                true,
+                Some(&mut log),
+            )
+            .expect("validated live slot batch");
+            all_ops.extend(log.ops);
+        }
+    }
+    if !all_ops.is_empty() {
+        yq_self_delete_log::record(all_ops.clone());
+        if !remaining.is_empty() {
+            rebase_remaining_update_paths(remaining, &all_ops);
+        }
+    }
+    doc
 }
 
 /// Detach every `Tracked::yq_bind_slot` inside `expr` when evaluation enters an
@@ -139201,11 +139427,27 @@ fn delete_redirected_paths(
     pre: &OwnedValue,
     yq_mode: bool,
 ) -> Result<OwnedValue, EvalError> {
+    delete_redirected_paths_recording(doc, paths, pre, yq_mode, None)
+}
+
+fn delete_redirected_paths_recording(
+    doc: OwnedValue,
+    paths: Vec<Expr>,
+    pre: &OwnedValue,
+    yq_mode: bool,
+    mut out_ops: Option<&mut Vec<RemovalOp>>,
+) -> Result<OwnedValue, EvalError> {
     match alias_identity::split_below_deleted_anchors(paths, &doc) {
         Ok((below, rest)) => {
-            let doc = delete_redirected_paths(doc, below, pre, yq_mode)?;
+            let doc = delete_redirected_paths_recording(
+                doc,
+                below,
+                pre,
+                yq_mode,
+                out_ops.as_deref_mut(),
+            )?;
             let mid = doc.clone();
-            delete_redirected_paths(doc, rest, &mid, yq_mode)
+            delete_redirected_paths_recording(doc, rest, &mid, yq_mode, out_ops)
         }
         Err(paths) => {
             let mut builder = DeleteTrieBuilder::new(yq_mode);
@@ -139249,7 +139491,12 @@ fn delete_redirected_paths(
                 }
             }
             match log {
-                Some(log) => alias_identity::mirror_and_rebase_after_del(pre, &mut doc, &log.ops),
+                Some(log) => {
+                    alias_identity::mirror_and_rebase_after_del(pre, &mut doc, &log.ops);
+                    if let Some(out) = out_ops {
+                        out.extend(log.ops);
+                    }
+                }
                 None => alias_identity::mirror_after_write(pre, &mut doc),
             }
             Ok(doc)
