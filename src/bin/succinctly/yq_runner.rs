@@ -37296,9 +37296,12 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &gathered.0);
                 let _unshared =
                     unshared_document_scope(&program.expr, || sources_share_no_node(&gathered.0));
-                let split = split_expr.is_some().then_some(split_keep_all);
-                ea_presented =
-                    ea_presentation::enter(&gathered.0, presented_indexes, &all_docs, split);
+                ea_presented = ea_presentation::enter(
+                    &gathered.0,
+                    presented_indexes,
+                    &all_docs,
+                    split_keep_all,
+                );
                 let (query_result, origins) = eval_documents_together_noting_origins(
                     &program.expr,
                     &all_docs,
@@ -38647,7 +38650,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                     sources_share_no_node(&input_sources)
                 });
                 ea_presented =
-                    ea_presentation::enter(&input_sources, presented_indexes, &all_docs, None);
+                    ea_presentation::enter(&input_sources, presented_indexes, &all_docs, false);
                 let (query_result, origins) = eval_documents_together_noting_origins(
                     &program.expr,
                     &all_docs,
@@ -40361,9 +40364,11 @@ fn eval_documents_together_noting_origins<'a>(
     // the handles the results carry name their nodes.
     if let Some(presentation) = presentation {
         let mut nodes = Vec::new();
-        let rec = presentation.record_nodes.then_some(&mut nodes);
         let (result, origins, kept) = jq::eval_documents_together_presenting::<Vec<u64>, YqSemantics>(
-            expr, documents, origins, rec,
+            expr,
+            documents,
+            origins,
+            Some(&mut nodes),
         );
         presentation.keep(kept, nodes);
         return (result, origins);
@@ -40403,7 +40408,7 @@ fn split_eval_all_results(
     let halted_before = sink.halted().is_some();
     for (i, (result, output_index)) in results.iter().zip(0_i64..).enumerate() {
         any_truthy |= !jq::yq_owned_no_match(result);
-        let (value, tree) = eval_all_result_tree(i, result, render);
+        let (value, tree) = eval_all_result_tree(i, result, results.len(), render);
         let origin = match render.origins {
             Some(origins) => Some(origins[i]),
             None => no_document.then_some(FRESH_RESULT),
@@ -40439,6 +40444,7 @@ fn split_eval_all_results(
 fn eval_all_result_tree<'a>(
     i: usize,
     result: &'a OwnedValue,
+    total: usize,
     render: &EvalAllRender<'a>,
 ) -> (
     std::borrow::Cow<'a, OwnedValue>,
@@ -40451,10 +40457,19 @@ fn eval_all_result_tree<'a>(
             std::borrow::Cow::Borrowed(tree),
         );
     }
-    let (value, mut tree) = if let Some(mut tree) = render
+    let from_node = render
         .presented
-        .and_then(|(presented, sources)| presented.tree_of(result, sources))
-    {
+        .and_then(|(presented, sources)| presented.result_tree(i, result, total, sources));
+    let (tree, result_node_root) = match from_node {
+        Some((tree, is_root)) => (Some(tree), Some(is_root)),
+        None => (
+            render
+                .presented
+                .and_then(|(presented, sources)| presented.tree_of(result, sources)),
+            None,
+        ),
+    };
+    let (value, mut tree) = if let Some(mut tree) = tree {
         if !holds_alias_mark(&tree) && !holds_merge_record(&tree) {
             (std::borrow::Cow::Borrowed(result), tree)
         } else {
@@ -40470,10 +40485,16 @@ fn eval_all_result_tree<'a>(
     } else {
         (std::borrow::Cow::Borrowed(result), CommentTree::empty())
     };
+    if let Some(is_root) =
+        result_node_root.filter(|_| !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst))
+    {
+        unwrap_bare_scalar_tree(&value, &mut tree, is_root);
+    }
     if jq::tostring_style::carried_by(&value) {
         apply_tostring_styles(&value, None, &mut tree);
     }
     if render.strip_style {
+        defer_held_line_comments(&value, &mut tree, true);
         tree = strip_presentation_style(&value, &tree);
     }
     (value, std::borrow::Cow::Owned(tree))
@@ -40495,6 +40516,8 @@ fn render_eval_all_results<W: Write>(
     let origins = render.origins.filter(|_| yaml_documents);
     let printed_origins = PrintedOrigins::default();
     for (i, result) in results.iter().enumerate() {
+        let (value, tree) = eval_all_result_tree(i, result, results.len(), render);
+        let own_marker = prints_own_marker(&value, &tree);
         let origin = origins.map(|origins| origins[i]);
         let wants_doc_separator = match origin {
             Some(origin) => printed_origins.separates(origin),
@@ -40507,12 +40530,8 @@ fn render_eval_all_results<W: Write>(
             // machine every other output path uses for that, or no
             // separator is ever written here at all. Deferred into
             // `output_value` under `-0`, same as every other arm here.
-            split_doc_state.write_separator(
-                writer,
-                render.output_config,
-                kyaml_opens_with_marker(result),
-            )?
-        } else if wants_doc_separator && i > 0 && !render.output_config.nul_output {
+            split_doc_state.write_separator(writer, render.output_config, own_marker)?
+        } else if wants_doc_separator && i > 0 && !render.output_config.nul_output && !own_marker {
             // `---` BETWEEN results (not before the first) -- deliberately
             // different from --slurp's no-separator convention, since
             // eval-all is explicitly a multi-document-stream feature (#715).
@@ -40530,12 +40549,11 @@ fn render_eval_all_results<W: Write>(
             (wants_doc_separator && render.output_config.nul_output).then_some(DocSeparatorArgs {
                 doc_streamed: &mut doc_streamed,
                 no_doc: render.output_config.no_doc,
-                own_marker: false,
+                own_marker,
             })
         };
         any_truthy |= !jq::yq_owned_no_match(result);
         emitted_string |= matches!(result, OwnedValue::String(_));
-        let (value, tree) = eval_all_result_tree(i, result, render);
         output_value(writer, &value, &tree, render.output_config, separator)?;
         if let Some(origin) = origin {
             printed_origins.printed(origin);

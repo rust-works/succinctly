@@ -120,7 +120,6 @@ pub(super) struct EaPresentation {
     /// (document, copy mapping's node id) -> each of its member values' node id -> the source
     /// member value's, for a mapping asked more than [`WALKS`] times.
     copy_members: RefCell<IdMap<(usize, usize), IdMap<usize, usize>>>,
-    pub(super) record_nodes: bool,
     result_nodes: Vec<Option<SrcRef>>,
     // Declared last, so that it closes after everything above is dropped.
     _gate: presentation_src::Guard,
@@ -207,10 +206,9 @@ pub(super) fn enter(
     sources: &[GatheredSource],
     indexes: Vec<Option<YamlIndex<Vec<u64>>>>,
     documents: &[(OwnedValue, usize, usize, bool)],
-    split: Option<bool>,
+    keep_all: bool,
 ) -> Option<EaPresentation> {
-    let all = split == Some(true);
-    if documents.is_empty() || (!all && indexes.iter().all(Option::is_none)) {
+    if documents.is_empty() || (!keep_all && indexes.iter().all(Option::is_none)) {
         return None;
     }
     let indexes: Vec<Option<SourceIndex>> = indexes
@@ -236,8 +234,9 @@ pub(super) fn enter(
             .or_else(|| sources.iter().position(of_file));
         last = source.unwrap_or(last);
         wanted.push(
-            all || (!json_sourced
-                && source.is_some_and(|at| indexes.get(at).is_some_and(Option::is_some))),
+            keep_all
+                || (!json_sourced
+                    && source.is_some_and(|at| indexes.get(at).is_some_and(Option::is_some))),
         );
         places.push((source.unwrap_or(usize::MAX), *document));
     }
@@ -254,7 +253,6 @@ pub(super) fn enter(
         elements: RefCell::default(),
         asked: RefCell::new(Box::new([None; SLOTS])),
         copy_members: RefCell::default(),
-        record_nodes: split.is_some(),
         result_nodes: Vec::new(),
         _gate: gate,
     })
@@ -297,6 +295,76 @@ impl EaPresentation {
         Some(SplitNode(Some(SplitCursor::Json(copy)), None))
     }
 
+    /// The presentation tree of `--eval-all` result `index` when the evaluator emitted it as a
+    /// live node cursor (e.g. `. as $d | $d`, `.l, .a`), together with whether it stands at a
+    /// document root (keeping root head/foot comments and preamble, matching `yq ea '.'`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn result_tree(
+        &self,
+        index: usize,
+        item: &OwnedValue,
+        total: usize,
+        sources: &[GatheredSource],
+    ) -> Option<(CommentTree, bool)> {
+        if self.result_nodes.len() != total {
+            return None;
+        }
+        let src = self.result_nodes.get(index).copied().flatten()?;
+        let (at, node) = presentation_src::resolve_document(src)?;
+        let copy_node = self.kept.get(at)?.as_ref()?.root().at_node_id(node)?;
+        if copy_node.document_parent().is_none() {
+            return self.root_tree(at, item, sources).map(|tree| (tree, true));
+        }
+        self.node_tree(src, item, sources).and_then(|mut tree| {
+            // Standalone non-root sequence elements keep their head comment, not the trailing
+            // foot comment between elements (matching `yq v4.53.3`).
+            let meta = tree.meta().clone();
+            if !meta.foot_comment().is_empty() {
+                *tree.meta_mut() =
+                    meta.with_head_foot_of(meta.head_comment().to_vec(), Vec::new(), &meta);
+            }
+            non_empty_tree(tree).map(|tree| (tree, false))
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn root_tree(
+        &self,
+        at: usize,
+        item: &OwnedValue,
+        sources: &[GatheredSource],
+    ) -> Option<CommentTree> {
+        let (source_at, in_source) = *self.documents.get(at)?;
+        let (bytes, ..) = sources.get(source_at)?;
+        let (index, roots) = self.indexes.get(source_at)?.as_ref()?;
+        let root = index.root(bytes).at_node_id(*roots.get(in_source)?)?;
+        root.may_hold_presentation().then_some(())?;
+        let (value, mut tree) =
+            super::to_owned_with_comments::<_, super::YqSemantics>(&root.value(), Some(&root))
+                .ok()?;
+        source_presentation::values_hold(item, &value, copy_holds)
+            .then(|| {
+                // `ea` does not header-preprocess later files; strip an embedded `---` after a
+                // comment so `render_eval_all_results` prints one separator followed by the
+                // comment lines.
+                if source_at > 0 && in_source == 0 {
+                    let meta = tree.meta().clone();
+                    if let Some(preamble) = meta.preamble().filter(|p| p.contains("\n---")) {
+                        let cleaned: String = preamble
+                            .split_inclusive('\n')
+                            .filter(|line| line.trim_end_matches(['\n', '\r', ' ', '\t']) != "---")
+                            .collect();
+                        *tree.meta_mut() =
+                            meta.with_preamble((!cleaned.is_empty()).then_some(cleaned));
+                    }
+                }
+                tree
+            })
+            .and_then(non_empty_tree)
+    }
+
     /// The presentation tree of `value`, a result of the evaluation, from the handles its arrays
     /// and mappings carry; `None` where none resolves.
     pub(super) fn tree_of(
@@ -333,13 +401,7 @@ impl EaPresentation {
             return None;
         }
         let tree = source_presentation::node_tree_where(&node, item, copy_holds)?;
-        // A tree that says nothing is no tree: the element prints as it did without one, and a
-        // sequence of such elements allocates no table of trees.
-        match &tree {
-            CommentTree::Silent(_) => None,
-            CommentTree::Leaf(meta) if meta.is_empty() => None,
-            _ => Some(tree),
-        }
+        non_empty_tree(tree)
     }
 
     /// The source node of document `at` (whose root is `root`) that the copy's node `copy` stands
@@ -676,6 +738,16 @@ enum Members {
     Indexed(HashMap<String, usize>),
     /// The mapping has a merge key, which only a walk answers.
     Walked,
+}
+
+/// A tree that says nothing is no tree: the element prints as it did without one, and a
+/// sequence of such elements allocates no table of trees.
+fn non_empty_tree(tree: CommentTree) -> Option<CommentTree> {
+    match &tree {
+        CommentTree::Silent(_) => None,
+        CommentTree::Leaf(meta) if meta.is_empty() => None,
+        _ => Some(tree),
+    }
 }
 
 /// The node id of each document of the source `bytes` that `index` indexes.
