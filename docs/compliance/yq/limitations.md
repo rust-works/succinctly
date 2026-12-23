@@ -8256,6 +8256,16 @@ With two shortfalls yq names the inner operator and this the outer one (`.a | [-
 A pair group (`{("a": -.b)}`) is read again as a parenthesised expression when one of its pairs fails, so the refusal is that reading's `expected ')', found ':'`, where yq says `':' expects 2 args but there is 1`.
 Pinned in `tests/yq_cli/i8048.rs`.
 
+**A traversal straight after a zero-argument operator written with `()` ([#9176](https://github.com/rust-works/succinctly/issues/9176)):** one that starts with a `.` is read as yq reads it, on the operator's answer, and one that starts with a bracket is refused.
+`.a | from_entries().b`, `.a | from_yaml().k[0]` and `.a | array_to_map().[1]` are `.a | from_entries | .b` and so on in both.
+yq applies a bracket straight after such an operator to the operator's input instead: `.a | length()[0]` is `.a[0] | length` there, and `.a | parent()[0]` is `.a[0] | parent`.
+`succinctly yq` refuses that as `bad expression`, as it refuses `length[0]`; write `.a[0] | length`, or `.a | length | .[0]` for the operator's answer.
+An operator yq itself traverses without the parentheses (`keys()[0]`, `sort()[0]`, `to_entries()[0]`) takes the bracket on its answer in both.
+`min().b` and `max().b` are refused too, since yq reads `.a | min().b` as `.a.b | min`.
+So are `root().b`, through which a write would be dropped here where yq makes it, and `to_json().b`, `to_yaml().b` and `to_xml().b`, which answer nothing in yq; write `root | .b`.
+A write through the traversal of a value the operator built (`(.a | from_entries().b) = 5`, `del(.a | from_yaml().b)`, `.a | tag().b = "x"`) leaves the document unchanged in yq and is an `Invalid path expression` error here, as it is through `from_entries | .b`.
+Pinned in `tests/yq_cli/i9078.rs` and `tests/yq_cli/i9176.rs`.
+
 A wildcard key costs one pass over the mapping's keys plus one keyed lookup per match, and
 a keyed lookup into a document object is linear in its key count ([#3913](https://github.com/rust-works/succinctly/issues/3913)),
 so a pattern matching *m* keys of an *n*-key mapping is O(m·n): `.["k1*"]` over 8,000 keys
