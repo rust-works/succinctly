@@ -15950,6 +15950,16 @@ struct PristineVarCopy {
 struct ResolvedAssignChain {
     expr: Expr,
     pristine_copies: Vec<PristineVarCopy>,
+    /// `expr` before [`name_computed_targets`], where the filter has a `del` that may move items.
+    unnamed: Option<Expr>,
+}
+
+impl ResolvedAssignChain {
+    /// The filter [`drop_replaced_tagged_text`] reads. It runs where the chain was not replayed by
+    /// stage, and a named item may then be another one in the result, past a `del` (#9219).
+    fn drop_expr(&self) -> &Expr {
+        self.unnamed.as_ref().unwrap_or(&self.expr)
+    }
 }
 
 /// `expr` with computed value operands and `as` bindings resolved into static document reads for
@@ -15979,9 +15989,12 @@ fn resolve_computed_assign_value(
     let named = (!bail_on_mutation && !has_unfollowed_write(expr))
         .then(|| name_computed_targets(valued.as_ref().unwrap_or(expr), root, tree))
         .flatten();
+    let unnamed = (named.is_some() && may_move_items(expr))
+        .then(|| valued.clone().unwrap_or_else(|| expr.clone()));
     named.or(valued).map(|expr| ResolvedAssignChain {
         expr,
         pristine_copies: Vec::new(),
+        unnamed,
     })
 }
 
@@ -16000,7 +16013,9 @@ fn computed_target(stage: &Expr) -> Option<(&Expr, &Expr)> {
 /// presentation passes follow it as they follow a static one (#9219). Each path is read in the
 /// document the stages before it leave. Only for a document with mis-tagged scalars, whose text
 /// those passes otherwise lose, and with no anchor or alias, through which a write reaches nodes
-/// its path does not name. `None` where one of the paths cannot be told ([`name_targets`]).
+/// its path does not name. `None` where one of the paths cannot be told ([`name_targets`]), and where
+/// more named items would make [`drop_replaced_tagged_text`] give up text it keeps beside a computed
+/// path: next to `with(P; write)`, or to a key that counts from the end (`.e["-1"] = 1`).
 #[cold]
 #[inline(never)]
 fn name_computed_targets(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Option<Expr> {
@@ -16011,11 +16026,18 @@ fn name_computed_targets(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> 
     let last = stages
         .iter()
         .rposition(|stage| computed_target(stage).is_some())?;
-    if !tree_has_any_mistagged_spelling(tree) || tree_has_anchor_or_alias(tree) {
+    let mut from_end =
+        |e: &Expr| matches!(e, Expr::Field(key) if jq::yq_parse_int64(key).is_some_and(|i| i < 0));
+    if !tree_has_any_mistagged_spelling(tree)
+        || tree_has_anchor_or_alias(tree)
+        || has_update_by_writes(expr)
+        || (has_merge_write(expr) && may_move_items(expr))
+        || jq::walk::any_subexpr(expr, &mut from_end)
+    {
         return None;
     }
-    // A later stage is checked against every target copied to before it.
-    let most = if stages.len() == 1 { usize::MAX } else { 1024 };
+    // A chain is replayed by stage for no more targets than this (`chain_stages_of`).
+    let most = if stages.len() == 1 { usize::MAX } else { 32 };
     let mut named = stages.to_vec();
     let mut doc = std::borrow::Cow::Borrowed(root);
     for (at, stage) in stages[..=last].iter().enumerate() {
@@ -17265,6 +17287,7 @@ fn unbound_assign_chain(
     Some(ResolvedAssignChain {
         expr: out_expr,
         pristine_copies: state.pristine_copies,
+        unnamed: None,
     })
 }
 
@@ -29037,6 +29060,9 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
         None
     };
     let pass_expr = resolved_chain.as_ref().map_or(analysis_tail, |r| &r.expr);
+    let drop_expr = resolved_chain
+        .as_ref()
+        .map_or(analysis_tail, ResolvedAssignChain::drop_expr);
     let pristine_var_copies = resolved_chain
         .as_ref()
         .map_or(&[][..], |r| r.pristine_copies.as_slice());
@@ -29146,7 +29172,7 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
         let unfollowed = has_unfollowed_write(analysis_tail);
         if !staged || unfollowed {
             if !appended || unfollowed {
-                drop_replaced_tagged_text(analysis_tail, pass_expr, Some(&seq_val), &mut comments);
+                drop_replaced_tagged_text(analysis_tail, drop_expr, Some(&seq_val), &mut comments);
             }
             propagate_assign_spellings(
                 analysis_tail,
@@ -31970,6 +31996,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         None
     };
     let pass_expr = resolved_chain.as_ref().map_or(analysed, |r| &r.expr);
+    let drop_expr = resolved_chain
+        .as_ref()
+        .map_or(analysed, ResolvedAssignChain::drop_expr);
     let pristine_var_copies = resolved_chain
         .as_ref()
         .map_or(&[][..], |r| r.pristine_copies.as_slice());
@@ -32800,7 +32829,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     if !appended_all || unfollowed {
                         drop_replaced_tagged_text(
                             written,
-                            pass_expr,
+                            drop_expr,
                             Some(pristine_value),
                             comments,
                         );

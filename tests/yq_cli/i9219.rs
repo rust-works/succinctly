@@ -96,3 +96,48 @@ fn an_uncertain_computed_target_takes_no_text_9219() -> Result<()> {
     }
     Ok(())
 }
+
+/// A `del` that moves items beside a computed target: the text of a removed item is not printed on
+/// one that stays. Where the chain is not replayed by stage the text of the others is given up,
+/// which yq keeps (`!!null d2`).
+#[test]
+fn a_removed_item_leaves_no_text_on_a_survivor_9219() -> Result<()> {
+    let doc = "n: 0\nd: [!!null d0, !!null d1, !!null d2]\n";
+    for (filter, gone) in [
+        (".d[.n] = .n + 1 | del(.d[1])", &["d0", "d1"]),
+        (".n |= . + 1 | .d[.n] = null | del(.d[0])", &["d0", "d1"]),
+    ] {
+        let (out, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        assert_eq!((stderr.as_str(), code), ("", 0), "{filter}");
+        for text in gone {
+            assert!(!out.contains(text), "{filter}: {out:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Beside `with(P; write)` or a key that counts from the end, a computed target leaves the text of
+/// the nodes neither of them writes.
+#[test]
+fn a_computed_target_beside_a_with_keeps_untouched_text_9219() -> Result<()> {
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &str)] = &[
+        (DOC, ".d[] = null | with(.m; .t = null)", "n: 0\nd: [!!null null, null]\nm: {t: null, u: !!null u1}\nz: !!null z1\n"),
+        (DOC, "with(.m; .t = null) | .d[] = null", "n: 0\nd: [!!null null, null]\nm: {t: null, u: !!null u1}\nz: !!null z1\n"),
+        (DOC, ".d[] = .n | with(.m; .t = null)", "n: 0\nd: [0, 0]\nm: {t: null, u: !!null u1}\nz: !!null z1\n"),
+        ("d: [!!null d0, !!null d1]\ne: [!!null e0, !!null e1]\n", ".d[] = 5 | .e[\"-1\"] = 1", "d: [5, 5]\ne: [!!null e0, 1]\n"),
+    ];
+    check(rows)
+}
+
+/// A stage that yields nothing leaves no document to read a later path in, and an anchor may put
+/// the written node elsewhere, so the copy there stays plain where yq prints `!!null a1`.
+#[test]
+fn a_computed_target_that_cannot_be_read_is_left_alone_9219() -> Result<()> {
+    check(&[(DOC, "select(.n == 1) | .d[.n] = .z", "")])?;
+    let doc = "n: 0\na: &a !!null a1\nd: [!!null d0]\n";
+    let (out, stderr, code) = run_yq_stdin_with_stderr(".d[.n] = .a", doc, &[])?;
+    assert_eq!((stderr.as_str(), code), ("", 0));
+    assert!(!out.contains("!!null a1]"), "{out:?}");
+    Ok(())
+}
