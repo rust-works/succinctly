@@ -10380,6 +10380,8 @@ fn split_name_values(
     sort: bool,
     sink: &mut ErrorSink,
 ) -> Result<Vec<OwnedValue>> {
+    // #9511: the encoder may have replaced the result's aliases, and the name may write.
+    let _alias_operands = jq::enter_alias_refusal_scope(None);
     if let Some(c) = node.0 {
         return Ok(match c {
             SplitCursor::Yaml(c) => eval_cursor(c, expr, sink),
@@ -38435,7 +38437,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     let _run_reemit = (!args.eval_all && args.split_exp.is_none() && args.split_exp_file.is_none())
         .then(|| jq::enter_yq_run_reemit_scope(&program.expr));
     // #8174: decided on the program as written, before the `-o` encoder is piped on.
-    let _alias_refusal = jq::enter_alias_refusal_scope(&program.expr);
+    let _alias_refusal = jq::enter_alias_refusal_scope(Some(&program.expr));
     // #7154, #7180: decide once per run whether per-node yq origin tracking is observable.
     let _origin_tracking = jq::enter_yq_origin_tracking_scope(
         &program.expr,

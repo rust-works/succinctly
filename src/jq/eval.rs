@@ -610,6 +610,10 @@ mod changed_ancestor;
 // #9395: the right side of a yq `=` or `op=`, read again where an earlier target changed it.
 mod rhs_reread;
 
+// #9511: yq's `+` and `-` refuse an alias node on their right.
+mod alias_operand;
+pub(crate) use alias_operand::alias_operand_error;
+
 /// Which binary operator an operand that produced *zero outputs* is being
 /// combined under, for [`yq_empty_operand_output`].
 ///
@@ -2774,6 +2778,8 @@ pub mod alias_identity {
         merged_by_member: std::collections::HashMap<Vec<u8>, usize>,
         /// Every proper prefix of a member's position.
         merged_prefixes: std::collections::HashSet<Vec<u8>>,
+        /// Whether the document has a `<<`, wherever the table was narrowed to since (#9511).
+        has_merges: bool,
         /// The document as read (#8139).
         pristine: Option<OwnedValue>,
         /// Whether a write of the filter has run ([`mirror_after_write`]): a slice is collapsed
@@ -2863,6 +2869,7 @@ pub mod alias_identity {
                 merged_mappings: Vec::new(),
                 merged_by_member: std::collections::HashMap::new(),
                 merged_prefixes: std::collections::HashSet::new(),
+                has_merges: false,
                 pristine: None,
                 wrote: core::cell::Cell::new(false),
                 exploded: core::cell::Cell::new(false),
@@ -3327,6 +3334,7 @@ pub mod alias_identity {
         /// Adds the raw merge layouts of mappings that hold a `<<` key (#8482).
         #[must_use]
         pub fn with_merged_mappings(mut self, merged_mappings: Vec<MergedMapping>) -> Self {
+            self.has_merges |= !merged_mappings.is_empty();
             self.merged_mappings = merged_mappings;
             self
         }
@@ -3844,6 +3852,7 @@ pub mod alias_identity {
             }
             table.wrote.set(self.wrote.get());
             table.exploded.set(self.exploded.get());
+            table.has_merges |= self.has_merges;
             if let Some(pristine) = self
                 .pristine
                 .as_ref()
@@ -4253,6 +4262,13 @@ pub mod alias_identity {
     /// run is recorded in it ([`explode_at`]).
     pub(crate) fn unexploded() -> bool {
         with_table(|table| !table.exploded.get()).unwrap_or(false)
+    }
+
+    /// Whether the table is of a node of the document and shows what yq reads there (#9511). One made
+    /// for a constructed value has no source, and a merged member's value here may be another
+    /// source's (`.n.j` over `n: {<<: [*m, *o]}`).
+    pub(crate) fn shows_what_yq_reads() -> bool {
+        with_table(|table| table.pristine.is_some() && !table.has_merges).unwrap_or(false)
     }
 
     /// Whether the currently installed table has been rebased past a `del` or `delpaths` (#8762).
@@ -61768,10 +61784,11 @@ pub struct SharedNodesScope(#[allow(dead_code)] super::eval_generic::SharedNodes
 
 /// Let yq's `with_entries` over an alias node raise where `program` reads that node as yq does,
 /// until the returned guard is dropped (#8174). Without this scope it reads the anchored value.
+/// `None` keeps that and lets no `+` or `-` refuse an alias, for a `--split-exp` name (#9511).
 ///
 /// The setting belongs to the calling thread, as the file-names table does.
 #[must_use = "the scope ends when the guard is dropped"]
-pub fn enter_alias_refusal_scope(program: &Expr) -> AliasRefusalScope {
+pub fn enter_alias_refusal_scope(program: Option<&Expr>) -> AliasRefusalScope {
     AliasRefusalScope(super::eval_generic::enter_alias_refusal(program))
 }
 
@@ -62621,6 +62638,10 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     drop(noop);
 
     let of_the_list = yq_together_rhs::from_several_documents();
+    #[cfg(feature = "std")]
+    if let Some(e) = alias_operand::refused(None, first_write.0, yq_targets.as_ref(), value_expr) {
+        return suppress_or_raise(e, optional);
+    }
     // Evaluate the RHS once, keeping every output instead of collapsing to
     // the first (#392) -- shared with `eval_compound_assign`/
     // `eval_alternative_assign` (#1778/#1844).
@@ -70958,6 +70979,9 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     // Convert to update: .path op= value  becomes  .path |= . op value
     let arith_op = compound_arith_op(op);
+    // #9511: as in `eval_assign`, asked before this write's own targets mark the table.
+    #[cfg(feature = "std")]
+    let first_write = alias_identity::nothing_written();
     // #8193: a `?` merge reaches aliases by node, which the alias table knows for the document
     // as read: only while no write has run, asked before the targets are made. Merged members
     // are tracked across writes, for every `*=` (#9394).
@@ -71002,6 +71026,12 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     drop(noop);
 
     let of_the_list = yq_together_rhs::from_several_documents();
+    #[cfg(feature = "std")]
+    if let Some(e) =
+        alias_operand::refused(Some(arith_op), first_write, yq_targets.as_ref(), value_expr)
+    {
+        return suppress_or_raise(e, optional);
+    }
     let (rhs_values, terminal) = match collect_rhs_outputs::<W, S>(
         value_expr,
         &input,
