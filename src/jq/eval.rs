@@ -45287,13 +45287,19 @@ pub(crate) fn format_owned<S: EvalSemantics>(
         FormatType::Sh => format_sh::<S>(owned, optional),
         FormatType::Urid => format_urid::<S>(owned, optional),
         FormatType::Yaml => format_yaml(owned),
-        FormatType::Props if S::TAG == EvalTag::Yq => Ok(yq_encoder_prefs::with(|prefs| {
-            format_props_with(
-                owned,
-                &prefs.properties_separator,
-                prefs.properties_array_brackets,
-                !prefs.unwrap_scalar,
-            )
+        // #6933: a copied or constructed value writes the comments of the nodes it came from.
+        FormatType::Props if S::TAG == EvalTag::Yq => Ok(super::presentation_src::format_props(
+            owned,
+        )
+        .unwrap_or_else(|| {
+            yq_encoder_prefs::with(|prefs| {
+                format_props_with(
+                    owned,
+                    &prefs.properties_separator,
+                    prefs.properties_array_brackets,
+                    !prefs.unwrap_scalar,
+                )
+            })
         })),
         FormatType::Props => format_props(owned),
         FormatType::YqOutput(encoder) => {
@@ -46517,6 +46523,27 @@ pub(crate) fn format_yq_props_commented(
         note_output_encoder_result(value);
     }
     text
+}
+
+/// yq's `@props` / `to_props` text of a copied or constructed value (#6933).
+///
+/// `tree` is the presentation tree of `value`: each property has the comments of the node it came
+/// from. The tree's root comments are not written.
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn format_yq_props_from_tree(
+    value: &OwnedValue,
+    tree: &super::eval_generic::CommentTree,
+) -> String {
+    let (separator, array_brackets, quote_spaces) =
+        yq_props_format_style(&FormatType::Props).unwrap_or_default();
+    let comments = super::eval_generic::encoder_comments_of_tree(value, tree, 0);
+    let respelled = super::eval_generic::respelled_by_tree(value, tree);
+    let value = respelled.as_ref().unwrap_or(value);
+    let mut map = BTreeMap::new();
+    props_comments_of(value, &comments, "", array_brackets, &mut map, 0);
+    format_props_styled(value, &separator, array_brackets, quote_spaces, Some(&map))
 }
 
 /// Whether yq's encoder for `-o=<format>` writes the comments of the nodes it is given: the formats that

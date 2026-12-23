@@ -31830,7 +31830,7 @@ fn format_yaml_value_from_tree(
 #[inline]
 fn run_with_yaml_fmt<R>(
     enabled: bool,
-    formatter: &impl Fn(&OwnedValue, usize, bool) -> Option<String>,
+    formatter: &impl Fn(&OwnedValue, Option<(usize, bool)>) -> Option<String>,
     f: impl FnOnce() -> R,
 ) -> R {
     if enabled {
@@ -32753,17 +32753,18 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let comma_branches = comma_branches.filter(|_| !matches!(branch_origins, Some(None)));
     let branch_origins = branch_origins.flatten();
     let use_yaml_fmt = _presentation_gate.is_some() && !json_sourced;
-    let yaml_from_sources = |v: &OwnedValue, indent: usize, trailing_newline: bool| {
+    let yaml_from_sources = |v: &OwnedValue, yaml: Option<(usize, bool)>| {
         if !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_)) {
             return None;
         }
         let tree = source_presentation::tree_of(v, &cursor)?;
-        Some(format_yaml_value_from_tree(
-            v,
-            &tree,
-            indent,
-            trailing_newline,
-        ))
+        Some(match yaml {
+            Some((indent, trailing_newline)) => {
+                format_yaml_value_from_tree(v, &tree, indent, trailing_newline)
+            }
+            // `@props` / `to_props`.
+            None => jq::format_yq_props_from_tree(v, &tree),
+        })
     };
     let mut docs = match comma_branches {
         None => {

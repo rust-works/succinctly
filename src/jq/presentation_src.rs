@@ -587,8 +587,10 @@ mod imp {
         tokens: std::collections::HashMap<usize, u32>,
     }
 
+    /// The formatter's second argument is `Some((indent, trailing_newline))` for YAML text and
+    /// `None` for properties text.
     type YamlFormatterCall =
-        unsafe fn(*const (), &super::OwnedValue, usize, bool) -> Option<String>;
+        unsafe fn(*const (), &super::OwnedValue, Option<(usize, bool)>) -> Option<String>;
     type YamlFormatterSlot = (*const (), YamlFormatterCall);
 
     thread_local! {
@@ -602,25 +604,25 @@ mod imp {
     }
 
     /// Run `f` with `formatter` installed as the thread-local YAML source formatter for
-    /// `to_yaml`, `@yaml` and `tostring` on owned values carrying ADR-0030 handles (#6933).
+    /// `to_yaml`, `@yaml`, `tostring` and `@props` / `to_props` on owned values carrying ADR-0030
+    /// handles (#6933).
     ///
     /// Scoped to this stack frame via a private drop guard, so `core::mem::forget` and
     /// out-of-order drops are impossible in safe Rust.
     #[allow(unsafe_code)] // erases `&F` to `*const ()` while `ResetGuard` keeps the slot live
     pub fn with_yaml_formatter<F, R>(formatter: &F, f: impl FnOnce() -> R) -> R
     where
-        F: Fn(&super::OwnedValue, usize, bool) -> Option<String>,
+        F: Fn(&super::OwnedValue, Option<(usize, bool)>) -> Option<String>,
     {
-        unsafe fn call<F: Fn(&super::OwnedValue, usize, bool) -> Option<String>>(
+        unsafe fn call<F: Fn(&super::OwnedValue, Option<(usize, bool)>) -> Option<String>>(
             data: *const (),
             value: &super::OwnedValue,
-            indent: usize,
-            trailing_newline: bool,
+            yaml: Option<(usize, bool)>,
         ) -> Option<String> {
             // SAFETY: `ResetGuard` restores the previous slot before `formatter` goes out of
             // scope, and the slot is thread-local so only this thread can observe `data`.
             let formatter = unsafe { &*data.cast::<F>() };
-            formatter(value, indent, trailing_newline)
+            formatter(value, yaml)
         }
         struct ResetGuard(Option<YamlFormatterSlot>);
         impl Drop for ResetGuard {
@@ -643,20 +645,25 @@ mod imp {
         if !stamped() {
             return None;
         }
-        format_yaml_cold(value, indent, trailing_newline)
+        format_cold(value, Some((indent, trailing_newline)))
+    }
+
+    /// [`format_yaml`] for yq's `@props` / `to_props`, which writes the sources' comments (#6933).
+    #[inline]
+    pub(crate) fn format_props(value: &super::OwnedValue) -> Option<String> {
+        if !stamped() {
+            return None;
+        }
+        format_cold(value, None)
     }
 
     #[cold]
     #[inline(never)]
     #[allow(unsafe_code)] // invokes the live slot installed by `with_yaml_formatter`
-    fn format_yaml_cold(
-        value: &super::OwnedValue,
-        indent: usize,
-        trailing_newline: bool,
-    ) -> Option<String> {
+    fn format_cold(value: &super::OwnedValue, yaml: Option<(usize, bool)>) -> Option<String> {
         let (data, call) = YAML_FORMATTER.with(Cell::get)?;
         // SAFETY: `ResetGuard` in `with_yaml_formatter` guarantees `data` is live for this call.
-        unsafe { call(data, value, indent, trailing_newline) }
+        unsafe { call(data, value, yaml) }
     }
 
     /// Closes the gate [`enter`] opened, restoring the one it replaced.
@@ -957,16 +964,26 @@ mod imp {
     ) -> Option<alloc::string::String> {
         None
     }
+
+    #[inline]
+    pub(crate) fn format_props(_value: &super::OwnedValue) -> Option<alloc::string::String> {
+        None
+    }
 }
 
-/// Whether `expr` contains a yq YAML-encoding operator (`to_yaml`, `to_yaml(N)`, `@yaml`,
-/// `tostring`, or string interpolation) anywhere inside it (#6933).
+/// Whether `expr` contains a yq operator that writes its input's presentation (`to_yaml`,
+/// `to_yaml(N)`, `@yaml`, `tostring`, string interpolation, or `@props` / `to_props`) anywhere
+/// inside it (#6933).
 pub fn expr_encodes_yaml(expr: &super::Expr) -> bool {
     super::walk::any_subexpr(expr, &mut |e| {
         matches!(
             e,
             super::Expr::Builtin(super::Builtin::ToString)
-                | super::Expr::Format(super::FormatType::Yaml | super::FormatType::YqYaml(_))
+                | super::Expr::Format(
+                    super::FormatType::Yaml
+                        | super::FormatType::YqYaml(_)
+                        | super::FormatType::Props
+                )
                 | super::Expr::StringInterpolation(_)
         )
     })
@@ -977,9 +994,9 @@ pub fn tostring_indent() -> usize {
     super::eval::yq_tostring_indent()
 }
 
-pub(crate) use imp::format_yaml;
 #[cfg(feature = "std")]
 pub use imp::with_yaml_formatter;
+pub(crate) use imp::{format_props, format_yaml};
 
 pub use imp::{
     count_construction_stamp, enter, enter_documents, has_flow, is_open, is_open_for_constructions,
