@@ -59649,78 +59649,117 @@ fn path_context_step_try_each<S: EvalSemantics, V: DocumentValue>(
 /// `first(body)` / `limit(n; body)` as one walk step: at most `take`
 /// positions of the body (all of them for `None`).
 ///
-/// A stage of the walk collects every position it reaches before the next
-/// stage runs unless [`path_context_step_each`] streams it, so a bound is
-/// applied branch by branch where the body is a comma, and the branches past
-/// the bound are never stepped: `first((.[], halt_error))` stops after the
-/// first element, as jq does, rather than evaluating the `halt_error` it would
-/// never reach. Any other body is driven through [`path_context_step_each`]
-/// with a sink that stops at the bound (#3514, #4014), so the stages after the
-/// first never run at a position past it (`first(.[] | if ("A"|stderr) then .
-/// else . end)` prints one `A`, as jq does), and neither do those behind a
-/// `try`/`?` or a parenthesised pipe. A stage `path_context_step_each` still
-/// collects (a computed bracket, an owned navigation) runs to completion
-/// before its first position is delivered. An escape raised *after* the bound was met is dropped, which is what jq's own
-/// `first(f)` (`label $out | f | ., break $out`) does with an error the
-/// generator would only have raised past the output it stopped at
-/// (`path(first((.[], error("x"))))` is `["a"]` in jq 1.7.1, exit 0).
+/// Delegates to [`path_context_step_bounded_each`] (#5505), which streams
+/// `body` through [`path_context_step_each`] so stages past the bound are
+/// never stepped (and branches of a comma past the bound are never entered).
+/// An escape raised *after* the bound was met is dropped, matching jq's
+/// `first(f)` (`label $out | f | ., break $out`).
 fn path_context_step_bounded<S: EvalSemantics, V: DocumentValue>(
     body: &Expr,
     take: Option<usize>,
     pos: &PathContextPos<V>,
     out: &mut Vec<PathContextPos<V>>,
 ) -> Result<(), Control> {
+    path_context_step_bounded_each::<S, V>(body, take, pos, &mut |head| {
+        out.push(head);
+        Demand::Continue
+    })
+    .map(|_| ())
+}
+
+/// [`path_context_step_bounded`], delivering each position as it is found so
+/// nested `first`/`limit` bounds stream straight through to an outer consumer
+/// (#5505).
+#[inline(never)]
+fn path_context_step_bounded_each<S: EvalSemantics, V: DocumentValue>(
+    body: &Expr,
+    take: Option<usize>,
+    pos: &PathContextPos<V>,
+    sink: &mut dyn FnMut(PathContextPos<V>) -> Demand,
+) -> Result<Demand, Control> {
     if take == Some(0) {
-        return Ok(());
+        return Ok(Demand::Continue);
     }
-    let mut branch = Vec::new();
-    let stepped = match strip_parens(body) {
-        Expr::Comma(branches) => {
-            let mut stepped = Ok(());
-            for b in branches {
-                if take.is_some_and(|n| branch.len() >= n) {
-                    break;
-                }
-                // #3514: a branch gets only the budget the earlier ones left,
-                // so a pipe or comma inside it stops at the bound as well.
-                let remaining = take.map(|n| n - branch.len());
-                stepped = path_context_step_bounded::<S, V>(b, remaining, pos, &mut branch);
-                if stepped.is_err() {
-                    break;
-                }
-            }
-            stepped
-        }
-        // #3514/#4014: any other body is streamed, so the stages after the
-        // first run only for the positions the bound lets through. Stepped
-        // whole, `.[] | if C then . else . end` ran `C` (and its `stderr`,
-        // `input` and `?//` retries) at every position `.[]` reached,
-        // including the ones past the bound. The stopping sink is the same
-        // demand the unbounded pipe arm of `path_context_step_generic` already
-        // passes, so each stage keeps its own rollback and collecting rules.
-        _ => match take {
-            Some(n) => path_context_step_each::<S, V>(body, pos, &mut |head| {
-                branch.push(head);
-                if branch.len() >= n {
-                    Demand::Stop
-                } else {
-                    Demand::Continue
-                }
-            })
-            .map(|_| ()),
-            None => path_context_step_generic::<S, V>(body, pos, &mut branch),
-        },
+    let Some(limit) = take else {
+        return path_context_step_each::<S, V>(body, pos, sink);
     };
-    let satisfied = take.is_some_and(|n| branch.len() >= n);
-    if let Some(n) = take {
-        branch.truncate(n);
+    let mut emitted = 0usize;
+    let mut outer_stopped = false;
+    let stepped = path_context_step_each::<S, V>(body, pos, &mut |head| {
+        outer_stopped = false;
+        emitted += 1;
+        if matches!(sink(head), Demand::Stop) {
+            outer_stopped = true;
+            return Demand::Stop;
+        }
+        if emitted >= limit {
+            Demand::Stop
+        } else {
+            Demand::Continue
+        }
+    });
+    match stepped {
+        Ok(Demand::Stop) if outer_stopped => Ok(Demand::Stop),
+        Ok(Demand::Stop | Demand::Continue) => Ok(Demand::Continue),
+        Err(control) => Err(control),
     }
-    out.append(&mut branch);
-    if satisfied {
-        Ok(())
-    } else {
-        stepped
+}
+
+type PathContextSink<'s, V> = &'s mut dyn FnMut(PathContextPos<V>) -> Demand;
+type PathContextDriverBody<'b, V> =
+    &'b mut dyn FnMut(OwnedValue, PathContextSink<'_, V>) -> Result<Demand, Control>;
+
+/// Drive a position-walk wrapper (`if`, `limit`, `skip`) whose generator
+/// `driver` (the condition or count) yields values one at a time, streaming
+/// each branch's positions directly into `sink` (#5505).
+///
+/// Mirrors [`path_context_count_walk_result`]'s `?//` retry handling (#3293),
+/// carrying both a consumer [`Demand::Stop`] and a branch [`Control`] escape
+/// through [`StashedVerdict<Flow>`].
+#[inline(never)]
+fn path_context_step_driver_each<S: EvalSemantics, V: DocumentValue>(
+    driver: &Expr,
+    pos: &PathContextPos<V>,
+    sink: PathContextSink<'_, V>,
+    body: PathContextDriverBody<'_, V>,
+) -> Result<Demand, Control> {
+    let was_read_only = yq_read_only_context::active();
+    let verdict: StashedVerdict<Flow> = StashedVerdict::new();
+    let flow = path_context_component_flow::<S, V>(driver, pos, &mut |value| {
+        verdict.begin();
+        let _scope = was_read_only.then(yq_read_only_context::enter);
+        match body(value, sink) {
+            Ok(Demand::Continue) => Demand::Continue,
+            Ok(Demand::Stop) => verdict.stop_with_downstream(Flow::Stopped { pending: None }),
+            Err(control) => verdict.stop_with_downstream(Flow::Escaped(control)),
+        }
+    });
+    let direct_retry = crate::jq::eval::direct_pattern_retry(driver);
+    match verdict.take(&flow, direct_retry) {
+        Some(Flow::Stopped { .. }) => Ok(Demand::Stop),
+        Some(Flow::Escaped(control)) => Err(control),
+        Some(Flow::Exhausted) | None => match flow {
+            Flow::Escaped(control) => Err(control),
+            Flow::Exhausted | Flow::Stopped { .. } => Ok(Demand::Continue),
+        },
     }
+}
+
+/// [`path_context_step_generic`]'s `DefCall` arm, streaming its bound body
+/// directly to `sink` (#5505). Kept out of [`path_context_step_each`]'s frame
+/// so the recursive walk stays small (ADR-0025).
+#[inline(never)]
+fn path_context_step_def_call_each<S: EvalSemantics, V: DocumentValue>(
+    def: &Rc<FuncDefData>,
+    args: &[Expr],
+    frames: u32,
+    bound: &BoundBody,
+    pos: &PathContextPos<V>,
+    sink: &mut dyn FnMut(PathContextPos<V>) -> Demand,
+) -> Result<Demand, Control> {
+    let bound_body = bind_def_call(def, args, frames, bound).map_err(Control::Error)?;
+    let _guard = enter_def_call(def, frames, bound).map_err(Control::Error)?;
+    path_context_step_each::<S, V>(&bound_body, pos, sink)
 }
 
 /// Report a step's generator escape -- a key or bound stream's, or the
@@ -61165,10 +61204,12 @@ fn path_context_emitting_value<S: EvalSemantics, V: DocumentValue>(
 
 /// Deliver each position from one stage to a callback. Parentheses, commas,
 /// identity, `parent`, literal fields and indices on live or absent nodes,
-/// and nested pipes bypass the intermediate buffer, and so does `try`/`?`
-/// around a body (#4014). Owned navigation and more complex expressions retain
-/// their collecting semantics. The callback only returns demand, so its
-/// downstream error cannot be caught by this stage.
+/// nested pipes, `try`/`?`, `recurse(.[]?; cond)`, `if`, `first`/`limit`,
+/// `skip`, `label`/`break`, and `def` calls (`FuncDef`/`DefCall`/`Shared`)
+/// bypass the intermediate buffer (#4014, #4095, #5505). Owned navigation,
+/// computed brackets/slices, and other complex expressions retain their
+/// collecting semantics. The callback only returns demand, so its downstream
+/// error cannot be caught by this stage.
 fn path_context_step_each<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
     pos: &PathContextPos<V>,
@@ -61219,6 +61260,85 @@ fn path_context_step_each<S: EvalSemantics, V: DocumentValue>(
         if !matches!(&**inner, Expr::IndexExpr { .. } | Expr::SliceExpr { .. }) {
             return path_context_step_try_each::<S, V>(inner, None, pos, sink);
         }
+    }
+    // Transparent wrappers stream straight into `sink` (#5505) so an outer
+    // `first`/`limit` stop reaches their body before evaluating nodes past the
+    // bound.
+    if let Expr::If {
+        cond,
+        then_branch,
+        else_branch,
+    } = expr
+    {
+        return path_context_step_driver_each::<S, V>(cond, pos, sink, &mut |c, sink| {
+            let branch = if c.is_truthy() {
+                then_branch
+            } else {
+                else_branch
+            };
+            path_context_step_each::<S, V>(branch, pos, sink)
+        });
+    }
+    if let Expr::FirstExpr(inner) = expr {
+        return path_context_step_bounded_each::<S, V>(inner, Some(1), pos, sink);
+    }
+    if let Expr::Limit { n, expr: body } = expr {
+        return path_context_step_driver_each::<S, V>(n, pos, sink, &mut |n_value, sink| {
+            let take = match classify_limit_n::<S>(n_value) {
+                LimitN::Unlimited => None,
+                LimitN::Take(n) => Some(n),
+                LimitN::Raise(error) => return Err(Control::Error(error)),
+            };
+            path_context_step_bounded_each::<S, V>(body, take, pos, sink)
+        });
+    }
+    if let Expr::Builtin(Builtin::Skip(n, body)) = expr {
+        return path_context_step_driver_each::<S, V>(n, pos, sink, &mut |n_value, sink| {
+            let mut drop = classify_skip_n(n_value).map_err(Control::Error)?;
+            path_context_step_each::<S, V>(body, pos, &mut |head| {
+                if drop > 0 {
+                    drop -= 1;
+                    Demand::Continue
+                } else {
+                    sink(head)
+                }
+            })
+        });
+    }
+    if let Expr::Label { name, body } = expr {
+        return match path_context_step_each::<S, V>(body, pos, sink) {
+            Err(Control::Break(label)) if label == *name => Ok(Demand::Continue),
+            other => other,
+        };
+    }
+    if let Expr::Break(name) = expr {
+        return Err(Control::Break(name.clone()));
+    }
+    if let Expr::FuncDef {
+        name,
+        params,
+        body,
+        then,
+        bound,
+    } = expr
+    {
+        let installed = bind_def(name, params, body, then, bound);
+        return path_context_step_each::<S, V>(&installed, pos, sink);
+    }
+    if let Expr::DefCall {
+        def,
+        args,
+        frames,
+        bound,
+    } = expr
+    {
+        return path_context_step_def_call_each::<S, V>(def, args, *frames, bound, pos, sink);
+    }
+    if let Expr::Shared(inner) = expr {
+        if native_stack_exhausted() {
+            return Err(Control::Error(shared_arg_depth_refusal()));
+        }
+        return path_context_step_each::<S, V>(inner, pos, sink);
     }
     // `recurse(.[]?; cond)` asks `cond` at every node it reaches, and `cond` can have an effect or
     // raise, so it is delivered as it goes too (#4095).
@@ -109433,6 +109553,20 @@ h: True\ni: FALSE\nj: [TRUE, true, False, false, \"True\"]\nk: &y True\nl: *y\n"
         .unwrap();
         assert_eq!(count, 1);
         assert!(matches!(flow, Flow::Stopped { pending: None }));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn path_context_step_each_shared_checks_native_stack_floor_5505() {
+        let json = br#"{"a":1}"#;
+        let index = JsonIndex::build(json);
+        let root = path_context_root::<crate::json::StandardJson<'_, Vec<u64>>>(index.root(json))
+            .expect("root position");
+        let expr = Expr::shared(Expr::Field("a".into()));
+        let res = crate::jq::with_stack_budget(0, || {
+            path_context_step_each::<JqSemantics, _>(&expr, &root, &mut |_| Demand::Continue)
+        });
+        assert!(matches!(res, Err(Control::Error(_))));
     }
 
     #[test]

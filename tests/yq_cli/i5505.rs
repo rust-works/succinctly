@@ -53,3 +53,64 @@ fn test_a_recurse_cond_that_raises_late_answers_as_before_5505() -> Result<()> {
     }
     Ok(())
 }
+
+/// Item 3 of #5505: `if`/`elif`, `limit`, `skip`, `label`/`break`, and `def` calls stream in
+/// `path_context_step_each` so an outer `limit` stops before asking `recurse(.[]?; debug | true)`
+/// of nodes past the bound. These are `--jq-extensions` syntax (real yq v4.53.3's lexer rejects
+/// them); the expected paths and `DEBUG:` counts match live `/usr/bin/jq` 1.7.1.
+#[test]
+fn test_yq_position_walk_streams_wrappers_into_limit_5505() -> Result<()> {
+    const TREE: &str = "a: [1, [2, 3]]\nb: [4, 5]\n";
+    const ARGS: &[&str] = &["--jq-extensions", "-o=json", "-I=0"];
+    for (filter, want_out, want_debug) in [
+        (
+            "[limit(2; if . then recurse(.[]?; debug | true) else empty end) | path]",
+            "[[],[\"a\"]]\n",
+            1,
+        ),
+        (
+            "[limit(2; if false then empty elif true then recurse(.[]?; debug | true) else empty end) | path]",
+            "[[],[\"a\"]]\n",
+            1,
+        ),
+        (
+            "[limit(2; limit(3; recurse(.[]?; debug | true))) | path]",
+            "[[],[\"a\"]]\n",
+            1,
+        ),
+        (
+            "[limit(2; limit(0; recurse(.[]?; debug | true))) | path]",
+            "[]\n",
+            0,
+        ),
+        (
+            "[limit(1; skip(1; recurse(.[]?; debug | true))) | path]",
+            "[[\"a\"]]\n",
+            1,
+        ),
+        (
+            "[limit(2; label $o | recurse(.[]?; debug | true)) | path]",
+            "[[],[\"a\"]]\n",
+            1,
+        ),
+        (
+            "[limit(2; def w(f): f; w(recurse(.[]?; debug | true))) | path]",
+            "[[],[\"a\"]]\n",
+            1,
+        ),
+        (
+            "[limit(2; (label $o | .a, break $o, .b)) | path]",
+            "[[\"a\"]]\n",
+            0,
+        ),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, TREE, ARGS)?;
+        assert_eq!((out.as_str(), code), (want_out, 0), "{filter}: err={err:?}");
+        assert_eq!(
+            err.matches("DEBUG:").count(),
+            want_debug,
+            "{filter}: {err:?}"
+        );
+    }
+    Ok(())
+}
