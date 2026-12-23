@@ -81073,10 +81073,10 @@ fn yq_value_at_steps<'v>(
             (YqBindStep::Field(n), OwnedValue::Object(m)) => {
                 cur = m
                     .get(n.as_str())
-                    .or_else(|| null_ok.then_some(&OwnedValue::Null))?
+                    .or_else(|| null_ok.then_some(&OwnedValue::Null))?;
             }
             (YqBindStep::Index(i), OwnedValue::Array(a)) => {
-                cur = a.get(*i).or_else(|| null_ok.then_some(&OwnedValue::Null))?
+                cur = a.get(*i).or_else(|| null_ok.then_some(&OwnedValue::Null))?;
             }
             (_, OwnedValue::Null) if null_ok => {}
             _ => return None,
