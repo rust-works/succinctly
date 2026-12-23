@@ -34509,10 +34509,9 @@ fn yq_each_as_slice<S: EvalSemantics, V: DocumentValue>(
     drop(source_scope);
     if stepped.is_err()
         || positions.is_empty()
-        || !positions.iter().any(|pos| {
-            matches!(pos.node, PathNode::Owned(_, Some(_)))
-                || path_context_at_slice_member::<S, V>(pos)
-        })
+        || !positions
+            .iter()
+            .any(|pos| is_slice(&pos.node) || path_context_at_slice_member::<S, V>(pos))
     {
         return None;
     }
@@ -38936,8 +38935,7 @@ fn run_yq_stages_positioned<S: EvalSemantics, V: DocumentValue>(
 ) -> Flow {
     let stages = rest.stages();
     if !(stages.iter().any(needs_path_context)
-        || matches!(pos.node, PathNode::Owned(_, Some(_)))
-            && stages.first().is_some_and(path_context_is_navigational))
+        || is_slice(&pos.node) && stages.first().is_some_and(path_context_is_navigational))
     {
         return continue_pipe_element_generic::<S, V>(
             path_context_emit_node(&pos.node),
@@ -55379,6 +55377,9 @@ enum SliceMembers<V: DocumentValue> {
     ToEntries(EntriesSource<V>),
     /// One `{"key": k, "value": v}` entry produced by `to_entries` (#8488, #7062).
     Entry(EntrySlots<V>),
+    /// Live document cursor for metadata (`line`, `anchor`, `style`, comments) on a yq-vivified
+    /// parent node (#2435); never treated as a slice.
+    Meta(V::Cursor),
 }
 
 impl<V: DocumentValue> SliceMembers<V> {
@@ -55398,6 +55399,7 @@ impl<V: DocumentValue> SliceMembers<V> {
                 SliceSlot::Nested(m) => m.anchor_cursor(),
                 SliceSlot::None => None,
             },
+            Self::Meta(c) => Some(*c),
         }
     }
 
@@ -55408,7 +55410,7 @@ impl<V: DocumentValue> SliceMembers<V> {
             Self::Range { len, .. } => *len,
             Self::Items(items) => items.len(),
             Self::ToEntries(source) => source.len(),
-            Self::Entry(_) => 0,
+            Self::Entry(_) | Self::Meta(_) => 0,
         }
     }
 
@@ -55430,7 +55432,7 @@ impl<V: DocumentValue> SliceMembers<V> {
                 }
             }
             Self::Items(items) => items.get(index).cloned().unwrap_or(SliceSlot::None),
-            Self::ToEntries(_) | Self::Entry(_) => SliceSlot::None,
+            Self::ToEntries(_) | Self::Entry(_) | Self::Meta(_) => SliceSlot::None,
         }
     }
 
@@ -55457,7 +55459,7 @@ impl<V: DocumentValue> SliceMembers<V> {
             }
             Self::Items(items) => items.get(range).map(|slice| Self::Items(slice.to_vec())),
             Self::ToEntries(source) => source.range(range).map(Self::ToEntries),
-            Self::Entry(_) => None,
+            Self::Entry(_) | Self::Meta(_) => None,
         }
     }
 
@@ -55473,7 +55475,7 @@ impl<V: DocumentValue> SliceMembers<V> {
                 }
                 Some(cur)
             }
-            Self::Items(_) | Self::ToEntries(_) | Self::Entry(_) => None,
+            Self::Items(_) | Self::ToEntries(_) | Self::Entry(_) | Self::Meta(_) => None,
         }
     }
 
@@ -55493,7 +55495,8 @@ impl<V: DocumentValue> SliceMembers<V> {
             }),
             Self::Range {
                 seq_cursor: None, ..
-            } => None,
+            }
+            | Self::Meta(_) => None,
             Self::Items(items) => Some(BindSliceMembers::Items(
                 items.iter().map(SliceSlot::to_bind).collect(),
             )),
@@ -55575,7 +55578,7 @@ impl<V: DocumentValue> SliceMembers<V> {
                 }
                 Some(cursors)
             }
-            Self::ToEntries(_) | Self::Entry(_) => None,
+            Self::ToEntries(_) | Self::Entry(_) | Self::Meta(_) => None,
         }
     }
 }
@@ -57137,10 +57140,7 @@ fn path_context_at_slice_member<S: EvalSemantics, V: DocumentValue>(
 ) -> bool {
     S::TAG == EvalTag::Yq
         && matches!(pos.node, PathNode::At(_))
-        && pos
-            .trail
-            .links()
-            .any(|link| matches!(link.from, PathNode::Owned(_, Some(_))))
+        && pos.trail.links().any(|link| is_slice(&link.from))
 }
 
 /// The members of the slice `child`, which took `range` of `source`'s elements (#8444). `None`
@@ -58000,75 +58000,83 @@ fn path_context_items_to_result<V: DocumentValue, S: EvalSemantics>(
     }
 }
 
-/// Synthesize a yq-vivified parent container obtained by inserting `child` at `component`
-/// into `base` (#2435).
+#[inline]
+fn is_slice<V: DocumentValue>(node: &PathNode<V>) -> bool {
+    matches!(node, PathNode::Owned(_, Some(m)) if !matches!(m.as_ref(), SliceMembers::Meta(_)))
+}
+#[inline]
+fn id_for_owned_pos<V: DocumentValue>(n: &PathNode<V>, id: OwnedIdentity<V>) -> OwnedIdentity<V> {
+    if matches!(n, PathNode::Owned(_, Some(m)) if matches!(m.as_ref(), SliceMembers::Meta(_))) {
+        id
+    } else {
+        id.without_node_meta()
+    }
+}
+fn apply_owned_meta<V: DocumentValue, S: EvalSemantics>(
+    id: &mut OwnedIdentity<V>,
+    members: Option<&Rc<SliceMembers<V>>>,
+    is_pos_node: bool,
+) {
+    if S::TAG == EvalTag::Yq {
+        id.meta &= META_UNPLACED | META_JQ_EXT;
+        if let Some(SliceMembers::Meta(c)) = members.map(Rc::as_ref) {
+            (id.slice_members, id.meta_cursor, id.exact_meta_cursor) = (None, Some(*c), true);
+            id.meta |= META_ALL;
+        } else if is_pos_node {
+            if let Some(m) = members {
+                id.slice_members = Some(Rc::clone(m));
+            }
+        } else {
+            (id.slice_members, id.meta_cursor, id.exact_meta_cursor) =
+                (members.cloned(), None, false);
+        }
+    }
+}
+/// Synthesize a yq-vivified container by inserting `child` at `comp` into `base` (#2435).
 #[cold]
 #[inline(never)]
 fn yq_vivify_container(
     base: &OwnedValue,
-    component: &OwnedValue,
+    comp: &OwnedValue,
     child: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
-    match base {
-        OwnedValue::Array(arr) => {
-            if let Some(slot) = yq_vivify_array_slot(component, arr.len())? {
-                let mut padded = arr.clone();
-                {
-                    let mut vec = padded.make_vec();
-                    if slot >= vec.len() {
-                        crate::jq::eval::pad_with_nulls(&mut vec, slot, true)?;
-                    }
-                    vec[slot] = child;
+    let is_null = base.is_null();
+    if matches!(base, OwnedValue::Array(_)) || is_null {
+        if let OwnedValue::Int(i) | OwnedValue::NumberLiteral(NumberRepr::Int(i), _) = comp {
+            let len = base.as_array().map_or(0, <[OwnedValue]>::len);
+            if *i < 0 {
+                return Err(EvalError::yq_negative_index_out_of_range(*i, len));
+            }
+            let idx = usize::try_from(*i)
+                .map_err(|_| crate::jq::eval::array_too_large(*i as u64, true))?; // patchcov: coverage tolerate-line reason="unreachable on 64-bit targets: non-negative i64 always fits in usize"
+            let mut out = if is_null {
+                OwnedValue::array()
+            } else {
+                base.clone()
+            };
+            if let Some(mut v) = out.as_array_mut() {
+                if idx >= v.len() {
+                    crate::jq::eval::pad_with_nulls(&mut v, idx, true)?;
                 }
-                return Ok(OwnedValue::Array(padded));
+                v[idx] = child;
             }
+            return Ok(out);
         }
-        OwnedValue::Object(map) => {
-            if let Some(key) = yq_vivify_object_key(component) {
-                let mut out = map.clone();
-                out.insert(key, child);
-                return Ok(OwnedValue::Object(out));
-            }
+    }
+    if matches!(base, OwnedValue::Object(_)) || is_null {
+        if let Some(k) = yq_scalar_text::<YqSemantics>(comp).map(Cow::into_owned) {
+            let mut out = match base {
+                OwnedValue::Object(m) => m.clone(),
+                _ => FieldMap::new().into(),
+            };
+            out.insert(k, child);
+            return Ok(OwnedValue::Object(out));
         }
-        v if v.is_null() => {
-            if let Some(slot) = yq_vivify_array_slot(component, 0)? {
-                let mut arr = OwnedValue::array();
-                if let Some(mut vec) = arr.as_array_mut() {
-                    crate::jq::eval::pad_with_nulls(&mut vec, slot, true)?;
-                    vec[slot] = child;
-                }
-                return Ok(arr);
-            }
-            if let Some(key) = yq_vivify_object_key(component) {
-                let mut map = FieldMap::new();
-                map.insert(key, child);
-                return Ok(OwnedValue::Object(map.into()));
-            }
-        }
-        _ => {}
     }
     Ok(base.clone()) // patchcov: coverage tolerate-line reason="defensive: absent path components over containers and null always resolve to a slot or scalar key"
 }
-
-fn yq_vivify_array_slot(component: &OwnedValue, len: usize) -> Result<Option<usize>, EvalError> {
-    let (OwnedValue::Int(i) | OwnedValue::NumberLiteral(NumberRepr::Int(i), _)) = component else {
-        return Ok(None);
-    };
-    if *i < 0 {
-        return Err(EvalError::yq_negative_index_out_of_range(*i, len));
-    }
-    usize::try_from(*i)
-        .map(Some)
-        .map_err(|_| crate::jq::eval::array_too_large(*i as u64, true)) // patchcov: coverage tolerate-line reason="unreachable on 64-bit targets: non-negative i64 always fits in usize"
-}
-
-fn yq_vivify_object_key(component: &OwnedValue) -> Option<String> {
-    yq_scalar_text::<YqSemantics>(component).map(Cow::into_owned)
-}
-
-/// Vivify ancestors along `pos`'s trail from `PathNode::Absent` upward up to any slice boundary
-/// and return the position `n` levels up with the rebuilt trail (#2435). Decode errors propagate
-/// (STYLE-0012).
+/// Vivify `pos`'s trail from `PathNode::Absent` up to any slice boundary, preserving live
+/// ancestor metadata via [`SliceMembers::Meta`] (#2435; STYLE-0012).
 #[cold]
 #[inline(never)]
 fn yq_vivify_absent_hop<V: DocumentValue>(
@@ -58079,33 +58087,34 @@ fn yq_vivify_absent_hop<V: DocumentValue>(
     if n > links.len() {
         return Ok(None);
     }
-    // Stop at the innermost slice boundary so sliced-off elements above it stay untouched.
-    let vivify_len = links
+    let viv_len = links
         .iter()
-        .position(|link| matches!(link.from, PathNode::Owned(_, Some(_))))
-        .map_or(links.len(), |idx| idx + 1);
-    let mut vivified: Vec<Rc<OwnedValue>> = vec_with_capacity(vivify_len);
+        .position(|l| is_slice(&l.from))
+        .map_or(links.len(), |i| i + 1);
+    let mut viv: Vec<Rc<OwnedValue>> = vec_with_capacity(viv_len);
     let mut child = OwnedValue::Null;
-    for (idx, link) in links[..vivify_len].iter().enumerate() {
+    for (idx, link) in links[..viv_len].iter().enumerate() {
         let base = match &link.from {
             PathNode::At(c) => to_owned_cursor::<YqSemantics, _>(c)?,
             PathNode::Owned(v, _) => (**v).clone(),
             PathNode::Absent => OwnedValue::Null,
         };
-        let container = yq_vivify_container(&base, &link.component, child)?;
-        child = if idx + 1 < vivify_len {
-            container.clone()
-        } else {
-            OwnedValue::Null
-        };
-        vivified.push(Rc::new(container));
+        let c = yq_vivify_container(&base, &link.component, child)?;
+        child = OwnedValue::Null;
+        if idx + 1 < viv_len {
+            child = c.clone();
+        }
+        viv.push(Rc::new(c));
     }
     let node_at = |k: usize| -> PathNode<V> {
-        if k < vivify_len {
-            PathNode::Owned(Rc::clone(&vivified[k]), None)
-        } else {
-            links[k].from.clone()
+        if k >= viv_len {
+            return links[k].from.clone();
         }
+        let meta = match &links[k].from {
+            PathNode::At(c) => Some(Rc::new(SliceMembers::Meta(*c))),
+            _ => None,
+        };
+        PathNode::Owned(Rc::clone(&viv[k]), meta)
     };
     let mut trail = PathContextTrail::root();
     for k in (n..links.len()).rev() {
@@ -58119,7 +58128,6 @@ fn yq_vivify_absent_hop<V: DocumentValue>(
         trail_overrides_cursor_path: pos.trail_overrides_cursor_path,
     }))
 }
-
 #[inline]
 fn path_context_hop_for<S: EvalSemantics, V: DocumentValue>(
     pos: &PathContextPos<V>,
@@ -58130,30 +58138,22 @@ fn path_context_hop_for<S: EvalSemantics, V: DocumentValue>(
     }
     Ok(path_context_hop(pos, n))
 }
-
-/// Vivify each ancestor entry in an absent position's `OwnedIdentity::ancestors` suffix bottom-up
-/// so `parent`/`parent(n)` reports the yq-vivified containers (#2435).
+/// Vivify an absent position's `OwnedIdentity::ancestors` suffix bottom-up (#2435).
 #[cold]
 #[inline(never)]
-fn yq_vivify_absent_ancestors(
-    ancestors: &mut [(Rc<OwnedValue>, OwnedValue)],
-) -> Result<(), EvalError> {
-    let mut child = OwnedValue::Null;
-    let len = ancestors.len();
-    for (idx, (slot, component)) in ancestors.iter_mut().rev().enumerate() {
-        let vivified = yq_vivify_container(slot, component, child)?;
-        child = if idx + 1 < len {
-            vivified.clone()
-        } else {
-            OwnedValue::Null
-        };
-        *slot = Rc::new(vivified);
+fn yq_vivify_absent_ancestors(anc: &mut [(Rc<OwnedValue>, OwnedValue)]) -> Result<(), EvalError> {
+    let (mut child, len) = (OwnedValue::Null, anc.len());
+    for (idx, (slot, comp)) in anc.iter_mut().rev().enumerate() {
+        let v = yq_vivify_container(slot, comp, child)?;
+        child = OwnedValue::Null;
+        if idx + 1 < len {
+            child = v.clone();
+        }
+        *slot = Rc::new(v);
     }
     Ok(())
 }
-
-/// Climb `remaining` levels above `base`, vivifying each live ancestor container with `child`
-/// (#2435). Decode errors propagate (STYLE-0012).
+/// Climb `remaining` levels above `base`, vivifying each live ancestor (#2435; STYLE-0012).
 #[cold]
 #[inline(never)]
 fn yq_vivify_above_base<V: DocumentValue>(
@@ -58162,27 +58162,23 @@ fn yq_vivify_above_base<V: DocumentValue>(
     id: &OwnedIdentity<V>,
     remaining: usize,
 ) -> Result<OwnedAncestor<V>, EvalError> {
-    let mut cur_val = child.clone();
-    let mut cur_cursor = base;
+    let (mut val, mut cur) = (child.clone(), base);
     for _ in 0..remaining {
-        let Some((parent_c, slot)) = cursor_parent_and_slot(&cur_cursor)? else {
+        let Some((pc, slot)) = cursor_parent_and_slot(&cur)? else {
             return Ok(OwnedAncestor::None);
         };
-        let component = match slot {
+        let comp = match slot {
             CursorSlot::Value { key, .. } => key,
             CursorSlot::Element(i) => OwnedValue::Int(i),
             CursorSlot::Key(_) => return Ok(OwnedAncestor::None), // patchcov: coverage tolerate-line reason="unreachable: an absent path cannot descend through a mapping key node"
         };
-        let parent_val = to_owned_cursor::<YqSemantics, _>(&parent_c)?;
-        cur_val = yq_vivify_container(&parent_val, &component, cur_val)?;
-        cur_cursor = parent_c;
+        val = yq_vivify_container(&to_owned_cursor::<YqSemantics, _>(&pc)?, &comp, val)?;
+        cur = pc;
     }
-    let cur_rc = Rc::new(cur_val.clone());
-    let mut at_id = OwnedIdentity::kept(cur_cursor);
-    at_id.exact = false;
-    at_id.vivified_base = Some(cur_rc);
+    let mut at_id = OwnedIdentity::kept(cur);
+    (at_id.exact, at_id.vivified_base) = (false, Some(Rc::new(val.clone())));
     at_id.origin_detached = id.origin_detached;
-    Ok(OwnedAncestor::Owned(cur_val, at_id))
+    Ok(OwnedAncestor::Owned(val, at_id))
 }
 
 /// Hop `n` levels up, or `None` above the root.
@@ -65904,7 +65900,10 @@ fn path_context_absent_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr], Absent
     // #8439: a head that slices hands `rest` an element of a built array, which the staged driver
     // has no position for either (`.a[1:][] | (parent | length)` answered nothing), so it is walked
     // as positions too: the walk steps a slice through an owned node and keeps its trail.
-    if !head_passes_through_absent(head) && !head.iter().any(stage_builds_a_slice) {
+    if !head_passes_through_absent(head)
+        && !head.iter().any(stage_builds_a_slice)
+        && !head.iter().any(reads_parent)
+    {
         return None;
     }
     let route = path_context_absent_rest_route(rest)?;
@@ -65994,14 +65993,14 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
     let mut slices_above = pos
         .trail
         .links()
-        .filter(|link| matches!(link.from, PathNode::Owned(_, Some(_))))
+        .filter(|link| is_slice(&link.from))
         .count();
     let mut below: Vec<&PathContextStep<V>> = Vec::new();
     let mut base = None;
     for link in pos.trail.links() {
         below.push(link);
         match link.from {
-            PathNode::Owned(_, Some(_)) => slices_above -= 1,
+            _ if is_slice(&link.from) => slices_above -= 1,
             PathNode::At(c) if slices_above == 0 && !pos.trail_overrides_cursor_path => {
                 base = Some(c);
                 break;
@@ -66020,11 +66019,7 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
         for link in &below {
             let parent = match &link.from {
                 PathNode::Owned(v, members) => {
-                    if S::TAG == EvalTag::Yq {
-                        id.slice_members.clone_from(members);
-                        id.meta_cursor = None;
-                        id.exact_meta_cursor = false;
-                    }
+                    apply_owned_meta::<V, S>(&mut id, members.as_ref(), false);
                     Rc::clone(v)
                 }
                 PathNode::Absent => {
@@ -66053,15 +66048,14 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
                 id.exact_meta_cursor = S::TAG == EvalTag::Yq;
                 id.meta = (id.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
             }
-            PathNode::Owned(_, members) if S::TAG == EvalTag::Yq => {
-                id.meta &= META_UNPLACED | META_JQ_EXT;
-                id.slice_members.clone_from(members);
+            PathNode::Owned(_, members) => {
+                apply_owned_meta::<V, S>(&mut id, members.as_ref(), true);
             }
             PathNode::Absent if S::TAG == EvalTag::Yq => {
                 id.meta &= META_UNPLACED | META_JQ_EXT;
                 let start = below
                     .iter()
-                    .rposition(|link| matches!(link.from, PathNode::Owned(_, Some(_))))
+                    .rposition(|link| is_slice(&link.from))
                     .unwrap_or(0);
                 if start < id.ancestors.len() {
                     yq_vivify_absent_ancestors(&mut id.ancestors[start..])?;
@@ -66088,10 +66082,7 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
         if S::TAG == EvalTag::Yq {
             match &link.from {
                 PathNode::Owned(_, members) => {
-                    id.slice_members.clone_from(members);
-                    id.meta_cursor = None;
-                    id.exact_meta_cursor = false;
-                    id.meta &= META_UNPLACED | META_JQ_EXT;
+                    apply_owned_meta::<V, S>(&mut id, members.as_ref(), false);
                 }
                 PathNode::At(c) if i > 0 => {
                     id.slice_members = None;
@@ -66123,15 +66114,12 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
             id.exact_meta_cursor = S::TAG == EvalTag::Yq;
             id.meta = (id.meta & (META_UNPLACED | META_JQ_EXT)) | META_ALL;
         }
-        PathNode::Owned(_, members) if S::TAG == EvalTag::Yq => {
-            id.meta &= META_UNPLACED | META_JQ_EXT;
-            id.slice_members.clone_from(members);
+        PathNode::Owned(_, members) => {
+            apply_owned_meta::<V, S>(&mut id, members.as_ref(), true);
         }
         PathNode::Absent if S::TAG == EvalTag::Yq => {
             id.meta &= META_UNPLACED | META_JQ_EXT;
-            let vivify_from = below
-                .iter()
-                .rposition(|link| matches!(link.from, PathNode::Owned(_, Some(_))));
+            let vivify_from = below.iter().rposition(|link| is_slice(&link.from));
             let start = vivify_from.unwrap_or(0);
             if start < id.ancestors.len() {
                 yq_vivify_absent_ancestors(&mut id.ancestors[start..])?;
@@ -68067,7 +68055,7 @@ fn try_yq_slice_array_meta_sink<S: EvalSemantics, V: DocumentValue>(
     let mut downstream_flow = None;
     let stepped = path_context_step_pipe_each::<S, V>(head, &root_pos, &mut |pos| {
         let flow = with_origin_detached(pos.detached_origin, || match &pos.node {
-            PathNode::Owned(_, Some(_)) => {
+            node if is_slice(node) => {
                 eval_slice_array_rest::<S, V>(&pos, inner, after, optional, &mut base_cache, sink)
             }
             PathNode::At(c) => eval_each_pipe_generic::<S, V>(
@@ -68624,7 +68612,7 @@ fn eval_absent_head_and_rest_union_yq<S: EvalSemantics, V: DocumentValue>(
         let cur = YqContextCursor::new(root_tag, &[], yq_reads_node_position(&flat));
         return reemit_over_empty_context_list::<S, V>(&flat, &[], optional, &cur, sink);
     }
-    if positions.len() == 1 && matches!(positions[0].node, PathNode::Owned(_, Some(_))) {
+    if positions.len() == 1 && is_slice(&positions[0].node) {
         if let Some((first, after)) = flat.split_first() {
             if let Expr::Array(inner) = unwrap_paren(first) {
                 if !after.iter().any(needs_path_context) || owned_identity_pipe_supported(after) {
@@ -68668,7 +68656,7 @@ fn eval_absent_head_and_rest_union_yq<S: EvalSemantics, V: DocumentValue>(
                 Err(e) => return Flow::Escaped(Control::Error(e)),
             },
             PathNode::Owned(v, _) => match path_context_absent_identity::<V, S>(pos, base_cache) {
-                Ok(id) => ((**v).clone(), id.without_node_meta()),
+                Ok(id) => ((**v).clone(), id_for_owned_pos(&pos.node, id)),
                 Err(e) => return Flow::Escaped(Control::Error(e)),
             },
         };
@@ -68919,7 +68907,7 @@ fn eval_pos_absent_rest<S: EvalSemantics, V: DocumentValue>(
         // instead of `null` -- its position is the same shape, the
         // deepest live ancestor plus the components taken past it.
         PathNode::Absent | PathNode::Owned(..) => {
-            if S::TAG == EvalTag::Yq && matches!(pos.node, PathNode::Owned(_, Some(_))) {
+            if S::TAG == EvalTag::Yq && is_slice(&pos.node) {
                 if let Some((first, after)) = rest.split_first() {
                     if let Expr::Array(inner) = unwrap_paren(first) {
                         if !(matches!(route, AbsentRestRoute::OwnedIdentity)
@@ -68952,7 +68940,7 @@ fn eval_pos_absent_rest<S: EvalSemantics, V: DocumentValue>(
                     Ok(id) => eval_owned_identity_pipe::<S, V>(
                         rest,
                         Cow::Owned(owned),
-                        id.without_node_meta(),
+                        id_for_owned_pos(&pos.node, id),
                         optional,
                         sink,
                     ),
@@ -78373,8 +78361,10 @@ fn owned_identity_operand<S: EvalSemantics, V: DocumentValue>(
                     }
                     PathNode::Owned(v, _) => (
                         (**v).clone(),
-                        path_context_absent_identity::<V, S>(&pos, &mut base_cache)?
-                            .without_node_meta(),
+                        id_for_owned_pos(
+                            &pos.node,
+                            path_context_absent_identity::<V, S>(&pos, &mut base_cache)?,
+                        ),
                     ),
                     PathNode::Absent => (
                         OwnedValue::Null,

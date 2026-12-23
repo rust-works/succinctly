@@ -4388,7 +4388,7 @@ $ echo '{}' | succinctly yq -o=json -I=0 '.a | parent'
 
 The source document stays immutable, so three narrower differences remain:
 - **Sibling branches do not observe vivification:** `(.a.b | parent), .a` over `a: {}` emits `{"b":null}` then `{}` here, whereas yq mutates the in-memory node so both branches emit `{"b":null}`.
-- **YAML presentation is not preserved on the synthesized parent:** comments and flow styles on ancestors reconstructed from an absent position are dropped in YAML output, and metadata getters (`anchor`, `style`, `line`, `column`, `*_comment`) on synthesized parents read empty or `0`.
+- **YAML presentation is not preserved on the synthesized parent:** comments and flow styles on ancestors reconstructed from an absent position are dropped in YAML output, while existing ancestors retain their cursor metadata (`line`, `anchor`, `style`) and newly created intermediates read empty or `0`.
 - **Separate routes outside absent-path `parent`:** missing-key reads on owned objects (`(.m.aa // .m.ab)["zz"] | parent | keys` in `tests/yq_cli/i9496.rs`) and `parent` inside update bodies (`tests/yq_cli/i8039.rs`) still return the un-vivified snapshot.
 
 ### An absent key read inside a read-only context — resolved (#2470); two neighbouring shapes remain
