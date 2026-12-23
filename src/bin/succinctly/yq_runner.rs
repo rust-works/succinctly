@@ -27872,7 +27872,11 @@ fn split_leading_seq_then_reshape(expr: &Expr) -> Option<LeadingSeqReshapeSplit<
         }
         let prefix_stages = &stages[..split];
         let prefix = pipe_of(prefix_stages);
-        if !is_seq_presentation_prefix(prefix_stages, &prefix) {
+        // #5450: leave `[NAV | .[] | key] | ...` to `reshape_presentation`, which keeps key
+        // head/foot comments that `sequence_of_nodes` drops from key cursors.
+        if !is_seq_presentation_prefix(prefix_stages, &prefix)
+            || reshape_presentation::is_key_listing_stage(stages[split - 1])
+        {
             continue;
         }
         let reshape_end = idx - usize::from(iterate_tail);

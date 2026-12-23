@@ -199,7 +199,7 @@ fn key_array_nav_parts(expr: &Expr) -> Option<Vec<&Expr>> {
 }
 
 /// Whether `expr` is `map(key)` or `[NAV | .[] | key]` (#5450).
-fn is_key_listing_stage(expr: &Expr) -> bool {
+pub(super) fn is_key_listing_stage(expr: &Expr) -> bool {
     matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::Map(f)) if is_key_expr(f))
         || key_array_nav_parts(expr).is_some()
 }
