@@ -8305,7 +8305,10 @@ yq's `min` and `max` bind looser than its `.`, so `.a | min().b` is `.a | .b | m
 `succinctly yq` reads them so in a pipe stage after another, alone or first in parentheses, where a `|`, `,`, `and`, `or` or closing bracket follows the traversal and its keys are fixed (`.b`, `.b[0]`, `.b[1:]`, `.b[]`).
 Elsewhere `min().b` and `max().b` are refused as `bad expression`; write `.a.b | min`.
 yq answers some of those: `.a | min().b + 1` is `.a.b + 1 | min`, `.a | min().b == 1` is `.a | (.b == 1) | min`, `.a | [min().b]` is `.a.b | [min]`, and `.a | min().*` takes a computed or wildcard key.
-They are refused in the target of a write too (`(.a | min().b) = 5`, `del(.a | max().b)`, `with(.a | min().b; . = 0)`, and a `select` in it that holds one), since yq writes the element `min` picks.
+They are refused too in any expression that writes, wherever the write is: yq writes to the element `min` picks (`(.a | min().b) = 5`, `.a | min().b | . = 5 | parent`, `with(.a; . | min().b | . = 0)`), and here that write would be dropped.
+The exception is the value of `=`, `|=`, `+=` or `-=` when nothing in that value writes: `.lo = (.a | min().b)` and `with(.a; .lo = (. | min().b))` are read.
+An expression counts as writing when its text holds an `=` that is not part of `==`, `!=`, `<=` or `>=`, or the word `with`, `del`, `delpaths`, `setpath`, `sort_keys`, `explode`, `flatten`, `map_values`, `ireduce` or `eval`, even in a string, a comment or a key.
+So a few expressions that yq answers and that write nothing are refused as well (`{"a=b": .a | min().b}`), as is every `min().b` in the text `eval` runs.
 `root().b` is refused as well, through which a write would be dropped here where yq makes it, and `to_json().b`, `to_yaml().b` and `to_xml().b`, which answer nothing in yq; write `root | .b`.
 A write through the traversal of a value the operator built (`(.a | from_entries().b) = 5`, `del(.a | from_yaml().b)`, `.a | tag().b = "x"`) leaves the document unchanged in yq and is an `Invalid path expression` error here, as it is through `from_entries | .b`.
 Through `length()`, `key()` and `to_string()` the write is a no-op here too, except that yq adds a missing `.zz` as `null`; yq's `to_props()`, `@json()` and `array_to_map()` also rewrite their input (aliases expanded, `null` to `[]`).

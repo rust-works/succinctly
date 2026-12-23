@@ -107,6 +107,11 @@ fn a_value_written_9176() -> Result<()> {
         (".q = (.a | min().b) | .q", "1\n"),
         (".a |= (. | max().b) | .a", "3\n"),
         (".s[] |= (. | min().b) | .s", "[8,1]\n"),
+        ("with(.a; .lo = (. | min().b)) | .a.lo", "1\n"),
+        (".q = (.a | min().b) | .q = 0 | .q", "0\n"),
+        (".a.s += (.a | max().b) | .a.s", "7\n"),
+        (".a.s -= (.a | min().b) | .a.s", "3\n"),
+        (".q = \"\\(.a | min().b)\" | .q", "\"1\"\n"),
     ])
 }
 
@@ -153,6 +158,54 @@ fn elsewhere_the_traversal_is_refused_9176() -> Result<()> {
         assert_eq!((stdout.as_str(), code), ("", 1), "{filter}: {stderr}");
     }
     Ok(())
+}
+
+/// yq writes to the element `min` picks from any stage that receives it, where the write would be
+/// dropped here: an expression that writes is refused, unless the traversal is in a value written.
+#[test]
+fn an_expression_that_writes_is_refused_9176() -> Result<()> {
+    for filter in [
+        "with(.a; . | min().b | . = 0)",
+        "with(.a; . | (min().b | . = 0))",
+        "with(.a; . | min().b | . += 1)",
+        "with(.s; . | max().[1].b | . += 1)",
+        ".a |= with(.; . | min().b | . = 0)",
+        "(.a | min().b | . = 5), .",
+        ".a | min().b | . = 5 | parent",
+        "(.a | min().b | . style = \"double\"), .",
+        "(.a | min().b | del(.)), .",
+        "(.a | min().b | sort_keys(.)), .",
+        "(.a | min().b | sortKeys(.)), .",
+        "(.a | min().b | explode(.)), .",
+        "(.a | min().b | [.] | flatten), .",
+        "(.a | min().b | map_values(1)), .",
+        // Through a variable (a copy in yq), a loop, and a string that is run.
+        "(.a | min().b) as $x | ($x = 5), .",
+        "(.a | min().b) as $i ireduce (0; $i = 5), .",
+        "(.a | min().b | eval(\". = 5\")), .",
+        "(eval(\".a | min().b\") | . = 5), .",
+        // In the value of a write, but written there.
+        ".q = (.a | min().b | . = 5)",
+        ".q = (.r = 1 | .a | min().b)",
+        // In the slot of a string.
+        "\"\\(.a | min().b | . = 5)\", .",
+        "with(.a; \"\\(. | min().b)\")",
+        // A comparison's operand is no value written.
+        ".q = 1 | (.a | min().b) == 1",
+        // `.s<=1` assigns to the key `s<`.
+        ".a | min().b, (.s<=1)",
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
+        assert_eq!((stdout.as_str(), code), ("", 1), "{filter}: {stderr}");
+    }
+    // Comparisons are no writes.
+    answers(&[
+        (
+            ".a | min().b, (.a.s <= 4), (.a.s)>=5, .a.s != 4",
+            "1\ntrue\nfalse\nfalse\n",
+        ),
+        ("[.a | min().b, .a.s == 4]", "[1,true]\n"),
+    ])
 }
 
 /// With jq's syntax enabled the jq reading stands: the traversal is of `min`'s answer.
