@@ -4530,6 +4530,7 @@ Still differing:
   So does an assignment that reads an alias, where it assigns several values or where the target, a node above it or one below it declares an anchor: over `l: &l 'q'` and `x: ["p", *l]`, `.x[] as $v | .l = $v` leaves `l: &l 'q'`, where yq writes `l: *l`, an alias with no anchor left.
   So do a fold that is not the right side of `|=` (`.k.x[] as $v ireduce (.; .k.z += [$v])`), one in an update that is a stage of a longer pipe (`.n = 1 | .k |= (..)`) and one over a built state (`.x[] as $v ireduce ({}; .y = $v)`).
   A copied anchor (`&x`) is dropped, and so are the comment of an item copied into a flow sequence and the head comment above a sequence item that `.y = $v` assigns.
+  An assignment over a target with an anchor below it can drop that anchor and expand its aliases, where the value read is the same (`.k |= (.x as $v | .l = $v)` over `l: {m: &l 'q'}` and `x: {m: q}`).
   Each value is one step of a fold whose state is the node, and a yq-mode fold step of this shape re-indexes its state, so a source of many values inside a large node takes time that grows with their product (10,000 values in the node: seconds, where yq takes 0.1 s), as a yq-mode `ireduce` with an UPDATE other than an accumulator does (#7108).
   Appending a sequence to a field's sequence is not such a step (`.z += [$v]`, `.z |= . + [$v]`): the fold grows it in place (#7108).
 
