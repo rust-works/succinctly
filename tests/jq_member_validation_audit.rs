@@ -89,6 +89,9 @@ use syn::visit::{self, Visit};
 /// missing the delimiter checks *and* silently dropping undecodable keys),
 /// and a scan that stopped at the crate boundary would have caught neither.
 ///
+/// Its walks now live in submodules (#9619), each with its own entry here: a
+/// walk moved to a file that is not listed leaves the audit silently.
+///
 /// `jq_runner.rs` (its JSON-only sibling, also `succinctly-cli`) hand-rolls
 /// the same `,`/`:` checks via `preceding_gap_ok` across four functions
 /// (`standard_json_to_jq_value`, `check_preceding_delimiter`,
@@ -108,6 +111,10 @@ const SOURCES: &[(&str, &str)] = &[
     (
         "src/bin/succinctly/yq_runner.rs",
         include_str!("../src/bin/succinctly/yq_runner.rs"),
+    ),
+    (
+        "src/bin/succinctly/yq_runner/display_keys.rs",
+        include_str!("../src/bin/succinctly/yq_runner/display_keys.rs"),
     ),
     (
         "src/bin/succinctly/jq_runner.rs",
@@ -240,7 +247,7 @@ const TAIL_EXEMPT_MARKER: &str = "STYLE-0013-TAIL:";
 /// The classic failure of a grep-shaped gate is going quietly vacuous: a
 /// renamed helper, a `syn` upgrade, or a refactor that moves code out from
 /// under the visitor leaves it passing green while checking nothing. Today
-/// the scan sees 20 audited call sites across 6 files (verified by
+/// the scan sees 20 audited call sites across 8 files (verified by
 /// instrumenting `run_audit()` directly, not hand-counted -- the exact
 /// per-walk breakdown drifts too easily to keep current in prose, which is
 /// the same lesson this whole file exists to enforce on the production
@@ -248,7 +255,7 @@ const TAIL_EXEMPT_MARKER: &str = "STYLE-0013-TAIL:";
 /// the real count past a floor, move the floor *and* say in the commit
 /// message what shrank -- do not lower it to make a red test green.
 const MIN_SITES_EXAMINED: usize = 12;
-const MIN_FILES_PARSED: usize = 6;
+const MIN_FILES_PARSED: usize = 8;
 
 struct Site {
     file: &'static str,
