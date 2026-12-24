@@ -96,7 +96,7 @@ fn the_rest_of_the_document_is_written_beside_the_kept_merge_9700() -> Result<()
     )
 }
 
-/// yq creates a `<<` that no merge of the document holds.
+/// yq creates a `<<` that no merge of the document holds, and a key below one that a merge holds.
 #[test]
 fn a_merge_key_no_mapping_holds_is_still_created_9700() -> Result<()> {
     #[rustfmt::skip]
@@ -109,6 +109,7 @@ fn a_merge_key_no_mapping_holds_is_still_created_9700() -> Result<()> {
         ("m: {b: 1}\n", r#"(.m."<<" | select(. == 99)) = 5"#, "m: {b: 1, \"<<\": null}\n"),
         ("m: {b: 1}\n", r#".m |= ((."<<" | select(. == 99)) = 5)"#, "m: {b: 1, \"<<\": null}\n"),
         ("n: {b: 1}\nm: {b: 1}\n", r#"(.n, .m."<<" | select(. == 99)) |= 5"#, "n: 5\nm: {b: 1, \"<<\": null}\n"),
+        (DOC, r#"(.m."<<".k | select(. == 99)) = 5"#, "x: &x {a: 2, k: null}\nm:\n  !!merge <<: *x\n  c: 3\nn: {d: 1}\n"),
         ("x: &x {c: 1}\ny: *x\n", r#"(.y."<<" | select(. == 99)) = 5"#, "x: &x {c: 1, \"<<\": null}\ny: *x\n"),
     ];
     check(&rows, &[])
@@ -126,8 +127,6 @@ fn what_yq_creates_beside_a_merge_is_left_out_9700() -> Result<()> {
         (inline, r#"(.m."<<" | select(. == 99)) |= 5"#, expanded),
         // yq adds `"<<": null` to `n`.
         (inline, r#"(.n."<<" | select(. == 99)) = 5"#, expanded),
-        // yq adds `k: null` to `x`.
-        (DOC, r#"(.m."<<".k | select(. == 99)) = 5"#, KEPT),
         // yq adds `"<<": null` to `x`, and to `n` as well for `.[]`.
         (DOC, r#"(.x."<<" | select(. == 99)) = 5"#, KEPT),
         (DOC, r#"(.[]."<<" | select(. == 99)) = 5"#, KEPT),
