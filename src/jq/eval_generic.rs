@@ -16340,6 +16340,7 @@ pub(crate) use alias_refusal::operands as yq_alias_operands;
 fn alias_operands(program: &Expr) -> AliasOperands {
     let mut writes = 0;
     let mut reads = AliasOperands::AfterAny;
+    let mut slices = false;
     let in_doubt = any_subexpr(program, &mut |e| match e {
         Expr::Assign { .. } | Expr::CompoundAssign { .. } => {
             writes += 1;
@@ -16355,10 +16356,15 @@ fn alias_operands(program: &Expr) -> AliasOperands {
         Expr::As { .. } | Expr::YqAsWithOuter(_) | Expr::Var(_) | Expr::Literal(_) => false,
         Expr::Pipe(_) | Expr::Comma(_) | Expr::Paren(_) | Expr::And(..) | Expr::Or(..) => false,
         Expr::Builtin(Builtin::Select(_) | Builtin::Length) => false,
+        // A write asks its alias table, which has no slice in it (#8519).
+        Expr::Slice { .. } => {
+            slices = true;
+            false
+        }
         other => !is_navigation(other),
     });
     match writes {
-        0 if !in_doubt => reads,
+        0 if !in_doubt && !slices => reads,
         1 if !in_doubt => AliasOperands::InTheWrite,
         _ => AliasOperands::Read,
     }
