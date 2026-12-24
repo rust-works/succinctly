@@ -33,11 +33,6 @@ fn the_right_side_raises_on_the_created_node_8199() -> Result<()> {
         (TWO_BS, "(.c | tag) = (.c | error(tag))", "!!null"),
         (TWO_BS, "(.c | tag) = (.c | error(.zz))", "aborted"),
         (TWO_BS, "(.c[1] | tag) = (.c | error(length))", "2"),
-        (
-            TWO_BS,
-            ".d = 1 | (.c | tag) = (.c | error(.)) | .e = 1",
-            "null",
-        ),
         ("b: 2\n---\nc: 1\n", "(.c | tag) = (.c | error(.))", "null"),
     ] {
         for args in MODES {
@@ -79,7 +74,7 @@ fn a_right_side_that_answers_leaves_the_created_node_8199() -> Result<()> {
 
 /// An operand, a binding and an `--eval-all` collect create nothing, in yq too.
 #[test]
-fn nothing_is_created_off_the_programs_own_pipe_8199() -> Result<()> {
+fn an_operand_a_binding_and_a_collect_create_nothing_8199() -> Result<()> {
     for (filter, args, output) in [
         ("((.c | tag) = 1) + {\"z\": 1}", MODES[0], "b: 2\nz: 1\n"),
         ("((.c | tag) = 1) as $x | $x", MODES[0], "b: 2\n"),
@@ -107,7 +102,37 @@ fn in_place_writes_no_file_when_it_raises_8199() -> Result<()> {
     Ok(())
 }
 
-/// What still differs: yq raises `aborted` for the first and creates `c` for the others.
+/// Beside another stage the path is not created (yq creates `c: null` in each): the creating write
+/// lost the lines a later `select` reads and so emptied the second document, made a mapping of a
+/// tagged `null`, and dropped the comments and style below the root.
+#[test]
+fn another_stage_keeps_the_nodes_it_had_8199() -> Result<()> {
+    let mut file = NamedTempFile::new()?;
+    write!(file, "b: 1\n---\nl:\n  - 1\n  - 2\nb: 3\n")?;
+    let filter = "(.c | tag) = 5 | del(.[] | select(line < 3))";
+    let (_stdout, stderr, code) = run_yq_files(filter, &[file.path()], &["--eval-all", "-i"])?;
+    assert_eq!((stderr.as_str(), code), ("", 0));
+    let kept = "{}\n---\nl:\n  - 1\n  - 2\nb: 3\n";
+    assert_eq!(std::fs::read_to_string(file.path())?, kept);
+    for (input, filter, output) in [
+        (
+            "b: 2\nc: null\n",
+            ".c tag = \"!!str\" | (.c.d | tag) = 5",
+            "b: 2\nc: \"null\"\n",
+        ),
+        (
+            "a:\n  b: \"x\" # k\n  d: [1, 2]\n",
+            ".a | (.c | tag) = 5",
+            "b: \"x\" # k\nd: [1, 2]\n",
+        ),
+        ("b: 2\n", ".d = 1 | (.c | tag) = 5", "b: 2\nd: 1\n"),
+    ] {
+        check(input, filter, &[], (output, "", 0))?;
+    }
+    Ok(())
+}
+
+/// What still differs: yq raises for the first and the last and creates `c` for the others.
 #[test]
 fn what_keeps_the_old_route_8199() -> Result<()> {
     for filter in [
@@ -116,6 +141,7 @@ fn what_keeps_the_old_route_8199() -> Result<()> {
         "(.c | tag) += 5",
         "(.c | tag) |= 5",
         "(.c | line) = 5",
+        "(.c | tag) = (.c | error(line))",
     ] {
         check("b: 2\n", filter, &[], ("b: 2\n", "", 0))?;
     }

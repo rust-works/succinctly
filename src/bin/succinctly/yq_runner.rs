@@ -938,7 +938,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         anyhow::bail!("{unresolved}");
     }
     // #8199: yq creates what a computed left side reads through before it runs the right side.
-    if let Some(creating) = create_read_through_paths(&program.expr) {
+    if let Some(creating) = create_read_through_path(&program.expr) {
         program.expr = creating;
     }
     // #9645: a write is not to select by positions that an earlier stage left unknown. Every node of
