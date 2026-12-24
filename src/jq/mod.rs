@@ -82,7 +82,7 @@ macro_rules! owned_null {
     };
 }
 
-/// [`owned_null!`] for a boolean: `true`, `false`, or the `True`, `TRUE`, `False` and `FALSE`
+/// [`owned_null!`](owned_null) for a boolean: `true`, `false`, or the `True`, `TRUE`, `False` and `FALSE`
 /// yq mode keeps. [`OwnedValue::as_bool`] reads which of the two it is.
 macro_rules! owned_bool {
     ($($also:pat_param)|*) => {
@@ -108,7 +108,7 @@ macro_rules! owned_falsy {
     };
 }
 
-/// [`owned_null!`] for a `StandardJson`: `null`, or a null the reindex bridge carried with
+/// [`owned_null!`](owned_null) for a `StandardJson`: `null`, or a null the reindex bridge carried with
 /// its YAML spelling (#9106).
 macro_rules! json_null {
     ($($also:pat_param)|*) => {

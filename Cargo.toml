@@ -390,6 +390,11 @@ unsafe_code = "deny"
 # tests/jq_cli_tests.rs, which are ignored under coverage only (#3750).
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
 
+[lints.rustdoc]
+# Rustdoc 1.101 reports this style lint without a file or line, so the sites cannot be found
+# from CI's log (#9685).
+redundant_explicit_links = "allow"
+
 [lints.clippy]
 all      = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
