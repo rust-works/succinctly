@@ -203,6 +203,7 @@ fn has_unbindable_shape(expr: &Expr) -> bool {
             op: AssignOp::Add | AssignOp::Sub,
             ..
         } => true,
+        Expr::Update { filter, .. } => matches!(strip_parens(filter), Expr::Var(_)),
         Expr::Builtin(Builtin::Del(inner)) => {
             let mut steps = Vec::new();
             static_path_steps(inner, &mut steps) && matches!(steps.last(), Some(PathStep::Key(_)))
@@ -1406,6 +1407,17 @@ impl<'e> UnbindState<'_, 'e> {
                 res
             }
             Expr::Assign { path, value } => self.walk_assign(None, path, value),
+            // #9135: `P |= $v` of a variable bound to a node writes that node as `P = $v` does,
+            // in yq and in `alias_identity`, so the presentation passes read it as that.
+            Expr::Update { path, filter }
+                if matches!(strip_parens(filter), Expr::Var(_))
+                    && matches!(
+                        self.resolve_var_nav(strip_parens(filter)),
+                        Some(VarNav::Node(..))
+                    ) =>
+            {
+                self.walk_assign(None, path, filter)
+            }
             Expr::CompoundAssign {
                 op: op @ (AssignOp::Add | AssignOp::Sub),
                 path,
