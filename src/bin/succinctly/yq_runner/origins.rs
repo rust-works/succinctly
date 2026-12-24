@@ -100,7 +100,8 @@ pub(super) fn stream_branch_results<C: DocumentCursor + Copy>(
 }
 
 /// Which document and file each result of a run is printed as part of, as far as the filter and the
-/// flags decide it. Asked once, of the filter as written.
+/// flags decide it. Asked once, of the filter before `run_yq_inner` folds it and pipes the `-o`
+/// encoder on.
 #[derive(Clone, Copy)]
 pub(super) struct OriginPolicy {
     /// Every result is one yq builds with no document (#7019).
@@ -117,14 +118,13 @@ pub(super) struct OriginPolicy {
 
 impl OriginPolicy {
     pub(super) fn of(args: &YqCommand, expr: &Expr, input_files: &[String]) -> Self {
-        // #7019: read before the #5450 fold below, which moves a navigation inside an array, and before
-        // the `-o` encoder is piped on.
         let results_have_no_document =
             crate::cli::yq_result_document::results_have_no_document(expr);
         // #2427: yq separates every result of a file after the first printed result's when each is a
         // node of its own document; a run over several files only (`-i` writes each file on its own).
         // Under `--eval-all` only a run rerouted to the per-document route does (#9066), which is
-        // known once the documents are read: both flags below are settled there.
+        // known once the documents are read: `run_yq_inner` settles `files_share_output` and
+        // `results_need_origins` there.
         let input_document_results =
             crate::cli::yq_result_document::results_are_input_documents(expr);
         let files_share_output = !args.inplace && input_files.len() > 1 && input_document_results;
