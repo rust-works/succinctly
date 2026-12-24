@@ -1576,6 +1576,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         alias_groups,
         int_keys_slice,
         has_aliases,
+        &|| succinctly::yaml::may_hold_merge_keys(cursor),
     );
     // #4856: a query that is itself a `,` is answered branch by branch (see
     // `top_level_comma_branches`), so a node among computed values keeps its presentation.

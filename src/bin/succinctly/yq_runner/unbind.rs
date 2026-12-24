@@ -649,20 +649,35 @@ impl<'e> UnbindState<'_, 'e> {
             return (!after_write).then_some(Rebound::Built);
         }
         let source = Self::static_source(value, rhs)?;
-        let links = || {
-            self.alias_groups.iter().any(|(anchor, aliases)| {
-                (anchor.len() > source.len() && anchor.starts_with(&source))
-                    || aliases
-                        .iter()
-                        .any(|alias| meta_paths_overlap(alias, &source))
-            })
-        };
         let stays_in_group = || {
             self.alias_groups.iter().any(|(_, aliases)| {
                 aliases.contains(&source) && targets.iter().all(|target| aliases.contains(target))
             })
         };
-        (!after_write || !links() || stays_in_group()).then_some(Rebound::Read(source))
+        (!after_write || !self.holds_link(&source) || stays_in_group())
+            .then_some(Rebound::Read(source))
+    }
+
+    /// Whether the node at `source` is an alias or below one, or holds an alias or an anchor.
+    fn holds_link(&self, source: &[MetaPathStep]) -> bool {
+        self.alias_groups.iter().any(|(anchor, aliases)| {
+            (anchor.len() > source.len() && anchor.starts_with(source))
+                || aliases
+                    .iter()
+                    .any(|alias| meta_paths_overlap(alias, source))
+        })
+    }
+
+    /// Whether the filter's first write copies a node with no link to one position outside it: the
+    /// evaluator then takes that position out of its group, as [`Self::rebind_targets`] does, and
+    /// links nothing (#9135).
+    fn copies_unlinked(&self, rebound: Option<&Rebound>, targets: &[Vec<MetaPathStep>]) -> bool {
+        let (Some(Rebound::Read(source)), [target]) = (rebound, targets) else {
+            return false;
+        };
+        self.mutated_paths.is_empty()
+            && !meta_paths_overlap(target, source)
+            && !self.holds_link(source)
     }
 
     /// The position the bare variable or static navigation `value` reads, resolved to `rhs`.
@@ -709,7 +724,8 @@ impl<'e> UnbindState<'_, 'e> {
     }
 
     /// Let a plain `=` that [`Self::ensure_can_write`] refuses pass where every write so far set a
-    /// scalar literal or an alias read whole, so that `cur_doc` and the links are the evaluator's
+    /// scalar literal or an alias read whole, or was the first one and copied a node
+    /// ([`Self::copies_unlinked`]), so that `cur_doc` and the links are the evaluator's
     /// (#9135):
     /// - a copy of `alias` onto aliases of the same anchor and positions outside every group, which
     ///   all join the group;
@@ -1319,17 +1335,24 @@ impl<'e> UnbindState<'_, 'e> {
                         .iter()
                         .any(|linked| meta_paths_overlap(linked, target))
                 });
-                if over_linked || !(scalar || alias.is_some()) {
-                    self.forget_links()?;
-                }
                 let mut rebound = compound_op
                     .is_none()
                     .then(|| self.rebound_of(value_expr, &rhs_expr, &target_meta_paths))
                     .flatten();
+                let keeps_links = scalar
+                    || alias.is_some()
+                    || self.copies_unlinked(rebound.as_ref(), &target_meta_paths);
+                if over_linked || !keeps_links {
+                    self.forget_links()?;
+                }
                 if self
                     .ensure_can_write(&target_meta_paths, rebound.is_some())
                     .is_none()
                 {
+                    // `admit` takes a write that is no copy of an alias for one of a scalar.
+                    if !scalar && alias.is_none() {
+                        return None;
+                    }
                     self.admit(&target_meta_paths, alias, &mut rebound)?;
                 } else if alias.is_some() && rebound.is_none() {
                     self.linked.extend(target_meta_paths.iter().cloned());
