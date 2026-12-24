@@ -1021,6 +1021,94 @@ pub(super) fn chained_write_stages<'e>(
     (overlapping || copies_and_dels || dels_and_writes_items || has_rest).then_some(stages)
 }
 
+/// `path` with each step that can name a sequence's slot as that slot, so that two paths that name
+/// one node compare equal; `None` for a slot counted from the end, which needs the document.
+fn path_by_slots(path: &[OwnedValue]) -> Option<Vec<OwnedValue>> {
+    path.iter()
+        .map(|step| {
+            let slot = match step {
+                OwnedValue::Int(slot) => Some(*slot),
+                OwnedValue::String(name) => jq::yq_parse_int64(name),
+                _ => None,
+            };
+            match slot {
+                Some(slot) => (slot >= 0).then_some(OwnedValue::Int(slot)),
+                None => Some(step.clone()),
+            }
+        })
+        .collect()
+}
+
+/// `Some` where `stages`, of a document with aliases, copy a node and then write below the copy, and
+/// no stage reaches a node through an alias (#9135). The replay of such a chain follows the
+/// evaluator, which redirects nothing in it, and keeps the comments of the copied node that the
+/// whole-query reconcile drops there. Each stage is a plain `=`, and
+/// - its path overlaps no anchor and no alias, or it replaces an alias whole with a scalar, or it is
+///   at or below a position replaced that way;
+/// - a node it copies is no alias, holds neither an alias nor an anchor, and is not below an alias.
+#[cold]
+#[inline(never)]
+pub(super) fn copies_clear_of_aliases(
+    stages: &[ChainStage<'_>],
+    groups: &[alias_identity::AliasGroup],
+) -> Option<()> {
+    fn overlap(a: &[OwnedValue], b: &[OwnedValue]) -> bool {
+        a.starts_with(b) || b.starts_with(a)
+    }
+    let mut anchors: Vec<Vec<OwnedValue>> = Vec::new();
+    let mut aliases: Vec<Vec<OwnedValue>> = Vec::new();
+    for (anchor, held) in groups {
+        anchors.push(path_by_slots(anchor)?);
+        for alias in held {
+            aliases.push(path_by_slots(alias)?);
+        }
+    }
+    let mut replaced: Vec<Vec<OwnedValue>> = Vec::new();
+    let mut copies: Vec<Vec<OwnedValue>> = Vec::new();
+    let mut writes_below_copy = false;
+    for stage in stages {
+        let (path, source, scalar, expr) = match stage {
+            ChainStage::Identity => continue,
+            ChainStage::Set(path, value, expr) => {
+                let scalar = !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_));
+                (path, None, scalar, *expr)
+            }
+            ChainStage::Copy(path, source, expr) => (path, Some(source), false, *expr),
+            _ => return None,
+        };
+        if !matches!(strip_parens(expr), Expr::Assign { .. }) {
+            return None;
+        }
+        let path = path_by_slots(&path_steps_as_values(path)?)?;
+        if !replaced.iter().any(|at| path.starts_with(at)) {
+            if anchors.iter().any(|anchor| overlap(anchor, &path)) {
+                return None;
+            }
+            if aliases.iter().any(|alias| overlap(alias, &path)) {
+                if !scalar || !aliases.contains(&path) {
+                    return None;
+                }
+                replaced.push(path.clone());
+            }
+        }
+        writes_below_copy |= copies
+            .iter()
+            .any(|copy| path.len() > copy.len() && path.starts_with(copy));
+        if let Some(source) = source {
+            let source = path_by_slots(&path_steps_as_values(source)?)?;
+            if aliases.iter().any(|alias| overlap(alias, &source))
+                || anchors
+                    .iter()
+                    .any(|anchor| anchor.len() > source.len() && anchor.starts_with(&source))
+            {
+                return None;
+            }
+            copies.push(path);
+        }
+    }
+    writes_below_copy.then_some(())
+}
+
 /// Resolve `path`'s steps against `doc` for [`reconcile_presentation_by_stage`]'s `Del` replay
 /// (#8726): turns an `Index(n)` landing on an object into `Key(n.to_string())` and an
 /// integer-spelled `Key(s)` landing on an array into `Index(idx)`.

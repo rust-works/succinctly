@@ -284,6 +284,7 @@ impl<'e> WriteAnalysis<'e> {
         alias_groups: &[alias_identity::AliasGroup],
         int_keys_slice: &[Vec<OwnedValue>],
         has_aliases: bool,
+        may_merge: &dyn Fn() -> bool,
     ) -> Self {
         // Which paths this write actually touches (#870), resolved from the AST alone. Computed
         // only when there is a pristine tree to reconcile against at all, so a plain read pays
@@ -313,11 +314,15 @@ impl<'e> WriteAnalysis<'e> {
             .unwrap_or_default();
         // #7231: a chain that writes one node twice is reconciled a stage at a time, the
         // presentation a copy brings included (the core's `staged` then keeps the whole-query copy
-        // pass from running). Not for a document with aliases, whose writes the evaluator redirects
-        // through them.
+        // pass from running). For a document with aliases, whose writes the evaluator redirects
+        // through them, only a chain that copies a node and writes below the copy, clear of every
+        // alias (#9135).
         let chained_stages = presentation_sync_ctx
-            .filter(|_| !has_aliases)
-            .and_then(|_| chained_write_stages(rewrites.pass_expr(), &write_targets));
+            .filter(|_| !(has_aliases && (alias_groups.is_empty() || may_merge())))
+            .and_then(|_| chained_write_stages(rewrites.pass_expr(), &write_targets))
+            .filter(|stages| {
+                !has_aliases || copies_clear_of_aliases(stages, alias_groups).is_some()
+            });
         // #5431: stage-by-stage reconcile when a pipe writes an array, or modifies or deletes inside
         // it, and then rewrites that array whole (prepend, append, reverse, sort, ...).
         let array_rewrite_stages = presentation_sync_ctx
