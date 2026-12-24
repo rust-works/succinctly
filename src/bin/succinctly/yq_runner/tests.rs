@@ -4398,14 +4398,15 @@ fn key_node_text_lands_on_the_keys_own_lines_2796() {
 }
 
 /// #2796: what the key node cannot take exactly is refused: a foot or a line comment already
-/// there, a line comment on a container value, a flow collection, a style or anchor, a
+/// there, a line comment on an anchored container value, a flow collection, a style or anchor, a
 /// newline-only text, and a key node among value targets (several key nodes are written, #6792).
 #[test]
 fn key_node_text_refuses_what_it_cannot_place_2796() {
     for (yaml, filter) in [
         ("a: 1\n# own\n\nb: 2\n", "(.a | key) foot_comment = \"x\""),
         ("a: 1 # l\nb: 2\n", "(.a | key) line_comment = \"x\""),
-        ("a:\n  b: 1\nc: 2\n", "(.a | key) line_comment = \"x\""),
+        ("a: &y\n  b: 1\n", "(.a | key) line_comment = \"x\""),
+        ("a:\n  b: 1\n", "(.a | key) comments = \"x\""),
         ("a: {b: 1}\n", "(.a.b | key) head_comment = \"x\""),
         ("a: 1\n", "(.a | key) style = \"double\""),
         ("a: 1\n", "(.a | key) anchor = \"z\""),

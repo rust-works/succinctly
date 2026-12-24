@@ -759,11 +759,10 @@ pub(super) fn apply_meta_assign_writes(
             continue;
         }
         if let MetaEffect::SetKey { head, foot, line } = &write.effect {
-            let scalar = !matches!(node_value, OwnedValue::Object(_) | OwnedValue::Array(_));
             apply_set_key(
                 &steps,
                 tree,
-                scalar,
+                node_value,
                 head.as_ref(),
                 foot.as_ref(),
                 line.as_ref(),
@@ -1520,12 +1519,17 @@ pub(super) fn apply_set_entry(
 /// (the blank line after a non-last foot is the joiner's), and a line comment on the key's line,
 /// which for a scalar value is the value's own. Measured against pinned v4.53.3 on the same
 /// shapes as [`apply_set_entry`]. Refused rather than merged: a foot or a line comment already
-/// there (go-yaml prints a key's line comment on a later line when the value has one), a line
-/// comment on a container value (a different slot), and anything under a flow collection.
+/// there (go-yaml prints a key's line comment on a later line when the value has one), and
+/// anything under a flow collection.
+///
+/// Over a mapping or sequence written on the lines below (`a: # x`, #7069) the line comment is
+/// the key's own, replacing any it had, and only one line on its own is written. A flow or empty
+/// collection is refused (yq holds the text for a later line), as is an anchored or tagged one
+/// (yq writes `a: # x` / `&y` above the entries, which it cannot read back).
 pub(super) fn apply_set_key(
     steps: &[TreeStep<'_>],
     tree: &mut CommentTree,
-    scalar_value: bool,
+    value: &OwnedValue,
     head: Option<&Vec<String>>,
     foot: Option<&Vec<String>>,
     line: Option<&String>,
@@ -1552,10 +1556,19 @@ pub(super) fn apply_set_key(
             "the key already has foot comment lines",
         ));
     }
-    if line.is_some() {
-        if !scalar_value {
+    let scalar = !matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_));
+    if let Some(text) = line {
+        if !scalar
+            && (head.is_some()
+                || foot.is_some()
+                || text.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'])
+                || !defers_to_own_block(value, member)
+                || member.meta().anchor.is_some()
+                || member.meta().tag().is_some())
+        {
             return Err(set_entry_unsupported(
-                "a line comment on the key of a mapping or sequence value",
+                "a line comment on the key of a flow, empty, anchored or tagged mapping or \
+                 sequence value, or one of several lines or with a head or foot",
             ));
         }
         if member.meta().comment.is_some() {
@@ -1563,7 +1576,9 @@ pub(super) fn apply_set_key(
                 "the entry already has a line comment",
             ));
         }
-        member.meta_mut().comment = line.cloned();
+        if scalar {
+            member.meta_mut().comment = Some(text.clone());
+        }
     }
     let meta = member.meta();
     let new_head = head
@@ -1573,6 +1588,17 @@ pub(super) fn apply_set_key(
         .cloned()
         .unwrap_or_else(|| meta.foot_comment().to_vec());
     *member.meta_mut() = meta.with_head_foot(new_head, new_foot);
+    if let (Some(text), Some(parent)) =
+        (line, comment_tree_at_path_or_create_mut(tree, parent_steps))
+    {
+        if scalar {
+            // A comment the key already held (`a: # old` with no value) would print in place of
+            // the one just written to the entry.
+            parent.clear_key_comment(key);
+        } else {
+            parent.set_key_comment(key, text.clone());
+        }
+    }
     Ok(())
 }
 

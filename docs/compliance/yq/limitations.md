@@ -6718,9 +6718,11 @@ ruled out), even though real yq supports every one of them:
   below the entry (blank line after a non-last one, none after the last) and the line comment
   on the key's line, which for a scalar value is the value's own; `comments` is all three,
   head first (`# x`, `a: 1 # x`, `# x`, a blank, `b:`). A foot or a line comment already
-  there (go-yaml prints a key's line comment on a later line when the value has one), a line
-  comment on a container value (a different slot), anything under a flow collection,
+  there (go-yaml prints a key's line comment on a later line when the value has one), anything under a flow collection,
   `style`/`anchor` and a newline-only text are refused.
+  Over a mapping or sequence written on the lines below, `(.a | key) line_comment = "x"` writes `a: # x`, replacing the key's comment, as yq does ([#7069](https://github.com/rust-works/succinctly/issues/7069)).
+  It stays refused over a flow or empty collection (yq holds the text for a later line), for a text of several lines, and through `comments`.
+  It also stays refused over an anchored or tagged collection, where yq v4.53.3 writes `a: # x` with `&y` or `!foo` alone on the next line and cannot read that back (ADR-0018 rule 4(a)).
   Several key targets are written when every target is a key node (`(.[] | key) head_comment = "x"`, `((.a | key), (.c | key)) comments = "x"`, `|=` too), since a key keeps its comments on its own member ([#6792](https://github.com/rust-works/succinctly/issues/6792)).
   A key node among value targets (`((.a | key), .b) head_comment = "x"`) is refused: a value's head is the next key's, and the order go-yaml's emitter resolves the two in is not modelled.
   Before #6792 that key target was dropped without a word, as was a `(PATH | key)` branch of any union.
