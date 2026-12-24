@@ -325,10 +325,14 @@ impl<'e> WriteAnalysis<'e> {
                 !has_aliases || copies_clear_of_aliases(stages, alias_groups).is_some()
             });
         // #5431: stage-by-stage reconcile when a pipe writes an array, or modifies or deletes inside
-        // it, and then rewrites that array whole (prepend, append, reverse, sort, ...).
-        let array_rewrite_stages = presentation_sync_ctx
-            .filter(|_| !has_aliases)
-            .and_then(|(pristine, tree)| array_rewrite_pipe(rewrites.pass_expr(), pristine, tree));
+        // it, and then rewrites that array whole (prepend, append, reverse, sort, ...), or writes
+        // inside an array whose items it has moved.
+        let array_rewrite_stages =
+            presentation_sync_ctx
+                .filter(|_| !has_aliases)
+                .and_then(|(pristine, tree)| {
+                    array_rewrite_pipe(rewrites.pass_expr(), pristine, tree, int_keys_slice)
+                });
         Self {
             write_targets,
             chained_stages,

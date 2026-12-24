@@ -1612,16 +1612,48 @@ fn keeps_items(stage: &Expr) -> bool {
     }
 }
 
+/// The static path of the array whose items `stage`, one that [`keeps_items`] names, puts at other
+/// slots: `reverse`, a sort, a `unique`, a slice or a prepend (#5431).
+fn moved_items_path(stage: &Expr) -> Option<Vec<PathStep>> {
+    let (path, rhs) = match strip_parens(stage) {
+        Expr::Assign { path, value } => (path, value),
+        Expr::Update { path, filter } => (path, filter),
+        _ => return None,
+    };
+    let moves = match strip_parens(rhs) {
+        // `[LITERALS] + P`; an append, `P + [LITERALS]`, moves nothing.
+        Expr::Arithmetic { left, .. } => matches!(strip_parens(left), Expr::Array(_)),
+        // `P = (P | f)`
+        Expr::Pipe(_) | Expr::Slice { .. } => true,
+        Expr::Builtin(builtin) => !matches!(builtin, Builtin::Map(_)),
+        _ => false,
+    };
+    let mut steps = Vec::new();
+    (moves && static_path_steps(path, &mut steps)).then_some(steps)
+}
+
+/// Whether `stage` is a `del` of a path as long as one of `int_keys`. Those are the document's
+/// paths, so once an array's items have moved they no longer say which key is an integer (#5431).
+fn may_del_int_key(stage: &Expr, int_keys: &[Vec<OwnedValue>]) -> bool {
+    let Expr::Builtin(Builtin::Del(path)) = strip_parens(stage) else {
+        return false;
+    };
+    let mut steps = Vec::new();
+    static_path_steps(path, &mut steps) && int_keys.iter().any(|key| key.len() == steps.len())
+}
+
 /// Split `expr` into top-level pipe stages (peeling only `Paren` and `Pipe`, never bindings or
 /// `def`s), returning `Some` when a later stage performs a non-fresh wholesale write reading a
 /// static path `P` that an earlier stage wrote or deleted strictly inside (#5431). In a pipe of
 /// nothing but stages that [`keeps_items`] names, an earlier write of `P` itself or through its
-/// `[]` does too, where the document holds an array at `P`.
+/// `[]` does too, where the document holds an array at `P`, and so does a write or `del` inside `P`
+/// after a stage that moved its items (`.arr |= reverse | .arr[0] = "z"`).
 #[inline(never)]
 pub(super) fn array_rewrite_pipe<'e>(
     expr: &'e Expr,
     pristine: &OwnedValue,
     pristine_tree: &CommentTree,
+    int_keys: &[Vec<OwnedValue>],
 ) -> Option<Vec<&'e Expr>> {
     fn flat<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
         match expr {
@@ -1641,7 +1673,12 @@ pub(super) fn array_rewrite_pipe<'e>(
             rewrites.push((i, path));
         }
     }
-    if rewrites.is_empty() {
+    let moves: Vec<(usize, Vec<PathStep>)> = stages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, stage)| moved_items_path(stage).map(|path| (i, path)))
+        .collect();
+    if rewrites.is_empty() && moves.is_empty() {
         return None;
     }
     let overlaps = stages.iter().enumerate().any(|(j, stage)| {
@@ -1670,13 +1707,28 @@ pub(super) fn array_rewrite_pipe<'e>(
                     .any(|t| t.kind == WriteKind::Set && !t.fresh && t.path == path)
             })
     };
-    rewrites
-        .iter()
-        .any(|(i, path)| {
-            matches!(read_owned_at(pristine, path), Some(OwnedValue::Array(_)))
-                && stages[..*i].iter().any(|stage| writes_items(stage, path))
-        })
-        .then_some(stages)
+    let holds_array =
+        |path: &[PathStep]| matches!(read_owned_at(pristine, path), Some(OwnedValue::Array(_)));
+    let writes_inside = |stage: &Expr, path: &[PathStep]| {
+        fan_out_write_steps(stage).is_some_and(|steps| path_prefix_may_overlap(&steps, path))
+            || collect_write_targets(stage, None).is_some_and(|targets| {
+                targets
+                    .iter()
+                    .any(|t| path_prefix_may_overlap(&t.path, path))
+            })
+    };
+    let rewritten = rewrites.iter().any(|(i, path)| {
+        holds_array(path) && stages[..*i].iter().any(|stage| writes_items(stage, path))
+    });
+    let moved = || {
+        moves.iter().any(|(i, path)| {
+            holds_array(path)
+                && stages[i + 1..]
+                    .iter()
+                    .any(|stage| writes_inside(stage, path))
+        }) && !stages.iter().any(|stage| may_del_int_key(stage, int_keys))
+    };
+    (rewritten || moved()).then_some(stages)
 }
 
 /// Build presentation trees for the `offset` elements prepended by `left` in `P = left + P` or
@@ -1849,9 +1901,10 @@ fn reconcile_array_prepend_at(
 }
 
 /// Reconcile a pipe that modifies or deletes elements inside an array before rewriting that array
-/// whole (#5431), evaluating and reconciling one stage at a time so modified elements keep their
-/// own metadata and deleted elements' metadata is dropped before the rewrite runs. Declines with
-/// `None` if any stage emits != 1 value, fails, or diverges from `result_value`.
+/// whole, or after moving its items (#5431), evaluating and reconciling one stage at a time so
+/// modified elements keep their own metadata and deleted elements' metadata is dropped before the
+/// rewrite runs. Declines with `None` if any stage emits != 1 value, fails, or diverges from
+/// `result_value`.
 #[cold]
 #[inline(never)]
 pub(super) fn reconcile_array_rewrites_by_stage(
@@ -1865,11 +1918,18 @@ pub(super) fn reconcile_array_rewrites_by_stage(
     let mut cur_tree = pristine_tree.clone();
     let mut live_int_keys: Vec<Vec<OwnedValue>> = int_keys.to_vec();
     let mut saw_array_rewrite = false;
+    let all_keep_items = stages.iter().all(|s| keeps_items(s));
     for (idx, stage) in stages.iter().enumerate() {
         let [next_val] =
             <[OwnedValue; 1]>::try_from(evaluate_input_quiet(&cur_val, stage)?).ok()?;
-        if idx > 0 && !saw_array_rewrite {
-            saw_array_rewrite = array_rewrite_target(stage).is_some_and(|path| {
+        if !saw_array_rewrite {
+            let rewritten = if idx > 0 {
+                array_rewrite_target(stage)
+            } else {
+                None
+            };
+            let moved = || moved_items_path(stage).filter(|_| all_keep_items);
+            saw_array_rewrite = rewritten.or_else(moved).is_some_and(|path| {
                 matches!(read_owned_at(&cur_val, &path), Some(OwnedValue::Array(_)))
             });
         }
@@ -1890,9 +1950,8 @@ pub(super) fn reconcile_array_rewrites_by_stage(
             )
             .or_else(|| {
                 let steps = fan_out_write_steps(stage)?;
-                (stages.iter().all(|s| keeps_items(s))
-                    && writes_scalars_in_place(Some(&cur_val), Some(&next_val), &steps))
-                .then(Vec::new)
+                (all_keep_items && writes_scalars_in_place(Some(&cur_val), Some(&next_val), &steps))
+                    .then(Vec::new)
             })?;
             let mut next_tree =
                 reconcile_presentation(&cur_val, &cur_tree, &next_val, &stage_targets);
