@@ -124,10 +124,10 @@ use super::expr::TomlCommentSource;
 use super::expr::YqOutputEncoder;
 use super::expr::{
     ArithOp, ArithSettleMemo, AssignOp, BindEntriesSource, BindOrigin, BindSliceMembers,
-    BindSliceSlot, BoundBody, Builtin, CompareOp, Expr, FormatType, FuncDefData, Literal, MetaSlot,
-    NodePos, NodePosChildren, NumberKey, ObjectEntry, ObjectKey, Origin, Pattern, PipeStages,
-    PureArgRoute, SharedArg, StringPart, Tracked, YqAsWithOuter, YqBindSlot, YqBindStep,
-    YqConstructedNodes, YqOuterDoc,
+    BindSliceSlot, BoundAlias, BoundBody, BoundLink, Builtin, CompareOp, Expr, FormatType,
+    FuncDefData, Literal, MetaSlot, NodePos, NodePosChildren, NumberKey, ObjectEntry, ObjectKey,
+    Origin, Pattern, PipeStages, PureArgRoute, SharedArg, StringPart, Tracked, YqAsWithOuter,
+    YqBindSlot, YqBindStep, YqConstructedNodes, YqOuterDoc,
 };
 use super::node_text;
 use super::path_mode::{DocNodes, DocVal, NodeKind, Route};
@@ -64200,7 +64200,7 @@ fn yq_inherited_bind_slot(expr: &Expr) -> InheritedBindSlot {
         if yq_bind_stage_preserves_slot(stage) {
             if !matches!(s, Expr::Identity | Expr::Builtin(Builtin::Select(_))) {
                 steps = None;
-                slot = slot.map(YqBindSlot::computed);
+                slot = slot.map(|slot| yq_computed_slot(slot, stage));
             }
         } else if yq_bind_stage_steps_child(stage) {
             match (steps.as_mut(), s) {
@@ -64317,22 +64317,95 @@ fn yq_bind_source_is_node(expr: &Expr) -> bool {
     })
 }
 
+/// `slot` for what `stage` makes of the node there. Only a stage that keeps the node's place
+/// ([`yq_bind_stage_preserves_slot`]) says anything about the node (#9657).
+#[cold]
+#[inline(never)]
+fn yq_computed_slot(slot: YqBindSlot, stage: &Expr) -> YqBindSlot {
+    if yq_bind_stage_preserves_slot(stage) {
+        slot.map_link(|link| yq_computed_link(link, stage))
+    } else {
+        slot
+    }
+}
+
+/// The alias link of what `stage` makes of a node with `link`, or `None` where it stays (#9657).
+///
+/// A value computed from an alias is no alias, so a later write to the anchor does not reach it
+/// (`.c | length`, `.c[0:1]`). `[.]` holds the node itself, and a slice holds the items it kept,
+/// at new positions. Any other stage over a node with aliases inside keeps the link it had.
+fn yq_computed_link(link: &BoundLink, stage: &Expr) -> Option<BoundLink> {
+    let stage = strip_parens(stage);
+    let wraps_input = matches!(stage, Expr::Array(inner)
+        if matches!(strip_parens(inner), Expr::Identity));
+    let inside: Vec<BoundAlias> = match (link, stage) {
+        (_, Expr::Identity | Expr::Builtin(Builtin::Select(_))) | (BoundLink::Unknown, _) => {
+            return None;
+        }
+        (BoundLink::Alias(def, _), _) if wraps_input => {
+            vec![(vec![OwnedValue::Int(0)], def.clone(), false)]
+        }
+        (BoundLink::Alias(..), _) => Vec::new(),
+        // With none, the link says that the node is an anchor.
+        (BoundLink::Subtree(inside), _) if inside.is_empty() => return None,
+        (BoundLink::Subtree(inside), _) if wraps_input => inside
+            .iter()
+            .map(|(rel, def, merged)| {
+                let mut at = vec![OwnedValue::Int(0)];
+                at.extend_from_slice(rel);
+                (at, def.clone(), *merged)
+            })
+            .collect(),
+        (BoundLink::Subtree(inside), Expr::Slice { start, end, .. }) => {
+            let start = start.unwrap_or(0);
+            inside
+                .iter()
+                .filter_map(|(rel, def, merged)| {
+                    let (OwnedValue::Int(idx), below) = rel.split_first()? else {
+                        return None;
+                    };
+                    // Where a slice from the end starts is not known here.
+                    let kept =
+                        start >= 0 && *idx >= start && end.is_none_or(|end| end < 0 || *idx < end);
+                    kept.then(|| {
+                        let mut at = vec![OwnedValue::Int(*idx - start)];
+                        at.extend_from_slice(below);
+                        (at, def.clone(), *merged)
+                    })
+                })
+                .collect()
+        }
+        (BoundLink::Subtree(_), _) => return None,
+    };
+    Some(if inside.is_empty() {
+        BoundLink::Unknown
+    } else {
+        BoundLink::Subtree(inside.into())
+    })
+}
+
 /// The slot of the binding `source as $v` at `steps`.
 fn live_yq_bind_slot(source: &Expr, steps: Vec<YqBindStep>) -> Option<YqBindSlot> {
-    if steps.is_empty() && !yq_update_self_delete_is_armed() {
-        crate::jq::eval::alias_identity::bound_stamp_for_expr(&Expr::Identity)
-            .map(|s| YqBindSlot::Built(Some(s)))
+    let is_node = yq_bind_source_is_node(source);
+    let slot = if steps.is_empty() && !yq_update_self_delete_is_armed() {
+        let stamp = crate::jq::eval::alias_identity::bound_stamp_for_expr(&Expr::Identity)?;
+        YqBindSlot::Built(Some(stamp))
     } else {
-        let is_node = yq_bind_source_is_node(source);
         let link = crate::jq::eval::alias_identity::bound_link(&steps, is_node);
-        Some(YqBindSlot::Live(
+        YqBindSlot::Live(
             steps,
             super::expr::BindStamp {
                 writes: crate::jq::eval::alias_identity::write_count(),
                 link,
             },
-        ))
+        )
+    };
+    if is_node {
+        return Some(slot);
     }
+    let mut stages = Vec::new();
+    yq_flatten_bind_stages(source, &mut stages);
+    Some(stages.into_iter().fold(slot, yq_computed_slot))
 }
 
 /// Non-generic core of [`yq_bind_slot_from_origin_with_base_path`] so the slot inheritance and

@@ -172,8 +172,20 @@ impl YqBindSlot {
             .is_some_and(|stamp| matches!(stamp.link, BoundLink::Alias(..)))
     }
 
-    /// This slot for a variable that does not follow the anchor of the node there: a value
-    /// computed from the node (`$v | length`), or one read ahead of a write (#9201).
+    /// This slot with the link `f` makes of its own, or as it is where `f` makes none (#9657).
+    pub(crate) fn map_link(mut self, f: impl FnOnce(&BoundLink) -> Option<BoundLink>) -> Self {
+        if let Self::Live(_, stamp) | Self::Detached(Some(stamp)) | Self::Built(Some(stamp)) =
+            &mut self
+        {
+            if let Some(link) = f(&stamp.link) {
+                stamp.link = link;
+            }
+        }
+        self
+    }
+
+    /// This slot for a variable that does not follow the anchor of the node there, because it is
+    /// read ahead of a write (#9201).
     pub(crate) fn computed(mut self) -> Self {
         if let Self::Live(_, stamp) = &mut self {
             if let BoundLink::Alias(_, live) = &mut stamp.link {
