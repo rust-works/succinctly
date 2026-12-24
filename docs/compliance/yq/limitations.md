@@ -4434,6 +4434,12 @@ The source document stays immutable, so three narrower differences remain:
 - **Sibling branches do not observe vivification:** `(.a.b | parent), .a` over `a: {}` emits `{"b":null}` then `{}` here, whereas yq mutates the in-memory node so both branches emit `{"b":null}`.
 - **YAML presentation is not preserved on the synthesized parent:** comments and flow styles on ancestors reconstructed from an absent position are dropped in YAML output, while existing ancestors retain their cursor metadata (`line`, `anchor`, `style`) and newly created intermediates read empty or `0`.
 - **Separate routes outside absent-path `parent`:** missing-key reads on owned objects (`(.m.aa // .m.ab)["zz"] | parent | keys` in `tests/yq_cli/i9496.rs`) and `parent` inside update bodies (`tests/yq_cli/i8039.rs`) still return the un-vivified snapshot.
+- **A write to an absent node behind `select`:** `.a.nope | select(true) | .x = 9 | parent` shows the write, as in yq, since [#9110](https://github.com/rust-works/succinctly/issues/9110).
+  It does so where every `select` condition is made of literals, `==` or `!=` between a literal and the node or its `length`, `tag` or `type`, and `and` or `or` of those.
+  A comparison of a literal with one field (`.l[] | select(.k == 1) | .nope`) counts too where every node the condition is asked of is a mapping.
+  On a null or missing node a field is not read: yq turns the node into a mapping for `.["q"]` and not for `.q`, which the parser does not tell apart, so `select(.["q"] == null and . == null)` holds for no such node in yq.
+  For a node that is present and null our `select` reads the bracket as `.q`, so `.a.nope | select(.["q"] == null and . == null) | .x = 9 | parent` over `a: {nope: null}` writes `x` where yq prints nothing.
+  With any other condition (`select(.q == null)`, `select(.[0] == null)` or `select(key == "nope")` on a missing node), under `--eval-all`, in a document with aliases or merge keys, and for an integer step into an existing mapping (`.a[5]`), `parent` still reads the document from before the write.
 
 ### An absent key read inside a read-only context — resolved (#2470); two neighbouring shapes remain
 

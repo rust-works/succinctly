@@ -17,8 +17,8 @@ pub(super) struct WriteThenParent<'e> {
 impl WriteThenParent<'_> {
     /// The navigation to the written nodes, or `None` to leave the filter as it is: a `select`
     /// picked nothing, a node is at a key that no navigation spells or at the same path as
-    /// another, or `setpath` would reach more than one node, which yq refuses and the ordinary
-    /// route does too (#9096).
+    /// another, a node does not exist yet and [`Self::may_create`] says no, or `setpath` would reach
+    /// more than one node, which yq refuses and the ordinary route does too (#9096).
     pub(super) fn target<W: AsRef<[u64]> + Clone>(
         &self,
         cursor: YamlCursor<'_, W>,
@@ -45,11 +45,23 @@ impl WriteThenParent<'_> {
         let Some((doc, _)) = docs.first() else {
             return Ok(None);
         };
+        let Some(spelled) = paths
+            .iter()
+            .map(|(path, _)| path_spells(doc, path))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        if spelled.iter().any(|at| matches!(at, Spelled::Missing))
+            && !self.may_create(cursor, sink)?
+        {
+            return Ok(None);
+        }
         let mut seen = std::collections::BTreeSet::new();
         let Some(mut targets) = paths
             .iter()
             .map(|(path, _)| {
-                (path_spells_a_node(doc, path) && seen.insert(format!("{path:?}")))
+                seen.insert(format!("{path:?}"))
                     .then(|| path_as_navigation(path))
                     .flatten()
             })
@@ -63,6 +75,42 @@ impl WriteThenParent<'_> {
             _ if sets_path => None,
             _ => Some(Expr::Comma(targets)),
         })
+    }
+
+    /// Whether a node that the document lacks may be a target (`.a.nope | select(true)`). yq creates
+    /// it before it asks the `select`, so the conditions have to be ones that read the same on our
+    /// document, without it ([`reads_the_same_on_missing`]). One that reads a field may do so only
+    /// where every node it is asked of is a mapping: a read of `.["q"]` turns a null node into a
+    /// mapping in yq, `.q` does not, and the two parse to the same expression. A document with
+    /// merge keys is left alone: the write expands them.
+    fn may_create<W: AsRef<[u64]> + Clone>(
+        &self,
+        cursor: YamlCursor<'_, W>,
+        sink: &mut ErrorSink,
+    ) -> Result<bool> {
+        if succinctly::yaml::may_hold_merge_keys(cursor) {
+            return Ok(false);
+        }
+        for (at, stage) in self.nav.iter().enumerate() {
+            let Expr::Builtin(Builtin::Select(cond)) = strip_parens(stage) else {
+                continue;
+            };
+            if reads_the_same_on_missing(cond, false) {
+                continue;
+            }
+            if !reads_the_same_on_missing(cond, true) {
+                return Ok(false);
+            }
+            let asked = match &self.nav[..at] {
+                [] => Expr::Identity,
+                before => pipe_of(before),
+            };
+            let nodes = eval_write_on_state(&None, cursor, &asked, sink)?;
+            if !nodes.iter().all(|(node, _)| node.as_object().is_some()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The write over the whole document, and the reads to run over what it leaves.
@@ -79,27 +127,73 @@ impl WriteThenParent<'_> {
     }
 }
 
-/// Whether `path`, a `path` result, names the same node of `doc` when spelled as a navigation: a
-/// string is a mapping's key and an integer a sequence's index. yq reports the key `0x1F` as the
-/// integer 31, which `.[31]` does not find there, and would write as a new key.
-fn path_spells_a_node(doc: &OwnedValue, path: &OwnedValue) -> bool {
-    let Some(components) = path.as_array() else {
-        return false;
+/// Whether `cond`, of a `select`, holds for a node that yq has just created where it holds for the
+/// `null` we read there. yq's own answers are uneven (`.q | not` and `[.q] | length == 1` do not
+/// hold, `. >= .q` does not, `.q == null` does), so this is the part checked against it: literals,
+/// `==` and `!=` of a literal with the node or its `length`, `tag` or `type`, and `and` and `or` of
+/// those. With `fields` also a comparison with one field of the node, which is for a mapping only.
+/// Never an index (`.[0]`), which pads or creates a sequence in yq, or a longer path: `.q["r"]`
+/// turns a null `q` into a mapping.
+fn reads_the_same_on_missing(cond: &Expr, fields: bool) -> bool {
+    let plain_read = |side: &Expr| match strip_parens(side) {
+        Expr::Identity
+        | Expr::Literal(_)
+        | Expr::Builtin(Builtin::Length | Builtin::Tag | Builtin::Type) => true,
+        Expr::Field(_) => fields,
+        _ => false,
     };
-    let mut at = doc;
-    for component in components {
-        let next = if let Some(fields) = at.as_object() {
-            component.as_str().and_then(|key| fields.get(key))
-        } else {
-            at.as_array()
-                .and_then(|items| items.get(usize::try_from(component.as_i64()?).ok()?))
-        };
-        let Some(next) = next else {
-            return false;
-        };
-        at = next;
+    let literal = |side: &Expr| matches!(strip_parens(side), Expr::Literal(_));
+    match strip_parens(cond) {
+        Expr::Literal(_) => true,
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            reads_the_same_on_missing(left, fields) && reads_the_same_on_missing(right, fields)
+        }
+        Expr::Compare {
+            op: jq::CompareOp::Eq | jq::CompareOp::Ne,
+            left,
+            right,
+        } => (literal(left) && plain_read(right)) || (literal(right) && plain_read(left)),
+        _ => false,
     }
-    true
+}
+
+/// What a `path` result stands for in a document, spelled as a navigation ([`path_spells`]).
+enum Spelled {
+    /// A node of the document.
+    Node,
+    /// A node that the document lacks, which a write by that navigation creates.
+    Missing,
+}
+
+/// What `path`, a `path` result, names in `doc` when spelled as a navigation, or `None` if that may
+/// be another node than the path's own: a string is a mapping's key and an integer a sequence's
+/// index. yq reports the key `0x1F` as the integer 31, which `.[31]` does not find there, and would
+/// write as a new key. Below a `null` or a missing node there is no such key.
+fn path_spells(doc: &OwnedValue, path: &OwnedValue) -> Option<Spelled> {
+    let mut at = Some(doc);
+    for component in path.as_array()? {
+        let index = || usize::try_from(component.as_i64()?).ok();
+        at = match at.filter(|node| !node.is_null()) {
+            None => {
+                if component.as_str().is_none() {
+                    index()?;
+                }
+                None
+            }
+            Some(node) => {
+                if let Some(fields) = node.as_object() {
+                    fields.get(component.as_str()?)
+                } else {
+                    node.as_array()?.get(index()?)
+                }
+            }
+        };
+    }
+    Some(if at.is_some() {
+        Spelled::Node
+    } else {
+        Spelled::Missing
+    })
 }
 
 /// The navigation that `path`, a `path` result, spells: `.a[0]` for `["a", 0]`.
