@@ -20,8 +20,8 @@ pub struct FlowItem {
     pub mapping: bool,
     /// Comments written on lines of their own above the element, `#` and all (#6334).
     pub head: Vec<String>,
-    /// Comments written on lines of their own below the element (#6334): the last element's,
-    /// before the closing bracket, or those of a collection that is a sequence's element.
+    /// Comments written on lines of their own below the element (#6334); a mapping entry's are its
+    /// key's.
     pub foot: Vec<String>,
 }
 
@@ -52,9 +52,10 @@ pub fn flow_continuation(indent: &str, step: &str) -> String {
 ///
 /// A comment on a line of its own above an element (its head, #6334) sits on a line of its own at
 /// `continuation` before the element, which starts a line of its own too; the comma that precedes
-/// it ends the line above. One below the last element (its foot) follows a trailing comma the same
-/// way, and the closing bracket again gets a line of its own. A sequence's collection that is not
-/// the last may have a foot too: it follows the element, and the comma opens the line after it.
+/// it ends the line above. One below an element (its foot) follows the element's comma the same way,
+/// and then the closing bracket gets a line of its own, or an empty line comes before the next
+/// element. A foot on a sequence's element that is a collection comes before the comma instead,
+/// which opens the line after it, or is not written when the element is the last.
 ///
 /// Out of line to keep the recursive emitter's frame small (see
 /// `emit_yaml_value_panics_past_nesting_depth_limit_1017`).
@@ -83,13 +84,13 @@ pub fn render_flow(
         Nothing,
         AfterScalar,
         AfterCollection,
+        /// The comma before the foot is still to be written.
         AfterFoot,
+        /// The comma was written before the foot.
+        AfterCommaAndFoot,
     }
     let mut out = String::from(open);
     let mut pending = Pending::Nothing;
-    let mut foot: Vec<String> = Vec::new();
-    let mut last_is_container = false;
-    let last = items.len().saturating_sub(1);
     for (i, item) in items.into_iter().enumerate() {
         let headed = !item.head.is_empty();
         match pending {
@@ -103,6 +104,13 @@ pub fn render_flow(
             Pending::AfterCollection => out.push_str(if headed { "\n," } else { "\n, " }),
             // go-yaml leaves an empty line between that comma and a head comment.
             Pending::AfterFoot => out.push_str(if headed { "\n,\n" } else { "\n, " }),
+            Pending::AfterCommaAndFoot => {
+                out.push('\n');
+                if !headed {
+                    out.push('\n');
+                    out.push_str(continuation);
+                }
+            }
         }
         for line in &item.head {
             out.push('\n');
@@ -115,14 +123,11 @@ pub fn render_flow(
             out.push('\n');
             out.push_str(continuation);
         }
-        // A blank line recorded after an earlier element's foot is not part of it.
-        let own_foot = if i == last {
-            &item.foot[..]
-        } else {
-            item.foot
-                .strip_suffix(&[String::new()][..])
-                .unwrap_or(&item.foot)
-        };
+        // A blank line recorded after the element's foot is not part of it.
+        let own_foot = item
+            .foot
+            .strip_suffix(&[String::new()][..])
+            .unwrap_or(&item.foot);
         // go-yaml writes the comma before a foot inside the `}` of a sequence's element when
         // that is a mapping with members, and none after a sequence's last collection (below).
         match item.text.strip_suffix('}') {
@@ -155,29 +160,26 @@ pub fn render_flow(
                 Pending::AfterScalar
             };
         }
-        if open == '[' && i != last && item.container && !own_foot.is_empty() {
+        if !own_foot.is_empty() {
+            // go-yaml writes the comma before the foot of a mapping's entry and of a sequence's
+            // scalar (where a line comment has not written it), and after that of a sequence's
+            // collection.
+            let comma_after_foot = open == '[' && item.container;
+            if !comma_after_foot {
+                match pending {
+                    Pending::Nothing => out.push(','),
+                    Pending::AfterCollection => out.push_str("\n,"),
+                    // The comma is written, before the line comment.
+                    _ => {}
+                }
+            }
             push_comment_lines(&mut out, own_foot, continuation);
-            pending = Pending::AfterFoot;
+            pending = if comma_after_foot {
+                Pending::AfterFoot
+            } else {
+                Pending::AfterCommaAndFoot
+            };
         }
-        foot = item.foot;
-        last_is_container = item.container;
-    }
-    if foot.last().is_some_and(String::is_empty) {
-        foot.pop();
-    }
-    if !foot.is_empty() {
-        // go-yaml writes a trailing comma before the foot of a mapping's entry and a sequence's
-        // scalar (after a line comment's own), and none after a sequence's collection.
-        match pending {
-            Pending::Nothing if open == '[' && last_is_container => {}
-            Pending::Nothing => out.push(','),
-            // `AfterFoot` follows an element that is not the last, so never ends the loop.
-            Pending::AfterScalar | Pending::AfterFoot => {}
-            Pending::AfterCollection if open == '[' => {}
-            Pending::AfterCollection => out.push_str("\n,"),
-        }
-        push_comment_lines(&mut out, &foot, continuation);
-        pending = Pending::AfterScalar;
     }
     if pending != Pending::Nothing {
         out.push('\n');

@@ -495,9 +495,9 @@ struct Parser<'a, const HAS_CR: bool> {
     /// and a comment on a later comma's line is its line comment, not a head for the next entry
     /// ([`Self::comma_line`], #6334). Node positions are unique, so a stale one is never matched.
     flow_inherited_comment: Option<usize>,
-    /// The foot comments of the nested flow collection that closed last, with its position: yq
-    /// gives them to it only where it is an element of a flow sequence, so that sequence claims
-    /// them ([`Self::take_flow_nested_foot`], #6334). A stale one is never matched.
+    /// The foot comments of the nested flow collection that closed last, with its position: the
+    /// collection around it gives them to it as a flow sequence's element, or to its key as a value
+    /// ([`Self::take_flow_nested_foot`], #6334). A stale one is never matched.
     flow_nested_foot: Option<(usize, Vec<(u32, u32)>)>,
 
     /// A run of standalone `#` lines awaiting forward attachment as the
@@ -8333,13 +8333,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
     }
 
-    /// The collection at `bp`, just read as an element of a flow sequence, takes the comments
-    /// left after its trailing comma as its foot (`[[a` / `# f` / `,` / `# g` / `], 2]`, #6334).
-    fn take_flow_nested_foot(&mut self, bp: usize) {
+    /// Give the comments left after the trailing comma of the collection at `bp`, just read inside a
+    /// flow collection, to `owner` as its foot (#6334): the collection itself as an element of a flow
+    /// sequence (`[[a` / `# f` / `,` / `# g` / `], 2]`), its key as a mapping's or a pair's value.
+    fn take_flow_nested_foot(&mut self, bp: usize, owner: usize) {
         if matches!(&self.flow_nested_foot, Some((at, _)) if *at == bp) {
             if let Some((_, held)) = self.flow_nested_foot.take() {
                 self.flow_own_comments = held;
-                self.give_flow_foot(Some(bp));
+                self.give_flow_foot(Some(owner));
             }
         }
     }
@@ -8347,7 +8348,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// After own-line comments before a trailing comma were dropped, any own-line comments after
     /// the comma become the closing collection's foot (its key's foot in a block mapping, or the
     /// collection itself at a block sequence item or document root). A nested collection's are
-    /// held for the flow sequence around it (#6334).
+    /// held for the flow collection around it (#6334).
     #[cold]
     #[inline(never)]
     fn give_flow_trailing_foot(&mut self, container_bp: usize) {
@@ -8654,7 +8655,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // Check for colon (explicit value indicator)
         let owner = if self.peek() == Some(b':') {
             self.advance();
-            self.parse_flow_pair_value()?
+            self.parse_flow_pair_value(key_bp)?
         } else {
             // No colon - value is null, which a comment can follow
             let value_bp = self.bp_pos;
@@ -8671,8 +8672,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     }
 
     /// The value of a single-pair mapping in a flow sequence, from just past its `:`. Returns whose
-    /// a comment after the pair is.
-    fn parse_flow_pair_value(&mut self) -> Result<FlowOwner, YamlError> {
+    /// a comment after the pair is; its key is at `key_bp`.
+    fn parse_flow_pair_value(&mut self, key_bp: usize) -> Result<FlowOwner, YamlError> {
         let carried = self.flow_deferred_comment.take();
         // JSON input is refused before its first pair, so this is YAML.
         self.flow_deferred_comment = self.scan_trailing_comment();
@@ -8687,6 +8688,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             let from_before_key = self.flow_deferred_comment.is_none() && carried.is_some();
             self.carry_flow_deferred(carried);
             self.parse_flow_value_node()?;
+            self.take_flow_nested_foot(value_bp, key_bp);
             let had_line_comment = self
                 .comments
                 .get(&value_bp)
@@ -8731,6 +8733,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // "next node opened" semantics binding to the wrong node.
         let key_start = self.pos;
         self.set_ib();
+        let key_bp = self.bp_pos;
         self.write_bp_open();
         if !self.parse_flow_key()? {
             // A complex key (a nested flow container) opened its own BP nodes
@@ -8760,7 +8763,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             );
         }
         self.advance();
-        let owner = self.parse_flow_pair_value()?;
+        let owner = self.parse_flow_pair_value(key_bp)?;
 
         // Close implicit mapping
         self.write_bp_close();
@@ -9075,7 +9078,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // the pair check has ruled that out.
                 self.parse_flow_value_node()?;
                 self.take_flow_deferred(element_bp);
-                self.take_flow_nested_foot(element_bp);
+                self.take_flow_nested_foot(element_bp, element_bp);
                 FlowOwner::Node(element_bp)
             };
             element_end = self.pos;
@@ -9485,6 +9488,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     let from_before_key = self.flow_deferred_comment.is_none() && carried.is_some();
                     self.carry_flow_deferred(carried);
                     self.parse_flow_value_node()?;
+                    self.take_flow_nested_foot(value_bp, key_bp);
                     let had_line_comment = self
                         .comments
                         .get(&value_bp)
