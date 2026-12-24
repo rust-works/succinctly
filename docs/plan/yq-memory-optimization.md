@@ -202,9 +202,8 @@ both.
   the other, each alive beside the runner's: once to write out the bridge text and once to read back out of it
   for the write to change. `src/jq/write_snapshot.rs` names the runner's value for both, where a walk
   shows that the bridge is the identity on it (no spelled scalar, typed key, repeated key or merge, no alias
-  in the document, and no JSON-sourced input). Not measured when it landed: the DHAT run in the issue puts the
-  second copy at about 75 of 436 MiB live at 20 MiB of `users`, before #6880 shrank the trees. A write that
-  changes every record still copies every record.
+  in the document, and no JSON-sourced input). Not measured when it landed: the issue's DHAT run, before #6880,
+  puts the second copy at about 75 of 436 MiB. A write that changes every record still copies every record.
 
 ## Problem Statement
 

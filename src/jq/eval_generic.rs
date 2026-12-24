@@ -3288,6 +3288,12 @@ fn bridge_ambient_input<V: DocumentValue, S: EvalSemantics>(
     cursor: Option<V::Cursor>,
 ) -> Result<OwnedValue, EvalError> {
     if crate::jq::walk::reads_ambient_value(expr) {
+        // #6879: a yq write takes the document the runner already holds.
+        if S::TAG == EvalTag::Yq {
+            if let Some(snapshot) = cursor.as_ref().and_then(write_snapshot::of_node) {
+                return Ok(snapshot);
+            }
+        }
         to_owned_with_cursor::<_, S>(value, cursor)
     } else {
         Ok(OwnedValue::Null)
@@ -10665,6 +10671,7 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     // is the caller's, whose scope is already open: opening it again would be a no-op).
     let mut scope = None;
     let mut throwaway = None;
+    let mut _bridged = None;
     let cursor = match rooted.as_deref() {
         Some(doc) => doc.root(),
         None => {
@@ -10672,6 +10679,7 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
                 Ok(doc) => doc,
                 Err(error) => return GenericResult::Error(error),
             };
+            _bridged = write_snapshot::enter_bridge::<S>(&owned, &rebuilt);
             scope = enter_document_scope(&rebuilt);
             let root = rebuilt.root();
             throwaway = Some(enter_throwaway_document(root.document_token()));
@@ -17674,20 +17682,10 @@ fn bridge_single_reindex<S: EvalSemantics, V: DocumentValue>(
     ),
     EvalError,
 > {
-    // #6879: a yq write reads the document the runner already holds, here and out of the text
-    // (`eval::write_input_owned`), instead of building it twice more.
-    let snapshot = cursor
-        .as_ref()
-        .filter(|_| S::TAG == EvalTag::Yq && crate::jq::walk::reads_ambient_value(expr))
-        .and_then(write_snapshot::of_node);
-    let from_snapshot = snapshot.is_some();
-    let mut owned = match snapshot {
-        Some(snapshot) => snapshot,
-        None => bridge_ambient_input::<_, S>(expr, value, cursor)?,
-    };
+    let mut owned = bridge_ambient_input::<_, S>(expr, value, cursor)?;
     let texts = bridge_node_texts::<S, _>(expr, cursor.as_ref(), &mut owned);
     let doc = owned.reindexed::<S>()?;
-    let bridged = from_snapshot.then(|| write_snapshot::enter_bridge(doc.text().as_ptr() as usize));
+    let bridged = write_snapshot::enter_bridge::<S>(&owned, &doc);
     let guard = update_pos::enter_bridge(
         expr,
         cursor.as_ref().filter(|_| S::TAG == EvalTag::Yq),

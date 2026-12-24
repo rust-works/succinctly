@@ -2,9 +2,8 @@
 //!
 //! The yq runner builds the document as an `OwnedValue` before a write, to carry its presentation
 //! over to the result. The evaluator then built two more of its own: one to write out as the
-//! re-index bridge's text (`eval_generic::bridge_single_reindex`) and, once that was dropped, one
-//! read back out of that text for the write to change (`eval::write_input_owned`). All three hold
-//! the same document, and each of the evaluator's was alive beside the runner's.
+//! re-index bridge's text (`eval_generic::bridge_ambient_input`) and one read back out of that text
+//! for the write to change (`eval::write_input_owned`), each alive beside the runner's.
 //!
 //! The runner names its value here for the length of the evaluation, and both of the evaluator's
 //! reads take a handle on it. A container is one refcounted pointer, so the write copies the
@@ -15,8 +14,7 @@
 //! through is the bridge's own: a bare `Int(n)` reads back as the literal `n`, which yq's number
 //! model does not tell apart (`value::bridge_keeps_int_computed`).
 //!
-//! `#[cfg(feature = "std")]` only, as `presentation_bridge`: without `std` nothing is named, and
-//! the evaluator builds its own copies.
+//! `#[cfg(feature = "std")]` only: without `std` the evaluator builds its own copies.
 
 use super::document::DocumentCursor;
 use super::value::OwnedValue;
@@ -25,7 +23,7 @@ use super::value::OwnedValue;
 /// again: the read of the document's cursor, and the read of the bridge text written from it.
 ///
 /// Only what is plainly the same on every side is let through. A spelled scalar (`~`, `0x1f`,
-/// `.inf`), a repeated key, a merged mapping and a key that could be read as another type than a
+/// `.inf`), a repeated key, a copied `<<` and a key that could be read as another type than a
 /// string all have rules of their own on the bridge, and leave the document to the evaluator.
 #[cfg(feature = "std")]
 fn crosses_unchanged(value: &OwnedValue) -> bool {
@@ -61,6 +59,8 @@ fn crosses_unchanged(value: &OwnedValue) -> bool {
 #[cfg(feature = "std")]
 mod imp {
     use super::{crosses_unchanged, DocumentCursor, OwnedValue};
+    use crate::jq::eval::{EvalSemantics, EvalTag};
+    use crate::jq::value::ReindexedDoc;
     use std::cell::RefCell;
 
     struct Snapshot {
@@ -122,36 +122,43 @@ mod imp {
         })
     }
 
-    /// Forgets the bridge text on drop, so that no later text at its address is taken for it.
-    ///
-    /// Zero-sized: it is held in the frame of a recursive evaluator (ADR-0025). There is no
-    /// earlier text to restore, since the evaluation over a bridge text has cursors of that text
-    /// only and never bridges the named node again.
+    /// Forgets the bridge text on drop, so that no later text at its address is taken for it. An
+    /// earlier text is not restored: a read of it then builds its own value. Zero-sized (ADR-0025).
     #[must_use]
     pub(crate) struct BridgeGuard(());
 
     impl Drop for BridgeGuard {
         fn drop(&mut self) {
-            set_text(None);
+            CURRENT.with(|c| {
+                if let Some(snapshot) = c.borrow_mut().as_mut() {
+                    snapshot.text = None;
+                }
+            });
         }
     }
 
-    fn set_text(text: Option<usize>) {
+    /// Record that `doc` was written from the named value, where `source`, what it was written
+    /// from, is still that value's own storage: a handle that was written to has its own.
+    #[inline]
+    pub(crate) fn enter_bridge<S: EvalSemantics>(
+        source: &OwnedValue,
+        doc: &ReindexedDoc,
+    ) -> Option<BridgeGuard> {
+        if S::TAG != EvalTag::Yq {
+            return None;
+        }
         CURRENT.with(|c| {
-            if let Some(snapshot) = c.borrow_mut().as_mut() {
-                snapshot.text = text;
+            let mut current = c.borrow_mut();
+            let snapshot = current.as_mut().filter(|s| s.checked)?;
+            if !snapshot.value.as_ref()?.shares_storage_with(source) {
+                return None;
             }
-        });
+            snapshot.text = Some(doc.text().as_ptr() as usize);
+            Some(BridgeGuard(()))
+        })
     }
 
-    /// Record that the bridge text at address `text` was written from the named value.
-    pub(crate) fn enter_bridge(text: usize) -> BridgeGuard {
-        set_text(Some(text));
-        BridgeGuard(())
-    }
-
-    /// Whether a bridge text written from the named value is live: the one check a read makes
-    /// before it asks where it stands.
+    /// Whether a bridge text written from the named value is live.
     #[inline]
     pub(crate) fn bridged() -> bool {
         CURRENT.with(|c| c.borrow().as_ref().is_some_and(|s| s.text.is_some()))
@@ -170,6 +177,7 @@ mod imp {
 #[cfg(not(feature = "std"))]
 mod imp {
     use super::{DocumentCursor, OwnedValue};
+    use crate::jq::{eval::EvalSemantics, value::ReindexedDoc};
 
     #[must_use]
     pub struct Scope(());
@@ -185,11 +193,13 @@ mod imp {
     #[must_use]
     pub(crate) struct BridgeGuard(());
 
-    pub(crate) fn enter_bridge(_text: usize) -> BridgeGuard {
-        BridgeGuard(())
+    pub(crate) fn enter_bridge<S: EvalSemantics>(
+        _source: &OwnedValue,
+        _doc: &ReindexedDoc,
+    ) -> Option<BridgeGuard> {
+        None
     }
 
-    #[inline]
     pub(crate) fn bridged() -> bool {
         false
     }
@@ -209,7 +219,7 @@ mod tests {
         eval_with_cursor_using, to_owned_cursor, to_owned_with_comments, GenericResult,
     };
     use crate::jq::presentation_bridge::same_tree;
-    use crate::jq::{parse_with_mode, ParserMode, YqSemantics};
+    use crate::jq::{parse_with_mode, JqSemantics, ParserMode, YqSemantics};
     use crate::yaml::YamlIndex;
     use alloc::format;
 
@@ -243,12 +253,12 @@ mod tests {
                          ok: true\n    none: null\n    big: 9007199254740993\n    e: 1.5e3\n    \
                          l: [[], {}]\nmeta: {a: 1}\n";
 
-    /// A document the snapshot stands for is what each of the evaluator's reads builds: the read
-    /// of the cursor, and the read of the bridge text, but for the literal a bare integer comes
-    /// back as.
+    /// A document the snapshot stands for is what each of the evaluator's two reads builds.
     #[test]
     fn an_accepted_document_is_what_both_reads_build_6879() {
-        for yaml in [PLAIN, "- 1\n- -2.25\n- a b\n- ''\n", "{}\n", "[]\n"] {
+        // A merge is expanded on every side alike (the runner declines it for its own reasons).
+        let merged = "a: &a {k: 1}\nb:\n  <<: *a\n";
+        for yaml in [PLAIN, "- 1\n- -2.25\n- a b\n- ''\n", "{}\n", "[]\n", merged] {
             let snapshot = snapshot_of(yaml);
             assert!(crosses_unchanged(&snapshot), "{yaml:?}");
             let index = YamlIndex::build(yaml.as_bytes()).expect("valid YAML");
@@ -279,14 +289,11 @@ mod tests {
             let yaml = format!("a:\n  - b: 0\n    {member}\n");
             assert!(!crosses_unchanged(&snapshot_of(&yaml)), "{yaml:?}");
         }
-        let merged = "a: &a {k: 1}\nb:\n  <<: *a\n";
-        assert!(!crosses_unchanged(&snapshot_of(merged)));
         let nan = OwnedValue::Array(alloc::vec![OwnedValue::Float(f64::NAN)].into());
         assert!(crosses_unchanged(&nan), "a computed NaN crosses as itself");
     }
 
-    /// Each write answers what it does without the snapshot, and what it did not touch is the
-    /// snapshot's own storage: no second copy of the document is alive beside it.
+    /// Each write answers as without the snapshot, and shares with it what it did not touch.
     #[test]
     fn a_write_shares_what_it_leaves_with_the_snapshot_6879() {
         for (filter, untouched) in [
@@ -338,17 +345,18 @@ mod tests {
             let spelled = snapshot_of("a: ~\n");
             let _inner = enter(&root, &spelled);
             assert!(of_node(&root).is_none(), "turned down");
-            assert!(of_node(&root).is_none(), "and stays so");
         }
         assert!(of_node(&root).is_some());
-        assert!(!bridged());
         {
-            let _bridge = enter_bridge(8);
-            assert!(bridged());
-            assert!(of_bridge(8).is_some());
-            assert!(of_bridge(16).is_none(), "another text");
+            let doc = snapshot.reindexed::<YqSemantics>().expect("indexes");
+            let text = doc.text().as_ptr() as usize;
+            assert!(enter_bridge::<YqSemantics>(&snapshot_of(yaml), &doc).is_none());
+            assert!(enter_bridge::<JqSemantics>(&snapshot, &doc).is_none());
+            let _bridge = enter_bridge::<YqSemantics>(&snapshot, &doc);
+            assert!(of_bridge(text).is_some());
+            assert!(of_bridge(text + 1).is_none(), "another text");
         }
-        assert!(of_bridge(8).is_none(), "forgotten with the guard");
+        assert!(!bridged(), "forgotten with the guard");
         drop(outer);
         assert!(of_node(&root).is_none());
     }
