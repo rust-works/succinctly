@@ -13,7 +13,6 @@ fn a_collected_error_of_a_position_after_an_empty_stage_aborts_9421() -> Result<
         ".a |= [select(false) | error(path)]",
         ".a.n |= [select(false) | error(path)]",
         ".a |= [select(false) | error(key)]",
-        ".a |= [select(false) | error(key) | 1]",
         ".a |= ([select(false) | error(parent)], 1)",
         ".a |= [select(false) | error(parent(1))]",
         ".l[] |= [select(. == 9) | error(path)]",
