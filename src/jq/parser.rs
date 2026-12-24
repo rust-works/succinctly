@@ -3005,9 +3005,9 @@ pub(super) fn with_update_effect(update: &Expr) -> Expr {
 }
 
 /// [`with_update_effect`], where `setpath_writes` is false once a pipe of the body has fanned out
-/// (#9105): yq refuses a `setpath` that more than one node reaches (`with(.a; .l[] | setpath([];
-/// 0))` raises `expected single path but found 3 results instead`), which `nav |= ...` cannot
-/// say, so such a `setpath` keeps the discarded reading it had before and writes nothing.
+/// (#9105) and the nodes that reach a `setpath` cannot be counted ([`yq_setpath_fanned_prefix`]): yq
+/// refuses a `setpath` that more than one node reaches, which `nav |= ...` cannot say, so such a
+/// `setpath` keeps the discarded reading it had before and writes nothing.
 fn with_update_effect_in(update: &Expr, setpath_writes: bool) -> Expr {
     match update {
         Expr::Assign { .. }
@@ -3320,14 +3320,28 @@ fn with_update_stages_effect(stages: &[Expr], setpath_writes: bool) -> Expr {
             with_update_effect_in(head, setpath_writes),
             with_update_pipe_effect(rest, setpath_writes),
         ]),
-        // A head that can name more than one node fans the rest out (#9105).
-        head if is_navigation_expr(head) => Expr::Update {
-            path: Box::new(head.clone()),
-            filter: Box::new(with_update_pipe_effect(
-                rest,
-                setpath_writes && is_single_static_path(head),
-            )),
-        },
+        // A head that can name more than one node fans the rest out (#9105). Where the nodes that
+        // reach a `setpath` can be counted, more than one is yq's error and one is written (#9104).
+        head if is_navigation_expr(head) => {
+            let one_node = is_single_static_path(head);
+            let count = (setpath_writes && !one_node)
+                .then(|| yq_setpath_fanned_prefix(stages).map(count_outputs))
+                .flatten();
+            let update = Expr::Update {
+                path: Box::new(head.clone()),
+                filter: Box::new(with_update_pipe_effect(
+                    rest,
+                    setpath_writes && (one_node || count.is_some()),
+                )),
+            };
+            match count {
+                Some(count) => Expr::pipe(vec![
+                    with_discarded_stage(&yq_refuse_several_nodes(count, Expr::Identity)),
+                    update,
+                ]),
+                None => update,
+            }
+        }
         _ => with_discarded_pipe(stages),
     }
 }
@@ -3343,6 +3357,136 @@ fn with_discarded_pipe(stages: &[Expr]) -> Expr {
     }
 }
 
+/// The stages whose outputs are the nodes that reach the first `setpath` of the pipe `stages`, or
+/// `None` where they are one node or not known to be the nodes yq finds (#9104).
+///
+/// yq reads the path once over every node that reaches the stage, and a path written as a
+/// collection (`["q"]`, `[]`, `[.k]`) answers once for each of them, so more than one node is its
+/// error whatever the elements are. Only a prefix of keys, indexes and `.[]` that can name several
+/// nodes is counted, with a comma of single paths: a `select` tests an alias differently here
+/// (`select(. == 1)` over `*x`), and a false count would refuse a program yq runs.
+fn yq_setpath_fanned_prefix(stages: &[Expr]) -> Option<Vec<Expr>> {
+    fn steps(expr: &Expr) -> bool {
+        match expr {
+            Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+            Expr::Paren(inner) | Expr::Optional(inner) => steps(inner),
+            Expr::Comma(items) => items.iter().all(is_single_static_path),
+            _ => false,
+        }
+    }
+    let mut flat = Vec::new();
+    flatten_groups(stages, &mut flat);
+    let (at, path) = flat
+        .iter()
+        .enumerate()
+        .find_map(|(at, stage)| match stage {
+            Expr::Builtin(Builtin::SetPath(path, _)) => Some((at, path)),
+            _ => None,
+        })?;
+    let prefix = &flat[..at];
+    let counted = matches!(super::eval::unwrap_paren(path), Expr::Array(_))
+        && prefix.iter().all(|stage| steps(stage))
+        && !prefix.iter().all(|stage| is_single_static_path(stage));
+    counted.then(|| prefix.iter().map(|stage| (*stage).clone()).collect())
+}
+
+/// `reduce (STAGES) as $_ (0; . + 1)`: how many outputs a pipe has.
+fn count_outputs(stages: Vec<Expr>) -> Expr {
+    Expr::Reduce {
+        input: Box::new(Expr::pipe(stages)),
+        patterns: vec![Pattern::Var("_".to_string())],
+        init: Box::new(Expr::Literal(Literal::Int(0))),
+        update: Box::new(Expr::arithmetic(
+            ArithOp::Add,
+            Expr::Identity,
+            Expr::Literal(Literal::Int(1)),
+        )),
+    }
+}
+
+/// The number of nodes [`yq_setpath_fanned_prefix`] finds, where yq reads the prefix without
+/// creating what it names, so that a key that finds nothing is no node (`.c = ((.zz, .b) |
+/// setpath([]; 0))` has one). A `null` node is left out too, which can only miss an error.
+fn yq_setpath_present_count(stages: &[Expr]) -> Option<Expr> {
+    let mut nodes = yq_setpath_fanned_prefix(stages)?;
+    nodes.push(Expr::Builtin(Builtin::Select(Box::new(Expr::compare(
+        CompareOp::Ne,
+        Expr::Identity,
+        Expr::Literal(Literal::Null),
+    )))));
+    Some(count_outputs(nodes))
+}
+
+/// `if COUNT > 1 then <yq's count error> else OTHERWISE end`.
+fn yq_refuse_several_nodes(count: Expr, otherwise: Expr) -> Expr {
+    let literal = |text: &str| StringPart::Literal(text.to_string());
+    let message = Expr::StringInterpolation(vec![
+        literal("SETPATH: expected single path but found "),
+        StringPart::Expr(Box::new(Expr::Identity)),
+        literal(" results instead"),
+    ]);
+    Expr::If {
+        cond: Box::new(Expr::compare(
+            CompareOp::Gt,
+            count.clone(),
+            Expr::Literal(Literal::Int(1)),
+        )),
+        then_branch: Box::new(Expr::pipe(vec![
+            count,
+            Expr::Error(Some(Box::new(message))),
+        ])),
+        else_branch: Box::new(otherwise),
+    }
+}
+
+/// Give the right side of a yq assignment the count error yq raises for a `setpath` that several
+/// nodes reach (#9104): a pipe that fans out into it (`.c = (.a[] | setpath(["q"]; 1))`), or a
+/// `map` over one node (`.c = (.a | map(setpath(["q"]; 1)))`), alone, in a group or collected.
+///
+/// `|=` takes the first output of a bare pipe, and one that answers nothing over an absent target
+/// has a meaning of its own (`.zz |= (.[] | setpath([]; 1))` is `zz: []`) that an `if` hides, so
+/// there only a `map` or a collection is counted.
+#[inline(never)]
+fn yq_count_setpath_nodes(value: &mut Expr, is_update: bool) {
+    let count = match value {
+        Expr::Paren(inner) => return yq_count_setpath_nodes(inner, is_update),
+        Expr::Array(inner) => return yq_count_setpath_nodes(inner, false),
+        // yq's `map` runs its body once over all the members.
+        Expr::Builtin(Builtin::Map(body)) => {
+            yq_setpath_present_count(&[Expr::Iterate, (**body).clone()])
+        }
+        Expr::Pipe(stages) => match stages.split_last() {
+            Some((Expr::Builtin(Builtin::Map(body)), before))
+                if before.iter().all(is_single_static_path) =>
+            {
+                let mut whole = before.to_vec();
+                whole.extend([Expr::Iterate, (**body).clone()]);
+                yq_setpath_present_count(&whole)
+            }
+            _ if !is_update => yq_setpath_present_count(stages),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(count) = count {
+        let written = core::mem::replace(value, Expr::Identity);
+        *value = yq_refuse_several_nodes(count, written);
+    }
+}
+
+/// The stages of a pipe with its groups and nested pipes spliced in, a group of a comma excepted.
+fn flatten_groups<'e>(stages: &'e [Expr], out: &mut Vec<&'e Expr>) {
+    for stage in stages {
+        match stage {
+            Expr::Paren(inner) if !matches!(**inner, Expr::Comma(_)) => {
+                flatten_groups(core::slice::from_ref(&**inner), out);
+            }
+            Expr::Pipe(stages) => flatten_groups(stages, out),
+            stage => out.push(stage),
+        }
+    }
+}
+
 /// Whether [`with_update_stages_effect`] may leave out an error that yq raises for the pipe `stages`:
 ///
 /// - yq's `error` raises even after a stage that answered nothing (`.e[] | error("g")` over
@@ -3350,17 +3494,6 @@ fn with_discarded_pipe(stages: &[Expr]) -> Expr {
 /// - in a group, a stage after a value that has its position read (`(key | path | error("p"))`) is
 ///   left out ([`with_discarded_pipe`]). Evaluated whole, the group tracks that position itself.
 fn stages_lose_an_error(stages: &[Expr]) -> bool {
-    fn flatten<'e>(stages: &'e [Expr], out: &mut Vec<&'e Expr>) {
-        for stage in stages {
-            match stage {
-                Expr::Paren(inner) if !matches!(**inner, Expr::Comma(_)) => {
-                    flatten(core::slice::from_ref(&**inner), out);
-                }
-                Expr::Pipe(stages) => flatten(stages, out),
-                stage => out.push(stage),
-            }
-        }
-    }
     let Some((head, rest)) = stages.split_first() else {
         return false; // patchcov: coverage tolerate-line reason="unreachable: a parsed Pipe always has at least two stages (#4206)"
     };
@@ -3369,7 +3502,7 @@ fn stages_lose_an_error(stages: &[Expr]) -> bool {
         return false;
     }
     let mut flat = Vec::new();
-    flatten(stages, &mut flat);
+    flatten_groups(stages, &mut flat);
     flat.iter()
         .any(|stage| matches!(stage, Expr::Error(Some(_))))
         || (group && needs_path_context(head))
@@ -17405,7 +17538,7 @@ impl<'a> Parser<'a> {
     /// the member `PATH` names (#6089), and is a [`Expr::MetaAssign`] of [`MetaSlot::KeyName`]; any
     /// other target is an ordinary [`Expr::Assign`] / [`Expr::Update`]. Out of line so the recursive
     /// assignment parser keeps one `Expr`-sized local.
-    fn assign_or_rename_key(&self, left: Expr, value: Expr, is_update: bool) -> Expr {
+    fn assign_or_rename_key(&self, left: Expr, mut value: Expr, is_update: bool) -> Expr {
         let target = Self::fold_sum_or_merge_key(left, self.mode == ParserMode::Yq);
         if self.mode == ParserMode::Yq && target.key_node_prefix().is_some() {
             return Expr::MetaAssign {
@@ -17414,6 +17547,9 @@ impl<'a> Parser<'a> {
                 value: Box::new(value),
                 is_update,
             };
+        }
+        if self.mode == ParserMode::Yq {
+            yq_count_setpath_nodes(&mut value, is_update);
         }
         let build = |path: Expr, value: Expr| {
             if is_update {
@@ -17439,7 +17575,10 @@ impl<'a> Parser<'a> {
 
     /// An `op=` update of `left` (`+=`, `*=`, ...), with yq's update-or-create idiom read as yq does
     /// (#7068).
-    fn compound_assign(&self, op: AssignOp, left: Expr, value: Expr) -> Expr {
+    fn compound_assign(&self, op: AssignOp, left: Expr, mut value: Expr) -> Expr {
+        if self.mode == ParserMode::Yq {
+            yq_count_setpath_nodes(&mut value, false);
+        }
         let target = Self::fold_sum_or_merge_key(left, self.mode == ParserMode::Yq);
         let build = |path: Expr| Expr::CompoundAssign {
             op,

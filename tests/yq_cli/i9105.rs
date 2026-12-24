@@ -220,14 +220,11 @@ fn test_with_setpath_runs_its_targets_first_to_last_9105() -> Result<()> {
 }
 
 #[test]
-fn test_with_setpath_after_a_fan_out_writes_nothing_9105() -> Result<()> {
+fn test_with_setpath_after_a_fixed_path_is_written_9105() -> Result<()> {
     let doc = "a: {l: [3, 1, 2]}\n";
     // One node reaches it: written, as in yq.
     let (stdout, code) = run_yq_stdin("with(.a; .l | setpath([0]; 0))", doc, JSON)?;
     assert_eq!((stdout.as_str(), code), ("{\"a\":{\"l\":[0,1,2]}}\n", 0));
-    // Several nodes reach it: yq refuses (`expected single path but found 3 results instead`);
-    // here it keeps the reading it had before #9105 and writes nothing (limitations.md).
-    let (stdout, code) = run_yq_stdin("with(.a; .l[] | setpath([]; 0))", doc, JSON)?;
-    assert_eq!((stdout.as_str(), code), ("{\"a\":{\"l\":[3,1,2]}}\n", 0));
+    // Several nodes reaching it are refused, as in yq: `i9104_setpath_count.rs`.
     Ok(())
 }
