@@ -62637,6 +62637,81 @@ fn yq_assign_noop_check_owned<S: EvalSemantics>(
     Ok(YqAssignNoopCheck::Continue { pristine, paths })
 }
 
+/// #9421: yq's `=` right-side candidates are nodes of the document, so a branch of a comma that
+/// names the target itself, after an earlier branch wrote it, assigns the node to itself:
+/// `.a = (7, .a)` is `.a = 7`. `value` without those branches, or `None` when it has none. The
+/// first branch stays (it reads the target before anything is written), and only static paths of
+/// one spelling are matched (`.l[1] = (7, .l[-1])` is not, nor is a wildcard key, `.a*`).
+#[cold]
+#[inline(never)]
+fn yq_rhs_without_own_target(path: &Expr, value: &Expr) -> Option<Expr> {
+    fn steps(expr: &Expr) -> Option<Vec<StepKey<'_>>> {
+        let mut out = Vec::new();
+        if !matches!(unwrap_paren(expr), Expr::Identity) {
+            static_path_steps(expr, &mut out)?;
+        }
+        Some(out)
+    }
+    fn branches<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match unwrap_paren(expr) {
+            Expr::Comma(items) => items.iter().for_each(|item| branches(item, out)),
+            other => out.push(other),
+        }
+    }
+    if !matches!(unwrap_paren(value), Expr::Comma(_)) {
+        return None;
+    }
+    let target = steps(path)?;
+    let mut all = Vec::new();
+    branches(value, &mut all);
+    let total = all.len();
+    let mut seen = 0;
+    all.retain(|branch| {
+        seen += 1;
+        seen == 1 || steps(branch).as_ref() != Some(&target)
+    });
+    if all.len() == total {
+        return None;
+    }
+    let mut kept: Vec<Expr> = all.into_iter().cloned().collect();
+    if kept.len() == 1 {
+        return kept.pop();
+    }
+    Some(Expr::Comma(kept))
+}
+
+/// `program` with every `=` in it as `yq_rhs_without_own_target` leaves it (#9421), borrowed when
+/// there is none to change.
+///
+/// Only for the program the user wrote, and a run that evaluates one document at a time. The
+/// evaluator does not drop such a branch itself: the passes that place comments, tags and anchors
+/// write programs of their own, where a branch that names the target can stand for a copy of its
+/// old value (`.l as $x | .l = (.a, $x)` becomes `.l = (.a, .l)`), which yq does write.
+#[doc(hidden)]
+#[must_use]
+pub fn without_yq_own_target_reads(program: &Expr) -> Cow<'_, Expr> {
+    fn rewritten(expr: &Expr) -> Expr {
+        if let Expr::Assign { path, value } = expr {
+            if let Some(value) = yq_rhs_without_own_target(path, value) {
+                return Expr::Assign {
+                    path: Box::new(rewritten(path)),
+                    value: Box::new(rewritten(&value)),
+                };
+            }
+        }
+        map_subexprs(expr, &mut rewritten)
+    }
+    let mut names_own_target = |expr: &Expr| match expr {
+        Expr::Assign { path, value } => yq_rhs_without_own_target(path, value).is_some(),
+        _ => false,
+    };
+    if any_subexpr(program, &mut names_own_target) {
+        Cow::Owned(rewritten(program))
+    } else {
+        Cow::Borrowed(program)
+    }
+}
+
 /// `optional` is `=`'s own `?` (`(.a = 1)?`) -- see `eval_update`'s matching
 /// comment for why it is caught here at the call boundary rather than
 /// threaded into `set_path` as a starting flag. It swallows a failure but

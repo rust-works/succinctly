@@ -281,6 +281,9 @@ pub use eval_generic::{eval_each_with_cursor_and_origins, ResultOrigin};
 // #8059: the CLI driver names the program's tail write once the program is complete.
 #[doc(hidden)]
 pub use eval::{enter_yq_tail_write_scope, YqTailWriteScope};
+// #9421: the CLI driver evaluates and presents the program this returns.
+#[doc(hidden)]
+pub use eval::without_yq_own_target_reads;
 // #8963: CLI routes that peel outer yq `as` bindings stamp inner empty-LHS fallbacks lexically.
 #[doc(hidden)]
 pub use eval::{substitute_var_expr_yq, substitute_vars_yq};

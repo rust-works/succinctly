@@ -88,6 +88,13 @@ pub(super) fn evaluate_yaml_direct_keeping(
         controls_no_head,
         print_to_bad_document,
     } = opts;
+    // #9421: the user's program is rewritten here, once, where the evaluator and the presentation
+    // passes both start from; the programs those passes write are not. The tail write (#8059) is
+    // then the rewritten program's (a `--split-exp` run, the one with `split`, names none).
+    let program = jq::without_yq_own_target_reads(expr);
+    let _tail_write = (split.is_none() && matches!(program, std::borrow::Cow::Owned(_)))
+        .then(|| jq::enter_yq_tail_write_scope(&program));
+    let expr: &Expr = &program;
     // #2279: build_json_sourced parses with JSON's flow-sequence delimiter
     // rules *and* marks the index; the two cannot be applied separately,
     // since `[1,]` is already accepted by the time a post-build mark runs.
