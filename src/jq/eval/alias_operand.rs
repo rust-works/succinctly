@@ -4,6 +4,9 @@
 //! where a sequence appends it.
 //! The generic evaluator sees the alias on its cursor. A write's right side runs on a value that has
 //! none, so [`refused`] asks the alias table instead, before the right side runs.
+//!
+//! For the same reason [`read_as_yq`] puts yq's answer in place of a slice or the `length` of an
+//! alias there (#8519).
 
 use super::{yq_operand_tag, ArithOp, EvalError, OwnedValue};
 use alloc::format;
@@ -26,7 +29,7 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
 }
 
 #[cfg(feature = "std")]
-pub(super) use write::refused;
+pub(super) use write::{read_as_yq, refused};
 
 #[cfg(feature = "std")]
 mod write {
@@ -34,18 +37,123 @@ mod write {
         is_alias_at, is_static_nav_stage, resolve_step_for_container, shows_what_yq_reads,
     };
     use super::super::{
-        literal_to_owned, push_path_components, unwrap_paren, unwrap_path_component,
-        yq_together_rhs, yq_write_rhs, ArithOp, EvalError, Expr, OwnedValue, YqAssignTargets,
+        input_free_operand, literal_to_owned, push_path_components, unwrap_paren,
+        unwrap_path_component, yq_together_rhs, yq_write_rhs, ArithOp, Builtin, EvalError, Expr,
+        Literal, OwnedValue, YqAssignTargets,
     };
     use super::alias_operand_error;
     use crate::jq::eval_generic::{yq_alias_operands, AliasOperands};
+    use crate::jq::walk::{any_subexpr, map_subexprs};
+    use alloc::boxed::Box;
     use alloc::vec::Vec;
 
-    /// yq's refusal of an alias node in a yq write: the right side itself, for the `op` of an `op=`,
-    /// or an operand of a `+` or `-` in it.
+    /// Whether the alias table tells what this write's right side reads.
     ///
     /// Only for the program's one write, the first time it runs: another may have rebound an alias
     /// to an equal value, which the table does not tell. One in an update's body has its own input.
+    fn table_tells(first_write: bool) -> bool {
+        first_write
+            && yq_alias_operands() == AliasOperands::InTheWrite
+            && !yq_write_rhs::active()
+            && !yq_together_rhs::from_several_documents()
+            && shows_what_yq_reads()
+    }
+
+    /// The right side of a yq write with each slice and `length` of an alias node as yq answers it.
+    ///
+    /// That is `[]` and `0`, since the alias node itself has no members (#8519). `None` where the
+    /// right side has no such read.
+    #[cold]
+    #[inline(never)]
+    pub(in super::super) fn read_as_yq(
+        first_write: bool,
+        targets: Option<&YqAssignTargets>,
+        value: &Expr,
+    ) -> Option<Box<Expr>> {
+        let may_read_one = table_tells(first_write)
+            && any_subexpr(value, &mut |e| {
+                matches!(e, Expr::Slice { .. } | Expr::Builtin(Builtin::Length))
+            });
+        if !may_read_one {
+            return None;
+        }
+        let targets = targets?;
+        let doc = &targets.doc;
+        let read = with_alias_reads(value, &[], doc)?;
+        // yq reads the right side again for each target, where an earlier one may have replaced the
+        // alias (`(.b, .c) = (.b | length)`). A scalar that is no alias holds none.
+        let stays = |path: &Expr| {
+            find_at(path, doc, &mut |at, node| {
+                let holds_none = !matches!(node, OwnedValue::Array(_) | OwnedValue::Object(_));
+                Some(holds_none && !is_alias_at(doc, at))
+            }) == Some(true)
+        };
+        (targets.paths.len() == 1 || targets.paths.iter().all(stays)).then(|| Box::new(read))
+    }
+
+    /// `expr`, which runs on the node at `at`, with the reads [`read_as_yq`] replaces, or `None`
+    /// where it has none.
+    fn with_alias_reads(expr: &Expr, at: &[Expr], doc: &OwnedValue) -> Option<Expr> {
+        match expr {
+            Expr::Slice { .. } | Expr::Builtin(Builtin::Length) => {
+                let alias = find_node(doc, &mut Vec::new(), at, &mut |at, _| {
+                    Some(is_alias_at(doc, at))
+                });
+                (alias == Some(true)).then(|| match expr {
+                    Expr::Slice { .. } => Expr::Array(Box::new(Expr::Builtin(Builtin::Empty))),
+                    _ => Expr::Literal(Literal::Int(0)),
+                })
+            }
+            Expr::Pipe(stages) => stages_with_alias_reads(stages, at, doc),
+            // Each part runs on the same node.
+            Expr::Paren(_)
+            | Expr::Array(_)
+            | Expr::Object(_)
+            | Expr::Comma(_)
+            | Expr::Arithmetic { .. }
+            | Expr::Compare { .. }
+            | Expr::And(..)
+            | Expr::Or(..) => {
+                let mut replaced = false;
+                let read = map_subexprs(expr, &mut |part| {
+                    let read = with_alias_reads(part, at, doc);
+                    replaced |= read.is_some();
+                    read.unwrap_or_else(|| part.clone())
+                });
+                replaced.then_some(read)
+            }
+            _ => None,
+        }
+    }
+
+    /// [`with_alias_reads`] for a pipe: in its first stage after the fixed steps, the last one whose
+    /// input is known to be a node of the document.
+    fn stages_with_alias_reads(stages: &[Expr], at: &[Expr], doc: &OwnedValue) -> Option<Expr> {
+        let mut steps = at.to_vec();
+        let mut rest: Vec<&Expr> = stages.iter().rev().collect();
+        while let Some(stage) = rest.pop() {
+            if let Expr::Pipe(inner) = unwrap_paren(stage) {
+                rest.extend(inner.iter().rev());
+            } else if is_static_nav_stage(stage) {
+                push_path_components(&mut steps, stage);
+            } else {
+                let read = with_alias_reads(stage, &steps, doc)?;
+                // The steps name one node, so a stage that no longer reads it runs once without them.
+                let mut out = if input_free_operand(&read) {
+                    Vec::new()
+                } else {
+                    steps.split_off(at.len())
+                };
+                out.push(read);
+                out.extend(rest.into_iter().rev().cloned());
+                return Some(Expr::pipe(out));
+            }
+        }
+        None
+    }
+
+    /// yq's refusal of an alias node in a yq write: the right side itself, for the `op` of an `op=`,
+    /// or an operand of a `+` or `-` in it.
     #[cold]
     #[inline(never)]
     pub(in super::super) fn refused(
@@ -54,12 +162,7 @@ mod write {
         targets: Option<&YqAssignTargets>,
         value: &Expr,
     ) -> Option<EvalError> {
-        if !first_write
-            || yq_alias_operands() != AliasOperands::InTheWrite
-            || yq_write_rhs::active()
-            || yq_together_rhs::from_several_documents()
-            || !shows_what_yq_reads()
-        {
+        if !table_tells(first_write) {
             return None;
         }
         let targets = targets?;

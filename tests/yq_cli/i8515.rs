@@ -288,8 +288,8 @@ fn an_element_of_a_slice_of_an_alias_is_no_node_under_eval_all_8515() -> Result<
     Ok(())
 }
 
-/// `=` copies no presentation from a slice of an alias: yq's slice of it names no node. (yq writes
-/// `c: null`, where succinctly still writes the anchor's value, a gap of the write route.)
+/// `=` copies no presentation from a slice of an alias: yq's slice of it names no node, and the
+/// value is `null` (#8519).
 #[test]
 fn a_write_from_a_slice_of_an_alias_copies_no_presentation_8515() -> Result<()> {
     for filter in [
@@ -304,10 +304,7 @@ fn a_write_from_a_slice_of_an_alias_copies_no_presentation_8515() -> Result<()> 
             .lines()
             .find(|line| line.starts_with("c:"))
             .unwrap_or("");
-        assert!(
-            !c.contains('#') && !c.contains('\'') && !c.contains('"'),
-            "{filter}: {c}"
-        );
+        assert_eq!(c, "c: null", "{filter}");
     }
     Ok(())
 }

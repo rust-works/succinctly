@@ -63420,6 +63420,12 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     drop(noop);
 
     let of_the_list = yq_together_rhs::from_several_documents();
+    // #8519: yq reads an alias node itself in a slice or `length`, where `input` holds its anchor's
+    // value.
+    #[cfg(feature = "std")]
+    let as_yq = alias_operand::read_as_yq(first_write.0, yq_targets.as_ref(), value_expr);
+    #[cfg(feature = "std")]
+    let value_expr = as_yq.as_deref().unwrap_or(value_expr);
     #[cfg(feature = "std")]
     if let Some(e) = alias_operand::refused(None, first_write.0, yq_targets.as_ref(), value_expr) {
         return suppress_or_raise(e, optional);
@@ -72316,6 +72322,11 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     drop(noop);
 
     let of_the_list = yq_together_rhs::from_several_documents();
+    // #8519: as in `eval_assign`.
+    #[cfg(feature = "std")]
+    let as_yq = alias_operand::read_as_yq(first_write, yq_targets.as_ref(), value_expr);
+    #[cfg(feature = "std")]
+    let value_expr = as_yq.as_deref().unwrap_or(value_expr);
     #[cfg(feature = "std")]
     if let Some(e) =
         alias_operand::refused(Some(arith_op), first_write, yq_targets.as_ref(), value_expr)
