@@ -10,8 +10,12 @@ const DOC: &str =
     "n: 0\nd: [!!null d0, !!bool d1]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n";
 
 fn check(rows: &[(&str, &str)]) -> Result<()> {
+    check_doc(DOC, rows)
+}
+
+fn check_doc(doc: &str, rows: &[(&str, &str)]) -> Result<()> {
     for (filter, expected) in rows {
-        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), code),
             (*expected, "", 0),
@@ -103,4 +107,50 @@ fn an_append_to_the_parent_keeps_its_elements_text_9219() -> Result<()> {
         ("(.d[0] | parent) += [1]", appended),
         ("(.d[0] | parent) |= . + [1]", appended),
     ])
+}
+
+#[test]
+fn equal_valued_siblings_of_a_write_to_the_parent_keep_their_text_9219() -> Result<()> {
+    check_doc(
+        "d: [!!bool a, !!bool b]\nm: {t: !!bool t1}\n",
+        &[
+            (
+                "(.d[0] | parent | .[0]) = false",
+                "d: [!!bool false, !!bool b]\nm: {t: !!bool t1}\n",
+            ),
+            (
+                "(.d[0] | parent) += [false]",
+                "d: [!!bool a, !!bool b, false]\nm: {t: !!bool t1}\n",
+            ),
+        ],
+    )
+}
+
+#[test]
+fn a_write_through_parent_that_reaches_no_node_keeps_all_text_9219() -> Result<()> {
+    check(&[
+        ("(.d[] | select(parent | .[0] == 5)) = 7", DOC),
+        ("(.d[0] | parent | .[] | select(. == 5)) = 7", DOC),
+    ])
+}
+
+/// `di` is one of the reads that keep the path from being run again, which leaves the text to the
+/// walk: it forgets what is under `.d` and nothing else.
+#[test]
+fn a_path_that_may_read_differently_is_not_run_again_9219() -> Result<()> {
+    check(&[(
+        "(.d[] | select(di == 0)) = null",
+        "n: 0\nd: [!!null null, null]\nm: {t: !!bool t1, u: !!null u1}\nz: !!null z1\n",
+    )])
+}
+
+/// A known loss: a path through `parent` that reads a variable cannot be run without its binding,
+/// so every mis-tagged scalar loses its text. yq v4.53.3 prints
+/// `d: [!!null d0, 5]` and keeps the rest.
+#[test]
+fn a_parent_path_reading_a_variable_drops_all_text_9219() -> Result<()> {
+    check(&[(
+        "1 as $x | (.d[0] | parent | .[$x]) = 5",
+        "n: 0\nd: [!!null null, 5]\nm: {t: !!bool false, u: !!null null}\nz: !!null null\n",
+    )])
 }

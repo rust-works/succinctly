@@ -545,8 +545,8 @@ fn append_path(expr: &Expr) -> Option<&Expr> {
 
 /// The nodes a write to `path`, which goes through `parent`, replaces in `pristine`: where assigning
 /// a marker to `path` leaves it. `path(P)` names nothing through `parent` outside a write (#9219), so
-/// the write itself is asked. A node inside another one named may be left out. `None` when the write
-/// cannot be run or leaves no marker.
+/// the write itself is asked. A node inside another one named may be left out. No nodes where the
+/// marker lands nowhere, `None` when the write cannot be run.
 #[cold]
 #[inline(never)]
 fn parent_write_targets(path: &Expr, pristine: &OwnedValue) -> Option<Vec<Vec<MetaPathStep>>> {
@@ -565,7 +565,7 @@ fn parent_write_targets(path: &Expr, pristine: &OwnedValue) -> Option<Vec<Vec<Me
                 }
             }
             OwnedValue::Object(fields) => {
-                for (key, field) in fields.iter() {
+                for (key, field) in fields {
                     at.push(MetaPathStep::Key(key.to_string()));
                     marked(field, marker, at, out);
                     at.pop();
@@ -588,13 +588,47 @@ fn parent_write_targets(path: &Expr, pristine: &OwnedValue) -> Option<Vec<Vec<Me
         &mut Vec::new(),
         &mut targets,
     );
-    (!targets.is_empty()).then_some(targets)
+    Some(targets)
+}
+
+/// Whether running `path` again over the document as it came in may name other nodes than the write
+/// did: it reads input, the clock, chance or another file, or presentation, which that copy lacks.
+fn rereads_differently(path: &Expr) -> bool {
+    jq::walk::contains_builtin(path, |b| {
+        matches!(
+            b,
+            Builtin::Shuffle
+                | Builtin::Now
+                | Builtin::Load(..)
+                | Builtin::Input
+                | Builtin::Inputs
+                | Builtin::InputLineNumber
+                | Builtin::InputFilename
+                | Builtin::Filename
+                | Builtin::FileIndex
+                | Builtin::DocumentIndex
+                | Builtin::EvalExpr(..)
+                | Builtin::System(..)
+                | Builtin::Tag
+                | Builtin::Anchor
+                | Builtin::Alias
+                | Builtin::Style
+                | Builtin::Line
+                | Builtin::Column
+                | Builtin::LineComment
+                | Builtin::HeadComment
+                | Builtin::FootComment
+                | Builtin::AtOffset(..)
+                | Builtin::AtPosition(..)
+        )
+    })
 }
 
 /// [`drop_replaced_tagged_text`] for `expr` a single write whose path is not static, over `pristine`,
 /// the document it reads: the text of each node `path(P)` names is forgotten, and no other's (through
-/// `parent`, the nodes of [`parent_write_targets`]). `false`
-/// when `expr` is not such a write or its nodes cannot be named, which leaves the text to the walk.
+/// `parent` where `path(P)` cannot be asked, the nodes of [`parent_write_targets`]). `false`
+/// when `expr` is not such a write or its nodes cannot be named ([`rereads_differently`] among the
+/// reasons), which leaves the text to the walk.
 fn drop_text_at_computed_targets(
     expr: &Expr,
     pristine: &OwnedValue,
@@ -611,14 +645,12 @@ fn drop_text_at_computed_targets(
         | Expr::AlternativeAssign { path, .. } => path,
         _ => return false,
     };
-    if tagged_text_targets(path).is_some() {
+    if tagged_text_targets(path).is_some() || rereads_differently(path) {
         return false;
     }
     let through_parent =
         jq::walk::contains_builtin(path, |b| matches!(b, Builtin::Parent | Builtin::ParentN(_)));
-    let targets = if through_parent {
-        parent_write_targets(path, pristine)
-    } else if write_regions(path, None).is_some() {
+    let targets = if write_regions(path, None).is_some() {
         let named = Expr::Builtin(Builtin::Path(Box::new((**path).clone())));
         evaluate_input_quiet(pristine, &named).and_then(|found| {
             found
@@ -626,6 +658,8 @@ fn drop_text_at_computed_targets(
                 .map(|found| meta_path_from_value(found, pristine))
                 .collect()
         })
+    } else if through_parent {
+        parent_write_targets(path, pristine)
     } else {
         None
     };
