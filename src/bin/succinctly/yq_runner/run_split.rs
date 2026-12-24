@@ -18,6 +18,7 @@ pub(super) struct SplitInput<'a> {
     pub(super) output_config: &'a OutputConfig,
     pub(super) has_split_doc: bool,
     pub(super) results_have_no_document: bool,
+    pub(super) built_unless_aliased: bool,
     pub(super) input_document_results: bool,
 }
 
@@ -39,6 +40,7 @@ pub(super) fn run(
         output_config,
         has_split_doc,
         results_have_no_document,
+        built_unless_aliased,
         input_document_results,
     } = input;
     let mut any_truthy = false;
@@ -95,7 +97,7 @@ pub(super) fn run(
             Some(if input_document_results {
                 DomOriginsScope::enter_local(*file_index)
             } else {
-                DomOriginsScope::enter_all(*file_index)
+                DomOriginsScope::enter_all(*file_index).built_unless_aliased(built_unless_aliased)
             })
         } else {
             None

@@ -1954,9 +1954,10 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         Ok::<_, anyhow::Error>(pairs)
     };
     let branch_origins = read_origins.then(|| {
-        comma_branches
-            .as_ref()
-            .and_then(|branches| dom_branch_origins(branches, cursor.document_index()))
+        comma_branches.as_ref().and_then(|branches| {
+            let aliased = cursor.index().has_aliases();
+            dom_branch_origins(branches, cursor.document_index(), aliased)
+        })
     });
     let comma_branches = comma_branches.filter(|_| !matches!(branch_origins, Some(None)));
     let branch_origins = branch_origins.flatten();

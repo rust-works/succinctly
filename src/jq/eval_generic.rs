@@ -19247,6 +19247,34 @@ fn yq_pipe_has_flattenable_stage(exprs: &[Expr]) -> bool {
     })
 }
 
+/// Whether `exprs` collects nodes of a document with aliases and then takes several steps as one
+/// stage (`[.c] | .[0][0]`, #9200).
+///
+/// Each step has to run as a stage of its own: the step below a collected alias continues at its
+/// anchor, which belongs to the document, and only a stage tells the next one so. A nested pipe of
+/// anything but steps and the readers of the document keeps its own route.
+#[cold]
+#[inline(never)]
+fn yq_steps_below_collected<C: DocumentCursor>(exprs: &[Expr], cursor: Option<&C>) -> bool {
+    fn steps(stage: &Expr) -> bool {
+        match unwrap_paren(stage) {
+            Expr::Pipe(inner) => inner.iter().all(steps),
+            Expr::Field(_) | Expr::Index { .. } | Expr::Iterate | Expr::Identity => true,
+            Expr::Builtin(Builtin::DocumentIndex | Builtin::FileIndex | Builtin::Filename) => true,
+            _ => false,
+        }
+    }
+    node_origin::tracking_active()
+        && cursor.is_some_and(DocumentCursor::document_has_aliases)
+        && exprs
+            .iter()
+            .position(|stage| matches!(unwrap_paren(stage), Expr::Array(_)))
+            .is_some_and(|at| yq_pipe_has_flattenable_stage(&exprs[at + 1..]))
+        && exprs
+            .iter()
+            .all(|stage| !matches!(unwrap_paren(stage), Expr::Pipe(_)) || steps(stage))
+}
+
 /// Whether a nested pipe stage indexes by a computed key and reads a node's metadata, and a stage
 /// reads the position. The walk splits a pipe only between its own stages, so
 /// `(.x[$k] | select(style == "")) | path` ran the nested one on values, where every style is `""`
@@ -27661,7 +27689,8 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
         && (ambient_origin_detached()
             || exprs.iter().any(expr_has_slice)
             || yq_nested_metadata_read_under_position(exprs)
-            || reads_node_metadata(exprs) & META_POS != 0)
+            || reads_node_metadata(exprs) & META_POS != 0
+            || yq_steps_below_collected(exprs, cursor.as_ref()))
     {
         return eval_single_pipe_flattened_yq::<S, V>(exprs, value, optional, cursor);
     }
@@ -37759,7 +37788,8 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         && (ambient_origin_detached()
             || exprs.iter().any(expr_has_slice)
             || yq_nested_metadata_read_under_position(exprs)
-            || reads_node_metadata(exprs) & META_POS != 0)
+            || reads_node_metadata(exprs) & META_POS != 0
+            || yq_steps_below_collected(exprs, cursor.as_ref()))
     {
         return eval_each_pipe_flattened_yq::<S, V>(exprs, value, optional, cursor, sink);
     }
