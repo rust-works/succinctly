@@ -130,6 +130,7 @@ fn equal_valued_siblings_of_a_write_to_the_parent_keep_their_text_9219() -> Resu
 fn a_write_through_parent_that_reaches_no_node_keeps_all_text_9219() -> Result<()> {
     check(&[
         ("(.d[] | select(parent | .[0] == 5)) = 7", DOC),
+        ("(.d[] | select(parent | .[1] == false)) = false", DOC),
         ("(.d[0] | parent | .[] | select(. == 5)) = 7", DOC),
     ])
 }

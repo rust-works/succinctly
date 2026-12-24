@@ -625,8 +625,9 @@ fn rereads_differently(path: &Expr) -> bool {
 }
 
 /// [`drop_replaced_tagged_text`] for `expr` a single write whose path is not static, over `pristine`,
-/// the document it reads: the text of each node `path(P)` names is forgotten, and no other's (through
-/// `parent` where `path(P)` cannot be asked, the nodes of [`parent_write_targets`]). `false`
+/// the document it reads: the text of each node `path(P)` names is forgotten, and no other's (where
+/// the path reads `parent` anywhere, a `select` condition included, the nodes of
+/// [`parent_write_targets`], which runs the path as the write does). `false`
 /// when `expr` is not such a write or its nodes cannot be named ([`rereads_differently`] among the
 /// reasons), which leaves the text to the walk.
 fn drop_text_at_computed_targets(
@@ -650,7 +651,9 @@ fn drop_text_at_computed_targets(
     }
     let through_parent =
         jq::walk::contains_builtin(path, |b| matches!(b, Builtin::Parent | Builtin::ParentN(_)));
-    let targets = if write_regions(path, None).is_some() {
+    let targets = if through_parent {
+        parent_write_targets(path, pristine)
+    } else if write_regions(path, None).is_some() {
         let named = Expr::Builtin(Builtin::Path(Box::new((**path).clone())));
         evaluate_input_quiet(pristine, &named).and_then(|found| {
             found
@@ -658,8 +661,6 @@ fn drop_text_at_computed_targets(
                 .map(|found| meta_path_from_value(found, pristine))
                 .collect()
         })
-    } else if through_parent {
-        parent_write_targets(path, pristine)
     } else {
         None
     };
