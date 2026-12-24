@@ -7380,7 +7380,15 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   Direct and nested child `line`/`column` after writes or `del`, and root-level write-target bracket keys reading node metadata (such as `del(.n) | .a[.k | line] = 5`), now resolve from the position tree.
   What is still `0`/`""` here and not in yq: the style of `tostring` (`double`) and of `map` over a non-empty flow container (yq keeps it), `map(line)` after a write (`.a | del(.b) | map(line)`), non-position child metadata after writes, and untouched fields of a `+` sum (remaining under [#4712](https://github.com/rust-works/succinctly/issues/4712)).
   A later `=` or `del` whose target steps down and selects on a node's own line or column (`del(.a[0]) | del(.a[] | select(line < 2))`) now selects by the positions the earlier write left.
-  Every other target still reads `0` in a `select` after an earlier write: that of `|=`, `+=` and the other compound assignments; one with a comma, `[]?`, an index, a slice, a variable or `getpath` in its pipe, or a step after `..`; and one whose condition moves before it reads (`select((.x | line) == 3)`).
+  So does a later `|=`, `with`, `+=`, `-=` or `*=` (`.b = 5 | (.a[] | select(line == 3)) |= 9`), but only where all of these hold; otherwise each `line` and `column` in its target is still `0`, and yq selects by the real ones.
+  The program is a pipe whose stages before the update are only `.` and `=` of a string, number or boolean literal to a path of fields, such as `.b` or `.m.p`, that names a scalar which is there and is not `null`.
+  So a `select`, a binding (`. as $x | ..`), a comma or an `if` before or around the update leaves it as written, and so does a `load` or `eval` anywhere in the program.
+  Its target is a path of fields that are there, at most one `[]` and then one or more `select`s, and no mapping on the way has a repeated key.
+  Each condition is made of `line`, `column`, `.`, literals, comparisons, `and`, `or` and `not`.
+  Its right side is a literal that is not `null`; or, for `|=` over scalars only, `.` plus, minus or times such a literal; or, for `with` and `|=`, `=`, `+=`, `-=` and `*=` of such literals to fields.
+  The run does not read with `--eval-all`, and the document has no anchor and no `<<`.
+  Over an input that is not YAML, whose nodes have no line in yq, such an update runs as written too.
+  Every other target still reads `0` in a `select` after an earlier write: one with a comma, `[]?`, an index, a slice, a variable or `getpath` in its pipe, or a step after `..`; and one whose condition moves before it reads (`select((.x | line) == 3)`).
   So does one over a document with an anchor, one that selects the input itself, a key with `*` or `?` in its name or a member of a mapping with a repeated key, and one over a document of more than 65,536 nodes.
   Where a resolved target selects only some of the nodes, what yq creates on the way to the others is not created.
   In yq `(.a[] | .k | select(line == 2)) = 9` also gives each mapping in `a` without a `k` a `k: null`, `(.a[] | .k[] | select(line == 2)) = 9` turns each `k` that is null or missing into `[]`, and an index past the end of a sequence pads it.
