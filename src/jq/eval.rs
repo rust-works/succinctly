@@ -2682,6 +2682,8 @@ pub struct MergedMapping {
     pub spec_mode: bool,
     /// Whether a `<<` merge slot in this mapping was written as an inline sequence (`<<: [*a, *b]`).
     pub is_sequence: bool,
+    /// Whether an inline sequence holds an item that is no mapping, which `slots` leaves out (#9704).
+    pub skips_items: bool,
     /// Anchor path of an alias-to-sequence merge (`<<: *n`), for spec-mode updates (#9458).
     pub list_alias: Option<Vec<OwnedValue>>,
 }
@@ -3170,6 +3172,7 @@ pub mod alias_identity {
                     slots: new_slots,
                     spec_mode: mm.spec_mode,
                     is_sequence: mm.is_sequence,
+                    skips_items: mm.skips_items,
                     list_alias: mm.list_alias.as_deref().and_then(|p| rebase_path(p, ops)),
                 });
             }
@@ -3747,6 +3750,67 @@ pub mod alias_identity {
             self.alias_count + self.merged.len() + self.merged_mappings.len() + 1
         }
 
+        /// Whether the mapping now at `mm`'s position, holding `fields`, is the one that was read
+        /// there with its merge (#9704).
+        ///
+        /// A write that replaces or reorders what is above it (`.l |= reverse`) leaves the layout
+        /// at the old position. Where it is not certain the answer is `false`.
+        fn merge_stands(&self, doc: &OwnedValue, mm: &MergedMapping, fields: &ObjectMap) -> bool {
+            let mut sources = Vec::new();
+            for slot in &mm.slots {
+                if let MergedSlot::Merge(listed) = slot {
+                    sources.extend(
+                        listed
+                            .iter()
+                            .filter_map(|src| Some((src, src.path.as_deref()?))),
+                    );
+                }
+            }
+            if let Some(read) = self.pristine.as_ref().filter(|_| !self.wrote.get()) {
+                let as_read = |at: &[OwnedValue]| {
+                    matches!(
+                        (get_value_at_path(doc, at), get_value_at_path(read, at)),
+                        (Some(now), Some(then)) if now.identical(&then)
+                    )
+                };
+                if as_read(&mm.mapping) && sources.iter().all(|(_, at)| as_read(at)) {
+                    return true;
+                }
+            }
+            if self.is_rebuilt(&mm.mapping) {
+                return false;
+            }
+            // Otherwise it has to hold what its sources hold, and some of it.
+            let held: Vec<(&MergedSource, ObjectMap)> = sources
+                .into_iter()
+                .filter_map(|(src, at)| match get_value_at_path(doc, at)? {
+                    OwnedValue::Object(held) => Some((src, held)),
+                    _ => None,
+                })
+                .collect();
+            let own = |key: &str| {
+                let listed = |slot: &MergedSlot| matches!(slot, MergedSlot::Own(k) if k == key);
+                key == "<<" || mm.slots.iter().any(listed)
+            };
+            let mut found = false;
+            for (src, source) in &held {
+                for key in source.keys().filter(|key| !own(key)) {
+                    let here = fields.get(key);
+                    let same = |(_, other): &(&MergedSource, ObjectMap)| {
+                        here.is_some_and(|here| other.get(key).is_some_and(|v| v.identical(here)))
+                    };
+                    if held.iter().any(same) {
+                        found = true;
+                    } else if src.keys.iter().any(|k| k == key)
+                        && (here.is_some() || !fields.contains_key("<<"))
+                    {
+                        return false;
+                    }
+                }
+            }
+            found
+        }
+
         /// The mappings that the `<<` step at `prefix` names, and how many of the steps `below` it
         /// were used to choose them (#9704).
         ///
@@ -3776,6 +3840,9 @@ pub mod alias_identity {
             if fields.contains_key("<<") && !mm_has_source_merge_key(mm) {
                 return None;
             }
+            if !self.merge_stands(doc, mm, &fields) {
+                return None;
+            }
             // yq finds the last of several `<<` keys.
             let mut merges = mm.slots.iter().rev().filter_map(|slot| match slot {
                 MergedSlot::Merge(sources) => Some(sources.as_slice()),
@@ -3798,6 +3865,8 @@ pub mod alias_identity {
                 let mut listed = sources.iter().rev();
                 let found = match at {
                     None => listed.collect(),
+                    // An item left out moves the ones after it.
+                    Some(_) if mm.skips_items => return None,
                     Some(idx) => vec![listed.nth(usize::try_from(idx).ok()?)?],
                 };
                 (found, 1)
@@ -3986,6 +4055,7 @@ pub mod alias_identity {
                     slots,
                     spec_mode: mm.spec_mode,
                     is_sequence: mm.is_sequence,
+                    skips_items: mm.skips_items,
                     list_alias: mm
                         .list_alias
                         .as_deref()
@@ -229707,6 +229777,7 @@ mod tests {
                 ],
                 spec_mode: false,
                 is_sequence: true,
+                skips_items: false,
                 list_alias: None,
             };
             sync_merged_mappings(&mut post, &pre, core::slice::from_ref(&mapping));
