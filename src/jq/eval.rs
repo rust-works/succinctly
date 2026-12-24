@@ -7217,7 +7217,7 @@ pub mod alias_identity {
                 BoundLink::Alias(def, _) => {
                     Some(Cow::Owned(vec![(Vec::new(), def.clone(), false)]))
                 }
-                BoundLink::Unknown => None,
+                BoundLink::Unknown | BoundLink::Scalar(_) => None,
             },
             _ => None,
         }
@@ -9214,8 +9214,13 @@ pub mod alias_identity {
                 }
                 // Otherwise the node's link as the binding saw it, which no later write changes:
                 // an alias stays one while its anchor still holds the bound value (#9051).
-                match &stamp.link {
-                    BoundLink::Unknown => ValueSource::Read(None),
+                let link = if let BoundLink::Scalar(of) = &stamp.link {
+                    of.as_ref()
+                } else {
+                    &stamp.link
+                };
+                match link {
+                    BoundLink::Unknown | BoundLink::Scalar(_) => ValueSource::Read(None),
                     BoundLink::Alias(def, _) => table
                         .orig_defs
                         .iter()
@@ -9233,6 +9238,13 @@ pub mod alias_identity {
                     BoundLink::Subtree(_) => ValueSource::Built,
                 }
             };
+            let source_of = |rhs: &Expr| {
+                if is_scalar_var(rhs) {
+                    ValueSource::Built
+                } else {
+                    value_source(rhs, step.source_doc, &slots)
+                }
+            };
             let copy_rhs = match step.rebind {
                 Rebind::Assign(rhs) => Some(rhs),
                 Rebind::Update(rhs) => {
@@ -9247,10 +9259,7 @@ pub mod alias_identity {
                 // A variable is a node of the document wherever the filter runs, which `|=` then
                 // writes as `=` does (`.c |= $x`); any other read is relative to the target.
                 Rebind::Update(filter) => (
-                    match (
-                        unwrap_paren(filter),
-                        value_source(filter, step.source_doc, &slots),
-                    ) {
+                    match (unwrap_paren(filter), source_of(filter)) {
                         (_, ValueSource::Built) => Some(ValueSource::Built),
                         (Expr::TrackedVar(_), src) => Some(src),
                         _ => None,
@@ -9258,7 +9267,7 @@ pub mod alias_identity {
                     None,
                 ),
                 Rebind::Assign(value) => {
-                    let src = value_source(value, step.source_doc, &slots);
+                    let src = source_of(value);
                     let arith = (!table.merged_mappings.is_empty()
                         && matches!(src, ValueSource::Read(None)))
                     .then(|| assign_arith_source(value, step.source_doc))
@@ -9556,6 +9565,17 @@ pub mod alias_identity {
             (YqBindStep::Index(idx), OwnedValue::Array(items)) => items.get(*idx),
             _ => None, // patchcov: coverage tolerate-line reason="unreachable in practice: the slot is read only when no write ran since the binding, which leaves it in place (#9039)"
         })
+    }
+
+    /// Whether `expr` is a variable alone that holds a scalar computed from a node: a write of it
+    /// puts a new node at the target. An expression over it may hand on another node, or none
+    /// (`$n // .c`, `$n | select(false)`), so it is not one (#9657).
+    fn is_scalar_var(expr: &Expr) -> bool {
+        matches!(unwrap_paren(expr), Expr::TrackedVar(marker) if marker
+            .yq_bind_slot
+            .as_ref()
+            .and_then(YqBindSlot::stamp)
+            .is_some_and(|stamp| matches!(stamp.link, BoundLink::Scalar(_))))
     }
 
     /// Where `expr`'s output node comes from, over `doc`: see [`ValueSource`]. yq's `+`, `*` and

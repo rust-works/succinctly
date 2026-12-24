@@ -136,6 +136,11 @@ pub(crate) enum BoundLink {
     /// No alias itself, with these aliases and merged members inside it. With none, it is an
     /// anchor bound before the filter's first write (#9135).
     Subtree(Rc<[BoundAlias]>),
+    /// None: the variable is a new scalar computed from the node there (`$v | length`), so no
+    /// write reaches it, and a write of the variable alone replaces an alias as a literal does. An
+    /// expression over it is still read by the node's own link, kept here (#9657).
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    Scalar(Box<Self>),
 }
 
 /// A bound variable's slot in the document for yq `del($v)` (#8454).
@@ -172,8 +177,21 @@ impl YqBindSlot {
             .is_some_and(|stamp| matches!(stamp.link, BoundLink::Alias(..)))
     }
 
+    /// This slot for a scalar computed from the node there (#9657).
+    pub(crate) fn scalar(mut self) -> Self {
+        if let Self::Live(_, stamp) | Self::Detached(Some(stamp)) | Self::Built(Some(stamp)) =
+            &mut self
+        {
+            if !matches!(stamp.link, BoundLink::Scalar(_)) {
+                let of = core::mem::replace(&mut stamp.link, BoundLink::Unknown);
+                stamp.link = BoundLink::Scalar(Box::new(of));
+            }
+        }
+        self
+    }
+
     /// This slot for a variable that does not follow the anchor of the node there: a value
-    /// computed from the node (`$v | length`), or one read ahead of a write (#9201).
+    /// computed from the node (`$v[1:]`), or one read ahead of a write (#9201).
     pub(crate) fn computed(mut self) -> Self {
         if let Self::Live(_, stamp) = &mut self {
             if let BoundLink::Alias(_, live) = &mut stamp.link {

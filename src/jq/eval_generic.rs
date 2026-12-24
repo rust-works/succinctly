@@ -64200,7 +64200,18 @@ fn yq_inherited_bind_slot(expr: &Expr) -> InheritedBindSlot {
         if yq_bind_stage_preserves_slot(stage) {
             if !matches!(s, Expr::Identity | Expr::Builtin(Builtin::Select(_))) {
                 steps = None;
-                slot = slot.map(YqBindSlot::computed);
+                // Of the stages that keep the slot, only these build a container.
+                let container = matches!(
+                    s,
+                    Expr::Slice { .. } | Expr::SliceExpr { .. } | Expr::Array(_)
+                );
+                slot = slot.map(|slot| {
+                    if container {
+                        slot.computed()
+                    } else {
+                        slot.scalar()
+                    }
+                });
             }
         } else if yq_bind_stage_steps_child(stage) {
             match (steps.as_mut(), s) {
