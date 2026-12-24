@@ -768,12 +768,11 @@ fn test_flow_comment_after_a_single_pair_or_an_empty_value_6334() -> Result<()> 
 #[test]
 fn test_flow_comments_that_still_differ_from_yq_6334() -> Result<()> {
     for (doc, expected, yq_prints) in [
-        // The same after a trailing comma inside a collection that is a flow mapping's value: yq gives
-        // the comment to the key, and it is still dropped here.
+        // A comment after the trailing comma of a collection that is an explicit key is dropped.
         (
-            "v: {k: [a, b\n# f\n,\n# g\n], m: 2}\n",
-            "v: {k: [a, b], m: 2}\n",
-            "v: {k: [a, b],\n  # g\n\n  m: 2}\n",
+            "v: {? [a, b\n# f\n,\n# g\n] : 1, m: 1}\n",
+            "v: {? [a, b] : 1, m: 1}\n",
+            "v: {? [a, b] : 1,\n  # g\n\n  m: 1}\n",
         ),
         // yq writes an empty line before the first comment of a collection after a sibling mapping with a foot.
         (
