@@ -228,6 +228,9 @@ use cursor_eval::*;
 mod core_analysis;
 use core_analysis::*;
 
+mod core_encoders;
+use core_encoders::*;
+
 mod core_passes;
 use core_passes::*;
 
