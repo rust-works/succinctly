@@ -65,3 +65,23 @@ fn test_sort_keys_then_assign_in_each_mapping_9174() -> Result<()> {
         )],
     )
 }
+
+/// A delete that can remove the sorted node shifts the items after it, so such a mapping is not
+/// paired with the input's.
+#[test]
+fn test_sort_keys_then_delete_of_the_node_itself_9174() -> Result<()> {
+    check(
+        "n: &b c\ng: [{t: 1}, {t: 2, *b : 3, a: 0}]\n",
+        &[(
+            "with(.g[]; sort_keys(.) | del(select(.t == 1)))",
+            "n: &b c\ng: [{a: 0, *b: 3, t: 2}]\n",
+        )],
+    )?;
+    check(
+        "n: &b c\ng: [{t: 1, *b : 1, a: 1}, {t: 2, *b : 3, a: 0}]\n",
+        &[(
+            "with(.g[0]; sort_keys(.) | del(.))",
+            "n: &b c\ng: [{t: 2, *b: 3, a: 0}]\n",
+        )],
+    )
+}

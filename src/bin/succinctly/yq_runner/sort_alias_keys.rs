@@ -179,14 +179,21 @@ fn sorted_target(stage: &Expr) -> Option<Vec<&Expr>> {
 }
 
 /// The path of the mapping `stage` sorts and then writes: `p |= (sort_keys(.) | .z = 1)`, which
-/// `with` reads as too. The writes after the sort must all assign below a field, or all delete, so
-/// that no key the mapping held moves: one deleted and written again would be appended.
+/// `with` reads as too. The writes after the sort must all assign below a field, or all delete below
+/// one, so that no key the mapping held moves (one deleted and written again would be appended) and
+/// the sorted node stays where the input has it. A `..` or `...` path is refused.
 fn sorted_then_written(stage: &Expr) -> Option<Vec<&Expr>> {
     let Expr::Update { path, filter } = stage else {
         return None;
     };
     let mut steps = Vec::new();
-    if !push_steps(path, &mut steps) {
+    let descends = |step: &&Expr| {
+        matches!(
+            step,
+            Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys
+        )
+    };
+    if !push_steps(path, &mut steps) || steps.iter().any(descends) {
         return None;
     }
     let mut body = Vec::new();
@@ -194,9 +201,7 @@ fn sorted_then_written(stage: &Expr) -> Option<Vec<&Expr>> {
     let (first, writes) = body.split_first()?;
     let sorts_itself = sorted_target(first).is_some_and(|inner| inner.is_empty());
     let keeps_order = writes.iter().all(|write| assigns_a_field(write))
-        || writes
-            .iter()
-            .all(|write| matches!(write, Expr::Builtin(Builtin::Del(_))));
+        || writes.iter().all(|write| deletes_a_field(write));
     (sorts_itself && keeps_order).then_some(steps)
 }
 
@@ -218,12 +223,20 @@ fn assigns_a_field(stage: &Expr) -> bool {
         Expr::Assign { path, .. }
         | Expr::Update { path, .. }
         | Expr::CompoundAssign { path, .. }
-        | Expr::AlternativeAssign { path, .. } => {
-            let mut steps = Vec::new();
-            push_steps(path, &mut steps) && matches!(steps.first(), Some(Expr::Field(_)))
-        }
+        | Expr::AlternativeAssign { path, .. } => starts_at_a_field(path),
         _ => false,
     }
+}
+
+/// `del(.m)`, not `del(.)` or `del(select(..))`, which can remove the sorted node and shift the
+/// list items after it.
+fn deletes_a_field(stage: &Expr) -> bool {
+    matches!(stage, Expr::Builtin(Builtin::Del(path)) if starts_at_a_field(path))
+}
+
+fn starts_at_a_field(path: &Expr) -> bool {
+    let mut steps = Vec::new();
+    push_steps(path, &mut steps) && matches!(steps.first(), Some(Expr::Field(_)))
 }
 
 fn push_steps<'e>(path: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
