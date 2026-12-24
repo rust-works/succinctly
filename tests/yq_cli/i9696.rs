@@ -13,6 +13,12 @@ l: [&i {<<: *b, i: 1}, {<<: *i, j: 2}]
 ";
 
 fn check(doc: &str, rows: &[(&str, &str)]) -> Result<()> {
+    // Without `-I=0`, `-P` prints from an owned copy of a node that is streamed otherwise.
+    for (filter, want) in rows {
+        let (out, code) = run_yq_stdin(filter, doc, &["-P", "-o=json"])?;
+        let out: String = out.split_whitespace().collect();
+        assert_eq!((out, code), (want.replace(' ', ""), 0), "pretty {filter}");
+    }
     for args in [&["-o=json", "-I=0"][..], &["-P", "-o=json", "-I=0"]] {
         for (filter, want) in rows {
             let (out, code) = run_yq_stdin(filter, doc, args)?;
@@ -59,6 +65,11 @@ fn a_copy_keeps_the_merge_entry_of_its_source_9696() -> Result<()> {
         (r#"omit(["zz"])"#, r#"{"base":{"p":1},"mid":{"p":1,"q":2},"d":{"<<":{"p":1},"q":2,"r":3},"l":[{"p":1,"i":1},{"<<":{"p":1},"i":1,"j":2}]}"#),
         (".l | omit([9])", r#"[{"p":1,"i":1},{"<<":{"p":1},"i":1,"j":2}]"#),
         (". *= {}", r#"{"base":{"p":1},"mid":{"p":1,"q":2},"d":{"<<":{"p":1},"q":2,"r":3},"l":[{"p":1,"i":1},{"<<":{"p":1},"i":1,"j":2}]}"#),
+        ("[.[]]", r#"[{"p":1},{"p":1,"q":2},{"<<":{"p":1},"q":2,"r":3},[{"p":1,"i":1},{"<<":{"p":1},"i":1,"j":2}]]"#),
+        ("[.l]", r#"[[{"p":1,"i":1},{"<<":{"p":1},"i":1,"j":2}]]"#),
+        (".l | [.]", r#"[[{"p":1,"i":1},{"<<":{"p":1},"i":1,"j":2}]]"#),
+        ("[.[] | select(true)]", r#"[{"p":1},{"p":1,"q":2},{"<<":{"p":1},"q":2,"r":3},[{"p":1,"i":1},{"<<":{"p":1},"i":1,"j":2}]]"#),
+        ("map(.)", r#"[{"p":1},{"p":1,"q":2},{"<<":{"p":1},"q":2,"r":3},[{"p":1,"i":1},{"<<":{"p":1},"i":1,"j":2}]]"#),
     ];
     check(DOC, &rows)
 }
@@ -92,4 +103,50 @@ fn a_copy_keeps_an_empty_or_listed_merge_entry_9696() -> Result<()> {
         ("[.b, .o]", r#"[{"p":1,"q":2},{"<<":{"p":1},"q":2,"k":9}]"#),
     ];
     check(doc, &rows)
+}
+
+#[test]
+fn a_sequence_of_copied_elements_keeps_their_merge_entries_9696() -> Result<()> {
+    let doc = "\
+- {k: 2, b: &b {p: 1}, m: &m {<<: *b, q: 2}, d: {<<: *m, r: 3}}
+- {k: 1}
+";
+    #[rustfmt::skip]
+    let rows = [
+        (".[0:]", r#"[{"k":2,"b":{"p":1},"m":{"p":1,"q":2},"d":{"<<":{"p":1},"q":2,"r":3}},{"k":1}]"#),
+        (".[0:1]", r#"[{"k":2,"b":{"p":1},"m":{"p":1,"q":2},"d":{"<<":{"p":1},"q":2,"r":3}}]"#),
+        ("(0, 1) as $n | .[$n:]", r#"[{"k":2,"b":{"p":1},"m":{"p":1,"q":2},"d":{"<<":{"p":1},"q":2,"r":3}},{"k":1}] [{"k":1}]"#),
+        ("map(.)", r#"[{"k":2,"b":{"p":1},"m":{"p":1,"q":2},"d":{"<<":{"p":1},"q":2,"r":3}},{"k":1}]"#),
+        ("map(select(.k == 2))", r#"[{"k":2,"b":{"p":1},"m":{"p":1,"q":2},"d":{"<<":{"p":1},"q":2,"r":3}}]"#),
+        ("reverse", r#"[{"k":1},{"k":2,"b":{"p":1},"m":{"p":1,"q":2},"d":{"<<":{"p":1},"q":2,"r":3}}]"#),
+        ("sort_by(.k)", r#"[{"k":1},{"k":2,"b":{"p":1},"m":{"p":1,"q":2},"d":{"<<":{"p":1},"q":2,"r":3}}]"#),
+        ("unique_by(.k)", r#"[{"k":2,"b":{"p":1},"m":{"p":1,"q":2},"d":{"<<":{"p":1},"q":2,"r":3}},{"k":1}]"#),
+        ("group_by(.k)", r#"[[{"k":2,"b":{"p":1},"m":{"p":1,"q":2},"d":{"<<":{"p":1},"q":2,"r":3}}],[{"k":1}]]"#),
+        ("[.[0]]", r#"[{"k":2,"b":{"p":1},"m":{"p":1,"q":2},"d":{"<<":{"p":1},"q":2,"r":3}}]"#),
+    ];
+    check(doc, &rows)
+}
+
+#[test]
+fn a_streamed_copy_writes_an_alias_as_its_source_stands_9696() -> Result<()> {
+    let doc = "\
+- {b: &b {p: 1}, m: &m {<<: *b, q: 2}, d: {<<: *m, r: 3}, al: *m}
+- {<<: *m, s: 4}
+";
+    let default = r#"[[{"b":{"p":1},"m":{"p":1,"q":2},"d":{"<<":{"p":1},"q":2,"r":3},"al":{"<<":{"p":1},"q":2}},{"<<":{"p":1},"q":2,"s":4}]]"#;
+    let to_spec = r#"[[{"b":{"p":1},"m":{"p":1,"q":2},"d":{"p":1,"q":2,"r":3},"al":{"<<":{"p":1},"q":2}},{"p":1,"q":2,"s":4}]]"#;
+    for (filter, args, want) in [
+        ("[.]", &["-o=json", "-I=0"][..], default),
+        // `--slurp` is `yq ea '[.]'`.
+        (".", &["--slurp", "-o=json", "-I=0"][..], default),
+        (
+            "[.]",
+            &["--yaml-fix-merge-anchor-to-spec", "-o=json", "-I=0"][..],
+            to_spec,
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc, args)?;
+        assert_eq!((out.trim_end(), code), (want, 0), "{args:?} {filter}");
+    }
+    Ok(())
 }

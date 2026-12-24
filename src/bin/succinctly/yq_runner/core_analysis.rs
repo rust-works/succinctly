@@ -368,12 +368,18 @@ fn copies_nodes(expr: &Expr) -> bool {
         Expr::Array(_)
         | Expr::Object(_)
         | Expr::Var(_)
+        | Expr::Slice { .. }
+        | Expr::SliceExpr { .. }
         | Expr::Arithmetic {
             op: ArithOp::Add | ArithOp::Mul(_),
             ..
         }
         | Expr::Builtin(
-            Builtin::Pick(_) | Builtin::ToEntries | Builtin::WithEntries(_) | Builtin::Flatten,
+            Builtin::Pick(_)
+            | Builtin::Map(_)
+            | Builtin::ToEntries
+            | Builtin::WithEntries(_)
+            | Builtin::Flatten,
         ) => true,
         // `omit([])` and `flatten(0)` have nothing to do, and answer the node itself.
         Expr::Builtin(Builtin::Omit(keys)) => matches!(
