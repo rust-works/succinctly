@@ -506,6 +506,13 @@ pub(super) fn write_result<W: Write>(
     {
         let mut declared_anchors = DeclaredAnchorMeta::new();
         collect_declared_anchors(comments, &mut declared_anchors);
+        if config.results_are_copies {
+            // #9696: a copy's `<<` still names the document's node, which printing it leaves as
+            // written, so that node's own `<<` stays an entry of the mapping that merges it.
+            for anchor in declared_anchors.values_mut() {
+                anchor.has_merge = false;
+            }
+        }
         let mut cloned = value.clone();
         if let Err(e) = explode_default_merges_for_json(&mut cloned, comments, &declared_anchors) {
             anyhow::bail!("{e}");

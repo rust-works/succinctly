@@ -1102,6 +1102,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
 
     // Output configuration
     let mut output_config = OutputConfig::from_args(&args);
+    output_config.results_are_copies = prints_copies(&program.expr);
     // #7019: yq writes `---` only between results whose document index differs, and a result built
     // from a document's root or from nothing has index 0, as every other one of its kind does.
     // `-i` keeps the separators: without them a file of several documents is rewritten as one

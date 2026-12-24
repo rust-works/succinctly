@@ -468,6 +468,7 @@ fn serialize_for_reindex(value: &OwnedValue, comments: &CommentTree) -> String {
         compact_seq_indent: false,
         use_color: false,
         json_sourced_floats: false,
+        results_are_copies: false,
     };
     let root_indent = if matches!(value, OwnedValue::String(_)) {
         "  "

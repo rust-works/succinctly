@@ -398,7 +398,7 @@ mod json_run {
 
 /// What the JSON writer knows while it writes one result (#8669).
 struct JsonWalk {
-    /// Where the result's own nodes start and end.
+    /// Where the result's own nodes start and end; empty where the result is a copy of them.
     own: (usize, usize),
     /// What was exploded before it, and by the merges written so far.
     exploded: ExplodedNodes,
@@ -433,7 +433,9 @@ impl JsonWalk {
         };
         // Without an alias nothing asks, so nothing is looked up.
         if root.index.has_aliases() {
-            walk.own = bp_range(root);
+            // #9696: an alias in a copy names the document's node, not the copy beside it, so what
+            // the copy holds is no more exploded than any other node of the document.
+            walk.own = if in_place { bp_range(root) } else { (1, 0) };
             walk.exploded = json_run::take();
             if in_place {
                 walk.exploded.add(walk.own.0, walk.own.1);
