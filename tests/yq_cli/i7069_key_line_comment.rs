@@ -53,6 +53,10 @@ fn a_key_line_comment_stays_refused_elsewhere_7069() -> Result<()> {
         (SET, "a: !foo\n  b: thing\n"),
         (SET, "x: &x\n  b: 1\na: *x\n"),
         (
+            r#"(.a | key) line_comment = "one\rtwo""#,
+            "a:\n  b: thing\n",
+        ),
+        (
             r#"(.a | key) line_comment = "one\ntwo""#,
             "a:\n  b: thing\n",
         ),

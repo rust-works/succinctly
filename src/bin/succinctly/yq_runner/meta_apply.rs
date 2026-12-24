@@ -1561,7 +1561,7 @@ pub(super) fn apply_set_key(
         if !scalar
             && (head.is_some()
                 || foot.is_some()
-                || text.contains('\n')
+                || text.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'])
                 || !defers_to_own_block(value, member)
                 || member.meta().anchor.is_some()
                 || member.meta().tag().is_some())
