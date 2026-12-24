@@ -318,11 +318,11 @@ impl<'e> WriteAnalysis<'e> {
         let chained_stages = presentation_sync_ctx
             .filter(|_| !has_aliases)
             .and_then(|_| chained_write_stages(rewrites.pass_expr(), &write_targets));
-        // #5431: stage-by-stage reconcile when a pipe modifies or deletes inside an array and then
-        // rewrites that array whole (prepend, append, reverse, sort, ...).
+        // #5431: stage-by-stage reconcile when a pipe writes an array, or modifies or deletes inside
+        // it, and then rewrites that array whole (prepend, append, reverse, sort, ...).
         let array_rewrite_stages = presentation_sync_ctx
             .filter(|_| !has_aliases)
-            .and_then(|(pristine, _)| array_rewrite_pipe(rewrites.pass_expr(), pristine));
+            .and_then(|(pristine, tree)| array_rewrite_pipe(rewrites.pass_expr(), pristine, tree));
         Self {
             write_targets,
             chained_stages,

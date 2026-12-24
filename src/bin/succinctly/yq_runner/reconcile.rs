@@ -1390,13 +1390,79 @@ fn path_prefix_may_overlap(target: &[PathStep], prefix: &[PathStep]) -> bool {
         })
 }
 
+/// The path of a `|=` or compound assignment that fans out over the items of an array
+/// (`.arr[] |= f`, `(.arr[] | select(c)) += v`), for which [`collect_write_targets`] has no
+/// static path. A `select` narrows the nodes it writes and moves none, so it is left out (#5431).
+fn fan_out_write_steps(stage: &Expr) -> Option<Vec<PathStep>> {
+    fn walk(path: &Expr, out: &mut Vec<PathStep>) -> bool {
+        match path {
+            Expr::Paren(inner) => walk(inner, out),
+            Expr::Pipe(stages) => stages.iter().all(|s| walk(s, out)),
+            Expr::Builtin(Builtin::Select(_)) => true,
+            other => static_path_steps_each(other, true, out),
+        }
+    }
+    let (Expr::Update { path, .. } | Expr::CompoundAssign { path, .. }) = strip_parens(stage)
+    else {
+        return None;
+    };
+    let mut steps = Vec::new();
+    (walk(path, &mut steps) && steps.contains(&PathStep::Each)).then_some(steps)
+}
+
+fn is_collection(value: &OwnedValue) -> bool {
+    matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+}
+
+/// Whether a write to the nodes at `steps` put nothing but scalars there, in place of scalars or
+/// of nothing. No node has then moved, so each one is matched by its position (#5431).
+fn writes_scalars_in_place(
+    held: Option<&OwnedValue>,
+    now: Option<&OwnedValue>,
+    steps: &[PathStep],
+) -> bool {
+    let (Some(held), Some(now)) = (held, now) else {
+        return now.map_or(held.is_none(), |now| !is_collection(now));
+    };
+    match (steps.split_first(), held, now) {
+        (Some((PathStep::Each, rest)), OwnedValue::Array(held), OwnedValue::Array(now)) => {
+            held.len() == now.len()
+                && held
+                    .iter()
+                    .zip(now.iter())
+                    .all(|(held, now)| writes_scalars_in_place(Some(held), Some(now), rest))
+        }
+        (Some((step @ (PathStep::Key(_) | PathStep::Index(_)), rest)), ..) => {
+            let step = std::slice::from_ref(step);
+            writes_scalars_in_place(read_owned_at(held, step), read_owned_at(now, step), rest)
+        }
+        _ => held == now || !(is_collection(held) || is_collection(now)),
+    }
+}
+
+/// Whether a rewrite of the items `held` built new collections (`map({"n": .})`), or put new
+/// scalars in the place of collections (`map(tojson)`). Each such item has no node to be matched
+/// with, and so loses the presentation of what it was made from (#5431).
+fn remakes_items(held: &[OwnedValue], now: &[OwnedValue]) -> bool {
+    held.iter().chain(now).any(is_collection)
+        && align_by_value(held, now)
+            .iter()
+            .zip(now)
+            .enumerate()
+            .any(|(i, (source, item))| {
+                source.is_none() && (is_collection(item) || held.get(i).is_some_and(is_collection))
+            })
+}
+
 /// Split `expr` into top-level pipe stages (peeling only `Paren` and `Pipe`, never bindings or
 /// `def`s), returning `Some` when a later stage performs a non-fresh wholesale write reading a
-/// static path `P` that an earlier stage wrote or deleted strictly inside (#5431).
+/// static path `P` that an earlier stage wrote or deleted strictly inside, or, where the document
+/// holds an array at `P`, wrote whole or through its `[]` (#5431).
 #[inline(never)]
 pub(super) fn array_rewrite_pipe<'e>(
     expr: &'e Expr,
     pristine: &OwnedValue,
+    pristine_tree: &CommentTree,
 ) -> Option<Vec<&'e Expr>> {
     fn flat<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
         match expr {
@@ -1419,15 +1485,29 @@ pub(super) fn array_rewrite_pipe<'e>(
     if rewrites.is_empty() {
         return None;
     }
+    // A tree that says nothing has nothing to put on a wrong item.
+    let marked = !matches!(pristine_tree, CommentTree::Silent(_));
+    let holds_array = |path: &[PathStep]| {
+        marked && matches!(read_owned_at(pristine, path), Some(OwnedValue::Array(_)))
+    };
     let overlaps = stages.iter().enumerate().any(|(j, stage)| {
+        let mut later = rewrites
+            .iter()
+            .filter(|(i, _)| j < *i)
+            .map(|(_, path)| path);
         let Some(targets) = collect_write_targets(stage, (j == 0).then_some(pristine)) else {
-            return false;
+            return fan_out_write_steps(stage).is_some_and(|steps| {
+                later.any(|path| path_prefix_may_overlap(&steps, path) && holds_array(path))
+            });
         };
-        rewrites.iter().any(|(i, rewrite_path)| {
-            j < *i
-                && targets
-                    .iter()
-                    .any(|t| path_prefix_may_overlap(&t.path, rewrite_path))
+        later.any(|path| {
+            targets.iter().any(|t| {
+                path_prefix_may_overlap(&t.path, path)
+                    || (t.kind == WriteKind::Set
+                        && !t.fresh
+                        && t.path == *path
+                        && holds_array(path))
+            })
         })
     });
     overlaps.then_some(stages)
@@ -1581,6 +1661,9 @@ fn reconcile_array_prepend_at(
     let (mut items, left_is_flow, left_comment) =
         prepend_prefix_trees(left, is_update, &steps, offset, cur_val, cur_tree);
     let old_node = comment_tree_at_path_mut(cur_tree, &steps)?;
+    // An empty flow `EXPR` adds no item, and a block sequence stays one.
+    let left_shows = offset > 0 || old_node.style() == "flow";
+    let left_is_flow = left_is_flow && left_shows;
     let mut own_meta = grown_container_meta(
         old_node.meta(),
         p_items.is_empty() && !r_items.is_empty() && !left_is_flow,
@@ -1588,7 +1671,7 @@ fn reconcile_array_prepend_at(
     if left_is_flow {
         own_meta = own_meta.with_style("flow");
     }
-    if let Some(comment) = left_comment {
+    if let Some(comment) = left_comment.filter(|_| left_shows) {
         own_meta.comment = Some(comment);
     }
     items.reserve(p_items.len());
@@ -1602,10 +1685,12 @@ fn reconcile_array_prepend_at(
     Some(())
 }
 
-/// Reconcile a pipe that modifies or deletes elements inside an array before rewriting that array
-/// whole (#5431), evaluating and reconciling one stage at a time so modified elements keep their
-/// own metadata and deleted elements' metadata is dropped before the rewrite runs. Declines with
-/// `None` if any stage emits != 1 value, fails, or diverges from `result_value`.
+/// Reconcile a pipe that writes an array, or modifies or deletes elements inside it, before
+/// rewriting that array whole (#5431), evaluating and reconciling one stage at a time so modified
+/// elements keep their own metadata and deleted elements' metadata is dropped before the rewrite
+/// runs. Declines with `None` if any stage emits != 1 value, fails, or diverges from `result_value`, and where a stage
+/// remade the items and a later one brought the document's own back (`map([.]) | map(.[0])`): the
+/// whole query at once matches those by value, which the stages between cannot.
 #[cold]
 #[inline(never)]
 pub(super) fn reconcile_array_rewrites_by_stage(
@@ -1619,13 +1704,20 @@ pub(super) fn reconcile_array_rewrites_by_stage(
     let mut cur_tree = pristine_tree.clone();
     let mut live_int_keys: Vec<Vec<OwnedValue>> = int_keys.to_vec();
     let mut saw_array_rewrite = false;
+    let mut remade: Option<Vec<PathStep>> = None;
     for (idx, stage) in stages.iter().enumerate() {
         let [next_val] =
             <[OwnedValue; 1]>::try_from(evaluate_input_quiet(&cur_val, stage)?).ok()?;
-        if idx > 0 && !saw_array_rewrite {
-            saw_array_rewrite = array_rewrite_target(stage).is_some_and(|path| {
-                matches!(read_owned_at(&cur_val, &path), Some(OwnedValue::Array(_)))
-            });
+        if let Some(path) = array_rewrite_target(stage) {
+            if let Some(OwnedValue::Array(held)) = read_owned_at(&cur_val, &path) {
+                saw_array_rewrite |= idx > 0;
+                if matches!(
+                    read_owned_at(&next_val, &path),
+                    Some(OwnedValue::Array(now)) if remakes_items(held, now)
+                ) {
+                    remade = Some(path);
+                }
+            }
         }
         if reconcile_array_prepend_at(
             stage,
@@ -1641,7 +1733,11 @@ pub(super) fn reconcile_array_rewrites_by_stage(
                 Some(&cur_val),
                 &[],
                 &live_int_keys,
-            )?;
+            )
+            .or_else(|| {
+                let steps = fan_out_write_steps(stage)?;
+                writes_scalars_in_place(Some(&cur_val), Some(&next_val), &steps).then(Vec::new)
+            })?;
             let mut next_tree =
                 reconcile_presentation(&cur_val, &cur_tree, &next_val, &stage_targets);
             mark_string_keys(&cur_val, &next_val, &mut next_tree, &stage_targets, || true);
@@ -1680,7 +1776,14 @@ pub(super) fn reconcile_array_rewrites_by_stage(
         }
         cur_val = next_val;
     }
-    (saw_array_rewrite && cur_val == *result_value).then_some(cur_tree)
+    let brought_back = remade.is_some_and(|path| {
+        matches!(
+            (read_owned_at(pristine_value, &path), read_owned_at(result_value, &path)),
+            (Some(OwnedValue::Array(held)), Some(OwnedValue::Array(now)))
+                if align_by_value(held, now).iter().all(Option::is_some)
+        )
+    });
+    (saw_array_rewrite && !brought_back && cur_val == *result_value).then_some(cur_tree)
 }
 
 /// Sync scalar spellings and mis-tagged text for one replayed [`ChainStage`] (#9215).
