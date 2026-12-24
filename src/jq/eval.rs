@@ -10061,6 +10061,33 @@ pub mod alias_identity {
         .unwrap_or(false)
     }
 
+    /// Whether the document has a `<<`, so that a member may have its node in another mapping.
+    pub(crate) fn merges_mappings() -> bool {
+        with_table(|table| table.has_merges || !table.merged.is_empty()).unwrap_or(false)
+    }
+
+    /// Whether a write to one member of the container at `target` may change another (#9455): two of
+    /// them hold a node with more than one position, or the container has more than one itself.
+    pub(crate) fn members_may_share(target: &Expr, doc: &OwnedValue) -> bool {
+        let Some(steps) = concrete_steps(target, doc) else {
+            return true;
+        };
+        with_table(|table| {
+            let mut sharing: Option<&OwnedValue> = None;
+            table
+                .groups
+                .iter()
+                .flat_map(|(anchor, aliases)| core::iter::once(anchor).chain(aliases))
+                .chain(table.external_groups.iter().flatten())
+                .filter(|position| position.iter().zip(&steps).all(|(a, b)| a == b))
+                .any(|position| match position.get(steps.len()) {
+                    Some(member) => *sharing.get_or_insert(member) != member,
+                    None => true,
+                })
+        })
+        .unwrap_or(false)
+    }
+
     /// Whether the writes of `stages` (paths below each of `targets`, in the order the targets run)
     /// give one document whether each stage runs at every target or each target runs every stage
     /// (#9311). That holds where, every alias on the way read as its anchor's node, no two stages
@@ -63042,9 +63069,15 @@ fn eval_update<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Err(e) => return suppress_or_raise(e, optional),
         };
         if let Some(updates) = update_as_document_updates::<S>(path_expr, filter_expr, &doc) {
+            let removed = removed_members(&updates, &doc);
             return match eval_owned_multi::<S>(&Expr::Pipe(updates.into()), &doc) {
                 Ok(outputs) => match outputs.into_iter().last() {
-                    Some(out) => QueryResult::Owned(out),
+                    Some(out) => {
+                        if let Some(removed) = removed {
+                            yq_self_delete_log::record(vec![removed]);
+                        }
+                        QueryResult::Owned(out)
+                    }
                     None => QueryResult::None,
                 },
                 Err(EvalEscape::Error(e)) => suppress_or_raise(e, optional),
@@ -63196,9 +63229,15 @@ struct BodyParts<'e> {
 /// The [`BodyParts`] of `body`, or `None` where no write follows its first steps.
 #[cfg(feature = "std")]
 fn body_parts(body: &Expr) -> Option<BodyParts<'_>> {
+    let mut stages = Vec::new();
+    flatten_stages(body, &mut stages);
+    parts_of_stages(stages)
+}
+
+/// [`body_parts`] of the stages of a body.
+#[cfg(feature = "std")]
+fn parts_of_stages(mut nav: Vec<&Expr>) -> Option<BodyParts<'_>> {
     let is_write = |stage: &Expr| written_path(stage).is_some() && body_runs_on_document(stage);
-    let mut nav = Vec::new();
-    flatten_stages(body, &mut nav);
     let at = nav
         .iter()
         .take_while(|stage| alias_identity::is_static_nav_stage(stage))
@@ -63207,6 +63246,202 @@ fn body_parts(body: &Expr) -> Option<BodyParts<'_>> {
     let at = writes.iter().take_while(|stage| is_write(stage)).count();
     let rest = writes.split_off(at);
     (!writes.is_empty()).then_some(BodyParts { nav, writes, rest })
+}
+
+/// `target |= map(select(C) | WRITES)`, or `with_entries` where `entries`, as updates of the document
+/// (#9455). `None` where `C` is more than comparisons of constants and fixed keys, or where its answers
+/// may differ from yq's.
+///
+/// - `map` runs a stage over every member before the next, so `C` is asked of all of them before any
+///   write. `with_entries` runs the whole body on an entry before the next, so a `C` that reads
+///   `.value` is only asked here where no entry's write can reach another entry.
+/// - The members that fail are deleted after the writes, so that the others stay the nodes they were.
+///   Those of an alias are the anchor's and are not to be deleted.
+/// - yq compares an alias itself, not the value it names: `select(.v == 1)` is false over `v: *one`.
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn guarded_member_updates<S: EvalSemantics>(
+    target: &Expr,
+    inner: &Expr,
+    entries: bool,
+    doc: &OwnedValue,
+) -> Option<Vec<Expr>> {
+    let mut guard = Vec::new();
+    flatten_stages(inner, &mut guard);
+    let is_nav = |stage: &&Expr| alias_identity::is_static_nav_stage(stage);
+    let at = guard.iter().take_while(|stage| is_nav(stage)).count();
+    let mut selects = guard.split_off(at);
+    let mut reads = Vec::new();
+    let at = selects
+        .iter()
+        .take_while(|stage| {
+            matches!(stage, Expr::Builtin(Builtin::Select(cond))
+                if push_condition_reads(cond, &mut reads))
+        })
+        .count();
+    let after = selects.split_off(at);
+    let BodyParts { nav, writes, rest } = parts_of_stages(after)?;
+    let asked_at = pipe_of(guard.iter().copied());
+    let way = pipe_of(guard.iter().chain(&nav).copied());
+    let answer = pipe_of(guard.iter().chain(&nav).chain(&rest).copied());
+    if selects.is_empty() || !rest.iter().all(is_nav) || (entries && answer != Expr::Identity) {
+        return None;
+    }
+    let mut below = Vec::new();
+    for write in writes {
+        if entries {
+            push_writes_below_value(write, &mut below)?;
+        } else {
+            below.push(write.clone());
+        }
+    }
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, target);
+    let members = path_below(&path_below(target, &Expr::Iterate), &way);
+    if alias_identity::merges_mappings()
+        || alias_identity::is_alias_at(doc, &steps)
+        || !writes_touch_shared_node(&members, &below.iter().collect::<Vec<_>>(), doc)
+    {
+        return None;
+    }
+    let container = eval_slice_target_value::<S>(doc, &steps).ok()??;
+    let places: Vec<Expr> = match &container {
+        OwnedValue::Array(items) if !entries => (0..items.len())
+            .map(|idx| Expr::Index {
+                idx: idx as i64,
+                key: None,
+            })
+            .collect(),
+        OwnedValue::Object(map) => map.keys().map(|k| Expr::Field(k.to_string())).collect(),
+        _ => return None,
+    };
+    if entries {
+        reads = reads
+            .iter()
+            .filter_map(|read| {
+                let mut steps = Vec::new();
+                push_path_components(&mut steps, read);
+                (steps.remove(0) == Expr::Field("value".into())).then(|| flatten_components(steps))
+            })
+            .collect();
+        if !reads.is_empty() && alias_identity::members_may_share(target, doc) {
+            return None;
+        }
+    }
+    let each = if entries {
+        Expr::Pipe(vec![Expr::Builtin(Builtin::ToEntries), Expr::Iterate].into())
+    } else {
+        Expr::Iterate
+    };
+    let ask = pipe_of(guard.iter().chain(&selects).copied());
+    let answers = {
+        let _iso = alias_identity::isolate_subexpr::<S>();
+        let asked = eval_owned_multi::<S>(&each, &container).ok()?;
+        asked
+            .iter()
+            .map(|node| eval_owned_multi::<S>(&ask, node).ok())
+            .collect::<Option<Vec<_>>>()?
+    };
+    if answers.len() != places.len() {
+        return None;
+    }
+    let (mut passing, mut failing) = (Vec::new(), Vec::new());
+    for (place, answer) in places.iter().zip(&answers) {
+        let at = path_below(target, place);
+        let reads_an_alias = reads.iter().any(|read| {
+            let mut steps = Vec::new();
+            push_path_components(&mut steps, &path_below(&path_below(&at, &asked_at), read));
+            alias_identity::is_alias_at(doc, &steps)
+        });
+        if reads_an_alias {
+            return None;
+        }
+        if answer.is_empty() {
+            failing.push(at);
+        } else {
+            passing.push(path_below(&at, &way));
+        }
+    }
+    if passing.is_empty() {
+        return None;
+    }
+    let mut updates = Vec::new();
+    if entries {
+        updates.push(update_at(comma_of(passing), flatten_components(below)));
+    } else {
+        for write in below {
+            if write_reads_its_node(&write) {
+                updates.extend(
+                    passing
+                        .iter()
+                        .map(|at| update_at(at.clone(), write.clone())),
+                );
+            } else {
+                updates.push(update_at(comma_of(passing.clone()), write));
+            }
+        }
+    }
+    if !failing.is_empty() {
+        updates.push(Expr::Builtin(Builtin::Del(Box::new(comma_of(failing)))));
+    }
+    if !entries && (matches!(container, OwnedValue::Object(_)) || answer != Expr::Identity) {
+        let map = Expr::Builtin(Builtin::Map(Box::new(answer)));
+        updates.push(update_at(target.clone(), map));
+    }
+    Some(updates)
+}
+
+/// One path as it is, several as a comma.
+#[cfg(feature = "std")]
+fn comma_of(mut paths: Vec<Expr>) -> Expr {
+    match paths.len() {
+        1 => paths.remove(0),
+        _ => Expr::Comma(paths),
+    }
+}
+
+#[cfg(feature = "std")]
+fn update_at(path: Expr, filter: Expr) -> Expr {
+    Expr::Update {
+        path: Box::new(path),
+        filter: Box::new(filter),
+    }
+}
+
+/// Whether the right side of `write` reads the node it is made on.
+#[cfg(feature = "std")]
+fn write_reads_its_node(write: &Expr) -> bool {
+    match write {
+        Expr::Assign { value, .. }
+        | Expr::CompoundAssign { value, .. }
+        | Expr::AlternativeAssign { value, .. } => !reads_no_input(value),
+        _ => false,
+    }
+}
+
+/// The members of one container that a `del` among `updates` takes out of `doc` (#9455), for the
+/// presentation of those that stay. Only a body with a condition has such a `del`.
+#[cfg(feature = "std")]
+fn removed_members(updates: &[Expr], doc: &OwnedValue) -> Option<RemovalOp> {
+    let mut ops = Vec::new();
+    for update in updates {
+        if let Expr::Builtin(Builtin::Del(path)) = update {
+            let mut paths = Vec::new();
+            compose_rebuilt_path(&Expr::Identity, path, &mut paths);
+            for path in &paths {
+                collect_single_del_removals(doc, path, &mut ops);
+            }
+        }
+    }
+    ops.into_iter().reduce(|mut all, op| {
+        match (&mut all, op) {
+            (RemovalOp::ArrayIndices(_, all), RemovalOp::ArrayIndices(_, more)) => all.extend(more),
+            (RemovalOp::ObjectKeys(_, all), RemovalOp::ObjectKeys(_, more)) => all.extend(more),
+            _ => {}
+        }
+        all
+    })
 }
 
 /// Whether [`update_as_document_updates`] could have an answer for `body`, judged by its form alone.
@@ -63262,16 +63497,13 @@ fn writes_touch_shared_node(at: &Expr, writes: &[&Expr], doc: &OwnedValue) -> bo
 /// - `E as $v | B` is `B` with the value of `E` at the target in place of `$v`.
 /// - `map(B)` writes at the members in order, and then maps to what `B` answers. `map_values(B)` is
 ///   `.[] |= B`, and the writes `with_entries` makes below `.value` are writes to the members.
+/// - A `select` ahead of the writes in `map` and `with_entries` says which members are written (#9455).
 #[cfg(feature = "std")]
 fn update_as_document_updates<S: EvalSemantics>(
     target: &Expr,
     body: &Expr,
     doc: &OwnedValue,
 ) -> Option<Vec<Expr>> {
-    let update = |path: Expr, filter: Expr| Expr::Update {
-        path: Box::new(path),
-        filter: Box::new(filter),
-    };
     let body = unwrap_paren(body);
     if is_fixed_fan_out(target) {
         let paths = {
@@ -63284,7 +63516,7 @@ fn update_as_document_updates<S: EvalSemantics>(
                 .any(|path| update_as_document_updates::<S>(path, body, doc).is_some());
         return split.then(|| {
             let updates = paths.into_iter().rev();
-            updates.map(|path| update(path, body.clone())).collect()
+            updates.map(|path| update_at(path, body.clone())).collect()
         });
     }
     if is_root_path(target) || !alias_identity::is_static_nav_stage(target) {
@@ -63332,7 +63564,7 @@ fn update_as_document_updates<S: EvalSemantics>(
                 (parts.nav.is_empty()
                     && parts.rest.is_empty()
                     && writes_touch_shared_node(target, &parts.writes, doc))
-                .then(|| vec![update(target.clone(), bound.clone())])
+                .then(|| vec![update_at(target.clone(), bound.clone())])
             })
         }
         Expr::Builtin(Builtin::MapValues(inner)) => {
@@ -63341,10 +63573,12 @@ fn update_as_document_updates<S: EvalSemantics>(
                 writes_touch_shared_node(&at, &parts.writes, doc)
             });
             (shared || update_as_document_updates::<S>(&members, inner, doc).is_some())
-                .then(|| vec![update(members, (**inner).clone())])
+                .then(|| vec![update_at(members, (**inner).clone())])
         }
         Expr::Builtin(Builtin::Map(inner)) => {
-            let BodyParts { nav, writes, rest } = body_parts(inner)?;
+            let Some(BodyParts { nav, writes, rest }) = body_parts(inner) else {
+                return guarded_member_updates::<S>(target, inner, false, doc);
+            };
             let way = pipe_of(nav.iter().copied());
             // What follows the writes has to name a node: a value made of one is made before the
             // next member's write.
@@ -63360,30 +63594,24 @@ fn update_as_document_updates<S: EvalSemantics>(
                 OwnedValue::Object(_) => None,
                 _ => return None,
             };
-            let reads_member = |write: &&Expr| match write {
-                Expr::Assign { value, .. }
-                | Expr::CompoundAssign { value, .. }
-                | Expr::AlternativeAssign { value, .. } => !reads_no_input(value),
-                _ => false,
-            };
-            let mut updates = if writes.iter().any(reads_member) {
+            let mut updates = if writes.iter().any(|write| write_reads_its_node(write)) {
                 let member = |idx: usize| Expr::Index {
                     idx: idx as i64,
                     key: None,
                 };
                 (0..len?)
                     .map(|idx| path_below(target, &member(idx)))
-                    .map(|at| update(path_below(&at, &way), pipe_of(writes.iter().copied())))
+                    .map(|at| update_at(path_below(&at, &way), pipe_of(writes.iter().copied())))
                     .collect()
             } else {
-                vec![update(
+                vec![update_at(
                     path_below(&members, &way),
                     pipe_of(writes.iter().copied()),
                 )]
             };
             if len.is_none() || !nav.is_empty() || !rest.is_empty() {
                 let answer = pipe_of(nav.iter().chain(&rest).copied());
-                updates.push(update(
+                updates.push(update_at(
                     target.clone(),
                     Expr::Builtin(Builtin::Map(Box::new(answer))),
                 ));
@@ -63391,7 +63619,9 @@ fn update_as_document_updates<S: EvalSemantics>(
             Some(updates)
         }
         Expr::Builtin(Builtin::WithEntries(inner)) => {
-            let parts = body_parts(inner)?;
+            let Some(parts) = body_parts(inner) else {
+                return guarded_member_updates::<S>(target, inner, true, doc);
+            };
             if !parts.nav.is_empty()
                 || !parts.rest.is_empty()
                 || !matches!(node()?, OwnedValue::Object(_))
@@ -63404,7 +63634,7 @@ fn update_as_document_updates<S: EvalSemantics>(
             }
             let touched: Vec<&Expr> = writes.iter().collect();
             writes_touch_shared_node(&members, &touched, doc)
-                .then(|| vec![update(members, flatten_components(writes.clone()))])
+                .then(|| vec![update_at(members, flatten_components(writes.clone()))])
         }
         body => {
             let (written, writes, value) = split_body_write(target, body)?;
@@ -63431,7 +63661,7 @@ fn update_as_document_updates<S: EvalSemantics>(
                 }
                 value => value,
             };
-            Some(vec![update(written, flatten_components(writes)), value])
+            Some(vec![update_at(written, flatten_components(writes)), value])
         }
     }
 }
