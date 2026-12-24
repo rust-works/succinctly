@@ -63128,14 +63128,13 @@ fn yq_descent_creation<S: EvalSemantics>(path_expr: &Expr, doc: &OwnedValue) -> 
 
 /// The document yq leaves where resolving a `..` target raised because `NAV` iterates nothing.
 ///
-/// `(.zz[] | .. | select(f)) = 5` over a missing `zz` is `zz: []` (#8199). `NAV` is asked alone,
-/// behind a `select` every node passes, so a node it does reach keeps the raise.
+/// `(.zz[] | .. | select(f)) = 5` over a missing `zz` is `zz: []` (#8199). `NAV` is read here
+/// rather than resolved: the resolver answers `.zz | .[] | select(..)` with a target to vivify.
 #[cold]
 #[inline(never)]
 fn yq_descent_over_nothing<S: EvalSemantics>(
     path_expr: &Expr,
     doc: &OwnedValue,
-    plain_assign: bool,
 ) -> Option<OwnedValue> {
     if !YQ_DESCENT_CREATION.load(core::sync::atomic::Ordering::Relaxed) {
         return None;
@@ -63143,22 +63142,45 @@ fn yq_descent_over_nothing<S: EvalSemantics>(
     let walked = yq_descent_creation_path(path_expr)?;
     let mut stages = Vec::new();
     flatten_pipe_parens(&walked, &mut stages);
-    let mut probe: Vec<Expr> = stages
+    let nav: Vec<&Expr> = stages
         .into_iter()
         .take_while(|stage| !matches!(stage, Expr::Builtin(Builtin::Select(_))))
-        .cloned()
         .collect();
-    if !probe.iter().any(|stage| matches!(stage, Expr::Iterate)) {
+    if !yq_iterates_nothing(Some(doc), &nav) {
         return None;
     }
-    probe.push(Expr::Builtin(Builtin::Select(Box::new(Expr::Literal(
-        Literal::Bool(true),
-    )))));
-    let (_, created) = resolve_write_target::<S>(&Expr::pipe(probe), doc, true, plain_assign, None);
-    Some(match created? {
+    Some(match yq_filtered_target_creation::<S>(&walked, doc)? {
         FilteredCreation::Created(doc) => doc,
         FilteredCreation::Unchanged => doc.clone(),
     })
+}
+
+/// Whether every `[]` chain in the fields, indexes and `[]`s of `nav` ends with no element.
+///
+/// An absent or `null` node iterates nothing. A step on a node of another kind answers `false`,
+/// which keeps the raise.
+fn yq_iterates_nothing(value: Option<&OwnedValue>, nav: &[&Expr]) -> bool {
+    let Some((step, rest)) = nav.split_first() else {
+        return false;
+    };
+    match (step, value.filter(|v| !matches!(v, owned_null!()))) {
+        (Expr::Iterate, None) => true,
+        (Expr::Field(_) | Expr::Index { .. }, None) => yq_iterates_nothing(None, rest),
+        (Expr::Field(name), Some(OwnedValue::Object(map))) => {
+            yq_iterates_nothing(map.get(name), rest)
+        }
+        (Expr::Index { idx, .. }, Some(OwnedValue::Array(items))) => {
+            let item = usize::try_from(*idx).ok().and_then(|i| items.get(i));
+            yq_iterates_nothing(item, rest)
+        }
+        (Expr::Iterate, Some(OwnedValue::Array(items))) => items
+            .iter()
+            .all(|item| yq_iterates_nothing(Some(item), rest)),
+        (Expr::Iterate, Some(OwnedValue::Object(map))) => map
+            .values()
+            .all(|item| yq_iterates_nothing(Some(item), rest)),
+        _ => false,
+    }
 }
 
 /// What [`yq_assign_noop_check`] found, plus (code review, #1233) the
@@ -64911,7 +64933,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Err((_, escape)) => {
                 // #8199: `.zz[] | ..` raises over a missing `zz`, which yq creates.
                 if S::TAG == EvalTag::Yq && matches!(escape, EvalEscape::Error(_)) {
-                    if let Some(doc) = yq_descent_over_nothing::<S>(path_expr, &result, false) {
+                    if let Some(doc) = yq_descent_over_nothing::<S>(path_expr, &result) {
                         return QueryResult::Owned(doc);
                     }
                 }
@@ -69311,9 +69333,7 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Ok(paths) => paths,
                 Err((_, escape)) => {
                     if matches!(escape, EvalEscape::Error(_)) && unread() {
-                        if let Some(created) =
-                            yq_descent_over_nothing::<S>(path_expr, &pristine, plain_assign)
-                        {
+                        if let Some(created) = yq_descent_over_nothing::<S>(path_expr, &pristine) {
                             return Err(QueryResult::Owned(created));
                         }
                     }

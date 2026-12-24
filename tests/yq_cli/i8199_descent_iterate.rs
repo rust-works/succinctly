@@ -30,6 +30,21 @@ const WRITES: &[(&str, &str, &str)] = &[
         "b: 2\nzz:\n  - []\n",
     ),
     (
+        "a:\n  - b: null\n  - c: 1\n",
+        "(.a[] | .b[] | .. | select(. == 1)) = 5",
+        "a:\n  - b: []\n  - c: 1\n    b: []\n",
+    ),
+    (
+        "a:\n  - c: 1\n",
+        "(.a[0].b[] | .. | select(. == 1)) = 5",
+        "a:\n  - c: 1\n    b: []\n",
+    ),
+    (
+        "zz:\n  p:\n    c: 1\n",
+        "(.zz[] | .b[] | .. | select(. == 1)) |= 5",
+        "zz:\n  p:\n    c: 1\n    b: []\n",
+    ),
+    (
         "b: 2\n---\nb: 3\n",
         "(.zz[] | .. | select(. == 1)) = 5",
         "b: 2\nzz: []\n---\nb: 3\nzz: []\n",
@@ -60,7 +75,7 @@ fn a_descent_behind_an_empty_iteration_creates_what_it_walked_8199() -> Result<(
 }
 
 /// A right side that is not a literal is left to raise (yq prints `zz: []`), as is an iteration
-/// that reaches a node under one value and `null` under another (yq writes the reached one).
+/// that reaches a node or a scalar under one value and `null` under another (yq writes there).
 #[test]
 fn what_still_raises_behind_an_iteration_8199() -> Result<()> {
     for (input, filter) in [
@@ -72,6 +87,10 @@ fn what_still_raises_behind_an_iteration_8199() -> Result<()> {
         (
             "a: [{b: null}, {b: [[1]]}]\n",
             "(.a[] | .b[] | .. | select(. == 1)) |= 5",
+        ),
+        (
+            "a: [{b: null}, {b: 2}]\n",
+            "(.a[] | .b[] | .. | select(. == 1)) = 5",
         ),
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
