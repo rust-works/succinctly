@@ -12357,6 +12357,10 @@ pub mod alias_identity {
         false
     }
 
+    pub(crate) fn merges_mappings() -> bool {
+        false
+    }
+
     pub(crate) fn writes_merged_members(
         _doc: &OwnedValue,
         _targets: &[(Expr, Option<Expr>)],
@@ -64491,24 +64495,29 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let rewrites_members = body_on_document
         && !descends
         && update_rewrites_merged_members(path_expr, &targeted, filter_expr, &result);
-    let body_on_document = body_on_document
+    let needs_document = body_on_document
         && (reads_on_document
             || replaces_members
-            || rewrites_members
             || targeted.iter().any(|(target, alias)| {
                 body_needs_document(target, alias.is_some(), positioned, filter_expr, &result)
             }));
+    let mut body_on_document = needs_document || rewrites_members;
+    // #6838: one pass over all the targets or, where that raises, the run over their copies.
+    let one_pass_only =
+        rewrites_members && !needs_document && targeted.len() > MAX_MERGED_BODY_COPIES;
     // yq runs an update's targets from the last to the first and a `with`'s from the first to the
     // last (#8209), which shows once two of them write one node. The parser keeps a group around
     // a `|=` write body (`finish_update`) and drops it from a `with`'s (`with_update_effect`).
-    let reverse_targets = S::TAG == EvalTag::Yq
+    let may_reverse = S::TAG == EvalTag::Yq
         && !descends
         && targeted.len() > 1
-        && matches!(filter_expr, Expr::Paren(_))
-        && (body_on_document
-            || (pre.is_some()
-                && update_redirect.through_terminal
-                && targets_share_concrete_path(&targeted, &result)));
+        && matches!(filter_expr, Expr::Paren(_));
+    let copies_reverse = may_reverse
+        && (!body_on_document || one_pass_only)
+        && pre.is_some()
+        && update_redirect.through_terminal
+        && targets_share_concrete_path(&targeted, &result);
+    let reverse_targets = may_reverse && (body_on_document || copies_reverse);
     let (mut paths, mut target_aliases): (Vec<Expr>, Vec<Option<Expr>>) =
         targeted.into_iter().unzip();
     let mut target_was_alias: Vec<bool> = target_aliases.iter().map(Option::is_some).collect();
@@ -64713,8 +64722,17 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Ok(None) => {}
             Err(escape) => return escape.into(),
         }
+        if one_pass_only {
+            body_on_document = false;
+            if reverse_targets && !copies_reverse {
+                paths.reverse();
+                target_aliases.reverse();
+                target_was_alias.reverse();
+                alias_targets.reverse();
+            }
+        }
         #[cfg(feature = "std")]
-        if S::TAG == EvalTag::Yq && paths.len() > 1 {
+        if body_on_document && S::TAG == EvalTag::Yq && paths.len() > 1 {
             match alias_identity::eval_linear_body(&result, &paths, &target_aliases, filter_expr) {
                 Ok(Some(done)) => return QueryResult::Owned(done),
                 Ok(None) => {}
@@ -65541,14 +65559,31 @@ fn update_replaces_merged_members(
         .any(|(target, _)| !is_root_path(target) && body_replaces_merged_members(target, body, doc))
 }
 
+/// How many targets of one update may each copy the document for
+/// [`update_rewrites_merged_members`] (#6838).
+const MAX_MERGED_BODY_COPIES: usize = 16;
+
+/// Whether `value` is made of constants, fixed paths and arithmetic (#6838). Anything else may read
+/// a mapping or an alias as yq does not: yq's `length` counts a `<<` as one key.
+fn reads_nodes_plainly(value: &Expr) -> bool {
+    match value {
+        Expr::Identity => true,
+        Expr::Paren(inner) => reads_nodes_plainly(inner),
+        Expr::Arithmetic { left, right, .. } => {
+            reads_nodes_plainly(left) && reads_nodes_plainly(right)
+        }
+        _ => reads_no_input(value) || alias_identity::is_static_nav_stage(value),
+    }
+}
+
 /// Whether an update has to run its body as writes to the document because the body deletes and
 /// writes merged members, or changes one in place at several targets (#6838). The run over a copy
 /// of the target compares the members before and after, which cannot tell `del(.x) | .x = 3` (the
 /// source loses `x`, the mapping gets its own) from `.x = 3`, nor count each target's `.x += 1`.
 ///
-/// Left to that run: a body with a `select` or a position read, a way through a slice, a document
-/// where a merge hides a key and yq's choice of the two shows, and more than 16 targets where each
-/// would copy the document.
+/// Left to that run: a body with a `select` or a position read, a value that is more than paths and
+/// arithmetic, a way through a slice, a document where a merge hides a key and yq's choice of the two
+/// shows, and more than [`MAX_MERGED_BODY_COPIES`] targets where each would copy the document.
 #[cold]
 #[inline(never)]
 fn update_rewrites_merged_members(
@@ -65557,7 +65592,6 @@ fn update_rewrites_merged_members(
     body: &Expr,
     doc: &OwnedValue,
 ) -> bool {
-    const MAX_COPIES: usize = 16;
     let (mut selects, mut stages) = (Vec::new(), Vec::new());
     if !alias_identity::merges_mappings()
         || needs_path_context(body)
@@ -65570,32 +65604,49 @@ fn update_rewrites_merged_members(
     {
         return false;
     }
-    let (mut writes, mut deletes, mut in_place, mut reads) = (Vec::new(), false, false, false);
+    let mut writes: Vec<(Expr, bool)> = Vec::new();
+    let (mut deletes, mut in_place) = (false, false);
+    // Where a merge hides a key, yq reads and deletes the hidden one: this route may then write a
+    // value to the source or fail to delete there what the body wrote.
+    let mut sees_hidden_key = false;
     let paths = stages.iter().map(|stage| (stage, written_path(stage)));
     for (stage, path) in paths.filter_map(|(stage, path)| Some((stage, path?))) {
         let is_del = matches!(stage, Expr::Builtin(Builtin::Del(_)));
+        sees_hidden_key |= is_del && writes.iter().any(|(_, is_del)| !is_del);
         deletes |= is_del;
         in_place |= !is_del && !matches!(stage, Expr::Assign { .. });
-        reads |= match stage {
+        let value = match stage {
             Expr::Assign { value, .. }
             | Expr::CompoundAssign { value, .. }
-            | Expr::AlternativeAssign { value, .. } => !reads_no_input(value),
-            _ => false,
+            | Expr::AlternativeAssign { value, .. } => {
+                sees_hidden_key |= !reads_no_input(value);
+                Some(value)
+            }
+            Expr::Update { filter, .. } => Some(filter),
+            _ => None,
         };
+        if value.is_some_and(|value| !reads_nodes_plainly(value)) {
+            return false;
+        }
         let mut paths = Vec::new();
         compose_rebuilt_path(&Expr::Identity, path, &mut paths);
-        writes.extend(paths.into_iter().map(|path| (path, is_del)));
+        for path in paths {
+            let mut steps = Vec::new();
+            push_path_components(&mut steps, &path);
+            sees_hidden_key |= is_del && steps.len() > 1;
+            writes.push((path, is_del));
+        }
     }
     let fans_out = targets.len() > 1;
     let needed = (deletes && stages.len() > 1) || (in_place && fans_out);
-    let sees_hidden_key = reads || (deletes && fans_out);
+    sees_hidden_key |= deletes && fans_out;
     if !needed
         || !alias_identity::writes_merged_members(doc, targets, &writes)
         || (sees_hidden_key && alias_identity::merges_hide_a_key())
     {
         return false;
     }
-    if targets.len() <= MAX_COPIES {
+    if targets.len() <= MAX_MERGED_BODY_COPIES {
         return true;
     }
     // In the order they will run, which decides where new keys go.

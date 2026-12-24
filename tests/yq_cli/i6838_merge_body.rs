@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 
-use crate::run_yq_stdin;
+use crate::{run_yq_stdin, run_yq_stdin_with_stderr};
 
 const JSON: &[&str] = &["-o=json", "-I=0"];
 
@@ -19,6 +19,12 @@ const TWO: &str =
 const NEST: &str = "base: &base {x: {p: 1}, y: 2}\nlist: [{<<: *base, i: 0}, {<<: *base, i: 1}]\n";
 /// A merging mapping, a number and a plain mapping.
 const MIXED: &str = "base: &base {x: 1, y: 2}\nm: {<<: *base, t: [5, 6]}\nn: 4\nq: {w: 1}\n";
+/// A merged mapping `n` in both sources: `m` shows the first one's, and yq writes the last one's.
+const HIDDEN: &str = "a: &a {n: {p: 1}}\nb: &b {n: {p: 3, k: 2}}\nm: {<<: [*a, *b], i: 0}\n";
+/// The same with the sources the other way round.
+const REVERSED: &str = "a: &a {n: {p: 1}}\nb: &b {n: {p: 3, k: 2}}\nm: {<<: [*b, *a], i: 0}\n";
+/// A merged member that is an alias.
+const ALIAS: &str = "v: &v [1, 2]\nbase: &base {x: 1, n: *v}\nm: {<<: *base, i: 0}\n";
 
 /// (document, filter, stdout without its newline).
 #[rustfmt::skip]
@@ -52,6 +58,14 @@ const ROWS: &[(&str, &str, &str)] = &[
     (NEST, ".list[] |= (.x.p += 1)", r#"{"base":{"x":{"p":3},"y":2},"list":[{"x":{"p":3},"y":2,"i":0},{"x":{"p":3},"y":2,"i":1}]}"#),
     (NEST, ".list[0] |= (.z = .x | del(.x))", r#"{"base":{"y":2},"list":[{"y":2,"i":0,"z":{"p":1}},{"y":2,"i":1}]}"#),
     (MIXED, "(.m, .q) |= (del(.x) | .x = 3)", r#"{"base":{"y":2},"m":{"y":2,"t":[5,6],"x":3},"n":4,"q":{"w":1,"x":3}}"#),
+    (HIDDEN, ".m |= (.n.z = 3 | del(.n.z))", r#"{"a":{"n":{"p":1}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"p":1},"i":0}}"#),
+    (HIDDEN, "with(.m; .n.z = 3 | del(.n.z))", r#"{"a":{"n":{"p":1}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"p":1},"i":0}}"#),
+    (HIDDEN, ".m |= (.n.z += 3 | del(.n.z))", r#"{"a":{"n":{"p":1}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"p":1},"i":0}}"#),
+    (HIDDEN, ".m |= (del(.n) | .n.z = 3)", r#"{"a":{"n":{"p":1,"z":3}},"b":{},"m":{"n":{"p":1,"z":3},"i":0}}"#),
+    (REVERSED, ".m |= (.n.z = 3 | del(.n.z))", r#"{"a":{"n":{"p":1}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"p":3,"k":2},"i":0}}"#),
+    (REVERSED, "with(.m; .n.z = 3 | del(.n.z))", r#"{"a":{"n":{"p":1}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"p":3,"k":2},"i":0}}"#),
+    (REVERSED, ".m |= (.n.z += 3 | del(.n.z))", r#"{"a":{"n":{"p":1}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"p":3,"k":2},"i":0}}"#),
+    (REVERSED, ".m |= (del(.n) | .n.z = 3)", r#"{"a":{},"b":{"n":{"p":3,"k":2,"z":3}},"m":{"n":{"p":3,"k":2,"z":3},"i":0}}"#),
 ];
 
 /// (document, filter, yq's stdout, ours): the bodies still run over the mapping's copy.
@@ -64,6 +78,14 @@ const STILL_DIVERGENT: &[(&str, &str, &str, &str)] = &[
     (MIXED, ".m |= (.x = 3 | del(.t[0]))", r#"{"base":{"x":3,"y":2},"m":{"x":3,"y":2,"t":[6]},"n":4,"q":{"w":1}}"#, r#"{"base":{"x":1,"y":2},"m":{"x":3,"y":2,"t":[6]},"n":4,"q":{"w":1}}"#),
     (MIXED, "(.m, .n) |= (del(.x) | .x = 3)", r#"{"base":{"y":2},"m":{"y":2,"t":[5,6],"x":3},"n":4,"q":{"w":1}}"#, r#"{"base":{"x":1,"y":2},"m":{"y":2,"t":[5,6],"x":3},"n":4,"q":{"w":1}}"#),
     (MIXED, ".m |= (del(.x) | .t[] = 3)", r#"{"base":{"y":2},"m":{"y":2,"t":[3,3]},"n":4,"q":{"w":1}}"#, r#"{"base":{"x":1,"y":2},"m":{"y":2,"t":[3,3]},"n":4,"q":{"w":1}}"#),
+    (HIDDEN, ".m |= (.n.p = 5 | del(.n.p))", r#"{"a":{"n":{"p":1}},"b":{"n":{"k":2}},"m":{"n":{"p":1},"i":0}}"#, r#"{"a":{"n":{"p":1}},"b":{"n":{"p":3,"k":2}},"m":{"n":{},"i":0}}"#),
+    (HIDDEN, ".m |= (.n.p += 1 | del(.n.p))", r#"{"a":{"n":{"p":1}},"b":{"n":{"k":2}},"m":{"n":{"p":1},"i":0}}"#, r#"{"a":{"n":{"p":1}},"b":{"n":{"p":3,"k":2}},"m":{"n":{},"i":0}}"#),
+    (HIDDEN, "with(.m; .n.p = 5 | del(.n.p))", r#"{"a":{"n":{"p":1}},"b":{"n":{"k":2}},"m":{"n":{"p":1},"i":0}}"#, r#"{"a":{"n":{"p":1}},"b":{"n":{"p":3,"k":2}},"m":{"n":{},"i":0}}"#),
+    (REVERSED, ".m |= (.n.p = 5 | del(.n.p))", r#"{"a":{"n":{}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"p":3,"k":2},"i":0}}"#, r#"{"a":{"n":{"p":1}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"k":2},"i":0}}"#),
+    (REVERSED, ".m |= (.n.p += 1 | del(.n.p))", r#"{"a":{"n":{}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"p":3,"k":2},"i":0}}"#, r#"{"a":{"n":{"p":1}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"k":2},"i":0}}"#),
+    (REVERSED, "with(.m; .n.p = 5 | del(.n.p))", r#"{"a":{"n":{}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"p":3,"k":2},"i":0}}"#, r#"{"a":{"n":{"p":1}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"k":2},"i":0}}"#),
+    (ONE, ".list[0] |= (.z = length | del(.x))", r#"{"base":{"y":2},"list":[{"y":2,"i":0,"z":3},{"y":2,"i":1}]}"#, r#"{"base":{"x":1,"y":2},"list":[{"y":2,"i":0,"z":4},{"x":1,"y":2,"i":1}]}"#),
+    (ALIAS, ".m |= (.z = (.n | length) | del(.x))", r#"{"v":[1,2],"base":{"n":[1,2]},"m":{"n":[1,2],"i":0,"z":0}}"#, r#"{"v":[1,2],"base":{"x":1,"n":[1,2]},"m":{"n":[1,2],"i":0,"z":2}}"#),
 ];
 
 #[test]
@@ -131,6 +153,22 @@ fn test_many_mappings_6838() -> Result<()> {
     ] {
         let (stdout, code) = run_yq_stdin(filter, &document, JSON)?;
         assert_eq!((stdout.trim_end(), code), (want, 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// A write that raises at one of many mappings gives its error from the run over the copies.
+#[test]
+fn test_an_error_among_many_mappings_6838() -> Result<()> {
+    let items = "  - {<<: *base}\n".repeat(17);
+    let document = format!("base: &base {{x: 1, y: 2}}\nlist:\n  - {{x: {{q: 1}}}}\n{items}");
+    for filter in [".list[] |= (.x *= 2)", "with(.list[]; .x *= 2)"] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, &document, JSON)?;
+        assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
+        assert!(
+            stderr.contains("cannot multiply !!map with !!int"),
+            "{filter}: {stderr}"
+        );
     }
     Ok(())
 }

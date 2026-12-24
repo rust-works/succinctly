@@ -4251,8 +4251,11 @@ So does a body that changes a member in place at several mappings (`.list[] |= (
 Still divergent, and unchanged from #6785 (the mapping's own copy changes and the source stays, or is written once):
 - such a body with a `select` in it (`.list[] |= (select(.i == 0) | del(.x) | .x = 3)`) or that reads `key` or `path`;
 - one that writes through `.[]` or deletes a list item (`.x = 3 | del(.t[0])`), or that has a target which is no mapping or list;
-- one in a document where a merge hides a key (`<<: [*a, *b]` with `z` in both, or an own key that is merged too), if its value reads the mapping (`.y = .z | del(.x)`) or it deletes at several targets, because yq reads and deletes the other `z`;
-- one over more than 16 targets, except where its writes read nothing of the mapping and touch different members, because each target would copy the document;
+- one whose value is more than constants, fixed paths and arithmetic (`.z = length | del(.x)`, `.z = (.n | length) | del(.x)`), because yq's `length` counts a `<<` as one key and is `0` for an alias, where ours counts the merged members and the anchor's items;
+- one that updates a member with a write of its own (`.list[] |= (.x |= (.p += 1))`);
+- one in a document where a merge hides a key (`<<: [*a, *b]` with `z` in both, or an own key that is merged too), if its value reads the mapping (`.y = .z | del(.x)`), it deletes after a write or below a member (`.n.p = 5 | del(.n.p)`), or it deletes at several targets, because yq reads and deletes the other `z`;
+- one through a chained merge whose members hide each other (`m: {<<: *c}` with `c: &c {<<: *b, x: 1}`): `.m |= (del(.x) | .x = 5)` gives `m` its own `x` where yq writes `b.x`;
+- one over more than 16 targets, except where its writes read nothing of the mapping, touch different members and raise no error, because each target would copy the document;
 - a body that is not a chain of writes: `if`, `//` and a function call (`.list[] |= ((.x = 7) // .)` leaves the source at `1` where yq writes `7`); `map(.x = 7)` over the list writes the source, as in yq, since [#9410](https://github.com/rust-works/succinctly/issues/9410).
 A comma whose first branch is a write (`.list[] |= (.x = 7, .y = 1)`) applies every write, as in yq, since [#6854](https://github.com/rust-works/succinctly/issues/6854): see the next paragraph.
 A body that replaces the mapping (`. = {"x": 5}`) leaves the sources alone, as in yq, and so does a filter that is not a write (`|= {"x": 5}`).
