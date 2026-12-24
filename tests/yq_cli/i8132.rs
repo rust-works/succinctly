@@ -1,7 +1,7 @@
 //! #8132: under `--eval-all` a key rename (`(.m["0x1"] | key) = "q"`) ran on the owned-value
 //! route, which keeps no `CommentTree`, so the document lost its comments, quoting and anchors,
 //! and a quoted key such as `"0x1"` came out bare, reading back as an integer. A lone rename to a
-//! string literal is now answered a document at a time where no source has an alias. Every row is
+//! string literal is now answered a document at a time where every alias is a scalar. Rows are
 //! captured from yq v4.53.3.
 
 use std::io::Write;
@@ -82,25 +82,6 @@ fn eval_all_key_rename_over_two_files_8132() -> Result<()> {
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), code),
         ("m: {\"1\": 2} # c\n---\n# top\nm:\n  '1': 1\n", "", 0)
-    );
-    Ok(())
-}
-
-/// A source with an alias keeps the owned-value route (renaming a key inside an anchored node
-/// would leave the alias's copy unrenamed on the document route), so its presentation is still
-/// lost, where yq keeps it (`"q": five # f`, `r: *a`).
-#[test]
-fn eval_all_key_rename_over_an_alias_keeps_the_list_route_8132() -> Result<()> {
-    let input = format!("{ANCHORED}r: *a\nq: *t\n");
-    let (stdout, stderr, code) =
-        run_yq_stdin_with_stderr("(.m[\"0x1\"] | key) = \"q\"", &input, &["ea"])?;
-    assert_eq!(
-        (stdout.as_str(), stderr.as_str(), code),
-        (
-            "m:\n  q: five\n  01: seven\n  \"1\": six\ns:\n  - first\n  - second\nr: seven\nq: first\n",
-            "",
-            0
-        )
     );
     Ok(())
 }

@@ -457,8 +457,9 @@ pub fn eval_all_matches_per_document(expr: &Expr) -> bool {
 /// document, so no document's answer depends on another's. `PATH` takes a step down at every
 /// stage (`.m.a`, `.m["0x1"]`, `.m[0x1]`, `.m[]`, `.[]`) and nothing else: no `.` or `..`, which
 /// answer a document root, and no slice, whose answer has no parent. The caller still checks the
-/// documents: an empty list keeps the owned-value route, and so do `-i` and a source with an
-/// alias (`*`), whose copy of a renamed anchored node the document route would leave unrenamed.
+/// documents: an empty list keeps the owned-value route, and so do `-i` and an alias of a
+/// collection or a null, whose copy of a renamed anchored node the document route would leave
+/// unrenamed.
 pub fn eval_all_key_rename_per_document(expr: &Expr) -> bool {
     let Expr::MetaAssign {
         target,
