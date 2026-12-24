@@ -45,6 +45,92 @@ pub(super) fn resolve_output_format(
     }
 }
 
+/// The format an unresolved `-o auto` prints in (#6703), from the run's input format as given and
+/// the format it is transcoded from.
+pub(super) fn auto_output_format(
+    args: &YqCommand,
+    string_format: Option<TranscodedInput>,
+) -> OutputFormat {
+    let nothing_to_match = args.null_input || args.raw_input || args.front_matter.is_some();
+    let json_input = args.input_format == InputFormat::Auto
+        && resolve_run_input_format(InputFormat::Auto, &get_input_files(args)) == InputFormat::Json;
+    let by_extension = args.input_format == InputFormat::Auto && !nothing_to_match;
+    // `*.kyaml` and `*.ky` are read as YAML and printed as KYAML (#6925).
+    let kyaml_input = by_extension
+        && get_input_files(args)
+            .first()
+            .and_then(|file| lowercase_extension(file))
+            .is_some_and(|extension| matches!(extension.as_str(), "kyaml" | "ky"));
+    match string_format {
+        Some(TranscodedInput::Base64) if by_extension => OutputFormat::Base64,
+        Some(TranscodedInput::Uri) if by_extension => OutputFormat::Uri,
+        Some(TranscodedInput::Props) if by_extension => OutputFormat::Props,
+        Some(TranscodedInput::Csv) if by_extension => OutputFormat::Csv,
+        Some(TranscodedInput::Tsv) if by_extension => OutputFormat::Tsv,
+        Some(TranscodedInput::Ini) if by_extension => OutputFormat::Ini,
+        Some(TranscodedInput::Xml) if by_extension => OutputFormat::Xml,
+        Some(TranscodedInput::Toml) if by_extension => OutputFormat::Toml,
+        Some(_) => OutputFormat::Yaml,
+        None if json_input && !nothing_to_match => OutputFormat::Json,
+        None if kyaml_input => OutputFormat::Kyaml,
+        None => OutputFormat::Yaml,
+    }
+}
+
+/// The encoder an `-o` format writes its results through (#6850), or `None` for YAML and JSON.
+pub(super) fn output_encoder(
+    args: &YqCommand,
+    string_format: Option<TranscodedInput>,
+    unwrap_scalar: bool,
+    csv_separator: char,
+) -> Option<YqOutputEncoder> {
+    match args.output_format {
+        OutputFormat::Props => Some(YqOutputEncoder::Props {
+            separator: args.properties_separator.clone(),
+            array_brackets: args.properties_array_brackets,
+            unwrap: unwrap_scalar,
+        }),
+        OutputFormat::Shell => Some(YqOutputEncoder::Shell(
+            args.shell_key_separator.clone(),
+            unwrap_scalar,
+        )),
+        OutputFormat::Csv => Some(YqOutputEncoder::Csv(csv_separator)),
+        OutputFormat::Tsv => Some(YqOutputEncoder::Tsv),
+        OutputFormat::Base64 => Some(YqOutputEncoder::Base64),
+        OutputFormat::Uri => Some(YqOutputEncoder::Uri),
+        OutputFormat::Lua => Some(YqOutputEncoder::Lua(Box::new(LuaOptions {
+            prefix: unescape_lua_option(&args.lua_prefix),
+            suffix: unescape_lua_option(&args.lua_suffix),
+            unquoted: args.lua_unquoted,
+            globals: args.lua_globals,
+        }))),
+        OutputFormat::Ini => Some(YqOutputEncoder::Ini),
+        // A run that read TOML has its comments on the value nodes the encoder reads: the read wrote them there
+        // (#7170), so they are the value nodes' own.
+        OutputFormat::Toml => Some(YqOutputEncoder::Toml(
+            if string_format == Some(TranscodedInput::Toml) {
+                TomlCommentSource::Toml
+            } else {
+                TomlCommentSource::Yaml
+            },
+        )),
+        OutputFormat::Kyaml => Some(YqOutputEncoder::Kyaml(
+            usize::from(args.indent),
+            args.unwrap_scalar == Some(true),
+            !args.no_doc,
+        )),
+        OutputFormat::Xml => Some(YqOutputEncoder::Xml(Box::new(XmlOptions {
+            indent: usize::from(args.indent),
+            attribute_prefix: args.xml_attribute_prefix.clone(),
+            content_name: args.xml_content_name.clone(),
+            proc_inst_prefix: args.xml_proc_inst_prefix.clone(),
+            directive_name: args.xml_directive_name.clone(),
+            empty_null: string_format == Some(TranscodedInput::Xml),
+        }))),
+        OutputFormat::Yaml | OutputFormat::Json | OutputFormat::Auto => None,
+    }
+}
+
 /// Output configuration
 #[derive(Clone)]
 pub(super) struct OutputConfig {

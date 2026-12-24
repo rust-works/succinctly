@@ -99,6 +99,65 @@ pub(super) fn stream_branch_results<C: DocumentCursor + Copy>(
     BranchResults::Many(results.into_iter())
 }
 
+/// Which document and file each result of a run is printed as part of, as far as the filter and the
+/// flags decide it. Asked once, of the filter as written.
+#[derive(Clone, Copy)]
+pub(super) struct OriginPolicy {
+    /// Every result is one yq builds with no document (#7019).
+    pub(super) results_have_no_document: bool,
+    /// Every result is a node of its own input document (#2427).
+    pub(super) input_document_results: bool,
+    /// Several files of `input_document_results` print into one output.
+    pub(super) files_share_output: bool,
+    /// Each result's document and file are read one by one.
+    pub(super) results_need_origins: bool,
+    /// The same, for the one evaluation of `--eval-all`.
+    pub(super) eval_all_origins: bool,
+}
+
+impl OriginPolicy {
+    pub(super) fn of(args: &YqCommand, expr: &Expr, input_files: &[String]) -> Self {
+        // #7019: read before the #5450 fold below, which moves a navigation inside an array, and before
+        // the `-o` encoder is piped on.
+        let results_have_no_document =
+            crate::cli::yq_result_document::results_have_no_document(expr);
+        // #2427: yq separates every result of a file after the first printed result's when each is a
+        // node of its own document; a run over several files only (`-i` writes each file on its own).
+        // Under `--eval-all` only a run rerouted to the per-document route does (#9066), which is
+        // known once the documents are read: both flags below are settled there.
+        let input_document_results =
+            crate::cli::yq_result_document::results_are_input_documents(expr);
+        let files_share_output = !args.inplace && input_files.len() > 1 && input_document_results;
+        // ADR-0030 P3b (#2427): a filter that is neither has its results' documents and files read one
+        // by one as the evaluator hands them over (`results_with_origins`), for every document but the
+        // first file's first, whose results are all of document 0 and file 0.
+        // Not under `--doc`, succinctly's own flag, whose document prints as if it were the only one.
+        let results_need_origins = !args.inplace
+            && args.document.is_none()
+            && matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto)
+            && !results_have_no_document
+            && !input_document_results
+            && !contains_split_doc(expr);
+        // The same for `--eval-all`, whose one evaluation hands its results over with their origins.
+        // Its results interleave the documents (`.x, .x` is each document's `.x`, then each again), so
+        // results that are all nodes of the input documents are read one by one too.
+        let eval_all_origins = args.eval_all
+            && !args.inplace
+            && args.document.is_none()
+            && (args.split_exp.is_some()
+                || matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto))
+            && !results_have_no_document
+            && !contains_split_doc(expr);
+        Self {
+            results_have_no_document,
+            input_document_results,
+            files_share_output,
+            results_need_origins,
+            eval_all_origins,
+        }
+    }
+}
+
 /// A document's results with each one's document and file index, as yq's printer reads them to
 /// place its `---` separators (ADR-0030 P3b, #2427), for a filter whose results may or may not be
 /// nodes of the input document (`.a, "x"`, `.z // "x"`).
