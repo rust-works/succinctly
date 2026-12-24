@@ -1440,8 +1440,8 @@ pub fn enter_yq_setpath_uncounted_scope(program: &Expr) -> Option<YqSetpathUncou
 ///
 /// Only a program of single-output expressions (a path, a literal, a pipe, a collection, an
 /// operator, an interpolation), or one whose every `.[]` / `.[]?` has at most one stage after it,
-/// itself no pipe, `and` or `or` (#9181): one with another fan-out or a builtin that runs a body
-/// per node runs its nested pipes once per node, where yq answers the whole list once.
+/// itself no pipe (#9181): one with another fan-out or a builtin that runs a body per node runs its
+/// nested pipes once per node, where yq answers the whole list once.
 ///
 /// The setting belongs to the calling thread, as the file-names table does.
 #[must_use = "the scope ends when the guard is dropped"]
@@ -24432,39 +24432,27 @@ mod yq_rhs_reemit {
     /// their pipe and the pipes that one heads (#9181), so that no pipe is left to run once per
     /// node: what is nested in that stage (`[.a.x] | [.[]? | {"k": (.zz | 5)}]`) yq too answers
     /// once per node, where a second stage's emptiness is asked of the whole list. That stage must
-    /// not itself be a pipe ([`nested_as_stage`]), nor an `and` or `or`, whose operands yq asks of
-    /// the whole list (`.l[] | (null | .d | 5) or false` is one `true` over two nodes). A collect holds
-    /// the outputs of its own, so it may stand anywhere in the pipe. An iteration inside an
-    /// operand, an object or a `select` is not counted.
+    /// not itself be a pipe ([`nested_as_stage`]). A collect holds the outputs of its own, so it
+    /// may stand anywhere in the pipe. An iteration inside an operand, an object or a `select` is
+    /// not counted: yq's `|` binds tighter than `and` and `or`, so `.l[] | (null | .d | 5) or
+    /// false` holds its iteration in the left operand, and is one `true` over the whole list.
     fn iterations_over_one_stage(program: &Expr) -> usize {
-        /// `next` is the stage right after `expr`, and `stages_after` how many follow it.
-        fn count(expr: &Expr, stages_after: usize, next: Option<&Expr>) -> usize {
+        fn count(expr: &Expr, stages_after: usize) -> usize {
             match super::super::eval_generic::strip_parens(expr) {
                 Expr::Pipe(stages) => stages
                     .iter()
+                    .rev()
                     .enumerate()
-                    .map(|(at, stage)| {
-                        let after = stages.len() - 1 - at;
-                        count(stage, stages_after + after, stages.get(at + 1).or(next))
-                    })
+                    .map(|(after, stage)| count(stage, stages_after + after))
                     .sum(),
-                Expr::Array(inner) => count(inner, 0, None),
+                Expr::Array(inner) => count(inner, 0),
                 other => usize::from(
                     stages_after <= 1
-                        && (matches!(other, Expr::Iterate) || is_optional_iterate(other))
-                        && !next.is_some_and(asks_the_whole_list),
+                        && (matches!(other, Expr::Iterate) || is_optional_iterate(other)),
                 ),
             }
         }
-        count(program, 0, None)
-    }
-
-    /// Whether `stage` is an `and` or `or`, through parentheses.
-    fn asks_the_whole_list(stage: &Expr) -> bool {
-        matches!(
-            super::super::eval_generic::strip_parens(stage),
-            Expr::And(..) | Expr::Or(..)
-        )
+        count(program, 0)
     }
 
     /// How many of `program`'s commas fan nothing out: the branches of the union of a

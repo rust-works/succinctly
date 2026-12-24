@@ -47,14 +47,22 @@ fn a_pipe_nested_in_the_stage_after_an_iteration_answers_per_node_9181() -> Resu
     ])
 }
 
-/// yq asks the operands of an `and` or `or` that is the stage after the iteration of the whole list,
-/// so one answer comes out, not one per node; inside another operator or an object it is per node.
+/// yq's `|` binds tighter than `and` and `or`, so an unparenthesised one holds the iteration in its
+/// left operand and answers once for the whole list; a parenthesised one is the stage after the
+/// iteration, and answers per node.
 #[test]
-fn an_and_or_after_an_iteration_answers_once_9181() -> Result<()> {
+fn an_and_or_after_an_iteration_answers_as_it_binds_9181() -> Result<()> {
     check(&[
         (".m[] | (.name | length | .k | 1) or false", "true\n"),
         (".m[] | (.z + \"x\" | .k | 1) or false", "true\n"),
-        (".m[] | ((.name | length | .k | 1) or false)", "true\n"),
+        (
+            ".m[] | ((.name | length | .k | 1) or false)",
+            "true\ntrue\ntrue\n",
+        ),
+        (
+            "[.l[]] | [.[] | ((null | .d | 5) and true)]",
+            "[true,true]\n",
+        ),
         (".l | [.[] | (null | .d | 5) and true]", "[true]\n"),
         (".l[] | ((null | .d | 5) or false) == true", "true\ntrue\n"),
         (
