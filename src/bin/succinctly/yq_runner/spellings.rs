@@ -632,6 +632,50 @@ fn rereads_differently(path: &Expr) -> bool {
     })
 }
 
+/// `(.d[0] | parent) |= reverse` (or `|= .[S:E]`) as the presentation passes read it, `.d |= reverse`,
+/// so that each item's text, tag and comments move with it as yq moves them (#9219). Only where the
+/// path is static up to the `parent`, names an item that is there, and the document has mis-tagged
+/// scalars and no anchor or alias.
+#[cold]
+#[inline(never)]
+pub(super) fn parent_reshape_as_one_write(
+    expr: &Expr,
+    root: &OwnedValue,
+    tree: &CommentTree,
+) -> Option<Expr> {
+    let Expr::Update { path, filter } = strip_parens(expr) else {
+        return None;
+    };
+    let Expr::Pipe(stages) = strip_parens(path) else {
+        return None;
+    };
+    let (last, below) = stages.split_last()?;
+    if !matches!(strip_parens(last), Expr::Builtin(Builtin::Parent))
+        || !ArrayWriteShape::of_reshape(filter).is_reshape()
+        || !tree_has_any_mistagged_spelling(tree)
+        || tree_has_anchor_or_alias(tree)
+    {
+        return None;
+    }
+    let mut steps = Vec::new();
+    if !below
+        .iter()
+        .all(|stage| push_static_nav_steps(stage, None, &mut steps))
+    {
+        return None;
+    }
+    let child = meta_path_of(&steps);
+    owned_value_at(root, &child)?;
+    let (_, parent) = child.split_last()?;
+    if !matches!(owned_value_at(root, parent), Some(OwnedValue::Array(_))) {
+        return None;
+    }
+    Some(Expr::Update {
+        path: Box::new(nav_expr_of(parent)?),
+        filter: filter.clone(),
+    })
+}
+
 /// [`drop_replaced_tagged_text`] for `expr` a single write whose path is not static, over `pristine`,
 /// the document it reads: the text of each node `path(P)` names is forgotten, and no other's (where
 /// the path reads `parent` anywhere, a `select` condition included, the nodes of
@@ -643,7 +687,14 @@ fn drop_text_at_computed_targets(
     pristine: &OwnedValue,
     tree: &mut CommentTree,
 ) -> bool {
-    let path = match strip_parens(expr) {
+    // `with(.; f)` writes what `f` alone does.
+    let expr = match strip_parens(expr) {
+        Expr::Update { path, filter } if matches!(strip_parens(path), Expr::Identity) => {
+            strip_parens(filter)
+        }
+        other => other,
+    };
+    let path = match expr {
         Expr::Assign { path, value } if strip_parens(path) == strip_parens(value) => return false,
         Expr::Update { filter, .. } if matches!(strip_parens(filter), Expr::Identity) => {
             return false;

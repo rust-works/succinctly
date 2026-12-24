@@ -196,11 +196,12 @@ impl<'e> Rewrites<'e> {
         has_aliases: bool,
     ) -> Self {
         // #9166: a fold that copies document nodes is read by the passes as the one write that
-        // copies them all. Not beside a `<<`, through which a path reaches another mapping's node.
+        // copies them all, and (#9219) a reshape through `parent` as the reshape of that sequence. Not beside a `<<`, through which a path reaches another mapping's node.
         let fold_write = presentation_sync_ctx
             .filter(|_| need_comments && !succinctly::yaml::may_hold_merge_keys(cursor))
             .and_then(|(pristine_value, tree)| {
                 fold_copies::as_one_write(expr, pristine_value, tree)
+                    .or_else(|| parent_reshape_as_one_write(expr, pristine_value, tree))
             });
         let mut rewrites = Self {
             expr,
