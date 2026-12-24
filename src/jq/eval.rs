@@ -3747,7 +3747,7 @@ pub mod alias_identity {
         }
 
         fn hop_bound(&self) -> usize {
-            self.alias_count + self.merged.len() + self.merged_mappings.len() + 1
+            self.alias_count + self.merged.len() + 1
         }
 
         /// Whether the mapping now at `mm`'s position, holding `fields`, is the one that was read
@@ -3767,11 +3767,10 @@ pub mod alias_identity {
                 }
             }
             if let Some(read) = self.pristine.as_ref().filter(|_| !self.wrote.get()) {
+                // `==`: the evaluator holds a number with its text, and `read` may not.
                 let as_read = |at: &[OwnedValue]| {
-                    matches!(
-                        (get_value_at_path(doc, at), get_value_at_path(read, at)),
-                        (Some(now), Some(then)) if now.identical(&then)
-                    )
+                    let now = get_value_at_path(doc, at);
+                    now.is_some() && now == get_value_at_path(read, at)
                 };
                 if as_read(&mm.mapping) && sources.iter().all(|(_, at)| as_read(at)) {
                     return true;
@@ -3883,6 +3882,10 @@ pub mod alias_identity {
                 .into_iter()
                 .map(|source| {
                     let home = source.path.as_deref()?;
+                    // Following a `<<` takes no hop, so a home must not lead back to one.
+                    if home.iter().any(|step| step.as_str() == Some("<<")) {
+                        return None;
+                    }
                     matches!(get_value_at_path(doc, home), Some(OwnedValue::Object(_)))
                         .then_some(home)
                 })
@@ -8235,7 +8238,7 @@ pub mod alias_identity {
         for home in homes {
             let mut redirected: Vec<Expr> = home.iter().filter_map(step_to_expr).collect();
             redirected.extend(below[used..].iter().cloned());
-            redirect_components(redirected, doc, table, opts, hops + 1, None, out);
+            redirect_components(redirected, doc, table, opts, hops, None, out);
         }
         true
     }
@@ -8363,7 +8366,6 @@ pub mod alias_identity {
                 .is_some_and(|c| matches!(unwrap_path_component(c).0, Expr::Slice { .. }));
             let is_proper_prefix = i < components.len() && !next_is_slice;
             if !table.merged_mappings.is_empty()
-                && hops < table.hop_bound()
                 && is_merge_step(&components[i - 1])
                 && redirect_merge_step(&prefix, &components[i..], doc, table, opts, hops, out)
             {
