@@ -117,7 +117,7 @@ impl Place {
     }
 
     /// Whether a write here pads a list first.
-    fn pads(&self, doc: &OwnedValue) -> bool {
+    pub(super) fn pads(&self, doc: &OwnedValue) -> bool {
         let mut node = Some(doc);
         for step in &self.steps {
             node = match (step, node) {
@@ -131,6 +131,11 @@ impl Place {
             };
         }
         false
+    }
+
+    /// Whether a write here changes the node at `other` itself, or one that holds it.
+    pub(super) fn reaches(&self, other: &Self) -> bool {
+        self.steps.len() <= other.steps.len() && self.overlaps(other)
     }
 
     /// Whether one of the two places may be the other, or hold it.
