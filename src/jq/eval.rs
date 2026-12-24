@@ -36321,8 +36321,8 @@ pub(crate) fn arith_add<S: EvalSemantics>(
             } else if !b.is_empty() {
                 // ADR-0030 P2 (#6933): each entry keeps the handle of the node its value was copied
                 // from, as yq's sum keeps the operands' value nodes.
-                let src = if S::TAG == EvalTag::Yq && (a.source().is_some() || b.source().is_some())
-                {
+                let sourced = a.source().is_some() || b.source().is_some();
+                let src = if sourced && S::TAG == EvalTag::Yq {
                     super::eval_generic::added_entry_sources(&a, &b)
                 } else {
                     None
