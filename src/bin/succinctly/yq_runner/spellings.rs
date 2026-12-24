@@ -499,25 +499,8 @@ pub(super) fn drop_replaced_tagged_text(
             }
         }
     }
-    // `.d += [x]` and `.d |= . + [x]` leave every element where it was, with no other stage.
-    let append_path = match strip_parens(expr) {
-        Expr::CompoundAssign {
-            path,
-            op: AssignOp::Add,
-            value,
-        } if matches!(strip_parens(value), Expr::Array(_)) => Some(path.as_ref()),
-        Expr::Update { path, filter }
-            if matches!(
-                strip_parens(filter),
-                Expr::Arithmetic { op: ArithOp::Add, left, right, .. }
-                    if matches!(strip_parens(left), Expr::Identity)
-                        && matches!(strip_parens(right), Expr::Array(_))
-            ) =>
-        {
-            Some(path.as_ref())
-        }
-        _ => None,
-    };
+    // Such an append leaves every element where it was, with no other stage.
+    let append_path = append_path(expr);
     if let (true, Some(path)) = (precise, append_path) {
         if let Some(targets) = tagged_text_targets(path) {
             if targets.iter().all(|steps| {
@@ -538,9 +521,115 @@ pub(super) fn drop_replaced_tagged_text(
     drop_replaced_tagged_text_walk(expr, tree, mode);
 }
 
+/// The path of `expr` where it is `P += [x]` or `P |= . + [x]`.
+fn append_path(expr: &Expr) -> Option<&Expr> {
+    match strip_parens(expr) {
+        Expr::CompoundAssign {
+            path,
+            op: AssignOp::Add,
+            value,
+        } if matches!(strip_parens(value), Expr::Array(_)) => Some(path.as_ref()),
+        Expr::Update { path, filter }
+            if matches!(
+                strip_parens(filter),
+                Expr::Arithmetic { op: ArithOp::Add, left, right, .. }
+                    if matches!(strip_parens(left), Expr::Identity)
+                        && matches!(strip_parens(right), Expr::Array(_))
+            ) =>
+        {
+            Some(path.as_ref())
+        }
+        _ => None,
+    }
+}
+
+/// The nodes a write to `path`, which goes through `parent`, replaces in `pristine`: where assigning
+/// a marker to `path` leaves it. `path(P)` names nothing through `parent` outside a write (#9219), so
+/// the write itself is asked. A node inside another one named may be left out. No nodes where the
+/// marker lands nowhere, `None` when the write cannot be run.
+#[cold]
+#[inline(never)]
+fn parent_write_targets(path: &Expr, pristine: &OwnedValue) -> Option<Vec<Vec<MetaPathStep>>> {
+    fn marked(
+        value: &OwnedValue,
+        marker: &OwnedValue,
+        at: &mut Vec<MetaPathStep>,
+        out: &mut Vec<Vec<MetaPathStep>>,
+    ) {
+        match value {
+            OwnedValue::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    at.push(MetaPathStep::Index(i));
+                    marked(item, marker, at, out);
+                    at.pop();
+                }
+            }
+            OwnedValue::Object(fields) => {
+                for (key, field) in fields {
+                    at.push(MetaPathStep::Key(key.to_string()));
+                    marked(field, marker, at, out);
+                    at.pop();
+                }
+            }
+            _ if value == marker => out.push(at.clone()),
+            _ => {}
+        }
+    }
+    const MARKER: &str = "succinctly-9219-marker";
+    let write = Expr::Assign {
+        path: Box::new(path.clone()),
+        value: Box::new(Expr::Literal(Literal::String(MARKER.into()))),
+    };
+    let [written] = <[OwnedValue; 1]>::try_from(evaluate_input_quiet(pristine, &write)?).ok()?;
+    let mut targets = Vec::new();
+    marked(
+        &written,
+        &OwnedValue::String(MARKER.into()),
+        &mut Vec::new(),
+        &mut targets,
+    );
+    Some(targets)
+}
+
+/// Whether running `path` again over the document as it came in may name other nodes than the write
+/// did: it reads input, the clock, chance or another file, or presentation, which that copy lacks.
+fn rereads_differently(path: &Expr) -> bool {
+    jq::walk::contains_builtin(path, |b| {
+        matches!(
+            b,
+            Builtin::Shuffle
+                | Builtin::Now
+                | Builtin::Load(..)
+                | Builtin::Input
+                | Builtin::Inputs
+                | Builtin::InputLineNumber
+                | Builtin::InputFilename
+                | Builtin::Filename
+                | Builtin::FileIndex
+                | Builtin::DocumentIndex
+                | Builtin::EvalExpr(..)
+                | Builtin::System(..)
+                | Builtin::Tag
+                | Builtin::Anchor
+                | Builtin::Alias
+                | Builtin::Style
+                | Builtin::Line
+                | Builtin::Column
+                | Builtin::LineComment
+                | Builtin::HeadComment
+                | Builtin::FootComment
+                | Builtin::AtOffset(..)
+                | Builtin::AtPosition(..)
+        )
+    })
+}
+
 /// [`drop_replaced_tagged_text`] for `expr` a single write whose path is not static, over `pristine`,
-/// the document it reads: the text of each node `path(P)` names is forgotten, and no other's. `false`
-/// when `expr` is not such a write or its nodes cannot be named, which leaves the text to the walk.
+/// the document it reads: the text of each node `path(P)` names is forgotten, and no other's (where
+/// the path reads `parent` anywhere, a `select` condition included, the nodes of
+/// [`parent_write_targets`], which runs the path as the write does). `false`
+/// when `expr` is not such a write or its nodes cannot be named ([`rereads_differently`] among the
+/// reasons), which leaves the text to the walk.
 fn drop_text_at_computed_targets(
     expr: &Expr,
     pristine: &OwnedValue,
@@ -557,20 +646,39 @@ fn drop_text_at_computed_targets(
         | Expr::AlternativeAssign { path, .. } => path,
         _ => return false,
     };
-    if tagged_text_targets(path).is_some() || write_regions(path, None).is_none() {
+    if tagged_text_targets(path).is_some() || rereads_differently(path) {
         return false;
     }
-    let named = Expr::Builtin(Builtin::Path(Box::new((**path).clone())));
-    let Some(found) = evaluate_input_quiet(pristine, &named) else {
+    let through_parent =
+        jq::walk::contains_builtin(path, |b| matches!(b, Builtin::Parent | Builtin::ParentN(_)));
+    let targets = if through_parent {
+        parent_write_targets(path, pristine)
+    } else if write_regions(path, None).is_some() {
+        let named = Expr::Builtin(Builtin::Path(Box::new((**path).clone())));
+        evaluate_input_quiet(pristine, &named).and_then(|found| {
+            found
+                .iter()
+                .map(|found| meta_path_from_value(found, pristine))
+                .collect()
+        })
+    } else {
+        None
+    };
+    let Some(targets) = targets else {
         return false;
     };
-    let Some(targets) = found
-        .iter()
-        .map(|found| meta_path_from_value(found, pristine))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
+    // An append to sequences replaces nothing, as with a static path.
+    if through_parent
+        && append_path(expr).is_some()
+        && targets.iter().all(|target| {
+            matches!(
+                written_node(tree, &meta_path_to_tree_steps(target), false),
+                Some((CommentTree::Array(..), true))
+            )
+        })
+    {
+        return true;
+    }
     for target in &targets {
         if let Some((node, _)) = written_node(tree, &meta_path_to_tree_steps(target), false) {
             drop_tagged_text(node);
