@@ -16189,8 +16189,16 @@ impl<'a> Parser<'a> {
     }
 
     /// The run of brackets at the cursor (`[0][]`) as one traversal, or `None` when a key is
-    /// computed.
+    /// computed or the first one starts with `:`, which yq refuses after `()` (`length()[:1]`,
+    /// but not `length()[0][:1]`).
     fn parse_yq_fixed_brackets(&mut self) -> Result<Option<Expr>, ParseError> {
+        let open = self.pos;
+        self.next();
+        self.skip_ws();
+        if self.peek() == Some(':') {
+            return Ok(None);
+        }
+        self.pos = open;
         let mut chain = Vec::new();
         while self.peek() == Some('[') {
             match self.parse_index_bracket_with_optional("")? {
@@ -16218,9 +16226,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Refuse a program that writes anywhere and holds a `min().b` (or `length()[0]`) that is not in
-    /// the value written
-    /// (#9176). yq writes to the element `min` picked, however the write reaches it (the target, a
-    /// later stage, a variable), and here that write is dropped.
+    /// the value written (#9176). yq writes to the element `min` picked, however the write reaches it
+    /// (the target, a later stage, a variable), and here that write is dropped.
     fn refuse_yq_min_max_writes(&self) -> Result<(), ParseError> {
         match self.yq_min_max_hoists.as_ref().and_then(|h| h.first()) {
             Some(&at) if yq_text_may_write(self.input) => Err(ParseError::new(

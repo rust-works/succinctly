@@ -22,6 +22,8 @@ fn a_bracket_applies_to_the_operators_input_9176() -> Result<()> {
     answers(".a | length()[]", "3\n1\n")?;
     answers(".a | length()[0][]", "1\n1\n1\n")?;
     answers(".a | length()[0:1]", "1\n")?;
+    answers(".a | length()[1:]", "1\n")?;
+    answers(".a | length()[0][:1]", "1\n")?;
     answers(".a | length()[0]?", "3\n")?;
     answers(".a | length()[9]", "0\n")?;
     answers(".s | length()[0]", "")?;
@@ -52,17 +54,22 @@ fn what_follows_the_brackets_9176() -> Result<()> {
 fn what_is_not_modelled_stays_refused_9176() -> Result<()> {
     for filter in [
         // yq answers these.
-        "length()[0]",
         ".a | length()[0] + 1",
         ".a | length()[0] as $x | $x",
         ".a | length()[.k]",
         ".a | parent()[0]",
         ".a | to_json()[0]",
-        ".a | min()[0].b",
-        // An expression that writes anywhere.
+        // yq answers these too: expressions that write.
         "(.a | length()[0]) = 9",
         "del(.a | length()[0])",
         // Refused by yq too.
+        "length()[0]",
+        ".a | min()[0].b",
+        ".a | length()[:1]",
+        ".a | length()[ :1]",
+        ".a | length()[:]",
+        ".a | (length()[:1], 2)",
+        ".a | min()[:1]",
         ".a | add()[0]",
         ".a | env()[0]",
         ".a | length[0]",
