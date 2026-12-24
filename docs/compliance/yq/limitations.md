@@ -8408,8 +8408,9 @@ Pinned in `tests/yq_cli/i8048.rs`.
 `.a | from_entries().b`, `.a | from_yaml().k[0]` and `.a | array_to_map().[1]` are `.a | from_entries | .b` and so on in both.
 yq applies a bracket straight after such an operator to the operator's input instead: `.a | length()[0]` is `.a | .[0] | length` there.
 `succinctly yq` reads it so in a pipe stage after another, alone or first in parentheses, where a `.`, `|`, `,`, `and`, `or` or closing bracket follows the brackets and their keys are fixed (`[0]`, `["b"]`, `[1:]`, `[]`).
+Arithmetic, a comparison, `//` or `as` may follow too, and reads the operand the brackets picked (`length()[0] + length` adds two lengths of `.a[0]`), except after `min()` and `max()`, which bind looser than those.
 A first bracket that starts with `:` (`length()[:1]`, `length()[:]`) is refused, as yq refuses it; `length()[0][:1]` is read.
-Elsewhere (`length()[0] + 1`, `length()[.k]`), in an expression that writes, after `parent()` and after `to_json()`, `to_yaml()` and `to_xml()` it is refused as `bad expression`; write `.a[0] | length`, or `.a | length | .[0]` for the operator's answer.
+Elsewhere (`min()[0] + 1`, `length()[.k]`), in an expression that writes, after `parent()` and after `to_json()`, `to_yaml()` and `to_xml()` it is refused as `bad expression`; write `.a[0] | length`, or `.a | length | .[0]` for the operator's answer.
 An operator yq itself traverses without the parentheses (`keys()[0]`, `sort()[0]`, `to_entries()[0]`) takes the bracket on its answer in both.
 yq's `min` and `max` bind looser than its `.`, so `.a | min().b` is `.a | .b | min` there, and `.a | (min().b, 7)` is `.a | .b | (min, 7)`.
 `succinctly yq` reads them so in a pipe stage after another, alone or first in parentheses, where a `|`, `,`, `and`, `or` or closing bracket follows the traversal and its keys are fixed (`.b`, `.b[0]`, `.b[1:]`, `.b[]`).

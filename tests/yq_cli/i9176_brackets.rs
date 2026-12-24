@@ -49,18 +49,41 @@ fn what_follows_the_brackets_9176() -> Result<()> {
     answers(".n = (.a | length()[0]) | .n", "3\n")
 }
 
+/// Arithmetic, a comparison, `//` and `as` read the node the brackets picked.
+#[test]
+fn an_operator_after_the_brackets_9176() -> Result<()> {
+    answers(".a | length()[0] + 1", "4\n")?;
+    answers(".a | length()[0] - 1", "2\n")?;
+    answers(".a | length()[0] * 2", "6\n")?;
+    answers(".a | length()[0] % 2", "1\n")?;
+    answers(".a | length()[0] == 1", "false\n")?;
+    answers(".a | length()[0] == .[0]", "true\n")?;
+    answers(".a | length()[0] != 3", "false\n")?;
+    answers(".a | length()[0] > 1", "true\n")?;
+    answers(".a | length()[0] < 1", "false\n")?;
+    answers(".a | length()[9] // 9", "0\n")?;
+    answers(".a | length()[] + 1", "4\n2\n")?;
+    answers(".a | length()[] + length", "6\n2\n")?;
+    answers(".a | (length()[0] + 1) == 4", "true\n")?;
+    answers(".a | length()[0] as $x | $x", "3\n")?;
+    answers(".a | length()[] as $x | $x", "3\n1\n")?;
+    answers(".a | length()[0] as $x | .", "[3,1,4]\n")
+}
+
 /// Shapes that are not modelled, or that yq refuses, stay refused.
 #[test]
 fn what_is_not_modelled_stays_refused_9176() -> Result<()> {
     for filter in [
         // yq answers these.
-        ".a | length()[0] + 1",
-        ".a | length()[0] as $x | $x",
+        ".a | min()[0] + 1",
+        ".a | max()[0] == 1",
+        ".a | min()[0] // 9",
         ".a | length()[.k]",
         ".a | parent()[0]",
         ".a | to_json()[0]",
         // yq answers these too: expressions that write.
         "(.a | length()[0]) = 9",
+        ".a | length()[0] += 1",
         "del(.a | length()[0])",
         // Refused by yq too.
         "length()[0]",
