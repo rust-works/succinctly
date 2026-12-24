@@ -56,18 +56,17 @@ pub(super) fn sort_alias_keys(
     input: Option<&OwnedValue>,
     docs: &mut [ResultWithComments],
 ) {
-    let mut root = expr;
-    while let Expr::Paren(inner) = root {
-        root = inner;
-    }
-    let stages = match root {
-        Expr::Pipe(parts) => &parts[..],
-        other => std::slice::from_ref(other),
-    };
-    let mut targets: Vec<_> = stages.iter().rev().map_while(sorted_target).collect();
+    let mut stages = Vec::new();
+    push_stages(expr, &mut stages);
+    let mut targets: Vec<_> = stages
+        .iter()
+        .rev()
+        .copied()
+        .map_while(sorted_target)
+        .collect();
     let mut held = Held::All;
     // A stage ahead of the update could add a key that the input does not have.
-    if let ([only], Some(input), true) = (stages, input, targets.is_empty()) {
+    if let ([only], Some(input), true) = (&stages[..], input, targets.is_empty()) {
         if let Some(steps) = sorted_then_written(only) {
             targets.push(steps);
             held = Held::Input(Some(input));
@@ -205,7 +204,8 @@ fn sorted_then_written(stage: &Expr) -> Option<Vec<&Expr>> {
     (sorts_itself && keeps_order).then_some(steps)
 }
 
-/// The stages of `expr` in the order they run, through parentheses and nested pipes.
+/// The stages of `expr` in the order they run, through parentheses and nested pipes. `.` is left
+/// out: it changes nothing, so the sort ahead of it is still the last one.
 fn push_stages<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
     match expr {
         Expr::Paren(inner) => push_stages(inner, out),
@@ -214,6 +214,7 @@ fn push_stages<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
                 push_stages(part, out);
             }
         }
+        Expr::Identity => {}
         stage => out.push(stage),
     }
 }

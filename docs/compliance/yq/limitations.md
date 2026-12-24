@@ -574,6 +574,7 @@ b: &x 1
 
 **`sort_keys` orders an alias key by its anchor's name ([#9174](https://github.com/rust-works/succinctly/issues/9174)).**
 This holds for the `sort_keys` stages a filter ends with, on YAML, props and XML output, where the path is navigation only (`sort_keys(.a[])`, `sort_keys(..)`, `.a |= sort_keys(.)`, `with(.a; sort_keys(.))`).
+A `.` stage changes nothing and is not counted, so `sort_keys(.a) | .` is covered too.
 It also holds where the whole filter is one update that sorts its node first and then only assigns below fields, or only deletes below fields, and whose path has no `..` or `...` (`with(.a; sort_keys(.) | .z = 1)`, `.a |= (sort_keys(.) | del(.m))`), with an added key staying last as in yq.
 Where two keys sort as one name (`{b: &b x, *b : 2}`, or two aliases of one anchor) yq v4.53.3 writes one entry over the other (`{*b: 2, *b: 2}`), and succinctly keeps both (rule 4(b)).
 An alias key that the sorted output would leave before its anchor, or without it, prints its text in the same position (rule 4(a)).
