@@ -172,9 +172,7 @@ impl FixedWrites<'_> {
                 let mut parts = Vec::new();
                 push_steps(filter, &mut parts);
                 if parts.len() > 1 || parts.iter().any(|part| written_path(part).is_some()) {
-                    return parts
-                        .into_iter()
-                        .try_for_each(|part| self.push(&below(path, part)?));
+                    return self.push_parts(path, &parts);
                 }
             }
             if !steps.contains(&PathStep::Each) {
@@ -189,6 +187,27 @@ impl FixedWrites<'_> {
         targets.iter().try_for_each(|target| {
             self.push(&retarget_write(stage, &mut |_| Some(target.clone()))?)
         })
+    }
+
+    /// Add each of `parts`, which run one after the other on the nodes at `path`.
+    ///
+    /// A part that is no write (`.[1:]`, `reverse`) makes a new value, and only the last one's is
+    /// stored: in `.arr |= (.[1:] | . + ["n"])` yq's `arr` is never empty and keeps its style and
+    /// comment. As stages of their own the parts would empty it, so `None` where one does.
+    fn push_parts(&mut self, path: &Expr, parts: &[&Expr]) -> Option<()> {
+        let mut makes_value = false;
+        for (at, part) in parts.iter().enumerate() {
+            self.push(&below(path, part)?)?;
+            makes_value |= written_path(part).is_none();
+            if makes_value && at + 1 < parts.len() {
+                let nodes = evaluate_input_quiet(self.document()?, path)?;
+                let is_empty = |node: &OwnedValue| matches!(node, OwnedValue::Array(items) if items.is_empty());
+                if nodes.iter().any(is_empty) {
+                    return None;
+                }
+            }
+        }
+        Some(())
     }
 
     /// The static paths of the nodes `path` names in the document the stages so far leave.

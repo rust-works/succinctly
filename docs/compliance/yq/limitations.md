@@ -8692,6 +8692,7 @@ So is an array whose items a stage moved (`reverse`, a sort, `unique`, a slice, 
 That holds only where every stage of the pipe is a write known to keep the items: `reverse`, `sort`, `sort_by`, `unique`, `unique_by`, a literal slice, a literal sequence added before or after, `. op LITERAL` on the items or in a `map`, a literal scalar, or a `del` of a static path.
 Such a write may also name its nodes by a computed path or a comma (`.[.k][0] = "z" | .arr |= reverse`, `.arr |= reverse | (.arr[0], .k) = "z"`), or stand in a `with` or a `|=` of several steps (`with(.arr; .[0] = "z" | . |= reverse)`, `.arr |= (map(. + "q") | reverse)`): it is read as the same writes to the nodes it names.
 It is not where that makes more than 32 writes, where one target is inside another or a `del` renumbers the next one's items (`del(.arr[0], .arr[1])`), or where the path reads more than values, names no node, or names nodes of one branch at different depths.
+Nor is it where a step of one `|=` leaves the array empty for the next (`.arr |= (.[1:] | .[0] = "n")` over one item), so a comment of the item that went is printed beside the new one.
 Any other pipe is matched at once, so an item may print its neighbour's comment.
 Such are pipes with a `map` or `[]` update of anything else (`.arr |= map(select(. != "a")) | .arr |= map(. + "q")`, `.arr[] |= sub("a", "z") | .arr |= reverse`).
 So is any pipe over a document that has an alias, and one with a write that has to be read as others over a document that has a `<<`.

@@ -96,6 +96,24 @@ fn both_steps_in_one_update_beside_a_move_5431() -> Result<()> {
     assert_rows(rows)
 }
 
+/// yq stores the last step's value alone, so an array that is empty between two steps of one `|=`
+/// keeps its flow style and its comment.
+#[test]
+fn an_array_empty_between_two_steps_of_one_update_5431() -> Result<()> {
+    let doc = "arr: [a] # k\nk: arr # K\ni: 0\n";
+    let expected = "arr: [n] # k\nk: arr # K\ni: 0\n";
+    #[rustfmt::skip]
+    let rows = &[
+        (doc, r#".arr |= (.[1:] | .[0] = "n")"#, expected),
+        (doc, r#".arr |= (.[1:] | . + ["n"])"#, expected),
+        (doc, r#".arr |= (.[1:] | ["n"] + .)"#, expected),
+        (doc, r#".arr |= (reverse | del(.[0]) | . += ["n"])"#, expected),
+        (doc, r#".[.k] |= (.[1:] | .[0] = "n")"#, expected),
+        ("arr:\n  - [a] # x\n  - [b, c] # y\n", r#".arr[] |= (.[1:] | . + ["n"])"#, "arr:\n  - [n] # x\n  - [c, n] # y\n"),
+    ];
+    assert_rows(rows)
+}
+
 /// Pipes that are not followed a stage at a time: too many nodes, a target inside another, a `del`
 /// that renumbers the next target, a right side that reads another node, a condition on a comment.
 /// The items are alike, so that matching them by slot prints what yq does.
