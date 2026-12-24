@@ -125,6 +125,10 @@ fn test_9657_a_scalar_equal_to_the_anchor_is_no_alias() -> Result<()> {
             "[5,0]\n",
         ),
         (
+            ".h as $v | ($v | length) as $n | .z = 9 | .j = ($n) | .g = 5 | [.g, .j]",
+            "[5,0]\n",
+        ),
+        (
             ".h as $v | ($v | length) as $n | .z = 9 | .j = $n | .i = 5 | [.i, .j]",
             "[5,0]\n",
         ),
@@ -140,6 +144,16 @@ fn test_9657_a_scalar_equal_to_the_anchor_is_no_alias() -> Result<()> {
             ".s as $v | ($v | to_string) as $n | .z = 9 | .t = $n | .s = 5 | [.s, .t]",
             "[5,\"1\"]\n",
         ),
+    ])
+}
+
+#[test]
+fn test_9657_an_expression_over_the_scalar_may_hand_on_the_alias() -> Result<()> {
+    check(&[
+        (".c as $v | ($v | length) as $n | .z = 0 | .c |= ($n | select(false)) | .a = 5 | [.a, .c]", "[5,5]\n"),
+        (".c as $v | ($v | length) as $n | .z = 0 | .c = ($n | select(false)) | .a = 5 | [.a, .c]", "[5,5]\n"),
+        (".c as $v | ($v | not) as $n | .z = 0 | .c = ($n // .c) | .a = 5 | [.a, .c]", "[5,5]\n"),
+        (".h as $v | ($v | length) as $n | .z = 9 | .j = $n + 0 | .i = 5 | [.i, .j]", "[5,0]\n"),
     ])
 }
 

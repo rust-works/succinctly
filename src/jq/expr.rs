@@ -137,8 +137,10 @@ pub(crate) enum BoundLink {
     /// anchor bound before the filter's first write (#9135).
     Subtree(Rc<[BoundAlias]>),
     /// None: the variable is a new scalar computed from the node there (`$v | length`), so no
-    /// write reaches it, and writing it over an alias replaces the alias as a literal does (#9657).
-    Scalar,
+    /// write reaches it, and a write of the variable alone replaces an alias as a literal does. An
+    /// expression over it is still read by the node's own link, kept here (#9657).
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    Scalar(Box<Self>),
 }
 
 /// A bound variable's slot in the document for yq `del($v)` (#8454).
@@ -180,7 +182,10 @@ impl YqBindSlot {
         if let Self::Live(_, stamp) | Self::Detached(Some(stamp)) | Self::Built(Some(stamp)) =
             &mut self
         {
-            stamp.link = BoundLink::Scalar;
+            if !matches!(stamp.link, BoundLink::Scalar(_)) {
+                let of = core::mem::replace(&mut stamp.link, BoundLink::Unknown);
+                stamp.link = BoundLink::Scalar(Box::new(of));
+            }
         }
         self
     }
