@@ -15,11 +15,7 @@ fn test_9110_parent_shows_a_write_to_a_missing_node() -> Result<()> {
     for (doc, filter, want) in [
         (MAP, ".a.nope | select(true) | .x = 9 | parent", nope),
         (MAP, ".a.nope | select(. == null) | .x = 9 | parent", nope),
-        (
-            MAP,
-            ".a.nope | select(null == .q.r) | .x = 9 | parent",
-            nope,
-        ),
+        (MAP, ".a.nope | select(null == .) | .x = 9 | parent", nope),
         (
             MAP,
             ".a.nope | select(length == 0 and type == \"!!null\") | .x = 9 | parent",
@@ -27,7 +23,7 @@ fn test_9110_parent_shows_a_write_to_a_missing_node() -> Result<()> {
         ),
         (
             MAP,
-            ".a.nope | select(.q == 1 or tag == \"!!null\") | .x = 9 | parent",
+            ".a.nope | select(. == 1 or tag == \"!!null\") | .x = 9 | parent",
             nope,
         ),
         (
@@ -80,9 +76,16 @@ fn test_9110_parent_shows_a_write_to_a_missing_node() -> Result<()> {
         ),
         (
             LIST,
-            ".l[] | .nope | select(.z != 1) | .x = 9 | parent",
+            ".l[] | .nope | select(. == null) | .x = 9 | parent",
             both,
         ),
+        // A field read by a condition on nodes that are mappings.
+        (
+            LIST,
+            ".l[] | select(.nope == null and length != 5) | .nope | .x = 9 | parent",
+            both,
+        ),
+        (MAP, "select(.b == 2) | .a.nope | .x = 9 | parent", nope),
     ] {
         let (out, code) = run_yq_stdin(filter, doc, &[])?;
         assert_eq!(code, 0, "{filter} over {doc:?}");
@@ -91,20 +94,36 @@ fn test_9110_parent_shows_a_write_to_a_missing_node() -> Result<()> {
     Ok(())
 }
 
-/// Conditions and documents the route leaves alone: a write shown where yq has none, or in another
-/// place, would be worse than one that is not shown.
+/// Conditions and documents the route leaves alone, so that `parent` lacks the `9` they write: a
+/// write shown where yq has none, or in another place, would be worse than one that is not shown.
 #[test]
 fn test_9110_a_write_yq_does_not_make_is_not_shown() -> Result<()> {
     for (doc, filter) in [
-        // yq prints nothing for these three: the condition does not hold on the created node.
+        // yq prints nothing for these four: the condition does not hold on the created node.
         (MAP, ".a.nope | select(.q | not) | .x = 9 | parent"),
         (
             MAP,
             ".a.nope | select([.q] | length == 1) | .x = 9 | parent",
         ),
         (MAP, ".a.nope | select(. >= .q) | .x = 9 | parent"),
-        // An error in yq.
+        (
+            MAP,
+            ".a.nope | select(.[\"q\"] == null and . == null) | .x = 9 | parent",
+        ),
+        // Errors in yq.
+        (MAP, ".a.nope | select(.[0] == null) | .x = 9 | parent"),
         (MAP, ".a.nope[-1] | select(true) | .x = 9 | parent"),
+        // yq shows these writes. The bracket makes the node a mapping, so the second is `1: 9`.
+        (MAP, ".a.nope | select(.q == null) | .x = 9 | parent"),
+        (
+            MAP,
+            ".a.nope | select(.[\"q\"] == null) | .[1] = 9 | parent",
+        ),
+        // A longer path: yq picks one of the two nodes that `.nope.z` would.
+        (
+            LIST,
+            ".l[] | select(.nope[\"z\"] == null and .nope == null) | .nope | .x = 9 | parent",
+        ),
         // Here yq shows the write and keeps the merge key, which our write would expand.
         (
             "a:\n  <<: {q: 1}\n  k: 1\n",
@@ -112,7 +131,7 @@ fn test_9110_a_write_yq_does_not_make_is_not_shown() -> Result<()> {
         ),
     ] {
         let (out, _) = run_yq_stdin(filter, doc, &[])?;
-        assert!(!out.contains("x: 9"), "{filter} over {doc:?}: {out:?}");
+        assert!(!out.contains('9'), "{filter} over {doc:?}: {out:?}");
     }
     Ok(())
 }

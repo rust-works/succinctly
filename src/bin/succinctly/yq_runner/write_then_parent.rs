@@ -45,17 +45,23 @@ impl WriteThenParent<'_> {
         let Some((doc, _)) = docs.first() else {
             return Ok(None);
         };
-        let may_create = self.may_create(cursor);
+        let Some(spelled) = paths
+            .iter()
+            .map(|(path, _)| path_spells(doc, path))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        if spelled.iter().any(|at| matches!(at, Spelled::Missing))
+            && !self.may_create(cursor, sink)?
+        {
+            return Ok(None);
+        }
         let mut seen = std::collections::BTreeSet::new();
         let Some(mut targets) = paths
             .iter()
             .map(|(path, _)| {
-                let spelled = match path_spells(doc, path) {
-                    Some(Spelled::Node) => true,
-                    Some(Spelled::Missing) => may_create,
-                    None => false,
-                };
-                (spelled && seen.insert(format!("{path:?}")))
+                seen.insert(format!("{path:?}"))
                     .then(|| path_as_navigation(path))
                     .flatten()
             })
@@ -73,13 +79,38 @@ impl WriteThenParent<'_> {
 
     /// Whether a node that the document lacks may be a target (`.a.nope | select(true)`). yq creates
     /// it before it asks the `select`, so the conditions have to be ones that read the same on our
-    /// document, without it. A document with merge keys is left alone: the write expands them.
-    fn may_create<W: AsRef<[u64]> + Clone>(&self, cursor: YamlCursor<'_, W>) -> bool {
-        !succinctly::yaml::may_hold_merge_keys(cursor)
-            && self.nav.iter().all(|stage| match strip_parens(stage) {
-                Expr::Builtin(Builtin::Select(cond)) => reads_the_same_on_missing(cond),
-                _ => true,
-            })
+    /// document, without it ([`reads_the_same_on_missing`]). One that reads a field may do so only
+    /// where every node it is asked of is a mapping: a read of `.["q"]` turns a null node into a
+    /// mapping in yq, `.q` does not, and the two parse to the same expression. A document with
+    /// merge keys is left alone: the write expands them.
+    fn may_create<W: AsRef<[u64]> + Clone>(
+        &self,
+        cursor: YamlCursor<'_, W>,
+        sink: &mut ErrorSink,
+    ) -> Result<bool> {
+        if succinctly::yaml::may_hold_merge_keys(cursor) {
+            return Ok(false);
+        }
+        for (at, stage) in self.nav.iter().enumerate() {
+            let Expr::Builtin(Builtin::Select(cond)) = strip_parens(stage) else {
+                continue;
+            };
+            if reads_the_same_on_missing(cond, false) {
+                continue;
+            }
+            if !reads_the_same_on_missing(cond, true) {
+                return Ok(false);
+            }
+            let asked = match &self.nav[..at] {
+                [] => Expr::Identity,
+                before => pipe_of(before),
+            };
+            let nodes = eval_write_on_state(&None, cursor, &asked, sink)?;
+            if !nodes.iter().all(|(node, _)| node.as_object().is_some()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The write over the whole document, and the reads to run over what it leaves.
@@ -99,22 +130,23 @@ impl WriteThenParent<'_> {
 /// Whether `cond`, of a `select`, holds for a node that yq has just created where it holds for the
 /// `null` we read there. yq's own answers are uneven (`.q | not` and `[.q] | length == 1` do not
 /// hold, `. >= .q` does not, `.q == null` does), so this is the part checked against it: literals,
-/// `==` and `!=` of a literal with the node, a field of it or its `length`, `tag` or `type`, and
-/// `and` and `or` of those.
-fn reads_the_same_on_missing(cond: &Expr) -> bool {
-    fn plain_read(side: &Expr) -> bool {
-        match strip_parens(side) {
-            Expr::Identity
-            | Expr::Literal(_)
-            | Expr::Builtin(Builtin::Length | Builtin::Tag | Builtin::Type) => true,
-            other => static_nav_steps(other).is_some(),
-        }
-    }
+/// `==` and `!=` of a literal with the node or its `length`, `tag` or `type`, and `and` and `or` of
+/// those. With `fields` also a comparison with one field of the node, which is for a mapping only.
+/// Never an index (`.[0]`), which pads or creates a sequence in yq, or a longer path: `.q["r"]`
+/// turns a null `q` into a mapping.
+fn reads_the_same_on_missing(cond: &Expr, fields: bool) -> bool {
+    let plain_read = |side: &Expr| match strip_parens(side) {
+        Expr::Identity
+        | Expr::Literal(_)
+        | Expr::Builtin(Builtin::Length | Builtin::Tag | Builtin::Type) => true,
+        Expr::Field(_) => fields,
+        _ => false,
+    };
     let literal = |side: &Expr| matches!(strip_parens(side), Expr::Literal(_));
     match strip_parens(cond) {
         Expr::Literal(_) => true,
         Expr::And(left, right) | Expr::Or(left, right) => {
-            reads_the_same_on_missing(left) && reads_the_same_on_missing(right)
+            reads_the_same_on_missing(left, fields) && reads_the_same_on_missing(right, fields)
         }
         Expr::Compare {
             op: jq::CompareOp::Eq | jq::CompareOp::Ne,
