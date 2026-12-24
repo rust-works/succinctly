@@ -3713,6 +3713,11 @@ fn yq_read_as_null<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
     optional: bool,
 ) -> GenericResult<V> {
+    if !optional && matches!(expr, Expr::Builtin(Builtin::Keys)) {
+        return GenericResult::Error(EvalError::new(
+            "cannot get keys of !!null, keys only works for maps and arrays",
+        ));
+    }
     eval_on_owned::<S, V>(expr, OwnedValue::Null, optional, Reentry::REBUILT)
 }
 

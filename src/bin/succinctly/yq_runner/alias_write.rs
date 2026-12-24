@@ -450,7 +450,7 @@ pub(super) fn has_alias_write_remainder_shape(
 
 /// Serialize a written `(value, comments)` pair into sound YAML text for re-indexing into a live
 /// [`YamlCursor`], preserving anchors, aliases, merge keys, tags, styles and comments (#8717).
-fn serialize_for_reindex(value: &OwnedValue, comments: &CommentTree) -> String {
+pub(super) fn serialize_for_reindex(value: &OwnedValue, comments: &CommentTree) -> String {
     let mut value = value.clone();
     let mut comments = comments.clone();
     enforce_anchor_soundness_printed(&mut value, &mut comments, false, None);

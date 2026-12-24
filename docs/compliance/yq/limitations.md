@@ -6808,8 +6808,12 @@ ruled out), even though real yq supports every one of them:
   on a container (`a: !!null [1]`) is dropped by `-P` and kept by the default route, where yq
   turns the value into `null` on both ([#4111](https://github.com/rust-works/succinctly/issues/4111)).
   Evaluation reads such a container as `null`, as yq does, for field and index access, iteration, slices, `length`, `has`, `keys`, `map`, `to_entries` and truthiness (`//`, `select`, `not`), except that a document's root keeps its members, as in yq ([#3563](https://github.com/rust-works/succinctly/issues/3563)).
-  Still not matched: the other reads and the writes see the content, so over `a: !!null {b: 1}` `.a == null` is `false` (yq `true`), `..` descends into it, `to_json` errors, a pipe that reads `key`, `path` or `line` walks inside it, and `.a.b = 2` keeps the tag (yq writes a new mapping).
-  Reads made inside a write (`.c = (.a | length)`), through a binding (`.a as $x | $x | length`), and by `with_entries` or `map_values` see the content too.
+  A write below such a container, or an update of it (`.a.c = 2`, `.a.b |= f`, `del(.a.b)`, `.a += {..}`, `with(.a; ..)`), starts from that null too, so the content goes, as in yq: `a: !!null {b: 1}` / `.a.c = 2` gives `a: {c: 2}`.
+  The other containers tagged `!!null` in that document keep their content, where yq drops it from every one.
+  Such a write still sees the content, and keeps the tag, in a document with an alias or a `<<` merge key, under an `--eval-all` that evaluates the whole list at once and under `--split-exp`, in a program that reads `line`, `column` or `document_index`, on a document's root, and where the target is reached by anything but plain navigation (`(.a | select(.b)).c = 2`, `..`, `setpath`).
+  In a document that has a comment, a null such a `del` leaves is written `!!null null`, where yq writes the bare `!!null`.
+  Still not matched: the other reads see the content, so over `a: !!null {b: 1}` `.a == null` is `false` (yq `true`), `..` descends into it, `to_json` errors, and a pipe that reads `key`, `path` or `line` walks inside it.
+  Reads made inside a write to another node (`.c = (.a | length)`), through a binding (`.a as $x | $x | length`), and by `with_entries` or `map_values` see the content too.
   Matching those needs the same rule in every place that decides on its own whether a node is a container (`DocumentCursor::value()`, `stream_json_value`, the streaming printers, the YAML and `-P` emitters and the owned materializer), and a `!!null` tag on a collection is almost always a typo (#4111).
   A key's tag
   is kept when a write copies its mapping from a plain path (`.a = .b` over a tagged key in `.b`),
