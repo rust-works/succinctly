@@ -9577,6 +9577,7 @@ These still differ:
 - **`keys`, `to_entries` and the other reads of a key node print it without the style.**
   yq prints `- |-` / `  a` / `  b` for `keys` over the key above, where this prints `- "a\nb"` ([#5450](https://github.com/rust-works/succinctly/issues/5450)).
   `map(key)` and `[.[] | key]` keep key presentation (quoting, anchors, tags, flow style, `!!seq`, and key comments) across follow-up stages (`reverse`, `sort`, `sort_by`, `unique`, `unique_by`, slices, `map(.)`, `+`) and single-document `--eval-all`.
+  `sort`, `sort_by`, `unique` and `unique_by` after `keys` or `to_entries | map(.key)` keep it too, except where two listed keys share a text (a repeated key, or `"1"` beside `1`), which print plain.
   Multi-document `--eval-all` key listings, typed keys in `keys`/`to_entries`/`map(key) | sort` ([#9106](https://github.com/rust-works/succinctly/issues/9106)), and collection keys ([#6547](https://github.com/rust-works/succinctly/issues/6547)) remain open.
 - **`-P` over an anchored literal key writes `? &k "a\nb"`**, where yq keeps `? &k |-`.
 
