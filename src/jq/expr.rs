@@ -13,6 +13,8 @@ use alloc::vec::Vec;
 #[cfg(test)]
 use std::rc::{Rc, Weak};
 
+use core::cell::RefCell;
+
 use super::value::{NumberRepr, OwnedValue, SharableString};
 
 /// A `def`'s own parameter, carrying whether it was written with a
@@ -105,6 +107,20 @@ impl BindStamp {
 /// Alias or merge-key provenance inside a yq-bound node: `(rel_path, orig_anchor_key, is_merge)` (#9445).
 pub(crate) type BoundAlias = (Vec<OwnedValue>, Vec<u8>, bool);
 
+/// What the anchor of an alias a variable is bound to holds after the filter's last write, with
+/// the `alias_identity::write_count` of that write (#9201). Empty until one runs, and for good
+/// where the variable is no alias node itself.
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LiveAlias(pub(crate) Rc<RefCell<Option<(u32, OwnedValue)>>>);
+
+/// Two links to one anchor are the same link, whatever has been written since.
+impl PartialEq for LiveAlias {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// A bound node's alias link as the alias table saw it at the binding (#9051, #9445).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum BoundLink {
@@ -113,8 +129,9 @@ pub(crate) enum BoundLink {
     /// outer scope's table, or a slot the del walk rebuilt.
     Unknown,
     /// An alias of the anchor first read at this position (`alias_identity::position_key` of
-    /// its pristine definition, which no rebase moves).
-    Alias(Vec<u8>),
+    /// its pristine definition, which no rebase moves), and what that anchor holds now.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    Alias(Vec<u8>, LiveAlias),
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     Subtree(Rc<[BoundAlias]>),
 }
@@ -145,6 +162,23 @@ impl YqBindSlot {
             Self::Live(_, s) | Self::Detached(Some(s)) | Self::Built(Some(s)) => Some(s),
             _ => None,
         }
+    }
+
+    /// Whether the bound node was an alias.
+    pub(crate) fn is_alias(&self) -> bool {
+        self.stamp()
+            .is_some_and(|stamp| matches!(stamp.link, BoundLink::Alias(..)))
+    }
+
+    /// This slot for a variable that does not follow the anchor of the node there: a value
+    /// computed from the node (`$v | length`), or one read ahead of a write (#9201).
+    pub(crate) fn computed(mut self) -> Self {
+        if let Self::Live(_, stamp) = &mut self {
+            if let BoundLink::Alias(_, live) = &mut stamp.link {
+                *live = LiveAlias::default();
+            }
+        }
+        self
     }
 }
 

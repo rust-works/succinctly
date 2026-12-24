@@ -2763,10 +2763,10 @@ pub mod alias_identity {
         vec_with_capacity, Expr, MergeFlags, MergedMapping, MergedMember, MergedSlot, MergedSource,
         NumberRepr, ObjectMap, OwnedValue, RemovalOp, YqBindSlot, YqBindStep,
     };
-    use crate::jq::expr::{BindStamp, BoundAlias, BoundLink};
+    use crate::jq::expr::{BindStamp, BoundAlias, BoundLink, LiveAlias};
     use alloc::borrow::Cow;
     use alloc::boxed::Box;
-    use alloc::rc::Rc;
+    use alloc::rc::{Rc, Weak};
     use alloc::vec::Vec;
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
@@ -2781,6 +2781,10 @@ pub mod alias_identity {
         /// Post-evaluation surviving alias paths belonging to `def`.
         pub aliases: Vec<Vec<OwnedValue>>,
     }
+
+    /// An anchor's pristine position, and where a variable bound to an alias of it looks for what
+    /// the anchor holds now ([`LiveAlias`], #9201).
+    type Followed = (Vec<OwnedValue>, Weak<RefCell<Option<(u32, OwnedValue)>>>);
 
     /// One alias-sensitive write's view of which positions share a node.
     #[derive(Debug, Clone)]
@@ -2859,6 +2863,9 @@ pub mod alias_identity {
         external_merged: Vec<Vec<OwnedValue>>,
         /// Whether the navigated subtree root `[]` itself is an untouched alias node (#4223).
         root_is_alias: bool,
+        /// The anchors that variables follow through an alias, shared by the tables a write makes
+        /// of this one (#9201). A table of a subtree starts with none.
+        followed: Rc<RefCell<Vec<Followed>>>,
     }
 
     impl AliasTable {
@@ -2919,6 +2926,33 @@ pub mod alias_identity {
                 external_written: RefCell::new(Vec::new()),
                 external_merged: Vec::new(),
                 root_is_alias: false,
+                followed: Rc::default(),
+            }
+        }
+
+        /// Keeps `live` at what the anchor first read at `def` holds, for as long as a variable
+        /// has it (#9201).
+        fn follow(&self, def: &[OwnedValue], live: &LiveAlias) {
+            let mut followed = self.followed.borrow_mut();
+            // `.l[] as $v` binds once for each element: drop the ended bindings before growing.
+            if followed.len() == followed.capacity() {
+                followed.retain(|(_, live)| live.strong_count() > 0);
+            }
+            followed.push((def.to_vec(), Rc::downgrade(&live.0)));
+        }
+
+        /// Notes what each followed anchor holds in `doc`, which a write has just made.
+        fn note_followed(&self, doc: &OwnedValue) {
+            for (def, live) in self.followed.borrow().iter() {
+                let Some(live) = live.upgrade() else {
+                    continue;
+                };
+                let group = self.orig_defs.iter().position(|at| at == def);
+                if let Some(value) =
+                    group.and_then(|idx| get_value_at_path(doc, &self.groups[idx].0))
+                {
+                    *live.borrow_mut() = Some((write_count(), value));
+                }
             }
         }
 
@@ -2972,6 +3006,7 @@ pub mod alias_identity {
                 external_written: RefCell::new(next.external_written),
                 external_merged: self.external_merged.clone(),
                 root_is_alias: self.root_is_alias,
+                followed: Rc::clone(&self.followed),
                 ..table
             }
         }
@@ -3184,6 +3219,7 @@ pub mod alias_identity {
                 .filter_map(|p| rebase_path(p, ops))
                 .collect();
             table.root_is_alias = self.root_is_alias;
+            table.followed = Rc::clone(&self.followed);
             table.wrote.set(true);
             table.exploded.set(self.exploded.get());
             table.rebased = true;
@@ -7177,7 +7213,9 @@ pub mod alias_identity {
         match tv.yq_bind_slot.as_ref().and_then(YqBindSlot::stamp) {
             Some(st) => match &st.link {
                 BoundLink::Subtree(sub) => Some(Cow::Borrowed(sub.as_ref())),
-                BoundLink::Alias(def) => Some(Cow::Owned(vec![(Vec::new(), def.clone(), false)])),
+                BoundLink::Alias(def, _) => {
+                    Some(Cow::Owned(vec![(Vec::new(), def.clone(), false)]))
+                }
                 BoundLink::Unknown => None,
             },
             _ => None,
@@ -7469,9 +7507,23 @@ pub mod alias_identity {
             Expr::Pipe(vec![w, super::substitute_var_expr_yq(body, var, head)].into())
         }))
     }
+    /// What a variable bound to an alias reads now: its anchor's value, noted by the last write
+    /// (#9201). `None` where no write noted one, or one ran since that did not.
+    fn followed_value(tv: &super::Tracked) -> Option<OwnedValue> {
+        let BoundLink::Alias(_, live) = &tv.yq_bind_slot.as_ref()?.stamp()?.link else {
+            return None;
+        };
+        let noted = live.0.borrow();
+        let (writes, value) = noted.as_ref()?;
+        (*writes == write_count()).then(|| value.clone())
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn refresh_tracked(tv: &super::Tracked, doc: &OwnedValue) -> Option<OwnedValue> {
+        if let Some(value) = followed_value(tv) {
+            return Some(value);
+        }
         let bound = stale_aliases(tv)?;
         with_table(|tbl| {
             let (bases, mut seen, mut out) =
@@ -7505,9 +7557,12 @@ pub mod alias_identity {
         tv: &super::Tracked,
         input: &super::StandardJson<'_, W>,
     ) -> OwnedValue {
-        stale_aliases(tv)
-            .and_then(|_| super::to_owned::<YqSemantics, _>(input).ok())
-            .and_then(|doc| refresh_tracked(tv, &doc))
+        // Ahead of `input`, which is `null` for a stage that does not read `.` (`$v[0]`, `[$v]`).
+        followed_value(tv)
+            .or_else(|| {
+                stale_aliases(tv)?;
+                refresh_tracked(tv, &super::to_owned::<YqSemantics, _>(input).ok()?)
+            })
             .unwrap_or_else(|| tv.value.clone())
     }
 
@@ -8685,6 +8740,7 @@ pub mod alias_identity {
                 }
             });
         }
+        with_table(|table| table.note_followed(post));
     }
 
     fn mm_has_source_merge_key(mm: &MergedMapping) -> bool {
@@ -9158,7 +9214,7 @@ pub mod alias_identity {
                 // an alias stays one while its anchor still holds the bound value (#9051).
                 match &stamp.link {
                     BoundLink::Unknown => ValueSource::Read(None),
-                    BoundLink::Alias(def) => table
+                    BoundLink::Alias(def, _) => table
                         .orig_defs
                         .iter()
                         .position(|at| position_key(at).as_ref() == Some(def))
@@ -9443,12 +9499,19 @@ pub mod alias_identity {
     }
 
     /// The alias link of the node at a binding's slot, as the table sees it now (#9051, #9445).
-    pub(crate) fn bound_link(steps: &[YqBindStep]) -> BoundLink {
+    /// `is_node` says that the binding is that node, not a value computed from it: a variable that
+    /// is an alias node follows its anchor (#9201).
+    pub(crate) fn bound_link(steps: &[YqBindStep], is_node: bool) -> BoundLink {
         with_table(|table| {
             let path: Vec<OwnedValue> = steps.iter().map(bind_step_value).collect::<Option<_>>()?;
             if let Some(AliasLink::Group(idx)) = position_key(&path).and_then(|k| table.link_of(&k))
             {
-                return position_key(&table.orig_defs[idx]).map(BoundLink::Alias);
+                let def = &table.orig_defs[idx];
+                let live = LiveAlias::default();
+                if is_node {
+                    table.follow(def, &live);
+                }
+                return position_key(def).map(|key| BoundLink::Alias(key, live));
             }
             let mut out = Vec::new();
             extract_path_aliases(table, &[], &path, &mut out, 0);
@@ -9804,6 +9867,7 @@ pub mod alias_identity {
         if !rebased.merged_mappings.is_empty() {
             let _ = sync_merge_lists(&mut rebased, pre, post, Some((&table.merged_mappings, ops)));
         }
+        rebased.note_followed(post);
         TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(rebased)));
     }
 
@@ -12261,7 +12325,10 @@ pub mod alias_identity {
     pub(crate) const UNKNOWN_WRITES: u32 = u32::MAX;
 
     /// No link is known without a table.
-    pub(crate) fn bound_link(_steps: &[super::YqBindStep]) -> crate::jq::expr::BoundLink {
+    pub(crate) fn bound_link(
+        _steps: &[super::YqBindStep],
+        _is_node: bool,
+    ) -> crate::jq::expr::BoundLink {
         crate::jq::expr::BoundLink::Unknown
     }
 
@@ -120851,6 +120918,30 @@ pub(crate) fn substitute_bound_var_from_with_yq_slot<S: EvalSemantics>(
     )
 }
 
+/// Whether a pipe in `body` reads `$var` ahead of a write, or in the stage that makes it (#9201).
+///
+/// yq's empty-stage rule ([`yq_reemit_after_empty_stage`], `eval_yq_empty_context_pipe`) runs the
+/// stages of a pipe again, and a `with` reads its target twice. Such a read would then see the
+/// write of the first run, so a variable with one keeps the value it was bound to. A read that only
+/// follows writes is safe: the second run makes them again before it. A definition may be called
+/// on either side of a write, so any counts.
+#[cold]
+#[inline(never)]
+fn yq_reads_var_before_a_write(body: &Expr, var: &str) -> bool {
+    any_subexpr(body, &mut |e| match e {
+        Expr::FuncDef { .. } | Expr::FuncCall { .. } | Expr::DefCall { .. } => true,
+        Expr::Pipe(stages) => stages
+            .iter()
+            .position(|stage| super::deferred_bind::mentions_var(stage, var))
+            .is_some_and(|at| {
+                stages[at..]
+                    .iter()
+                    .any(alias_identity::expr_may_write_alias)
+            }),
+        _ => false,
+    })
+}
+
 /// [`substitute_bound_var_from_with_yq_slot`] also carrying an optional `--eval-all` document
 /// identity (`outer_doc`, #8454/#8963) for single-document live delete slots stamped onto inner
 /// [`Expr::YqAsWithOuter`] bindings.
@@ -120884,6 +120975,13 @@ pub(crate) fn substitute_bound_var_from_with_yq_slot_and_doc<S: EvalSemantics>(
             && matches!(bound, OwnedValue::Array(_) | OwnedValue::Object(_))
             && is_construction(bind_expr))
         .then(|| YqBindSlot::Built(alias_identity::bound_stamp_for_expr(bind_expr)))
+    });
+    let yq_bind_slot = yq_bind_slot.map(|slot| {
+        if slot.is_alias() && yq_reads_var_before_a_write(body, var_name) {
+            slot.computed()
+        } else {
+            slot
+        }
     });
     substitute_bound_var_at(
         bind_expr,

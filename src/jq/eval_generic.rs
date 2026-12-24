@@ -64200,6 +64200,7 @@ fn yq_inherited_bind_slot(expr: &Expr) -> InheritedBindSlot {
         if yq_bind_stage_preserves_slot(stage) {
             if !matches!(s, Expr::Identity | Expr::Builtin(Builtin::Select(_))) {
                 steps = None;
+                slot = slot.map(YqBindSlot::computed);
             }
         } else if yq_bind_stage_steps_child(stage) {
             match (steps.as_mut(), s) {
@@ -64299,12 +64300,31 @@ pub(crate) fn yq_bind_slot_from_origin<C: DocumentCursor>(
     yq_bind_slot_from_origin_with_base_path(expr, origin, base_cursor, None)
 }
 
-fn live_yq_bind_slot(steps: Vec<YqBindStep>) -> Option<YqBindSlot> {
+/// Whether a yq `as` source hands on a node of its input as it is, by navigation and `select`
+/// alone (#9201).
+fn yq_bind_source_is_node(expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    yq_flatten_bind_stages(expr, &mut stages);
+    stages.iter().all(|stage| {
+        matches!(
+            stage,
+            Expr::Identity
+                | Expr::Field(_)
+                | Expr::Index { .. }
+                | Expr::Iterate
+                | Expr::Builtin(Builtin::Select(_))
+        )
+    })
+}
+
+/// The slot of the binding `source as $v` at `steps`.
+fn live_yq_bind_slot(source: &Expr, steps: Vec<YqBindStep>) -> Option<YqBindSlot> {
     if steps.is_empty() && !yq_update_self_delete_is_armed() {
         crate::jq::eval::alias_identity::bound_stamp_for_expr(&Expr::Identity)
             .map(|s| YqBindSlot::Built(Some(s)))
     } else {
-        let link = crate::jq::eval::alias_identity::bound_link(&steps);
+        let is_node = yq_bind_source_is_node(source);
+        let link = crate::jq::eval::alias_identity::bound_link(&steps, is_node);
         Some(YqBindSlot::Live(
             steps,
             super::expr::BindStamp {
@@ -64336,7 +64356,7 @@ fn yq_bind_slot_from_origin_inner(
     match origin {
         Some(BindOrigin::Node { .. }) => {
             if let Some(steps) = origin_path {
-                return live_yq_bind_slot(steps);
+                return live_yq_bind_slot(expr, steps);
             }
         }
         Some(BindOrigin::Owned {
@@ -64363,7 +64383,7 @@ fn yq_bind_slot_from_origin_inner(
                     _ => return None,
                 }
             }
-            return live_yq_bind_slot(steps);
+            return live_yq_bind_slot(expr, steps);
         }
         Some(BindOrigin::Constructed(_)) | None => {}
     }
@@ -64374,7 +64394,7 @@ fn yq_bind_slot_from_origin_inner(
         None => Vec::new(),
     };
     full.extend(nav);
-    live_yq_bind_slot(full)
+    live_yq_bind_slot(expr, full)
 }
 
 fn yq_bind_slot_from_origin_with_base_path<C: DocumentCursor>(
