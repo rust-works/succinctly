@@ -3060,7 +3060,13 @@ A write inside an operand, a collection, a comma, a string interpolation, a `sel
 It is made before the whole expression, under the same limits, and where the parts evaluated before it answer the same after it.
 Such a write takes the presentation a write in front gives, even where it changes nothing that is printed: `(del(.n) | 1) as $x | .s` prints a flow list in block style and `select((.[0].n = 8 | true))` expands an inline `<<`, as `del(.n) | 1 as $x | .s` and a write ahead of the `select` do ([#9463](https://github.com/rust-works/succinctly/issues/9463)).
 So it is still dropped after a part that yq keeps as a copy of what the write changes (`{"a": .n, "b": (.n = 9 | 1)} as $x | .`), after a computed part other than arithmetic, a comparison or a construction (`(.s | length) + (.n = 9 | 1) | parent`), and where the write removes a node an earlier part named (`.n, (del(.n) | 1), .`).
-It is also dropped in the right side of a metadata write (`.n tag = (.s[0] = 9 | "!!str")`, [#9475](https://github.com/rust-works/succinctly/issues/9475)), in the second operand of `and`, `or` and `//`, in the argument of a builtin other than `select` and `map` (`has((.n = 9 | "n"))`), in an index (`.s[(.n = 0 | .n)]`), and under `--eval-all`.
+A write in the right side of `=` on a tag, style, anchor or comment stays too ([#9475](https://github.com/rust-works/succinctly/issues/9475)): `.n tag = (.s[0] = 9 | "!!str")` changes `.s[0]`.
+It is still dropped there where the target is not a fixed path of keys and indexes to a node that is there (`.s[] line_comment = (.s[0] = 9 | "c")`), where the metadata write is behind a navigation (`.m | .p tag = (.q[0] = 9 | "!!str")`), and where the right side is the write alone (`.n line_comment = (.s[0] = 9)`).
+So is one where the metadata write is part of a stage (`select(.n line_comment = (.s[0] = 9 | "c"))`, a binding's source, a collection, a comma or an operand) or is inside `|=` or `map`.
+So is one for `anchor =` or `alias =` on an alias, an anchored node or what holds one, and for `head_comment =`, `foot_comment =` or `comments =` where the write changes the target itself (`.m head_comment = (.m = 9 | "c")`).
+The limits of the paragraphs above hold there too: a write that replaces or removes the target, or meets it through an alias, is dropped.
+yq keeps the write in the cases of this paragraph that do not remove the target.
+It is also dropped in the second operand of `and`, `or` and `//`, in the argument of a builtin other than `select` and `map` (`has((.n = 9 | "n"))`), in an index (`.s[(.n = 0 | .n)]`), and under `--eval-all`.
 Over several nodes, each write is made before any of the expressions around them is evaluated: `.s[] | (. = 9 | 1) as $x | (parent | .[1] + 0)` over `s: [4, 6]` is `9`, `9` here and `6`, `9` in yq.
 
 ### String interpolation with a multi-valued `\(...)` slot — yq takes the first value only

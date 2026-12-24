@@ -8,6 +8,7 @@ use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use super::alias_identity::touches_shared_node;
 use super::rhs_writes::{keeps, leading_writes, shifts_a_shared_node, write_target_path, Place};
 use super::{
     any_subexpr, eval_owned_multi, flatten_components, flatten_stages, path_below, reads_no_input,
@@ -22,17 +23,23 @@ type Lifted = (Vec<Expr>, Expr);
 /// Whether `program` has a write that [`hoist`] may move, whatever the document.
 pub fn writes_inside<S: EvalSemantics>(program: &Expr) -> bool {
     any_subexpr(program, &mut |e| write_target_path(e).is_some())
-        && run::<S>(program, &Expr::Identity, None).is_some()
+        && run::<S>(program, &Expr::Identity, None, true).is_some()
 }
 
 /// `program` over `doc` with the writes inside its operands in front of the stages that hold them.
 pub fn hoist<S: EvalSemantics>(program: &Expr, doc: &OwnedValue) -> Option<Expr> {
-    run::<S>(program, &Expr::Identity, Some(doc))
+    run::<S>(program, &Expr::Identity, Some(doc), true)
 }
 
 /// `expr`, evaluated at the node `at` of `doc`, with its inner writes in front. With no `doc`, as if
-/// every check on the document passed.
-fn run<S: EvalSemantics>(expr: &Expr, at: &Expr, doc: Option<&OwnedValue>) -> Option<Expr> {
+/// every check on the document passed. `top`: whether `expr` is the filter itself, or a binding's
+/// body in it, rather than a part of a stage.
+fn run<S: EvalSemantics>(
+    expr: &Expr,
+    at: &Expr,
+    doc: Option<&OwnedValue>,
+    top: bool,
+) -> Option<Expr> {
     let mut doc = doc.map(Cow::Borrowed);
     let mut expr = Cow::Borrowed(expr);
     let (mut done, mut lifted) = (Vec::new(), false);
@@ -48,6 +55,7 @@ fn run<S: EvalSemantics>(expr: &Expr, at: &Expr, doc: Option<&OwnedValue>) -> Op
                     at: at.clone(),
                     doc: doc.as_deref(),
                     earlier: Vec::new(),
+                    top,
                 };
                 let Some(found) = scope.lift::<S>(&expr, false) else {
                     break;
@@ -89,6 +97,8 @@ fn run<S: EvalSemantics>(expr: &Expr, at: &Expr, doc: Option<&OwnedValue>) -> Op
 struct Earlier {
     place: Place,
     live: bool,
+    /// Whether no write may change the node itself.
+    pinned: bool,
 }
 
 struct Scope<'d> {
@@ -96,14 +106,19 @@ struct Scope<'d> {
     at: Expr,
     doc: Option<&'d OwnedValue>,
     earlier: Vec<Earlier>,
+    /// Whether the expression that is looked at next is a stage of the filter.
+    top: bool,
 }
 
 impl Scope<'_> {
     /// Takes the first write out of `expr`. `seen`: whether something reads the document after it.
     fn lift<S: EvalSemantics>(&mut self, expr: &Expr, seen: bool) -> Option<Lifted> {
+        // A part of a stage is not one, unless an arm below says so.
+        let top = core::mem::replace(&mut self.top, false);
         let mut out = expr.clone();
         let writes = match &mut out {
             Expr::Paren(inner) | Expr::Array(inner) => {
+                self.top = top && matches!(expr, Expr::Paren(_));
                 let (writes, rest) = self.lift::<S>(inner, seen)?;
                 **inner = rest;
                 writes
@@ -117,7 +132,7 @@ impl Scope<'_> {
                 }
                 // A binding holds a copy, so a write in the body stays there.
                 None if !any_subexpr(source, &mut |e| write_target_path(e).is_some()) => {
-                    **body = run::<S>(body, &self.at, self.doc)?;
+                    **body = run::<S>(body, &self.at, self.doc, top)?;
                     Vec::new()
                 }
                 None => return None,
@@ -146,7 +161,8 @@ impl Scope<'_> {
                 writes
             }
             Expr::Builtin(Builtin::Map(body)) => {
-                **body = run::<S>(body, &path_below(&self.at, &Expr::Iterate), self.doc)?;
+                let at = path_below(&self.at, &Expr::Iterate);
+                **body = run::<S>(body, &at, self.doc, false)?;
                 Vec::new()
             }
             Expr::Comma(items) => {
@@ -188,10 +204,32 @@ impl Scope<'_> {
                 Vec::new()
             }
             Expr::Update { path, filter } if is_path(path) => {
-                **filter = run::<S>(filter, &path_below(&self.at, path), self.doc)?;
+                let at = path_below(&self.at, path);
+                **filter = run::<S>(filter, &at, self.doc, false)?;
                 Vec::new()
             }
-            _ => return self.lift_stages::<S>(expr, seen),
+            // yq finds the target of `=`, then runs its right side over the document (#9475).
+            // Only as a stage at the root: the metadata pass refuses a write in front of a
+            // `select`, a binding's source or a navigation to the target.
+            Expr::MetaAssign {
+                target,
+                slot,
+                value,
+                is_update: false,
+            } if top && is_root(&self.at) && is_fixed_path(target) => {
+                // The value of a bare write is the whole document, which no slot takes.
+                if leading_writes(value, is_step).is_some_and(|(_, _, rest)| rest.is_empty()) {
+                    return None;
+                }
+                self.hold_target(target, *slot)?;
+                let (writes, rest) = self.lift::<S>(value, true)?;
+                **value = rest;
+                writes
+            }
+            _ => {
+                self.top = top;
+                return self.lift_stages::<S>(expr, seen);
+            }
         };
         Some((writes, out))
     }
@@ -233,6 +271,7 @@ impl Scope<'_> {
                     || !self.earlier.iter().all(|read| {
                         keeps(stage, &at, &read.place, doc)
                             && (read.live || !at.overlaps(&read.place))
+                            && !(read.pinned && at.reaches(&read.place))
                     })
                 {
                     return None;
@@ -265,6 +304,34 @@ impl Scope<'_> {
         Some((under(&nav, writes), flatten_components(left)))
     }
 
+    /// Notes the node at `target` that a metadata write of `slot` found. `None` where it is not
+    /// there yet, or where the slot cannot take the lifted write.
+    fn hold_target(&mut self, target: &Expr, slot: MetaSlot) -> Option<()> {
+        if let Some(doc) = self.doc {
+            let path = path_below(&self.at, target);
+            // A new anchor on an alias, or on what one names, would break the alias.
+            if matches!(slot, MetaSlot::Anchor | MetaSlot::Alias) && touches_shared_node(&path, doc)
+            {
+                return None;
+            }
+            let place = Place::new(path, doc)?;
+            if !place.lands(doc) || place.pads(doc) {
+                return None;
+            }
+            // These comments are placed by the node's kind, which a write of it may change.
+            let pinned = matches!(
+                slot,
+                MetaSlot::HeadComment | MetaSlot::FootComment | MetaSlot::Comments
+            );
+            self.earlier.push(Earlier {
+                place,
+                live: true,
+                pinned,
+            });
+        }
+        Some(())
+    }
+
     /// Notes what `expr`, evaluated before the write, reads. `None` where that cannot be told.
     fn hold(&mut self, expr: &Expr, live: bool) -> Option<()> {
         match expr {
@@ -285,7 +352,11 @@ impl Scope<'_> {
             _ if is_path(expr) => {
                 if let Some(doc) = self.doc {
                     let place = Place::new(path_below(&self.at, expr), doc)?;
-                    self.earlier.push(Earlier { place, live });
+                    self.earlier.push(Earlier {
+                        place,
+                        live,
+                        pinned: false,
+                    });
                 }
                 Some(())
             }
@@ -305,6 +376,29 @@ fn is_path(expr: &Expr) -> bool {
     let mut stages = Vec::new();
     flatten_stages(expr, &mut stages);
     stages.into_iter().all(is_step)
+}
+
+/// Whether `expr` is `.`, or keys and indexes from the start only: one node, however long a list is.
+fn is_fixed_path(expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_stages(expr, &mut stages);
+    stages.into_iter().all(|stage| {
+        matches!(
+            unwrap_paren(stage),
+            Expr::Field(_)
+                | Expr::Index {
+                    idx: 0..,
+                    key: None
+                }
+        )
+    })
+}
+
+/// Whether `at` is the document itself.
+fn is_root(at: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_stages(at, &mut stages);
+    stages.is_empty()
 }
 
 fn cloned(stages: &[&Expr]) -> Vec<Expr> {
