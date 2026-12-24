@@ -62893,7 +62893,7 @@ fn yq_descent_creation_path(path: &Expr) -> Option<Expr> {
     let (nav, rest) = stages.split_at(at);
     let selects = &rest[1..];
     let creatable = |stage: &&Expr| match stage {
-        Expr::Field(name) => !name.contains(['*', '?']),
+        Expr::Field(name) => name != "<<" && !name.contains(['*', '?']),
         Expr::Index { idx, key: None } => *idx >= 0,
         _ => false,
     };

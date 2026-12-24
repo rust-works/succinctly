@@ -224,3 +224,14 @@ fn jq_still_raises_the_right_side_8199() -> Result<()> {
     );
     Ok(())
 }
+
+/// A `<<` step is not created: the merge key stays.
+#[test]
+fn a_descent_below_a_merge_key_keeps_the_merge_8199() -> Result<()> {
+    let input = "x: &x {a: 2}\n<<: *x\nb: 1\n";
+    let (stdout, _, code) =
+        run_yq_stdin_with_stderr("(.\"<<\" | .. | select(. == 99)) = 5", input, &[])?;
+    assert_eq!(code, 0);
+    assert!(stdout.contains("<<: *x"), "{stdout}");
+    Ok(())
+}
