@@ -16276,9 +16276,10 @@ impl<'a> Parser<'a> {
     ///
     /// yq's brackets have precedence 50, which its operators do not exceed, so they apply to the
     /// last operand already read: `X | length()[0]` is `X | .[0] | length`, and a `.b` after them
-    /// reads the answer (#9176). `min` and `max` have precedence 40, under the 45 of the `.`
+    /// reads the answer, as does arithmetic, a comparison, `//` or `as` (`length()[0] + 1` is
+    /// `X | .[0] | length + 1`, #9176). `min` and `max` have precedence 40, under the 45 of the `.`
     /// operator, so `X | min().b` is `X | .b | min`. An operator of precedence 40 or more after the
-    /// traversal (`min().b + 1`, `min().b as $x`) goes inside `min` too: that is left alone, and
+    /// traversal (`min().b + 1`, `min()[0] as $x`) goes inside `min` too: that is left alone, and
     /// refused, as is a key that is computed.
     #[inline(never)]
     fn hoist_yq_min_max_traversal(&mut self, stages: &mut Vec<Expr>) -> Result<(), ParseError> {
@@ -16307,9 +16308,14 @@ impl<'a> Parser<'a> {
                 self.skip_ws();
                 let ends_the_operand = match self.peek() {
                     None | Some(',' | ')' | ']' | '}' | ';') => true,
-                    Some('.') => !loose,
+                    Some('.' | '+' | '-' | '*' | '/' | '%' | '<' | '>') => !loose,
                     Some('|') => self.peek_str(2) != "|=",
-                    _ => self.matches_keyword("and") || self.matches_keyword("or"),
+                    Some('=' | '!') => !loose && matches!(self.peek_str(2), "==" | "!="),
+                    _ => {
+                        self.matches_keyword("and")
+                            || self.matches_keyword("or")
+                            || (!loose && self.matches_keyword("as"))
+                    }
                 };
                 let fits = |t: &Expr| ends_the_operand && is_fixed_traversal(t);
                 if let Some(traversal) = traversal.filter(fits) {
