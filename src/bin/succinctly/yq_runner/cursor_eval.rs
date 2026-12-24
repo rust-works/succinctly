@@ -1210,119 +1210,6 @@ pub(super) fn top_level_comma_branches(expr: &Expr) -> Option<Vec<&Expr>> {
     Some(out)
 }
 
-/// The program and the encoder stage `run_yq` appended to it, if that is how `expr` ends and the encoder
-/// writes comments (`-o xml`, `-o lua`, #7156) or prints a node's own text (`-o shell`, `-o ini`, #7204).
-pub(super) fn split_comment_encoder(expr: &Expr) -> Option<(Expr, &YqOutputEncoder)> {
-    let Expr::Pipe(stages) = expr else {
-        return None;
-    };
-    let (last, prefix) = stages.split_last()?;
-    let Expr::Format(FormatType::YqOutput(encoder)) = last else {
-        return None;
-    };
-    if !jq::yq_encoder_writes_comments(encoder) && !jq::yq_encoder_reads_spelling(encoder) {
-        return None;
-    }
-    let inner = match prefix {
-        [only] => only.clone(),
-        _ => Expr::Pipe(prefix.to_vec().into()),
-    };
-    Some((inner, encoder))
-}
-
-/// The program and YAML encoder stage (`to_yaml`, `to_yaml(N)`, `@yaml`, or `tostring`) `expr`
-/// ends with, with its resolved indent width and whether it keeps a trailing line break (#6933).
-fn split_yaml_encoder(expr: &Expr) -> Option<(Expr, usize, bool)> {
-    let Expr::Pipe(stages) = expr else {
-        return None;
-    };
-    let (last, prefix) = stages.split_last()?;
-    let (indent, trailing_newline) = match last {
-        Expr::Format(FormatType::Yaml) => (2, true),
-        Expr::Format(FormatType::YqYaml(n)) => (jq::stream::yq_encoder_indent_width(*n), true),
-        Expr::Builtin(Builtin::ToString) => (jq::presentation_src::tostring_indent(), false),
-        _ => return None,
-    };
-    let inner = match prefix {
-        [only] => only.clone(),
-        _ => Expr::Pipe(prefix.to_vec().into()),
-    };
-    Some((inner, indent, trailing_newline))
-}
-
-/// Extracts `(NAV, explode(.))` when `expr` is a non-empty static navigation followed by
-/// `explode(.)` or `explode(..)` (#6933).
-fn split_static_nav_explode(expr: &Expr) -> Option<(Expr, &Expr)> {
-    let (nav, last) = split_static_nav_then_last(expr)?;
-    matches!(
-        last,
-        Expr::MetaAssign {
-            slot: MetaSlot::Explode,
-            target,
-            ..
-        } if matches!(strip_parens(target), Expr::RecursiveDescent)
-    )
-    .then(|| (pipe_of(&nav), last))
-}
-
-/// The `evaluate_yaml_cursor_in_document` expression to run for the prefix `inner` of a YAML
-/// encoder when it needs the document's presentation tree (#6933).
-fn yaml_encoder_doc_expr<W: AsRef<[u64]> + Clone>(
-    cursor: YamlCursor<'_, W>,
-    inner: &Expr,
-) -> Option<Expr> {
-    if let Some(written) = reorder_read_as_write(cursor, inner) {
-        return Some(written);
-    }
-    if is_alias_sensitive_assign(inner) || split_trailing_static_nav(inner).is_some() {
-        return Some(inner.clone());
-    }
-    if cursor.index().has_aliases() {
-        let (nav, explode) = split_static_nav_explode(inner)?;
-        return matches!(
-            eval_with_cursor_using::<YqSemantics, _>(&nav, cursor),
-            GenericResult::OneCursor(_)
-        )
-        .then(|| Expr::Pipe(vec![explode.clone(), nav].into()));
-    }
-    let (nav, _, _) = split_leading_static_nav(inner)?;
-    matches!(
-        eval_with_cursor_using::<YqSemantics, _>(&nav, cursor),
-        GenericResult::OneCursor(_)
-    )
-    .then(|| inner.clone())
-}
-
-/// The single `\(expr)` slot of a yq string interpolation when it runs against the live cursor
-/// to keep source style (#6933).
-fn single_interpolation_slot<'e, W: AsRef<[u64]> + Clone>(
-    expr: &'e Expr,
-    cursor: YamlCursor<'_, W>,
-) -> Option<&'e Expr> {
-    let Expr::StringInterpolation(parts) = expr else {
-        return None;
-    };
-    let [succinctly::jq::StringPart::Expr(slot)] = parts.as_slice() else {
-        return None;
-    };
-    match slot.as_ref() {
-        Expr::Pipe(stages)
-            if matches!(
-                stages.as_slice(),
-                [
-                    Expr::Array(_) | Expr::Object(_),
-                    Expr::Builtin(Builtin::ToString)
-                ]
-            ) =>
-        {
-            Some(slot.as_ref())
-        }
-        other => split_yaml_encoder(other)
-            .and_then(|(inner, _, _)| yaml_encoder_doc_expr(cursor, &inner))
-            .map(|_| other),
-    }
-}
-
 /// Returns `preamble` with explicit `---` marker lines stripped when `no_doc` is true (#4086).
 pub(super) fn preamble_for_output(preamble: &str, no_doc: bool) -> String {
     if no_doc {
@@ -1337,7 +1224,7 @@ pub(super) fn preamble_for_output(preamble: &str, no_doc: bool) -> String {
 
 /// Renders a YAML container with its presentation tree for `to_yaml`, `@yaml` or `tostring`
 /// (#6933).
-fn format_yaml_value_from_tree(
+pub(super) fn format_yaml_value_from_tree(
     value: &OwnedValue,
     tree: &CommentTree,
     indent: usize,
@@ -1454,7 +1341,7 @@ impl CoreRoute {
     }
 
     /// Results the caller encodes with a comment- or spelling-aware output encoder (#9489).
-    fn for_encoder(pristine_override: Option<(OwnedValue, CommentTree)>) -> Self {
+    pub(super) fn for_encoder(pristine_override: Option<(OwnedValue, CommentTree)>) -> Self {
         Self {
             pristine_override,
             places_held_comments: false,
@@ -1496,133 +1383,19 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         places_held_comments = false;
         keeps_scalar_tree = true;
     }
-    // #7156: `-o xml` writes the comments of the node it is given, and a write or a built value holds
-    // them in its presentation tree and not on a cursor. So the filter runs without its encoder, with
-    // comments, and each result is encoded with the tree it came with.
-    // A plain read is not taken here: the encoder reads its comments off the cursor, which keeps a
-    // detail the tree does not (the line break a blank line leaves under a head comment).
-    if let Some((inner, encoder)) = split_comment_encoder(expr).filter(|(inner, encoder)| {
-        pristine_override.is_none()
-            && (is_alias_sensitive_assign(inner)
-                || reshape_presentation::needed(inner)
-                || reshape_presentation::navigation_construction(inner)
-                // #8629: a `reverse`, `unique` or `unique_by` of the document's own sequence keeps
-                // the header `-o=props` writes, as `sort` does. The other encoders that write
-                // comments are not taken here: they read what they print off the cursor.
-                || (matches!(encoder, YqOutputEncoder::Props { .. })
-                    && matches!(split_reorder_read(inner), Some((None, _)))))
-    }) {
-        let results = evaluate_yaml_cursor_core(
-            cursor,
-            &inner,
-            sink,
-            true,
-            strip_style,
-            sort_keys,
-            CoreRoute::for_encoder(pristine_override),
-        )?;
-        let mut encoded = Vec::with_capacity(results.len());
-        for (value, tree) in results {
-            match jq::format_yq_encoder_from_tree(encoder, &value, &tree, Some(&cursor)) {
-                Ok(text) => encoded.push((OwnedValue::String(text.into()), CommentTree::empty())),
-                // The results before the one the encoder refuses are printed (#6923).
-                Err(e) => {
-                    sink.report(DiagStyle::Yq, &e, &no_location());
-                    break;
-                }
-            }
-        }
-        return Ok(encoded);
-    }
-    // #6933: a reshape, flow-sequence reorder, write, or `explode(.)` piped into `to_yaml`,
-    // `@yaml` or `tostring` evaluates its prefix with comments so style, comments and anchors
-    // survive encoding.
-    let mut allow_nav_meta_fallthrough = false;
-    if let Some((inner, indent, trailing_newline)) = split_yaml_encoder(expr)
-        .filter(|_| !cursor.index().is_json_sourced() && pristine_override.is_none())
-    {
-        let doc_expr = yaml_encoder_doc_expr(cursor, &inner);
-        if doc_expr.is_some()
-            || reshape_presentation::needed(&inner)
-            || matches!(split_reorder_read(&inner), Some((None, _)))
-        {
-            let run_expr = doc_expr.as_ref().unwrap_or(&inner);
-            let reports_before = sink.report_count();
-            let results = if doc_expr.is_some() {
-                let out = evaluate_yaml_cursor_in_document(
-                    cursor, run_expr, sink, true, false, sort_keys,
-                )?;
-                clear_last_dom_origins();
-                out
-            } else {
-                evaluate_yaml_cursor_core(
-                    cursor,
-                    run_expr,
-                    sink,
-                    true,
-                    false,
-                    sort_keys,
-                    CoreRoute::for_encoder(None),
-                )?
-            };
-            if sink.report_count() > reports_before {
-                return Ok(Vec::new());
-            }
-            if results
-                .iter()
-                .all(|(v, _)| matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_)))
-            {
-                let scalar_tree = || {
-                    if !trailing_newline
-                        && !strip_style
-                        && (keeps_scalar_tree
-                            || WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst))
-                    {
-                        CommentTree::leaf(NodeMeta::empty().with_style("double"))
-                    } else {
-                        CommentTree::empty()
-                    }
-                };
-                return Ok(results
-                    .into_iter()
-                    .map(|(v, tree)| {
-                        let text = format_yaml_value_from_tree(&v, &tree, indent, trailing_newline);
-                        let mut s = jq::SharableString::from(text);
-                        if !trailing_newline {
-                            jq::tostring_style::mark(&mut s);
-                        }
-                        (OwnedValue::String(s), scalar_tree())
-                    })
-                    .collect());
-            }
-            // Non-container results from `NAV | explode(.)` or scalar metadata writes fall
-            // through to value encoding without triggering `#2679` on the outer encoder pipe.
-            allow_nav_meta_fallthrough = doc_expr.is_some();
-        } else {
-            allow_nav_meta_fallthrough = split_static_nav_explode(&inner).is_some();
-        }
-    } else if let Some(slot) = single_interpolation_slot(expr, cursor)
-        .filter(|_| !cursor.index().is_json_sourced() && pristine_override.is_none())
-    {
-        let reports_before = sink.report_count();
-        let results = evaluate_yaml_cursor_core(
-            cursor,
-            slot,
-            sink,
-            need_comments,
-            strip_style,
-            sort_keys,
-            CoreRoute::for_encoder(None),
-        )?;
-        if results.is_empty() && sink.report_count() == reports_before && sink.halted().is_none() {
-            return Ok(vec![(OwnedValue::String("".into()), CommentTree::empty())]);
-        }
-        return Ok(results
-            .into_iter()
-            .take(1)
-            .map(|(v, _)| (v, CommentTree::empty()))
-            .collect());
-    }
+    let encoder_inputs = EncoderInputs {
+        need_comments,
+        strip_style,
+        sort_keys,
+        keeps_scalar_tree,
+        overridden: pristine_override.is_some(),
+    };
+    let allow_nav_meta_fallthrough = match encoder_route(cursor, expr, sink, encoder_inputs)? {
+        EncoderRoute::Done(results) => return Ok(results),
+        EncoderRoute::Continue {
+            allow_nav_meta_fallthrough,
+        } => allow_nav_meta_fallthrough,
+    };
     // Snapshot alias-sync context from the pristine document *before*
     // evaluation, only when it could possibly matter (#711): an
     // assignment-family expression against a document that actually has
