@@ -373,13 +373,18 @@ fn copies_nodes(expr: &Expr) -> bool {
             ..
         }
         | Expr::Builtin(
-            Builtin::Pick(_)
-            | Builtin::Omit(_)
-            | Builtin::ToEntries
-            | Builtin::WithEntries(_)
-            | Builtin::Flatten
-            | Builtin::FlattenDepth(_),
+            Builtin::Pick(_) | Builtin::ToEntries | Builtin::WithEntries(_) | Builtin::Flatten,
         ) => true,
+        // `omit([])` and `flatten(0)` have nothing to do, and answer the node itself.
+        Expr::Builtin(Builtin::Omit(keys)) => matches!(
+            strip_parens(keys),
+            Expr::Array(items) if !matches!(&**items, Expr::Comma(none) if none.is_empty())
+        ),
+        Expr::Builtin(Builtin::FlattenDepth(depth)) => matches!(
+            strip_parens(depth),
+            Expr::Literal(Literal::Int(depth) | Literal::NumberLiteral(NumberRepr::Int(depth), _))
+                if *depth != 0
+        ),
         // `. *= {..}` replaces the root by the merged copy.
         Expr::CompoundAssign {
             op: AssignOp::Add | AssignOp::Mul(_),
