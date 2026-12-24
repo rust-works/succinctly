@@ -337,8 +337,8 @@ struct IntoFirstFile {
     front_matter: Option<FrontMatterMode>,
     document: Option<usize>,
     check_readback: bool,
-    /// The files whose front-matter body the run printed.
-    bodies_written: Vec<usize>,
+    /// Whether the run printed the front-matter body.
+    body_written: bool,
 }
 
 impl IntoFirstFile {
@@ -347,11 +347,11 @@ impl IntoFirstFile {
         rewind_kept_inputs();
         let format = resolve_run_input_format(self.input_format, &self.files);
         let mut sources = Vec::new();
-        for file in &self.files {
+        for (at, file) in self.files.iter().enumerate() {
             let (documents, _) = gather_input_sources(
                 std::slice::from_ref(file),
                 format,
-                self.front_matter,
+                self.front_matter.filter(|_| at == 0),
                 false,
                 self.output_format,
                 false,
@@ -365,26 +365,16 @@ impl IntoFirstFile {
     /// Why the YAML to be written does not read back, if it does not.
     fn unreadable(&self) -> Result<Option<succinctly::yaml::YamlError>> {
         let mut yaml = self.output.borrow().clone();
-        // A front matter's body is the input's own text, not YAML to read back.
-        // Each printed body is read as the separator its closing line is. The last one ends the
-        // output, so they are found from the end: a body that is only that line is otherwise any
-        // separator.
-        if self.front_matter.is_some() {
+        // A front matter's body is the input's own text, not YAML to read back: it is read as the
+        // separator its closing line is.
+        if self.body_written {
             let sources = self.sources()?;
-            let mut end = yaml.len();
-            for &file in self.bodies_written.iter().rev() {
-                let Some(body) = sources[file]
-                    .first()
-                    .and_then(|(_, _, body, ..)| body.as_ref())
-                else {
-                    continue;
-                };
-                if let Some(at) = yaml[..end]
-                    .windows(body.len())
-                    .rposition(|w| w == body.as_slice())
-                {
+            let body = sources[0]
+                .first()
+                .and_then(|(_, _, body, ..)| body.as_ref());
+            if let Some(body) = body {
+                if let Some(at) = yaml.windows(body.len()).position(|w| w == body.as_slice()) {
                     yaml.splice(at..at + body.len(), *b"---\n");
-                    end = at;
                 }
             }
         }
@@ -411,27 +401,12 @@ impl IntoFirstFile {
             }
         }
         let mut output = self.output.borrow().clone();
-        // yq writes the first file's body after the first results printed, whichever input they
-        // are from. Here each body follows its own input's results, so a first file that selected
-        // nothing would lose its body.
-        if !self.bodies_written.contains(&0) {
+        // A first file whose results, and every later file's, were empty keeps its body (#8908).
+        if !self.body_written {
             if let Some(body) = sources[0]
                 .first()
                 .and_then(|(_, _, body, ..)| body.as_ref())
             {
-                // A later file's body that ends the output without a line break would run into
-                // this one (#9308). A result that ends it, under `-o=xml` say, is left as yq
-                // writes it.
-                let unterminated = self
-                    .bodies_written
-                    .last()
-                    .and_then(|&file| sources[file].first()?.2.as_ref())
-                    .is_some_and(|last| {
-                        !matches!(last.last(), None | Some(b'\n' | b'\r')) && output.ends_with(last)
-                    });
-                if unterminated {
-                    output.extend_from_slice(front_matter::body_line_ending(body));
-                }
                 output.extend_from_slice(body);
             }
         }
@@ -1009,7 +984,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             front_matter: args.front_matter,
             document: args.document,
             check_readback: check_inplace_yaml_readback,
-            bodies_written: Vec::new(),
+            body_written: false,
         });
     }
     // Read before the #5450 fold below, which moves a navigation inside an array, and before the `-o`

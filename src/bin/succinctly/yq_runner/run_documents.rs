@@ -180,7 +180,7 @@ fn collect_results(
     })
 }
 
-/// Prints the collected results with their separators, and each `--front-matter=process` body.
+/// Prints the collected results with their separators, and the `--front-matter=process` body.
 /// Returns whether one of them is a match, for `-e`.
 fn print_results(
     input: DocumentsInput<'_>,
@@ -220,22 +220,25 @@ fn print_results(
     // tracks this correctly, see `yaml_doc_streamed` in the fast-path
     // arm of `run_yq_inner`) or -- for `-o=auto` specifically, pre-#1493 -- never
     // satisfied the `Yaml` check here at all).
-    // For --front-matter=process: each file's own leading/closing ---
-    // fences wrap its transformed front matter, followed by its
-    // untouched body (carried alongside `input_sources`).
+    // For --front-matter=process: the first file's untouched body (carried alongside its source)
+    // follows the first results printed, whichever file they are from, as yq writes it (#9209).
     let mut split_doc_state = SplitDocState::new(has_split_doc);
     let mut any_yaml_doc_output = false;
-    // A front matter that a closing line ends is printed with its body, and without origins.
-    let any_body = input_sources
-        .iter()
-        .any(|(_, _, body, ..)| body.as_ref().is_some_and(|body| !body.is_empty()));
+    let mut pending_body = input_sources
+        .first()
+        .and_then(|(_, _, body, ..)| body.as_deref())
+        .filter(|body| !body.is_empty());
+    // The break a printed body lacks, owed to whatever is printed after it: yq glues the two.
+    let mut owed_break: Option<&[u8]> = None;
     for (file_idx, doc_results) in all_results.into_iter().enumerate() {
         // #2427: a file after the first printed result's separates every result, not only a
         // document's first.
         let every_result = results_are_input_documents && any_yaml_doc_output;
-        let front_matter_body = input_sources
-            .get(file_idx)
-            .and_then(|(_, _, body, ..)| body.as_ref());
+        // #8908: yq writes no body when the front matter's own filter failed (an `-o` encoder
+        // that refuses it included).
+        if file_idx == 0 && failed_files.first() == Some(&true) {
+            pending_body = None;
+        }
         let later = input_sources
             .get(file_idx)
             .is_some_and(|source| !glue_leading_marker_for(args.eval_all, source.4));
@@ -256,12 +259,13 @@ fn print_results(
             .map(std::mem::take)
             .unwrap_or_default();
         let mut file_origins_iter = file_origins.iter();
-        // #8908: yq writes the body after a filter's results, so not when the filter
-        // failed (an `-o` encoder that refuses the front matter included) or selected
-        // nothing.
-        let body_follows = !failed_files.get(file_idx).copied().unwrap_or(false)
-            && doc_results.iter().any(|results| !results.is_empty());
         for results in doc_results {
+            let printed = !results.is_empty();
+            if printed {
+                if let Some(line_ending) = owed_break.take() {
+                    writer.write_all(line_ending)?;
+                }
+            }
             // #2427: each result is separated by its own document and file, as yq's printer
             // separates it, where the route read them.
             let mut origins = file_origins_iter
@@ -272,7 +276,6 @@ fn print_results(
                     per_result_origin
                         && file_output_config.output_format == OutputFormat::Yaml
                         && !output_config.no_doc
-                        && !any_body
                 });
             // Add document separator in YAML mode for multi-doc,
             // between YAML-resolved documents only, not before the
@@ -294,8 +297,6 @@ fn print_results(
                 && file_output_config.output_format == OutputFormat::Yaml
                 && !output_config.no_doc
                 && is_multi_doc
-                // An empty body is a front matter nothing closes, so nothing else separates it.
-                && front_matter_body.is_none_or(Vec::is_empty)
                 && any_yaml_doc_output;
             // #1709 code review: deferred to `output_value` itself
             // under `-0`, same reason as the `--eval-all`/`--inplace`
@@ -373,23 +374,16 @@ fn print_results(
                 }
                 first_result_in_doc = false;
             }
-        }
-        if let Some(body) = front_matter_body.filter(|body| body_follows && !body.is_empty()) {
-            let line_ending = front_matter::body_line_ending(body);
-            // The body starts with the closing line, written as the input had it (#6910).
-            writer.write_all(body)?;
-            if let Some(plan) = into_first_file.as_mut() {
-                plan.bodies_written
-                    .extend(input_sources.get(file_idx).map(|source| source.4));
-            }
-            // A body with no trailing line break would otherwise run
-            // straight into the next file's opening fence (or whatever
-            // follows), corrupting the stream -- ensure one separates
-            // them, matching this body's own line-ending convention. The
-            // last file's own text is left as it was, as yq leaves it
-            // (#6910).
-            if file_idx + 1 < input_sources.len() && !body.ends_with(b"\n") {
-                writer.write_all(line_ending)?;
+            if let Some(body) = pending_body.filter(|_| printed) {
+                pending_body = None;
+                // The body starts with the closing line, written as the input had it (#6910).
+                writer.write_all(body)?;
+                if let Some(plan) = into_first_file.as_mut() {
+                    plan.body_written = true;
+                }
+                if !matches!(body.last(), Some(b'\n' | b'\r')) {
+                    owed_break = Some(front_matter::body_line_ending(body));
+                }
             }
         }
     }

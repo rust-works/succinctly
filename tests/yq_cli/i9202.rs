@@ -1,6 +1,6 @@
-//! #9202: with `--front-matter` and several files, a later file that cannot be split (a bad
-//! document or a byte-order mark before the `---`) fails the run after the files before it are
-//! evaluated, as a later file that cannot be read does (#9173). `succinctly yq` used to fail
+//! #9202: with `--front-matter` and several files, a later file that does not parse (a bad
+//! document or a byte-order mark before `--- a: 1`; read as plain YAML since #9209) fails the run
+//! after the files before it are evaluated, as a later file that cannot be read does (#9173). `succinctly yq` used to fail
 //! before evaluating any file. Every expected output was captured from yq v4.53.3.
 
 use std::process::Command;
@@ -32,7 +32,7 @@ fn run(mode: &str, filter: &str, second: &str) -> Result<(String, i32)> {
 }
 
 #[test]
-fn a_later_file_that_cannot_be_split_leaves_the_earlier_result_9202() -> Result<()> {
+fn a_later_file_that_cannot_be_parsed_leaves_the_earlier_result_9202() -> Result<()> {
     for (mode, filter, want) in [
         ("extract", ".", "---\na: 1\n"),
         ("extract", ".a = 9", "---\na: 9\n"),

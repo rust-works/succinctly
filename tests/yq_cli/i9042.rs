@@ -336,6 +336,6 @@ fn the_first_files_body_is_never_lost_9042() -> Result<()> {
     expect_first(
         &[flags, ".x = \"a: b\" | .x", "bare.md", "g.md"],
         &[bare, g],
-        "a: b\n---\na: b\n---\n",
+        "a: b\n---\n---\na: b\n---\na: b\n",
     )
 }
