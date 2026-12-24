@@ -577,7 +577,10 @@ fn selects_by_tag(target: &Expr) -> bool {
 
 /// `expr` with the left side of its write (or the argument of its `del`) replaced by what
 /// `retarget` makes of it, or `None` when `expr` is not a write or `retarget` declines (#5479).
-fn retarget_write(expr: &Expr, retarget: &mut dyn FnMut(&Expr) -> Option<Expr>) -> Option<Expr> {
+pub(super) fn retarget_write(
+    expr: &Expr,
+    retarget: &mut dyn FnMut(&Expr) -> Option<Expr>,
+) -> Option<Expr> {
     Some(match expr {
         Expr::Paren(inner) => retarget_write(inner, retarget)?,
         Expr::Assign { path, value } => Expr::Assign {

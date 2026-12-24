@@ -601,7 +601,7 @@ pub(super) fn reads_parent(path: &Expr) -> bool {
 
 /// Whether running `path` again over the document as it came in may name other nodes than the write
 /// did: it reads input, the clock, chance or another file, or presentation, which that copy lacks.
-fn rereads_differently(path: &Expr) -> bool {
+pub(super) fn rereads_differently(path: &Expr) -> bool {
     jq::walk::contains_builtin(path, |b| {
         matches!(
             b,
