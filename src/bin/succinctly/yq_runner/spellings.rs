@@ -549,7 +549,10 @@ fn append_path(expr: &Expr) -> Option<&Expr> {
 /// marker lands nowhere, `None` when the write cannot be run.
 #[cold]
 #[inline(never)]
-fn parent_write_targets(path: &Expr, pristine: &OwnedValue) -> Option<Vec<Vec<MetaPathStep>>> {
+pub(super) fn parent_write_targets(
+    path: &Expr,
+    pristine: &OwnedValue,
+) -> Option<Vec<Vec<MetaPathStep>>> {
     fn marked(
         value: &OwnedValue,
         marker: &OwnedValue,
@@ -589,6 +592,11 @@ fn parent_write_targets(path: &Expr, pristine: &OwnedValue) -> Option<Vec<Vec<Me
         &mut targets,
     );
     Some(targets)
+}
+
+/// Whether `path` reads `parent` anywhere.
+pub(super) fn reads_parent(path: &Expr) -> bool {
+    jq::walk::contains_builtin(path, |b| matches!(b, Builtin::Parent | Builtin::ParentN(_)))
 }
 
 /// Whether running `path` again over the document as it came in may name other nodes than the write
@@ -649,8 +657,7 @@ fn drop_text_at_computed_targets(
     if tagged_text_targets(path).is_some() || rereads_differently(path) {
         return false;
     }
-    let through_parent =
-        jq::walk::contains_builtin(path, |b| matches!(b, Builtin::Parent | Builtin::ParentN(_)));
+    let through_parent = reads_parent(path);
     let targets = if through_parent {
         parent_write_targets(path, pristine)
     } else if write_regions(path, None).is_some() {
