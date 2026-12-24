@@ -60522,10 +60522,13 @@ pub(crate) fn yq_del_empty_slice_error(target: &Expr) -> Option<(Expr, EvalError
         return None;
     }
     let error = yq_del_walk_error(&OwnedValue::array(), rest)?;
-    Some((
-        Expr::pipe(prefix.iter().map(delete_step_expr).collect()),
-        error,
-    ))
+    // `Expr::pipe` of nothing is an empty pipe, which answers a value rather than the cursor.
+    let node = if prefix.is_empty() {
+        Expr::Identity
+    } else {
+        Expr::pipe(prefix.iter().map(delete_step_expr).collect())
+    };
+    Some((node, error))
 }
 
 /// Classifies a resolved `del()` path against real yq's chained-slice rules

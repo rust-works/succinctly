@@ -121,6 +121,7 @@ fn test_del_through_a_slice_of_a_non_string_scalar_fails_like_yq_4569() -> Resul
         ("del(.mg.k[0:2].x)", field),
         ("del(.al2[0:2].x)", field),
         (".a | del(.[0:2].x)", field),
+        (".l[] | del(.[0:2].x)", field),
         (".m | del(.n[0:2].x)", field),
         ("del(.a[0:2].x) | .q", field),
         ("del(.a[0:2][-1])", index),
