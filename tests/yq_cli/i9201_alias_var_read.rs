@@ -102,13 +102,32 @@ fn test_9201_a_scope_with_aliases_of_its_own_does_not_answer_for_the_variable() 
 }
 
 #[test]
-fn test_9201_stages_run_again_over_an_empty_context_read_the_bound_value() -> Result<()> {
+fn test_9201_stages_run_again_over_an_empty_context_read_what_they_did_before() -> Result<()> {
     check(
         DOC,
-        &[(
-            ".c as $v | select($v[0] == 1) | .a[0] = 7 | .z | select(false) | {\"k\": 5}",
-            "{\"k\":5}\n",
-        )],
+        &[
+            (
+                ".c as $v | select($v[0] == 1) | .a[0] = 7 | .z | select(false) | {\"k\": 5}",
+                "{\"k\":5}\n",
+            ),
+            (
+                ".c as $v | .z = 5 | (select($v[0] == 1) | .a[0] = 7 | [.z] | select(.[0] == null)) \
+                 as $i ireduce (0; . + 1)",
+                "0\n",
+            ),
+            (
+                ".c as $v | .a[0] = 7 | [.z | select($v[0] == 1) | 3]",
+                "[3]\n",
+            ),
+            (
+                ".c as $v | .a[0] = 7 | [.z | select($v[0] == 7) | 3]",
+                "[3]\n",
+            ),
+            (
+                ".c as $v | .a[0] = 7 | [select($v[0] == 1) | .z = 5 | [3]]",
+                "[[]]\n",
+            ),
+        ],
     )
 }
 
@@ -117,9 +136,20 @@ fn test_9201_recorded_limitations() -> Result<()> {
     check(
         DOC,
         &[
-            // yq: `7` for both.
+            // yq: `7` for each.
             (".c as $v | .a | .[0] = 7 | $v[0]", "1\n"),
             (". as $v | .a[0] = 7 | $v.c[0]", "1\n"),
+            // The variable is read ahead of the write.
+            (".c as $v | select($v[0] == 1) | .a[0] = 7 | $v[0]", "1\n"),
+            (
+                ".c as $v | with(select($v[0] == 1); .a[0] = 7) | $v[0]",
+                "1\n",
+            ),
         ],
+    )?;
+    // yq: `[7,2]`. The variable is read ahead of the write, and `.d` has an alias of its own.
+    check(
+        "a: &x [1, 2]\nc: *x\ny: &y [5]\nd: {a: *y, b: *y}\n",
+        &[(".c as $v | .z = $v[1] | .a[0] = 7 | .d | $v", "[5]\n")],
     )
 }

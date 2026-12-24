@@ -7518,20 +7518,6 @@ pub mod alias_identity {
         (*writes == write_count()).then(|| value.clone())
     }
 
-    /// Forgets what the followed anchors hold, before stages that may have written them run again
-    /// from the document they started from (#9201).
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn forget_followed() {
-        with_table(|table| {
-            for (_, live) in table.followed.borrow().iter() {
-                if let Some(live) = live.upgrade() {
-                    *live.borrow_mut() = None;
-                }
-            }
-        });
-    }
-
     #[cold]
     #[inline(never)]
     pub(crate) fn refresh_tracked(tv: &super::Tracked, doc: &OwnedValue) -> Option<OwnedValue> {
@@ -12345,9 +12331,6 @@ pub mod alias_identity {
     ) -> crate::jq::expr::BoundLink {
         crate::jq::expr::BoundLink::Unknown
     }
-
-    /// No variable follows an anchor without a table.
-    pub(crate) fn forget_followed() {}
 
     pub(crate) fn expr_may_write_alias(_: &Expr) -> bool {
         false
@@ -120935,6 +120918,30 @@ pub(crate) fn substitute_bound_var_from_with_yq_slot<S: EvalSemantics>(
     )
 }
 
+/// Whether a pipe in `body` reads `$var` ahead of a write, or in the stage that makes it (#9201).
+///
+/// yq's empty-stage rule ([`yq_reemit_after_empty_stage`], `eval_yq_empty_context_pipe`) runs the
+/// stages of a pipe again, and a `with` reads its target twice. Such a read would then see the
+/// write of the first run, so a variable with one keeps the value it was bound to. A read that only
+/// follows writes is safe: the second run makes them again before it. A definition may be called
+/// on either side of a write, so any counts.
+#[cold]
+#[inline(never)]
+fn yq_reads_var_before_a_write(body: &Expr, var: &str) -> bool {
+    any_subexpr(body, &mut |e| match e {
+        Expr::FuncDef { .. } | Expr::FuncCall { .. } | Expr::DefCall { .. } => true,
+        Expr::Pipe(stages) => stages
+            .iter()
+            .position(|stage| super::deferred_bind::mentions_var(stage, var))
+            .is_some_and(|at| {
+                stages[at..]
+                    .iter()
+                    .any(alias_identity::expr_may_write_alias)
+            }),
+        _ => false,
+    })
+}
+
 /// [`substitute_bound_var_from_with_yq_slot`] also carrying an optional `--eval-all` document
 /// identity (`outer_doc`, #8454/#8963) for single-document live delete slots stamped onto inner
 /// [`Expr::YqAsWithOuter`] bindings.
@@ -120968,6 +120975,13 @@ pub(crate) fn substitute_bound_var_from_with_yq_slot_and_doc<S: EvalSemantics>(
             && matches!(bound, OwnedValue::Array(_) | OwnedValue::Object(_))
             && is_construction(bind_expr))
         .then(|| YqBindSlot::Built(alias_identity::bound_stamp_for_expr(bind_expr)))
+    });
+    let yq_bind_slot = yq_bind_slot.map(|slot| {
+        if slot.is_alias() && yq_reads_var_before_a_write(body, var_name) {
+            slot.computed()
+        } else {
+            slot
+        }
     });
     substitute_bound_var_at(
         bind_expr,

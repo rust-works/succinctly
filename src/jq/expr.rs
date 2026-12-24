@@ -164,8 +164,14 @@ impl YqBindSlot {
         }
     }
 
-    /// This slot for a value computed from the node there (`$v | length`), which later writes to
-    /// the node do not change (#9201).
+    /// Whether the bound node was an alias.
+    pub(crate) fn is_alias(&self) -> bool {
+        self.stamp()
+            .is_some_and(|stamp| matches!(stamp.link, BoundLink::Alias(..)))
+    }
+
+    /// This slot for a variable that does not follow the anchor of the node there: a value
+    /// computed from the node (`$v | length`), or one read ahead of a write (#9201).
     pub(crate) fn computed(mut self) -> Self {
         if let Self::Live(_, stamp) = &mut self {
             if let BoundLink::Alias(_, live) = &mut stamp.link {

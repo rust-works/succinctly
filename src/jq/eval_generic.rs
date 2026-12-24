@@ -37583,8 +37583,6 @@ fn eval_yq_empty_context_pipe<S: EvalSemantics, V: DocumentValue>(
         {
             continue;
         }
-        // The stages below run again from `value`, where a variable reads no write of theirs yet.
-        super::eval::alias_identity::forget_followed();
         // Did the context reaching stage `at` hold anything? Asked of the stages before it alone,
         // so a `with_dtf` scope among them is declined as it is in the whole pipe (#8076).
         let mut context_seen = false;
