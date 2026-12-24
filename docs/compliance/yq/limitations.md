@@ -4869,24 +4869,27 @@ Two consequences worth naming:
   Also unchanged: `|=` (`(.zz | select(.)) |= 5` on `{}` is `{}` here and `{"zz":null}` in yq, as the walked steps are not created
   by the update route), and a path that walks through an alias (`(.b.p | select(.)) = 1` on `b: *x` creates `p` on the anchor's
   node in yq; the shortcut declines while an alias table is installed, so the previous route runs).
-- A right side that reads the assignment's **own target** still diverges, because
-  succinctly has no node identity (the same limitation the anchor/alias section above
-  records). Real yq's right-side candidates are pointers into the document, so writing
-  through one and then assigning it to itself is a no-op; succinctly collects values and
-  applies the last. Live on `x: 5` (v4.53.3):
+- A right side that names the assignment's **own target** in a later branch of a comma agrees with yq since
+  [#9421](https://github.com/rust-works/succinctly/issues/9421), and one that reaches it another way still diverges,
+  because succinctly has no node identity (the same limitation the anchor/alias section above records).
+  Real yq's right-side candidates are pointers into the document, so writing one and then assigning the target
+  to itself is a no-op: `.a = (7, .a)` is `.a = 7`, and `.a = (.b, .a)` is `.a = .b`.
+  succinctly drops such a branch from the program when the left side is one static path and the branch spells the same path.
+  The write then keeps the comments, tag, anchor and style that the assignment without the branch keeps.
+  This is done where a run evaluates a file, stdin or `-n` document by document, `--split-exp` and `-i` on YAML included.
+  It is not done under `--slurp`, `-R`, `-i` on JSON input or `--eval-all`, for a program given to `eval`, or in the library: there the branch is still read as the value before the write.
+  `--eval-all` over one document so answers `a: 1` for `.a = (7, .a)` on `a: 1`, where yq answers `a: 7`; over several documents yq writes another document's `.a`, and succinctly agrees.
+  succinctly collects values and applies the last, so these still answer the pre-write value
+  (on `a: 1`, `b: 5`, `l: [3, 4]`, against yq v4.53.3):
 
-  | filter                | real yq   | succinctly |
-  |-----------------------|-----------|------------|
-  | `.x = (1, .x)`        | `{"x":1}` | `{"x":5}`  |
-  | `.x = (1, .x, 2, .x)` | `{"x":2}` | `{"x":5}`  |
-  | `.x = (.x, 1)`        | `{"x":1}` | `{"x":1}`  |
+  | filter                           | real yq    | succinctly |
+  |----------------------------------|------------|------------|
+  | `.l[1] = (7, .l[-1])`            | `l: [3,7]` | `l: [3,4]` |
+  | `.a = (7, .a?)`                  | `a: 7`     | `a: 1`     |
+  | `.a = (7, (. \| .a))`            | `a: 7`     | `a: 1`     |
+  | `.a = (7, (select(true) \| .a))` | `a: 7`     | `a: 1`     |
 
-  Pre-existing on an existing target, and #2481 extends it to a *vivified* one, where
-  succinctly used to agree by coincidence: `.x = (1, .x)` on `a: 1` was `x: 1` only
-  because the absent `.x` read contributed nothing at all. Now that the target exists,
-  the read yields the vivified `null` and last-wins stores it (`x: null`, against yq's
-  `x: 1`). Pinned in both shapes in
-  `test_yq_assign_rhs_reading_its_own_target_lacks_node_identity_2481`.
+  A left side that names several nodes (`.["a","b"] = (7, .a)`, `.m[] = (7, .m.k)`) keeps the same difference.
 
 ### An update filter's evaluation position — resolved (#2522); one `parent` row still diverges
 

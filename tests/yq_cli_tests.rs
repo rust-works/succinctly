@@ -53954,36 +53954,17 @@ fn test_yq_assign_vivify_multi_output_rhs_and_per_node_update_2481() -> Result<(
     Ok(())
 }
 
-/// #2481's remaining gap, pinned as succinctly's own answer rather than as
-/// parity: real yq's right-side candidates are *pointers into the document*,
-/// so a right side that reads the assignment's own target aliases the node
-/// the write is about to change, and assigning that node to itself is a
-/// no-op rather than a re-read of the pre-write value.
-///
-/// Live on `x: 5` (v4.53.3): `.x = (1, .x)` is `{"x":1}` -- the write of `1`
-/// mutates the very node the second candidate points at, so the second
-/// write stores `1` again. succinctly has no node identity (the same
-/// limitation the anchor/alias section of `docs/compliance/yq/limitations.md`
-/// records), so its collected right side is `[1, 5]` and the last value
-/// wins: `{"x":5}`.
-///
-/// That divergence is **pre-existing** -- `x: 5` is unchanged by #2481 -- but
-/// #2481 does extend it to a *vivified* target, where succinctly used to
-/// agree by coincidence: `.x = (1, .x)` on `a: 1` was `x: 1` only because
-/// the absent `.x` read contributed nothing at all, leaving `[1]`. Now that
-/// the target exists, the read yields the vivified `null` and the last-wins
-/// rule stores it. Pinned in both shapes so the gap cannot close silently.
+/// A right side that names the assignment's own target after an earlier branch: real yq's
+/// right-side candidates are pointers into the document, so assigning the target to itself is a
+/// no-op rather than a re-read of the pre-write value (#9421). Captured from yq v4.53.3.
 #[test]
-fn test_yq_assign_rhs_reading_its_own_target_lacks_node_identity_2481() -> Result<()> {
+fn test_yq_assign_rhs_naming_its_own_target_is_a_no_op_2481() -> Result<()> {
     for (doc, filter, want) in [
-        // Pre-existing: yq `{"x":1}`.
-        ("x: 5\n", r".x = (1, .x)", r#"{"x":5}"#),
-        // Pre-existing: yq `{"x":2}`.
-        ("x: 5\n", r".x = (1, .x, 2, .x)", r#"{"x":5}"#),
-        // Agrees with yq: the last output is not a self-reference.
+        ("x: 5\n", r".x = (1, .x)", r#"{"x":1}"#),
+        ("x: 5\n", r".x = (1, .x, 2, .x)", r#"{"x":2}"#),
         ("x: 5\n", r".x = (.x, 1)", r#"{"x":1}"#),
-        // Extended by #2481: yq `{"a":1,"x":1}`.
-        ("a: 1\n", r".x = (1, .x)", r#"{"a":1,"x":null}"#),
+        // #2481 vivifies `.x` before the right side runs.
+        ("a: 1\n", r".x = (1, .x)", r#"{"a":1,"x":1}"#),
     ] {
         let (out, stderr, code) =
             run_yq_stdin_with_stderr(filter, doc, &["-o", "json", "-I", "0"])?;
