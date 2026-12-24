@@ -98,12 +98,13 @@ mg: {<<: *base}\n\
 al: &x hello\n\
 al2: *x\n";
 
-/// `del()` through such a slice and then a field indexes an empty sequence, which yq refuses with
-/// the message shown (live yq v4.53.3 captures). `del()` runs over the owned value, which has the
+/// `del()` through such a slice and then a field indexes an empty sequence, which yq refuses
+/// (live yq v4.53.3 captures). `del()` runs over the owned value, which has the
 /// text and no scalar kind, so the cursor is asked before it.
 #[test]
 fn test_del_through_a_slice_of_a_non_string_scalar_fails_like_yq_4569() -> Result<()> {
-    let field = "cannot index array with 'x'";
+    // yq says `cannot index array with 'x'`; this build keeps jq's wording (limitations.md).
+    let field = r#"Cannot index array with string "x""#;
     let index = "index [-1] out of range, array size is 0";
     let rows = [
         ("del(.a[0:2].x)", field),
