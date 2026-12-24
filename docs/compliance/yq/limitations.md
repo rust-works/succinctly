@@ -4705,7 +4705,7 @@ One in the body of a binding there (`.a |= (1 as $v | (select(false) | [1]), key
 Since [#9421](https://github.com/rust-works/succinctly/issues/9421) a collect in such a filter whose stage after the empty one is `error` of a bare `key`, `path`, `parent` or `parent(n)` raises `aborted` in both (`.a |= [select(false) | error(path)]`).
 So does one with a later stage that builds a value of its own (`.a |= [select(false) | error(key) | 1]`), in an update's filter.
 Not on the right side of `=` there, which is evaluated here for a target yq drops unread: `with(.a; . = [select(false) | error(key) | 1])` writes `[1]` here where yq raises.
-Nor where the `error` stands in a parenthesized pipe, or the collect in a binding's body: `.a |= [select(false) | (error(key) | 1)]` and `.a |= (1 as $v | [select(false) | error(key) | 1])` write `[1]` here where yq raises.
+Nor where the `error` stands in a parenthesized pipe: `.a |= [select(false) | (error(key) | 1)]` writes `[1]` here where yq raises.
 Conversely, a `|=` on a missing key inside something yq only reads, such as `.a |= select(.zz |= [select(false) | error(key) | 1])`, raises `aborted` here where yq succeeds, as a plain `error` there already did.
 Outside a collect such an `error` still raises nothing here, as in any write's right side (`.a |= ((select(false) | error(key)), 2)` writes `2`).
 Since #9421 a union of a read and a literal re-emits the literal alone (`.a |= ((select(false) | (key, 3)), key)` writes `3`), and the reads around a pipe that re-emitted keep their position where another part of the filter navigates before it reads its own: `.a |= {"w": (.zz[]? | [key]), "x": key}` writes `{"w": [], "x": "a"}` in both, where the write was lost here.
