@@ -17456,6 +17456,28 @@ fn yq_error_of_position_aborts(written: &Expr) -> Option<Expr> {
     })
 }
 
+/// The error the collect `[inner]`, whose body answered something, raises in yq instead (#9421): in
+/// an update's filter, after an empty stage the `error` of a position
+/// ([`yq_error_of_position_aborts`]) declines, and a later stage of the body's pipe re-emitted in
+/// its place (`.a |= [select(false) | error(key) | 1]` wrote `[1]`). The body ran to its end, so
+/// nothing reached that `error`, which would have raised.
+///
+/// Not on the right side of `=`, which is evaluated here for a target yq drops unread
+/// (`with(.a; .n.x = [select(false) | error(key) | 1])` over a scalar `n`).
+#[inline(never)]
+fn yq_collect_skipped_error(inner: &Expr) -> Option<Expr> {
+    if !yq_rhs_reemit::in_update_filter() {
+        return None;
+    }
+    let Expr::Pipe(stages) = unwrap_paren(inner) else {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: the caller keeps a context only for a pipe (`yq_pipe_may_reemit`)"
+    };
+    let written = yq_rhs_reemit::as_written(stages).ok()??;
+    yq_error_of_position_aborts(&written)?;
+    let aborted = Expr::Literal(Literal::String("aborted".into()));
+    Some(Expr::Error(Some(Box::new(aborted))))
+}
+
 /// Evaluate array construction.
 fn eval_array_construction<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     inner: &Expr,
@@ -17469,15 +17491,21 @@ fn eval_array_construction<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // `[3]` over a computed array as over the document (#6943).
     let context = (S::TAG == EvalTag::Yq && yq_pipe_may_reemit(inner)).then(|| [value.clone()]);
     match collect_array_items::<W, S>(inner, value, optional) {
-        Ok(items) if items.is_empty() => {
-            match context.and_then(|context| yq_collect_reemit::<W, S>(inner, &context, optional)) {
+        Ok(items) => {
+            let reemitted = context.and_then(|context| {
+                if items.is_empty() {
+                    yq_collect_reemit::<W, S>(inner, &context, optional)
+                } else {
+                    yq_collect_skipped_error(inner).filter(|_| !optional)
+                }
+            });
+            match reemitted {
                 Some(reemitted) => {
                     eval_array_construction::<W, S>(&reemitted, StandardJson::Null, optional)
                 }
                 None => QueryResult::Owned(OwnedValue::array_from(items)),
             }
         }
-        Ok(items) => QueryResult::Owned(OwnedValue::array_from(items)),
         Err(escape) => escape,
     }
 }
@@ -24923,6 +24951,12 @@ mod yq_rhs_reemit {
             let _ = read_only;
             false
         }
+    }
+
+    /// Whether the innermost scope is an update filter's (or the whole program's) and not a right
+    /// side's; never without `std`.
+    pub(super) fn in_update_filter() -> bool {
+        active(|| false)
     }
 
     /// Whether `rhs` holds a loop or a user function, either of which can run a body again on what
