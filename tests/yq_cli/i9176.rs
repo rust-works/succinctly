@@ -106,11 +106,9 @@ fn an_update_through_the_traversal_9176() -> Result<()> {
 #[test]
 fn what_is_not_modelled_stays_refused_9176() -> Result<()> {
     for filter in [
-        // yq: `.l[0] | length`.
-        ".l | length()[0]",
+        // yq: `.l[0] | parent` and so on, read for other operators (i9176_brackets.rs).
         ".l | parent()[0]",
-        ".l | @json()[0]",
-        ".l | from_entries()[0].b",
+        ".l | to_json()[0]",
         ".t | root().b",
         "del(.t | root().b)",
         // Refused by yq too.
