@@ -1,4 +1,4 @@
-//! `--split-exp`: every document evaluated on its own, and each result written to a file of its own.
+//! `--split-exp`: every document evaluated on its own, and each result written to its own file.
 
 use super::*;
 
@@ -45,13 +45,13 @@ pub(super) fn run(
     // Handle --split-exp: write each result to its own file (named by
     // evaluating `split_expr` against it, with `$index` bound to its
     // zero-based output index) instead of stdout. `--front-matter` is
-    // rejected in combination above, so no extraction step is needed
+    // rejected in combination by `refuse_conflicting_flags`, so no extraction step is needed
     // here; the input-gathering below otherwise mirrors the standard
     // path (`run_documents::run`).
     let mut output_index: i64 = 0;
     let mut written_split_files = SplitFiles::new(split_exp_format, split_encoder.cloned());
 
-    // `--front-matter` is rejected in combination above, so every
+    // `--front-matter` is rejected in combination, so every
     // gathered body is `None` here.
     let (input_sources, validate_exit_code) = match pregathered {
         Some(gathered) => gathered,
@@ -69,11 +69,12 @@ pub(super) fn run(
     // already written independently of the others (the loop below)
     // -- process whatever passed and report the failure once done,
     // instead of losing every earlier file's already-valid output.
+    // `validate_exit_code` is that failure, returned below.
 
     let mut global_doc_index: usize = 0;
     'files: for (bytes, format, _, after_bom, file_index) in &input_sources {
         enter_gathered_front_matter(*file_index);
-        // #2839: see the `'m2_files` loop.
+        // #2839: see the `'m2_files` loop of `run_yq_inner`.
         if stream_tail_error_pending() {
             break;
         }

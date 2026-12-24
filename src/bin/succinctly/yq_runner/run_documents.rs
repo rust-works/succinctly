@@ -113,7 +113,7 @@ fn collect_results(
 
         // Yaml/Auto and Json both go through the same cursor-native
         // evaluator now (#1398) -- see the matching comment on the
-        // `--split-exp` loop of `run_yq_inner` for why (JSON is a YAML subset;
+        // loop of `run_split::run` for why (JSON is a YAML subset;
         // routing it through `YamlIndex`/`mark_json_sourced` keeps
         // duplicate-key handling format-independent, unlike the old
         // `parse_input`/`evaluate_input` eager-`OwnedValue` path).

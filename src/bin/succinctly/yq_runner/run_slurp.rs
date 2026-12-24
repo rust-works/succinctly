@@ -1,5 +1,5 @@
-//! `--raw-input`, with and without `--slurp`, and `--slurp`: the arms whose input is a list of lines,
-//! the whole text, or one array of every document.
+//! `--raw-input` and `--slurp`: the arms whose input is each line or the whole text as a string,
+//! or one array of every document.
 
 use super::*;
 
@@ -118,7 +118,7 @@ pub(super) fn run(
     // Handle --slurp: collect all documents from all inputs into an array
 
     // Collect input sources. `--front-matter` (extract only here; process
-    // mode is rejected above since a slurped array can't reattach a body
+    // mode is rejected by `refuse_conflicting_flags` since a slurped array can't reattach a body
     // per input file) is applied before validation, since the raw
     // file bytes (e.g. Markdown) aren't valid standalone YAML.
     let (input_sources, validate_exit_code) = gather_input_sources(
@@ -160,7 +160,7 @@ pub(super) fn run(
             enter_gathered_front_matter(file_index);
             // #2276: no `mark_json_sourced()` call here anymore --
             // `can_slurp_fast_path` now requires `!any_input_is_json`
-            // (see its own doc comment), so every source reaching this
+            // (see its comment in `run_yq_inner`), so every source reaching this
             // branch is genuine YAML; `_format` is unused here for that
             // reason (still threaded through so the loop's tuple shape
             // matches `input_sources`'s own type unchanged).
@@ -169,7 +169,7 @@ pub(super) fn run(
             // documents, so no header is ever printed on this path.
             let mut index = build_yq_source(&bytes, after_bom)
                 .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?;
-            index.render_merges_through_aliases_only(); // #4987, see the stdin site
+            index.render_merges_through_aliases_only(); // #4987, see the driver's stdin site
             note_synthesized_empty(&mut index); // #5008
             parsed_sources.push((bytes, index));
         }
@@ -258,7 +258,7 @@ pub(super) fn run(
         // source, if they all agree (confirmed live: an all-JSON slurp
         // renders JSON, an all-YAML slurp renders YAML). A genuinely
         // mixed-format slurp falls back to Yaml, the same "nothing
-        // single to match" treatment as `--raw-input` above -- real
+        // single to match" treatment as `--raw-input` in `run_raw` -- real
         // yq's own mixed-format `-o=auto --slurp` renders each element
         // in its own source format, a much deeper per-element behavior
         // this fix doesn't attempt to replicate (pinned as a known gap

@@ -124,7 +124,7 @@ use sinks::*;
 /// see [`AsciiEscapeWriter`]'s own comment for that argument. What it buys is
 /// that the flag cannot be missed at one of the streamers' three separate
 /// string-writing routes (`stream_json_string` and the two quoted-scalar
-/// transcoders); what it costs is that every JSON write route *in this file*
+/// transcoders); what it costs is that every JSON write route of `yq_runner`
 /// has to go through this macro instead. Since `can_stream_json_output_style`
 /// no longer excludes `--ascii-output`, a route that skipped it would stream
 /// raw UTF-8 under the flag.
@@ -1500,7 +1500,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // fix each of them for `--ascii-output` separately before that local
     // existed, and #1700 then removed the flag from the predicate entirely
     // once the escaping moved to the sink. This route's own `json_ascii!`
-    // wrap is on its `stream_json_sequence` call below.
+    // wrap is on its `stream_json_sequence` call in `run_slurp::run`.
     //
     // `fast_path_json_comma_safe` (#2276, see its own doc comment above):
     // same reasoning as `can_inplace_fast_path`'s identical addition --
