@@ -143373,7 +143373,33 @@ fn yq_del_detaches_builtin(builtin: &Builtin, check_args: Option<&[&str]>) -> bo
 /// `select(...)`/`filter(...)` conditions that read differently on expanded `OwnedValue` under
 /// `#8020`) fall back to the general resolver.
 fn yq_del_walk_admitted(expr: &Expr) -> bool {
-    yq_del_walk_admitted_in(expr, &[], false)
+    yq_del_walk_admitted_in(expr, &[], false) || yq_del_ends_in_list_map(expr)
+}
+
+/// Whether `expr` is admitted only because a target in it ends in a `map` over the list of members
+/// ([`yq_del_map_over_the_list`]). Only at the end of a target: the walk runs the body once per
+/// member and keeps every answer, where yq builds `{}`, `env(X)`, `now` and `$v` once per list and
+/// answers a union's repeated node once, so a later stage would read a different array.
+fn yq_del_ends_in_list_map(expr: &Expr) -> bool {
+    if native_stack_exhausted() {
+        return false;
+    }
+    match expr {
+        Expr::Paren(inner) | Expr::Optional(inner) => yq_del_ends_in_list_map(inner),
+        Expr::Comma(branches) => branches.iter().all(yq_del_walk_admitted),
+        Expr::Pipe(stages) => {
+            let admitted = |s: &Expr| yq_del_walk_admitted_in(s, &[], false);
+            let split = stages.len().saturating_sub(2);
+            if let Some(body) = yq_del_map_over_the_list(&stages[split..]) {
+                stages[..split].iter().all(admitted) && yq_del_walk_admitted_in(body, &[], true)
+            } else {
+                stages.split_last().is_some_and(|(last, prefix)| {
+                    prefix.iter().all(admitted) && yq_del_ends_in_list_map(last)
+                })
+            }
+        }
+        _ => false,
+    }
 }
 
 #[inline(never)]
@@ -144008,6 +144034,11 @@ fn yq_del_walk_empty_context(
             let mut current = Vec::new();
             let mut i = 0;
             while i < stages.len() && current.is_empty() {
+                // yq's `map` over no node answers none, where its `if` rewrite would not.
+                if !mode.is_subexpr() && yq_del_map_over_the_list(&stages[i..]).is_some() {
+                    i += 2;
+                    continue;
+                }
                 if let Some(branch) = match_yq_var_stage_once_branch(&stages[i..]) {
                     let prefix_nodes =
                         yq_del_walk_empty_context(branch.prefix, doc, optional, mode)?;
@@ -145197,6 +145228,64 @@ fn yq_del_walk_map(
     Ok(out)
 }
 
+/// The `[.[] | f]` of a `map(f)` the parser answers over the list of members (#6770), where
+/// `stages` starts with that pair ([`super::parser::is_yq_map_over_the_list`]).
+fn yq_del_map_over_the_list(stages: &[Expr]) -> Option<&Expr> {
+    match stages {
+        [head, last, ..] if super::parser::is_yq_map_over_the_list(head, last) => match head {
+            Expr::If { then_branch, .. } => match then_branch.as_ref() {
+                Expr::Array(body) => Some(body),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// [`yq_del_walk_map`] for a `map` over the list of members (#4476): a node with members answers a
+/// parentless array of `body` run over it, and any other node is answered as `map(.)` answers it.
+#[inline(never)]
+fn yq_del_walk_map_over_the_list(
+    body: &Expr,
+    nodes: Vec<YqDelNode>,
+    doc: &mut OwnedValue,
+    optional: bool,
+    mode: YqDelWalkMode,
+) -> Result<Vec<YqDelNode>, EvalEscape> {
+    let mut out = Vec::new();
+    for node in nodes {
+        let has_members = matches!(node.value(doc), OwnedValue::Array(a) if !a.is_empty())
+            || matches!(node.value(doc), OwnedValue::Object(m) if !m.is_empty());
+        if !has_members {
+            out.extend(yq_del_walk_map(
+                &Expr::Identity,
+                vec![node],
+                doc,
+                optional,
+                mode,
+            )?);
+            continue;
+        }
+        let mapped = match yq_del_walk_expr_inner(
+            body,
+            vec![node],
+            doc,
+            false,
+            YqDelWalkMode::Subexpr {
+                absent_field_is_null: false,
+            },
+        ) {
+            Ok(ns) => ns,
+            Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
+            Err(other) => return Err(other),
+        };
+        let vals: Vec<OwnedValue> = mapped.into_iter().map(|n| n.value(doc).clone()).collect();
+        out.push(YqDelNode::parentless(OwnedValue::Array(vals.into())));
+    }
+    Ok(out)
+}
+
 /// Evaluates yq's `filter(cond)` during `del()` (#4476): always produces a `Parentless` array,
 /// vivifying `null` to `[]` and running `select(cond)` only on non-empty containers.
 /// `inner` is the parser's desugared `[.[] | select(cond)]` (`parser::parse_filter_expr`).
@@ -145385,6 +145474,15 @@ fn yq_del_walk_expr_inner(
                         Cow::Owned(Expr::Pipe(stages[i..].to_vec().into()))
                     };
                     return yq_del_walk_empty_context(&tail, doc, optional, mode);
+                }
+                // Not in a subexpression, whose value is read: it keeps the `if` route below.
+                if let Some(body) =
+                    yq_del_map_over_the_list(&stages[i..]).filter(|_| !mode.is_subexpr())
+                {
+                    current = yq_del_walk_map_over_the_list(body, current, doc, optional, mode)?;
+                    prev_was_key = false;
+                    i += 2;
+                    continue;
                 }
                 if !mode.is_subexpr() && matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Key))
                 {
