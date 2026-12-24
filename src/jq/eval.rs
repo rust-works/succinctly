@@ -62851,6 +62851,83 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
     Some(FilteredCreation::Created(doc))
 }
 
+/// Whether #8199's `..` creation is on for this run ([`enter_yq_descent_creation_scope`]).
+static YQ_DESCENT_CREATION: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Restores the previous state when dropped.
+pub struct YqDescentCreation(bool);
+
+impl Drop for YqDescentCreation {
+    fn drop(&mut self) {
+        YQ_DESCENT_CREATION.store(self.0, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The CLI's scope over a lone `NAV | .. | select(f)` assignment (#8199).
+///
+/// Where nothing passes `f`, yq has still created `NAV`. Only the whole program: under
+/// `--eval-all` yq creates nothing inside a collect.
+#[must_use]
+pub fn enter_yq_descent_creation_scope(program: &Expr) -> Option<YqDescentCreation> {
+    let (path, value) = match super::eval_generic::strip_parens(program) {
+        Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => (path, value),
+        Expr::Update { path, filter } => (path, filter),
+        _ => return None,
+    };
+    (!any_subexpr(value, &mut is_descent) && yq_descent_creation_path(path).is_some()).then(|| {
+        YqDescentCreation(YQ_DESCENT_CREATION.swap(true, core::sync::atomic::Ordering::Relaxed))
+    })
+}
+
+fn is_descent(e: &Expr) -> bool {
+    matches!(e, Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys)
+}
+
+/// `NAV | select(..)` for a `path` that is `NAV | .. | select(..)`, which creates what `path`
+/// does. `NAV` is plain fields and indexes; each `select` tests the value alone and reads no index
+/// (yq's `select(.[0] == 1)` creates the array it reads).
+fn yq_descent_creation_path(path: &Expr) -> Option<Expr> {
+    let mut stages = Vec::new();
+    flatten_pipe_parens(path, &mut stages);
+    let at = stages.iter().position(|stage| is_descent(stage))?;
+    let (nav, rest) = stages.split_at(at);
+    let selects = &rest[1..];
+    let creatable = |stage: &&Expr| match stage {
+        Expr::Field(name) => name != "<<" && !name.contains(['*', '?']),
+        Expr::Index { idx, key: None } => *idx >= 0,
+        _ => false,
+    };
+    let plain_select = |stage: &&Expr| {
+        matches!(
+            stage,
+            Expr::Builtin(Builtin::Select(cond))
+                if !any_subexpr(cond, &mut |e| matches!(e, Expr::Index { .. }))
+        )
+    };
+    let takes = !nav.is_empty()
+        && !selects.is_empty()
+        && nav.iter().all(creatable)
+        && selects.iter().all(plain_select)
+        && selects_on_values_only(path);
+    let walked = nav.iter().chain(selects).map(|stage| (*stage).clone());
+    takes.then(|| Expr::pipe(walked.collect()))
+}
+
+/// The document with what yq creates for a `path_expr` that has no target, within the scope.
+#[cold]
+#[inline(never)]
+fn yq_descent_creation<S: EvalSemantics>(path_expr: &Expr, doc: &OwnedValue) -> Option<OwnedValue> {
+    if !YQ_DESCENT_CREATION.load(core::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let walked = yq_descent_creation_path(path_expr)?;
+    match yq_filtered_target_creation::<S>(&walked, doc)? {
+        FilteredCreation::Created(doc) => Some(doc),
+        FilteredCreation::Unchanged => None,
+    }
+}
+
 /// What [`yq_assign_noop_check`] found, plus (code review, #1233) the
 /// `pristine`/`paths` pair its own resolution already computed when the
 /// assignment turns out *not* to be a no-op, so the write does not redo an
@@ -64604,6 +64681,12 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Err((_, escape)) => return escape.into(),
         }
     };
+    // #8199: `NAV | .. | select(f)` creates `NAV` where nothing passes `f`.
+    if S::TAG == EvalTag::Yq && paths.is_empty() {
+        if let Some(doc) = yq_descent_creation::<S>(path_expr, &result) {
+            return QueryResult::Owned(doc);
+        }
+    }
     // #8934: when a `|=` path navigated through a missing step before a `select(...)` dropped
     // every target (e.g. `(.c.missing | parent | select(length == 2)) |= 5`), yq still vivifies
     // the missing steps it walked.
@@ -68981,11 +69064,23 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // prefix when `$y` is `[]` or a scalar, or `($y.b) = error("rhs")` on `{}`) leaves
             // the document unchanged without evaluating the RHS, matching yq v4.53.3 (unless
             // `#8935` queued absent `//` left paths to vivify).
-            if paths.is_empty()
-                && alt_vivify_paths.is_empty()
-                && yq_write_has_no_targets(path_expr, &pristine, plain_assign)
-            {
-                return Err(QueryResult::Owned(pristine));
+            if paths.is_empty() && alt_vivify_paths.is_empty() {
+                // #8199: yq reads no right side here. Only a literal, or `--eval-all`'s one
+                // answer over the list, is skipped: without it, another document's write could
+                // succeed here where yq raises, so a right side that raises is left to.
+                let unread = matches!(
+                    super::eval_generic::strip_parens(value_expr),
+                    Expr::Literal(_)
+                ) || yq_together_rhs::installed();
+                if let Some(created) = unread
+                    .then(|| yq_descent_creation::<S>(path_expr, &pristine))
+                    .flatten()
+                {
+                    return Err(QueryResult::Owned(created));
+                }
+                if yq_write_has_no_targets(path_expr, &pristine, plain_assign) {
+                    return Err(QueryResult::Owned(pristine));
+                }
             }
             (pristine, paths)
         }

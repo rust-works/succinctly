@@ -944,6 +944,8 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     if let Some(creating) = create_read_through_path(&program.expr) {
         program.expr = creating;
     }
+    // #8199: a `..` target with no match still creates what comes before it.
+    let _descent_creation = jq::enter_yq_descent_creation_scope(&program.expr);
     // #9645: a write is not to select by positions that an earlier stage left unknown. Every node of
     // an input that is not YAML has position `0`, in yq too.
     let nodes_have_lines = transcoded_input().is_none()

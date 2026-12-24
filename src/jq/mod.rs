@@ -276,6 +276,9 @@ pub use eval::{enter_yq_run_reemit_scope, YqRunReemitScope};
 // #9086: the CLI driver decides once per program whether `setpath`'s path count runs.
 #[doc(hidden)]
 pub use eval::{enter_yq_setpath_uncounted_scope, YqSetpathUncounted};
+// #8199: the CLI driver decides once per program whether a `..` target creates what it walks.
+#[doc(hidden)]
+pub use eval::{enter_yq_descent_creation_scope, YqDescentCreation};
 // #7154, #7180: the CLI driver decides once per program whether per-node yq origin tracking runs.
 #[doc(hidden)]
 pub use eval::{eval_documents_together_presenting, eval_documents_together_with_origins};
