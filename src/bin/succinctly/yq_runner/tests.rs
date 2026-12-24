@@ -1166,6 +1166,7 @@ fn test_emit_yaml_value_number_literal_nan_and_infinite() {
         compact_seq_indent: false,
         use_color: false,
         json_sourced_floats: false,
+        results_are_copies: false,
     };
 
     let nan = OwnedValue::NumberLiteral(NumberRepr::Float(f64::NAN), "nan".into());
@@ -1284,6 +1285,7 @@ fn test_emit_yaml_value_flow_style_places_element_comments() {
         compact_seq_indent: false,
         use_color: false,
         json_sourced_floats: false,
+        results_are_copies: false,
     };
 
     let mut obj = IndexMap::new();
@@ -1748,6 +1750,7 @@ fn block_yaml_config() -> OutputConfig {
         compact_seq_indent: false,
         use_color: false,
         json_sourced_floats: false,
+        results_are_copies: false,
     }
 }
 
@@ -1922,6 +1925,7 @@ fn emit_yaml_value_panics_past_nesting_depth_limit_1017_body() {
         compact_seq_indent: false,
         use_color: false,
         json_sourced_floats: false,
+        results_are_copies: false,
     };
 
     let under = linear_array_nest(MAX_VALUE_TREE_DEPTH - 1);
@@ -1981,6 +1985,7 @@ fn yq_walks_over_a_built_value_are_bounded_by_the_floor_5876() {
         compact_seq_indent: false,
         use_color: false,
         json_sourced_floats: false,
+        results_are_copies: false,
     };
     let refusal = succinctly::jq::STACK_FLOOR_NESTING_MESSAGE;
     let (reconcile, emit) = on_the_floor(move || {
@@ -3996,6 +4001,7 @@ fn render_with_comments(yaml: &str, filter: &str) -> String {
         compact_seq_indent: false,
         use_color: false,
         json_sourced_floats: false,
+        results_are_copies: false,
     };
     let (value, comments) = &results[0];
     // The whole-document writer: it is what prints the root's own head and foot lines.

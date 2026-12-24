@@ -172,6 +172,8 @@ pub(super) struct OutputConfig {
     /// YAML document's key or plain scalar spelled like a number, bool, null or
     /// timestamp is echoed as it was written. Named for its first use.
     pub(super) json_sourced_floats: bool,
+    /// Every result is a copy of the nodes it holds ([`prints_copies`], #9696).
+    pub(super) results_are_copies: bool,
 }
 
 impl OutputConfig {
@@ -192,6 +194,7 @@ impl OutputConfig {
             compact_seq_indent: false,
             use_color: false,
             json_sourced_floats: false,
+            results_are_copies: false,
         }
     }
 
@@ -240,6 +243,7 @@ impl OutputConfig {
             compact_seq_indent: args.yaml_compact_seq_indent,
             use_color,
             json_sourced_floats: false,
+            results_are_copies: false,
         }
     }
 
@@ -311,6 +315,7 @@ impl OutputConfig {
             compact_seq_indent: self.compact_seq_indent,
             use_color: self.use_color,
             json_sourced_floats: input_format == InputFormat::Json,
+            results_are_copies: self.results_are_copies,
         }
     }
 }

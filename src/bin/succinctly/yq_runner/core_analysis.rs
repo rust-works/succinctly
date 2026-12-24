@@ -340,3 +340,58 @@ impl<'e> WriteAnalysis<'e> {
         }
     }
 }
+
+/// Whether yq prints copies of nodes for `expr`, never a node of the document itself (#9696).
+///
+/// A construction, `+`, `*`, a variable and the entries builtins copy what they hold, and what
+/// follows works on the copy, but for `parent` and a decoded document. An alias in a copy still
+/// names the document's node, which yq's JSON encoder explodes only as it prints that node.
+/// `explode` changes the document's nodes first, so a program with one is not followed.
+pub(super) fn prints_copies(expr: &Expr) -> bool {
+    copies_nodes(expr) && !writes_explode(expr)
+}
+
+fn copies_nodes(expr: &Expr) -> bool {
+    let leaves_the_copy = |stage: &Expr| {
+        jq::walk::contains_builtin(stage, |b| {
+            matches!(
+                b,
+                Builtin::Parent
+                    | Builtin::ParentN(_)
+                    | Builtin::Load(..)
+                    | Builtin::EnvObject(_)
+                    | Builtin::FromYaml
+            )
+        })
+    };
+    match strip_parens(expr) {
+        Expr::Array(_)
+        | Expr::Object(_)
+        | Expr::Var(_)
+        | Expr::Arithmetic {
+            op: ArithOp::Add | ArithOp::Mul(_),
+            ..
+        }
+        | Expr::Builtin(
+            Builtin::Pick(_)
+            | Builtin::Omit(_)
+            | Builtin::ToEntries
+            | Builtin::WithEntries(_)
+            | Builtin::Flatten
+            | Builtin::FlattenDepth(_),
+        ) => true,
+        // `. *= {..}` replaces the root by the merged copy.
+        Expr::CompoundAssign {
+            op: AssignOp::Add | AssignOp::Mul(_),
+            path,
+            ..
+        } => matches!(strip_parens(path), Expr::Identity),
+        Expr::As { body, .. } => copies_nodes(body),
+        Expr::Comma(branches) => branches.iter().all(copies_nodes),
+        Expr::Pipe(stages) => stages
+            .iter()
+            .rposition(copies_nodes)
+            .is_some_and(|at| !stages.iter().skip(at + 1).any(leaves_the_copy)),
+        _ => false,
+    }
+}
