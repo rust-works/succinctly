@@ -61,7 +61,7 @@ fn eval_all_key_rename_keeps_the_list_route_for_other_aliases_8132() -> Result<(
     Ok(())
 }
 
-/// Each file is checked on its own; a JSON file holding a `*` keeps the owned-value route.
+/// Each file is checked on its own; a `*` in a JSON string is not an alias.
 #[test]
 fn eval_all_key_rename_over_alias_files_8132() -> Result<()> {
     let filter = "(.m.k | key) = \"q\"";
@@ -81,7 +81,9 @@ fn eval_all_key_rename_over_alias_files_8132() -> Result<()> {
     let mut json = Builder::new().suffix(".json").tempfile()?;
     writeln!(json, "{{\"m\":{{\"k\":\"*\"}}}}")?;
     let (stdout, _, code) = run_yq_files(filter, &[first.path(), json.path()], &["ea"])?;
-    assert_eq!(code, 0);
-    assert!(!stdout.contains('#'), "{stdout:?}");
+    assert_eq!(
+        (stdout.as_str(), code),
+        ("m:\n  q: 1 # c\n---\n{\"m\": {\"q\": \"*\"}}\n", 0)
+    );
     Ok(())
 }
