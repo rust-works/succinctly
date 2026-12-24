@@ -1439,7 +1439,8 @@ pub fn enter_yq_setpath_uncounted_scope(program: &Expr) -> Option<YqSetpathUncou
 /// in yq, where it was empty.
 ///
 /// Only a program of single-output expressions (a path, a literal, a pipe, a collection, an
-/// operator, an interpolation): one with a fan-out or a builtin that runs a body per node runs its
+/// operator, an interpolation), or one whose every `.[]` / `.[]?` has at most one stage after it,
+/// itself no pipe (#9181): one with another fan-out or a builtin that runs a body per node runs its
 /// nested pipes once per node, where yq answers the whole list once.
 ///
 /// The setting belongs to the calling thread, as the file-names table does.
@@ -24453,14 +24454,17 @@ mod yq_rhs_reemit {
 
     /// Whether `program` is built only from expressions that answer one output for one input: a
     /// path, a literal, a pipe, a collection, an operator, an interpolation. A program with a
-    /// fan-out (`.[]`, `..`, a comma, a binding, a fold), a pipe that is a stage of another pipe,
-    /// or a builtin that runs a body once per node (`map`, `with_dtf`) runs a nested pipe once per
-    /// node, where yq answers the emptiness of the whole list once; those keep the reading they
-    /// had.
+    /// fan-out (`..`, a comma, a binding, a fold), a pipe that is a stage of another pipe, or a
+    /// builtin that runs a body once per node (`map`, `with_dtf`) runs a nested pipe once per node,
+    /// where yq answers the emptiness of the whole list once; those keep the reading they had. So
+    /// does an iteration, unless [`iterations_over_one_stage`] admits it (#9181).
     fn single_output_kinds(program: &Expr) -> bool {
         !super::super::walk::any_subexpr(program, &mut |sub| {
             nested_as_stage(sub) || !is_single_output(sub)
-        }) && count_commas(program) == commas_that_fan_nothing_out(program)
+        }) && count_kind(program, |sub| matches!(sub, Expr::Comma(_)))
+            == commas_that_fan_nothing_out(program)
+            && count_kind(program, |sub| matches!(sub, Expr::Iterate))
+                == iterations_over_one_stage(program)
     }
 
     /// Whether `expr` is one of the expression kinds that answer one output for one input.
@@ -24484,7 +24488,13 @@ mod yq_rhs_reemit {
                 | Expr::StringInterpolation(_)
                 | Expr::Builtin(Builtin::Select(_) | Builtin::Length | Builtin::ToString)
                 | Expr::Comma(_)
-        )
+                | Expr::Iterate
+        ) || is_optional_iterate(expr)
+    }
+
+    /// Whether `expr` is `.[]?`.
+    fn is_optional_iterate(expr: &Expr) -> bool {
+        matches!(expr, Expr::Optional(inner) if matches!(**inner, Expr::Iterate))
     }
 
     /// Whether `expr` is a pipe with a pipe as a stage after its head (through parentheses). The
@@ -24502,18 +24512,45 @@ mod yq_rhs_reemit {
         })
     }
 
-    /// How many commas `expr` holds.
-    fn count_commas(expr: &Expr) -> usize {
+    /// How many expressions of the kind `is_kind` names `expr` holds.
+    fn count_kind(expr: &Expr, is_kind: fn(&Expr) -> bool) -> usize {
         let mut count = 0;
         super::super::walk::any_subexpr(expr, &mut |sub| {
-            count += usize::from(matches!(sub, Expr::Comma(_)));
+            count += usize::from(is_kind(sub));
             false
         });
         count
     }
 
-    /// How many of those commas fan nothing out: the branches of the union of a collection that is
-    /// the program's last stage (`1 | [(.zz | 5), 6]`). A comma anywhere else (a stage before the
+    /// How many of `program`'s iterations (`.[]`, `.[]?`) have at most one stage after them, in
+    /// their pipe and the pipes that one heads (#9181), so that no pipe is left to run once per
+    /// node: what is nested in that stage (`[.a.x] | [.[]? | {"k": (.zz | 5)}]`) yq too answers
+    /// once per node, where a second stage's emptiness is asked of the whole list. That stage must
+    /// not itself be a pipe ([`nested_as_stage`]). A collect holds the outputs of its own, so it
+    /// may stand anywhere in the pipe. An iteration inside an operand, an object or a `select` is
+    /// not counted: yq's `|` binds tighter than `and` and `or`, so `.l[] | (null | .d | 5) or
+    /// false` holds its iteration in the left operand, and is one `true` over the whole list.
+    fn iterations_over_one_stage(program: &Expr) -> usize {
+        fn count(expr: &Expr, stages_after: usize) -> usize {
+            match super::super::eval_generic::strip_parens(expr) {
+                Expr::Pipe(stages) => stages
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .map(|(after, stage)| count(stage, stages_after + after))
+                    .sum(),
+                Expr::Array(inner) => count(inner, 0),
+                other => usize::from(
+                    stages_after <= 1
+                        && (matches!(other, Expr::Iterate) || is_optional_iterate(other)),
+                ),
+            }
+        }
+        count(program, 0)
+    }
+
+    /// How many of `program`'s commas fan nothing out: the branches of the union of a
+    /// collection that is the program's last stage (`1 | [(.zz | 5), 6]`). A comma anywhere else (a stage before the
     /// last, an operand, a bare last stage, which `--eval-all` runs once per node) makes a nested
     /// pipe run once per output.
     fn commas_that_fan_nothing_out(program: &Expr) -> usize {
