@@ -3670,12 +3670,50 @@ fn tagged_is_null<V: DocumentValue>(value: &V, cursor: &V::Cursor) -> bool {
 /// (`YamlIndex::has_explicit_tags`), so an untagged document pays one branch
 /// over the plain `is_null()` it replaces.
 ///
-/// Scalars only: a `!!null` tag on a *container* (`a: !!null {b: 1}`) is not
-/// honoured here, because [`tagged_is_null`] resolves a tag against the node's
-/// scalar text, and the field and index arms that call this reach it only after
-/// their container arms.
+/// Scalars only: [`tagged_is_null`] resolves a tag against the node's scalar
+/// text, and the field and index arms that call this reach it only after their
+/// container arms. A container tagged `!!null` is
+/// [`yq_null_tagged_container`]'s, asked ahead of those arms.
 fn cursor_is_null<V: DocumentValue>(value: &V, cursor: Option<&V::Cursor>) -> bool {
     cursor.map_or_else(|| value.is_null(), |c| tagged_is_null(value, c))
+}
+
+/// Whether yq reads the mapping or sequence at `cursor` as a null because it is
+/// tagged `!!null` (#3563): `a: !!null {b: 1}` has no member `b` and length 0.
+/// yq v4.53.3 drops such a node's content when it decodes it, except on a
+/// document's root, which keeps it (`!!null {a: 1} | .a` is 1).
+///
+/// jq mode answers `false` at compile time. In yq mode only a container pays for
+/// the tag lookup, which is one empty-map check in a document with no explicit
+/// tag, and only a `!!null` one for the parent lookup.
+#[inline]
+fn yq_null_tagged_container<S: EvalSemantics, V: DocumentValue>(
+    value: &V,
+    cursor: Option<&V::Cursor>,
+) -> bool {
+    S::TAG == EvalTag::Yq && is_null_tagged_container::<V>(value, cursor)
+}
+
+/// [`yq_null_tagged_container`] past the mode. Out of line, so that the recursive
+/// frames that ask hold none of its locals (ADR-0025).
+#[inline(never)]
+fn is_null_tagged_container<V: DocumentValue>(value: &V, cursor: Option<&V::Cursor>) -> bool {
+    cursor.is_some_and(|c| {
+        (value.as_object().is_some() || value.as_array().is_some())
+            && c.explicit_tag() == Some("!!null")
+            && c.document_parent().is_some()
+    })
+}
+
+/// `expr` over the null a [`yq_null_tagged_container`] reads as. Out of line, so
+/// that [`eval_single`]'s recursive frame holds no value for it (ADR-0025).
+#[cold]
+#[inline(never)]
+fn yq_read_as_null<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    optional: bool,
+) -> GenericResult<V> {
+    eval_on_owned::<S, V>(expr, OwnedValue::Null, optional, Reentry::REBUILT)
 }
 
 /// The **untagged** YAML type tag (`!!str`, `!!int`, `!!map`, ...) for a
@@ -4562,13 +4600,16 @@ pub fn yq_flow_sort_has_int_error<C: DocumentCursor>(cursor: C) -> bool {
 /// An alias node of any kind slices to an empty sequence too (#8444): yq's slice reads the alias
 /// node's own content, which is empty, as the literal-bound slice already does (#7111), so
 /// `.k as $i | .c[$i:]` over `c: *x` is `[]` whatever `x` anchors.
+///
+/// So does a container tagged `!!null`, which yq reads as a null (#3563).
 fn yq_scalar_is_not_a_string<S: EvalSemantics, V: DocumentValue>(
     cursor: &V::Cursor,
     value: &V,
 ) -> bool {
     S::TAG == EvalTag::Yq
         && (yq_unexploded_alias(cursor)
-            || value.as_str().is_some() && yq_slices_to_empty_sequence(cursor, value))
+            || value.as_str().is_some() && yq_slices_to_empty_sequence(cursor, value)
+            || is_null_tagged_container::<V>(value, Some(cursor)))
 }
 
 /// Whether `cursor` is an alias node of a document that has any, the gate every yq-mode reader of
@@ -12942,8 +12983,15 @@ fn push_generic_document_validation_error<S: EvalSemantics, C: DocumentCursor>(
 /// custom-tagged node is truthy to yq whatever it holds.
 #[inline]
 fn cursor_truthiness<S: EvalSemantics, C: DocumentCursor>(c: &C) -> Result<bool, EvalError> {
-    if S::TAG == EvalTag::Yq && c.is_yq_truthy_node() {
-        return Ok(true);
+    if S::TAG == EvalTag::Yq {
+        if c.is_yq_truthy_node() {
+            return Ok(true);
+        }
+        // #3563: a node tagged `!!null` is falsy, a container too, on a document's root
+        // as well. An alias answered above, so this node's own tag is the one to read.
+        if c.explicit_tag_of_non_alias() == Some("!!null") {
+            return Ok(false);
+        }
     }
     c.truthiness()
 }
@@ -27974,6 +28022,23 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         // a real position instead of falling to the `One`->`None` default.
         Expr::Identity => cursor.map_or(GenericResult::One(value), GenericResult::OneCursor),
 
+        // #3563 (yq mode): a container tagged `!!null` is read as a null, ahead of
+        // every arm that would look inside it.
+        Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Iterate
+        | Expr::Slice { .. }
+        | Expr::Builtin(
+            Builtin::Length
+            | Builtin::Has(_)
+            | Builtin::Keys
+            | Builtin::KeysUnsorted
+            | Builtin::Map(_)
+            | Builtin::ToEntries,
+        ) if yq_null_tagged_container::<S, V>(&value, cursor.as_ref()) => {
+            yq_read_as_null::<S, V>(expr, optional)
+        }
+
         // #8174 (yq mode): `with_entries` takes the alias node too, which has no keys, whatever
         // its anchor holds. yq's message names the node's tag, and an alias has none.
         Expr::Builtin(Builtin::WithEntries(_))
@@ -30967,7 +31032,11 @@ fn each_iterate_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    match value.as_array() {
+    // #3563: a `!!null` array has no elements to walk; `eval_single` answers it.
+    match value
+        .as_array()
+        .filter(|_| !yq_null_tagged_container::<S, V>(&value, cursor.as_ref()))
+    {
         Some(elements) => match empty_elements_tail_gap_ok(&elements, cursor.as_ref()) {
             Ok(()) => {
                 if S::TAG == EvalTag::Yq && node_origin::tracking_active() {
@@ -49310,6 +49379,19 @@ fn index_one_generic<S: EvalSemantics, V: DocumentValue>(
     if let Some(err) = unreadable_value_error(&target) {
         return GenericResult::Error(err);
     }
+    // #3563 (yq): a `!!null` container is a null to a computed key too.
+    if yq_null_tagged_container::<S, V>(&target, cursor) {
+        if let Some(e) =
+            numeric_key_to_index(key).and_then(|idx| yq_negative_index_check::<S>(idx, idx, 0))
+        {
+            return GenericResult::Error(e);
+        }
+        return if matches!(key, OwnedValue::String(_)) && yq_absent_key_read_is_empty::<S>() {
+            GenericResult::None
+        } else {
+            GenericResult::Owned(OwnedValue::Null)
+        };
+    }
     // Lazy: the tag lookup is paid only on the arms that ask whether the target is null.
     let target_is_null = || cursor_is_null(&target, cursor);
     // #3453: an array key on an array is jq's subarray search -- see
@@ -52135,6 +52217,10 @@ fn fused_slice_target<S: EvalSemantics, V: DocumentValue>(
         _ => return None, // patchcov: coverage tolerate-line reason="unreachable: fusable_slice_read returns only a SliceExpr or Slice stage"
     };
     if unreadable_value_error(&target).is_some() {
+        return None;
+    }
+    // #3563: yq reads a `!!null` sequence as a null, which has no element to fuse.
+    if yq_null_tagged_container::<S, V>(&target, target_cursor.as_ref()) {
         return None;
     }
     let elements = target.as_array()?;

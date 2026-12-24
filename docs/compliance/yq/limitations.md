@@ -6763,9 +6763,10 @@ ruled out), even though real yq supports every one of them:
   container it does not restate (`!!str []`, `!!seq {}`). Still not matched: a core `!!null`
   on a container (`a: !!null [1]`) is dropped by `-P` and kept by the default route, where yq
   turns the value into `null` on both ([#4111](https://github.com/rust-works/succinctly/issues/4111)).
-  Evaluation differs the same way: such a container is read as the container here and as `null` in yq, so over `a: !!null [1]` and `c: !!null {x: 1}` `.a | length` is `0` in yq and `1` here, `.c | keys` is `cannot get keys of !!null` in yq and `- x` here, and `.c.x` is `null` in yq and `1` here.
-  Matching yq needs the same rule in every place that decides on its own whether a node is a container (`DocumentCursor::value()`, `stream_json_value`, the streaming printers, the YAML and `-P` emitters and the owned materializer): a probe of 38 filters over six such shapes found 90 of 114 rows different, writes and output included.
-  A `!!null` tag on a collection is almost always a typo, so this is recorded rather than fixed (#4111).
+  Evaluation reads such a container as `null`, as yq does, for field and index access, iteration, slices, `length`, `has`, `keys`, `map`, `to_entries` and truthiness (`//`, `select`, `not`), except that a document's root keeps its members, as in yq ([#3563](https://github.com/rust-works/succinctly/issues/3563)).
+  Still not matched: the other reads and the writes see the content, so over `a: !!null {b: 1}` `.a == null` is `false` (yq `true`), `..` descends into it, `to_json` errors, a pipe that reads `key`, `path` or `line` walks inside it, and `.a.b = 2` keeps the tag (yq writes a new mapping).
+  Reads made inside a write (`.c = (.a | length)`), through a binding (`.a as $x | $x | length`), and by `with_entries` or `map_values` see the content too.
+  Matching those needs the same rule in every place that decides on its own whether a node is a container (`DocumentCursor::value()`, `stream_json_value`, the streaming printers, the YAML and `-P` emitters and the owned materializer), and a `!!null` tag on a collection is almost always a typo (#4111).
   A key's tag
   is kept when a write copies its mapping from a plain path (`.a = .b` over a tagged key in `.b`),
   and lost when the right-hand side is constructed or bound (`.a = [.b]`, `. as $x | .a = $x.b`,
@@ -7770,7 +7771,7 @@ Residual divergences remain, all in cases yq itself reaches through its node mod
   A `"Null"` string key written after it takes the value but not the quotes (`{(Null): 1, "Null": 2}` is `Null: 2`, yq `"Null": 2`); JSON output agrees.
   Like `~`, it takes no postfix: `Null.a`, `NULL[0]` and `nULL[]` are parse errors, as in yq.
 - **What reading grows** ([#8125](https://github.com/rust-works/succinctly/issues/8125)). yq turns a null it reads a field from into a mapping holding that field, so a later read of the same node sees more than here: `{(.m): .[]}` over an empty document answers once more in yq, and `{(.m): 1}, .` prints `{"m": null}` second.
-  A mapping under a `!!null` tag (`n: !!null {a: 1}`) is read here as the mapping, where yq reads a null, so `.n` prints it and a `.[]` over it answers once more here.
+  A mapping under a `!!null` tag (`n: !!null {a: 1}`) is still printed here as the mapping, where yq reads a null, so `.n` prints it.
 - **Several inputs.** After a fan-out (`.[] | {.k}`), yq runs `COLLECT_OBJECT` once over every
   matching node, so `N` is the node count and the size check spans all of them.
   Since [#4184](https://github.com/rust-works/succinctly/issues/4184), `succinctly yq` routes a `{...}` holding a bare entry through `eval_yq_context_pipe` (`YqListStage::CollectObject`), so `.[] | {.k}` over elements whose `k` has different lengths raises `CollectObject: mismatching node sizes`, `[.l[] | {.nope}]` is `[{}]`, and `map({.k})` and `ea '{.k}'` collect across the whole context list too.
@@ -9691,7 +9692,7 @@ Where the value has been copied out of the document the alias or tag is gone and
 - **A built array or mapping, and `with_entries`**: `[.a] | any`, `{"k": .a} | .k and true` and `with_entries(select(.value))`.
 - **A copy made on the way**: `sort`, `reverse`, a slice or `sort_keys(.)` before the test (`.l | sort | any`), `load()` and `--eval-all`.
 
-A list or mapping tagged `!!null` is falsy to yq and truthy here: `a: !!null [1]` answers `.a | not` with `false`.
+A list or mapping tagged `!!null` is falsy here too where it is the document's node ([#3563](https://github.com/rust-works/succinctly/issues/3563)), so `a: !!null [1]` answers `.a | not` with `true`; a copy of it is read by its value, as above.
 
 ## `-i -e` writes nothing when no result is a match, as yq does ([#8171](https://github.com/rust-works/succinctly/issues/8171)), with these differences
 
