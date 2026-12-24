@@ -1,0 +1,355 @@
+//! One `OwnedValue` of the document for a whole-document yq write (#6879).
+//!
+//! The yq runner builds the document as an `OwnedValue` before a write, to carry its presentation
+//! over to the result. The evaluator then built two more of its own: one to write out as the
+//! re-index bridge's text (`eval_generic::bridge_single_reindex`) and, once that was dropped, one
+//! read back out of that text for the write to change (`eval::write_input_owned`). All three hold
+//! the same document, and each of the evaluator's was alive beside the runner's.
+//!
+//! The runner names its value here for the length of the evaluation, and both of the evaluator's
+//! reads take a handle on it. A container is one refcounted pointer, so the write copies the
+//! containers on the way to what it changes and shares the rest.
+//!
+//! The bridge is not the identity on every value, so the value is handed out only where
+//! `crosses_unchanged` shows that both reads would build it again. The one difference it lets
+//! through is the bridge's own: a bare `Int(n)` reads back as the literal `n`, which yq's number
+//! model does not tell apart (`value::bridge_keeps_int_computed`).
+//!
+//! `#[cfg(feature = "std")]` only, as `presentation_bridge`: without `std` nothing is named, and
+//! the evaluator builds its own copies.
+
+use super::document::DocumentCursor;
+use super::value::OwnedValue;
+
+/// Whether the evaluator's two reads of a document that materialized as `value` build `value`
+/// again: the read of the document's cursor, and the read of the bridge text written from it.
+///
+/// Only what is plainly the same on every side is let through. A spelled scalar (`~`, `0x1f`,
+/// `.inf`), a repeated key, a merged mapping and a key that could be read as another type than a
+/// string all have rules of their own on the bridge, and leave the document to the evaluator.
+#[cfg(feature = "std")]
+fn crosses_unchanged(value: &OwnedValue) -> bool {
+    use super::value::NumberRepr;
+    match value {
+        OwnedValue::Null
+        | OwnedValue::Bool(_)
+        | OwnedValue::Int(_)
+        | OwnedValue::Float(_)
+        | OwnedValue::String(_) => true,
+        OwnedValue::NumberLiteral(NumberRepr::Float(f), text) => {
+            f.is_finite()
+                && crate::json::validate::is_valid_number(text.as_bytes())
+                && super::presentation_bridge::same_tree(
+                    value,
+                    &OwnedValue::from_number_bytes::<super::YqSemantics>(text.as_bytes()),
+                )
+        }
+        OwnedValue::NumberLiteral(..) | OwnedValue::SpelledScalar(..) => false,
+        OwnedValue::Array(items) => items.source().is_none() && items.iter().all(crosses_unchanged),
+        OwnedValue::Object(map) => {
+            map.source().is_none()
+                && map.key_notes().is_none()
+                && !map.has_shadows()
+                && !map.has_copied_merge()
+                && map.occurrences().all(|(key, member)| {
+                    !super::key_text_may_mislead(key) && crosses_unchanged(member)
+                })
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+mod imp {
+    use super::{crosses_unchanged, DocumentCursor, OwnedValue};
+    use std::cell::RefCell;
+
+    struct Snapshot {
+        /// The node the value was built from: its document's token, and its id there.
+        document: usize,
+        node: usize,
+        /// `None` once [`crosses_unchanged`] has turned it down.
+        value: Option<OwnedValue>,
+        /// Whether [`crosses_unchanged`] has been asked, which only a write that bridges does.
+        checked: bool,
+        /// The address of the live bridge text that was written from `value`.
+        text: Option<usize>,
+    }
+
+    thread_local! {
+        static CURRENT: RefCell<Option<Snapshot>> = const { RefCell::new(None) };
+    }
+
+    /// Restores what was named before it, on drop.
+    #[must_use]
+    pub struct Scope(Option<Snapshot>);
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            drop(CURRENT.with(|c| c.replace(self.0.take())));
+        }
+    }
+
+    /// Name `value` as what the node at `cursor` materializes as under yq semantics.
+    pub fn enter<C: DocumentCursor>(cursor: &C, value: &OwnedValue) -> Scope {
+        let snapshot = Snapshot {
+            document: cursor.document_token(),
+            node: cursor.node_id(),
+            value: Some(value.clone()),
+            checked: false,
+            text: None,
+        };
+        Scope(CURRENT.with(|c| c.replace(Some(snapshot))))
+    }
+
+    /// The value named for the node at `cursor`, where the evaluator can take it for its own.
+    pub(crate) fn of_node<C: DocumentCursor>(cursor: &C) -> Option<OwnedValue> {
+        if crate::jq::node_text::capturing() {
+            return None;
+        }
+        CURRENT.with(|c| {
+            let mut current = c.borrow_mut();
+            let snapshot = current.as_mut()?;
+            if snapshot.node != cursor.node_id() || snapshot.document != cursor.document_token() {
+                return None;
+            }
+            if !snapshot.checked {
+                snapshot.checked = true;
+                if !snapshot.value.as_ref().is_some_and(crosses_unchanged) {
+                    snapshot.value = None;
+                }
+            }
+            snapshot.value.clone()
+        })
+    }
+
+    /// Forgets the bridge text on drop, so that no later text at its address is taken for it.
+    ///
+    /// Zero-sized: it is held in the frame of a recursive evaluator (ADR-0025). There is no
+    /// earlier text to restore, since the evaluation over a bridge text has cursors of that text
+    /// only and never bridges the named node again.
+    #[must_use]
+    pub(crate) struct BridgeGuard(());
+
+    impl Drop for BridgeGuard {
+        fn drop(&mut self) {
+            set_text(None);
+        }
+    }
+
+    fn set_text(text: Option<usize>) {
+        CURRENT.with(|c| {
+            if let Some(snapshot) = c.borrow_mut().as_mut() {
+                snapshot.text = text;
+            }
+        });
+    }
+
+    /// Record that the bridge text at address `text` was written from the named value.
+    pub(crate) fn enter_bridge(text: usize) -> BridgeGuard {
+        set_text(Some(text));
+        BridgeGuard(())
+    }
+
+    /// Whether a bridge text written from the named value is live: the one check a read makes
+    /// before it asks where it stands.
+    #[inline]
+    pub(crate) fn bridged() -> bool {
+        CURRENT.with(|c| c.borrow().as_ref().is_some_and(|s| s.text.is_some()))
+    }
+
+    /// The named value, for a read of the root of the bridge text at address `text`.
+    pub(crate) fn of_bridge(text: usize) -> Option<OwnedValue> {
+        CURRENT.with(|c| {
+            let current = c.borrow();
+            let snapshot = current.as_ref().filter(|s| s.text == Some(text))?;
+            snapshot.value.clone()
+        })
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod imp {
+    use super::{DocumentCursor, OwnedValue};
+
+    #[must_use]
+    pub struct Scope(());
+
+    pub fn enter<C: DocumentCursor>(_cursor: &C, _value: &OwnedValue) -> Scope {
+        Scope(())
+    }
+
+    pub(crate) fn of_node<C: DocumentCursor>(_cursor: &C) -> Option<OwnedValue> {
+        None
+    }
+
+    #[must_use]
+    pub(crate) struct BridgeGuard(());
+
+    pub(crate) fn enter_bridge(_text: usize) -> BridgeGuard {
+        BridgeGuard(())
+    }
+
+    #[inline]
+    pub(crate) fn bridged() -> bool {
+        false
+    }
+
+    pub(crate) fn of_bridge(_text: usize) -> Option<OwnedValue> {
+        None
+    }
+}
+
+pub(crate) use imp::{bridged, enter_bridge, of_bridge, of_node, BridgeGuard};
+pub use imp::{enter, Scope};
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use crate::jq::eval_generic::{
+        eval_with_cursor_using, to_owned_cursor, to_owned_with_comments, GenericResult,
+    };
+    use crate::jq::presentation_bridge::same_tree;
+    use crate::jq::{parse_with_mode, ParserMode, YqSemantics};
+    use crate::yaml::YamlIndex;
+    use alloc::format;
+
+    /// The value the runner's snapshot holds for the document `yaml`.
+    fn snapshot_of(yaml: &str) -> OwnedValue {
+        let index = YamlIndex::build(yaml.as_bytes()).expect("valid YAML");
+        let root = index.root(yaml.as_bytes()).first_child().expect("a root");
+        to_owned_with_comments::<_, YqSemantics>(&root.value(), Some(&root))
+            .expect("materializes")
+            .0
+    }
+
+    /// What `filter` answers over `yaml`, with the snapshot named or not, and the snapshot.
+    fn written(yaml: &str, filter: &str, named: bool) -> (OwnedValue, OwnedValue) {
+        let index = YamlIndex::build(yaml.as_bytes()).expect("valid YAML");
+        let root = index.root(yaml.as_bytes()).first_child().expect("a root");
+        let snapshot = snapshot_of(yaml);
+        let expr = parse_with_mode(filter, ParserMode::Yq).expect("parses");
+        let scope = named.then(|| enter(&root, &snapshot));
+        let result = eval_with_cursor_using::<YqSemantics, _>(&expr, root);
+        drop(scope);
+        assert!(!bridged(), "the bridge text is forgotten with its document");
+        match result {
+            GenericResult::Owned(value) => (value, snapshot),
+            _ => panic!("{filter}: a write answers one owned document"),
+        }
+    }
+
+    const PLAIN: &str =
+        "users:\n  - {name: ann, age: 31, score: 1.50}\n  - name: \"b\\\"ob\"\n    \
+                         ok: true\n    none: null\n    big: 9007199254740993\n    e: 1.5e3\n    \
+                         l: [[], {}]\nmeta: {a: 1}\n";
+
+    /// A document the snapshot stands for is what each of the evaluator's reads builds: the read
+    /// of the cursor, and the read of the bridge text, but for the literal a bare integer comes
+    /// back as.
+    #[test]
+    fn an_accepted_document_is_what_both_reads_build_6879() {
+        for yaml in [PLAIN, "- 1\n- -2.25\n- a b\n- ''\n", "{}\n", "[]\n"] {
+            let snapshot = snapshot_of(yaml);
+            assert!(crosses_unchanged(&snapshot), "{yaml:?}");
+            let index = YamlIndex::build(yaml.as_bytes()).expect("valid YAML");
+            let root = index.root(yaml.as_bytes()).first_child().expect("a root");
+            let read = to_owned_cursor::<YqSemantics, _>(&root).expect("materializes");
+            assert!(same_tree(&snapshot, &read), "{yaml:?}");
+            let doc = snapshot.reindexed::<YqSemantics>().expect("indexes");
+            let back = to_owned_cursor::<YqSemantics, _>(&doc.root()).expect("materializes");
+            assert!(same_tree(&snapshot, &back), "{yaml:?}");
+        }
+    }
+
+    /// Whatever the bridge has a rule for is left to the evaluator, however deep it sits.
+    #[test]
+    fn a_document_with_a_spelling_or_a_typed_key_is_turned_down_6879() {
+        for member in [
+            "x: ~",
+            "x: True",
+            "x: 0x1f",
+            "x: .inf",
+            "x: .nan",
+            "1: x",
+            "\"1\": x",
+            "true: x",
+            "\"<<\": x",
+            "x: 1\n    x: 2",
+        ] {
+            let yaml = format!("a:\n  - b: 0\n    {member}\n");
+            assert!(!crosses_unchanged(&snapshot_of(&yaml)), "{yaml:?}");
+        }
+        let merged = "a: &a {k: 1}\nb:\n  <<: *a\n";
+        assert!(!crosses_unchanged(&snapshot_of(merged)));
+        let nan = OwnedValue::Array(alloc::vec![OwnedValue::Float(f64::NAN)].into());
+        assert!(crosses_unchanged(&nan), "a computed NaN crosses as itself");
+    }
+
+    /// Each write answers what it does without the snapshot, and what it did not touch is the
+    /// snapshot's own storage: no second copy of the document is alive beside it.
+    #[test]
+    fn a_write_shares_what_it_leaves_with_the_snapshot_6879() {
+        for (filter, untouched) in [
+            (".zzz = 1", "users"),
+            (".meta.a += 1", "users"),
+            (".meta.a |= . + 1", "users"),
+            ("del(.meta)", "users"),
+            (".users[0].name = \"x\"", "meta"),
+            (".users[].k = 1", "meta"),
+        ] {
+            let (plain, apart) = written(PLAIN, filter, false);
+            let (named, snapshot) = written(PLAIN, filter, true);
+            assert_eq!(plain.to_json(), named.to_json(), "{filter}");
+            let member = |value: &OwnedValue| {
+                value
+                    .as_object()
+                    .and_then(|map| map.get(untouched))
+                    .cloned()
+                    .expect("the untouched member")
+            };
+            assert!(
+                member(&named).shares_storage_with(&member(&snapshot)),
+                "{filter} shares `{untouched}`"
+            );
+            assert!(
+                !member(&plain).shares_storage_with(&member(&apart)),
+                "{filter} without a snapshot reads its own copy"
+            );
+            assert!(
+                same_tree(&snapshot, &snapshot_of(PLAIN)),
+                "{filter} leaves the snapshot as it was"
+            );
+        }
+    }
+
+    /// The value is handed out for its own node alone, and the scope before comes back.
+    #[test]
+    fn a_scope_names_one_node_and_restores_the_one_before_6879() {
+        let yaml = "a: {b: 1}\nc: 2\n";
+        let index = YamlIndex::build(yaml.as_bytes()).expect("valid YAML");
+        let sequence = index.root(yaml.as_bytes());
+        let root = sequence.first_child().expect("a root");
+        let snapshot = snapshot_of(yaml);
+        assert!(of_node(&root).is_none());
+        let outer = enter(&root, &snapshot);
+        assert!(of_node(&root).is_some_and(|v| v.shares_storage_with(&snapshot)));
+        assert!(of_node(&root.first_child().expect("a key")).is_none());
+        {
+            let spelled = snapshot_of("a: ~\n");
+            let _inner = enter(&root, &spelled);
+            assert!(of_node(&root).is_none(), "turned down");
+            assert!(of_node(&root).is_none(), "and stays so");
+        }
+        assert!(of_node(&root).is_some());
+        assert!(!bridged());
+        {
+            let _bridge = enter_bridge(8);
+            assert!(bridged());
+            assert!(of_bridge(8).is_some());
+            assert!(of_bridge(16).is_none(), "another text");
+        }
+        assert!(of_bridge(8).is_none(), "forgotten with the guard");
+        drop(outer);
+        assert!(of_node(&root).is_none());
+    }
+}

@@ -144,6 +144,7 @@ use super::value::{
     NodeSource, NumberRepr, ObjectMapOf, OwnedValue, SharableString, SrcRef, Teardown,
 };
 use super::walk::any_subexpr;
+use super::write_snapshot;
 
 /// Recursion-depth ceiling for [`to_owned`]/[`to_owned_cursor`]/
 /// [`to_owned_with_comments`] (#998).
@@ -17669,19 +17670,31 @@ fn bridge_single_reindex<S: EvalSemantics, V: DocumentValue>(
         update_pos::Guard,
         Option<node_text::Guard>,
         super::value::ReindexedDoc,
+        Option<write_snapshot::BridgeGuard>,
     ),
     EvalError,
 > {
-    let mut owned = bridge_ambient_input::<_, S>(expr, value, cursor)?;
+    // #6879: a yq write reads the document the runner already holds, here and out of the text
+    // (`eval::write_input_owned`), instead of building it twice more.
+    let snapshot = cursor
+        .as_ref()
+        .filter(|_| S::TAG == EvalTag::Yq && crate::jq::walk::reads_ambient_value(expr))
+        .and_then(write_snapshot::of_node);
+    let from_snapshot = snapshot.is_some();
+    let mut owned = match snapshot {
+        Some(snapshot) => snapshot,
+        None => bridge_ambient_input::<_, S>(expr, value, cursor)?,
+    };
     let texts = bridge_node_texts::<S, _>(expr, cursor.as_ref(), &mut owned);
     let doc = owned.reindexed::<S>()?;
+    let bridged = from_snapshot.then(|| write_snapshot::enter_bridge(doc.text().as_ptr() as usize));
     let guard = update_pos::enter_bridge(
         expr,
         cursor.as_ref().filter(|_| S::TAG == EvalTag::Yq),
         !current_path_base().is_empty(),
         Some(doc.root().document_token()),
     );
-    Ok((guard, texts, doc))
+    Ok((guard, texts, doc, bridged))
 }
 
 /// The registered reindexed document whose root `witness` names, if any

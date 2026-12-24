@@ -1504,6 +1504,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // `-o=json` needs its merge records to expand a nested one.
     let keep_merge_tree = !succinctly::yaml::merge_anchor_to_spec()
         && (succinctly::yaml::may_hold_merge_keys(cursor) || prints_loaded_document(expr));
+    let snapshot_overridden = pristine_override.is_some();
     let presentation_sync_ctx = match ((need_comments || writes_tag(expr) || keep_merge_tree)
         && is_alias_sensitive_assign(expr))
     .then(|| match pristine_override {
@@ -1528,6 +1529,13 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // whose output is no YAML unless it encodes a YAML string (`to_yaml`, `@yaml`, `tostring`,
     // #6933). JSON-sourced input carries no YAML flow style to preserve.
     let json_sourced = cursor.index().is_json_sourced();
+    // #6879: the evaluator's own reads of the document take the snapshot's value. Not a JSON-sourced
+    // one, whose numbers the evaluator reads another way, nor one with aliases, where a write asks
+    // which positions are one node.
+    let _write_snapshot = presentation_sync_ctx
+        .as_ref()
+        .filter(|_| !snapshot_overridden && !json_sourced && !has_aliases)
+        .map(|(pristine, _)| jq::write_snapshot::enter(&cursor, pristine));
     let encodes_yaml =
         !need_comments && !json_sourced && jq::presentation_src::expr_encodes_yaml(expr);
     let _presentation_gate = ((need_comments || encodes_yaml) && presentation_sync_ctx.is_none())

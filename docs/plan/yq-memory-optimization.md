@@ -198,6 +198,13 @@ both.
   same memory; collapsing a child as it is finished frees it while it is still in cache. The M4 Pro carried other
   sessions' load while it was timed (a load average of 1-2), so its times are interleaved ratios, not
   quiet-box figures. What remains of the 20 MiB `users` write is the document as `OwnedValue` twice (#6879).
+- **The evaluator reads the snapshot's `OwnedValue` as #6879.** It built the document twice more itself, one after
+  the other, each alive beside the runner's: once to write out the bridge text and once to read back out of it
+  for the write to change. `src/jq/write_snapshot.rs` names the runner's value for both, where a walk
+  shows that the bridge is the identity on it (no spelled scalar, typed key, repeated key or merge, no alias
+  in the document, and no JSON-sourced input). Not measured when it landed: the DHAT run in the issue puts the
+  second copy at about 75 of 436 MiB live at 20 MiB of `users`, before #6880 shrank the trees. A write that
+  changes every record still copies every record.
 
 ## Problem Statement
 

@@ -197,6 +197,8 @@ pub mod utf8_document;
 pub mod share_stats;
 mod value;
 pub mod walk;
+#[doc(hidden)]
+pub mod write_snapshot;
 mod yq_datetime;
 mod yq_xml;
 
