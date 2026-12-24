@@ -32,7 +32,7 @@ fn a_write_does_not_take_added_nodes_9645() -> Result<()> {
         ".a += .b | del(.a[] | select(column < 3))", ".a += .b | del(.a[] | select(line < 3 or . == 1))",
         ".a *= .b | del(.a[] | select(line < 4))", ".a *=+ .b | del(.a[] | select(line < 4))",
         ".a |= . *+ [.[0]] | del(.a[] | select(line < 2))", ".m | . * .q * {\"s\": [.p]} | del(.s[] | select(line < 3))",
-        ".m += .m.q | del(.m[] | select(line < 13))", ".m *= {\"q\": .b} | del(.m.q[] | select(line < 4))",
+        ".m += .m.q | del(.m[] | select(line < 13))", ".m *= .m.q | del(.m.q.r | select(line < 9))", ".m *= {\"q\": .b} | del(.m.q[] | select(line < 4))",
         ". += {\"k\": .m} | del(.[] | select(line < 3))", ". += {\"k\": {\"j\": .m}} | del(.k[] | select(line < 3))",
         ". += {(.n | tostring): .m} | del(.[] | select(line < 3))", ".b as $x | .a += $x | del(.a[] | select(line < 4))",
     ])
@@ -48,7 +48,7 @@ fn a_write_does_not_take_unknown_nodes_through_a_descent_9645() -> Result<()> {
         "(.. | select(tag == \"!!seq\")) |= . + [9] | del(.a[] | select(line < 3))",
         "(.. | select(tag == \"!!seq\")) += [.n] | del(.a[] | select(line < 3))",
         "(.. | select(tag == \"!!seq\")) -= [1] | del(.a[] | select(line < 3))",
-        ".a[(1):] | del(.[] | select(line < 4))",
+        ".m.p as $i | .a[$i:] | del(.[] | select(line < 4))",
     ])
 }
 
@@ -81,6 +81,14 @@ fn a_write_that_cannot_take_unknown_nodes_still_runs_9645() -> Result<()> {
         (r#". += {"k": .m} | del(.b[] | select(line < 10)) | .b"#, r#"[{"x":1}]"#),
         // yq puts a member that a merge adds on line 0 too.
         (r#". *= {"k": .m} | del(.k | select(line == 0)) | has("k")"#, "false"),
+        // So a member of a merged mapping is refused only from the step below it on.
+        (".m *= .m.q | del(.m.p | select(line < 12)) | .m", r#"{"p":1,"q":{"r":2},"r":2}"#),
+        (".m *= .m.q | del(.m.p | select(line < 13)) | .m", r#"{"q":{"r":2},"r":2}"#),
+        (".m *= .m.q | del(.m.r | select(line < 12)) | .m", r#"{"p":1,"q":{"r":2}}"#),
+        // The literal may stand first.
+        (".a += .b | del(.a[] | select(3 == line)) | .a", r#"[3,2,2,{"x":2},{"x":1}]"#),
+        (".a += .b | (.a[] | select(4 < line and 6 > line)) = 9 | .a", r#"[3,1,9,2,{"x":2},{"x":1}]"#),
+        (".a += .b | del(.a[] | select(2 <= line and 3 >= line)) | .a", r#"[2,2,{"x":2},{"x":1}]"#),
         // The write does not run.
         (".zz[] |= (reverse | del(.[] | select(line < 3))) | .zz", "[]"),
         (".a[] |= (select(false) | reverse | del(.[] | select(line < 3))) | .a", "[3,1,2,2]"),

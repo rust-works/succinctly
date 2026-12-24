@@ -31,6 +31,8 @@ struct Moved {
     container: bool,
     /// The unknown nodes stand beside others that kept their positions.
     added: bool,
+    /// A merge put them there: a member of `at` is where it was, or on line `0` in yq too.
+    merged: bool,
 }
 
 /// Nodes a write selects by position, and whether its condition may hold at line and column `0`.
@@ -52,7 +54,8 @@ fn reaches(moved: &Moved, (target, at_zero): &Selected) -> bool {
             _ => {}
         }
     }
-    target.len() >= moved.at.len() + moved.below
+    let member = moved.merged && matches!(target.get(moved.at.len()), Some(Step::Key(_)));
+    target.len() >= moved.at.len() + moved.below + usize::from(member)
 }
 
 /// Whether `cond` may hold for a node whose `line` and `column` read as `0`.
@@ -61,28 +64,34 @@ fn holds_at_zero(cond: &Expr) -> bool {
         Expr::And(left, right) => holds_at_zero(left) && holds_at_zero(right),
         Expr::Or(left, right) => holds_at_zero(left) || holds_at_zero(right),
         Expr::Compare { op, left, right } => {
-            let (
-                Expr::Builtin(Builtin::Line | Builtin::Column),
-                Expr::Literal(Literal::Int(n) | Literal::NumberLiteral(NumberRepr::Int(n), _)),
-            ) = (strip_parens(left), strip_parens(right))
-            else {
+            let (Some(left), Some(right)) = (at_zero_value(left), at_zero_value(right)) else {
                 return true;
             };
             match op {
-                CompareOp::Eq => 0 == *n,
-                CompareOp::Ne => 0 != *n,
-                CompareOp::Lt => 0 < *n,
-                CompareOp::Le => 0 <= *n,
-                CompareOp::Gt => 0 > *n,
-                CompareOp::Ge => 0 >= *n,
+                CompareOp::Eq => left == right,
+                CompareOp::Ne => left != right,
+                CompareOp::Lt => left < right,
+                CompareOp::Le => left <= right,
+                CompareOp::Gt => left > right,
+                CompareOp::Ge => left >= right,
             }
         }
         _ => true,
     }
 }
 
-/// Records what is `unknown` at each of `to`.
-fn record(moves: &mut Vec<Moved>, to: &[Route], (below, container): Unknown, added: bool) {
+/// The value of a side of a comparison at line and column `0`: a position or an integer literal.
+fn at_zero_value(side: &Expr) -> Option<i64> {
+    match strip_parens(side) {
+        Expr::Builtin(Builtin::Line | Builtin::Column) => Some(0),
+        Expr::Literal(Literal::Int(n) | Literal::NumberLiteral(NumberRepr::Int(n), _)) => Some(*n),
+        _ => None,
+    }
+}
+
+/// Records what is `unknown` at each of `to`. `merges`: `None` for nodes that do not stand beside
+/// others that kept their positions, else whether a merge added them.
+fn record(moves: &mut Vec<Moved>, to: &[Route], (below, container): Unknown, merges: Option<bool>) {
     // What a write through `..` changed may be scalars alone, which keep their positions.
     let written = to
         .iter()
@@ -91,7 +100,8 @@ fn record(moves: &mut Vec<Moved>, to: &[Route], (below, container): Unknown, add
         at: route.clone(),
         below,
         container,
-        added,
+        added: merges.is_some(),
+        merged: merges == Some(true),
     }));
 }
 
@@ -108,11 +118,16 @@ fn record_added(moves: &mut Vec<Moved>, to: &[Route], value: &Expr, merges: bool
             if matches!(strip_parens(&entry.value), Expr::Object(_)) {
                 record_added(moves, &at, &entry.value, merges);
             } else if let Some((below, _)) = copied(&entry.value) {
-                record(moves, &at, (below.max(usize::from(merges)), true), true);
+                record(
+                    moves,
+                    &at,
+                    (below.max(usize::from(merges)), true),
+                    Some(merges),
+                );
             }
         }
     } else if let Some((below, container)) = copied(value) {
-        record(moves, to, (below.max(1), container), true);
+        record(moves, to, (below.max(1), container), Some(merges));
     }
 }
 
@@ -233,7 +248,7 @@ fn copied(expr: &Expr) -> Option<Unknown> {
 fn follow(stage: &Expr, from: Vec<Route>, moves: &mut Vec<Moved>) -> Option<Vec<Route>> {
     // The written node itself keeps its position, or has none in yq either.
     let moved = |moves: &mut Vec<Moved>, to: &[Route], (below, container): Unknown| {
-        record(moves, to, (below.max(1), container), false);
+        record(moves, to, (below.max(1), container), None);
     };
     let targets = |path: &Expr| walk(path, from.clone(), &mut Vec::new()).unwrap_or_default();
     // What is written over or deleted takes the nodes below it along: a path of fields alone.
