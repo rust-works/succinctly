@@ -6406,6 +6406,7 @@ Since #9171's second slice, `with_entries` combined with `sort_keys(.)`/`sort_ke
 A mapping built with a key read from the document (`{(.s): .n}`, `{.s: .n}`) keeps that key's quoting and prints the value's line comment, else the key node's, as yq does.
 It does so when the whole filter is that mapping, every key and value is a plain read, and every node read is a scalar with no anchor, alias, head comment or foot comment.
 Otherwise the key prints without the node's quoting or comment, as it does after a further stage, for a tagged, anchored or block-scalar key, and for a block-scalar value, which does not take the key's comment (yq prints `|- # u`).
+When the key node and the value node both have a line comment, yq moves the key's comment to the next entry, and succinctly drops it.
 Since its fifth slice, a slice of a document sequence keeps its elements' handles, and a slice of that array keeps them from a later start: `(1 as $i | .a[$i:]) as $s | [$s]`, `[.a[1:]] | .[0]`, `.a as $a | [$a[1:]]` and `[.a[1:] | .[1:]]`.
 `map_values(select(...))` prints the input node itself, as yq's `.[] |= select(...)` keeps every member as written, and an earlier occurrence of a repeated key keeps its own value's comment, tag and quoting.
 A handle is used only when its node still holds exactly the element's value, kind and spelling alike, so an element that changed prints plain rather than with another value's marks.

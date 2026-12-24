@@ -2374,7 +2374,8 @@ pub(super) fn trace_computed_key_construction<C: DocumentCursor>(
                 };
                 let key_meta = key_tree.meta();
                 let style = match key_meta.style {
-                    "" => KEY_STYLE_STRING,
+                    // Plain stays plain: go-yaml may not call it `!!str` (`2020-01-01`, `0b11`).
+                    "" => "",
                     quoted @ ("double" | "single") => quoted,
                     _ => return None,
                 };
