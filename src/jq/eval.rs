@@ -2099,6 +2099,41 @@ mod yq_tail_rhs {
     }
 }
 
+/// The `select`s by position that stand only in the paths of the program's root writes
+/// ([`yq_root_place_selects`], #9644): the ones a path resolver may place in the document.
+#[cfg(feature = "std")]
+mod yq_root_selects {
+    use super::Expr;
+    use alloc::vec::Vec;
+    use core::cell::RefCell;
+
+    thread_local! {
+        static SELECTS: RefCell<Vec<Expr>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Restores the previous program's selects on drop.
+    #[must_use]
+    pub(super) struct Guard(Vec<Expr>);
+
+    pub(super) fn enter(selects: Vec<Expr>) -> Guard {
+        Guard(SELECTS.with(|s| s.replace(selects)))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SELECTS.with(|s| s.replace(core::mem::take(&mut self.0)));
+        }
+    }
+
+    pub(super) fn none() -> bool {
+        SELECTS.with(|s| s.borrow().is_empty())
+    }
+
+    pub(super) fn holds(select: &Expr) -> bool {
+        SELECTS.with(|s| s.borrow().contains(select))
+    }
+}
+
 #[cfg(not(feature = "std"))]
 mod yq_tail_rhs {
     use super::{Expr, Rc};
@@ -74903,16 +74938,130 @@ fn reroot_positioned_filter<S: EvalSemantics>(
 /// written, unless another node of the program equals it. The yq CLI driver opens it over the
 /// program it evaluates, once nothing more is added to that program; outside it every write is
 /// decided as it reads.
+///
+/// It also names the `select`s by position of the program's root writes (`yq_root_place_selects`,
+/// #9644).
 pub fn enter_yq_tail_write_scope(program: &Expr) -> YqTailWriteScope {
     let tail = yq_tail_write(program)
         .filter(|tail| super::walk::count_subexpr(program, &mut |node| node == *tail, 2) == 1);
-    YqTailWriteScope(yq_tail_rhs::enter_program(
-        tail.map(|tail| Rc::new(tail.clone())),
-    ))
+    YqTailWriteScope {
+        _tail: yq_tail_rhs::enter_program(tail.map(|tail| Rc::new(tail.clone()))),
+        #[cfg(feature = "std")]
+        _selects: yq_root_selects::enter(yq_root_place_selects(program)),
+    }
 }
 
 /// The scope [`enter_yq_tail_write_scope`] opens; dropping it closes the scope.
-pub struct YqTailWriteScope(#[allow(dead_code)] yq_tail_rhs::ProgramGuard);
+pub struct YqTailWriteScope {
+    _tail: yq_tail_rhs::ProgramGuard,
+    #[cfg(feature = "std")]
+    _selects: yq_root_selects::Guard,
+}
+
+/// Whether `cond` reads `parent`, `parent(n)` or `path`, where its node stands (#9644). A `key` is
+/// bound on its own ([`bind_select_key`]).
+fn reads_place(cond: &Expr) -> bool {
+    contains_builtin(cond, |b| {
+        matches!(
+            b,
+            Builtin::Parent | Builtin::ParentN(_) | Builtin::PathNoArg
+        )
+    })
+}
+
+/// The condition of `stage` where it is a `select` that [`reads_place`] and holds nothing else than
+/// navigation, literals, comparisons, `and`, `or`, `not`, `[..]` and a few plain readers (#9644). An
+/// allow-list: a call, a binding, a write, `parents` (a `label`) or a metadata reader is not placed.
+///
+/// Nor is a `parent` with a step right behind it: yq finds nothing at `parent["k"]`, `parent[0]` and
+/// `parent[]`, which parse here as `parent.k`, `parent.[0]` and `parent.[]` do.
+#[cfg(feature = "std")]
+fn place_select_condition(stage: &Expr) -> Option<&Expr> {
+    fn steps(e: &Expr) -> bool {
+        match e {
+            Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+            Expr::Pipe(stages) => stages.first().is_some_and(steps),
+            _ => false,
+        }
+    }
+    let Expr::Builtin(Builtin::Select(cond)) = stage else {
+        return None;
+    };
+    let plain = |e: &Expr| {
+        matches!(
+            e,
+            Expr::Identity
+                | Expr::Field(_)
+                | Expr::Index { .. }
+                | Expr::Iterate
+                | Expr::Pipe(_)
+                | Expr::Paren(_)
+                | Expr::Array(_)
+                | Expr::Literal(_)
+                | Expr::Negate(_)
+                | Expr::Compare { .. }
+                | Expr::And(..)
+                | Expr::Or(..)
+                | Expr::Not
+                | Expr::Builtin(
+                    Builtin::Parent
+                        | Builtin::ParentN(_)
+                        | Builtin::PathNoArg
+                        | Builtin::Key
+                        | Builtin::Length
+                        | Builtin::Keys
+                        | Builtin::Has(_)
+                )
+        )
+    };
+    let steps_from_parent = |e: &Expr| {
+        matches!(e, Expr::Pipe(stages) if stages.windows(2).any(|pair| {
+            matches!(pair[0], Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)))
+                && steps(&pair[1])
+        }))
+    };
+    (reads_place(cond) && !any_subexpr(cond, &mut |e| !plain(e) || steps_from_parent(e)))
+        .then_some(&**cond)
+}
+
+/// Every [`place_select_condition`] stage of the path of a write whose input is the document's root
+/// (#9644): the program itself, or a stage of its pipe with only writes and `del`s before it. One
+/// that `program` also holds anywhere else, inside such a path included, is left out: a select is
+/// known by what it is, and `.a | (.b | select(P)) = 1` asks it from another node. So is every one
+/// where the program has an `eval`, whose text may hold the same select.
+#[cfg(feature = "std")]
+fn yq_root_place_selects(program: &Expr) -> Vec<Expr> {
+    // Whether what `expr` answers is the document still.
+    fn collect(expr: &Expr, out: &mut Vec<Expr>) -> bool {
+        match expr {
+            Expr::Paren(inner) => collect(inner, out),
+            Expr::Pipe(stages) => stages.iter().all(|stage| collect(stage, out)),
+            Expr::Assign { path, .. }
+            | Expr::Update { path, .. }
+            | Expr::CompoundAssign { path, .. } => {
+                let mut stages = Vec::new();
+                flatten_pipe_parens(path, &mut stages);
+                stages.retain(|stage| place_select_condition(stage).is_some());
+                out.extend(stages.into_iter().cloned());
+                true
+            }
+            Expr::Identity | Expr::Builtin(Builtin::Del(_)) => true,
+            _ => false,
+        }
+    }
+    let mut found = Vec::new();
+    if contains_builtin(program, |b| matches!(b, Builtin::EvalExpr(..))) {
+        return found;
+    }
+    collect(program, &mut found);
+    let elsewhere = |select: &Expr| {
+        let in_root_writes = found.iter().filter(|other| *other == select).count();
+        super::walk::count_subexpr(program, &mut |e| e == select, usize::MAX) != in_root_writes
+    };
+    let mut kept = found.clone();
+    kept.retain(|select| !elsewhere(select));
+    kept
+}
 
 /// The right side of the write in tail position of `program`, one nothing is evaluated after, where
 /// #8059 may decide it as written. It is reached from the program root only through parentheses,
@@ -80344,6 +80493,8 @@ pub(crate) struct Frame {
     yq_in_alt_left: bool,
     /// Document root for resolving `parent`/`parent(n)` in a yq write target (#8934).
     yq_write_root: Option<Rc<OwnedValue>>,
+    /// Document root for the condition of a `select` by position ([`yq_place_root`], #9644).
+    yq_place_root: Option<Rc<OwnedValue>>,
     /// Whether the current resolver position was reached from a yq variable-rooted write branch
     /// (`PathBranch::yq_var_noop`, #8951) or `del()` fallback branch (#8962), so any `parent` /
     /// `parent(n)` reached downstream (including through `select(true)`, `.`, `with_dtf`, `eval`,
@@ -80414,6 +80565,7 @@ impl Frame {
             yq_alt_vivify: None,
             yq_in_alt_left: false,
             yq_write_root: None,
+            yq_place_root: None,
             yq_var_rooted: false,
             yq_del_refuse_parent: false,
         }
@@ -80433,6 +80585,7 @@ impl Frame {
             yq_alt_vivify: None,
             yq_in_alt_left: false,
             yq_write_root: None,
+            yq_place_root: None,
             yq_var_rooted: false,
             yq_del_refuse_parent: false,
         }
@@ -80456,6 +80609,7 @@ impl Frame {
             yq_alt_vivify: self.yq_alt_vivify.clone(),
             yq_in_alt_left: self.yq_in_alt_left,
             yq_write_root: self.yq_write_root.clone(),
+            yq_place_root: self.yq_place_root.clone(),
             yq_var_rooted: self.yq_var_rooted,
             yq_del_refuse_parent: self.yq_del_refuse_parent,
         }
@@ -80492,6 +80646,7 @@ impl Frame {
             yq_alt_vivify: self.yq_alt_vivify.clone(),
             yq_in_alt_left: self.yq_in_alt_left,
             yq_write_root: self.yq_write_root.clone(),
+            yq_place_root: self.yq_place_root.clone(),
             yq_var_rooted: self.yq_var_rooted,
             yq_del_refuse_parent: self.yq_del_refuse_parent,
         }
@@ -80553,6 +80708,7 @@ impl Frame {
             yq_alt_vivify: self.yq_alt_vivify.clone(),
             yq_in_alt_left: self.yq_in_alt_left,
             yq_write_root: self.yq_write_root.clone(),
+            yq_place_root: self.yq_place_root.clone(),
             yq_var_rooted: self.yq_var_rooted,
             yq_del_refuse_parent: self.yq_del_refuse_parent,
         }
@@ -80572,6 +80728,7 @@ impl Frame {
             yq_alt_vivify: self.yq_alt_vivify.clone(),
             yq_in_alt_left: self.yq_in_alt_left,
             yq_write_root: self.yq_write_root.clone(),
+            yq_place_root: self.yq_place_root.clone(),
             yq_var_rooted: self.yq_var_rooted,
             yq_del_refuse_parent: self.yq_del_refuse_parent,
         }
@@ -86667,13 +86824,25 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
                 .then(|| bind_select_alias(cond, frame))
                 .flatten();
             let cond: &Expr = alias_bound.as_ref().unwrap_or(cond);
-            let flow = resolve_cond_fork_stream::<S>(cond, value, trackable, true, |truthy| {
-                if select_emits::<S>(truthy, &mut already_emitted) {
+            // #9644: a `parent` or `path` in the condition reads the place the select stands at.
+            let placed = (S::TAG == EvalTag::Yq && frame.yq_place_root.is_some())
+                .then(|| yq_place_select_passes(cond, value, frame))
+                .flatten();
+            let flow = match placed {
+                Some(Ok(false)) => ResolveFlow::Exhausted,
+                Some(Ok(true)) => {
+                    already_emitted = true;
                     emit_passthrough(value, trackable, snapshot, sink)
-                } else {
-                    ResolveFlow::Exhausted
                 }
-            });
+                Some(Err(escape)) => ResolveFlow::Escaped(escape),
+                None => resolve_cond_fork_stream::<S>(cond, value, trackable, true, |truthy| {
+                    if select_emits::<S>(truthy, &mut already_emitted) {
+                        emit_passthrough(value, trackable, snapshot, sink)
+                    } else {
+                        ResolveFlow::Exhausted
+                    }
+                }),
+            };
             // #8935 / #8953: inside the left operand of a yq `//` write target
             // (`((.missing | select(false)) // .c.b) = 5`), a `select` that drops a navigated
             // branch still leaves the walked path auto-created in yq.
@@ -115490,6 +115659,15 @@ fn resolve_terminal_sink<'a, S: EvalSemantics>(
         }
         frame.yq_write_root = Some(Rc::new(input.clone()));
     }
+    // #9644: a `select` by position is placed in the document, in a `path(P)` that asks what a
+    // write names too. A `del()` resolves such a path on its own.
+    #[cfg(feature = "std")]
+    if S::TAG == EvalTag::Yq && !frame.yq_del_refuse_parent && !yq_root_selects::none() {
+        frame.yq_place_root = yq_place_root(expr, input);
+        if frame.yq_place_root.is_some() && frame.at.is_none() {
+            frame.at = Some(PathPrefix::root());
+        }
+    }
     // #3134: an anchored marker is certified by navigating from this
     // invocation's own root, so record it for as long as the invocation runs.
     // #3464: [`same_frame_position`] navigates the same root to compare two
@@ -118646,6 +118824,104 @@ fn resolve_yq_parent_write_sink<'a, S: EvalSemantics>(
         Some(esc) => ResolveFlow::Escaped(esc),
         None => ResolveFlow::Exhausted,
     }
+}
+
+/// `input`, the document, where every `select` by position of the path `expr` can be asked from the
+/// place it stands at (#9644). `None` leaves them all on the bare value. It takes all of:
+///
+/// - each is one of [`yq_root_selects`], and directly behind the navigation `expr` starts with (or
+///   another `select` there): a later one can meet nodes the stages between have created;
+/// - that navigation, of fields, indexes and iterations, finds every node it names
+///   ([`yq_filtered_target_creation`]): yq creates the missing ones before any condition runs, and
+///   the document here would not show them;
+/// - the document has no alias and no merge key, and spells no scalar in a way that yq compares
+///   differently ([`yq_condition_reads_differently_on_owned`]).
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn yq_place_root(expr: &Expr, input: &OwnedValue) -> Option<Rc<OwnedValue>> {
+    let shape = yq_owned_document::current();
+    if shape.aliases_or_merge_keys
+        || alias_identity::active()
+        || !super::eval_generic::current_path_base().is_empty()
+    {
+        return None;
+    }
+    let mut stages = Vec::new();
+    flatten_pipe_parens(expr, &mut stages);
+    let is_select = |stage: &&Expr| matches!(**stage, Expr::Builtin(Builtin::Select(_)));
+    let behind_navigation = stages
+        .iter()
+        .copied()
+        .skip_while(|stage| !is_select(stage))
+        .take_while(is_select)
+        .filter(|stage| {
+            place_select_condition(stage).is_some_and(|cond| {
+                yq_root_selects::holds(stage)
+                    && !yq_condition_reads_differently_on_owned(cond, shape)
+            })
+        })
+        .count();
+    let anywhere = stages
+        .iter()
+        .filter(
+            |stage| matches!(**stage, Expr::Builtin(Builtin::Select(cond)) if reads_place(cond)),
+        )
+        .count();
+    (behind_navigation > 0
+        && behind_navigation == anywhere
+        && matches!(
+            yq_filtered_target_creation::<YqSemantics>(expr, input),
+            Some(FilteredCreation::Unchanged)
+        ))
+    .then(|| Rc::new(input.clone()))
+}
+
+/// Whether a `select` over `cond`, which reads where its node stands, passes the node `value` at the
+/// frame's position in the document [`yq_place_root`] gave (#9644).
+///
+/// It is asked as the filter of an update of that node is (`NODE |= select(cond)`), which places the
+/// reads. `None` where there is nothing to place: the caller then asks the bare value. Out of line,
+/// so that [`resolve_node_sink`]'s stack frame stays flat (ADR-0025).
+#[cold]
+#[inline(never)]
+fn yq_place_select_passes(
+    cond: &Expr,
+    value: &OwnedValue,
+    frame: &Frame,
+) -> Option<Result<bool, EvalEscape>> {
+    let (at, root) = (frame.at.as_ref()?, frame.yq_place_root.as_ref()?);
+    if !reads_place(cond) {
+        return None;
+    }
+    let select = Expr::Builtin(Builtin::Select(Box::new(cond.clone())));
+    let rewritten = super::eval_generic::path_context_at_resolvable_past_writes(&select);
+    if !rewritten && !super::eval_generic::update_body_can_be_placed(&select) {
+        return None;
+    }
+    let mut components = Vec::new();
+    for component in at.to_vec() {
+        push_path_components(&mut components, &strip_resolved_optional(component));
+    }
+    let path = alias_identity::concrete_steps(&flatten_components(components), root)?;
+    get_value_at_path(root, &path)?;
+    let _below_root = yq_owned_at_doc_root::enter(false);
+    let pos = UpdatePos {
+        path,
+        base_len: 0,
+        pre: Some(root),
+        shares_pre: false,
+        placed: !rewritten,
+        alias: None,
+    };
+    let mut node = value.clone();
+    Some(update_root_with_filter::<YqSemantics>(
+        &mut node,
+        &select,
+        Some(&pos),
+        Reentry::REBUILT,
+        None,
+    ))
 }
 
 /// Evaluate a yq variable-rooted write target for read/index/slice/explicit errors and deliver

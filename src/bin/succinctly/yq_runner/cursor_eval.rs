@@ -44,7 +44,16 @@ pub(super) fn evaluate_yaml_cursor<W: AsRef<[u64]> + Clone>(
         jq::yq_owned_document::enter(jq::OwnedDocumentShape::measured(
             needs,
             || cursor.index().has_aliases() || succinctly::yaml::may_hold_merge_keys(cursor),
-            |bools, nulls| succinctly::yaml::holds_spelled_scalars(cursor, bools, nulls),
+            |bools, nulls| {
+                let (spelled, spelled_nulls) =
+                    succinctly::yaml::holds_spelled_scalars(cursor, bools, nulls);
+                // #9644: yq compares the text of a `!!bool d1` too.
+                let tagged = bools
+                    && reads_place(expr)
+                    && !jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Del(_)))
+                    && cursor.text().windows(6).any(|at| at == b"!!bool");
+                (spelled || tagged, spelled_nulls)
+            },
         ))
     });
     // #8233: whether `map_values` may read a node yq reads as written, an alias or a merge key.
@@ -109,6 +118,16 @@ fn hoist_inner_writes<W: AsRef<[u64]> + Clone>(
     jq::yq_hoist_inner_writes::<YqSemantics>(expr, &doc)
 }
 
+/// Whether `expr` reads `parent`, `parent(n)` or `path`, where a node stands (#9644).
+fn reads_place(expr: &Expr) -> bool {
+    jq::walk::contains_builtin(expr, |b| {
+        matches!(
+            b,
+            Builtin::Parent | Builtin::ParentN(_) | Builtin::PathNoArg
+        )
+    })
+}
+
 /// Whether `expr` calls `map_values` (#8233).
 fn reads_map_values(expr: &Expr) -> bool {
     jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::MapValues(_)))
@@ -162,8 +181,10 @@ pub(super) fn eval_all_shared_nodes_scope(
 /// ([`jq::yq_condition_shape_needs`]), and the alias half for a `..` there. Only a target the shape
 /// is asked about counts: one with a node reader or a deriving stage (`.[] | select(. == "x") |
 /// line`, `tostring`), or one that selects by node metadata, `eval` or a `def` call, which the
-/// cursor resolution takes. `None` for a program with none, or whose such targets consult neither
-/// part, which then measures nothing: `(.[] | select(.x > 1)).y = 1` pays for no walk.
+/// cursor resolution takes; and one that reads where a node stands, whose `select` is placed in the
+/// document only where that holds no alias and no merge key (#9644). `None` for a program with none,
+/// or whose such targets consult neither part, which then measures nothing:
+/// `(.[] | select(.x > 1)).y = 1` pays for no walk.
 fn owned_shape_needs(expr: &Expr) -> Option<jq::OwnedDocumentShape> {
     fn asks_about_shape(target: &Expr) -> bool {
         jq::walk::uses_cursor_metadata_builtins(target)
@@ -194,9 +215,11 @@ fn owned_shape_needs(expr: &Expr) -> Option<jq::OwnedDocumentShape> {
         spelled_nulls: false,
     };
     let mut add = |target: &Expr, always_measure: bool| {
-        if !always_measure && !asks_about_shape(target) {
+        let by_place = !always_measure && reads_place(target);
+        if !always_measure && !by_place && !asks_about_shape(target) {
             return;
         }
+        needs.aliases_or_merge_keys |= by_place;
         jq::walk::any_subexpr(target, &mut |e| {
             match e {
                 Expr::Builtin(Builtin::Select(cond)) | Expr::If { cond, .. } => {
