@@ -24,8 +24,8 @@ fn a_write_does_not_select_by_unknown_positions_9645() -> Result<()> {
     for filter in [
         ".a |= reverse | del(.a[] | select(line < 3))", ".a |= sort | (.a[] | select(line != 3)) = 0",
         ".a |= sort_by(.) | (.a[] | select(line == 3 | not)) |= 0", ".a |= map(select(. != 1)) | del(.a[] | select(line < 4))",
-        ".a |= map([.]) | del(.a[][] | select(line < 4))", ".new = .m | (.new[] | select(line < 11)) |= 0", ".a += .m.q.r | (.a[] | select(line < 3)) |= 0",
-        ".a *= .b | del(.a[] | select(line < 3))", ".a -= [1] | del(.a[] | select(line < 3))", ".a |= . + [9] | del(.a[] | select(column < 3))",
+        ".a |= map([.]) | del(.a[][] | select(line < 4))", ".new = .m | (.new[] | select(line < 11)) |= 0",
+        ".a -= [1] | del(.a[] | select(line < 3))", ".a |= . + [9] | del(.a[] | select(column < 3))", ".a |= (. // []) | del(.a[] | select(line < 3))",
         ".a |= group_by(.) | del(.a[][] | select(line < 4))", ".a |= to_entries | del(.a[].value | select(line < 3))",
         ".a |= .[1:] | with(.a[] | select(line < 4); . = 0)", ".a |= [.[1], .[0]] | (.a[] | select(line < 3)) += 1",
         ".a = (.a | filter(. != 1)) | del(.a[] | select(line < 3))", r#".new = {"k": .m, "j": 1} | del(.new[] | select(line < 3))"#,
@@ -62,6 +62,10 @@ fn a_write_among_known_positions_still_selects_9645() -> Result<()> {
         ("(.n, .m.p) = .m.q.r | del(.a[] | select(line == 3)) | .a", "[3,2,2]"),
         (r#".m *= {"p": 9} | del(.m[] | select(line == 12)) | .m"#, r#"{"q":{"r":2}}"#),
         (".m |= sort_keys(.) | del(.m[] | select(line == 12)) | .m", r#"{"q":{"r":2}}"#),
+        // `+=` and a merge leave the nodes that were there.
+        (r#". += {"k": .n} | del(.a[] | select(line < 4)) | .a"#, "[2,2]"),
+        (".m *= .m.q | del(.m[] | select(line == 12)) | .m", r#"{"q":{"r":2},"r":2}"#),
+        (r#".m |= . * {"z": .q} | del(.m[] | select(line == 12)) | .m"#, r#"{"q":{"r":2},"z":{"r":2}}"#),
         // What a literal or a function builds is on line 0 in yq too.
         (".a += [9] | del(.a[] | select(line == 0)) | .a", "[3,1,2,2]"),
         (".a += [.b | length] | del(.a[] | select(line == 0)) | .a", "[3,1,2,2]"),
@@ -72,6 +76,7 @@ fn a_write_among_known_positions_still_selects_9645() -> Result<()> {
         (".a |= reverse | del(.a) | del(.b[] | select(line == 9)) | .b", r#"[{"x":1}]"#),
         // The write does not run.
         ("select(.n == 9) | .a |= reverse | del(.a[] | select(line < 3))", ""),
+        (r#"select(.n == 9) | .a |= reverse | del(.a[] | select(line < 3)) | "x""#, r#""x""#),
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, DOC, JSON)?;
         assert_eq!((code, out.trim_end()), (0, want), "{filter}: {err}");

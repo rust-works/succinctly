@@ -85,14 +85,9 @@ fn walk(path: &Expr, from: Vec<Route>, selects: &mut Vec<Route>) -> Option<Vec<R
 /// Whether `stage` hands on the node it is given, whatever it writes below it.
 fn keeps_node(stage: &Expr) -> bool {
     use Builtin::{Del, Select, SortKeys, SortKeysOneLevel};
-    if let Expr::Arithmetic {
-        op, left, right, ..
-    } = stage
-    {
-        // A merge leaves the members of `.` where they are, and a literal adds none that moved.
-        return matches!(op, ArithOp::Mul(_))
-            && matches!(strip_parens(left), Expr::Identity)
-            && is_closed_literal(right);
+    if let Expr::Arithmetic { op, left, .. } = stage {
+        // A merge leaves the members of `.` where they are. Those it adds are not looked at.
+        return matches!(op, ArithOp::Mul(_)) && keeps_node(strip_parens(left));
     }
     matches!(
         stage,
@@ -175,10 +170,10 @@ fn follow(stage: &Expr, from: Vec<Route>, moves: &mut Vec<Moved>) -> Option<Vec<
                 record(moves, &targets(path), (0, container));
             }
         }
-        Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
+        Expr::Assign { path, value } => {
             if let Some(unknown) = copied(value) {
                 record(moves, &targets(path), unknown);
-            } else if matches!(stage, Expr::Assign { .. }) && is_closed_literal(value) {
+            } else if is_closed_literal(value) {
                 forget(moves, path);
             }
         }
@@ -246,6 +241,8 @@ pub(super) fn refuse_unknown_positions(program: &Expr) -> Option<Expr> {
                     path: Box::new(Expr::Identity),
                     filter: Box::new(Expr::Error(Some(Box::new(message)))),
                 });
+                // The stages after it still run over no node: a literal there prints.
+                refused.extend(stages[at + 1..].iter().map(|s| (*s).clone()));
                 return Some(Expr::pipe(refused));
             }
         }
