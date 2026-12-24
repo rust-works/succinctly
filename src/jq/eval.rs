@@ -36402,7 +36402,7 @@ pub(crate) fn arith_add<S: EvalSemantics>(
                 // from, as yq's sum keeps the operands' value nodes.
                 let sourced = a.source().is_some() || b.source().is_some();
                 let src = if sourced && S::TAG == EvalTag::Yq {
-                    super::eval_generic::added_entry_sources(&a, &b)
+                    super::eval_generic::added_entry_sources(&a, &b, false)
                 } else {
                     None
                 };
@@ -37155,7 +37155,42 @@ fn merge_position(
 /// `depth` is the *parent* object's own depth (not yet incremented) --
 /// each field merged below is one level deeper, so every call back into
 /// [`merge_existing_at_depth`]/[`merge_position`] passes `depth + 1`.
+#[inline]
 fn merge_object_fields(
+    left: ObjectMap,
+    right: ObjectMap,
+    flags: MergeFlags,
+    depth: usize,
+) -> ObjectMap {
+    let names_nodes = |map: &ObjectMap| map.source().is_some_and(|src| src.elems.is_some());
+    let sourced = names_nodes(&left) || names_nodes(&right);
+    if sourced && flags == MergeFlags::default() {
+        return merge_sourced_fields(left, right, depth);
+    }
+    merge_plain_fields(left, right, flags, depth)
+}
+
+/// An unflagged [`merge_object_fields`] of mappings one of which names the document nodes its
+/// entries were copied from, which only a yq run builds.
+///
+/// The entries of the result keep those handles (ADR-0030 P2, #6933), as yq's `*` keeps the
+/// presentation of the nodes it merges.
+#[cold]
+#[inline(never)]
+fn merge_sourced_fields(left: ObjectMap, right: ObjectMap, depth: usize) -> ObjectMap {
+    if right.is_empty() {
+        return left;
+    }
+    let src = super::eval_generic::added_entry_sources(&left, &right, true);
+    let mut merged = merge_plain_fields(left, right, MergeFlags::default(), depth);
+    if let Some(src) = src {
+        merged.set_source(src);
+    }
+    merged
+}
+
+/// [`merge_object_fields`] without the handles of the entries.
+fn merge_plain_fields(
     mut left: ObjectMap,
     right: ObjectMap,
     flags: MergeFlags,

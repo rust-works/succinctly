@@ -8842,22 +8842,29 @@ pub(crate) fn concat_with_elem_sources(
 /// The source of `a + b` for two mappings, at least one of which carries a source (ADR-0030 P2,
 /// #6933): the per-entry handles beside the sum's entries. yq's `+` copies the right operand's
 /// value node over an entry both hold, so that entry names the right side's node, or none where the
-/// right side's value is no node, and never the left one's. The caller has ruled out a repeated key
-/// in `a` and keys that differ by type only, so the sum's entries are `a`'s and then `b`'s new ones.
+/// right side's value is no node, and never the left one's. The caller of `+` has ruled out keys that
+/// differ by type only, so the sum's entries are `a`'s and then `b`'s new ones.
 ///
-/// `None`, and the sum prints as it did, where the entries would not line up (a repeated key in
-/// `b`), for a copied merge key, and for a small mapping added to a large one: a fold that adds an
-/// entry at a time would copy the table at every step.
+/// With `multiplied` it is the source of `a * b`, whose entries are the same ones. There an entry
+/// that holds a mapping on both sides is a merge of the two and no node's copy (its own entries keep
+/// their handles), and a mapping `b` puts in the first place names no node: yq writes it as a
+/// block, and the printer would keep a flow mapping there.
+///
+/// `None`, and the sum prints as it did, where the entries would not line up (a repeated key), for a
+/// copied merge key, and for a small mapping added to a large one: a fold that adds an entry at a
+/// time would copy the table at every step.
 #[cold]
 #[inline(never)]
 pub(crate) fn added_entry_sources(
     a: &ObjectMapOf<OwnedValue>,
     b: &ObjectMapOf<OwnedValue>,
+    multiplied: bool,
 ) -> Option<Rc<NodeSource>> {
     /// Up to this many entries the table is copied whatever the size of `b`.
     const SMALL: usize = 1024;
     let grows_slowly = a.len() > SMALL && a.len() / 16 > b.len();
-    if grows_slowly || b.has_shadows() || a.has_copied_merge() || b.has_copied_merge() {
+    let repeated = a.has_shadows() || b.has_shadows();
+    if grows_slowly || repeated || a.has_copied_merge() || b.has_copied_merge() {
         return None;
     }
     let mut refs = match a.source().and_then(|src| src.elem_refs(a.len())) {
@@ -8867,12 +8874,25 @@ pub(crate) fn added_entry_sources(
     let added = b.source().and_then(|src| src.elem_refs(b.len()));
     for (from, (key, value)) in b.iter().enumerate() {
         let src = added.and_then(|added| added[from]);
-        match a.get_index_of(key) {
+        let at = a.get_index_of(key);
+        if multiplied && matches!(value, OwnedValue::Object(_)) {
+            let first = at.unwrap_or(refs.len()) == 0;
+            let merged = matches!(a.get(key), Some(OwnedValue::Object(_)));
+            let src = src.filter(|_| !first && !merged);
+            match at {
+                Some(at) => refs[at] = src,
+                None => refs.push(src),
+            }
+            continue;
+        }
+        match at {
             // yq prints a flow mapping as a block, without its comment, once it was built into an
             // entry after the first. The printer goes by the entry's position in the sum, so a
             // container that moves to the front names no node.
             Some(0)
-                if from > 0 && matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) =>
+                if !multiplied
+                    && from > 0
+                    && matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) =>
             {
                 refs[0] = None;
             }
