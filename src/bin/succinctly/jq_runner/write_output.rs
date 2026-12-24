@@ -599,13 +599,13 @@ pub(super) fn write_output_jq_value_with_scratch<Out: Write, Wrd: Clone + AsRef<
     // Don't pin one huge record's buffer for the rest of a long stream,
     // including one that rendered most of a large record and then failed.
     if scratch.capacity() > MAX_RETAINED_RECORD_SCRATCH {
-        *scratch = Vec::new();
+        drop(std::mem::take(scratch));
     }
     if field_scratch.capacity() > 4096 {
-        *field_scratch = Vec::new();
+        drop(std::mem::take(field_scratch));
     }
     if array_scratch.capacity() > 4096 {
-        *array_scratch = Vec::new();
+        drop(std::mem::take(array_scratch));
     }
     written
 }

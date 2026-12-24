@@ -281,11 +281,7 @@ mod tests {
     fn get_bit(words: &[u64], i: usize) -> bool {
         let word_idx = i / 64;
         let bit_idx = i % 64;
-        if word_idx < words.len() {
-            (words[word_idx] >> bit_idx) & 1 == 1
-        } else {
-            false
-        }
+        word_idx < words.len() && (words[word_idx] >> bit_idx) & 1 == 1
     }
 
     /// Convert bit vector to string of '0' and '1' for first n bits

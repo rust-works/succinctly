@@ -1664,11 +1664,7 @@ pub fn stream_lazy_keys_yaml<W: core::fmt::Write, F: DocumentFields>(
             out.write_str("- ")?;
             // The continuation of an item's scalar sits two columns in, whatever `-I` says.
             stream_yaml_key_node(out, &key, &cursor, Some(("  ", indent.width)))?;
-            prev_had_foot = if has_comments {
-                write_yaml_key_trailing_comments(out, &cursor)?
-            } else {
-                false
-            };
+            prev_had_foot = has_comments && write_yaml_key_trailing_comments(out, &cursor)?;
         }
         // #1956: `ended_unpaired()` alone missed a malformed `,`/`:` delimiter
         // -- `is_malformed()` checks both #1194 faults this walk can find.

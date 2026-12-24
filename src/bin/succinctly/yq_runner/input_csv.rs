@@ -206,7 +206,7 @@ fn read_records(raw: &[u8], separator: char) -> Result<Vec<Vec<Vec<u8>>>, String
                             at = 0;
                         }
                         None => {
-                            line = Vec::new();
+                            line.clear();
                             at = 0;
                         }
                     }

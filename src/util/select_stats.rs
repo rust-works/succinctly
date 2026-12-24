@@ -182,7 +182,7 @@ impl Histogram {
 
     /// Mean scan length in words, or `None` if nothing was recorded.
     pub fn mean(&self) -> Option<f64> {
-        (self.calls > 0).then(|| self.total_words as f64 / self.calls as f64)
+        (self.calls > 0).then_some(self.total_words as f64 / self.calls as f64)
     }
 
     /// Nearest-rank percentile of the scan length, in words.

@@ -37071,8 +37071,8 @@ fn merge_object_fields(
     flags: MergeFlags,
     depth: usize,
 ) -> ObjectMap {
-    let copied_merge = if left.has_copied_merge() || right.has_copied_merge() {
-        match (left.get("<<"), right.get("<<")) {
+    let copied_merge = (left.has_copied_merge() || right.has_copied_merge())
+        && match (left.get("<<"), right.get("<<")) {
             (Some(OwnedValue::Object(_)), Some(OwnedValue::Object(_))) => {
                 // Deep-merging two `"<<"` mappings mixes both sides' keys; only keep
                 // `copied_merge` when both sides came from copied YAML merges (#8766).
@@ -37106,10 +37106,7 @@ fn merge_object_fields(
             }
             (Some(_), None) => left.has_copied_merge(),
             (None, None) => false,
-        }
-    } else {
-        false
-    };
+        };
     if !flags.only_existing && !right.is_empty() {
         left.reserve(right.len());
     }
@@ -114170,7 +114167,7 @@ fn drive_slice_bound<S: EvalSemantics>(
     if S::TAG == EvalTag::Yq {
         let (mut values, escape) = eval_owned_multi_keep_partial::<S>(expr, value);
         if escape.is_some() {
-            values = Vec::new();
+            values.clear();
         } else if values.len() != 1 {
             // #4197, #2056: yq wants exactly one number from a bound; a stream
             // that produced none, or several, is an error, not "no slice" or a
@@ -151771,7 +151768,7 @@ fn parse_strptime(input: &str, fmt: &str) -> Result<(BrokenDownTime, String), St
                     }
                     weekday_read = Some(w % 7);
                 }
-                Some(spec @ ('U' | 'W' | 'V')) => {
+                Some(spec @ ('U'..='W')) => {
                     // #5754: a week number of up to two digits, 0-53 (`%V` 1-53), which places the
                     // date at the end once a year is read.
                     let number = parse_digits(&mut input_iter, digits(2))?;

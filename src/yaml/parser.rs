@@ -5925,11 +5925,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let key_has_properties =
             matches!(self.peek(), Some(b'&' | b'!')) && self.node_properties_prefix_mapping_entry();
         let prefixed_item = matches!(self.peek(), Some(b'&' | b'!')) && !key_has_properties;
-        let had_property = if prefixed_item {
-            self.parse_node_properties()?
-        } else {
-            false
-        };
+        let had_property = prefixed_item && self.parse_node_properties()?;
 
         // Track the sequence item on the stack so close_deeper_indents can close it.
         // We use indent + 1 as a virtual indent - any content at indent > indent
@@ -6521,11 +6517,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         //
         // `- k: &a 1` also never registered the anchor before this, so a later
         // `*a` resolved to nothing (#372). Tags follow the same rule (#224).
-        let had_property = if !self.at_line_end() {
-            self.parse_node_properties()?
-        } else {
-            false
-        };
+        let had_property = !self.at_line_end() && self.parse_node_properties()?;
         // Where an empty value goes (#6386): at its key's colon, or at the end of its properties. Never
         // on the next line, whose first byte the reader would decode the node from.
         let null_at = if had_property { self.pos } else { colon_end };

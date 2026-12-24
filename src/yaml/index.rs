@@ -943,11 +943,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
         let word_idx = ty_idx / 64;
         let bit_idx = ty_idx % 64;
         let ty_words = self.ty.as_ref();
-        if word_idx < ty_words.len() {
-            (ty_words[word_idx] >> bit_idx) & 1 == 1
-        } else {
-            false
-        }
+        word_idx < ty_words.len() && (ty_words[word_idx] >> bit_idx) & 1 == 1
     }
 
     /// Check if the container at the given BP position is a sequence.
@@ -974,11 +970,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
         let word_idx = bp_pos / 64;
         let bit_idx = bp_pos % 64;
         let container_words = self.containers.as_ref();
-        if word_idx < container_words.len() {
-            (container_words[word_idx] >> bit_idx) & 1 == 1
-        } else {
-            false
-        }
+        word_idx < container_words.len() && (container_words[word_idx] >> bit_idx) & 1 == 1
     }
 
     /// Count containers at BP positions 0..bp_pos.
