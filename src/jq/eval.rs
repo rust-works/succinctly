@@ -143309,7 +143309,33 @@ fn yq_del_detaches_builtin(builtin: &Builtin, check_args: Option<&[&str]>) -> bo
 /// `select(...)`/`filter(...)` conditions that read differently on expanded `OwnedValue` under
 /// `#8020`) fall back to the general resolver.
 fn yq_del_walk_admitted(expr: &Expr) -> bool {
-    yq_del_walk_admitted_in(expr, &[], false)
+    yq_del_walk_admitted_in(expr, &[], false) || yq_del_ends_in_list_map(expr)
+}
+
+/// Whether `expr` is admitted only because a target in it ends in a `map` over the list of members
+/// ([`yq_del_map_over_the_list`]). Only at the end of a target: the walk runs the body once per
+/// member and keeps every answer, where yq builds `{}`, `env(X)`, `now` and `$v` once per list and
+/// answers a union's repeated node once, so a later stage would read a different array.
+fn yq_del_ends_in_list_map(expr: &Expr) -> bool {
+    if native_stack_exhausted() {
+        return false;
+    }
+    match expr {
+        Expr::Paren(inner) | Expr::Optional(inner) => yq_del_ends_in_list_map(inner),
+        Expr::Comma(branches) => branches.iter().all(yq_del_walk_admitted),
+        Expr::Pipe(stages) => {
+            let admitted = |s: &Expr| yq_del_walk_admitted_in(s, &[], false);
+            let split = stages.len().saturating_sub(2);
+            if let Some(body) = yq_del_map_over_the_list(&stages[split..]) {
+                stages[..split].iter().all(admitted) && yq_del_walk_admitted_in(body, &[], true)
+            } else {
+                stages.split_last().is_some_and(|(last, prefix)| {
+                    prefix.iter().all(admitted) && yq_del_ends_in_list_map(last)
+                })
+            }
+        }
+        _ => false,
+    }
 }
 
 #[inline(never)]
@@ -143380,13 +143406,6 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
             };
             let mut i = 0;
             while i < prefix_len {
-                if let Some(body) = yq_del_map_over_the_list(&stages[i..prefix_len]) {
-                    if !yq_del_walk_admitted_in(body, bound_vars, true) {
-                        return false;
-                    }
-                    i += 2;
-                    continue;
-                }
                 if let Some(branch) = match_yq_var_stage_once_branch(&stages[i..prefix_len]) {
                     if !yq_del_walk_admitted_in(branch.prefix, bound_vars, in_subexpr)
                         || !yq_del_walk_admitted_in(branch.then_branch, bound_vars, in_subexpr)
@@ -143952,7 +143971,7 @@ fn yq_del_walk_empty_context(
             let mut i = 0;
             while i < stages.len() && current.is_empty() {
                 // yq's `map` over no node answers none, where its `if` rewrite would not.
-                if yq_del_map_over_the_list(&stages[i..]).is_some() {
+                if !mode.is_subexpr() && yq_del_map_over_the_list(&stages[i..]).is_some() {
                     i += 2;
                     continue;
                 }
@@ -145392,7 +145411,10 @@ fn yq_del_walk_expr_inner(
                     };
                     return yq_del_walk_empty_context(&tail, doc, optional, mode);
                 }
-                if let Some(body) = yq_del_map_over_the_list(&stages[i..]) {
+                // Not in a subexpression, whose value is read: it keeps the `if` route below.
+                if let Some(body) =
+                    yq_del_map_over_the_list(&stages[i..]).filter(|_| !mode.is_subexpr())
+                {
                     current = yq_del_walk_map_over_the_list(body, current, doc, optional, mode)?;
                     prev_was_key = false;
                     i += 2;

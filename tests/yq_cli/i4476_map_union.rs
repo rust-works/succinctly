@@ -27,13 +27,12 @@ fn assert_rows(rows: &[(&str, &str)]) -> Result<()> {
 fn test_4476_del_union_map_of_members_keeps_the_document() -> Result<()> {
     let rows: Vec<(&str, &str)> = [
         "del(.arr | map(., .))",
-        "del(.arr | map(., .) | .[0])",
         "del(.arr | map(1, 2))",
-        "del(.arr | map(., .) | length)",
-        "del(.arr | map(., .) | select(false))",
         "del(.o | map(.a, .b))",
-        "del(.o | map(.a, .b) | .[0])",
         "del(.o | map({}))",
+        "del(.o | map({}, .a))",
+        "del(.o | map(env(HOME), 1))",
+        "del(.o | map(.a | {}, 2))",
         "del(.o[] | map(., .))",
         "del(.z, (.arr | map(., .)))",
         "del(map(., .))",
@@ -64,15 +63,10 @@ fn test_4476_del_union_map_without_members_deletes_the_node() -> Result<()> {
             "del(.n | map(., .))",
             r#"{"arr":[1,2,3],"z":1,"e":[],"m":{},"o":[{"a":1},{"a":2}],"s":"x"}"#,
         ),
-        (
-            "del(.n | map(., .) | .[0])",
-            r#"{"arr":[1,2,3],"z":1,"e":[],"m":{},"o":[{"a":1},{"a":2}],"s":"x","n":[]}"#,
-        ),
     ])
 }
 
-/// A `map` over no node answers none: it neither stops the later targets nor hides a stage after
-/// it that yq answers once.
+/// A `map` over no node answers none, so it does not stop the later targets.
 #[test]
 fn test_4476_del_union_map_over_an_empty_context() -> Result<()> {
     assert_rows(&[
@@ -81,8 +75,30 @@ fn test_4476_del_union_map_over_an_empty_context() -> Result<()> {
             "del(.z, (.e[] | map(., .)))",
             r#"{"arr":[1,2,3],"e":[],"m":{},"o":[{"a":1},{"a":2}],"s":"x","n":null}"#,
         ),
-        ("del(.z, (.e[] | map(., .) | 1))", DOC),
     ])
+}
+
+/// A stage after the `map` reads its array, which the walk does not build as yq does (`{}` and
+/// `env(X)` once per list, a union's repeated node once), so the target is refused. yq keeps the
+/// document for each of these; `z` must not be deleted.
+#[test]
+fn test_4476_del_union_map_read_by_a_later_stage_never_deletes() -> Result<()> {
+    for filter in [
+        "del((.o | map({}) | length == 1) // .z)",
+        "del((.o | map({}, .a) | length == 3) // .z)",
+        "del((.o | map(env(HOME), 1) | length == 3) // .z)",
+        "del((.o | map(.a | {}, 2) | length == 3) // .z)",
+        "del((.o | map(., .) | length == 2) // .z)",
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, DOC, &["-o=json", "-I=0"])?;
+        if code == 0 {
+            assert_eq!(out, format!("{DOC}\n"), "{filter}");
+        } else {
+            assert_eq!(out, "", "{filter}");
+            assert!(err.contains("Invalid path expression"), "{filter}: {err}");
+        }
+    }
+    Ok(())
 }
 
 /// An error the body raises over a member is still raised.
