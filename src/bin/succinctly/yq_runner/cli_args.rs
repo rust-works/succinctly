@@ -211,6 +211,134 @@ pub(super) fn get_input_files(args: &YqCommand) -> Vec<String> {
     files
 }
 
+/// The text of the filter: `--from-file`, else `--expression`, else the filter positional, else `.`.
+pub(super) fn filter_text(args: &YqCommand) -> Result<String> {
+    let filter_str = if let Some(ref path) = args.from_file {
+        // yq reads the file with every CRLF turned into LF (even inside a string literal) and
+        // nothing else touched: a lone CR stays and is refused as whitespace (#5616).
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read filter file: {}", path.display()))?;
+        if text.contains('\r') {
+            text.replace("\r\n", "\n")
+        } else {
+            text
+        }
+    } else if let Some(ref expression) = args.expression {
+        // #7025: `--expression` is the filter, and an empty one is the identity, as in yq.
+        if expression.is_empty() {
+            ".".to_string()
+        } else {
+            expression.clone()
+        }
+    } else {
+        args.filter.clone().unwrap_or_else(|| ".".to_string())
+    };
+    Ok(filter_str)
+}
+
+/// Refuses the flags that cannot be given together. The first conflict found is the one reported.
+/// Reads `--null-input` as given, so it runs before [`run_yq_inner`] clears it.
+pub(super) fn refuse_conflicting_flags(
+    args: &YqCommand,
+    string_format: Option<TranscodedInput>,
+) -> Result<()> {
+    // Validate flag compatibility
+    if args.document.is_some() && args.raw_input {
+        anyhow::bail!("--doc and --raw-input are incompatible");
+    }
+
+    if args.front_matter.is_some() {
+        if args.document.is_some() {
+            anyhow::bail!("--front-matter and --doc are incompatible");
+        }
+        if args.null_input {
+            anyhow::bail!("--front-matter and --null-input are incompatible");
+        }
+        if args.raw_input {
+            anyhow::bail!("--front-matter and --raw-input are incompatible");
+        }
+        if args.input_format == InputFormat::Json || string_format.is_some() {
+            // Front matter is YAML by definition (the `---`-fenced header),
+            // so `apply_front_matter` always forces `InputFormat::Yaml` once
+            // a mode is set -- reject an explicit, contradictory
+            // `--input-format json` instead of silently overriding it. A
+            // transcoded format is read as JSON or YAML by now and is named as given (#6925).
+            let given = string_format.map_or("json", TranscodedInput::name);
+            anyhow::bail!("--front-matter and --input-format {given} are incompatible");
+        }
+        if args.front_matter == Some(FrontMatterMode::Extract) && args.inplace {
+            // `extract` never captures a body to reattach (only `process`
+            // does, see `apply_front_matter`), so `--inplace` would
+            // overwrite the file with just the transformed front matter,
+            // silently discarding everything after the closing fence.
+            anyhow::bail!(
+                "--front-matter=extract and --inplace are incompatible (would discard the file's body); use --front-matter=process instead"
+            );
+        }
+        if args.front_matter == Some(FrontMatterMode::Process) {
+            if args.slurp {
+                anyhow::bail!("--front-matter=process and --slurp are incompatible");
+            }
+            // Only explicit `Json` is rejected now (#1493): front-matter
+            // content is always forced to `InputFormat::Yaml`
+            // (`apply_front_matter`), so `Auto` always resolves to `Yaml`
+            // here too (`Self::for_source`) -- accepting it is no longer
+            // the "silently slips through and wraps a JSON body in `---`
+            // fences" bug this guard was written to close, since `Auto`
+            // can no longer resolve to anything but `Yaml` in this
+            // specific context.
+            if args.output_format == OutputFormat::Json {
+                anyhow::bail!(
+                    "--front-matter=process requires YAML output (got -o/--output-format json)"
+                );
+            }
+        }
+    }
+
+    if args.split_exp.is_some() {
+        if args.slurp {
+            anyhow::bail!("--split-exp and --slurp are incompatible");
+        }
+        if args.inplace {
+            anyhow::bail!("--split-exp and --inplace are incompatible");
+        }
+        if args.raw_input {
+            anyhow::bail!("--split-exp with --raw-input is not yet supported");
+        }
+        if args.front_matter.is_some() {
+            anyhow::bail!("--split-exp and --front-matter are incompatible");
+        }
+    }
+
+    if args.eval_all && args.inplace {
+        // #7042: yq reads `-` as stdin, which has no file to write back to; refused before anything
+        // is read, as the other `-i` routes do (#4367).
+        if get_input_files(args)
+            .iter()
+            .any(|file| is_stdin_file_argument(Path::new(file)))
+        {
+            anyhow::bail!(
+                "write in place flag only applicable when giving an expression and at least one file"
+            );
+        }
+    }
+    if args.eval_all {
+        if args.slurp {
+            anyhow::bail!(
+                "--eval-all and --slurp are incompatible: both combine inputs into a single evaluation"
+            );
+        }
+        if args.raw_input {
+            anyhow::bail!("--eval-all and --raw-input are incompatible");
+        }
+        if args.front_matter.is_some() {
+            anyhow::bail!("--eval-all and --front-matter are incompatible");
+        }
+    }
+
+    Ok(())
+}
+
 /// Collapse a top-level `Partial(prefix, Error|Break)` into a bare
 /// `Error`/`Break`, discarding `prefix`. Real yq streams nothing before a
 /// top-level error/break (#2392) — `evaluate_yaml_cursor` and

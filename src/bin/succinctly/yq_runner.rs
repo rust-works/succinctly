@@ -576,31 +576,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         std::sync::atomic::Ordering::SeqCst,
     );
     if args.output_format == OutputFormat::Auto {
-        let nothing_to_match = args.null_input || args.raw_input || args.front_matter.is_some();
-        let json_input = args.input_format == InputFormat::Auto
-            && resolve_run_input_format(InputFormat::Auto, &get_input_files(&args))
-                == InputFormat::Json;
-        let by_extension = args.input_format == InputFormat::Auto && !nothing_to_match;
-        // `*.kyaml` and `*.ky` are read as YAML and printed as KYAML (#6925).
-        let kyaml_input = by_extension
-            && get_input_files(&args)
-                .first()
-                .and_then(|file| lowercase_extension(file))
-                .is_some_and(|extension| matches!(extension.as_str(), "kyaml" | "ky"));
-        args.output_format = match string_format {
-            Some(TranscodedInput::Base64) if by_extension => OutputFormat::Base64,
-            Some(TranscodedInput::Uri) if by_extension => OutputFormat::Uri,
-            Some(TranscodedInput::Props) if by_extension => OutputFormat::Props,
-            Some(TranscodedInput::Csv) if by_extension => OutputFormat::Csv,
-            Some(TranscodedInput::Tsv) if by_extension => OutputFormat::Tsv,
-            Some(TranscodedInput::Ini) if by_extension => OutputFormat::Ini,
-            Some(TranscodedInput::Xml) if by_extension => OutputFormat::Xml,
-            Some(TranscodedInput::Toml) if by_extension => OutputFormat::Toml,
-            Some(_) => OutputFormat::Yaml,
-            None if json_input && !nothing_to_match => OutputFormat::Json,
-            None if kyaml_input => OutputFormat::Kyaml,
-            None => OutputFormat::Yaml,
-        };
+        args.output_format = auto_output_format(&args, string_format);
     }
     // KYAML is YAML to the reader: every route below is the `-p yaml` one.
     if args.input_format == InputFormat::Kyaml {
@@ -729,51 +705,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     });
     jq::set_yq_text_decoder(yq_text_decoder); // #6998
 
-    let output_encoder = match args.output_format {
-        OutputFormat::Props => Some(YqOutputEncoder::Props {
-            separator: args.properties_separator.clone(),
-            array_brackets: args.properties_array_brackets,
-            unwrap: unwrap_scalar,
-        }),
-        OutputFormat::Shell => Some(YqOutputEncoder::Shell(
-            args.shell_key_separator.clone(),
-            unwrap_scalar,
-        )),
-        OutputFormat::Csv => Some(YqOutputEncoder::Csv(csv_separator)),
-        OutputFormat::Tsv => Some(YqOutputEncoder::Tsv),
-        OutputFormat::Base64 => Some(YqOutputEncoder::Base64),
-        OutputFormat::Uri => Some(YqOutputEncoder::Uri),
-        OutputFormat::Lua => Some(YqOutputEncoder::Lua(Box::new(LuaOptions {
-            prefix: unescape_lua_option(&args.lua_prefix),
-            suffix: unescape_lua_option(&args.lua_suffix),
-            unquoted: args.lua_unquoted,
-            globals: args.lua_globals,
-        }))),
-        OutputFormat::Ini => Some(YqOutputEncoder::Ini),
-        // A run that read TOML has its comments on the value nodes the encoder reads: the read wrote them there
-        // (#7170), so they are the value nodes' own.
-        OutputFormat::Toml => Some(YqOutputEncoder::Toml(
-            if string_format == Some(TranscodedInput::Toml) {
-                TomlCommentSource::Toml
-            } else {
-                TomlCommentSource::Yaml
-            },
-        )),
-        OutputFormat::Kyaml => Some(YqOutputEncoder::Kyaml(
-            usize::from(args.indent),
-            args.unwrap_scalar == Some(true),
-            !args.no_doc,
-        )),
-        OutputFormat::Xml => Some(YqOutputEncoder::Xml(Box::new(XmlOptions {
-            indent: usize::from(args.indent),
-            attribute_prefix: args.xml_attribute_prefix.clone(),
-            content_name: args.xml_content_name.clone(),
-            proc_inst_prefix: args.xml_proc_inst_prefix.clone(),
-            directive_name: args.xml_directive_name.clone(),
-            empty_null: string_format == Some(TranscodedInput::Xml),
-        }))),
-        OutputFormat::Yaml | OutputFormat::Json | OutputFormat::Auto => None,
-    };
+    let output_encoder = output_encoder(&args, string_format, unwrap_scalar, csv_separator);
     // #7093: YAML output with `--unwrapScalar=false` prints a scalar result as a node.
     WRAP_SCALARS.store(
         args.unwrap_scalar == Some(false)
@@ -829,26 +761,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     }
 
     // Get the filter expression
-    let filter_str = if let Some(ref path) = args.from_file {
-        // yq reads the file with every CRLF turned into LF (even inside a string literal) and
-        // nothing else touched: a lone CR stays and is refused as whitespace (#5616).
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read filter file: {}", path.display()))?;
-        if text.contains('\r') {
-            text.replace("\r\n", "\n")
-        } else {
-            text
-        }
-    } else if let Some(ref expression) = args.expression {
-        // #7025: `--expression` is the filter, and an empty one is the identity, as in yq.
-        if expression.is_empty() {
-            ".".to_string()
-        } else {
-            expression.clone()
-        }
-    } else {
-        args.filter.clone().unwrap_or_else(|| ".".to_string())
-    };
+    let filter_str = filter_text(&args)?;
 
     // Get input files (with --from-file, the filter positional is an input file)
     let input_files = get_input_files(&args);
@@ -872,99 +785,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         input_files.clone()
     });
 
-    // Validate flag compatibility
-    if args.document.is_some() && args.raw_input {
-        anyhow::bail!("--doc and --raw-input are incompatible");
-    }
-
-    if args.front_matter.is_some() {
-        if args.document.is_some() {
-            anyhow::bail!("--front-matter and --doc are incompatible");
-        }
-        if args.null_input {
-            anyhow::bail!("--front-matter and --null-input are incompatible");
-        }
-        if args.raw_input {
-            anyhow::bail!("--front-matter and --raw-input are incompatible");
-        }
-        if args.input_format == InputFormat::Json || string_format.is_some() {
-            // Front matter is YAML by definition (the `---`-fenced header),
-            // so `apply_front_matter` always forces `InputFormat::Yaml` once
-            // a mode is set -- reject an explicit, contradictory
-            // `--input-format json` instead of silently overriding it. A
-            // transcoded format is read as JSON or YAML by now and is named as given (#6925).
-            let given = string_format.map_or("json", TranscodedInput::name);
-            anyhow::bail!("--front-matter and --input-format {given} are incompatible");
-        }
-        if args.front_matter == Some(FrontMatterMode::Extract) && args.inplace {
-            // `extract` never captures a body to reattach (only `process`
-            // does, see `apply_front_matter`), so `--inplace` would
-            // overwrite the file with just the transformed front matter,
-            // silently discarding everything after the closing fence.
-            anyhow::bail!(
-                "--front-matter=extract and --inplace are incompatible (would discard the file's body); use --front-matter=process instead"
-            );
-        }
-        if args.front_matter == Some(FrontMatterMode::Process) {
-            if args.slurp {
-                anyhow::bail!("--front-matter=process and --slurp are incompatible");
-            }
-            // Only explicit `Json` is rejected now (#1493): front-matter
-            // content is always forced to `InputFormat::Yaml`
-            // (`apply_front_matter`), so `Auto` always resolves to `Yaml`
-            // here too (`Self::for_source`) -- accepting it is no longer
-            // the "silently slips through and wraps a JSON body in `---`
-            // fences" bug this guard was written to close, since `Auto`
-            // can no longer resolve to anything but `Yaml` in this
-            // specific context.
-            if args.output_format == OutputFormat::Json {
-                anyhow::bail!(
-                    "--front-matter=process requires YAML output (got -o/--output-format json)"
-                );
-            }
-        }
-    }
-
-    if args.split_exp.is_some() {
-        if args.slurp {
-            anyhow::bail!("--split-exp and --slurp are incompatible");
-        }
-        if args.inplace {
-            anyhow::bail!("--split-exp and --inplace are incompatible");
-        }
-        if args.raw_input {
-            anyhow::bail!("--split-exp with --raw-input is not yet supported");
-        }
-        if args.front_matter.is_some() {
-            anyhow::bail!("--split-exp and --front-matter are incompatible");
-        }
-    }
-
-    if args.eval_all && args.inplace {
-        // #7042: yq reads `-` as stdin, which has no file to write back to; refused before anything
-        // is read, as the other `-i` routes do (#4367).
-        if get_input_files(&args)
-            .iter()
-            .any(|file| is_stdin_file_argument(Path::new(file)))
-        {
-            anyhow::bail!(
-                "write in place flag only applicable when giving an expression and at least one file"
-            );
-        }
-    }
-    if args.eval_all {
-        if args.slurp {
-            anyhow::bail!(
-                "--eval-all and --slurp are incompatible: both combine inputs into a single evaluation"
-            );
-        }
-        if args.raw_input {
-            anyhow::bail!("--eval-all and --raw-input are incompatible");
-        }
-        if args.front_matter.is_some() {
-            anyhow::bail!("--eval-all and --front-matter are incompatible");
-        }
-    }
+    refuse_conflicting_flags(&args, string_format)?;
 
     // #7052: `-n` evaluates against yq's empty node, which is what an input holding no document
     // reads as; the run is the one `printf '' | yq` is, whose empty document prints, serializes and
@@ -1157,38 +978,16 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
             bodies_written: Vec::new(),
         });
     }
-    // #7019: read before the #5450 fold below, which moves a navigation inside an array, and before
-    // the `-o` encoder is piped on.
-    let results_have_no_document =
-        crate::cli::yq_result_document::results_have_no_document(&program.expr);
-    // #2427: yq separates every result of a file after the first printed result's when each is a
-    // node of its own document; a run over several files only (`-i` writes each file on its own).
-    // Under `--eval-all` only a run rerouted to the per-document route does (#9066), which is
-    // known once the documents are read: both flags below are settled there.
-    let input_document_results =
-        crate::cli::yq_result_document::results_are_input_documents(&program.expr);
-    let files_share_output = !args.inplace && input_files.len() > 1 && input_document_results;
-    // ADR-0030 P3b (#2427): a filter that is neither has its results' documents and files read one
-    // by one as the evaluator hands them over (`results_with_origins`), for every document but the
-    // first file's first, whose results are all of document 0 and file 0.
-    // Not under `--doc`, succinctly's own flag, whose document prints as if it were the only one.
-    let results_need_origins = !args.inplace
-        && args.document.is_none()
-        && matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto)
-        && !results_have_no_document
-        && !input_document_results
-        && !contains_split_doc(&program.expr);
+    // Read before the #5450 fold below, which moves a navigation inside an array, and before the `-o`
+    // encoder is piped on.
+    let OriginPolicy {
+        results_have_no_document,
+        input_document_results,
+        files_share_output,
+        results_need_origins,
+        eval_all_origins,
+    } = OriginPolicy::of(&args, &program.expr, &input_files);
     let printed_origins = PrintedOrigins::default();
-    // The same for `--eval-all`, whose one evaluation hands its results over with their origins.
-    // Its results interleave the documents (`.x, .x` is each document's `.x`, then each again), so
-    // results that are all nodes of the input documents are read one by one too.
-    let eval_all_origins = args.eval_all
-        && !args.inplace
-        && args.document.is_none()
-        && (args.split_exp.is_some()
-            || matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto))
-        && !results_have_no_document
-        && !contains_split_doc(&program.expr);
     let m2_file_index = Cell::new(0usize);
     // #5450: `.a | [.[] | key]` is `[.a[] | key]`, whose key nodes keep their presentation. Not under
     // `--eval-all`, where an array collects every document's results into one (#4380).
