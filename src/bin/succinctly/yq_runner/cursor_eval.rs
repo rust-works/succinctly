@@ -1023,7 +1023,9 @@ pub(super) fn reaches_containers<W: AsRef<[u64]> + Clone>(
 /// [`alias_identity`] needs the document as owned values, where each alias is a copy. The filters
 /// that ask here print only a part of it, which can be small where the whole is too large for
 /// memory (25 nodes that each name the last one twice), so past this they run without it.
-fn aliases_expand_within_bounds<W: AsRef<[u64]> + Clone>(cursor: &YamlCursor<'_, W>) -> bool {
+pub(super) fn aliases_expand_within_bounds<W: AsRef<[u64]> + Clone>(
+    cursor: &YamlCursor<'_, W>,
+) -> bool {
     const SMALL: usize = 1 << 20;
     let index = cursor.index();
     index.expanded_len() <= index.bp().len().saturating_mul(8).saturating_add(SMALL)
@@ -1651,30 +1653,14 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         (None, Vec::new())
     };
     let expr = rewritten_keys_expr.as_ref().unwrap_or(expr);
-    let before_reads = has_aliases && !alias_sensitive && writes_before_reads(expr);
-    let branching_alias_write = has_aliases
-        && !alias_sensitive
-        && !before_reads
-        && (alias_identity::is_branching_alias_write(expr)
-            || navigated_write_may_share(expr, cursor)
-            || alias_identity::copied_or_bound_alias_write(expr)
-                .is_some_and(|src| src.is_none_or(|s| answers_hold_an_alias(s, cursor, true))))
-        && aliases_expand_within_bounds(&cursor);
-    let alias_ctx = match (has_aliases
-        && (alias_sensitive || before_reads || branching_alias_write))
+    let alias_ctx = match needs_alias_context(expr, cursor, has_aliases, alias_sensitive)
         .then(|| generic_to_owned_cursor::<YqSemantics, _>(&cursor))
     {
         Some(pristine) => {
             let Some(pristine) = sink.materialize(DiagStyle::Yq, pristine, &no_location()) else {
                 return Ok(Vec::new());
             };
-            let (merged, merged_mappings) = succinctly::yaml::collect_merge_info(cursor);
-            Some((
-                pristine,
-                collect_alias_groups(cursor),
-                merged,
-                merged_mappings,
-            ))
+            Some(AliasContext::new(pristine, cursor))
         }
         None => None,
     };
@@ -1740,89 +1726,17 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let _presentation_gate = ((need_comments || encodes_yaml) && presentation_sync_ctx.is_none())
         .then(|| jq::presentation_src::enter(DocumentCursor::document_token(&cursor)));
 
-    // Resolve every `PATH <slot> = value` / `PATH <slot> |= filter` (#798)
-    // in `expr` before evaluation begins, starting from the pristine
-    // document and re-evaluating each earlier pipe stage to reach the
-    // document each write actually sees -- comment/style/anchor never
-    // depend on which result document is being produced (unlike a real
-    // `set_path` write), so there's exactly one answer to compute
-    // regardless of how many results `expr` yields, and computing it now
-    // lets a validation failure (`unknown style bogus`) suppress the whole
-    // result the same way `sink.materialize`'s other early returns in this
-    // function already do, matching real yq's own "error, no document
-    // printed" contract for this case.
-    let resolved_meta_writes = match presentation_sync_ctx.as_ref() {
-        Some((pristine, pristine_tree))
-            if need_comments || writes_tag(expr) || writes_explode(expr) =>
-        {
-            match resolve_meta_assign_writes(
-                expr,
-                pristine,
-                || {
-                    has_aliases
-                        || cursor.index().has_explicit_tags()
-                        || succinctly::yaml::may_hold_merge_keys(cursor)
-                },
-                Some(pristine_tree),
-                sink,
-            ) {
-                Some(writes) => writes,
-                None => return Ok(Vec::new()),
-            }
-        }
-        Some(_) => Vec::new(),
-        // A route that keeps no comments of its own (several results, a constructed value, a
-        // bind) cannot place a head, foot or `comments` write, and before #2796 raised for them
-        // from the evaluator: say so instead of printing without it. A route with no use for
-        // comments at all (`-o json`) has nothing to lose.
-        None if need_comments && writes_head_foot_or_comments(expr) => {
-            sink.report(
-                DiagStyle::Yq,
-                &EvalError::new(
-                    "head_comment/foot_comment/comments = ... is only supported as a top-level \
-                     pipe stage of a plain write (#2796)",
-                ),
-                &no_location(),
-            );
-            return Ok(Vec::new());
-        }
-        // The same refusal for a write behind a navigation (#2679) that
-        // `evaluate_yaml_cursor` did not take (a path to one existing node whose write reads no
-        // context of its own): `.[] | .b line_comment = "x"` places the comment on a node of a
-        // *navigated* subtree, which this route has no tree for, and it was dropped without a
-        // word -- the outcome #798's own triage ruled out. Only that shape: a write that a
-        // later stage replaces (`.a style = "double" | .a + 1`) has nothing to lose.
-        None if need_comments
-            && !allow_nav_meta_fallthrough
-            && meta_write_behind_navigation(expr) =>
-        {
-            sink.report(
-                DiagStyle::Yq,
-                &EvalError::new(
-                    "metadata assignment (line_comment/style/anchor = ...) is not supported \
-                     behind a navigation that is not a path to one existing node (`.a.b`, \
-                     `.[0]`), one that reads the node's own context (`key`, `path`, `line`, a \
-                     comment), a document with an alias in it, or a stage that calls a \
-                     `def` (#2679)",
-                ),
-                &no_location(),
-            );
-            return Ok(Vec::new());
-        }
-        // `tag =` has a value effect even under `-o json`, so a route that places no metadata
-        // write (a comma, a construction, a bind) refuses it too (#2796).
-        None if writes_tag(expr) => {
-            sink.report(
-                DiagStyle::Yq,
-                &EvalError::new(
-                    "tag = ... is only supported as a top-level pipe stage of a plain write \
-                     (#2796)",
-                ),
-                &no_location(),
-            );
-            return Ok(Vec::new());
-        }
-        None => Vec::new(),
+    // Before evaluation, so that a write that is refused prints no document.
+    let Some(resolved_meta_writes) = meta_writes(
+        expr,
+        cursor,
+        presentation_sync_ctx.as_ref(),
+        sink,
+        need_comments,
+        has_aliases,
+        allow_nav_meta_fallthrough,
+    ) else {
+        return Ok(Vec::new());
     };
 
     let int_mapping_keys = jq::walk::contains_builtin(expr, |b| {
@@ -1830,96 +1744,39 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     })
     .then(|| jq::collect_int_mapping_keys(cursor));
     let int_keys_slice = int_mapping_keys.as_deref().unwrap_or(&[]);
-    let alias_groups = alias_sync_ctx.map_or(&[][..], |(_, groups, _, _)| groups.as_slice());
+    let alias_groups = alias_sync_ctx.map_or(&[][..], |ctx| ctx.groups.as_slice());
 
-    // #9166: a fold that copies document nodes is read by the passes as the one write that copies
-    // them all. Not beside a `<<`, through which a path reaches another mapping's node.
-    let fold_write = presentation_sync_ctx
-        .as_ref()
-        .filter(|_| need_comments && !succinctly::yaml::may_hold_merge_keys(cursor))
-        .and_then(|(pristine_value, tree)| fold_copies::as_one_write(expr, pristine_value, tree));
-    let written = fold_write.as_ref().unwrap_or(expr);
-
-    // A value operand that is computed but still names one node (`.b // 0`, `select(true)`) or
-    // runs under `as` bindings (#5249, #8516, #8742) is resolved into static reads for staged
-    // reconciliation and the three presentation passes below. Resolved before `alias_identity` is
-    // entered so probes run without mutating alias-sync state; skipped when `!need_comments`
-    // (e.g. `-o=json`) because no presentation is emitted.
-    let resolved_del = presentation_sync_ctx
-        .as_ref()
-        .filter(|_| need_comments)
-        .and_then(|(pristine_value, _)| {
-            resolve_data_dels(written, cursor, pristine_value, has_aliases)
-        });
-    let analysed = resolved_del.as_ref().unwrap_or(written);
-    let resolved_chain = if need_comments {
-        presentation_sync_ctx
-            .as_ref()
-            .and_then(|(pristine_value, pristine)| {
-                resolve_computed_assign_value(
-                    analysed,
-                    pristine_value,
-                    pristine,
-                    alias_groups,
-                    int_keys_slice,
-                    succinctly::yaml::may_hold_merge_keys(cursor),
-                )
-            })
-    } else {
-        None
-    };
-    let pass_expr = resolved_chain.as_ref().map_or(analysed, |r| &r.expr);
-    let drop_expr = resolved_chain
-        .as_ref()
-        .map_or(analysed, ResolvedAssignChain::drop_expr);
-    let pristine_var_copies = resolved_chain
-        .as_ref()
-        .map_or(&[][..], |r| r.pristine_copies.as_slice());
+    // Resolved before the alias table is entered, so its probes do not change it.
+    let rewrites = Rewrites::resolve(
+        expr,
+        cursor,
+        presentation_sync_ctx.as_ref(),
+        alias_groups,
+        int_keys_slice,
+        need_comments,
+        has_aliases,
+    );
 
     // #1351: for the duration of the write, let the evaluator's write entry
     // points see which positions share a node, so a path descending *through*
     // an alias (`.b.p = 9` on `b: *x`) lands on the anchor's node and every
     // alias slot follows -- see `jq::alias_identity`. Same gate as the sync
     // context above: nothing is installed for a read or an alias-free document.
-    let mut alias_identity_guard =
-        alias_ctx
-            .as_ref()
-            .map(|(pristine, groups, merged, merged_mappings)| {
-                alias_identity::enter(
-                    alias_identity::AliasTable::from_groups(groups.clone())
-                        .with_merged(merged.clone())
-                        .with_merged_mappings(merged_mappings.clone())
-                        .with_pristine(pristine.clone()),
-                )
-            });
-    // Which paths this write actually touches (#870), resolved from the
-    // AST alone. Computed only when there is a pristine tree to reconcile
-    // against at all, so a plain read pays nothing; `None` (a non-static
-    // path) reconciles exactly as it did before #870.
-    // #8234: a write whose right side yq never reads leaves the document as `PATH = null` does, so
-    // where its own targets cannot be told (a right side that is no literal, past a `[]`), the
-    // nodes it creates are those of that write (`.r["0"][] = error("m")` creates the string key
-    // `"0"`). Asked under the alias table above, as the evaluator asks it.
-    let write_targets = presentation_sync_ctx
+    let mut alias_identity_guard = alias_ctx
         .as_ref()
-        .and_then(|(pristine, _)| {
-            collect_write_targets_with_aliases_and_int_keys(
-                analysed,
-                Some(pristine),
-                alias_groups,
-                int_keys_slice,
-            )
-            .or_else(|| {
-                let placeholder = jq::yq_unread_rhs_write(expr, pristine)?;
-                collect_write_targets_with_aliases_and_int_keys(
-                    &placeholder,
-                    Some(pristine),
-                    alias_groups,
-                    int_keys_slice,
-                )
-            })
-        })
-        .unwrap_or_default();
+        .map(|ctx| alias_identity::enter(ctx.table()));
+    // Asked under the alias table above, as the evaluator asks it.
+    let WriteAnalysis {
+        write_targets,
+        chained_stages,
+        array_rewrite_stages,
+    } = WriteAnalysis::of(
+        &rewrites,
+        presentation_sync_ctx.as_ref(),
+        alias_groups,
+        int_keys_slice,
+        has_aliases,
+    );
     // #4856: a query that is itself a `,` is answered branch by branch (see
     // `top_level_comma_branches`), so a node among computed values keeps its presentation.
     let comma_branches = top_level_comma_branches(expr);
@@ -1928,19 +1785,6 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // - but if it came from a shape-preserving write, `presentation_sync_ctx`
     // lets it recover whatever the write didn't touch instead of falling
     // back to genuinely empty (#739).
-    // #7231: a chain that writes one node twice is reconciled a stage at a time, the presentation a
-    // copy brings included (`staged` then keeps the whole-query copy pass below from running).
-    // Not for a document with aliases, whose writes the evaluator redirects through them.
-    let chained_stages = presentation_sync_ctx
-        .as_ref()
-        .filter(|_| !has_aliases)
-        .and_then(|_| chained_write_stages(pass_expr, &write_targets));
-    // #5431: stage-by-stage reconcile when a pipe modifies or deletes inside an array and then
-    // rewrites that array whole (prepend, append, reverse, sort, ...).
-    let array_rewrite_stages = presentation_sync_ctx
-        .as_ref()
-        .filter(|_| !has_aliases)
-        .and_then(|(pristine, _)| array_rewrite_pipe(pass_expr, pristine));
     let staged = std::cell::Cell::new(false);
     // #8137: a value the filter constructs outright (`{"1": 5}`) has string keys, which a key
     // spelled like another type shows by being quoted. Only worked out when some key needs it.
@@ -2279,13 +2123,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             }
         }
     };
-    let alias_rebased;
-    let rebased_groups;
-    let cleared_merges;
-    let trimmed_merges;
-    // #9000, #9001: a write that replaced a container above an anchor or a merge source took the
-    // sharing apart.
-    let detached;
+    let alias_outcome;
     // #2427: a comma whose results' origins are read keeps its branches apart only when each
     // branch's origin is known from its text (`.name, "x"`); any other is evaluated whole on the
     // route that reads each result's origin, as the M2 route does. Internal `CoreRoute::inner`
@@ -2352,11 +2190,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     eval_with_cursor_using::<YqSemantics, _>(expr, cursor)
                 }),
             };
-            alias_rebased = alias_identity::was_rebased();
-            rebased_groups = alias_identity::rebased_groups();
-            cleared_merges = alias_identity::cleared_merges();
-            trimmed_merges = alias_identity::trimmed_merge_lists();
-            detached = alias_identity::detached_tables();
+            alias_outcome = AliasOutcome::read();
             *self_del_batches.borrow_mut() = jq::yq_self_delete_log::take();
             drop(self_del_guard);
             drop(alias_identity_guard.take());
@@ -2424,11 +2258,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     break;
                 }
             }
-            alias_rebased = alias_identity::was_rebased();
-            rebased_groups = alias_identity::rebased_groups();
-            cleared_merges = alias_identity::cleared_merges();
-            trimmed_merges = alias_identity::trimmed_merge_lists();
-            detached = alias_identity::detached_tables();
+            alias_outcome = AliasOutcome::read();
             drop(self_del_guard);
             drop(alias_identity_guard.take());
             if branch_origins.is_some() {
@@ -2488,10 +2318,10 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         .map(|(pristine_value, pristine_tree)| WriteView {
             pristine_value,
             pristine_tree,
-            written,
-            pass_expr,
-            drop_expr,
-            pristine_var_copies,
+            written: rewrites.written(),
+            pass_expr: rewrites.pass_expr(),
+            drop_expr: rewrites.drop_expr(),
+            pristine_var_copies: rewrites.pristine_var_copies(),
             alias_groups,
             staged: staged.get(),
         });
@@ -2501,9 +2331,15 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // has already been mirrored against the live rebased positions; running the pristine-coordinate
     // fallback here would read stale positions and risk overwriting an item that shifted into an
     // anchor's old index.
-    if !alias_rebased {
-        if let Some((pristine, groups, merged, _)) = alias_sync_ctx {
-            sync_alias_values(&mut docs, pristine, groups, merged, detached.as_ref());
+    if !alias_outcome.rebased {
+        if let Some(ctx) = alias_sync_ctx {
+            sync_alias_values(
+                &mut docs,
+                &ctx.pristine,
+                &ctx.groups,
+                &ctx.merged,
+                alias_outcome.detached.as_ref(),
+            );
         }
     }
 
@@ -2511,7 +2347,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // aliases has any), then scalar spellings.
     let appended_all = write_view.is_none_or(|view| carry_copied_presentation(&mut docs, view));
     if let Some(view) = write_view.filter(|_| has_aliases) {
-        carry_alias_marks(&mut docs, view, self_deletes, &rebased_groups);
+        carry_alias_marks(&mut docs, view, self_deletes, &alias_outcome.rebased_groups);
     }
     if let Some(view) = write_view {
         carry_spellings(&mut docs, view, appended_all);
@@ -2614,8 +2450,8 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     }
 
-    clear_merge_records(&mut docs, &cleared_merges);
-    trim_merge_lists(&mut docs, &trimmed_merges);
+    clear_merge_records(&mut docs, &alias_outcome.cleared_merges);
+    trim_merge_lists(&mut docs, &alias_outcome.trimmed_merges);
 
     // `-P`/`--pretty-print` (#705) forces block/plain style regardless of
     // source — a real style-clearing step, not just "there's no style data
