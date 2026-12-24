@@ -10,6 +10,20 @@ use anyhow::Result;
 
 use crate::run_yq_stdin;
 
+const MANY: &str = "\
+base: &b {p: 1}
+o: &o {p: 4, q: 5, w: 6}
+mid: &m {<<: *b, p: 2, q: 2}
+d: {<<: [*m, *o]}
+";
+
+const BARE: &str = "\
+base: &b {p: 1}
+o: &o {p: 4, q: 5, w: 6}
+mid: &m {<<: *b, q: 2}
+d: {<<: [*m, *o]}
+";
+
 const NEST: &str = "\
 x-base: &base
   image: nginx
@@ -142,6 +156,23 @@ fn a_member_outlives_the_merging_source_it_came_through_9121() -> Result<()> {
     check(THREE, &[
         ("del(.top) | .f.p = 9 | [.base, .f.p]", r#"[{"p":9},9]"#),
         ("del(.top) | .f.q = 9 | [.mid, .f.q]", r#"[{"p":1,"q":9},9]"#),
+    ])
+}
+
+#[test]
+#[rustfmt::skip]
+fn a_key_added_to_one_of_several_sources_is_not_null_9121() -> Result<()> {
+    check(MANY, &[
+        (".mid.w = 9 | .d", r#"{"p":2,"q":2,"w":9,"<<":{"p":1}}"#),
+        (".mid.w = 9 | .o.w = 7 | .d", r#"{"p":2,"q":2,"w":9,"<<":{"p":1}}"#),
+        (".mid.w = 9 | .d.w = 7 | [.o.w, .mid.w]", "[7,9]"),
+        (".base.p = 4 | .mid.w = 9 | .d.w", "6"),
+        ("del(.base.p) | .mid.w = 9 | .d.w", "6"),
+    ])?;
+    check(BARE, &[
+        (".base.w = 9", r#"{"base":{"p":1,"w":9},"o":{"p":4,"q":5,"w":6},"mid":{"p":1,"w":9,"q":2},"d":{"p":1,"q":2,"w":9}}"#),
+        (".base.p = 4 | .mid.w = 9 | .d.w", "6"),
+        ("del(.base.p) | .mid.w = 9 | .d.w", "6"),
     ])
 }
 

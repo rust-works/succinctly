@@ -8787,7 +8787,8 @@ pub mod alias_identity {
     /// result before any mirroring, which tells the two apart (#9121).
     ///
     /// Left out: a mapping whose source is gone, or has a `<<` in its own value (it merges a mapping
-    /// that itself merges, so its keys do not name every member a read finds there).
+    /// that itself merges, so its keys do not name every member a read finds there), and one that
+    /// merges several sources, where a member's value and a write to it have different homes.
     fn following_copied_merges(
         table: &AliasTable,
         pre: &OwnedValue,
@@ -8814,10 +8815,12 @@ pub mod alias_identity {
             .iter()
             .filter(|mm| mm_has_source_merge_key(mm))
             .filter(|mm| {
-                mm.slots.iter().all(|slot| match slot {
-                    MergedSlot::Merge(srcs) => srcs.iter().all(lists_every_member),
-                    MergedSlot::Own(_) => true,
-                })
+                let mut sources = mm.slots.iter().flat_map(|slot| match slot {
+                    MergedSlot::Merge(srcs) => srcs.as_slice(),
+                    MergedSlot::Own(_) => &[],
+                });
+                let only = sources.next().filter(|_| sources.next().is_none());
+                only.is_some_and(lists_every_member)
             })
             .filter_map(|mm| {
                 let now = moved(&mm.mapping)?;
@@ -139095,7 +139098,16 @@ fn refresh_merged_members(
                     None => render_home.clone(),
                 }
             };
-            if unlisted {
+            // A key the value lists was copied from the winning source, unless that source only
+            // merged it: then the value may be another source's own key (#9121).
+            let copied = nested
+                && m_post
+                    .get(k.as_str())
+                    .is_some_and(|v| v.identical(render_val))
+                && !alias_identity::position_key(&render_home)
+                    .is_some_and(|at| nodes.contains_key(&at));
+            let read_through = unlisted && !copied;
+            if read_through {
                 render_home.clone_from(&write_home);
             }
             let fallbacks: Vec<Vec<OwnedValue>> = holders
@@ -139110,7 +139122,9 @@ fn refresh_merged_members(
                         alias_identity::position_key(&write_home).and_then(|at| nodes.get(&at))
                     {
                         write_home.clone_from(node);
-                        render_home.clone_from(node);
+                        if read_through {
+                            render_home.clone_from(node);
+                        }
                     }
                 }
                 if let Some(at) = alias_identity::position_key(&member_path) {
