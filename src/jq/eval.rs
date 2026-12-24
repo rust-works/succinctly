@@ -62864,8 +62864,9 @@ impl Drop for YqDescentCreation {
     }
 }
 
-/// The scope the CLI holds over a yq program that is one assignment to `NAV | .. | select(f)`
-/// (#8199): where nothing passes `f`, yq has still created `NAV`. Only the whole program: under
+/// The CLI's scope over a lone `NAV | .. | select(f)` assignment (#8199).
+///
+/// Where nothing passes `f`, yq has still created `NAV`. Only the whole program: under
 /// `--eval-all` yq creates nothing inside a collect.
 #[must_use]
 pub fn enter_yq_descent_creation_scope(program: &Expr) -> Option<YqDescentCreation> {
