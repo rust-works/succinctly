@@ -182,6 +182,8 @@ pub(super) struct Rewrites<'e> {
     fold_write: Option<Expr>,
     resolved_del: Option<Expr>,
     resolved_chain: Option<ResolvedAssignChain>,
+    /// [`name_writes_beside_del`], which [`WriteAnalysis`] alone reads (#9672).
+    named_writes: Option<Expr>,
 }
 
 impl<'e> Rewrites<'e> {
@@ -208,6 +210,7 @@ impl<'e> Rewrites<'e> {
             fold_write,
             resolved_del: None,
             resolved_chain: None,
+            named_writes: None,
         };
 
         // A value operand that is computed but still names one node (`.b // 0`, `select(true)`) or
@@ -235,6 +238,14 @@ impl<'e> Rewrites<'e> {
         } else {
             None
         };
+        // Not in a document with an alias or a `<<`, through which a path reaches another node.
+        rewrites.named_writes = presentation_sync_ctx
+            .filter(|_| {
+                need_comments && !has_aliases && !succinctly::yaml::may_hold_merge_keys(cursor)
+            })
+            .and_then(|(pristine_value, _)| {
+                name_writes_beside_del(rewrites.drop_expr(), pristine_value, int_keys_slice)
+            });
         rewrites
     }
 
@@ -260,6 +271,20 @@ impl<'e> Rewrites<'e> {
         self.resolved_chain
             .as_ref()
             .map_or_else(|| self.analysed(), ResolvedAssignChain::drop_expr)
+    }
+
+    /// The filters to ask for a chain of stages, in turn (#9672).
+    ///
+    /// Where [`Self::pass_expr`] names the targets of a computed write and gives none, the form
+    /// before may still be replayed behind a `del` (`del(.d[0]) | .[.K] = 5`).
+    fn chain_exprs(&self) -> [Option<&Expr>; 3] {
+        [
+            Some(self.pass_expr()),
+            self.resolved_chain
+                .as_ref()
+                .and_then(|r| r.unnamed.as_ref()),
+            self.named_writes.as_ref(),
+        ]
     }
 
     /// The copies of document nodes that `as` bindings carry.
@@ -311,6 +336,14 @@ impl<'e> WriteAnalysis<'e> {
                         int_keys_slice,
                     )
                 })
+                .or_else(|| {
+                    collect_write_targets_with_aliases_and_int_keys(
+                        rewrites.named_writes.as_ref()?,
+                        Some(pristine),
+                        alias_groups,
+                        int_keys_slice,
+                    )
+                })
             })
             .unwrap_or_default();
         // #7231: a chain that writes one node twice is reconciled a stage at a time, the
@@ -320,7 +353,10 @@ impl<'e> WriteAnalysis<'e> {
         // alias (#9135).
         let chained_stages = presentation_sync_ctx
             .filter(|_| !(has_aliases && (alias_groups.is_empty() || may_merge())))
-            .and_then(|_| chained_write_stages(rewrites.pass_expr(), &write_targets))
+            .and_then(|_| {
+                let mut exprs = rewrites.chain_exprs().into_iter().flatten();
+                exprs.find_map(|expr| chained_write_stages(expr, &write_targets))
+            })
             .filter(|stages| {
                 !has_aliases || copies_clear_of_aliases(stages, alias_groups).is_some()
             });

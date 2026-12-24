@@ -121,9 +121,84 @@ fn name_computed_targets(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> 
     for (at, stage) in stages[..=last].iter().enumerate() {
         if let Some((path, value)) = computed_target(stage) {
             named[at] = Expr::Assign {
-                path: Box::new(name_targets(path, value, &doc, most)?),
+                path: Box::new(name_targets(path, value, &doc, most, false)?),
                 value: Box::new(value.clone()),
             };
+        }
+        if at < last {
+            let [next] = <[OwnedValue; 1]>::try_from(evaluate_input_quiet(&doc, stage)?).ok()?;
+            doc = std::borrow::Cow::Owned(next);
+        }
+    }
+    Some(Expr::pipe(named))
+}
+
+/// `expr` with each computed write written once for each node it names, beside a `del` (#9672).
+///
+/// Such a write's path is not static (`.[.K] = 5`, `.m[] += 1`), and the `del` may move a sequence's
+/// items. The write analysis alone reads the result. With one write it cannot read, [`collect_write_targets`] names no target of the filter, the `del`'s
+/// neither, and the items that stay take the comments of the slots they moved into. `None` where every
+/// write can be read. A stage whose nodes cannot be told ([`name_targets`]) stays as it is: behind the
+/// `del`, [`ChainStage::Rest`] still takes it.
+#[cold]
+#[inline(never)]
+pub(super) fn name_writes_beside_del(
+    expr: &Expr,
+    root: &OwnedValue,
+    int_keys: &[Vec<OwnedValue>],
+) -> Option<Expr> {
+    let moves_items = may_move_items(expr)
+        || jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::DelPaths(_)));
+    // An update that deletes moves items of its own (`with(.l[]; select(.x) | del(.))`).
+    let mut updates_by_del = |e: &Expr| {
+        matches!(e, Expr::Update { filter, .. } if jq::walk::contains_builtin(filter, |b| {
+            matches!(b, Builtin::Del(_) | Builtin::DelPaths(_))
+        }))
+    };
+    if !moves_items
+        || jq::walk::any_subexpr(expr, &mut updates_by_del)
+        || has_unfollowed_write(expr)
+        || rereads_differently(expr)
+    {
+        return None;
+    }
+    let unread = |stage: &Expr| collect_write_targets(stage, None).is_none();
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    let last = stages.iter().rposition(|stage| unread(stage))?;
+    if collect_write_targets_with_aliases_and_int_keys(expr, Some(root), &[], int_keys).is_some() {
+        return None;
+    }
+    let written_by = |stage: &Expr, doc: &OwnedValue| {
+        let (path, value) = match strip_parens(stage) {
+            Expr::Assign { path, value }
+            | Expr::CompoundAssign { path, value, .. }
+            | Expr::AlternativeAssign { path, value }
+            | Expr::Update {
+                path,
+                filter: value,
+            } => (path, value),
+            _ => return None,
+        };
+        // A chain is replayed by stage for no more targets than this (`chain_stages_of`).
+        name_targets(path, value, doc, 32, true)
+    };
+    let mut named = Vec::with_capacity(stages.len());
+    let mut doc = std::borrow::Cow::Borrowed(root);
+    for (at, stage) in stages.iter().enumerate() {
+        let targets = if unread(stage) {
+            written_by(stage, &doc)
+        } else {
+            None
+        };
+        match targets {
+            Some(Expr::Comma(targets)) => {
+                for target in targets {
+                    named.push(retarget_write(stage, &mut |_| Some(target.clone()))?);
+                }
+            }
+            Some(target) => named.push(retarget_write(stage, &mut |_| Some(target.clone()))?),
+            None => named.push((*stage).clone()),
         }
         if at < last {
             let [next] = <[OwnedValue; 1]>::try_from(evaluate_input_quiet(&doc, stage)?).ok()?;
@@ -141,9 +216,16 @@ fn name_computed_targets(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> 
 /// one depth, so that none can hold another, and no more than `most`. A path through `parent`
 /// (`(.d[0] | parent) = .z`) is asked as [`parent_write_targets`] asks it, and one that then names a
 /// key yq reads as no string (`.m[0]`) is left alone, since the value read back does not say which.
-fn name_targets(path: &Expr, value: &Expr, doc: &OwnedValue, most: usize) -> Option<Expr> {
+/// With `conditions`, a `select` that compares values is read too.
+fn name_targets(
+    path: &Expr,
+    value: &Expr,
+    doc: &OwnedValue,
+    most: usize,
+    conditions: bool,
+) -> Option<Expr> {
     let reads_more_than_values = jq::walk::any_subexpr(path, &mut |e| {
-        !matches!(
+        let navigates = matches!(
             e,
             Expr::Identity
                 | Expr::Field(_)
@@ -157,7 +239,16 @@ fn name_targets(path: &Expr, value: &Expr, doc: &OwnedValue, most: usize) -> Opt
                 | Expr::Pipe(_)
                 | Expr::Comma(_)
                 | Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))
-        )
+        );
+        let compares = matches!(
+            e,
+            Expr::Builtin(Builtin::Select(_))
+                | Expr::Compare { .. }
+                | Expr::And(..)
+                | Expr::Or(..)
+                | Expr::Not
+        );
+        !(navigates || conditions && compares)
     });
     if reads_more_than_values || strip_parens(path) == strip_parens(value) {
         return None;
