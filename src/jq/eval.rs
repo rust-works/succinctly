@@ -7216,7 +7216,7 @@ pub mod alias_identity {
                 BoundLink::Alias(def, _) => {
                     Some(Cow::Owned(vec![(Vec::new(), def.clone(), false)]))
                 }
-                BoundLink::Unknown => None,
+                BoundLink::Unknown | BoundLink::Scalar => None,
             },
             _ => None,
         }
@@ -9214,7 +9214,7 @@ pub mod alias_identity {
                 // Otherwise the node's link as the binding saw it, which no later write changes:
                 // an alias stays one while its anchor still holds the bound value (#9051).
                 match &stamp.link {
-                    BoundLink::Unknown => ValueSource::Read(None),
+                    BoundLink::Unknown | BoundLink::Scalar => ValueSource::Read(None),
                     BoundLink::Alias(def, _) => table
                         .orig_defs
                         .iter()
@@ -9574,9 +9574,15 @@ pub mod alias_identity {
             Expr::Comma(parts) if parts.iter().any(|part| builds(part, doc, slots)) => {
                 ValueSource::Built
             }
-            // A variable bound to a construction is that new node (#9022).
+            // A variable bound to a construction is that new node (#9022), and so is one bound to a
+            // scalar computed from a node (#9657).
             Expr::TrackedVar(marker)
-                if matches!(marker.yq_bind_slot, Some(YqBindSlot::Built(_))) =>
+                if marker.yq_bind_slot.as_ref().is_some_and(|slot| {
+                    matches!(slot, YqBindSlot::Built(_))
+                        || slot
+                            .stamp()
+                            .is_some_and(|stamp| stamp.link == BoundLink::Scalar)
+                }) =>
             {
                 ValueSource::Built
             }
