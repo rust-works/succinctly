@@ -1,9 +1,7 @@
 //! Writes that go through a container tagged `!!null`, which yq reads as a null (#3563).
 //!
-//! yq v4.53.3 drops the content of `a: !!null {b: 1}` when it decodes the document, so a write
-//! below it starts from a null: `.a.c = 2` gives `a: {c: 2}`. Here the content is kept until such a
-//! write is made: the source text of a container the program writes below, or updates, is cut down
-//! to its tag, and the program runs on that text. The rest of the text is untouched.
+//! yq v4.53.3 drops the content of `a: !!null {b: 1}`, so `.a.c = 2` gives `a: {c: 2}`. Here the
+//! source text of a container the program writes through is cut down to its tag before it runs.
 
 use super::*;
 use std::ops::Range;
@@ -37,9 +35,8 @@ pub(super) fn without_written_null_containers(
     }
 }
 
-/// [`without_written_null_containers`] past its gate. `None` too when a container cannot be placed
-/// in the text, or when the cut text does not read back as the documents with those nulls: the
-/// ordinary route then answers with the content.
+/// Past the gate. `None`, so the content is kept, when a container cannot be placed in the text or
+/// the cut text does not read back as the same documents with those nulls.
 #[cold]
 #[inline(never)]
 fn cut_written_null_containers(
@@ -86,6 +83,10 @@ fn cut_written_null_containers(
     }
     text.extend_from_slice(&bytes[kept..]);
     let nulled = build_yq_source_with_controls(&text, after_bom, controls_no_head).ok()?;
+    // A cut that ran past its document would swallow the next one.
+    if documents(&nulled, &text).count() != documents(index, bytes).count() {
+        return None;
+    }
     let reads_back = {
         let mut cut_documents = documents(&nulled, &text).enumerate();
         expected.iter().all(|(nth, value, written)| {
@@ -196,9 +197,8 @@ fn flow_end(mut node: YamlCursor<'_, Vec<u64>>, text: &[u8], open: usize) -> Opt
     Some(at)
 }
 
-/// The end of the block collection whose first key or dash is at `open`: its last line, with the
-/// comment lines yq reads as part of it, those directly below and as deep as it. Lines after a blank
-/// one are the enclosing node's.
+/// The end of the block collection starting at `open`: its last line, with the comment lines
+/// directly below and as deep as it. Lines after a blank one are the enclosing node's.
 fn block_end(text: &[u8], open: usize) -> usize {
     let before = text[..open].iter().rev();
     let column = before.take_while(|b| **b != b'\n').count();

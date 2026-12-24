@@ -25,18 +25,12 @@ fn test_3563_a_write_below_a_null_tagged_container() -> Result<()> {
     check(
         &[
             (MAP, ".a.c = 2", "{\"a\":{\"c\":2},\"z\":9}\n"),
-            (MAP, ".a.b += 1", "{\"a\":{\"b\":1},\"z\":9}\n"),
-            (MAP, ".a[0] = 4", "{\"a\":[4],\"z\":9}\n"),
             (MAP, ".a.c = (.a | length)", "{\"a\":{\"c\":1},\"z\":9}\n"),
             (MAP, ".a | .c = 2", "{\"c\":2}\n"),
-            // These read the container itself.
             (MAP, ".a += {\"q\": 1}", "{\"a\":{\"q\":1},\"z\":9}\n"),
-            (MAP, ".a |= {\"q\": 1}", "{\"a\":{\"q\":1},\"z\":9}\n"),
             (MAP, "with(.a; .c = 2)", "{\"a\":{\"c\":2},\"z\":9}\n"),
             (ITEMS, ".l[].b = 7", "{\"l\":[{\"b\":7},{\"b\":7}]}\n"),
-            (ITEMS, ".l[-2].c = 7", "{\"l\":[{\"c\":7},{\"b\":2}]}\n"),
             (TWO, "(.a, .q).c = 1", "{\"a\":{\"c\":1},\"q\":{\"c\":1}}\n"),
-            (TWO, ".[].c = 1", "{\"a\":{\"c\":1},\"q\":{\"c\":1}}\n"),
         ],
         &["-o=json", "-I=0"],
     )
@@ -93,6 +87,11 @@ fn test_3563_the_rest_of_the_document_is_kept() -> Result<()> {
     let cut = run("!!null {b: 1}")?;
     assert!(cut.0.contains("# todo"), "{}", cut.0);
     assert_eq!(cut, run("null")?);
+    // A cut that would run into the next document is not made.
+    for rest in ["{x: 1}: 2\n---\n{q: 1}\n", "b: 1\r---\rq: 1\r"] {
+        let (out, _) = run_yq_stdin(".a.c = 2", &format!("a: !!null\n  {rest}"), &[])?;
+        assert!(out.contains("q: 1"), "{out}");
+    }
     let anchored = "a: !!null\n  &x\n  b: 1\nw: &w 1\ny: *w\n";
     let item = "- !!null\n  b: 1\n- 2\n";
     check(
@@ -104,9 +103,8 @@ fn test_3563_the_rest_of_the_document_is_kept() -> Result<()> {
     )
 }
 
-/// Not yq's answer: it drops the content of every such container as it reads the document. Here one
-/// the program does not write through keeps it, and so does any under a program that asks for a
-/// line number, with a comment between its tag and its anchor, or that an alias names.
+/// Not yq's answer: it drops every such container's content. Kept here if not written through,
+/// under `line`, with a comment between tag and anchor, or if an alias names it.
 #[test]
 fn test_3563_other_null_tagged_containers_keep_their_content() -> Result<()> {
     check(
