@@ -1408,12 +1408,16 @@ impl<'e> UnbindState<'_, 'e> {
             }
             Expr::Assign { path, value } => self.walk_assign(None, path, value),
             // #9135: `P |= $v` of a variable bound to a node writes that node as `P = $v` does,
-            // in yq and in `alias_identity`, so the presentation passes read it as that.
+            // in yq and in `alias_identity`, so the presentation passes read it as that. A node
+            // written both before and after the binding resolves to a closed literal, which would
+            // lose its comments and style, so that chain is still given up.
             Expr::Update { path, filter }
                 if matches!(strip_parens(filter), Expr::Var(_))
                     && matches!(
                         self.resolve_var_nav(strip_parens(filter)),
-                        Some(VarNav::Node(..))
+                        Some(VarNav::Node(src, bound_at, _))
+                            if !(self.was_mutated_since(bound_at, &src)
+                                && self.was_mutated_before(bound_at, &src))
                     ) =>
             {
                 self.walk_assign(None, path, filter)

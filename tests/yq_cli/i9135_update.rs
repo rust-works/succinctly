@@ -102,3 +102,24 @@ fn test_9135_an_update_by_a_variable_of_no_node_copies_nothing() -> Result<()> {
         ],
     )
 }
+
+/// Flow style of the written node gives way to the copied block mapping.
+#[test]
+fn test_9135_an_update_by_a_bound_node_takes_its_block_style() -> Result<()> {
+    check(
+        "s:\n  a: 1\nt: !foo {a: 2}\n",
+        &[(".s as $v | .t |= $v", "s:\n  a: 1\nt: !foo\n  a: 1\n")],
+    )
+}
+
+/// A node written both before and after the binding keeps its comments and style.
+#[test]
+fn test_9135_an_update_of_a_rewritten_bound_node_keeps_its_comments() -> Result<()> {
+    check(
+        "s:\n  # c\n  p: 1 # l\n  q: \"x\"\n",
+        &[(
+            ".s.p = 5 | .s as $v | .s.p = 6 | .s |= $v",
+            "s:\n  # c\n  p: 5 # l\n  q: \"x\"\n",
+        )],
+    )
+}

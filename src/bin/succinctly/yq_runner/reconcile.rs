@@ -1982,8 +1982,8 @@ pub(super) fn del_owned_at(node: &mut OwnedValue, path: &[PathStep]) -> Option<(
 /// `propagate_assign_copied_presentation` and `propagate_assign_spellings` then read the source
 /// node's subtree of the tree by path and shape (`.c = .a`, `.c += .a`, `.c = (.a // 0)`), so a
 /// subtree collapsed to the empty tree is not the same input to them. A write of a literal
-/// (`.zzz = 1`, `.a += 1`, `.a = {"b": 2}`) and every other kind of write (`|=`, `del()`, ...)
-/// read no source.
+/// (`.zzz = 1`, `.a += 1`, `.a = {"b": 2}`) and every other kind of write (a `|=` that is
+/// neither a fold copy nor a bare variable, `del()`, ...) read no source.
 pub(super) fn assign_reads_tree_by_shape(expr: &Expr) -> bool {
     fn walk(expr: &Expr, reads: &mut bool) -> bool {
         match expr {
@@ -2003,9 +2003,11 @@ pub(super) fn assign_reads_tree_by_shape(expr: &Expr) -> bool {
                 static_path_steps(inner, &mut steps)
                     && matches!(steps.last(), Some(PathStep::Key(_)))
             }
-            // A fold that copies nodes is analysed as the write that copies them (#9166).
-            Expr::Update { .. } => {
-                *reads |= fold_copies::is_fold_copy(expr);
+            // A fold that copies nodes is analysed as the write that copies them (#9166), and
+            // `P |= $v` as `P = $v`, which reads the bound node (#9135).
+            Expr::Update { filter, .. } => {
+                *reads |=
+                    fold_copies::is_fold_copy(expr) || matches!(strip_parens(filter), Expr::Var(_));
                 true
             }
             Expr::Identity => true,
