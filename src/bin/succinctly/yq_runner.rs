@@ -198,6 +198,9 @@ use spellings::*;
 mod meta_targets;
 use meta_targets::*;
 
+mod moved_lines;
+use moved_lines::*;
+
 mod map_meta;
 use map_meta::*;
 
@@ -926,6 +929,15 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // needs revisiting alongside it.
     if let Err(unresolved) = jq::resolve_func_calls_yq(&mut program.expr) {
         anyhow::bail!("{unresolved}");
+    }
+    // #9645: a write is not to select by positions that an earlier stage left unknown. Every node of
+    // an input that is not YAML has position `0`, in yq too.
+    let nodes_have_lines = transcoded_input().is_none()
+        && !NULL_INPUT_IS_EMPTY_STDIN.load(std::sync::atomic::Ordering::SeqCst)
+        && resolve_run_input_format(args.input_format, &input_files) != InputFormat::Json;
+    let refused = nodes_have_lines.then(|| refuse_unknown_positions(&program.expr));
+    if let Some(refused) = refused.flatten() {
+        program.expr = refused;
     }
     // #9128: a pipe nested as an operand answers yq's empty-stage rule, outside a write too; asked of
     // the program as written, as the scope above is. Not under `--eval-all`, which hands the program
