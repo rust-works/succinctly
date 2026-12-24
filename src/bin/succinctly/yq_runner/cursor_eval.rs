@@ -182,7 +182,8 @@ pub(super) fn eval_all_shared_nodes_scope(
 /// is asked about counts: one with a node reader or a deriving stage (`.[] | select(. == "x") |
 /// line`, `tostring`), or one that selects by node metadata, `eval` or a `def` call, which the
 /// cursor resolution takes; and one that reads where a node stands, whose `select` is placed in the
-/// document only where that holds no alias and no merge key (#9644). `None` for a program with none,
+/// document only where that holds no alias and no merge key (#9644). An assignment target with a
+/// `<<` step has the alias half measured too (#9700). `None` for a program with none,
 /// or whose such targets consult neither part, which then measures nothing:
 /// `(.[] | select(.x > 1)).y = 1` pays for no walk.
 fn owned_shape_needs(expr: &Expr) -> Option<jq::OwnedDocumentShape> {
@@ -215,6 +216,12 @@ fn owned_shape_needs(expr: &Expr) -> Option<jq::OwnedDocumentShape> {
         spelled_nulls: false,
     };
     let mut add = |target: &Expr, always_measure: bool| {
+        // #9700: a `<<` step the target walks is created only where the document merges nothing.
+        needs.aliases_or_merge_keys |= !always_measure
+            && jq::walk::any_subexpr(
+                target,
+                &mut |e| matches!(e, Expr::Field(name) if name == "<<"),
+            );
         let by_place = !always_measure && reads_place(target);
         if !always_measure && !by_place && !asks_about_shape(target) {
             return;
