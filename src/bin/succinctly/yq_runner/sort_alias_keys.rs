@@ -22,7 +22,7 @@ enum Held<'a> {
     Input(Option<&'a OwnedValue>),
 }
 
-impl<'a> Held<'a> {
+impl Held<'_> {
     fn field(self, name: &str) -> Self {
         match self {
             Self::All => Self::All,
@@ -210,7 +210,7 @@ fn push_stages<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
     match expr {
         Expr::Paren(inner) => push_stages(inner, out),
         Expr::Pipe(parts) => {
-            for part in parts.iter() {
+            for part in parts {
                 push_stages(part, out);
             }
         }
