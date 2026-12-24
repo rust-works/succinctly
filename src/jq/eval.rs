@@ -17242,7 +17242,8 @@ fn eval_comma<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// In a positioned filter a `key` in the body is a literal, so the body is decided as it was
 /// written (#9373): `.a |= ([select(false) | key], 2)` writes `[]`. An `error` over such a read,
 /// which a write's right side declines as written ([`yq_write_rhs`]), raises as positioned:
-/// `.a |= [select(false) | error(key)]` raises in yq too.
+/// `.a |= [select(false) | error(key)]` raises in yq too, with `aborted`
+/// ([`yq_error_of_position_aborts`], #9421).
 fn yq_collect_reemit<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     inner: &Expr,
     context: &[StandardJson<'_, W>],
@@ -17257,6 +17258,11 @@ fn yq_collect_reemit<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let Ok(Some(written)) = yq_rhs_reemit::as_written(stages) else {
         return over(None);
     };
+    if let Some(aborting) = yq_error_of_position_aborts(&written) {
+        if let Some(reemit) = over(Some(&aborting)) {
+            return Some(reemit);
+        }
+    }
     over(Some(&written)).or_else(|| {
         over(None).filter(|reemit| {
             let head = match reemit {
@@ -17265,6 +17271,33 @@ fn yq_collect_reemit<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             };
             matches!(head, Some(Expr::Error(_)))
         })
+    })
+}
+
+/// `written` with its first stage that may re-emit as the error yq raises there, when that stage
+/// is an `error` of a bare `key`, `path`, `parent` or `parent(n)` (#9421): over the empty context
+/// the message answers nothing, so `errorOperator` raises `aborted`. Positioning turns the read
+/// into the target's, which would raise it (`key`) or decline (`path`, `parent`).
+#[cold]
+#[inline(never)]
+fn yq_error_of_position_aborts(written: &Expr) -> Option<Expr> {
+    let Expr::Pipe(stages) = unwrap_paren(written) else {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: the caller passes the written form of a pipe"
+    };
+    let at = stages.iter().position(yq_stage_can_reemit)?;
+    let Expr::Error(Some(message)) = unwrap_paren(&stages[at]) else {
+        return None;
+    };
+    let reads_position = match unwrap_paren(message) {
+        Expr::Builtin(Builtin::Key | Builtin::PathNoArg | Builtin::Parent) => true,
+        Expr::Builtin(Builtin::ParentN(levels)) => matches!(**levels, Expr::Literal(_)),
+        _ => false,
+    };
+    reads_position.then(|| {
+        let mut aborting = stages.to_vec();
+        let aborted = Expr::Literal(Literal::String("aborted".into()));
+        aborting[at] = Expr::Error(Some(Box::new(aborted)));
+        Expr::pipe(aborting)
     })
 }
 
