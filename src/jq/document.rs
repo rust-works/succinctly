@@ -4340,7 +4340,7 @@ fn plan_repeats<F: DocumentFields, E>(
                 if StepSpan::dense(spans.len(), at + 1, false) {
                     position_of = None;
                     awaiting_next = false;
-                    spans = Vec::new();
+                    drop(core::mem::take(&mut spans));
                 }
             }
             if let Some(replaced) = plan.field(at, name, value_cursor) {
@@ -4351,7 +4351,7 @@ fn plan_repeats<F: DocumentFields, E>(
         walk = rest;
     }
     if position_of.is_none() || StepSpan::dense(spans.len(), at, true) {
-        spans = Vec::new();
+        drop(core::mem::take(&mut spans));
     }
     Ok(plan.finish(spans))
 }

@@ -292,7 +292,7 @@ pub fn parse_time_p(report: &str) -> Option<f64> {
             .and_then(|v| v.trim().parse::<f64>().ok())
     };
     let (real, user, sys) = (get("real")?, get("user")?, get("sys")?);
-    (real > 0.0).then(|| (user + sys) / real)
+    (real > 0.0).then_some((user + sys) / real)
 }
 
 fn cpu_over_wall(tool: &Tool, file: &Path) -> Option<f64> {

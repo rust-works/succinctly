@@ -390,6 +390,11 @@ unsafe_code = "deny"
 # tests/jq_cli_tests.rs, which are ignored under coverage only (#3750).
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
 
+[lints.rustdoc]
+# Rustdoc 1.101 reports this style lint without a file or line, so the sites cannot be found
+# from CI's log (#9685).
+redundant_explicit_links = "allow"
+
 [lints.clippy]
 all      = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
@@ -401,6 +406,10 @@ nursery  = { level = "warn", priority = -1 }
 # `src/jq/escape.rs`, ...); each needs its own A/B before it changes, so they stay
 # `chunks_exact` here and are tracked in #9185.
 chunks_exact_to_as_chunks = "allow"
+
+# New in 1.101. Its sites include hot parser loops, and each rewrite needs a perf check;
+# tracked in #9685.
+ifs_as_logical_ops = "allow"
 
 # --- Restriction lints, opted in only where the pattern has actually
 # recurred ------------------------------------------------------------------
