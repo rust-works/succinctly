@@ -10,7 +10,11 @@ use succinctly::json::{locate::locate_offset, simple, standard, JsonIndex};
 fn get_bit(words: &[u64], i: usize) -> bool {
     let word_idx = i / 64;
     let bit_idx = i % 64;
-    word_idx < words.len() && (words[word_idx] >> bit_idx) & 1 == 1
+    if word_idx < words.len() {
+        (words[word_idx] >> bit_idx) & 1 == 1
+    } else {
+        false
+    }
 }
 
 /// Convert bit vector to string of '0' and '1' for first n bits

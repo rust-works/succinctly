@@ -37071,8 +37071,8 @@ fn merge_object_fields(
     flags: MergeFlags,
     depth: usize,
 ) -> ObjectMap {
-    let copied_merge = (left.has_copied_merge() || right.has_copied_merge())
-        && match (left.get("<<"), right.get("<<")) {
+    let copied_merge = if left.has_copied_merge() || right.has_copied_merge() {
+        match (left.get("<<"), right.get("<<")) {
             (Some(OwnedValue::Object(_)), Some(OwnedValue::Object(_))) => {
                 // Deep-merging two `"<<"` mappings mixes both sides' keys; only keep
                 // `copied_merge` when both sides came from copied YAML merges (#8766).
@@ -37106,7 +37106,10 @@ fn merge_object_fields(
             }
             (Some(_), None) => left.has_copied_merge(),
             (None, None) => false,
-        };
+        }
+    } else {
+        false
+    };
     if !flags.only_existing && !right.is_empty() {
         left.reserve(right.len());
     }
