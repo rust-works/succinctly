@@ -5312,7 +5312,7 @@ impl Expr {
     /// matches is listed the first way alone.
     #[must_use]
     pub fn yq_wildcard_keys(pattern: &str) -> Self {
-        Self::yq_wildcard_keys_as(pattern, YQ_WILDCARD_MAP)
+        Self::yq_wildcard_keys_as(pattern, YQ_WILDCARD_MAP, &[])
     }
 
     /// [`Self::yq_wildcard_keys`] for a pattern written in brackets where yq can tell it from a
@@ -5320,10 +5320,92 @@ impl Expr {
     /// the key implies, `.["a*"]` as `.["a"]` does and `.a*` does not (#9270, #2126).
     #[must_use]
     pub fn yq_bracket_wildcard_keys(pattern: &str) -> Self {
-        Self::yq_wildcard_keys_as(pattern, YQ_BRACKET_WILDCARD_MAP)
+        Self::yq_wildcard_keys_as(pattern, YQ_BRACKET_WILDCARD_MAP, &[])
     }
 
-    fn yq_wildcard_keys_as(pattern: &str, map: &str) -> Self {
+    /// The key generator for a pattern in a bracket's list of keys, after the keys `earlier`.
+    ///
+    /// yq steps the keys of a list in order, and stepping into an absent key creates it, so a
+    /// later pattern finds it as the mapping's last member (#7193): over `r: {x: 1}`,
+    /// `.r["zz", "*"]` is `null`, `1`, `null`, and `.q["zz", "*"] = 9` writes `zz` and no key `*`.
+    /// The names in `earlier` that decide what `pattern` matches are added to the keys it is
+    /// matched against. A read in yq's read-only context, which creates nothing, needs no rule of
+    /// its own: the added name is absent there, and an absent key answers nothing. `bracket` is
+    /// whether the pattern is marked as [`Self::yq_bracket_wildcard_keys`] marks it.
+    #[must_use]
+    pub(crate) fn yq_wildcard_keys_after(earlier: &[&str], pattern: &str, bracket: bool) -> Self {
+        let mut created: Vec<&str> = Vec::new();
+        for &name in earlier.iter().rev() {
+            // A name neither this pattern nor a pattern kept before it matches changes nothing.
+            if super::glob::yq_match_key(name, pattern)
+                || created
+                    .iter()
+                    .any(|later| super::glob::yq_match_key(name, later))
+            {
+                created.push(name);
+            }
+        }
+        created.reverse();
+        let map = if bracket {
+            YQ_BRACKET_WILDCARD_MAP
+        } else {
+            YQ_WILDCARD_MAP
+        };
+        Self::yq_wildcard_keys_as(pattern, map, &created)
+    }
+
+    /// `[.[] | select(. == NAME)]`: the key texts of the input that `name` matches.
+    fn yq_key_texts_matching(name: &str) -> Self {
+        Self::Array(Box::new(Self::pipe(vec![
+            Self::Iterate,
+            Self::yq_select_key_text(name),
+        ])))
+    }
+
+    /// `select(. == NAME)`, where yq mode's `==` applies a pattern in `name`.
+    fn yq_select_key_text(name: &str) -> Self {
+        Self::Builtin(Builtin::Select(Box::new(Self::Compare {
+            op: CompareOp::Eq,
+            left: Box::new(Self::Identity),
+            right: Box::new(Self::Literal(Literal::String(name.into()))),
+        })))
+    }
+
+    /// The key texts of the mapping in `map`, the input, as they are once each of `created` was
+    /// stepped into: a name that matches none of them is added. A sequence has no keys and creates
+    /// none, so the pattern itself is what fails to index it.
+    ///
+    /// This is a stage after the keys are listed, never an `if` around the listing: the listing
+    /// reads `key`, and an `if` that holds such a read evaluates the listing's own stages ahead of
+    /// the conditions that guard them, which raises over a `null` or a scalar.
+    fn yq_add_created_key_texts(map: &str, created: &[&str]) -> Self {
+        let stages = created.iter().map(|&name| Self::If {
+            cond: Box::new(Self::Compare {
+                op: CompareOp::Eq,
+                left: Box::new(Self::pipe(vec![
+                    Self::yq_key_texts_matching(name),
+                    Self::Builtin(Builtin::Length),
+                ])),
+                right: Box::new(Self::Literal(Literal::Int(0))),
+            }),
+            then_branch: Box::new(Self::arithmetic(
+                ArithOp::Add,
+                Self::Identity,
+                Self::Array(Box::new(Self::Literal(Literal::String(name.into())))),
+            )),
+            else_branch: Box::new(Self::Identity),
+        });
+        Self::If {
+            cond: Box::new(Self::pipe(vec![
+                Self::Var(map.into()),
+                Self::Builtin(Builtin::IsArray),
+            ])),
+            then_branch: Box::new(Self::Identity),
+            else_branch: Box::new(Self::pipe(stages.collect())),
+        }
+    }
+
+    fn yq_wildcard_keys_as(pattern: &str, map: &str, created: &[&str]) -> Self {
         let pat = || Self::Literal(Literal::String(pattern.into()));
         let type_is = |tag: &str| Self::Compare {
             op: CompareOp::Eq,
@@ -5415,14 +5497,9 @@ impl Expr {
             expr: Box::new(listed_keys()),
             catch: Some(Box::new(followed_keys)),
         };
-        let is_matching = Self::Compare {
-            op: CompareOp::Eq,
-            left: Box::new(Self::Identity),
-            right: Box::new(pat()),
-        };
         // The keys are collected before they are filtered: a `select` straight after the
         // `try` reads a merge map as an owned value, whose members are in another order.
-        let matches = Self::Array(Box::new(Self::pipe(vec![
+        let mut texts = vec![
             Self::Array(Box::new(keys)),
             Self::Iterate,
             // yq matches a key by its text, so one that reads as null, a boolean or a
@@ -5441,24 +5518,31 @@ impl Expr {
                     else_branch: Box::new(Self::Builtin(Builtin::ToString)),
                 }),
             },
-            Self::Builtin(Builtin::Select(Box::new(is_matching))),
-        ])));
+        ];
+        let mut stages = if created.is_empty() {
+            texts.push(Self::yq_select_key_text(pattern));
+            vec![Self::Array(Box::new(Self::pipe(texts)))]
+        } else {
+            vec![
+                Self::Array(Box::new(Self::pipe(texts))),
+                Self::yq_add_created_key_texts(map, created),
+                Self::yq_key_texts_matching(pattern),
+            ]
+        };
         let none_matched = Self::Compare {
             op: CompareOp::Eq,
             left: Box::new(Self::Builtin(Builtin::Length)),
             right: Box::new(Self::Literal(Literal::Int(0))),
         };
+        stages.push(Self::If {
+            cond: Box::new(none_matched),
+            then_branch: Box::new(pat()),
+            else_branch: Box::new(Self::Iterate),
+        });
         Self::As {
             expr: Box::new(Self::Identity),
             var: map.into(),
-            body: Box::new(Self::pipe(vec![
-                matches,
-                Self::If {
-                    cond: Box::new(none_matched),
-                    then_branch: Box::new(pat()),
-                    else_branch: Box::new(Self::Iterate),
-                },
-            ])),
+            body: Box::new(Self::pipe(stages)),
         }
     }
 

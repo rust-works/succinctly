@@ -16429,15 +16429,12 @@ impl<'a> Parser<'a> {
     /// The key generator for a pattern written in brackets: marked as such in a `del()`
     /// argument, the one place yq tells `.["a*"]` from `.a*` (#9270).
     fn bracket_wildcard(&self, pattern: &str) -> Expr {
-        if self.keep_bracket_keys {
-            Expr::yq_bracket_wildcard_keys(pattern)
-        } else {
-            Expr::yq_wildcard_keys(pattern)
-        }
+        Expr::yq_wildcard_keys_after(&[], pattern, self.keep_bracket_keys)
     }
 
     /// In yq mode, a bracket's list of literal keys with a pattern among them, each pattern as
-    /// the keys it matches (#9270). `None` for any other key.
+    /// the keys it matches (#9270), among them the ones the string keys before it create (#7193).
+    /// `None` for any other key.
     fn wildcard_key_list(&self, key: &Expr) -> Option<Expr> {
         fn literals<'e>(key: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
             match key {
@@ -16458,17 +16455,25 @@ impl<'a> Parser<'a> {
         if !parts.iter().any(pattern) {
             return None;
         }
-        Some(Expr::Comma(
-            parts
-                .into_iter()
-                .map(|part| match part {
-                    Expr::Literal(Literal::String(name)) if Expr::is_yq_key_pattern(name) => {
-                        self.bracket_wildcard(name)
-                    }
-                    literal => literal.clone(),
-                })
-                .collect(),
-        ))
+        let mut earlier: Vec<&str> = Vec::new();
+        let mut keys = Vec::with_capacity(parts.len());
+        for part in parts {
+            let Expr::Literal(Literal::String(name)) = part else {
+                keys.push(part.clone());
+                continue;
+            };
+            let name: &str = name;
+            keys.push(if Expr::is_yq_key_pattern(name) {
+                Expr::yq_wildcard_keys_after(&earlier, name, self.keep_bracket_keys)
+            } else {
+                part.clone()
+            });
+            // Its second reading finds what its first one created.
+            if !earlier.contains(&name) {
+                earlier.push(name);
+            }
+        }
+        Some(Expr::Comma(keys))
     }
 
     /// Parse postfix operations (field access, indexing) after a primary expression.
