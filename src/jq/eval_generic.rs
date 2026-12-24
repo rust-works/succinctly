@@ -84179,6 +84179,7 @@ pub fn yq_update_selects_by_position(update: &Expr, input: &OwnedValue) -> bool 
                     op: ArithOp::Add | ArithOp::Sub | ArithOp::Mul(_),
                     left,
                     right,
+                    ..
                 } if matches!(strip_parens(left), Expr::Identity) && is_non_null_literal(right));
             (is_non_null_literal(filter) || computes || writes(filter)) && target(path, input)
         }
