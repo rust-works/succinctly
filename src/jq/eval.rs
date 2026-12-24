@@ -2682,8 +2682,6 @@ pub struct MergedMapping {
     pub spec_mode: bool,
     /// Whether a `<<` merge slot in this mapping was written as an inline sequence (`<<: [*a, *b]`).
     pub is_sequence: bool,
-    /// Whether an inline sequence holds an item that is no mapping, which `slots` leaves out (#9704).
-    pub skips_items: bool,
     /// Anchor path of an alias-to-sequence merge (`<<: *n`), for spec-mode updates (#9458).
     pub list_alias: Option<Vec<OwnedValue>>,
 }
@@ -3172,7 +3170,6 @@ pub mod alias_identity {
                     slots: new_slots,
                     spec_mode: mm.spec_mode,
                     is_sequence: mm.is_sequence,
-                    skips_items: mm.skips_items,
                     list_alias: mm.list_alias.as_deref().and_then(|p| rebase_path(p, ops)),
                 });
             }
@@ -3756,16 +3753,13 @@ pub mod alias_identity {
         /// A write that replaces or reorders what is above it (`.l |= reverse`) leaves the layout
         /// at the old position. Where it is not certain the answer is `false`.
         fn merge_stands(&self, doc: &OwnedValue, mm: &MergedMapping, fields: &ObjectMap) -> bool {
-            let mut sources = Vec::new();
-            for slot in &mm.slots {
-                if let MergedSlot::Merge(listed) = slot {
-                    sources.extend(
-                        listed
-                            .iter()
-                            .filter_map(|src| Some((src, src.path.as_deref()?))),
-                    );
-                }
-            }
+            let sources: Vec<(&MergedSource, &[OwnedValue])> = (mm.slots.iter())
+                .flat_map(|slot| match slot {
+                    MergedSlot::Merge(listed) => listed.as_slice(),
+                    MergedSlot::Own(_) => &[],
+                })
+                .filter_map(|src| Some((src, src.path.as_deref()?)))
+                .collect();
             if let Some(read) = self.pristine.as_ref().filter(|_| !self.wrote.get()) {
                 // `==`: the evaluator holds a number with its text, and `read` may not.
                 let as_read = |at: &[OwnedValue]| {
@@ -3810,20 +3804,18 @@ pub mod alias_identity {
             found
         }
 
-        /// The mappings that the `<<` step at `prefix` names, and how many of the steps `below` it
+        /// The mappings that the `<<` step of `mapping` names, and how many of the steps `below` it
         /// were used to choose them (#9704).
         ///
-        /// yq holds an alias there, so a path that goes on through it is in the source. `None`
-        /// where the path ends at the `<<` (that write replaces the merge), where an earlier write
-        /// replaced it, and where a source has no position of its own (`<<: {a: 1}`).
+        /// `None` where the path ends at the `<<` (that write replaces the merge), where an earlier
+        /// write replaced it, and where a source has no position of its own (`<<: {a: 1}`).
         fn merge_step_homes(
             &self,
             doc: &OwnedValue,
-            prefix: &[OwnedValue],
+            mapping: &[OwnedValue],
             below: &[Expr],
             opts: Redirect,
         ) -> Option<(Vec<&[OwnedValue]>, usize)> {
-            let (_, mapping) = prefix.split_last()?;
             let mm = self
                 .merged_mappings
                 .iter()
@@ -3836,10 +3828,8 @@ pub mod alias_identity {
                 return None;
             };
             // Only a source that itself merges puts a `<<` in the value; any other was written.
-            if fields.contains_key("<<") && !mm_has_source_merge_key(mm) {
-                return None;
-            }
-            if !self.merge_stands(doc, mm, &fields) {
+            let written = fields.contains_key("<<") && !mm_has_source_merge_key(mm);
+            if written || !self.merge_stands(doc, mm, &fields) {
                 return None;
             }
             // yq finds the last of several `<<` keys.
@@ -3849,40 +3839,27 @@ pub mod alias_identity {
             });
             let sources = merges.next()?;
             let (found, used): (Vec<&MergedSource>, usize) = if mm.is_sequence {
-                // Under `--yaml-fix-merge-anchor-to-spec` an item that is no mapping leaves no
-                // trace here, so the place of the others is not known.
-                if mm.spec_mode || merges.next().is_some() {
+                // An item that is no mapping leaves no trace here, so none is found by its index.
+                let iterates = matches!(unwrap_path_component(below.first()?).0, Expr::Iterate);
+                if mm.spec_mode || merges.next().is_some() || !iterates || !opts.fan_out_iterate {
                     return None;
                 }
-                let at = match unwrap_path_component(below.first()?).0 {
-                    Expr::Iterate if opts.fan_out_iterate => None,
-                    Expr::Index { idx, .. } => Some(*idx),
-                    Expr::Field(name) => Some(yq_field_name_as_index::<YqSemantics>(name)?),
-                    _ => return None,
-                };
                 // Kept in the reverse of the listed order.
-                let mut listed = sources.iter().rev();
-                let found = match at {
-                    None => listed.collect(),
-                    // An item left out moves the ones after it.
-                    Some(_) if mm.skips_items => return None,
-                    Some(idx) => vec![listed.nth(usize::try_from(idx).ok()?)?],
-                };
-                (found, 1)
+                (sources.iter().rev().collect(), 1)
             } else {
                 (sources.iter().collect(), 0)
             };
-            match below.get(used).map(|next| unwrap_path_component(next).0) {
-                None if !opts.through_terminal => return None,
-                // A slice reads the alias node's own empty content (#8444).
-                Some(Expr::Slice { .. }) => return None,
-                _ => {}
+            let next = below.get(used).map(|next| unwrap_path_component(next).0);
+            // A slice reads the alias node's own empty content (#8444).
+            let slices = matches!(next, Some(Expr::Slice { .. }));
+            if slices || (next.is_none() && !opts.through_terminal) {
+                return None;
             }
             let homes = found
                 .into_iter()
                 .map(|source| {
                     let home = source.path.as_deref()?;
-                    // Following a `<<` takes no hop, so a home must not lead back to one.
+                    // So that each `<<` of a path is followed once.
                     if home.iter().any(|step| step.as_str() == Some("<<")) {
                         return None;
                     }
@@ -4058,7 +4035,6 @@ pub mod alias_identity {
                     slots,
                     spec_mode: mm.spec_mode,
                     is_sequence: mm.is_sequence,
-                    skips_items: mm.skips_items,
                     list_alias: mm
                         .list_alias
                         .as_deref()
@@ -7957,7 +7933,7 @@ pub mod alias_identity {
             for path in &input {
                 let mut components = Vec::new();
                 push_path_components(&mut components, path);
-                redirect_components(components, doc, table, opts, 0, None, &mut out);
+                redirect_written(components, doc, table, opts, &mut out);
             }
             out
         }) else {
@@ -7983,7 +7959,7 @@ pub mod alias_identity {
             for path in &paths {
                 let mut components = Vec::new();
                 push_path_components(&mut components, path);
-                redirect_components(components, doc, table, opts, 0, None, &mut out);
+                redirect_written(components, doc, table, opts, &mut out);
             }
             out
         }) {
@@ -8219,32 +8195,100 @@ pub mod alias_identity {
         };
     }
 
-    /// Redirect a path that goes on through the `<<` step at `prefix` into the mappings it names
-    /// (#9704). `below` is the rest of the path. `false` where it names none.
-    #[cold]
-    #[inline(never)]
-    fn redirect_merge_step(
-        prefix: &[OwnedValue],
-        below: &[Expr],
+    thread_local! {
+        static MERGE_STEPS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+
+    /// While held, a path that goes on below the `<<` of a merge is made in the source (#9704).
+    #[must_use]
+    pub struct MergeSteps(bool);
+
+    impl Drop for MergeSteps {
+        fn drop(&mut self) {
+            MERGE_STEPS.with(|c| c.set(self.0));
+        }
+    }
+
+    /// The scope the CLI holds over a whole yq program, on only where `program` spells a `<<`.
+    pub fn enter_merge_steps(program: &Expr) -> MergeSteps {
+        let spells = any_subexpr(program, &mut |e| match e {
+            Expr::Field(name) => name == "<<",
+            Expr::Literal(super::Literal::String(name)) => name.as_str() == "<<",
+            _ => false,
+        });
+        MergeSteps(MERGE_STEPS.with(|c| c.replace(spells)))
+    }
+
+    /// Whether the program spells a `<<` (#9704).
+    pub(crate) fn merge_steps() -> bool {
+        MERGE_STEPS.with(core::cell::Cell::get)
+    }
+
+    /// Whether `component` is a `<<`, in a program that spells one (#9704).
+    fn is_merge_step(component: &Expr) -> bool {
+        merge_steps()
+            && matches!(unwrap_path_component(component).0, Expr::Field(name) if name == "<<")
+    }
+
+    /// [`redirect_components`] for a path as the filter has it, whose first `<<` step goes on in the
+    /// merged source (#9704).
+    ///
+    /// Never asked of the paths `redirect_components` makes itself: the table can name a node by the
+    /// `<<` that a mapping holds a copy of (`[m, "<<"]`, for `m: {<<: *y}` and `y: &y {<<: *x}`).
+    fn redirect_written(
+        components: Vec<Expr>,
         doc: &OwnedValue,
         table: &AliasTable,
         opts: Redirect,
-        hops: usize,
         out: &mut Vec<(Expr, Option<Expr>)>,
-    ) -> bool {
-        let Some((homes, used)) = table.merge_step_homes(doc, prefix, below, opts) else {
-            return false;
-        };
-        for home in homes {
-            let mut redirected: Vec<Expr> = home.iter().filter_map(step_to_expr).collect();
-            redirected.extend(below[used..].iter().cloned());
-            redirect_components(redirected, doc, table, opts, hops, None, out);
+    ) {
+        if !table.merged_mappings.is_empty() && components.iter().any(is_merge_step) {
+            if let Some(paths) = past_merge_step(&components, doc, table, opts) {
+                for path in paths {
+                    redirect_written(path, doc, table, opts, out);
+                }
+                return;
+            }
         }
-        true
+        redirect_components(components, doc, table, opts, 0, None, out);
     }
 
-    fn is_merge_step(component: &Expr) -> bool {
-        matches!(unwrap_path_component(component).0, Expr::Field(name) if name == "<<")
+    /// `components` with its first `.[]` above a `<<` taken apart, or without that `<<`.
+    #[cold]
+    #[inline(never)]
+    fn past_merge_step(
+        components: &[Expr],
+        doc: &OwnedValue,
+        table: &AliasTable,
+        opts: Redirect,
+    ) -> Option<Vec<Vec<Expr>>> {
+        let at = components.iter().position(is_merge_step)?;
+        let position = |above: &[Expr]| {
+            let steps = concrete_steps(&rebuild(above.to_vec()), doc)?;
+            Some(node_position(table, doc, &steps))
+        };
+        let iterates = |c: &Expr| matches!(unwrap_path_component(c).0, Expr::Iterate);
+        if let Some(i) = components[..at].iter().position(iterates) {
+            let elements: Vec<Expr> = match get_value_at_path(doc, &position(&components[..i])?)? {
+                OwnedValue::Object(map) if !map.contains_key("<<") => {
+                    map.keys().map(|k| Expr::Field(k.to_owned())).collect()
+                }
+                OwnedValue::Array(arr) => (0..arr.len() as i64).map(Expr::index).collect(),
+                _ => return None,
+            };
+            let with = |e: Expr| [&components[..i], &[e], &components[i + 1..]].concat();
+            return (opts.fan_out_iterate && !elements.is_empty())
+                .then(|| elements.into_iter().map(with).collect());
+        }
+        let below = &components[at + 1..];
+        let mapping = position(&components[..at])?;
+        let (homes, used) = table.merge_step_homes(doc, &mapping, below, opts)?;
+        let onto = |home: &[OwnedValue]| {
+            let mut path: Vec<Expr> = home.iter().filter_map(step_to_expr).collect();
+            path.extend_from_slice(&below[used..]);
+            path
+        };
+        Some(homes.into_iter().map(onto).collect())
     }
 
     fn redirect_components(
@@ -8281,10 +8325,7 @@ pub mod alias_identity {
                     // an alias lives under this container — and only over a
                     // container that exists now, leaving `null | .a[] = 1`-
                     // style autovivification shapes to the walkers untouched.
-                    // A `<<` step below finds the merge of each element (#9704).
-                    let onto_merges = !table.merged_mappings.is_empty()
-                        && components.get(i + 1).is_some_and(is_merge_step);
-                    if opts.fan_out_iterate && (table.has_alias_under(&prefix) || onto_merges) {
+                    if opts.fan_out_iterate && table.has_alias_under(&prefix) {
                         let wrap = |e: Expr| {
                             if optional {
                                 Expr::Optional(Box::new(e))
@@ -8365,12 +8406,6 @@ pub mod alias_identity {
                 .get(i)
                 .is_some_and(|c| matches!(unwrap_path_component(c).0, Expr::Slice { .. }));
             let is_proper_prefix = i < components.len() && !next_is_slice;
-            if !table.merged_mappings.is_empty()
-                && is_merge_step(&components[i - 1])
-                && redirect_merge_step(&prefix, &components[i..], doc, table, opts, hops, out)
-            {
-                return;
-            }
             // A merged member is the source's node whether the path goes on or ends here: yq
             // writes `.item.x = 5` into the anchor, where `.b = 5` over an alias rebinds (#6785).
             if let Some(member) = table
@@ -11511,7 +11546,11 @@ pub mod alias_identity {
             if table.merged_mappings.is_empty() {
                 return false;
             }
-            let cur = node_position(table, doc, path);
+            let cur = if merge_steps() {
+                node_position(table, doc, path)
+            } else {
+                through_aliases(table, doc, path)
+            };
             let is_source = |slot: &MergedSlot| match slot {
                 MergedSlot::Merge(sources) => sources
                     .iter()
@@ -12754,6 +12793,11 @@ pub mod alias_identity {
 
     pub(super) fn position_key(_position: &[OwnedValue]) -> Option<Vec<u8>> {
         None
+    }
+
+    /// No merge is known without a table.
+    pub(crate) fn merge_steps() -> bool {
+        false
     }
 
     pub(crate) struct CopyGraph;
@@ -66491,25 +66535,24 @@ fn passes_an_unlisted_member(target: &Expr, below: &Expr, doc: &OwnedValue) -> b
 }
 
 /// Whether `below`, read from the node at `target`, goes on through the `<<` of a merge into its
-/// source (#9704).
-///
-/// The target's own value does not hold that source. `at_end` counts a path that ends at the `<<`
-/// too.
+/// source (#9704), which the target does not hold, or with `at_end` ends there.
 fn passes_a_merge_step(target: &Expr, below: &Expr, at_end: bool, doc: &OwnedValue) -> bool {
     let mut steps = Vec::new();
     push_path_components(&mut steps, target);
     let start = steps.len();
     push_path_components(&mut steps, below);
-    (start..steps.len()).any(|at| {
-        let goes_on = match steps.get(at + 1).map(|next| unwrap_path_component(next).0) {
-            None => at_end,
-            Some(next) => matches!(next, Expr::Field(_) | Expr::Index { .. } | Expr::Iterate),
-        };
-        goes_on
-            && matches!(unwrap_path_component(&steps[at]).0, Expr::Field(name) if name == "<<")
-            && alias_identity::concrete_steps(&flatten_components(steps[..at].to_vec()), doc)
-                .is_some_and(|mapping| alias_identity::has_live_merge_at(doc, &mapping, false))
-    })
+    let mut below = start..steps.len();
+    alias_identity::merge_steps()
+        && below.any(|at| {
+            let goes_on = match steps.get(at + 1).map(|next| unwrap_path_component(next).0) {
+                None => at_end,
+                Some(next) => matches!(next, Expr::Field(_) | Expr::Index { .. } | Expr::Iterate),
+            };
+            goes_on
+                && matches!(unwrap_path_component(&steps[at]).0, Expr::Field(name) if name == "<<")
+                && alias_identity::concrete_steps(&flatten_components(steps[..at].to_vec()), doc)
+                    .is_some_and(|mapping| alias_identity::has_live_merge_at(doc, &mapping, false))
+        })
 }
 
 /// The assignments of `body` that copy what they read (#9311): the path each writes, and the paths its
@@ -145539,19 +145582,16 @@ fn yq_del_node_depth(mut node: &YqDelNode, doc: &OwnedValue) -> Option<usize> {
     }
 }
 
-/// `node`, or the mapping it names where it stands at the `<<` of a merge or at an item of a merge
-/// list (#9704): a `del` that steps on from there is in that mapping.
+/// `node`, or the mapping it names where it stands at the `<<` of a merge (#9704): a `del` that
+/// steps on from there is in that mapping.
 fn yq_del_through_merge_step(node: YqDelNode, doc: &OwnedValue) -> YqDelNode {
     let home = match &node {
         YqDelNode::Live {
             path,
             value_override: None,
             ..
-        } if path
-            .iter()
-            .rev()
-            .take(2)
-            .any(|step| matches!(step, YqDelPathStep::Field(name) if name == "<<")) =>
+        } if alias_identity::merge_steps()
+            && matches!(path.last(), Some(YqDelPathStep::Field(name)) if name == "<<") =>
         {
             yq_del_redirect_container_path(doc, path)
         }
@@ -229779,7 +229819,6 @@ mod tests {
                 ],
                 spec_mode: false,
                 is_sequence: true,
-                skips_items: false,
                 list_alias: None,
             };
             sync_merged_mappings(&mut post, &pre, core::slice::from_ref(&mapping));

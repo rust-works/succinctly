@@ -9016,7 +9016,6 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
         mapping: Vec<OwnedValue>,
         slots: Vec<PendingSlot>,
         is_sequence: bool,
-        skips_items: bool,
         list_alias_bp: Option<usize>,
     }
 
@@ -9073,7 +9072,6 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
                 let mut raw_slots: Vec<PendingSlot> = Vec::new();
                 let mut has_merge_slot = false;
                 let mut has_seq_merge = false;
-                let mut skips_items = false;
                 let mut list_alias_bp = None;
                 for raw_field in fields.listed() {
                     let key_value = raw_field.key();
@@ -9111,8 +9109,6 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
                         } else {
                             has_merge_slot = true;
                             has_seq_merge |= is_seq;
-                            skips_items |=
-                                is_seq && spec_merge_sources(vc).iter().any(Option::is_none);
                             list_alias_bp = list_alias_bp.or(alias_seq_bp);
                             let pending_srcs = srcs
                                 .into_iter()
@@ -9135,7 +9131,6 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
                         mapping: path.clone(),
                         slots: raw_slots,
                         is_sequence: has_seq_merge,
-                        skips_items,
                         list_alias_bp,
                     });
                 }
@@ -9312,7 +9307,6 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
                 .collect(),
             spec_mode,
             is_sequence: pm.is_sequence,
-            skips_items: pm.skips_items,
             list_alias: pm.list_alias_bp.and_then(|bp| homes.get(&bp).cloned()),
         })
         .collect();
