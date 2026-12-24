@@ -3691,12 +3691,18 @@ fn yq_null_tagged_container<S: EvalSemantics, V: DocumentValue>(
     value: &V,
     cursor: Option<&V::Cursor>,
 ) -> bool {
-    S::TAG == EvalTag::Yq
-        && cursor.is_some_and(|c| {
-            (value.as_object().is_some() || value.as_array().is_some())
-                && c.explicit_tag() == Some("!!null")
-                && c.document_parent().is_some()
-        })
+    S::TAG == EvalTag::Yq && is_null_tagged_container::<V>(value, cursor)
+}
+
+/// [`yq_null_tagged_container`] past the mode. Out of line, so that the recursive
+/// frames that ask hold none of its locals (ADR-0025).
+#[inline(never)]
+fn is_null_tagged_container<V: DocumentValue>(value: &V, cursor: Option<&V::Cursor>) -> bool {
+    cursor.is_some_and(|c| {
+        (value.as_object().is_some() || value.as_array().is_some())
+            && c.explicit_tag() == Some("!!null")
+            && c.document_parent().is_some()
+    })
 }
 
 /// `expr` over the null a [`yq_null_tagged_container`] reads as. Out of line, so
@@ -4594,13 +4600,16 @@ pub fn yq_flow_sort_has_int_error<C: DocumentCursor>(cursor: C) -> bool {
 /// An alias node of any kind slices to an empty sequence too (#8444): yq's slice reads the alias
 /// node's own content, which is empty, as the literal-bound slice already does (#7111), so
 /// `.k as $i | .c[$i:]` over `c: *x` is `[]` whatever `x` anchors.
+///
+/// So does a container tagged `!!null`, which yq reads as a null (#3563).
 fn yq_scalar_is_not_a_string<S: EvalSemantics, V: DocumentValue>(
     cursor: &V::Cursor,
     value: &V,
 ) -> bool {
     S::TAG == EvalTag::Yq
         && (yq_unexploded_alias(cursor)
-            || value.as_str().is_some() && yq_slices_to_empty_sequence(cursor, value))
+            || value.as_str().is_some() && yq_slices_to_empty_sequence(cursor, value)
+            || is_null_tagged_container::<V>(value, Some(cursor)))
 }
 
 /// Whether `cursor` is an alias node of a document that has any, the gate every yq-mode reader of
@@ -52208,6 +52217,10 @@ fn fused_slice_target<S: EvalSemantics, V: DocumentValue>(
         _ => return None, // patchcov: coverage tolerate-line reason="unreachable: fusable_slice_read returns only a SliceExpr or Slice stage"
     };
     if unreadable_value_error(&target).is_some() {
+        return None;
+    }
+    // #3563: yq reads a `!!null` sequence as a null, which has no element to fuse.
+    if yq_null_tagged_container::<S, V>(&target, target_cursor.as_ref()) {
         return None;
     }
     let elements = target.as_array()?;

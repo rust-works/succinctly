@@ -41,6 +41,25 @@ fn test_3563_null_tagged_container_reads_as_null() -> Result<()> {
     )
 }
 
+/// A slice of such a sequence has no elements, whatever its bounds or the reads after it.
+#[test]
+fn test_3563_null_tagged_sequence_slices_to_nothing() -> Result<()> {
+    check(
+        DOC,
+        &[
+            ("[.s[0:1], (.s | .[0:1])]", "[[],[]]\n"),
+            (".s[0:1] | length", "0\n"),
+            (".s[0:1] | .[0]", "null\n"),
+            (".s[0:1][0]", "null\n"),
+            (".s[0:1][]", ""),
+            (".s[1:][0:1]", "[]\n"),
+            ("2 as $n | .s | .[0:$n]", "[]\n"),
+            ("2 as $n | .s[0:$n]", "[]\n"),
+            ("2 as $n | .s[0:$n] | length", "0\n"),
+        ],
+    )
+}
+
 /// `//`, `select` and `not` read the node as falsy.
 #[test]
 fn test_3563_null_tagged_container_is_falsy() -> Result<()> {
