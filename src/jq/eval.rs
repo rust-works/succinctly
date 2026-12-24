@@ -3557,6 +3557,27 @@ pub mod alias_identity {
             self.merged_mappings.iter().any(|m| m.spec_mode)
         }
 
+        /// The mappings that some `<<` merges (`true`) and the nodes above them, by position (#6838).
+        fn merge_sources(&self) -> HashMap<Vec<u8>, bool> {
+            let mut nodes = HashMap::new();
+            for slot in self.merged_mappings.iter().flat_map(|m| &m.slots) {
+                let MergedSlot::Merge(sources) = slot else {
+                    continue;
+                };
+                for path in sources.iter().filter_map(|source| source.path.as_ref()) {
+                    let mut key = Vec::new();
+                    for step in path {
+                        nodes.entry(key.clone()).or_insert(false);
+                        if push_step_key(&mut key, step).is_none() {
+                            break;
+                        }
+                    }
+                    nodes.insert(key, true);
+                }
+            }
+            nodes
+        }
+
         /// The member at exactly `prefix`, when it is still the untouched copy of the node its
         /// value comes from -- one an earlier stage rebound is written positionally, as for an
         /// alias ([`same_node`]).
@@ -10013,16 +10034,22 @@ pub mod alias_identity {
     /// Whether a write of an update body reaches a member that a `<<` merge brought in (#6838): `writes`
     /// are its paths, read from each of `targets`, with whether it is a `del`. `false` also where a
     /// target is no mapping or sequence, or where a write names no one slot or deletes a list item.
+    ///
+    /// Also `false` where the writes change what a later one lands on, which could then put a wrong
+    /// value in the source: one above another, unless it is a `del` that comes first, and one that
+    /// adds or deletes a key when a merge source is itself one of several targets.
     pub(crate) fn writes_merged_members(
         doc: &OwnedValue,
         targets: &[(Expr, Option<Expr>)],
         writes: &[(Expr, bool)],
     ) -> bool {
         with_table(|table| {
-            let mut reaches = false;
+            let (mut reaches, mut reshapes, mut at_source) = (false, false, false);
+            let sources = table.merge_sources();
             for (target, _) in targets {
                 let mut above = Vec::new();
                 push_path_components(&mut above, target);
+                let mut earlier: Vec<(Vec<OwnedValue>, bool)> = Vec::new();
                 for (path, deletes) in writes {
                     let mut components = above.clone();
                     push_path_components(&mut components, path);
@@ -10043,9 +10070,22 @@ pub mod alias_identity {
                     if *deletes && matches!(position.last(), Some(OwnedValue::Int(_))) {
                         return false;
                     }
+                    if earlier.iter().any(|(other, deleted)| {
+                        other.len() != position.len()
+                            && (other.starts_with(&position)
+                                || (!deleted && position.starts_with(other)))
+                    }) {
+                        return false;
+                    }
+                    reshapes |= *deletes || node.is_none();
+                    let mut key = Vec::new();
+                    at_source |= position[..above.len()].iter().any(|step| {
+                        push_step_key(&mut key, step).is_none() || sources.get(&key) == Some(&true)
+                    }) || sources.contains_key(&key);
+                    earlier.push((position, *deletes));
                 }
             }
-            reaches
+            reaches && !(targets.len() > 1 && reshapes && at_source)
         })
         .unwrap_or(false)
     }
@@ -65582,8 +65622,10 @@ fn reads_nodes_plainly(value: &Expr) -> bool {
 /// source loses `x`, the mapping gets its own) from `.x = 3`, nor count each target's `.x += 1`.
 ///
 /// Left to that run: a body with a `select` or a position read, a value that is more than paths and
-/// arithmetic, a way through a slice, a document where a merge hides a key and yq's choice of the two
-/// shows, and more than [`MAX_MERGED_BODY_COPIES`] targets where each would copy the document.
+/// arithmetic, a way through a slice, writes that change what a later one lands on
+/// ([`alias_identity::writes_merged_members`]), a document where a merge hides a key and yq's choice
+/// of the two shows, and more than [`MAX_MERGED_BODY_COPIES`] targets where each would copy the
+/// document.
 #[cold]
 #[inline(never)]
 fn update_rewrites_merged_members(

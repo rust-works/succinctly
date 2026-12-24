@@ -25,6 +25,11 @@ const HIDDEN: &str = "a: &a {n: {p: 1}}\nb: &b {n: {p: 3, k: 2}}\nm: {<<: [*a, *
 const REVERSED: &str = "a: &a {n: {p: 1}}\nb: &b {n: {p: 3, k: 2}}\nm: {<<: [*b, *a], i: 0}\n";
 /// A merged member that is an alias.
 const ALIAS: &str = "v: &v [1, 2]\nbase: &base {x: 1, n: *v}\nm: {<<: *base, i: 0}\n";
+/// A merged member that itself merges.
+const INNER: &str =
+    "x: &x {p: 1}\na: &a {n: {<<: *x, q: 1}}\nl: [{<<: *a, i: 0}, {<<: *a, i: 1}]\n";
+/// Two sources with a key each.
+const SPLIT: &str = "a: &a {x: 1}\nb: &b {y: 2}\nm: {<<: [*a, *b]}\n";
 
 /// (document, filter, stdout without its newline).
 #[rustfmt::skip]
@@ -66,6 +71,13 @@ const ROWS: &[(&str, &str, &str)] = &[
     (REVERSED, "with(.m; .n.z = 3 | del(.n.z))", r#"{"a":{"n":{"p":1}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"p":3,"k":2},"i":0}}"#),
     (REVERSED, ".m |= (.n.z += 3 | del(.n.z))", r#"{"a":{"n":{"p":1}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"p":3,"k":2},"i":0}}"#),
     (REVERSED, ".m |= (del(.n) | .n.z = 3)", r#"{"a":{},"b":{"n":{"p":3,"k":2,"z":3}},"m":{"n":{"p":3,"k":2,"z":3},"i":0}}"#),
+    (INNER, ".l[] |= (.n = {\"p\": 5} | .n.p += 1)", r#"{"x":{"p":1},"a":{"n":{"p":6}},"l":[{"n":{"p":6},"i":0},{"n":{"p":6},"i":1}]}"#),
+    (INNER, "with(.l[]; .n = {\"p\": 5} | .n.p += 1)", r#"{"x":{"p":1},"a":{"n":{"p":6}},"l":[{"n":{"p":6},"i":0},{"n":{"p":6},"i":1}]}"#),
+    (INNER, ".l[] |= (.n = {\"k\": 1} | .n.p += 1)", r#"{"x":{"p":1},"a":{"n":{"k":1,"p":1}},"l":[{"n":{"k":1,"p":1},"i":0},{"n":{"k":1,"p":1},"i":1}]}"#),
+    (INNER, "with(.l[]; .n = {\"k\": 1} | .n.p += 1)", r#"{"x":{"p":1},"a":{"n":{"k":1,"p":1}},"l":[{"n":{"k":1,"p":1},"i":0},{"n":{"k":1,"p":1},"i":1}]}"#),
+    (SPLIT, "(.m, .a) |= (.x += .y | .y = 7)", r#"{"a":{"x":3,"y":7},"b":{"y":7},"m":{"y":7,"x":3}}"#),
+    (SPLIT, "with((.m, .a); .x += .y | .y = 7)", r#"{"a":{"x":3,"y":7},"b":{"y":7},"m":{"y":7,"x":3}}"#),
+    (ONE, "(.list[0], .base) |= (.x += .y | .y = 7)", r#"{"base":{"x":10,"y":7},"list":[{"x":10,"y":7,"i":0},{"x":10,"y":7,"i":1}]}"#),
 ];
 
 /// (document, filter, yq's stdout, ours): the bodies still run over the mapping's copy.
@@ -85,6 +97,8 @@ const STILL_DIVERGENT: &[(&str, &str, &str, &str)] = &[
     (REVERSED, ".m |= (.n.p += 1 | del(.n.p))", r#"{"a":{"n":{}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"p":3,"k":2},"i":0}}"#, r#"{"a":{"n":{"p":1}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"k":2},"i":0}}"#),
     (REVERSED, "with(.m; .n.p = 5 | del(.n.p))", r#"{"a":{"n":{}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"p":3,"k":2},"i":0}}"#, r#"{"a":{"n":{"p":1}},"b":{"n":{"p":3,"k":2}},"m":{"n":{"k":2},"i":0}}"#),
     (ONE, ".list[0] |= (.z = length | del(.x))", r#"{"base":{"y":2},"list":[{"y":2,"i":0,"z":3},{"y":2,"i":1}]}"#, r#"{"base":{"x":1,"y":2},"list":[{"y":2,"i":0,"z":4},{"x":1,"y":2,"i":1}]}"#),
+    (INNER, ".l[] |= (.n.p += 1 | del(.n))", r#"{"x":{"p":2},"a":{},"l":[{"i":0},{"i":1}]}"#, r#"{"x":{"p":1},"a":{"n":{"p":1,"q":1}},"l":[{"i":0},{"i":1}]}"#),
+    (ONE, "(.list[0], .base) |= (.x += .y | .z = 7)", r#"{"base":{"x":5,"y":2,"z":7},"list":[{"x":5,"y":2,"z":7,"i":0},{"x":5,"y":2,"z":7,"i":1}]}"#, r#"{"base":{"x":3,"y":2,"z":7},"list":[{"x":3,"y":2,"z":7,"i":0},{"x":3,"y":2,"z":7,"i":1}]}"#),
     (ALIAS, ".m |= (.z = (.n | length) | del(.x))", r#"{"v":[1,2],"base":{"n":[1,2]},"m":{"n":[1,2],"i":0,"z":0}}"#, r#"{"v":[1,2],"base":{"x":1,"n":[1,2]},"m":{"n":[1,2],"i":0,"z":2}}"#),
 ];
 
