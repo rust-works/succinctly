@@ -10669,9 +10669,8 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     let rebuilt;
     // #6666: the memos belong to a document, and `rebuilt` is this bridge's own (a `rooted` one
     // is the caller's, whose scope is already open: opening it again would be a no-op).
-    let mut scope = None;
+    let mut scope = (None, None);
     let mut throwaway = None;
-    let mut _bridged = None;
     let cursor = match rooted.as_deref() {
         Some(doc) => doc.root(),
         None => {
@@ -10679,8 +10678,8 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
                 Ok(doc) => doc,
                 Err(error) => return GenericResult::Error(error),
             };
-            _bridged = write_snapshot::enter_bridge::<S>(&owned, &rebuilt);
-            scope = enter_document_scope(&rebuilt);
+            let bridged = write_snapshot::enter_bridge::<S>(&owned, &rebuilt);
+            scope = (enter_document_scope(&rebuilt), bridged);
             let root = rebuilt.root();
             throwaway = Some(enter_throwaway_document(root.document_token()));
             root
