@@ -149,13 +149,14 @@ impl OriginPolicy {
         // by one as the evaluator hands them over (`results_with_origins`), for every document but the
         // first file's first, whose results are all of document 0 and file 0.
         // Not under `--doc`, succinctly's own flag, whose document prints as if it were the only one.
+        // `-i` over several files keeps every `---` (#9042): the first file must read back.
+        let keeps_every_separator = into_first_file && built_unless_aliased;
         let results_need_origins = !args.inplace
             && args.document.is_none()
             && matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto)
             && !results_have_no_document
             && !input_document_results
-            // `-i` over several files keeps every `---` (#9042): the first file must read back.
-            && !(into_first_file && built_unless_aliased)
+            && !keeps_every_separator
             && !contains_split_doc(expr);
         // The same for `--eval-all`, whose one evaluation hands its results over with their origins.
         // Its results interleave the documents (`.x, .x` is each document's `.x`, then each again), so
