@@ -4410,6 +4410,9 @@ The source document stays immutable, so three narrower differences remain:
 - **Sibling branches do not observe vivification:** `(.a.b | parent), .a` over `a: {}` emits `{"b":null}` then `{}` here, whereas yq mutates the in-memory node so both branches emit `{"b":null}`.
 - **YAML presentation is not preserved on the synthesized parent:** comments and flow styles on ancestors reconstructed from an absent position are dropped in YAML output, while existing ancestors retain their cursor metadata (`line`, `anchor`, `style`) and newly created intermediates read empty or `0`.
 - **Separate routes outside absent-path `parent`:** missing-key reads on owned objects (`(.m.aa // .m.ab)["zz"] | parent | keys` in `tests/yq_cli/i9496.rs`) and `parent` inside update bodies (`tests/yq_cli/i8039.rs`) still return the un-vivified snapshot.
+- **A write to an absent node behind `select`:** `.a.nope | select(true) | .x = 9 | parent` shows the write, as in yq, since [#9110](https://github.com/rust-works/succinctly/issues/9110).
+  It does so where every `select` condition is made of literals, `==` or `!=` between a literal and the node, a field of it or its `length`, `tag` or `type`, and `and` or `or` of those.
+  With any other condition (`select(key == "nope")`, `select(has("q") | not)`), in a document with aliases or merge keys, and for an integer step into an existing mapping (`.a[5]`), `parent` still reads the document from before the write.
 
 ### An absent key read inside a read-only context — resolved (#2470); two neighbouring shapes remain
 
