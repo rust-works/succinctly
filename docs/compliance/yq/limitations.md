@@ -5880,15 +5880,14 @@ slices to size 0 or to its key/value children, and a trailing `?` does not suppr
 [#4568](https://github.com/rust-works/succinctly/issues/4568)), while a positive index past the end
 stays a no-op but walks on over `null`, so `del(.a[0:2][5][-1])` fails with size 0.
 
-One shape still differs, because the information is not in the value tree: an
-unquoted YAML timestamp (`a: 2024-01-01`) or a `!!binary` scalar is a string to succinctly but not
-to yq, so `del(.a[0:2].x)` no-ops here where yq fails (a *quoted* `"2024-01-01"` matches).
-A *read* of such a slice now matches (#4569).
+An unquoted YAML timestamp (`a: 2024-01-01`) or a `!!binary` scalar is a string to succinctly but not to yq.
+A *read* of a slice over one matches yq (#4569), and so does a `del()` of a document node (`del(.a[0:2].x)`, `.m | del(.n[0:2].x)`), which asks the node before it runs.
 yq slices only a plain string as text and every other scalar to an empty sequence.
 So `.a[0:2]`, `.a[1+0:]` (a computed bound) and what follows (`| length`, `[0]`, `.x`) answer `[]`, `0`, `null` and an error for an unquoted timestamp, a `!!binary`, an explicit core tag other than `!!str` (`!!int "5"`) and an alias to a string.
 A quoted date, `!!str` and a custom-tagged scalar still cut their text.
 That is read from the cursor, where the style and the tag are.
-A write or `del()` evaluates over the owned value, which holds the text and nothing else, so `|= .[0:2]`, `with_entries(.value |= .[0:2])`, a slice of a comma's copies (`(.a, .b)[1+0:]`) and the `del()` row above still cut the text or no-op.
+A write evaluates over the owned value, which holds the text and nothing else, so `|= .[0:2]`, `with_entries(.value |= .[0:2])` and a slice of a comma's copies (`(.a, .b)[1+0:]`) still cut the text.
+A `del()` over such a value still no-ops where yq fails: after a write (`.q = 1 | del(.a[0:2].x)`), inside `|=` or `with`, on a constructed value, under `--eval-all`, with a comma of paths (`del(.a[0:2].x, .q)`) or with a computed bound.
 Closing them needs a scalar kind carried with the value, the same question as #2802's spellings.
 Under `--eval-all` the document is read back from the owned value, which has lost the quotes, so a quoted date there reads as a plain one, as it already does for `tag` (`.a | tag` of `"2024-01-01"` is `!!timestamp`), and `map(.[0:2])` slices it to `[]`.
 The slice's own tag (`!!timestamp []` in yq, `!!seq []` here, as for an integer) is the missing tag slot of #1416.

@@ -60560,6 +60560,38 @@ enum YqDelSliceOutcome {
     Error(EvalError),
 }
 
+/// What `del(target)` raises if its first slice reads an empty sequence (#4569).
+///
+/// Returned with the path of the node that slice is taken from. `None` when nothing after the
+/// slice can fail, or a step before it is not a field, index or `.[]`.
+///
+/// Only a cursor knows that yq slices a scalar to an empty sequence rather than cutting its
+/// text, so the caller decides that from the node at the returned path.
+#[cold]
+#[inline(never)]
+pub(crate) fn yq_del_empty_slice_error(target: &Expr) -> Option<(Expr, EvalError)> {
+    let mut steps = Vec::new();
+    flatten_delete_path(target, false, &mut steps);
+    let at = steps.iter().position(|s| s.component.is_slice())?;
+    let (prefix, rest) = steps.split_at(at);
+    if !prefix.iter().all(|s| {
+        matches!(
+            s.component,
+            Expr::Field(_) | Expr::Index { .. } | Expr::Iterate
+        )
+    }) {
+        return None;
+    }
+    let error = yq_del_walk_error(&OwnedValue::array(), rest)?;
+    // `Expr::pipe` of nothing is an empty pipe, which answers a value rather than the cursor.
+    let node = if prefix.is_empty() {
+        Expr::Identity
+    } else {
+        Expr::pipe(prefix.iter().map(delete_step_expr).collect())
+    };
+    Some((node, error))
+}
+
 /// Classifies a resolved `del()` path against real yq's chained-slice rules
 /// (#1116, #1162, #1182, generalized by #1219 to a *maximal trailing run* of
 /// slices and to paths with more than one flat step buried inside nested
@@ -60794,8 +60826,9 @@ fn yq_del_walk_pads(root: &OwnedValue, steps: &[DeleteStep]) -> bool {
 /// the slice). One recursive walker ([`yq_del_walk_error`]) replays the whole path from `root`, so
 /// the steps *before* the run are type-checked too (`del(.a[0:2].x)` over a root array fails on
 /// `.a`, #4542) and an `.[]` after it fans out over the sliced elements. An unquoted YAML
-/// timestamp or `!!binary` scalar is an `OwnedValue::String` here but not a string to yq: a known
-/// gap, see `docs/compliance/yq/limitations.md`.
+/// timestamp or `!!binary` scalar is an `OwnedValue::String` here but not a string to yq: a `del()`
+/// on a document node asks its cursor ([`yq_del_empty_slice_error`]); over a value, see
+/// `docs/compliance/yq/limitations.md`.
 ///
 /// Every slice step of a run is applied to the real value in sequence, so a run of any length
 /// collapses to the same target as one slice, matching `yq_del_slice_outcome`'s own `DropParent`

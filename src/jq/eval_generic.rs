@@ -11180,6 +11180,40 @@ fn yq_del_passes_its_node<S: EvalSemantics, C: DocumentCursor>(
         && !crate::jq::eval::yq_update_self_delete_is_armed()
 }
 
+/// yq's `del(target)` of a live node, which first asks the cursor what only it knows (#4569).
+///
+/// yq slices every scalar but a plain string to an empty sequence, so `del(.a[0:2].x)` over an
+/// unquoted timestamp or a `!!binary` fails on `.x`. The value `del` runs over holds only the
+/// text, which it reads as a string and leaves alone.
+#[inline(never)]
+fn yq_del_on_node<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    builtin: &Builtin,
+    target: &Expr,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+) -> GenericResult<V> {
+    if let Some((prefix, error)) = crate::jq::eval::yq_del_empty_slice_error(target) {
+        // A JSON cursor is a re-indexed copy under `--eval-all`, which has lost the quotes, so
+        // only an alias of the source is read from it.
+        let empties = |c: &V::Cursor| {
+            (!c.materializes_members_one_to_one() || yq_unexploded_alias(c))
+                && yq_scalar_is_not_a_string::<S, V>(c, &DocumentCursor::value(c))
+        };
+        let raises = match eval_single::<S, V>(&prefix, value.clone(), false, cursor) {
+            GenericResult::OneCursor(c) => empties(&c),
+            GenericResult::ManyCursor(cs) => cs.iter().any(empties),
+            _ => false,
+        };
+        if raises {
+            // `optional` is never set for a builtin: a `?` after `del()` is an `Expr::Optional`.
+            return GenericResult::Error(error);
+        }
+    }
+    eval_builtin_in::<S, _>(Some(expr), builtin, value, optional, cursor)
+}
+
 /// Tell a lone yq `del` stage about to cross to the owned evaluator that its input node has a
 /// parent (#9057), which only the cursor knows: see `yq_del_input_has_parent`.
 #[inline]
@@ -28934,6 +28968,10 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         // itself, keeping its place for `key`, `path` and `parent` and its comments and style.
         Expr::Builtin(Builtin::Del(target)) if yq_del_passes_its_node::<S, _>(target, cursor) => {
             cursor.map_or(GenericResult::None, GenericResult::OneCursor)
+        }
+
+        Expr::Builtin(builtin @ Builtin::Del(target)) if S::TAG == EvalTag::Yq => {
+            yq_del_on_node::<S, V>(expr, builtin, target, value, optional, cursor)
         }
 
         Expr::Builtin(builtin) => {
