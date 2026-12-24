@@ -248,7 +248,7 @@ fn name_targets(
                 | Expr::Or(..)
                 | Expr::Not
         );
-        !navigates && !(conditions && compares)
+        !(navigates || conditions && compares)
     });
     if reads_more_than_values || strip_parens(path) == strip_parens(value) {
         return None;
