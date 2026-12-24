@@ -275,23 +275,8 @@ pub(super) fn refuse_conflicting_flags(
                 "--front-matter=extract and --inplace are incompatible (would discard the file's body); use --front-matter=process instead"
             );
         }
-        if args.front_matter == Some(FrontMatterMode::Process) {
-            if args.slurp {
-                anyhow::bail!("--front-matter=process and --slurp are incompatible");
-            }
-            // Only explicit `Json` is rejected now (#1493): front-matter
-            // content is always forced to `InputFormat::Yaml`
-            // (`apply_front_matter`), so `Auto` always resolves to `Yaml`
-            // here too (`Self::for_source`) -- accepting it is no longer
-            // the "silently slips through and wraps a JSON body in `---`
-            // fences" bug this guard was written to close, since `Auto`
-            // can no longer resolve to anything but `Yaml` in this
-            // specific context.
-            if args.output_format == OutputFormat::Json {
-                anyhow::bail!(
-                    "--front-matter=process requires YAML output (got -o/--output-format json)"
-                );
-            }
+        if args.front_matter == Some(FrontMatterMode::Process) && args.slurp {
+            anyhow::bail!("--front-matter=process and --slurp are incompatible");
         }
     }
 

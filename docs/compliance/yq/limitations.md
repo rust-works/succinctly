@@ -944,7 +944,7 @@ Still different:
 - an opening line with text after the marker, printed as YAML (`--- x` / `yyy` / `---` / `body`): yq prints the `---` it set aside before the document (`---` / `xyyy`), and this prints none.
 - an empty front matter in the first of several inputs (`a` alone, or only a line break, which the three-byte peek makes the body): yq prints no document for it, and this prints the empty document's blank line.
 - `-i --front-matter=process` with a filter that selects nothing (`select(false)`, `del(.)`): yq empties the whole file, body included, and `succinctly yq` keeps the closing line and the body ([#8908](https://github.com/rust-works/succinctly/issues/8908); matching would destroy text the filter never saw). Without `-i`, over one input both print nothing, and a filter that fails prints nothing in both.
-- a first body with no final line break that other output follows (`body1` then a later result): yq glues the two (`body1---`), and this writes a line break between them, so the next document is not read into the body.
+- a first body with no final line break that other output follows (`body1` then a later result): yq glues the two (`body1---`, or `body1{` under `-o=json`), and this writes a line break between them, so the next document is not read into the body.
 - an opening line whose header the line join runs into the next line (`--- |9` / a tab line / `  x` / `foo` is `--- |9⇥` / `  x` / `foo`): yq refuses it, and this reads `""` and `"x foo"`, where before #8253 it was refused for the tab.
 
 ### YAML 1.1 legacy numeric forms

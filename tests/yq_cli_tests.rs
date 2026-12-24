@@ -24520,27 +24520,7 @@ fn test_front_matter_process_rejects_slurp() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn test_front_matter_process_rejects_json_output() -> Result<()> {
-    let (_output, stderr, code) = run_yq_stdin_with_stderr(
-        ".",
-        FRONT_MATTER_FIXTURE,
-        &["--front-matter", "process", "-o", "json"],
-    )?;
-    assert_ne!(code, 0);
-    assert!(stderr.contains("json"), "stderr: {stderr}");
-    Ok(())
-}
-
-/// Updated by #1493: `-o auto` used to slip through this guard and wrap a
-/// JSON body in `---` fences, back when `output_value` treated anything
-/// other than `Yaml` as JSON output (including `Auto`) -- the compat guard
-/// only checked for the explicit `Json` variant (#715 follow-up). Now that
-/// `Auto` resolves per-source (#1493), and front-matter content is always
-/// forced to `InputFormat::Yaml` (`apply_front_matter`), `-o auto` here
-/// always resolves to `Yaml` too -- it's no longer the bug this guard was
-/// written to close, so it's legitimately accepted now, matching explicit
-/// `-o yaml`'s own output byte-for-byte.
+/// #1493: `-o auto` under `--front-matter` resolves to YAML, so it prints as `-o yaml` does.
 #[test]
 fn test_front_matter_process_accepts_auto_output_1493() -> Result<()> {
     let (auto_output, code) = run_yq_stdin(

@@ -894,7 +894,7 @@ succinctly yq --front-matter extract '.title' post.md
 succinctly yq --front-matter process --inplace '.tags += ["new"]' post.md
 ```
 
-A file without a leading `---` line errors. `--front-matter` is incompatible with `--doc`, `--null-input`, `--raw-input`, `--eval-all`, and an explicit `--input-format json`, `props`, `csv`, `tsv`, `ini`, `toml`, `base64` or `uri` (front matter is YAML by definition); `--front-matter=process` additionally requires YAML output and is incompatible with `--slurp` (a slurped array can't reattach a body per input file); `--front-matter=extract` is incompatible with `--inplace` (it captures no body to reattach, so `-i` would discard everything after the closing fence). Position builtins (`at_offset`/`at_position`/`line`/`column`) resolve against the extracted YAML block's own coordinates, not the original file (see [Known Limitations](#known-limitations)).
+`--front-matter` is incompatible with `--doc`, `--null-input`, `--raw-input`, `--eval-all`, and an explicit `--input-format json`, `props`, `csv`, `tsv`, `ini`, `toml`, `base64` or `uri` (front matter is YAML by definition); `--front-matter=process` is incompatible with `--slurp` (a slurped array can't reattach a body per input file) and takes any output format, so `-o=json` prints the results as JSON ahead of the body; `--front-matter=extract` is incompatible with `--inplace` (it captures no body to reattach, so `-i` would discard everything after the closing fence). Position builtins (`at_offset`/`at_position`/`line`/`column`) resolve against the extracted YAML block's own coordinates, not the original file (see [Known Limitations](#known-limitations)).
 
 ### `--split-exp`
 
