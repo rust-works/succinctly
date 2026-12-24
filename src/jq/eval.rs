@@ -36319,7 +36319,18 @@ pub(crate) fn arith_add<S: EvalSemantics>(
                 // A key of another type is another key: `{1: x} + {"1": y}` keeps both (#6547).
                 a.add_entries(b, same_added_key);
             } else if !b.is_empty() {
+                // ADR-0030 P2 (#6933): each entry keeps the handle of the node its value was copied
+                // from, as yq's sum keeps the operands' value nodes.
+                let src = if S::TAG == EvalTag::Yq && (a.source().is_some() || b.source().is_some())
+                {
+                    super::eval_generic::added_entry_sources(&a, &b)
+                } else {
+                    None
+                };
                 a.extend_from_map(b);
+                if let Some(src) = src {
+                    a.set_source(src);
+                }
             }
             Ok(OwnedValue::Object(a))
         }
