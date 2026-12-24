@@ -8711,8 +8711,9 @@ pub mod alias_identity {
         // Merged members first: a mapping that is itself aliased copies the member's new value
         // (and any updated merge key order or newly added source keys, #8482, #8721) on to its
         // alias slots in the pass after (#6785).
-        let (sources_changed, updated_mappings, check_merges, check_cleared) =
+        let (sources_changed, updated_mappings, check_merges, check_cleared, following) =
             with_table(|table| {
+                let following = following_copied_merges(table, pre, post, None);
                 propagate_merged_members(pre, post, &table.merged);
                 let sources_changed =
                     reorder_merged_mappings(pre, post, &table.merged_mappings, None);
@@ -8730,9 +8731,10 @@ pub mod alias_identity {
                     super::added_own_key_updates(pre, post, &table.merged_mappings),
                     check_merges,
                     has_cleared_merge_source(table),
+                    following,
                 )
             })
-            .unwrap_or((false, None, false, false));
+            .unwrap_or_default();
         let dirty = sources_changed || updated_mappings.is_some();
         if dirty || check_merges || check_cleared {
             TABLE.with(|t| {
@@ -8741,7 +8743,8 @@ pub mod alias_identity {
                     let mut next = (**cur).clone();
                     let cleared_synced =
                         check_cleared && sync_cleared_merge_sources(&mut next, pre, post);
-                    let lists_synced = check_merges && sync_merge_lists(&mut next, pre, post, None);
+                    let lists_synced =
+                        check_merges && sync_merge_lists(&mut next, pre, post, None, &following);
                     let synced = cleared_synced || lists_synced;
                     if let Some(new_mappings) = if synced {
                         super::added_own_key_updates(pre, post, &next.merged_mappings)
@@ -8766,7 +8769,7 @@ pub mod alias_identity {
         with_table(|table| table.note_followed(post));
     }
 
-    fn mm_has_source_merge_key(mm: &MergedMapping) -> bool {
+    pub(super) fn mm_has_source_merge_key(mm: &MergedMapping) -> bool {
         !super::has_own_merge_key(mm)
             && mm.slots.iter().any(|slot| match slot {
                 MergedSlot::Merge(srcs) => {
@@ -8774,6 +8777,58 @@ pub mod alias_identity {
                 }
                 MergedSlot::Own(_) => false,
             })
+    }
+
+    /// The mappings, by [`position_key`] in `post`, whose `<<` is a source's and only follows it.
+    ///
+    /// `d: {<<: *mid}` over `mid: {<<: *base}` holds a copy of `mid`'s `<<`. A write to `base`
+    /// changes that copy when it is mirrored, and `d` still merges `mid`; a write to the copy itself
+    /// (`.d["<<"] = {..}`) gives `d` a merge of its own ([`sync_merge_lists`]). `post` is the write's
+    /// result before any mirroring, which tells the two apart (#9121).
+    ///
+    /// Left out: a mapping whose source is gone, or has a `<<` in its own value (it merges a mapping
+    /// that itself merges, so its keys do not name every member a read finds there), and one that
+    /// merges several sources, where a member's value and a write to it have different homes.
+    fn following_copied_merges(
+        table: &AliasTable,
+        pre: &OwnedValue,
+        post: &OwnedValue,
+        ops: Option<&RemovalIndex<'_>>,
+    ) -> HashSet<Vec<u8>> {
+        let moved = |at: &[OwnedValue]| match ops {
+            Some(ops) => rebase_path(at, ops),
+            None => Some(at.to_vec()),
+        };
+        // The `<<` that the mapping at `at` holds, or `None` where there is no mapping.
+        let merge_key = |doc: &OwnedValue, at: &[OwnedValue]| match get_value_at_path(doc, at)? {
+            OwnedValue::Object(fields) => Some(fields.get("<<").cloned()),
+            _ => None,
+        };
+        let lists_every_member = |src: &MergedSource| {
+            src.path.as_deref().is_some_and(|at| {
+                matches!(merge_key(pre, at), Some(None))
+                    && moved(at).is_some_and(|now| matches!(merge_key(post, &now), Some(None)))
+            })
+        };
+        table
+            .merged_mappings
+            .iter()
+            .filter(|mm| mm_has_source_merge_key(mm))
+            .filter(|mm| {
+                let mut sources = mm.slots.iter().flat_map(|slot| match slot {
+                    MergedSlot::Merge(srcs) => srcs.as_slice(),
+                    MergedSlot::Own(_) => &[],
+                });
+                let only = sources.next().filter(|_| sources.next().is_none());
+                only.is_some_and(lists_every_member)
+            })
+            .filter_map(|mm| {
+                let now = moved(&mm.mapping)?;
+                let was = merge_key(pre, &mm.mapping)??;
+                merge_key(post, &now)??.identical(&was).then_some(())?;
+                position_key(&now)
+            })
+            .collect()
     }
 
     fn has_cleared_merge_source(table: &AliasTable) -> bool {
@@ -9011,6 +9066,7 @@ pub mod alias_identity {
         pre: &OwnedValue,
         post: &mut OwnedValue,
         del_ctx: Option<(&[MergedMapping], &RemovalIndex<'_>)>,
+        following: &HashSet<Vec<u8>>,
     ) -> bool {
         let mut changed = false;
         for idx in 0..table.merged_mappings.len() {
@@ -9018,6 +9074,9 @@ pub mod alias_identity {
                 continue;
             };
             let mapping = table.merged_mappings[idx].mapping.clone();
+            if position_key(&mapping).is_some_and(|key| following.contains(&key)) {
+                continue;
+            }
             let pre_mm = del_ctx.map_or(Some(&table.merged_mappings[idx]), |(pm, ops)| {
                 pm.iter()
                     .find(|m| rebase_path(&m.mapping, ops).as_deref() == Some(mapping.as_slice()))
@@ -9924,6 +9983,7 @@ pub mod alias_identity {
             Some(rehomed) => Rc::new(rehomed),
             None => table,
         };
+        let following = following_copied_merges(&table, pre, post, Some(ops));
         let table = apply_merge_list_deletes(&table, pre, post, removals).map_or(table, Rc::new);
         super::propagate_merged_members_rebased(pre, post, &table.merged, ops);
         let _ = reorder_merged_mappings(pre, post, &table.merged_mappings, Some(ops));
@@ -9934,7 +9994,8 @@ pub mod alias_identity {
             let _ = sync_cleared_merge_sources(&mut rebased, &pre_sync, post);
         }
         if !rebased.merged_mappings.is_empty() {
-            let _ = sync_merge_lists(&mut rebased, pre, post, Some((&table.merged_mappings, ops)));
+            let del_ctx = Some((table.merged_mappings.as_slice(), ops));
+            let _ = sync_merge_lists(&mut rebased, pre, post, del_ctx, &following);
         }
         rebased.note_followed(post);
         TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(rebased)));
@@ -139010,6 +139071,10 @@ fn refresh_merged_members(
         }
     }
     let mut members: Vec<Option<MergedMember>> = merged.drain(..).map(Some).collect();
+    // Where each member's node is, for the mappings that merge its mapping (#9121).
+    let nested = mappings.iter().any(alias_identity::mm_has_source_merge_key);
+    let mut nodes: std::collections::HashMap<Vec<u8>, Vec<OwnedValue>> =
+        std::collections::HashMap::new();
     for mm in mappings {
         let Some(OwnedValue::Object(m_post)) = get_value_at_path(post, &mm.mapping) else {
             continue;
@@ -139036,6 +139101,23 @@ fn refresh_merged_members(
         }
         let winners = compute_merged_winners(mm, &mm.slots, &post_sources, post, None);
 
+        // A removed source that itself merged left its `<<` in this mapping's value. The members
+        // read through that copy are none of the source's own keys, so no slot names them (#9121).
+        let copy_of_gone_source = nested
+            && mm.slots.iter().any(|slot| match slot {
+                MergedSlot::Merge(sources) => sources
+                    .iter()
+                    .any(|src| src.path.is_none() && src.keys.iter().any(|k| k == "<<")),
+                MergedSlot::Own(_) => false,
+            });
+        let reads_node = |key: &str, home: &[OwnedValue]| {
+            get_value_at_path(post, home).is_some_and(|node| {
+                m_post
+                    .get_following_copied_merge(key)
+                    .is_some_and(|read| read.identical(&node))
+            })
+        };
+
         // Drop stale entries under `mm.mapping` that are no longer supplied by a merge slot.
         let own = by_mapping
             .entry(alias_identity::position_key(&mm.mapping))
@@ -139052,6 +139134,13 @@ fn refresh_merged_members(
             }
             if winners.contains_key(k.as_str()) {
                 by_key.entry(k.as_str().to_owned()).or_insert(idx);
+                return true;
+            }
+            if copy_of_gone_source
+                && members[idx]
+                    .as_ref()
+                    .is_some_and(|m| reads_node(k.as_str(), &m.render_home))
+            {
                 return true;
             }
             members[idx] = None;
@@ -139106,7 +139195,7 @@ fn refresh_merged_members(
             member_path.push(OwnedValue::String(k.clone().into()));
             let mut render_home = render_src.clone();
             render_home.push(OwnedValue::String(k.clone().into()));
-            let write_home = if mm.spec_mode {
+            let mut write_home = if mm.spec_mode {
                 render_home.clone()
             } else {
                 match holders.last() {
@@ -139115,7 +139204,18 @@ fn refresh_merged_members(
                     None => render_home.clone(),
                 }
             };
-            if unlisted {
+            // A key the value lists was copied from the winning source, unless that source only
+            // merged it: then the value may be another source's own key. Where the node a write goes
+            // to holds the same value, the member follows that node, or the write is lost (#9121).
+            let copied = nested
+                && m_post
+                    .get(k.as_str())
+                    .is_some_and(|v| v.identical(render_val))
+                && !alias_identity::position_key(&render_home)
+                    .is_some_and(|at| nodes.contains_key(&at))
+                && !get_value_at_path(post, &write_home).is_some_and(|v| v.identical(render_val));
+            let read_through = unlisted && !copied;
+            if read_through {
                 render_home.clone_from(&write_home);
             }
             let fallbacks: Vec<Vec<OwnedValue>> = holders
@@ -139123,6 +139223,22 @@ fn refresh_merged_members(
                 .flatten()
                 .filter(|h| h != &render_home)
                 .collect();
+            if nested {
+                // The source may have merged the member itself: its node is further up.
+                if unlisted {
+                    if let Some(node) =
+                        alias_identity::position_key(&write_home).and_then(|at| nodes.get(&at))
+                    {
+                        write_home.clone_from(node);
+                        if read_through {
+                            render_home.clone_from(node);
+                        }
+                    }
+                }
+                if let Some(at) = alias_identity::position_key(&member_path) {
+                    nodes.insert(at, write_home.clone());
+                }
+            }
             let refreshed = Some(MergedMember {
                 member: member_path,
                 write_home,
