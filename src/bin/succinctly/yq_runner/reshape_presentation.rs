@@ -283,14 +283,26 @@ fn reorder_or_dedup_key_seq(expr: &Expr, input: &ResultWithComments) -> Option<R
         .into_iter()
         .map(|i| tree.at_index(i).clone())
         .collect();
+    let mut meta = tree.meta().clone();
+    // yq's `reverse`, `unique` and `unique_by` answer a new sequence, without the source's anchor
+    // or custom tag; its `sort` and `sort_by` reorder the source's own node.
+    if matches!(
+        unwrap_paren_expr(expr),
+        Expr::Builtin(Builtin::Reverse | Builtin::Unique | Builtin::UniqueBy(_))
+    ) {
+        meta.clear_alias_mark();
+        if meta.tag().is_some() {
+            meta = meta.with_tag(Some("!!seq".to_string()));
+        }
+    }
     Some((
         OwnedValue::Array(values.into()),
-        CommentTree::array(tree.meta().clone(), trees),
+        CommentTree::array(meta, trees),
     ))
 }
 
-/// [`reorder_or_dedup_key_seq`] over the key strings `keys` or `to_entries | map(.key)` listed
-/// (#5450). Declines where two items share a text: the replay lists a number key as its text, so
+/// [`reorder_or_dedup_key_seq`] over a list of scalars read through `keys` or `to_entries`: the
+/// listed keys, `map(.value)`, or one entry's own list (#5450). Declines where two items share a text: the replay lists a number key as its text, so
 /// `"1"` and `1` could not be told apart once sorted, and one could take the other's node.
 #[cold]
 #[inline(never)]

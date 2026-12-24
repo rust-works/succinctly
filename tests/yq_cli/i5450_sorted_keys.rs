@@ -30,6 +30,40 @@ fn test_sorted_keys_keep_key_presentation_5450() -> Result<()> {
     check(nested, ".a | keys | sort | .[0:1]", "- 'a'\n")
 }
 
+/// The same replay orders the scalar value lists read through `to_entries`.
+#[test]
+fn test_sorted_values_keep_item_presentation_5450() -> Result<()> {
+    check(
+        "x: \"c\" # lc\ny: &q 'b' # lb\n",
+        "to_entries | map(.value) | sort",
+        "- &q 'b' # lb\n- \"c\" # lc\n",
+    )
+}
+
+/// `sort` reorders the source list's own node, anchor and custom tag included; `unique` answers a
+/// new sequence.
+#[test]
+fn test_entry_value_list_keeps_or_drops_its_anchor_and_tag_5450() -> Result<()> {
+    for (mark, unique_mark) in [("&l", ""), ("!foo", "!!seq "), ("&l !foo", "!!seq ")] {
+        let doc = format!("a: {mark} [\"c\", 'b'] # lc\n");
+        for sort in ["sort", "sort_by(.)"] {
+            check(
+                &doc,
+                &format!("to_entries | .[0].value | {sort}"),
+                &format!("{mark} ['b', \"c\"] # lc\n"),
+            )?;
+        }
+        for unique in ["unique", "unique_by(.)"] {
+            check(
+                &doc,
+                &format!("to_entries | .[0].value | {unique}"),
+                &format!("{unique_mark}[\"c\", 'b'] # lc\n"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Succinctly's own output, where yq keeps the quoting: two keys that share a text are not
 /// placed by a sort, so none of them can take another's node.
 #[test]
