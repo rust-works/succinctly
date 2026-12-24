@@ -4248,9 +4248,18 @@ A write an update body makes below the mapping it runs on (`.list[] |= (.x = 7)`
 The body has a path of its own, so there is no position to redirect from: the update compares each merged member under a target with what it held before, and a member the body changed or deleted moves to the node it is written through, while the mapping's other members follow the source as for any write.
 When several mappings' bodies write the same source node, the first one decides what every mapping shows, as in yq (`.list[] |= (.x = .i)` leaves each mapping with the first's `x`).
 Only a body that is a chain of writes to paths below its target is looked at (`.x = 7`, `.a.b += 1`, `del(.x)`, `.x = 1 | .y = 2`, with groups and `?`).
-Still divergent, and unchanged from #6785 (the mapping's own copy changes and the source stays):
-- a body that reads the member it writes (`.list[] |= (.x += 1)`) writes the source once, where yq counts each mapping's turn (`3` for two mappings over `x: 1`, `2` here);
-- a body that deletes a key and then writes more (`del(.x) | .x = 3`, `.x = 3 | del(.y)`, also behind a group), where yq's write makes a new own entry;
+A body that deletes and then writes more, or writes and then deletes, runs as writes to the document, so it reaches the source as yq's does, since [#6838](https://github.com/rust-works/succinctly/issues/6838): `.list[0] |= (del(.x) | .x = 3)` takes `x` from the source and gives the mapping its own.
+So does a body that changes a member in place at several mappings (`.list[] |= (.x += 1)` over two mappings makes `x: 1` into `3`), which counts each mapping's turn.
+Still divergent, and unchanged from #6785 (the mapping's own copy changes and the source stays, or is written once):
+- such a body with a `select` in it (`.list[] |= (select(.i == 0) | del(.x) | .x = 3)`) or that reads `key` or `path`;
+- one that writes through `.[]` or deletes a list item (`.x = 3 | del(.t[0])`), or that has a target which is no mapping or list;
+- one whose value is more than constants, fixed paths and arithmetic (`.z = length | del(.x)`, `.z = (.n | length) | del(.x)`), because yq's `length` counts a `<<` as one key and is `0` for an alias, where ours counts the merged members and the anchor's items;
+- one that updates a member with a write of its own (`.list[] |= (.x |= (.p += 1))`);
+- one in a document where a merge hides a key (`<<: [*a, *b]` with `z` in both, or an own key that is merged too), if its value reads the mapping (`.y = .z | del(.x)`), it deletes after a write or below a member (`.n.p = 5 | del(.n.p)`), or it deletes at several targets, because yq reads and deletes the other `z`;
+- one that replaces a member and writes below it, or writes below it and then deletes it (`.n.p += 1 | del(.n)`), because the member may merge another mapping (`n: {<<: *x}`), where a second mapping's turn would write a wrong count;
+- one with several targets that adds or deletes a key where a target is itself a source: over `a: &a {x: 1, y: 2}` and `m: {<<: *a}`, `(.m, .a) |= (.x += .y | .z = 7)` makes `a.x` `3` where yq writes `5`, while `(.m, .a) |= (.x += .y | .y = 7)`, whose keys all exist, writes `10` as yq does;
+- one through a chained merge whose members hide each other (`m: {<<: *c}` with `c: &c {<<: *b, x: 1}`): `.m |= (del(.x) | .x = 5)` gives `m` its own `x` where yq writes `b.x`;
+- one over more than 16 targets, except where its writes read nothing of the mapping, touch different members and raise no error, because each target would copy the document;
 - a body that is not a chain of writes: `if`, `//` and a function call (`.list[] |= ((.x = 7) // .)` leaves the source at `1` where yq writes `7`); `map(.x = 7)` over the list writes the source, as in yq, since [#9410](https://github.com/rust-works/succinctly/issues/9410).
 A comma whose first branch is a write (`.list[] |= (.x = 7, .y = 1)`) applies every write, as in yq, since [#6854](https://github.com/rust-works/succinctly/issues/6854): see the next paragraph.
 A body that replaces the mapping (`. = {"x": 5}`) leaves the sources alone, as in yq, and so does a filter that is not a write (`|= {"x": 5}`).
