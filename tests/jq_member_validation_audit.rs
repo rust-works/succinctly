@@ -122,6 +122,10 @@ const SOURCES: &[(&str, &str)] = &[
         include_str!("../src/bin/succinctly/yq_runner/parse_docs.rs"),
     ),
     (
+        "src/bin/succinctly/yq_runner/run_slurp.rs",
+        include_str!("../src/bin/succinctly/yq_runner/run_slurp.rs"),
+    ),
+    (
         "src/bin/succinctly/jq_runner.rs",
         include_str!("../src/bin/succinctly/jq_runner.rs"),
     ),
