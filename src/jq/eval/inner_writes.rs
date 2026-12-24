@@ -12,8 +12,8 @@ use super::alias_identity::touches_shared_node;
 use super::rhs_writes::{keeps, leading_writes, shifts_a_shared_node, write_target_path, Place};
 use super::{
     any_subexpr, eval_owned_multi, flatten_components, flatten_stages, path_below, reads_no_input,
-    reads_parent, unwrap_paren, vec_with_capacity, Builtin, EvalSemantics, Expr, ObjectKey,
-    OwnedValue, StringPart,
+    reads_parent, unwrap_paren, vec_with_capacity, without_missing_keys, Builtin, EvalSemantics,
+    Expr, ObjectKey, OwnedValue, StringPart,
 };
 use crate::jq::expr::MetaSlot;
 
@@ -278,7 +278,8 @@ impl Scope<'_> {
                 }
                 places.push((stage, at));
             }
-            return Some((under(&nav, cloned(&writes)), joined(&nav, rest)));
+            let writes = writes.into_iter().map(without_missing_keys).collect();
+            return Some((under(&nav, writes), joined(&nav, rest)));
         }
         if !matches!(expr, Expr::Pipe(_)) {
             return None;

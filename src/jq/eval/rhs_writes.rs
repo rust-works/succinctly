@@ -15,7 +15,8 @@ use super::alias_identity::{is_static_nav_stage, touches_shared_node};
 use super::{
     any_subexpr, array_slot, contains_assign, flatten_components, flatten_stages, path_below,
     push_path_components, reads_no_input, unwrap_paren, unwrap_path_component, vec_with_capacity,
-    written_path, yq_assign_rhs_unused, Builtin, EvalSemantics, Expr, OwnedValue,
+    without_missing_keys, written_path, yq_assign_rhs_unused, Builtin, EvalSemantics, Expr,
+    OwnedValue,
 };
 use crate::jq::expr::MetaSlot;
 
@@ -232,7 +233,12 @@ pub(super) fn split<S: EvalSemantics>(write: &Expr, doc: &OwnedValue) -> Option<
     if yq_assign_rhs_unused::<S>(path, doc) {
         return None;
     }
-    let writes = flatten_components(places.into_iter().map(|(stage, _)| stage.clone()).collect());
+    let writes = flatten_components(
+        places
+            .into_iter()
+            .map(|(stage, _)| without_missing_keys(stage))
+            .collect(),
+    );
     let at_root = matches!(&nav, Expr::Pipe(stages) if stages.is_empty());
     let first = if at_root {
         writes

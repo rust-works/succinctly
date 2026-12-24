@@ -33,6 +33,7 @@ fn a_missing_key_read_through_an_alias_is_added_to_the_anchor_9455() -> Result<(
         (".refs[] |= (.k | select(false)) | .x", r#"{"p":1,"q":2,"l":[1],"k":null}"#),
         (".m |= map_values(.k | select(false)) | .x", r#"{"p":1,"q":2,"l":[1],"k":null}"#),
         (".m |= (.a.k | select(false)) | .refs[0].p = 7 | .x", r#"{"p":7,"q":2,"l":[1],"k":null}"#),
+        (".m |= (.a.p = 3 | .a.k | select(false)) | .x", r#"{"p":3,"q":2,"l":[1],"k":null}"#),
         (".m.a.p = 5 | .m |= (.a.k | select(false)) | .x", r#"{"p":5,"q":2,"l":[1],"k":null}"#),
     ];
     check(DOC, rows)
@@ -47,6 +48,33 @@ fn the_aliases_of_the_anchor_that_got_the_key_stay_aliases_9455() -> Result<()> 
         assert_eq!(run_yq_stdin(&filter, doc, &[])?, (out, 0), "{filter}");
     }
     Ok(())
+}
+
+/// yq reads without adding keys in a right side, an operand, a condition and a binding's source. A
+/// write there that adds none is made in the document as before.
+#[test]
+fn a_read_only_place_adds_no_key_9455() -> Result<()> {
+    let doc = "x: &x {p: 1}\nm: {a: *x}\n";
+    let z = |value: &str| format!(r#"{{"x":{{"p":1}},"m":{{"a":{{"p":1}}}},"z":{value}}}"#);
+    let (null, one, node) = (z("null"), z("1"), z(r#"{"p":1}"#));
+    let (null, one, node) = (null.as_str(), one.as_str(), node.as_str());
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (".z = (.m |= (.a.k | select(false)) | .p)", null),
+        (".z = (.m |= (.a.k | select(false)) | .x)", node),
+        (".z = (.m[] |= (.k | select(false)) | .p)", null),
+        (".z = (.m |= map_values(.k | select(false)) | .p)", null),
+        (".z = (.m |= (.a |= (.k | select(false))) | .p)", null),
+        (".z = (.m |= (.a.p as $v | .a.k | select($v == 2)) | .p)", null),
+        (".z = (.m | .a |= (.k | select(false)) | .p)", null),
+        (".z = (.m |= (.a.p = 3 | .a.k | select(false)) | .p)", r#"{"x":{"p":3},"m":{"a":{"p":3}},"z":null}"#),
+        (".z += (.m |= (.a.k | select(false)) | .x.p)", one),
+        ("(.m |= (.a.k | select(false)) | .x.p) as $v | .z = $v", one),
+        ("select((.m |= (.a.k | select(false))) | .x.p == 1)", r#"{"x":{"p":1},"m":{"a":{"p":1}}}"#),
+        ("(.m |= (.a.k | select(false)) | .x) * {\"r\": 1}", r#"{"p":1,"r":1}"#),
+        (".z = (.m |= (.a.p | select(true)) | .p)", r#"{"x":{"p":1},"m":1,"z":null}"#),
+    ];
+    check(doc, rows)
 }
 
 /// The first three rows are yq's answer: the key is there, a scalar has none, and `m.a` is another

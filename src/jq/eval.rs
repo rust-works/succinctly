@@ -63629,6 +63629,38 @@ fn guarded_member_updates<S: EvalSemantics>(
     Some(updates)
 }
 
+/// `stage`, a write taken out of a place where yq reads without adding keys (a right side, an operand,
+/// a condition, a binding's source), as a write that [`missing_key_updates`] leaves alone (#9455):
+/// `.m |= (.a.k | select(C))` becomes `.m |= (.a.k | . | select(C))`, which answers the same.
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn without_missing_keys(stage: &Expr) -> Expr {
+    fn mark(body: &mut Expr) {
+        match body {
+            Expr::Paren(inner) | Expr::As { body: inner, .. } => mark(inner),
+            _ => {
+                let mut stages = Vec::new();
+                flatten_stages(body, &mut stages);
+                let is_select = |stage: &&&Expr| matches!(stage, Expr::Builtin(Builtin::Select(_)));
+                let selects = stages.iter().rev().take_while(is_select).count();
+                let at = stages.len() - selects;
+                // Writes may come before the steps: `.b = 1 | .a.k | select(C)`.
+                if selects > 0 && at > 0 && alias_identity::is_static_nav_stage(stages[at - 1]) {
+                    let mut marked: Vec<Expr> = stages.into_iter().cloned().collect();
+                    marked.insert(at, Expr::Identity);
+                    *body = Expr::Pipe(marked.into());
+                }
+            }
+        }
+    }
+    let mut out = map_subexprs(stage, &mut without_missing_keys);
+    if let Expr::Update { filter, .. } | Expr::Builtin(Builtin::MapValues(filter)) = &mut out {
+        mark(filter);
+    }
+    out
+}
+
 /// The steps and the `select`s of an update body that is only these, such as `.a.k | select(. == 1)`
 /// (#9455). `None` where a condition is more than comparisons of constants, of the node and of plain
 /// keys below it: `.[0]` makes a list of a node that is not there.
@@ -63671,11 +63703,15 @@ fn is_plain_key(name: &str) -> bool {
 /// `.a` and that mapping has more than one position (#9455). yq adds the key as it reads it,
 /// whatever `C` answers, so the anchor and every alias hold `k: null`; the target becomes `null`
 /// where `C` holds. `None` where the key is there, for a way with a pattern, an index past a list or
-/// a `?` in it, and in a document that merges mappings, where the key may come from another one.
+/// a `?` in it, in a document that merges mappings, where the key may come from another one, and
+/// where yq reads without adding keys (a right side, an operand, a condition, a binding's source).
 #[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
 fn missing_key_updates(target: &Expr, body: &Expr, doc: &OwnedValue) -> Option<Vec<Expr>> {
+    if yq_read_only_context::active() {
+        return None;
+    }
     let (nav, selects) = selected_read(body)?;
     let created = path_below(target, &pipe_of(nav.into_iter()));
     if alias_identity::merges_mappings() || !alias_identity::touches_shared_node(&created, doc) {
