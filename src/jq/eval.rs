@@ -63082,7 +63082,7 @@ fn is_descent(e: &Expr) -> bool {
 }
 
 /// `NAV | select(..)` for a `path` that is `NAV | .. | select(..)`, which creates what `path`
-/// does. `NAV` is plain fields and indexes; each `select` tests the value alone and reads no index
+/// does. `NAV` is plain fields, indexes and `[]`; each `select` tests the value alone and reads no index
 /// (yq's `select(.[0] == 1)` creates the array it reads).
 fn yq_descent_creation_path(path: &Expr) -> Option<Expr> {
     let mut stages = Vec::new();
@@ -63093,6 +63093,7 @@ fn yq_descent_creation_path(path: &Expr) -> Option<Expr> {
     let creatable = |stage: &&Expr| match stage {
         Expr::Field(name) => name != "<<" && !name.contains(['*', '?']),
         Expr::Index { idx, key: None } => *idx >= 0,
+        Expr::Iterate => true,
         _ => false,
     };
     let plain_select = |stage: &&Expr| {
@@ -63123,6 +63124,41 @@ fn yq_descent_creation<S: EvalSemantics>(path_expr: &Expr, doc: &OwnedValue) -> 
         FilteredCreation::Created(doc) => Some(doc),
         FilteredCreation::Unchanged => None,
     }
+}
+
+/// The document yq leaves where resolving a `..` target raised because `NAV` iterates nothing.
+///
+/// `(.zz[] | .. | select(f)) = 5` over a missing `zz` is `zz: []` (#8199). `NAV` is asked alone,
+/// behind a `select` every node passes, so a node it does reach keeps the raise.
+#[cold]
+#[inline(never)]
+fn yq_descent_over_nothing<S: EvalSemantics>(
+    path_expr: &Expr,
+    doc: &OwnedValue,
+    plain_assign: bool,
+) -> Option<OwnedValue> {
+    if !YQ_DESCENT_CREATION.load(core::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let walked = yq_descent_creation_path(path_expr)?;
+    let mut stages = Vec::new();
+    flatten_pipe_parens(&walked, &mut stages);
+    let mut probe: Vec<Expr> = stages
+        .into_iter()
+        .take_while(|stage| !matches!(stage, Expr::Builtin(Builtin::Select(_))))
+        .cloned()
+        .collect();
+    if !probe.iter().any(|stage| matches!(stage, Expr::Iterate)) {
+        return None;
+    }
+    probe.push(Expr::Builtin(Builtin::Select(Box::new(Expr::Literal(
+        Literal::Bool(true),
+    )))));
+    let (_, created) = resolve_write_target::<S>(&Expr::pipe(probe), doc, true, plain_assign, None);
+    Some(match created? {
+        FilteredCreation::Created(doc) => doc,
+        FilteredCreation::Unchanged => doc.clone(),
+    })
 }
 
 /// What [`yq_assign_noop_check`] found, plus (code review, #1233) the
@@ -64872,10 +64908,20 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
         match resolved {
             Ok(paths) => paths,
-            // `?` swallows only a genuine error; a halt always escapes — see the
-            // matching comment in `eval_assign` (#791).
-            Err((_, EvalEscape::Error(_))) if optional => return QueryResult::None,
-            Err((_, escape)) => return escape.into(),
+            Err((_, escape)) => {
+                // #8199: `.zz[] | ..` raises over a missing `zz`, which yq creates.
+                if S::TAG == EvalTag::Yq && matches!(escape, EvalEscape::Error(_)) {
+                    if let Some(doc) = yq_descent_over_nothing::<S>(path_expr, &result, false) {
+                        return QueryResult::Owned(doc);
+                    }
+                }
+                // `?` swallows only a genuine error; a halt always escapes — see the
+                // matching comment in `eval_assign` (#791).
+                if optional && matches!(escape, EvalEscape::Error(_)) {
+                    return QueryResult::None;
+                }
+                return escape.into();
+            }
         }
     };
     // #8199: `NAV | .. | select(f)` creates `NAV` where nothing passes `f`.
@@ -69245,6 +69291,16 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             } else {
                 YqWriteTarget::Update
             };
+            // #8199: yq reads no right side where the left one selects nothing. Only a
+            // literal, or `--eval-all`'s one answer over the list, is skipped: without it,
+            // another document's write could succeed here where yq raises, so a right side that
+            // raises is left to.
+            let unread = || {
+                matches!(
+                    super::eval_generic::strip_parens(value_expr),
+                    Expr::Literal(_)
+                ) || yq_together_rhs::installed()
+            };
             let paths = match resolve_dynamic_indexes_with::<S>(
                 path_expr,
                 &pristine,
@@ -69253,8 +69309,19 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Some(&mut alt_vivify_paths),
             ) {
                 Ok(paths) => paths,
-                Err((_, EvalEscape::Error(_))) if optional => return Err(QueryResult::None),
-                Err((_, escape)) => return Err(escape.into()),
+                Err((_, escape)) => {
+                    if matches!(escape, EvalEscape::Error(_)) && unread() {
+                        if let Some(created) =
+                            yq_descent_over_nothing::<S>(path_expr, &pristine, plain_assign)
+                        {
+                            return Err(QueryResult::Owned(created));
+                        }
+                    }
+                    if optional && matches!(escape, EvalEscape::Error(_)) {
+                        return Err(QueryResult::None);
+                    }
+                    return Err(escape.into());
+                }
             };
             // #8933: a variable-rooted write target whose LHS produced zero document paths AND
             // zero detached variable-copy targets (e.g. `($y[-5]) = error("rhs")` after an empty
@@ -69262,14 +69329,7 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // the document unchanged without evaluating the RHS, matching yq v4.53.3 (unless
             // `#8935` queued absent `//` left paths to vivify).
             if paths.is_empty() && alt_vivify_paths.is_empty() {
-                // #8199: yq reads no right side here. Only a literal, or `--eval-all`'s one
-                // answer over the list, is skipped: without it, another document's write could
-                // succeed here where yq raises, so a right side that raises is left to.
-                let unread = matches!(
-                    super::eval_generic::strip_parens(value_expr),
-                    Expr::Literal(_)
-                ) || yq_together_rhs::installed();
-                if let Some(created) = unread
+                if let Some(created) = unread()
                     .then(|| yq_descent_creation::<S>(path_expr, &pristine))
                     .flatten()
                 {
