@@ -20,8 +20,8 @@ pub struct FlowItem {
     pub mapping: bool,
     /// Comments written on lines of their own above the element, `#` and all (#6334).
     pub head: Vec<String>,
-    /// Comments written on lines of their own below the last element, before the closing
-    /// bracket (#6334); only the last element carries any.
+    /// Comments written on lines of their own below the element (#6334): the last element's,
+    /// before the closing bracket, or those of a collection that is a sequence's element.
     pub foot: Vec<String>,
 }
 
@@ -53,7 +53,8 @@ pub fn flow_continuation(indent: &str, step: &str) -> String {
 /// A comment on a line of its own above an element (its head, #6334) sits on a line of its own at
 /// `continuation` before the element, which starts a line of its own too; the comma that precedes
 /// it ends the line above. One below the last element (its foot) follows a trailing comma the same
-/// way, and the closing bracket again gets a line of its own.
+/// way, and the closing bracket again gets a line of its own. A sequence's collection that is not
+/// the last may have a foot too: it follows the element, and the comma opens the line after it.
 ///
 /// Out of line to keep the recursive emitter's frame small (see
 /// `emit_yaml_value_panics_past_nesting_depth_limit_1017`).
@@ -82,6 +83,7 @@ pub fn render_flow(
         Nothing,
         AfterScalar,
         AfterCollection,
+        AfterFoot,
     }
     let mut out = String::from(open);
     let mut pending = Pending::Nothing;
@@ -99,6 +101,8 @@ pub fn render_flow(
             }
             Pending::AfterScalar => {}
             Pending::AfterCollection => out.push_str(if headed { "\n," } else { "\n, " }),
+            // go-yaml leaves an empty line between that comma and a head comment.
+            Pending::AfterFoot => out.push_str(if headed { "\n,\n" } else { "\n, " }),
         }
         for line in &item.head {
             out.push('\n');
@@ -111,14 +115,21 @@ pub fn render_flow(
             out.push('\n');
             out.push_str(continuation);
         }
-        // go-yaml writes the comma before a foot inside the `}` of a sequence's last element when
-        // that is a mapping with members, and none after a sequence's collection (below).
+        // A blank line recorded after an earlier element's foot is not part of it.
+        let own_foot = if i == last {
+            &item.foot[..]
+        } else {
+            item.foot
+                .strip_suffix(&[String::new()][..])
+                .unwrap_or(&item.foot)
+        };
+        // go-yaml writes the comma before a foot inside the `}` of a sequence's element when
+        // that is a mapping with members, and none after a sequence's last collection (below).
         match item.text.strip_suffix('}') {
             Some(body)
                 if open == '['
-                    && i == last
                     && item.mapping
-                    && !item.foot.is_empty()
+                    && !own_foot.is_empty()
                     && !item.text.ends_with("\n}") =>
             {
                 out.push_str(body);
@@ -144,6 +155,10 @@ pub fn render_flow(
                 Pending::AfterScalar
             };
         }
+        if open == '[' && i != last && item.container && !own_foot.is_empty() {
+            push_comment_lines(&mut out, own_foot, continuation);
+            pending = Pending::AfterFoot;
+        }
         foot = item.foot;
         last_is_container = item.container;
     }
@@ -156,17 +171,12 @@ pub fn render_flow(
         match pending {
             Pending::Nothing if open == '[' && last_is_container => {}
             Pending::Nothing => out.push(','),
-            Pending::AfterScalar => {}
+            // `AfterFoot` follows an element that is not the last, so never ends the loop.
+            Pending::AfterScalar | Pending::AfterFoot => {}
             Pending::AfterCollection if open == '[' => {}
             Pending::AfterCollection => out.push_str("\n,"),
         }
-        for line in &foot {
-            out.push('\n');
-            if !line.is_empty() {
-                out.push_str(continuation);
-                out.push_str(line);
-            }
-        }
+        push_comment_lines(&mut out, &foot, continuation);
         pending = Pending::AfterScalar;
     }
     if pending != Pending::Nothing {
@@ -177,4 +187,15 @@ pub fn render_flow(
     }
     out.push(close);
     out
+}
+
+/// Each comment line of `lines` on a line of its own at `indent`; an empty one stays empty.
+fn push_comment_lines(out: &mut String, lines: &[String], indent: &str) {
+    for line in lines {
+        out.push('\n');
+        if !line.is_empty() {
+            out.push_str(indent);
+            out.push_str(line);
+        }
+    }
 }
