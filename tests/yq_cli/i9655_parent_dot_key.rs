@@ -1,6 +1,6 @@
 //! #9655: `parent.k` in the condition of a `select` on the path of a write dropped the write, since
 //! `parent["k"]`, at which yq finds nothing, has the same tree. Every row was captured from yq
-//! v4.53.3, but for those of `a_program_with_both_forms_still_drops_the_write_9655`.
+//! v4.53.3, but for those of `a_known_difference_9655`.
 
 use anyhow::Result;
 
@@ -47,6 +47,10 @@ fn a_dotted_step_behind_parent_is_read_9655() -> Result<()> {
         (MAP, "(.c.v | select(parent.zz == null)) = 9", NINE),
         (MAP, r#"(.c.v | select(parent.n == "q")) = 9"#, SAME),
         (MAP, r#"(.c.v | select([parent.n] == ["y"])) = 9"#, SAME),
+        (MAP, r#"(.c.v | select(parent.n != "y")) = 9"#, SAME),
+        (MAP, r#"(.c.v | select(parent.n != "q")) = 9"#, NINE),
+        (MAP, r#"(.c.v | select(parent.n == "y" | not)) = 9"#, SAME),
+        (LIST, "(.l[].k | select(parent.k != 1)) = 9", r#"{"l":[{"k":1},{"k":9}]}"#),
         (LIST, "(.l[].k | select(parent.k == 1)) = 9", r#"{"l":[{"k":9},{"k":2}]}"#),
         (LIST, "(.l[] | select(parent.[0].k == 1) | .k) = 9", r#"{"l":[{"k":9},{"k":9}]}"#),
     ])
@@ -63,6 +67,12 @@ fn a_bracket_right_behind_parent_finds_nothing_9655() -> Result<()> {
         (MAP, r#"(.c.v | select(parent[] == "y")) = 9"#, SAME),
         (MAP, "(.c.v | select(parent[0] == null)) = 9", SAME),
         (MAP, r#"(.c.v | select(parent.n == "y" and parent["n"] == "y")) = 9"#, SAME),
+        (MAP, r#"(.c.v | select(parent["n"] != "y")) = 9"#, SAME),
+        (MAP, r#"(.c.v | select(parent["n"] != "q")) = 9"#, SAME),
+        (MAP, r#"(.c.v | select(parent["n"] == "q" | not)) = 9"#, SAME),
+        (MAP, r#"((.c.v | select(parent(1)["n"] | not))) = 9"#, SAME),
+        (MAP, r#"(.c.v | select("q" != parent["n"])) = 9"#, NINE),
+        (MAP, r#"(.c.v | select(parent["n"] != "q")) = 8 | (.c.v | select(key == "v")) = 9"#, NINE),
     ])
 }
 
@@ -80,13 +90,37 @@ fn a_spelled_boolean_of_the_parent_is_not_true_9655() -> Result<()> {
     ])
 }
 
-/// Known differences: yq writes 9 for the dotted form, and also behind a navigation.
+/// An unrelated `True` leaves the condition unread, and one that yq answers with no must not turn into
+/// a write of every node because `parent` is empty where it is not read.
 #[test]
 #[rustfmt::skip]
-fn a_program_with_both_forms_still_drops_the_write_9655() -> Result<()> {
+fn an_unread_condition_selects_nothing_9655() -> Result<()> {
+    let doc = "a: True\nl: [{n: x, e: true, v: 1}, {n: x, e: true, v: 2}]\n";
+    let same = r#"{"a":true,"l":[{"n":"x","e":true,"v":1},{"n":"x","e":true,"v":2}]}"#;
+    check(JSON, &[
+        (doc, "(.l[].v | select(parent.e != true)) = 9", same),
+        (doc, "(.l[].v | select((parent).e != true)) = 9", same),
+        (doc, "(.l[].v | select((parent).e == true | not)) = 9", same),
+        (doc, r#"(.l[].v | select(parent.n != "x")) = 9"#, same),
+        (doc, r#"(.l[].v | select((parent).n != "x")) = 9"#, same),
+        (doc, r#"(.l[].v | select((parent).n == "x" | not)) = 9"#, same),
+        (doc, r#"(.l[].v | select(. == "q" or (parent).n != "x")) = 9"#, same),
+        (doc, "(.l[].v | select(parent.v == 2)) = 9", r#"{"a":true,"l":[{"n":"x","e":true,"v":1},{"n":"x","e":true,"v":9}]}"#),
+    ])
+}
+
+/// Known differences: yq writes 9 for the dotted form, behind a navigation and beside an
+/// unrelated `True` too, and writes into a mapping that `parent["k"]` stands on.
+#[test]
+#[rustfmt::skip]
+fn a_known_difference_9655() -> Result<()> {
     check(JSON, &[
         (MAP, r#"(.c.v | select(parent.n == "y")) = 9 | (.c.v | select(parent["n"] == "y")) = 8"#, SAME),
         (MAP, r#".c | (.v | select(parent.n == "y")) = 9"#, r#"{"n":"y","v":2,"s":["y"]}"#),
+        (MAP, r#"(.c.v | select(parent.n != "q")) = 9 | (.c.v | select(parent["n"] == "y")) = 8"#, SAME),
+        ("a: True\nc: {n: y, v: 2}\n", r#"(.c.v | select(parent.n == "y")) = 9"#, r#"{"a":true,"c":{"n":"y","v":2}}"#),
+        ("c: {n: y, v: {e: 1}}\n", r#"(.c.v | select(parent["n"] != "y")) = 9"#, r#"{"c":{"n":"y","v":{"e":1}}}"#),
+        ("c: {v: 1, s: null}\n", "(.c.v | select(parent.s[0] == null)) = 9", r#"{"c":{"v":9,"s":null}}"#),
     ])
 }
 
