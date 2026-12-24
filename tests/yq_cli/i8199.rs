@@ -134,15 +134,12 @@ fn what_still_raises_here_8199() -> Result<()> {
 }
 
 /// Where succinctly differs from yq v4.53.3 without raising, as before #8199: a `..` before the
-/// `select` does not create the key it reads through (yq prints `zz: null`), and a left side that
-/// answers a node without a path does not create `c`, so the right side reads none (yq raises
-/// `null`).
+/// `select` does not create the key it reads through (yq prints `zz: null`).
 #[test]
 fn what_still_differs_from_yq_8199() -> Result<()> {
     for filter in [
         "(.zz | .. | select(. == 1)) = 5",
         "(.zz | .. | select(. == 1)) = error(\"x\")",
-        "(.c | tag) = (.c | error(.))",
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, TWO_BS, &["--eval-all"])?;
         assert_eq!(

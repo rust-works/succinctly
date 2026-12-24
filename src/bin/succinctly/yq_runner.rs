@@ -205,6 +205,9 @@ use meta_targets::*;
 mod moved_lines;
 use moved_lines::*;
 
+mod computed_targets;
+use computed_targets::*;
+
 mod map_meta;
 use map_meta::*;
 
@@ -933,6 +936,10 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // needs revisiting alongside it.
     if let Err(unresolved) = jq::resolve_func_calls_yq(&mut program.expr) {
         anyhow::bail!("{unresolved}");
+    }
+    // #8199: yq creates what a computed left side reads through before it runs the right side.
+    if let Some(creating) = create_read_through_path(&program.expr) {
+        program.expr = creating;
     }
     // #9645: a write is not to select by positions that an earlier stage left unknown. Every node of
     // an input that is not YAML has position `0`, in yq too.
