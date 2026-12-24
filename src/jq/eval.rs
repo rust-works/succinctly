@@ -11291,14 +11291,28 @@ pub mod alias_identity {
         cur
     }
 
-    /// Whether `path` (or the anchor it aliases) names a live merging mapping in `doc` (#8721).
-    pub(crate) fn has_live_merge_at(doc: &OwnedValue, path: &[OwnedValue]) -> bool {
+    /// Whether `path` (or the anchor it aliases) names a live merging mapping in `doc` (#8721), or,
+    /// with `or_source`, a mapping that another one merges (#9700).
+    pub(crate) fn has_live_merge_at(
+        doc: &OwnedValue,
+        path: &[OwnedValue],
+        or_source: bool,
+    ) -> bool {
         with_table(|table| {
             if table.merged_mappings.is_empty() {
                 return false;
             }
             let cur = through_aliases(table, doc, path);
-            table.merged_mappings.iter().any(|mm| mm.mapping == cur)
+            let is_source = |slot: &MergedSlot| match slot {
+                MergedSlot::Merge(sources) => sources
+                    .iter()
+                    .any(|source| source.path.as_ref() == Some(&cur)),
+                MergedSlot::Own(_) => false,
+            };
+            table
+                .merged_mappings
+                .iter()
+                .any(|mm| mm.mapping == cur || (or_source && mm.slots.iter().any(is_source)))
         })
         .unwrap_or(false)
     }
@@ -12640,7 +12654,11 @@ pub mod alias_identity {
         Vec::new()
     }
 
-    pub(crate) fn has_live_merge_at(_doc: &OwnedValue, _path: &[OwnedValue]) -> bool {
+    pub(crate) fn has_live_merge_at(
+        _doc: &OwnedValue,
+        _path: &[OwnedValue],
+        _or_source: bool,
+    ) -> bool {
         false
     }
 
@@ -62744,7 +62762,8 @@ enum FilteredCreation {
 /// steps that were missing (#4593): [`FilteredCreation::Unchanged`] where it created nothing (the caller's
 /// `pristine` is the answer), [`FilteredCreation::Created`] where it did. `None` keeps the caller's route: any other shape,
 /// an iteration over a scalar step, or a failed walk. A step created through an alias is created in
-/// the anchor's node, as every write's is ([`alias_identity::redirect_paths`], #8720).
+/// the anchor's node, as every write's is ([`alias_identity::redirect_paths`], #8720). A `<<` is not
+/// created beside a merge ([`yq_creates_over_a_merge`], #9700).
 fn yq_filtered_target_creation<S: EvalSemantics>(
     path_expr: &Expr,
     pristine: &OwnedValue,
@@ -62940,6 +62959,12 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
     // sharing it then shows. Without an alias table both calls leave things as they are.
     let mut targets = vec![prefix];
     alias_identity::redirect_paths(&mut targets, pristine, alias_identity::Redirect::THROUGH);
+    if targets
+        .iter()
+        .any(|target| yq_creates_over_a_merge(target, pristine))
+    {
+        return Some(FilteredCreation::Unchanged);
+    }
     let mut doc = pristine.clone();
     for target in &targets {
         update_path::<S>(
@@ -62954,6 +62979,73 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
     }
     alias_identity::mirror_after_write(pristine, &mut doc);
     Some(FilteredCreation::Created(doc))
+}
+
+/// Whether creating the steps of `path` in `doc` would add a `<<` beside a merge (#9700).
+///
+/// The owned value holds a merge as the members it brought in, so the `<<` yq finds there looks
+/// missing, and one created in its place is written instead of the merge. A mapping that another
+/// one merges counts too: the new key would show in that one. Where the document's merges are not
+/// tabled by position, every mapping counts if the document may hold any.
+#[cold]
+#[inline(never)]
+fn yq_creates_over_a_merge(path: &Expr, doc: &OwnedValue) -> bool {
+    fn walk(steps: &[Expr], node: &OwnedValue, at: &mut Vec<OwnedValue>, doc: &OwnedValue) -> bool {
+        let Some((step, rest)) = steps.split_first() else {
+            return false;
+        };
+        let step = unwrap_path_component(step).0;
+        let mut below = |key: OwnedValue, child: &OwnedValue| {
+            at.push(key);
+            let found = walk(rest, child, at, doc);
+            at.pop();
+            found
+        };
+        match node {
+            OwnedValue::Object(map) => {
+                let key = match step {
+                    Expr::Field(name) => Cow::Borrowed(name.as_str()),
+                    Expr::Index { idx, .. } => Cow::Owned(idx.to_string()),
+                    Expr::Iterate => {
+                        return map
+                            .iter()
+                            .any(|(key, child)| below(OwnedValue::string(key), child))
+                    }
+                    _ => return false,
+                };
+                match map.get(&*key) {
+                    Some(child) => below(OwnedValue::string(&*key), child),
+                    None if key != "<<" => false,
+                    None if alias_identity::active() => {
+                        alias_identity::has_live_merge_at(doc, at, true)
+                    }
+                    None => yq_owned_document::current().aliases_or_merge_keys,
+                }
+            }
+            OwnedValue::Array(items) => {
+                let idx = match step {
+                    Expr::Field(name) => yq_field_name_as_index::<YqSemantics>(name),
+                    Expr::Index { idx, .. } => Some(*idx),
+                    Expr::Iterate => {
+                        return items
+                            .iter()
+                            .enumerate()
+                            .any(|(slot, child)| below(OwnedValue::Int(slot as i64), child))
+                    }
+                    _ => None,
+                };
+                idx.and_then(|idx| array_slot(items.len(), idx))
+                    .is_some_and(|slot| below(OwnedValue::Int(slot as i64), &items[slot]))
+            }
+            _ => false,
+        }
+    }
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, path);
+    steps
+        .iter()
+        .any(|step| matches!(unwrap_path_component(step).0, Expr::Field(name) if name == "<<"))
+        && walk(&steps, doc, &mut Vec::new(), doc)
 }
 
 /// Whether #8199's `..` creation is on for this run ([`enter_yq_descent_creation_scope`]).
@@ -69709,6 +69801,7 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
                         doc,
                         alias_identity::Redirect::THROUGH,
                     );
+                    pre_paths.retain(|p| !yq_creates_over_a_merge(p, doc));
                     redirect_yq_vivify_paths(&mut pre_vivify, doc);
                     if matches!(cfg.mode, YqSeqReread::ReadOnlyCheck) {
                         pre_paths.retain(|p| yq_reread_path_reachable::<S>(doc, p));
@@ -81543,9 +81636,11 @@ struct YqVivifyPath {
 }
 
 /// Redirect each path in `vivify_paths` through active aliases while preserving its
-/// `before_path_idx` ordering (#8935).
+/// `before_path_idx` ordering (#8935). A path that would create a `<<` beside a merge is dropped
+/// (#9700).
 fn redirect_yq_vivify_paths(vivify_paths: &mut Vec<YqVivifyPath>, doc: &OwnedValue) {
     if !alias_identity::active() || vivify_paths.is_empty() {
+        vivify_paths.retain(|vp| !yq_creates_over_a_merge(&vp.path, doc));
         return;
     }
     let input = core::mem::take(vivify_paths);
@@ -81553,10 +81648,12 @@ fn redirect_yq_vivify_paths(vivify_paths: &mut Vec<YqVivifyPath>, doc: &OwnedVal
         let mut expanded = vec![vp.path];
         alias_identity::redirect_paths(&mut expanded, doc, alias_identity::Redirect::THROUGH);
         for path in expanded {
-            vivify_paths.push(YqVivifyPath {
-                before_path_idx: vp.before_path_idx,
-                path,
-            });
+            if !yq_creates_over_a_merge(&path, doc) {
+                vivify_paths.push(YqVivifyPath {
+                    before_path_idx: vp.before_path_idx,
+                    path,
+                });
+            }
         }
     }
 }
@@ -145456,7 +145553,7 @@ fn yq_del_step_field(
                                     YqDelPathStep::Index(i) => OwnedValue::Int(*i as i64),
                                 })
                                 .collect();
-                            alias_identity::has_live_merge_at(doc, &owned_path)
+                            alias_identity::has_live_merge_at(doc, &owned_path, false)
                         }
                         _ => false,
                     });
@@ -236543,6 +236640,58 @@ mod del_path_memory_tests_7789 {
                     );
                 }
             }
+        }
+    }
+}
+
+/// [`yq_creates_over_a_merge`] at every kind of step, where no table names the document's merges.
+#[cfg(all(test, feature = "std"))]
+mod merge_step_creation_9700 {
+    use super::*;
+    use crate::jq::{parse_with_mode_and_extensions, ParserMode};
+
+    fn yq(src: &str) -> Expr {
+        parse_with_mode_and_extensions(src, ParserMode::Yq, true).expect("parses")
+    }
+
+    #[test]
+    fn a_missing_merge_step_is_told_by_the_document_shape() {
+        let doc = yq(r#"{"m": {"b": 1}, "0": {"b": 1}, "l": [{"b": 1}], "q": {"<<": {"b": 1}}}"#);
+        let Ok(docs) = eval_owned_multi::<YqSemantics>(&doc, &OwnedValue::Null) else {
+            panic!("the document is built");
+        };
+        let creates = |path: &str, may_merge: bool| {
+            let _shape = yq_owned_document::enter(OwnedDocumentShape {
+                aliases_or_merge_keys: may_merge,
+                ..OwnedDocumentShape::UNKNOWN
+            });
+            yq_creates_over_a_merge(&yq(path), &docs[0])
+        };
+        for path in [
+            r#"."<<""#,
+            r#".m."<<".k"#,
+            r#".[]."<<""#,
+            r#".[0]."<<""#,
+            r#".l[0]."<<""#,
+            r#".l[-1]."<<""#,
+            r#".l["0"]."<<""#,
+            r#".l[]."<<""#,
+            r#".q."<<"."<<""#,
+        ] {
+            assert!(creates(path, true), "{path}");
+            assert!(!creates(path, false), "{path}");
+        }
+        // No `<<`, one that is there, one below a missing, scalar or sliced step.
+        for path in [
+            ".m.k",
+            r#".q."<<""#,
+            r#".zz."<<""#,
+            r#".m.b."<<""#,
+            r#".l[3]."<<""#,
+            r#".l[0:1]."<<""#,
+            r#".m[0:1]."<<""#,
+        ] {
+            assert!(!creates(path, true), "{path}");
         }
     }
 }
