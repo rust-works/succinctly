@@ -217,7 +217,7 @@ pub(super) fn name_writes_beside_del(
 /// (`(.d[0] | parent) = .z`) is asked as [`parent_write_targets`] asks it, and one that then names a
 /// key yq reads as no string (`.m[0]`) is left alone, since the value read back does not say which.
 /// With `conditions`, a `select` that compares values is read too.
-fn name_targets(
+pub(super) fn name_targets(
     path: &Expr,
     value: &Expr,
     doc: &OwnedValue,

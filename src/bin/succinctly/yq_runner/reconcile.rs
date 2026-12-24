@@ -1467,7 +1467,7 @@ fn array_rewrite_target(stage: &Expr) -> Option<Vec<PathStep>> {
 
 /// Whether `target` is strictly below `prefix`, treating negative array indices on either side
 /// as wildcards since different pipe stages can see different array lengths (#5431).
-fn path_prefix_may_overlap(target: &[PathStep], prefix: &[PathStep]) -> bool {
+pub(super) fn path_prefix_may_overlap(target: &[PathStep], prefix: &[PathStep]) -> bool {
     target.len() > prefix.len()
         && target.iter().zip(prefix).all(|(a, b)| {
             a == b
@@ -1478,7 +1478,7 @@ fn path_prefix_may_overlap(target: &[PathStep], prefix: &[PathStep]) -> bool {
         })
 }
 
-/// The path of a `|=` or compound assignment that fans out over the items of an array
+/// The path of a `=`, `|=` or compound assignment that fans out over the items of an array
 /// (`.arr[] |= f`, `(.arr[] | select(c)) += v`), for which [`collect_write_targets`] has no
 /// static path. A `select` narrows the nodes it writes and moves none, so it is left out (#5431).
 fn fan_out_write_steps(stage: &Expr) -> Option<Vec<PathStep>> {
@@ -1490,7 +1490,8 @@ fn fan_out_write_steps(stage: &Expr) -> Option<Vec<PathStep>> {
             other => static_path_steps_each(other, true, out),
         }
     }
-    let (Expr::Update { path, .. } | Expr::CompoundAssign { path, .. }) = strip_parens(stage)
+    let (Expr::Assign { path, .. } | Expr::Update { path, .. } | Expr::CompoundAssign { path, .. }) =
+        strip_parens(stage)
     else {
         return None;
     };
@@ -1534,11 +1535,12 @@ fn writes_scalars_in_place(
 /// - `P = (P | f)` for the first six of these, `P = P + [LITERALS]`, `P = [LITERALS] + P`,
 ///   `P += [LITERALS]` and `P = LITERAL`;
 /// - `P op= LITERAL` and `Q[] op= LITERAL`, `Q[] |= . op LITERAL`;
+/// - `Q[] = LITERAL` and `Q[] |= LITERAL` with a scalar literal;
 /// - `del(P)`.
 ///
 /// `P` is a static path. Anything else may wrap, unwrap or copy the items (`map([.])`,
 /// `[P[1], P[0]]`), which only the whole query at once can match with the document's own.
-fn keeps_items(stage: &Expr) -> bool {
+pub(super) fn keeps_items(stage: &Expr) -> bool {
     fn steps_of(path: &Expr) -> Option<Vec<PathStep>> {
         let mut steps = Vec::new();
         static_path_steps(path, &mut steps).then_some(steps)
@@ -1588,7 +1590,9 @@ fn keeps_items(stage: &Expr) -> bool {
                 || extends(filter, &[])
                 || matches!(strip_parens(filter), Expr::Builtin(Builtin::Map(f)) if computes(f))
         }
-        Expr::Update { filter, .. } => computes(filter) && fan_out_write_steps(stage).is_some(),
+        Expr::Update { filter, .. } => {
+            (computes(filter) || is_scalar_literal(filter)) && fan_out_write_steps(stage).is_some()
+        }
         Expr::CompoundAssign { path, op, value } => {
             if steps_of(path).is_some() {
                 is_scalar_literal(value) || (matches!(op, AssignOp::Add) && is_array_literal(value))
@@ -1596,9 +1600,11 @@ fn keeps_items(stage: &Expr) -> bool {
                 is_scalar_literal(value) && fan_out_write_steps(stage).is_some()
             }
         }
+        Expr::Assign { path, value } if is_scalar_literal(value) => {
+            steps_of(path).is_some() || fan_out_write_steps(stage).is_some()
+        }
         Expr::Assign { path, value } => steps_of(path).is_some_and(|written| {
-            is_scalar_literal(value)
-                || extends(value, &written)
+            extends(value, &written)
                 || matches!(strip_parens(value), Expr::Pipe(parts)
                 if parts.split_last().is_some_and(|(last, read)| {
                     let mut source = Vec::new();

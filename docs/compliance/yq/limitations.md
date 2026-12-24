@@ -8690,9 +8690,11 @@ Where the stages after a `del` are matched at once, one that moves items (`.[1:]
 An array written through its `[]` or whole, and then rewritten whole (`.arr[] |= . + "q" | .arr |= reverse`, `.arr += ["a"] | .arr |= reverse`), is matched a stage at a time ([#5431](https://github.com/rust-works/succinctly/issues/5431)).
 So is an array whose items a stage moved (`reverse`, a sort, `unique`, a slice, a literal sequence added before) and a later stage writes or deletes inside (`.arr |= reverse | .arr[0] = "z"`), unless the document has integer keys and a `del` path as long as the path of one of them.
 That holds only where every stage of the pipe is a write known to keep the items: `reverse`, `sort`, `sort_by`, `unique`, `unique_by`, a literal slice, a literal sequence added before or after, `. op LITERAL` on the items or in a `map`, a literal scalar, or a `del` of a static path.
+Such a write may also name its nodes by a computed path or a comma (`.[.k][0] = "z" | .arr |= reverse`, `.arr |= reverse | (.arr[0], .k) = "z"`), or stand in a `with` or a `|=` of several steps (`with(.arr; .[0] = "z" | . |= reverse)`, `.arr |= (map(. + "q") | reverse)`): it is read as the same writes to the nodes it names.
+It is not where that makes more than 32 writes, where one target is inside another or a `del` renumbers the next one's items (`del(.arr[0], .arr[1])`), or where the path reads more than values, names no node, or names nodes of one branch at different depths.
 Any other pipe is matched at once, so an item may print its neighbour's comment.
-Such are pipes with a `map` or `[]` update of anything else (`.arr |= map(select(. != "a")) | .arr |= map(. + "q")`, `.arr[] |= sub("a", "z") | .arr |= reverse`), and ones with both steps in one `|=` (`.arr |= (map(. + "q") | reverse)`).
-So are a first write in a `with` or through a comma and a document that has an alias.
+Such are pipes with a `map` or `[]` update of anything else (`.arr |= map(select(. != "a")) | .arr |= map(. + "q")`, `.arr[] |= sub("a", "z") | .arr |= reverse`).
+So is any pipe over a document that has an alias, and one with a write that has to be read as others over a document that has a `<<`.
 A `.nan` item equals nothing, so a `reverse` or sort of an array that holds one still leaves the comments at their slots.
 A `map` that gives the items each other's values (`.arr |= map((. % 2) + 1)` over `1` and `2`) is read as a move, alone or in such a pipe.
 A `del` by content can also uncover a mismatch that stopping the analysis used to hide: after `.d |= reverse | del(.e[] | select(.t == "b")) | del(.d[0]) | .d |= reverse` the items of `.d` print their neighbours' comments, as the same pipe without the second stage always has.
