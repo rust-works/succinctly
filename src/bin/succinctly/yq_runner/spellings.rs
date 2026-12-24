@@ -688,11 +688,11 @@ fn drop_text_at_computed_targets(
     tree: &mut CommentTree,
 ) -> bool {
     // `with(.; f)` writes what `f` alone does.
-    let expr = match strip_parens(expr) {
+    let (expr, in_with) = match strip_parens(expr) {
         Expr::Update { path, filter } if matches!(strip_parens(path), Expr::Identity) => {
-            strip_parens(filter)
+            (strip_parens(filter), true)
         }
-        other => other,
+        other => (other, false),
     };
     let path = match expr {
         Expr::Assign { path, value } if strip_parens(path) == strip_parens(value) => return false,
@@ -725,6 +725,11 @@ fn drop_text_at_computed_targets(
     let Some(targets) = targets else {
         return false;
     };
+    // A `with` reconciles the root's items by value, so writes that overwrite one and grow the
+    // sequence (`with(.; .[(0, 3)] = 5)`) can move another item's presentation onto a target.
+    if in_with && targets.len() > 1 {
+        return false;
+    }
     // An append to sequences replaces nothing, as with a static path.
     if through_parent
         && append_path(expr).is_some()

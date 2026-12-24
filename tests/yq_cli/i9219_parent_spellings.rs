@@ -45,3 +45,14 @@ fn a_lone_write_in_with_of_the_root_keeps_the_other_text_9219() -> Result<()> {
     ];
     check(rows)
 }
+
+/// yq prints `!!null d1` here. Reading the `with` as its body would print `d0` on that item, so the
+/// text is dropped instead.
+#[test]
+fn a_with_that_writes_several_nodes_puts_no_text_on_another_item_9219() -> Result<()> {
+    check(&[(
+        "[!!null d0, !!null d1, 1]\n",
+        "with(.; .[(0,3)] = 5)",
+        "[5, !!null null, 1, 5]\n",
+    )])
+}
