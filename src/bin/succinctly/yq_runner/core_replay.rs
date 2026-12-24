@@ -82,6 +82,17 @@ pub(super) fn replay_presentation<W: AsRef<[u64]> + Clone>(
                 }
             }
         }
+    } else if need_comments && reshape_presentation::computed_key_construction(expr) {
+        // #9171: `{(.s): .n}` takes its key's quoting and comment from the nodes it reads.
+        if docs.len() == 1 && matches!(docs[0].0, OwnedValue::Object(_)) {
+            if let Some((traced, tree)) =
+                reshape_presentation::trace_computed_key_construction(expr, &cursor)
+            {
+                if docs[0].0 == traced {
+                    docs[0].1 = tree;
+                }
+            }
+        }
     } else if ((need_comments && reshape_presentation::needed(expr))
         || (!need_comments && keep_merge_tree && reshape_presentation::needed_for_merge_tree(expr)))
         && (cursor.text().len() <= PICK_REPLAY_MAX_BYTES
