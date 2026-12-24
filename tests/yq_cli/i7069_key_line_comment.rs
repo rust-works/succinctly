@@ -19,7 +19,7 @@ const CASES: &[(&str, &str, &str)] = &[
     (r#"(.a | key) comments = "x""#, "a: # old\n", "# x\na: # x\n# x\n"),
     (r#"(.o.a | key) line_comment = "single""#, "o:\n  a:\n    b: thing\n", "o:\n  a: # single\n    b: thing\n"),
     (r#"(.[0].a | key) line_comment = "single""#, "- a:\n    b: thing\n", "- a: # single\n    b: thing\n"),
-    (r#"(.a | key) line_comment |= ."#, "a:\n  b: thing\n", "a: # a\n  b: thing\n"),
+    (r"(.a | key) line_comment |= .", "a:\n  b: thing\n", "a: # a\n  b: thing\n"),
     (r#".a = {"b": 1} | (.a | key) line_comment = "s""#, "z: 1\n", "z: 1\na: # s\n  b: 1\n"),
     (
         r#"((.a | key), (.c | key)) line_comment = "s""#,
