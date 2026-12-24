@@ -319,8 +319,8 @@ pub use eval::{YqMatchNode, YqScalarNode};
 // #8020: whether a yq `select` condition can read a node differently on the owned value.
 #[doc(hidden)]
 pub use eval::{
-    yq_condition_reads_differently_on_owned, yq_condition_shape_needs, yq_owned_document,
-    OwnedDocumentShape,
+    yq_climbs_as_nodes, yq_condition_reads_differently_on_owned, yq_condition_shape_needs,
+    yq_owned_document, OwnedDocumentShape,
 };
 // #8054: whether a yq write target selects by node metadata; #8105: whether an `--eval-all` `del()` is
 // answered over the whole list.

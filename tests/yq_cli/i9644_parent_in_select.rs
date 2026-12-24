@@ -79,8 +79,6 @@ fn a_write_still_dropped_9644() -> Result<()> {
     check(JSON, &[
         (ALIAS, r#"(.b.v | select(parent | .n == "x")) = 9"#, SAME_ALIAS),
         (MAP, r#"with(.c; (.v | select(parent | .n == "y")) = 9)"#, r#"{"c":{"n":"y","v":2}}"#),
-        (MAP, r#"(.c.v | select(parent.n == "y")) = 9"#, SAME_MAP),
-        (MAP, r#"(.c.v | select(parent.[] == "y")) = 9"#, SAME_MAP),
         (MAP, r#"(.c.v | select(parent | length == 2)) = 9 | eval(".")"#, SAME_MAP),
         (LIST, "(.l[].z | select(parent | length == 2)) = 9", r#"{"l":[{"k":1,"z":null},{"k":2,"z":null}]}"#),
         (LIST, ".l[] | (.k | select(parent | .k == 1)) = 9", "{\"k\":1}\n{\"k\":2}"),

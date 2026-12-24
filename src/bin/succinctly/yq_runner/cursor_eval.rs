@@ -223,7 +223,11 @@ fn owned_shape_needs(expr: &Expr) -> Option<jq::OwnedDocumentShape> {
         jq::walk::any_subexpr(target, &mut |e| {
             match e {
                 Expr::Builtin(Builtin::Select(cond)) | Expr::If { cond, .. } => {
-                    let more = jq::yq_condition_shape_needs(cond);
+                    let more = if by_place {
+                        jq::yq_condition_shape_needs(&jq::yq_climbs_as_nodes(cond))
+                    } else {
+                        jq::yq_condition_shape_needs(cond)
+                    };
                     needs.aliases_or_merge_keys |= more.aliases_or_merge_keys;
                     needs.spelled_bools |= more.spelled_bools;
                     needs.spelled_nulls |= more.spelled_nulls;
