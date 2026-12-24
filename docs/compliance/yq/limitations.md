@@ -1471,7 +1471,7 @@ separate from this:
   blank line and `# f` after the entry), the blank line yq keeps between a document's leading comment
   and its first entry when the document is wrapped (`[.]`), and a comment inside a flow mapping that
   becomes a block, which yq moves. Context-sensitive or multi-output entry
-  filters (`(.a, .b)`, `[.[]]`), any other computed entry, a computed or repeated key, a
+  filters (`(.a, .b)`, `[.[]]`), any other computed entry, a computed or repeated key (except the reads #9171 replays), a
   construction a later stage reshapes (`{"a": .a} | .b = 1`) or that is wrapped in a `def`, merge
   flag variants, and typed/duplicate-key reshapes that cannot be represented faithfully by the
   text-keyed side-tree still fall back to metadata-free output. This is a scoped
@@ -6421,6 +6421,8 @@ A mapping built with a key read from the document (`{(.s): .n}`, `{.s: .n}`) kee
 It does so when the whole filter is that mapping, every key and value is a plain read, and every node read is a scalar with no anchor, alias, head comment or foot comment.
 Otherwise the key prints without the node's quoting or comment, as it does after a further stage, for a tagged, anchored or block-scalar key, and for a block-scalar value, which does not take the key's comment (yq prints `|- # u`).
 When the key node and the value node both have a line comment, yq moves the key's comment to the next entry, and succinctly drops it.
+A constructed key written twice (`{"a": .p, "a": .q}`) is one entry that takes the last value, the last line comment and the first quoted style, which a value that is not a string ends, as in yq.
+That needs every value of the key to be a plain read of a scalar with no tag, anchor, alias, block style, head comment or foot comment; otherwise the entry prints without the nodes' quoting and comments.
 Since its fifth slice, a slice of a document sequence keeps its elements' handles, and a slice of that array keeps them from a later start: `(1 as $i | .a[$i:]) as $s | [$s]`, `[.a[1:]] | .[0]`, `.a as $a | [$a[1:]]` and `[.a[1:] | .[1:]]`.
 `map_values(select(...))` prints the input node itself, as yq's `.[] |= select(...)` keeps every member as written, and an earlier occurrence of a repeated key keeps its own value's comment, tag and quoting.
 A handle is used only when its node still holds exactly the element's value, kind and spelling alike, so an element that changed prints plain rather than with another value's marks.
