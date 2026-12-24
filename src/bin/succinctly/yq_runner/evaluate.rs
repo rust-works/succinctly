@@ -116,6 +116,15 @@ pub(super) fn evaluate_yaml_direct_keeping(
         build_yq_source_with_controls(source, after_bom, controls_no_head)
             .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?
     };
+    if let Some((nulled, text)) = without_written_null_containers(
+        expr,
+        &index,
+        streamed.as_deref().unwrap_or(&source[..len]),
+        (after_bom, controls_no_head),
+    ) {
+        index = nulled;
+        streamed = Some(text);
+    }
     index.render_merges_through_aliases_only(); // #4987, see the stdin site
     if controls_no_head && !mark_json_sourced {
         index.mark_read_without_header();

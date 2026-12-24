@@ -363,7 +363,7 @@ Computed and multi-key indexing (`.a | .[$k]`, `.a | .[0,1]`) reads the tag the 
 A
 document with no explicit tag at all skips the lookup (`YamlIndex::has_explicit_tags`); one with
 a tag pays about 5% on a string-`length`-heavy query.
-A container tagged `!!null` (`a: !!null {b: 1}`) reads as a null in navigation, `length`, `has`, slices and truthiness, a document's root excepted ([yq limitations](../yq/limitations.md), #3563).
+A container tagged `!!null` (`a: !!null {b: 1}`) reads as a null in navigation, `length`, `has`, slices and truthiness, and to a write that goes through it, a document's root excepted ([yq limitations](../yq/limitations.md), #3563).
 What stays text-based, because it has no cursor, is the owned conversion,
 so `succinctly yq '.a | map(.)'` on `a: !!str 5` answers `5` and on `a: !!str null` answers
 `null` where yq answers the string.
