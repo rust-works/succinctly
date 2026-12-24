@@ -40,7 +40,7 @@ use super::del_place::settle_dels;
 use super::eval::{
     apply_compare_op, arith_combine, contains_retrying_pattern_bind, is_pure_navigation,
     needs_path_context, pattern_alternatives_var_names, try_compare_op, yields_at_most_one_value,
-    yq_parse_int64, EvalError, EvalSemantics, JqSemantics, YqSemantics,
+    yq_parse_int64, yq_settle_parent_steps, EvalError, EvalSemantics, JqSemantics, YqSemantics,
 };
 use super::eval_generic::{
     ireduce_node_read_tuple, yq_has_flat_built_once_stage, yq_once_wrapper_body,
@@ -4662,6 +4662,9 @@ struct Parser<'a> {
     /// yq mode (#8439, #8491): monotonic counter for unique synthetic `%key context N` bindings
     /// so nested fan-out pipes and traversals never shadow each other.
     yq_key_context_seq: usize,
+    /// yq mode (#9655): whether a bracket was written directly after a `parent` or `parent(n)`
+    /// (`parent["k"]`), which yq tells from `parent.k` and the tree does not.
+    yq_parent_bracket: bool,
 }
 
 /// Where one ordinary function call's identifier begins in the filter source
@@ -7172,6 +7175,7 @@ impl<'a> Parser<'a> {
             in_yq_forty_rhs: false,
             yq_forty_saw_as: false,
             yq_key_context_seq: 0,
+            yq_parent_bracket: false,
         }
     }
 
@@ -16623,6 +16627,10 @@ impl<'a> Parser<'a> {
                     }
                 }
                 Some('[') => {
+                    self.yq_parent_bracket |= matches!(
+                        chain.as_slice(),
+                        [Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))]
+                    );
                     let bracket =
                         self.parse_index_bracket_with_optional(if dotted { "." } else { "" })?;
                     let bracket = self.keep_string_key_after_sum_or_merge(&chain, bracket);
@@ -19120,6 +19128,7 @@ fn finish_program(mut parser: Parser<'_>) -> Result<Program, Vec<ParseError>> {
             if parser.mode == ParserMode::Yq {
                 parser.refuse_yq_min_max_writes()?;
                 program.expr = yq_finish_expr(program.expr);
+                yq_settle_parent_steps(&mut program.expr, parser.yq_parent_bracket);
             }
             Ok(program)
         } else {

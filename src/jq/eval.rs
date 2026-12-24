@@ -75041,16 +75041,9 @@ fn reads_place(cond: &Expr) -> bool {
 /// allow-list: a call, a binding, a write, `parents` (a `label`) or a metadata reader is not placed.
 ///
 /// Nor is a `parent` with a step right behind it: yq finds nothing at `parent["k"]`, `parent[0]` and
-/// `parent[]`, which parse here as `parent.k`, `parent.[0]` and `parent.[]` do.
-#[cfg(feature = "std")]
+/// `parent[]`, which parse here as `parent.k`, `parent.[0]` and `parent.[]` do. The parser writes the
+/// dotted ones as `(parent).k` where it can tell ([`yq_settle_parent_steps`], #9655).
 fn place_select_condition(stage: &Expr) -> Option<&Expr> {
-    fn steps(e: &Expr) -> bool {
-        match e {
-            Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
-            Expr::Pipe(stages) => stages.first().is_some_and(steps),
-            _ => false,
-        }
-    }
     let Expr::Builtin(Builtin::Select(cond)) = stage else {
         return None;
     };
@@ -75081,14 +75074,108 @@ fn place_select_condition(stage: &Expr) -> Option<&Expr> {
                 )
         )
     };
-    let steps_from_parent = |e: &Expr| {
-        matches!(e, Expr::Pipe(stages) if stages.windows(2).any(|pair| {
-            matches!(pair[0], Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)))
-                && steps(&pair[1])
-        }))
-    };
-    (reads_place(cond) && !any_subexpr(cond, &mut |e| !plain(e) || steps_from_parent(e)))
+    (reads_place(cond) && !any_subexpr(cond, &mut |e| !plain(e) || steps_from_climb(e, false)))
         .then_some(&**cond)
+}
+
+/// Whether `stage` is a bare `parent` or `parent(n)`.
+const fn is_parent_climb(stage: &Expr) -> bool {
+    matches!(stage, Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)))
+}
+
+/// Whether `stage` starts with a field, an index or `[]`.
+fn starts_with_step(stage: &Expr) -> bool {
+    match stage {
+        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+        Expr::Pipe(stages) => stages.first().is_some_and(starts_with_step),
+        _ => false,
+    }
+}
+
+/// Whether `e` is a pipe with a step right behind a `parent` or `parent(n)`, one in parentheses
+/// too with `grouped`.
+fn steps_from_climb(e: &Expr, grouped: bool) -> bool {
+    matches!(e, Expr::Pipe(stages) if stages.windows(2).any(|pair| {
+        let climb = if grouped { unwrap_paren(&pair[0]) } else { &pair[0] };
+        is_parent_climb(climb) && starts_with_step(&pair[1])
+    }))
+}
+
+/// Write `parent.k` as `(parent).k`, which reads the same, in the conditions that
+/// [`place_select_condition`] then takes (#9655): those of the `select`s in the paths of the root
+/// writes [`yq_root_place_selects`] looks at. Everything else in `program` stays as parsed.
+///
+/// Not in a program with a bracket written directly after a `parent` (`bracketed`): `parent["k"]` has
+/// the tree of `parent.k`, and yq does not read the parent there. A condition of such a program with a
+/// step behind `parent` passes nothing, as yq's does over a scalar: asked of the bare value, where
+/// `parent` is empty, `parent["k"] != "x"` would pass every node. One with the step on the
+/// right of a comparison (`"x" != parent["k"]`) passes every node in yq too, and stays.
+#[cold]
+#[inline(never)]
+pub(crate) fn yq_settle_parent_steps(program: &mut Expr, bracketed: bool) {
+    fn group(e: &Expr) -> Expr {
+        let Expr::Pipe(stages) = e else {
+            return map_subexprs(e, &mut group);
+        };
+        let grouped: Vec<Expr> = stages
+            .iter()
+            .enumerate()
+            .map(|(at, stage)| {
+                let dotted =
+                    is_parent_climb(stage) && stages.get(at + 1).is_some_and(starts_with_step);
+                if dotted {
+                    Expr::Paren(Box::new(stage.clone()))
+                } else {
+                    group(stage)
+                }
+            })
+            .collect();
+        Expr::Pipe(grouped.into())
+    }
+    fn passes_nothing(cond: &Expr) -> bool {
+        let steps = |e: &Expr| any_subexpr(e, &mut |part| steps_from_climb(part, false));
+        steps(cond)
+            && !any_subexpr(cond, &mut |e| {
+                matches!(e, Expr::Compare { left, right, .. }
+                    if !steps(left) && steps(right))
+            })
+    }
+    fn in_path(e: &mut Expr, bracketed: bool) {
+        match e {
+            Expr::Paren(inner) => in_path(inner, bracketed),
+            Expr::Pipe(stages) => stages
+                .iter_mut()
+                .for_each(|stage| in_path(stage, bracketed)),
+            Expr::Builtin(Builtin::Select(cond)) if bracketed => {
+                if passes_nothing(cond) {
+                    **cond = Expr::Literal(Literal::Bool(false));
+                }
+            }
+            Expr::Builtin(Builtin::Select(_)) => {
+                let grouped = group(e);
+                if place_select_condition(&grouped).is_some() {
+                    *e = grouped;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Whether what `expr` answers is the document still, as in `yq_root_place_selects`.
+    fn in_writes(expr: &mut Expr, bracketed: bool) -> bool {
+        match expr {
+            Expr::Paren(inner) => in_writes(inner, bracketed),
+            Expr::Pipe(stages) => stages.iter_mut().all(|stage| in_writes(stage, bracketed)),
+            Expr::Assign { path, .. }
+            | Expr::Update { path, .. }
+            | Expr::CompoundAssign { path, .. } => {
+                in_path(path, bracketed);
+                true
+            }
+            Expr::Identity | Expr::Builtin(Builtin::Del(_)) => true,
+            _ => false,
+        }
+    }
+    in_writes(program, bracketed);
 }
 
 /// Every [`place_select_condition`] stage of the path of a write whose input is the document's root
@@ -116955,6 +117042,17 @@ pub fn yq_condition_reads_differently_on_owned(cond: &Expr, shape: OwnedDocument
         || (needs.aliases_or_merge_keys && shape.aliases_or_merge_keys)
 }
 
+/// `cond` with each `parent` and `parent(n)` read as `.`, so that [`yq_condition_shape_needs`] takes
+/// `(parent).f == true` for the comparison of a node's own value it is (#9655).
+#[doc(hidden)]
+pub fn yq_climbs_as_nodes(cond: &Expr) -> Expr {
+    if is_parent_climb(cond) {
+        Expr::Identity
+    } else {
+        map_subexprs(cond, &mut yq_climbs_as_nodes)
+    }
+}
+
 /// Which parts of an [`OwnedDocumentShape`] a values-only `select` condition consults (#8020):
 /// each field is `true` when the condition holds an operator
 /// [`yq_condition_reads_differently_on_owned`] reads that part for. The document route measures
@@ -118902,7 +119000,8 @@ fn resolve_yq_parent_write_sink<'a, S: EvalSemantics>(
 ///   ([`yq_filtered_target_creation`]): yq creates the missing ones before any condition runs, and
 ///   the document here would not show them;
 /// - the document has no alias and no merge key, and spells no scalar in a way that yq compares
-///   differently ([`yq_condition_reads_differently_on_owned`]).
+///   differently ([`yq_condition_reads_differently_on_owned`]); [`yq_place_select_passes`] asks this
+///   of a condition with a step behind `(parent)`.
 #[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
@@ -118925,7 +119024,8 @@ fn yq_place_root(expr: &Expr, input: &OwnedValue) -> Option<Rc<OwnedValue>> {
         .filter(|stage| {
             place_select_condition(stage).is_some_and(|cond| {
                 yq_root_selects::holds(stage)
-                    && !yq_condition_reads_differently_on_owned(cond, shape)
+                    && (any_subexpr(cond, &mut |e| steps_from_climb(e, true))
+                        || !yq_condition_reads_differently_on_owned(cond, shape))
             })
         })
         .count();
@@ -118960,6 +119060,16 @@ fn yq_place_select_passes(
     let (at, root) = (frame.at.as_ref()?, frame.yq_place_root.as_ref()?);
     if !reads_place(cond) {
         return None;
+    }
+    // #9655: where yq would compare the text of a boolean, a condition with a step behind `(parent)`
+    // passes nothing. On the bare value that step is empty, and `(parent).k != "x"` would pass all.
+    if any_subexpr(cond, &mut |e| steps_from_climb(e, true))
+        && yq_condition_reads_differently_on_owned(
+            &yq_climbs_as_nodes(cond),
+            yq_owned_document::current(),
+        )
+    {
+        return Some(Ok(false));
     }
     let select = Expr::Builtin(Builtin::Select(Box::new(cond.clone())));
     let rewritten = super::eval_generic::path_context_at_resolvable_past_writes(&select);
