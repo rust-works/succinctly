@@ -9249,7 +9249,10 @@ The other formats yq lists (`hcl`; `-p hcl` is a recorded refusal under ADR-0018
 Six rows differ from yq v4.53.3, each pinned out of `tests/yq_cli/i6850.rs`:
 
 - `@props` and `to_props` write the comments of the nodes a copied or constructed value was made from (`{"z": .a} | @props`, `[.a] | to_props`), as yq does, except as follows (#6933).
-  An object `+` (`{"z": .a} + {"y": .b} | @props`) writes none, where yq keeps them.
+  An object `+` of two mappings the filter builds writes them too (`{"z": .a} + {"y": .b} | @props`), and so does the YAML of such a sum on the routes that print a built value (`{"z": .a} as $v | $v + {"y": .b}`).
+  In both, the entries that come from a mapping read whole from the document (`.m + {"y": .b}`) get none, nor does any entry of a sum with a repeated key or a copied `<<`, or of a small mapping added to one of more than 1,024 entries.
+  A sequence or mapping that overwrites the first entry of the left operand from a later entry of the right one (`{"x": .a} + {"y": .b, "x": .m}`) gets none either, and in the YAML a flow mapping after the first entry prints as a block.
+  An object `*` (`{"z": .a} * {"y": .b} | @props`) writes none, where yq keeps them.
   Some head comments of a sequence item are missing, as is the blank line yq keeps where one stands under a head comment, and a TOML file's head comments may differ.
   Comments of the value's own root, such as a document's head comment on a copied document (`{"z": .} | .z | @props`), are not written where yq does write them.
   A run with no presentation handles, such as a write, `--eval-all` or a JSON input, writes none.

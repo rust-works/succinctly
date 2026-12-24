@@ -8839,6 +8839,52 @@ pub(crate) fn concat_with_elem_sources(
     with_elem_sources(OwnedValue::Array(a), refs)
 }
 
+/// The source of `a + b` for two mappings, at least one of which carries a source (ADR-0030 P2,
+/// #6933): the per-entry handles beside the sum's entries. yq's `+` copies the right operand's
+/// value node over an entry both hold, so that entry names the right side's node, or none where the
+/// right side's value is no node, and never the left one's. The caller has ruled out a repeated key
+/// in `a` and keys that differ by type only, so the sum's entries are `a`'s and then `b`'s new ones.
+///
+/// `None`, and the sum prints as it did, where the entries would not line up (a repeated key in
+/// `b`), for a copied merge key, and for a small mapping added to a large one: a fold that adds an
+/// entry at a time would copy the table at every step.
+#[cold]
+#[inline(never)]
+pub(crate) fn added_entry_sources(
+    a: &ObjectMapOf<OwnedValue>,
+    b: &ObjectMapOf<OwnedValue>,
+) -> Option<Rc<NodeSource>> {
+    /// Up to this many entries the table is copied whatever the size of `b`.
+    const SMALL: usize = 1024;
+    let grows_slowly = a.len() > SMALL && a.len() / 16 > b.len();
+    if grows_slowly || b.has_shadows() || a.has_copied_merge() || b.has_copied_merge() {
+        return None;
+    }
+    let mut refs = match a.source().and_then(|src| src.elem_refs(a.len())) {
+        Some(refs) => refs.to_vec(),
+        None => alloc::vec![None; a.len()],
+    };
+    let added = b.source().and_then(|src| src.elem_refs(b.len()));
+    for (from, (key, value)) in b.iter().enumerate() {
+        let src = added.and_then(|added| added[from]);
+        match a.get_index_of(key) {
+            // yq prints a flow mapping as a block, without its comment, once it was built into an
+            // entry after the first. The printer goes by the entry's position in the sum, so a
+            // container that moves to the front names no node.
+            Some(0)
+                if from > 0 && matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) =>
+            {
+                refs[0] = None;
+            }
+            Some(at) => refs[at] = src,
+            None => refs.push(src),
+        }
+    }
+    refs.iter()
+        .any(Option::is_some)
+        .then(|| Rc::new(NodeSource::origin(0, 0).with_elems(refs.into())))
+}
+
 /// The handles of an object construction's entries so far, one for each pair of its accumulator
 /// (ADR-0030 P2, #5429): an entry whose value was copied from a node names that node. Kept only
 /// when `ON` ([`entry_stamps_wanted`]); `EntryStamps<false>` is empty and its methods compile to
