@@ -483,6 +483,9 @@ pub enum NodePosChildren {
 pub struct NodePos {
     pub pos: (usize, usize),
     pub children: NodePosChildren,
+    /// On the root: the identity of the document that has each node where it was read, after only
+    /// writes that keep them there (#4712). `0` for none.
+    pub settled: u64,
 }
 
 /// Whether an owned position stands on a key emitted by `key` (#2471, #9467).

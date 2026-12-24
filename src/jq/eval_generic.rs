@@ -16967,9 +16967,9 @@ mod update_pos {
     use super::{
         ambient_json_sourced, ambient_source_position, dom_roots, eval_each_owned,
         expr_reads_value_pos_builtin, key_display_string, stage_passes_input_through, strip_parens,
-        ArithOp, AssignOp, Builtin, Demand, DocumentCursor, DocumentElements, DocumentFields,
-        DocumentValue, Expr, NodePos as PosNode, NodePosChildren as PosChildren, OwnedValue,
-        Reentry, YqSemantics, MAX_NESTING_DEPTH,
+        yq_write_keeps_positions, ArithOp, AssignOp, Builtin, Demand, DocumentCursor,
+        DocumentElements, DocumentFields, DocumentValue, Expr, NodePos as PosNode,
+        NodePosChildren as PosChildren, OwnedValue, Reentry, YqSemantics, MAX_NESTING_DEPTH,
     };
     use alloc::borrow::Cow;
     use alloc::boxed::Box;
@@ -17236,6 +17236,7 @@ mod update_pos {
         }
     }
 
+    /// `settled` names what `stage` made, where each node of its input was where it was read.
     #[cold]
     #[inline(never)]
     pub(super) fn transform_at(
@@ -17244,7 +17245,11 @@ mod update_pos {
         stage: &Expr,
         io: (&OwnedValue, &OwnedValue),
         at_root: bool,
+        settled: Option<u64>,
     ) -> Rc<PosNode> {
+        tree.settled = settled
+            .filter(|_| at_root && anc.is_empty() && yq_write_keeps_positions(stage, io.0))
+            .unwrap_or(0);
         if let Some(t) = anc.iter().try_fold(&mut tree, |n, (_, s)| n.step_mut(s)) {
             transform_node(stage, io, t, at_root);
         }
@@ -17365,7 +17370,11 @@ mod update_pos {
                 PosChildren::None
             }
         };
-        PosNode { pos, children }
+        PosNode {
+            pos,
+            children,
+            settled: 0,
+        }
     }
 
     #[cold]
@@ -17443,6 +17452,7 @@ mod update_pos {
         _: &Expr,
         _: (&OwnedValue, &OwnedValue),
         _: bool,
+        _: Option<u64>,
     ) -> Rc<NodePos> {
         Rc::new(t)
     }
@@ -33822,6 +33832,7 @@ fn wrap_pos_at_chain(chain: &AncestorChain, mut cur: NodePos) -> NodePos {
         cur = NodePos {
             pos: (0, 0),
             children: NodePosChildren::Map(vec![(key, (0, 0), cur)]),
+            settled: 0,
         };
     }
     cur
@@ -33939,6 +33950,7 @@ fn cursor_origin_to_owned<C: DocumentCursor>(
                             NodePos {
                                 pos: (0, 0),
                                 children: NodePosChildren::Seq(items),
+                                settled: 0,
                             },
                         )))
                     })
@@ -79435,8 +79447,13 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
                             .as_ref()
                             .is_none_or(|b| b.document_parent().is_none());
                     let a = &out_id.ancestors;
-                    out_id.pos_tree =
-                        Some(update_pos::transform_at(t, a, stage, (value, output), r));
+                    let from_settled = out_id
+                        .pos_tree
+                        .as_ref()
+                        .map_or(id.exact, |tree| tree.settled == id.root);
+                    let settled = from_settled.then_some(out_id.root);
+                    let io = (value, output);
+                    out_id.pos_tree = Some(update_pos::transform_at(t, a, stage, io, r, settled));
                 }
             }
             out_id
@@ -83953,7 +83970,15 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
             || (id.has_yq_exact_node() && expr_reads_any_yq_node_getter(p))
     };
     let resolve = |p: &Expr| resolve_yq_write_path_expr(p, value, id, optional, escaped);
-    let select = |p: &Expr, asked| resolve_yq_selected_target(p, value, id, asked, escaped);
+    let select =
+        |p: &Expr, asked| resolve_yq_selected_target(p, value, id, (asked, false), escaped);
+    let settled = || {
+        id.pos_tree
+            .as_ref()
+            .is_some_and(|tree| tree.settled == id.root)
+            // A merged member stands among the others here, and not in yq.
+            && id.base.is_some_and(|c| !c.may_have_merge_keys())
+    };
     let resolved = match raw {
         Expr::Assign { path, value: rhs } if has_meta(path) => select(path, false)
             .map_or_else(|| resolve(path), |t| Ok(Some(t)))?
@@ -83965,22 +83990,31 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
             op,
             path,
             value: rhs,
-        } if has_meta(path) => resolve(path)?.map(|path| Expr::CompoundAssign {
-            op: *op,
-            path: Box::new(path),
-            value: rhs.clone(),
-        }),
-        Expr::Update { path, filter } if has_meta(path) => {
-            resolve(path)?.map(|path| Expr::Update {
+        } if has_meta(path) => (settled() && yq_update_selects_by_position(raw, value))
+            .then(|| select(path, false))
+            .flatten()
+            .map_or_else(|| resolve(path), |t| Ok(Some(t)))?
+            .map(|path| Expr::CompoundAssign {
+                op: *op,
                 path: Box::new(path),
-                filter: filter.clone(),
-            })
+                value: rhs.clone(),
+            }),
+        Expr::Update { path, filter } if has_meta(path) => {
+            let scalars = matches!(strip_parens(filter), Expr::Arithmetic { .. });
+            (settled() && yq_update_selects_by_position(raw, value))
+                .then(|| resolve_yq_selected_target(path, value, id, (false, scalars), escaped))
+                .flatten()
+                .map_or_else(|| resolve(path), |t| Ok(Some(t)))?
+                .map(|path| Expr::Update {
+                    path: Box::new(path),
+                    filter: filter.clone(),
+                })
         }
         Expr::Builtin(Builtin::Del(path)) if has_meta(path) => select(path, false)
             .map_or_else(|| resolve(path), |t| Ok(Some(t)))?
             .map(|path| Expr::Builtin(Builtin::Del(Box::new(path)))),
-        // The comment passes ask which nodes a `=` or `del` writes with its target in parentheses,
-        // and with none for a `|=`, which runs as written.
+        // The comment passes ask which nodes a write selects with its target in parentheses, and
+        // with none for a `|=` that runs as written.
         Expr::Builtin(Builtin::Path(path)) if matches!(**path, Expr::Paren(_)) => {
             select(path, true).map(|path| Expr::Builtin(Builtin::Path(Box::new(path))))
         }
@@ -83989,7 +84023,176 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
     Ok(resolved.map(Box::new))
 }
 
-/// The target of a `=` or `del` after an earlier write, `.a[] | select(line == 3) | .x`, as the
+/// The stages of `expr`, out of their parentheses and nested pipes.
+fn yq_flat_stages<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match strip_parens(expr) {
+        pipe @ Expr::Pipe(stages) if !pipe.is_yq_dotless_sentinel() => {
+            for stage in stages {
+                yq_flat_stages(stage, out);
+            }
+        }
+        stage => out.push(stage),
+    }
+}
+
+/// The node that the fields `steps` name in `input`. `None` where one is missing, is a wildcard, or
+/// is a member of a mapping with a repeated key.
+fn yq_plain_member<'v>(input: &'v OwnedValue, steps: &[&Expr]) -> Option<&'v OwnedValue> {
+    steps.iter().try_fold(input, |at, step| match (at, step) {
+        (OwnedValue::Object(fields), Expr::Field(name))
+            if !fields.has_shadows() && !name.contains(['*', '?']) =>
+        {
+            fields.get(name.as_str())
+        }
+        _ => None,
+    })
+}
+
+fn is_non_null_literal(expr: &Expr) -> bool {
+    matches!(strip_parens(expr), Expr::Literal(literal) if *literal != Literal::Null)
+}
+
+/// Whether every node of `input` is still where it was read once `stage` has written it, by its
+/// syntax and `input` alone (#4712): `.`, or `PATH = LITERAL` for fields `PATH` of a scalar there.
+/// Neither the literal nor the scalar is `null`.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn yq_write_keeps_positions(stage: &Expr, input: &OwnedValue) -> bool {
+    let (path, value) = match strip_parens(stage) {
+        Expr::Identity => return true,
+        Expr::Assign { path, value } => (path, value),
+        _ => return false,
+    };
+    let mut steps = Vec::new();
+    yq_flat_stages(path, &mut steps);
+    is_non_null_literal(value)
+        && yq_plain_member(input, &steps).is_some_and(|node| {
+            !matches!(
+                node,
+                OwnedValue::Null | OwnedValue::Array(_) | OwnedValue::Object(_)
+            )
+        })
+}
+
+/// Whether the run is one [`yq_update_selects_by_position`] may answer for.
+static LINE_UPDATES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Decides once per run whether an update of `program` may select by position (#4712): the
+/// program's own stages are `.` and `=` of a literal up to its first other one, which is that
+/// update, and nothing in it reads another file. `reads_yaml`: whether the lines of the run's
+/// nodes are those of its input. The text that TOML, XML and the like are read through has others,
+/// and in yq they have none.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn set_yq_line_updates(program: &Expr, reads_yaml: bool) {
+    let mut stages = Vec::new();
+    yq_flat_stages(program, &mut stages);
+    let first = stages.iter().find(|stage| match stage {
+        Expr::Assign { value, .. } => !is_non_null_literal(value),
+        stage => !matches!(stage, Expr::Identity),
+    });
+    let listed = reads_yaml
+        && matches!(
+            first,
+            Some(Expr::Update { .. } | Expr::CompoundAssign { .. })
+        )
+        && !any_subexpr(program, &mut |e| {
+            matches!(e, Expr::Builtin(Builtin::Load(..) | Builtin::EvalExpr(..)))
+        });
+    LINE_UPDATES.store(listed, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `update`, a `|=` (`with(..)` is one) or a compound assignment, selects by the positions
+/// of `input` where every write before it [keeps them](yq_write_keeps_positions) (#4712). The
+/// evaluator and the CLI's comment passes both ask this. Any other update runs as written, each
+/// position in its target being `0`.
+///
+/// - The target is fields that are there, at most one `[]`, and `select`s. A condition is made of
+///   `line`, `column`, `.`, literals, comparisons, `and`, `or` and `not`.
+/// - The right side is a literal, `. + LITERAL` (or `-`, `*`), or `=`, `+=`, `-=` and `*=` of a
+///   literal to fields.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn yq_update_selects_by_position(update: &Expr, input: &OwnedValue) -> bool {
+    fn condition(cond: &Expr) -> bool {
+        match strip_parens(cond) {
+            Expr::Literal(_)
+            | Expr::Identity
+            | Expr::Not
+            | Expr::Builtin(Builtin::Line | Builtin::Column) => true,
+            Expr::Compare { left, right, .. } | Expr::And(left, right) | Expr::Or(left, right) => {
+                condition(left) && condition(right)
+            }
+            Expr::Pipe(stages) => stages.iter().all(condition),
+            _ => false,
+        }
+    }
+    fn target(path: &Expr, input: &OwnedValue) -> bool {
+        let mut stages = Vec::new();
+        yq_flat_stages(path, &mut stages);
+        let fields = stages
+            .iter()
+            .take_while(|stage| matches!(stage, Expr::Field(_)));
+        let (fields, mut rest) = stages.split_at(fields.count());
+        let Some(node) = yq_plain_member(input, fields) else {
+            return false;
+        };
+        if let [Expr::Iterate, selecting @ ..] = rest {
+            if matches!(node, OwnedValue::Object(map) if map.has_shadows()) {
+                return false;
+            }
+            rest = selecting;
+        }
+        !rest.is_empty()
+            && rest.iter().all(
+                |stage| matches!(stage, Expr::Builtin(Builtin::Select(cond)) if condition(cond)),
+            )
+    }
+    fn writes(filter: &Expr) -> bool {
+        match strip_parens(filter) {
+            Expr::Pipe(stages) => stages.iter().all(writes),
+            Expr::Assign { path, value }
+            | Expr::CompoundAssign {
+                op: AssignOp::Add | AssignOp::Sub | AssignOp::Mul(_),
+                path,
+                value,
+            } => {
+                let mut steps = Vec::new();
+                yq_flat_stages(path, &mut steps);
+                let plain = |step: &&Expr| match step {
+                    Expr::Identity => true,
+                    Expr::Field(name) => !name.contains(['*', '?']),
+                    _ => false,
+                };
+                steps.iter().all(plain) && is_non_null_literal(value)
+            }
+            _ => false,
+        }
+    }
+    let selects = match strip_parens(update) {
+        Expr::Update { path, filter } => {
+            let computes = matches!(strip_parens(filter),
+                Expr::Arithmetic {
+                    op: ArithOp::Add | ArithOp::Sub | ArithOp::Mul(_),
+                    left,
+                    right,
+                } if matches!(strip_parens(left), Expr::Identity) && is_non_null_literal(right));
+            (is_non_null_literal(filter) || computes || writes(filter)) && target(path, input)
+        }
+        Expr::CompoundAssign {
+            op: AssignOp::Add | AssignOp::Sub | AssignOp::Mul(_),
+            path,
+            value,
+        } => is_non_null_literal(value) && target(path, input),
+        _ => false,
+    };
+    selects && LINE_UPDATES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The target of a write after an earlier write, `.a[] | select(line == 3) | .x`, as the
 /// paths it selects, `.a[1] | .x` (#4712). The write itself runs over a value, where every line is
 /// `0`: `del(.a[0]) | del(.a[] | select(line < 2))` would delete each element.
 ///
@@ -83999,14 +84202,15 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
 /// own position, with at most one field after that, and each selected node is there,
 /// below the input, under a name that can be spelled as a literal. A node below another selected one is left out:
 /// yq writes it too, where the write above it has already replaced or removed it. `asked`: for
-/// `path(..)`, which is not to raise where nothing is selected.
+/// `path(..)`, which is not to raise where nothing is selected. `scalars`: only where each node
+/// written is one, as arithmetic in a `|=` loses the positions below the node.
 #[cold]
 #[inline(never)]
 fn resolve_yq_selected_target<V: DocumentValue>(
     path: &Expr,
     value: &OwnedValue,
     id: &OwnedIdentity<V>,
-    asked: bool,
+    (asked, scalars): (bool, bool),
     escaped: &core::cell::RefCell<Option<Control>>,
 ) -> Option<Expr> {
     fn reads_pos(e: &Expr) -> bool {
@@ -84077,6 +84281,7 @@ fn resolve_yq_selected_target<V: DocumentValue>(
                 exact &= !below.is_empty()
                     && below.iter().all(&spelled)
                     && (rest.is_empty() || matches!(*node, OwnedValue::Object(_)));
+                exact &= !scalars || !matches!(*node, OwnedValue::Array(_) | OwnedValue::Object(_));
                 let steps: Vec<OwnedValue> = below.iter().map(|(_, step)| step.clone()).collect();
                 // Parents come before what is below them.
                 let covered = selected
@@ -85601,6 +85806,7 @@ fn owned_identity_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
                         stage,
                         (&inp, output),
                         r,
+                        Some(oid.root),
                     ))
                 });
             }

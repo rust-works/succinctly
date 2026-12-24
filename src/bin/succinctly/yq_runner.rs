@@ -1109,6 +1109,9 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         .then(|| jq::enter_yq_run_reemit_scope(&program.expr));
     // #8174: decided on the program as written, before the `-o` encoder is piped on.
     let _alias_refusal = jq::enter_alias_refusal_scope(Some(&program.expr));
+    // #4712: `--eval-all` reads a rebuilt document, with each alias expanded.
+    let reads_yaml = transcoded_input().is_none() && !args.eval_all;
+    jq::set_yq_line_updates(&program.expr, reads_yaml);
     // #7154, #7180: decide once per run whether per-node yq origin tracking is observable.
     let _origin_tracking = jq::enter_yq_origin_tracking_scope(
         &program.expr,
