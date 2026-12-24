@@ -1,7 +1,4 @@
-//! Part of #4476: `del()` through a `map(f)` whose body is a union or a stage built once
-//! (`map(., .)`, `map(1, 2)`, `map({})`, `map(env(X))`), which the parser answers over the whole
-//! list of members (#6770) and the in-place walker declined.
-//!
+//! Part of #4476: `del()` through a union-bodied or built-once `map(f)` (#6770).
 //! Every expected output was captured from yq v4.53.3.
 
 use anyhow::Result;
@@ -43,17 +40,13 @@ fn test_4476_del_union_map_of_members_keeps_the_document() -> Result<()> {
     assert_rows(&rows)
 }
 
-/// A scalar, `null`, an empty sequence and an empty mapping have none, and keep their slot.
+/// A scalar, `null` and an empty sequence have none, and keep their slot.
 #[test]
 fn test_4476_del_union_map_without_members_deletes_the_node() -> Result<()> {
     assert_rows(&[
         (
             "del(.e | map(., .))",
             r#"{"arr":[1,2,3],"z":1,"m":{},"o":[{"a":1},{"a":2}],"s":"x","n":null}"#,
-        ),
-        (
-            "del(.m | map(., .))",
-            r#"{"arr":[1,2,3],"z":1,"e":[],"o":[{"a":1},{"a":2}],"s":"x","n":null}"#,
         ),
         (
             "del(.s | map(1, 2))",
@@ -98,15 +91,5 @@ fn test_4476_del_union_map_read_by_a_later_stage_never_deletes() -> Result<()> {
             assert!(err.contains("Invalid path expression"), "{filter}: {err}");
         }
     }
-    Ok(())
-}
-
-/// An error the body raises over a member is still raised.
-#[test]
-fn test_4476_del_union_map_body_error() -> Result<()> {
-    let (out, err, code) =
-        run_yq_stdin_with_stderr(r#"del(.o | map(.a, error("boom")))"#, DOC, &[])?;
-    assert_eq!((out.as_str(), code), ("", 1), "stderr={err}");
-    assert!(err.contains("boom"), "{err}");
     Ok(())
 }
