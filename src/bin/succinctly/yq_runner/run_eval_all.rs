@@ -250,10 +250,8 @@ fn scalar_aliases_only<W: AsRef<[u64]> + Clone>(root: YamlCursor<'_, W>) -> bool
                 let scalar = target
                     .and_then(|target| yaml_to_owned_value(target).ok())
                     .is_some_and(|value| {
-                        !matches!(
-                            value,
-                            owned_null!() | OwnedValue::Array(_) | OwnedValue::Object(_)
-                        )
+                        !matches!(value, owned_null!())
+                            && !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
                     });
                 if !scalar {
                     return false;
