@@ -10,6 +10,14 @@ use anyhow::Result;
 
 use crate::run_yq_stdin;
 
+const EQUAL: &str = "\
+tmp: 0
+base: &b {restart: always}
+o: &o {restart: always, w: 6}
+mid: &m {<<: *b, q: 2}
+d: {<<: [*o, *m]}
+";
+
 const MANY: &str = "\
 base: &b {p: 1}
 o: &o {p: 4, q: 5, w: 6}
@@ -173,6 +181,15 @@ fn a_key_added_to_one_of_several_sources_is_not_null_9121() -> Result<()> {
         (".base.w = 9", r#"{"base":{"p":1,"w":9},"o":{"p":4,"q":5,"w":6},"mid":{"p":1,"w":9,"q":2},"d":{"p":1,"q":2,"w":9}}"#),
         (".base.p = 4 | .mid.w = 9 | .d.w", "6"),
         ("del(.base.p) | .mid.w = 9 | .d.w", "6"),
+    ])
+}
+
+#[test]
+#[rustfmt::skip]
+fn a_write_is_kept_where_two_sources_hold_equal_values_9121() -> Result<()> {
+    check(EQUAL, &[
+        (r#"del(.tmp) | .base.restart = "no" | .d.restart = "never" | .base.restart"#, r#""never""#),
+        (r#"del(.tmp) | .base.restart = "no" | del(.o.restart) | .d.restart"#, r#""no""#),
     ])
 }
 

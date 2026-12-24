@@ -139099,13 +139099,15 @@ fn refresh_merged_members(
                 }
             };
             // A key the value lists was copied from the winning source, unless that source only
-            // merged it: then the value may be another source's own key (#9121).
+            // merged it: then the value may be another source's own key. Where the node a write goes
+            // to holds the same value, the member follows that node, or the write is lost (#9121).
             let copied = nested
                 && m_post
                     .get(k.as_str())
                     .is_some_and(|v| v.identical(render_val))
                 && !alias_identity::position_key(&render_home)
-                    .is_some_and(|at| nodes.contains_key(&at));
+                    .is_some_and(|at| nodes.contains_key(&at))
+                && !get_value_at_path(post, &write_home).is_some_and(|v| v.identical(render_val));
             let read_through = unlisted && !copied;
             if read_through {
                 render_home.clone_from(&write_home);
