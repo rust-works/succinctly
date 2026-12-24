@@ -84,7 +84,9 @@ fn computed_target(stage: &Expr) -> Option<(&Expr, &Expr)> {
 /// those passes otherwise lose, and with no anchor or alias, through which a write reaches nodes
 /// its path does not name. `None` where one of the paths cannot be told ([`name_targets`]), and where
 /// more named items would make [`drop_replaced_tagged_text`] give up text it keeps beside a computed
-/// path: next to `with(P; write)`, or to a key that counts from the end (`.e["-1"] = 1`).
+/// path: next to `with(P; write)`, or to a key that counts from the end (`.e["-1"] = 1`). `None` too
+/// for a target through `parent` beside a `del` that may move items: the named chain puts the items'
+/// comments one off.
 #[cold]
 #[inline(never)]
 fn name_computed_targets(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Option<Expr> {
@@ -104,6 +106,11 @@ fn name_computed_targets(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> 
         // The copy passes would read the named form where a `del` names its item by a string index.
         || (may_move_items(expr) && collect_copy_chain(expr).is_some())
         || jq::walk::any_subexpr(expr, &mut from_end)
+        || (may_move_items(expr)
+            && stages
+                .iter()
+                .filter_map(computed_target)
+                .any(|(path, _)| reads_parent(path)))
     {
         return None;
     }
@@ -131,7 +138,9 @@ fn name_computed_targets(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> 
 /// than values (`select(line_comment == "x")`: `doc` holds no presentation), a number naming a
 /// mapping's key (`.m[.n]`, no string key), and a target around or inside another or the node
 /// `value` reads (`.d[.n] = .d`), which the write changes under the copy. All targets have to be at
-/// one depth, so that none can hold another, and no more than `most`.
+/// one depth, so that none can hold another, and no more than `most`. A path through `parent`
+/// (`(.d[0] | parent) = .z`) is asked as [`parent_write_targets`] asks it, and one that then names a
+/// key yq reads as no string (`.m[0]`) is left alone, since the value read back does not say which.
 fn name_targets(path: &Expr, value: &Expr, doc: &OwnedValue, most: usize) -> Option<Expr> {
     let reads_more_than_values = jq::walk::any_subexpr(path, &mut |e| {
         !matches!(
@@ -147,23 +156,36 @@ fn name_targets(path: &Expr, value: &Expr, doc: &OwnedValue, most: usize) -> Opt
                 | Expr::Optional(_)
                 | Expr::Pipe(_)
                 | Expr::Comma(_)
+                | Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))
         )
     });
     if reads_more_than_values || strip_parens(path) == strip_parens(value) {
         return None;
     }
-    let asked = Expr::Builtin(Builtin::Path(Box::new(path.clone())));
-    let targets = evaluate_input_quiet(doc, &asked)?
-        .iter()
-        .map(|found| {
-            let target = meta_path_from_value(found, doc)?;
-            let keys_are_strings = matches!(found, OwnedValue::Array(steps)
-            if steps.iter().zip(&target).all(|(step, named)| {
-                matches!(step, OwnedValue::String(_)) == matches!(named, MetaPathStep::Key(_))
-            }));
-            keys_are_strings.then_some(target)
-        })
-        .collect::<Option<Vec<_>>>()?;
+    let targets = if reads_parent(path) {
+        parent_write_targets(path, doc).filter(|targets| {
+            targets.iter().flatten().all(|step| match step {
+                MetaPathStep::Key(key) => {
+                    jq::yq_parse_int64(key).is_none()
+                        && matches!(resolve_plain_yq(key), ResolvedScalar::Str)
+                }
+                MetaPathStep::Index(_) => true,
+            })
+        })?
+    } else {
+        let asked = Expr::Builtin(Builtin::Path(Box::new(path.clone())));
+        evaluate_input_quiet(doc, &asked)?
+            .iter()
+            .map(|found| {
+                let target = meta_path_from_value(found, doc)?;
+                let keys_are_strings = matches!(found, OwnedValue::Array(steps)
+                if steps.iter().zip(&target).all(|(step, named)| {
+                    matches!(step, OwnedValue::String(_)) == matches!(named, MetaPathStep::Key(_))
+                }));
+                keys_are_strings.then_some(target)
+            })
+            .collect::<Option<Vec<_>>>()?
+    };
     let depth = targets.first()?.len();
     let source = static_nav_steps(value).map(|steps| meta_path_of(&steps));
     let nested = |target: &Vec<MetaPathStep>| {
