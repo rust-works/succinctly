@@ -342,8 +342,8 @@ pub(super) fn enter_gathered_front_matter(at: usize) {
 pub(super) type GatheredSource = (Vec<u8>, InputFormat, Option<Vec<u8>>, bool, usize);
 
 /// Reads each input source -- stdin if `input_files` is empty, else each
-/// file in listed order -- applying `--front-matter` (a no-op unless the
-/// flag is set, via [`apply_front_matter`]) and resolving its format, then
+/// file in listed order -- applying `--front-matter` to the first of them (#9209; a no-op
+/// unless the flag is set, via [`apply_front_matter`]) and resolving its format, then
 /// running the shared `--validate` guard. Shared by `--eval-all`,
 /// `--split-exp`, `--slurp`, and the default path, which all start from
 /// this identical stdin-or-per-file gather step; each `--front-matter`
@@ -408,34 +408,22 @@ pub(super) fn gather_input_sources(
                 }
                 Err(error) => return Err(error),
             };
+            // #9209: yq splits the first file only and reads every later one as plain YAML.
+            let split = front_matter.filter(|_| at == 0);
             let raw_bom = front_matter::leading_bom_len(&file_bytes) > 0;
             let Some((raw_bytes, resolved_format, had_bom)) = read_input_noting_empty_document(
                 file_bytes,
                 resolved_format,
                 input_files,
                 at,
-                front_matter.is_some(),
+                split.is_some(),
                 glue_leading_marker_for(eval_all, at),
             ) else {
                 continue;
             };
-            let (input_bytes, format, body) = match apply_front_matter(
-                raw_bytes,
-                resolved_format,
-                front_matter,
-                file_path,
-                raw_bom,
-            ) {
-                Ok(split) => split,
-                // #9202: a file that cannot be split fails the run after the files before it
-                // are evaluated, as one that cannot be read does.
-                Err(error) if defer_unreadable && !sources.is_empty() => {
-                    UNREADABLE_FILE_ERROR.with(|e| *e.borrow_mut() = Some(format!("{error:#}")));
-                    break;
-                }
-                Err(error) => return Err(error),
-            };
-            note_marked_front_matter(front_matter, raw_bom, at);
+            let (input_bytes, format, body) =
+                apply_front_matter(raw_bytes, resolved_format, split, file_path, raw_bom)?;
+            note_marked_front_matter(split, raw_bom, at);
             let input_bytes = substitute_json_utf8(input_bytes, format, output_format);
             if let Some(code) = yaml_validate_guard(&input_bytes, format, validate, Some(file_path))
             {

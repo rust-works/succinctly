@@ -24621,7 +24621,11 @@ fn test_front_matter_extract_allows_slurp_across_files() -> Result<()> {
         .output()?;
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout)?;
-    assert_eq!(stdout.trim(), r#"[{"title":"One"},{"title":"Two"}]"#);
+    // The second file is plain YAML, so its body is a document too (#9209).
+    assert_eq!(
+        stdout.trim(),
+        r#"[{"title":"One"},{"title":"Two"},"Body two"]"#
+    );
     Ok(())
 }
 
