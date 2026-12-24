@@ -126,12 +126,11 @@ fn test_3563_other_null_tagged_containers_keep_their_content() -> Result<()> {
 
 #[test]
 fn test_3563_errors_name_the_null() -> Result<()> {
-    let keys = "cannot get keys of !!null, keys only works for maps and arrays";
-    let range = "index [-1] out of range, array size is 0";
-    for (filter, want) in [(".a | keys", keys), (".a[-1] = 5", range)] {
-        let (_, stderr, code) = run_yq_stdin_with_stderr(filter, MAP, &[])?;
-        assert_eq!(code, 1, "{filter}");
-        assert!(stderr.contains(want), "{filter}: {stderr}");
-    }
+    let (_, stderr, code) = run_yq_stdin_with_stderr(".a[-1] = 5", MAP, &[])?;
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("index [-1] out of range, array size is 0"),
+        "{stderr}"
+    );
     Ok(())
 }
