@@ -69704,6 +69704,23 @@ fn yq_vivify_sequential_paths<S: EvalSemantics>(
     Ok(())
 }
 
+/// Drop the filtered targets that end at a `.[]` over a `<<` not listed beside a merge (#9700).
+///
+/// [`iterate_of_nothing_target`] leaves them out by itself, but below a prefix it is given the node
+/// there and cannot tell where in the document the merge is.
+#[cold]
+#[inline(never)]
+fn drop_iterations_over_a_merge(paths: &mut Vec<Expr>, doc: &OwnedValue) {
+    paths.retain(|path| {
+        let mut steps = Vec::new();
+        push_path_components(&mut steps, path);
+        let iterates = steps
+            .last()
+            .is_some_and(|step| matches!(unwrap_path_component(step).0, Expr::Iterate));
+        !(iterates && yq_creates_over_a_merge(path, doc))
+    });
+}
+
 fn yq_resolve_sequential_leaf<S: EvalSemantics>(
     expr: &Expr,
     doc: &mut OwnedValue,
@@ -69828,6 +69845,9 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
             .into_iter()
             .map(|p| prepend_prefix_path(prepend_pfx, p))
             .collect();
+        if !prepend_pfx.is_empty() && yq_pre_select_prefix(target_expr).is_some() {
+            drop_iterations_over_a_merge(&mut paths, doc);
+        }
         let mut alt_vivify: Vec<YqVivifyPath> = rel_alt
             .into_iter()
             .map(|mut vp| {
@@ -120645,7 +120665,8 @@ fn is_yq_grammar_subexpr(expr: &Expr, in_key: bool) -> bool {
 /// yq (#4401), `None` when the ordinary resolution applies: `PATH` a chain of static fields and
 /// indexes, then one `.[]`, then at least one `select` and only `select`s, over a value that is absent or `null` (the target
 /// is the static `PATH[]`, which the writer vivifies to `[]` and writes into zero elements, as it
-/// does for a lone `.a[] = v`) or a scalar (no target at all: yq leaves the document alone).
+/// does for a lone `.a[] = v`) or a scalar (no target at all: yq leaves the document alone). Nor is
+/// there one where `PATH` is a `<<` beside a merge ([`yq_creates_over_a_merge`], #9700).
 fn iterate_of_nothing_target(expr: &Expr, input: &OwnedValue) -> Option<Vec<Expr>> {
     /// The stages of a pipe, looking through the parentheses and nested pipes the parser leaves
     /// (`(.a[] | select(f))` is `Pipe([Pipe([a, .[]]), select(f)])`).
@@ -120702,9 +120723,15 @@ fn iterate_of_nothing_target(expr: &Expr, input: &OwnedValue) -> Option<Vec<Expr
         };
     }
     match current {
-        None | Some(owned_null!()) => Some(vec![Expr::Pipe(
-            stages[..=at].iter().map(|stage| (*stage).clone()).collect(),
-        )]),
+        None | Some(owned_null!()) => {
+            let target = Expr::Pipe(stages[..=at].iter().map(|stage| (*stage).clone()).collect());
+            // #9700: a `<<` beside a merge is not missing, so there is nothing to vivify.
+            Some(if yq_creates_over_a_merge(&target, input) {
+                Vec::new()
+            } else {
+                vec![target]
+            })
+        }
         Some(OwnedValue::Array(_) | OwnedValue::Object(_)) => None,
         Some(_) => Some(Vec::new()),
     }

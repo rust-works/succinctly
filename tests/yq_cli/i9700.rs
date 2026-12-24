@@ -37,6 +37,13 @@ fn a_filtered_write_at_a_merge_key_that_matches_nothing_keeps_the_merge_9700() -
         r#"(.m."<<" | select(has("k"))) = 5"#,
         r#"(.m."<<".a | select(. == 99)) = 5"#,
         r#"(.m."<<"[] | select(. == 99)) = 5"#,
+        r#"(.m."<<"[] | select(. == 99)) |= 5"#,
+        r#"(.m."<<"[] | select(. == 99)) += 5"#,
+        r#"(.m."<<"[] | select(. == 99)) line_comment = "x""#,
+        r#"(.m."<<"[] | parent | select(. == 99)) = 5"#,
+        r#"(.m."<<"[] | select(. == 99) | parent) = 5"#,
+        r#"with(.m."<<"[] | select(. == 99); . = 5)"#,
+        r#".m |= ((."<<"[] | select(. == 99)) = 5)"#,
         r#"(.m."<<" | parent | select(. == 99)) = 5"#,
         r#"(.m."<<" // .q | select(. == 99)) = 5"#,
         r#"(.m."<<" // .q | select(. == 99)) |= 5"#,
@@ -72,6 +79,16 @@ fn the_rest_of_the_document_is_written_beside_the_kept_merge_9700() -> Result<()
         (DOC, r#".n.z = 1 | (.m."<<" | select(. == 99)) = 5"#, "x: &x {a: 2}\nm:\n  !!merge <<: *x\n  c: 3\nn: {d: 1, z: 1}\n"),
     ];
     check(&rows, &[])?;
+    let c_written = "x: &x {a: 2}\nm:\n  !!merge <<: *x\n  c: 5\nn: {d: 1}\n";
+    #[rustfmt::skip]
+    let below_a_comma = [
+        (DOC, r#"(.n.d, (.m."<<"[] | select(. == 99))) = 5"#, "x: &x {a: 2}\nm:\n  !!merge <<: *x\n  c: 3\nn: {d: 5}\n"),
+        (DOC, r#"(.m | (.c, (."<<"[] | select(. == 99)))) = 5"#, c_written),
+        (DOC, r#"(.m | (.c, (."<<"[] | select(. == 99)))) |= 5"#, c_written),
+        (DOC, r#"(.m | (.c, (."<<" | select(. == 99)))) = 5"#, c_written),
+        (DOC, r#"((.m."<<"[] | select(. == 99)) // .q) = 5"#, "x: &x {a: 2}\nm:\n  !!merge <<: *x\n  c: 3\nn: {d: 1}\nq: 5\n"),
+    ];
+    check(&below_a_comma, &[])?;
     let json = "{\"x\":{\"a\":2},\"m\":{\"a\":2,\"c\":3},\"n\":{\"d\":1}}\n";
     check(
         &[(DOC, r#"(.m."<<" | select(. == 99)) = 5"#, json)],
@@ -86,6 +103,8 @@ fn a_merge_key_no_mapping_holds_is_still_created_9700() -> Result<()> {
     let rows = [
         (DOC, r#"(.zz."<<" | select(. == 99)) = 5"#, "x: &x {a: 2}\nm:\n  !!merge <<: *x\n  c: 3\nn: {d: 1}\nzz:\n  \"<<\": null\n"),
         (DOC, r#"(.zz."<<" | select(. == 99)) |= 5"#, "x: &x {a: 2}\nm:\n  !!merge <<: *x\n  c: 3\nn: {d: 1}\nzz:\n  \"<<\": null\n"),
+        (DOC, r#"(.zz."<<"[] | select(. == 99)) = 5"#, "x: &x {a: 2}\nm:\n  !!merge <<: *x\n  c: 3\nn: {d: 1}\nzz:\n  \"<<\": []\n"),
+        (DOC, r#"(.n | (.d, (."<<"[] | select(. == 99)))) = 5"#, "x: &x {a: 2}\nm:\n  !!merge <<: *x\n  c: 3\nn: {d: 5, \"<<\": []}\n"),
         (DOC, r#"(.n."<<" | select(. == 99)) = 5"#, "x: &x {a: 2}\nm:\n  !!merge <<: *x\n  c: 3\nn: {d: 1, \"<<\": null}\n"),
         ("m: {b: 1}\n", r#"(.m."<<" | select(. == 99)) = 5"#, "m: {b: 1, \"<<\": null}\n"),
         ("m: {b: 1}\n", r#".m |= ((."<<" | select(. == 99)) = 5)"#, "m: {b: 1, \"<<\": null}\n"),
