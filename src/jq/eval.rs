@@ -7186,6 +7186,7 @@ pub mod alias_identity {
     fn stale_aliases(tv: &super::Tracked) -> Option<Cow<'_, [BoundAlias]>> {
         (tv.yq_bind_slot.as_ref()?.stamp()?.writes != write_count())
             .then(|| bound_aliases_of(tv))?
+            .filter(|bound| !bound.is_empty())
     }
 
     fn resolve_nav_steps(expr: &Expr, pre: Option<&OwnedValue>) -> Option<Vec<OwnedValue>> {
@@ -9169,6 +9170,9 @@ pub mod alias_identity {
                         .map_or(ValueSource::Read(None), |idx| {
                             ValueSource::Linked(AliasLink::Group(idx))
                         }),
+                    BoundLink::Subtree(sub) if sub.is_empty() => {
+                        ValueSource::Read(bound_anchor(table, steps, bound))
+                    }
                     BoundLink::Subtree(_) => ValueSource::Built,
                 }
             };
@@ -9452,10 +9456,33 @@ pub mod alias_identity {
             }
             let mut out = Vec::new();
             extract_path_aliases(table, &[], &path, &mut out, 0);
-            (!out.is_empty()).then(|| BoundLink::Subtree(Rc::from(out)))
+            // An anchor of the document as read is known to be no alias: once a write ran, an
+            // alias may have moved into the anchor's position (#9135).
+            let is_anchor =
+                || !table.wrote.get() && table.groups.iter().any(|(def, _)| *def == path);
+            (!out.is_empty() || is_anchor()).then(|| BoundLink::Subtree(Rc::from(out)))
         })
         .flatten()
         .unwrap_or(BoundLink::Unknown)
+    }
+
+    /// The position of the anchor a variable was bound to before the filter's first write
+    /// (#9135): a write of the variable copies the node, whatever was written since, so it is
+    /// read as a node that is no alias. `None`, which leaves the table alone, where the variable
+    /// is not the whole anchored node as the document was read, where a `del` may have moved
+    /// positions (it drops `pristine`), and where the position is an alias or holds one by now.
+    #[cold]
+    #[inline(never)]
+    fn bound_anchor(
+        table: &AliasTable,
+        steps: &[YqBindStep],
+        bound: &OwnedValue,
+    ) -> Option<Vec<OwnedValue>> {
+        let path: Vec<OwnedValue> = steps.iter().map(bind_step_value).collect::<Option<_>>()?;
+        let key = position_key(&path)?;
+        (bind_slot_value(table.pristine.as_ref()?, steps) == Some(bound)
+            && !table.affects_alias_or_merge_key(&key))
+        .then_some(path)
     }
 
     /// The value at a variable's bound slot in `doc`, if the slot is there.
