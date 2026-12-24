@@ -133,6 +133,8 @@ pub(crate) enum BoundLink {
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     Alias(Vec<u8>, LiveAlias),
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    /// No alias itself, with these aliases and merged members inside it. With none, it is an
+    /// anchor bound before the filter's first write (#9135).
     Subtree(Rc<[BoundAlias]>),
 }
 
