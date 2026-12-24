@@ -1419,7 +1419,7 @@ fn writes_scalars_in_place(
 ) -> bool {
     let is_scalar = |v: &OwnedValue| !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_));
     let (Some(held), Some(now)) = (held, now) else {
-        return now.map_or(held.is_none(), is_scalar);
+        return now.map_or_else(|| held.is_none(), is_scalar);
     };
     match (steps.split_first(), held, now) {
         (Some((PathStep::Each, rest)), OwnedValue::Array(held), OwnedValue::Array(now)) => {
