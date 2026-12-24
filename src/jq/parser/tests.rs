@@ -3413,6 +3413,30 @@ fn test_yq_wildcard_in_a_key_list_9270() {
     }
 }
 
+/// #7193: a pattern after a key it matches reads the key that one creates; after keys that decide
+/// nothing about it, it is the pattern alone.
+#[test]
+fn test_yq_wildcard_after_a_key_it_matches_7193() {
+    let key_after = |s: &str| {
+        let Expr::IndexExpr { key, .. } = parse_with_mode(s, ParserMode::Yq).unwrap() else {
+            panic!("{s} is not an index");
+        };
+        assert!(key.is_yq_wildcard_key(), "{s}");
+        let Expr::Comma(parts) = *key else {
+            panic!("{s} has no list of keys");
+        };
+        parts.last().unwrap().clone()
+    };
+    for alone in [r#".["b", "a*"]"#, r#".["b*", "a*"]"#, r#".[1, "a*"]"#] {
+        assert_eq!(key_after(alone), Expr::yq_wildcard_keys("a*"), "{alone}");
+    }
+    let after = |earlier: &[&str]| Expr::yq_wildcard_keys_after(earlier, "a*", false);
+    assert_ne!(after(&["ab"]), Expr::yq_wildcard_keys("a*"));
+    assert_eq!(key_after(r#".["ab", "a*"]"#), after(&["ab"]));
+    assert_eq!(key_after(r#".["b", "ab", "ab", "a*"]"#), after(&["ab"]));
+    assert_eq!(after(&["ab"]).yq_wildcard_pattern(), Some("a*"));
+}
+
 #[test]
 fn test_yq_merge_flags_non_assign() {
     // Plain `*` still parses with default (all-false) flags.
