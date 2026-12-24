@@ -116,6 +116,15 @@ pub(super) fn evaluate_yaml_direct_keeping(
         build_yq_source_with_controls(source, after_bom, controls_no_head)
             .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?
     };
+    if let Some((nulled, text)) = without_written_null_containers(
+        expr,
+        &index,
+        streamed.as_deref().unwrap_or(&source[..len]),
+        (after_bom, controls_no_head),
+    ) {
+        index = nulled;
+        streamed = Some(text);
+    }
     index.render_merges_through_aliases_only(); // #4987, see the stdin site
     if controls_no_head && !mark_json_sourced {
         index.mark_read_without_header();
@@ -123,7 +132,6 @@ pub(super) fn evaluate_yaml_direct_keeping(
     note_synthesized_empty(&mut index); // #5008
     let bytes: &[u8] = streamed.as_deref().unwrap_or(&source[..len]);
     let root = index.root(bytes);
-    let through_nulls = split.is_none() && may_write_through_null_container(expr, &index, bytes);
 
     // YAML documents are wrapped in a sequence at the root
     let (docs, num_docs) = match root.value() {
@@ -156,23 +164,14 @@ pub(super) fn evaluate_yaml_direct_keeping(
                         SPLIT_NODES.with(|s| *s.borrow_mut() = Some((tok, enc, Vec::new())));
                         SplitNodesGuard
                     });
-                    let results = if through_nulls {
-                        let flags = AliasEvalFlags {
-                            need_comments,
-                            strip_style,
-                            sort_keys,
-                        };
-                        evaluate_through_null_containers(cursor, expr, sink, flags)?
-                    } else {
-                        evaluate_yaml_cursor(
-                            cursor,
-                            expr,
-                            sink,
-                            need_comments,
-                            strip_style,
-                            sort_keys,
-                        )?
-                    };
+                    let results = evaluate_yaml_cursor(
+                        cursor,
+                        expr,
+                        sink,
+                        need_comments,
+                        strip_style,
+                        sort_keys,
+                    )?;
                     let node_ids = _g
                         .and_then(|_| SPLIT_NODES.with(|s| s.borrow_mut().take()))
                         .map_or_else(Vec::new, |(_, _, n)| n);

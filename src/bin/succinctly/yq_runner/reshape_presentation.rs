@@ -1403,7 +1403,7 @@ fn paths_overlap(a: &[super::MetaPathStep], b: &[super::MetaPathStep]) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-fn land_meta_path<C: DocumentCursor>(root: &C, steps: &[super::MetaPathStep]) -> Option<C> {
+pub(super) fn land_meta_path<C: DocumentCursor>(root: &C, steps: &[super::MetaPathStep]) -> Option<C> {
     let mut at = *root;
     if at.is_alias() {
         return None;
