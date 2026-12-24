@@ -8331,10 +8331,11 @@ With two shortfalls yq names the inner operator and this the outer one (`.a | [-
 A pair group (`{("a": -.b)}`) is read again as a parenthesised expression when one of its pairs fails, so the refusal is that reading's `expected ')', found ':'`, where yq says `':' expects 2 args but there is 1`.
 Pinned in `tests/yq_cli/i8048.rs`.
 
-**A traversal straight after a zero-argument operator written with `()` ([#9176](https://github.com/rust-works/succinctly/issues/9176)):** one that starts with a `.` is read as yq reads it, on the operator's answer, and one that starts with a bracket is refused.
+**A traversal straight after a zero-argument operator written with `()` ([#9176](https://github.com/rust-works/succinctly/issues/9176)):** one that starts with a `.` is read as yq reads it, on the operator's answer.
 `.a | from_entries().b`, `.a | from_yaml().k[0]` and `.a | array_to_map().[1]` are `.a | from_entries | .b` and so on in both.
-yq applies a bracket straight after such an operator to the operator's input instead: `.a | length()[0]` is `.a[0] | length` there, and `.a | parent()[0]` is `.a[0] | parent`.
-`succinctly yq` refuses that as `bad expression`, as it refuses `length[0]`; write `.a[0] | length`, or `.a | length | .[0]` for the operator's answer.
+yq applies a bracket straight after such an operator to the operator's input instead: `.a | length()[0]` is `.a | .[0] | length` there.
+`succinctly yq` reads it so in a pipe stage after another, alone or first in parentheses, where a `.`, `|`, `,`, `and`, `or` or closing bracket follows the brackets and their keys are fixed (`[0]`, `["b"]`, `[1:]`, `[]`).
+Elsewhere (`length()[0] + 1`, `length()[.k]`), in an expression that writes, after `parent()` and after `to_json()`, `to_yaml()` and `to_xml()` it is refused as `bad expression`; write `.a[0] | length`, or `.a | length | .[0]` for the operator's answer.
 An operator yq itself traverses without the parentheses (`keys()[0]`, `sort()[0]`, `to_entries()[0]`) takes the bracket on its answer in both.
 yq's `min` and `max` bind looser than its `.`, so `.a | min().b` is `.a | .b | min` there, and `.a | (min().b, 7)` is `.a | .b | (min, 7)`.
 `succinctly yq` reads them so in a pipe stage after another, alone or first in parentheses, where a `|`, `,`, `and`, `or` or closing bracket follows the traversal and its keys are fixed (`.b`, `.b[0]`, `.b[1:]`, `.b[]`).
@@ -8347,7 +8348,7 @@ So a few expressions that yq answers and that write nothing are refused as well 
 `root().b` is refused as well, through which a write would be dropped here where yq makes it, and `to_json().b`, `to_yaml().b` and `to_xml().b`, which answer nothing in yq; write `root | .b`.
 A write through the traversal of a value the operator built (`(.a | from_entries().b) = 5`, `del(.a | from_yaml().b)`, `.a | tag().b = "x"`) leaves the document unchanged in yq and is an `Invalid path expression` error here, as it is through `from_entries | .b`.
 Through `length()`, `key()` and `to_string()` the write is a no-op here too, except that yq adds a missing `.zz` as `null`; yq's `to_props()`, `@json()` and `array_to_map()` also rewrite their input (aliases expanded, `null` to `[]`).
-Pinned in `tests/yq_cli/i9078.rs`, `tests/yq_cli/i9176.rs` and `tests/yq_cli/i9176_min_max.rs`.
+Pinned in `tests/yq_cli/i9078.rs`, `tests/yq_cli/i9176.rs`, `tests/yq_cli/i9176_min_max.rs` and `tests/yq_cli/i9176_brackets.rs`.
 
 A wildcard key costs one pass over the mapping's keys plus one keyed lookup per match, and
 a keyed lookup into a document object is linear in its key count ([#3913](https://github.com/rust-works/succinctly/issues/3913)),
