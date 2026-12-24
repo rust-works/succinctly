@@ -126,16 +126,16 @@ pub(super) fn gather_and_evaluate(
             // anchor or an alias keeps the list route: the write there follows the alias table,
             // which this check does not install (a byte scan, as `eval_all_documents_with_trees`).
             let source_has = |mark: u8| gathered.0.iter().any(|(bytes, ..)| bytes.contains(&mark));
-            // #8132: a key rename keeps the list route over a source with an alias: renaming a key
-            // inside an anchored node leaves the alias's copy with the old key on the document
-            // route, where yq's alias follows the anchor.
+            // #8132: a key rename keeps the list route over an alias of a collection or a null:
+            // renaming a key inside an anchored node leaves the alias's copy with the old key on
+            // the document route, where yq's alias follows the anchor.
             // #8497: a multi-document write with a computed index key reads its key across the
             // whole document list, so it stays on the list route rather than rerouting per doc.
             let multi_doc_computed_key = all_docs.len() > 1
                 && jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::IndexExpr { .. }));
             let per_document_by_list = by_shape
                 && (per_document_by_shape
-                    || (key_rename && !all_docs.is_empty() && !source_has(b'*'))
+                    || (key_rename && !all_docs.is_empty() && aliases_are_scalars(&gathered.0))
                     || (!all_docs.is_empty()
                         && !multi_doc_computed_key
                         && !source_has(b'&')
@@ -204,6 +204,63 @@ pub(super) fn gather_and_evaluate(
         run.pregathered = Some(gathered);
     }
     Ok(run)
+}
+
+/// Whether no source has an alias that a key rename answered on the document route could leave
+/// behind (#8132): every alias is a non-null scalar, which holds no key and which no path turns
+/// into a mapping, and no key is an alias or has an anchor. A source with a `*` and also a `<`
+/// (a merge key), a `!!merge` tag or another format than YAML counts as not.
+#[cold]
+#[inline(never)]
+fn aliases_are_scalars(sources: &[GatheredSource]) -> bool {
+    sources
+        .iter()
+        .filter(|source| source.0.contains(&b'*'))
+        .all(|(bytes, format, _, after_bom, file_idx)| {
+            let controls_no_head = !glue_leading_marker_for(true, *file_idx);
+            *format == InputFormat::Yaml
+                && !bytes.contains(&b'<')
+                && !tags_a_merge_key(bytes)
+                && parse_yaml_keeping_index(bytes, *after_bom, controls_no_head, false)
+                    .is_ok_and(|(_, index, _)| scalar_aliases_only(index.root(bytes)))
+        })
+}
+
+/// [`aliases_are_scalars`] for the documents below `root`.
+fn scalar_aliases_only<W: AsRef<[u64]> + Clone>(root: YamlCursor<'_, W>) -> bool {
+    let mut pending = vec![root];
+    while let Some(cursor) = pending.pop() {
+        match cursor.value() {
+            YamlValue::Mapping(fields) => {
+                for field in fields {
+                    let key = field.key_cursor();
+                    if key.is_alias() || key.anchor().is_some() {
+                        return false;
+                    }
+                    pending.push(field.value_cursor());
+                }
+            }
+            YamlValue::Sequence(mut elements) => {
+                while let Some((element, rest)) = elements.uncons_resolved_cursor() {
+                    pending.push(element);
+                    elements = rest;
+                }
+            }
+            YamlValue::Alias { target, .. } => {
+                let scalar = target
+                    .and_then(|target| yaml_to_owned_value(target).ok())
+                    .is_some_and(|value| {
+                        !matches!(value, owned_null!())
+                            && !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+                    });
+                if !scalar {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Prints, splits or writes back an `--eval-all` run that is not rerouted.
