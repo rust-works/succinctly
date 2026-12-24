@@ -133,21 +133,79 @@ fn what_still_raises_here_8199() -> Result<()> {
     Ok(())
 }
 
-/// Where succinctly differs from yq v4.53.3 without raising, as before #8199: a `..` before the
-/// `select` does not create the key it reads through (yq prints `zz: null`).
-#[test]
-fn what_still_differs_from_yq_8199() -> Result<()> {
-    for filter in [
+const ZZ_NULL: &str = "b: 2\nzz: null\n---\nb: 3\nzz: null\n";
+
+/// `(input, filter, args, output)`: a `..` before a `select` that nothing passes still creates
+/// what comes before it.
+const DESCENT: &[(&str, &str, &[&str], &str)] = &[
+    (TWO_BS, "(.zz | .. | select(. == 1)) = 5", &[], ZZ_NULL),
+    (
+        TWO_BS,
         "(.zz | .. | select(. == 1)) = 5",
+        &["--eval-all"],
+        ZZ_NULL,
+    ),
+    (
+        TWO_BS,
         "(.zz | .. | select(. == 1)) = error(\"x\")",
-    ] {
-        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, TWO_BS, &["--eval-all"])?;
+        &["--eval-all"],
+        ZZ_NULL,
+    ),
+    (
+        TWO_BS,
+        "(.zz | .. | select(. == 1)) += 5",
+        &["--eval-all"],
+        ZZ_NULL,
+    ),
+    (TWO_BS, "(.zz | ... | select(. == 1)) |= 5", &[], ZZ_NULL),
+    (
+        TWO_BS,
+        "(.zz.a | .. | select(. == 1)) = 5",
+        &[],
+        "b: 2\nzz:\n  a: null\n---\nb: 3\nzz:\n  a: null\n",
+    ),
+    // Under a scalar nothing is created.
+    (
+        "zz: 3\n",
+        "(.zz.a | .. | select(. == 1)) = 5",
+        &[],
+        "zz: 3\n",
+    ),
+    // A document with a target writes it; one without still creates.
+    (
+        "zz: 1\n---\nb: 3\n",
+        "(.zz | .. | select(. == 1)) = 5",
+        &[],
+        "zz: 5\n---\nb: 3\nzz: null\n",
+    ),
+];
+
+#[test]
+fn a_descent_that_selects_nothing_creates_what_it_walked_8199() -> Result<()> {
+    for (input, filter, args, output) in DESCENT {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, args)?;
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), code),
-            (TWO_BS, "", 0),
-            "{filter}"
+            (*output, "", 0),
+            "{filter} {input:?} {args:?}"
         );
     }
+    Ok(())
+}
+
+/// Where the creation is not taken. Inside a collect under `--eval-all` yq creates nothing.
+/// Without `--eval-all` a right side that raises still raises, where yq creates `zz`.
+#[test]
+fn where_a_descent_still_creates_nothing_8199() -> Result<()> {
+    let filter = "[(.zz | .. | select(. == 1)) = 5] | .[0]";
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, TWO_BS, &["--eval-all"])?;
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("b: 2\n", "", 0));
+    let filter = "(.zz | .. | select(. == 1)) = error(\"x\")";
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, TWO_BS, &[])?;
+    assert_eq!(
+        (stdout.as_str(), stderr.trim_end(), code),
+        ("", "Error: x", 1)
+    );
     Ok(())
 }
 
