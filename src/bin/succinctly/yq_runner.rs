@@ -1019,7 +1019,12 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         files_share_output,
         results_need_origins,
         eval_all_origins,
-    } = OriginPolicy::of(&args, &program.expr, &input_files);
+    } = OriginPolicy::of(
+        &args,
+        &program.expr,
+        &input_files,
+        into_first_file.is_some(),
+    );
     let printed_origins = PrintedOrigins::default();
     let m2_file_index = Cell::new(0usize);
     // #5450: `.a | [.[] | key]` is `[.a[] | key]`, whose key nodes keep their presentation. Not under

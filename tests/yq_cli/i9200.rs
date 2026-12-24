@@ -134,3 +134,25 @@ fn split_exp_reads_the_anchors_document_9200() -> Result<()> {
     }
     Ok(())
 }
+
+/// `-i` over several files keeps the separators, so the first file reads back.
+#[test]
+fn inplace_over_several_files_keeps_the_separators_9200() -> Result<()> {
+    let plain = "c: [1, 2]\n---\nc: [3]\n";
+    let aliased = "c: &x [1, 2]\nd: *x\n---\nc: [3]\n";
+    for doc in [plain, aliased] {
+        let dir = tempfile::tempdir()?;
+        let (first, second) = (dir.path().join("a.yaml"), dir.path().join("b.yaml"));
+        std::fs::write(&first, doc)?;
+        std::fs::write(&second, doc)?;
+        let paths = [first.as_path(), second.as_path()];
+        let (_, stderr, code) = run_yq_files("[.c] | .[0][0]", &paths, &["-i"])?;
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(&first)?,
+            "1\n---\n3\n---\n1\n---\n3\n",
+            "{doc:?}"
+        );
+    }
+    Ok(())
+}

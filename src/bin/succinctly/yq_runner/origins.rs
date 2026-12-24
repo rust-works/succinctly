@@ -119,7 +119,12 @@ pub(super) struct OriginPolicy {
 }
 
 impl OriginPolicy {
-    pub(super) fn of(args: &YqCommand, expr: &Expr, input_files: &[String]) -> Self {
+    pub(super) fn of(
+        args: &YqCommand,
+        expr: &Expr,
+        input_files: &[String],
+        into_first_file: bool,
+    ) -> Self {
         // #9200: a read through an alias collected into a built node is one of the document. A run
         // that evaluates owned copies of its documents (`--eval-all`, `--slurp`), or that prints a
         // front matter's body, has no such node to tell from a copy and keeps the answer for a
@@ -149,6 +154,8 @@ impl OriginPolicy {
             && matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto)
             && !results_have_no_document
             && !input_document_results
+            // `-i` over several files keeps every `---` (#9042): the first file must read back.
+            && !(into_first_file && built_unless_aliased)
             && !contains_split_doc(expr);
         // The same for `--eval-all`, whose one evaluation hands its results over with their origins.
         // Its results interleave the documents (`.x, .x` is each document's `.x`, then each again), so
