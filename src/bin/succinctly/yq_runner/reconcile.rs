@@ -1390,13 +1390,150 @@ fn path_prefix_may_overlap(target: &[PathStep], prefix: &[PathStep]) -> bool {
         })
 }
 
+/// The path of a `|=` or compound assignment that fans out over the items of an array
+/// (`.arr[] |= f`, `(.arr[] | select(c)) += v`), for which [`collect_write_targets`] has no
+/// static path. A `select` narrows the nodes it writes and moves none, so it is left out (#5431).
+fn fan_out_write_steps(stage: &Expr) -> Option<Vec<PathStep>> {
+    fn walk(path: &Expr, out: &mut Vec<PathStep>) -> bool {
+        match path {
+            Expr::Paren(inner) => walk(inner, out),
+            Expr::Pipe(stages) => stages.iter().all(|s| walk(s, out)),
+            Expr::Builtin(Builtin::Select(_)) => true,
+            other => static_path_steps_each(other, true, out),
+        }
+    }
+    let (Expr::Update { path, .. } | Expr::CompoundAssign { path, .. }) = strip_parens(stage)
+    else {
+        return None;
+    };
+    let mut steps = Vec::new();
+    (walk(path, &mut steps) && steps.contains(&PathStep::Each)).then_some(steps)
+}
+
+/// Whether a write to the nodes at `steps` put nothing but scalars there, in place of scalars or
+/// of nothing. No node has then moved, so each one is matched by its position (#5431).
+fn writes_scalars_in_place(
+    held: Option<&OwnedValue>,
+    now: Option<&OwnedValue>,
+    steps: &[PathStep],
+) -> bool {
+    let is_scalar = |v: &OwnedValue| !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_));
+    let (Some(held), Some(now)) = (held, now) else {
+        return now.map_or_else(|| held.is_none(), is_scalar);
+    };
+    match (steps.split_first(), held, now) {
+        (Some((PathStep::Each, rest)), OwnedValue::Array(held), OwnedValue::Array(now)) => {
+            held.len() == now.len()
+                && held
+                    .iter()
+                    .zip(now.iter())
+                    .all(|(held, now)| writes_scalars_in_place(Some(held), Some(now), rest))
+        }
+        (Some((step @ (PathStep::Key(_) | PathStep::Index(_)), rest)), ..) => {
+            let step = std::slice::from_ref(step);
+            writes_scalars_in_place(read_owned_at(held, step), read_owned_at(now, step), rest)
+        }
+        _ => held == now || (is_scalar(held) && is_scalar(now)),
+    }
+}
+
+/// Whether `stage` is one of the writes after which each item of an array is still an item, so
+/// that reconciling it on its own loses no presentation (#5431):
+///
+/// - `P |= f` with `f` one of `reverse`, `sort`, `sort_by(..)`, `unique`, `unique_by(..)`, a
+///   literal slice, `. + [LITERALS]`, `[LITERALS] + .`, `. op LITERAL`, `map(. op LITERAL)` or a
+///   scalar literal;
+/// - `P = (P | f)` for the first six of these, `P = P + [LITERALS]`, `P = [LITERALS] + P`,
+///   `P += [LITERALS]` and `P = LITERAL`;
+/// - `P op= LITERAL` and `Q[] op= LITERAL`, `Q[] |= . op LITERAL`;
+/// - `del(P)`.
+///
+/// `P` is a static path. Anything else may wrap, unwrap or copy the items (`map([.])`,
+/// `[P[1], P[0]]`), which only the whole query at once can match with the document's own.
+fn keeps_items(stage: &Expr) -> bool {
+    fn steps_of(path: &Expr) -> Option<Vec<PathStep>> {
+        let mut steps = Vec::new();
+        static_path_steps(path, &mut steps).then_some(steps)
+    }
+    fn is_scalar_literal(expr: &Expr) -> bool {
+        matches!(strip_parens(expr), Expr::Literal(_))
+    }
+    fn is_array_literal(expr: &Expr) -> bool {
+        matches!(strip_parens(expr), array @ Expr::Array(_) if is_closed_literal(array))
+    }
+    fn rearranges(filter: &Expr) -> bool {
+        matches!(
+            strip_parens(filter),
+            Expr::Slice { .. }
+                | Expr::Builtin(
+                    Builtin::Reverse
+                        | Builtin::Sort
+                        | Builtin::SortBy(_)
+                        | Builtin::Unique
+                        | Builtin::UniqueBy(_)
+                )
+        )
+    }
+    // `. op LITERAL`
+    fn computes(filter: &Expr) -> bool {
+        matches!(
+            strip_parens(filter),
+            Expr::Arithmetic { left, right, .. }
+                if matches!(strip_parens(left), Expr::Identity) && is_scalar_literal(right)
+        )
+    }
+    // `P + [LITERALS]` or `[LITERALS] + P`
+    fn extends(value: &Expr, path: &[PathStep]) -> bool {
+        let reads = |e: &Expr| steps_of(e).is_some_and(|steps| steps == path);
+        matches!(
+            strip_parens(value),
+            Expr::Arithmetic { op: ArithOp::Add, left, right, .. }
+                if (reads(left) && is_array_literal(right))
+                    || (is_array_literal(left) && reads(right))
+        )
+    }
+    match strip_parens(stage) {
+        Expr::Update { path, filter } if steps_of(path).is_some() => {
+            is_scalar_literal(filter)
+                || rearranges(filter)
+                || computes(filter)
+                || extends(filter, &[])
+                || matches!(strip_parens(filter), Expr::Builtin(Builtin::Map(f)) if computes(f))
+        }
+        Expr::Update { filter, .. } => computes(filter) && fan_out_write_steps(stage).is_some(),
+        Expr::CompoundAssign { path, op, value } => {
+            if steps_of(path).is_some() {
+                is_scalar_literal(value) || (matches!(op, AssignOp::Add) && is_array_literal(value))
+            } else {
+                is_scalar_literal(value) && fan_out_write_steps(stage).is_some()
+            }
+        }
+        Expr::Assign { path, value } => steps_of(path).is_some_and(|written| {
+            is_scalar_literal(value)
+                || extends(value, &written)
+                || matches!(strip_parens(value), Expr::Pipe(parts)
+                if parts.split_last().is_some_and(|(last, read)| {
+                    let mut source = Vec::new();
+                    rearranges(last)
+                        && read.iter().all(|s| static_path_steps(s, &mut source))
+                        && source == written
+                }))
+        }),
+        Expr::Builtin(Builtin::Del(path)) => steps_of(path).is_some(),
+        _ => false,
+    }
+}
+
 /// Split `expr` into top-level pipe stages (peeling only `Paren` and `Pipe`, never bindings or
 /// `def`s), returning `Some` when a later stage performs a non-fresh wholesale write reading a
-/// static path `P` that an earlier stage wrote or deleted strictly inside (#5431).
+/// static path `P` that an earlier stage wrote or deleted strictly inside (#5431). In a pipe of
+/// nothing but stages that [`keeps_items`] names, an earlier write of `P` itself or through its
+/// `[]` does too, where the document holds an array at `P`.
 #[inline(never)]
 pub(super) fn array_rewrite_pipe<'e>(
     expr: &'e Expr,
     pristine: &OwnedValue,
+    pristine_tree: &CommentTree,
 ) -> Option<Vec<&'e Expr>> {
     fn flat<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
         match expr {
@@ -1430,7 +1567,28 @@ pub(super) fn array_rewrite_pipe<'e>(
                     .any(|t| path_prefix_may_overlap(&t.path, rewrite_path))
         })
     });
-    overlaps.then_some(stages)
+    if overlaps {
+        return Some(stages);
+    }
+    // A tree that says nothing has nothing to put on a wrong item.
+    if matches!(pristine_tree, CommentTree::Silent(_)) || !stages.iter().all(|s| keeps_items(s)) {
+        return None;
+    }
+    let writes_items = |stage: &Expr, path: &[PathStep]| {
+        fan_out_write_steps(stage).is_some_and(|steps| path_prefix_may_overlap(&steps, path))
+            || collect_write_targets(stage, None).is_some_and(|targets| {
+                targets
+                    .iter()
+                    .any(|t| t.kind == WriteKind::Set && !t.fresh && t.path == path)
+            })
+    };
+    rewrites
+        .iter()
+        .any(|(i, path)| {
+            matches!(read_owned_at(pristine, path), Some(OwnedValue::Array(_)))
+                && stages[..*i].iter().any(|stage| writes_items(stage, path))
+        })
+        .then_some(stages)
 }
 
 /// Build presentation trees for the `offset` elements prepended by `left` in `P = left + P` or
@@ -1641,7 +1799,13 @@ pub(super) fn reconcile_array_rewrites_by_stage(
                 Some(&cur_val),
                 &[],
                 &live_int_keys,
-            )?;
+            )
+            .or_else(|| {
+                let steps = fan_out_write_steps(stage)?;
+                (stages.iter().all(|s| keeps_items(s))
+                    && writes_scalars_in_place(Some(&cur_val), Some(&next_val), &steps))
+                .then(Vec::new)
+            })?;
             let mut next_tree =
                 reconcile_presentation(&cur_val, &cur_tree, &next_val, &stage_targets);
             mark_string_keys(&cur_val, &next_val, &mut next_tree, &stage_targets, || true);
