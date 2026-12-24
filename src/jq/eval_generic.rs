@@ -11195,8 +11195,12 @@ fn yq_del_on_node<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
 ) -> GenericResult<V> {
     if let Some((prefix, error)) = crate::jq::eval::yq_del_empty_slice_error(target) {
-        let empties =
-            |c: &V::Cursor| yq_scalar_is_not_a_string::<S, V>(c, &DocumentCursor::value(c));
+        // A JSON cursor is a re-indexed copy under `--eval-all`, which has lost the quotes, so
+        // only an alias of the source is read from it.
+        let empties = |c: &V::Cursor| {
+            (!c.materializes_members_one_to_one() || yq_unexploded_alias(c))
+                && yq_scalar_is_not_a_string::<S, V>(c, &DocumentCursor::value(c))
+        };
         let raises = match eval_single::<S, V>(&prefix, value.clone(), false, cursor) {
             GenericResult::OneCursor(c) => empties(&c),
             GenericResult::ManyCursor(cs) => cs.iter().any(empties),

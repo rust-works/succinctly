@@ -183,3 +183,24 @@ fn test_del_through_a_slice_of_another_string_is_a_no_op_4569() -> Result<()> {
     }
     Ok(())
 }
+
+/// `--eval-all` reads each document back from a JSON copy, which has lost the quotes, so a
+/// quoted date there is not taken for a timestamp (live yq v4.53.3 captures).
+#[test]
+fn test_del_through_a_slice_of_a_quoted_date_under_eval_all_is_a_no_op_4569() -> Result<()> {
+    let doc = "a: \"2024-01-01\"\nl: [\"2024-01-01\"]\nm: {n: \"2024-01-01\"}\n";
+    let rows = [
+        (".a | del(.[0:2].x)", "\"2024-01-01\""),
+        (".l | map(del(.[0:2].x))", "[\"2024-01-01\"]"),
+        (".l[] | del(.[0:2].x)", "\"2024-01-01\""),
+        (
+            "select(true) | .m | del(.n[0:2].x)",
+            "{\"n\":\"2024-01-01\"}",
+        ),
+    ];
+    for (filter, expected) in rows {
+        let (stdout, code) = run_yq_stdin(filter, doc, &["ea", "-o=json", "-I0"])?;
+        assert_eq!((stdout.trim_end(), code), (expected, 0), "{filter}");
+    }
+    Ok(())
+}
