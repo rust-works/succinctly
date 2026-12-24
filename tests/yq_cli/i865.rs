@@ -118,6 +118,12 @@ const QUIRKS: &[(&str, &str, &str)] = &[
         r#"{"k": .[1]}"#,
         "k: b\n# mid\n",
     ),
+    // A repeated key is one entry (#9171): the first quoted style, the last value and comment.
+    (
+        "a: 'single' # ca\nb: \"double\" # cb\n",
+        r#"{"a": .a, "a": .b}"#,
+        "a: 'double' # cb\n",
+    ),
 ];
 
 #[test]
@@ -133,13 +139,12 @@ fn test_construction_follows_yqs_placement_865() -> Result<()> {
     Ok(())
 }
 
-/// What is not replayed keeps the plain route: several outputs, a repeated key, a computed key.
+/// What is not replayed keeps the plain route: several outputs.
 /// The values are right on every route; only the presentation is left out.
 #[test]
 fn test_construction_outside_the_replay_prints_plain_865() -> Result<()> {
     for (filter, expected) in [
         (r#"{"q": (.a, .b)}"#, "q: single\nq: double\n"),
-        (r#"{"a": .a, "a": .b}"#, "a: double\n"),
         ("[.[]] | length", "5\n"),
         // Built-mapping writes keep presentation since #9171 (pinned in `tests/yq_cli/i9171.rs`).
         (r#"{"a": .a} | .b = 1"#, "a: 'single' # ca\nb: 1\n"),

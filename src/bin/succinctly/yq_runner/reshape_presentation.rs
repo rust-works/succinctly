@@ -2265,9 +2265,16 @@ fn construct<C: DocumentCursor>(expr: &Expr, root: &C, depth: usize) -> Option<R
                     return None;
                 };
                 if values.contains_key(key.as_str()) {
-                    return None;
+                    continue; // Merged into the first entry of its key, below.
                 }
-                let (v, mut t) = entry(&e.value)?;
+                let repeated = entries[position + 1..]
+                    .iter()
+                    .any(|o| matches!(&o.key, ObjectKey::Literal(k) if k == key));
+                let (v, mut t) = if repeated {
+                    repeated_key_pair(&entries[position..], &e.key, root)?
+                } else {
+                    entry(&e.value)?
+                };
                 as_mapping_entry(position, &v, &mut t);
                 values.insert(key.clone(), v);
                 trees.insert(key.clone(), t);
@@ -2312,6 +2319,70 @@ fn construct<C: DocumentCursor>(expr: &Expr, root: &C, depth: usize) -> Option<R
         }
         _ => None,
     }
+}
+
+/// The one entry of a constructed mapping that writes `key` more than once (#9171), as yq v4.53.3
+/// assigns each later node onto the first: the value is the last one, the line comment the last
+/// non-empty one, and a quoted style, once taken from a string, stays until a value that is not a
+/// string. `None`, which keeps the plain result, unless every value is a plain read of a scalar
+/// that has no tag, anchor, alias, block style, or head or foot comment, and every plain string is
+/// `!!str` to go-yaml.
+#[cold]
+#[inline(never)]
+fn repeated_key_pair<C: DocumentCursor>(
+    entries: &[ObjectEntry],
+    key: &ObjectKey,
+    root: &C,
+) -> Option<ResultWithComments> {
+    let mut value = OwnedValue::Null;
+    let mut meta = NodeMeta::empty();
+    for entry in entries.iter().filter(|e| e.key == *key) {
+        if !static_path(&entry.value) {
+            return None;
+        }
+        let at = land(
+            &entry.value,
+            Landed {
+                node: Some(*root),
+                element: false,
+            },
+        )?;
+        at.node?;
+        let (next, tree) = landed_pair(&at)?;
+        let next_meta = tree.meta();
+        if !is_scalar(&next)
+            || !matches!(next_meta.style, "" | "double" | "single")
+            || next_meta.anchor.is_some()
+            || next_meta.tag().is_some()
+            || next_meta.spelling() == Some("")
+            || !next_meta.head_comment().is_empty()
+            || !next_meta.foot_comment().is_empty()
+            || !next_meta.value_head().is_empty()
+            || !next_meta.value_foot().is_empty()
+        {
+            return None;
+        }
+        let mut style = next_meta.style;
+        if let OwnedValue::String(text) = &next {
+            let text: &str = text.as_ref();
+            // `<<` and a plain `2020-01-01` are not `!!str` to go-yaml.
+            if text == "<<"
+                || text.chars().any(char::is_control)
+                || (style.is_empty() && go_yaml_resolved_tag(text) != "!!str")
+            {
+                return None;
+            }
+            if !meta.style.is_empty() {
+                style = meta.style;
+            }
+        }
+        let comment = next_meta.comment.clone().or_else(|| meta.comment.take());
+        meta = next_meta.clone();
+        meta.style = style;
+        meta.comment = comment;
+        value = next;
+    }
+    Some((value, CommentTree::leaf(meta)))
 }
 
 /// Whether `expr` builds a mapping of static reads with a key read from the document,

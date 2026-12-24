@@ -1474,7 +1474,7 @@ separate from this:
   blank line and `# f` after the entry), the blank line yq keeps between a document's leading comment
   and its first entry when the document is wrapped (`[.]`), and a comment inside a flow mapping that
   becomes a block, which yq moves. Context-sensitive or multi-output entry
-  filters (`(.a, .b)`, `[.[]]`), any other computed entry, a computed or repeated key, a
+  filters (`(.a, .b)`, `[.[]]`), any other computed entry, a computed or repeated key (except the reads #9171 replays), a
   construction a later stage reshapes (`{"a": .a} | .b = 1`) or that is wrapped in a `def`, merge
   flag variants, and typed/duplicate-key reshapes that cannot be represented faithfully by the
   text-keyed side-tree still fall back to metadata-free output. This is a scoped
@@ -6427,6 +6427,8 @@ A mapping built with a key read from the document (`{(.s): .n}`, `{.s: .n}`) kee
 It does so when the whole filter is that mapping, every key and value is a plain read, and every node read is a scalar with no anchor, alias, head comment or foot comment.
 Otherwise the key prints without the node's quoting or comment, as it does after a further stage, for a tagged, anchored or block-scalar key, and for a block-scalar value, which does not take the key's comment (yq prints `|- # u`).
 When the key node and the value node both have a line comment, yq moves the key's comment to the next entry, and succinctly drops it.
+A constructed key written twice (`{"a": .p, "a": .q}`) is one entry that takes the last value, the last line comment and the first quoted style, which a value that is not a string ends, as in yq.
+That needs every value of the key to be a plain read of a scalar with no tag, anchor, alias, block style, head comment or foot comment; otherwise the entry prints without the nodes' quoting and comments.
 Since its fifth slice, a slice of a document sequence keeps its elements' handles, and a slice of that array keeps them from a later start: `(1 as $i | .a[$i:]) as $s | [$s]`, `[.a[1:]] | .[0]`, `.a as $a | [$a[1:]]` and `[.a[1:] | .[1:]]`.
 `map_values(select(...))` prints the input node itself, as yq's `.[] |= select(...)` keeps every member as written, and an earlier occurrence of a repeated key keeps its own value's comment, tag and quoting.
 A handle is used only when its node still holds exactly the element's value, kind and spelling alike, so an element that changed prints plain rather than with another value's marks.
@@ -6450,7 +6452,7 @@ With `b: ["x" # ex, !!str y # why]`, `.a[1:] + .b | .[1:]` and `(.a[1:] + .b) as
 A scalar read out of a slice and added to another scalar prints plain (`.a[1:] as $s | [$s[0] + .a[0]]` over `a: [1 # one, "two" # two]` prints `- two1` where yq prints `- "two1" # two`).
 `.a[1:] | to_entries` over a sequence whose last item has a head comment `# h3` and is followed by a foot comment `# foot` prints `# h3` and then `# foot` after that item, where yq prints `# foot`, a blank line and then `# h3`.
 A write to a built sequence clears its handles (ADR-0030 P2, decision 3), and so does a built-mapping write outside `reshape_presentation`'s replay (such as a computed key, a duplicate key, or a non-static target).
-For a built mapping it also lists an entry with several values (`{"k": (.n, .s)}`, whose comma yields copies), a key the construction repeats (`{"a": .a, "a": .b}` over `a: 'single'` / `b: "double" # cb` prints `a: double`, where yq prints `a: 'double' # cb`, the last value's comment with the first one's quoting, which no one node holds), and a computed key's own tag and quoting (`{(.s): .n}` prints `hi: 5 # n` where yq prints `!!str hi: 5 # n`).
+For a built mapping it also lists an entry with several values (`{"k": (.n, .s)}`, whose comma yields copies), a key the construction repeats where a value is tagged, anchored, absent or computed (it prints plain, without yq's comment or quoting), and a computed key's own tag and quoting (`{(.s): .n}` prints `hi: 5 # n` where yq prints `!!str hi: 5 # n`).
 The tag is lost there together with the node's comment, anchor and quoting, because those routes keep none of a node's presentation.
 Input that is not YAML carries no tag to lose.
 This is not a regression from this fix: `tag`'s own prior, unconditional (non-cursor) implementation
