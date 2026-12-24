@@ -53,7 +53,8 @@ pub(super) fn supported(expr: &Expr) -> bool {
                     supported(part)
                         || (sliced_write(part) && parts.iter().any(split_rename))
                         || (entry_selection(part) && after_entry_list(parts, i))
-                        || (key_listing_seq_op(part) && after_key_listing(parts, i))
+                        || (key_listing_seq_op(part)
+                            && (after_key_listing(parts, i) || after_entry_list(parts, i)))
                 })
         }
         Expr::Arithmetic {
@@ -282,10 +283,42 @@ fn reorder_or_dedup_key_seq(expr: &Expr, input: &ResultWithComments) -> Option<R
         .into_iter()
         .map(|i| tree.at_index(i).clone())
         .collect();
+    let mut meta = tree.meta().clone();
+    // yq's `reverse`, `unique` and `unique_by` answer a new sequence, without the source's anchor
+    // or custom tag; its `sort` and `sort_by` reorder the source's own node.
+    if matches!(
+        unwrap_paren_expr(expr),
+        Expr::Builtin(Builtin::Reverse | Builtin::Unique | Builtin::UniqueBy(_))
+    ) {
+        meta.clear_alias_mark();
+        if meta.tag().is_some() {
+            meta = meta.with_tag(Some("!!seq".to_string()));
+        }
+    }
     Some((
         OwnedValue::Array(values.into()),
-        CommentTree::array(tree.meta().clone(), trees),
+        CommentTree::array(meta, trees),
     ))
+}
+
+/// [`reorder_or_dedup_key_seq`] over a list of scalars read through `keys` or `to_entries`: the
+/// listed keys, `map(.value)`, or one entry's own list (#5450). Declines where two items share a text: the replay lists a number key as its text, so
+/// `"1"` and `1` could not be told apart once sorted, and one could take the other's node.
+#[cold]
+#[inline(never)]
+fn reorder_listed_keys(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
+    let (OwnedValue::Array(items), _) = input else {
+        return None;
+    };
+    if !key_listing_seq_op(expr) {
+        return None;
+    }
+    let mut seen = IndexSet::new();
+    items
+        .iter()
+        .all(|item| listed_key_text(item).is_some_and(|text| seen.insert(text)))
+        .then(|| reorder_or_dedup_key_seq(expr, input))
+        .flatten()
 }
 
 /// Build the key-node metadata carried by `keys`, `to_entries`, `map(key)`, and `[.[] | key]`
@@ -3271,10 +3304,14 @@ fn trace_at_depth(
                 let groups = loaded_groups.as_deref().unwrap_or(active_groups);
                 // Not every such stage still reads a list (`to_entries | from_entries |
                 // sort_by(.)` sorts the mapping): the ordinary replay answers those.
-                let selected = if entry_selection(part) && after_entry_list(parts, i) {
-                    selected_entries(part, &pair)
+                let listed = after_entry_list(parts, i);
+                let selected = if listed && entry_selection(part) {
+                    // `sort_by` over a list of key strings finds no entry's `key` to place.
+                    selected_entries(part, &pair).or_else(|| reorder_listed_keys(part, &pair))
                 } else if after_key_listing(parts, i) {
                     reorder_or_dedup_key_seq(part, &pair)
+                } else if listed {
+                    reorder_listed_keys(part, &pair)
                 } else {
                     None
                 };
