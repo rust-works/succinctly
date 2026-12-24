@@ -2311,6 +2311,105 @@ fn construct<C: DocumentCursor>(expr: &Expr, root: &C, depth: usize) -> Option<R
     }
 }
 
+/// Whether `expr` builds a mapping of static reads with a key read from the document,
+/// `{(.s): .n}` (#9171).
+pub(super) fn computed_key_construction(expr: &Expr) -> bool {
+    let Expr::Object(entries) = unwrap_paren_expr(expr) else {
+        return false;
+    };
+    entries.iter().any(|e| matches!(e.key, ObjectKey::Expr(_)))
+        && entries.iter().all(|e| {
+            static_path(&e.value)
+                && match &e.key {
+                    ObjectKey::Literal(_) => true,
+                    ObjectKey::Expr(key) => static_path(key),
+                    ObjectKey::Bare => false,
+                }
+        })
+}
+
+/// Replay a mapping for which [`computed_key_construction`] holds (#9171). A key read from a node
+/// keeps that node's quoting, and the entry's line comment is the value's, else the key node's, as
+/// yq v4.53.3 prints it. `None`, which keeps the plain result, for any other shape: a value that
+/// is not a scalar, an absent node, a repeated or merge key, an anchor or alias, a tagged key, or
+/// a head or foot comment.
+#[cold]
+#[inline(never)]
+pub(super) fn trace_computed_key_construction<C: DocumentCursor>(
+    expr: &Expr,
+    root: &C,
+) -> Option<ResultWithComments> {
+    let Expr::Object(entries) = unwrap_paren_expr(expr) else {
+        return None; // patchcov: coverage tolerate-line reason="unreachable: computed_key_construction admits only an object (#9171)"
+    };
+    let read = |path: &Expr| -> Option<ResultWithComments> {
+        let at = land(
+            path,
+            Landed {
+                node: Some(*root),
+                element: false,
+            },
+        )?;
+        at.node?;
+        let (value, tree) = landed_pair(&at)?;
+        let meta = tree.meta();
+        (is_scalar(&value)
+            && meta.anchor.is_none()
+            && meta.head_comment().is_empty()
+            && meta.foot_comment().is_empty())
+        .then_some((value, tree))
+    };
+    let mut values = IndexMap::new();
+    let mut notes = KeyNotes::new();
+    let mut trees = IndexMap::new();
+    let mut keys = IndexMap::new();
+    for entry in entries {
+        let (value, mut tree) = read(&entry.value)?;
+        let (key, style) = match &entry.key {
+            ObjectKey::Literal(key) => (key.clone(), KEY_STYLE_STRING),
+            ObjectKey::Expr(path) => {
+                let (key, key_tree) = read(path)?;
+                let OwnedValue::String(text) = &key else {
+                    return None;
+                };
+                let key_meta = key_tree.meta();
+                let style = match key_meta.style {
+                    "" => KEY_STYLE_STRING,
+                    quoted @ ("double" | "single") => quoted,
+                    _ => return None,
+                };
+                if key_meta.tag().is_some() {
+                    return None;
+                }
+                // A block scalar value keeps its own header line.
+                if tree.meta().comment.is_none()
+                    && !matches!(tree.meta().style, "literal" | "folded")
+                {
+                    tree.meta_mut().comment.clone_from(&key_meta.comment);
+                }
+                let text: &str = text.as_ref();
+                (text.to_owned(), style)
+            }
+            ObjectKey::Bare => return None, // patchcov: coverage tolerate-line reason="unreachable: computed_key_construction rejects a bare entry (#9171)"
+        };
+        if key == "<<" || values.contains_key(key.as_str()) {
+            return None;
+        }
+        notes.push(&key, string_key_note(&key));
+        if let Some(meta) = KeyMeta::new(None, false, style) {
+            keys.insert(key.clone(), meta);
+        }
+        values.insert(key.clone(), value);
+        trees.insert(key, tree);
+    }
+    let mut values: ObjectMap = values.into();
+    values.set_key_notes(notes);
+    Some((
+        OwnedValue::Object(values),
+        CommentTree::object(NodeMeta::empty(), trees, keys),
+    ))
+}
+
 /// The tree of a node's copy, `value`, made the value of entry `position` of a constructed
 /// mapping, as yq prints it there. What stood above a sequence element is printed below the entry
 /// it lands in, and a flow mapping that is not the first entry is printed as a block
