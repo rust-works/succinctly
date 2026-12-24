@@ -5371,12 +5371,15 @@ impl Expr {
         })))
     }
 
-    /// `texts`, the key texts of a mapping, as they are once each of `created` was stepped into:
-    /// a name that matches none of them is added. A sequence has no keys and creates none, so
-    /// the pattern itself is what fails to index it.
-    fn yq_key_texts_after(texts: Self, created: &[&str]) -> Self {
-        let mut stages = vec![texts];
-        stages.extend(created.iter().map(|&name| Self::If {
+    /// The key texts of the mapping in `map`, the input, as they are once each of `created` was
+    /// stepped into: a name that matches none of them is added. A sequence has no keys and creates
+    /// none, so the pattern itself is what fails to index it.
+    ///
+    /// This is a stage after the keys are listed, never an `if` around the listing: the listing
+    /// reads `key`, and an `if` that holds such a read evaluates the listing's own stages ahead of
+    /// the conditions that guard them, which raises over a `null` or a scalar.
+    fn yq_add_created_key_texts(map: &str, created: &[&str]) -> Self {
+        let stages = created.iter().map(|&name| Self::If {
             cond: Box::new(Self::Compare {
                 op: CompareOp::Eq,
                 left: Box::new(Self::pipe(vec![
@@ -5391,11 +5394,14 @@ impl Expr {
                 Self::Array(Box::new(Self::Literal(Literal::String(name.into())))),
             )),
             else_branch: Box::new(Self::Identity),
-        }));
+        });
         Self::If {
-            cond: Box::new(Self::Builtin(Builtin::IsArray)),
-            then_branch: Box::new(Self::Array(Box::new(Self::Builtin(Builtin::Empty)))),
-            else_branch: Box::new(Self::pipe(stages)),
+            cond: Box::new(Self::pipe(vec![
+                Self::Var(map.into()),
+                Self::Builtin(Builtin::IsArray),
+            ])),
+            then_branch: Box::new(Self::Identity),
+            else_branch: Box::new(Self::pipe(stages.collect())),
         }
     }
 
@@ -5513,32 +5519,30 @@ impl Expr {
                 }),
             },
         ];
-        let matches = if created.is_empty() {
+        let mut stages = if created.is_empty() {
             texts.push(Self::yq_select_key_text(pattern));
-            Self::Array(Box::new(Self::pipe(texts)))
+            vec![Self::Array(Box::new(Self::pipe(texts)))]
         } else {
-            let texts = Self::Array(Box::new(Self::pipe(texts)));
-            Self::pipe(vec![
-                Self::yq_key_texts_after(texts, created),
+            vec![
+                Self::Array(Box::new(Self::pipe(texts))),
+                Self::yq_add_created_key_texts(map, created),
                 Self::yq_key_texts_matching(pattern),
-            ])
+            ]
         };
         let none_matched = Self::Compare {
             op: CompareOp::Eq,
             left: Box::new(Self::Builtin(Builtin::Length)),
             right: Box::new(Self::Literal(Literal::Int(0))),
         };
+        stages.push(Self::If {
+            cond: Box::new(none_matched),
+            then_branch: Box::new(pat()),
+            else_branch: Box::new(Self::Iterate),
+        });
         Self::As {
             expr: Box::new(Self::Identity),
             var: map.into(),
-            body: Box::new(Self::pipe(vec![
-                matches,
-                Self::If {
-                    cond: Box::new(none_matched),
-                    then_branch: Box::new(pat()),
-                    else_branch: Box::new(Self::Iterate),
-                },
-            ])),
+            body: Box::new(Self::pipe(stages)),
         }
     }
 
