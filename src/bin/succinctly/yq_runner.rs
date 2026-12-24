@@ -991,11 +991,17 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     // encoder is piped on.
     let OriginPolicy {
         results_have_no_document,
+        built_unless_aliased,
         input_document_results,
         files_share_output,
         results_need_origins,
         eval_all_origins,
-    } = OriginPolicy::of(&args, &program.expr, &input_files);
+    } = OriginPolicy::of(
+        &args,
+        &program.expr,
+        &input_files,
+        into_first_file.is_some(),
+    );
     let printed_origins = PrintedOrigins::default();
     let m2_file_index = Cell::new(0usize);
     // #5450: `.a | [.[] | key]` is `[.a[] | key]`, whose key nodes keep their presentation. Not under
@@ -2299,6 +2305,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 output_config: &output_config,
                 has_split_doc,
                 results_have_no_document,
+                built_unless_aliased,
                 input_document_results,
             },
             eval_all.pregathered.take(),
@@ -2842,6 +2849,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
                 output_config: &output_config,
                 has_split_doc,
                 per_result_origin,
+                built_unless_aliased,
                 results_are_input_documents,
                 printed_origins: &printed_origins,
             },

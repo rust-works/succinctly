@@ -130,6 +130,9 @@ pub(super) fn evaluate_yaml_direct_keeping(
         index.mark_read_without_header();
     }
     note_synthesized_empty(&mut index); // #5008
+    if !index.has_aliases() {
+        note_unaliased_file();
+    }
     let bytes: &[u8] = streamed.as_deref().unwrap_or(&source[..len]);
     let root = index.root(bytes);
 

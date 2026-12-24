@@ -20,6 +20,12 @@
 //! node, which copies an empty input but builds a fresh sequence otherwise), or that mix the two
 //! within one document (`.a, "x"`, `..`), are not modelled; they are recorded in
 //! `docs/compliance/yq/limitations.md`.
+//!
+//! A document's alias is one more thing that depends on the data (#9200). yq's `[.c]` holds the
+//! alias node itself, and a step into that node continues at its anchor, which is a node of the
+//! document: `[.c] | .[0]` has index 0 and `[.c] | .[0][0]` the document's. So
+//! [`results_have_no_document`] gives up at the second step below a node yq builds, and
+//! [`results_have_no_document_unaliased`] is the answer for a document without aliases.
 
 use succinctly::jq::{self, Builtin, Expr, FormatType, Literal};
 
@@ -30,18 +36,22 @@ struct Node {
     document: bool,
     /// It has a parent, which a replacement of it takes over.
     parent: bool,
+    /// It was taken out of a node yq built, so it may be an alias of a node of the document (#9200).
+    may_alias: bool,
 }
 
 /// A document's root: it carries the document's index and has no parent.
 const ROOT: Node = Node {
     document: true,
     parent: false,
+    may_alias: false,
 };
 
 /// A node built from nothing: index 0, no parent.
 const FRESH: Node = Node {
     document: false,
     parent: false,
+    may_alias: false,
 };
 
 /// Whether every result `expr` yields over a document has yq's document index 0, so that yq writes
@@ -50,11 +60,22 @@ const FRESH: Node = Node {
 /// A filter with `split_doc` anywhere is never one: that operator gives each result a document of
 /// its own, and its separators are written by `SplitDocState`, which `no_doc` would silence.
 pub(crate) fn results_have_no_document(expr: &Expr) -> bool {
+    has_no_document(expr, true)
+}
+
+/// [`results_have_no_document`] over a document that has no alias (#9200).
+pub(crate) fn results_have_no_document_unaliased(expr: &Expr) -> bool {
+    has_no_document(expr, false)
+}
+
+fn has_no_document(expr: &Expr, aliases: bool) -> bool {
+    let budget = core::cell::Cell::new(BUDGET);
+    let cx = Cx {
+        aliases,
+        ..Cx::new(&budget, false)
+    };
     !jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::SplitDoc))
-        && matches!(
-            result_node(expr, ROOT, Cx::new(&core::cell::Cell::new(BUDGET), false)),
-            Some(node) if !node.document
-        )
+        && matches!(result_node(expr, ROOT, cx), Some(node) if !node.document)
 }
 
 /// Whether every result `expr` yields over a document is a node of that document, so that yq's
@@ -81,25 +102,33 @@ pub(crate) fn results_are_input_documents(expr: &Expr) -> bool {
 /// fresh node where it has none.
 fn replacement(input: Node) -> Node {
     if input.parent {
-        input
+        Node {
+            may_alias: false,
+            ..input
+        }
     } else {
         FRESH
     }
 }
 
-/// A child of `input`, as a navigation step returns.
-fn child(input: Node) -> Node {
-    Node {
+/// A child of `input`, as a navigation step returns, or `None` where `input` may be an alias: the
+/// step then continues at its anchor, whose document only the data tells (#9200).
+fn child(input: Node, cx: Cx<'_>) -> Option<Node> {
+    (!input.may_alias).then_some(Node {
         document: input.document,
         parent: true,
-    }
+        may_alias: cx.aliases && !input.document,
+    })
 }
 
 /// The node of results that may come from either of two nodes: a node with no document stays one
 /// whatever is built from it, so two of those agree whatever their parents.
 fn either(a: Node, b: Node) -> Option<Node> {
     if !a.document && !b.document {
-        Some(FRESH)
+        Some(Node {
+            may_alias: a.may_alias || b.may_alias,
+            ..FRESH
+        })
     } else {
         (a == b).then_some(a)
     }
@@ -149,6 +178,8 @@ struct Cx<'a> {
     /// Whether a stage that returns a document's node it is given ([`keeps_node`]) keeps it. Off for
     /// [`results_have_no_document`], whose answers stay as #7019 pinned them.
     keep_nodes: bool,
+    /// Whether the document may have an alias (#9200).
+    aliases: bool,
 }
 
 impl<'a> Cx<'a> {
@@ -157,6 +188,7 @@ impl<'a> Cx<'a> {
             scope: None,
             budget,
             keep_nodes,
+            aliases: true,
         }
     }
 
@@ -170,8 +202,7 @@ impl<'a> Cx<'a> {
     fn with(self, scope: &'a Scope<'a>) -> Self {
         Cx {
             scope: Some(scope),
-            budget: self.budget,
-            keep_nodes: self.keep_nodes,
+            ..self
         }
     }
 }
@@ -206,7 +237,7 @@ fn fresh_regardless(stage: &Expr, cx: Cx<'_>) -> bool {
         Expr::Pipe(stages) => match stages.iter().rposition(|stage| fresh_regardless(stage, cx)) {
             Some(last) => matches!(
                 pipe_node(&stages[last + 1..], FRESH, cx),
-                Some(node) if !node.document
+                Some(node) if !node.document && !node.may_alias
             ),
             None => false,
         },
@@ -227,7 +258,9 @@ fn fresh_regardless(stage: &Expr, cx: Cx<'_>) -> bool {
             };
             fresh_regardless(&b.body, cx.with(&bound))
         }
-        Expr::Var(name) => matches!(lookup(cx.scope, name), Some(node) if !node.document),
+        Expr::Var(name) => {
+            matches!(lookup(cx.scope, name), Some(node) if !node.document && !node.may_alias)
+        }
         _ => false,
     }
 }
@@ -263,8 +296,10 @@ fn result_node(expr: &Expr, input: Node, cx: Cx<'_>) -> Option<Node> {
         Expr::Paren(inner) | Expr::Optional(inner) => result_node(inner, input, cx),
         // `with_dtf(LAYOUT; E)` yields what `E` yields over the same input (#8028).
         Expr::Builtin(Builtin::WithDtf(_, body)) => result_node(body, input, cx),
-        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => Some(child(input)),
-        Expr::IndexExpr { target, .. } => result_node(target, input, cx).map(child),
+        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => child(input, cx),
+        Expr::IndexExpr { target, .. } => {
+            result_node(target, input, cx).and_then(|node| child(node, cx))
+        }
         // A stage that builds fresh results over any input decides alone, so an unknown stage
         // before it does not matter (`del(.a) | "x"`).
         Expr::Pipe(stages) => pipe_node(stages, input, cx),
@@ -279,6 +314,7 @@ fn result_node(expr: &Expr, input: Node, cx: Cx<'_>) -> Option<Node> {
         Expr::Object(_) => Some(Node {
             document: input.document,
             parent: false,
+            may_alias: false,
         }),
         Expr::Array(_) | Expr::Not => Some(replacement(input)),
         // Interpolation builds a new string node whatever its input.
@@ -564,6 +600,46 @@ mod tests {
             "now | format_datetime(\"2006\"), .",
         ] {
             assert!(!fresh(filter), "{filter}");
+        }
+    }
+
+    /// A step below an alias that a built node holds continues at its anchor in the document, so
+    /// two steps below a built node are known only for a document without aliases.
+    #[test]
+    fn a_read_through_a_collected_alias_is_not_known_9200() {
+        let classify = |filter: &str| {
+            let mut program =
+                jq::parse_program_with_mode_and_extensions(filter, jq::ParserMode::Yq, false)
+                    .expect("filter parses");
+            jq::resolve_func_calls(&mut program.expr).expect("calls resolve");
+            (
+                results_have_no_document(&program.expr),
+                results_have_no_document_unaliased(&program.expr),
+            )
+        };
+        for filter in [
+            "[.c] | .[0][0]",
+            "[.c] | .[0] | .[0]",
+            "[.c] | .[][]",
+            "[.c] | .[0][0] | length",
+            "[.c] | (.[0], .[1]) | .k",
+            ".c as $v | [$v] | .[0][0]",
+            "with_entries(.) | .c[0]",
+            ".a | (with_entries(.) | .c) | .[0]",
+        ] {
+            assert_eq!(classify(filter), (false, true), "{filter}");
+        }
+        for filter in [
+            "[.c] | .[0]",
+            "[.c] | .[0] | length",
+            "[.c] | .[0] | [.] | .[0]",
+            "[.c] | .[0][0] | \"x\"",
+            "[.c] | (.[0], .[1])",
+        ] {
+            assert_eq!(classify(filter), (true, true), "{filter}");
+        }
+        for filter in [".c | .[0][0]", "{\"k\": .c} | .k[0]"] {
+            assert_eq!(classify(filter), (false, false), "{filter}");
         }
     }
 

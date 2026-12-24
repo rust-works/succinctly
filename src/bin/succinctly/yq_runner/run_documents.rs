@@ -14,6 +14,8 @@ pub(super) struct DocumentsInput<'a> {
     pub(super) has_split_doc: bool,
     /// Each result is separated by its own document and file (#2427).
     pub(super) per_result_origin: bool,
+    /// Each result is built with no document unless the document has an alias (#9200).
+    pub(super) built_unless_aliased: bool,
     pub(super) results_are_input_documents: bool,
     pub(super) printed_origins: &'a PrintedOrigins,
 }
@@ -80,6 +82,7 @@ fn collect_results(
         input_files,
         output_config,
         per_result_origin,
+        built_unless_aliased,
         ..
     } = input;
     // Process all inputs first to collect results, then determine multi-doc status
@@ -109,7 +112,9 @@ fn collect_results(
         // equivalent, and `yq 'file_index' f1 f2` prints `0` then `1`
         // on both binaries because of it.
         let _file_index_scope = file_index_scope_for(*file_index);
-        let dom_origins = per_result_origin.then(|| DomOriginsScope::enter(*file_index));
+        let dom_origins = per_result_origin.then(|| {
+            DomOriginsScope::enter(*file_index).built_unless_aliased(built_unless_aliased)
+        });
 
         // Yaml/Auto and Json both go through the same cursor-native
         // evaluator now (#1398) -- see the matching comment on the

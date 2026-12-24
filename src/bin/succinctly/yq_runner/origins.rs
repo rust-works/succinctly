@@ -106,6 +106,8 @@ pub(super) fn stream_branch_results<C: DocumentCursor + Copy>(
 pub(super) struct OriginPolicy {
     /// Every result is one yq builds with no document (#7019).
     pub(super) results_have_no_document: bool,
+    /// The same, but only over a document without aliases (#9200).
+    pub(super) built_unless_aliased: bool,
     /// Every result is a node of its own input document (#2427).
     pub(super) input_document_results: bool,
     /// Several files of `input_document_results` print into one output.
@@ -117,9 +119,24 @@ pub(super) struct OriginPolicy {
 }
 
 impl OriginPolicy {
-    pub(super) fn of(args: &YqCommand, expr: &Expr, input_files: &[String]) -> Self {
-        let results_have_no_document =
-            crate::cli::yq_result_document::results_have_no_document(expr);
+    pub(super) fn of(
+        args: &YqCommand,
+        expr: &Expr,
+        input_files: &[String],
+        into_first_file: bool,
+    ) -> Self {
+        // #9200: a read through an alias collected into a built node is one of the document. A run
+        // that evaluates owned copies of its documents (`--eval-all`, `--slurp`), or that prints a
+        // front matter's body, has no such node to tell from a copy and keeps the answer for a
+        // document without aliases.
+        let unaliased = crate::cli::yq_result_document::results_have_no_document_unaliased(expr);
+        let results_have_no_document = if args.eval_all || args.slurp || args.front_matter.is_some()
+        {
+            unaliased
+        } else {
+            crate::cli::yq_result_document::results_have_no_document(expr)
+        };
+        let built_unless_aliased = unaliased && !results_have_no_document;
         // #2427: yq separates every result of a file after the first printed result's when each is a
         // node of its own document; a run over several files only (`-i` writes each file on its own).
         // Under `--eval-all` only a run rerouted to the per-document route does (#9066), which is
@@ -132,11 +149,14 @@ impl OriginPolicy {
         // by one as the evaluator hands them over (`results_with_origins`), for every document but the
         // first file's first, whose results are all of document 0 and file 0.
         // Not under `--doc`, succinctly's own flag, whose document prints as if it were the only one.
+        // `-i` over several files keeps every `---` (#9042): the first file must read back.
+        let keeps_every_separator = into_first_file && built_unless_aliased;
         let results_need_origins = !args.inplace
             && args.document.is_none()
             && matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto)
             && !results_have_no_document
             && !input_document_results
+            && !keeps_every_separator
             && !contains_split_doc(expr);
         // The same for `--eval-all`, whose one evaluation hands its results over with their origins.
         // Its results interleave the documents (`.x, .x` is each document's `.x`, then each again), so
@@ -150,6 +170,7 @@ impl OriginPolicy {
             && !contains_split_doc(expr);
         Self {
             results_have_no_document,
+            built_unless_aliased,
             input_document_results,
             files_share_output,
             results_need_origins,
@@ -237,11 +258,24 @@ pub(super) enum DomOriginsMode {
     AllDocuments,
 }
 
+/// Whether a filter's results are all built with no document, as far as its text tells (#9200).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BuiltResults {
+    /// Not known: the evaluation of each document says.
+    Unknown,
+    /// Where the document has no alias. In one that has, the results are evaluated as they are
+    /// without origins, and the origins are read after them ([`ensure_dom_origins`]).
+    UnlessAliased,
+    /// In every document of this file, which has no alias.
+    Always,
+}
+
 /// The DOM route's share of ADR-0030 P3b (#2427): while a file is evaluated, each document's
 /// results' origins, in the order of its results.
 pub(super) struct DomOrigins {
     pub(super) file: usize,
     pub(super) mode: DomOriginsMode,
+    pub(super) built: BuiltResults,
     /// The documents' origins, filed so far.
     pub(super) origins: FileOrigins,
     /// Reusable scratch buffer holding the last evaluation's origins before
@@ -249,6 +283,17 @@ pub(super) struct DomOrigins {
     pub(super) last: Vec<jq::ResultOrigin>,
     /// Whether `last` was populated by the current document's evaluation.
     pub(super) has_last: bool,
+}
+
+impl DomOrigins {
+    /// Whether `document`'s results each have an origin of their own to read.
+    fn wants_origins(&self, document: Option<usize>) -> bool {
+        match self.mode {
+            DomOriginsMode::SeparatorsOnly => self.file > 0 || document.is_some_and(|d| d > 0),
+            DomOriginsMode::LocalOnly => false,
+            DomOriginsMode::AllDocuments => true,
+        }
+    }
 }
 
 /// Tag byte for a document whose origins were not read (`None`).
@@ -822,12 +867,25 @@ impl DomOriginsScope {
             *origins.borrow_mut() = Some(DomOrigins {
                 file,
                 mode,
+                built: BuiltResults::Unknown,
                 origins: FileOrigins::new(file),
                 last: Vec::new(),
                 has_last: false,
             });
         });
         Self
+    }
+
+    /// Notes a filter that builds every result unless the document has an alias (#9200).
+    pub(super) fn built_unless_aliased(self, built: bool) -> Self {
+        if built {
+            DOM_ORIGINS.with(|origins| {
+                if let Some(origins) = origins.borrow_mut().as_mut() {
+                    origins.built = BuiltResults::UnlessAliased;
+                }
+            });
+        }
+        self
     }
 
     /// The origins of each document of the file with results.
@@ -867,22 +925,27 @@ impl Drop for PauseDomOrigins {
     }
 }
 
+/// Settles [`BuiltResults::UnlessAliased`] for a file that has no alias (#9200).
+pub(super) fn note_unaliased_file() {
+    DOM_ORIGINS.with(|origins| {
+        if let Some(origins) = origins.borrow_mut().as_mut() {
+            if origins.built == BuiltResults::UnlessAliased {
+                origins.built = BuiltResults::Always;
+            }
+        }
+    });
+}
+
 /// Whether the DOM route reads the origin of each result of `document` (#2427, #9474): in
 /// `SeparatorsOnly` mode not for the first file's first document, whose results all compare as
 /// `(0, 0)`; in `AllDocuments` mode (`--split-exp`) for every document so fresh values read
-/// `filename == ""`; in `LocalOnly` mode never (each document's results are all local).
+/// `filename == ""`; in `LocalOnly` mode never (each document's results are all local). Nor for a
+/// filter that builds its results ([`BuiltResults`], #9200).
 pub(super) fn dom_reads_origins(document: Option<usize>) -> bool {
     DOM_ORIGINS.with(|origins| {
-        origins
-            .borrow()
-            .as_ref()
-            .is_some_and(|origins| match origins.mode {
-                DomOriginsMode::SeparatorsOnly => {
-                    origins.file > 0 || document.is_some_and(|d| d > 0)
-                }
-                DomOriginsMode::LocalOnly => false,
-                DomOriginsMode::AllDocuments => true,
-            })
+        origins.borrow().as_ref().is_some_and(|origins| {
+            origins.built == BuiltResults::Unknown && origins.wants_origins(document)
+        })
     })
 }
 
@@ -892,6 +955,7 @@ pub(super) fn dom_may_miss_origins(results: usize) -> bool {
     DOM_ORIGINS.with(|origins| {
         origins.borrow().as_ref().is_some_and(|origins| {
             origins.mode != DomOriginsMode::LocalOnly
+                && origins.built != BuiltResults::Always
                 && (!origins.has_last || origins.last.len() != results)
         })
     })
@@ -902,14 +966,9 @@ pub(super) fn dom_may_miss_origins(results: usize) -> bool {
 pub(super) fn dom_missing_origins(document: Option<usize>, results: usize) -> bool {
     DOM_ORIGINS.with(|origins| {
         origins.borrow().as_ref().is_some_and(|origins| {
-            let wanted = match origins.mode {
-                DomOriginsMode::SeparatorsOnly => {
-                    origins.file > 0 || document.is_some_and(|d| d > 0)
-                }
-                DomOriginsMode::LocalOnly => false,
-                DomOriginsMode::AllDocuments => true,
-            };
-            wanted && (!origins.has_last || origins.last.len() != results)
+            origins.built != BuiltResults::Always
+                && origins.wants_origins(document)
+                && (!origins.has_last || origins.last.len() != results)
         })
     })
 }
@@ -950,11 +1009,18 @@ pub(super) fn ensure_dom_origins<W: AsRef<[u64]> + Clone>(
 /// branch's is known from its text (#2427): a branch whose results are all nodes of the document
 /// has the document's own, one whose results are all built with no document has document and
 /// file 0 (`"x"` in a later file is still file 0 in yq). `None` when any branch is neither, whose
-/// results' origins only the evaluation knows (`.a + 1` takes the literal's when `.a` is null).
+/// results' origins only the evaluation knows (`.a + 1` takes the literal's when `.a` is null, and
+/// `[.c] | .[0][0]` the document's when `.c` is an alias, so `aliased` asks for the evaluation).
 pub(super) fn dom_branch_origins(
     branches: &[&Expr],
     document: Option<usize>,
+    aliased: bool,
 ) -> Option<Vec<jq::ResultOrigin>> {
+    let built = if aliased {
+        crate::cli::yq_result_document::results_have_no_document
+    } else {
+        crate::cli::yq_result_document::results_have_no_document_unaliased
+    };
     let file = DOM_ORIGINS.with(|origins| origins.borrow().as_ref().map(|origins| origins.file))?;
     branches
         .iter()
@@ -965,7 +1031,7 @@ pub(super) fn dom_branch_origins(
                     file,
                     detached: false,
                 })
-            } else if crate::cli::yq_result_document::results_have_no_document(branch) {
+            } else if built(branch) {
                 Some(FRESH_RESULT)
             } else {
                 None
@@ -995,6 +1061,10 @@ pub(super) fn file_dom_origins(local_document: usize, results: usize) {
                 origins.origins.push_all_local(local_document, results);
                 return;
             }
+            if origins.built == BuiltResults::Always {
+                origins.origins.push_all_zero(local_document, results);
+                return;
+            }
             let first_document = origins.mode == DomOriginsMode::SeparatorsOnly
                 && origins.file == 0
                 && local_document == 0;
@@ -1004,7 +1074,7 @@ pub(super) fn file_dom_origins(local_document: usize, results: usize) {
                 origins
                     .origins
                     .push_document(local_document, Some(&origins.last));
-            } else if first_document {
+            } else if first_document || origins.built == BuiltResults::UnlessAliased {
                 origins.origins.push_all_zero(local_document, results);
             } else {
                 origins.origins.push_document(local_document, None);
