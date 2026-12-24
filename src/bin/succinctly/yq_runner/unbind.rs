@@ -84,7 +84,9 @@ fn computed_target(stage: &Expr) -> Option<(&Expr, &Expr)> {
 /// those passes otherwise lose, and with no anchor or alias, through which a write reaches nodes
 /// its path does not name. `None` where one of the paths cannot be told ([`name_targets`]), and where
 /// more named items would make [`drop_replaced_tagged_text`] give up text it keeps beside a computed
-/// path: next to `with(P; write)`, or to a key that counts from the end (`.e["-1"] = 1`).
+/// path: next to `with(P; write)`, or to a key that counts from the end (`.e["-1"] = 1`). `None` too
+/// for a target through `parent` beside a `del` that may move items: the named chain puts the items'
+/// comments one off.
 #[cold]
 #[inline(never)]
 fn name_computed_targets(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Option<Expr> {
@@ -104,6 +106,11 @@ fn name_computed_targets(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> 
         // The copy passes would read the named form where a `del` names its item by a string index.
         || (may_move_items(expr) && collect_copy_chain(expr).is_some())
         || jq::walk::any_subexpr(expr, &mut from_end)
+        || (may_move_items(expr)
+            && stages
+                .iter()
+                .filter_map(computed_target)
+                .any(|(path, _)| reads_parent(path)))
     {
         return None;
     }

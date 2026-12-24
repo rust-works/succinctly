@@ -65,6 +65,21 @@ fn a_write_to_the_parent_in_a_chain_keeps_the_other_text_9219() -> Result<()> {
     check(rows)
 }
 
+/// Beside a `del` that moves items the target is not named, so each comment and text stays with the
+/// item it was written on.
+#[test]
+fn a_parent_target_after_an_item_moving_del_keeps_comments_in_place_9219() -> Result<()> {
+    let doc = "n: 0\nd:\n  - !!null d0 # zero\n  - !!bool d1 # one\n  - !!null d2 # two\nm: {t: !!bool t1}\nz: !!null z1\n";
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, &str)] = &[
+        (doc, "del(.d[0]) | (.m.t | parent) = 5", "n: 0\nd:\n  - !!bool d1 # one\n  - !!null d2 # two\nm: 5\nz: !!null z1\n"),
+        (doc, r#"del(.d[0]) | (.m.t | parent | .[]) = "s""#, "n: 0\nd:\n  - !!bool d1 # one\n  - !!null d2 # two\nm: {t: s}\nz: !!null z1\n"),
+        (doc, r#"del(.d[0]) | (.d[] | parent | .[]) = "s""#, "n: 0\nd:\n  - s # one\n  - s # two\nm: {t: !!bool t1}\nz: !!null z1\n"),
+        (doc, "del(.d[0]) | (.d[] | parent) = .z // 1", "n: 0\nd: 1\nm: {t: !!bool t1}\nz: !!null z1\n"),
+    ];
+    check(rows)
+}
+
 /// Where the nodes cannot be told for certain the copy prints the value, as before: a number naming
 /// a mapping's key, targets at different depths, and an anchor in the document, which gives up the
 /// source's own text too. yq prints `!!null z1` (`!!null a1`) at the source and each target.
