@@ -495,6 +495,10 @@ struct Parser<'a, const HAS_CR: bool> {
     /// and a comment on a later comma's line is its line comment, not a head for the next entry
     /// ([`Self::comma_line`], #6334). Node positions are unique, so a stale one is never matched.
     flow_inherited_comment: Option<usize>,
+    /// The foot comments of the nested flow collection that closed last, with its position: yq
+    /// gives them to it only where it is an element of a flow sequence, so that sequence claims
+    /// them ([`Self::take_flow_nested_foot`], #6334). A stale one is never matched.
+    flow_nested_foot: Option<(usize, Vec<(u32, u32)>)>,
 
     /// A run of standalone `#` lines awaiting forward attachment as the
     /// *next* node's `head` (#798). Distinct from
@@ -936,6 +940,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             flow_own_comments: Vec::new(),
             flow_deferred_comment: None,
             flow_inherited_comment: None,
+            flow_nested_foot: None,
             pending_head_lines: Vec::new(),
             last_head_foot_bp: None,
             comment_watermark: 0,
@@ -8328,9 +8333,21 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
     }
 
+    /// The collection at `bp`, just read as an element of a flow sequence, takes the comments
+    /// left after its trailing comma as its foot (`[[a` / `# f` / `,` / `# g` / `], 2]`, #6334).
+    fn take_flow_nested_foot(&mut self, bp: usize) {
+        if matches!(&self.flow_nested_foot, Some((at, _)) if *at == bp) {
+            if let Some((_, held)) = self.flow_nested_foot.take() {
+                self.flow_own_comments = held;
+                self.give_flow_foot(Some(bp));
+            }
+        }
+    }
+
     /// After own-line comments before a trailing comma were dropped, any own-line comments after
     /// the comma become the closing collection's foot (its key's foot in a block mapping, or the
-    /// collection itself at a block sequence item or document root) (#6334).
+    /// collection itself at a block sequence item or document root). A nested collection's are
+    /// held for the flow sequence around it (#6334).
     #[cold]
     #[inline(never)]
     fn give_flow_trailing_foot(&mut self, container_bp: usize) {
@@ -8350,8 +8367,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 container_bp
             };
             self.give_flow_foot(Some(target));
-        } else {
-            self.flow_own_comments.clear();
+        } else if !self.flow_own_comments.is_empty() {
+            let held = core::mem::take(&mut self.flow_own_comments);
+            self.flow_nested_foot = Some((container_bp, held));
         }
     }
 
@@ -9057,6 +9075,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // the pair check has ruled that out.
                 self.parse_flow_value_node()?;
                 self.take_flow_deferred(element_bp);
+                self.take_flow_nested_foot(element_bp);
                 FlowOwner::Node(element_bp)
             };
             element_end = self.pos;

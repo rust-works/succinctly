@@ -768,12 +768,12 @@ fn test_flow_comment_after_a_single_pair_or_an_empty_value_6334() -> Result<()> 
 #[test]
 fn test_flow_comments_that_still_differ_from_yq_6334() -> Result<()> {
     for (doc, expected, yq_prints) in [
-        // A comment after a trailing comma following own-line comments inside a nested flow collection is
-        // still dropped here; yq attaches it to the closing nested collection.
+        // The same after a trailing comma inside a collection that is a flow mapping's value: yq gives
+        // the comment to the key, and it is still dropped here.
         (
-            "v: [[a, b\n# f\n,\n# g\n], 2]\n",
-            "v: [[a, b], 2]\n",
-            "v: [[a, b]\n  # g\n, 2]\n",
+            "v: {k: [a, b\n# f\n,\n# g\n], m: 2}\n",
+            "v: {k: [a, b], m: 2}\n",
+            "v: {k: [a, b],\n  # g\n\n  m: 2}\n",
         ),
         // yq writes an empty line before the first comment of a collection after a sibling mapping with a foot.
         (
@@ -1319,6 +1319,96 @@ fn test_a_comment_before_a_key_does_not_displace_a_later_comma_comment_6334() ->
     ] {
         let (stdout, code) = run_yq_stdin(filter, doc, &[])?;
         assert_eq!((stdout.as_str(), code), (expected, 0), "{doc:?}");
+    }
+    Ok(())
+}
+
+/// Comments after a trailing comma that followed own-line comments are the foot of a nested
+/// collection that is a flow sequence's element, last or not. Every row was captured from
+/// yq v4.53.3.
+#[test]
+fn test_trailing_comma_foot_of_a_nested_sequence_element_6334() -> Result<()> {
+    let rows: &[(&str, &str, &[&str], &str)] = &[
+        (
+            "v: [[a, b\n# f\n,\n# g\n], 2]\n",
+            ".",
+            &[],
+            "v: [[a, b]\n  # g\n, 2]\n",
+        ),
+        (
+            "v: [[a, b\n# f\n,\n# g\n], 2]\n",
+            ".zz = 1",
+            &[],
+            "v: [[a, b]\n  # g\n, 2]\nzz: 1\n",
+        ),
+        (
+            "v: [[a, b\n# f\n,\n# g\n], 2]\n",
+            ".v += [\"c\"]",
+            &[],
+            "v: [[a, b]\n  # g\n, 2, c]\n",
+        ),
+        (
+            "v: [[a, b\n# f\n,\n# g\n], 2]\n",
+            ".",
+            &["-I4"],
+            "v: [[a, b]\n    # g\n, 2]\n",
+        ),
+        (
+            "v: [[a, b\n# f\n,\n# g\n], 2]\n",
+            ".v[0] | foot_comment",
+            &[],
+            "g\n",
+        ),
+        (
+            "[[a, b\n# f\n,\n# g\n], 2]\n",
+            ".",
+            &[],
+            "[[a, b]\n  # g\n, 2]\n",
+        ),
+        (
+            "v: [1, [a, b\n# f\n,\n# g\n]]\nw: 1\n",
+            ".",
+            &[],
+            "v: [1, [a, b]\n  # g\n]\nw: 1\n",
+        ),
+        (
+            "v: [{a: 1\n# f\n,\n# g\n}, 2]\n",
+            ".",
+            &[],
+            "v: [{a: 1,}\n  # g\n, 2]\n",
+        ),
+        (
+            "v: [&x [a, b\n# f\n,\n# g\n], *x]\n",
+            ".",
+            &[],
+            "v: [&x [a, b]\n  # g\n, *x]\n",
+        ),
+        (
+            "v: [[a, b\n# f\n,\n# g\n],\n# h\n 2]\n",
+            ".",
+            &[],
+            "v: [[a, b]\n  # g\n,\n\n  # h\n  2]\n",
+        ),
+        (
+            "v: [[a, b\n# f\n,\n# g\n], # c\n 2]\n",
+            ".",
+            &[],
+            "v: [[a, b] # c\n  # g\n, 2]\n",
+        ),
+        (
+            "v: [a, [b]\n# g\n]\n",
+            ".v += [\"c\"]",
+            &[],
+            "v: [a, [b]\n  # g\n, c]\n",
+        ),
+    ];
+    for &(doc, filter, args, expected) in rows {
+        let (stdout, code) = run_yq_stdin(filter, doc, args)?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (expected, 0),
+            "{doc:?} {filter} {args:?}"
+        );
     }
     Ok(())
 }
