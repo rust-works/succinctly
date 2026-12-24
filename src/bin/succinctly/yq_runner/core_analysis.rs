@@ -184,6 +184,8 @@ pub(super) struct Rewrites<'e> {
     resolved_chain: Option<ResolvedAssignChain>,
     /// [`name_writes_beside_del`], which [`WriteAnalysis`] alone reads (#9672).
     named_writes: Option<Expr>,
+    /// [`name_writes_beside_moves`], for the array rewrites of [`WriteAnalysis`] (#5431).
+    moved_writes: Option<Expr>,
 }
 
 impl<'e> Rewrites<'e> {
@@ -211,6 +213,7 @@ impl<'e> Rewrites<'e> {
             resolved_del: None,
             resolved_chain: None,
             named_writes: None,
+            moved_writes: None,
         };
 
         // A value operand that is computed but still names one node (`.b // 0`, `select(true)`) or
@@ -239,13 +242,14 @@ impl<'e> Rewrites<'e> {
             None
         };
         // Not in a document with an alias or a `<<`, through which a path reaches another node.
-        rewrites.named_writes = presentation_sync_ctx
-            .filter(|_| {
-                need_comments && !has_aliases && !succinctly::yaml::may_hold_merge_keys(cursor)
-            })
-            .and_then(|(pristine_value, _)| {
-                name_writes_beside_del(rewrites.drop_expr(), pristine_value, int_keys_slice)
-            });
+        if let Some((pristine_value, tree)) = presentation_sync_ctx.filter(|_| {
+            need_comments && !has_aliases && !succinctly::yaml::may_hold_merge_keys(cursor)
+        }) {
+            rewrites.named_writes =
+                name_writes_beside_del(rewrites.drop_expr(), pristine_value, int_keys_slice);
+            rewrites.moved_writes =
+                name_writes_beside_moves(rewrites.pass_expr(), pristine_value, tree);
+        }
         rewrites
     }
 
@@ -367,7 +371,9 @@ impl<'e> WriteAnalysis<'e> {
             presentation_sync_ctx
                 .filter(|_| !has_aliases)
                 .and_then(|(pristine, tree)| {
-                    array_rewrite_pipe(rewrites.pass_expr(), pristine, tree, int_keys_slice)
+                    let expr = rewrites.moved_writes.as_ref();
+                    let expr = expr.unwrap_or_else(|| rewrites.pass_expr());
+                    array_rewrite_pipe(expr, pristine, tree, int_keys_slice)
                 });
         Self {
             write_targets,

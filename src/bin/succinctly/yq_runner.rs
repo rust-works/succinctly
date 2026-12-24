@@ -193,6 +193,9 @@ use alias_marks::*;
 mod unbind;
 use unbind::*;
 
+mod moved_writes;
+use moved_writes::*;
+
 mod copied_presentation;
 use copied_presentation::*;
 
