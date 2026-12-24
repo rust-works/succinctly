@@ -10066,26 +10066,20 @@ pub mod alias_identity {
         with_table(|table| table.has_merges || !table.merged.is_empty()).unwrap_or(false)
     }
 
-    /// Whether a write to one member of the container at `target` may change another (#9455): two of
-    /// them hold a node with more than one position, or the container has more than one itself.
-    pub(crate) fn members_may_share(target: &Expr, doc: &OwnedValue) -> bool {
-        let Some(steps) = concrete_steps(target, doc) else {
-            return true;
-        };
+    /// The members of the container at `steps` that hold a node with more than one position, each as
+    /// the [`position_key`] of its own step (#9455). `None` where the container has more than one
+    /// position itself, so that every member does.
+    pub(crate) fn sharing_members(steps: &[OwnedValue]) -> Option<HashSet<Vec<u8>>> {
         with_table(|table| {
-            let mut sharing: Option<&OwnedValue> = None;
             table
                 .groups
                 .iter()
                 .flat_map(|(anchor, aliases)| core::iter::once(anchor).chain(aliases))
                 .chain(table.external_groups.iter().flatten())
-                .filter(|position| position.iter().zip(&steps).all(|(a, b)| a == b))
-                .any(|position| match position.get(steps.len()) {
-                    Some(member) => *sharing.get_or_insert(member) != member,
-                    None => true,
-                })
-        })
-        .unwrap_or(false)
+                .filter(|position| position.iter().zip(steps).all(|(a, b)| a == b))
+                .map(|position| position_key(position.get(steps.len()..=steps.len())?))
+                .collect()
+        })?
     }
 
     /// Whether the writes of `stages` (paths below each of `targets`, in the order the targets run)
@@ -63248,6 +63242,11 @@ fn parts_of_stages(mut nav: Vec<&Expr>) -> Option<BodyParts<'_>> {
     (!writes.is_empty()).then_some(BodyParts { nav, writes, rest })
 }
 
+/// How many copies of the document [`guarded_member_updates`] may cost, and how many targets of one
+/// update it splits (#9455).
+#[cfg(feature = "std")]
+const MAX_GUARDED_COPIES: usize = 16;
+
 /// `target |= map(select(C) | WRITES)`, or `with_entries` where `entries`, as updates of the document
 /// (#9455). `None` where `C` is more than comparisons of constants and fixed keys, or where its answers
 /// may differ from yq's.
@@ -63255,8 +63254,12 @@ fn parts_of_stages(mut nav: Vec<&Expr>) -> Option<BodyParts<'_>> {
 /// - `map` runs a stage over every member before the next, so `C` is asked of all of them before any
 ///   write. `with_entries` runs the whole body on an entry before the next, so a `C` that reads
 ///   `.value` is only asked here where no entry's write can reach another entry.
+/// - The members that pass are written from the first to the last, as yq does: the filter of an update
+///   built here is not grouped, which is what turns the order of a `|=` round.
 /// - The members that fail are deleted after the writes, so that the others stay the nodes they were.
-///   Those of an alias are the anchor's and are not to be deleted.
+///   Those of an alias are the anchor's and are not to be deleted, and `del` keeps an integer key.
+/// - A write that reads its node, and several writes of an entry, copy the document once per member
+///   that shares a node, so past [`MAX_GUARDED_COPIES`] of them the body keeps its run over the copy.
 /// - yq compares an alias itself, not the value it names: `select(.v == 1)` is false over `v: *one`.
 #[cfg(feature = "std")]
 #[cold]
@@ -63298,22 +63301,19 @@ fn guarded_member_updates<S: EvalSemantics>(
     }
     let mut steps = Vec::new();
     push_path_components(&mut steps, target);
-    let members = path_below(&path_below(target, &Expr::Iterate), &way);
+    let sharing = alias_identity::sharing_members(&alias_identity::concrete_steps(target, doc)?);
     if alias_identity::merges_mappings()
         || alias_identity::is_alias_at(doc, &steps)
-        || !writes_touch_shared_node(&members, &below.iter().collect::<Vec<_>>(), doc)
+        || matches!(&sharing, Some(members) if members.is_empty())
     {
         return None;
     }
     let container = eval_slice_target_value::<S>(doc, &steps).ok()??;
-    let places: Vec<Expr> = match &container {
+    let places: Vec<OwnedValue> = match &container {
         OwnedValue::Array(items) if !entries => (0..items.len())
-            .map(|idx| Expr::Index {
-                idx: idx as i64,
-                key: None,
-            })
+            .map(|at| OwnedValue::Int(at as i64))
             .collect(),
-        OwnedValue::Object(map) => map.keys().map(|k| Expr::Field(k.to_string())).collect(),
+        OwnedValue::Object(map) => map.keys().map(OwnedValue::string).collect(),
         _ => return None,
     };
     if entries {
@@ -63325,7 +63325,7 @@ fn guarded_member_updates<S: EvalSemantics>(
                 (steps.remove(0) == Expr::Field("value".into())).then(|| flatten_components(steps))
             })
             .collect();
-        if !reads.is_empty() && alias_identity::members_may_share(target, doc) {
+        if !reads.is_empty() && sharing.as_ref().is_none_or(|members| members.len() > 1) {
             return None;
         }
     }
@@ -63346,40 +63346,46 @@ fn guarded_member_updates<S: EvalSemantics>(
     if answers.len() != places.len() {
         return None;
     }
-    let (mut passing, mut failing) = (Vec::new(), Vec::new());
+    let (mut passing, mut failing, mut copies) = (Vec::new(), Vec::new(), 0);
     for (place, answer) in places.iter().zip(&answers) {
-        let at = path_below(target, place);
-        let reads_an_alias = reads.iter().any(|read| {
-            let mut steps = Vec::new();
-            push_path_components(&mut steps, &path_below(&path_below(&at, &asked_at), read));
-            alias_identity::is_alias_at(doc, &steps)
-        });
+        let step = static_path_expr(&OwnedValue::array_from(vec![place.clone()]))?;
+        let at = path_below(target, &step);
+        let key = alias_identity::position_key(core::slice::from_ref(place))?;
+        let shares = sharing
+            .as_ref()
+            .is_none_or(|members| members.contains(&key));
+        let reads_an_alias = shares
+            && reads.iter().any(|read| {
+                let mut steps = Vec::new();
+                push_path_components(&mut steps, &path_below(&path_below(&at, &asked_at), read));
+                alias_identity::is_alias_at(doc, &steps)
+            });
         if reads_an_alias {
             return None;
         }
         if answer.is_empty() {
+            if matches!((&container, place), (OwnedValue::Object(map), OwnedValue::String(key))
+                if map.del_keeps_key(key))
+            {
+                return None;
+            }
             failing.push(at);
         } else {
+            copies += usize::from(shares);
             passing.push(path_below(&at, &way));
         }
     }
-    if passing.is_empty() {
+    let copied = (entries && below.len() > 1) || below.iter().any(write_reads_its_node);
+    if copies == 0 || (copied && copies > MAX_GUARDED_COPIES) {
         return None;
     }
     let mut updates = Vec::new();
     if entries {
         updates.push(update_at(comma_of(passing), flatten_components(below)));
     } else {
+        // A stage of a `map` body runs over every member before the next one.
         for write in below {
-            if write_reads_its_node(&write) {
-                updates.extend(
-                    passing
-                        .iter()
-                        .map(|at| update_at(at.clone(), write.clone())),
-                );
-            } else {
-                updates.push(update_at(comma_of(passing.clone()), write));
-            }
+            updates.push(update_at(comma_of(passing.clone()), write));
         }
     }
     if !failing.is_empty() {
@@ -63423,6 +63429,8 @@ fn write_reads_its_node(write: &Expr) -> bool {
 /// The members of one container that a `del` among `updates` takes out of `doc` (#9455), for the
 /// presentation of those that stay. Only a body with a condition has such a `del`.
 #[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
 fn removed_members(updates: &[Expr], doc: &OwnedValue) -> Option<RemovalOp> {
     let mut ops = Vec::new();
     for update in updates {
@@ -63510,6 +63518,13 @@ fn update_as_document_updates<S: EvalSemantics>(
             let _iso = alias_identity::isolate_subexpr::<S>();
             concrete_update_paths::<S>(target, doc)?
         };
+        // Each target of such a body costs a copy of the document.
+        if paths.len() > MAX_GUARDED_COPIES
+            && matches!(body, Expr::Builtin(Builtin::Map(inner) | Builtin::WithEntries(inner))
+                if body_parts(inner).is_none())
+        {
+            return None;
+        }
         let split = targets_stand_apart(&paths, doc)
             && paths
                 .iter()

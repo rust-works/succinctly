@@ -55,6 +55,25 @@ fn a_select_in_a_with_entries_body_writes_to_the_shared_node_9455() -> Result<()
     check(rows)
 }
 
+/// The members are written from the first to the last, which shows where one node lies in another.
+#[test]
+fn an_alias_below_another_is_written_in_order_9455() -> Result<()> {
+    let doc = "y: &y {p: 1}\nx: &x {p: 1, c: *y}\nm: {a: *x, b: *y, e: 3}\nn: {1: *x, k: {p: 0}}\nr: [*x, *y, {p: 0}]\n";
+    #[rustfmt::skip]
+    let rows: &[(&str, &str)] = &[
+        (r#".m |= with_entries(select(.key != "e") | .value.p += 1 | del(.value.c.p))"#, r#"{"y":{"p":1},"x":{"p":2,"c":{"p":1}},"m":{"a":{"p":2,"c":{"p":1}},"b":{"p":1}},"n":{"1":{"p":2,"c":{"p":1}},"k":{"p":0}},"r":[{"p":2,"c":{"p":1}},{"p":1},{"p":0}]}"#),
+        (r#".m |= with_entries(select(.key != "e") | .value.p = 9 | .value.c.p += 1)"#, r#"{"y":{"p":9,"c":{"p":1}},"x":{"p":9,"c":{"p":9,"c":{"p":1}}},"m":{"a":{"p":9,"c":{"p":9,"c":{"p":1}}},"b":{"p":9,"c":{"p":1}}},"n":{"1":{"p":9,"c":{"p":9,"c":{"p":1}}},"k":{"p":0}},"r":[{"p":9,"c":{"p":9,"c":{"p":1}}},{"p":9,"c":{"p":1}},{"p":0}]}"#),
+        (r#".m |= with_entries(select(.key != "e") | .value.c.p = 9 | del(.value.p))"#, r#"{"y":{"c":{"p":9}},"x":{"c":{"c":{"p":9}}},"m":{"a":{"c":{"c":{"p":9}}},"b":{"c":{"p":9}}},"n":{"1":{"c":{"c":{"p":9}}},"k":{"p":0}},"r":[{"c":{"c":{"p":9}}},{"c":{"p":9}},{"p":0}]}"#),
+        (".r |= map(select(.p == 1) | .p += 1 | .c.p = .p)", r#"{"y":{"p":2,"c":{"p":2}},"x":{"p":2,"c":{"p":2,"c":{"p":2}}},"m":{"a":{"p":2,"c":{"p":2,"c":{"p":2}}},"b":{"p":2,"c":{"p":2}},"e":3},"n":{"1":{"p":2,"c":{"p":2,"c":{"p":2}}},"k":{"p":0}},"r":[{"p":2,"c":{"p":2,"c":{"p":2}}},{"p":2,"c":{"p":2}}]}"#),
+        (r#".n |= with_entries(select(.key != "k") | .value.p = 9)"#, r#"{"y":{"p":1},"x":{"p":9,"c":{"p":1}},"m":{"a":{"p":9,"c":{"p":1}},"b":{"p":1},"e":3},"n":{"1":{"p":9,"c":{"p":1}}},"r":[{"p":9,"c":{"p":1}},{"p":1},{"p":0}]}"#),
+    ];
+    for (filter, out) in rows {
+        let (stdout, code) = run_yq_stdin(filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!((stdout.trim_end(), code), (*out, 0), "{filter}");
+    }
+    Ok(())
+}
+
 /// The plain `{p: 1}` moves to where an alias was, and is not one.
 #[test]
 fn the_members_that_stay_keep_their_own_alias_marks_9455() -> Result<()> {
@@ -62,6 +81,7 @@ fn the_members_that_stay_keep_their_own_alias_marks_9455() -> Result<()> {
     #[rustfmt::skip]
     let rows: &[(&str, &str)] = &[
         (".refs |= map(select(.p == 1) | .p = 9)", "x: &x {p: 9}\nrefs: [*x, {p: 9}, *x]\nm: {e: {p: 5}, a: *x}\n"),
+        (".refs |= map(select(.p == 1) | .p = 9) | .m = 1", "x: &x {p: 9}\nrefs: [*x, {p: 9}, *x]\nm: 1\n"),
         (r#".m |= with_entries(select(.key == "a") | .value.p = 9)"#, "x: &x {p: 9}\nrefs: [{p: 0}, *x, {p: 1}, *x]\nm: {a: *x}\n"),
     ];
     for (filter, out) in rows {
@@ -90,6 +110,51 @@ fn a_body_that_cannot_be_split_does_not_reach_the_anchor_9455() -> Result<()> {
     ] {
         let (stdout, code) = run_yq_stdin(filter, &doc, &["-o=json", "-I=0"])?;
         assert_eq!((stdout.trim_end(), code), (out, 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// `del` keeps an integer key, as in yq, and `with_entries` and `map` drop it. The anchor is left as
+/// it was there, where yq writes it.
+#[test]
+fn a_member_with_an_integer_key_is_dropped_9455() -> Result<()> {
+    let doc = "x: &x {p: 1}\nn: {1: {p: 0}, 2: *x}\n";
+    for (filter, out) in [
+        (
+            ".n |= with_entries(select(.value.p == 1) | .value.p = 9)",
+            r#"{"x":{"p":1},"n":{"2":{"p":9}}}"#,
+        ),
+        (
+            ".n |= map(select(.p == 1) | .p = 9)",
+            r#"{"x":{"p":1},"n":[{"p":9}]}"#,
+        ),
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!((stdout.trim_end(), code), (out, 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// Past 16 members that share a node, a write that reads its node would copy the document for each,
+/// and so would an update of more than 16 targets: these keep the run over the copy. A constant is
+/// written in one pass whatever the count.
+#[test]
+fn a_split_that_would_copy_the_document_per_member_is_not_made_9455() -> Result<()> {
+    let list = |n: usize| {
+        (0..n)
+            .map(|k| format!("{{e: *x, k: {k}}}"))
+            .collect::<Vec<_>>()
+    };
+    for (n, filter, out) in [
+        (16, ".r |= map(select(.k >= 0) | .e.p = .k) | .x.p", "15"),
+        (17, ".r |= map(select(.k >= 0) | .e.p = .k) | .x.p", "1"),
+        (4000, ".r |= map(select(.k >= 9) | .e.p = 9) | .x.p", "9"),
+        (17, ".r[] |= map(select(.p == 1) | .p = 9) | .x.p", "1"),
+        (16, ".r[] |= map(select(.p == 1) | .p = 9) | .x.p", "9"),
+    ] {
+        let doc = format!("x: &x {{p: 1}}\nr: [{}]\n", list(n).join(", "));
+        let (stdout, code) = run_yq_stdin(filter, &doc, &["-o=json", "-I=0"])?;
+        assert_eq!((stdout.trim_end(), code), (out, 0), "{n}: {filter}");
     }
     Ok(())
 }
