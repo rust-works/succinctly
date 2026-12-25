@@ -84359,7 +84359,7 @@ pub fn yq_write_keeps_positions(stage: &Expr, input: &OwnedValue) -> bool {
 /// formats (TOML, XML, etc.), `-p=json`, and `-n` where every node has line `0` in yq.
 static POSITION_SOURCES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
-/// Restores [`POSITION_SOURCES`] when dropped (#9645).
+/// Restores `POSITION_SOURCES` when dropped (#9645).
 pub struct YqPositionSourcesScope(bool);
 
 impl Drop for YqPositionSourcesScope {
