@@ -63877,14 +63877,13 @@ fn yq_child_step(s: &Expr) -> Option<OwnedValue> {
 fn flush_preserving_tail(slot: &mut Option<YqBindSlot>, tail: &mut Vec<&Expr>) {
     if !tail.is_empty() {
         if let Some(cur) = slot.take() {
-            let next = match cur.stamp() {
-                Some(st) => cur.with_link(crate::jq::eval::alias_identity::apply_preserving_tail(
-                    Some(st.link.clone()),
-                    tail,
-                )),
+            let link = cur.stamp().map(|st| {
+                crate::jq::eval::alias_identity::apply_preserving_tail(Some(st.link.clone()), tail)
+            });
+            *slot = Some(match link {
+                Some(l) => cur.with_link(l),
                 None => cur,
-            };
-            *slot = Some(next);
+            });
         }
         tail.clear();
     }
