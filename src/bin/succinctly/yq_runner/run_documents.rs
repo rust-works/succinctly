@@ -23,6 +23,8 @@ pub(super) struct DocumentsInput<'a> {
 /// What [`collect_results`] leaves for [`print_results`], one entry per evaluated file.
 struct CollectedResults {
     all_results: Vec<Vec<Vec<ResultWithComments>>>,
+    /// The documents of each file already written, by their place in `all_results` (#6813).
+    all_texts: Vec<Vec<(usize, Vec<u8>)>>,
     all_origins: Vec<FileOrigins>,
     failed_files: Vec<bool>,
 }
@@ -93,11 +95,17 @@ fn collect_results(
     // internally by `evaluate_yaml_direct_filtered`'s `need_comments`
     // gate below.
     let mut all_results: Vec<Vec<Vec<ResultWithComments>>> = Vec::new();
+    let mut all_texts: Vec<Vec<(usize, Vec<u8>)>> = Vec::new();
     // #2427: each file's documents' result origins, where they are read.
     let mut all_origins: Vec<FileOrigins> = Vec::new();
     // #8908: the files whose `--front-matter=process` body is not written, having failed.
     let mut failed_files: Vec<bool> = Vec::new();
     let mut global_doc_index: usize = 0;
+    // #6813: JSON results that can be written as they are produced are not held as values.
+    let writes_texts = !per_result_origin
+        && args.front_matter.is_none()
+        && !node_info::enabled()
+        && builds_objects_of_reads(expr);
     'collect: for (bytes, format, _, after_bom, file_index) in input_sources {
         enter_gathered_front_matter(*file_index);
         // #2839: see the `'m2_files` loop of `run_yq_inner`.
@@ -131,7 +139,13 @@ fn collect_results(
         let output_format = resolve_output_format(output_config.output_format, *format);
         let need_comments = output_format == OutputFormat::Yaml;
         let _json_out = JsonOutputModeGuard::enter(output_format == OutputFormat::Json);
-        let evaluated = evaluate_yaml_direct_filtered(
+        let text_config = (writes_texts && !need_comments)
+            .then(|| {
+                output_config.for_source(args, output_basis_format(args, input_files, *format))
+            })
+            .filter(|config| config.output_format == OutputFormat::Json);
+        let mut texts = text_config.as_ref().map(ResultTexts::new);
+        let evaluated = evaluate_yaml_direct_writing(
             bytes,
             expr,
             doc_filter,
@@ -146,6 +160,7 @@ fn collect_results(
                 controls_no_head: !glue_leading_marker_for(args.eval_all, *file_index),
                 print_to_bad_document: !args.eval_all,
             },
+            texts.as_mut(),
         );
         let (doc_results, num_docs) = match evaluated {
             Ok(done) => done,
@@ -158,6 +173,7 @@ fn collect_results(
         };
         global_doc_index += num_docs;
         all_results.push(doc_results);
+        all_texts.push(texts.map(ResultTexts::into_texts).unwrap_or_default());
         failed_files.push(sink.report_count() > reports_before);
         all_origins.push(
             dom_origins
@@ -180,6 +196,7 @@ fn collect_results(
     report_unreadable_file_after(sink);
     Ok(CollectedResults {
         all_results,
+        all_texts,
         all_origins,
         failed_files,
     })
@@ -206,6 +223,7 @@ fn print_results(
     } = input;
     let CollectedResults {
         all_results,
+        all_texts,
         mut all_origins,
         failed_files,
     } = collected;
@@ -235,7 +253,7 @@ fn print_results(
         .filter(|body| !body.is_empty());
     // The break a printed body lacks, owed to whatever is printed after it: yq glues the two.
     let mut owed_break: Option<&[u8]> = None;
-    for (file_idx, doc_results) in all_results.into_iter().enumerate() {
+    for (file_idx, (doc_results, texts)) in all_results.into_iter().zip(all_texts).enumerate() {
         // #2427: a file after the first printed result's separates every result, not only a
         // document's first.
         let every_result = results_are_input_documents && any_yaml_doc_output;
@@ -264,7 +282,15 @@ fn print_results(
             .map(std::mem::take)
             .unwrap_or_default();
         let mut file_origins_iter = file_origins.iter();
-        for results in doc_results {
+        let mut texts = texts.into_iter().peekable();
+        for (place, results) in doc_results.into_iter().enumerate() {
+            // #6813: written as they were produced. JSON has no separator, and every result is an
+            // object, a match for `-e`.
+            if let Some((_, text)) = texts.next_if(|(at, _)| *at == place) {
+                writer.write_all(&text)?;
+                any_truthy = true;
+                continue;
+            }
             let printed = !results.is_empty();
             if printed {
                 if let Some(line_ending) = owed_break.take() {

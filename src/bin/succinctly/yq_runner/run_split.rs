@@ -145,6 +145,7 @@ pub(super) fn run(
                 print_to_bad_document: !args.eval_all,
             },
             Some(split_for_enc),
+            None,
         );
         drop(_json_out);
         let (doc_results, num_docs, index, streamed, len) = match evaluated {
