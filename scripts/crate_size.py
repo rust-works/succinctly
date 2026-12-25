@@ -9,7 +9,22 @@ half done. v0.8.0's crate was 10,434,790 bytes, 51 KB under the limit, until `te
 `benches/` left `include` in `Cargo.toml`; the library and the CLI alone are about 6.2 MiB, and
 `src/jq` keeps growing.
 
-`check` runs `cargo package` into `<target>/crate-size` (`--no-verify` unless `--verify` is given;
+`check` first reads the sources: an inline `#[cfg(test)] mod name { ... }` under `src/` ships in the
+crate, where nobody can run it, so one over INLINE_TEST_LIMIT fails (#9722). Move its body to a
+`tests.rs` or `test_support.rs` file, the two names `include` leaves out; under any other name the
+file ships too. For a module not called `tests`, keep the name, and with it the names of its tests:
+
+    #[cfg(test)]
+    #[path = "eval/share_audit_2999/tests.rs"]
+    mod share_audit_2999;
+
+Only inline modules are checked. A test-only module already in a file of its own under another name
+(`#[cfg(test)] mod reference;` in `src/jq/path_mode.rs`, whose `reference.rs` is 90 KB) is not
+looked at, and its file still ships.
+
+`inline-tests` runs that step alone, without cargo.
+
+`check` then runs `cargo package` into `<target>/crate-size` (`--no-verify` unless `--verify` is given;
 `--verify` builds the packaged crate with `--features`, `cli` by default, so a `src/` file that
 `include_str!`s something outside `include` outside a `#[cfg(test)]` module fails here, not at
 `cargo publish`), or measures `--crate` as given, and compares the .crate's size with CEILING:
@@ -34,6 +49,20 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIMIT = 10 * 1024 * 1024  # crates.io's maximum upload size
 CEILING = 8 * 1024 * 1024  # this check's: 2 MiB of warning before the limit
 DEFAULT_FEATURES = "cli"  # the shipped binary's (`release.yml`)
+INLINE_TEST_LIMIT = 16 * 1024  # bytes between the braces of one inline test-only module (#9722)
+UNSHIPPED = ("tests.rs", "test_support.rs")  # the names `include` leaves out under `src/`
+
+# A comment, string or character literal. A `/*` is only the opening: block comments nest.
+_OPAQUE = re.compile(
+    r"""//[^\n]*|/\*|\b(?:b|c)?r(?P<hashes>#*)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"|"""
+    r"""'(?:\\(?:u\{[^}]*\}|x..|.)|[^'\\\n])'""",
+    re.S,
+)
+_ATTRIBUTE = r"#\[(?:[^\[\]]|\[[^\[\]]*\])*\]"
+_INLINE_MODULE = re.compile(
+    rf"(?P<attributes>(?:{_ATTRIBUTE}\s*)+)(?:pub(?:\([^)]*\))?\s+)?mod\s+(?P<name>\w+)\s*\{{"
+)
+_CFG = re.compile(r"#\[\s*cfg\s*\((.*)\)\s*\]$", re.S)
 
 
 def mib(n):
@@ -51,6 +80,92 @@ def package_id(manifest):
     if set(fields) != {"name", "version"}:
         raise RuntimeError(f"{manifest}: [package] needs a literal name and version, found {fields}")
     return fields["name"], fields["version"]
+
+
+def blank_opaque(text):
+    """`text` with every comment and literal replaced by as many spaces, so that offsets still match."""
+    out, at = [], 0
+    while True:
+        m = _OPAQUE.search(text, at)
+        if m is None:
+            return "".join(out) + text[at:]
+        end = m.end()
+        if m.group() == "/*":
+            depth = 1
+            while depth:
+                nested = re.compile(r"/\*|\*/").search(text, end)
+                if nested is None:
+                    end = len(text)
+                    break
+                depth += 1 if nested.group() == "/*" else -1
+                end = nested.end()
+        out += (text[at : m.start()], " " * (end - m.start()))
+        at = end
+
+
+def is_test_only(predicate):
+    """Whether a `cfg` predicate holds in test builds only: `test`, `all(test, unix)`, not `any(test, unix)`."""
+    tokens = re.findall(r"\w+|[(),]", predicate)
+
+    def parse(i):
+        name, i = tokens[i], i + 1
+        if i == len(tokens) or tokens[i] != "(":
+            return name == "test", i
+        i, arguments = i + 1, []
+        while tokens[i] != ")":
+            if tokens[i] == ",":
+                i += 1
+                continue
+            argument, i = parse(i)
+            arguments.append(argument)
+        combine = {"all": any, "any": lambda a: bool(a) and all(a)}.get(name, lambda a: False)
+        return combine(arguments), i + 1
+
+    return parse(0)[0]
+
+
+def inline_test_modules(text):
+    """`(line, name, bytes)` for each inline test-only module of the Rust source `text`, outermost only."""
+    code, at, found = blank_opaque(text), 0, []
+    while True:
+        m = _INLINE_MODULE.search(code, at)
+        if m is None:
+            return found
+        at = m.end()
+        predicates = [_CFG.match(a) for a in re.findall(_ATTRIBUTE, m.group("attributes"))]
+        if not any(p and is_test_only(p.group(1)) for p in predicates):
+            continue
+        depth = 1
+        for brace in re.compile(r"[{}]").finditer(code, at):
+            depth += 1 if brace.group() == "{" else -1
+            if depth == 0:
+                size = len(text[at : brace.start()].encode("utf-8"))
+                found.append((text.count("\n", 0, m.start("name")) + 1, m.group("name"), size))
+                at = brace.end()
+                break
+
+
+def check_inline_tests(root, limit=INLINE_TEST_LIMIT):
+    """`(exit code, lines to print)` for the inline test modules of the sources the crate ships."""
+    over, shipped, total = [], 0, 0
+    for directory, _, names in os.walk(os.path.join(root, "src")):
+        for name in names:
+            if not name.endswith(".rs") or name in UNSHIPPED:
+                continue
+            path = os.path.join(directory, name)
+            with open(path, encoding="utf-8", newline="") as f:
+                text = f.read()
+            for line, module, size in inline_test_modules(text):
+                shipped, total = shipped + 1, total + size
+                if size > limit:
+                    over.append((os.path.relpath(path, root).replace(os.sep, "/"), line, module, size))
+    if over:
+        return 1, [
+            f"::error file={path},line={line}::the inline test module `{module}` is {size} bytes, over the {limit} "
+            "that may ship in the published crate; move it to a tests.rs file (see scripts/crate_size.py)"
+            for path, line, module, size in sorted(over)
+        ]
+    return 0, [f"{shipped} inline test modules ship in the crate, {total} bytes uncompressed, none over {limit}"]
 
 
 def target_dir(root, environ=None):
@@ -110,7 +225,14 @@ def main(argv=None):
     c.add_argument("--verify", action="store_true", help="let `cargo package` build the packaged crate")
     c.add_argument("--features", default=DEFAULT_FEATURES, help="features the verify build enables (default: %(default)s)")
     c.add_argument("--crate", help="measure this .crate instead of packaging one")
+    sub.add_parser("inline-tests", help="only look for inline test modules too large to ship; does not run cargo")
     args = parser.parse_args(argv)
+
+    code, lines = check_inline_tests(ROOT)
+    for line in lines:
+        print(line)
+    if code or args.command == "inline-tests":
+        return code
 
     try:
         crate = args.crate or package(ROOT, args.verify, args.features)

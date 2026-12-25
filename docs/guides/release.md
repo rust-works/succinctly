@@ -285,6 +285,9 @@ It runs in CI's `Crate package` job on every code change, in this workflow's `pa
 created, and in the pre-push `crate-size` gate (`--full`).
 A file under `src/` may `include_str!` a file outside `include` only inside a `#[cfg(test)]` module; anywhere else the
 packaged build fails.
+Before it packages anything the check fails on an inline `#[cfg(test)] mod` under `src/` of more than 16 KiB, which
+would ship with the crate: its body belongs in a `tests.rs` or `test_support.rs` file, the two names `include` leaves
+out (#9722). `python3 scripts/crate_size.py inline-tests` runs that step alone, without cargo.
 When the crate nears the ceiling, keep what does not need to ship out of `include` before raising `CEILING` in the
 script, and never raise it to within 1 MiB of the limit.
 

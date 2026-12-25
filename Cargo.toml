@@ -23,9 +23,10 @@ categories = ["data-structures", "algorithms"]
 # the .crate under a ceiling well below the limit (docs/guides/release.md).
 # The leading `/` anchors each pattern at the root: a bare `README.md` also
 # matched every `docs/**/README.md`. `#[cfg(test)]`-only source files
-# (`src/**/tests.rs`, `src/**/test_support.rs`, ~646 KB raw / ~156 KB gzipped)
-# are excluded too; `cargo package --verify --features cli` verifies the lib
-# and binary build without them (#8988). The vendored Oniguruma's README,
+# (`src/**/tests.rs`, `src/**/test_support.rs`) are excluded too;
+# `cargo package --verify --features cli` verifies the lib and binary build
+# without them (#8988), and `scripts/crate_size.py` keeps large test modules
+# in them (#9722). The vendored Oniguruma's README,
 # checksums and patch file, which the build never reads, stay out as well
 # (#9113); its COPYING ships, and build.rs copies the Windows config headers.
 include = [

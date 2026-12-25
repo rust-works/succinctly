@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for scripts/crate_size.py: the verdict, the cargo command, the retry and the wiring.
+"""Tests for scripts/crate_size.py: the verdict, the inline test modules, the cargo command, the retry and the wiring.
 
 No `cargo package`: a fake `run` stands in. Run directly (`python3 scripts/test_crate_size.py`).
 """
@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -46,6 +47,79 @@ class CheckTests(unittest.TestCase):
     def test_the_ceiling_leaves_at_least_a_mebibyte_before_the_limit(self):
         self.assertEqual(c.LIMIT, 10_485_760)
         self.assertLessEqual(c.CEILING, c.LIMIT - 1024 * 1024)
+
+
+class InlineTestModuleTests(unittest.TestCase):
+    def modules(self, text):
+        return c.inline_test_modules(text)
+
+    def test_a_module_is_measured_between_its_braces(self):
+        self.assertEqual(self.modules("fn a() {}\n\n#[cfg(test)]\nmod tests {\n    é\n}\n"), [(4, "tests", 8)])
+
+    def test_visibility_and_other_attributes_are_allowed(self):
+        text = '#[cfg(test)]\n#[allow(dead_code)] // why\n/// doc\npub(super) mod helpers {}\n'
+        self.assertEqual(self.modules(text), [(4, "helpers", 0)])
+
+    def test_only_a_test_only_predicate_counts(self):
+        for predicate, expected in (
+            ("test", True),
+            ('all(test, feature = "std")', True),
+            ("any(all(test, unix), all(test, windows))", True),
+            ("any(test, unix)", False),
+            ("not(test)", False),
+            ("all(not(test), unix)", False),
+            ('feature = "test"', False),
+            ("coverage", False),
+        ):
+            with self.subTest(predicate=predicate):
+                self.assertEqual(bool(self.modules(f"#[cfg({predicate})]\nmod m {{ x }}\n")), expected)
+
+    def test_a_module_in_its_own_file_and_a_plain_module_do_not_count(self):
+        self.assertEqual(self.modules("#[cfg(test)]\nmod tests;\nmod plain { fn a() {} }\n"), [])
+
+    def test_braces_in_comments_and_literals_do_not_end_a_module(self):
+        body = """ "}" '}' b'}' '\\'' r#"}"}"# "\\"}" /* } /* } */ } */ // }\n fn f<'a>(x: &'a u8) { } """
+        text = f"#[cfg(test)]\nmod tests {{{body}}}\n#[cfg(test)]\nmod after {{}}\n"
+        self.assertEqual([(m[1], m[2]) for m in self.modules(text)], [("tests", len(body)), ("after", 0)])
+
+    def test_a_module_in_a_string_or_comment_does_not_count(self):
+        text = 'const S: &str = "#[cfg(test)] mod a { }";\n// #[cfg(test)] mod b { }\n'
+        self.assertEqual(self.modules(text), [])
+
+    def test_a_nested_module_belongs_to_the_outer_one(self):
+        text = "#[cfg(test)]\nmod outer {\n    #[cfg(test)]\n    mod inner {}\n}\n"
+        self.assertEqual([m[1] for m in self.modules(text)], ["outer"])
+        text = "mod plain {\n    #[cfg(test)]\n    mod inner {}\n}\n"
+        self.assertEqual([m[1] for m in self.modules(text)], ["inner"])
+
+    def check(self, files, limit=10):
+        with tempfile.TemporaryDirectory() as root:
+            for path, text in files.items():
+                os.makedirs(os.path.dirname(os.path.join(root, path)), exist_ok=True)
+                with open(os.path.join(root, path), "w", encoding="utf-8") as f:
+                    f.write(text)
+            return c.check_inline_tests(root, limit)
+
+    def test_the_limit_is_inclusive_and_an_error_names_the_file_and_line(self):
+        module = "#[cfg(test)]\nmod tests {%s}\n"
+        self.assertEqual(self.check({"src/a.rs": module % (" " * 10)})[0], 0)
+        code, lines = self.check({"src/x/a.rs": module % (" " * 11), "src/b.rs": module % " "})
+        self.assertEqual(code, 1)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("::error file=src/x/a.rs,line=2::"), lines[0])
+        self.assertIn("11 bytes", lines[0])
+
+    def test_files_the_crate_does_not_ship_are_not_read(self):
+        big = "#[cfg(test)]\nmod m {%s}\n" % (" " * 99)
+        files = {"src/a/tests.rs": big, "src/a/test_support.rs": big, "tests/a.rs": big, "src/a.txt": big}
+        self.assertEqual(self.check(files)[0], 0)
+        self.assertEqual(self.check({"src/a/my_tests.rs": big})[0], 1)
+
+    def test_the_repository_passes(self):
+        code, lines = c.check_inline_tests(c.ROOT)
+        self.assertEqual(code, 0, "\n".join(lines))
+        # Not vacuous: smaller test modules do stay inline.
+        self.assertGreater(int(lines[0].split()[0]), 50, lines[0])
 
 
 class PackageTests(unittest.TestCase):
@@ -105,8 +179,8 @@ class WiringTests(unittest.TestCase):
     def test_the_crate_ships_neither_tests_nor_benches(self):
         include = self.include_list()
         self.assertIn("/src/**/*", include)
-        self.assertIn("!/src/**/tests.rs", include)
-        self.assertIn("!/src/**/test_support.rs", include)
+        for name in c.UNSHIPPED:
+            self.assertIn(f"!/src/**/{name}", include)
         for pattern in include:
             with self.subTest(pattern=pattern):
                 # Anchored (with optional `!` negation): a bare `README.md` also matched

@@ -331,7 +331,9 @@ Writing a new test.
 ### Guidance
 
 - **Unit tests** live in a `#[cfg(test)] mod tests` block at the **end** of the source file, with
-  `use super::*;`.
+  `use super::*;`. A block over 16 KiB goes in a `tests.rs` file instead (`mod tests;`), which the
+  published crate leaves out; `scripts/crate_size.py` enforces that and shows the form for a module
+  with another name (#9722).
 - **Property tests** use `proptest` and live in `tests/` (`tests/property_tests.rs`,
   `tests/bp_properties.rs`); **integration tests** likewise live in `tests/`.
 - **Large/expensive tests** are gated behind Cargo features (`large-tests`, `huge-tests`,
