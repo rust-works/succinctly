@@ -109,7 +109,8 @@ fn lost_positions_direct_evaluator_9645() {
     use succinctly::jq::{eval_generic::{eval_with_cursor_using, GenericResult}, parse_with_mode, ParserMode, YqSemantics};
     use succinctly::yaml::YamlIndex;
     let (b, i) = (DOC.as_bytes(), YamlIndex::build(DOC.as_bytes()).expect("yaml"));
-    let eval = |f: &str| eval_with_cursor_using::<YqSemantics, _>(&parse_with_mode(f, ParserMode::Yq).expect("parse"), i.root(b));
+    let doc = i.root(b).first_child().expect("doc");
+    let eval = |f: &str| eval_with_cursor_using::<YqSemantics, _>(&parse_with_mode(f, ParserMode::Yq).expect("parse"), doc);
     for f in [".new = .m | del(.new[] | select(line < 13))", ".new += .b | del(.new[] | select(line < 4))", ".new.k = .m | del(.new.k[] | select(line < 13))", ".new = .m | .new.k = .b | del(.new[] | select(line < 13))", ".a = {} | .a += .m | del(.a[] | select(line < 13))", ".a = [] | .a += .b | del(.a[] | select(line < 4))", ".a += .b | (.a[] | select(line < 4)) |= 0", ".b[5] = .m | del(.b[5][] | select(line < 13))", ".a -= [1] | del(.a[] | select(line < 3))", ".m += .m.q | del(.m[] | select(line < 13))", ".m *= {\"q\": .b} | del(.m.q[] | select(line < 4))", ". += {(.n | tostring): .m} | del(.[] | select(line < 3))", ".a |= reverse | del(.a[] | select(line == 3))", ".a |= (reverse | del(.[] | select(line < 3)))", ".m |= with_entries(.) | del(.m.q[] | select(line < 15))", ".a *= .b | del(.a[] | select(line < 3))", ".a += .b | .a[] |= (try select(line < 4) | . = 0)", ".a += .b | del(.a[5] | select(line == 0))", ".m | . * .q * {\"s\": [.p]} | del(.s[] | select(line < 3))"] {
         assert!(matches!(eval(f), GenericResult::Error(e) if e.message.contains(REFUSED)), "{f}");
     }

@@ -17482,7 +17482,9 @@ mod update_pos {
                     if let (Some(si), Some(so), Some(sn)) =
                         (owned_at(inp, &p), owned_at(out, &p), node.at_mut(&p))
                     {
+                        let saved = sn.pos;
                         transform_node(filter, (si, so), sn, false);
+                        sn.pos = saved;
                     }
                 }
             }
@@ -17534,9 +17536,19 @@ mod update_pos {
                 right,
                 ..
             } => {
-                if !matches!(strip_parens(left), Expr::Identity) && !is_fresh_expr(left) {
-                    node.children = PosChildren::Lost;
-                } else if let Some(rv) = eval1(right, inp) {
+                if let Some(lv) = matches!(
+                    strip_parens(left),
+                    Expr::Arithmetic {
+                        op: ArithOp::Mul(_),
+                        ..
+                    }
+                )
+                .then(|| eval1(left, inp))
+                .flatten()
+                {
+                    transform_node(left, (inp, &lv), node, at_root);
+                }
+                if let Some(rv) = eval1(right, inp) {
                     sync_merge(node, &rv, is_fresh_expr(right));
                 }
             }
