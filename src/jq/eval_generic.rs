@@ -4350,7 +4350,9 @@ fn fanout_int_node<V: DocumentValue, S: EvalSemantics>(
             || yq_has_cursor_int_failure(&c.value(), c)
     };
     let node = match item {
-        GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _)
+        GenericItem::OneCursor(c)
+        | GenericItem::OneCursorValue(c, _)
+        | GenericItem::OneCursorOwned(c, _)
             if S::TAG == EvalTag::Yq && keeps(c) =>
         {
             Some(*c)
@@ -7982,6 +7984,13 @@ enum LazySource<V: DocumentValue> {
         /// whose cursors need not be adjacent in the document.
         slice: bool,
     },
+    /// Scalar nodes paired with their already-decoded values, each of which already passed
+    /// [`DocumentCursor::may_hold_presentation`] (#8992).
+    StampedScalars {
+        cursors: Vec<V::Cursor>,
+        values: Vec<OwnedValue>,
+        next: usize,
+    },
     /// The jq-mode `,` array's answer when some element is a computed value
     /// and another a container node, `[., 1]`/`[.users, null]` (#3856): the
     /// elements in branch order, each a live cursor or an owned value.
@@ -8027,6 +8036,11 @@ impl<V: DocumentValue> core::fmt::Debug for LazySource<V> {
                 .finish(),
             Self::Cursors { next, cursors, .. } => f
                 .debug_struct("LazySource::Cursors")
+                .field("next", next)
+                .field("len", &cursors.len())
+                .finish(),
+            Self::StampedScalars { next, cursors, .. } => f
+                .debug_struct("LazySource::StampedScalars")
                 .field("next", next)
                 .field("len", &cursors.len())
                 .finish(),
@@ -8128,7 +8142,7 @@ impl<V: DocumentValue> LazySource<V> {
                 *next += 1;
                 Some(LazyElem::Owned(OwnedValue::Int(i as i64)))
             }
-            Self::Cursors { cursors, next, .. } => {
+            Self::Cursors { cursors, next, .. } | Self::StampedScalars { cursors, next, .. } => {
                 let Some(cursor) = cursors.get(*next).copied() else {
                     return Ok(None);
                 };
@@ -8472,6 +8486,15 @@ impl<V: DocumentValue> LazySeq<V> {
         Self::new(LazySource::Mixed(elems.into_iter()))
     }
 
+    fn from_stamped_scalars(cursors: Vec<V::Cursor>, values: Vec<OwnedValue>) -> Self {
+        debug_assert_eq!(cursors.len(), values.len());
+        Self::new(LazySource::StampedScalars {
+            cursors,
+            values,
+            next: 0,
+        })
+    }
+
     /// Whether this is an array of document nodes and owned values with no
     /// `map` stage on top (#3922): the shape array construction builds
     /// ([`Self::from_cursors`], [`Self::from_repeating_cursors`],
@@ -8490,7 +8513,10 @@ impl<V: DocumentValue> LazySeq<V> {
             && self.pending.is_empty()
             && matches!(
                 self.source,
-                LazySource::Cursors { .. } | LazySource::Mixed(_) | LazySource::Groups { .. }
+                LazySource::Cursors { .. }
+                    | LazySource::StampedScalars { .. }
+                    | LazySource::Mixed(_)
+                    | LazySource::Groups { .. }
             )
     }
 
@@ -8622,6 +8648,21 @@ impl<V: DocumentValue> LazySeq<V> {
             return Ok(with_elem_sources_and_flow(value, Vec::new(), true));
         }
         if self.instructions.is_none() && self.pending.is_empty() {
+            if let LazySource::StampedScalars {
+                cursors,
+                mut values,
+                next,
+            } = self.source
+            {
+                let refs = cursors[next..]
+                    .iter()
+                    .map(stamp_cursor_known_present)
+                    .collect();
+                if next > 0 {
+                    values.drain(..next);
+                }
+                return Ok(with_elem_sources(OwnedValue::array_from(values), refs));
+            }
             match &self.source {
                 LazySource::Cursors {
                     cursors,
@@ -8725,6 +8766,15 @@ impl<V: DocumentValue> LazySeq<V> {
         // This build is also the walk the array owes its consumer (#3856):
         // each node is validated as it is decoded, in order.
         if self.instructions.is_none() && self.pending.is_empty() {
+            if let LazySource::StampedScalars {
+                mut values, next, ..
+            } = self.source
+            {
+                if next > 0 {
+                    values.drain(..next);
+                }
+                return Ok(OwnedValue::array_from(values));
+            }
             match &self.source {
                 LazySource::Cursors {
                     cursors,
@@ -8797,18 +8847,30 @@ fn first_cursor<V: DocumentValue>(elems: &[LazyElem<V>]) -> Option<&V::Cursor> {
     })
 }
 
-/// The handle of the document node `cursor` stands on, under the open presentation gate
-/// (ADR-0030 P2, #5429); `None` where the gate is closed or the node is of another document.
-fn stamp_cursor<C: DocumentCursor>(cursor: &C) -> Option<SrcRef> {
+fn stamp_cursor_with<C: DocumentCursor>(cursor: &C, known_present: bool) -> Option<SrcRef> {
     if super::presentation_bridge::active() {
         if let Some(src) = stamp_bridged_cursor(cursor) {
             return Some(src);
         }
     }
-    if !cursor.may_hold_presentation() {
+    if !known_present && !cursor.may_hold_presentation() {
         return None;
     }
     crate::jq::presentation_src::stamp(cursor.document_token(), cursor.node_id())
+}
+
+/// [`stamp_cursor`] when `cursor` already passed [`DocumentCursor::may_hold_presentation`]
+/// (#8992).
+#[inline]
+fn stamp_cursor_known_present<C: DocumentCursor>(cursor: &C) -> Option<SrcRef> {
+    stamp_cursor_with(cursor, true)
+}
+
+/// The handle of the document node `cursor` stands on, under the open presentation gate
+/// (ADR-0030 P2, #5429); `None` where the gate is closed or the node is of another document.
+#[inline]
+fn stamp_cursor<C: DocumentCursor>(cursor: &C) -> Option<SrcRef> {
+    stamp_cursor_with(cursor, false)
 }
 
 /// The handle `presentation_bridge` recorded for the bridged node `cursor` stands on (#9171).
@@ -9058,6 +9120,7 @@ impl<const ON: bool> EntryStamps<ON> {
         }
         match item {
             GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => stamp_entry_cursor(c),
+            GenericItem::OneCursorOwned(c, _) => stamp_cursor_known_present(c),
             _ => None,
         }
     }
@@ -25715,7 +25778,7 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
     if seq.instructions.is_none()
         && matches!(
             seq.source,
-            LazySource::Cursors { .. } | LazySource::Mixed(_)
+            LazySource::Cursors { .. } | LazySource::StampedScalars { .. } | LazySource::Mixed(_)
         )
     {
         // #3177: `. | X` is `X`, so an identity stage materializes the
@@ -25838,14 +25901,17 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                 let head_result = fold_lazy_seq_stage::<S, V>(seq, head, optional, None);
                 return hand_off_rest::<S, V>(head_result, rest, optional, handoff);
             }
-        } else if let LazySource::Cursors {
-            cursors,
-            next,
-            may_repeat,
-            ..
-        } = &seq.source
-        {
-            let remaining = &cursors[*next..];
+        } else if let Some((cursors, next, may_repeat)) = match &seq.source {
+            LazySource::Cursors {
+                cursors,
+                next,
+                may_repeat,
+                ..
+            } => Some((cursors, *next, *may_repeat)),
+            LazySource::StampedScalars { cursors, next, .. } => Some((cursors, *next, false)),
+            _ => None,
+        } {
+            let remaining = &cursors[next..];
             match unwrap_paren(expr) {
                 // #7290: `[.[]] | add` adds the nodes from their cursors, as `.xs | add` does,
                 // where the `_` arm below decoded the whole array first and handed that to the
@@ -25853,7 +25919,7 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                 // decode is the error either way. The same gates as the document array's arm.
                 Expr::Builtin(Builtin::Add)
                     if S::TAG == EvalTag::Jq
-                        && !*may_repeat
+                        && !may_repeat
                         && !embed_table_active()
                         && reordering_may_keep_cursors::<V>(remaining.first()) =>
                 {
@@ -25912,7 +25978,7 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                     let slice = remaining[range].to_vec();
                     // A slice of a `,` array may still name a node twice
                     // (`[., .] | .[0:2]`), so it keeps the flag (#3477).
-                    return GenericResult::LazySeq(Box::new(if *may_repeat {
+                    return GenericResult::LazySeq(Box::new(if may_repeat {
                         LazySeq::from_repeating_cursors(slice)
                     } else {
                         LazySeq::from_cursors(slice)
@@ -25934,7 +26000,7 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                             let range =
                                 SliceBounds::from_literals(start, end).resolve(remaining.len());
                             let slice = remaining[range].to_vec();
-                            return GenericResult::LazySeq(Box::new(if *may_repeat {
+                            return GenericResult::LazySeq(Box::new(if may_repeat {
                                 LazySeq::from_repeating_cursors(slice)
                             } else {
                                 LazySeq::from_cursors(slice)
@@ -29420,7 +29486,44 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                     return yq_comma_array_generic::<S, V>(exprs, &value, optional, cursor);
                 }
             }
-            let inner_result = eval_single::<S, _>(inner, value, optional, cursor);
+            let inner_result = if S::TAG == EvalTag::Yq
+                && crate::jq::presentation_src::is_open()
+                && matches!(
+                    unwrap_paren(inner),
+                    Expr::Arithmetic { .. } | Expr::Pipe(_) | Expr::As { .. }
+                )
+                && any_subexpr(inner, &mut |e| matches!(e, Expr::Arithmetic { .. }))
+            {
+                let (collected, flow) = collect_drive_raw::<V>(|sink| {
+                    eval_each_generic::<S, V>(inner, value, optional, cursor, sink)
+                });
+                match (collected, flow) {
+                    (
+                        Collected::OneStamped(c, v),
+                        Flow::Exhausted | Flow::Stopped { pending: None },
+                    ) => {
+                        #[cfg(feature = "std")]
+                        crate::jq::eval::alias_identity::clear_pending_loaded();
+                        return GenericResult::LazySeq(Box::new(LazySeq::from_stamped_scalars(
+                            alloc::vec![c],
+                            alloc::vec![v],
+                        )));
+                    }
+                    (
+                        Collected::Stamped(cs, vs),
+                        Flow::Exhausted | Flow::Stopped { pending: None },
+                    ) => {
+                        #[cfg(feature = "std")]
+                        crate::jq::eval::alias_identity::clear_pending_loaded();
+                        return GenericResult::LazySeq(Box::new(LazySeq::from_stamped_scalars(
+                            cs, vs,
+                        )));
+                    }
+                    (collected, flow) => collected_to_generic_result::<S, V>(collected, flow),
+                }
+            } else {
+                eval_single::<S, _>(inner, value, optional, cursor)
+            };
             #[cfg(feature = "std")]
             if S::TAG == EvalTag::Yq {
                 crate::jq::eval::alias_identity::clear_pending_loaded();
@@ -29815,6 +29918,9 @@ enum GenericItem<V: DocumentValue> {
     /// cursor and value by `eval_each_pipe_generic`'s empty-stages tail
     /// (#2103); no other site decodes a value it could pair in for free.
     OneCursorValue(V::Cursor, V),
+    /// Scalar cursor that already passed `may_hold_presentation` and presentation-preservation
+    /// checks in [`result_keeping_node`], paired with its already-decoded `OwnedValue` (#8992).
+    OneCursorOwned(V::Cursor, OwnedValue),
     Owned(OwnedValue),
     LazyKeys {
         fields: V::Fields,
@@ -31175,7 +31281,9 @@ fn yq_each_slice_expr_generic<S: EvalSemantics, V: DocumentValue>(
                     &mut |item: GenericItem<V>| {
                         let is_root = matches!(
                             &item,
-                            GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _)
+                            GenericItem::OneCursor(c)
+                                | GenericItem::OneCursorValue(c, _)
+                                | GenericItem::OneCursorOwned(c, _)
                                 if c.document_parent().is_none()
                         );
                         targets.push((item, ambient_origin_detached() || is_root));
@@ -31192,7 +31300,9 @@ fn yq_each_slice_expr_generic<S: EvalSemantics, V: DocumentValue>(
             }
             for (item, item_detached) in targets {
                 let sliced = match item {
-                    GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+                    GenericItem::OneCursor(c)
+                    | GenericItem::OneCursorValue(c, _)
+                    | GenericItem::OneCursorOwned(c, _) => {
                         let v = c.value();
                         if let Some(err) = empty_container_gap_error(&v, Some(&c)) {
                             return stash.stop(Control::Error(err));
@@ -31347,7 +31457,9 @@ fn yq_each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
         }
         for (item, target_detached) in targets {
             let flow = match item {
-                GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+                GenericItem::OneCursor(c)
+                | GenericItem::OneCursorValue(c, _)
+                | GenericItem::OneCursorOwned(c, _) => {
                     let v = c.value();
                     if let Some(err) = empty_container_gap_error(&v, Some(&c)) {
                         escape.stop(Control::Error(err));
@@ -31407,7 +31519,9 @@ fn yq_each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
                     Demand::Stop
                 }
             }
-            GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+            GenericItem::OneCursor(c)
+            | GenericItem::OneCursorValue(c, _)
+            | GenericItem::OneCursorOwned(c, _) => {
                 // STYLE-0012: same key-generator materialization exemption as the `One` arm above.
                 let k = match to_owned_index_key_cursor::<_, S>(&c) {
                     Ok(k) => k,
@@ -32675,14 +32789,16 @@ fn continue_pipe_element_generic<S: EvalSemantics, V: DocumentValue>(
         GenericItem::One(v) => {
             continue_pipe_value_generic::<S, V>(rest, needs_path, v, optional, None, sink)
         }
-        GenericItem::OneCursor(c) => continue_pipe_value_generic::<S, V>(
-            rest,
-            needs_path,
-            c.value(),
-            optional,
-            Some(c),
-            sink,
-        ),
+        GenericItem::OneCursor(c) | GenericItem::OneCursorOwned(c, _) => {
+            continue_pipe_value_generic::<S, V>(
+                rest,
+                needs_path,
+                c.value(),
+                optional,
+                Some(c),
+                sink,
+            )
+        }
         // Same as the `OneCursor` arm above, minus the `c.value()` resolve
         // -- `v` was already decoded by whoever built this item (#1609), so
         // re-deriving it here would just repeat that work.
@@ -32923,7 +33039,9 @@ impl<V: DocumentValue> TailValue<V> {
     fn from_item<S: EvalSemantics>(item: GenericItem<V>) -> Result<Self, Control> {
         Ok(match item {
             GenericItem::One(v) => Self::Node(v, None),
-            GenericItem::OneCursor(c) => Self::Node(c.value(), Some(c)),
+            GenericItem::OneCursor(c) | GenericItem::OneCursorOwned(c, _) => {
+                Self::Node(c.value(), Some(c))
+            }
             GenericItem::OneCursorValue(c, v) => Self::Node(v, Some(c)),
             GenericItem::Owned(o) => Self::Owned(o),
             lazy => Self::Owned(owned_identity_materialize::<V, S>(lazy)?),
@@ -34538,9 +34656,9 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
                 let mut take = |item: GenericItem<V>| -> Demand {
                     let bound_origin = node_origin::current();
                     let bound_at_root = match &item {
-                        GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
-                            c.document_parent().is_none()
-                        }
+                        GenericItem::OneCursor(c)
+                        | GenericItem::OneCursorValue(c, _)
+                        | GenericItem::OneCursorOwned(c, _) => c.document_parent().is_none(),
                         _ => crate::jq::eval::yq_owned_at_doc_root::active(),
                     };
                     let (bound, origin) = match generic_item_into_owned_with_origin::<V, S>(item) {
@@ -34622,7 +34740,9 @@ fn yq_source_head_nodes<S: EvalSemantics, V: DocumentValue>(
         optional,
         Some(root),
         &mut |item| match item {
-            GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+            GenericItem::OneCursor(c)
+            | GenericItem::OneCursorValue(c, _)
+            | GenericItem::OneCursorOwned(c, _) => {
                 nodes.push(c);
                 Demand::Continue
             }
@@ -35843,7 +35963,7 @@ fn any_all_probe_item_generic<S: EvalSemantics, V: DocumentValue>(
     };
     let flow = match item {
         GenericItem::One(v) => eval_each_generic::<S, V>(cond, v, false, None, &mut probe),
-        GenericItem::OneCursor(c) => {
+        GenericItem::OneCursor(c) | GenericItem::OneCursorOwned(c, _) => {
             eval_each_generic::<S, V>(cond, c.value(), false, Some(c), &mut probe)
         }
         GenericItem::OneCursorValue(c, v) => {
@@ -36290,7 +36410,9 @@ impl<V: DocumentValue> LoopState<V> {
     fn from_item<S: EvalSemantics>(item: GenericItem<V>) -> Result<Self, Control> {
         Ok(match item {
             GenericItem::One(v) => Self::Document(v, None),
-            GenericItem::OneCursor(c) => Self::Document(c.value(), Some(c)),
+            GenericItem::OneCursor(c) | GenericItem::OneCursorOwned(c, _) => {
+                Self::Document(c.value(), Some(c))
+            }
             GenericItem::OneCursorValue(c, v) => Self::Document(v, Some(c)),
             GenericItem::Owned(o) => Self::Owned(o),
             item @ (GenericItem::LazyKeys { .. }
@@ -36854,7 +36976,9 @@ fn each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
                     Demand::Stop
                 }
             }
-            GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+            GenericItem::OneCursor(c)
+            | GenericItem::OneCursorValue(c, _)
+            | GenericItem::OneCursorOwned(c, _) => {
                 // STYLE-0012: key generator -- see the `One` arm above.
                 let k = match to_owned_index_key_cursor::<_, S>(&c) {
                     Ok(k) => k,
@@ -38153,7 +38277,11 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                         eval_jq_absent_nav_pipe::<S, V>(exprs, root, optional, &mut *snk)
                     }
                     FirstLeave::Identity(_)
-                        if key_stage && matches!(item, GenericItem::OneCursor(_)) =>
+                        if key_stage
+                            && matches!(
+                                item,
+                                GenericItem::OneCursor(_) | GenericItem::OneCursorOwned(..)
+                            ) =>
                     {
                         continue_pipe_element_generic::<S, V>(
                             item,
@@ -38195,6 +38323,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                             GenericItem::OneCursor(_)
                                 | GenericItem::One(_)
                                 | GenericItem::OneCursorValue(..)
+                                | GenericItem::OneCursorOwned(..)
                         ) {
                             &mut rest
                         } else {
@@ -38516,8 +38645,9 @@ fn yq_context_item<V: DocumentValue, S: EvalSemantics>(
     Ok(YqContextItem::new(
         match item {
             GenericItem::One(v) => YqContextNode::Value(v),
-            GenericItem::OneCursor(c) => YqContextNode::Cursor(c),
-            GenericItem::OneCursorValue(c, _) => YqContextNode::Cursor(c),
+            GenericItem::OneCursor(c)
+            | GenericItem::OneCursorValue(c, _)
+            | GenericItem::OneCursorOwned(c, _) => YqContextNode::Cursor(c),
             GenericItem::Owned(o) => YqContextNode::Owned(o),
             lazy @ (GenericItem::LazyKeys { .. }
             | GenericItem::LazyIndexRange(_)
@@ -39692,9 +39822,9 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
             if node_origin::tracking_active() {
                 tag.detached = ambient_origin_detached();
                 tag.at_doc_root = match &item {
-                    GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
-                        V::Cursor::document_parent(c).is_none()
-                    }
+                    GenericItem::OneCursor(c)
+                    | GenericItem::OneCursorValue(c, _)
+                    | GenericItem::OneCursorOwned(c, _) => V::Cursor::document_parent(c).is_none(),
                     _ => crate::jq::eval::yq_owned_at_doc_root::active(),
                 };
                 if tag.detached {
@@ -39708,7 +39838,9 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
             let preserved_id = if cur.track_pos
                 && !matches!(
                     item,
-                    GenericItem::OneCursor(_) | GenericItem::OneCursorValue(..)
+                    GenericItem::OneCursor(_)
+                        | GenericItem::OneCursorValue(..)
+                        | GenericItem::OneCursorOwned(..)
                 ) {
                 cur.clone_item_id()
             } else {
@@ -40165,7 +40297,8 @@ fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
                     Some(c),
                     &mut |gen_item: GenericItem<V>| {
                         if let GenericItem::OneCursor(c_out)
-                        | GenericItem::OneCursorValue(c_out, _) = &gen_item
+                        | GenericItem::OneCursorValue(c_out, _)
+                        | GenericItem::OneCursorOwned(c_out, _) = &gen_item
                         {
                             let cursor_tag = YqContextTag {
                                 together: item.tag.together && leaving_preserves,
@@ -44362,7 +44495,9 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                     Some(id)
                         if !matches!(
                             result,
-                            GenericItem::OneCursor(_) | GenericItem::OneCursorValue(..)
+                            GenericItem::OneCursor(_)
+                                | GenericItem::OneCursorValue(..)
+                                | GenericItem::OneCursorOwned(..)
                         ) =>
                     {
                         generic_item_into_owned::<_, S>(result).map(|v| {
@@ -44837,6 +44972,7 @@ fn collect_together<S: EvalSemantics, V: DocumentValue>(
                             GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
                                 stamp_cursor(c)
                             }
+                            GenericItem::OneCursorOwned(c, _) => stamp_cursor_known_present(c),
                             _ => None,
                         }
                     } else {
@@ -45415,17 +45551,17 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
                 noted_together.set(saved_tag.together);
                 noted_detached.set(ambient_origin_detached());
                 noted_at_root.set(match &item {
-                    GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
-                        c.document_parent().is_none()
-                    }
+                    GenericItem::OneCursor(c)
+                    | GenericItem::OneCursorValue(c, _)
+                    | GenericItem::OneCursorOwned(c, _) => c.document_parent().is_none(),
                     _ => crate::jq::eval::yq_owned_at_doc_root::active(),
                 });
                 let saved_id = if cur.track_pos {
                     let existing = cur.clone_item_id();
                     let id = existing.clone().or_else(|| match &item {
-                        GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
-                            Some(OwnedIdentity::kept(*c))
-                        }
+                        GenericItem::OneCursor(c)
+                        | GenericItem::OneCursorValue(c, _)
+                        | GenericItem::OneCursorOwned(c, _) => Some(OwnedIdentity::kept(*c)),
                         _ => None,
                     });
                     *noted_id.borrow_mut() = id;
@@ -46000,21 +46136,21 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
     let flow = eval_yq_context_pipe::<S, C::Value>(&flat, &inputs, false, &cur, &mut |item| {
         if let Some(origins) = origins.as_deref_mut() {
             let cursor_document = match &item {
-                GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
-                    DocumentCursor::document_index(c)
-                }
+                GenericItem::OneCursor(c)
+                | GenericItem::OneCursorValue(c, _)
+                | GenericItem::OneCursorOwned(c, _) => DocumentCursor::document_index(c),
                 _ => None,
             };
             origins.push(pushed_result_origin(cursor_document));
         }
         if let Some(nodes) = result_nodes.as_deref_mut() {
             nodes.push(match &item {
-                GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
-                    crate::jq::presentation_src::stamp(
-                        DocumentCursor::document_token(c),
-                        DocumentCursor::node_id(c),
-                    )
-                }
+                GenericItem::OneCursor(c)
+                | GenericItem::OneCursorValue(c, _)
+                | GenericItem::OneCursorOwned(c, _) => crate::jq::presentation_src::stamp(
+                    DocumentCursor::document_token(c),
+                    DocumentCursor::node_id(c),
+                ),
                 _ => None,
             });
         }
@@ -46185,7 +46321,9 @@ pub(crate) fn eval_yq_walked_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
         optional,
         &cur,
         &mut |item: GenericItem<crate::json::light::StandardJson<'a, W>>| match item {
-            GenericItem::OneCursor(c) => sink(WalkedItem::Borrowed(c.value())),
+            GenericItem::OneCursor(c) | GenericItem::OneCursorOwned(c, _) => {
+                sink(WalkedItem::Borrowed(c.value()))
+            }
             other => match generic_item_into_owned::<_, S>(other) {
                 Ok(o) => sink(WalkedItem::Owned(o)),
                 Err(control) => stop_with_escape(&mut stray, control), // patchcov: coverage tolerate-line reason="untestable: the walk runs over eval.rs's re-indexed copy of a value already decoded, so no output fails to decode"
@@ -46263,8 +46401,9 @@ fn each_take_first_generic<S: EvalSemantics, V: DocumentValue>(
 fn generic_item_to_result<V: DocumentValue>(item: GenericItem<V>) -> GenericResult<V> {
     match item {
         GenericItem::One(v) => GenericResult::One(v),
-        GenericItem::OneCursor(c) => GenericResult::OneCursor(c),
-        GenericItem::OneCursorValue(c, _v) => GenericResult::OneCursor(c),
+        GenericItem::OneCursor(c)
+        | GenericItem::OneCursorValue(c, _v)
+        | GenericItem::OneCursorOwned(c, _v) => GenericResult::OneCursor(c),
         GenericItem::Owned(o) => GenericResult::Owned(o),
         GenericItem::LazyKeys {
             fields,
@@ -46300,6 +46439,9 @@ fn generic_item_to_result<V: DocumentValue>(item: GenericItem<V>) -> GenericResu
 fn generic_item_into_owned<V: DocumentValue, S: EvalSemantics>(
     item: GenericItem<V>,
 ) -> Result<OwnedValue, Control> {
+    if let GenericItem::OneCursorOwned(_, v) = item {
+        return Ok(v);
+    }
     match generic_item_to_result(item).materialize_lazy::<S>() {
         GenericResult::One(v) => to_owned::<S, _>(&v).map_err(Control::Error),
         GenericResult::OneCursor(c) => to_owned_cursor::<S, _>(&c).map_err(Control::Error),
@@ -46446,6 +46588,7 @@ fn generic_item_forced_keeping_cursor<V: DocumentValue, S: EvalSemantics>(
             to_owned_cursor::<S, _>(&c).map_err(Control::Error)?;
             Ok(GenericItem::OneCursor(c))
         }
+        GenericItem::OneCursorOwned(c, v) => Ok(GenericItem::OneCursorOwned(c, v)),
         other => generic_item_into_owned::<_, S>(other).map(GenericItem::Owned),
     }
 }
@@ -46459,6 +46602,9 @@ fn generic_item_forced_keeping_cursor<V: DocumentValue, S: EvalSemantics>(
 fn generic_item_into_owned_with_origin<V: DocumentValue, S: EvalSemantics>(
     item: GenericItem<V>,
 ) -> Result<(OwnedValue, Option<BindOrigin>), Control> {
+    if let GenericItem::OneCursorOwned(c, v) = item {
+        return Ok((v, Some(bind_origin_of_cursor(&c))));
+    }
     match generic_item_to_result(item).materialize_lazy::<S>() {
         GenericResult::One(v) => Ok((to_owned::<S, _>(&v).map_err(Control::Error)?, None)),
         GenericResult::OneCursor(c) => {
@@ -46573,9 +46719,9 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
         let left_is_root = S::TAG == EvalTag::Yq
             && node_origin::tracking_active()
             && match &outer_item {
-                GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
-                    c.document_parent().is_none()
-                }
+                GenericItem::OneCursor(c)
+                | GenericItem::OneCursorValue(c, _)
+                | GenericItem::OneCursorOwned(c, _) => c.document_parent().is_none(),
                 _ => crate::jq::eval::yq_owned_at_doc_root::active(),
             };
         let left_snap =
@@ -46806,7 +46952,11 @@ fn fanout_left_node<V: DocumentValue, S: EvalSemantics>(
 #[inline]
 fn scalar_node_of<V: DocumentValue>(item: &GenericItem<V>) -> Option<V::Cursor> {
     match item {
-        GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) if !c.is_container() => {
+        GenericItem::OneCursor(c)
+        | GenericItem::OneCursorValue(c, _)
+        | GenericItem::OneCursorOwned(c, _)
+            if !c.is_container() =>
+        {
             Some(*c)
         }
         _ => None,
@@ -46901,7 +47051,7 @@ fn result_keeping_node<V: DocumentValue>(
         && !(super::presentation_bridge::active()
             && super::presentation_bridge::has_document(node.doc_text().as_ptr() as usize))
     {
-        GenericItem::OneCursor(node)
+        GenericItem::OneCursorOwned(node, value)
     } else {
         GenericItem::Owned(value)
     }
@@ -47278,7 +47428,9 @@ fn each_alternative_generic<S: EvalSemantics, V: DocumentValue>(
             // inlined copy of it (#2665 item 3 follow-up: this site was the one
             // cursor-backed truthiness check `cursor_truthiness`'s doc comment
             // claimed to cover but didn't actually reach).
-            if let GenericItem::OneCursorValue(ref c, _) = item {
+            if let GenericItem::OneCursorValue(ref c, _) | GenericItem::OneCursorOwned(ref c, _) =
+                item
+            {
                 match cursor_truthiness::<S, _>(c) {
                     Ok(true) => {}
                     Ok(false) => return Demand::Continue,
@@ -47341,9 +47493,9 @@ fn pushed_item_truthiness<S: EvalSemantics, V: DocumentValue>(
         // Falsy is `null` or `false`, which the value says without decoding a container (#2692's
         // rule for a cursor: reading truthiness decodes nothing).
         GenericItem::One(v) => !(v.is_null() || v.as_bool() == Some(false)), // patchcov: coverage tolerate-line reason="a document value pushed without a cursor: every left output the CLI's cursor route produces carries one, so only a caller driving this route without a cursor reaches this arm; it is the cursor arm below with the value's own null/false test (#2817)"
-        GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
-            cursor_truthiness::<S, _>(c)?
-        }
+        GenericItem::OneCursor(c)
+        | GenericItem::OneCursorValue(c, _)
+        | GenericItem::OneCursorOwned(c, _) => cursor_truthiness::<S, _>(c)?,
         GenericItem::Owned(o) => o.is_truthy(),
         GenericItem::LazyKeys { .. }
         | GenericItem::LazyIndexRange(_)
@@ -47494,7 +47646,9 @@ fn boolean_operand_bits_generic<S: EvalSemantics, V: DocumentValue>(
         &mut |item: GenericItem<V>| {
             let cursor_root = if S::TAG == EvalTag::Yq && node_origin::tracking_active() {
                 match &item {
-                    GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+                    GenericItem::OneCursor(c)
+                    | GenericItem::OneCursorValue(c, _)
+                    | GenericItem::OneCursorOwned(c, _) => {
                         Some(V::Cursor::document_parent(c).is_none())
                     }
                     _ => None,
@@ -48902,7 +49056,9 @@ where
             consumer_stopped_at = None;
             let item_is_root = if S::TAG == EvalTag::Yq && node_origin::tracking_active() {
                 match &item {
-                    GenericItem::OneCursor(node) | GenericItem::OneCursorValue(node, _) => {
+                    GenericItem::OneCursor(node)
+                    | GenericItem::OneCursorValue(node, _)
+                    | GenericItem::OneCursorOwned(node, _) => {
                         Some(V::Cursor::document_parent(node).is_none())
                     }
                     _ => None,
@@ -49351,14 +49507,16 @@ fn items_to_generic_result<V: DocumentValue, S: EvalSemantics>(
         }
         return Ok(owned_vec_to_generic_result(owned));
     }
-    if items
-        .iter()
-        .all(|item| matches!(item, GenericItem::OneCursor(_)))
-    {
+    if items.iter().all(|item| {
+        matches!(
+            item,
+            GenericItem::OneCursor(_) | GenericItem::OneCursorOwned(..)
+        )
+    }) {
         let cursors: Vec<V::Cursor> = items
             .into_iter()
             .map(|item| match item {
-                GenericItem::OneCursor(c) => c,
+                GenericItem::OneCursor(c) | GenericItem::OneCursorOwned(c, _) => c,
                 _ => unreachable!("checked by the all() above"),
             })
             .collect();
@@ -49630,7 +49788,9 @@ fn push_index_keys<S: EvalSemantics, V: DocumentValue>(
         GenericItem::One(v) => {
             keys.push(to_owned_index_key::<_, S>(&v).map_err(Control::Error)?);
         }
-        GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+        GenericItem::OneCursor(c)
+        | GenericItem::OneCursorValue(c, _)
+        | GenericItem::OneCursorOwned(c, _) => {
             keys.push(to_owned_index_key_cursor::<_, S>(&c).map_err(Control::Error)?);
         }
         other => {
@@ -49970,7 +50130,11 @@ fn eval_index_expr<S: EvalSemantics, V: DocumentValue>(
             });
             for item in matched {
                 match item {
-                    GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) if !any_owned => {
+                    GenericItem::OneCursor(c)
+                    | GenericItem::OneCursorValue(c, _)
+                    | GenericItem::OneCursorOwned(c, _)
+                        if !any_owned =>
+                    {
                         cursors.push(c);
                     }
                     other => {
@@ -50140,7 +50304,10 @@ fn eval_index_expr<S: EvalSemantics, V: DocumentValue>(
             GenericResult::LazySeq(seq)
                 if S::TAG == EvalTag::Yq
                     && seq.instructions.is_none()
-                    && matches!(seq.source, LazySource::Cursors { .. })
+                    && matches!(
+                        seq.source,
+                        LazySource::Cursors { .. } | LazySource::StampedScalars { .. }
+                    )
                     && matches!(
                         k,
                         OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _)
@@ -50420,7 +50587,9 @@ fn eval_index_expr<S: EvalSemantics, V: DocumentValue>(
             // redundant `cursor.value()` resolve on a path that cannot
             // execute) and stays correct even if a future refactor changes
             // that wiring.
-            GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+            GenericItem::OneCursor(c)
+            | GenericItem::OneCursorValue(c, _)
+            | GenericItem::OneCursorOwned(c, _) => {
                 // STYLE-0012: key generator -- see the `One` arm above.
                 let k = match to_owned_index_key_cursor::<_, S>(&c) {
                     Ok(k) => k,
@@ -51263,7 +51432,9 @@ fn pull_slice_bound_generic<S: EvalSemantics, V: DocumentValue>(
     let mut item_sink = |item: GenericItem<V>| -> Demand {
         let raw = match item {
             GenericItem::One(v) => to_owned_key_shape::<_, S>(&v).map(|k| (vec![k], None)),
-            GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+            GenericItem::OneCursor(c)
+            | GenericItem::OneCursorValue(c, _)
+            | GenericItem::OneCursorOwned(c, _) => {
                 to_owned_key_shape_cursor::<_, S>(&c).map(|k| (vec![k], None))
             }
             item @ (GenericItem::Owned(_)
@@ -58282,6 +58453,7 @@ fn path_context_item_to_owned<V: DocumentValue, S: EvalSemantics>(
 ) -> Result<OwnedValue, EvalError> {
     match item {
         GenericItem::OneCursor(c) => to_owned_cursor::<S, _>(&c),
+        GenericItem::OneCursorOwned(_, v) => Ok(v),
         // #2763: the *key node* shape `key_node_spells` accepted. A key that
         // cannot be anything but a string (`key_spelling_may_retype`) is
         // taken straight out of the value, because deciding its type is the
@@ -58410,7 +58582,9 @@ fn path_context_items_to_result<V: DocumentValue, S: EvalSemantics>(
     if items.iter().all(|item| {
         matches!(
             item,
-            GenericItem::OneCursor(_) | GenericItem::OneCursorValue(..)
+            GenericItem::OneCursor(_)
+                | GenericItem::OneCursorValue(..)
+                | GenericItem::OneCursorOwned(..)
         )
     }) {
         let mut cursors = vec_with_capacity(items.len());
@@ -58419,7 +58593,9 @@ fn path_context_items_to_result<V: DocumentValue, S: EvalSemantics>(
                 // #2763: a key node carries its decoded value alongside its
                 // cursor; either shape is a node, so neither forces the
                 // whole result owned.
-                GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => cursors.push(c),
+                GenericItem::OneCursor(c)
+                | GenericItem::OneCursorValue(c, _)
+                | GenericItem::OneCursorOwned(c, _) => cursors.push(c),
                 _ => unreachable!("the loop above admitted only cursor-bearing items"),
             }
         }
@@ -60506,15 +60682,15 @@ fn path_context_step_node_target<S: EvalSemantics, V: DocumentValue>(
     });
     for item in items {
         match item {
-            GenericItem::OneCursor(node) | GenericItem::OneCursorValue(node, _) => {
-                match path_context_root_for::<S, V>(node) {
-                    Ok(mut next) => {
-                        next.detached_origin = pos.detached_origin;
-                        out.push(next);
-                    }
-                    Err(control) => return Some(Err(control)),
+            GenericItem::OneCursor(node)
+            | GenericItem::OneCursorValue(node, _)
+            | GenericItem::OneCursorOwned(node, _) => match path_context_root_for::<S, V>(node) {
+                Ok(mut next) => {
+                    next.detached_origin = pos.detached_origin;
+                    out.push(next);
                 }
-            }
+                Err(control) => return Some(Err(control)),
+            },
             item => match generic_item_into_owned::<_, S>(item) {
                 Ok(value) => out.push(PathContextPos {
                     node: PathNode::Owned(Rc::new(value), None),
@@ -60991,7 +61167,7 @@ fn yq_each_rewritten_key<S: EvalSemantics, V: DocumentValue>(
         &mut |item: GenericItem<V>| {
             if whole {
                 let answer = match &item {
-                    GenericItem::Owned(v)
+                    GenericItem::Owned(v) | GenericItem::OneCursorOwned(_, v)
                         if !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_)) =>
                     {
                         Some(v.clone())
@@ -62711,14 +62887,21 @@ fn collect_each_generic<S: EvalSemantics, V: DocumentValue>(
 
 /// [`collect_each_generic`] over any demand-driven producer `drive` runs into the sink it is given:
 /// its outputs, ended by the flow it returns, as one result.
-fn collect_drive_generic<S: EvalSemantics, V: DocumentValue>(
+fn collect_drive_raw<V: DocumentValue>(
     drive: impl FnOnce(&mut dyn Sink<V>) -> Flow,
-) -> GenericResult<V> {
+) -> (Collected<V>, Flow) {
     let mut collected = Collected::Empty;
     let flow = drive(&mut |item| {
         collected.push(item);
         Demand::Continue
     });
+    (collected, flow)
+}
+
+fn collected_to_generic_result<S: EvalSemantics, V: DocumentValue>(
+    collected: Collected<V>,
+    flow: Flow,
+) -> GenericResult<V> {
     match (collected, flow) {
         // #7260, #8394: a single cursor/owned output stays inline with no heap allocation; a run
         // that kept one kind of output answers from its own vector, as `items_to_generic_result`
@@ -62729,10 +62912,16 @@ fn collect_drive_generic<S: EvalSemantics, V: DocumentValue>(
         (Collected::OneCursor(c), Flow::Exhausted | Flow::Stopped { pending: None }) => {
             GenericResult::OneCursor(c)
         }
+        (Collected::OneStamped(c, _), Flow::Exhausted | Flow::Stopped { pending: None }) => {
+            GenericResult::OneCursor(c)
+        }
         (Collected::OneOwned(v), Flow::Exhausted | Flow::Stopped { pending: None }) => {
             GenericResult::Owned(v)
         }
         (Collected::Cursors(cursors), Flow::Exhausted | Flow::Stopped { pending: None }) => {
+            cursor_vec_to_generic_result(cursors)
+        }
+        (Collected::Stamped(cursors, _), Flow::Exhausted | Flow::Stopped { pending: None }) => {
             cursor_vec_to_generic_result(cursors)
         }
         (Collected::Owned(values), Flow::Exhausted | Flow::Stopped { pending: None }) => {
@@ -62740,6 +62929,13 @@ fn collect_drive_generic<S: EvalSemantics, V: DocumentValue>(
         }
         (collected, flow) => collected_items_result::<_, S>(collected.into_items(), flow),
     }
+}
+
+fn collect_drive_generic<S: EvalSemantics, V: DocumentValue>(
+    drive: impl FnOnce(&mut dyn Sink<V>) -> Flow,
+) -> GenericResult<V> {
+    let (collected, flow) = collect_drive_raw(drive);
+    collected_to_generic_result::<S, V>(collected, flow)
 }
 
 /// What [`collect_each_generic`] has collected (#7260, #8394): a single cursor or owned value
@@ -62754,8 +62950,10 @@ enum Collected<V: DocumentValue> {
     Empty,
     OneCursor(V::Cursor),
     OneOwned(OwnedValue),
+    OneStamped(V::Cursor, OwnedValue),
     Cursors(Vec<V::Cursor>),
     Owned(Vec<OwnedValue>),
+    Stamped(Vec<V::Cursor>, Vec<OwnedValue>),
     Items(Vec<GenericItem<V>>),
 }
 
@@ -62765,8 +62963,13 @@ impl<V: DocumentValue> Collected<V> {
         match (&mut *self, item) {
             (Self::Empty, GenericItem::OneCursor(c)) => *self = Self::OneCursor(c),
             (Self::Empty, GenericItem::Owned(v)) => *self = Self::OneOwned(v),
+            (Self::Empty, GenericItem::OneCursorOwned(c, v)) => *self = Self::OneStamped(c, v),
             (Self::Cursors(cursors), GenericItem::OneCursor(c)) => cursors.push(c),
             (Self::Owned(values), GenericItem::Owned(v)) => values.push(v),
+            (Self::Stamped(cs, vs), GenericItem::OneCursorOwned(c, v)) => {
+                cs.push(c);
+                vs.push(v);
+            }
             (Self::Items(items), item) => items.push(item),
             (Self::OneCursor(first), GenericItem::OneCursor(c)) => {
                 let mut cursors = vec_with_capacity(4);
@@ -62780,6 +62983,15 @@ impl<V: DocumentValue> Collected<V> {
                 values.push(first);
                 values.push(v);
                 *self = Self::Owned(values);
+            }
+            (Self::OneStamped(fc, fv), GenericItem::OneCursorOwned(c, v)) => {
+                let mut cs = vec_with_capacity(4);
+                let mut vs = vec_with_capacity(4);
+                cs.push(*fc);
+                cs.push(c);
+                vs.push(core::mem::replace(fv, OwnedValue::Null));
+                vs.push(v);
+                *self = Self::Stamped(cs, vs);
             }
             (_, item) => self.push_other(item),
         }
@@ -62799,8 +63011,14 @@ impl<V: DocumentValue> Collected<V> {
             Self::Empty => Vec::new(),
             Self::OneCursor(c) => alloc::vec![GenericItem::OneCursor(c)],
             Self::OneOwned(v) => alloc::vec![GenericItem::Owned(v)],
+            Self::OneStamped(c, v) => alloc::vec![GenericItem::OneCursorOwned(c, v)],
             Self::Cursors(cursors) => cursors.into_iter().map(GenericItem::OneCursor).collect(),
             Self::Owned(values) => values.into_iter().map(GenericItem::Owned).collect(),
+            Self::Stamped(cs, vs) => cs
+                .into_iter()
+                .zip(vs)
+                .map(|(c, v)| GenericItem::OneCursorOwned(c, v))
+                .collect(),
             Self::Items(items) => items,
         }
     }
@@ -66029,7 +66247,9 @@ fn eval_path_context_walk_rest_union_yq<S: EvalSemantics, V: DocumentValue>(
         let detached = ambient_origin_detached();
         let at_doc_root = matches!(
             &item,
-            GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _)
+            GenericItem::OneCursor(c)
+                | GenericItem::OneCursorValue(c, _)
+                | GenericItem::OneCursorOwned(c, _)
                 if c.document_parent().is_none()
         );
         let tag = YqContextTag {

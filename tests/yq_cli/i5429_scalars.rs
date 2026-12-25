@@ -435,5 +435,28 @@ fn test_scalar_gate_and_stamped_scalars_past_64_8992() -> Result<()> {
         stream_out.ends_with("---\nk:\n  - 1 # keep\n  - 2 # two\n"),
         "unexpected multi-doc tail: {stream_out:?}"
     );
-    Ok(())
+    // `load(...)`: >64 scalar checks on plain main doc must not poison loaded annotated file.
+    let mut tmp = tempfile::NamedTempFile::new()?;
+    std::io::Write::write_all(&mut tmp, annot.as_bytes())?;
+    let load_filter = format!(
+        "([.[] | . + 0] | length) as $_ | load(\"{}\") | [.[0] + 0, .[65] + 0]",
+        tmp.path().display().to_string().replace('\\', "/")
+    );
+    let (load_out, code) = run_yq_stdin(&load_filter, &plain_70, &[])?;
+    assert_eq!((load_out.as_str(), code), ("- 1 # c1\n- 0x1F # hx\n", 0));
+    // `|=` bridge active alongside scalar arithmetic, plus indexing a `StampedScalars` sequence.
+    check(
+        "x: 5 # x\ny: 2 # y\n",
+        &[
+            ("(.x |= . + 0) | .x as $v | [$v + 0]", "- 5 # x\n"),
+            (". |= (.x as $v | {\"k\": ($v + 0)})", "k: 5 # x\n"),
+        ],
+    )?;
+    check(
+        "- 1 # c1\n- 2 # c2\n",
+        &[
+            ("[.[] | . + 0] | .[1] | line_comment", "c2\n"),
+            ("([.[] | . + 0])[1] | line_comment", "c2\n"),
+        ],
+    )
 }
