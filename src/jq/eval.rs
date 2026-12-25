@@ -10588,9 +10588,15 @@ pub mod alias_identity {
     }
 
     /// Whether a write at `below`, read from the node at `target`, replaces a node under which a
-    /// `<<` merge brings in members (#9371). A step that names no one slot answers `true` where a
-    /// member lies under what was named so far.
-    pub(crate) fn replaces_merged_members(target: &Expr, below: &Expr, doc: &OwnedValue) -> bool {
+    /// `<<` merge brings in members (#9371), or (when `aliases` is set) a live alias lies (#8193).
+    /// A step that names no one slot answers `true` where a matching node lies under what was
+    /// named so far.
+    pub(crate) fn replaces_merged_members(
+        target: &Expr,
+        below: &Expr,
+        doc: &OwnedValue,
+        aliases: bool,
+    ) -> bool {
         with_table(|table| {
             let mut components = Vec::new();
             push_path_components(&mut components, target);
@@ -10605,6 +10611,10 @@ pub mod alias_identity {
                 position.push(step);
             }
             table.has_merged_under(&position)
+                || (aliases
+                    && !table.exploded.get()
+                    && position_key(&position)
+                        .is_some_and(|key| table.alias_prefixes.contains(&key)))
         })
         .unwrap_or(false)
     }
@@ -12207,24 +12217,56 @@ pub mod alias_identity {
     }
 
     /// Whether the table has anything [`merge_over_nodes`] can act on: a merged member, or
-    /// (`shells`) an alias for `?`.
+    /// (`shells`) a live alias for `?`.
     pub(crate) fn has_merge_nodes(shells: bool) -> bool {
-        active() && with_table(|table| shells || !table.merged.is_empty()).unwrap_or(false)
+        active()
+            && with_table(|table| {
+                !table.merged.is_empty()
+                    || (shells
+                        && !table.exploded.get()
+                        && (!table.alias_group.is_empty() || !table.external_by_member.is_empty()))
+            })
+            .unwrap_or(false)
     }
 
-    /// Ready a `*=` merge of `rhs` into the document at `target` to write what yq's merge over the
-    /// nodes writes (#8193, #9394). The merge here walks the resolved document, where an alias is
-    /// a copy of its anchor's value and a `<<` member a key of the mapping; yq walks the nodes
-    /// (captured from v4.53.3):
+    /// Whether `pos` (keyed by `key`) still holds a live alias node in `table` over `doc`.
+    /// When `pre` is the document before a multi-target write began, an alias whose anchor was
+    /// mutated by an earlier target of that same write still holds its `pre` value until sync runs.
+    fn is_live_alias(
+        table: &AliasTable,
+        doc: &OwnedValue,
+        pre: Option<&OwnedValue>,
+        pos: &[OwnedValue],
+        key: &[u8],
+    ) -> bool {
+        !table.exploded.get()
+            && (table.alias_group.get(key).is_some_and(|&group_idx| {
+                let def = &table.groups[group_idx].0;
+                same_node(doc, pos, def)
+                    || pre.is_some_and(|pre| {
+                        !table.is_rebuilt(pos)
+                            && same_node(pre, pos, def)
+                            && matches!(
+                                (get_value_at_path(doc, pos), get_value_at_path(pre, pos)),
+                                (Some(cur), Some(orig)) if cur.identical(&orig)
+                            )
+                    })
+            }) || (table.external_by_member.contains_key(key) && !table.is_rebuilt(pos)))
+    }
+
+    /// Ready a `*=` / `|=` merge of `rhs` into the document at `target` to write what yq's merge
+    /// over the nodes writes (#8193, #9394). The merge here walks the resolved document, where an
+    /// alias is a copy of its anchor's value and a `<<` member a key of the mapping; yq walks the
+    /// nodes (captured from v4.53.3):
     ///
     /// - A key only a `<<` merge brings in is no key of the mapping. `?` creates none, so it
     ///   leaves the right side. Every other merge creates it: the member leaves `doc` and the
     ///   table, and the merge appends the right side's value as a key of the mapping's own,
     ///   merged with nothing of what was inherited.
-    /// - `shells` (`?` over the document as read): an alias node is neither a mapping nor a
-    ///   sequence, so a mapping merged over it, or a sequence under `d`, gives it the shell `?`
-    ///   leaves over a held scalar (`{}`, or `{}` for each mapping item). The alias holds `null`
-    ///   in `doc` for the merge, where `?` writes the same shell.
+    /// - Under `?` (without `n`): an alias node is neither a mapping nor a sequence, so a mapping
+    ///   merged over it, or a sequence under `d`, gives it the shell `?` leaves over a held scalar
+    ///   (`{}`, or `{}` for each mapping item). The alias holds `null` in `doc` for the merge,
+    ///   where `?` writes the same shell.
     ///
     /// Anything else at an alias (a scalar, `null` or a sequence without `d` written over it, and
     /// the `n` and `+` merges, which yq makes through the alias into its anchor) merges as before,
@@ -12232,33 +12274,41 @@ pub mod alias_identity {
     /// member is left alone (yq raises there under `?`).
     pub(crate) fn merge_over_nodes(
         doc: &mut OwnedValue,
+        pre: Option<&OwnedValue>,
         target: &Expr,
         rhs: &OwnedValue,
         flags: MergeFlags,
-        shells: bool,
     ) -> NodeMerge {
         let found = with_table(|table| {
             let mut pos = concrete_steps(target, doc)?;
             let key = position_key(&pos)?;
-            if table.alias_group.contains_key(&key) || table.merged_by_member.contains_key(&key) {
+            if is_live_alias(table, doc, pre, &pos, &key)
+                || table.merged_by_member.contains_key(&key)
+            {
                 return None;
             }
             let left = get_value_at_path(doc, &pos)?;
-            // yq's `+` of a sequence onto a node that is not one raises, after writing nothing:
-            // a right side that holds a sequence under `+` leaves the aliases as before.
-            let shells = shells
-                && table.pristine.as_ref() == Some(&*doc)
-                && !(flags.append_arrays && holds_sequence(rhs, 0));
+            let shells = flags.only_existing && !flags.only_new && !table.exploded.get();
             let mut walk = MergeWalk {
                 table,
                 doc: &*doc,
+                pre,
                 flags,
                 shells,
+                append_conflict: false,
                 shelled: Vec::new(),
                 owned: Vec::new(),
             };
             let view = merge_view(&mut walk, &mut pos, &left, rhs, 0);
-            let MergeWalk { shelled, owned, .. } = walk;
+            let MergeWalk {
+                mut shelled,
+                owned,
+                append_conflict,
+                ..
+            } = walk;
+            if append_conflict {
+                shelled.clear();
+            }
             let view = (view.is_some() || !shelled.is_empty())
                 .then(|| view.unwrap_or_else(|| rhs.clone()));
             Some((view, shelled, owned))
@@ -12331,16 +12381,6 @@ pub mod alias_identity {
         });
     }
 
-    /// Whether `value` is or holds a sequence.
-    fn holds_sequence(value: &OwnedValue, depth: usize) -> bool {
-        assert_value_tree_depth(depth);
-        match value {
-            OwnedValue::Array(_) => true,
-            OwnedValue::Object(fields) => fields.values().any(|v| holds_sequence(v, depth + 1)),
-            _ => false,
-        }
-    }
-
     /// What [`merge_over_nodes`] does at one position the merge reaches.
     enum HeldNode {
         /// Neither an alias nor a member: merged as the resolved document says, and walked.
@@ -12357,9 +12397,12 @@ pub mod alias_identity {
     struct MergeWalk<'t> {
         table: &'t AliasTable,
         doc: &'t OwnedValue,
+        pre: Option<&'t OwnedValue>,
         flags: MergeFlags,
         /// Whether aliases take the shells `?` writes.
         shells: bool,
+        /// Whether `+` tried to add a sequence onto a non-sequence, non-null key (yq raises).
+        append_conflict: bool,
         /// The alias positions that take a shell.
         shelled: Vec<Vec<OwnedValue>>,
         /// The merged members the merge writes as keys of their mapping's own.
@@ -12390,11 +12433,11 @@ pub mod alias_identity {
                 HeldNode::Plain
             };
         }
-        if !table.alias_group.contains_key(&key) {
+        if !is_live_alias(table, walk.doc, walk.pre, pos, &key) {
             return HeldNode::Plain;
         }
         match incoming {
-            _ if flags.only_new || !walk.shells => HeldNode::Alias,
+            _ if !walk.shells => HeldNode::Alias,
             OwnedValue::Object(_) => HeldNode::Shell,
             OwnedValue::Array(_) if flags.deep_merge_arrays && !flags.append_arrays => {
                 HeldNode::Shell
@@ -12433,7 +12476,17 @@ pub mod alias_identity {
                             None
                         }
                         HeldNode::Alias => None,
-                        HeldNode::Plain => merge_view(walk, pos, below, value, depth + 1).map(Some),
+                        HeldNode::Plain => {
+                            if walk.flags.append_arrays
+                                && matches!(value, OwnedValue::Array(_))
+                                && !matches!(below, OwnedValue::Array(_) | OwnedValue::Null)
+                            {
+                                walk.append_conflict = true;
+                                None
+                            } else {
+                                merge_view(walk, pos, below, value, depth + 1).map(Some)
+                            }
+                        }
                     };
                     pos.pop();
                     if let Some(edit) = edit {
@@ -13683,6 +13736,7 @@ pub mod alias_identity {
         _target: &Expr,
         _below: &Expr,
         _doc: &OwnedValue,
+        _aliases: bool,
     ) -> bool {
         false
     }
@@ -13839,10 +13893,10 @@ pub mod alias_identity {
 
     pub(crate) fn merge_over_nodes(
         _doc: &mut OwnedValue,
+        _pre: Option<&OwnedValue>,
         _target: &Expr,
         _rhs: &OwnedValue,
         _flags: super::MergeFlags,
-        _shells: bool,
     ) -> NodeMerge {
         NodeMerge::default()
     }
@@ -66961,6 +67015,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         let alias_slice = yq_alias_slice_split::<S>(&result, path);
         let target_is_alias = S::TAG == EvalTag::Yq && !root_path && target_was_alias[idx];
         let mut slice_handled = false;
+        let mut merge_relaid = Vec::new();
         let outcome = if let Some((prefix, tail)) = alias_slice {
             let _body = pre.is_some().then(alias_identity::enter_update_body);
             let _suspend_log =
@@ -66992,10 +67047,17 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Err(e) => Err(e),
             }
         } else if untouched && root_path {
+            let filter = prepare_update_node_merge_into::<S>(
+                &mut result,
+                pre.as_ref().filter(|_| pos.is_none()),
+                &Expr::Identity,
+                filter_expr,
+                &mut merge_relaid,
+            );
             let armed = S::TAG == EvalTag::Yq && yq_update_self_delete::is_armed();
             update_root_with_filter_step::<S>(
                 &mut result,
-                filter_expr,
+                &filter,
                 pos.as_ref(),
                 Reentry::Proven,
                 defer_deletes.then_some(&mut deletes),
@@ -67019,8 +67081,10 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 &mut last_rebased_idx,
                 &mut slice_handled,
                 first_write,
+                &mut merge_relaid,
             )
         };
+        finish_update_node_merge(&mut result, &outcome, &merge_relaid);
         match outcome {
             Ok(step) => {
                 if step == UpdateStep::SelfDeleted
@@ -67292,12 +67356,20 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                 at_anchor,
             } => {
                 for live_path in &live_paths {
+                    let mut merge_relaid = Vec::new();
+                    let filter = prepare_update_node_merge_into::<S>(
+                        &mut result,
+                        pos.is_none().then_some(&step_pre),
+                        live_path,
+                        cfg.filter_expr,
+                        &mut merge_relaid,
+                    );
                     let outcome = {
                         let _body = alias_identity::enter_update_body();
                         let _suspend_log = yq_self_delete_log::suspend();
                         let _not_root = yq_owned_at_doc_root::enter(false);
                         let _target_alias = yq_update_target_is_alias::enter(false);
-                        let rebased_filter = rebase_yq_update_filter(cfg.filter_expr, live_path);
+                        let rebased_filter = rebase_yq_update_filter(&filter, live_path);
                         update_path_with_deletes_step::<S>(
                             &mut result,
                             live_path,
@@ -67308,6 +67380,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                             self_del_log.as_mut().map(UpdateDeletes::Yq),
                         )
                     };
+                    finish_update_node_merge(&mut result, &outcome, &merge_relaid);
                     match outcome {
                         Ok(step) => {
                             if step == UpdateStep::SelfDeleted && yq_update_self_delete::is_armed()
@@ -67372,6 +67445,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                 let root_path = is_root_path(path);
                 let alias_slice = yq_alias_slice_split::<S>(&result, path);
                 let target_is_alias = !root_path && target_was_alias[idx];
+                let mut merge_relaid = Vec::new();
                 let outcome = if let Some((prefix, tail)) = alias_slice {
                     let _body = alias_identity::enter_update_body();
                     let _suspend_log = (!prefix.is_empty()).then(yq_self_delete_log::suspend);
@@ -67402,25 +67476,39 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                         Err(e) => Err(e),
                     }
                 } else if untouched && root_path {
+                    let filter = prepare_update_node_merge_into::<S>(
+                        &mut result,
+                        pos.is_none().then_some(&step_pre),
+                        &Expr::Identity,
+                        cfg.filter_expr,
+                        &mut merge_relaid,
+                    );
                     let armed = yq_update_self_delete::is_armed();
                     update_root_with_filter_step::<S>(
                         &mut result,
-                        cfg.filter_expr,
+                        &filter,
                         pos.as_ref(),
                         Reentry::Proven,
                         None,
                         armed,
                     )
                 } else {
+                    let filter = prepare_update_node_merge_into::<S>(
+                        &mut result,
+                        (!target_is_alias && pos.is_none()).then_some(&step_pre),
+                        path,
+                        cfg.filter_expr,
+                        &mut merge_relaid,
+                    );
                     let _body = (!root_path).then(alias_identity::enter_update_body);
                     let _suspend_log = (!root_path).then(yq_self_delete_log::suspend);
                     let _not_root = (!root_path).then(|| yq_owned_at_doc_root::enter(false));
                     let _target_alias =
                         (!root_path).then(|| yq_update_target_is_alias::enter(target_is_alias));
                     let rebased_filter = if !root_path {
-                        rebase_yq_update_filter(cfg.filter_expr, path)
+                        rebase_yq_update_filter(&filter, path)
                     } else {
-                        Cow::Borrowed(cfg.filter_expr)
+                        Cow::Borrowed(filter.as_ref())
                     };
                     update_path_with_deletes_step::<S>(
                         &mut result,
@@ -67432,6 +67520,7 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                         self_del_log.as_mut().map(UpdateDeletes::Yq),
                     )
                 };
+                finish_update_node_merge(&mut result, &outcome, &merge_relaid);
                 match outcome {
                     Ok(step) => {
                         if step == UpdateStep::SelfDeleted && yq_update_self_delete::is_armed() {
@@ -67517,6 +67606,7 @@ fn eval_update_default_step<S: EvalSemantics>(
     last_rebased_idx: &mut usize,
     slice_handled: &mut bool,
     first_write: (bool, u32),
+    merge_relaid: &mut Vec<Vec<OwnedValue>>,
 ) -> Result<UpdateStep, EvalEscape> {
     if S::TAG == EvalTag::Yq
         && pre.is_some()
@@ -67544,6 +67634,13 @@ fn eval_update_default_step<S: EvalSemantics>(
             return Ok(step);
         }
     }
+    let filter = prepare_update_node_merge_into::<S>(
+        result,
+        pre.as_ref().filter(|_| !target_is_alias && pos.is_none()),
+        path,
+        filter_expr,
+        merge_relaid,
+    );
     // #6839: the body's own writes are relative to this target, not to the root. Only an update
     // that has a table (`pre`) has anything to switch off, and a root path that comes after an
     // earlier write (`(.a, .) |= f`) has a body whose paths are the document's.
@@ -67561,9 +67658,9 @@ fn eval_update_default_step<S: EvalSemantics>(
     // #8454: when `with(P; del($v))` / `P |= del($v)` steps into a non-root path `P`, rebase any
     // yq variable delete slots inside the filter relative to `P`.
     let rebased_filter = if S::TAG == EvalTag::Yq && !root_path {
-        rebase_yq_update_filter(filter_expr, path)
+        rebase_yq_update_filter(&filter, path)
     } else {
-        Cow::Borrowed(filter_expr)
+        Cow::Borrowed(filter.as_ref())
     };
     update_path_with_deletes_step::<S>(
         result,
@@ -67574,6 +67671,100 @@ fn eval_update_default_step<S: EvalSemantics>(
         pos,
         update_deletes,
     )
+}
+
+#[inline]
+fn prepare_update_node_merge_into<'e, S: EvalSemantics>(
+    doc: &mut OwnedValue,
+    pre: Option<&OwnedValue>,
+    path: &Expr,
+    filter_expr: &'e Expr,
+    relaid: &mut Vec<Vec<OwnedValue>>,
+) -> Cow<'e, Expr> {
+    if S::TAG == EvalTag::Yq && pre.is_some() && alias_identity::active() {
+        if let Some((prepared, mappings)) =
+            update_node_merge_parts(filter_expr).and_then(|(flags, rhs, is_cmp)| {
+                prepare_update_node_merge(doc, pre, path, flags, rhs, is_cmp)
+            })
+        {
+            *relaid = mappings;
+            return Cow::Owned(prepared);
+        }
+    }
+    Cow::Borrowed(filter_expr)
+}
+
+#[inline]
+fn finish_update_node_merge(
+    doc: &mut OwnedValue,
+    step: &Result<UpdateStep, EvalEscape>,
+    relaid: &[Vec<OwnedValue>],
+) {
+    if step.is_ok() && !relaid.is_empty() {
+        alias_identity::relay_merged_mappings(doc, relaid);
+    }
+}
+
+/// Extracts the merge flags, right-hand operand, and whether the body is a compound `*=` when an
+/// update body merges directly into its target (`. * RHS` or `. *= RHS`, #8193).
+fn update_node_merge_parts(expr: &Expr) -> Option<(MergeFlags, &Expr, bool)> {
+    match unwrap_paren(expr) {
+        Expr::Arithmetic {
+            op: ArithOp::Mul(flags),
+            left,
+            right,
+            ..
+        } if is_root_path(left) => Some((*flags, right, false)),
+        Expr::CompoundAssign {
+            op: AssignOp::Mul(flags),
+            path,
+            value,
+        } if is_root_path(path) => Some((*flags, value, true)),
+        _ => None,
+    }
+}
+
+/// Runs [`alias_identity::merge_over_nodes`] for a `|=` / `with` body that merges directly into
+/// its target (`. * RHS` or `. *= RHS`, #8193), returning the prepared `. * <view>` filter and
+/// any merged mappings to lay out again once the update step completes.
+#[cold]
+#[inline(never)]
+fn prepare_update_node_merge(
+    doc: &mut OwnedValue,
+    pre: Option<&OwnedValue>,
+    path: &Expr,
+    flags: MergeFlags,
+    rhs_expr: &Expr,
+    is_compound: bool,
+) -> Option<(Expr, Vec<Vec<OwnedValue>>)> {
+    if !alias_identity::has_merge_nodes(flags.only_existing) || !edits_no_node(rhs_expr) {
+        return None;
+    }
+    let steps = alias_identity::concrete_steps(path, doc)?;
+    let target_val = get_value_at_path(doc, &steps)?;
+    let rhs = {
+        let _iso = alias_identity::isolate_subexpr::<YqSemantics>();
+        if is_compound {
+            let (values, escape) =
+                eval_owned_multi_keep_partial::<YqSemantics>(rhs_expr, &target_val);
+            escape.is_none().then_some(values)?.pop()?
+        } else {
+            eval_owned_multi_first::<YqSemantics>(rhs_expr, &target_val, Reentry::REBUILT)
+                .ok()??
+        }
+    };
+    let merged = alias_identity::merge_over_nodes(doc, pre, path, &rhs, flags);
+    if merged.view.is_none() && merged.relaid.is_empty() {
+        return None;
+    }
+    let view = merged.view.unwrap_or(rhs);
+    let filter = Expr::Arithmetic {
+        op: ArithOp::Mul(flags),
+        left: Box::new(Expr::Identity),
+        right: Box::new(owned_to_expr(&view)),
+        settle: ArithSettleMemo::default(),
+    };
+    Some((filter, merged.relaid))
 }
 
 /// Whether an update body mutates the target container's members in place (`map_values(...)`),
@@ -67708,7 +67899,9 @@ fn body_is_write_chain(body: &Expr, at_target: bool) -> bool {
 /// write from one through a member, and so wrote the member's source; as a write to the document
 /// it leaves it alone, and `*=` / `*=?` sees which keys are only merged across writes (#9394).
 fn body_replaces_merged_members(target: &Expr, body: &Expr, doc: &OwnedValue) -> bool {
-    let replaces = |path: &Expr| alias_identity::replaces_merged_members(target, path, doc);
+    let replaces = |path: &Expr, aliases: bool| {
+        alias_identity::replaces_merged_members(target, path, doc, aliases)
+    };
     match body {
         Expr::Paren(inner) => body_replaces_merged_members(target, inner, doc),
         Expr::Pipe(stages) => stages
@@ -67727,12 +67920,17 @@ fn body_replaces_merged_members(target: &Expr, body: &Expr, doc: &OwnedValue) ->
                 body_runs_on_document(filter)
                     && body_replaces_merged_members(&path_below(target, path), filter, doc)
             } else {
-                replaces(path)
+                replaces(path, false)
             }
         }
+        Expr::CompoundAssign {
+            op: AssignOp::Mul(flags),
+            path,
+            ..
+        } => replaces(path, flags.only_existing && !flags.only_new),
         Expr::Assign { path, .. }
         | Expr::CompoundAssign { path, .. }
-        | Expr::AlternativeAssign { path, .. } => replaces(path),
+        | Expr::AlternativeAssign { path, .. } => replaces(path, false),
         _ => false,
     }
 }
@@ -73603,6 +73801,7 @@ fn fork_write_paths_with_alias_detach_inner<State>(
                 // Write into a scratch copy so an outer orphaned target cannot corrupt `copy`
                 // for a deeper orphaned target under the same replaced ancestor (#9510).
                 let mut scratch = copy.clone();
+                let _detached = alias_identity::enter_update_body();
                 write_one(&mut scratch, &rest, state, is_last)?;
             }
         }
@@ -73754,6 +73953,7 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
                         match value {
                             Ok(Some(value)) => {
                                 reread_value = Some(Some(value.clone()));
+                                let _detached = alias_identity::enter_update_body();
                                 write_one(copy, &rest, &mut prepare(value), true)
                             }
                             Ok(None) => {
@@ -73763,10 +73963,14 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
                             Err(escape) => Err(escape),
                         }
                     }
-                    (Some((copy, rest)), _) => write_one(copy, &rest, &mut state, is_last),
+                    (Some((copy, rest)), _) => {
+                        let _detached = alias_identity::enter_update_body();
+                        write_one(copy, &rest, &mut state, is_last)
+                    }
                     // Replaced by an equal value: only what this write raises is seen.
                     (None, _) if lost => {
                         let copy = lost_copy.get_or_insert_with(|| result.clone());
+                        let _detached = alias_identity::enter_update_body();
                         write_one(copy, path, &mut state, is_last)
                     }
                     (None, _) => {
@@ -73774,7 +73978,7 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
                         let before = plan.before_write(i, &result);
                         let written = write_one(&mut result, path, &mut state, is_last);
                         if written.is_ok() {
-                            plan.after_write(i, before, &result);
+                            plan.after_write(i, before, &result, always_detaches);
                         }
                         written
                     }
@@ -73854,8 +74058,8 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value_expr: &Expr,
     of_the_list: bool,
     reread: &rhs_reread::ReadRhs<'_>,
-    // A `*=` merge's flags, and whether its `?` may reach aliases (#8193, #9394).
-    node_merge: Option<(MergeFlags, bool)>,
+    // A `*=` merge's flags for node-aware alias/merge-key handling (#8193, #9394).
+    node_merge: Option<MergeFlags>,
     compound_op: Option<ArithOp>,
     replaces: bool,
     detach_on_equal: DetachOnEqual,
@@ -73904,13 +74108,14 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             reread,
         )
     };
-    // #8193: a `?` merge reaches aliases for one target only; over several, yq merges into
-    // copies an earlier target's write made, which positions cannot follow. A merged member is
-    // no key of its mapping whatever the targets (#9394).
-    let node_merge = node_merge
-        .map(|(flags, shells)| (flags, shells && paths.len() == 1))
-        .filter(|&(_, shells)| alias_identity::has_merge_nodes(shells));
+    // #8193, #9394: live aliases under `?` and merged members under every `*=` are tracked by the
+    // alias table across writes, targets, and right sides.
+    let node_merge =
+        node_merge.filter(|flags| alias_identity::has_merge_nodes(flags.only_existing));
 
+    let pre_doc =
+        (node_merge.is_some() && paths.len() > 1 && original.is_none()).then(|| pristine.clone());
+    let orig = original.as_ref().or(pre_doc.as_ref());
     fork_rhs_over_paths::<W, _>(
         pristine,
         &paths,
@@ -73943,8 +74148,8 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // #8193, #9394: what yq's merge over the nodes writes, where the resolved document
             // holds an alias or a merged member (`alias_identity::merge_over_nodes`).
             let merged = match (node_merge, kept.as_ref()) {
-                (Some((flags, shells)), Some(rhs)) => {
-                    let merged = alias_identity::merge_over_nodes(result, path, rhs, flags, shells);
+                (Some(flags), Some(rhs)) => {
+                    let merged = alias_identity::merge_over_nodes(result, orig, path, rhs, flags);
                     let view = merged.view.map(|view| Expr::Arithmetic {
                         op: ArithOp::Mul(flags),
                         left: Box::new(Expr::Identity),
@@ -73993,14 +74198,9 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #9511: as in `eval_assign`, asked before this write's own targets mark the table.
     #[cfg(feature = "std")]
     let first_write = alias_identity::nothing_written();
-    // #8193: a `?` merge reaches aliases by node, which the alias table knows for the document
-    // as read: only while no write has run, asked before the targets are made. Merged members
-    // are tracked across writes, for every `*=` (#9394).
+    // #8193, #9394: `*=` reaches live aliases under `?` and merged members under every flag.
     let node_merge = match arith_op {
-        ArithOp::Mul(flags) => Some((
-            flags,
-            flags.only_existing && alias_identity::nothing_written(),
-        )),
+        ArithOp::Mul(flags) => Some(flags),
         _ => None,
     };
 
@@ -74059,9 +74259,6 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     };
 
     let reread = |doc: &OwnedValue| yq_reread_rhs::<W, S>(value_expr, &input, doc, optional);
-    // #8193: aliases for one right side only; yq merges each output, the later over the earlier.
-    let node_merge = node_merge
-        .map(|(flags, shells)| (flags, shells && rhs_values.len() == 1 && terminal.is_none()));
 
     // #8454 / #2643: a built-collection-headed or variable-rooted compound assignment
     // (`([.a[]] | .[0]) -= "bad"`, `(. as $y | $y.a.b) -= "bad"`) has no document target in

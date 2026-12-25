@@ -301,16 +301,15 @@ fn a_lost_write_still_raises_8142() -> Result<()> {
     Ok(())
 }
 
-/// A write that leaves the node's value as it was does not detach what stands under it.
+/// An `=` or `op=` that leaves the node's value equal to what it was still replaces the node and
+/// detaches what stood under it, matching yq v4.53.3 (#8142, #8193).
 #[test]
-fn an_unchanged_value_keeps_the_write_below_it_8142() -> Result<()> {
-    // Known gap, pinned so a change is deliberate: yq replaces `a` with the equal value read from
-    // `c`, a node of its own, and answers `{"a":{"b":0},"c":{"b":0}}`.
+fn an_unchanged_value_detaches_the_write_below_it_8142() -> Result<()> {
     assert_json(
         "(.a, .a.b) = .c",
         "a: {b: 0}\nc: {b: 0}\n",
         &[],
-        "{\"a\":{\"b\":{\"b\":0}},\"c\":{\"b\":0}}\n",
+        "{\"a\":{\"b\":0},\"c\":{\"b\":0}}\n",
     )?;
     Ok(())
 }

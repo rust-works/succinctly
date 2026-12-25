@@ -13,12 +13,13 @@
 //! detached node (`(.d, .d.b.x) += {"c": 1}` raises for the integer `x`), but nothing it writes
 //! reaches the result.
 //!
-//! Here an earlier write detaches what is under it only when it changed the value: a write that
-//! leaves the value as it was keeps the write below it landing as it did before. Only the `=` and
-//! `op=` write loops take this route, and only for the nestings [`nests_safely`] accepts (one
-//! level, plain fields and non-negative indexes the input resolves, the outer path present in the
-//! input, each target named once); the caller adds the conditions on the path expression
-//! (`yq_detach_safe`). Every other set of paths, and every `|=`, keeps the write loop as it was.
+//! Here `=` and `op=` (`always_detaches`) detach what is under an earlier write even when the new
+//! value equals the old, matching yq; `//=` leaves a truthy target intact and detaches only when
+//! the value changes. Only the `=` and `op=`/`//=` write loops take this route, and only for the
+//! nestings [`nests_safely`] accepts (one level, plain fields and non-negative indexes the input
+//! resolves, the outer path present in the input, each target named once); the caller adds the
+//! conditions on the path expression (`yq_detach_safe`). Every other set of paths, and every `|=`,
+//! keeps the write loop as it was.
 
 use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -308,12 +309,19 @@ impl<'p> DetachedTargets<'p> {
     }
 
     /// Record path `i`'s write into `doc`, given [`before_write`](Self::before_write)'s copy: a
-    /// changed value detaches what stood under it.
-    pub(super) fn after_write(&mut self, i: usize, before: Option<OwnedValue>, doc: &OwnedValue) {
+    /// replacing write (`always_detaches`: `=`/`op=`) or a changed value (`//=`) detaches what
+    /// stood under it.
+    pub(super) fn after_write(
+        &mut self,
+        i: usize,
+        before: Option<OwnedValue>,
+        doc: &OwnedValue,
+        always_detaches: bool,
+    ) {
         let (Some(before), Some(key)) = (before, self.key[i]) else {
             return;
         };
-        if value_at(doc, &self.spelled[i].steps) != Some(&before) {
+        if always_detaches || value_at(doc, &self.spelled[i].steps) != Some(&before) {
             self.changed_at[key] = Some(i);
             self.detached[key] = Some(before);
         }
