@@ -543,6 +543,7 @@ AVX-512 execution (though memory bandwidth may still limit gains for this worklo
 1. **Sequential path** (open_idx == cursor.next_open_idx): Single bit test for advance rank + forward IB scan from cursor position. O(1) amortized.
 2. **Forward-gap path** (open_idx > cursor): O(1) advance via `advance_rank1(target)` (upgraded from linear scan by O2), then sequential.
 3. **Random path** (backwards jump): Full rank/select recomputation, then sets up cursor for subsequent sequential access.
+   Asking for the node answered last again took this path too until #8992, which answers it from the cursor.
 
 A duplicate-detection cache (`last_ib_arg`) provides an additional fast path when consecutive open indices share the same text position (containers sharing position with first child).
 

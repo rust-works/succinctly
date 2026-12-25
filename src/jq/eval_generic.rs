@@ -7172,9 +7172,11 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
                     KEY_STYLE_STRING
                 } else if style.is_empty()
                     && !has_specific_tag
+                    // Asked first: a plain merge key's text is `<<`, and the key is in hand, where
+                    // the node's text position has to be looked up (#8992).
+                    && key == "<<"
                     && (plain_merge_tag(&key_cursor, &key_value).is_some()
                         || (field_under_alias
-                            && key == "<<"
                             && DocumentCursor::explicit_tag_of_non_alias(&key_cursor)
                                 .is_some_and(crate::yaml::is_merge_tag)))
                 {
