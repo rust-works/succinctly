@@ -306,6 +306,19 @@ fn has_top_level_as(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `stage` is a static-target `|=` / `with` whose filter is variable-free and contains no
+/// deletions or escapes, so [`UnbindState::walk`] can advance `cur_doc` past it (#9135).
+fn is_var_free_update(stage: &Expr) -> bool {
+    matches!(
+        strip_parens(stage),
+        Expr::Update { path, filter }
+            if static_nav_targets(path, true).is_some()
+                && writes_without_del(stage)
+                && !has_unfollowed_write(stage)
+                && !has_update_escape(filter)
+    )
+}
+
 /// Cheap O(AST) pre-check that every top-level stage of `expr` is one [`UnbindState::walk`] can
 /// accept, so unsupported `as` queries bail out before cloning `root` or running any probe.
 fn has_unbindable_shape(expr: &Expr) -> bool {
@@ -316,7 +329,9 @@ fn has_unbindable_shape(expr: &Expr) -> bool {
             op: AssignOp::Add | AssignOp::Sub,
             ..
         } => true,
-        Expr::Update { filter, .. } => matches!(strip_parens(filter), Expr::Var(_)),
+        Expr::Update { filter, .. } => {
+            matches!(strip_parens(filter), Expr::Var(_)) || is_var_free_update(expr)
+        }
         Expr::Builtin(Builtin::Del(inner)) => {
             let mut steps = Vec::new();
             static_path_steps(inner, &mut steps) && matches!(steps.last(), Some(PathStep::Key(_)))
@@ -1719,6 +1734,28 @@ impl<'e> UnbindState<'_, 'e> {
                     ) =>
             {
                 self.walk_assign(None, path, filter)
+            }
+            Expr::Update { path, filter } if is_var_free_update(expr) => {
+                let (resolved_path, target_meta_paths) = self.resolve_target_path(path)?;
+                self.forget_links()?;
+                let rebinds = is_closed_literal(filter);
+                self.ensure_can_write(&target_meta_paths, rebinds)?;
+                let stage_expr = Expr::Update {
+                    path: Box::new(resolved_path),
+                    filter: filter.clone(),
+                };
+                let outputs = evaluate_input_quiet(&self.cur_doc, &stage_expr)?;
+                let [next] = <[OwnedValue; 1]>::try_from(outputs).ok()?;
+                self.cur_doc = next;
+                if rebinds {
+                    self.advance_int_keys_for_set(&target_meta_paths);
+                    self.rebind_targets(&target_meta_paths, &Rebound::Built);
+                }
+                for target in &target_meta_paths {
+                    self.note_mutation(target);
+                }
+                self.out_stages.push(stage_expr);
+                Some(())
             }
             Expr::CompoundAssign {
                 op: op @ (AssignOp::Add | AssignOp::Sub),

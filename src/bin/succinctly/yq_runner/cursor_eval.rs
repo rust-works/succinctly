@@ -1585,6 +1585,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     .then(|| jq::collect_int_mapping_keys(cursor));
     let int_keys_slice = int_mapping_keys.as_deref().unwrap_or(&[]);
     let alias_groups = alias_sync_ctx.map_or(&[][..], |ctx| ctx.groups.as_slice());
+    let merged_mappings = alias_sync_ctx.map_or(&[][..], |ctx| ctx.merged_mappings.as_slice());
 
     // Resolved before the alias table is entered, so its probes do not change it.
     let rewrites = Rewrites::resolve(
@@ -1614,9 +1615,9 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         &rewrites,
         presentation_sync_ctx.as_ref(),
         alias_groups,
+        merged_mappings,
         int_keys_slice,
         has_aliases,
-        &|| succinctly::yaml::may_hold_merge_keys(cursor),
     );
     // #4856: a query that is itself a `,` is answered branch by branch (see
     // `top_level_comma_branches`), so a node among computed values keeps its presentation.

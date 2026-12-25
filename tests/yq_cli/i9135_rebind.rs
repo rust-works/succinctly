@@ -27,6 +27,9 @@ fn test_9135_a_copy_keeps_its_comments_past_a_write_below_it() -> Result<()> {
         (".c = 5 | .b as $x | .c = $x | .c.d = 9", "b: &b\n  d: 1 # dc\n  e: 2\nc:\n  d: 9 # dc\n  e: 2\nc2: *b\n"),
         (".c = 5 | .b as $x | .c |= $x | .c.d = 9", "b: &b\n  d: 1 # dc\n  e: 2\nc:\n  d: 9 # dc\n  e: 2\nc2: *b\n"),
         (".c = 5 | .c = .b | .c.d = 9", "b: &b\n  d: 1 # dc\n  e: 2\nc:\n  d: 9 # dc\n  e: 2\nc2: *b\n"),
+        (".x = .b | .x.d += 1", "b: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b\nx:\n  d: 2 # dc\n  e: 2\n"),
+        (".x = .b | .x.d |= 9", "b: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b\nx:\n  d: 9 # dc\n  e: 2\n"),
+        (".c = {\"d\": 1} | .c = .b | .c.d = 9", "b: &b\n  d: 1 # dc\n  e: 2\nc:\n  d: 9 # dc\n  e: 2\nc2: *b\n"),
     ])?;
     check(DOC, &[
         (".y = 1 | .b as $x | .y = $x | .y.d = 9", "b: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b\nm:\n  r: 1 # rc\ny:\n  d: 9 # dc\n  e: 2\n"),
@@ -37,7 +40,8 @@ fn test_9135_a_copy_keeps_its_comments_past_a_write_below_it() -> Result<()> {
     check(SEQ, &[
         (".l[1] = 5 | .l[0] as $x | .l[1] = $x | .l[1].p = 9", "l:\n  - &i\n    p: 'x' # pc\n    q: [1, 2] # qc\n  - p: 9 # pc\n    q: [1, 2] # qc\n  - *i\n"),
         (".l[1] = 5 | .l[1] = .l[0] | .l[1].q[0] = 9", "l:\n  - &i\n    p: 'x' # pc\n    q: [1, 2] # qc\n  - p: 'x' # pc\n    q: [9, 2] # qc\n  - *i\n"),
-    ])
+    ])?;
+    check(MERGE, &[(".x = .b | .x.d = 9", "b: &b\n  d: 1 # dc\nc:\n  !!merge <<: *b\nc2: *b\nx:\n  d: 9 # dc\n")])
 }
 
 /// The write goes through the anchor or another alias, after a rebind that made one or more
@@ -78,16 +82,12 @@ fn test_9135_a_first_copy_drops_the_replaced_alias_comment() -> Result<()> {
 #[rustfmt::skip]
 fn test_9135_a_copy_in_a_chain_that_is_not_followed_loses_its_comments() -> Result<()> {
     check(SHORT, &[
-        (".x = .b | .x.d += 1", "b: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b\nx:\n  d: 2\n  e: 2\n"),
-        (".x = .b | .x.d |= 9", "b: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b\nx:\n  d: 9\n  e: 2\n"),
         (".x = .b | .x.d = 9 | .b.e = 3", "b: &b\n  d: 1 # dc\n  e: 3\nc: *b # cc\nc2: *b\nx:\n  d: 9\n  e: 2\n"),
-        (".c = {\"d\": 1} | .c = .b | .c.d = 9", "b: &b\n  d: 1 # dc\n  e: 2\nc:\n  d: 9\n  e: 2\nc2: *b\n"),
         (".b as $x | .b.z = $x | .c.d = 9", "b: &b\n  d: 9 # dc\n  e: 2\n  z:\n    d: 1\n    e: 2\nc: *b # cc\nc2: *b\n"),
         (".y = 1 | .b as $x | .x = 5 | .c = $x | .b.d = 9", "b: &b\n  d: 9 # dc\n  e: 2\nc: *b # cc\nc2: *b\ny: 1\nx: 5\n"),
     ])?;
     check(SEQ, &[
         (".x = .l | .x[0].p = 9", "l:\n  - &i\n    p: 'x' # pc\n    q: [1, 2] # qc\n  - *i\n  - *i\nx:\n  - p: 9\n    q:\n      - 1\n      - 2\n  - *i\n  - *i\n"),
         (".x = .l[0] | .x.p = 9 | .l[-1] = 5", "l:\n  - &i\n    p: 'x' # pc\n    q: [1, 2] # qc\n  - *i\n  - 5\nx:\n  p: 9\n  q:\n    - 1\n    - 2\n"),
-    ])?;
-    check(MERGE, &[(".x = .b | .x.d = 9", "b: &b\n  d: 1 # dc\nc:\n  !!merge <<: *b\nc2: *b\nx:\n  d: 9\n")])
+    ])
 }
