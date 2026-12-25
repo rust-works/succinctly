@@ -49,9 +49,21 @@ fn test_sort_keys_then_assign_orders_alias_keys_9174() -> Result<()> {
 
 #[test]
 fn test_sort_keys_then_delete_orders_alias_keys_9174() -> Result<()> {
+    let z = flow("*aa: 2, m: 1, *zz: 3, z: 1");
+    let (dz, dm) = (flow("*aa: 2, *zz: 3, z: 1"), flow("*aa: 2, *zz: 3, m: 9"));
+    let pre = flow("*aa: 2, m: 1, z: 1, *zz: 3, y: 2");
+    let (zd, zz) = (format!("{z}d: 1\n"), format!("{z}z: 1\n"));
     check(
         DOC,
-        &[("with(.e; sort_keys(.) | del(.m))", &flow("*aa: 2, *zz: 3"))],
+        &[
+            ("with(.e; sort_keys(.) | del(.m))", &flow("*aa: 2, *zz: 3")),
+            ("with(.e; sort_keys(.) | del(.m) | .z = 1)", &dz),
+            ("with(.e; sort_keys(.) | del(.m) | .m = 9)", &dm),
+            ("with(.e; .z = 1 | sort_keys(.) | .y = 2)", &pre),
+            (".d = 1 | with(.e; sort_keys(.) | .z = 1)", &zd),
+            ("with(.e; sort_keys(.) | .z = 1) | .d = 1", &zd),
+            (".. |= (sort_keys(.) | .z = 1)", &zz),
+        ],
     )
 }
 

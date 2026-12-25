@@ -206,3 +206,73 @@ fn test_sort_keys_keeps_value_aliases_of_a_sorted_mapping_9174() -> Result<()> {
         &[],
     )
 }
+
+#[test]
+fn test_sort_keys_alias_keys_general_forms_9174() -> Result<()> {
+    let jdoc = "{\"b\":\"xy\",\"c\":\"q\",\"e\":{\"xy\":2,\"m\":1,\"q\":3}}\n";
+    let jf = "sort_keys(.e)\nsort_keys(..)\n.e |= sort_keys(.)\nwith(.e; sort_keys(.))";
+    for f in jf.lines() {
+        check(FLOW, &[(f, jdoc)], &["-o=json", "-I=0"])?;
+    }
+    let fx = |body| format!("b: &aa xy\nc: &zz q\ne: {{{body}}}\n");
+    let (ez, em) = (fx("*aa: 2, m: 1, *zz: 3, z: 1"), fx("*aa: 2, m: 9, *zz: 3"));
+    let (dz, dm) = (fx("*aa: 2, *zz: 3, z: 1"), fx("*aa: 2, *zz: 3, m: 9"));
+    let pre = fx("*aa: 2, m: 1, z: 1, *zz: 3, y: 2");
+    let ex_s = "b: xy\nc: q\ne: {xy: 2, m: 1, q: 3}\n";
+    let ex_t = "b: xy\nc: q\ne: {m: 1, q: 3, xy: 2}\n";
+    let ex_d = "b: &aa xy\nc: &zz q\ne: {m: 1, q: 3, xy: 2}\nd: null\n";
+    let ex_f = "sort_keys(.e) | .d = (explode(.e) | .m) | sort_keys(.e)";
+    check(
+        FLOW,
+        &[
+            ("sort_keys(..) | .d = 1", &format!("{FLOW_SORTED}d: 1\n")),
+            ("sort_keys(.e) | .e.z = 1", &ez),
+            ("sort_keys(.e) | .e.m = 9", &em),
+            ("sort_keys(.e) | del(.e.m) | .e.z = 1", &dz),
+            ("sort_keys(.e) | del(.e.m) | .e.m = 9", &dm),
+            (".e.z = 1 | sort_keys(.e) | .e.y = 2", &pre),
+            ("sort_keys(.e) | .e.z = 1 | sort_keys(.e) | .e.y = 2", &pre),
+            ("sort_keys(..) | explode(.)", ex_s),
+            ("explode(.) | sort_keys(..)", ex_t),
+            ("sort_keys(.e) | explode(.) | sort_keys(.e)", ex_t),
+            (ex_f, ex_d),
+        ],
+        &[],
+    )?;
+    let two = format!("{FLOW}f: {{m: 1, *zz : 3, *aa : 2}}\n");
+    let two_s = format!("{FLOW_SORTED}f: {{*aa: 2, m: 1, *zz: 3}}\n");
+    let anc = "n: &n zz\ne: {sub: {p: 1, *n : 2}}\nf: {sub: {p: 1, *n : 2}}\n";
+    let (two_u, anc_u) = (two.replace(" :", ":"), anc.replace(" :", ":"));
+    let gd = "b: &aa xy\nc: &zz q\ng: [{m: 1, *zz : 3, *aa : 2}]\nh: {m: 1, *zz : 3, *aa : 2}\n";
+    let g_out = gd.replace(" :", ":");
+    let sh = "n: &n zz\ng: [{p: 1, *n : 2}, {p: 1, *n : 2}]\n";
+    let so = "n: &n zz\ng: [{p: 1, *n: 2}]\n";
+    let d1 = "c: &z y\ng: [{m: 1, *z : 2}]\n";
+    let o1 = "c: &z y\ng: [{*z: 2, m: 9}]\n";
+    let d2 = "a: &a b\ng: [{m: 1, *a : 2}]\n";
+    let o2 = "a: &a b\ng: [{*a: 2, c: 1, m: 1, y: 2}]\n";
+    let d3 = "a: &a b\ne: {m: 1, *a : 2}\n";
+    let o3 = "a: &a b\ne: {*a: 2, c: 1, m: 1, y: 2}\n";
+    let d4 = "a: &a b\ne: {m: 1}\nf: {m: 1, *a : 2}\n";
+    let o4 = "a: &a b\ne: {*a: 2, m: 1}\nf: {*a: 2, m: 1}\n";
+    let del_f = "sort_keys(.g[0]) | .d = (del(.g[0].m) | 1) | .g[0].m = 9";
+    let ov_f = "sort_keys(.e) | .e.c = 1 | sort_keys(..) | .e.y = 2";
+    for (doc, filter, exp) in [
+        (two.as_str(), "sort_keys(.e, .f)", two_s.as_str()),
+        (two.as_str(), "(.e, .f) |= sort_keys(.)", two_s.as_str()),
+        (two.as_str(), "sort_keys(.e) | .e = .f", two_u.as_str()),
+        (sh, "sort_keys(.g[0]) | del(.g[0])", so),
+        (anc, "sort_keys(.e.sub) | .e = .f", anc_u.as_str()),
+        (gd, "sort_keys(.g[0]) | .g[-1] = .h", g_out.as_str()),
+        (gd, "sort_keys(.g[]) | .g[0] = .h", g_out.as_str()),
+        (d1, "sort_keys(.g[0]) | del(.g[-1].m) | .g[0].m = 9", o1),
+        (d1, del_f, "c: &z y\ng: [{*z: 2, m: 9}]\nd: 1\n"),
+        (d2, ".g[-1].c = 1 | sort_keys(.g[0]) | .g[0].y = 2", o2),
+        (d3, ".e.c = 1 | sort_keys(..) | .e.y = 2", o3),
+        (d3, ov_f, o3),
+        (d4, "sort_keys(..) | .e = .f", o4),
+    ] {
+        check(doc, &[(filter, exp)], &[])?;
+    }
+    Ok(())
+}
