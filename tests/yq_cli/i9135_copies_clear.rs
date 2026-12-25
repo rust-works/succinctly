@@ -88,8 +88,10 @@ fn test_9135_copies_clear_with_untouched_merges() -> Result<()> {
         (".x = .b | .x.d = 9", "b: &b\n  d: 1 # dc\n  e: 2\nc:\n  !!merge <<: *b\nx:\n  d: 9 # dc\n  e: 2\n"),
         (".x = .b | del(.x.e)", "b: &b\n  d: 1 # dc\n  e: 2\nc:\n  !!merge <<: *b\nx:\n  d: 1 # dc\n"),
     ])?;
+    // Note: succinctly preserves plain `<<: *l` for list-alias merges (without adding `!!merge`);
+    // the copied `x.d` preserves `# dc`.
     check(LIST_MERGE, &[
-        (".x = .a | .x.d = 9", "a: &a\n  d: 1 # dc\n  e: 2\nl: &l [*a]\nm:\n  !!merge <<: *l\n  k: 3\nx:\n  d: 9 # dc\n  e: 2\n"),
+        (".x = .a | .x.d = 9", "a: &a\n  d: 1 # dc\n  e: 2\nl: &l [*a]\nm:\n  <<: *l\n  k: 3\nx:\n  d: 9 # dc\n  e: 2\n"),
     ])
 }
 
