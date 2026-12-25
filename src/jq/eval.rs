@@ -25875,14 +25875,22 @@ fn eval_yq_ordered_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             }
         }
     }
+    // #9421: inside a positioned update filter `key`/`path`/`parent` have been turned into
+    // literals whose written form `as_written` tracks by slice address; cloning stages into
+    // `yq_pipe_error` loses those addresses and would replay a positioned `error("a")` as a
+    // literal after an empty stage.
     let ordered = |e| {
-        super::eval_generic::yq_pipe_error::<S, StandardJson<'a, W>>(
-            exprs,
-            value.clone(),
-            optional,
-            None,
-            e,
-        )
+        if matches!(yq_rhs_reemit::as_written(exprs), Ok(None)) {
+            super::eval_generic::yq_pipe_error::<S, StandardJson<'a, W>>(
+                exprs,
+                value.clone(),
+                optional,
+                None,
+                e,
+            )
+        } else {
+            e
+        }
     };
     match result {
         QueryResult::Error(e) => QueryResult::Error(ordered(e)),
@@ -25913,7 +25921,9 @@ fn eval_each_yq_ordered_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         )
     };
     match flow {
-        Flow::Escaped(Control::Error(e)) => {
+        Flow::Escaped(Control::Error(e))
+            if matches!(yq_rhs_reemit::as_written(exprs), Ok(None)) =>
+        {
             Flow::Escaped(Control::Error(super::eval_generic::yq_pipe_error::<
                 S,
                 StandardJson<'a, W>,
