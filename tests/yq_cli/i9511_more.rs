@@ -69,9 +69,14 @@ fn write_rhs_rebind_merge_and_edge_cases_accepted_9511() -> Result<()> {
         assert_eq!(run_yq_stdin(filter, DOC, &[])?.1, 0, "{filter}");
     }
     assert_eq!(run_yq_stdin(".c = (1 + .z)", DOC, &[])?.1, 1);
+    assert_refused("a: &x 1\nb: *x\n", ".c = 0 | .c += .b", ADD_INT)?;
     let merged = "x: &x 1\nb: *x\nm: &m {j: *x}\no: &o {j: 7}\nn: {<<: [*m, *o], c: 2}\nc: 2\n";
+    let merged_sub = "x: &x 1\nb: *x\nm: &m {p: *x}\no: &o {j: 7}\nn: {<<: [*m, *o], c: 2}\nc: 2\n";
     assert_refused(merged, ".c += .b", ADD_INT)?;
     assert_eq!(run_yq_stdin(".c += .n.j | .c", merged, &[])?.0, "9\n");
-    assert_eq!(run_yq_stdin(".n | .c += .j | .c", merged, &[])?.0, "9\n");
+    assert_eq!(
+        run_yq_stdin(".n | .c += .j | .c", merged_sub, &[])?.0,
+        "9\n"
+    );
     Ok(())
 }
