@@ -8621,49 +8621,95 @@ impl<V: DocumentValue> LazySeq<V> {
             let value = self.materialize_atomic_plain::<S>()?;
             return Ok(with_elem_sources_and_flow(value, Vec::new(), true));
         }
-        let refs: Option<Vec<Option<SrcRef>>> =
-            if self.instructions.is_none() && self.pending.is_empty() {
-                match &self.source {
-                    LazySource::Cursors { cursors, next, .. } => {
-                        let cursors = &cursors[*next..];
-                        if plain_document(cursors.len(), cursors.first()) {
-                            return self.materialize_atomic_plain::<S>();
-                        }
-                        Some(cursors.iter().map(stamp_cursor).collect())
+        if self.instructions.is_none() && self.pending.is_empty() {
+            match &self.source {
+                LazySource::Cursors {
+                    cursors,
+                    next,
+                    may_repeat,
+                    ..
+                } => {
+                    let rem = &cursors[*next..];
+                    if plain_document(rem.len(), rem.first()) {
+                        return self.materialize_atomic_plain::<S>();
                     }
-                    LazySource::Mixed(elems) => {
-                        let elems = elems.as_slice();
-                        if plain_document(elems.len(), first_cursor(elems)) {
-                            return self.materialize_atomic_plain::<S>();
+                    // Single pass keeps the cursor's 1-entry position cache warm (#8992, #9717).
+                    let mut refs = vec_with_capacity(rem.len());
+                    let mut out = vec_with_capacity(rem.len());
+                    if *may_repeat {
+                        let keys: Vec<_> = rem
+                            .iter()
+                            .map(|c| (c.document_token(), c.node_id()))
+                            .collect();
+                        let repeated = repeated_node_keys(&keys);
+                        let mut built = alloc::collections::BTreeMap::new();
+                        for (c, key) in rem.iter().zip(keys) {
+                            refs.push(stamp_cursor(c));
+                            let v = if repeated.is_empty() {
+                                to_owned_cursor::<S, _>(c)
+                            } else {
+                                to_owned_cursor_sharing::<S, _>(c, key, &repeated, &mut built)
+                            };
+                            out.push(v.map_err(Control::Error)?);
                         }
-                        Some(elems.iter().map(stamp_elem).collect())
+                    } else {
+                        for c in rem {
+                            refs.push(stamp_cursor(c));
+                            out.push(to_owned_cursor::<S, _>(c).map_err(Control::Error)?);
+                        }
                     }
-                    _ => None,
+                    return Ok(with_elem_sources(OwnedValue::array_from(out), refs));
                 }
-            } else {
-                None
-            };
-        match refs {
-            Some(refs) => self
-                .materialize_atomic_plain::<S>()
-                .map(|value| with_elem_sources(value, refs)),
-            None => {
-                let items = self.drain_atomic()?;
-                let mut out = vec_with_capacity(items.len());
-                for item in &items {
-                    out.push(lazy_elem_to_owned::<_, S>(item).map_err(Control::Error)?);
+                LazySource::Mixed(elems) => {
+                    let slice = elems.as_slice();
+                    if plain_document(slice.len(), first_cursor(slice)) {
+                        return self.materialize_atomic_plain::<S>();
+                    }
+                    let key_of = |c: &V::Cursor| (c.document_token(), c.node_id());
+                    let keys: Vec<_> = slice
+                        .iter()
+                        .filter_map(|e| match e {
+                            LazyElem::Cursor(c) => Some(key_of(c)),
+                            LazyElem::Owned(_) => None,
+                        })
+                        .collect();
+                    let repeated = repeated_node_keys(&keys);
+                    let mut built = alloc::collections::BTreeMap::new();
+                    let mut refs = vec_with_capacity(slice.len());
+                    let mut out = vec_with_capacity(slice.len());
+                    for elem in slice {
+                        refs.push(stamp_elem(elem));
+                        let v = match elem {
+                            LazyElem::Owned(o) => o.clone(),
+                            LazyElem::Cursor(c) if repeated.is_empty() => {
+                                to_owned_cursor::<S, _>(c).map_err(Control::Error)?
+                            }
+                            LazyElem::Cursor(c) => {
+                                to_owned_cursor_sharing::<S, _>(c, key_of(c), &repeated, &mut built)
+                                    .map_err(Control::Error)?
+                            }
+                        };
+                        out.push(v);
+                    }
+                    return Ok(with_elem_sources(OwnedValue::array_from(out), refs));
                 }
-                let value = OwnedValue::array_from(out);
-                if !flow && plain_document(items.len(), first_cursor(&items)) {
-                    return Ok(value);
-                }
-                Ok(with_elem_sources_and_flow(
-                    value,
-                    items.iter().map(stamp_elem).collect(),
-                    flow,
-                ))
+                _ => {}
             }
         }
+        let items = self.drain_atomic()?;
+        let mut out = vec_with_capacity(items.len());
+        for item in &items {
+            out.push(lazy_elem_to_owned::<_, S>(item).map_err(Control::Error)?);
+        }
+        let value = OwnedValue::array_from(out);
+        if !flow && plain_document(items.len(), first_cursor(&items)) {
+            return Ok(value);
+        }
+        Ok(with_elem_sources_and_flow(
+            value,
+            items.iter().map(stamp_elem).collect(),
+            flow,
+        ))
     }
 
     fn materialize_atomic_plain<S: EvalSemantics>(self) -> Result<OwnedValue, Control> {
@@ -46808,6 +46854,23 @@ fn tag_survives_arithmetic(tag: Option<&str>, value: &OwnedValue) -> bool {
     tag == own
 }
 
+/// [`DocumentCursor::may_hold_presentation`] for scalar arithmetic results, switching to one
+/// whole-document check after [`PER_NODE_PRESENTATION_MAX`] asks under a single-document gate
+/// (#8992).
+#[inline]
+fn scalar_may_hold_presentation_gated<C: DocumentCursor>(node: &C, state: u8) -> bool {
+    if state != 0 {
+        return node.may_hold_presentation();
+    }
+    if crate::jq::presentation_src::count_scalar_presentation_check() > PER_NODE_PRESENTATION_MAX {
+        let may_hold = node.document_may_hold_presentation();
+        crate::jq::presentation_src::set_document_plain_state(node.document_token(), !may_hold);
+        may_hold && node.may_hold_presentation()
+    } else {
+        node.may_hold_presentation()
+    }
+}
+
 /// An arithmetic result `value` whose left operand was `node_val`, read from the scalar node
 /// `node` when there is one: that node itself when the result is exactly its value, kind and
 /// spelling alike (`$v + 0`, `$s + ""`, `$v * 1`), the node prints as that value
@@ -46826,20 +46889,21 @@ fn result_keeping_node<V: DocumentValue>(
     node_val: &OwnedValue,
     value: OwnedValue,
 ) -> GenericItem<V> {
-    match node {
-        Some(node)
-            if crate::jq::presentation_src::same_scalar(&value, node_val)
-                && node.may_hold_presentation()
-                && node_prints_as(&node, node_val)
-                && tag_survives_arithmetic(node.explicit_tag(), &value)
-                && !(super::presentation_bridge::active()
-                    && super::presentation_bridge::has_document(
-                        node.doc_text().as_ptr() as usize
-                    )) =>
-        {
-            GenericItem::OneCursor(node)
-        }
-        _ => GenericItem::Owned(value),
+    let Some(node) = node else {
+        return GenericItem::Owned(value);
+    };
+    let state = crate::jq::presentation_src::scalar_plain_state(node.document_token());
+    if state != 1
+        && crate::jq::presentation_src::same_scalar(&value, node_val)
+        && scalar_may_hold_presentation_gated(&node, state)
+        && node_prints_as(&node, node_val)
+        && tag_survives_arithmetic(node.explicit_tag(), &value)
+        && !(super::presentation_bridge::active()
+            && super::presentation_bridge::has_document(node.doc_text().as_ptr() as usize))
+    {
+        GenericItem::OneCursor(node)
+    } else {
+        GenericItem::Owned(value)
     }
 }
 

@@ -362,3 +362,78 @@ fn test_a_float_spelled_as_yq_prints_it_keeps_its_node_5429() -> Result<()> {
         ],
     )
 }
+
+/// #8992: scalar arithmetic past the 64-check plain-document gate keeps exact yq v4.53.3 output
+/// across plain docs, annotated arrays/objects, repeated cursors, multi-doc streams, and `--eval-all`.
+#[test]
+fn test_scalar_gate_and_stamped_scalars_past_64_8992() -> Result<()> {
+    let plain_64: String = (1..=64).map(|i| format!("- {i}\n")).collect();
+    let plain_65: String = (1..=65).map(|i| format!("- {i}\n")).collect();
+    let plain_70: String = (1..=70).map(|i| format!("- {i}\n")).collect();
+    for (doc, want_len) in [
+        (&plain_64, "64\n"),
+        (&plain_65, "65\n"),
+        (&plain_70, "70\n"),
+    ] {
+        let (out, code) = run_yq_stdin("[.[] | . + 0] | length", doc, &[])?;
+        assert_eq!((out.as_str(), code), (want_len, 0));
+    }
+    check(
+        &plain_70,
+        &[("[.[] | . + 0] | .[63:66]", "- 64\n- 65\n- 66\n")],
+    )?;
+
+    let mut annot: String = (1..=65).map(|i| format!("- {i} # c{i}\n")).collect();
+    annot.push_str("- 0x1F # hx\n- &a 9 # an\n- *a\n");
+    check(
+        &annot,
+        &[
+            (
+                "[.[] | . as $v | $v + 0] | .[64:]",
+                "- 65 # c65\n- 0x1F # hx\n- &a 9 # an\n- *a\n",
+            ),
+            (
+                "[.[] | .] | .[64:]",
+                "- 65 # c65\n- 0x1F # hx\n- &a 9 # an\n- *a\n",
+            ),
+        ],
+    )?;
+    check(
+        "x: 5 # x\ns: 'q' # s\nh: 0x1F # h\nt: !!str hi # t\n",
+        &[(
+            ".x as $x | .s as $s | .h as $h | .t as $t | \
+             {\"a\": ($x + 0), \"b\": ($s + \"\"), \"c\": ($h + 0), \"d\": ($t + \"\")}",
+            "a: 5 # x\nb: 'q' # s\nc: 0x1F # h\nd: !!str hi # t\n",
+        )],
+    )?;
+    // Mixed cursor + computed scalar + repeated elements keep cursor presentation.
+    check(
+        "a: 5 # a\nb: 6 # b\n",
+        &[(
+            "[(.a + 0), .a, (.b + 0), .b]",
+            "- 5 # a\n- 5 # a\n- 6 # b\n- 6 # b\n",
+        )],
+    )?;
+    // `--eval-all`: plain >64-node first doc must not poison annotated second doc.
+    let plain_70_str: String = (1..=70).map(|i| format!("- a{i}\n")).collect();
+    let multi_str = format!("{plain_70_str}---\n- x # keep\n- y # two\n");
+    let (ea_str_out, code) = run_yq_stdin("[.[] | . + \"\"]", &multi_str, &["ea"])?;
+    assert_eq!(
+        (ea_str_out.as_str(), code),
+        (format!("{plain_70_str}- x # keep\n- y # two\n").as_str(), 0)
+    );
+    let multi_input = format!("{plain_70}---\n- 1 # keep\n- 2 # two\n");
+    let (ea_out, code) = run_yq_stdin("[.[] | .]", &multi_input, &["ea"])?;
+    assert_eq!(
+        (ea_out.as_str(), code),
+        (format!("{plain_70}- 1 # keep\n- 2 # two\n").as_str(), 0)
+    );
+    // Multi-doc stream: doc 1 caches plain_document = 1; doc 2's fresh gate keeps its comments.
+    let (stream_out, code) = run_yq_stdin("{\"k\": [.[] | . + 0]}", &multi_input, &[])?;
+    assert_eq!(code, 0);
+    assert!(
+        stream_out.ends_with("---\nk:\n  - 1 # keep\n  - 2 # two\n"),
+        "unexpected multi-doc tail: {stream_out:?}"
+    );
+    Ok(())
+}

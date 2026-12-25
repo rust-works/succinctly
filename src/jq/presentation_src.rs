@@ -574,6 +574,9 @@ mod imp {
         token: usize,
         /// Set once a mapping construction found the whole document plain: no later one stamps.
         plain_constructions: bool,
+        /// Scalar arithmetic presentation state for this single-document gate: `0` unknown,
+        /// `1` plain document, `2` document may hold presentation (#8992).
+        plain_document: u8,
         /// How many documents an `--eval-all` gate ([`enter_documents`]) was opened for, whose
         /// slots run from `slot`; `0` for the gate of one document.
         documents: u32,
@@ -600,6 +603,7 @@ mod imp {
         static STAMPED: Cell<bool> = const { Cell::new(false) };
         static FLOW: Cell<bool> = const { Cell::new(false) };
         static CONSTRUCTION_STAMPS: Cell<usize> = const { Cell::new(0) };
+        static SCALAR_PRESENTATION_CHECKS: Cell<usize> = const { Cell::new(0) };
         static YAML_FORMATTER: Cell<Option<YamlFormatterSlot>> = const { Cell::new(None) };
     }
 
@@ -672,6 +676,7 @@ mod imp {
         previous: Option<Open>,
         previous_stamped: bool,
         previous_construction_stamps: usize,
+        previous_scalar_presentation_checks: usize,
         /// The documents of the `--eval-all` gate replaced, when this guard closes one.
         previous_documents: Option<Documents>,
     }
@@ -681,6 +686,8 @@ mod imp {
             OPEN.with(|open| open.set(self.previous));
             STAMPED.with(|stamped| stamped.set(self.previous_stamped));
             CONSTRUCTION_STAMPS.with(|count| count.set(self.previous_construction_stamps));
+            SCALAR_PRESENTATION_CHECKS
+                .with(|count| count.set(self.previous_scalar_presentation_checks));
             if let Some(documents) = self.previous_documents.take() {
                 DOCUMENTS.with(|current| *current.borrow_mut() = documents);
             }
@@ -701,15 +708,19 @@ mod imp {
                 slot,
                 token,
                 plain_constructions: false,
+                plain_document: 0,
                 documents: 0,
             }))
         });
         let previous_stamped = STAMPED.with(|stamped| stamped.replace(false));
         let previous_construction_stamps = CONSTRUCTION_STAMPS.with(|count| count.replace(0));
+        let previous_scalar_presentation_checks =
+            SCALAR_PRESENTATION_CHECKS.with(|count| count.replace(0));
         Guard {
             previous,
             previous_stamped,
             previous_construction_stamps,
+            previous_scalar_presentation_checks,
             previous_documents: None,
         }
     }
@@ -735,11 +746,14 @@ mod imp {
                 // No document's token: every stamp asks the registered list.
                 token: 0,
                 plain_constructions: false,
+                plain_document: 0,
                 documents: count,
             }))
         });
         let previous_stamped = STAMPED.with(|stamped| stamped.replace(false));
         let previous_construction_stamps = CONSTRUCTION_STAMPS.with(|count| count.replace(0));
+        let previous_scalar_presentation_checks =
+            SCALAR_PRESENTATION_CHECKS.with(|count| count.replace(0));
         let previous_documents = DOCUMENTS.with(|current| {
             current.replace(Documents {
                 wanted,
@@ -750,6 +764,7 @@ mod imp {
             previous,
             previous_stamped,
             previous_construction_stamps,
+            previous_scalar_presentation_checks,
             previous_documents: Some(previous_documents),
         })
     }
@@ -828,6 +843,40 @@ mod imp {
             if let Some(mut gate) = open.get() {
                 gate.plain_constructions = true;
                 open.set(Some(gate));
+            }
+        });
+    }
+
+    /// Cached plain-document state for `token` (#8992): `0` unknown under a matching single-doc
+    /// gate, `1` plain, `2` may hold, `3` ineligible (no gate, multi-doc, or another token).
+    #[inline]
+    pub fn scalar_plain_state(token: usize) -> u8 {
+        OPEN.with(|open| match open.get() {
+            Some(gate) if gate.documents == 0 && gate.token == token => gate.plain_document,
+            _ => 3,
+        })
+    }
+
+    /// Saturating increment of this gate's scalar presentation check counter (#8992).
+    #[inline]
+    pub fn count_scalar_presentation_check() -> usize {
+        SCALAR_PRESENTATION_CHECKS.with(|count| {
+            let next = count.get().saturating_add(1);
+            count.set(next);
+            next
+        })
+    }
+
+    /// Records whether `token`'s document is plain (`1`) or may hold presentation (`2`), only when
+    /// the open gate covers that single document (#8992).
+    #[inline]
+    pub fn set_document_plain_state(token: usize, plain: bool) {
+        OPEN.with(|open| {
+            if let Some(mut gate) = open.get() {
+                if gate.documents == 0 && gate.token == token {
+                    gate.plain_document = if plain { 1 } else { 2 };
+                    open.set(Some(gate));
+                }
             }
         });
     }
@@ -937,6 +986,19 @@ mod imp {
 
     pub fn mark_constructions_plain() {}
 
+    #[inline]
+    pub fn scalar_plain_state(_token: usize) -> u8 {
+        3
+    }
+
+    #[inline]
+    pub fn count_scalar_presentation_check() -> usize {
+        0
+    }
+
+    #[inline]
+    pub fn set_document_plain_state(_token: usize, _plain: bool) {}
+
     pub fn resolve(_src: SrcRef, _token: usize) -> Option<usize> {
         None
     }
@@ -999,9 +1061,10 @@ pub use imp::with_yaml_formatter;
 pub(crate) use imp::{format_props, format_yaml};
 
 pub use imp::{
-    count_construction_stamp, enter, enter_documents, has_flow, is_open, is_open_for_constructions,
-    is_open_for_documents, mark_constructions_plain, mark_flow, mark_stamped, register_document,
-    resolve, resolve_document, stamp, stamped, Guard,
+    count_construction_stamp, count_scalar_presentation_check, enter, enter_documents, has_flow,
+    is_open, is_open_for_constructions, is_open_for_documents, mark_constructions_plain, mark_flow,
+    mark_stamped, register_document, resolve, resolve_document, scalar_plain_state,
+    set_document_plain_state, stamp, stamped, Guard,
 };
 
 #[cfg(all(test, feature = "std"))]
@@ -1294,5 +1357,33 @@ mod tests {
         drop(outer);
         assert!(!is_open());
         assert_eq!(resolve(src, 7), None);
+    }
+
+    #[test]
+    fn scalar_plain_state_respects_gate_token_and_nesting_8992() {
+        assert_eq!(scalar_plain_state(7), 3);
+        set_document_plain_state(7, true);
+        assert_eq!(scalar_plain_state(7), 3);
+        let outer = enter(7);
+        assert_eq!(scalar_plain_state(7), 0);
+        assert_eq!(count_scalar_presentation_check(), 1);
+        set_document_plain_state(8, true);
+        assert_eq!(scalar_plain_state(7), 0);
+        assert_eq!(scalar_plain_state(8), 3);
+        set_document_plain_state(7, true);
+        assert_eq!(scalar_plain_state(7), 1);
+        set_document_plain_state(7, false);
+        assert_eq!(scalar_plain_state(7), 2);
+        {
+            let _nested = enter_documents(vec![true]).expect("eval-all gate");
+            assert_eq!(scalar_plain_state(7), 3);
+            set_document_plain_state(7, true);
+            assert_eq!(scalar_plain_state(7), 3);
+            assert_eq!(count_scalar_presentation_check(), 1);
+        }
+        assert_eq!(scalar_plain_state(7), 2);
+        assert_eq!(count_scalar_presentation_check(), 2);
+        drop(outer);
+        assert_eq!(scalar_plain_state(7), 3);
     }
 }
