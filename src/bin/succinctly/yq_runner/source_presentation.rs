@@ -239,14 +239,13 @@ mod tests {
 
     #[test]
     fn node_tree_matching_emits_same_yaml_as_node_pair_pruned_8992() {
-        let yaml = b"# head\nusers:\n  # elem\n  - name: \"a\" # c\n    flag: True\n  - # d\n    name: b\n";
+        let yaml = b"# head\nusers:\n  # elem\n  - name: \"a\" # c\n    flag: True\n";
         let index = YamlIndex::build(yaml).expect("valid yaml");
         let doc = index.root(yaml).first_child().expect("doc");
         let dv = doc.value();
         let (_, users, _) = dv.as_object_rendered().unwrap().uncons_cursors().unwrap();
         let uv = users.value();
-        let (first, rest) = uv.as_array().unwrap().uncons_cursor().unwrap();
-        let (second, _) = rest.uncons_cursor().unwrap();
+        let (first, _) = uv.as_array().unwrap().uncons_cursor().unwrap();
         let config = cfg();
         let check = |node: &_, keep: bool| {
             let (v, pruned) = reshape_presentation::node_pair_pruned(node, keep).unwrap();
@@ -265,8 +264,18 @@ mod tests {
         );
         check(&users, false);
         check(&doc, true);
-        let (sv, _) = reshape_presentation::node_pair_pruned(&second, false).unwrap();
+        let dash = b"- # d\n  name: b\n";
+        let didx = YamlIndex::build(dash).expect("valid yaml");
+        let ddoc = didx.root(dash).first_child().expect("doc");
+        let ddv = ddoc.value();
+        let (second, _) = ddv.as_array().unwrap().uncons_cursor().unwrap();
+        let (sv, sp) = reshape_presentation::node_pair_pruned(&second, false).unwrap();
         assert!(reshape_presentation::node_tree_matching(&second, &sv, false).is_none());
+        let swt = node_tree_where(&second, &sv, same_scalar).unwrap();
+        assert_eq!(
+            super::super::emit_yaml_value(&sv, &swt, &config, "", false),
+            super::super::emit_yaml_value(&sv, &sp, &config, "", false)
+        );
         assert!(
             reshape_presentation::node_tree_matching(&doc, &OwnedValue::Int(1), false).is_none()
         );
