@@ -1,4 +1,4 @@
-//! Reading a slice bound before a write, on a document with aliases (#9141).
+//! Reading a slice or node bound before a write, on a document with aliases (#9141, #9172).
 
 use super::*;
 
@@ -50,6 +50,22 @@ fn reads_only_the_slice(expr: &Expr, var: &str, at: Place) -> Option<Place> {
         Expr::Compare { left, right, .. } | Expr::Arithmetic { left, right, .. } => {
             (run(left).is_some() && run(right).is_some()).then_some(Place::Derived)
         }
+        Expr::IndexExpr { target, key } => {
+            let next = run(target)?;
+            run(key).map(|_| below(next))
+        }
+        Expr::SliceExpr { target, start, end } => {
+            let next = run(target)?;
+            start
+                .iter()
+                .chain(end.iter())
+                .all(|b| run(b).is_some())
+                .then_some(if next == Place::Slice {
+                    Place::Slice
+                } else {
+                    Place::Derived
+                })
+        }
         _ if at == Place::Document => None,
         Expr::Identity => Some(at),
         Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => Some(below(at)),
@@ -88,23 +104,25 @@ fn below(at: Place) -> Place {
     }
 }
 
-/// The steps to the sequence that `source` slices.
+/// The steps to the node `source` names, or to the sequence that `source` slices.
 ///
-/// `source` is a static navigation, then one or more slices with literal bounds (`.a[1:]`,
-/// `.a[1:][1:]`); `None` for anything else.
+/// `source` is a static navigation (`.`, `.a`, `.m`, `.a[1]`), optionally followed by one or more
+/// slices with literal bounds (`.a[1:]`, `.a[1:][1:]`); `None` for anything else.
 fn sliced_base(source: &Expr) -> Option<Vec<OwnedValue>> {
     let mut stages = Vec::new();
     flatten_plain_pipe(source, &mut stages);
     let is_slice = |stage: &&Expr| matches!(stage, Expr::Slice { .. });
-    let at = stages.iter().position(is_slice)?;
+    let at = stages.iter().position(is_slice).unwrap_or(stages.len());
     if !stages[at..].iter().all(is_slice) {
         return None;
     }
-    let steps = stages[..at]
-        .iter()
-        .map(|stage| static_nav_steps(stage))
-        .collect::<Option<Vec<_>>>()?
-        .concat();
+    let mut steps = Vec::new();
+    for stage in &stages[..at] {
+        if matches!(strip_parens(stage), Expr::Identity) {
+            continue;
+        }
+        steps.extend(static_nav_steps(stage)?);
+    }
     Some(steps_to_owned_path(&steps))
 }
 
@@ -167,24 +185,32 @@ fn slice_outlives_writes<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
 ) -> bool {
     let groups = collect_alias_groups(cursor);
-    let holds_alias = groups.iter().any(|(_, aliases)| {
-        aliases.iter().any(|alias| {
-            path_starts_with(alias, &split.base) || path_starts_with(&split.base, alias)
-        })
-    });
+    let (merged, merged_mappings) = succinctly::yaml::collect_merge_info(cursor);
+    let overlaps =
+        |p: &[OwnedValue], q: &[OwnedValue]| path_starts_with(p, q) || path_starts_with(q, p);
+    let holds_alias = groups
+        .iter()
+        .any(|(_, aliases)| aliases.iter().any(|alias| overlaps(alias, &split.base)));
+    // A `<<` merge key inside (or reached through an alias inside) `split.base` still reflects
+    // later writes to its merge source in yq; conservatively decline when one is present (#9172).
+    if !merged_mappings.is_empty()
+        && (holds_alias
+            || merged_mappings
+                .iter()
+                .any(|m| overlaps(&m.mapping, &split.base))
+            || merged.iter().any(|m| overlaps(&m.member, &split.base)))
+    {
+        return false;
+    }
     if !holds_alias {
         return true;
     }
-    let (merged, _) = succinctly::yaml::collect_merge_info(cursor);
     let targets = split.targets.redirect(&groups, &merged);
     groups
         .iter()
         .filter(|(_, aliases)| !aliases.is_empty())
         .all(|(anchor, _)| {
-            !targets
-                .writes
-                .iter()
-                .any(|w| path_starts_with(w, anchor) || path_starts_with(anchor, w))
+            !targets.writes.iter().any(|w| overlaps(w, anchor))
                 && !targets
                     .dels
                     .iter()

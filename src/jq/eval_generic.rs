@@ -82862,7 +82862,15 @@ fn stage_steps_to_bound_node(stage: &Expr) -> bool {
         ),
         Expr::Pipe(stages) => stages.iter().any(stage_steps_to_bound_node),
         Expr::If { then_branch, .. } => stage_steps_to_bound_node(then_branch),
-        Expr::IndexExpr { target, .. } => stage_steps_to_bound_node(target),
+        Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => {
+            stage_steps_to_bound_node(target)
+        }
+        Expr::Array(inner) => stage_steps_to_bound_node(inner),
+        Expr::Object(entries) => entries.iter().any(|e| stage_steps_to_bound_node(&e.value)),
+        Expr::Comma(items) => items.iter().any(stage_steps_to_bound_node),
+        Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
+            stage_steps_to_bound_node(left) || stage_steps_to_bound_node(right)
+        }
         _ => false,
     }
 }
