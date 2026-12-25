@@ -122,17 +122,24 @@ fn a_node_that_is_no_alias_is_read_as_before_8519() -> Result<()> {
 }
 
 /// Where the alias table does not tell what yq reads, the anchor's value is still read: after
-/// another write, where a target may replace the alias, and through `<<`. yq answers `[]` and `0`.
+/// a scoped write, where a target may replace the alias, and through `<<`. yq answers `[]` and `0`.
 #[test]
 fn what_is_not_read_as_yq_yet_8519() -> Result<()> {
     assert_answers(&[
-        (".i = 1 | .c = .b[1:] | .c", "[2,3]"),
-        (".i = 1 | .c = (.b | kind) | .c", "\"seq\""),
+        // Top-level multi-stage writes now match yq (#9511).
+        (".i = 1 | .c = .b[1:] | .c", "[]"),
+        (".i = 1 | .c = (.b | kind) | .c", "\"alias\""),
+        // Scoped writes, alias targets, and computed `has` still read the anchor's value.
+        ("(.i = 1) as $q | .c = .b[1:] | .c", "[2,3]"),
         ("(.b, .c) = .b[1:] | .b", "[2,3]"),
         (".c = (.b | has(0 + 0)) | .c", "true"),
     ])?;
-    let merged = "a: &x [1, 2]\nb: *x\no: &o {j: 7}\nn: {<<: *o}\n";
+    // An untouched `<<` elsewhere no longer suppresses `.b`, while stepping through `<<` still
+    // reads the anchor's value (#9511).
+    let merged = "a: &x [1, 2]\nb: *x\nm: &m {j: *x}\nn: {<<: *m}\n";
     let (out, _) = run_yq_stdin(".c = (.b | length) | .c", merged, JSON)?;
+    assert_eq!(out, "0\n");
+    let (out, _) = run_yq_stdin(".c = (.n.j | length) | .c", merged, JSON)?;
     assert_eq!(out, "2\n");
     Ok(())
 }

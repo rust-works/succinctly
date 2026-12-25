@@ -15945,11 +15945,13 @@ mod alias_refusal {
 }
 
 /// Which alias nodes on the right of a program's `+` and `-` are refused (#9511): none, those in its
-/// only write, those after a node of the document, or those after a written-out operand too.
+/// only write, those in top-level pipe writes, those after a node of the document, or those after a
+/// written-out operand too.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum AliasOperands {
     Read,
     InTheWrite,
+    InWrites,
     AfterNode,
     AfterAny,
 }
@@ -15962,10 +15964,23 @@ pub(crate) use alias_refusal::operands as yq_alias_operands;
 ///
 /// `explode` and an encoder (`tojson`) replace them, and `eval` runs a program this does not see.
 fn alias_operands(program: &Expr) -> AliasOperands {
+    // Trailing pure encoders (`tojson`, `@json`, ...) run after the stages before them (#9511).
+    let is_enc = |e: &Expr| {
+        matches!(
+            unwrap_paren(e),
+            Expr::Builtin(Builtin::ToJson) | Expr::Format(_)
+        )
+    };
+    let core = match unwrap_paren(program) {
+        Expr::Pipe(stages) => {
+            &stages[..stages.len() - stages.iter().rev().take_while(|s| is_enc(s)).count()]
+        }
+        other => core::slice::from_ref(other),
+    };
     let mut writes = 0;
     let mut reads = AliasOperands::AfterAny;
     let mut slices = false;
-    let in_doubt = any_subexpr(program, &mut |e| match e {
+    let mut inspect = |e: &Expr| match e {
         Expr::Assign { .. } | Expr::CompoundAssign { .. } => {
             writes += 1;
             false
@@ -15976,7 +15991,7 @@ fn alias_operands(program: &Expr) -> AliasOperands {
             reads = reads.min(operands_of(*op, left, right));
             false
         }
-        Expr::Array(_) | Expr::Object(_) | Expr::Compare { .. } => false,
+        Expr::Array(_) | Expr::Object(_) | Expr::Compare { .. } | Expr::Alternative(..) => false,
         Expr::As { .. } | Expr::YqAsWithOuter(_) | Expr::Var(_) | Expr::Literal(_) => false,
         Expr::Pipe(_) | Expr::Comma(_) | Expr::Paren(_) | Expr::And(..) | Expr::Or(..) => false,
         Expr::Not => false,
@@ -15994,12 +16009,35 @@ fn alias_operands(program: &Expr) -> AliasOperands {
             false
         }
         other => !is_navigation(other),
-    });
+    };
+    let in_doubt = core.iter().any(|stage| any_subexpr(stage, &mut inspect));
     match writes {
         0 if !in_doubt && !slices => reads,
+        1.. if !in_doubt && direct_pipe_writes(core) => AliasOperands::InWrites,
         1 if !in_doubt => AliasOperands::InTheWrite,
         _ => AliasOperands::Read,
     }
+}
+
+/// Whether every write in `stages` is a direct top-level pipe stage with only navigation or direct
+/// writes ahead of it, so `alias_identity` tracks every rebind in lockstep with yq (#9511).
+fn direct_pipe_writes(stages: &[Expr]) -> bool {
+    let has_write = |expr: &Expr| {
+        any_subexpr(expr, &mut |e| {
+            matches!(e, Expr::Assign { .. } | Expr::CompoundAssign { .. })
+        })
+    };
+    let mut seen_non_nav = false;
+    for stage in stages {
+        match unwrap_paren(stage) {
+            Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. }
+                if !seen_non_nav && !has_write(path) && !has_write(value) => {}
+            s if has_write(s) => return false,
+            s if !is_navigation(s) => seen_non_nav = true,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// [`alias_operands`] for one operator, whose operands the fanout sees only as items.

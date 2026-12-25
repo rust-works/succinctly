@@ -4558,10 +4558,10 @@ pub mod alias_identity {
         with_table(|table| !table.exploded.get()).unwrap_or(false)
     }
 
-    /// Whether the table is of a node of the document and shows what yq reads there (#9511): a merged
-    /// member's value here may be another source's (`.n.j` over `n: {<<: [*m, *o]}`).
+    /// Whether the table is of a node of the document (#9511); per-mapping `<<` merges are checked
+    /// by [`has_merge_at`].
     pub(crate) fn shows_what_yq_reads() -> bool {
-        with_table(|table| table.pristine.is_some() && !table.has_merges).unwrap_or(false)
+        with_table(|table| table.pristine.is_some()).unwrap_or(false)
     }
 
     /// Whether the currently installed table has been rebased past a `del` or `delpaths` (#8762).
@@ -8249,7 +8249,31 @@ pub mod alias_identity {
     /// alias (`.y.k.q` on `i: &i [1, 2] / o: &o {k: {q: *i}} / y: *o`) is recognised too, while a
     /// non-alias child reached through an alias (`.y[0]`, `.y.k`) returns `false`.
     pub(crate) fn is_alias_at(doc: &OwnedValue, components: &[Expr]) -> bool {
-        with_table(|table| is_alias_at_in_table(doc, components, table)).unwrap_or(false)
+        with_table(|table| is_alias_at_in_table(doc, components, table, false)).unwrap_or(false)
+    }
+
+    /// Like [`is_alias_at`], but `false` when the slot or an ancestor was rebuilt (#9511).
+    pub(crate) fn is_live_alias_at(doc: &OwnedValue, components: &[Expr]) -> bool {
+        with_table(|table| is_alias_at_in_table(doc, components, table, true)).unwrap_or(false)
+    }
+
+    /// Whether the mapping at `components` in `doc` (following aliases) holds `<<` (#9511).
+    pub(crate) fn has_merge_at(doc: &OwnedValue, components: &[Expr]) -> bool {
+        if !with_table(|t| t.has_merges).unwrap_or(false) {
+            return false;
+        }
+        let mut paths = vec![rebuild(components.to_vec())];
+        let opts = Redirect {
+            through_terminal: true,
+            ..Redirect::SINGLE
+        };
+        redirect_paths_preserving_external(&mut paths, doc, opts);
+        let steps = paths.first().and_then(|p| concrete_steps(p, doc));
+        with_table(|t| {
+            !t.external_merged.is_empty()
+                || steps.is_none_or(|s| t.merged_mappings.iter().any(|mm| mm.mapping == s))
+        })
+        .unwrap_or(false)
     }
 
     /// Merged keys (`<<: *m`) at `components` in `doc` (following intermediate aliases so explicit
@@ -8363,7 +8387,12 @@ pub mod alias_identity {
         }
     }
 
-    fn is_alias_at_in_table(doc: &OwnedValue, components: &[Expr], table: &AliasTable) -> bool {
+    fn is_alias_at_in_table(
+        doc: &OwnedValue,
+        components: &[Expr],
+        table: &AliasTable,
+        require_unrebuilt: bool,
+    ) -> bool {
         if components.is_empty() {
             return table.root_is_alias && !table.is_rebuilt(&[]);
         }
@@ -8383,6 +8412,9 @@ pub mod alias_identity {
             prefix.push(step);
             for _ in 0..table.hop_bound() {
                 if let Some(&group_idx) = table.alias_group.get(&key) {
+                    if require_unrebuilt && table.is_rebuilt(&prefix) {
+                        return false;
+                    }
                     let def = &table.groups[group_idx].0;
                     if !same_node(doc, &prefix, def) {
                         break;
