@@ -63,6 +63,7 @@ by Michael Nygard.
 | [ADR-0034](adr-0034.md) | ✅ Accepted   | 2026-12-20 | Owned Mappings Keep Text Keys and Carry Key Notes (#6547)     |
 | [ADR-0035](adr-0035.md) | 🟡 Proposed   | 2026-12-20 | Owned Mappings Carry a Record of Their `<<` Merges (#9250)    |
 | [ADR-0036](adr-0036.md) | ✅ Accepted   | 2026-12-21 | Owned Strings Carry a Mark for yq's `!!timestamp` Tag (#9315) |
+| [ADR-0037](adr-0037.md) | 🟡 Proposed   | 2026-12-25 | Split the Published Crate, `jq` First (#9722)                 |
 
 The inventory is maintained by the [`update-adr-inventory`](../../.claude/skills/update-adr-inventory/SKILL.md)
 skill, which scans `adr-*.md` for the title and status and derives the date from git history.
