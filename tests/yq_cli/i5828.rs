@@ -280,3 +280,124 @@ fn literal_and_metadata_targets_noop_when_rhs_succeeds_or_empty_5828() -> Result
     );
     Ok(())
 }
+
+/// General untracked no-path targets (`select`-filtered literals, `//`, builtins, `with`, and
+/// `--eval-all` computed targets) and live cursor-metadata targets (`line`, `column`, `style()`,
+/// `tag()`, `kind`, `anchor()`, `alias()`, `*_comment()`) match yq v4.53.3 and leave jq untouched.
+#[test]
+fn untracked_nopath_and_cursor_metadata_targets_5828() -> Result<()> {
+    const D: &str = "a: 1\n";
+    const F: &str = "{a: 1}\n";
+    const Q: &str = "a: \"hi\"\n";
+    const M: &str = "a: 1\nb: 2\n";
+    const L: &str = "a:\n  - 1\n  - 2\n";
+    const TWO: &str = "a: 1\n---\nb: 2\n";
+    for &(inp, filter, needle) in &[
+        (D, r#"(1 | select(. == 1)) |= error("z")"#, "z"),
+        (D, r#"(1 | select(. == 1)) = error("z")"#, "z"),
+        (D, r#"(1 | select(. == 1)) -= "x""#, ""),
+        (D, "(1 // 2) |= error(tostring)", "1"),
+        (D, "(.missing // 9) |= error(tostring)", "9"),
+        (D, r#"(.missing // 1) -= "x""#, ""),
+        (D, r#"has("a") |= error(tostring)"#, "true"),
+        (D, r#"has("a") -= 1"#, ""),
+        (D, r#"has("a") = error("z")"#, "z"),
+        ("arr: [1, 2]\n", r#"(.arr | join(",")) |= error(.)"#, "1,2"),
+        ("s: a\n", r#"(.s | sub("a"; "b")) |= error(.)"#, "b"),
+        (D, r#"(. | to_json) |= error("z")"#, "z"),
+        (D, r#"(.a, has("a")) |= (. - 1)"#, ""),
+        (D, r#"with(1 | select(. == 1); error("z"))"#, "z"),
+        (D, "(.a | line) |= error(tostring)", "1"),
+        (D, "(.a | column) |= error(tostring)", "4"),
+        (F, "style() |= error(.)", "flow"),
+        (Q, "(.a | style()) |= error(.)", "double"),
+        ("a: 1 # hi\n", "(.a | line_comment()) |= error(.)", "hi"),
+        ("# top\na: 1\n", "head_comment() |= error(.)", "top"),
+        ("a: &anc 1\n", "(.a | anchor()) |= error(.)", "anc"),
+        ("x: &anc 1\na: *anc\n", "(.a | alias()) |= error(.)", "anc"),
+        ("a: !!custom 1\n", "(.a | tag()) |= error(.)", "!!custom"),
+        (D, "kind |= error(.)", "map"),
+        (M, r#"(.b | key | parent) = error("x")"#, "x"),
+        (D, r#"(.a | key | select(. == "a")) = error("z")"#, "z"),
+        (F, r#"(style | select(. == "flow")) |= error("z")"#, "z"),
+        (F, r#"(style() | select(. == "flow")) |= error("z")"#, "z"),
+        (F, r#"(style() | select(. == "flow")) = error("z")"#, "z"),
+        (D, "(line | select(. == 1)) |= error(tostring)", "1"),
+        (L, "(.a[0] | line) |= error(tostring)", "2"),
+        (L, "(.a[-1] | line) |= error(tostring)", "3"),
+        (L, "(.a[] | line | select(. == 3)) |= error(tostring)", "3"),
+        (M, "(.[] | line | select(. == 2)) |= error(tostring)", "2"),
+        (M, ".b | line |= error(tostring)", "2"),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, inp, &[])?;
+        assert_eq!((out.as_str(), code), ("", 1), "{filter}");
+        assert!(!err.is_empty() && err.contains(needle), "{filter}: {err}");
+    }
+    for &(inp, flags, filter, needle) in &[
+        (TWO, &["--eval-all"][..], r#"length |= error("z")"#, "z"),
+        (TWO, &["--eval-all"], r#"(1 + 2) |= error("z")"#, "z"),
+        (TWO, &["--eval-all"], r#"has("a") |= error("z")"#, "z"),
+        (TWO, &["--eval-all"], r#"(1 // 2) |= error("z")"#, "z"),
+        (TWO, &["--eval-all"], "line |= error(tostring)", "3"),
+        (D, &["-n"], "line |= (1 % .)", "modulo by 0"),
+        (r#"{"a":1}"#, &["-p=json"], "line |= (1 % .)", "modulo by 0"),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, inp, flags)?;
+        assert_eq!((out.as_str(), code), ("", 1), "{flags:?} {filter}");
+        assert!(err.contains(needle), "{flags:?} {filter}: {err}");
+    }
+    for &(inp, filter, expected) in &[
+        (D, r#"(1 | select(. == 2)) |= error("z")"#, D),
+        (D, r#"(1 | select(. == 2)) = error("z")"#, D),
+        (D, r#"(1 | select(. == 2)) -= "x""#, D),
+        (D, r#"(.a | length | select(. == 0)) = error("z")"#, D),
+        (D, r#"key = error("z")"#, D),
+        (D, r#"with(1 | select(false); error("z"))"#, D),
+        (D, "(.missing // 1) |= 5", "a: 1\nmissing: null\n"),
+        (D, "(1 | select(. == 1), .a) |= (. + 1)", "a: 2\n"),
+        (D, "line |= (1 % .)", D),
+        (D, "column |= (1 % .)", D),
+        (D, r#"(line | select(. == 2)) = error("z")"#, D),
+        (F, r#"(style | select(. == "double")) |= error("z")"#, F),
+        (F, r#"(style() | select(. == "double")) |= error("z")"#, F),
+        (F, r#"(style() | select(. == "double")) = error("z")"#, F),
+        (L, "(.a[-1] | line) |= (1 % .)", L),
+        (L, "(.a[] | line) |= (1 % .)", L),
+        (M, "(.[] | line) |= (1 % .)", M),
+        (Q, "(.a, (.a | style())) |= 5", "a: 5\n"),
+        ("5\n", "(.a | line) |= (1 % .)", "5\n"),
+        (D, "(.a[0] | line) |= (1 % .)", D),
+        (D, "(.a | select(line == 1)) |= 5", "a: 5\n"),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, inp, &[])?;
+        assert_eq!((out.as_str(), err.as_str(), code), (expected, "", 0));
+    }
+    for &(inp, flags, filter, expected) in &[
+        (
+            D,
+            &["-o=json", "-I=0"][..],
+            "line |= (1 % .)",
+            "{\"a\":1}\n",
+        ),
+        (TWO, &["--eval-all"], "line |= (1 % .)", TWO),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, inp, flags)?;
+        assert_eq!((out.as_str(), err.as_str(), code), (expected, "", 0));
+    }
+    for filter in [
+        r#"(1 | select(. == 1)) |= error("z")"#,
+        r#"has("a") |= error("z")"#,
+        r#"(1 // 2) |= error("z")"#,
+    ] {
+        let (out, err, code) = run_jq_stdin_with_stderr(filter, r#"{"a":1}"#, &[])?;
+        assert_eq!((out.as_str(), code), ("", 5), "jq {filter}: {err}");
+        assert!(err.contains("Invalid path expression"), "jq {filter}");
+    }
+    let (out, err, code) = run_jq_stdin_with_stderr(
+        r#"(1 | select(. == 2)) |= error("z")"#,
+        r#"{"a":1}"#,
+        &["-c"],
+    )?;
+    assert_eq!((out.as_str(), err.as_str(), code), ("{\"a\":1}\n", "", 0));
+    Ok(())
+}
