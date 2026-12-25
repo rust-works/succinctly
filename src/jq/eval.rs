@@ -66967,9 +66967,9 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         } else if untouched && root_path {
             let filter = prepare_update_node_merge_into::<S>(
                 &mut result,
+                pre.as_ref().filter(|_| pos.is_none()),
                 &Expr::Identity,
                 filter_expr,
-                pre.is_some() && pos.is_none(),
                 &mut merge_relaid,
             );
             let armed = S::TAG == EvalTag::Yq && yq_update_self_delete::is_armed();
@@ -67277,9 +67277,9 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                     let mut merge_relaid = Vec::new();
                     let filter = prepare_update_node_merge_into::<S>(
                         &mut result,
+                        pos.is_none().then_some(&step_pre),
                         live_path,
                         cfg.filter_expr,
-                        pos.is_none(),
                         &mut merge_relaid,
                     );
                     let outcome = {
@@ -67396,9 +67396,9 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                 } else if untouched && root_path {
                     let filter = prepare_update_node_merge_into::<S>(
                         &mut result,
+                        pos.is_none().then_some(&step_pre),
                         &Expr::Identity,
                         cfg.filter_expr,
-                        pos.is_none(),
                         &mut merge_relaid,
                     );
                     let armed = yq_update_self_delete::is_armed();
@@ -67413,9 +67413,9 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                 } else {
                     let filter = prepare_update_node_merge_into::<S>(
                         &mut result,
+                        (!target_is_alias && pos.is_none()).then_some(&step_pre),
                         path,
                         cfg.filter_expr,
-                        !target_is_alias && pos.is_none(),
                         &mut merge_relaid,
                     );
                     let _body = (!root_path).then(alias_identity::enter_update_body);
@@ -67554,9 +67554,9 @@ fn eval_update_default_step<S: EvalSemantics>(
     }
     let filter = prepare_update_node_merge_into::<S>(
         result,
+        pre.as_ref().filter(|_| !target_is_alias && pos.is_none()),
         path,
         filter_expr,
-        pre.is_some() && !target_is_alias && pos.is_none(),
         merge_relaid,
     );
     // #6839: the body's own writes are relative to this target, not to the root. Only an update
@@ -67594,15 +67594,15 @@ fn eval_update_default_step<S: EvalSemantics>(
 #[inline]
 fn prepare_update_node_merge_into<'e, S: EvalSemantics>(
     doc: &mut OwnedValue,
+    pre: Option<&OwnedValue>,
     path: &Expr,
     filter_expr: &'e Expr,
-    eligible: bool,
     relaid: &mut Vec<Vec<OwnedValue>>,
 ) -> Cow<'e, Expr> {
-    if S::TAG == EvalTag::Yq && eligible && alias_identity::active() {
+    if S::TAG == EvalTag::Yq && pre.is_some() && alias_identity::active() {
         if let Some((prepared, mappings)) =
             update_node_merge_parts(filter_expr).and_then(|(flags, rhs, is_cmp)| {
-                prepare_update_node_merge(doc, path, flags, rhs, is_cmp)
+                prepare_update_node_merge(doc, pre, path, flags, rhs, is_cmp)
             })
         {
             *relaid = mappings;
@@ -67649,6 +67649,7 @@ fn update_node_merge_parts(expr: &Expr) -> Option<(MergeFlags, &Expr, bool)> {
 #[inline(never)]
 fn prepare_update_node_merge(
     doc: &mut OwnedValue,
+    pre: Option<&OwnedValue>,
     path: &Expr,
     flags: MergeFlags,
     rhs_expr: &Expr,
@@ -67670,7 +67671,7 @@ fn prepare_update_node_merge(
                 .ok()??
         }
     };
-    let merged = alias_identity::merge_over_nodes(doc, None, path, &rhs, flags);
+    let merged = alias_identity::merge_over_nodes(doc, pre, path, &rhs, flags);
     if merged.view.is_none() && merged.relaid.is_empty() {
         return None;
     }
