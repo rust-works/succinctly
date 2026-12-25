@@ -12230,13 +12230,28 @@ pub mod alias_identity {
     }
 
     /// Whether `pos` (keyed by `key`) still holds a live alias node in `table` over `doc`.
-    fn is_live_alias(table: &AliasTable, doc: &OwnedValue, pos: &[OwnedValue], key: &[u8]) -> bool {
+    /// When `pre` is the document before a multi-target write began, an alias whose anchor was
+    /// mutated by an earlier target of that same write still holds its `pre` value until sync runs.
+    fn is_live_alias(
+        table: &AliasTable,
+        doc: &OwnedValue,
+        pre: Option<&OwnedValue>,
+        pos: &[OwnedValue],
+        key: &[u8],
+    ) -> bool {
         !table.exploded.get()
-            && (table
-                .alias_group
-                .get(key)
-                .is_some_and(|&group_idx| same_node(doc, pos, &table.groups[group_idx].0))
-                || (table.external_by_member.contains_key(key) && !table.is_rebuilt(pos)))
+            && (table.alias_group.get(key).is_some_and(|&group_idx| {
+                let def = &table.groups[group_idx].0;
+                same_node(doc, pos, def)
+                    || pre.is_some_and(|pre| {
+                        !table.is_rebuilt(pos)
+                            && same_node(pre, pos, def)
+                            && matches!(
+                                (get_value_at_path(doc, pos), get_value_at_path(pre, pos)),
+                                (Some(cur), Some(orig)) if cur.identical(&orig)
+                            )
+                    })
+            }) || (table.external_by_member.contains_key(key) && !table.is_rebuilt(pos)))
     }
 
     /// Ready a `*=` / `|=` merge of `rhs` into the document at `target` to write what yq's merge
@@ -12259,6 +12274,7 @@ pub mod alias_identity {
     /// member is left alone (yq raises there under `?`).
     pub(crate) fn merge_over_nodes(
         doc: &mut OwnedValue,
+        pre: Option<&OwnedValue>,
         target: &Expr,
         rhs: &OwnedValue,
         flags: MergeFlags,
@@ -12266,7 +12282,9 @@ pub mod alias_identity {
         let found = with_table(|table| {
             let mut pos = concrete_steps(target, doc)?;
             let key = position_key(&pos)?;
-            if is_live_alias(table, doc, &pos, &key) || table.merged_by_member.contains_key(&key) {
+            if is_live_alias(table, doc, pre, &pos, &key)
+                || table.merged_by_member.contains_key(&key)
+            {
                 return None;
             }
             let left = get_value_at_path(doc, &pos)?;
@@ -12274,6 +12292,7 @@ pub mod alias_identity {
             let mut walk = MergeWalk {
                 table,
                 doc: &*doc,
+                pre,
                 flags,
                 shells,
                 append_conflict: false,
@@ -12378,6 +12397,7 @@ pub mod alias_identity {
     struct MergeWalk<'t> {
         table: &'t AliasTable,
         doc: &'t OwnedValue,
+        pre: Option<&'t OwnedValue>,
         flags: MergeFlags,
         /// Whether aliases take the shells `?` writes.
         shells: bool,
@@ -12413,7 +12433,7 @@ pub mod alias_identity {
                 HeldNode::Plain
             };
         }
-        if !is_live_alias(table, walk.doc, pos, &key) {
+        if !is_live_alias(table, walk.doc, walk.pre, pos, &key) {
             return HeldNode::Plain;
         }
         match incoming {
@@ -13873,6 +13893,7 @@ pub mod alias_identity {
 
     pub(crate) fn merge_over_nodes(
         _doc: &mut OwnedValue,
+        _pre: Option<&OwnedValue>,
         _target: &Expr,
         _rhs: &OwnedValue,
         _flags: super::MergeFlags,
@@ -67649,7 +67670,7 @@ fn prepare_update_node_merge(
                 .ok()??
         }
     };
-    let merged = alias_identity::merge_over_nodes(doc, path, &rhs, flags);
+    let merged = alias_identity::merge_over_nodes(doc, None, path, &rhs, flags);
     if merged.view.is_none() && merged.relaid.is_empty() {
         return None;
     }
@@ -74009,13 +74030,14 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let node_merge =
         node_merge.filter(|flags| alias_identity::has_merge_nodes(flags.only_existing));
 
+    let orig = original.as_ref();
     fork_rhs_over_paths::<W, _>(
         pristine,
         &paths,
         rhs_values,
         terminal,
         optional,
-        original.as_ref(),
+        orig,
         yq_assign_detach(value_expr, reread),
         again,
         replaces,
@@ -74042,7 +74064,7 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // holds an alias or a merged member (`alias_identity::merge_over_nodes`).
             let merged = match (node_merge, kept.as_ref()) {
                 (Some(flags), Some(rhs)) => {
-                    let merged = alias_identity::merge_over_nodes(result, path, rhs, flags);
+                    let merged = alias_identity::merge_over_nodes(result, orig, path, rhs, flags);
                     let view = merged.view.map(|view| Expr::Arithmetic {
                         op: ArithOp::Mul(flags),
                         left: Box::new(Expr::Identity),
