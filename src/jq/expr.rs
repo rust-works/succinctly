@@ -95,11 +95,17 @@ pub(crate) struct BindStamp {
 
 impl BindStamp {
     /// This stamp in a navigated scope, whose table names positions from the scope: the link,
-    /// spelled from the outer table, is no longer known there.
+    /// spelled from the outer table, is no longer known there, while a followed alias keeps its
+    /// live anchor cell (#9201).
     pub(crate) fn in_scope(&self) -> Self {
         Self {
             writes: self.writes,
-            link: BoundLink::Unknown,
+            link: match &self.link {
+                BoundLink::Alias(_, live) | BoundLink::Followed(live) => {
+                    BoundLink::Followed(live.clone())
+                }
+                _ => BoundLink::Unknown,
+            },
         }
     }
 }
@@ -132,6 +138,10 @@ pub(crate) enum BoundLink {
     /// its pristine definition, which no rebase moves), and what that anchor holds now.
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     Alias(Vec<u8>, LiveAlias),
+    /// An alias node's live anchor cell kept across scope rebasing or detachment, with the
+    /// outer table's position key dropped so an inner scope's table cannot match it (#9201).
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    Followed(LiveAlias),
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     /// No alias itself, with these aliases and merged members inside it. With none, it is an
     /// anchor bound before the filter's first write (#9135).
@@ -174,8 +184,21 @@ impl YqBindSlot {
 
     /// Whether the bound node was an alias.
     pub(crate) fn is_alias(&self) -> bool {
-        self.stamp()
-            .is_some_and(|stamp| matches!(stamp.link, BoundLink::Alias(..)))
+        self.stamp().is_some_and(|stamp| {
+            matches!(stamp.link, BoundLink::Alias(..) | BoundLink::Followed(_))
+        })
+    }
+
+    /// Whether this slot carries a live path or scope-relative stamp that rebasing or detachment
+    /// needs to update (#8454, #9201).
+    pub(crate) fn needs_rebase(&self) -> bool {
+        match self {
+            Self::Live(..) => true,
+            Self::Detached(Some(s)) | Self::Built(Some(s)) => {
+                !matches!(s.link, BoundLink::Followed(_))
+            }
+            _ => false,
+        }
     }
 
     /// This slot with its stamp's alias link replaced by `link` (#9657).
@@ -191,8 +214,10 @@ impl YqBindSlot {
     /// This slot for a variable that does not follow the anchor of the node there: a value
     /// computed from the node (`$v[1:]`), or one read ahead of a write (#9201).
     pub(crate) fn computed(mut self) -> Self {
-        if let Self::Live(_, stamp) = &mut self {
-            if let BoundLink::Alias(_, live) = &mut stamp.link {
+        if let Self::Live(_, stamp) | Self::Detached(Some(stamp)) | Self::Built(Some(stamp)) =
+            &mut self
+        {
+            if let BoundLink::Alias(_, live) | BoundLink::Followed(live) = &mut stamp.link {
                 *live = LiveAlias::default();
             }
         }
