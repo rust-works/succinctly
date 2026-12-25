@@ -12762,13 +12762,14 @@ pub mod alias_identity {
             Expr::Paren(inner) => eval_prov_many(inner, ctx, cur, depth + 1, did),
             Expr::Builtin(Builtin::Empty) => Some(Vec::new()),
             Expr::Builtin(Builtin::Select(cond)) if is_pure_val_cond(cond) => {
-                use super::{eval_each_owned_answered as eval_ans, Demand, Flow, Reentry};
+                use super::{eval_each_owned as ev_own, Demand, Flow, Reentry};
+                let _iso = isolate_select::<YqSemantics>();
                 let _sc = super::yq_as_source_scope::<YqSemantics>();
                 let mut kept = false;
-                let fl = eval_ans::<YqSemantics>(cond, cur.0, false, Reentry::REBUILT, &mut |v| {
+                let fl = ev_own::<YqSemantics>(cond, cur.0, false, Reentry::REBUILT, &mut |v| {
                     kept |= v.is_truthy();
                     Demand::Continue
-                })?;
+                });
                 matches!(fl, Flow::Exhausted).then(|| {
                     kept.then(|| (cur.0.clone(), cur.1.to_vec()))
                         .into_iter()
@@ -12777,13 +12778,9 @@ pub mod alias_identity {
             }
             Expr::Field(_) | Expr::Index { .. } => step_prov_val(ex, ctx.1, cur, ctx.2),
             Expr::Pipe(ps) => {
+                use Builtin::Select;
                 use Expr::{Builtin as B, Field, Index};
-                let ok = |r| {
-                    matches!(
-                        unwrap_paren(r),
-                        Field(_) | Index { .. } | B(Builtin::Select(_))
-                    )
-                };
+                let ok = |r| matches!(unwrap_paren(r), Field(_) | Index { .. } | B(Select(_)));
                 let mut acc = vec![(cur.0.clone(), cur.1.to_vec())];
                 for (idx, st) in ps.iter().enumerate() {
                     let mut nx = Vec::new();
