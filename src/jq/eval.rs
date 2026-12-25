@@ -12549,10 +12549,10 @@ pub mod alias_identity {
     fn merge_prov_tree(
         (lv, la): (&OwnedValue, PL),
         (rv, ra): (&OwnedValue, PL),
-        (f, ex, d): (MergeFlags, bool, usize),
+        (fl, ex, dep): (MergeFlags, bool, usize),
     ) -> Option<PL> {
         use OwnedValue::{Array, Int, Object, String as Str};
-        if d > 64 {
+        if dep > 64 {
             return None;
         }
         let is_obj = matches!(lv, Object(_));
@@ -12563,41 +12563,41 @@ pub mod alias_identity {
                     return None;
                 }
                 if is_alias_prov(&la) || is_alias_prov(&ra) {
-                    return merge_alias_prov((lv, la), (rv, ra), (f, ex, d));
+                    return merge_alias_prov((lv, la), (rv, ra), (fl, ex, dep));
                 }
-                out.retain(|(r, _)| matches!(r.first(), Some(Str(k)) if !b.contains_key(&**k)));
+                out.retain(|(rp, _)| matches!(rp.first(), Some(Str(k)) if !b.contains_key(&**k)));
                 b.iter()
                     .map(|(k, v)| (Str(k.into()), a.get(k), v))
                     .collect()
             }
-            (Array(a), Array(b)) if f.deep_merge_arrays && !f.append_arrays => {
+            (Array(a), Array(b)) if fl.deep_merge_arrays && !fl.append_arrays => {
                 if is_alias_prov(&la) || is_alias_prov(&ra) {
-                    return merge_alias_prov((lv, la), (rv, ra), (f, ex, d));
+                    return merge_alias_prov((lv, la), (rv, ra), (fl, ex, dep));
                 }
-                out.retain(|(r, _)| matches!(r.first(), Some(Int(i)) if *i >= b.len() as i64));
+                out.retain(|(rp, _)| matches!(rp.first(), Some(Int(i)) if *i >= b.len() as i64));
                 b.iter()
                     .enumerate()
                     .map(|(i, v)| (Int(i as i64), a.get(i), v))
                     .collect()
             }
-            (Array(a), Array(_)) if f.append_arrays => {
-                if ex && f.only_new {
+            (Array(a), Array(_)) if fl.append_arrays => {
+                if ex && fl.only_new {
                     return Some(la);
                 }
                 let mut out = if is_alias_prov(&la) { Vec::new() } else { la };
                 if !is_alias_prov(&ra) {
                     let off = a.len() as i64;
-                    out.extend(ra.into_iter().map(|(mut r, tg)| {
-                        if let Some(Int(i)) = r.first_mut() {
+                    out.extend(ra.into_iter().map(|(mut rp, tg)| {
+                        if let Some(Int(i)) = rp.first_mut() {
                             *i += off;
                         }
-                        (r, tg)
+                        (rp, tg)
                     }));
                 }
                 return Some(out);
             }
-            _ if ex && f.only_new && !lv.is_null() => return Some(la),
-            _ if ex && f.only_existing => return Some(shell_prov(rv, ra, f, d)),
+            _ if ex && fl.only_new && !lv.is_null() => return Some(la),
+            _ if ex && fl.only_existing => return Some(shell_prov(rv, ra, fl, dep)),
             _ => return Some(ra),
         };
         for (st, av, bv) in kids {
@@ -12608,16 +12608,16 @@ pub mod alias_identity {
                     push_prefixed(
                         &mut out,
                         &st,
-                        merge_prov_tree((av, la_c), (bv, ra_c), (f, true, d + 1))?,
+                        merge_prov_tree((av, la_c), (bv, ra_c), (fl, true, dep + 1))?,
                     );
                 }
-            } else if !ra_c.is_empty() && !(is_obj && f.only_existing) {
-                let k = if is_obj || !f.only_existing {
+            } else if !ra_c.is_empty() && !(is_obj && fl.only_existing) {
+                let kept = if is_obj || !fl.only_existing {
                     ra_c
                 } else {
-                    shell_prov(bv, ra_c, f, d + 1)
+                    shell_prov(bv, ra_c, fl, dep + 1)
                 };
-                push_prefixed(&mut out, &st, k);
+                push_prefixed(&mut out, &st, kept);
             }
         }
         Some(out)
@@ -12714,7 +12714,7 @@ pub mod alias_identity {
                     | Expr::And(..)
                     | Expr::Or(..)
                     | Expr::Not
-                    | Expr::Neg(_)
+                    | Expr::Negate(_)
                     | Expr::Arithmetic { .. }
                     | Expr::Alternative { .. }
                     | Expr::If { .. }
