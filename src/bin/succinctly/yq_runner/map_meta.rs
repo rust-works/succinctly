@@ -284,17 +284,17 @@ impl<'a> AliasedMap<'a> {
         self.eval_doc(&Expr::pipe(styles), true)
     }
 
-    fn style_snapshot(&mut self, want: bool) -> Result<Option<Option<ResultWithComments>>> {
+    fn style_snapshot(&mut self, want: bool) -> Result<(bool, Option<ResultWithComments>)> {
         if !want || self.deferred.is_empty() {
-            return Ok(Some(None));
+            return Ok((true, None));
         }
         if self.keep_style {
-            return Ok(self.flush_styles()?.then_some(None));
+            return Ok((self.flush_styles()?, None));
         }
         let expr = Expr::pipe(self.deferred.clone());
         let mut res =
             eval_with_reindexed_doc(self.val, self.tree, &expr, self.sink, MAP_META_INNER)?;
-        Ok((!meta_failed(self.sink, self.start)).then(|| res.pop()))
+        Ok((!meta_failed(self.sink, self.start), res.pop()))
     }
 
     fn apply_meta(&mut self, cands: &[Vec<MetaPathStep>], stage: &Expr, end: bool) -> Result<bool> {
@@ -371,19 +371,20 @@ impl<'a> AliasedMap<'a> {
         let copies =
             matches!(stage, Expr::Assign { value, .. } if static_nav_steps(value).is_some());
         let mut snap = None;
-        if !self.deferred.is_empty() && (is_del || style_read || copies) {
+        if style_read {
+            let Expr::Assign { path, value } = strip_parens(stage) else {
+                return Ok(None);
+            };
+            let (ok, pair) = self.style_snapshot(true)?;
+            if !ok {
+                return Ok(Some(false));
+            }
+            snap = Some((pair, path.as_ref(), value.as_ref()));
+        } else if !self.deferred.is_empty() && (is_del || copies) {
             if self.keep_style {
                 if !self.flush_styles()? {
                     return Ok(Some(false));
                 }
-            } else if style_read {
-                let Expr::Assign { path, value } = strip_parens(stage) else {
-                    return Ok(None);
-                };
-                let Some(Some(pair)) = self.style_snapshot(true)? else {
-                    return Ok(Some(false));
-                };
-                snap = Some((pair, path.as_ref(), value.as_ref()));
             } else if is_del {
                 self.deferred.clear();
             }
@@ -391,7 +392,10 @@ impl<'a> AliasedMap<'a> {
         let mut ups = Vec::with_capacity(cands.len());
         for cand in cands {
             if let Some(nav) = nav_expr_of(cand) {
-                let filter = if let Some(((pv, pt), path, value)) = &snap {
+                let filter = if let Some((pair, path, value)) = &snap {
+                    let (pv, pt) = pair
+                        .as_ref()
+                        .map_or((&*self.val, &*self.tree), |(v, t)| (v, t));
                     let probe = Expr::pipe(vec![nav.clone(), (*value).clone()]);
                     let got = eval_with_reindexed_doc(pv, pt, &probe, self.sink, MAP_META_INNER)?;
                     if meta_failed(self.sink, self.start) {
@@ -428,9 +432,10 @@ impl<'a> AliasedMap<'a> {
         match stage {
             Expr::Identity => {}
             Expr::Builtin(Builtin::Select(cond)) if !holds_write(cond) => {
-                let Some(snap) = self.style_snapshot(reads_style(cond))? else {
+                let (ok, snap) = self.style_snapshot(reads_style(cond))?;
+                if !ok {
                     return Ok(Some(false));
-                };
+                }
                 let (pv, pt) = snap
                     .as_ref()
                     .map_or((&*self.val, &*self.tree), |(v, t)| (v, t));
@@ -521,9 +526,10 @@ impl<'a> AliasedMap<'a> {
             }
         }
         let tail = tail_at.map(|from| pipe_of(&stages[from..]));
-        let Some(snap) = self.style_snapshot(tail.as_ref().is_some_and(reads_style))? else {
+        let (ok, snap) = self.style_snapshot(tail.as_ref().is_some_and(reads_style))?;
+        if !ok {
             return Ok(false);
-        };
+        }
         if tail.is_none() && !self.flush_styles()? {
             return Ok(false);
         }
