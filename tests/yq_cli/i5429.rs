@@ -569,12 +569,7 @@ fn test_mapping_alias_without_an_earlier_anchor_prints_its_value_5429() -> Resul
     )
 }
 
-/// What the mapping slice leaves as it was, recorded in `docs/compliance/yq/limitations.md` (a
-/// repeated key's first occurrence keeps its comment since the fifth slice, and `{"n": .n} | .n += 1`
-/// replays since #9171's second slice, both as yq does): an entry with several values (yq:
-/// `k: 5 # n` / `k: !!str hi # s`); a computed key's own tag (yq: `!!str hi: 5 # n`); a key the
-/// construction repeats (yq: `k: !!str hi # s`, the last value's tag and comment with the first
-/// value's quoting, which no one node holds).
+/// What the mapping slice originally left plain, now resolved through #9171's fifth slice.
 #[test]
 fn test_rows_the_mapping_slice_leaves_plain_5429() -> Result<()> {
     check(
@@ -588,9 +583,9 @@ fn test_rows_the_mapping_slice_leaves_plain_5429() -> Result<()> {
         OBJ_ALIASED,
         &[
             ("{\"n\": .n} | .n += 1", "n: 6 # n\n"),
-            ("{\"k\": (.n, .s)}", "k: 5\nk: hi\n"),
-            ("{(.s): .n}", "hi: 5 # n\n"),
-            ("{\"k\": .n, \"k\": .s}", "k: hi\n"),
+            ("{\"k\": (.n, .s)}", "k: 5 # n\nk: !!str hi # s\n"),
+            ("{(.s): .n}", "!!str hi: 5 # n\n"),
+            ("{\"k\": .n, \"k\": .s}", "k: !!str hi # s\n"),
         ],
     )
 }

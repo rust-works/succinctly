@@ -27,6 +27,10 @@ fn test_repeated_key_merges_presentation_9171() -> Result<()> {
         ),
         (r#"[{"a": .p, "a": .q}]"#, "- a: 'two' # cq\n"),
         (r#"{"x": {"a": .p, "a": .q}}"#, "x:\n  a: 'two' # cq\n"),
+        // Tagged, anchored, and absent values keep yq's presentation (#9171).
+        (r#"{"a": .p, "a": .t}"#, "a: !x 4 # ct\n"),
+        (r#"{"a": .p, "a": .an}"#, "a: &z 'z' # cz\n"),
+        (r#"{"a": .p, "a": .nope}"#, "a: null # cp\n"),
     ] {
         let (stdout, code) = run_yq_stdin(filter, DOC, &[])?;
         assert_eq!((stdout.as_str(), code), (expected, 0), "{filter}");
@@ -34,15 +38,13 @@ fn test_repeated_key_merges_presentation_9171() -> Result<()> {
     Ok(())
 }
 
-/// A tagged or anchored node, a computed or absent value and a plain string that go-yaml does not
-/// read as `!!str` keep the plain result: no node's comment is put on the entry.
+/// A computed value, an earlier custom-tagged value, and a plain string that go-yaml does not read
+/// as `!!str` keep the plain result: no node's comment is put on the entry.
 #[test]
 fn test_repeated_key_left_plain_9171() -> Result<()> {
     for (filter, value) in [
-        (r#"{"a": .p, "a": .t}"#, "4"),
-        (r#"{"a": .p, "a": .an}"#, "z"),
+        (r#"{"a": .t, "a": .p}"#, "one"),
         (r#"{"a": .p, "a": (.q + "x")}"#, "twox"),
-        (r#"{"a": .p, "a": .nope}"#, "null"),
         (r#"{"a": .p, "a": .ts}"#, "2020-01-01"),
     ] {
         let (stdout, code) = run_yq_stdin(filter, DOC, &[])?;

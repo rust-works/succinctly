@@ -144,7 +144,10 @@ fn test_construction_follows_yqs_placement_865() -> Result<()> {
 #[test]
 fn test_construction_outside_the_replay_prints_plain_865() -> Result<()> {
     for (filter, expected) in [
-        (r#"{"q": (.a, .b)}"#, "q: single\nq: double\n"),
+        (
+            "{\"q\": (.a, .b)}",
+            "q: 'single' # ca\nq: \"double\" # cb\n",
+        ),
         ("[.[]] | length", "5\n"),
         // Built-mapping writes keep presentation since #9171 (pinned in `tests/yq_cli/i9171.rs`).
         (r#"{"a": .a} | .b = 1"#, "a: 'single' # ca\nb: 1\n"),

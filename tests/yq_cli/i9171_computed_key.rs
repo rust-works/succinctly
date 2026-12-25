@@ -56,10 +56,11 @@ fn test_computed_key_shapes_left_as_they_were_9171() -> Result<()> {
     check(
         DOC,
         &[
-            // A key that is not a string, is tagged, has an anchor or is a block scalar.
+            // A key that is not a string or is a block scalar stays plain; tagged and anchored
+            // string keys keep their tag/anchor/comment (#9171).
             ("{(.i): .n}", "7: 5 # n\n"),
-            ("{(.h): .n}", "hi: 5 # n\n"),
-            ("{(.k): .p}", "kk: 5\n"),
+            ("{(.h): .n}", "!!str hi: 5 # n\n"),
+            ("{(.k): .p}", "&k kk: 5 # k\n"),
             ("{(.b): .n}", "x: 5 # n\n"),
             // A value that is anchored, a collection or absent.
             ("{(.w): .x}", "w: &x 9\n"),
