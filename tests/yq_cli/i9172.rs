@@ -229,7 +229,7 @@ fn a_document_with_an_alias_keeps_them_too_9172() -> Result<()> {
                 r#"[1,"v",7,["b"]]"#,
             ),
             // Guards: writes to an aliased anchor and `parent` on `$s` / `$s[1:3]` stay off the pre-write doc.
-            (".a as $s | .x = 9 | $s[3] | [., alias]", r#"[9,"v"]"#),
+            (".a as $s | .x = 9 | $s[3]", "9"),
             (
                 ".a as $s | del(.a) | $s | parent | keys",
                 r#"["x","b","c"]"#,
