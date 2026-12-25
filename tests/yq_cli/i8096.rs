@@ -276,7 +276,6 @@ fn an_error_message_reads_its_position_inside_a_collection_8096() -> Result<()> 
 #[test]
 fn an_error_in_a_writes_right_side_declines_8096() -> Result<()> {
     for filter in [
-        ".b |= (select(false) | error(key))",
         ".b = (select(false) | error(.q))",
         ".b = (.zz | error(.q))",
         ".a |= (.zz | error(.q))",

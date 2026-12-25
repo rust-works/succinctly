@@ -39,6 +39,8 @@ fn a_later_value_does_not_hide_the_error_9421() -> Result<()> {
         "with(.a; . |= [select(false) | error(key) | 1])",
         ".l[] |= [select(. == 9) | error(key) | 1]",
         ".a |= (1 as $v | [select(false) | error(key) | 1])",
+        "with(.a; . = [select(false) | error(key) | 1])",
+        ".a |= [select(false) | (error(key) | 1)]",
     ] {
         raises(filter, "aborted")?;
     }
@@ -60,16 +62,4 @@ fn a_collect_with_no_such_error_is_written_9421() -> Result<()> {
         "with(.a; .n.x = [select(false) | error(key) | 1])",
         r#"{"a":{"n":1,"o":{"p":2}},"l":[3,4]}"#,
     )
-}
-
-/// Recorded in limitations.md: yq raises `aborted` for each of these.
-#[test]
-fn the_recorded_shapes_still_write_9421() -> Result<()> {
-    for filter in [
-        "with(.a; . = [select(false) | error(key) | 1])",
-        ".a |= [select(false) | (error(key) | 1)]",
-    ] {
-        writes(filter, r#"{"a":[1],"l":[3,4]}"#)?;
-    }
-    Ok(())
 }

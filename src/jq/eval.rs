@@ -18725,53 +18725,38 @@ fn yq_collect_reemit<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     })
 }
 
-/// `written` with its first stage that may re-emit as the error yq raises there, when that stage
-/// is an `error` of a bare `key`, `path`, `parent` or `parent(n)` (#9421): over the empty context
-/// the message answers nothing, so `errorOperator` raises `aborted`. Positioning turns the read
-/// into the target's, which would raise it (`key`) or decline (`path`, `parent`).
+/// `written` with its first stage after the head that may re-emit as the error yq raises there,
+/// when that stage is an `error` of a bare `key`, `path`, `parent`, `parent(n)` or `line` (#9421):
+/// over the empty context the message answers nothing, so `errorOperator` raises `aborted`.
+/// Positioning turns the read into the target's, which would raise it (`key`) or decline (`path`,
+/// `parent`), and a write's right side declines `error` of an empty message ([`yq_write_rhs`]).
 #[cold]
 #[inline(never)]
 fn yq_error_of_position_aborts(written: &Expr) -> Option<Expr> {
     let Expr::Pipe(stages) = unwrap_paren(written) else {
         return None; // patchcov: coverage tolerate-line reason="unreachable: the caller passes the written form of a pipe"
     };
-    let at = stages.iter().position(yq_stage_can_reemit)?;
-    let Expr::Error(Some(message)) = unwrap_paren(&stages[at]) else {
+    let mut flat = Vec::new();
+    yq_flatten_keeping_dotless(stages, &mut flat);
+    let at = flat
+        .iter()
+        .skip(1)
+        .position(yq_stage_can_reemit)
+        .map(|i| i + 1)?;
+    let Expr::Error(Some(message)) = unwrap_paren(&flat[at]) else {
         return None;
     };
     let reads_position = match unwrap_paren(message) {
-        Expr::Builtin(Builtin::Key | Builtin::PathNoArg | Builtin::Parent) => true,
+        Expr::Builtin(Builtin::Key | Builtin::PathNoArg | Builtin::Parent | Builtin::Line) => true,
         Expr::Builtin(Builtin::ParentN(levels)) => matches!(**levels, Expr::Literal(_)),
         _ => false,
     };
     reads_position.then(|| {
-        let mut aborting = stages.to_vec();
         let aborted = Expr::Literal(Literal::String("aborted".into()));
-        aborting[at] = Expr::Error(Some(Box::new(aborted)));
-        Expr::pipe(aborting)
+        flat[at] = Expr::Error(Some(Box::new(aborted)));
+        flat[at + 1..].fill(Expr::Identity);
+        Expr::pipe(flat)
     })
-}
-
-/// The error the collect `[inner]`, whose body answered something, raises in yq instead (#9421): in
-/// an update's filter, after an empty stage the `error` of a position
-/// ([`yq_error_of_position_aborts`]) declines, and a later stage of the body's pipe re-emitted in
-/// its place (`.a |= [select(false) | error(key) | 1]` wrote `[1]`). The body ran to its end, so
-/// nothing reached that `error`, which would have raised.
-///
-/// Not on the right side of `=`, which is evaluated here for a target yq drops unread
-/// (`with(.a; .n.x = [select(false) | error(key) | 1])` over a scalar `n`).
-#[inline(never)]
-fn yq_collect_skipped_error(inner: &Expr) -> Option<Expr> {
-    if !yq_rhs_reemit::in_update_filter() {
-        return None;
-    }
-    let Expr::Pipe(stages) = unwrap_paren(inner) else {
-        return None; // patchcov: coverage tolerate-line reason="unreachable: the caller keeps a context only for a pipe (`yq_pipe_may_reemit`)"
-    };
-    let written = yq_rhs_reemit::as_written(stages).ok()??;
-    yq_error_of_position_aborts(&written)?;
-    let aborted = Expr::Literal(Literal::String("aborted".into()));
-    Some(Expr::Error(Some(Box::new(aborted))))
 }
 
 /// Evaluate array construction.
@@ -18787,21 +18772,15 @@ fn eval_array_construction<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // `[3]` over a computed array as over the document (#6943).
     let context = (S::TAG == EvalTag::Yq && yq_pipe_may_reemit(inner)).then(|| [value.clone()]);
     match collect_array_items::<W, S>(inner, value, optional) {
-        Ok(items) => {
-            let reemitted = context.and_then(|context| {
-                if items.is_empty() {
-                    yq_collect_reemit::<W, S>(inner, &context, optional)
-                } else {
-                    yq_collect_skipped_error(inner).filter(|_| !optional)
-                }
-            });
-            match reemitted {
+        Ok(items) if items.is_empty() => {
+            match context.and_then(|context| yq_collect_reemit::<W, S>(inner, &context, optional)) {
                 Some(reemitted) => {
                     eval_array_construction::<W, S>(&reemitted, StandardJson::Null, optional)
                 }
                 None => QueryResult::Owned(OwnedValue::array_from(items)),
             }
         }
+        Ok(items) => QueryResult::Owned(OwnedValue::array_from(items)),
         Err(escape) => escape,
     }
 }
@@ -26334,12 +26313,6 @@ mod yq_rhs_reemit {
         }
     }
 
-    /// Whether the innermost scope is an update filter's (or the whole program's) and not a right
-    /// side's; never without `std`.
-    pub(super) fn in_update_filter() -> bool {
-        active(|| false)
-    }
-
     /// Whether `rhs` holds a loop or a user function, either of which can run a body again on what
     /// it emitted.
     fn may_loop(rhs: &Expr) -> bool {
@@ -26385,9 +26358,12 @@ fn yq_read_only_pipe_reemit<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return None;
     }
     let as_written = yq_rhs_reemit::as_written(exprs).ok()?;
+    let written = as_written.as_deref();
+    let pipe = Expr::Pipe(exprs.clone());
+    let aborting = yq_error_of_position_aborts(written.unwrap_or(&pipe));
     yq_reemit_over_values::<W, S>(
-        &Expr::Pipe(exprs.clone()),
-        as_written.as_deref(),
+        &pipe,
+        aborting.as_ref().or(written),
         core::slice::from_ref(value),
         optional,
     )
@@ -64715,11 +64691,20 @@ fn yq_assign_noop_check_owned<S: EvalSemantics>(
 #[cold]
 #[inline(never)]
 fn yq_rhs_without_own_target(path: &Expr, value: &Expr) -> Option<Expr> {
+    fn collect<'e>(expr: &'e Expr, out: &mut Vec<StepKey<'e>>) -> Option<()> {
+        match expr {
+            Expr::Identity => Some(()),
+            Expr::Paren(inner) | Expr::Optional(inner) => collect(inner, out),
+            Expr::Pipe(stages) => stages.iter().try_for_each(|stage| collect(stage, out)),
+            other => {
+                out.push(static_step(other)?);
+                Some(())
+            }
+        }
+    }
     fn steps(expr: &Expr) -> Option<Vec<StepKey<'_>>> {
         let mut out = Vec::new();
-        if !matches!(unwrap_paren(expr), Expr::Identity) {
-            static_path_steps(expr, &mut out)?;
-        }
+        collect(expr, &mut out)?;
         Some(out)
     }
     fn branches<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
