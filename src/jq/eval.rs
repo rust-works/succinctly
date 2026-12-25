@@ -122120,8 +122120,12 @@ fn yq_path_only_tracked_targets(expr: &Expr) -> bool {
             | Builtin::Parent
             | Builtin::ParentN(_)
             | Builtin::Recurse
-            | Builtin::RecurseDown,
+            | Builtin::RecurseDown
+            | Builtin::Debug
+            | Builtin::DebugMsg(_)
+            | Builtin::Stderr,
         ) => true,
+        Expr::Builtin(b) if is_type_filter(b) => true,
         Expr::Pipe(stages) => stages.iter().all(yq_path_only_tracked_targets),
         Expr::Comma(branches) => branches.iter().all(yq_path_only_tracked_targets),
         Expr::Optional(inner) | Expr::Paren(inner) => yq_path_only_tracked_targets(inner),
