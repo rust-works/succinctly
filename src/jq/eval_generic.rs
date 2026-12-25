@@ -5505,7 +5505,8 @@ pub enum CommentTree {
     /// own comment, which `.a | line_comment` etc. read instead. The `bool`
     /// alongside each comment is whether the deferred value materialized as
     /// nothing at all (a sibling key follows, or EOF) - see
-    /// [`Self::key_comment_if_value_absent`].
+    /// [`Self::key_comment_if_value_absent`]. A field with no subtree reads as one with an empty
+    /// one; only [`to_owned_with_comments_sparse`] leaves the silent scalars out (#6955).
     Object(MetaBox, ChildMap, KeyMap),
     /// A collection none of whose nodes says anything (no comment, style, anchor, tag, spelling
     /// or key metadata, #6880), in one word: what the dense `Array`/`Object` tree of such a
@@ -6662,6 +6663,19 @@ pub fn to_owned_with_comments_pruned<V: DocumentValue, S: EvalSemantics>(
     to_owned_with_comments_impl::<_, S>(value, cursor, SilentSubtrees::Collapse)
 }
 
+/// [`to_owned_with_comments_pruned`], with no entry for a mapping's silent scalar fields (#6955).
+///
+/// A record with one quoted field keeps the node of that field alone, where the pruned tree has
+/// one for each field of the record. [`CommentTree::field`] answers the same for a field with no
+/// entry, but a caller that tells an absent entry from an empty one (a copy's source or target, a
+/// setter that goes by position) wants [`to_owned_with_comments_pruned`].
+pub fn to_owned_with_comments_sparse<V: DocumentValue, S: EvalSemantics>(
+    value: &V,
+    cursor: Option<&V::Cursor>,
+) -> Result<(OwnedValue, CommentTree), EvalError> {
+    to_owned_with_comments_impl::<_, S>(value, cursor, SilentSubtrees::Omit)
+}
+
 /// Whether [`to_owned_with_comments_at_depth`] holds the empty tree for a subtree that says
 /// nothing instead of a node per node of it (#6880). An enum rather than a `bool`, next to
 /// `under_alias`, so the two cannot be transposed at a call site and still compile.
@@ -6671,6 +6685,29 @@ enum SilentSubtrees {
     Keep,
     /// The empty tree for each subtree that says nothing, collapsed as the walk finishes it.
     Collapse,
+    /// [`Self::Collapse`], and no entry for a mapping's silent scalar fields (#6955).
+    Omit,
+}
+
+/// `fields` without the scalars that say nothing, in a map of the size of what is left (#6955).
+///
+/// A field whose key says something (`keys`) keeps its entry: the walks that look for a key's
+/// anchor or alias go through the fields. So does a collapsed collection, which reads as one.
+#[inline(never)]
+fn speaking_fields(
+    fields: IndexMap<String, CommentTree>,
+    keys: &IndexMap<String, KeyMeta>,
+) -> IndexMap<String, CommentTree> {
+    let speaks = |key: &str, child: &CommentTree| {
+        !matches!(child, CommentTree::Leaf(meta) if meta.is_empty()) || keys.contains_key(key)
+    };
+    let kept = fields.iter().filter(|(k, c)| speaks(k, c)).count();
+    if kept == fields.len() {
+        return fields;
+    }
+    let mut speaking = IndexMap::with_capacity(kept);
+    speaking.extend(fields.into_iter().filter(|(k, c)| speaks(k, c)));
+    speaking
 }
 
 fn to_owned_with_comments_impl<V: DocumentValue, S: EvalSemantics>(
@@ -6707,7 +6744,7 @@ fn to_owned_with_comments_impl<V: DocumentValue, S: EvalSemantics>(
         }
     }
     // After the root's own comments and preamble are in, which keep it from being silent.
-    if silent == SilentSubtrees::Collapse {
+    if silent != SilentSubtrees::Keep {
         comments.collapse_if_silent();
     }
     Ok((v, comments))
@@ -7100,7 +7137,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
                     c.meta_mut().set_value_head(value_head);
                 }
             }
-            if silent == SilentSubtrees::Collapse {
+            if silent != SilentSubtrees::Keep {
                 c.collapse_if_silent();
             }
             map.note_key_value_read::<S, _>(&key, &key_cursor, Some(&key_value));
@@ -7228,6 +7265,9 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
         tail_gap_ok(cursor, last_field.as_ref(), b'}')?;
         KeyMeta::record_shadows(&mut key_comment_map, shadow_leaves);
         KeyMeta::record_shadow_keys(&mut key_comment_map, shadow_keys);
+        if silent == SilentSubtrees::Omit {
+            comment_map = speaking_fields(comment_map, &key_comment_map);
+        }
         Ok((
             OwnedValue::Object(map.finish()),
             CommentTree::object(own_meta, comment_map, key_comment_map),
@@ -7250,13 +7290,19 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             }
             let elem_value = elem_cursor.value();
             let dash_comment = elems.first_dash_comment();
+            // The comment goes to the element's first member, which has to have its entry.
+            let elem_silent = if dash_comment.is_some() && silent == SilentSubtrees::Omit {
+                SilentSubtrees::Collapse
+            } else {
+                silent
+            };
             let (v, c) = to_owned_with_comments_at_depth::<_, S>(
                 &elem_value,
                 Some(&elem_cursor),
                 depth + 1,
                 child_under_alias,
                 HeadFootRead::Own,
-                silent,
+                elem_silent,
             )?;
             // #4231: `- # note` before a value on the next line. Collapsed after it, which
             // keys on the tree lining up with its value.
@@ -7264,7 +7310,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
                 Some(comment) if !child_under_alias => attach_dash_comment(c, &v, comment),
                 _ => c,
             };
-            if silent == SilentSubtrees::Collapse {
+            if silent != SilentSubtrees::Keep {
                 c.collapse_if_silent();
             }
             items.push(v);

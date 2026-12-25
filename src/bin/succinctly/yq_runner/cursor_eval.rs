@@ -1515,6 +1515,11 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         && is_alias_sensitive_assign(expr))
     .then(|| match pristine_override {
         Some(sub) => Ok(sub),
+        // #6955: such a write only reconciles against the snapshot, a field at a time by its key,
+        // so the silent scalars of a record that says something need no entry.
+        None if prune_silent_subtrees() && writes_literal_to_one_path(expr) => {
+            to_owned_with_comments_sparse::<_, YqSemantics>(&cursor.value(), Some(&cursor))
+        }
         None if prune_silent_subtrees() => {
             to_owned_with_comments_pruned::<_, YqSemantics>(&cursor.value(), Some(&cursor))
         }
