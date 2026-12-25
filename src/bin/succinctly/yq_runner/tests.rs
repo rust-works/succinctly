@@ -1989,7 +1989,7 @@ fn reconcile_presentation_sparse_omits_silent_fields_and_collapses_6955() {
     let CommentTree::Object(_, kfields, kkeys) = &kout else {
         panic!("quoted key keeps mapping");
     };
-    assert!(kkeys.contains_key("k") && kfields.contains_key("k"));
+    assert!(kkeys.get("k").is_some() && kfields.contains_key("k"));
     assert!(!kfields.contains_key("a"));
 
     // An array whose reconciled items are all silent collapses to Silent(Array); one speaking item
