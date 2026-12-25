@@ -32,7 +32,7 @@ const CASES: &[(&[&str], &str, &str, &str)] = &[
     (J,   DOC, r#".refs |= map(.p style = "double" | .p style |= "single" | (.p | style))"#, "{\"a\":{\"p\":1,\"q\":2},\"refs\":[\"single\"],\"other\":{\"p\":1,\"q\":2}}\n"),
     (&[], DOC, r#".refs |= map(.p style = "double" | .q = (.p | style))"#, "a: &x {p: \"1\", q: double}\nrefs: [*x]\nother: *x\n"),
     (J,   DOC, r#".refs |= map(.p style = "double" | .q = (.p | style))"#, "{\"a\":{\"p\":1,\"q\":\"double\"},\"refs\":[{\"p\":1,\"q\":\"double\"}],\"other\":{\"p\":1,\"q\":\"double\"}}\n"),
-    (&[], DOC, r#".refs |= map(.p style = "double" | .p line_comment |= style)"#, "a: &x {p: \"1\", # double\n  q: 2}\nrefs: [*x]\nother: *x\n"),
+    (&[], DOC, r#".refs |= map(.p tag = "!!str" | .p line_comment |= (. + "!"))"#, "a: &x {p: \"1\", # 1!\n  q: 2}\nrefs: [*x]\nother: *x\n"),
     (&[], DOC, r#".refs |= map(.p style = "double" | .q = .p)"#, "a: &x {p: \"1\", q: \"1\"}\nrefs: [*x]\nother: *x\n"),
     (J,   DOC, r#".refs |= map(.p style = "double" | .p + 1)"#, "{\"a\":{\"p\":1,\"q\":2},\"refs\":[2],\"other\":{\"p\":1,\"q\":2}}\n"),
     (J,   DOC, r#".refs |= map(.p style = "double" | (.p | style))"#, "{\"a\":{\"p\":1,\"q\":2},\"refs\":[\"double\"],\"other\":{\"p\":1,\"q\":2}}\n"),
