@@ -270,8 +270,7 @@ mod tests {
         let doc = idx.root(y).first_child().unwrap();
         let (v, e) =
             to_owned_with_comments_pruned::<_, YqSemantics>(&doc.value(), Some(&doc)).unwrap();
-        let a = comment_tree_matching(&doc, &v).unwrap();
-        assert_trees_eq(&v, &a, &e, "$");
+        assert_trees_eq(&v, &comment_tree_matching(&doc, &v).unwrap(), &e, "$");
     }
 
     #[test]
@@ -292,19 +291,13 @@ mod tests {
     }
 
     #[test]
+    #[rustfmt::skip]
     fn falls_back_on_preconditions_and_mismatches_8992() {
         let none = |y: &[u8], item: &OwnedValue| {
             let idx = YamlIndex::build(y).unwrap();
             assert!(comment_tree_matching(&idx.root(y).first_child().unwrap(), item).is_none());
         };
-        for y in [
-            b"a: &x 1\nb: *x\n".as_slice(),
-            b"a:\n  <<: {k: 1}\n".as_slice(),
-            b"a: &x\n  k: 1\nb:\n  <<: *x\n".as_slice(),
-            b"42\n".as_slice(),
-            b"a: 1\na: 2\n".as_slice(),
-            b"- # dash\n  k: v\n".as_slice(),
-        ] {
+        for y in [b"a: &x 1\nb: *x\n".as_slice(), b"a:\n  <<: {k: 1}\n", b"a: &x\n  k: 1\nb:\n  <<: *x\n", b"42\n", b"a: 1\na: 2\n", b"- # dash\n  k: v\n"] {
             none(y, &doc_owned(y));
         }
         let plain = b"a: 1\n";
@@ -312,31 +305,10 @@ mod tests {
         sl.mark_style_less();
         let d = sl.root(plain).first_child().unwrap();
         assert!(comment_tree_matching(&d, &doc_owned(plain)).is_none());
-        for (a, b) in [
-            (b"a: 1\n".as_slice(), b"b: 1\n".as_slice()),
-            (b"a: 1\n", b"a: 2\n"),
-            (b"a: 1\n", b"a: 1\nb: 2\n"),
-            (b"a: 1\nb: 2\n", b"a: 1\n"),
-            (b"a: 1\n", b"- 1\n"),
-            (b"- 1\n", b"a: 1\n"),
-            (b"- 1\n", b"- 1\n- 2\n"),
-            (b"- 1\n- 2\n", b"- 1\n"),
-            (b"a:\n  b: 1\n", b"a: 1\n"),
-        ] {
+        for (a, b) in [(b"a: 1\n".as_slice(), b"b: 1\n".as_slice()), (b"a: 1\n", b"a: 2\n"), (b"a: 1\n", b"a: 1\nb: 2\n"), (b"a: 1\nb: 2\n", b"a: 1\n"), (b"a: 1\n", b"- 1\n"), (b"- 1\n", b"a: 1\n"), (b"- 1\n", b"- 1\n- 2\n"), (b"- 1\n- 2\n", b"- 1\n"), (b"a:\n  b: 1\n", b"a: 1\n")] {
             none(a, &doc_owned(b));
         }
-        let dv = doc_owned(plain);
-        assert!(match_node(
-            &d,
-            &d.value(),
-            &dv,
-            super::super::MAX_NESTING_DEPTH,
-            HeadFootRead::Own,
-            DocFlags {
-                has_anchors: false,
-                has_standalone: false,
-            },
-        )
-        .is_none());
+        let nf = DocFlags { has_anchors: false, has_standalone: false };
+        assert!(match_node(&d, &d.value(), &doc_owned(plain), super::super::MAX_NESTING_DEPTH, HeadFootRead::Own, nf).is_none());
     }
 }
