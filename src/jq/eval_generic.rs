@@ -63877,7 +63877,11 @@ fn yq_walk_bind_stages(mut slot: Option<YqBindSlot>, stages: &[&Expr]) -> Option
                         tail,
                     )
                 });
-                *slot = Some(l.map_or(cur, |link| cur.with_link(link)));
+                *slot = Some(if let Some(link) = l {
+                    cur.with_link(link)
+                } else {
+                    cur
+                });
             }
             tail.clear();
         }
