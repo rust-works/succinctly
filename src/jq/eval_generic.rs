@@ -80088,7 +80088,7 @@ fn owned_identity_placed_by<S: EvalSemantics, V: DocumentValue>(
             if id.is_jq_ext() {
                 id.unplaced_jq()
             } else {
-                OwnedIdentity::unplaced()
+                OwnedIdentity::unplaced_anchored(id.anchor.or(id.base))
             },
             default_shape,
         )),
@@ -80101,7 +80101,7 @@ fn owned_identity_placed_by<S: EvalSemantics, V: DocumentValue>(
                     if id.is_jq_ext() {
                         id.unplaced_jq()
                     } else {
-                        OwnedIdentity::unplaced()
+                        OwnedIdentity::unplaced_anchored(id.anchor.or(id.base))
                     },
                     default_shape,
                 ))
@@ -82901,7 +82901,15 @@ fn stage_steps_to_bound_node(stage: &Expr) -> bool {
         ),
         Expr::Pipe(stages) => stages.iter().any(stage_steps_to_bound_node),
         Expr::If { then_branch, .. } => stage_steps_to_bound_node(then_branch),
-        Expr::IndexExpr { target, .. } => stage_steps_to_bound_node(target),
+        Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => {
+            stage_steps_to_bound_node(target)
+        }
+        Expr::Array(inner) => stage_steps_to_bound_node(inner),
+        Expr::Object(entries) => entries.iter().any(|e| stage_steps_to_bound_node(&e.value)),
+        Expr::Comma(items) => items.iter().any(stage_steps_to_bound_node),
+        Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
+            stage_steps_to_bound_node(left) || stage_steps_to_bound_node(right)
+        }
         _ => false,
     }
 }
@@ -86339,7 +86347,7 @@ fn owned_identity_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
         // #2471: `key` at the cursor boundary -- the emitted key stands
         // where the node stood, flagged so a second `key` emits nothing.
         OwnedIdentityRule::KeyNode => id.clone().rebuilt().with_key_node_kind(id.emit_key::<S>()),
-        OwnedIdentityRule::Detaches => OwnedIdentity::unplaced(),
+        OwnedIdentityRule::Detaches => OwnedIdentity::unplaced_anchored(Some(cursor)),
         // #3450: "has members", not `is_container` (which is "has a subtree" for JSON and "is a
         // mapping or sequence" for YAML): an empty container keeps its position, like a scalar.
         // #4690: and by what the node *presents*, not by its subtree: an alias has a position of its
@@ -86347,7 +86355,7 @@ fn owned_identity_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
         // a child and no members.
         OwnedIdentityRule::DetachesContainer => {
             if non_empty_container {
-                OwnedIdentity::unplaced()
+                OwnedIdentity::unplaced_anchored(Some(cursor))
             } else {
                 id.clone().rebuilt()
             }
