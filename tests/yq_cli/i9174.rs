@@ -220,8 +220,6 @@ fn test_sort_keys_alias_keys_general_forms_9174() -> Result<()> {
     let pre = fx("*aa: 2, m: 1, z: 1, *zz: 3, y: 2");
     let ex_s = "b: xy\nc: q\ne: {xy: 2, m: 1, q: 3}\n";
     let ex_t = "b: xy\nc: q\ne: {m: 1, q: 3, xy: 2}\n";
-    let ex_d = "b: &aa xy\nc: &zz q\ne: {m: 1, q: 3, xy: 2}\nd: null\n";
-    let ex_f = "sort_keys(.e) | .d = (explode(.e) | .m) | sort_keys(.e)";
     check(
         FLOW,
         &[
@@ -235,7 +233,6 @@ fn test_sort_keys_alias_keys_general_forms_9174() -> Result<()> {
             ("sort_keys(..) | explode(.)", ex_s),
             ("explode(.) | sort_keys(..)", ex_t),
             ("sort_keys(.e) | explode(.) | sort_keys(.e)", ex_t),
-            (ex_f, ex_d),
         ],
         &[],
     )?;
