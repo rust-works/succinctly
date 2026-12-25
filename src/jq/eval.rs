@@ -12611,7 +12611,7 @@ pub mod alias_identity {
                         merge_prov_tree((av, la_c), (bv, ra_c), (fl, true, dep + 1))?,
                     );
                 }
-            } else if !ra_c.is_empty() && !(is_obj && fl.only_existing) {
+            } else if !(ra_c.is_empty() || is_obj && fl.only_existing) {
                 let kept = if is_obj || !fl.only_existing {
                     ra_c
                 } else {
@@ -12728,10 +12728,10 @@ pub mod alias_identity {
         tbl: &AliasTable,
         (v, cp): (&OwnedValue, &[(Vec<OwnedValue>, PT)]),
         ro: bool,
-    ) -> Option<Option<(OwnedValue, PL)>> {
+    ) -> Option<Vec<(OwnedValue, PL)>> {
         use OwnedValue::{Array, Int, Null, Object};
         if !matches!(v, Object(_) | Array(_)) && !v.is_null() {
-            return matches!(e, Expr::Field(_) | Expr::Index { key: None, .. }).then_some(None);
+            return matches!(e, Expr::Field(_) | Expr::Index { key: None, .. }).then(Vec::new);
         }
         let st = resolve_step_for_container(e, Some(v), false)?;
         if matches!(v, Array(_)) && !matches!(st, Int(_)) {
@@ -12740,7 +12740,12 @@ pub mod alias_identity {
         let ch = child(Some(v), &st);
         let emp = (matches!(v, Object(_)) && ch.is_none())
             || (v.is_null() && matches!(e, Expr::Field(_)));
-        Some((!(ro && emp)).then(|| (ch.cloned().unwrap_or(Null), step_prov(tbl, cp, &st))))
+        Some(
+            (!(ro && emp))
+                .then(|| (ch.cloned().unwrap_or(Null), step_prov(tbl, cp, &st)))
+                .into_iter()
+                .collect(),
+        )
     }
 
     fn eval_prov_many(
@@ -12770,9 +12775,7 @@ pub mod alias_identity {
                         .collect()
                 })
             }
-            Expr::Field(_) | Expr::Index { .. } => {
-                Some(step_prov_val(ex, ctx.1, cur, ctx.2)?.into_iter().collect())
-            }
+            Expr::Field(_) | Expr::Index { .. } => step_prov_val(ex, ctx.1, cur, ctx.2),
             Expr::Pipe(ps) => {
                 use Expr::{Builtin as B, Field, Index};
                 let ok = |r| {
@@ -12881,7 +12884,7 @@ pub mod alias_identity {
                 }
                 Some((Object(map), ps))
             }
-            Expr::Field(_) | Expr::Index { .. } => step_prov_val(expr, tbl, cur, ro)?,
+            Expr::Field(_) | Expr::Index { .. } => step_prov_val(expr, tbl, cur, ro)?.pop(),
             Expr::Arithmetic {
                 op, left, right, ..
             } if matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul(_)) => combine_prov(
