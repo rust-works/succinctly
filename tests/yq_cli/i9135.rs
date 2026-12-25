@@ -7,6 +7,9 @@ use crate::run_yq_stdin;
 use anyhow::Result;
 
 const DOC: &str = "b: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b\n";
+const DOC_X: &str = "x: 5 # xc\nb: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b\n";
+const DOC_X_OBJ: &str =
+    "x:\n  # kh\n  k: 5 # kc\n  # kf\nb: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b\n";
 const INDEX: &str = "b: &b\n  i: 0\nc: *b # cc\nc2: *b\ns:\n  - 3\n  - 7\n  - 7\nw: 3 # wc\n";
 const NULL_ANCHOR: &str = "b: &b\nc: *b # cc\nc2: *b\ns:\n  - 3\n  - 7\nw: 3 # wc\n";
 const NESTED: &str = "k: &k\n  d: 7 # kd\nb: &b\n  d: *k # in\n  e: 2\nc: *b # cc\nc2: *k\n";
@@ -46,7 +49,59 @@ fn test_9135_a_copied_alias_keeps_its_comment_past_a_last_write_through_the_grou
                 ".c = 5 | .c2 as $x | .c = $x | .c2.d = 9",
                 "b: &b\n  d: 9 # dc\n  e: 2\nc: *b # cc\nc2: *b\n",
             ),
+            (
+                ".x = 5 | .c as $v | .c2 = $v | .c2.d = 9 | .x = 6",
+                "b: &b\n  d: 9 # dc\n  e: 2\nc: *b # cc\nc2: *b # cc\nx: 6\n",
+            ),
+            (
+                ".x = 5 | .c as $v | .c2 = $v | .c2.d = 9 | .x += 1",
+                "b: &b\n  d: 9 # dc\n  e: 2\nc: *b # cc\nc2: *b # cc\nx: 6\n",
+            ),
+            (
+                ".x = 5 | .c as $v | .c2 = $v | .c2.d = .x",
+                "b: &b\n  d: 5 # dc\n  e: 2\nc: *b # cc\nc2: *b # cc\nx: 5\n",
+            ),
+            (
+                ".x = 5 | .c as $v | .c2 = $v | .b.d += 1",
+                "b: &b\n  d: 2 # dc\n  e: 2\nc: *b # cc\nc2: *b # cc\nx: 5\n",
+            ),
+            (
+                ".x = 5 | .c as $v | .c2 = $v | .b.d -= 1",
+                "b: &b\n  d: 0 # dc\n  e: 2\nc: *b # cc\nc2: *b # cc\nx: 5\n",
+            ),
+            (
+                ".x = 5 | .c as $v | .c2 = $v | .c2.d += 1",
+                "b: &b\n  d: 2 # dc\n  e: 2\nc: *b # cc\nc2: *b # cc\nx: 5\n",
+            ),
+            (
+                ".x = 5 | .c as $v | .c2 = $v | (.b.d, .c2.e) = 9",
+                "b: &b\n  d: 9 # dc\n  e: 9\nc: *b # cc\nc2: *b # cc\nx: 5\n",
+            ),
+            (
+                ".x = 5 | .c as $v | .c2 = $v | (.b.d, .c2.e) += 1",
+                "b: &b\n  d: 2 # dc\n  e: 3\nc: *b # cc\nc2: *b # cc\nx: 5\n",
+            ),
         ],
+    )?;
+    check(
+        DOC_X,
+        &[
+            (
+                ".y = 1 | .c as $v | .c2 = $v | .c2.d = .x",
+                "x: 5 # xc\nb: &b\n  d: 5 # xc\n  e: 2\nc: *b # cc\nc2: *b # cc\ny: 1\n",
+            ),
+            (
+                ".c as $v | .c2 = $v | .c2.d = .x | .x = 9",
+                "x: 9 # xc\nb: &b\n  d: 5 # xc\n  e: 2\nc: *b # cc\nc2: *b # cc\n",
+            ),
+        ],
+    )?;
+    check(
+        DOC_X_OBJ,
+        &[(
+            ".y = 1 | .c as $v | .c2 = $v | .c2.d = .x",
+            "x:\n  # kh\n  k: 5 # kc\n  # kf\nb: &b\n  d:\n    # kh\n    k: 5 # kc\n    # kf\n  e: 2 # dc\nc: *b # cc\nc2: *b # cc\ny: 1\n",
+        )],
     )
 }
 
@@ -78,6 +133,14 @@ fn test_9135_an_alias_copied_to_an_old_and_a_new_position_links_both() -> Result
                 ".x = 5 | .c as $v | (.c2, .y) = $v | .y.d = 9",
                 "b: &b\n  d: 9 # dc\n  e: 2\nc: *b # cc\nc2: *b # cc\nx: 5\ny: *b # cc\n",
             ),
+            (
+                ".x = 5 | .c as $v | (.c2, .y) = $v | .x += 1",
+                "b: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b # cc\nx: 6\ny: *b # cc\n",
+            ),
+            (
+                ".x = 5 | .c as $v | (.c2, .y) = $v | .q = .b.d",
+                "b: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b # cc\nx: 5\ny: *b # cc\nq: 1 # dc\n",
+            ),
         ],
     )?;
     check(
@@ -90,6 +153,10 @@ fn test_9135_an_alias_copied_to_an_old_and_a_new_position_links_both() -> Result
             (
                 ".x = 5 | .c as $v | (.c2, .y) = $v | .y.i = 1",
                 "b: &b\n  i: 1\nc: *b # cc\nc2: *b # cc\ns:\n  - 3\n  - 7\nw: 3 # wc\nx: 5\ny: *b # cc\n",
+            ),
+            (
+                ".x = 5 | .c as $v | (.c2, .y) = $v | .y.i = .w",
+                "b: &b\n  i: 3 # wc\nc: *b # cc\nc2: *b # cc\ns:\n  - 3\n  - 7\nw: 3 # wc\nx: 5\ny: *b # cc\n",
             ),
         ],
     )
@@ -147,40 +214,24 @@ fn test_9135_a_chain_that_is_not_followed_copies_no_comment() -> Result<()> {
         DOC,
         &[
             (
-                ".x = 5 | .c as $v | .c2 = $v | .c2.d = 9 | .x = 6",
-                "b: &b\n  d: 9 # dc\n  e: 2\nc: *b # cc\nc2: *b\nx: 6\n",
-            ),
-            (
-                ".x = 5 | .c as $v | .c2 = $v | .c2.d = .x",
-                "b: &b\n  d: 5 # dc\n  e: 2\nc: *b # cc\nc2: *b\nx: 5\n",
-            ),
-            (
-                ".x = 5 | .c as $v | .c2 = $v | .b.d += 1",
-                "b: &b\n  d: 2 # dc\n  e: 2\nc: *b # cc\nc2: *b\nx: 5\n",
-            ),
-            (
-                ".x = 5 | .c as $v | .c2 = $v | (.b.d, .c2.e) = 9",
-                "b: &b\n  d: 9 # dc\n  e: 9\nc: *b # cc\nc2: *b\nx: 5\n",
-            ),
-            (
                 ".x = 5 | .c as $v | .c2 = $v | .c = 7",
                 "b: &b\n  d: 1 # dc\n  e: 2\nc: 7 # cc\nc2: *b\nx: 5\n",
+            ),
+            (
+                ".x = 5 | .c as $v | .c2 = $v | (.b.d, .c) = 9",
+                "b: &b\n  d: 9 # dc\n  e: 2\nc: 9 # cc\nc2: *b\nx: 5\n",
+            ),
+            (
+                ".x = 5 | .c as $v | .c2 = $v | .c2.d = 9 | .y = .b.d",
+                "b: &b\n  d: 9 # dc\n  e: 2\nc: *b # cc\nc2: *b\nx: 5\ny: 9\n",
             ),
             (
                 ".x = 5 | .c as $v | (.c2, .y) = $v | del(.x)",
                 "b: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b\ny:\n  d: 1\n  e: 2\n",
             ),
             (
-                ".x = 5 | .c as $v | (.c2, .y) = $v | .x += 1",
-                "b: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b\nx: 6\ny:\n  d: 1\n  e: 2\n",
-            ),
-            (
                 ".x = 5 | .c as $v | (.c2, .y) = $v | .q = .nope",
                 "b: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b\nx: 5\ny:\n  d: 1\n  e: 2\nq: null\n",
-            ),
-            (
-                ".x = 5 | .c as $v | (.c2, .y) = $v | .q = .b.d",
-                "b: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b\nx: 5\ny:\n  d: 1\n  e: 2\nq: 1\n",
             ),
         ],
     )?;

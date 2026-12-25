@@ -559,6 +559,9 @@ pub(super) struct BoundVar<'e> {
     pub(super) node_path: Option<Vec<MetaPathStep>>,
     /// Index into `UnbindState::mutated_paths` at the point `node_path` was bound.
     pub(super) bound_at: usize,
+    /// Whether `node_path` came directly from a variable-free static navigation (or a copy of such
+    /// a binding), matching `YqBindSlot::Live` in the evaluator (#9135).
+    pub(super) direct_slot: bool,
     pub(super) absent_read: bool,
     pub(super) value: OwnedValue,
 }
@@ -665,6 +668,10 @@ pub(super) struct UnbindState<'a, 'e> {
     pub(super) bindings: Vec<BoundVar<'e>>,
     pub(super) out_stages: Vec<Expr>,
     pub(super) pristine_copies: Vec<PristineVarCopy>,
+    /// Unlinked copies from a pristine node, promoted to `pristine_copies` at the end of
+    /// [`unbound_assign_chain`] if their source is later mutated and their target is not
+    /// overwritten (#9135).
+    pub(super) pending_unlinked_copies: Vec<PristineVarCopy>,
 }
 
 impl<'e> UnbindState<'_, 'e> {
@@ -759,16 +766,46 @@ impl<'e> UnbindState<'_, 'e> {
         })
     }
 
-    /// Whether the filter's first write copies a node with no link to one position outside it: the
-    /// evaluator then takes that position out of its group, as [`Self::rebind_targets`] does, and
-    /// links nothing (#9135).
-    fn copies_unlinked(&self, rebound: Option<&Rebound>, targets: &[Vec<MetaPathStep>]) -> bool {
-        let (Some(Rebound::Read(source)), [target]) = (rebound, targets) else {
+    /// Whether `targets` is non-empty, pairwise disjoint, and disjoint from `source`.
+    fn targets_disjoint_from(targets: &[Vec<MetaPathStep>], source: &[MetaPathStep]) -> bool {
+        !targets.is_empty()
+            && targets.iter().enumerate().all(|(at, target)| {
+                !meta_paths_overlap(target, source)
+                    && !targets[..at]
+                        .iter()
+                        .any(|other| meta_paths_overlap(other, target))
+            })
+    }
+
+    /// Whether this write copies a node with no link to disjoint positions outside it, and the
+    /// evaluator also detaches any alias target (#9039, #9135): a static read, a direct variable
+    /// bound since the last write (`bound_at == mutated_paths.len()`), or a direct variable bound
+    /// to an anchor before the filter's first write (`bound_at == 0`, matching `bound_anchor`).
+    fn copies_unlinked(
+        &self,
+        value_expr: &Expr,
+        rebound: Option<&Rebound>,
+        targets: &[Vec<MetaPathStep>],
+    ) -> bool {
+        let Some(Rebound::Read(source)) = rebound else {
             return false;
         };
-        self.mutated_paths.is_empty()
-            && !meta_paths_overlap(target, source)
-            && !self.holds_link(source)
+        if self.links == GroupLinks::Unknown
+            || self.holds_link(source)
+            || !Self::targets_disjoint_from(targets, source)
+        {
+            return false;
+        }
+        match strip_parens(value_expr) {
+            Expr::Var(name) => self.lookup(name).is_some_and(|binding| {
+                binding.direct_slot
+                    && (binding.bound_at == self.mutated_paths.len()
+                        || (binding.bound_at == 0
+                            && !self.was_mutated_since(0, source)
+                            && self.alias_groups.iter().any(|(anchor, _)| anchor == source)))
+            }),
+            value => static_nav_steps(value).is_some(),
+        }
     }
 
     /// The position the bare variable or static navigation `value` reads, resolved to `rhs`.
@@ -777,6 +814,26 @@ impl<'e> UnbindState<'_, 'e> {
         Some(meta_path_of(
             &reads.then(|| static_nav_steps(rhs)).flatten()?,
         ))
+    }
+
+    /// The non-alias document position a plain `=` reads, where it touches neither an alias group
+    /// nor a linked position nor any target (#9135).
+    fn non_alias_read(
+        &self,
+        value_expr: &Expr,
+        rhs: &Expr,
+        targets: &[Vec<MetaPathStep>],
+    ) -> Option<Vec<MetaPathStep>> {
+        let source = Self::static_source(strip_parens(value_expr), rhs)?;
+        let disjoint = !self.touches_alias_group(&source, false)
+            && !self
+                .linked
+                .iter()
+                .any(|linked| meta_paths_overlap(linked, &source))
+            && targets
+                .iter()
+                .all(|target| !meta_paths_overlap(target, &source));
+        disjoint.then_some(source)
     }
 
     /// The alias a plain `=` reads whole, where neither it nor another target overlaps a target: the
@@ -788,12 +845,7 @@ impl<'e> UnbindState<'_, 'e> {
         targets: &[Vec<MetaPathStep>],
     ) -> Option<Vec<MetaPathStep>> {
         let source = Self::static_source(strip_parens(value_expr), rhs)?;
-        let disjoint = targets.iter().enumerate().all(|(at, target)| {
-            !meta_paths_overlap(target, &source)
-                && !targets[..at]
-                    .iter()
-                    .any(|other| meta_paths_overlap(other, target))
-        });
+        let disjoint = Self::targets_disjoint_from(targets, &source);
         let aliased = || {
             self.alias_groups
                 .iter()
@@ -814,19 +866,19 @@ impl<'e> UnbindState<'_, 'e> {
         }
     }
 
-    /// Let a plain `=` that [`Self::ensure_can_write`] refuses pass where every write so far set a
-    /// scalar literal or an alias read whole, or was the first one and copied a node
-    /// ([`Self::copies_unlinked`]), so that `cur_doc` and the links are the evaluator's
-    /// (#9135):
+    /// Let a write that [`Self::ensure_can_write`] refuses pass where every write so far kept the
+    /// alias links known, so that `cur_doc` and the links are the evaluator's (#9135):
     /// - a copy of `alias` onto aliases of the same anchor and positions outside every group, which
     ///   all join the group;
-    /// - a scalar literal below a group's position. `cur_doc` does not follow it to the others, so
-    ///   it has to be the last write.
+    /// - a scalar literal (plain `=` or `+=`/`-=`) or static non-alias read strictly below group
+    ///   positions, with each alias-prefixed target redirected to its anchor. `cur_doc` does not
+    ///   follow it to the group's other positions, so `links` becomes [`GroupLinks::Closed`].
     #[cold]
     #[inline(never)]
     fn admit(
         &mut self,
-        targets: &[Vec<MetaPathStep>],
+        resolved_path: &mut Expr,
+        targets: &mut [Vec<MetaPathStep>],
         alias: Option<Vec<MetaPathStep>>,
         rebound: &mut Option<Rebound>,
     ) -> Option<()> {
@@ -848,30 +900,55 @@ impl<'e> UnbindState<'_, 'e> {
             *rebound = Some(Rebound::Read(source));
             return Some(());
         }
-        let [written] = targets else {
-            return None;
-        };
-        for (anchor, aliases) in &self.alias_groups {
-            let touched: Vec<&Vec<MetaPathStep>> = std::iter::once(anchor)
-                .chain(aliases)
-                .filter(|path| meta_paths_overlap(path, written))
-                .collect();
-            if touched.is_empty() {
-                continue;
-            }
-            // Of an anchored node that holds an alias or an anchor, the write may replace a position
-            // that a group has under another name.
-            let nested = |path: &Vec<MetaPathStep>| {
-                path.len() > anchor.len() && path.starts_with(anchor.as_slice())
-            };
-            let holds_position = || {
-                self.alias_groups
+        let mut redirected = false;
+        for written in &mut *targets {
+            let mut replacement = None;
+            for (anchor, aliases) in &self.alias_groups {
+                let mut touched_any = false;
+                for path in std::iter::once(anchor).chain(aliases) {
+                    if !meta_paths_overlap(path, written) {
+                        continue;
+                    }
+                    touched_any = true;
+                    if path.len() >= written.len() {
+                        return None;
+                    }
+                }
+                if !touched_any {
+                    continue;
+                }
+                // Of an anchored node that holds an alias or an anchor, the write may replace a
+                // position that a group has under another name.
+                let nested = |path: &Vec<MetaPathStep>| {
+                    path.len() > anchor.len() && path.starts_with(anchor.as_slice())
+                };
+                if self
+                    .alias_groups
                     .iter()
                     .any(|(other, aliases)| nested(other) || aliases.iter().any(nested))
-            };
-            if touched.iter().any(|path| path.len() >= written.len()) || holds_position() {
-                return None;
+                {
+                    return None;
+                }
+                if let Some(alias_path) = aliases
+                    .iter()
+                    .find(|alias_path| written.starts_with(alias_path.as_slice()))
+                {
+                    let mut via_anchor = anchor.clone();
+                    via_anchor.extend_from_slice(&written[alias_path.len()..]);
+                    replacement = Some(via_anchor);
+                }
             }
+            if let Some(via_anchor) = replacement {
+                *written = via_anchor;
+                redirected = true;
+            }
+        }
+        if redirected {
+            *resolved_path = targets
+                .iter()
+                .map(|target| nav_expr_of(target))
+                .collect::<Option<Vec<_>>>()
+                .map(Expr::comma)?;
         }
         self.links = GroupLinks::Closed;
         Some(())
@@ -919,6 +996,8 @@ impl<'e> UnbindState<'_, 'e> {
     fn note_mutation(&mut self, written: &[MetaPathStep]) {
         self.mutated_paths.push(written.to_vec());
         self.pristine_copies
+            .retain(|copy| !meta_paths_overlap(&copy.target, written));
+        self.pending_unlinked_copies
             .retain(|copy| !meta_paths_overlap(&copy.target, written));
     }
 
@@ -1033,6 +1112,9 @@ impl<'e> UnbindState<'_, 'e> {
     }
 
     fn bind_var(&mut self, bound_expr: &'e Expr, var: &'e str) -> Option<()> {
+        if self.links == GroupLinks::Closed {
+            return None;
+        }
         let stripped = strip_parens(bound_expr);
         if let Expr::Var(src_name) = stripped {
             let src = self.lookup(src_name)?;
@@ -1044,6 +1126,7 @@ impl<'e> UnbindState<'_, 'e> {
                 var,
                 node_path: src.node_path.clone(),
                 bound_at: src.bound_at,
+                direct_slot: src.direct_slot,
                 absent_read: src.absent_read,
                 value: src.value.clone(),
             };
@@ -1066,6 +1149,7 @@ impl<'e> UnbindState<'_, 'e> {
                         var,
                         node_path,
                         bound_at,
+                        direct_slot: false,
                         absent_read: false,
                         value: val,
                     });
@@ -1077,6 +1161,7 @@ impl<'e> UnbindState<'_, 'e> {
                             var,
                             node_path: None,
                             bound_at: self.mutated_paths.len(),
+                            direct_slot: false,
                             absent_read: true,
                             value: OwnedValue::Null,
                         });
@@ -1109,6 +1194,7 @@ impl<'e> UnbindState<'_, 'e> {
                         var,
                         node_path: None,
                         bound_at: self.mutated_paths.len(),
+                        direct_slot: false,
                         absent_read: true,
                         value: OwnedValue::Null,
                     });
@@ -1118,29 +1204,34 @@ impl<'e> UnbindState<'_, 'e> {
             [only] => only.clone(),
             _ => return None,
         };
+        let mut direct_slot = false;
         let raw_node_path = if matches!(strip_parens(&eval_expr), Expr::Identity) {
             Some(Vec::new())
         } else if let Some((path, _)) = self.resolve_static_nav_in_cur(&eval_expr) {
-            (owned_value_at(&self.cur_doc, &path) == Some(&val)).then_some(path)
+            let matched = owned_value_at(&self.cur_doc, &path) == Some(&val);
+            direct_slot =
+                matched && !jq::walk::any_subexpr(bound_expr, &mut |e| matches!(e, Expr::Var(_)));
+            matched.then_some(path)
         } else if may_name_a_node(&eval_expr) {
             static_read_path_of(&eval_expr, &self.cur_doc, self.slice_tree())
         } else {
             None
         };
-        let (node_path, bound_at) = match raw_node_path {
+        let (node_path, bound_at, direct_slot) = match raw_node_path {
             Some(path) if !path.is_empty() => {
                 if let Some(pristine_src) = self.pristine_source_for(&path) {
-                    (Some(pristine_src), 0)
+                    (Some(pristine_src), 0, false)
                 } else {
-                    (Some(path), self.mutated_paths.len())
+                    (Some(path), self.mutated_paths.len(), direct_slot)
                 }
             }
-            other => (other, self.mutated_paths.len()),
+            other => (other, self.mutated_paths.len(), false),
         };
         self.bindings.push(BoundVar {
             var,
             node_path,
             bound_at,
+            direct_slot,
             absent_read: false,
             value: val,
         });
@@ -1387,6 +1478,52 @@ impl<'e> UnbindState<'_, 'e> {
         advance_live_int_keys(&ops, &mut self.live_int_keys);
     }
 
+    fn walk_closed_assign(
+        &mut self,
+        compound_op: Option<AssignOp>,
+        path_expr: &'e Expr,
+        value_expr: &'e Expr,
+    ) -> Option<()> {
+        if static_nav_targets(path_expr, true).is_none()
+            || !matches!(strip_parens(value_expr), Expr::Literal(_))
+        {
+            return None;
+        }
+        let (resolved_path, target_meta_paths) = self.resolve_target_path(path_expr)?;
+        if target_meta_paths.is_empty() {
+            return Some(());
+        }
+        let over_linked = target_meta_paths.iter().any(|target| {
+            self.linked
+                .iter()
+                .any(|linked| meta_paths_overlap(linked, target))
+        });
+        if over_linked {
+            return None;
+        }
+        self.ensure_can_write(&target_meta_paths, false)?;
+        let stage_expr = match compound_op {
+            None => Expr::Assign {
+                path: Box::new(resolved_path),
+                value: Box::new(value_expr.clone()),
+            },
+            Some(op) => Expr::CompoundAssign {
+                op,
+                path: Box::new(resolved_path),
+                value: Box::new(value_expr.clone()),
+            },
+        };
+        self.advance_stage(&stage_expr, compound_op, &target_meta_paths)?;
+        if compound_op.is_none() {
+            self.advance_int_keys_for_set(&target_meta_paths);
+        }
+        for target in &target_meta_paths {
+            self.note_mutation(target);
+        }
+        self.out_stages.push(stage_expr);
+        Some(())
+    }
+
     fn walk_assign(
         &mut self,
         compound_op: Option<AssignOp>,
@@ -1394,9 +1531,9 @@ impl<'e> UnbindState<'_, 'e> {
         value_expr: &'e Expr,
     ) -> Option<()> {
         if self.links == GroupLinks::Closed {
-            return None;
+            return self.walk_closed_assign(compound_op, path_expr, value_expr);
         }
-        let (resolved_path, target_meta_paths) = self.resolve_target_path(path_expr)?;
+        let (mut resolved_path, mut target_meta_paths) = self.resolve_target_path(path_expr)?;
         if target_meta_paths.is_empty() {
             return Some(());
         }
@@ -1419,8 +1556,7 @@ impl<'e> UnbindState<'_, 'e> {
                     .is_none()
                     .then(|| self.alias_read(value_expr, &rhs_expr, &target_meta_paths))
                     .flatten();
-                let scalar =
-                    compound_op.is_none() && matches!(strip_parens(value_expr), Expr::Literal(_));
+                let scalar = matches!(strip_parens(value_expr), Expr::Literal(_));
                 let over_linked = target_meta_paths.iter().any(|target| {
                     self.linked
                         .iter()
@@ -1430,23 +1566,32 @@ impl<'e> UnbindState<'_, 'e> {
                     .is_none()
                     .then(|| self.rebound_of(value_expr, &rhs_expr, &target_meta_paths))
                     .flatten();
-                let keeps_links = scalar
-                    || alias.is_some()
-                    || self.copies_unlinked(rebound.as_ref(), &target_meta_paths);
-                if over_linked || !keeps_links {
-                    self.forget_links()?;
-                }
+                let copies_unlinked =
+                    self.copies_unlinked(value_expr, rebound.as_ref(), &target_meta_paths);
+                let non_alias_read = compound_op
+                    .is_none()
+                    .then(|| self.non_alias_read(value_expr, &rhs_expr, &target_meta_paths))
+                    .flatten();
                 if self
                     .ensure_can_write(&target_meta_paths, rebound.is_some())
                     .is_none()
                 {
-                    // `admit` takes a write that is no copy of an alias for one of a scalar.
-                    if !scalar && alias.is_none() {
+                    if over_linked || (!scalar && alias.is_none() && non_alias_read.is_none()) {
                         return None;
                     }
-                    self.admit(&target_meta_paths, alias, &mut rebound)?;
-                } else if alias.is_some() && rebound.is_none() {
-                    self.linked.extend(target_meta_paths.iter().cloned());
+                    self.admit(
+                        &mut resolved_path,
+                        &mut target_meta_paths,
+                        alias,
+                        &mut rebound,
+                    )?;
+                } else {
+                    if over_linked || !(scalar || alias.is_some() || copies_unlinked) {
+                        self.forget_links()?;
+                    }
+                    if alias.is_some() && rebound.is_none() {
+                        self.linked.extend(target_meta_paths.iter().cloned());
+                    }
                 }
                 let stage_expr = match compound_op {
                     None => Expr::Assign {
@@ -1459,6 +1604,22 @@ impl<'e> UnbindState<'_, 'e> {
                         value: Box::new(rhs_expr),
                     },
                 };
+                let pending_source = match (&rebound, copies_unlinked) {
+                    (Some(Rebound::Read(source)), true) if self.is_pristine(source) => {
+                        Some(source.clone())
+                    }
+                    _ => non_alias_read.filter(|source| self.is_pristine(source)),
+                };
+                let mut pending_copies = Vec::new();
+                if let Some(source) = pending_source {
+                    for target in &target_meta_paths {
+                        pending_copies.push(PristineVarCopy {
+                            target: target.clone(),
+                            source: source.clone(),
+                            old_from_pristine: self.is_pristine(target),
+                        });
+                    }
+                }
                 self.advance_stage(&stage_expr, compound_op, &target_meta_paths)?;
                 if compound_op.is_none() {
                     self.advance_int_keys_for_set(&target_meta_paths);
@@ -1469,6 +1630,7 @@ impl<'e> UnbindState<'_, 'e> {
                 for target in &target_meta_paths {
                     self.note_mutation(target);
                 }
+                self.pending_unlinked_copies.extend(pending_copies);
                 self.out_stages.push(stage_expr);
                 Some(())
             }
@@ -1650,8 +1812,20 @@ fn unbound_assign_chain(
         bindings: Vec::new(),
         out_stages: Vec::new(),
         pristine_copies: Vec::new(),
+        pending_unlinked_copies: Vec::new(),
     };
     state.walk(expr)?;
+    let wrote_below_linked = state.linked.iter().any(|linked| {
+        state
+            .mutated_paths
+            .iter()
+            .any(|m| m.len() > linked.len() && m.starts_with(linked.as_slice()))
+    });
+    for copy in std::mem::take(&mut state.pending_unlinked_copies) {
+        if wrote_below_linked || !state.is_pristine(&copy.source) {
+            state.pristine_copies.push(copy);
+        }
+    }
     let out_expr = match state.out_stages.len() {
         0 => Expr::Identity,
         1 => state.out_stages.into_iter().next()?,
