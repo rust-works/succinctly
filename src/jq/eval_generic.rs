@@ -16811,7 +16811,7 @@ mod update_pos {
 
     #[cold]
     #[inline(never)]
-    fn is_fresh_expr(expr: &Expr) -> bool {
+    pub(super) fn is_fresh_expr(expr: &Expr) -> bool {
         match strip_parens(expr) {
             e if node_metadata_getter(e).is_some() => true,
             Expr::Literal(_) | Expr::Builtin(Builtin::Length) => true,
@@ -16827,7 +16827,9 @@ mod update_pos {
     #[inline(never)]
     fn mark_obj_add(node: &mut PosNode, value: &Expr, ro: &OwnedValue, fresh: bool) {
         let (PosChildren::Map(map), Some(ro)) = (&mut node.children, ro.as_object()) else {
-            node.children = fresh_children(fresh);
+            if !matches!(node.children, PosChildren::Lost) {
+                node.children = fresh_children(fresh);
+            }
             return;
         };
         let es = match strip_parens(value) {
@@ -16858,7 +16860,9 @@ mod update_pos {
     #[inline(never)]
     fn sync_merge(node: &mut PosNode, rhs: &OwnedValue, fresh: bool) {
         let (PosChildren::Map(entries), Some(ro)) = (&mut node.children, rhs.as_object()) else {
-            node.children = fresh_children(fresh);
+            if !matches!(node.children, PosChildren::Lost) {
+                node.children = fresh_children(fresh);
+            }
             return;
         };
         for (k, _, child) in &mut *entries {
@@ -17082,6 +17086,39 @@ mod update_pos {
             }
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(super) fn has_lost_at(tree: &PosNode, ancestors: &[(Rc<OwnedValue>, OwnedValue)]) -> bool {
+        let mut cur = tree;
+        for (_, step) in ancestors {
+            if matches!(cur.children, PosChildren::Lost) {
+                return true;
+            }
+            let Some(next) = (match &cur.children {
+                PosChildren::Seq(it) => step
+                    .as_i64()
+                    .and_then(|i| seq_idx(it.len(), i))
+                    .and_then(|i| it.get(i)),
+                PosChildren::Map(es) => map_key(step).and_then(|k| {
+                    es.iter()
+                        .rev()
+                        .find_map(|(n, _, c)| (n == &*k).then_some(c))
+                }),
+                _ => None,
+            }) else {
+                return false;
+            };
+            cur = next;
+        }
+        has_lost(cur)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn lost_root() -> Option<Rc<PosNode>> {
+        Some(Rc::new(PosNode::new((0, 0), PosChildren::Lost)))
+    }
+
     /// Whether `tree` holds every node of its document, so that a position it does not have is `0`
     /// in yq too (#4712).
     pub(super) fn is_whole(tree: &PosNode) -> bool {
@@ -17158,13 +17195,16 @@ mod update_pos {
         }
     }
 
-    pub(super) fn build_if_sourced<C: DocumentCursor>(c: &C) -> Option<PosNode> {
+    pub(super) fn is_sourced_cursor<C: DocumentCursor>(c: &C) -> bool {
         let tok = c.document_token();
-        (!c.canonicalize_numbers()
+        !c.canonicalize_numbers()
             && !ambient_json_sourced()
             && !dom_roots::owns_document(tok)
-            && !owns_throwaway(tok))
-        .then(|| {
+            && !owns_throwaway(tok)
+    }
+
+    pub(super) fn build_if_sourced<C: DocumentCursor>(c: &C) -> Option<PosNode> {
+        is_sourced_cursor(c).then(|| {
             let mut budget = MAX_POS_NODES;
             build_tree(c, 0, &mut budget)
         })
@@ -17275,7 +17315,19 @@ mod update_pos {
     ) -> Result<Option<(usize, usize)>, EvalError> {
         Ok(None)
     }
+    pub(super) fn is_fresh_expr(_: &Expr) -> bool {
+        true
+    }
     pub(super) fn has_lost(_: &NodePos) -> bool {
+        false
+    }
+    pub(super) fn has_lost_at(_: &NodePos, _: &[(Rc<OwnedValue>, OwnedValue)]) -> bool {
+        false
+    }
+    pub(super) fn lost_root() -> Option<Rc<NodePos>> {
+        None
+    }
+    pub(super) fn is_sourced_cursor<C: DocumentCursor>(_: &C) -> bool {
         false
     }
 
@@ -17343,6 +17395,38 @@ fn is_rebuild_pos_stage(stage: &Expr) -> bool {
     )
 }
 
+fn loses_child_positions(stage: &Expr) -> bool {
+    matches!(
+        strip_parens(stage),
+        Expr::Array(_)
+            | Expr::Object(_)
+            | Expr::Builtin(
+                Builtin::Sort
+                    | Builtin::SortBy(_)
+                    | Builtin::GroupBy(_)
+                    | Builtin::Flatten
+                    | Builtin::FlattenDepth(_)
+                    | Builtin::Shuffle
+                    | Builtin::Map(_)
+                    | Builtin::MapValues(_)
+                    | Builtin::Filter(_)
+            )
+    )
+}
+
+fn keep_lost_pos_after_slice<V: DocumentValue>(vid: &mut OwnedIdentity<V>, src: &OwnedIdentity<V>) {
+    if src
+        .pos_tree
+        .as_deref()
+        .is_some_and(|t| update_pos::has_lost_at(t, &src.ancestors))
+    {
+        if let Some(tree) = update_pos::lost_root() {
+            vid.pos_tree = Some(tree);
+            vid.meta |= META_POS;
+        }
+    }
+}
+
 /// Whether `update_pos` currently holds an active position tree on its stack (#9645).
 pub(crate) fn update_pos_active() -> bool {
     update_pos::active()
@@ -17379,7 +17463,9 @@ fn owned_identity_update_pos_value<V: DocumentValue>(
     builtin: &Builtin,
     id: &OwnedIdentity<V>,
 ) -> Result<Option<OwnedValue>, EvalError> {
-    if id.is_unplaced() || !matches!(builtin, Builtin::Line | Builtin::Column) {
+    if !matches!(builtin, Builtin::Line | Builtin::Column)
+        || (id.is_unplaced() && !id.pos_tree.as_deref().is_some_and(update_pos::has_lost))
+    {
         return Ok(None);
     }
     if let Some(tree) = id.pos_tree.as_deref().filter(|_| id.uses_pos_tree(builtin)) {
@@ -75526,7 +75612,8 @@ impl<V: DocumentValue> OwnedIdentity<V> {
                     0
                 }
                 | if self.pos_tree.is_some()
-                    && !self.is_unplaced()
+                    && (!self.is_unplaced()
+                        || self.pos_tree.as_deref().is_some_and(update_pos::has_lost))
                     && self.meta & (META_POS | META_CHILD) != 0
                 {
                     META_POS | META_CHILD
@@ -77670,6 +77757,7 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
                     vid.origin_src.clone_from(&id.origin_src);
                     vid.apply_yq_replace_at_parent();
                     vid = vid.rebuilt().without_meta();
+                    keep_lost_pos_after_slice(&mut vid, id);
                     if let (Some(src), Some(range)) =
                         (slice_source.as_deref(), slice_range.clone())
                     {
@@ -78388,6 +78476,7 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                                 vid.origin_src.clone_from(&target_id.origin_src);
                                 vid.apply_yq_replace_at_parent();
                                 vid = vid.rebuilt().without_meta();
+                                keep_lost_pos_after_slice(&mut vid, target_id);
                                 if let (Some(src), Some(range)) =
                                     (slice_source.as_deref(), slice_range.clone())
                                 {
@@ -78402,6 +78491,7 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                             if S::TAG == EvalTag::Yq {
                                 vid.apply_yq_replace_at_parent();
                                 vid = vid.rebuilt().without_meta();
+                                keep_lost_pos_after_slice(&mut vid, target_id);
                                 if let (Some(src), Some(range)) =
                                     (slice_source.as_deref(), slice_range.clone())
                                 {
@@ -79487,7 +79577,8 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
                     && id.ancestors.is_empty()
                     && !out_id.exact_meta_cursor
                     && (out_id.meta & META_CHILD != 0
-                        || crate::jq::eval::is_assignment_expr(stage));
+                        || crate::jq::eval::is_assignment_expr(stage)
+                        || (S::TAG == EvalTag::Yq && loses_child_positions(stage)));
                 if let Some(t) = out_id.pos_tree.as_deref().cloned().or_else(|| {
                     need.then(|| out_id.base.as_ref().and_then(update_pos::build_if_sourced))
                         .flatten()
@@ -79506,13 +79597,34 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
                     let io = (value, output);
                     out_id.pos_tree = Some(update_pos::transform_at(t, a, stage, io, r, settled));
                 }
-            } else if S::TAG == EvalTag::Yq && is_rebuild_pos_stage(stage) {
-                if let Some(t) = out_id.pos_tree.as_deref().cloned() {
-                    let r = out_id.ancestors.is_empty()
-                        && out_id.base.is_none_or(|b| b.document_parent().is_none());
-                    let (a, io) = (&out_id.ancestors, (value, output));
-                    out_id.pos_tree = Some(update_pos::transform_at(t, a, stage, io, r, None));
-                    out_id.meta |= META_POS | META_CHILD;
+            } else if S::TAG == EvalTag::Yq
+                && (is_rebuild_pos_stage(stage)
+                    || (loses_child_positions(stage) && !update_pos::is_fresh_expr(stage)))
+            {
+                let lost = if is_rebuild_pos_stage(stage) {
+                    out_id.pos_tree.as_deref().cloned().map(|t| {
+                        let r = out_id.ancestors.is_empty()
+                            && out_id.base.is_none_or(|b| b.document_parent().is_none());
+                        update_pos::transform_at(
+                            t,
+                            &out_id.ancestors,
+                            stage,
+                            (value, output),
+                            r,
+                            None,
+                        )
+                    })
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    let sourced = id.pos_tree.is_some()
+                        || id.base.as_ref().is_some_and(update_pos::is_sourced_cursor);
+                    (want_pos && sourced).then(update_pos::lost_root).flatten()
+                });
+                if let Some(tree) = lost {
+                    out_id.pos_tree = Some(tree);
+                    out_id.meta |= META_POS;
                 }
             }
             out_id
@@ -83993,19 +84105,38 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                     // enclosing update installed.
                     match id.update_base(stage) {
                         Ok(path) if S::TAG == EvalTag::Yq && id.is_unplaced() => {
-                            let _no_pos = update_pos::suspend();
+                            let _pos = match id.pos_tree.as_deref() {
+                                Some(tree) if update_pos::has_lost(tree) => {
+                                    update_pos::enter_tree(stage_expr, tree, &path)
+                                }
+                                _ => update_pos::suspend(),
+                            };
                             with_unplaced_update_base(path, || run(&mut emit))
                         }
                         Ok(path) => {
                             let _pos = (S::TAG == EvalTag::Yq
                                 && matches!(strip_parens(stage), Expr::Update { .. }))
                             .then(|| {
-                                if id.meta & META_POS == 0 {
-                                    update_pos::suspend()
-                                } else if let Some(tree) = id.pos_tree.as_deref() {
+                                if let Some(tree) = id.pos_tree.as_deref() {
                                     let prefix =
                                         &path[..path.len().saturating_sub(id.ancestors.len())];
                                     update_pos::enter_tree(stage_expr, tree, prefix)
+                                } else if id.meta & META_POS == 0 {
+                                    if matches!(
+                                        id.slice_members.as_deref(),
+                                        Some(SliceMembers::Range { .. })
+                                    ) && id
+                                        .base
+                                        .as_ref()
+                                        .is_some_and(update_pos::is_sourced_cursor)
+                                    {
+                                        if let Some(tree) = update_pos::lost_root() {
+                                            return update_pos::enter_tree(
+                                                stage_expr, &tree, &path,
+                                            );
+                                        }
+                                    }
+                                    update_pos::suspend()
                                 } else {
                                     update_pos::enter_bridge(
                                         stage_expr,
@@ -84063,6 +84194,25 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
     let has_meta = |p: &Expr| {
         expr_reads_any_node_metadata(p)
             || (id.has_yq_exact_node() && expr_reads_any_yq_node_getter(p))
+    };
+    let slice_lost_tree = (id.pos_tree.is_none()
+        && matches!(
+            id.slice_members.as_deref(),
+            Some(SliceMembers::Range { .. })
+        )
+        && id.base.as_ref().is_some_and(update_pos::is_sourced_cursor))
+    .then(update_pos::lost_root)
+    .flatten();
+    let lost_id;
+    let id = match slice_lost_tree {
+        Some(tree) => {
+            let mut next = id.clone();
+            next.pos_tree = Some(tree);
+            next.meta |= META_POS | META_CHILD;
+            lost_id = next;
+            &lost_id
+        }
+        None => id,
     };
     let has_lost = id.pos_tree.as_deref().is_some_and(update_pos::has_lost);
     let resolve = |p: &Expr| {
@@ -84352,8 +84502,8 @@ fn resolve_yq_selected_target<V: DocumentValue>(
     let last = stages.iter().rposition(reads_pos)?;
     let (selecting, rest) = stages.split_at(last + 1);
     let mut descended = false;
-    let mut non_strict = false;
-    let resolvable = matches!(rest, [] | [Expr::Field(_)])
+    let mut non_strict = !matches!(rest, [] | [Expr::Field(_)]);
+    let resolvable = (!non_strict || has_lost)
         && selecting.iter().all(|stage| match stage {
             Expr::Identity => true,
             // Not after a `..`, below which a step gives parents after what is below them.
@@ -84364,11 +84514,21 @@ fn resolve_yq_selected_target<V: DocumentValue>(
                 non_strict = true;
                 true
             }
+            Expr::Comma(_) | Expr::IndexExpr { .. } | Expr::SliceExpr { .. } if has_lost => {
+                non_strict = true;
+                owned_identity_pipe_supported(core::slice::from_ref(stage))
+            }
             Expr::RecursiveDescent => !core::mem::replace(&mut descended, true),
             Expr::Builtin(Builtin::Select(cond)) => {
-                expr_node_metadata_bits(cond) & !META_POS == 0
-                    && asks_own_pos(cond)
-                    && owned_identity_pipe_supported(core::slice::from_ref(stage))
+                let strict_cond =
+                    expr_node_metadata_bits(cond) & !META_POS == 0 && asks_own_pos(cond);
+                if !strict_cond {
+                    if !has_lost {
+                        return false;
+                    }
+                    non_strict = true;
+                }
+                owned_identity_pipe_supported(core::slice::from_ref(stage))
             }
             _ => false,
         });
@@ -84415,8 +84575,15 @@ fn resolve_yq_selected_target<V: DocumentValue>(
         )
     });
     if let Flow::Escaped(control) = flow {
-        *escaped.borrow_mut() = Some(control);
-        return Some(path.clone());
+        let refusal = matches!(
+            &control,
+            Control::Error(e) if e.is_uncatchable_at_value_position()
+        );
+        if !non_strict || refusal {
+            *escaped.borrow_mut() = Some(control);
+            return Some(path.clone());
+        }
+        return None;
     }
     if !exact || (has_lost && (!no_anchors || non_strict)) {
         return None;
@@ -86003,6 +86170,18 @@ fn owned_identity_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
             oid.origin_src.clone_from(&id.origin_src);
         }
         Some(YqOriginEffect::KeepNode) | None => {}
+    }
+    if S::TAG == EvalTag::Yq
+        && want_pos
+        && oid.meta & META_POS == 0
+        && (is_rebuild_pos_stage(stage)
+            || (loses_child_positions(stage) && !update_pos::is_fresh_expr(stage)))
+        && update_pos::is_sourced_cursor(&cursor)
+    {
+        if let Some(tree) = update_pos::lost_root() {
+            oid.pos_tree = Some(tree);
+            oid.meta |= META_POS;
+        }
     }
     Ok(Some(oid))
 }
