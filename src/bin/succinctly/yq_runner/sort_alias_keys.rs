@@ -2,16 +2,38 @@
 //!
 //! The evaluator sorts the text a key resolves to and holds no anchor names; a result's
 //! [`CommentTree`] does, so the mappings are put in yq's order here, against the tree that prints
-//! them. A later stage may add a key, which yq leaves where the write put it, so only two shapes are
-//! covered: the run of `sort_keys` stages the filter ends with, and an update that sorts its node
-//! and then only writes fields, or only deletes (`with(.a; sort_keys(.) | .z = 1)`).
+//! them. Keys added by a write after the sort (or deleted after it and written back) stay last.
 
 use std::collections::HashMap;
 
 use succinctly::jq::eval_generic::{AnchorMark, CommentTree};
-use succinctly::jq::{Builtin, Expr, ObjectMap, OwnedValue, MAX_VALUE_TREE_DEPTH};
+use succinctly::jq::{Builtin, Expr, MetaSlot, ObjectMap, OwnedValue, MAX_VALUE_TREE_DEPTH};
 
 use super::{values_render_identically, ResultWithComments};
+
+const MAX_TARGET_PATHS: usize = 64;
+
+/// Whether `expr` contains any `sort_keys` call.
+pub(crate) fn expr_sorts_keys(expr: &Expr) -> bool {
+    succinctly::jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::SortKeys(_)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step<'a> {
+    Field(&'a str),
+    Index(i64),
+    Iterate,
+    Descent,
+}
+
+#[derive(Default)]
+struct KeyMods<'a> {
+    pre: Vec<(&'a str, bool)>,
+    post_del: Vec<&'a str>,
+    may_add: bool,
+    bad_del: bool,
+    exploded: bool,
+}
 
 /// The keys a sorted mapping held when it was sorted.
 #[derive(Clone, Copy)]
@@ -19,31 +41,44 @@ enum Held<'a> {
     /// Every key it has now: nothing ran after the sort.
     All,
     /// The keys of this node of the input document, if it has one.
-    Input(Option<&'a OwnedValue>),
+    Input(Option<&'a OwnedValue>, &'a KeyMods<'a>),
 }
 
 impl Held<'_> {
     fn field(self, name: &str) -> Self {
         match self {
             Self::All => Self::All,
-            Self::Input(node) => Self::Input(node.and_then(|node| node.as_object()?.get(name))),
+            Self::Input(node, mods) => {
+                Self::Input(node.and_then(|node| node.as_object()?.get(name)), mods)
+            }
         }
     }
 
     fn at_index(self, at: usize) -> Self {
         match self {
             Self::All => Self::All,
-            Self::Input(node) => Self::Input(node.and_then(|node| node.as_array()?.get(at))),
+            Self::Input(node, mods) => {
+                Self::Input(node.and_then(|node| node.as_array()?.get(at)), mods)
+            }
         }
     }
 
     fn contains(self, key: &str) -> bool {
-        match self {
-            Self::All => true,
-            Self::Input(node) => node
-                .and_then(OwnedValue::as_object)
-                .is_some_and(|map| map.contains_key(key)),
+        let Self::Input(node, mods) = self else {
+            return true;
+        };
+        if mods.post_del.contains(&key) {
+            return false;
         }
+        let mut present = node
+            .and_then(OwnedValue::as_object)
+            .is_some_and(|map| map.contains_key(key));
+        for &(pre_key, added) in &mods.pre {
+            if pre_key == key {
+                present = added;
+            }
+        }
+        present
     }
 }
 
@@ -56,25 +91,15 @@ pub(super) fn sort_alias_keys(
     input: Option<&OwnedValue>,
     docs: &mut [ResultWithComments],
 ) {
-    let mut stages = Vec::new();
-    push_stages(expr, &mut stages);
-    let mut targets: Vec<_> = stages
-        .iter()
-        .rev()
-        .copied()
-        .map_while(sorted_target)
-        .collect();
-    let mut held = Held::All;
-    // A stage ahead of the update could add a key that the input does not have.
-    if let ([only], Some(input), true) = (&stages[..], input, targets.is_empty()) {
-        if let Some(steps) = sorted_then_written(only) {
-            targets.push(steps);
-            held = Held::Input(Some(input));
-        }
-    }
+    let actions = build_plan(expr, input);
     for (value, tree) in docs.iter_mut() {
         let mut changed = false;
-        for steps in &targets {
+        for (steps, mods) in &actions {
+            let held = if mods.may_add {
+                Held::Input(input, mods)
+            } else {
+                Held::All
+            };
             walk(value, tree, steps, held, &mut changed, 0);
         }
         if changed {
@@ -157,51 +182,85 @@ fn equal_but_for_key_order(a: &OwnedValue, b: &OwnedValue, depth: usize) -> bool
     }
 }
 
-/// The path, from the stage's input, of the mappings `stage` sorts: `sort_keys(p)`, or
-/// `p |= sort_keys(q)`. `None` for any other stage, or a path that is not only navigation.
-fn sorted_target(stage: &Expr) -> Option<Vec<&Expr>> {
-    let mut steps = Vec::new();
-    match stage {
-        Expr::Paren(inner) => sorted_target(inner),
+type SortSpec<'a> = (Vec<Vec<Step<'a>>>, Vec<&'a Expr>, Vec<&'a Expr>);
+
+fn build_plan<'a>(expr: &'a Expr, input: Option<&OwnedValue>) -> Vec<(Vec<Step<'a>>, KeyMods<'a>)> {
+    let mut stages = Vec::new();
+    push_stages(expr, &mut stages);
+    let mut actions = Vec::new();
+    for (idx, stage) in stages.iter().enumerate() {
+        let Some((targets, pre, post)) = stage_sort_spec(stage) else {
+            continue;
+        };
+        if stages[..idx]
+            .iter()
+            .chain(&pre)
+            .any(|st| has_meta(st, true))
+        {
+            continue;
+        }
+        for target in targets {
+            let mut mods = KeyMods::default();
+            if !record_stages(&post, &[], false, &mut mods)
+                || !record_stages(&stages[idx + 1..], &target, false, &mut mods)
+            {
+                continue;
+            }
+            let outer_ok = !mods.may_add
+                || (input.is_some()
+                    && !mods.bad_del
+                    && record_stages(&stages[..idx], &target, true, &mut mods));
+            if outer_ok && record_stages(&pre, &[], true, &mut mods) {
+                actions.push((target, mods));
+            }
+        }
+    }
+    actions
+}
+
+fn stage_sort_spec(stage: &Expr) -> Option<SortSpec<'_>> {
+    match unwrap_parens(stage) {
         Expr::Builtin(Builtin::SortKeys(Some(path))) => {
-            push_steps(path, &mut steps).then_some(steps)
+            Some((target_paths(path)?, Vec::new(), Vec::new()))
         }
         Expr::Update { path, filter } => {
-            if !push_steps(path, &mut steps) {
-                return None;
+            let bases = target_paths(path)?;
+            if let Some((inner, pre, post)) = stage_sort_spec(filter) {
+                if pre.is_empty() && post.is_empty() {
+                    let mut out = Vec::new();
+                    for base in &bases {
+                        for tail in &inner {
+                            if out.len() >= MAX_TARGET_PATHS {
+                                return None;
+                            }
+                            out.push(base.iter().chain(tail).copied().collect());
+                        }
+                    }
+                    return Some((out, Vec::new(), Vec::new()));
+                }
             }
-            steps.extend(sorted_target(filter)?);
-            Some(steps)
+            let mut body = Vec::new();
+            push_stages(filter, &mut body);
+            let at = body.iter().rposition(|part| {
+                matches!(
+                    unwrap_parens(part),
+                    Expr::Builtin(Builtin::SortKeys(Some(arg)))
+                        if matches!(unwrap_parens(arg), Expr::Identity)
+                )
+            })?;
+            let post = body.split_off(at + 1);
+            body.pop();
+            Some((bases, body, post))
         }
         _ => None,
     }
 }
 
-/// The path of the mapping `stage` sorts and then writes: `p |= (sort_keys(.) | .z = 1)`, which
-/// `with` reads as too. The writes after the sort must all assign below a field, or all delete below
-/// one, so that no key the mapping held moves (one deleted and written again would be appended) and
-/// the sorted node stays where the input has it. A `..` or `...` path is refused.
-fn sorted_then_written(stage: &Expr) -> Option<Vec<&Expr>> {
-    let Expr::Update { path, filter } = stage else {
-        return None;
-    };
-    let mut steps = Vec::new();
-    let descends = |step: &&Expr| {
-        matches!(
-            step,
-            Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys
-        )
-    };
-    if !push_steps(path, &mut steps) || steps.iter().any(descends) {
-        return None;
+fn unwrap_parens(mut expr: &Expr) -> &Expr {
+    while let Expr::Paren(inner) = expr {
+        expr = inner;
     }
-    let mut body = Vec::new();
-    push_stages(filter, &mut body);
-    let (first, writes) = body.split_first()?;
-    let sorts_itself = sorted_target(first).is_some_and(|inner| inner.is_empty());
-    let keeps_order = writes.iter().all(|write| assigns_a_field(write))
-        || writes.iter().all(|write| deletes_a_field(write));
-    (sorts_itself && keeps_order).then_some(steps)
+    expr
 }
 
 /// The stages of `expr` in the order they run, through parentheses and nested pipes. `.` is left
@@ -219,40 +278,170 @@ fn push_stages<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
     }
 }
 
-fn assigns_a_field(stage: &Expr) -> bool {
-    match stage {
-        Expr::Assign { path, .. }
-        | Expr::Update { path, .. }
-        | Expr::CompoundAssign { path, .. }
-        | Expr::AlternativeAssign { path, .. } => starts_at_a_field(path),
-        _ => false,
+fn is_static(steps: &[Step<'_>]) -> bool {
+    steps
+        .iter()
+        .all(|st| matches!(st, Step::Field(_) | Step::Index(0..)))
+}
+
+/// Whether a write/delete at `steps` may overwrite or delete a mapping reached by `target` (or an
+/// ancestor of one). A literal scalar write under root `..` (`sort_keys(..) | .d = 1`) cannot
+/// overwrite a mapping with an unsorted alias-key mapping.
+fn steps_may_hit_target(target: &[Step<'_>], steps: &[Step<'_>], scalar_write: bool) -> bool {
+    if target.is_empty() || (target == [Step::Descent] && scalar_write) {
+        return false;
     }
+    for (&t_step, &w_step) in target.iter().zip(steps) {
+        let alias = match (t_step, w_step) {
+            (Step::Field(a), Step::Field(b)) => a == b,
+            (Step::Index(a), Step::Index(b)) => a == b || a < 0 || b < 0,
+            (Step::Field(_), Step::Index(_)) | (Step::Index(_), Step::Field(_)) => false,
+            _ => true,
+        };
+        if !alias {
+            return false;
+        }
+        if t_step == Step::Descent || w_step == Step::Descent {
+            return true;
+        }
+    }
+    steps.len() <= target.len()
 }
 
-/// `del(.m)`, not `del(.)` or `del(select(..))`, which can remove the sorted node and shift the
-/// list items after it.
-fn deletes_a_field(stage: &Expr) -> bool {
-    matches!(stage, Expr::Builtin(Builtin::Del(path)) if starts_at_a_field(path))
+fn record_stages<'a>(
+    stages: &[&'a Expr],
+    target: &[Step<'a>],
+    before: bool,
+    mods: &mut KeyMods<'a>,
+) -> bool {
+    let target_static = is_static(target);
+    let is_lit = |expr| matches!(unwrap_parens(expr), Expr::Literal(_));
+    for &stage in stages {
+        if !before && mods.exploded && expr_sorts_keys(stage) {
+            return false;
+        }
+        let (path, is_del, scalar_write) = match unwrap_parens(stage) {
+            Expr::Identity => continue,
+            Expr::Pipe(ps) if ps.iter().all(|p| record_stages(&[p], target, before, mods)) => {
+                continue;
+            }
+            Expr::MetaAssign { slot, .. } if *slot == MetaSlot::Explode && !before => {
+                mods.exploded = true;
+                continue;
+            }
+            Expr::Builtin(Builtin::SortKeys(Some(p))) => {
+                let Some(ps) = target_paths(p) else {
+                    return false;
+                };
+                if !before
+                    && (mods.may_add || !mods.post_del.is_empty() || mods.bad_del)
+                    && (target.is_empty()
+                        || ps.iter().any(|s| steps_may_hit_target(target, s, false)))
+                {
+                    return false;
+                }
+                continue;
+            }
+            Expr::Assign { path, value }
+            | Expr::CompoundAssign { path, value, .. }
+            | Expr::AlternativeAssign { path, value }
+                if !has_meta(value, false) =>
+            {
+                (path, false, is_lit(value))
+            }
+            Expr::Update { path, filter } if !has_meta(filter, false) => {
+                (path, false, is_lit(filter))
+            }
+            Expr::Builtin(Builtin::Del(path)) => (path, true, false),
+            _ => return false,
+        };
+        let Some(paths) = target_paths(path) else {
+            return false;
+        };
+        if paths.is_empty()
+            || !paths
+                .iter()
+                .all(|st| matches!(st.first(), Some(Step::Field(_))))
+        {
+            return false;
+        }
+        for steps in paths {
+            let steps_static = is_static(&steps);
+            if (before && (!target_static || !steps_static))
+                || (is_del && !matches!(steps.last(), Some(Step::Field(_))))
+                || steps_may_hit_target(target, &steps, scalar_write)
+            {
+                return false;
+            }
+            if !is_del && !before {
+                mods.may_add = true;
+                continue;
+            }
+            let len_ok = if is_del {
+                steps.len() == target.len() + 1
+            } else {
+                steps.len() > target.len()
+            };
+            if target_static && steps_static && steps.starts_with(target) && len_ok {
+                if let Step::Field(key) = steps[target.len()] {
+                    if before {
+                        mods.pre.push((key, !is_del));
+                    } else {
+                        mods.post_del.push(key);
+                    }
+                }
+            } else if is_del && !before && (!target_static || !steps_static) {
+                mods.bad_del = true;
+            }
+        }
+    }
+    true
 }
 
-fn starts_at_a_field(path: &Expr) -> bool {
-    let mut steps = Vec::new();
-    push_steps(path, &mut steps) && matches!(steps.first(), Some(Expr::Field(_)))
+fn has_meta(expr: &Expr, only_explode: bool) -> bool {
+    succinctly::jq::walk::any_subexpr(expr, &mut |sub| {
+        matches!(sub, Expr::MetaAssign { slot, .. } if *slot == MetaSlot::Explode)
+            || (!only_explode
+                && matches!(
+                    sub,
+                    Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_) | Builtin::Empty)
+                ))
+    })
 }
 
-fn push_steps<'e>(path: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
+fn target_paths(path: &Expr) -> Option<Vec<Vec<Step<'_>>>> {
+    let mut paths = vec![Vec::new()];
+    push_target_paths(path, &mut paths).then_some(paths)
+}
+
+fn push_target_paths<'e>(path: &'e Expr, out: &mut Vec<Vec<Step<'e>>>) -> bool {
+    let push_all = |out: &mut Vec<Vec<Step<'e>>>, step: Step<'e>| {
+        for target in out {
+            target.push(step);
+        }
+        true
+    };
     match path {
         Expr::Identity => true,
-        Expr::Field(_)
-        | Expr::Index { .. }
-        | Expr::Iterate
-        | Expr::RecursiveDescent
-        | Expr::RecursiveDescentWithKeys => {
-            out.push(path);
+        Expr::Field(name) => push_all(out, Step::Field(name.as_str())),
+        Expr::Index { idx, .. } => push_all(out, Step::Index(*idx)),
+        Expr::Iterate => push_all(out, Step::Iterate),
+        Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys => push_all(out, Step::Descent),
+        Expr::Paren(inner) | Expr::Optional(inner) => push_target_paths(inner, out),
+        Expr::Pipe(parts) => parts.iter().all(|part| push_target_paths(part, out)),
+        Expr::Comma(items) if !items.is_empty() => {
+            let bases = std::mem::take(out);
+            for item in items {
+                let mut branch = bases.clone();
+                if !push_target_paths(item, &mut branch)
+                    || out.len().saturating_add(branch.len()) > MAX_TARGET_PATHS
+                {
+                    return false;
+                }
+                out.extend(branch);
+            }
             true
         }
-        Expr::Paren(inner) | Expr::Optional(inner) => push_steps(inner, out),
-        Expr::Pipe(parts) => parts.iter().all(|part| push_steps(part, out)),
         _ => false,
     }
 }
@@ -262,7 +451,7 @@ fn push_steps<'e>(path: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
 fn walk(
     value: &mut OwnedValue,
     tree: &CommentTree,
-    steps: &[&Expr],
+    steps: &[Step<'_>],
     held: Held<'_>,
     changed: &mut bool,
     depth: usize,
@@ -270,26 +459,26 @@ fn walk(
     if depth >= MAX_VALUE_TREE_DEPTH {
         return; // patchcov: coverage tolerate-line reason="defensive: OwnedValue nesting is bounded by MAX_VALUE_TREE_DEPTH (#9174)"
     }
-    let Some((step, rest)) = steps.split_first() else {
+    let Some((&step, rest)) = steps.split_first() else {
         if let OwnedValue::Object(map) = value {
             *changed |= reorder(map, tree, held);
         }
         return;
     };
-    match *step {
-        Expr::Field(name) => {
+    match step {
+        Step::Field(name) => {
             if let OwnedValue::Object(map) = value {
-                if let Some(child) = map.get_mut(name.as_str()) {
+                if let Some(child) = map.get_mut(name) {
                     let held = held.field(name);
                     walk(child, tree.field(name), rest, held, changed, depth + 1);
                 }
             }
         }
-        Expr::Index { idx, .. } => {
+        Step::Index(idx) => {
             if let OwnedValue::Array(items) = value {
                 let mut items = items.make_vec();
                 let back = usize::try_from(idx.unsigned_abs()).unwrap_or(usize::MAX);
-                let at = if *idx < 0 {
+                let at = if idx < 0 {
                     items.len().checked_sub(back)
                 } else {
                     Some(back)
@@ -302,11 +491,11 @@ fn walk(
                 }
             }
         }
-        Expr::Iterate => for_each_child(value, tree, held, |child, sub, held| {
+        Step::Iterate => for_each_child(value, tree, held, |child, sub, held| {
             walk(child, sub, rest, held, changed, depth + 1);
         }),
-        // `..` or `...`: the node itself, then the same from each child.
-        _ => {
+        // `..` or `...`: each child, then the node itself.
+        Step::Descent => {
             for_each_child(value, tree, held, |child, sub, held| {
                 walk(child, sub, steps, held, changed, depth + 1);
             });

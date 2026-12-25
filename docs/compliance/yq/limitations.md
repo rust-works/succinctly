@@ -579,14 +579,12 @@ b: &x 1
 ```
 
 **`sort_keys` orders an alias key by its anchor's name ([#9174](https://github.com/rust-works/succinctly/issues/9174)).**
-This holds for the `sort_keys` stages a filter ends with, on YAML, props and XML output, where the path is navigation only (`sort_keys(.a[])`, `sort_keys(..)`, `.a |= sort_keys(.)`, `with(.a; sort_keys(.))`).
-A `.` stage changes nothing and is not counted, so `sort_keys(.a) | .` is covered too.
-It also holds where the whole filter is one update that sorts its node first and then only assigns below fields, or only deletes below fields, and whose path has no `..` or `...` (`with(.a; sort_keys(.) | .z = 1)`, `.a |= (sort_keys(.) | del(.m))`), with an added key staying last as in yq.
+This holds on YAML, JSON, props and XML output for navigation and comma paths (`sort_keys(.a[])`, `sort_keys(..)`, `sort_keys(.a, .b)`, `.a |= sort_keys(.)`, `with(.a; sort_keys(.))`), followed by `.`, `explode`, field writes, or field deletes (`sort_keys(..) | explode(.)`, `sort_keys(..) | .d = 1`, `sort_keys(.e) | del(.e.m) | .e.m = 9`).
+It also holds for an update whose body sorts `.` beside field writes or field deletes (`with(.e; .z = 1 | sort_keys(.) | del(.m) | .m = 9)`, `.. |= (sort_keys(.) | .z = 1)`), alone or beside other stages, with added or deleted-and-re-added keys staying last as in yq.
 Where two keys sort as one name (`{b: &b x, *b : 2}`, or two aliases of one anchor) yq v4.53.3 writes one entry over the other (`{*b: 2, *b: 2}`), and succinctly keeps both (rule 4(b)).
 An alias key that the sorted output would leave before its anchor, or without it, prints its text in the same position (rule 4(a)).
 An alias that the filter rebinds to its anchor's value with only the key order changed may print `*m`, where yq expands it.
-Anything other than the covered forms is still ordered by the key's text, for example an update body of another shape (`.a |= (sort_keys(.) | del(.m) | .z = 1)`, `.a |= (.z = 1 | sort_keys(.) | .y = 2)`, `.a |= (sort_keys(.) | del(select(.t == 1)))`, `.. |= (sort_keys(.) | .z = 1)`), that update beside another stage (`.d = 1 | with(.a; sort_keys(.) | .z = 1)`), a comma of paths or filters (`sort_keys(.a, .b)`, `sort_keys(.a), sort_keys(.b)`), `sort_keys(.a // .b)`, `sort_keys(.a) | .`, and a path through a value alias (`sort_keys(.b.x)` where `b: *m`).
-The same holds for a sort behind a navigation (`.e | sort_keys(.)`, which also prints the keys as text), on a built value (`[.e] | sort_keys(..)`, `.x = .e | sort_keys(..)`), followed by another stage (`sort_keys(..) | .d = 1`), along a path that selects, on a mapping with a repeated key, under `-o=json`, and `explode` after the sort.
+Anything other than the covered forms is still ordered by the key's text, for example an update body that deletes its own node or selects (`.a |= (sort_keys(.) | del(select(.t == 1)))`), a comma of filters (`sort_keys(.a), sort_keys(.b)`), `sort_keys(.a // .b)`, a path through a value alias (`sort_keys(.b.x)` where `b: *m`), a sort behind a navigation (`.e | sort_keys(.)`, which also prints the keys as text), on a built or collected value (`[.e] | sort_keys(..)`, `.x = .e | sort_keys(..)`), along a path that selects, or on a mapping with a repeated key.
 
 **A mapping key's anchor rides the same machinery
 ([#2598](https://github.com/rust-works/succinctly/issues/2598)).** A key's `&k` is recorded

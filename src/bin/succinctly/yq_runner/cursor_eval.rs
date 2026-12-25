@@ -1521,8 +1521,9 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let keep_merge_tree = !succinctly::yaml::merge_anchor_to_spec()
         && (succinctly::yaml::may_hold_merge_keys(cursor) || prints_loaded_document(expr));
     let snapshot_overridden = pristine_override.is_some();
-    let takes_snapshot =
-        (need_comments || writes_tag(expr) || keep_merge_tree) && is_alias_sensitive_assign(expr);
+    let sorts_alias_keys = has_aliases && sort_alias_keys::expr_sorts_keys(expr);
+    let takes_snapshot = (need_comments || writes_tag(expr) || keep_merge_tree || sorts_alias_keys)
+        && is_alias_sensitive_assign(expr);
     let pruned = takes_snapshot && !snapshot_overridden && prune_silent_subtrees();
     let sparse_fields = pruned && uses_sparse_presentation(expr);
     let presentation_sync_ctx = match takes_snapshot.then(|| match pristine_override {
@@ -2224,6 +2225,13 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     }
 
+    // #9174: `sort_keys` orders an alias key by its anchor's name, which only the trees hold.
+    // Before metadata writes (`explode` clears key aliases) and held-comment placement.
+    if sorts_alias_keys {
+        let pristine = presentation_sync_ctx.as_ref().map(|(value, _)| value);
+        sort_alias_keys::sort_alias_keys(expr, pristine, &mut docs);
+    }
+
     // Apply every `PATH <slot> = value` write resolved above (#798) into
     // each result document's own reconciled tree -- same "mutate the
     // already-reconciled tree in place" timing as `propagate_assign_alias_marks`
@@ -2275,13 +2283,6 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         if unwrap_bare_scalars {
             unwrap_bare_scalar_tree(value, comments, true);
         }
-    }
-
-    // #9174: `sort_keys` orders an alias key by its anchor's name, which only the trees hold.
-    // Before the held comments are placed, which goes by the order the nodes print in.
-    if need_comments && has_aliases {
-        let pristine = presentation_sync_ctx.as_ref().map(|(value, _)| value);
-        sort_alias_keys::sort_alias_keys(expr, pristine, &mut docs);
     }
 
     // A line comment yq's encoder cannot write on its node's line waits for a later one (#4377,
