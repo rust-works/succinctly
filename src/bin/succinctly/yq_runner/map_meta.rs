@@ -97,9 +97,22 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
         }
         docs
     };
+    let maybe_aliased = cursor.index().has_aliases() || !prefix.is_empty();
+    let keep_style = flags.need_comments || !tail.is_empty();
     let mut out_docs = Vec::with_capacity(docs.len());
     for (mut val, mut tree) in docs {
+        let aliased = maybe_aliased && (holds_alias_mark(&tree) || holds_merge_record(&tree));
         match target {
+            MapMetaTarget::Direct(body) if aliased => {
+                if !AliasedMap::run(
+                    (&mut val, &mut tree),
+                    (&[], body, false),
+                    (sink, start, keep_style),
+                )? {
+                    return Ok(Some(Vec::new()));
+                }
+                out_docs.push((val, tree));
+            }
             MapMetaTarget::Direct(body) => {
                 match apply_map_meta_to_pair(body, val, tree, false, sink, start)? {
                     Some(pair) => out_docs.push(pair),
@@ -138,6 +151,16 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
                     continue;
                 }
                 for p in paths {
+                    if aliased {
+                        if !AliasedMap::run(
+                            (&mut val, &mut tree),
+                            (&p, body, true),
+                            (sink, start, keep_style),
+                        )? {
+                            return Ok(Some(Vec::new()));
+                        }
+                        continue;
+                    }
                     let Some(sv) = owned_value_at(&val, &p).cloned() else {
                         continue; // patchcov: coverage tolerate-line reason="defensive: earlier loop confirmed path exists"
                     };
@@ -175,6 +198,379 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
         }
     }
     Ok(Some(out_docs))
+}
+
+const MAP_META_INNER: ReindexEval = ReindexEval::Document(MAP_META_INNER_FLAGS);
+
+fn reads_style(expr: &Expr) -> bool {
+    jq::walk::contains_builtin(expr, |builtin| matches!(builtin, Builtin::Style))
+}
+
+fn is_in_place_write(stage: &Expr) -> bool {
+    count_meta_assigns(stage) == 0
+        && match strip_parens(stage) {
+            Expr::Assign { path, value } => {
+                !may_yield_its_input(path)
+                    || is_plain_literal(value)
+                    || matches!(strip_parens(value), Expr::Object(_) | Expr::Array(_))
+            }
+            Expr::Update { path, .. }
+            | Expr::CompoundAssign { path, .. }
+            | Expr::AlternativeAssign { path, .. }
+            | Expr::Builtin(Builtin::Del(path)) => !may_yield_its_input(path),
+            Expr::Builtin(Builtin::SortKeys(_)) => true,
+            _ => false,
+        }
+}
+
+fn lift_meta_target(base: Expr, target: &Expr) -> Expr {
+    match strip_parens(target) {
+        Expr::Identity => base,
+        Expr::Comma(xs) => Expr::comma(
+            xs.iter()
+                .map(|x| lift_meta_target(base.clone(), x))
+                .collect(),
+        ),
+        Expr::Pipe(ss) => Expr::pipe(core::iter::once(base).chain(ss.iter().cloned()).collect()),
+        other => Expr::pipe(vec![base, other.clone()]),
+    }
+}
+
+/// Evaluates `map(body)` in place against an aliased document so alias and `<<` merge writes
+/// reach their anchors and surviving aliases stay linked (#9455).
+struct AliasedMap<'a> {
+    val: &'a mut OwnedValue,
+    tree: &'a mut CommentTree,
+    keep_style: bool,
+    sink: &'a mut ErrorSink,
+    start: usize,
+    deferred: Vec<Expr>,
+}
+
+impl<'a> AliasedMap<'a> {
+    fn run(
+        (val, tree): (&'a mut OwnedValue, &'a mut CommentTree),
+        (path, body, keep): (&[MetaPathStep], &Expr, bool),
+        (sink, start, keep_style): (&'a mut ErrorSink, usize, bool),
+    ) -> Result<bool> {
+        Self {
+            val,
+            tree,
+            keep_style,
+            sink,
+            start,
+            deferred: Vec::new(),
+        }
+        .apply_at(path, body, keep)
+    }
+
+    fn eval_doc(&mut self, expr: &Expr, apply: bool) -> Result<bool> {
+        let mut res =
+            eval_with_reindexed_doc(self.val, self.tree, expr, self.sink, MAP_META_INNER)?;
+        if meta_failed(self.sink, self.start) {
+            return Ok(false);
+        }
+        if let (true, Some((nv, nt))) = (apply, res.pop()) {
+            (*self.val, *self.tree) = (nv, nt);
+        }
+        Ok(true)
+    }
+
+    fn flush_styles(&mut self) -> Result<bool> {
+        let styles = core::mem::take(&mut self.deferred);
+        if styles.is_empty() || !self.keep_style {
+            return Ok(true);
+        }
+        self.eval_doc(&Expr::pipe(styles), true)
+    }
+
+    fn style_snapshot(&mut self, want: bool) -> Result<Option<Option<ResultWithComments>>> {
+        if !want || self.deferred.is_empty() {
+            return Ok(Some(None));
+        }
+        if self.keep_style {
+            return Ok(self.flush_styles()?.then_some(None));
+        }
+        let expr = Expr::pipe(self.deferred.clone());
+        let mut res =
+            eval_with_reindexed_doc(self.val, self.tree, &expr, self.sink, MAP_META_INNER)?;
+        Ok((!meta_failed(self.sink, self.start)).then(|| res.pop()))
+    }
+
+    fn apply_meta(&mut self, cands: &[Vec<MetaPathStep>], stage: &Expr, end: bool) -> Result<bool> {
+        let (target, slot, value, is_update) = match stage {
+            Expr::MetaAssign {
+                target,
+                slot,
+                value,
+                is_update,
+            } => (target, *slot, value, *is_update),
+            _ => return Ok(true), // patchcov: coverage tolerate-line reason="unreachable: only called from Expr::MetaAssign arm"
+        };
+        if (matches!(slot, MetaSlot::Tag | MetaSlot::Explode)
+            || (self.keep_style && slot == MetaSlot::Style && is_update)
+            || reads_style(value))
+            && !self.flush_styles()?
+        {
+            return Ok(false);
+        }
+        let navs: Vec<Expr> = cands.iter().filter_map(|cand| nav_expr_of(cand)).collect();
+        let empty = navs.is_empty();
+        if empty && is_update {
+            return Ok(true);
+        }
+        let rhs = if is_update || empty || is_plain_literal(value) || reads_node_context(value) {
+            (**value).clone()
+        } else {
+            let mut picked = None;
+            for cand in cands {
+                if let Some(el) = owned_value_at(self.val, cand) {
+                    let at = AliasRead {
+                        tree: Some(self.tree),
+                        base: cand,
+                    };
+                    match meta_rhs_answer(el, value, at, self.sink) {
+                        Some(MetaRhsAnswer::Text(text)) => picked = picked.or(Some(text)),
+                        Some(MetaRhsAnswer::NoNode) => {}
+                        None => return Ok(false),
+                    }
+                }
+            }
+            Expr::Literal(Literal::String(picked.unwrap_or_default().into()))
+        };
+        let valid = matches!(strip_parens(&rhs), Expr::Literal(Literal::String(s)) if validate_style(s).is_some());
+        let target = Box::new(if empty {
+            Expr::Builtin(Builtin::Empty)
+        } else {
+            lift_meta_target(Expr::comma(navs), target)
+        });
+        let lifted = Expr::MetaAssign {
+            target,
+            slot,
+            value: Box::new(rhs),
+            is_update,
+        };
+        if !empty
+            && slot == MetaSlot::Style
+            && (!is_update || !self.keep_style)
+            && (!self.keep_style || !end || !self.deferred.is_empty())
+        {
+            if (is_update || !valid) && !self.eval_doc(&lifted, false)? {
+                return Ok(false);
+            }
+            self.deferred.push(lifted);
+            return Ok(true);
+        }
+        let apply = !empty && (slot != MetaSlot::Style || self.keep_style);
+        self.eval_doc(&lifted, apply)
+    }
+
+    fn apply_write(&mut self, stage: &Expr, cands: &[Vec<MetaPathStep>]) -> Result<Option<bool>> {
+        let is_del = matches!(stage, Expr::Builtin(Builtin::Del(_)));
+        let style_read = reads_style(stage);
+        let copies =
+            matches!(stage, Expr::Assign { value, .. } if static_nav_steps(value).is_some());
+        let mut snap = None;
+        if !self.deferred.is_empty() && (is_del || style_read || copies) {
+            if self.keep_style {
+                if !self.flush_styles()? {
+                    return Ok(Some(false));
+                }
+            } else if style_read {
+                let Expr::Assign { path, value } = strip_parens(stage) else {
+                    return Ok(None);
+                };
+                let Some(Some(pair)) = self.style_snapshot(true)? else {
+                    return Ok(Some(false));
+                };
+                snap = Some((pair, path.as_ref(), value.as_ref()));
+            } else if is_del {
+                self.deferred.clear();
+            }
+        }
+        let mut ups = Vec::with_capacity(cands.len());
+        for cand in cands {
+            if let Some(nav) = nav_expr_of(cand) {
+                let filter = if let Some(((pv, pt), path, value)) = &snap {
+                    let probe = Expr::pipe(vec![nav.clone(), (*value).clone()]);
+                    let got = eval_with_reindexed_doc(pv, pt, &probe, self.sink, MAP_META_INNER)?;
+                    if meta_failed(self.sink, self.start) {
+                        return Ok(Some(false));
+                    }
+                    let Some((rhs_val, _)) = got.into_iter().next() else {
+                        return Ok(None);
+                    };
+                    let rhs = jq::substitute_vars(&Expr::Var("v".into()), [("v", &rhs_val)]);
+                    Expr::Assign {
+                        path: Box::new((*path).clone()),
+                        value: Box::new(rhs),
+                    }
+                } else {
+                    stage.clone()
+                };
+                ups.push(Expr::Update {
+                    path: Box::new(nav),
+                    filter: Box::new(filter),
+                });
+            }
+        }
+        Ok(Some(
+            ups.is_empty() || self.eval_doc(&Expr::pipe(ups), true)?,
+        ))
+    }
+
+    fn apply_stage(
+        &mut self,
+        stage: &Expr,
+        cands: &mut Vec<Vec<MetaPathStep>>,
+        last: bool,
+    ) -> Result<Option<bool>> {
+        match stage {
+            Expr::Identity => {}
+            Expr::Builtin(Builtin::Select(cond)) if !holds_write(cond) => {
+                let Some(snap) = self.style_snapshot(reads_style(cond))? else {
+                    return Ok(Some(false));
+                };
+                let (pv, pt) = snap
+                    .as_ref()
+                    .map_or((&*self.val, &*self.tree), |(v, t)| (v, t));
+                let mut kept = Vec::with_capacity(cands.len());
+                for cand in &*cands {
+                    if let Some(nav) = nav_expr_of(cand) {
+                        let p = Expr::pipe(vec![nav, stage.clone()]);
+                        let got = eval_with_reindexed_doc(pv, pt, &p, self.sink, MAP_META_INNER)?;
+                        if meta_failed(self.sink, self.start) {
+                            return Ok(Some(false));
+                        }
+                        kept.resize(kept.len() + got.len(), cand.clone());
+                    }
+                }
+                *cands = kept;
+            }
+            Expr::MetaAssign { slot, .. } if *slot != MetaSlot::KeyName => {
+                return Ok(Some(self.apply_meta(cands, stage, last)?));
+            }
+            Expr::Builtin(Builtin::Map(inner)) if has_map_meta_assign(stage) => {
+                if !self.flush_styles()? {
+                    return Ok(Some(false));
+                }
+                for cand in &*cands {
+                    if !self.apply_at(cand, inner, false)? {
+                        return Ok(Some(false));
+                    }
+                }
+            }
+            _ if is_in_place_write(stage) => return self.apply_write(stage, cands),
+            _ => {
+                let Some(steps) = static_nav_steps(stage).filter(|steps| !steps.is_empty()) else {
+                    return Ok(None);
+                };
+                let extra = meta_path_of(&steps);
+                let mut next = Vec::with_capacity(cands.len());
+                for cand in &*cands {
+                    let full = [cand.as_slice(), extra.as_slice()].concat();
+                    if owned_value_at(self.val, &full).is_none() {
+                        return Ok(None);
+                    }
+                    next.push(full);
+                }
+                *cands = next;
+            }
+        }
+        Ok(Some(true))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_at(&mut self, path: &[MetaPathStep], body: &Expr, keep: bool) -> Result<bool> {
+        let push = |step: MetaPathStep| [path, core::slice::from_ref(&step)].concat();
+        let mut cands: Vec<Vec<MetaPathStep>> = match owned_value_at(self.val, path) {
+            Some(OwnedValue::Array(items)) if !items.is_empty() => (0..items.len())
+                .map(|idx| push(MetaPathStep::Index(idx)))
+                .collect(),
+            Some(OwnedValue::Object(map)) if !map.is_empty() => map
+                .keys()
+                .map(|key| push(MetaPathStep::Key(key.into())))
+                .collect(),
+            Some(sv) => {
+                let st = comment_tree_at_path(self.tree, &tree_steps_of(path))
+                    .cloned()
+                    .unwrap_or_else(CommentTree::empty);
+                let Some((nv, nt)) =
+                    apply_map_meta_to_pair(body, sv.clone(), st, keep, self.sink, self.start)?
+                else {
+                    return Ok(false);
+                };
+                set_pair_at_path(self.val, self.tree, path, nv, nt);
+                return Ok(true);
+            }
+            None => return Ok(true), // patchcov: coverage tolerate-line reason="defensive: caller passes existing paths"
+        };
+        let mut stages = Vec::new();
+        flatten_plain_pipe(body, &mut stages);
+        let _wrap = WrapScalarsGuard::enable();
+        let mut tail_at = None;
+        for (idx, stage) in stages.iter().enumerate() {
+            match self.apply_stage(strip_parens(stage), &mut cands, idx + 1 == stages.len())? {
+                Some(true) => {}
+                Some(false) => return Ok(false),
+                None => {
+                    tail_at = Some(idx);
+                    break;
+                }
+            }
+        }
+        let tail = tail_at.map(|from| pipe_of(&stages[from..]));
+        let Some(snap) = self.style_snapshot(tail.as_ref().is_some_and(reads_style))? else {
+            return Ok(false);
+        };
+        if tail.is_none() && !self.flush_styles()? {
+            return Ok(false);
+        }
+        let (sv, st) = snap
+            .as_ref()
+            .map_or((&*self.val, &*self.tree), |(v, t)| (v, t));
+        let shared = SharedNodes::of(st);
+        let (mut seen, mut ev, mut et) = (BTreeSet::new(), Vec::new(), Vec::new());
+        for cand in &cands {
+            if let Some(val) = owned_value_at(sv, cand) {
+                let tp = shared.node_at(cand.clone(), sv);
+                let mut sub = comment_tree_at_path(st, &tree_steps_of(&tp))
+                    .cloned()
+                    .unwrap_or_else(CommentTree::empty);
+                if tp != *cand || !seen.insert(tp) {
+                    strip_declared_anchors(&mut sub);
+                }
+                ev.push(val.clone());
+                et.push(sub);
+            }
+        }
+        let mut meta = comment_tree_at_path(self.tree, &tree_steps_of(path))
+            .map_or_else(NodeMeta::empty, |node| node.meta().clone());
+        if !keep {
+            meta = NodeMeta::empty()
+                .with_style(meta.style)
+                .with_tag(meta.tag().map(|_| "!!seq".to_string()));
+        } else if matches!(meta.anchor, Some(AnchorMark::Aliases(_))) {
+            meta.anchor = None;
+        }
+        meta.clear_merge_record();
+        let mut pair = (OwnedValue::array_from(ev), CommentTree::array(meta, et));
+        if let Some(tail) = tail {
+            enforce_anchor_soundness_printed(&mut pair.0, &mut pair.1, false, None);
+            let Some(next) =
+                apply_map_meta_to_pair(&tail, pair.0, pair.1, true, self.sink, self.start)?
+            else {
+                return Ok(false);
+            };
+            pair = next;
+            if !self.flush_styles()? {
+                return Ok(false);
+            }
+        }
+        set_pair_at_path(self.val, self.tree, path, pair.0, pair.1);
+        Ok(true)
+    }
 }
 
 #[cold]
