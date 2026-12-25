@@ -906,11 +906,30 @@ pub(super) fn chain_stages_of(stage: &Expr) -> Option<Vec<ChainStage<'_>>> {
 /// what it leaves to what it was given. That is slot by slot for a write in place. A write that moves
 /// items (`.d |= .[1:]`, `reverse`, `sort_by`, `unique`) passes too, and a later stage in the same
 /// `Rest` then matches by the slot they moved from.
-fn writes_without_del(stage: &Expr) -> bool {
+pub(super) fn writes_without_del(stage: &Expr) -> bool {
     is_write_chain(stage)
         && !jq::walk::contains_builtin(stage, |b| {
             matches!(b, Builtin::Del(_) | Builtin::DelPaths(_))
         })
+}
+
+/// Whether an update filter holds a variable, metadata write, `parent` escape, deletion/filter
+/// builtin, or `load`, which staged alias-clear reconciliation and `as` unbinding decline (#9135).
+pub(super) fn has_update_escape(expr: &Expr) -> bool {
+    jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Var(_)
+                | Expr::MetaAssign { .. }
+                | Expr::Builtin(
+                    Builtin::Parent
+                        | Builtin::ParentN(_)
+                        | Builtin::Select(_)
+                        | Builtin::Empty
+                        | Builtin::Load(..)
+                )
+        )
+    })
 }
 
 /// The sequence `stage` removes items of, where it is a `del` of some.
@@ -1072,71 +1091,198 @@ fn path_by_slots(path: &[OwnedValue]) -> Option<Vec<OwnedValue>> {
         .collect()
 }
 
-/// `Some` where `stages`, of a document with aliases, copy a node and then write below the copy, and
-/// no stage reaches a node through an alias (#9135). The replay of such a chain follows the
-/// evaluator, which redirects nothing in it, and keeps the comments of the copied node that the
-/// whole-query reconcile drops there. Each stage is a plain `=`, and
-/// - its path overlaps no anchor and no alias, or it replaces an alias whole with a scalar, or it is
-///   at or below a position replaced that way;
-/// - a node it copies is no alias, holds neither an alias nor an anchor, and is not below an alias.
+/// `Some` where `stages`, of a document with aliases or `<<` merges, copy a node and then write
+/// below or modify the copy, and no stage reaches a node through an anchor, a live alias, or a
+/// `<<` merge (#9135). The replay of such a chain follows the evaluator, which redirects nothing
+/// in it, and keeps the comments of the copied node that the whole-query reconcile drops there.
+/// Each stage:
+/// - writes a path overlapping no anchor, no `<<` merge, and no live alias — or replaces a live
+///   alias whole with a closed literal or a copy of a clean node, detaching it for later stages;
+/// - for a `del` of an array item, shifts no anchor, live alias, or `<<` merge;
+/// - copies only a node that overlaps no live alias or `<<` merge and holds no nested anchor;
+/// - for trailing `Rest` stages (`.x.d -= 1`, `.x.d |= . + 1`, `with(.x; .d = 9)`), touches only
+///   static paths clear of anchors, live aliases, and `<<` merges, with clean sources and no
+///   update escapes ([`has_update_escape`]).
 #[cold]
 #[inline(never)]
 pub(super) fn copies_clear_of_aliases(
     stages: &[ChainStage<'_>],
     groups: &[alias_identity::AliasGroup],
+    merged_mappings: &[jq::MergedMapping],
 ) -> Option<()> {
     fn overlap(a: &[OwnedValue], b: &[OwnedValue]) -> bool {
         a.starts_with(b) || b.starts_with(a)
     }
+    fn static_slots(expr: &Expr) -> Option<Vec<OwnedValue>> {
+        let mut steps = Vec::new();
+        if !static_path_steps(expr, &mut steps) {
+            return None;
+        }
+        path_by_slots(&path_steps_as_values(&steps)?)
+    }
     let mut anchors: Vec<Vec<OwnedValue>> = Vec::new();
     let mut aliases: Vec<Vec<OwnedValue>> = Vec::new();
+    let mut merges: Vec<Vec<OwnedValue>> = Vec::new();
     for (anchor, held) in groups {
         anchors.push(path_by_slots(anchor)?);
         for alias in held {
             aliases.push(path_by_slots(alias)?);
         }
     }
-    let mut replaced: Vec<Vec<OwnedValue>> = Vec::new();
+    for mm in merged_mappings {
+        merges.push(path_by_slots(&mm.mapping)?);
+        if let Some(list_alias) = &mm.list_alias {
+            anchors.push(path_by_slots(list_alias)?);
+        }
+        for slot in &mm.slots {
+            let jq::MergedSlot::Merge(sources) = slot else {
+                continue;
+            };
+            for src in sources {
+                if let Some(path) = &src.path {
+                    anchors.push(path_by_slots(path)?);
+                }
+            }
+        }
+    }
+    let clear_of_all = |path: &[OwnedValue], aliases: &[Vec<OwnedValue>]| {
+        !anchors.iter().any(|a| overlap(a, path))
+            && !aliases.iter().any(|a| overlap(a, path))
+            && !merges.iter().any(|m| overlap(m, path))
+    };
+    let clean_source = |source: &[OwnedValue], aliases: &[Vec<OwnedValue>]| {
+        !aliases.iter().any(|a| overlap(a, source))
+            && !merges.iter().any(|m| overlap(m, source))
+            && !anchors
+                .iter()
+                .any(|a| a.len() > source.len() && a.starts_with(source))
+    };
+    let clear_or_replace = |path: &[OwnedValue], aliases: &mut Vec<Vec<OwnedValue>>| {
+        if anchors.iter().any(|a| overlap(a, path)) || merges.iter().any(|m| overlap(m, path)) {
+            return false;
+        }
+        if aliases.iter().any(|a| overlap(a, path)) {
+            if !aliases.iter().any(|a| a.as_slice() == path) {
+                return false;
+            }
+            aliases.retain(|a| a.as_slice() != path);
+        }
+        true
+    };
     let mut copies: Vec<Vec<OwnedValue>> = Vec::new();
     let mut writes_below_copy = false;
     for stage in stages {
-        let (path, source, scalar, expr) = match stage {
-            ChainStage::Identity => continue,
-            ChainStage::Set(path, value, expr) => {
-                let scalar = !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_));
-                (path, None, scalar, *expr)
-            }
-            ChainStage::Copy(path, source, expr) => (path, Some(source), false, *expr),
-            _ => return None,
-        };
-        if !matches!(strip_parens(expr), Expr::Assign { .. }) {
-            return None;
-        }
-        let path = path_by_slots(&path_steps_as_values(path)?)?;
-        if !replaced.iter().any(|at| path.starts_with(at)) {
-            if anchors.iter().any(|anchor| overlap(anchor, &path)) {
-                return None;
-            }
-            if aliases.iter().any(|alias| overlap(alias, &path)) {
-                if !scalar || !aliases.contains(&path) {
+        match stage {
+            ChainStage::Identity => {}
+            ChainStage::Set(path, _, expr) => {
+                let path = path_by_slots(&path_steps_as_values(path)?)?;
+                let single_target = matches!(
+                    strip_parens(expr),
+                    Expr::Assign { path: target, .. } | Expr::Update { path: target, .. }
+                        if static_slots(target).is_some()
+                );
+                let ok = if single_target {
+                    clear_or_replace(&path, &mut aliases)
+                } else {
+                    clear_of_all(&path, &aliases)
+                };
+                if !ok {
                     return None;
                 }
-                replaced.push(path.clone());
-            }
-        }
-        writes_below_copy |= copies
-            .iter()
-            .any(|copy| path.len() > copy.len() && path.starts_with(copy));
-        if let Some(source) = source {
-            let source = path_by_slots(&path_steps_as_values(source)?)?;
-            if aliases.iter().any(|alias| overlap(alias, &source))
-                || anchors
+                writes_below_copy |= copies
                     .iter()
-                    .any(|anchor| anchor.len() > source.len() && anchor.starts_with(&source))
-            {
-                return None;
+                    .any(|copy| path.len() > copy.len() && path.starts_with(copy));
             }
-            copies.push(path);
+            ChainStage::Copy(path, source, _) => {
+                let path = path_by_slots(&path_steps_as_values(path)?)?;
+                let source = path_by_slots(&path_steps_as_values(source)?)?;
+                if !clean_source(&source, &aliases) || !clear_or_replace(&path, &mut aliases) {
+                    return None;
+                }
+                writes_below_copy |= copies
+                    .iter()
+                    .any(|copy| path.len() > copy.len() && path.starts_with(copy));
+                copies.push(path);
+            }
+            ChainStage::Add(path, _, _) => {
+                let path = path_by_slots(&path_steps_as_values(path)?)?;
+                if !clear_of_all(&path, &aliases) {
+                    return None;
+                }
+                writes_below_copy |= copies.iter().any(|copy| path.starts_with(copy));
+            }
+            ChainStage::AddSubCopy(path, _, source, _) => {
+                let path = path_by_slots(&path_steps_as_values(path)?)?;
+                let source = path_by_slots(&path_steps_as_values(source)?)?;
+                if !clear_of_all(&path, &aliases) || !clear_of_all(&source, &aliases) {
+                    return None;
+                }
+                writes_below_copy |= copies.iter().any(|copy| path.starts_with(copy));
+                copies.push(path);
+            }
+            ChainStage::Del(path) => {
+                let path = path_by_slots(&path_steps_as_values(path)?)?;
+                let guard = match path.split_last() {
+                    Some((OwnedValue::Int(_), parent)) => parent,
+                    _ => path.as_slice(),
+                };
+                if !clear_of_all(guard, &aliases) {
+                    return None;
+                }
+                writes_below_copy |= copies
+                    .iter()
+                    .any(|copy| path.len() > copy.len() && path.starts_with(copy));
+            }
+            ChainStage::DelItems(parent, _) => {
+                let parent = path_by_slots(&path_steps_as_values(parent)?)?;
+                if !clear_of_all(&parent, &aliases) {
+                    return None;
+                }
+                writes_below_copy |= copies.iter().any(|copy| parent.starts_with(copy));
+            }
+            ChainStage::Rest(rest) => {
+                for &part in rest {
+                    match strip_parens(part) {
+                        Expr::Identity => {}
+                        Expr::Assign { path, value } => {
+                            let path = static_slots(path)?;
+                            if !clear_of_all(&path, &aliases) {
+                                return None;
+                            }
+                            if !is_closed_literal(value) {
+                                let source = static_slots(value)?;
+                                if !clean_source(&source, &aliases) {
+                                    return None;
+                                }
+                            }
+                            writes_below_copy |= copies
+                                .iter()
+                                .any(|copy| path.len() > copy.len() && path.starts_with(copy));
+                        }
+                        Expr::CompoundAssign { path, value, .. } => {
+                            let path = static_slots(path)?;
+                            if !clear_of_all(&path, &aliases) {
+                                return None;
+                            }
+                            if !is_closed_literal(value) {
+                                let source = static_slots(value)?;
+                                if !clear_of_all(&source, &aliases) {
+                                    return None;
+                                }
+                            }
+                            writes_below_copy |= copies.iter().any(|copy| path.starts_with(copy));
+                        }
+                        Expr::Update { path, filter } => {
+                            let path = static_slots(path)?;
+                            if !clear_of_all(&path, &aliases) || has_update_escape(filter) {
+                                return None;
+                            }
+                            writes_below_copy |= copies.iter().any(|copy| path.starts_with(copy));
+                        }
+                        _ => return None,
+                    }
+                }
+            }
         }
     }
     writes_below_copy.then_some(())
@@ -2193,10 +2339,14 @@ fn resolved_tree_steps<'p>(value: &OwnedValue, path: &'p [PathStep]) -> Option<V
     Some(steps)
 }
 
-/// `left + right` for the kinds [`ChainStage::Add`] replays: two arrays, two strings or two
-/// mappings (the right side's entries over the left's). `None` for any other pair.
+/// `left + right` for the kinds [`ChainStage::Add`] replays: two integers, two arrays, two strings
+/// or two mappings (the right side's entries over the left's). `None` for any other pair.
 pub(super) fn added(left: &OwnedValue, right: &OwnedValue) -> Option<OwnedValue> {
     Some(match (left, right) {
+        (
+            OwnedValue::Int(l) | OwnedValue::NumberLiteral(NumberRepr::Int(l), _),
+            OwnedValue::Int(r) | OwnedValue::NumberLiteral(NumberRepr::Int(r), _),
+        ) => OwnedValue::Int(l.checked_add(*r)?),
         (OwnedValue::Array(l), OwnedValue::Array(r)) => {
             OwnedValue::Array(l.iter().chain(r.iter()).cloned().collect::<Vec<_>>().into())
         }

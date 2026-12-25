@@ -11,7 +11,7 @@ pub(super) struct AliasContext {
     pub(super) pristine: OwnedValue,
     pub(super) groups: Vec<alias_identity::AliasGroup>,
     pub(super) merged: Vec<jq::MergedMember>,
-    merged_mappings: Vec<jq::MergedMapping>,
+    pub(super) merged_mappings: Vec<jq::MergedMapping>,
 }
 
 impl AliasContext {
@@ -312,9 +312,9 @@ impl<'e> WriteAnalysis<'e> {
         rewrites: &'e Rewrites<'_>,
         presentation_sync_ctx: Option<&ResultWithComments>,
         alias_groups: &[alias_identity::AliasGroup],
+        merged_mappings: &[jq::MergedMapping],
         int_keys_slice: &[Vec<OwnedValue>],
         has_aliases: bool,
-        may_merge: &dyn Fn() -> bool,
     ) -> Self {
         // Which paths this write actually touches (#870), resolved from the AST alone. Computed
         // only when there is a pristine tree to reconcile against at all, so a plain read pays
@@ -356,13 +356,14 @@ impl<'e> WriteAnalysis<'e> {
         // through them, only a chain that copies a node and writes below the copy, clear of every
         // alias (#9135).
         let chained_stages = presentation_sync_ctx
-            .filter(|_| !(has_aliases && (alias_groups.is_empty() || may_merge())))
+            .filter(|_| !(has_aliases && alias_groups.is_empty() && merged_mappings.is_empty()))
             .and_then(|_| {
                 let mut exprs = rewrites.chain_exprs().into_iter().flatten();
                 exprs.find_map(|expr| chained_write_stages(expr, &write_targets))
             })
             .filter(|stages| {
-                !has_aliases || copies_clear_of_aliases(stages, alias_groups).is_some()
+                !has_aliases
+                    || copies_clear_of_aliases(stages, alias_groups, merged_mappings).is_some()
             });
         // #5431: stage-by-stage reconcile when a pipe writes an array, or modifies or deletes inside
         // it, and then rewrites that array whole (prepend, append, reverse, sort, ...), or writes
