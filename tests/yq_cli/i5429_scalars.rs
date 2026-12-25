@@ -442,11 +442,11 @@ fn test_scalar_gate_and_stamped_scalars_past_64_8992() -> Result<()> {
     let load_filter = format!("([.[] | . + 0] | length) as $_ | load(\"{load_path}\") | .[65] + 0");
     let (load_out, code) = run_yq_stdin(&load_filter, &plain_70, &[])?;
     assert_eq!((load_out.as_str(), code), ("0x1F\n", 0));
-    // `|=` bridge active alongside scalar arithmetic, plus indexing a `StampedScalars` sequence.
+    // `|=` update body with scalar arithmetic, plus indexing a `StampedScalars` sequence.
     check(
         "x: 5 # x\ny: 2 # y\n",
         &[
-            ("(.x |= . + 0) | .x as $v | [$v + 0]", "- 5 # x\n"),
+            (". |= (.x as $v | [$v + 0])", "- 5 # x\n"),
             (". |= (.x as $v | {\"k\": ($v + 0)})", "k: 5 # x\n"),
         ],
     )?;
