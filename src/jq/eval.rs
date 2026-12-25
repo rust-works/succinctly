@@ -7443,7 +7443,7 @@ pub mod alias_identity {
                 Some(Cow::Borrowed(sub.as_ref()))
             }
             BoundLink::Alias(def, _) => Some(Cow::Owned(vec![(Vec::new(), def.clone(), false)])),
-            BoundLink::Unknown | BoundLink::Computed(_, None) => None,
+            BoundLink::Unknown | BoundLink::Followed(_) | BoundLink::Computed(_, None) => None,
         }
     }
 
@@ -7687,7 +7687,7 @@ pub mod alias_identity {
                 Vec::new(),
             ),
             BoundLink::Subtree(sub) => (BoundLink::Subtree(Rc::clone(&sub)), None, sub.to_vec()),
-            BoundLink::Unknown => (BoundLink::Unknown, None, Vec::new()),
+            BoundLink::Unknown | BoundLink::Followed(_) => (BoundLink::Unknown, None, Vec::new()),
         };
         for s in tail
             .iter()
@@ -7892,8 +7892,12 @@ pub mod alias_identity {
     }
     /// What a variable bound to an alias reads now: its anchor's value, noted by the last write
     /// (#9201). `None` where no write noted one, or one ran since that did not.
-    fn followed_value(tv: &super::Tracked) -> Option<OwnedValue> {
-        let BoundLink::Alias(_, live) = &tv.yq_bind_slot.as_ref()?.stamp()?.link else {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn followed_value(tv: &super::Tracked) -> Option<OwnedValue> {
+        let (BoundLink::Alias(_, live) | BoundLink::Followed(live)) =
+            &tv.yq_bind_slot.as_ref()?.stamp()?.link
+        else {
             return None;
         };
         let noted = live.0.borrow();
@@ -7906,7 +7910,7 @@ pub mod alias_identity {
     pub(crate) fn follow_slot(slot: &YqBindSlot) {
         let Some(st) = slot
             .stamp()
-            .filter(|s| !matches!(s.link, BoundLink::Alias(..)))
+            .filter(|s| !matches!(s.link, BoundLink::Alias(..) | BoundLink::Followed(_)))
         else {
             return;
         };
@@ -7928,6 +7932,9 @@ pub mod alias_identity {
     pub(crate) fn refresh_tracked(tv: &super::Tracked, doc: &OwnedValue) -> Option<OwnedValue> {
         if let Some(value) = followed_value(tv) {
             return Some(value);
+        }
+        if !active() {
+            return None;
         }
         let bound = stale_aliases(tv)?;
         with_table(|tbl| {
@@ -7972,6 +7979,9 @@ pub mod alias_identity {
         // Ahead of `input`, which is `null` for a stage that does not read `.` (`$v[0]`, `[$v]`).
         followed_value(tv)
             .or_else(|| {
+                if !active() {
+                    return None;
+                }
                 stale_aliases(tv)?;
                 refresh_tracked(tv, &super::to_owned::<YqSemantics, _>(input).ok()?)
             })
@@ -9789,7 +9799,9 @@ pub mod alias_identity {
                     &stamp.link
                 };
                 match link {
-                    BoundLink::Unknown | BoundLink::Computed(..) => ValueSource::Read(None),
+                    BoundLink::Unknown | BoundLink::Followed(_) | BoundLink::Computed(..) => {
+                        ValueSource::Read(None)
+                    }
                     BoundLink::Alias(def, _) => table
                         .orig_defs
                         .iter()
@@ -13804,6 +13816,9 @@ pub mod alias_identity {
         None
     }
     pub(crate) fn follow_slot(_: &super::YqBindSlot) {}
+    pub(crate) fn followed_value(_: &Tracked) -> Option<OwnedValue> {
+        None
+    }
     pub(crate) fn refresh_tracked(_: &Tracked, _: &OwnedValue) -> Option<OwnedValue> {
         None
     }
@@ -17000,13 +17015,16 @@ pub(crate) fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // Outside `path()`/`del()`/assignment resolution this is just an
         // ordinary bound value -- `resolve_node`'s own `Expr::TrackedVar`
         // arm is what actually decides path-trackability.
-        Expr::TrackedVar(v) => {
-            QueryResult::Owned(if S::TAG == EvalTag::Yq && alias_identity::active() {
+        Expr::TrackedVar(v) => QueryResult::Owned(
+            if S::TAG == EvalTag::Yq
+                && (alias_identity::active()
+                    || v.yq_bind_slot.as_ref().is_some_and(YqBindSlot::is_alias))
+            {
                 alias_identity::refresh_tracked_in_json(v, &value)
             } else {
                 v.value.clone()
-            })
-        }
+            },
+        ),
         // #3856: this evaluator reads a reindexed copy of the value, which has
         // no node of the original document to resolve a deferred binding
         // against. `deferred_bind_is_sound` keeps a deferred binding out of
@@ -84286,10 +84304,12 @@ fn rewrite_markers<'e>(
 /// Fast precheck before walking cursors or rebuilding pipe tails.
 #[inline(never)]
 pub(crate) fn has_live_yq_bind_slot(expr: &Expr) -> bool {
-    any_subexpr(
-        expr,
-        &mut |e| matches!(e, Expr::TrackedVar(m) if m.yq_bind_slot.as_ref().and_then(YqBindSlot::stamp).is_some()),
-    )
+    any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::TrackedVar(m) if m.yq_bind_slot.as_ref().is_some_and(YqBindSlot::needs_rebase)
+        )
+    })
 }
 
 /// Whether `stage` keeps the document root in place for yq's variable-delete slot tracking
@@ -84362,10 +84382,25 @@ fn yq_static_steps_of_path(path: &Expr) -> Option<Vec<YqBindStep>> {
 /// - Any other `Live(steps)` (an ancestor, the current node itself in a non-update pipe, or a
 ///   sibling) becomes `Detached`: its parent is outside the current subtree, so deleting it leaves
 ///   the current subtree untouched without acting as a parentless stop.
+fn detach_followed(stamp: &BindStamp) -> Option<BindStamp> {
+    match &stamp.link {
+        BoundLink::Alias(_, live) | BoundLink::Followed(live) => Some(BindStamp {
+            writes: alias_identity::UNKNOWN_WRITES,
+            link: BoundLink::Followed(live.clone()),
+        }),
+        _ => None,
+    }
+}
+
 fn clear_yq_bind_stamp(slot: &YqBindSlot) -> Option<YqBindSlot> {
     match slot {
-        YqBindSlot::Live(..) | YqBindSlot::Detached(Some(_)) => Some(YqBindSlot::Detached(None)),
-        YqBindSlot::Built(Some(_)) => Some(YqBindSlot::Built(None)),
+        YqBindSlot::Live(_, stamp) => Some(YqBindSlot::Detached(detach_followed(stamp))),
+        YqBindSlot::Detached(Some(stamp)) if !matches!(stamp.link, BoundLink::Followed(_)) => {
+            Some(YqBindSlot::Detached(detach_followed(stamp)))
+        }
+        YqBindSlot::Built(Some(stamp)) if !matches!(stamp.link, BoundLink::Followed(_)) => {
+            Some(YqBindSlot::Built(detach_followed(stamp)))
+        }
         _ => None,
     }
 }
@@ -84383,7 +84418,7 @@ pub(crate) fn rebase_yq_bind_slots<'e>(expr: &'e Expr, prefix: &[YqBindStep]) ->
                     at.in_scope(),
                 ))
             } else {
-                Some(YqBindSlot::Detached(None))
+                Some(YqBindSlot::Detached(detach_followed(at)))
             }
         }
         other => clear_yq_bind_stamp(other),
@@ -84413,7 +84448,7 @@ fn rebase_yq_update_filter<'e>(filter_expr: &'e Expr, path: &Expr) -> Cow<'e, Ex
                     at.in_scope(),
                 ))
             } else {
-                Some(YqBindSlot::Detached(None))
+                Some(YqBindSlot::Detached(detach_followed(at)))
             }
         }
         other => clear_yq_bind_stamp(other),
@@ -123735,12 +123770,26 @@ pub(crate) fn substitute_bound_var_from_with_yq_slot<S: EvalSemantics>(
     )
 }
 
-/// Whether a pipe in `body` reads `$var` ahead of a write, or in the stage that makes it (#9201).
+/// Whether `stage` writes at a path that does not name `$var` (`.z |= $v[0]`, `.z = $v`), so a
+/// read of `$var` in its value or update body after an earlier write in the same pipe is not
+/// ahead of a write (#9201).
+fn yq_stage_reads_var_only_in_write_rhs(stage: &Expr, var: &str) -> bool {
+    match unwrap_paren(stage) {
+        Expr::Update { path, .. }
+        | Expr::Assign { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. } => !super::deferred_bind::mentions_var(path, var),
+        _ => false,
+    }
+}
+
+/// Whether a pipe in `body` reads `$var` ahead of a write, or in a write's target path (#9201).
 ///
 /// yq's empty-stage rule ([`yq_reemit_after_empty_stage`], `eval_yq_empty_context_pipe`) runs the
 /// stages of a pipe again, and a `with` reads its target twice. Such a read would then see the
 /// write of the first run, so a variable with one keeps the value it was bound to. A read that only
-/// follows writes is safe: the second run makes them again before it. A definition may be called
+/// follows writes is safe: the second run makes them again before it, including in an update body
+/// or assignment right-hand side whose target path does not read `$var`. A definition may be called
 /// on either side of a write, so any counts.
 #[cold]
 #[inline(never)]
@@ -123751,9 +123800,19 @@ fn yq_reads_var_before_a_write(body: &Expr, var: &str) -> bool {
             .iter()
             .position(|stage| super::deferred_bind::mentions_var(stage, var))
             .is_some_and(|at| {
-                stages[at..]
+                if stages[at + 1..]
                     .iter()
                     .any(alias_identity::expr_may_write_alias)
+                {
+                    return true;
+                }
+                if !alias_identity::expr_may_write_alias(&stages[at]) {
+                    return false;
+                }
+                !(stages[..at]
+                    .iter()
+                    .any(alias_identity::expr_may_write_alias)
+                    && yq_stage_reads_var_only_in_write_rhs(&stages[at], var))
             }),
         _ => false,
     })
@@ -127982,10 +128041,15 @@ fn eval_owned_pure_in<S: EvalSemantics>(
         // `detach_from_temp_document` passes through untouched, so unlike
         // a navigated subvalue no spelling can change on the way -- which
         // is why [`produces_fresh_value`] admits it too.
-        Expr::TrackedVar(marker) => Some(Ok((S::TAG == EvalTag::Yq && alias_identity::active())
-            .then(|| alias_identity::refresh_tracked(marker, input))
-            .flatten()
-            .unwrap_or_else(|| marker.value.clone()))),
+        Expr::TrackedVar(marker) => Some(Ok((S::TAG == EvalTag::Yq
+            && (alias_identity::active()
+                || marker
+                    .yq_bind_slot
+                    .as_ref()
+                    .is_some_and(YqBindSlot::is_alias)))
+        .then(|| alias_identity::refresh_tracked(marker, input))
+        .flatten()
+        .unwrap_or_else(|| marker.value.clone()))),
         // `eval_not`'s rule: truthiness excludes exactly `null`/`false`, and
         // `OwnedValue::is_truthy` is the same predicate `json_is_truthy`
         // implements over a cursor.

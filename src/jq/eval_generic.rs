@@ -28704,19 +28704,27 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         // `path`, `line`, `file_index`, a YAML anchor or style mark) answers
         // itself -- else the frozen value. Before this arm the node fell to
         // the `_` bridge below and paid a reindex round trip per use.
-        Expr::TrackedVar(var) => match cursor.and_then(|c| bind_origin_cursor(&var.node, &c)) {
-            Some(c) => GenericResult::OneCursor(c),
-            None => {
-                if S::TAG == EvalTag::Yq {
-                    if let Some(res) =
-                        cursor.and_then(|c| rehydrate_bind_slice_result::<V>(&var.node, &c))
-                    {
-                        return res;
-                    }
+        Expr::TrackedVar(var) => {
+            if S::TAG == EvalTag::Yq && var.yq_bind_slot.as_ref().is_some_and(YqBindSlot::is_alias)
+            {
+                if let Some(val) = super::eval::alias_identity::followed_value(var) {
+                    return GenericResult::Owned(val);
                 }
-                GenericResult::Owned(var.value.clone())
             }
-        },
+            match cursor.and_then(|c| bind_origin_cursor(&var.node, &c)) {
+                Some(c) => GenericResult::OneCursor(c),
+                None => {
+                    if S::TAG == EvalTag::Yq {
+                        if let Some(res) =
+                            cursor.and_then(|c| rehydrate_bind_slice_result::<V>(&var.node, &c))
+                        {
+                            return res;
+                        }
+                    }
+                    GenericResult::Owned(var.value.clone())
+                }
+            }
+        }
 
         // #3856: a binding whose value was never decoded. It has no value to
         // fall back to, so the cursor is all there is: the node, re-resolved
@@ -41691,13 +41699,30 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 unreachable!("yq_list_stage_over selects only Expr::TrackedVar as BoundVar")
             };
             let detached = tv.detached_origin.unwrap_or(false);
+            let followed = (S::TAG == EvalTag::Yq
+                && tv.yq_bind_slot.as_ref().is_some_and(YqBindSlot::is_alias))
+            .then(|| super::eval::alias_identity::followed_value(tv))
+            .flatten();
             let (node, origin) = context
                 .iter()
                 .filter_map(|item| item.cursor().map(|c| (c, item.tag.origin)))
                 .chain(cur.anchors.iter().copied())
                 .find_map(|(c, origin)| {
                     bind_origin_cursor(&tv.node, &c)
-                        .map(|live| (YqContextNode::Cursor(live), origin))
+                        .map(|live| {
+                            let node = match &followed {
+                                Some(val) => {
+                                    let mut id = OwnedIdentity::kept(live);
+                                    id.apply_tracked_origin(tv);
+                                    YqContextNode::OwnedWithId(Box::new((
+                                        val.clone(),
+                                        id.rebuilt(),
+                                    )))
+                                }
+                                None => YqContextNode::Cursor(live),
+                            };
+                            (node, origin)
+                        })
                         .or_else(|| {
                             let bo = tv.node.as_ref()?;
                             if !matches!(bo, BindOrigin::Owned { base: Some(_), .. }) {
@@ -41705,13 +41730,19 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                             }
                             let mut id = identity_from_origin::<V>(bo, Some(&c), false)?;
                             id.apply_tracked_origin(tv);
-                            Some((
-                                YqContextNode::OwnedWithId(Box::new((tv.value.clone(), id))),
-                                origin,
-                            ))
+                            let (val, id) = match &followed {
+                                Some(val) => (val.clone(), id.rebuilt()),
+                                None => (tv.value.clone(), id),
+                            };
+                            Some((YqContextNode::OwnedWithId(Box::new((val, id))), origin))
                         })
                 })
-                .unwrap_or_else(|| (YqContextNode::Owned(tv.value.clone()), None));
+                .unwrap_or_else(|| {
+                    (
+                        YqContextNode::Owned(followed.unwrap_or_else(|| tv.value.clone())),
+                        None,
+                    )
+                });
             let origin = if detached {
                 None
             } else {
@@ -78056,7 +78087,9 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
             if S::TAG == EvalTag::Yq {
                 vid.apply_tracked_origin(var);
             }
-            let refreshed = (S::TAG == EvalTag::Yq && super::eval::alias_identity::active())
+            let refreshed = (S::TAG == EvalTag::Yq
+                && (super::eval::alias_identity::active()
+                    || var.yq_bind_slot.as_ref().is_some_and(YqBindSlot::is_alias)))
                 .then(|| super::eval::alias_identity::refresh_tracked(var, value))
                 .flatten();
             if refreshed.is_some() {
