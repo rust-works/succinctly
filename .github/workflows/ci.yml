@@ -859,6 +859,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0            # full history for git merge-base (PR fork point) -- #1582
+          filter: blob:none         # blobless clone avoids downloading historical blobs (#9740)
 
       # #3169: fails fast, before either the Rust toolchain install or the
       # expensive valgrind-based measurement below -- pure logic on
