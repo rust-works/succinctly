@@ -13339,7 +13339,7 @@ pub mod alias_identity {
                 Expr::Field("0".into()),
                 Expr::index(0),
             ];
-            assert!(is_alias_at_in_table(&doc, &alias_components, &table));
+            assert!(is_alias_at_in_table(&doc, &alias_components, &table, false));
 
             // `collapse_slice_member` & `leaves_copy`: `.s[0:1]["0"][0][0]` reaches `*a`.
             let slice_components = [
