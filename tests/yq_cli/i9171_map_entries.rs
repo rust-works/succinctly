@@ -58,7 +58,17 @@ fn test_built_mapping_entries_9171() -> Result<()> {
     ] {
         ok(DOC, f, w)?;
     }
-    sound(DOC, r#"{"k": (.b, .n)}"#, "{\"k\":\"val\"}\n{\"k\":5}\n")?;
+    let (multi_yaml, multi_code) = run_yq_stdin(r#"{"k": (.b, .n)}"#, DOC, &[])?;
+    assert_eq!(multi_code, 0);
+    assert!(
+        !multi_yaml.contains("*anc"),
+        "dangling *anc: {multi_yaml:?}"
+    );
+    assert!(multi_yaml.contains("k: 5 # cn\n"), "{multi_yaml:?}");
+    assert_eq!(
+        run_yq_stdin(r#"{"k": (.b, .n)}"#, DOC, JSON)?,
+        ("{\"k\":\"val\"}\n{\"k\":5}\n".into(), 0)
+    );
     sound(DOC, "{(.s): .b}", "{\"hi\":\"val\"}\n")?;
     let bad = "n: 5 # c\nbad: \"x\\qy\"\n";
     assert_ne!(run_yq_stdin(r#"{"k": (.n, error("e"))}"#, DOC, &[])?.1, 0);
