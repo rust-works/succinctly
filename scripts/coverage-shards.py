@@ -15,11 +15,17 @@ The shards, and why they are cut where they are (times are the #5711 measurement
                    in scripts/deep-recursion-tests.sh
     jq-cli-main    the rest of `jq_cli_tests` (tests/jq_cli_tests.rs), without those tests
     jq-cli-heavy   exactly those tests (the 328 s `recurse` cap test is the floor)
+    yq-cli-issues  the `per_issue::` tests of `yq_cli_tests` (tests/yq_cli/*.rs)
+    yq-cli-main    the rest of `yq_cli_tests` (tests/yq_cli_tests.rs)
     rest           the lib, the bins and every other test target
 
 #7978 cut the one `jq-cli` shard in two by name: it ran `jq_cli_tests` for 24 of its 27 minutes on
 x86_64 and finished last in 15 of 20 pull-request runs. The 2,395 `per_issue::` tests and the
 2,849 others are about half each.
+
+#9740 split `yq_cli_tests` out of `rest` by the same `per_issue::` prefix: `rest` had grown to
+about 31 minutes and finished last in 72 of 81 PR runs, with `yq_cli_tests` accounting for 1,253 s
+of its 1,850 s of test time.
 
 `jq_library_eval_nesting_depth_tests` had a shard of its own while one of its tests took 224 s;
 #5844 brought that test to a few seconds and it moved back into `rest`.
@@ -48,11 +54,19 @@ DEEP_RECURSION = SCRIPTS / "deep-recursion-tests.sh"
 COMMON = ["--features", "cli,simd,regex,serde", "--workspace"]
 
 JQ_CLI = "jq_cli_tests"
+YQ_CLI = "yq_cli_tests"
 
-# The prefix libtest gives every test in tests/jq_cli/ (`mod per_issue;` in tests/jq_cli_tests.rs).
+# The prefix libtest gives every test in tests/jq_cli/ and tests/yq_cli/ (`mod per_issue;`).
 PER_ISSUE = "per_issue::"
 
-SHARDS = ("jq-cli-issues", "jq-cli-main", "jq-cli-heavy", "rest")
+SHARDS = (
+    "jq-cli-issues",
+    "jq-cli-main",
+    "jq-cli-heavy",
+    "yq-cli-issues",
+    "yq-cli-main",
+    "rest",
+)
 
 
 def test_targets():
@@ -89,8 +103,12 @@ def shard_args(shard):
         return COMMON + ["--test", JQ_CLI, "--", "--skip", PER_ISSUE] + heavy_skips()
     if shard == "jq-cli-heavy":
         return COMMON + ["--test", JQ_CLI, "--"] + deep_recursion_args("heavy-args")
+    if shard == "yq-cli-issues":
+        return COMMON + ["--test", YQ_CLI, "--", PER_ISSUE]
+    if shard == "yq-cli-main":
+        return COMMON + ["--test", YQ_CLI, "--", "--skip", PER_ISSUE]
     if shard == "rest":
-        others = [t for t in test_targets() if t != JQ_CLI]
+        others = [t for t in test_targets() if t not in (JQ_CLI, YQ_CLI)]
         return COMMON + ["--lib", "--bins"] + [a for t in others for a in ("--test", t)]
     raise SystemExit(f"unknown shard '{shard}'; expected one of: {', '.join(SHARDS)}")
 

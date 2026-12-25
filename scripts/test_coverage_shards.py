@@ -44,10 +44,14 @@ class ShardTests(unittest.TestCase):
             for target in selected_tests(shards.shard_args(shard)):
                 seen.setdefault(target, []).append(shard)
         every = set(shards.test_targets())
-        # jq_cli_tests is split in three by name, so it is the one target several shards select.
+        # jq_cli_tests and yq_cli_tests are split by name, so they are the targets several shards select.
         self.assertEqual(set(seen), every)
+        multi = {
+            shards.JQ_CLI: ["jq-cli-issues", "jq-cli-main", "jq-cli-heavy"],
+            shards.YQ_CLI: ["yq-cli-issues", "yq-cli-main"],
+        }
         for target, where in seen.items():
-            expected = ["jq-cli-issues", "jq-cli-main", "jq-cli-heavy"] if target == shards.JQ_CLI else None
+            expected = multi.get(target)
             with self.subTest(target=target):
                 if expected:
                     self.assertEqual(sorted(where), sorted(expected))
@@ -59,8 +63,26 @@ class ShardTests(unittest.TestCase):
         self.assertIn("--lib", args)
         self.assertIn("--bins", args)
         self.assertNotIn(shards.JQ_CLI, selected_tests(args))
+        self.assertNotIn(shards.YQ_CLI, selected_tests(args))
         # #5844: no longer a shard of its own once its one slow test took seconds.
         self.assertIn("jq_library_eval_nesting_depth_tests", selected_tests(args))
+
+    def test_the_yq_cli_shards_split_the_target_by_name_without_overlap(self):
+        issues = shards.shard_args("yq-cli-issues")
+        main = shards.shard_args("yq-cli-main")
+        issues_tail = issues[issues.index("--") + 1 :]
+        main_tail = main[main.index("--") + 1 :]
+        # #9740: `yq-cli-issues` keeps only the `per_issue::` tests and `yq-cli-main` skips
+        # exactly those, with no `--exact` (which would turn the prefix into a whole name).
+        self.assertEqual(issues_tail, [shards.PER_ISSUE])
+        self.assertEqual(main_tail, ["--skip", shards.PER_ISSUE])
+        self.assertNotIn("--exact", issues_tail)
+        self.assertNotIn("--exact", main_tail)
+        sources = [ROOT / "tests" / "yq_cli_tests.rs", *sorted((ROOT / "tests" / "yq_cli").glob("*.rs"))]
+        modules = [
+            m for p in sources for m in re.findall(r"\bmod\s+per_issue\b", p.read_text(encoding="utf-8"))
+        ]
+        self.assertEqual(len(modules), 1)
 
     def test_the_jq_cli_shards_split_the_target_by_name_without_overlap(self):
         issues = shards.shard_args("jq-cli-issues")
