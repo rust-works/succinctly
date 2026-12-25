@@ -1888,7 +1888,7 @@ fn a_sparse_snapshot_holds_only_the_fields_that_say_something_6955() {
     assert_eq!(held(b"a: 1\n\"k\": 2\n&x l: 3\n"), ["k", "l"]);
     assert_eq!(held(b"a: 1\nb: 'q'\nc:\n  - 1\n"), ["b", "c"]);
     assert_eq!(held(b"a: 'q'\nb: \"r\"\n"), ["a", "b"]);
-    assert!(held(b"{a: 1, b: 2}\n").is_empty());
+    assert_eq!(held(b"{a: 1, b: 2}\n"), Vec::<String>::new());
     let (_, silent) = pristine_sparse_of(b"a: 1\nb: 2\n");
     assert!(matches!(silent, CommentTree::Silent(SilentKind::Object)));
 }
