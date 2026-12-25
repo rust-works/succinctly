@@ -464,6 +464,14 @@ pub(super) fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             evaluate_leading_seq_then_write(cursor, &inner, sink, flags, false)?
         } else if split_leading_seq_then_reshape(&inner).is_some() {
             evaluate_leading_seq_then_reshape(cursor, &inner, sink, flags, false)?
+        } else if cursor.index().has_aliases() {
+            evaluate_aliased_static_nav_sort_keys(
+                cursor,
+                &inner,
+                sink,
+                flags,
+                CoreRoute::for_encoder(None),
+            )?
         } else {
             None
         };
@@ -554,11 +562,25 @@ pub(super) fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             }
         }
     }
+    if cursor.index().has_aliases() {
+        if let Some(results) = evaluate_aliased_static_nav_sort_keys(
+            cursor,
+            expr,
+            sink,
+            staged_flags,
+            CoreRoute::printed(None),
+        )? {
+            return Ok(results);
+        }
+    }
     // #8484: a slice (`.a[1:]`, `.a[$i:]`) or collected sequence (`[.a[]]`, `[.a[1:][]]`,
     // `[.a[1], .a[2]]`) piped into a presentation-preserving write reconciles the write against
     // the element nodes' presentation tree (with or without aliases in the document; anchor
     // soundness drops any `*name` whose `&name` is absent or whose value diverged).
-    if need_comments || writes_tag(expr) {
+    if need_comments
+        || writes_tag(expr)
+        || (cursor.index().has_aliases() && sort_alias_keys::expr_sorts_keys(expr))
+    {
         if let Some(results) = evaluate_leading_seq_then_write(
             cursor,
             expr,
@@ -966,6 +988,72 @@ fn navigated_nodes<'a, W: AsRef<[u64]> + Clone>(
             node.dash_wrapper_comment().is_none() && !nested(node) && !carries_its_own(node)
         })
         .then_some(nodes)
+}
+
+/// Whether `root` holds a value alias whose anchor lies outside `root`'s BP span (#9174).
+#[cold]
+#[inline(never)]
+fn subtree_has_external_value_alias<W: AsRef<[u64]> + Clone>(root: YamlCursor<'_, W>) -> bool {
+    fn walk<W: AsRef<[u64]> + Clone>(node: YamlCursor<'_, W>, start: usize, end: usize) -> bool {
+        match node.value() {
+            YamlValue::Alias { .. } => node
+                .resolve_alias_target_cursor()
+                .is_some_and(|t| t.bp_position() < start || t.bp_position() > end),
+            YamlValue::Mapping(mut fields) => fields.any(|f| walk(f.value_cursor(), start, end)),
+            YamlValue::Sequence(mut elems) => {
+                let mut found = false;
+                while let Some((elem, rest)) = elems.uncons_resolved_cursor() {
+                    found |= walk(elem, start, end);
+                    elems = rest;
+                }
+                found
+            }
+            _ => false,
+        }
+    }
+    let start = root.bp_position();
+    walk(
+        root,
+        start,
+        root.index().bp().find_close(start).unwrap_or(start),
+    )
+}
+
+/// Evaluates a leading static navigation piped into `sort_keys` on an aliased document (#9174).
+#[cold]
+#[inline(never)]
+fn evaluate_aliased_static_nav_sort_keys<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+    sink: &mut ErrorSink,
+    flags: AliasEvalFlags,
+    route: CoreRoute,
+) -> Result<Option<Vec<ResultWithComments>>> {
+    let Some((nav, rest, _)) = sort_alias_keys::expr_sorts_keys(expr)
+        .then(|| split_leading_static_nav(expr))
+        .flatten()
+        .filter(|(_, rest, _)| !sort_alias_keys::has_non_explode_meta(rest))
+    else {
+        return Ok(None);
+    };
+    let GenericResult::OneCursor(navigated) =
+        eval_with_cursor_using::<YqSemantics, _>(&nav, cursor)
+    else {
+        return Ok(None);
+    };
+    if navigated.is_alias() || subtree_has_external_value_alias(navigated) {
+        return Ok(None);
+    }
+    evaluate_yaml_cursor_core(
+        navigated,
+        &rest,
+        sink,
+        flags.need_comments,
+        flags.strip_style,
+        flags.sort_keys,
+        route,
+    )
+    .map(Some)
 }
 
 /// Whether `expr` writes below a node it navigates to first, and that node holds an alias, so that
@@ -2229,7 +2317,7 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // Before metadata writes (`explode` clears key aliases) and held-comment placement.
     if sorts_alias_keys {
         let pristine = presentation_sync_ctx.as_ref().map(|(value, _)| value);
-        sort_alias_keys::sort_alias_keys(expr, pristine, &mut docs);
+        sort_alias_keys::sort_alias_keys(expr, pristine, alias_groups, &mut docs);
     }
 
     // Apply every `PATH <slot> = value` write resolved above (#798) into

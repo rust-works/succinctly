@@ -9,13 +9,21 @@ use std::collections::HashMap;
 use succinctly::jq::eval_generic::{AnchorMark, CommentTree};
 use succinctly::jq::{Builtin, Expr, MetaSlot, ObjectMap, OwnedValue, MAX_VALUE_TREE_DEPTH};
 
-use super::{values_render_identically, ResultWithComments};
+use super::{alias_identity, values_render_identically, ResultWithComments};
 
 const MAX_TARGET_PATHS: usize = 64;
 
 /// Whether `expr` contains any `sort_keys` call.
 pub(crate) fn expr_sorts_keys(expr: &Expr) -> bool {
     succinctly::jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::SortKeys(_)))
+}
+
+/// Whether `expr` contains a metadata write other than `explode` or key rename (#2679, #9174).
+pub(crate) fn has_non_explode_meta(expr: &Expr) -> bool {
+    succinctly::jq::walk::any_subexpr(
+        expr,
+        &mut |sub| matches!(sub, Expr::MetaAssign { slot, .. } if !matches!(slot, MetaSlot::Explode | MetaSlot::KeyName)),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,9 +97,10 @@ impl Held<'_> {
 pub(super) fn sort_alias_keys(
     expr: &Expr,
     input: Option<&OwnedValue>,
+    alias_groups: &[alias_identity::AliasGroup],
     docs: &mut [ResultWithComments],
 ) {
-    let actions = build_plan(expr, input);
+    let actions = build_plan(expr, input, alias_groups);
     for (value, tree) in docs.iter_mut() {
         let mut changed = false;
         for (steps, mods) in &actions {
@@ -183,12 +192,110 @@ fn equal_but_for_key_order(a: &OwnedValue, b: &OwnedValue, depth: usize) -> bool
 }
 
 type SortSpec<'a> = (Vec<Vec<Step<'a>>>, Vec<&'a Expr>, Vec<&'a Expr>);
+type AliasLink<'a> = (Vec<Step<'a>>, Vec<Step<'a>>);
 
-fn build_plan<'a>(expr: &'a Expr, input: Option<&OwnedValue>) -> Vec<(Vec<Step<'a>>, KeyMods<'a>)> {
+fn alias_links(groups: &[alias_identity::AliasGroup]) -> Vec<AliasLink<'_>> {
+    let to_steps = |path: &[OwnedValue]| -> Option<Vec<Step<'_>>> {
+        path.iter()
+            .map(|p| match p {
+                OwnedValue::String(name) => Some(Step::Field(name.as_str())),
+                OwnedValue::Int(idx) => Some(Step::Index(*idx)),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut links = Vec::new();
+    for (anchor, aliases) in groups {
+        if let Some(a) = to_steps(anchor) {
+            links.extend(
+                aliases
+                    .iter()
+                    .filter_map(|p| Some((to_steps(p)?, a.clone()))),
+            );
+        }
+    }
+    links
+}
+
+/// Rewrites any strict prefix of `steps` naming an active value alias to its anchor path,
+/// repeating for chained aliases. Returns `None` on a cycle.
+fn redirect_strict_prefix<'a>(
+    steps: &[Step<'a>],
+    aliases: &[AliasLink<'a>],
+) -> Option<Vec<Step<'a>>> {
+    let mut out = steps.to_vec();
+    for _ in 0..=aliases.len() {
+        let Some((alias, anchor)) = aliases
+            .iter()
+            .filter(|(a, _)| a.len() < out.len() && out.starts_with(a))
+            .max_by_key(|(a, _)| a.len())
+        else {
+            return Some(out);
+        };
+        let mut next = Vec::with_capacity(anchor.len() + out.len() - alias.len());
+        next.extend_from_slice(anchor);
+        next.extend_from_slice(&out[alias.len()..]);
+        out = next;
+    }
+    None
+}
+
+fn prune_aliases_after_write(
+    raw: &[Step<'_>],
+    redirected: &[Step<'_>],
+    is_del: bool,
+    aliases: &mut Vec<AliasLink<'_>>,
+) {
+    if is_del && !matches!(raw.last(), Some(Step::Field(_))) {
+        aliases.clear();
+    } else if !aliases.is_empty() {
+        aliases.retain(|(alias, anchor)| {
+            [alias, anchor].into_iter().all(|t| {
+                !steps_may_hit_target(t, raw, false) && !steps_may_hit_target(t, redirected, false)
+            })
+        });
+    }
+}
+
+fn prune_aliases_for_stage(stage: &Expr, aliases: &mut Vec<AliasLink<'_>>) {
+    if aliases.is_empty() {
+        return;
+    }
+    let (path, is_del) = match unwrap_parens(stage) {
+        Expr::Builtin(Builtin::SortKeys(_)) => return,
+        Expr::Assign { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. } => (path, false),
+        Expr::Update { path, filter } if !has_meta(filter, false) => (path, false),
+        Expr::Builtin(Builtin::Del(path)) => (path, true),
+        _ => {
+            aliases.clear();
+            return;
+        }
+    };
+    let Some(paths) = target_paths(path) else {
+        aliases.clear();
+        return;
+    };
+    for raw in paths {
+        let redirected = redirect_strict_prefix(&raw, aliases);
+        prune_aliases_after_write(&raw, redirected.as_deref().unwrap_or(&raw), is_del, aliases);
+    }
+}
+
+fn build_plan<'a>(
+    expr: &'a Expr,
+    input: Option<&OwnedValue>,
+    alias_groups: &'a [alias_identity::AliasGroup],
+) -> Vec<(Vec<Step<'a>>, KeyMods<'a>)> {
     let mut stages = Vec::new();
     push_stages(expr, &mut stages);
+    let initial_aliases = alias_links(alias_groups);
+    let mut live_before = initial_aliases.clone();
     let mut actions = Vec::new();
     for (idx, stage) in stages.iter().enumerate() {
+        let prev_aliases = live_before.clone();
+        prune_aliases_for_stage(stage, &mut live_before);
         let Some((targets, pre, post)) = stage_sort_spec(stage) else {
             continue;
         };
@@ -199,18 +306,29 @@ fn build_plan<'a>(expr: &'a Expr, input: Option<&OwnedValue>) -> Vec<(Vec<Step<'
         {
             continue;
         }
-        for target in targets {
+        for raw_target in targets {
+            let Some(target) = redirect_strict_prefix(&raw_target, &prev_aliases) else {
+                continue;
+            };
             let mut mods = KeyMods::default();
-            if !record_stages(&post, &[], false, &mut mods)
-                || !record_stages(&stages[idx + 1..], &target, false, &mut mods)
+            let mut post_live = prev_aliases.clone();
+            if !record_stages(&post, &[], false, &mut Vec::new(), &mut mods)
+                || !record_stages(
+                    &stages[idx + 1..],
+                    &target,
+                    false,
+                    &mut post_live,
+                    &mut mods,
+                )
             {
                 continue;
             }
+            let mut pre_live = initial_aliases.clone();
             let outer_ok = !mods.may_add
                 || (input.is_some()
                     && !mods.bad_del
-                    && record_stages(&stages[..idx], &target, true, &mut mods));
-            if outer_ok && record_stages(&pre, &[], true, &mut mods) {
+                    && record_stages(&stages[..idx], &target, true, &mut pre_live, &mut mods));
+            if outer_ok && record_stages(&pre, &[], true, &mut Vec::new(), &mut mods) {
                 actions.push((target, mods));
             }
         }
@@ -312,6 +430,7 @@ fn record_stages<'a>(
     stages: &[&'a Expr],
     target: &[Step<'a>],
     before: bool,
+    aliases: &mut Vec<AliasLink<'a>>,
     mods: &mut KeyMods<'a>,
 ) -> bool {
     let target_static = is_static(target);
@@ -320,13 +439,18 @@ fn record_stages<'a>(
         if !before && mods.exploded && expr_sorts_keys(stage) {
             return false;
         }
-        let (path, is_del, scalar_write) = match unwrap_parens(stage) {
+        let (path, is_del, is_update, scalar_write) = match unwrap_parens(stage) {
             Expr::Identity => continue,
-            Expr::Pipe(ps) if ps.iter().all(|p| record_stages(&[p], target, before, mods)) => {
+            Expr::Pipe(ps)
+                if ps
+                    .iter()
+                    .all(|p| record_stages(&[p], target, before, aliases, mods)) =>
+            {
                 continue;
             }
             Expr::MetaAssign { slot, .. } if *slot == MetaSlot::Explode && !before => {
                 mods.exploded = true;
+                aliases.clear();
                 continue;
             }
             Expr::Builtin(Builtin::SortKeys(Some(p))) => {
@@ -336,7 +460,10 @@ fn record_stages<'a>(
                 if !before
                     && (mods.may_add || !mods.post_del.is_empty() || mods.bad_del)
                     && (target.is_empty()
-                        || ps.iter().any(|s| steps_may_hit_target(target, s, false)))
+                        || ps.iter().any(|s| {
+                            redirect_strict_prefix(s, aliases)
+                                .is_none_or(|r| steps_may_hit_target(target, &r, false))
+                        }))
                 {
                     return false;
                 }
@@ -347,12 +474,12 @@ fn record_stages<'a>(
             | Expr::AlternativeAssign { path, value }
                 if !has_meta(value, false) =>
             {
-                (path, false, is_lit(value))
+                (path, false, false, is_lit(value))
             }
             Expr::Update { path, filter } if !has_meta(filter, false) => {
-                (path, false, is_lit(filter))
+                (path, false, true, is_lit(filter))
             }
-            Expr::Builtin(Builtin::Del(path)) => (path, true, false),
+            Expr::Builtin(Builtin::Del(path)) => (path, true, false, false),
             _ => return false,
         };
         let Some(paths) = target_paths(path) else {
@@ -361,18 +488,27 @@ fn record_stages<'a>(
         if paths.is_empty()
             || !paths
                 .iter()
-                .all(|st| matches!(st.first(), Some(Step::Field(_))))
+                .all(|st| matches!(st.first(), Some(Step::Field(_) | Step::Index(_))))
         {
             return false;
         }
-        for steps in paths {
+        for raw_steps in paths {
+            let Some(steps) = redirect_strict_prefix(&raw_steps, aliases) else {
+                return false;
+            };
             let steps_static = is_static(&steps);
             if (before && (!target_static || !steps_static))
                 || (is_del && !matches!(steps.last(), Some(Step::Field(_))))
                 || steps_may_hit_target(target, &steps, scalar_write)
+                || (is_update
+                    && !scalar_write
+                    && aliases
+                        .iter()
+                        .any(|(a, _)| steps_may_hit_target(a, &steps, false)))
             {
                 return false;
             }
+            prune_aliases_after_write(&raw_steps, &steps, is_del, aliases);
             if !is_del && !before {
                 mods.may_add = true;
                 continue;
@@ -556,4 +692,32 @@ fn reorder(map: &mut ObjectMap, tree: &CommentTree, held: Held<'_>) -> bool {
         map.set_key_notes(key_notes);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use succinctly::jq::{parse_with_mode, ParserMode};
+
+    #[test]
+    fn redirect_bails_on_cycle_and_skips_non_static_alias_paths_9174() {
+        let s = OwnedValue::string;
+        let groups = vec![
+            (vec![s("b")], vec![vec![s("a")]]),
+            (vec![s("a")], vec![vec![s("b")]]),
+            (vec![OwnedValue::Null], vec![vec![s("c")]]),
+        ];
+        for f in [
+            "sort_keys(.a.x)",
+            "sort_keys(.e) | .a.x.z = 1",
+            "sort_keys(.e) | .e.z = 1 | sort_keys(.a.x)",
+        ] {
+            let expr = parse_with_mode(f, ParserMode::Yq).unwrap();
+            assert!(build_plan(&expr, None, &groups).is_empty(), "{f}");
+        }
+        let mut live = alias_links(&groups);
+        let dyn_w = parse_with_mode("(.b | select(true)) = 1", ParserMode::Yq).unwrap();
+        prune_aliases_for_stage(&dyn_w, &mut live);
+        assert!(live.is_empty());
+    }
 }
