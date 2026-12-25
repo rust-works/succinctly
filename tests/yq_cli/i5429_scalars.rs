@@ -362,3 +362,71 @@ fn test_a_float_spelled_as_yq_prints_it_keeps_its_node_5429() -> Result<()> {
         ],
     )
 }
+
+/// #8992: scalar arithmetic past the 64-check plain-document gate keeps exact yq v4.53.3 output
+/// across plain docs, annotated arrays/objects, `--eval-all`, `load(...)`, and `|=` updates.
+#[test]
+fn test_scalar_gate_and_stamped_scalars_past_64_8992() -> Result<()> {
+    let plain_64: String = (1..=64).map(|i| format!("- {i}\n")).collect();
+    let plain_65: String = (1..=65).map(|i| format!("- {i}\n")).collect();
+    let plain_70: String = (1..=70).map(|i| format!("- {i}\n")).collect();
+    for (doc, want_len) in [
+        (&plain_64, "64\n"),
+        (&plain_65, "65\n"),
+        (&plain_70, "70\n"),
+    ] {
+        let (out, code) = run_yq_stdin("[.[] | . + 0] | length", doc, &[])?;
+        assert_eq!((out.as_str(), code), (want_len, 0));
+    }
+    check(
+        &plain_70,
+        &[("[.[] | . + 0] | .[63:66]", "- 64\n- 65\n- 66\n")],
+    )?;
+
+    let mut annot: String = (1..=65).map(|i| format!("- {i} # c{i}\n")).collect();
+    annot.push_str("- 0x1F # hx\n- &a 9 # an\n- *a\n");
+    check(
+        &annot,
+        &[(
+            "[.[] | . as $v | $v + 0] | .[64:]",
+            "- 65 # c65\n- 0x1F # hx\n- &a 9 # an\n- *a\n",
+        )],
+    )?;
+    check(
+        "x: 5 # x\ns: 'q' # s\nh: 0x1F # h\nt: !!str hi # t\n",
+        &[(
+            ".x as $x | .s as $s | .h as $h | .t as $t | \
+             {\"a\": ($x + 0), \"b\": ($s + \"\"), \"c\": ($h + 0), \"d\": ($t + \"\")}",
+            "a: 5 # x\nb: 'q' # s\nc: 0x1F # h\nd: !!str hi # t\n",
+        )],
+    )?;
+    // Mixed cursor + computed scalar keeps cursor presentation via `items_to_generic_result`.
+    check(
+        "b: true # b\nn: 5 # n\n",
+        &[("[.n, (.n + 0)]", "- 5 # n\n- 5 # n\n")],
+    )?;
+    // `--eval-all`: plain >64-node first doc must not poison annotated second doc.
+    let ea_input = format!("{plain_70}---\n- 1 # keep\n- 2 # two\n");
+    let (ea_out, code) = run_yq_stdin("[.[] | . + 0] | .[68:]", &ea_input, &["ea"])?;
+    assert_eq!(
+        (ea_out.as_str(), code),
+        ("- 69\n- 70\n- 1 # keep\n- 2 # two\n", 0)
+    );
+    // `load(...)`: >64 scalar checks on plain main doc must not poison loaded annotated file.
+    let mut tmp = tempfile::NamedTempFile::new()?;
+    std::io::Write::write_all(&mut tmp, annot.as_bytes())?;
+    let load_filter = format!(
+        "([.[] | . + 0] | length) as $_ | load(\"{}\") | [.[0] + 0, .[65] + 0]",
+        tmp.path().display().to_string().replace('\\', "/")
+    );
+    let (load_out, code) = run_yq_stdin(&load_filter, &plain_70, &[])?;
+    assert_eq!((load_out.as_str(), code), ("- 1 # c1\n- 0x1F # hx\n", 0));
+    // `|=` bridge active alongside scalar arithmetic.
+    check(
+        "x: 5 # x\ny: 2 # y\n",
+        &[
+            ("(.x |= . + 0) | .x as $v | [$v + 0]", "- 5 # x\n"),
+            (". |= (.x as $v | {\"k\": ($v + 0)})", "k: 5 # x\n"),
+        ],
+    )
+}
