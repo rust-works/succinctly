@@ -65148,7 +65148,10 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // target's (#9335).
     let reads_position = needs_path_context(filter_expr);
     let is_yq = S::TAG == EvalTag::Yq;
-    let reads_pos_meta = is_yq && super::eval_generic::expr_reads_value_pos_builtin(filter_expr);
+    let reads_pos_meta = is_yq
+        && (super::eval_generic::expr_reads_value_pos_builtin(filter_expr)
+            || (super::eval_generic::update_pos_active()
+                && crate::jq::walk::uses_position_builtins(filter_expr)));
     let can_place = is_yq
         && (reads_position || reads_pos_meta)
         && super::eval_generic::update_body_can_be_placed(filter_expr)
