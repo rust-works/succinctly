@@ -195,7 +195,7 @@ type SortSpec<'a> = (Vec<Vec<Step<'a>>>, Vec<&'a Expr>, Vec<&'a Expr>);
 type AliasLink<'a> = (Vec<Step<'a>>, Vec<Step<'a>>);
 
 fn alias_links(groups: &[alias_identity::AliasGroup]) -> Vec<AliasLink<'_>> {
-    let to_steps = |path: &[OwnedValue]| -> Option<Vec<Step<'_>>> {
+    fn to_steps(path: &[OwnedValue]) -> Option<Vec<Step<'_>>> {
         path.iter()
             .map(|p| match p {
                 OwnedValue::String(name) => Some(Step::Field(name.as_str())),
@@ -203,7 +203,7 @@ fn alias_links(groups: &[alias_identity::AliasGroup]) -> Vec<AliasLink<'_>> {
                 _ => None,
             })
             .collect()
-    };
+    }
     let mut links = Vec::new();
     for (anchor, aliases) in groups {
         if let Some(a) = to_steps(anchor) {
