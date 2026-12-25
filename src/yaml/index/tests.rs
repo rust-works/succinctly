@@ -1,0 +1,2020 @@
+use super::*;
+
+/// The text of a mapping of plain entries, with presentation and long plain runs placed
+/// anywhere, among them on and next to block boundaries (ADR-0030 P2, #5429).
+fn reach_document(seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut text = Vec::new();
+    let mut key = 0;
+    let len = 6 * PRESENTATION_BLOCK + (next() % 4096) as usize;
+    let specials = next() % 5;
+    while text.len() < len {
+        key += 1;
+        // Mostly plain lines; a few with presentation, or a long plain run.
+        let roll = next() % 1000;
+        if roll < specials * 3 {
+            match next() % 9 {
+                0 => text.extend_from_slice(b"# a comment\n"),
+                1 => text.extend_from_slice(format!("t{key}: True\n").as_bytes()),
+                2 => text.extend_from_slice(format!("e{key}:\n").as_bytes()),
+                3 => text.extend_from_slice(format!("q{key}: 'x'\n").as_bytes()),
+                4 => text.resize(text.len() + (next() % 6000) as usize, b'\n'),
+                5 => {
+                    text.extend_from_slice(format!("m{key}: a\n").as_bytes());
+                    for _ in 0..(next() % 600) {
+                        text.extend_from_slice(b"  more words\n");
+                    }
+                }
+                6 => text.extend_from_slice(format!("c{key}: v # trailing\n").as_bytes()),
+                7 => text.extend_from_slice(format!("s{key}:\n  - x\n  - y\n").as_bytes()),
+                _ => {
+                    // A mark on the last byte before a block boundary, or the first after.
+                    let boundary = text.len().div_ceil(PRESENTATION_BLOCK) * PRESENTATION_BLOCK;
+                    let pad = boundary.saturating_sub(text.len() + 12 + (next() % 2) as usize);
+                    text.extend_from_slice(format!("p{key}: ").as_bytes());
+                    text.resize(text.len() + pad.min(3000), b'z');
+                    text.extend_from_slice(b" # c\n");
+                }
+            }
+        } else {
+            text.extend_from_slice(format!("k{key}: value {key}\n").as_bytes());
+        }
+    }
+    text
+}
+
+#[test]
+fn an_explicit_key_leaves_every_window_to_be_read_5429() {
+    // A key with no value (`? k`) has the parser place its null out of text order, so the
+    // index keeps its positions dense and unsorted, which the reach's binary search cannot
+    // read: every node must then answer what its window does (#9003 review).
+    let plain = |from: usize, to: usize| -> String {
+        (from..to)
+            .map(|i| format!("k{i:04}: val{i:04}\n"))
+            .collect()
+    };
+    for (n, key) in [
+        (200, "? expl_key\n"),
+        (250, "? expl_key\n"),
+        (400, "? expl_key\n"),
+        (400, "? a\n: b\n"),
+        (400, "? [x, y]\n: z\n"),
+        (400, "---\n? q\n---\n"),
+    ] {
+        let text = format!(
+            "{}{key}target: !!str 7 # IMPORTANT\n{}",
+            plain(0, n),
+            plain(n, 2 * n)
+        );
+        let text = text.as_bytes();
+        let Ok(index) = YamlIndex::build(text) else {
+            continue;
+        };
+        for bp_pos in (0..index.bp().len()).filter(|&at| index.bp().is_open(at)) {
+            if index.window_may_hold_presentation(text, bp_pos) {
+                assert!(
+                    index.may_hold_presentation(text, bp_pos),
+                    "{n} {key:?}: node at {bp_pos}"
+                );
+            }
+        }
+    }
+}
+
+/// The own-line read of a scalar passes a plain member value whose window takes in a marked
+/// line above it, and reads as presentation everything a copy of the value would print: a
+/// line comment, a tag, an anchor, a spelling the value does not keep, an empty value, and a
+/// member of a flow mapping.
+#[test]
+fn a_scalar_is_read_over_its_own_line_5429() {
+    let text: &[u8] =
+        b"items:\n  - id: 0 # c\n    tags: [a, 'b']\n    v: 1.5\n    w: 2 # wc\n    \
+x: !!str 3\n    y: &a 4\n    z: ~\n    e:\n    t: True\n    f: {p: 1,\n      q: 2,\n      r: 3}\n    g: {p: 1, q: 5}\n";
+    let index = YamlIndex::build(text).unwrap();
+    let at = |needle: &[u8]| {
+        let pos = text
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap();
+        (0..index.bp().len())
+            .filter(|&bp| index.bp().is_open(bp))
+            .find(|&bp| index.bp_to_text_pos(bp) == Some(pos))
+    };
+    let holds = |needle: &[u8]| {
+        let bp = at(needle).unwrap_or_else(|| panic!("{:?}", core::str::from_utf8(needle)));
+        index.scalar_may_hold_presentation(text, bp)
+    };
+    assert!(index.may_hold_presentation(text, at(b"1.5").unwrap()));
+    assert!(!holds(b"1.5"));
+    for marked in [
+        &b"2 # wc"[..],
+        b"0 # c",
+        b"!!str 3",
+        b"&a 4",
+        b"~",
+        b"True",
+        b"2,\n",
+        b"5}",
+    ] {
+        if let Some(bp) = at(marked) {
+            assert!(index.scalar_may_hold_presentation(text, bp), "{marked:?}");
+        }
+    }
+    // `x`'s value is found at its tag or its scalar, either way read as presentation.
+    if let Some(bp) = at(b"3\n") {
+        assert!(index.scalar_may_hold_presentation(text, bp));
+    }
+    if let Some(bp) = at(b"4\n") {
+        assert!(index.scalar_may_hold_presentation(text, bp));
+    }
+}
+
+#[test]
+fn a_node_passed_by_its_reach_holds_nothing_in_its_window_5429() {
+    let mut passed = 0usize;
+    let mut nodes = 0usize;
+    for seed in 1..=60u64 {
+        let mut text = reach_document(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        if seed % 3 == 0 {
+            // A header comment and nothing else (the common case of a sparse document).
+            let mut header = b"# generated file\n".to_vec();
+            header.extend(text.iter().filter(|&&b| b != b'#' && b != b'\'').copied());
+            text = header;
+        }
+        let Ok(index) = YamlIndex::build(&text) else {
+            continue;
+        };
+        for bp_pos in 0..index.bp().len() {
+            if !index.bp().is_open(bp_pos) {
+                continue;
+            }
+            nodes += 1;
+            if index.reaches_no_presentation(&text, bp_pos) {
+                passed += 1;
+                assert!(
+                    !index.window_may_hold_presentation(&text, bp_pos),
+                    "seed {seed}, node at {bp_pos}"
+                );
+            }
+        }
+    }
+    // The fast answer is taken for most nodes, so the check above has something to check.
+    assert!(passed * 2 > nodes, "{passed} of {nodes}");
+}
+
+#[test]
+fn test_build_simple_mapping() {
+    let yaml = b"name: Alice";
+    let index = YamlIndex::build(yaml);
+    assert!(index.is_ok());
+}
+
+#[test]
+fn test_build_simple_sequence() {
+    let yaml = b"- item1\n- item2";
+    let index = YamlIndex::build(yaml);
+    assert!(index.is_ok());
+}
+
+// ------------------------------------------------------------------------
+// Trailing line comment capture (#710)
+// ------------------------------------------------------------------------
+
+/// Helper: build an index, navigate to `.<key>`'s value cursor via the
+/// virtual-document-root -> mapping -> field path every YAML document
+/// shares, and return its raw `#`-prefixed line comment (if any).
+fn field_line_comment_raw(yaml: &[u8], key: &str) -> Option<String> {
+    use crate::yaml::light::YamlValue;
+
+    let index = YamlIndex::build(yaml).expect("valid YAML");
+    let root = index.root(yaml);
+    let YamlValue::Sequence(docs) = root.value() else {
+        panic!("root is always the virtual document sequence");
+    };
+    let (doc_cursor, _) = docs.uncons_cursor().expect("at least one document");
+    let YamlValue::Mapping(fields) = doc_cursor.value() else {
+        panic!("expected a mapping document");
+    };
+    for field in fields {
+        if let YamlValue::String(k) = field.key() {
+            if k.raw_bytes() == key.as_bytes() {
+                return field
+                    .value_cursor()
+                    .line_comment_raw()
+                    .map(alloc::string::ToString::to_string);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn test_line_comment_captured_on_plain_scalar() {
+    let yaml = b"a: 1 # keep this\nb: 2\n";
+    assert_eq!(
+        field_line_comment_raw(yaml, "a").as_deref(),
+        Some("# keep this")
+    );
+    assert_eq!(field_line_comment_raw(yaml, "b"), None);
+}
+
+/// Helper: like [`field_line_comment_raw`], but via the checked getter
+/// that distinguishes "no comment" from "comment present but not valid
+/// UTF-8" (issue #797).
+fn field_line_comment_checked(
+    yaml: &[u8],
+    key: &str,
+) -> Result<Option<String>, core::str::Utf8Error> {
+    use crate::yaml::light::YamlValue;
+
+    let index = YamlIndex::build(yaml).expect("valid YAML");
+    let root = index.root(yaml);
+    let YamlValue::Sequence(docs) = root.value() else {
+        panic!("root is always the virtual document sequence");
+    };
+    let (doc_cursor, _) = docs.uncons_cursor().expect("at least one document");
+    let YamlValue::Mapping(fields) = doc_cursor.value() else {
+        panic!("expected a mapping document");
+    };
+    for field in fields {
+        if let YamlValue::String(k) = field.key() {
+            if k.raw_bytes() == key.as_bytes() {
+                return field
+                    .value_cursor()
+                    .line_comment_checked()
+                    .map(|opt| opt.map(alloc::string::ToString::to_string));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[test]
+fn test_line_comment_checked_distinguishes_absent_from_invalid_utf8_797() {
+    // Absent: no comment at all.
+    assert_eq!(field_line_comment_checked(b"a: 1\nb: 2\n", "a"), Ok(None));
+    // Present and valid - stripped form, like `line_comment` (not the
+    // raw `#`-prefixed form `line_comment_raw` returns).
+    assert_eq!(
+        field_line_comment_checked(b"a: 1 # keep this\n", "a"),
+        Ok(Some("keep this".to_string()))
+    );
+    // Present but not valid UTF-8 - must be `Err`, not silently `Ok(None)`
+    // like the tolerant `line_comment_raw` getter.
+    assert!(field_line_comment_checked(b"a: 1 # caf\xE9\n", "a").is_err());
+    // A key that isn't the first field - exercises the helper's
+    // skip-and-continue loop, not just its immediate-match return.
+    assert_eq!(
+        field_line_comment_checked(b"a: 1\nb: 2 # keep this\n", "b"),
+        Ok(Some("keep this".to_string()))
+    );
+    // A key that's absent entirely - the helper's own fallback, as
+    // opposed to a present-but-commentless value (the "Absent" case
+    // above).
+    assert_eq!(field_line_comment_checked(b"a: 1\n", "z"), Ok(None));
+    // A preceding field with a non-scalar (explicit complex) key -
+    // `field.key()` returns `YamlValue::Sequence`, not `String`, so the
+    // helper's `if let YamlValue::String(k) = field.key()` pattern
+    // match itself fails and skips the field, distinct from the
+    // scalar-key-that-just-doesn't-match case above.
+    assert_eq!(
+        field_line_comment_checked(b"? [1, 2]\n: 1\na: 2 # keep this\n", "a"),
+        Ok(Some("keep this".to_string()))
+    );
+}
+
+#[test]
+fn test_line_comment_captured_on_quoted_scalar() {
+    let yaml = b"a: \"hello\" # quoted\n";
+    assert_eq!(
+        field_line_comment_raw(yaml, "a").as_deref(),
+        Some("# quoted")
+    );
+}
+
+#[test]
+fn test_line_comment_captured_on_flow_collection_close() {
+    let yaml = b"a: [1, 2, 3] # flow comment\n";
+    assert_eq!(
+        field_line_comment_raw(yaml, "a").as_deref(),
+        Some("# flow comment")
+    );
+}
+
+#[test]
+fn test_line_comment_captured_on_flow_mapping_close() {
+    let yaml = b"a: {b: 1} # flow mapping comment\n";
+    assert_eq!(
+        field_line_comment_raw(yaml, "a").as_deref(),
+        Some("# flow mapping comment")
+    );
+}
+
+#[test]
+fn test_line_comment_captured_on_block_scalar_header() {
+    let yaml = b"a: | # header comment\n  line one\n  line two\n";
+    assert_eq!(
+        field_line_comment_raw(yaml, "a").as_deref(),
+        Some("# header comment")
+    );
+}
+
+#[test]
+fn test_line_comment_not_preceded_by_space_is_not_a_comment() {
+    // '#' immediately after non-whitespace content is part of the scalar,
+    // not a comment start (pre-existing rule, #437/#410).
+    let yaml = b"a: 1#notacomment\n";
+    assert_eq!(field_line_comment_raw(yaml, "a"), None);
+}
+
+#[test]
+fn test_line_comment_no_comment_returns_none() {
+    let yaml = b"a: 1\nb: 2\n";
+    assert_eq!(field_line_comment_raw(yaml, "a"), None);
+    assert_eq!(field_line_comment_raw(yaml, "b"), None);
+}
+
+#[test]
+fn test_line_comment_field_not_found_returns_none() {
+    // Every other case above queries a key that's actually present, so
+    // `field_line_comment_raw`'s loop always returns from inside the
+    // `for` — this is the only test that lets it run out of fields and
+    // fall through to the `None` after the loop.
+    let yaml = b"a: 1 # keep this\n";
+    assert_eq!(field_line_comment_raw(yaml, "nonexistent"), None);
+}
+
+#[test]
+fn test_head_and_foot_comments_empty_without_standalone_lines_798() {
+    // Standalone comment lines are captured now (see the attachment
+    // tests below), but a document with none must leave both slots
+    // empty -- and a *trailing* comment must land in `line` only, never
+    // in head/foot. Exercises both the "position has other comment
+    // metadata" (`Some(NodeComments)`) and "position has none at all"
+    // (`None`) paths through the getters' `map_or` default.
+    let yaml = b"a: 1 # keep this\nb: 2\n";
+    let index = YamlIndex::build(yaml).expect("valid YAML");
+    let root = index.root(yaml);
+    use crate::yaml::light::YamlValue;
+    let YamlValue::Sequence(docs) = root.value() else {
+        panic!("root is always the virtual document sequence");
+    };
+    let (doc_cursor, _) = docs.uncons_cursor().expect("at least one document");
+    let YamlValue::Mapping(fields) = doc_cursor.value() else {
+        panic!("expected a mapping document");
+    };
+    for field in fields {
+        let YamlValue::String(k) = field.key() else {
+            panic!("expected string keys");
+        };
+        let bp_pos = field.value_cursor().bp_position();
+        assert!(
+            index.get_head_comments(bp_pos).is_empty(),
+            "{:?}",
+            index.get_head_comments(bp_pos)
+        );
+        assert!(
+            index.get_foot_comments(bp_pos).is_empty(),
+            "{:?}",
+            index.get_foot_comments(bp_pos)
+        );
+        if k.raw_bytes() == b"a" {
+            // This position does carry other comment metadata (a line
+            // comment), so `comments.get` takes the `Some` arm.
+            assert!(
+                !index.get_line_comments(bp_pos).is_empty(),
+                "{:?}",
+                index.get_line_comments(bp_pos)
+            );
+        } else {
+            // This position has no entry in `comments` at all, so
+            // `map_or` falls through to its `&[]` default.
+            assert!(
+                index.get_line_comments(bp_pos).is_empty(),
+                "{:?}",
+                index.get_line_comments(bp_pos)
+            );
+        }
+    }
+}
+
+#[test]
+fn test_line_comment_on_sequence_items() {
+    let yaml = b"a:\n  - 1 # first\n  - 2 # second\n";
+    let index = YamlIndex::build(yaml).expect("valid YAML");
+    let root = index.root(yaml);
+    use crate::yaml::light::YamlValue;
+    let YamlValue::Sequence(docs) = root.value() else {
+        panic!("root is always the virtual document sequence");
+    };
+    let (doc_cursor, _) = docs.uncons_cursor().expect("at least one document");
+    let YamlValue::Mapping(fields) = doc_cursor.value() else {
+        panic!("expected a mapping document");
+    };
+    let (field, _) = fields.uncons().expect("field 'a'");
+    let YamlValue::Sequence(elements) = field.value_cursor().value() else {
+        panic!("expected a sequence value");
+    };
+    let (first, rest) = elements.uncons_cursor().expect("first element");
+    assert_eq!(first.line_comment_raw(), Some("# first"));
+    let (second, _) = rest.uncons_cursor().expect("second element");
+    assert_eq!(second.line_comment_raw(), Some("# second"));
+}
+
+// ------------------------------------------------------------------------
+// Key-scoped trailing line comment capture (#765)
+// ------------------------------------------------------------------------
+
+/// Helper: the twin of [`field_line_comment_raw`], reading the *key*
+/// cursor's line comment instead of the value cursor's.
+fn field_key_line_comment_raw(yaml: &[u8], key: &str) -> Option<String> {
+    use crate::yaml::light::YamlValue;
+
+    let index = YamlIndex::build(yaml).expect("valid YAML");
+    let root = index.root(yaml);
+    let YamlValue::Sequence(docs) = root.value() else {
+        panic!("root is always the virtual document sequence");
+    };
+    let (doc_cursor, _) = docs.uncons_cursor().expect("at least one document");
+    let YamlValue::Mapping(fields) = doc_cursor.value() else {
+        panic!("expected a mapping document");
+    };
+    for field in fields {
+        if let YamlValue::String(k) = field.key() {
+            if k.raw_bytes() == key.as_bytes() {
+                return field
+                    .key_cursor()
+                    .line_comment_raw()
+                    .map(alloc::string::ToString::to_string);
+            }
+        }
+    }
+    None
+}
+
+/// Helpers for the standalone head/foot comment capture (#798). Each
+/// returns the raw `#...` text of every captured line, in source order.
+///
+/// White-box on purpose: nothing exposes `head`/`foot` to a query yet
+/// (that is the follow-up PR's job), so the index getters are the only
+/// surface where the capture can be pinned. Every expectation in the
+/// tests below was captured from pinned `yq` v4.53.3 first.
+fn raw_lines(yaml: &[u8], ranges: &[(u32, u32)]) -> Vec<String> {
+    ranges
+        .iter()
+        .map(|&(s, e)| String::from_utf8_lossy(&yaml[s as usize..e as usize]).into_owned())
+        .collect()
+}
+
+/// `head`/`foot` of a top-level mapping entry's *key* node.
+fn field_key_head_foot(yaml: &[u8], key: &str) -> (Vec<String>, Vec<String>) {
+    use crate::yaml::light::YamlValue;
+
+    let index = YamlIndex::build(yaml).expect("valid YAML");
+    let root = index.root(yaml);
+    let YamlValue::Sequence(docs) = root.value() else {
+        panic!("root is always the virtual document sequence"); // patchcov: coverage tolerate-line reason="unreachable: YamlIndex::build always wraps the parsed document(s) in a virtual root Sequence, at TY index 0 (#798)"
+    };
+    let (doc_cursor, _) = docs.uncons_cursor().expect("at least one document");
+    let YamlValue::Mapping(fields) = doc_cursor.value() else {
+        panic!("expected a mapping document"); // patchcov: coverage tolerate-line reason="unreachable: every fixture field_key_head_foot is called with in this test module is a top-level mapping (#798)"
+    };
+    for field in fields {
+        if let YamlValue::String(k) = field.key() {
+            if k.raw_bytes() == key.as_bytes() {
+                let bp = field.key_cursor().bp_position();
+                return (
+                    raw_lines(yaml, index.get_head_comments(bp)),
+                    raw_lines(yaml, index.get_foot_comments(bp)),
+                );
+            }
+        } // patchcov: coverage tolerate-line reason="unreachable: a mapping key is always emitted as YamlValue::String -- it is never type-inferred like a value (#222), so this if-let's pattern can never fail to match (#798)"
+    }
+    panic!("key {key} not found"); // patchcov: coverage tolerate-line reason="unreachable: every call to field_key_head_foot in this test module passes a key that the fixture's mapping actually has (#798)"
+}
+
+/// `head`/`foot` of a top-level sequence item's *content* node.
+fn seq_item_head_foot(yaml: &[u8], idx: usize) -> (Vec<String>, Vec<String>) {
+    use crate::yaml::light::YamlValue;
+
+    let index = YamlIndex::build(yaml).expect("valid YAML");
+    let root = index.root(yaml);
+    let YamlValue::Sequence(docs) = root.value() else {
+        panic!("root is always the virtual document sequence"); // patchcov: coverage tolerate-line reason="unreachable: YamlIndex::build always wraps the parsed document(s) in a virtual root Sequence, at TY index 0 (#798)"
+    };
+    let (doc_cursor, _) = docs.uncons_cursor().expect("at least one document");
+    let YamlValue::Sequence(items) = doc_cursor.value() else {
+        panic!("expected a sequence document"); // patchcov: coverage tolerate-line reason="unreachable: every fixture seq_item_head_foot is called with in this test module is a top-level sequence (#798)"
+    };
+    let mut rest = items;
+    for _ in 0..idx {
+        let (_, tail) = rest.uncons_cursor().expect("index in range");
+        rest = tail;
+    }
+    let (item, _) = rest.uncons_cursor().expect("index in range");
+    let bp = item.bp_position();
+    (
+        raw_lines(yaml, index.get_head_comments(bp)),
+        raw_lines(yaml, index.get_foot_comments(bp)),
+    )
+}
+
+/// `head`/`foot` of the document's own content node — what real yq
+/// answers `. | head_comment` / `. | foot_comment` from.
+fn doc_head_foot(yaml: &[u8]) -> (Vec<String>, Vec<String>) {
+    use crate::yaml::light::YamlValue;
+
+    let index = YamlIndex::build(yaml).expect("valid YAML");
+    let root = index.root(yaml);
+    let YamlValue::Sequence(docs) = root.value() else {
+        panic!("root is always the virtual document sequence"); // patchcov: coverage tolerate-line reason="unreachable: YamlIndex::build always wraps the parsed document(s) in a virtual root Sequence, at TY index 0 (#798)"
+    };
+    let (doc_cursor, _) = docs.uncons_cursor().expect("at least one document");
+    let bp = doc_cursor.bp_position();
+    (
+        raw_lines(yaml, index.get_head_comments(bp)),
+        raw_lines(yaml, index.get_foot_comments(bp)),
+    )
+}
+
+/// `head`/`foot` of document `di`'s own content node (0-indexed) — what
+/// real yq answers `select(di==N) | . | head_comment` from. Used by the
+/// multi-document boundary tests below, which reach past document 0.
+fn doc_head_foot_at(yaml: &[u8], di: usize) -> (Vec<String>, Vec<String>) {
+    use crate::yaml::light::YamlValue;
+
+    let index = YamlIndex::build(yaml).expect("valid YAML");
+    let root = index.root(yaml);
+    let YamlValue::Sequence(docs) = root.value() else {
+        panic!("root is always the virtual document sequence"); // patchcov: coverage tolerate-line reason="unreachable: YamlIndex::build always wraps the parsed document(s) in a virtual root Sequence, at TY index 0 (#798)"
+    };
+    let mut rest = docs;
+    for _ in 0..di {
+        let (_, tail) = rest.uncons_cursor().expect("document index in range");
+        rest = tail;
+    }
+    let (doc_cursor, _) = rest.uncons_cursor().expect("document index in range");
+    let bp = doc_cursor.bp_position();
+    (
+        raw_lines(yaml, index.get_head_comments(bp)),
+        raw_lines(yaml, index.get_foot_comments(bp)),
+    )
+}
+
+/// `head`/`foot` of a top-level mapping entry's *key* node within
+/// document `di` (0-indexed). See [`Self::doc_head_foot_at`].
+fn field_key_head_foot_in_doc(yaml: &[u8], di: usize, key: &str) -> (Vec<String>, Vec<String>) {
+    use crate::yaml::light::YamlValue;
+
+    let index = YamlIndex::build(yaml).expect("valid YAML");
+    let root = index.root(yaml);
+    let YamlValue::Sequence(docs) = root.value() else {
+        panic!("root is always the virtual document sequence"); // patchcov: coverage tolerate-line reason="unreachable: YamlIndex::build always wraps the parsed document(s) in a virtual root Sequence, at TY index 0 (#798)"
+    };
+    let mut rest = docs;
+    for _ in 0..di {
+        let (_, tail) = rest.uncons_cursor().expect("document index in range");
+        rest = tail;
+    }
+    let (doc_cursor, _) = rest.uncons_cursor().expect("document index in range");
+    let YamlValue::Mapping(fields) = doc_cursor.value() else {
+        panic!("expected a mapping document"); // patchcov: coverage tolerate-line reason="unreachable: every fixture field_key_head_foot_in_doc is called with in this test module is a top-level mapping (#798)"
+    };
+    for field in fields {
+        if let YamlValue::String(k) = field.key() {
+            if k.raw_bytes() == key.as_bytes() {
+                let bp = field.key_cursor().bp_position();
+                return (
+                    raw_lines(yaml, index.get_head_comments(bp)),
+                    raw_lines(yaml, index.get_foot_comments(bp)),
+                );
+            }
+        } // patchcov: coverage tolerate-line reason="unreachable: a mapping key is always emitted as YamlValue::String -- it is never type-inferred like a value (#222), so this if-let's pattern can never fail to match (#798)"
+    }
+    panic!("key {key} not found in document {di}"); // patchcov: coverage tolerate-line reason="unreachable: every call to field_key_head_foot_in_doc in this test module passes a key that the fixture's document actually has (#798)"
+}
+
+/// `head`/`foot` of a nested mapping entry's key, reached as
+/// `outer.inner` — the `.a.b | key | head_comment` shape.
+fn nested_key_head_foot(yaml: &[u8], outer: &str, inner: &str) -> (Vec<String>, Vec<String>) {
+    use crate::yaml::light::YamlValue;
+
+    let index = YamlIndex::build(yaml).expect("valid YAML");
+    let root = index.root(yaml);
+    let YamlValue::Sequence(docs) = root.value() else {
+        panic!("root is always the virtual document sequence"); // patchcov: coverage tolerate-line reason="unreachable: YamlIndex::build always wraps the parsed document(s) in a virtual root Sequence, at TY index 0 (#798)"
+    };
+    let (doc_cursor, _) = docs.uncons_cursor().expect("at least one document");
+    let YamlValue::Mapping(fields) = doc_cursor.value() else {
+        panic!("expected a mapping document"); // patchcov: coverage tolerate-line reason="unreachable: every fixture nested_key_head_foot is called with in this test module is a top-level mapping (#798)"
+    };
+    for field in fields {
+        let YamlValue::String(k) = field.key() else {
+            continue; // patchcov: coverage tolerate-line reason="unreachable: a mapping key is always emitted as YamlValue::String -- it is never type-inferred like a value (#222), so this let-else's pattern can never fail to match (#798)"
+        };
+        if k.raw_bytes() != outer.as_bytes() {
+            continue;
+        }
+        let YamlValue::Mapping(inner_fields) = field.value() else {
+            panic!("expected a nested mapping under {outer}"); // patchcov: coverage tolerate-line reason="unreachable: every fixture nested_key_head_foot is called with has a nested mapping under `outer` (#798)"
+        };
+        for inner_field in inner_fields {
+            if let YamlValue::String(ik) = inner_field.key() {
+                if ik.raw_bytes() == inner.as_bytes() {
+                    let bp = inner_field.key_cursor().bp_position();
+                    return (
+                        raw_lines(yaml, index.get_head_comments(bp)),
+                        raw_lines(yaml, index.get_foot_comments(bp)),
+                    );
+                }
+            } // patchcov: coverage tolerate-line reason="unreachable: a mapping key is always emitted as YamlValue::String -- it is never type-inferred like a value (#222), so this if-let's pattern can never fail to match (#798)"
+        }
+    }
+    panic!("nested key {outer}.{inner} not found"); // patchcov: coverage tolerate-line reason="unreachable: every call to nested_key_head_foot in this test module passes an outer.inner pair that the fixture actually has (#798)"
+}
+
+/// A block sticks to whatever it is *not* separated from by a blank
+/// line, preferring forward. Every expectation here was captured from
+/// pinned `yq` v4.53.3 before being written down; the triage note that
+/// described this rule stated it backwards, which is why each row cites
+/// the getter it was measured through.
+#[test]
+fn standalone_comment_attaches_forward_to_the_next_key_798() {
+    // `.b | key | head_comment` == "mid"; `.a | key | foot_comment` empty.
+    let (head, foot) = field_key_head_foot(b"a: 1\n# mid\nb: 2\n", "b");
+    assert_eq!(head, ["# mid"]);
+    assert!(foot.is_empty(), "{foot:?}");
+    let (_, a_foot) = field_key_head_foot(b"a: 1\n# mid\nb: 2\n", "a");
+    assert!(a_foot.is_empty(), "{a_foot:?}");
+}
+
+#[test]
+fn a_blank_line_before_a_block_still_attaches_it_forward_798() {
+    // Measured: `.b | key | head_comment` == "mid" (NOT `.a`'s foot).
+    let (head, _) = field_key_head_foot(b"a: 1\n\n# mid\nb: 2\n", "b");
+    assert_eq!(head, ["# mid"]);
+}
+
+#[test]
+fn a_blank_line_after_a_block_attaches_it_back_to_the_previous_key_798() {
+    // Measured: `.a | key | foot_comment` == "mid" (NOT `.b`'s head).
+    let yaml = b"a: 1\n# mid\n\nb: 2\n";
+    let (_, a_foot) = field_key_head_foot(yaml, "a");
+    assert_eq!(a_foot, ["# mid"]);
+    let (b_head, _) = field_key_head_foot(yaml, "b");
+    assert!(b_head.is_empty(), "{b_head:?}");
+}
+
+#[test]
+fn blank_lines_on_both_sides_still_attach_forward_798() {
+    let yaml = b"a: 1\n\n# mid\n\nb: 2\n";
+    let (b_head, _) = field_key_head_foot(yaml, "b");
+    assert_eq!(b_head, ["# mid"]);
+    let (_, a_foot) = field_key_head_foot(yaml, "a");
+    assert!(a_foot.is_empty(), "{a_foot:?}");
+}
+
+#[test]
+fn a_blank_line_splits_one_run_into_two_independently_attached_blocks_798() {
+    // Measured: `m1` -> `.a`'s foot, `m2` -> `.b`'s head.
+    let yaml = b"a: 1\n# m1\n\n# m2\nb: 2\n";
+    let (_, a_foot) = field_key_head_foot(yaml, "a");
+    assert_eq!(a_foot, ["# m1"]);
+    let (b_head, _) = field_key_head_foot(yaml, "b");
+    assert_eq!(b_head, ["# m2"]);
+}
+
+#[test]
+fn consecutive_comment_lines_form_one_block_798() {
+    let (head, _) = field_key_head_foot(b"a: 1\n# m1\n# m2\nb: 2\n", "b");
+    assert_eq!(head, ["# m1", "# m2"]);
+}
+
+#[test]
+fn a_trailing_block_at_eof_attaches_back_to_the_last_key_798() {
+    let (_, foot) = field_key_head_foot(b"a: 1\nb: 2\n# trail\n", "b");
+    assert_eq!(foot, ["# trail"]);
+}
+
+#[test]
+fn a_trailing_block_detached_by_a_blank_becomes_the_document_foot_798() {
+    // Measured: `. | foot_comment` == "trail", `.b | key | foot_comment` empty.
+    let yaml = b"a: 1\nb: 2\n\n# trail\n";
+    let (_, doc_foot) = doc_head_foot(yaml);
+    assert_eq!(doc_foot, ["# trail"]);
+    let (_, b_foot) = field_key_head_foot(yaml, "b");
+    assert!(b_foot.is_empty(), "{b_foot:?}");
+}
+
+#[test]
+fn a_document_foot_keeps_one_empty_line_between_its_blocks_5052() {
+    // Measured: `. | foot_comment` == "A\n\nB", and a run of blank lines is one.
+    let (_, doc_foot) = doc_head_foot(b"a: 1\n\n# A\n\n# B\n");
+    assert_eq!(doc_foot, ["# A", "", "# B"]);
+    let (_, doc_foot) = doc_head_foot(b"a: 1\n\n# A\n# A2\n\n\n# B\n");
+    assert_eq!(doc_foot, ["# A", "# A2", "", "# B"]);
+    // Across a `---`, the closing document keeps it too.
+    let (_, doc_foot) = doc_head_foot_at(b"a: 1\n\n# A\n\n# B\n---\nb: 2\n", 0);
+    assert_eq!(doc_foot, ["# A", "", "# B"]);
+    // A block attached to the last key is its foot; only the detached one is the document's.
+    let yaml = b"a: 1\n# A\n\n# B\n";
+    let (_, a_foot) = field_key_head_foot(yaml, "a");
+    assert_eq!(a_foot, ["# A"]);
+    let (_, doc_foot) = doc_head_foot(yaml);
+    assert_eq!(doc_foot, ["# B"]);
+}
+
+#[test]
+fn a_blank_separated_block_before_a_dedent_is_the_previous_keys_foot_5056() {
+    // Measured: `.a.c | key | foot_comment` == "C\n\nD\n", `.d`'s head and `.a`'s foot empty.
+    let yaml = b"a:\n  c: 1\n\n  # C\n\n  # D\n\nd: 1\n";
+    let (_, c_foot) = nested_key_head_foot(yaml, "a", "c");
+    assert_eq!(c_foot, ["# C", "", "# D", ""]);
+    let (_, a_foot) = field_key_head_foot(yaml, "a");
+    assert!(a_foot.is_empty(), "{a_foot:?}");
+    let (d_head, _) = field_key_head_foot(yaml, "d");
+    assert!(d_head.is_empty(), "{d_head:?}");
+    // At the next key's own column it still heads that key.
+    let (d_head, _) = field_key_head_foot(b"a:\n  b:\n    c: 1\n\n# C\n\nd: 1\n", "d");
+    assert_eq!(d_head, ["# C"]);
+}
+
+#[test]
+fn a_leading_block_attaches_to_the_document_not_its_first_key_798() {
+    // Measured: `. | head_comment` == "lead"; `.a | key | head_comment` empty.
+    let yaml = b"# lead\na: 1\n";
+    let (doc_head, _) = doc_head_foot(yaml);
+    assert_eq!(doc_head, ["# lead"]);
+    let (a_head, _) = field_key_head_foot(yaml, "a");
+    assert!(a_head.is_empty(), "{a_head:?}");
+
+    // Multi-line, and still the document's even with a blank after it.
+    let (doc_head, _) = doc_head_foot(b"# l1\n# l2\na: 1\n");
+    assert_eq!(doc_head, ["# l1", "# l2"]);
+    let (doc_head, _) = doc_head_foot(b"# lead\n\na: 1\n");
+    assert_eq!(doc_head, ["# lead"]);
+}
+
+#[test]
+fn a_blank_first_line_before_a_leading_comment_is_still_a_head_798() {
+    // The document's very first line is itself blank, so there is no
+    // "line before" the comment to be blank in turn -- `blank_line_precedes`
+    // must treat start-of-input as "not blank" rather than reading behind
+    // position 0. Attachment is unaffected either way: nothing has opened
+    // yet, so the leading block still lands on the document as its head,
+    // same as the no-leading-blank case above.
+    let (doc_head, _) = doc_head_foot(b"\n# lead\na: 1\n");
+    assert_eq!(doc_head, ["# lead"]);
+}
+
+#[test]
+fn nested_key_lookup_skips_earlier_non_matching_top_level_and_inner_keys_798() {
+    // Walk past a non-matching top-level key and a non-matching inner key
+    // before finding the target -- exercises the "keep looking" branch at
+    // both levels of the nested-key walk.
+    let yaml = b"x:\n  y: 1\na:\n  z: 1\n  # inner\n  b: 1\n";
+    let (head, _) = nested_key_head_foot(yaml, "a", "b");
+    assert_eq!(head, ["# inner"]);
+}
+
+#[test]
+fn a_comment_between_a_directive_and_the_document_start_is_a_head_798() {
+    // The second whole-line-comment funnel: `skip_directive_gap_whitespace`
+    // (not `skip_newlines`) is what consumes a comment sitting between a
+    // `%YAML` directive and the document's `---`. It must still land on
+    // the document's content node as a head, same as any other leading
+    // block -- the directive itself carries no comment of its own.
+    let (doc_head, doc_foot) = doc_head_foot(b"%YAML 1.2\n# comment\n---\n\"foo\"\n");
+    assert_eq!(doc_head, ["# comment"]);
+    assert!(doc_foot.is_empty(), "{doc_foot:?}");
+}
+
+#[test]
+fn sequence_items_own_head_and_foot_directly_no_key_step_798() {
+    // Measured: `.[1] | head_comment`, `.[0] | foot_comment`, `.[1] | foot_comment`.
+    let (head, _) = seq_item_head_foot(b"- 1\n# mid\n- 2\n", 1);
+    assert_eq!(head, ["# mid"]);
+    let (_, foot) = seq_item_head_foot(b"- 1\n# mid\n\n- 2\n", 0);
+    assert_eq!(foot, ["# mid"]);
+    let (_, foot) = seq_item_head_foot(b"- 1\n- 2\n# trail\n", 1);
+    assert_eq!(foot, ["# trail"]);
+    // A leading block still belongs to the document, not to item 0.
+    let yaml = b"# lead\n- 1\n- 2\n";
+    let (doc_head, _) = doc_head_foot(yaml);
+    assert_eq!(doc_head, ["# lead"]);
+    let (item_head, _) = seq_item_head_foot(yaml, 0);
+    assert!(item_head.is_empty(), "{item_head:?}");
+}
+
+#[test]
+fn nested_blocks_attach_to_the_nested_key_not_its_container_798() {
+    // Measured: `.a.b | key | head_comment` == "inner"; `.a | head_comment` empty.
+    let (head, _) = nested_key_head_foot(b"a:\n  # inner\n  b: 1\nc: 2\n", "a", "b");
+    assert_eq!(head, ["# inner"]);
+    // At EOF inside the nested block it becomes the deepest key's foot.
+    let (_, foot) = nested_key_head_foot(b"a:\n  b: 1\n  # tail\n", "a", "b");
+    assert_eq!(foot, ["# tail"]);
+}
+
+#[test]
+fn indentation_within_prevs_block_does_not_affect_attachment_798() {
+    // A comment indented deeper than the following key still attaches
+    // to it, and so does one at the key's own column after a dedent --
+    // measured. Indentation only matters once the comment sits *below*
+    // the block the previous node is in and away from the next node's
+    // column (#2811; `a:\n  b: 1\n  # after\nc: 2\n` is `.a.b`'s
+    // key's foot, pinned in `tests/yq_cli_tests.rs`).
+    let (head, _) = field_key_head_foot(b"a: 1\n      # deep\nb: 2\n", "b");
+    assert_eq!(head, ["# deep"]);
+    let (head, _) = field_key_head_foot(b"a:\n  b: 1\n# after\nc: 2\n", "c");
+    assert_eq!(head, ["# after"]);
+    let (head, _) = field_key_head_foot(b"a:\n  b: 1\n\n# after\nc: 2\n", "c");
+    assert_eq!(head, ["# after"]);
+    let (_, b_foot) = nested_key_head_foot(b"a:\n  b: 1\n  # after\nc: 2\n", "a", "b");
+    assert_eq!(b_foot, ["# after"]);
+}
+
+#[test]
+fn a_hash_inside_a_scalar_is_content_never_a_comment_798() {
+    // Block scalar content and quoted scalars must capture nothing --
+    // measured, real yq reports no head comment for either.
+    let (head, _) = field_key_head_foot(b"a: |\n  # not a comment\n  real\nb: 2\n", "b");
+    assert!(head.is_empty(), "{head:?}");
+    let (head, _) = field_key_head_foot(b"a: \"# not a comment\"\nb: 2\n", "b");
+    assert!(head.is_empty(), "{head:?}");
+}
+
+#[test]
+fn a_trailing_comment_is_never_recorded_as_standalone_798() {
+    // The `line` slot still owns it, and `head`/`foot` stay empty --
+    // the regression this whole PR must not cause.
+    let yaml = b"a: 1 # trailing\nb: 2\n";
+    let (head, foot) = field_key_head_foot(yaml, "a");
+    assert!(head.is_empty() && foot.is_empty(), "{head:?} {foot:?}");
+    let (head, foot) = field_key_head_foot(yaml, "b");
+    assert!(head.is_empty() && foot.is_empty(), "{head:?} {foot:?}");
+    assert_eq!(
+        field_line_comment_raw(yaml, "a").as_deref(),
+        Some("# trailing")
+    );
+}
+
+/// `blank_line_between`/`blank_line_precedes` (`src/yaml/parser.rs`) count a CRLF as one line break --
+/// otherwise a lone `\r\n` between a node and the next would be misread as a blank line -- except after
+/// a standalone comment line, where go-yaml's scanner reads the `\r` and the `\n` as two breaks and so
+/// finds a blank line the source never had (#5053). Every shape here needs the CRLF to sit *inside* the
+/// scanned range (not just at its edge), mirroring the LF originals:
+/// `standalone_comment_attaches_forward_to_the_next_key_798`,
+/// `a_blank_line_before_a_block_still_attaches_it_forward_798`,
+/// `a_blank_line_after_a_block_attaches_it_back_to_the_previous_key_798`,
+/// `a_trailing_block_at_eof_attaches_back_to_the_last_key_798`. Measured against yq v4.53.3, which
+/// answers `.b | key | head_comment` as empty and `.a | key | foot_comment` as `mid` for the first.
+#[test]
+fn a_crlf_after_a_standalone_comment_is_a_blank_line_798_5053() {
+    // The comment is followed by a blank line to go-yaml, so it detaches from `b` and is `a`'s foot,
+    // where the LF text attaches it forward.
+    let (head, _) = field_key_head_foot(b"a: 1\r\n# mid\r\nb: 2\r\n", "b");
+    assert!(head.is_empty(), "{head:?}");
+    let (_, foot) = field_key_head_foot(b"a: 1\r\n# mid\r\nb: 2\r\n", "a");
+    assert_eq!(foot, ["# mid"]);
+    let (head, _) = field_key_head_foot(b"a: 1\n# mid\nb: 2\n", "b");
+    assert_eq!(head, ["# mid"]);
+
+    // A blank line *before* the comment: `blank_line_precedes` walks
+    // back over a CRLF to find the line before it.
+    let (head, _) = field_key_head_foot(b"a: 1\r\n\r\n# mid\r\nb: 2\r\n", "b");
+    assert_eq!(head, ["# mid"]);
+
+    // A blank line *after* the comment: the same foot of `a`.
+    let (_, foot) = field_key_head_foot(b"a: 1\r\n# mid\r\n\r\nb: 2\r\n", "a");
+    assert_eq!(foot, ["# mid"]);
+
+    // Trailing block at EOF, no next node at all.
+    let (_, foot) = field_key_head_foot(b"a: 1\r\nb: 2\r\n# trail\r\n", "b");
+    assert_eq!(foot, ["# trail"]);
+
+    // A comment after a node is not a standalone comment: its CRLF counts once, and the next
+    // standalone comment attaches forward as in LF.
+    let (head, _) = field_key_head_foot(b"a: 1 # t\r\nb: 2\r\n", "b");
+    assert!(head.is_empty(), "{head:?}");
+    let (head, _) = field_key_head_foot(b"a: 1\r\nb: 2\r\n# trail\r\nc: 3\r\n", "c");
+    assert!(head.is_empty(), "{head:?}");
+}
+
+/// Two standalone comment lines of a CRLF file are two blocks to go-yaml (a blank line follows each), so the
+/// first is the previous key's foot and the second the next key's head (#5053; yq v4.53.3 answers
+/// `.a | key | foot_comment` as `c1` and `.b | key | head_comment` as `c2`), where the LF text joins them.
+#[test]
+fn two_crlf_comment_lines_are_two_blocks_5053() {
+    let (_, foot) = field_key_head_foot(b"a: 1\r\n# c1\r\n# c2\r\nb: 2\r\n", "a");
+    assert_eq!(foot, ["# c1"]);
+    let (head, _) = field_key_head_foot(b"a: 1\r\n# c1\r\n# c2\r\nb: 2\r\n", "b");
+    assert_eq!(head, ["# c2"]);
+    let (head, _) = field_key_head_foot(b"a: 1\n# c1\n# c2\nb: 2\n", "b");
+    assert_eq!(head, ["# c1", "# c2"]);
+}
+
+#[test]
+fn the_raw_range_keeps_the_hash_and_any_odd_spacing_798() {
+    // `# ` (hash *space*) is stripped at read time, so a tab-separated
+    // or bare `#` must survive verbatim in the stored range -- measured,
+    // real yq returns `#\ttabbed   ` and `#` unchanged.
+    let (head, _) = field_key_head_foot(b"a: 1\n#\ttabbed   \nb: 2\n", "b");
+    assert_eq!(head, ["#\ttabbed   "]);
+    let (head, _) = field_key_head_foot(b"a: 1\n#\nb: 2\n", "b");
+    assert_eq!(head, ["#"]);
+}
+
+#[test]
+fn a_comment_only_document_keeps_its_block_as_a_head_798() {
+    // Measured: `. | head_comment` == "only", foot empty. A comment-only
+    // (or whitespace-only) input still synthesizes one null document, the
+    // same way an explicit `---`/`...` boundary with nothing before it
+    // does (#2795 review) -- real yq answers `1` for a literal `1`
+    // filter here, not zero results, so the comment attaches to that
+    // document's own content node rather than the virtual root.
+    let (head, foot) = doc_head_foot(b"# only\n");
+    assert_eq!(head, ["# only"]);
+    assert!(foot.is_empty(), "{foot:?}");
+}
+
+/// A block sitting directly against a `---` boundary (no blank line
+/// between it and the marker) stays with the *closing* document as its
+/// own root foot, rather than following the ordinary
+/// adjacent-attaches-forward rule onto the new document's head. Measured
+/// against pinned yq v4.53.3:
+/// `printf 'a: 1\n# mid\n---\nb: 2\n' | yq eval-all 'select(di==0) | . | foot_comment'`
+/// => `mid`, with document 1's root head, `.a`'s key foot, and `.b`'s
+/// key head all empty.
+#[test]
+fn a_block_adjacent_to_a_document_boundary_stays_with_the_closing_document_798() {
+    let yaml = b"a: 1\n# mid\n---\nb: 2\n";
+    let (_, doc0_foot) = doc_head_foot_at(yaml, 0);
+    assert_eq!(doc0_foot, ["# mid"]);
+    let (doc1_head, _) = doc_head_foot_at(yaml, 1);
+    assert!(doc1_head.is_empty(), "{doc1_head:?}");
+    let (_, a_foot) = field_key_head_foot_in_doc(yaml, 0, "a");
+    assert!(a_foot.is_empty(), "{a_foot:?}");
+    let (b_head, _) = field_key_head_foot_in_doc(yaml, 1, "b");
+    assert!(b_head.is_empty(), "{b_head:?}");
+}
+
+/// A block separated from the `---` boundary by a blank line takes the
+/// ordinary path instead, attaching to `PREV` within the closing
+/// document (its last key) exactly as it would without the boundary at
+/// all. Measured: `.a | key | foot_comment` == "mid" for document 0;
+/// document 0's own root foot is empty.
+#[test]
+fn a_block_separated_from_a_document_boundary_by_a_blank_attaches_to_prev_798() {
+    let yaml = b"a: 1\n# mid\n\n---\nb: 2\n";
+    let (_, a_foot) = field_key_head_foot_in_doc(yaml, 0, "a");
+    assert_eq!(a_foot, ["# mid"]);
+    let (_, doc0_foot) = doc_head_foot_at(yaml, 0);
+    assert!(doc0_foot.is_empty(), "{doc0_foot:?}");
+}
+
+/// A block right after `---`, with no blank line before the new
+/// document's first key, attaches forward to that key's head exactly
+/// like an ordinary in-document adjacent block -- unaffected by the
+/// boundary since it never needs the no-`PREV` fallback. Measured:
+/// `.b | key | head_comment` == "mid".
+#[test]
+fn a_block_right_after_a_document_boundary_attaches_forward_to_the_next_key_798() {
+    let yaml = b"a: 1\n---\n# mid\nb: 2\n";
+    let (b_head, _) = field_key_head_foot_in_doc(yaml, 1, "b");
+    assert_eq!(b_head, ["# mid"]);
+    let (_, doc0_foot) = doc_head_foot_at(yaml, 0);
+    assert!(doc0_foot.is_empty(), "{doc0_foot:?}");
+}
+
+/// A block right after `---`, separated from the new document's first
+/// key by a blank line, has no `PREV` in the new document (nothing has
+/// opened there yet) -- it reaches back across the boundary onto the
+/// *closing* document's root foot instead of following the new
+/// document's key forward. Measured: `select(di==0) | . | foot_comment`
+/// == "mid"; `.b | key | head_comment` and document 1's own head are
+/// both empty. This is the no-`PREV` fallback
+/// [`Self::document_boundary_fallback_bp`] (`src/yaml/parser.rs`) exists
+/// for.
+#[test]
+fn a_block_after_a_boundary_detached_by_a_blank_falls_back_to_the_closing_document_798() {
+    let yaml = b"a: 1\n---\n# mid\n\nb: 2\n";
+    let (_, doc0_foot) = doc_head_foot_at(yaml, 0);
+    assert_eq!(doc0_foot, ["# mid"]);
+    let (b_head, _) = field_key_head_foot_in_doc(yaml, 1, "b");
+    assert!(b_head.is_empty(), "{b_head:?}");
+    let (doc1_head, _) = doc_head_foot_at(yaml, 1);
+    assert!(doc1_head.is_empty(), "{doc1_head:?}");
+}
+
+/// The fallback is armed once per document and consumed the moment a
+/// real node opens -- after `.b` opens as document 1's first key, a
+/// *second*, later blank-detached block in the same document must fall
+/// forward as usual (onto document 1's own head or later keys), never
+/// reaching back across the boundary a second time.
+#[test]
+fn the_boundary_fallback_does_not_survive_past_the_first_key_of_the_new_document_798() {
+    let yaml = b"a: 1\n---\nb: 1\n\n# mid\n\nc: 2\n";
+    let (_, b_foot) = field_key_head_foot_in_doc(yaml, 1, "b");
+    assert!(b_foot.is_empty(), "{b_foot:?}");
+    let (c_head, _) = field_key_head_foot_in_doc(yaml, 1, "c");
+    assert_eq!(c_head, ["# mid"]);
+    let (_, doc0_foot) = doc_head_foot_at(yaml, 0);
+    assert!(doc0_foot.is_empty(), "{doc0_foot:?}");
+}
+
+/// A *second* blank-detached block after the boundary, before the new
+/// document's first key opens, splits from the first instead of merging
+/// onto it: the earlier block (`c1`) still reaches back across the
+/// boundary onto the closing document's root foot the moment the second
+/// block (`c2`) is recorded, and only `c2` goes forward -- exercising
+/// `resolve_pending_block_backward`'s own boundary-fallback arm
+/// (`src/yaml/parser.rs`), distinct from the single-block case above
+/// which never calls it (the block settles once `.b`'s key opens, not
+/// when a second comment line is recorded). Measured against pinned yq
+/// v4.53.3: `select(di==0) | . | foot_comment` == "c1", document 1's own
+/// root head is empty, and `.b | key | head_comment` == "c2".
+#[test]
+fn two_blank_separated_blocks_after_a_boundary_split_between_the_closing_document_and_the_next_key_2795(
+) {
+    let yaml = b"a: 1\n---\n# c1\n\n# c2\nb: 2\n";
+    let (_, doc0_foot) = doc_head_foot_at(yaml, 0);
+    assert_eq!(doc0_foot, ["# c1"]);
+    let (doc1_head, _) = doc_head_foot_at(yaml, 1);
+    assert!(doc1_head.is_empty(), "{doc1_head:?}");
+    let (b_head, _) = field_key_head_foot_in_doc(yaml, 1, "b");
+    assert_eq!(b_head, ["# c2"]);
+}
+
+/// A leading block before the very first document's own `---` has no
+/// closing document to reach back to, so it must take the ordinary path
+/// (document 0's own head) rather than being silently dropped by the
+/// boundary-aware flush. Regression guard for the `old_root_bp: None`
+/// arm of `flush_pending_head_lines_at_boundary`.
+#[test]
+fn a_leading_block_before_the_first_documents_own_marker_is_still_its_head_798() {
+    let (head, _) = doc_head_foot_at(b"# lead\n---\na: 1\n", 0);
+    assert_eq!(head, ["# lead"]);
+}
+
+#[test]
+fn test_key_line_comment_captured_when_value_deferred_to_nested_mapping_765() {
+    let yaml = b"a: # comment on key\n  b: 1\n";
+    assert_eq!(
+        field_key_line_comment_raw(yaml, "a").as_deref(),
+        Some("# comment on key")
+    );
+    // The value cursor (what `.a | line_comment` navigates to) must NOT
+    // see it - it's scoped to the key, matching real yq's getters.
+    assert_eq!(field_line_comment_raw(yaml, "a"), None);
+}
+
+#[test]
+fn test_key_line_comment_captured_when_value_deferred_to_nested_sequence_765() {
+    let yaml = b"a: # comment on key\n  - 1\n  - 2\n";
+    assert_eq!(
+        field_key_line_comment_raw(yaml, "a").as_deref(),
+        Some("# comment on key")
+    );
+    assert_eq!(field_line_comment_raw(yaml, "a"), None);
+}
+
+#[test]
+fn test_key_line_comment_none_when_absent_765() {
+    let yaml = b"a:\n  b: 1\n";
+    assert_eq!(field_key_line_comment_raw(yaml, "a"), None);
+}
+
+/// Helper: like [`field_key_line_comment_raw`], but for a field of the
+/// mapping that is itself the value of a block-sequence item's *first*
+/// element - the only mapping entry parsed by `parse_compact_mapping_entry`
+/// rather than `parse_mapping_entry` (issue #785).
+fn seq_item_field_key_line_comment_raw(yaml: &[u8], key: &str) -> Option<String> {
+    use crate::yaml::light::YamlValue;
+
+    let index = YamlIndex::build(yaml).expect("valid YAML");
+    let root = index.root(yaml);
+    let YamlValue::Sequence(docs) = root.value() else {
+        panic!("root is always the virtual document sequence");
+    };
+    let (doc_cursor, _) = docs.uncons_cursor().expect("at least one document");
+    let YamlValue::Sequence(items) = doc_cursor.value() else {
+        panic!("expected a sequence document");
+    };
+    let (item_cursor, _) = items.uncons_cursor().expect("at least one item");
+    let YamlValue::Mapping(fields) = item_cursor.value() else {
+        panic!(
+            "expected item to be a mapping, got {:?}",
+            item_cursor.value()
+        );
+    };
+    for field in fields {
+        if let YamlValue::String(k) = field.key() {
+            if k.raw_bytes() == key.as_bytes() {
+                return field
+                    .key_cursor()
+                    .line_comment_raw()
+                    .map(alloc::string::ToString::to_string);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn test_key_line_comment_captured_for_seq_item_first_field_785() {
+    // The compact block-sequence form (`- key: value`, the item's
+    // first field sharing the dash's own line) parses that first
+    // field through a different function than an ordinary mapping
+    // entry (`parse_compact_mapping_entry` vs `parse_mapping_entry`) -
+    // a #765 regression this pins directly (issue #785).
+    let yaml = b"- a: # comment on key\n    b: 1\n";
+    assert_eq!(
+        seq_item_field_key_line_comment_raw(yaml, "a").as_deref(),
+        Some("# comment on key")
+    );
+}
+
+#[test]
+fn test_key_line_comment_captured_for_seq_item_second_field_785() {
+    // A non-first field of the same mapping already went through
+    // `parse_mapping_entry` before #785 - included as a control case
+    // confirming the first-field fix doesn't disturb it.
+    let yaml = b"- x: 1\n  a: # comment on key\n    b: 2\n";
+    assert_eq!(
+        seq_item_field_key_line_comment_raw(yaml, "a").as_deref(),
+        Some("# comment on key")
+    );
+}
+
+#[test]
+fn test_key_line_comment_not_captured_for_same_line_value_765() {
+    // A comment trailing a same-line value belongs to the value (#710),
+    // not the key - the new #765 capture point is only reached when the
+    // value is deferred to a following line.
+    let yaml = b"a: 1 # keep this\nb: 2\n";
+    assert_eq!(field_key_line_comment_raw(yaml, "a"), None);
+    assert_eq!(
+        field_line_comment_raw(yaml, "a").as_deref(),
+        Some("# keep this")
+    );
+}
+
+// ------------------------------------------------------------------------
+// Anchor targeting (#328)
+// ------------------------------------------------------------------------
+
+/// Every anchor must name a node.
+///
+/// `parse_anchor` records `bp_pos` — the *next* BP bit — as the anchor's
+/// target, betting that the anchored node's open comes next. `bp_pos`
+/// counts closes as well as opens, so any parse path that emits a close
+/// first, or none at all, leaves the anchor pointing at a close bit or at a
+/// node that is not the anchored one. The reader then resolves aliases to
+/// an unrelated node and emits a well-formed but wrong document, which is
+/// exactly how #328 stayed invisible.
+///
+/// Checking the invariant over the whole corpus catches that class on
+/// shapes no example test would think to write. This is a unit test rather
+/// than an integration one because `anchors` is private.
+#[test]
+fn test_every_anchor_targets_an_open_bit() {
+    const CORPUS: &str = include_str!("../../../tests/data/yaml-test-suite-2022-01-17.json");
+    let cases: Vec<serde_json::Value> = serde_json::from_str(CORPUS).expect("corpus is valid JSON");
+
+    let mut checked = 0usize;
+    let mut anchors_seen = 0usize;
+    let mut violations: Vec<String> = Vec::new();
+    for case in &cases {
+        let yaml = case["yaml"].as_str().expect("case has yaml");
+        // Invalid documents are the reject harness's business, not ours.
+        let Ok(index) = YamlIndex::build(yaml.as_bytes()) else {
+            continue;
+        };
+        checked += 1;
+        let id = case["id"].as_str().unwrap_or("<no id>");
+        for (name, &bp_pos) in &index.anchors {
+            anchors_seen += 1;
+            if bp_pos >= index.bp.len() || !index.bp.is_open(bp_pos) {
+                violations.push(format!("{id}: anchor {name:?} at bp {bp_pos}"));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "{} anchor(s) do not target a node open:\n  {}",
+        violations.len(),
+        violations.join("\n  ")
+    );
+
+    // Guard the guard: a corpus that stopped parsing, or an anchor map that
+    // stopped being populated, would make the loop above vacuously true.
+    assert!(checked > 300, "only {checked} cases parsed; corpus broken?");
+    assert!(
+        anchors_seen > 50,
+        "only {anchors_seen} anchors seen; anchor recording broken?"
+    );
+}
+
+/// Issue #328: the anchor on a sequence item names the item's collection
+/// value, so an alias to it resolves to that collection.
+#[test]
+fn test_anchored_sequence_item_targets_its_collection() {
+    for (yaml, kind_is_seq) in [
+        (&b"- &m\n    k: v\n- *m\n"[..], false),
+        (&b"- &m\n    - a\n- *m\n"[..], true),
+        (&b"- &m {k: v}\n- *m\n"[..], false),
+        (&b"- &m [a]\n- *m\n"[..], true),
+    ] {
+        let index = YamlIndex::build(yaml).expect("must parse");
+        let target = index.get_anchor_bp_pos("m").expect("anchor m recorded");
+        assert!(
+            index.bp.is_open(target),
+            "anchor must target an open bit for {:?}",
+            core::str::from_utf8(yaml).unwrap()
+        );
+        assert_eq!(
+            index.is_sequence_at_bp(target),
+            kind_is_seq,
+            "anchor must target the collection itself for {:?}",
+            core::str::from_utf8(yaml).unwrap()
+        );
+    }
+}
+
+// ------------------------------------------------------------------------
+// Anchor at the end of a compact mapping entry's line (#406)
+// ------------------------------------------------------------------------
+
+/// Issue #406: the anchor on a compact mapping entry whose value is on the
+/// next line names that value's collection.
+///
+/// The sibling of `test_anchored_sequence_item_targets_its_collection` for
+/// the one block-context site that decided where the value was *before*
+/// consuming the anchor. It targeted an open bit even when it was wrong —
+/// the open of the collapsed plain scalar — so the corpus invariant above
+/// could not see this; only the node's *kind* distinguishes the two.
+#[test]
+fn test_compact_entry_trailing_anchor_targets_its_collection() {
+    for (yaml, kind_is_seq) in [
+        (&b"- k: &a\n    b: 1\n"[..], false),
+        (&b"- k: &a\n    - 1\n"[..], true),
+        // A block sequence may sit at the entry's own indent.
+        (&b"- k: &a\n  - 1\n"[..], true),
+        (&b"- k: &a\n    [1, 2]\n"[..], true),
+    ] {
+        let index = YamlIndex::build(yaml).expect("must parse");
+        let target = index.get_anchor_bp_pos("a").expect("anchor a recorded");
+        assert!(
+            index.bp.is_open(target),
+            "anchor must target an open bit for {:?}",
+            core::str::from_utf8(yaml).unwrap()
+        );
+        assert!(
+            index.is_container(target),
+            "anchor must target the collection, not a collapsed scalar, for {:?}",
+            core::str::from_utf8(yaml).unwrap()
+        );
+        assert_eq!(
+            index.is_sequence_at_bp(target),
+            kind_is_seq,
+            "anchor must target the collection itself for {:?}",
+            core::str::from_utf8(yaml).unwrap()
+        );
+    }
+}
+
+/// The other side of #406: with no value on the following lines the entry
+/// is null, and the anchor names the explicit empty node the null arms emit
+/// rather than dangling on a sibling's open or a close bit.
+#[test]
+fn test_compact_entry_trailing_anchor_on_null_targets_an_empty_node() {
+    for yaml in [
+        &b"- k: &a\n"[..],
+        &b"- k: &a\n- b\n"[..],
+        &b"- k: &a\n  j: 2\n"[..],
+    ] {
+        let index = YamlIndex::build(yaml).expect("must parse");
+        let target = index.get_anchor_bp_pos("a").expect("anchor a recorded");
+        assert!(
+            index.bp.is_open(target),
+            "anchor must target an open bit for {:?}",
+            core::str::from_utf8(yaml).unwrap()
+        );
+        assert!(
+            !index.is_container(target),
+            "a null entry's anchor must not name a container for {:?}",
+            core::str::from_utf8(yaml).unwrap()
+        );
+    }
+}
+
+// ------------------------------------------------------------------------
+// Open-position storage selection (#327)
+// ------------------------------------------------------------------------
+
+/// What actually selects the `OpenPositions::Dense` fallback.
+///
+/// The fallback exists for non-monotonic open positions, and the docs on
+/// `AdvancePositions` attribute that to "explicit keys". Measured against
+/// the YAML test suite (6 of 362 parsed cases reach Dense), the trigger is
+/// narrower: a **valueless** explicit key — `? a` with no `: value` — that
+/// is followed by another mapping entry. An ordinary `? key` / `: value`
+/// pair stays monotonic and uses the compact encoding, as do block-scalar
+/// and sequence keys.
+///
+/// This matters beyond the assertion: the benchmark suite's
+/// `explicit-keys` pattern emits valueless keys specifically so this
+/// representation is exercised end-to-end (#327). If the trigger changes,
+/// that pattern needs to change with it.
+#[test]
+fn test_valueless_explicit_key_selects_dense_open_positions() {
+    for yaml in [
+        &b"? a\n? b\nc: 1\n"[..],
+        &b"? a\nc: 1\n"[..],
+        &b"? a\n? b\n"[..],
+        // #346: a same-line complex key is valueless too, so it reaches the
+        // same fallback once another entry follows its null sentinel
+        &b"? k: v\nj: u\n"[..],
+    ] {
+        let index = YamlIndex::build(yaml).expect("valueless explicit keys must parse");
+        assert!(
+            !index.open_positions.is_compact(),
+            "a valueless explicit key followed by another entry should force \
+                 the Dense fallback, in:\n{}",
+            String::from_utf8_lossy(yaml)
+        );
+    }
+}
+
+#[test]
+fn test_monotonic_documents_use_compact_open_positions() {
+    for yaml in [
+        // Ordinary block mapping
+        &b"key one: value one\nkey two: value two\n"[..],
+        // Explicit key *with* a value: still monotonic
+        &b"? a\n: 1\n? b\n: 2\n"[..],
+        // A single valueless explicit key, with nothing after it
+        &b"? a\n"[..],
+        // Block-scalar and sequence keys
+        &b"? |\n  block key\n: v\n"[..],
+        &b"outer:\n  ? - a\n  : b\n"[..],
+        // #346: a same-line complex key with nothing after it - the null
+        // sentinel sorts last, so the opens stay monotonic
+        &b"? k: v\n"[..],
+        // ...and one that does take a value stays monotonic throughout
+        &b"? k: v\n: w\n"[..],
+    ] {
+        let index = YamlIndex::build(yaml).expect("must parse");
+        assert!(
+            index.open_positions.is_compact(),
+            "monotonic open positions should use the Advance Index encoding, in:\n{}",
+            String::from_utf8_lossy(yaml)
+        );
+    }
+}
+
+// ------------------------------------------------------------------------
+// Alias cycle validation tests (#153)
+// ------------------------------------------------------------------------
+
+/// Assert that `yaml` is rejected with `AliasCycle` naming `expected_name`
+/// at the byte offset of `alias_text` within `yaml`.
+fn expect_alias_cycle(yaml: &str, expected_name: &str, alias_text: &str) {
+    let expected_offset = yaml.find(alias_text).expect("alias text present in input");
+    let Err(err) = YamlIndex::build(yaml.as_bytes()) else {
+        panic!("cyclic alias must be rejected at build time");
+    };
+    match err {
+        YamlError::AliasCycle { offset, name } => {
+            assert_eq!(name, expected_name);
+            assert_eq!(offset, expected_offset);
+        }
+        other => panic!("expected AliasCycle, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_build_rejects_issue_153_alias_cycle() {
+    expect_alias_cycle("a: &anchor\n  self: *anchor", "anchor", "*anchor");
+}
+
+/// Assert that `yaml` is rejected with `PropertyOnAlias` naming
+/// `expected_name` at the byte offset of `alias_text` within `yaml`
+/// (#1374). `expect_err` + `assert_eq!` on the whole error value rather
+/// than `expect_alias_cycle`'s `let Err(..) else { panic!() }` / `other
+/// => panic!()` shape: those two arms can never execute in a passing
+/// test, so each caller written that way adds two permanently
+/// uncovered lines (the shape this helper replaced was flagged for
+/// exactly that).
+fn expect_property_on_alias(yaml: &str, expected_name: &str, alias_text: &str) {
+    let expected_offset = yaml.find(alias_text).expect("alias text present in input");
+    let err = YamlIndex::build(yaml.as_bytes())
+        .expect_err("anchor-on-alias must be rejected at build time");
+    assert_eq!(
+        err,
+        YamlError::PropertyOnAlias {
+            offset: expected_offset,
+            name: expected_name.to_string(),
+        }
+    );
+}
+
+/// `&x *x` is anchor-on-alias (#1374, invalid YAML -- an alias node
+/// carries no properties of its own) as well as a would-be self-cycle;
+/// the property check in `parse_alias` rejects it before the cycle
+/// checker (`validate_alias_acyclicity`) ever runs, so the error here is
+/// `PropertyOnAlias`, not `AliasCycle` — unlike this file's other
+/// `expect_alias_cycle` cases, which all cycle through a *nested*
+/// structure rather than decorating the alias itself.
+#[test]
+fn test_build_rejects_direct_self_alias() {
+    expect_property_on_alias("a: &x *x", "x", "*x");
+}
+
+/// Same shape as `test_build_rejects_direct_self_alias` but with the
+/// property+alias at document-root level rather than as a mapping
+/// value, exercising `parse_block_node`'s own `Some(b'*')` dispatch
+/// arm (#1374) rather than the value-position one.
+#[test]
+fn test_build_rejects_document_root_self_alias() {
+    expect_property_on_alias("&x *x", "x", "*x");
+}
+
+#[test]
+fn test_build_rejects_grandparent_alias_cycle() {
+    expect_alias_cycle("a: &x\n  b:\n    c: *x", "x", "*x");
+}
+
+#[test]
+fn test_build_rejects_flow_alias_cycle() {
+    expect_alias_cycle("a: &x {b: *x}", "x", "*x");
+}
+
+/// #9321: the size with every alias written out, without writing any of them out.
+#[test]
+fn test_expanded_len_counts_each_alias_as_its_node_9321() {
+    let build = |text: &str| YamlIndex::build(text.as_bytes()).expect("builds");
+    let plain = build("a: [1, 2]\nb: 3\n");
+    assert_eq!(plain.expanded_len(), plain.bp().len());
+
+    let target = |index: &YamlIndex| {
+        let open = index.get_anchor_bp_pos("x").expect("anchored");
+        index.bp().find_close(open).expect("closes") - open + 1
+    };
+    let twice = build("a: &x [1, 2]\nb: *x\nc: *x\n");
+    assert_eq!(twice.expanded_len(), twice.bp().len() + 2 * target(&twice));
+
+    let chain = |levels: usize| {
+        let mut text = String::from("x0: &x0 [0]\n");
+        for i in 1..=levels {
+            text.push_str(&format!("x{i}: &x{i} [*x{}, *x{}]\n", i - 1, i - 1));
+        }
+        build(&text).expanded_len()
+    };
+    assert!(chain(25) > 1 << 25);
+    // Too many to count: the total stays at the largest number there is.
+    assert_eq!(chain(200), usize::MAX);
+}
+
+#[test]
+fn test_build_rejects_cycle_in_second_document() {
+    expect_alias_cycle("ok: 1\n---\na: &x\n  b: *x", "x", "*x");
+}
+
+/// An anchor alone on the `---` line names the document's root node, which
+/// starts on the *next* line, so an alias to it from inside that node is a
+/// cycle like any other.
+///
+/// These two were `UnknownAnchor` cases until #407. The `---` line had its
+/// own dispatch, which opened an empty node for the anchor to bind to and
+/// left the real root as a second document; #372 kept the anchor
+/// unrecorded rather than let an alias resolve to that placeholder and
+/// render as `null`. With the dispatch shared the anchor binds properly,
+/// and both now behave exactly as their `---`-less equivalents already did.
+/// (`yq` v4.53.3 still reports `unknown anchor 'x'` for the first and reads
+/// the second as the plain scalar `1 - *x`; it also renders the mapping
+/// form as `{"":1}`, so it is not the oracle for this shape.)
+#[test]
+fn test_build_rejects_cycle_through_anchor_alone_on_the_document_start_line() {
+    expect_alias_cycle("--- &x\na: 1\nb: *x", "x", "*x");
+    expect_alias_cycle("--- &x\n- 1\n- *x", "x", "*x");
+}
+
+#[test]
+fn test_build_allows_sibling_alias() {
+    assert!(YamlIndex::build(b"a: &x 1\nb: *x").is_ok());
+}
+
+#[test]
+fn test_build_allows_alias_to_closed_nested_target() {
+    assert!(YamlIndex::build(b"a:\n  b: &x 1\nc: *x").is_ok());
+}
+
+#[test]
+fn test_build_allows_merge_key_alias() {
+    assert!(YamlIndex::build(b"base: &b\n  x: 1\nitem:\n  <<: *b\n  y: 2").is_ok());
+}
+
+#[test]
+fn test_build_allows_cross_document_alias() {
+    assert!(YamlIndex::build(b"a: &x 1\n---\nb: *x").is_ok());
+}
+
+// ------------------------------------------------------------------------
+// Unknown-anchor rejection tests (#372)
+// ------------------------------------------------------------------------
+
+/// Assert that `yaml` is rejected with `UnknownAnchor` naming
+/// `expected_name` at the byte offset of `alias_text` within `yaml`.
+///
+/// The offset assertion is what stops a site from reporting a plausible but
+/// unrelated position: every alias below must point at its own `*`.
+#[track_caller]
+fn expect_unknown_anchor(yaml: &str, expected_name: &str, alias_text: &str) {
+    let expected_offset = yaml.find(alias_text).expect("alias text present in input");
+    let Err(err) = YamlIndex::build(yaml.as_bytes()) else {
+        panic!("alias to an unknown anchor must be rejected at build time, in: {yaml:?}");
+    };
+    match err {
+        YamlError::UnknownAnchor { offset, name } => {
+            assert_eq!(name, expected_name, "in: {yaml:?}");
+            assert_eq!(offset, expected_offset, "in: {yaml:?}");
+        }
+        other => panic!("expected UnknownAnchor, got {other:?}, in: {yaml:?}"),
+    }
+}
+
+/// Every position an alias can appear in must reject an anchor that is not
+/// in scope, and name it.
+///
+/// #372: a lookup miss used to be dropped, leaving the node with nothing to
+/// resolve to — it rendered as `null`, or as an empty string in the four
+/// key positions. Aliases reach the anchor table through two sites
+/// (`parse_alias` and `record_key_alias`), so this is table-driven rather
+/// than one case per site: a new position that forgets to resolve fails
+/// here.
+#[test]
+fn test_build_rejects_alias_to_unknown_anchor_in_every_position() {
+    // (input, anchor name, the alias text whose offset must be reported)
+    let cases: &[(&str, &str, &str)] = &[
+        // Values.
+        ("bad: *nope", "nope", "*nope"),
+        ("- k: *nope", "nope", "*nope"),
+        ("a: [*nope]", "nope", "*nope"),
+        ("a: {k: *nope}", "nope", "*nope"),
+        ("- *nope", "nope", "*nope"),
+        ("--- *nope", "nope", "*nope"),
+        // Keys.
+        ("*nope: v", "nope", "*nope"),
+        ("- *nope: v", "nope", "*nope"),
+        ("? *nope\n: v", "nope", "*nope"),
+        // The flow-mapping key reached this rejection through
+        // `parse_alias` before #405 routed it through `record_key_alias`
+        // like the other three, so the offset it reports is the helper's
+        // rather than `parse_alias`'s. Both are the `*`, and this pins that.
+        ("{*nope: v}", "nope", "*nope"),
+        // The flow-*sequence* implicit single-pair-mapping key didn't
+        // reach this rejection at all before #409: the sequence loop
+        // consumed a leading `*` as a standalone item before the pair
+        // check ever ran, so `[*nope: v]` errored `expected ',' or ']'`
+        // rather than naming the unknown anchor.
+        ("[*nope: v]", "nope", "*nope"),
+        // A forward reference is a miss like any other: YAML 1.2 §7.1
+        // requires an alias to name a *previous* anchor, so the anchor
+        // below is not in scope at the alias.
+        ("a: *x\nb: &x 5", "x", "*x"),
+        // The anchor exists but was never in scope for this alias.
+        ("a: &x 1\nb: *y", "y", "*y"),
+    ];
+    for (yaml, name, alias_text) in cases {
+        expect_unknown_anchor(yaml, name, alias_text);
+    }
+}
+
+#[test]
+fn test_build_allows_empty_anchored_value_alias() {
+    // `&x` anchors an empty value; the recorded anchor BP position may
+    // land on a close bit or a later sibling node, never an ancestor of
+    // the alias, so this must not be reported as a cycle.
+    assert!(YamlIndex::build(b"a: &x\nb: *x").is_ok());
+}
+
+#[test]
+fn test_root_cursor() {
+    let yaml = b"name: Alice";
+    let index = YamlIndex::build(yaml).unwrap();
+    let root = index.root(yaml);
+    assert_eq!(root.bp_position(), 0);
+}
+
+#[test]
+fn test_is_seq_item_derived_from_text() {
+    // Sequence-item wrappers are recovered from the leading `- ` in the text
+    // rather than a stored bitvector.
+    let yaml = b"- apple\n- banana\n";
+    let index = YamlIndex::build(yaml).unwrap();
+
+    // The two block-sequence item wrappers are detected as seq items.
+    let detected = (0..index.bp().len())
+        .filter(|&bp| index.is_seq_item(yaml, bp))
+        .count();
+    assert!(
+        detected >= 2,
+        "expected the block-sequence item wrappers to be detected, got {detected}"
+    );
+
+    // Fast path: containers (the document-root sequence at bp 0) are never
+    // seq items, even though the text at their position may start with `-`.
+    assert!(index.is_container(0));
+    assert!(!index.is_seq_item(yaml, 0));
+
+    // Defensive guard: a BP position with no text mapping (e.g. the final
+    // closing paren) has `bp_to_text_pos() == None` and must return false
+    // without indexing into the text.
+    let last = index.bp().len() - 1;
+    assert_eq!(index.bp_to_text_pos(last), None);
+    assert!(!index.is_seq_item(yaml, last));
+}
+
+#[test]
+fn test_is_seq_item_ignores_dash_without_space() {
+    // A scalar that merely starts with `-` (e.g. a negative number) is NOT a
+    // sequence-item wrapper: the `-` must be followed by whitespace or EOF.
+    // This exercises the non-matching arm of the `- ` check (see #106).
+    let yaml = b"n: -5\n";
+    let index = YamlIndex::build(yaml).unwrap();
+
+    let detected = (0..index.bp().len())
+        .filter(|&bp| index.is_seq_item(yaml, bp))
+        .count();
+    assert_eq!(
+        detected, 0,
+        "a `-N` scalar must not be detected as a sequence item"
+    );
+}
+
+/// #4364: the character column counts UTF-8 lead bytes, leaves the byte column alone, and
+/// is the byte column on an ASCII document or at an offset past the end of the text.
+#[test]
+fn to_line_char_column_counts_characters_not_bytes_4364() {
+    // `é` is two bytes, so `[` is at byte 5 but character 4.
+    let yaml = "é: [1]\nk: ü\n".as_bytes();
+    let index = YamlIndex::build(yaml).unwrap();
+    assert_eq!(index.to_line_column(4, yaml), (1, 5));
+    assert_eq!(index.to_line_char_column(4, yaml), (1, 4));
+    // Line 2 starts at byte 8 (`é: [1]\n` is 8 bytes) and its `ü` at byte 11.
+    assert_eq!(index.to_line_column(11, yaml), (2, 4));
+    assert_eq!(index.to_line_char_column(11, yaml), (2, 4));
+    // The newline after `ü` (two bytes) is byte column 6, character column 5.
+    assert_eq!(index.to_line_char_column(13, yaml), (2, 5));
+    assert_eq!(index.to_line_column(13, yaml), (2, 6));
+    // A character is a scalar value: `e` plus a combining accent is two, an astral one is one.
+    let combining = "e\u{301}: 1\n".as_bytes();
+    let index = YamlIndex::build(combining).unwrap();
+    assert_eq!(index.to_line_char_column(5, combining), (1, 5));
+    let astral = "\"\u{1f600}\": 1\n".as_bytes();
+    let index = YamlIndex::build(astral).unwrap();
+    assert_eq!(index.to_line_char_column(7, astral), (1, 5));
+    // Past the end of the text the overshoot counts one column per byte, as the byte column.
+    let tail = "é".as_bytes();
+    let index = YamlIndex::build(tail).unwrap();
+    assert_eq!(index.to_line_char_column(5, tail), (1, 5));
+    // ASCII: identical to the byte column everywhere.
+    let ascii = b"name: Alice\nage: 30";
+    let index = YamlIndex::build(ascii).unwrap();
+    for offset in 0..=ascii.len() {
+        assert_eq!(
+            index.to_line_char_column(offset, ascii),
+            index.to_line_column(offset, ascii),
+            "{offset}"
+        );
+    }
+}
+
+// ------------------------------------------------------------------------
+// Newline index tests
+// ------------------------------------------------------------------------
+
+#[test]
+fn test_newline_index_single_line() {
+    let yaml = b"name: Alice";
+    let index = YamlIndex::build(yaml).unwrap();
+
+    // All positions on line 1
+    assert_eq!(index.to_line_column(0, yaml), (1, 1)); // 'n'
+    assert_eq!(index.to_line_column(5, yaml), (1, 6)); // ' '
+    assert_eq!(index.to_line_column(10, yaml), (1, 11)); // 'e'
+
+    // Reverse lookup
+    assert_eq!(index.to_offset(1, 1, yaml), Some(0));
+    assert_eq!(index.to_offset(1, 6, yaml), Some(5));
+    assert_eq!(index.to_offset(2, 1, yaml), None); // No line 2
+}
+
+#[test]
+fn test_newline_index_multi_line_unix() {
+    let yaml = b"name: Alice\nage: 30";
+    let index = YamlIndex::build(yaml).unwrap();
+
+    // Line 1: positions 0-10 (name: Alice)
+    assert_eq!(index.to_line_column(0, yaml), (1, 1)); // 'n'
+    assert_eq!(index.to_line_column(10, yaml), (1, 11)); // 'e'
+    assert_eq!(index.to_line_column(11, yaml), (1, 12)); // '\n'
+
+    // Line 2: positions 12-18 (age: 30)
+    assert_eq!(index.to_line_column(12, yaml), (2, 1)); // 'a'
+    assert_eq!(index.to_line_column(17, yaml), (2, 6)); // '3'
+    assert_eq!(index.to_line_column(18, yaml), (2, 7)); // '0'
+
+    // Reverse lookup
+    assert_eq!(index.to_offset(1, 1, yaml), Some(0));
+    assert_eq!(index.to_offset(2, 1, yaml), Some(12));
+    assert_eq!(index.to_offset(2, 6, yaml), Some(17));
+}
+
+#[test]
+fn test_newline_index_sequence() {
+    let yaml = b"- item1\n- item2\n- item3";
+    let index = YamlIndex::build(yaml).unwrap();
+
+    // Line 1: positions 0-6 (- item1)
+    assert_eq!(index.to_line_column(0, yaml), (1, 1));
+    assert_eq!(index.to_line_column(7, yaml), (1, 8)); // '\n'
+
+    // Line 2: positions 8-14 (- item2)
+    assert_eq!(index.to_line_column(8, yaml), (2, 1));
+
+    // Line 3: positions 16-22 (- item3)
+    assert_eq!(index.to_line_column(16, yaml), (3, 1));
+
+    // Reverse lookup
+    assert_eq!(index.to_offset(1, 1, yaml), Some(0));
+    assert_eq!(index.to_offset(2, 1, yaml), Some(8));
+    assert_eq!(index.to_offset(3, 1, yaml), Some(16));
+}
+
+#[test]
+fn test_newline_index_crlf() {
+    let yaml = b"name: Alice\r\nage: 30";
+    let index = YamlIndex::build(yaml).unwrap();
+
+    // Line 1: positions 0-10 (name: Alice)
+    assert_eq!(index.to_line_column(0, yaml), (1, 1));
+    assert_eq!(index.to_line_column(10, yaml), (1, 11));
+
+    // Line 2: positions 13-19 (age: 30) - after \r\n
+    assert_eq!(index.to_line_column(13, yaml), (2, 1));
+    assert_eq!(index.to_offset(2, 1, yaml), Some(13));
+}
+
+#[test]
+fn test_newline_index_classic_mac_cr() {
+    let yaml = b"name: Alice\rage: 30";
+    let index = YamlIndex::build(yaml).unwrap();
+
+    // Line 2: position 12 (age: 30) - after \r
+    assert_eq!(index.to_line_column(12, yaml), (2, 1));
+    assert_eq!(index.to_offset(2, 1, yaml), Some(12));
+}
+
+#[test]
+fn test_newline_index_invalid_inputs() {
+    let yaml = b"name: Alice\nage: 30";
+    let index = YamlIndex::build(yaml).unwrap();
+
+    assert_eq!(index.to_offset(0, 1, yaml), None); // line 0 invalid
+    assert_eq!(index.to_offset(1, 0, yaml), None); // column 0 invalid
+}
+
+#[test]
+fn test_to_offset_rejects_positions_past_the_end() {
+    // Before #228 this returned Some(offset) for offsets past the text,
+    // unlike JsonIndex::to_offset. The shared LineIndex bounds-checks both.
+    let yaml = b"name: Alice\nage: 30";
+    let index = YamlIndex::build(yaml).unwrap();
+
+    assert_eq!(index.to_offset(2, 7, yaml), Some(18), "last byte");
+    assert_eq!(index.to_offset(2, 8, yaml), None, "one past the end");
+    assert_eq!(index.to_offset(2, 999, yaml), None, "far past the end");
+    assert_eq!(index.to_offset(3, 1, yaml), None, "no line 3");
+}
+
+#[test]
+fn test_newline_index_round_trip() {
+    let yaml = b"users:\n  - name: Alice\n    age: 30\n  - name: Bob\n    age: 25";
+    let index = YamlIndex::build(yaml).unwrap();
+
+    // Test round-trip: offset -> line/column -> offset
+    for offset in 0..yaml.len() {
+        let (line, col) = index.to_line_column(offset, yaml);
+        let result = index.to_offset(line, col, yaml);
+        assert_eq!(
+            result,
+            Some(offset),
+            "Round-trip failed for offset {offset}"
+        );
+    }
+}
+
+// ------------------------------------------------------------------------
+// from_parts (#224: tags round-trip)
+// ------------------------------------------------------------------------
+
+/// `from_parts` is the public constructor for loading pre-serialized index
+/// data (mirrors `SimpleJsonIndex::from_parts` in `json/simple_light.rs`).
+/// Unlike its JSON siblings it had no direct test at all - build a
+/// `YamlIndex` normally, tear it back down into the raw parts via
+/// `build_semi_index` (the same function `YamlIndex::build` itself calls),
+/// reconstruct through `from_parts`, and check the reconstructed index
+/// behaves identically. The `tags` map is this PR's new field, so the
+/// fixture carries an explicit tag (`!!str`) specifically to exercise it,
+/// not just the fields `from_parts` already had before #224.
+#[test]
+fn test_from_parts_round_trip_with_tags() {
+    let yaml: &[u8] = b"a: !!str 1\n";
+
+    let built = YamlIndex::build(yaml).expect("should parse");
+
+    let semi = build_semi_index(yaml).expect("should parse");
+    let reconstructed = YamlIndex::from_parts(
+        semi.ib,
+        semi.ib_len,
+        semi.bp,
+        semi.bp_len,
+        semi.ty,
+        semi.ty_len,
+        semi.bp_to_text,
+        semi.bp_to_text_end,
+        semi.containers,
+        semi.anchors,
+        semi.aliases,
+        semi.tags,
+    );
+
+    // Same document either way, and the tag did its job: `!!str` forces
+    // the plain scalar `1` to resolve as the string "1", not the number 1.
+    let expected_json = r#"[{"a":"1"}]"#;
+    assert_eq!(built.root(yaml).to_json(), expected_json);
+    assert_eq!(reconstructed.root(yaml).to_json(), expected_json);
+
+    // The tag itself must survive the round trip too, not just its
+    // effect on resolution - look it up by the tagged value's own BP
+    // position on both indexes.
+    let fields = match built.root(yaml).value() {
+        crate::yaml::YamlValue::Sequence(mut docs) => match docs.next().expect("one doc") {
+            crate::yaml::YamlValue::Mapping(fields) => fields,
+            other => panic!("expected mapping, got {other:?}"),
+        },
+        other => panic!("expected root sequence, got {other:?}"),
+    };
+    let (field, _rest) = fields.uncons().expect("one field");
+    let value_bp_pos = field.value_cursor().bp_position();
+
+    assert_eq!(built.get_tag(value_bp_pos), Some("!!str"));
+    assert_eq!(
+        reconstructed.get_tag(value_bp_pos),
+        Some("!!str"),
+        "tags map must survive from_parts round trip"
+    );
+}
+
+/// #3533: `has_explicit_tags` is the proof `YamlCursor::explicit_tag`'s
+/// fast path rests on -- `false` must mean `get_tag` answers `None`
+/// everywhere -- so it has to track a tag on any node, including a
+/// nested one and one reached only through an alias.
+#[test]
+fn test_has_explicit_tags_tracks_whether_any_node_is_tagged_3533() {
+    for (yaml, tagged) in [
+        (&b"a: 1\nb: [x, y]\n"[..], false),
+        (&b"a: !!str 1\nb: [x, y]\n"[..], true),
+        (&b"o:\n  p:\n    - !!null foo\n"[..], true),
+        (&b"x: &n !!null foo\ny: *n\n"[..], true),
+        (&b"a: &x foo\nb: *x\n"[..], false),
+    ] {
+        let index = YamlIndex::build(yaml).expect("should parse");
+        assert_eq!(index.has_explicit_tags(), tagged, "{yaml:?}");
+        if !tagged {
+            // The invariant itself: no position answers a tag.
+            assert!(
+                (0..=yaml.len()).all(|bp| index.get_tag(bp).is_none()),
+                "{yaml:?}"
+            );
+        }
+    }
+}
+
+/// #2712: `property_start` names the *first* property token of a node
+/// whichever order its anchor and tag come in, and nothing else -- a
+/// node with no property and an alias (which cannot carry one) answer
+/// `None`. `from_parts` has no offsets to restore, so it answers `None`
+/// everywhere and `line`/`column` fall back to the value.
+#[test]
+fn test_property_start_is_the_first_property_token_2712() {
+    // `a: &x !!str 5` -> `&` at 3; `b: !!str &y 6` -> `!` at 17; `e: &z\n  k: 1`
+    // names the deferred mapping; `c`/`d` carry no property.
+    let yaml = b"a: &x !!str 5\nb: !!str &y 6\nc: 7\nd: *x\ne: &z\n  k: 1\n";
+    let index = YamlIndex::build(yaml).expect("should parse");
+    let starts: Vec<usize> = (0..index.bp().len())
+        .filter_map(|bp| index.property_start(bp))
+        .collect();
+    assert_eq!(starts, [3, 17, 42], "one entry per property-bearing node");
+    for &s in &starts {
+        assert!(matches!(yaml[s], b'&' | b'!'), "offset {s} is a property");
+    }
+
+    let semi = build_semi_index(yaml).expect("should parse");
+    let rebuilt = YamlIndex::from_parts(
+        semi.ib,
+        semi.ib_len,
+        semi.bp,
+        semi.bp_len,
+        semi.ty,
+        semi.ty_len,
+        semi.bp_to_text,
+        semi.bp_to_text_end,
+        semi.containers,
+        semi.anchors,
+        semi.aliases,
+        semi.tags,
+    );
+    assert!((0..rebuilt.bp().len()).all(|bp| rebuilt.property_start(bp).is_none()));
+}
+
+/// #4950: `false` proves that no key is long or holds a break; `true` only that one might (a
+/// line of 64 bytes or more can answer `true` without holding a long key).
+#[test]
+fn test_may_have_long_key_4950() {
+    let long = "k".repeat(129);
+    let near = "k".repeat(40);
+    for (text, expected) in [
+        ("a: 1\nb: [2, 3]\n".to_string(), false),
+        (format!("{near}: 1\n{near}: 2\n"), false),
+        (format!("{long}: 1\n"), true),
+        (format!("m:\n  \"{long}\": 1\n"), true),
+        ("\"a\\nb\": 1\n".to_string(), true),
+        // An explicit key can fold short lines into one long key.
+        ("? a\n  b\n: v\n".to_string(), true),
+        // Short lines of CR breaks are lines too.
+        (format!("a: 1\r\nb: {near}\r\n  {near}\r\n"), false),
+        // A long value on one line may sit beside a key, so it answers `true` too.
+        (format!("a: {long}\n"), true),
+        // Shorter than a block: nothing to measure.
+        ("a: 1".to_string(), false),
+    ] {
+        let index = YamlIndex::build(text.as_bytes()).expect("should parse");
+        assert_eq!(
+            index.may_have_long_key(text.as_bytes()),
+            expected,
+            "{text:?}"
+        );
+        assert_eq!(
+            index.may_have_long_key(text.as_bytes()),
+            expected,
+            "{text:?}"
+        );
+    }
+}
+
+/// #4102: a document is cleared of merge keys only when no spelling of `<<` can occur in
+/// it. `true` is allowed to be wrong (a `<<` in a string), `false` is not.
+#[test]
+fn test_may_have_merge_keys_4102() {
+    for (text, expected) in [
+        ("a: 1\nb: [2, 3]\n", false),
+        ("a: x < y\nb: <tag>\n", false),
+        ("a: \"tab\\there\\n\"\n", false),
+        ("a: 'C:\\path\\x'\n", true),
+        ("base: &b {k: 1}\nm:\n  <<: *b\n", true),
+        ("m:\n  \"<<\": 1\n", true),
+        ("m:\n  \"\\x3c\\x3c\": 1\n", true),
+        ("m:\n  \"\\u003c\\u003c\": 1\n", true),
+        ("m:\n  \"\\U0000003c<\": 1\n", true),
+        ("a: 1 <<\n", true),
+        // Explicit keys: yq refuses a quoted implicit key that continues on the next line
+        // (#6288, #8803).
+        ("m:\n  ? \"<\\\n    <\"\n  : 1\n", true),
+        ("m:\n  ? \"<\\\r\n    <\"\n  : 1\n", true),
+        ("a: 1 <", false),
+    ] {
+        let index = YamlIndex::build(text.as_bytes()).expect("should parse");
+        assert_eq!(
+            index.may_have_merge_keys(text.as_bytes()),
+            expected,
+            "{text:?}"
+        );
+        // The answer is measured once and then reused.
+        assert_eq!(
+            index.may_have_merge_keys(text.as_bytes()),
+            expected,
+            "{text:?} again"
+        );
+    }
+}
