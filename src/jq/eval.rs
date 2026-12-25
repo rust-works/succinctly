@@ -12535,26 +12535,27 @@ pub mod alias_identity {
     }
 
     fn eval_prov(
-        e: &Expr,
+        expr: &Expr,
         ctx: (&OwnedValue, &AliasTable),
         cur: (&OwnedValue, &[(Vec<OwnedValue>, PT)]),
-        d: usize,
+        depth: usize,
         did: &mut bool,
     ) -> PR {
-        if d > 64 {
+        if depth > 64 {
             return None;
         }
-        let ((r, t), (c, cp)) = (ctx, cur);
-        match e {
-            Expr::Paren(x) => eval_prov(x, ctx, cur, d + 1, did),
-            Expr::Identity => Some((c.clone(), cp.to_vec())),
+        let ((root, tbl), (cur_v, cp)) = (ctx, cur);
+        match expr {
+            Expr::Paren(inner) => eval_prov(inner, ctx, cur, depth + 1, did),
+            Expr::Identity => Some((cur_v.clone(), cp.to_vec())),
             Expr::Literal(lit) => Some((super::literal_to_owned(lit), Vec::new())),
             Expr::TrackedVar(tv) => match &tv.yq_bind_slot {
-                Some(YqBindSlot::Live(s, st))
-                    if st.writes == write_count() && bind_slot_value(r, s) == Some(&tv.value) =>
+                Some(YqBindSlot::Live(slot, st))
+                    if st.writes == write_count()
+                        && bind_slot_value(root, slot) == Some(&tv.value) =>
                 {
-                    let p: Vec<_> = s.iter().map(bind_step_value).collect::<Option<_>>()?;
-                    Some((tv.value.clone(), aliases_at(t, &p)))
+                    let path: Vec<_> = slot.iter().map(bind_step_value).collect::<Option<_>>()?;
+                    Some((tv.value.clone(), aliases_at(tbl, &path)))
                 }
                 None | Some(YqBindSlot::Built(_)) => Some((tv.value.clone(), Vec::new())),
                 _ => None,
@@ -12563,62 +12564,62 @@ pub mod alias_identity {
                 let its = match unwrap_paren(in_) {
                     Expr::Comma(ps) => ps.as_slice(),
                     Expr::Builtin(Builtin::Empty) => &[],
-                    x => core::slice::from_ref(x),
+                    one => core::slice::from_ref(one),
                 };
                 let (mut vs, mut ps) = (Vec::new(), PL::new());
-                for (i, it) in its.iter().enumerate() {
-                    let (v, p) = eval_prov(it, ctx, cur, d + 1, did)?;
-                    vs.push(v);
-                    for (mut q, tg) in p {
-                        q.insert(0, OwnedValue::Int(i as i64));
-                        ps.push((q, tg));
+                for (idx, it) in its.iter().enumerate() {
+                    let (val, prov) = eval_prov(it, ctx, cur, depth + 1, did)?;
+                    vs.push(val);
+                    for (mut rel, tg) in prov {
+                        rel.insert(0, OwnedValue::Int(idx as i64));
+                        ps.push((rel, tg));
                     }
                 }
                 Some((OwnedValue::array_from(vs), ps))
             }
             Expr::Object(ents) => {
-                let (mut m, mut ps) = (ObjectMap::new(), PL::new());
+                let (mut map, mut ps) = (ObjectMap::new(), PL::new());
                 for en in ents {
-                    let ObjectKey::Literal(k) = &en.key else {
+                    let ObjectKey::Literal(key) = &en.key else {
                         return None;
                     };
-                    let (v, p) = eval_prov(&en.value, ctx, cur, d + 1, did)?;
-                    m.insert(k.clone(), v);
-                    ps.retain(|(rp, _)| !matches!(rp.first(), Some(OwnedValue::String(ek)) if &**ek == k.as_str()));
-                    for (mut q, tg) in p {
-                        q.insert(0, OwnedValue::String(k.as_str().into()));
-                        ps.push((q, tg));
+                    let (val, prov) = eval_prov(&en.value, ctx, cur, depth + 1, did)?;
+                    map.insert(key.clone(), val);
+                    ps.retain(|(rp, _)| !matches!(rp.first(), Some(OwnedValue::String(ek)) if &**ek == key.as_str()));
+                    for (mut rel, tg) in prov {
+                        rel.insert(0, OwnedValue::String(key.as_str().into()));
+                        ps.push((rel, tg));
                     }
                 }
-                Some((OwnedValue::Object(m), ps))
+                Some((OwnedValue::Object(map), ps))
             }
             Expr::Field(_) | Expr::Index { .. } => {
-                let st = resolve_step_for_container(e, Some(c), false)?;
-                let np = match cp.iter().find(|(p, _)| p.is_empty()).map(|(_, tg)| *tg) {
-                    Some(PT::G(i)) => aliases_at(t, &push_step(&t.groups[i].0, st.clone())),
-                    Some(PT::E(i)) => t.external_groups[i]
+                let st = resolve_step_for_container(expr, Some(cur_v), false)?;
+                let np = match cp.iter().find(|(rp, _)| rp.is_empty()).map(|(_, tg)| *tg) {
+                    Some(PT::G(gi)) => aliases_at(tbl, &push_step(&tbl.groups[gi].0, st.clone())),
+                    Some(PT::E(ei)) => tbl.external_groups[ei]
                         .first()
-                        .map_or_else(Vec::new, |f| aliases_at(t, &push_step(f, st.clone()))),
+                        .map_or_else(Vec::new, |fr| aliases_at(tbl, &push_step(fr, st.clone()))),
                     None => cp
                         .iter()
-                        .filter_map(|(p, tg)| {
-                            p.split_first()
-                                .filter(|(h, _)| h.identical(&st))
+                        .filter_map(|(rp, tg)| {
+                            rp.split_first()
+                                .filter(|(hd, _)| hd.identical(&st))
                                 .map(|(_, tl)| (tl.to_vec(), *tg))
                         })
                         .collect(),
                 };
-                Some((child(Some(c), &st).cloned().unwrap_or(OwnedValue::Null), np))
+                Some((
+                    child(Some(cur_v), &st).cloned().unwrap_or(OwnedValue::Null),
+                    np,
+                ))
             }
             Expr::Arithmetic {
-                op: o @ (ArithOp::Add | ArithOp::Sub),
-                left,
-                right,
-                ..
-            } => combine_prov(
-                *o,
-                eval_prov(left, ctx, cur, d + 1, did)?,
-                eval_prov(right, ctx, cur, d + 1, did)?,
+                op, left, right, ..
+            } if matches!(op, ArithOp::Add | ArithOp::Sub) => combine_prov(
+                *op,
+                eval_prov(left, ctx, cur, depth + 1, did)?,
+                eval_prov(right, ctx, cur, depth + 1, did)?,
                 did,
             ),
             _ => None,
@@ -12646,8 +12647,9 @@ pub mod alias_identity {
         };
         let mut nx = rehomed_table(&tbl, Some(pre), &rep, rm).unwrap_or_else(|| (*tbl).clone());
         let (mut gs, ods, mut ex) = (nx.groups, nx.orig_defs, nx.external_groups);
-        gs.iter_mut().for_each(|(_, ms)| ms.retain(|p| !above(p)));
-        ex.iter_mut().for_each(|ms| ms.retain(|p| !above(p)));
+        for ms in gs.iter_mut().map(|(_, m)| m).chain(&mut ex) {
+            ms.retain(|p| !above(p));
+        }
         let mut orph: Vec<(PT, Vec<_>)> = Vec::new();
         for (dst, list) in &plans {
             let dst_al = tbl
@@ -12801,7 +12803,7 @@ pub mod alias_identity {
             return false;
         }
         apply_prov_batch(pre, plans, rm.as_deref_mut());
-        if let Some(m) = rm.as_deref_mut() {
+        if let Some(m) = rm {
             m.prov_done = true;
         }
         true
