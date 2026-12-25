@@ -163,6 +163,9 @@ fn node_tree<C: DocumentCursor>(
     as_root: bool,
 ) -> Option<CommentTree> {
     let node = root.at_node_id(presentation_src::resolve(src, root.document_token())?)?;
+    if let Some(tree) = reshape_presentation::node_tree_matching(&node, item, as_root) {
+        return Some(tree);
+    }
     let (value, tree) = reshape_presentation::node_pair_pruned(&node, as_root).ok()?;
     values_hold(item, &value, same_scalar).then_some(tree)
 }
@@ -189,6 +192,9 @@ pub(super) fn node_tree_where<C: DocumentCursor>(
     item: &OwnedValue,
     scalar_holds: fn(&OwnedValue, &OwnedValue) -> bool,
 ) -> Option<CommentTree> {
+    if let Some(tree) = reshape_presentation::node_tree_matching(node, item, false) {
+        return Some(tree);
+    }
     let (value, tree) = reshape_presentation::node_pair_pruned(node, false).ok()?;
     values_hold(item, &value, scalar_holds).then_some(tree)
 }
@@ -196,6 +202,27 @@ pub(super) fn node_tree_where<C: DocumentCursor>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use succinctly::jq::document::{DocumentFields, DocumentValue};
+    use succinctly::yaml::YamlIndex;
+
+    fn cfg() -> super::super::OutputConfig {
+        super::super::OutputConfig {
+            output_format: super::super::OutputFormat::Yaml,
+            compact: false,
+            raw_output: false,
+            nul_output: false,
+            join_output: false,
+            ascii_output: false,
+            sort_keys: false,
+            no_doc: false,
+            no_doc_flag: false,
+            indent_str: "  ".to_string(),
+            compact_seq_indent: false,
+            use_color: false,
+            json_sourced_floats: false,
+            results_are_copies: false,
+        }
+    }
 
     #[test]
     fn same_scalar_is_kind_and_spelling_strict_5429() {
@@ -208,5 +235,49 @@ mod tests {
         ));
         let one = OwnedValue::Array(vec![OwnedValue::Int(1)].into());
         assert!(!same_scalar(&one, &one));
+    }
+
+    #[test]
+    fn node_tree_matching_emits_same_yaml_as_node_pair_pruned_8992() {
+        let yaml = b"# head\nusers:\n  # elem\n  - name: \"a\" # c\n    flag: True\n";
+        let index = YamlIndex::build(yaml).expect("valid yaml");
+        let doc = index.root(yaml).first_child().expect("doc");
+        let dv = doc.value();
+        let (_, users, _) = dv.as_object_rendered().unwrap().uncons_cursors().unwrap();
+        let uv = users.value();
+        let (first, _) = uv.as_array().unwrap().uncons_cursor().unwrap();
+        let config = cfg();
+        let check = |node: &_, keep: bool| {
+            let (v, pruned) = reshape_presentation::node_pair_pruned(node, keep).unwrap();
+            let fast = reshape_presentation::node_tree_matching(node, &v, keep).unwrap();
+            assert_eq!(
+                super::super::emit_yaml_value(&v, &fast, &config, "", false),
+                super::super::emit_yaml_value(&v, &pruned, &config, "", false)
+            );
+            (v, pruned)
+        };
+        let (fv, fp) = check(&first, false);
+        let wt = node_tree_where(&first, &fv, same_scalar).unwrap();
+        assert_eq!(
+            super::super::emit_yaml_value(&fv, &wt, &config, "", false),
+            super::super::emit_yaml_value(&fv, &fp, &config, "", false)
+        );
+        check(&users, false);
+        check(&doc, true);
+        let dash = b"- # d\n  name: b\n";
+        let didx = YamlIndex::build(dash).expect("valid yaml");
+        let ddoc = didx.root(dash).first_child().expect("doc");
+        let ddv = ddoc.value();
+        let (second, _) = ddv.as_array().unwrap().uncons_cursor().unwrap();
+        let (sv, sp) = reshape_presentation::node_pair_pruned(&second, false).unwrap();
+        assert!(reshape_presentation::node_tree_matching(&second, &sv, false).is_none());
+        let swt = node_tree_where(&second, &sv, same_scalar).unwrap();
+        assert_eq!(
+            super::super::emit_yaml_value(&sv, &swt, &config, "", false),
+            super::super::emit_yaml_value(&sv, &sp, &config, "", false)
+        );
+        assert!(
+            reshape_presentation::node_tree_matching(&doc, &OwnedValue::Int(1), false).is_none()
+        );
     }
 }
