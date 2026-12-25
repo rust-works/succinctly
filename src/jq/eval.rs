@@ -2826,6 +2826,7 @@ pub mod alias_identity {
     /// An anchor's pristine position, and where a variable bound to an alias of it looks for what
     /// the anchor holds now ([`LiveAlias`], #9201).
     type Followed = (Vec<OwnedValue>, Weak<RefCell<Option<(u32, OwnedValue)>>>);
+    type FollowedOrigs = HashMap<Vec<u8>, Option<(u32, OwnedValue)>>;
 
     /// One alias-sensitive write's view of which positions share a node.
     #[derive(Debug, Clone)]
@@ -2908,7 +2909,7 @@ pub mod alias_identity {
         /// of this one (#9201). A table of a subtree starts with none.
         followed: Rc<RefCell<Vec<Followed>>>,
         /// Anchors referenced inside `Subtree`/`Computed` bindings, noted after writes (#9657).
-        followed_origs: Rc<RefCell<HashMap<Vec<u8>, Option<(u32, OwnedValue)>>>>,
+        followed_origs: Rc<RefCell<FollowedOrigs>>,
     }
 
     impl AliasTable {
