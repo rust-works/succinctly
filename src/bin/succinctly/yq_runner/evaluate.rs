@@ -66,7 +66,20 @@ pub(super) fn evaluate_yaml_direct_filtered(
     sink: &mut ErrorSink,
     opts: DirectEvalOptions,
 ) -> Result<(Vec<Vec<ResultWithComments>>, usize)> {
-    let k = evaluate_yaml_direct_keeping(source, expr, doc_filter, sink, opts, None)?;
+    evaluate_yaml_direct_writing(source, expr, doc_filter, sink, opts, None)
+}
+
+/// [`evaluate_yaml_direct_filtered`], except that a document whose results `texts` wrote as they
+/// were produced (#6813) has none in what is returned, where its text's place names it.
+pub(super) fn evaluate_yaml_direct_writing(
+    source: &[u8],
+    expr: &Expr,
+    doc_filter: Option<(usize, usize)>,
+    sink: &mut ErrorSink,
+    opts: DirectEvalOptions,
+    texts: Option<&mut ResultTexts<'_>>,
+) -> Result<(Vec<Vec<ResultWithComments>>, usize)> {
+    let k = evaluate_yaml_direct_keeping(source, expr, doc_filter, sink, opts, None, texts)?;
     Ok((k.0.into_iter().map(|(_, r, _)| r).collect(), k.1))
 }
 
@@ -77,6 +90,7 @@ pub(super) fn evaluate_yaml_direct_keeping(
     sink: &mut ErrorSink,
     opts: DirectEvalOptions,
     split: Option<bool>,
+    mut texts: Option<&mut ResultTexts<'_>>,
 ) -> Result<KeptSplit> {
     let DirectEvalOptions {
         need_comments,
@@ -161,7 +175,13 @@ pub(super) fn evaluate_yaml_direct_keeping(
                     None => true,
                 };
 
-                if should_eval {
+                let written = should_eval
+                    && texts
+                        .as_deref_mut()
+                        .is_some_and(|texts| texts.write_document(cursor, expr, doc_results.len()));
+                if written {
+                    doc_results.push((cursor.node_id(), Vec::new(), Vec::new()));
+                } else if should_eval {
                     let _g = split.map(|enc| {
                         let tok = DocumentCursor::document_token(&cursor);
                         SPLIT_NODES.with(|s| *s.borrow_mut() = Some((tok, enc, Vec::new())));

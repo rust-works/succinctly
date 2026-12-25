@@ -98,6 +98,11 @@ both.
   implementation in the same binary (`jq` mode). Streaming needs the evaluator to hand results out one
   at a time, not only the runner: `evaluate_yaml_cursor` returns a `Vec` before `all_results` is
   filled. #6813 sets out the `---` look-ahead and the error-ordering rules a change has to keep.
+- **M1's first slice (#6813)** covers `-o json` over `PATH[] | {"key": READ, ...}`, the shape measured
+  above, for a document without aliases or merge keys (`yq_runner/result_texts.rs`). The results are
+  written into a buffer per document rather than to stdout, because yq prints nothing of a document its
+  program fails on. Any other filter, and YAML output, still hold their results. The figures above
+  predate it.
 - **M4** as the plan wrote it (`to_json`'s `Vec<String>` and `join`) no longer exists:
   `OwnedValue::write_json_at_depth` appends into one `String`. The same shape is alive in
   `output.rs`, which the CLI reaches for a computed result, and that is #6814.

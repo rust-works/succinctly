@@ -259,6 +259,9 @@ use held_comments::*;
 mod result_writer;
 use result_writer::*;
 
+mod result_texts;
+use result_texts::*;
+
 mod emit_yaml;
 use emit_yaml::*;
 
