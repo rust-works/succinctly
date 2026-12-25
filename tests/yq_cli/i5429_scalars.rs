@@ -415,8 +415,15 @@ fn test_scalar_gate_and_stamped_scalars_past_64_8992() -> Result<()> {
         )],
     )?;
     // `--eval-all`: plain >64-node first doc must not poison annotated second doc.
+    let plain_70_str: String = (1..=70).map(|i| format!("- a{i}\n")).collect();
+    let multi_str = format!("{plain_70_str}---\n- x # keep\n- y # two\n");
+    let (ea_str_out, code) = run_yq_stdin("[.[] | . + \"\"]", &multi_str, &["ea"])?;
+    assert_eq!(
+        (ea_str_out.as_str(), code),
+        (format!("{plain_70_str}- x # keep\n- y # two\n").as_str(), 0)
+    );
     let multi_input = format!("{plain_70}---\n- 1 # keep\n- 2 # two\n");
-    let (ea_out, code) = run_yq_stdin("[.[] | . + 0]", &multi_input, &["ea"])?;
+    let (ea_out, code) = run_yq_stdin("[.[] | .]", &multi_input, &["ea"])?;
     assert_eq!(
         (ea_out.as_str(), code),
         (format!("{plain_70}- 1 # keep\n- 2 # two\n").as_str(), 0)
