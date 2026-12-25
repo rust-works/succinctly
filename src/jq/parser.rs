@@ -2755,10 +2755,15 @@ fn yq_mixed_key_comma(target: &Expr, value: &Expr) -> Option<(Vec<Expr>, Vec<Exp
 ///
 /// - an `=` or a `|=` of a literal, a `sort_keys` or a `map_values` (#9221), with `PATH` in front;
 /// - any other write to the node, as an update of its own (`PATH |= (.m = key)`);
+/// - a `select` before nothing but comments, styles and anchors (up to the last metadata
+///   write, when its condition reads no cursor metadata or `tag` if later stages follow), or a
+///   `tag` write (or mix with `shows_only` writes) when no stage follows and the condition reads
+///   neither, which a path may hold;
 /// - in a `with` alone, which discards what a stage answers: a navigation, which `PATH` goes on
-///   by; a `select` before nothing but comments, styles and anchors (up to the last metadata
-///   write, when its condition reads no cursor metadata or `tag` if later stages follow), which a
-///   path may hold; and whatever follows the last metadata write.
+///   by, and whatever follows the last metadata write;
+/// - in an update (`|=`), trailing stages that keep the node ([`answers_the_node`] with `select`
+///   allowed, no recursive delete or bare `.` replacement of the node, no `setpath`/`delpaths`, no
+///   cursor metadata or `tag` read, and after a `tag` or `explode` only a single `select`).
 ///
 /// A metadata write's own right side is read at `PATH` ([`meta_value_at`]). `PATH` has to be
 /// navigation with no comma. `None` for any other body (it keeps the update), and for one with no
@@ -2808,8 +2813,36 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
     let mut at = path.clone();
     let mut filtered = false;
     let mut rewritten = Vec::with_capacity(stages.len());
+    let meta_targets_below_dot = stages[..=last_metadata].iter().any(|s| {
+        matches!(
+            s,
+            Expr::MetaAssign {
+                target: mt,
+                slot,
+                ..
+            } if *slot != MetaSlot::KeyName
+                && !matches!(super::eval::unwrap_paren(mt), Expr::Identity)
+        )
+    });
     for (nth, &stage) in stages.iter().enumerate() {
         let order_shows = climbs && !is_single_static_path(&at);
+        let tail_write_unsafe = |target: &Expr| {
+            !in_with
+                && nth > last_metadata
+                && ((meta_targets_below_dot && super::eval::yq_del_names_input(target))
+                    || stages[..=last_metadata].iter().any(|s| match s {
+                        Expr::MetaAssign {
+                            slot: MetaSlot::Explode,
+                            ..
+                        } => true,
+                        Expr::MetaAssign {
+                            target: mt,
+                            slot: MetaSlot::Tag,
+                            ..
+                        } => super::eval::unwrap_paren(mt) == super::eval::unwrap_paren(target),
+                        _ => false,
+                    }))
+        };
         match stage {
             Expr::Identity => {}
             Expr::MetaAssign {
@@ -2837,7 +2870,7 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
             Expr::Assign {
                 path: target,
                 value,
-            } if !filtered && is_plain_literal(value) => {
+            } if !filtered && is_plain_literal(value) && !tail_write_unsafe(target) => {
                 rewritten.push(Expr::Assign {
                     path: Box::new(path_under(&at, target)),
                     value: value.clone(),
@@ -2846,7 +2879,7 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
             Expr::Update {
                 path: target,
                 filter,
-            } if !filtered && is_plain_literal(filter) => {
+            } if !filtered && is_plain_literal(filter) && !tail_write_unsafe(target) => {
                 rewritten.push(Expr::Update {
                     path: Box::new(path_under(&at, target)),
                     filter: filter.clone(),
@@ -2869,7 +2902,17 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
             Expr::Builtin(Builtin::Del(target)) if super::eval::yq_del_names_input(target) => {
                 return None
             }
-            write if !filtered && answers_the_node(write, false) && !order_shows => {
+            write
+                if !filtered
+                    && answers_the_node(write, false)
+                    && !order_shows
+                    && (in_with
+                        || nth < last_metadata
+                        || update_meta_tail_keeps_paths(
+                            &stages[..=last_metadata],
+                            &stages[nth..],
+                        )) =>
+            {
                 rewritten.push(Expr::Update {
                     path: Box::new(at.clone()),
                     filter: Box::new(with_update_effect(write)),
@@ -2878,26 +2921,33 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
             step if in_with && nth < last_metadata && steps_on(step) => at = path_under(&at, step),
             // A metadata write's path cannot hold a `select` that climbs.
             Expr::Builtin(Builtin::Select(cond))
-                if in_with
-                    && nth < last_metadata
-                    && !super::eval::reads_parent(stage)
-                    && stages[nth + 1..=last_metadata]
-                        .iter()
-                        .all(|stage| metadata_slot(stage).is_some_and(shows_only))
-                    && (last_metadata + 1 == stages.len()
-                        || !super::walk::any_subexpr(cond, &mut |e| {
-                            matches!(
-                                e,
-                                Expr::Builtin(b)
-                                    if super::walk::is_cursor_metadata_builtin(b)
-                                        || matches!(b, Builtin::Tag)
-                            )
-                        })) =>
+                if nth < last_metadata && !super::eval::reads_parent(stage) && {
+                    let no_tail = last_metadata + 1 == stages.len();
+                    let reads_meta = super::walk::any_subexpr(cond, &mut |e| {
+                        matches!(
+                            e,
+                            Expr::Builtin(b)
+                                if super::walk::is_cursor_metadata_builtin(b)
+                                    || matches!(b, Builtin::Tag)
+                        )
+                    });
+                    (no_tail || !reads_meta)
+                        && stages[nth + 1..=last_metadata].iter().all(|s| {
+                            metadata_slot(s).is_some_and(|slot| {
+                                shows_only(slot)
+                                    || (slot == MetaSlot::Tag && no_tail && !reads_meta)
+                            })
+                        })
+                } =>
             {
                 at = path_under(&at, stage);
                 filtered = true;
             }
-            _ if in_with && nth > last_metadata && !order_shows => {
+            _ if nth > last_metadata
+                && !order_shows
+                && (in_with
+                    || update_meta_tail_keeps_paths(&stages[..=last_metadata], &stages[nth..])) =>
+            {
                 let rest: Vec<Expr> = stages[nth..].iter().map(|&stage| stage.clone()).collect();
                 rewritten.push(Expr::Update {
                     path: Box::new(at.clone()),
@@ -2909,6 +2959,55 @@ fn with_meta_stages(path: &Expr, body: &Expr, in_with: bool) -> Option<Expr> {
         }
     }
     Some(Expr::pipe(rewritten))
+}
+
+/// Whether the trailing stages `rest` of an update body (`|=`) leave every metadata target from
+/// `before` where `meta_apply` expects it and do not read pre-apply metadata or `tag` values.
+fn update_meta_tail_keeps_paths(before: &[&Expr], rest: &[&Expr]) -> bool {
+    fn replaces_or_deletes_target(s: &Expr) -> bool {
+        match s {
+            Expr::Builtin(Builtin::Del(t)) => super::eval::yq_del_names_input(t),
+            Expr::Builtin(Builtin::SetPath(..) | Builtin::DelPaths(_)) => true,
+            Expr::Assign { path, .. }
+            | Expr::Update { path, .. }
+            | Expr::CompoundAssign { path, .. }
+            | Expr::AlternativeAssign { path, .. } => super::eval::yq_del_names_input(path),
+            Expr::Paren(inner) => replaces_or_deletes_target(inner),
+            Expr::Pipe(stages) => stages.iter().any(replaces_or_deletes_target),
+            Expr::As { expr, body, .. } => {
+                replaces_or_deletes_target(expr) || replaces_or_deletes_target(body)
+            }
+            Expr::YqAsWithOuter(b) => {
+                replaces_or_deletes_target(&b.expr)
+                    || replaces_or_deletes_target(&b.body)
+                    || replaces_or_deletes_target(&b.outer)
+            }
+            Expr::Comma(items) => items.iter().any(replaces_or_deletes_target),
+            _ => false,
+        }
+    }
+    let reads_meta_or_tag = rest.iter().any(|s| {
+        super::walk::any_subexpr(s, &mut |e| {
+            matches!(
+                e,
+                Expr::Builtin(b)
+                    if matches!(b, Builtin::Tag) || super::walk::is_cursor_metadata_builtin(b)
+            )
+        })
+    });
+    if reads_meta_or_tag {
+        return false;
+    }
+    let only_select = matches!(
+        rest,
+        [single] if matches!(super::eval::unwrap_paren(single), Expr::Builtin(Builtin::Select(_)))
+    );
+    let retypes = before
+        .iter()
+        .any(|s| matches!(metadata_slot(s), Some(MetaSlot::Tag | MetaSlot::Explode)));
+    rest.iter().all(|s| answers_the_node(s, true))
+        && !rest.iter().copied().any(replaces_or_deletes_target)
+        && (!retypes || only_select)
 }
 
 /// The slot a metadata assignment writes, or `None` for any other stage, a key rename included.
