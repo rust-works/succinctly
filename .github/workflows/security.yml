@@ -91,8 +91,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
-          filter: blob:none  # TruffleHog scans base..head on PR/push; avoid downloading full blob history (#9740)
+          fetch-depth: 0  # TruffleHog clones the local repo without promisor access, so blob:none fails (#9740)
 
       - name: TruffleHog (verified secrets)
         uses: trufflesecurity/trufflehog@main
