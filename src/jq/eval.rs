@@ -14611,6 +14611,28 @@ pub(crate) fn to_owned<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
     result
 }
 
+/// [`to_owned`] for the input a write is about to change.
+///
+/// A yq write over the document the runner named ([`super::write_snapshot`], #6879) takes a handle
+/// on that value instead of reading it back out of the bridge's text. Not where the bridge carried
+/// marks or handles of its own (`presentation_bridge`), which only a read of the text finds.
+fn write_input_owned<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
+    input: &StandardJson<'_, W>,
+) -> Result<OwnedValue, EvalError> {
+    if S::TAG == EvalTag::Yq
+        && super::write_snapshot::bridged()
+        && !super::presentation_bridge::active()
+    {
+        let shared = standard_json_node_cursor(input)
+            .filter(|cursor| cursor.bp_position() == 0)
+            .and_then(|root| super::write_snapshot::of_bridge(root.text().as_ptr() as usize));
+        if let Some(shared) = shared {
+            return Ok(shared);
+        }
+    }
+    to_owned::<S, _>(input)
+}
+
 /// Retains an optional container cursor because the bare-value entry point
 /// cannot reconstruct one (#2846). `JsonFields::from_object_cursor` and
 /// `JsonElements::from_array_cursor` retain only `first_child()`: an empty
@@ -63651,7 +63673,7 @@ fn yq_assign_noop_check<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if S::TAG != EvalTag::Yq || !resolvable_first {
         return Ok(YqAssignNoopCheck::NotChecked);
     }
-    let pristine = to_owned::<S, _>(input)?;
+    let pristine = write_input_owned::<S, _>(input)?;
     yq_assign_noop_check_owned::<S>(path_expr, pristine, scalar_slice_noop, plain_assign)
 }
 
@@ -65119,7 +65141,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // step at this boundary (see this function's own `resolve_dynamic_indexes`
     // arm and `eval_assign`'s matching comment below) -- only a genuine
     // decode failure is unconditional.
-    let mut result = match to_owned::<S, _>(&input) {
+    let mut result = match write_input_owned::<S, _>(&input) {
         Ok(result) => result,
         Err(e) => return suppress_or_raise(e, optional),
     };
@@ -148196,7 +148218,7 @@ fn builtin_del<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
-    // #2327: to_owned_or_suppress!, not a bare match -- this function's own
+    // #2327: `suppress_or_raise`, not a bare return -- this function's own
     // comment below already promises "any resulting error is caught right
     // here, turning the whole call's output into empty when `optional` is
     // set", which this first materialization wasn't honoring.
@@ -148236,7 +148258,10 @@ fn builtin_del<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         _ => 0,
     };
     let _parent = (depth > 0).then(|| yq_del_input_has_parent::enter(Some(depth)));
-    let result = to_owned_or_suppress!(&value, optional);
+    let result = match write_input_owned::<S, _>(&value) {
+        Ok(result) => result,
+        Err(e) => return suppress_or_raise(e, optional),
+    };
     del_on_owned::<W, S>(&rebased_path, result, optional)
 }
 

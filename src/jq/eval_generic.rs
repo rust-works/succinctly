@@ -144,6 +144,7 @@ use super::value::{
     NodeSource, NumberRepr, ObjectMapOf, OwnedValue, SharableString, SrcRef, Teardown,
 };
 use super::walk::any_subexpr;
+use super::write_snapshot;
 
 /// Recursion-depth ceiling for [`to_owned`]/[`to_owned_cursor`]/
 /// [`to_owned_with_comments`] (#998).
@@ -3287,6 +3288,12 @@ fn bridge_ambient_input<V: DocumentValue, S: EvalSemantics>(
     cursor: Option<V::Cursor>,
 ) -> Result<OwnedValue, EvalError> {
     if crate::jq::walk::reads_ambient_value(expr) {
+        // #6879: a yq write takes the document the runner already holds.
+        if S::TAG == EvalTag::Yq {
+            if let Some(snapshot) = cursor.as_ref().and_then(write_snapshot::of_node) {
+                return Ok(snapshot);
+            }
+        }
         to_owned_with_cursor::<_, S>(value, cursor)
     } else {
         Ok(OwnedValue::Null)
@@ -10684,7 +10691,7 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     let rebuilt;
     // #6666: the memos belong to a document, and `rebuilt` is this bridge's own (a `rooted` one
     // is the caller's, whose scope is already open: opening it again would be a no-op).
-    let mut scope = None;
+    let mut scope = (None, None);
     let mut throwaway = None;
     let cursor = match rooted.as_deref() {
         Some(doc) => doc.root(),
@@ -10693,7 +10700,8 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
                 Ok(doc) => doc,
                 Err(error) => return GenericResult::Error(error),
             };
-            scope = enter_document_scope(&rebuilt);
+            let bridged = write_snapshot::enter_bridge::<S>(&owned, &rebuilt);
+            scope = (enter_document_scope(&rebuilt), bridged);
             let root = rebuilt.root();
             throwaway = Some(enter_throwaway_document(root.document_token()));
             root
@@ -17697,19 +17705,21 @@ fn bridge_single_reindex<S: EvalSemantics, V: DocumentValue>(
         update_pos::Guard,
         Option<node_text::Guard>,
         super::value::ReindexedDoc,
+        Option<write_snapshot::BridgeGuard>,
     ),
     EvalError,
 > {
     let mut owned = bridge_ambient_input::<_, S>(expr, value, cursor)?;
     let texts = bridge_node_texts::<S, _>(expr, cursor.as_ref(), &mut owned);
     let doc = owned.reindexed::<S>()?;
+    let bridged = write_snapshot::enter_bridge::<S>(&owned, &doc);
     let guard = update_pos::enter_bridge(
         expr,
         cursor.as_ref().filter(|_| S::TAG == EvalTag::Yq),
         !current_path_base().is_empty(),
         Some(doc.root().document_token()),
     );
-    Ok((guard, texts, doc))
+    Ok((guard, texts, doc, bridged))
 }
 
 /// The registered reindexed document whose root `witness` names, if any
