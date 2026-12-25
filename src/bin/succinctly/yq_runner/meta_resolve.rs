@@ -1159,7 +1159,7 @@ pub(super) type SharedMerge = (Vec<MetaPathStep>, bool, Vec<SharedMergeSlot>);
 /// Strip `&anchor` declarations (value and key) from `root`, keeping `*alias` marks (#9464).
 #[cold]
 #[inline(never)]
-fn strip_declared_anchors(root: &mut CommentTree) {
+pub(super) fn strip_declared_anchors(root: &mut CommentTree) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.declared_anchor().is_some() {

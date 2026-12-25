@@ -806,6 +806,10 @@ pub(super) fn apply_meta_assign_writes(
                 node.meta_mut().comment.clone_from(text);
             }
             MetaEffect::Style(style) => {
+                // #9455: keep alias `*name` and its anchor's value intact when styling the alias itself.
+                if node.alias_name().is_some() {
+                    continue;
+                }
                 // #8259: setting a style other than `"tagged"` clears go-yaml's `TaggedStyle`,
                 // dropping any explicit tag that matches the node's implicit/resolved tag
                 // (`!!seq` on a sequence, `!!map` on a mapping, `!!str` on a scalar, etc.).
@@ -863,7 +867,10 @@ pub(super) fn apply_meta_assign_writes(
                 node.meta_mut().clear_alias_mark();
                 node.meta_mut().anchor = Some(AnchorMark::Aliases(name.clone()));
             }
-            MetaEffect::Tag(tag) => apply_tag(tag, node_value, node),
+            MetaEffect::Tag(tag) if node.alias_name().is_none() => {
+                apply_tag(tag, node_value, node);
+            }
+            MetaEffect::Tag(_) => {}
             // Handled above, before the node is borrowed.
             MetaEffect::Clear { .. }
             | MetaEffect::SetRoot { .. }
