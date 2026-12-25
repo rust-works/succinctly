@@ -24,7 +24,7 @@ pub(super) struct DocumentsInput<'a> {
 struct CollectedResults {
     all_results: Vec<Vec<Vec<ResultWithComments>>>,
     /// The documents of each file already written, by their place in `all_results` (#6813).
-    all_texts: Vec<Vec<(usize, Vec<u8>, bool)>>,
+    all_texts: Vec<Vec<DocumentText>>,
     all_origins: Vec<FileOrigins>,
     failed_files: Vec<bool>,
 }
@@ -83,8 +83,10 @@ fn collect_results(
         expr,
         input_files,
         output_config,
+        has_split_doc,
         per_result_origin,
         built_unless_aliased,
+        results_are_input_documents,
         ..
     } = input;
     // Process all inputs first to collect results, then determine multi-doc status
@@ -95,7 +97,7 @@ fn collect_results(
     // internally by `evaluate_yaml_direct_filtered`'s `need_comments`
     // gate below.
     let mut all_results: Vec<Vec<Vec<ResultWithComments>>> = Vec::new();
-    let mut all_texts: Vec<Vec<(usize, Vec<u8>, bool)>> = Vec::new();
+    let mut all_texts: Vec<Vec<DocumentText>> = Vec::new();
     // #2427: each file's documents' result origins, where they are read.
     let mut all_origins: Vec<FileOrigins> = Vec::new();
     // #8908: the files whose `--front-matter=process` body is not written, having failed.
@@ -139,12 +141,19 @@ fn collect_results(
         let output_format = resolve_output_format(output_config.output_format, *format);
         let need_comments = output_format == OutputFormat::Yaml;
         let _json_out = JsonOutputModeGuard::enter(output_format == OutputFormat::Json);
-        let text_config = (writes_texts && !need_comments)
+        let text_config = writes_texts
             .then(|| {
                 output_config.for_source(args, output_basis_format(args, input_files, *format))
             })
-            .filter(|config| config.output_format == OutputFormat::Json);
-        let mut texts = text_config.as_ref().map(ResultTexts::new);
+            .filter(|config| match config.output_format {
+                OutputFormat::Json => true,
+                OutputFormat::Yaml => !has_split_doc && !results_are_input_documents,
+                _ => false,
+            });
+        let later = !glue_leading_marker_for(args.eval_all, *file_index);
+        let mut texts = text_config
+            .as_ref()
+            .map(|config| ResultTexts::new(config, later, args.pretty_print));
         let evaluated = evaluate_yaml_direct_writing(
             bytes,
             expr,
@@ -284,11 +293,21 @@ fn print_results(
         let mut file_origins_iter = file_origins.iter();
         let mut texts = texts.into_iter().peekable();
         for (place, results) in doc_results.into_iter().enumerate() {
-            // #6813: written as they were produced. JSON has no separator; carry the document's
-            // `-e` match verdict with its text.
-            if let Some((_, text, doc_truthy)) = texts.next_if(|(at, _, _)| *at == place) {
-                writer.write_all(&text)?;
-                any_truthy |= doc_truthy;
+            // #6813: written as they were produced; carry the document's `-e` match verdict and
+            // YAML separator state with its text.
+            if let Some(doc) = texts.next_if(|doc| doc.place == place) {
+                if file_output_config.output_format == OutputFormat::Yaml {
+                    if !output_config.no_doc
+                        && is_multi_doc
+                        && any_yaml_doc_output
+                        && !doc.own_marker
+                    {
+                        writeln!(writer, "---")?;
+                    }
+                    any_yaml_doc_output = true;
+                }
+                writer.write_all(&doc.bytes)?;
+                any_truthy |= doc.truthy;
                 continue;
             }
             let printed = !results.is_empty();

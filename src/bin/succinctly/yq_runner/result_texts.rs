@@ -3,24 +3,65 @@
 
 use super::*;
 
-/// The JSON of each document whose results were written as they were built, for one input file.
+/// The rendered text of each document whose results were written as they were built, for one
+/// input file.
 ///
 /// yq prints nothing of a document its program fails on (#2392), so the text of a document is
 /// kept until its evaluation is over and dropped if that failed. It is a fraction of the size of
 /// the values it was written from.
+pub(super) struct DocumentText {
+    pub(super) place: usize,
+    pub(super) bytes: Vec<u8>,
+    pub(super) truthy: bool,
+    pub(super) own_marker: bool,
+}
+
 pub(super) struct ResultTexts<'a> {
     config: &'a OutputConfig,
     no_comments: CommentTree,
-    /// Each text with its document's place among the file's documents with results, and whether
-    /// any of its results is a match for `-e`.
-    texts: Vec<(usize, Vec<u8>, bool)>,
+    later: bool,
+    strip_style: bool,
+    /// Each text with its document's place among the file's documents with results, whether any
+    /// of its results is a match for `-e`, and whether its first result prints its own `---`.
+    texts: Vec<DocumentText>,
+}
+
+struct NoWrappedEmptyLineGuard(bool);
+
+impl NoWrappedEmptyLineGuard {
+    fn enter(later: bool) -> Self {
+        Self(NO_WRAPPED_EMPTY_LINE.with(|cell| cell.replace(later)))
+    }
+}
+
+impl Drop for NoWrappedEmptyLineGuard {
+    fn drop(&mut self) {
+        NO_WRAPPED_EMPTY_LINE.with(|cell| cell.set(self.0));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DocFlags {
+    is_yaml: bool,
+    yaml_comments: bool,
+    has_line_comments: bool,
+}
+
+#[derive(Default)]
+struct DocOut {
+    bytes: Vec<u8>,
+    truthy: bool,
+    own_marker: bool,
+    any_result: bool,
 }
 
 impl<'a> ResultTexts<'a> {
-    pub(super) fn new(config: &'a OutputConfig) -> Self {
+    pub(super) fn new(config: &'a OutputConfig, later: bool, strip_style: bool) -> Self {
         Self {
             config,
             no_comments: CommentTree::empty(),
+            later,
+            strip_style,
             texts: Vec::new(),
         }
     }
@@ -40,58 +81,146 @@ impl<'a> ResultTexts<'a> {
         if cursor.index().has_aliases() || succinctly::yaml::may_hold_merge_keys(cursor) {
             return false;
         }
+        let is_yaml = self.config.output_format == OutputFormat::Yaml;
+        let yaml_comments = is_yaml && !cursor.canonicalize_numbers();
+        let flags = DocFlags {
+            is_yaml,
+            yaml_comments,
+            has_line_comments: yaml_comments && cursor.index().has_line_comments(),
+        };
         let _tostring_style = jq::tostring_style::enter();
-        let mut text = Vec::new();
-        let mut truthy = false;
-        let mut any_result = false;
+        let _no_wrapped_empty_line = NoWrappedEmptyLineGuard::enter(self.later);
+        let _presentation_gate = yaml_comments
+            .then(|| jq::presentation_src::enter(DocumentCursor::document_token(&cursor)));
+        let mut out = DocOut::default();
         let mut written = true;
         let control = eval_each_with_cursor_using::<YqSemantics, _>(expr, cursor, &mut |result| {
-            any_result = true;
-            written = self.write_result(result, &mut text, &mut truthy);
+            written = self.write_result(result, &cursor, flags, &mut out);
+            out.any_result = true;
             written
         });
-        if control.is_some() || !written || !any_result {
+        if control.is_some() || !written || !out.any_result {
             return false;
         }
-        self.texts.push((place, text, truthy));
+        self.texts.push(DocumentText {
+            place,
+            bytes: out.bytes,
+            truthy: out.truthy,
+            own_marker: out.own_marker,
+        });
         true
     }
 
     fn write_result<W: AsRef<[u64]> + Clone>(
         &self,
         result: GenericResult<YamlValue<'_, W>>,
-        text: &mut Vec<u8>,
-        truthy: &mut bool,
+        cursor: &YamlCursor<'_, W>,
+        flags: DocFlags,
+        out: &mut DocOut,
     ) -> bool {
         match result {
-            GenericResult::Owned(value) => self.write_owned(&value, text, truthy),
+            GenericResult::Owned(value) => self.write_owned(&value, cursor, flags, out),
             GenericResult::OneCursor(node) => {
-                if succinctly::jq::yq_cursor_json_int_error(&node.value(), Some(&node)).is_some() {
+                if !flags.is_yaml
+                    && succinctly::jq::yq_cursor_json_int_error(&node.value(), Some(&node))
+                        .is_some()
+                {
                     return false;
                 }
-                match generic_to_owned_cursor::<YqSemantics, _>(&node) {
-                    Ok(value) => {
-                        *truthy |=
-                            !jq::yq_cursor_no_match(&node, false, jq::yq_owned_no_match(&value));
-                        output_value(text, &value, &self.no_comments, self.config, None).is_ok()
+                if flags.yaml_comments {
+                    match to_owned_with_comments::<_, YqSemantics>(&node.value(), Some(&node)) {
+                        Ok((value, comments)) => {
+                            let mut tree =
+                                without_scalar_root_head_after_bom(&node, &value, comments);
+                            self.write_yaml_value(&value, &mut tree, flags, out)
+                        }
+                        Err(_) => false, // patchcov: coverage tolerate-line reason="YAML cursors fail materialization only on nesting/malformed errors that the fallback reports"
                     }
-                    Err(_) => false, // patchcov: coverage tolerate-line reason="YAML cursors fail materialization only on nesting/malformed errors that the fallback reports"
+                } else {
+                    match generic_to_owned_cursor::<YqSemantics, _>(&node) {
+                        Ok(value) => {
+                            out.truthy |= !jq::yq_cursor_no_match(
+                                &node,
+                                flags.is_yaml,
+                                jq::yq_owned_no_match(&value),
+                            );
+                            output_value(
+                                &mut out.bytes,
+                                &value,
+                                &self.no_comments,
+                                self.config,
+                                None,
+                            )
+                            .is_ok()
+                        }
+                        Err(_) => false, // patchcov: coverage tolerate-line reason="YAML cursors fail materialization only on nesting/malformed errors that the fallback reports"
+                    }
                 }
             }
-            GenericResult::LazySeq(seq) => match seq.materialize_atomic::<YqSemantics>() {
-                Ok(value) => self.write_owned(&value, text, truthy),
-                Err(_) => false, // patchcov: coverage tolerate-line reason="pure-read array elements fail materialization only on nesting/malformed errors that the fallback reports"
-            },
+            GenericResult::LazySeq(seq) => {
+                if flags.yaml_comments {
+                    let Ok(items) = seq.drain_atomic() else {
+                        return false; // patchcov: coverage tolerate-line reason="pure-read array elements fail materialization only on nesting/malformed errors that the fallback reports"
+                    };
+                    let Ok((value, mut tree)) =
+                        reshape_presentation::sequence_of_nodes_with(items, |v| {
+                            source_presentation::tree_of(v, cursor)
+                        })
+                    else {
+                        return false; // patchcov: coverage tolerate-line reason="pure-read array elements fail materialization only on nesting/malformed errors that the fallback reports"
+                    };
+                    self.write_yaml_value(&value, &mut tree, flags, out)
+                } else {
+                    match seq.materialize_atomic::<YqSemantics>() {
+                        Ok(value) => self.write_owned(&value, cursor, flags, out),
+                        Err(_) => false, // patchcov: coverage tolerate-line reason="pure-read array elements fail materialization only on nesting/malformed errors that the fallback reports"
+                    }
+                }
+            }
             _ => false, // patchcov: coverage tolerate-line reason="fallback for any other GenericResult variant"
         }
     }
 
-    fn write_owned(&self, value: &OwnedValue, text: &mut Vec<u8>, truthy: &mut bool) -> bool {
-        *truthy |= !jq::yq_owned_no_match(value);
-        output_value(text, value, &self.no_comments, self.config, None).is_ok()
+    fn write_owned<W: AsRef<[u64]> + Clone>(
+        &self,
+        value: &OwnedValue,
+        cursor: &YamlCursor<'_, W>,
+        flags: DocFlags,
+        out: &mut DocOut,
+    ) -> bool {
+        if flags.yaml_comments {
+            if let Some(mut tree) = source_presentation::tree_of(value, cursor) {
+                return self.write_yaml_value(value, &mut tree, flags, out);
+            }
+        }
+        out.truthy |= !jq::yq_owned_no_match(value);
+        output_value(&mut out.bytes, value, &self.no_comments, self.config, None).is_ok()
     }
 
-    pub(super) fn into_texts(self) -> Vec<(usize, Vec<u8>, bool)> {
+    fn write_yaml_value(
+        &self,
+        value: &OwnedValue,
+        tree: &mut CommentTree,
+        flags: DocFlags,
+        out: &mut DocOut,
+    ) -> bool {
+        if !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst) {
+            unwrap_bare_scalar_tree(value, tree, true);
+        }
+        if self.strip_style || flags.has_line_comments {
+            defer_held_line_comments(value, tree, self.strip_style);
+        }
+        if self.strip_style {
+            *tree = strip_presentation_style(value, tree);
+        }
+        if !out.any_result {
+            out.own_marker = prints_own_marker(value, tree);
+        }
+        out.truthy |= !jq::yq_result_no_match(value, tree.meta(), true);
+        output_value(&mut out.bytes, value, tree, self.config, None).is_ok()
+    }
+
+    pub(super) fn into_texts(self) -> Vec<DocumentText> {
         self.texts
     }
 }
@@ -267,18 +396,92 @@ mod tests {
         let expr = yq(program);
         assert!(streams_json_results(&expr));
         let index = build_yq_source_with_controls(input.as_bytes(), false, false).unwrap();
+        written_from_index(input, &index, &expr, config, false, false).map(|(s, t, _)| (s, t))
+    }
+
+    fn written_from_index(
+        input: &str,
+        index: &YamlIndex<Vec<u64>>,
+        expr: &Expr,
+        config: &OutputConfig,
+        later: bool,
+        strip_style: bool,
+    ) -> Option<(String, bool, bool)> {
         let YamlValue::Sequence(docs) = index.root(input.as_bytes()).value() else {
             panic!("the documents of a stream are a sequence")
         };
         let (cursor, _) = docs.uncons_cursor().unwrap();
-        let mut texts = ResultTexts::new(config);
-        let done = texts.write_document(cursor, &expr, 0);
+        let mut texts = ResultTexts::new(config, later, strip_style);
+        let done = texts.write_document(cursor, expr, 0);
         let texts = texts.into_texts();
         assert_eq!(done, texts.len() == 1);
-        texts
-            .into_iter()
-            .next()
-            .map(|(_, text, truthy)| (String::from_utf8(text).unwrap(), truthy))
+        texts.into_iter().next().map(|doc| {
+            (
+                String::from_utf8(doc.bytes).unwrap(),
+                doc.truthy,
+                doc.own_marker,
+            )
+        })
+    }
+
+    #[test]
+    fn yaml_documents_are_written_with_presentation_and_json_sourced_6813() {
+        let yaml = OutputConfig::read_back_probe(false);
+        let jcfg = OutputConfig {
+            json_sourced_floats: true,
+            ..OutputConfig::read_back_probe(false)
+        };
+        let y = |strip: bool, inp: &str, prog: &str, want: &str| {
+            let idx = build_yq_source_with_controls(inp.as_bytes(), false, false).unwrap();
+            let got = written_from_index(inp, &idx, &yq(prog), &yaml, false, strip);
+            assert_eq!(got, Some((want.to_string(), true, false)), "{prog}");
+        };
+        let j = |inp: &str, prog: &str, want: &str, t: bool| {
+            let (idx, _) = build_json_sourced_streaming(inp.as_bytes()).unwrap();
+            let got = written_from_index(inp, &idx, &yq(prog), &jcfg, false, false);
+            assert_eq!(got, Some((want.to_string(), t, false)), "{prog}");
+        };
+        let a = "u: [{n: \"a\", a: 0x1f}]\n";
+        y(
+            false,
+            a,
+            ".u[] | {\"n\": .n, \"a\": .a}",
+            "n: \"a\"\na: 0x1f\n",
+        );
+        y(false, "u: [{n: \"a\"}]\n", ".u[] | {\"n\": 1}", "n: 1\n");
+        y(
+            false,
+            "u: [{n: \"a\"}]\n",
+            ".u[] | {\"1\": .n}",
+            "\"1\": \"a\"\n",
+        );
+        y(false, a, ".u[] | [.n, .a]", "- \"a\"\n- 0x1f\n");
+        y(false, "u: [{n: &x !!str \"a\"}]\n", ".u[] | .n", "a\n");
+        y(true, "u: [{a: 1, b: 2} # fc\n]\n", ".u[]", "a: 1\nb: 2\n");
+        y(
+            false,
+            "u:\n  - a: {b: 1} # fc\n",
+            ".u[]",
+            "a: {b: 1} # fc\n",
+        );
+        let js = "{\"u\":[{\"n\":\"a\",\"a\":1.0},{\"n\":\"1\",\"a\":1e2}]}";
+        j(
+            js,
+            ".u[] | {\"n\": .n, \"a\": .a}",
+            "n: a\na: 1\nn: \"1\"\na: 100\n",
+            true,
+        );
+        j("{\"u\":[false,null]}", ".u[]", "false\nnull\n", false);
+        j("{\"u\":[[1,2]]}", ".u[] | [., .]", "- - 1\n  - 2\n", true);
+        let prev = NO_WRAPPED_EMPTY_LINE.with(Cell::get);
+        let idx = build_yq_source_with_controls(b"u: [a]\n", false, false).unwrap();
+        assert!(written_from_index("u: [a]\n", &idx, &yq(".u[]"), &yaml, true, false).is_some());
+        assert_eq!(NO_WRAPPED_EMPTY_LINE.with(Cell::get), prev);
+        let nul = OutputConfig {
+            nul_output: true,
+            ..OutputConfig::read_back_probe(false)
+        };
+        assert_eq!(written_with("u: [\"a\\u0000b\"]\n", ".u[]", &nul), None);
     }
 
     #[test]

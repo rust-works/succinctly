@@ -287,3 +287,101 @@ fn streamed_reads_arrays_and_select_match_yq_6813() -> Result<()> {
     }
     Ok(())
 }
+
+/// Live captures from yq v4.53.3 for `-o yaml` (YAML-sourced and `-p json -o yaml`) (#6813).
+#[test]
+fn yaml_streamed_results_match_yq_6813() -> Result<()> {
+    let chk = |f: &str, inp: &str, flags: &[&str], want: &str, want_rc: i32| -> Result<()> {
+        let mut args = vec!["-o", "yaml"];
+        args.extend_from_slice(flags);
+        let (out, err, rc) = run_yq_stdin_with_stderr(f, inp, &args)?;
+        assert_eq!((out.as_str(), rc), (want, want_rc), "{f} | {inp}: {err}");
+        Ok(())
+    };
+    let (raw, nd, nul, ex) = (&["--unwrapScalar=false"], &["-N"], &["-0"], &["-e"]);
+    let (jf, jz) = (&["-p", "json"], &["-p", "json", "-0"]);
+    let (arr, un, uv) = (".u[]", ".u[] | {\"n\": .n}", ".u[] | .v");
+    let na = ".u[] | {\"n\": .n, \"a\": .a}";
+    let doc = "u:\n  - n: \"a\" # c\n    a: 0x1f\n";
+    let y2 = "u:\n  - n: \"a\" # c\n    a: 0x1f\n  - n: 'b'\n    a: 1.0\n";
+    chk(na, y2, &[], "n: \"a\" # c\na: 0x1f\nn: 'b'\na: 1.0\n", 0)?;
+    chk(na, doc, P, "n: a # c\na: 0x1f\n", 0)?;
+    chk(".u[] | [.n, .a]", doc, &[], "- \"a\" # c\n- 0x1f\n", 0)?;
+    chk(".u[] | {\"1\": .n}", "u: [{n: a}]\n", &[], "\"1\": a\n", 0)?;
+    chk(
+        ".u[] | .n",
+        "u: [{n: &a !!str \"x\" # c\n}]\n",
+        &[],
+        "x\n",
+        0,
+    )?;
+    chk(
+        ".u[] | .n",
+        "u: [{n: &a !!str \"x\"}]\n",
+        raw,
+        "&a !!str \"x\"\n",
+        0,
+    )?;
+    chk(arr, "u: [{a: 1, b: 2}]\n", P, "a: 1\nb: 2\n", 0)?;
+    let js = "{\"u\":[{\"n\":\"a\",\"a\":1.0},{\"n\":\"1\",\"a\":1e2}]}";
+    chk(na, js, jf, "n: a\na: 1\nn: \"1\"\na: 100\n", 0)?;
+    chk(
+        arr,
+        "{\"u\":[{\"a\":1}]}\n{\"u\":[{\"b\":2}]}\n",
+        jf,
+        "a: 1\n---\nb: 2\n",
+        0,
+    )?;
+    chk(arr, "{\"u\":[1]}\n{\"u\":[2]}\n", jz, "1\0---\n2\0", 0)?;
+    chk(
+        un,
+        "u: [{n: a}]\n---\nu: []\n---\nu: [{n: b}]\n",
+        &[],
+        "n: a\n---\nn: b\n",
+        0,
+    )?;
+    chk(un, "u: [{n: a}]\n---\nu: [{n: b}]\n", nd, "n: a\nn: b\n", 0)?;
+    chk(
+        un,
+        "u: [{n: a}]\n---\nu: [{n: b}]\n",
+        nul,
+        "n: a\0---\nn: b\0",
+        0,
+    )?;
+    chk(".[]", "[\"\"]\n---\n[a]\n", &[], "\n---\na\n", 0)?;
+    chk(".[]", "[\"\"]\n---\n[a]\n", raw, "\"\"\n---\na\n", 0)?;
+    chk(
+        arr,
+        "---\n# h\nu: [1]\n---\n---\nu: [2]\n",
+        &[],
+        "1\n---\n2\n",
+        0,
+    )?;
+    chk(arr, "---\n# h\nu: [1]\n---\n---\nu: [2]\n", nd, "1\n2\n", 0)?;
+    chk(uv, "u: [{v: false}, {v: null}]\n", ex, "false\nnull\n", 1)?;
+    chk(uv, "u: [{v: False}]\n", ex, "False\n", 0)?;
+    chk(uv, "u: [{v: !foo ~}]\n", ex, "~\n", 0)?;
+    let mix = "u: [{n: 1}]\n---\nu: [&x {n: 2}, *x]\n---\nu: [{<<: {n: 3}}]\n";
+    chk(un, mix, &[], "n: 1\n---\nn: 2\nn: 2\n---\nn: 3\n", 0)?;
+    chk(
+        un,
+        "u: [{n: 1}]\n---\nu: [{n: 2}, [1]]\n---\nu: [{n: 3}]\n",
+        &[],
+        "n: 1\n",
+        1,
+    )?;
+    chk(un, "u: [{n: 1}, [1]]\n---\nu: [{n: 2}]\n", &[], "", 1)?;
+    chk(arr, "u: [\"a\\u0000b\"]\n", nul, "", 1)?;
+    chk(arr, "u: [\"ok\", \"a\\u0000b\"]\n", nul, "ok\0", 1)?;
+    chk(arr, "u: [1]\n---\nu: [\"a\\u0000b\"]\n", nul, "1\0", 1)?;
+    let (mut f1, mut f2) = (NamedTempFile::new()?, NamedTempFile::new()?);
+    write!(
+        f1,
+        "users: [{{name: a}}]\n---\nusers: [&x {{name: b}}, *x]\n"
+    )?;
+    write!(f2, "users: [{{name: c}}]\n---\nusers: [{{name: d}}]\n")?;
+    let (out, err, rc) = run_yq_files(NAMES, &[f1.path(), f2.path()], &["-o", "yaml"])?;
+    let want = "n: a\n---\nn: b\nn: b\n---\nn: c\n---\nn: d\n";
+    assert_eq!((out.as_str(), rc), (want, 0), "{err}");
+    Ok(())
+}
