@@ -34,7 +34,7 @@ scopes:
   - name: "core"
     description: "Core utilities (broadword, tables, binary ops, text/UTF-8 helpers)"
     examples: ["core: optimize broadword select", "core: add lookup table"]
-    file_patterns: ["src/util/**", "src/text/**", "src/binary.rs", "src/lib.rs"]
+    file_patterns: ["src/util/**", "src/text/**", "src/large_alloc/**", "src/binary.rs", "src/large_alloc.rs", "src/lib.rs"]
   - name: "cli"
     description: "Command-line interface tool"
     examples: ["cli: add benchmark suite command", "cli: improve query output"]
