@@ -32,7 +32,7 @@ fn a_write_does_not_take_added_nodes_9645() -> Result<()> {
         ".a += .b | del(.a[] | select(column < 3))", ".a += .b | del(.a[] | select(line < 3 or . == 1))",
         ".a *= .b | del(.a[] | select(line < 4))", ".a *=+ .b | del(.a[] | select(line < 4))",
         ".a |= . *+ [.[0]] | del(.a[] | select(line < 2))", ".m | . * .q * {\"s\": [.p]} | del(.s[] | select(line < 3))",
-        ".m += .m.q | del(.m[] | select(line < 13))", ".m *= .m.q | del(.m.q.r | select(line < 9))", ".m *= {\"q\": .b} | del(.m.q[] | select(line < 4))",
+        ".m += .m.q | del(.m[] | select(line < 13))", ".m *= {\"q\": .b} | del(.m.q[] | select(line < 4))",
         ". += {\"k\": .m} | del(.[] | select(line < 3))", ". += {\"k\": {\"j\": .m}} | del(.k[] | select(line < 3))",
         ". += {(.n | tostring): .m} | del(.[] | select(line < 3))", ".b as $x | .a += $x | del(.a[] | select(line < 4))",
         // Lost-position selections fail closed immediately (yq v4.53.3 deletes `b[0]` on line 9
@@ -88,6 +88,7 @@ fn a_write_that_cannot_take_unknown_nodes_still_runs_9645() -> Result<()> {
         (".m *= .m.q | del(.m.p | select(line < 12)) | .m", r#"{"p":1,"q":{"r":2},"r":2}"#),
         (".m *= .m.q | del(.m.p | select(line < 13)) | .m", r#"{"q":{"r":2},"r":2}"#),
         (".m *= .m.q | del(.m.r | select(line < 12)) | .m", r#"{"p":1,"q":{"r":2}}"#),
+        (".m *= .m.q | del(.m.q.r | select(line < 9))", r#"{"a":[3,1,2,2],"b":[{"x":2},{"x":1}],"m":{"p":1,"q":{"r":2},"r":2},"n":0,"d":[[5],[6]]}"#),
         // Fresh literals really have line 0 in yq; rebuilt scalars keep line 0 on read-only queries.
         (".a += [9] | with(.a[]; select(line == 0) | . = 0) | .a", "[3,1,2,2,0]"), (".a += [-1] | with(.a[]; select(line == 0) | . = 0) | .a", "[3,1,2,2,0]"),
         (".a | . += [9] | .[] |= (select(line == 2) | . = 0)", "[0,1,2,2,9]"), (".a = 1 | length | line", "0"), (".a += [1] | .a | length | line", "0"),
@@ -102,7 +103,7 @@ fn a_write_that_cannot_take_unknown_nodes_still_runs_9645() -> Result<()> {
     Ok(())
 }
 
-/// Calls the library evaluator directly (bypassing `moved_lines.rs`) to cover `update_pos` (#9645).
+/// Calls the library evaluator directly to cover `update_pos` (#9645).
 #[test]
 #[rustfmt::skip]
 fn lost_positions_direct_evaluator_9645() {

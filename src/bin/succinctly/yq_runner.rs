@@ -205,9 +205,6 @@ use spellings::*;
 mod meta_targets;
 use meta_targets::*;
 
-mod moved_lines;
-use moved_lines::*;
-
 mod computed_targets;
 use computed_targets::*;
 
@@ -931,15 +928,6 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     }
     // #8199: a `..` target with no match still creates what comes before it.
     let _descent_creation = jq::enter_yq_descent_creation_scope(&program.expr);
-    // #9645: a write is not to select by positions that an earlier stage left unknown. Every node of
-    // an input that is not YAML has position `0`, in yq too.
-    let nodes_have_lines = transcoded_input().is_none()
-        && !NULL_INPUT_IS_EMPTY_STDIN.load(std::sync::atomic::Ordering::SeqCst)
-        && resolve_run_input_format(args.input_format, &input_files) != InputFormat::Json;
-    let refused = nodes_have_lines.then(|| refuse_unknown_positions(&program.expr));
-    if let Some(refused) = refused.flatten() {
-        program.expr = refused;
-    }
     // #9128: a pipe nested as an operand answers yq's empty-stage rule, outside a write too; asked of
     // the program as written, as the scope above is. Not under `--eval-all`, which hands the program
     // a list of nodes where a pipe of the scope's own runs once per node (`1 | .zz | (5 + 1)` over
@@ -949,6 +937,11 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         .then(|| jq::enter_yq_run_reemit_scope(&program.expr));
     // #8174: decided on the program as written, before the `-o` encoder is piped on.
     let _alias_refusal = jq::enter_alias_refusal_scope(Some(&program.expr));
+    // #9645: transcoded formats (TOML, XML, etc.), `-p=json`, and `-n` have line 0 in yq.
+    let nodes_have_lines = transcoded_input().is_none()
+        && !NULL_INPUT_IS_EMPTY_STDIN.load(std::sync::atomic::Ordering::SeqCst)
+        && resolve_run_input_format(args.input_format, &input_files) != InputFormat::Json;
+    let _position_sources = jq::enter_yq_position_sources_scope(nodes_have_lines);
     // #4712: `--eval-all` reads a rebuilt document, with each alias expanded.
     let reads_yaml = transcoded_input().is_none() && !args.eval_all;
     jq::set_yq_line_updates(&program.expr, reads_yaml);

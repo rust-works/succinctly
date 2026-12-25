@@ -17193,7 +17193,8 @@ mod update_pos {
 
     pub(super) fn is_sourced_cursor<C: DocumentCursor>(c: &C) -> bool {
         let tok = c.document_token();
-        !c.canonicalize_numbers()
+        super::POSITION_SOURCES.load(core::sync::atomic::Ordering::Relaxed)
+            && !c.canonicalize_numbers()
             && !ambient_json_sourced()
             && !dom_roots::owns_document(tok)
             && !owns_throwaway(tok)
@@ -17269,11 +17270,7 @@ mod update_pos {
     ) -> Guard {
         let mut bits = 0u8;
         if let Some(c) = cursor {
-            let tok = c.document_token();
-            let wants_pos = !c.canonicalize_numbers()
-                && !ambient_json_sourced()
-                && !dom_roots::owns_document(tok)
-                && !owns_throwaway(tok)
+            let wants_pos = is_sourced_cursor(c)
                 && crate::jq::walk::uses_position_builtins(expr)
                 && crate::jq::walk::any_subexpr(
                     expr,
@@ -84356,6 +84353,26 @@ pub fn yq_write_keeps_positions(stage: &Expr, input: &OwnedValue) -> bool {
                 OwnedValue::Null | OwnedValue::Array(_) | OwnedValue::Object(_)
             )
         })
+}
+
+/// Whether the run's input carries YAML source positions (#9645): `false` for transcoded
+/// formats (TOML, XML, etc.), `-p=json`, and `-n` where every node has line `0` in yq.
+static POSITION_SOURCES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Restores [`POSITION_SOURCES`] when dropped (#9645).
+pub struct YqPositionSourcesScope(bool);
+
+impl Drop for YqPositionSourcesScope {
+    fn drop(&mut self) {
+        POSITION_SOURCES.store(self.0, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Records for one CLI run whether the input carries real YAML source positions (#9645).
+#[doc(hidden)]
+#[must_use]
+pub fn enter_yq_position_sources_scope(sourced: bool) -> YqPositionSourcesScope {
+    YqPositionSourcesScope(POSITION_SOURCES.swap(sourced, core::sync::atomic::Ordering::Relaxed))
 }
 
 /// Whether the run is one [`yq_update_selects_by_position`] may answer for.
