@@ -8389,7 +8389,7 @@ fn test_yaml_select_di_comparison() {
                 // `select`'s truthy branch now returns `OneCursor` when
                 // given one, not `One`.
                 GenericResult::One(_) | GenericResult::OneCursor(_) | GenericResult::Owned(_) => {
-                    count += 1
+                    count += 1;
                 }
                 _ => {}
             }
