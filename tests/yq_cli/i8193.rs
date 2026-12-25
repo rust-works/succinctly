@@ -180,11 +180,17 @@ fn the_edges_of_the_alias_rule_8193() -> Result<()> {
             ISSUE,
             "x: &x\n  b: 9\nm:\n  a: *x\n  k: 1\nzz: {}\n",
         ),
-        // `+` with a sequence in the right side keeps the earlier answer; yq writes `a: {}`.
+        // `+` with a sequence on an absent key now matches yq (`a: {}`); only a sequence that
+        // collides with a non-sequence, non-null key (where yq raises) leaves aliases as before.
         (
             r#".m *=?+ {"a": {"b": 1}, "q": [5]}"#,
             ISSUE,
-            "x: &x\n  b: 9\nm:\n  a:\n    b: 1\n  k: 1\n",
+            "x: &x\n  b: 9\nm:\n  a: {}\n  k: 1\n",
+        ),
+        (
+            r#".m *=?+ {"a": {"b": 1}, "k": [5]}"#,
+            ISSUE,
+            "x: &x\n  b: 9\nm:\n  a:\n    b: 1\n  k:\n    - 5\n",
         ),
         // A target that is itself an alias keeps the earlier answer; yq raises
         // `cannot multiply  with !!map`.
