@@ -17407,6 +17407,8 @@ fn loses_child_positions(stage: &Expr) -> bool {
         strip_parens(stage),
         Expr::Array(_)
             | Expr::Object(_)
+            | Expr::Slice { .. }
+            | Expr::SliceExpr { .. }
             | Expr::Builtin(
                 Builtin::Sort
                     | Builtin::SortBy(_)
@@ -84238,6 +84240,8 @@ fn resolve_yq_write_path_meta<V: DocumentValue>(
         Some(tree) => {
             let mut next = id.clone();
             next.pos_tree = Some(tree);
+            next.slice_members = None;
+            next.exact_meta_cursor = false;
             next.meta |= META_POS | META_CHILD;
             lost_id = next;
             &lost_id
