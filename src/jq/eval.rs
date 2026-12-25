@@ -74030,14 +74030,16 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let node_merge =
         node_merge.filter(|flags| alias_identity::has_merge_nodes(flags.only_existing));
 
-    let orig = original.as_ref();
+    let pre_doc =
+        (node_merge.is_some() && paths.len() > 1 && original.is_none()).then(|| pristine.clone());
+    let orig = original.as_ref().or(pre_doc.as_ref());
     fork_rhs_over_paths::<W, _>(
         pristine,
         &paths,
         rhs_values,
         terminal,
         optional,
-        orig,
+        original.as_ref(),
         yq_assign_detach(value_expr, reread),
         again,
         replaces,
