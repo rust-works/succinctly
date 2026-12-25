@@ -82760,11 +82760,42 @@ fn reads_node_position(stages: &[Expr], needs_path: impl FnOnce() -> bool) -> bo
 /// Whether a pipe that leaves the cursor domain at `stage` and reads, afterwards, node metadata
 /// `stage` hands on (#4696, #4711) is the owned identity route's. Any other stage keeps the
 /// route it had -- `min`/`max` pick a child the cursor route already answers the line of, and
-/// `tostring`/`length` answer `0` there as yq does.
+/// `tostring`/`length` answer `0` there as yq does. Unless `rest` reads the metadata of a variable
+/// ([`reads_bound_node_metadata`]), which stands at its own node whatever `stage` handed on (#9172).
 fn leaves_node_metadata_to_owned(stage: &Expr, rest: &[Expr]) -> bool {
     // The stage first: it is a single match, and almost every pipe's stage keeps nothing.
     let keeps = stage_keeps_node_metadata(stage);
-    keeps != 0 && keeps & reads_node_metadata(rest) != 0
+    (keeps != 0 && keeps & reads_node_metadata(rest) != 0) || reads_bound_node_metadata(rest)
+}
+
+/// Whether `stages` goes back to a variable's node and reads node metadata from there on (#9172).
+///
+/// `.a[1:] as $s | sort_keys(.) | $s[0] | line`: the stage before `$s` keeps no node, but the
+/// owned identity route finds the variable's from the binding.
+#[cold]
+#[inline(never)]
+fn reads_bound_node_metadata(stages: &[Expr]) -> bool {
+    stages
+        .iter()
+        .position(stage_steps_to_bound_node)
+        .is_some_and(|at| reads_any_node_metadata(&stages[at..]))
+}
+
+/// Whether `stage` is, or starts with, a variable bound to a node or a slice of the document.
+///
+/// A `$s[0]` that follows a stage which may answer nothing is the `if` that the parser's
+/// `yq_var_stage_once` writes for it.
+fn stage_steps_to_bound_node(stage: &Expr) -> bool {
+    match strip_parens_and_optional(stage).0 {
+        Expr::TrackedVar(var) => matches!(
+            var.node,
+            Some(BindOrigin::Node { .. } | BindOrigin::Owned { base: Some(_), .. })
+        ),
+        Expr::Pipe(stages) => stages.iter().any(stage_steps_to_bound_node),
+        Expr::If { then_branch, .. } => stage_steps_to_bound_node(then_branch),
+        Expr::IndexExpr { target, .. } => stage_steps_to_bound_node(target),
+        _ => false,
+    }
 }
 
 /// The cursor a *kept* owned value stands at (#4696): the node whose position `id` models, when

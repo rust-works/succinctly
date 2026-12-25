@@ -1,9 +1,9 @@
 //! #9008: a slice bound to a variable and read after a write to the document
 //! (`.a[1:] as $s | .a[1] = 99 | $s | .[0] | line`) lost its elements' line metadata; #8986
 //! fixed it and these tests pin it. Every expected value was captured from yq v4.53.3 and from
-//! `succinctly yq`, which agree on each row. What still differs (a metadata write, `sort_keys`
-//! or a root merge before the read, YAML output of the slice, a bound whole sequence, and
-//! documents with aliases) is in `docs/compliance/yq/limitations.md`, not here.
+//! `succinctly yq`, which agree on each row. A metadata write, `sort_keys` or a root merge before
+//! the read is in `i9172.rs`. What still differs (YAML output of the slice, and documents with
+//! aliases) is in `docs/compliance/yq/limitations.md`, not here.
 
 use anyhow::Result;
 

@@ -127,15 +127,14 @@ fn del_through_a_variable_stage_deletes_bound_node_6821() -> Result<()> {
     Ok(())
 }
 
-/// The bound node's position is lost after a rewritten stage (yq: `2` and `4`): the stage that runs
-/// the prefix builds a new value, and the alternative that keeps the position leaves the path register
-/// at the root, so `(. as $x | any | $x) = 5` would replace the document (#3758). A prefix of
-/// single-valued navigation is not rewritten and keeps it.
+/// The bound node's position is read after a rewritten stage too (#9172): the stage that runs the
+/// prefix builds a new value, but the variable still knows its node. A prefix of single-valued
+/// navigation is not rewritten.
 #[test]
-fn the_bound_nodes_position_is_lost_after_a_rewritten_stage_6821() -> Result<()> {
+fn the_bound_nodes_position_is_kept_after_a_rewritten_stage_6821() -> Result<()> {
     for (filter, expected) in [
-        (".n as $v | .x[] | $v | line", "0\n"),
-        (".n as $v | .x[] | $v | column", "0\n"),
+        (".n as $v | .x[] | $v | line", "2\n"),
+        (".n as $v | .x[] | $v | column", "4\n"),
         (".n as $v | .x | $v | line", "2\n"),
         (".n as $v | $v | column", "4\n"),
     ] {
