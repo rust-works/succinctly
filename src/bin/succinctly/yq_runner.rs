@@ -29,10 +29,10 @@ use succinctly::jq::eval_generic::{
     check_nesting_depth, depth_guard_panic_message, eval_each_with_cursor_using,
     eval_with_cursor_using, eval_yq_slice_of_nodes, is_quoted_string_style,
     to_owned as generic_to_owned, to_owned_cursor as generic_to_owned_cursor,
-    to_owned_with_comments, to_owned_with_comments_pruned, to_owned_yaml_cursor,
-    validate_streamed_cursors, AnchorMark, CommentTree, GenericResult, KeyMeta, LazyElem,
-    MappingMergeRecord, MergeEntryRecord, MergeSlotRecord, NodeMeta, ObjectBuilder, SilentKind,
-    KEY_STYLE_PLAIN_MERGE, KEY_STYLE_STRING, VALUE_STYLE_STRING,
+    to_owned_with_comments, to_owned_with_comments_pruned, to_owned_with_comments_sparse,
+    to_owned_yaml_cursor, validate_streamed_cursors, AnchorMark, CommentTree, GenericResult,
+    KeyMeta, LazyElem, MappingMergeRecord, MergeEntryRecord, MergeSlotRecord, NodeMeta,
+    ObjectBuilder, SilentKind, KEY_STYLE_PLAIN_MERGE, KEY_STYLE_STRING, VALUE_STYLE_STRING,
 };
 use succinctly::jq::stream::StreamFailure;
 use succinctly::jq::{

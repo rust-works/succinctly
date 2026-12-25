@@ -1708,30 +1708,49 @@ fn test_explicit_empty_key_direct_eval() {
     }
 }
 
+/// The forms the snapshot of a document takes.
+#[derive(Clone, Copy)]
+enum Snapshot {
+    /// A node for each node of the document.
+    Full,
+    /// The empty tree for each subtree that says nothing, as when nothing reads the tree by
+    /// position or by shape (#6880).
+    Pruned,
+    /// The same, with no entry for a silent scalar field (#6955).
+    Sparse,
+}
+
 /// The pristine tree and value of a one-document YAML text, as `evaluate_yaml_cursor_core`
-/// snapshots them before a write; `silent` holds the empty tree for each subtree that says
-/// nothing, as the snapshot does when nothing reads the tree by position or by shape (#6880).
-fn snapshot_of(yaml: &[u8], collapse_silent: bool) -> (OwnedValue, CommentTree) {
+/// snapshots them before a write, in the form `snapshot` names.
+fn snapshot_of(yaml: &[u8], snapshot: Snapshot) -> (OwnedValue, CommentTree) {
     let index = YamlIndex::build(yaml).unwrap();
     let root = index.root(yaml);
     let YamlValue::Sequence(docs) = root.value() else {
         panic!("expected a document sequence");
     };
     let (doc, _) = docs.uncons_cursor().expect("one document");
-    let built = if collapse_silent {
-        to_owned_with_comments_pruned::<_, YqSemantics>(&doc.value(), Some(&doc))
-    } else {
-        to_owned_with_comments::<_, YqSemantics>(&doc.value(), Some(&doc))
+    let built = match snapshot {
+        Snapshot::Full => to_owned_with_comments::<_, YqSemantics>(&doc.value(), Some(&doc)),
+        Snapshot::Pruned => {
+            to_owned_with_comments_pruned::<_, YqSemantics>(&doc.value(), Some(&doc))
+        }
+        Snapshot::Sparse => {
+            to_owned_with_comments_sparse::<_, YqSemantics>(&doc.value(), Some(&doc))
+        }
     };
     built.unwrap()
 }
 
 fn pristine_of(yaml: &[u8]) -> (OwnedValue, CommentTree) {
-    snapshot_of(yaml, false)
+    snapshot_of(yaml, Snapshot::Full)
 }
 
 fn pristine_pruned_of(yaml: &[u8]) -> (OwnedValue, CommentTree) {
-    snapshot_of(yaml, true)
+    snapshot_of(yaml, Snapshot::Pruned)
+}
+
+fn pristine_sparse_of(yaml: &[u8]) -> (OwnedValue, CommentTree) {
+    snapshot_of(yaml, Snapshot::Sparse)
 }
 
 /// A block-style YAML `OutputConfig` for the tests that emit a value.
@@ -1851,6 +1870,126 @@ fn a_dash_comment_keeps_its_element_in_the_pruned_tree_6880() {
         matches!(pruned.at_index(1), CommentTree::Silent(SilentKind::Object)),
         "the silent element beside it is one word"
     );
+}
+
+/// #6955: the sparse snapshot holds an entry for a field that says something, one whose key does,
+/// and a collection, and for no other.
+#[test]
+fn a_sparse_snapshot_holds_only_the_fields_that_say_something_6955() {
+    let held = |yaml: &[u8]| {
+        let (_, tree) = pristine_sparse_of(yaml);
+        let CommentTree::Object(_, fields, _) = tree else {
+            panic!("the mapping says something");
+        };
+        fields.keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(held(b"a: 1\nb: \"q\"\nc: x\nd: [1]\ne: 2\n"), ["b", "d"]);
+    assert_eq!(held(b"a: 1\nb: 2 # c\n"), ["b"]);
+    assert_eq!(held(b"a: 1\n\"k\": 2\n&x l: 3\n"), ["k", "l"]);
+    assert_eq!(held(b"a: 1\nb: 'q'\nc:\n  - 1\n"), ["b", "c"]);
+    assert_eq!(held(b"a: 'q'\nb: \"r\"\n"), ["a", "b"]);
+    assert!(held(b"{a: 1, b: 2}\n").is_empty());
+    let (_, silent) = pristine_sparse_of(b"a: 1\nb: 2\n");
+    assert!(matches!(silent, CommentTree::Silent(SilentKind::Object)));
+}
+
+/// #6955: a comment above an element's dash goes to the element's first member, so such an
+/// element has an entry for each of its fields.
+#[test]
+fn a_dash_comment_keeps_the_fields_of_its_element_in_the_sparse_tree_6955() {
+    let text = b"- # note\n  a: 1\n  b: \"q\"\n- a: 1\n  b: \"q\"\n";
+    let (_, pruned) = pristine_pruned_of(text);
+    let (_, sparse) = pristine_sparse_of(text);
+    assert_eq!(
+        sparse.at_index(0).field("a").meta().head_comment(),
+        ["# note"]
+    );
+    assert_eq!(
+        format!("{:?}", sparse.at_index(0)),
+        format!("{:?}", pruned.at_index(0))
+    );
+    assert!(
+        matches!(sparse.at_index(1), CommentTree::Object(_, fields, _) if fields.len() == 1),
+        "the element beside it has none for its silent field"
+    );
+}
+
+/// #6955: a reconcile over the sparse snapshot builds the very tree it builds over the pruned
+/// one, so no pass over the result of a write can tell which it was.
+#[test]
+fn reconcile_over_a_sparse_pristine_tree_builds_the_same_tree_6955() {
+    let results: [&[u8]; 6] = [
+        b"a: 1\nb: q\nc: x\nzzz: 1\n",
+        b"a: 2\nb: q\nc:\n  d: 1\n",
+        b"c: x\na: [1, 2]\nb: r\n",
+        b"- a: 1\n  b: q\n- a: 1\n",
+        b"m:\n  a: 1\n  b: q\n  n: 3\n",
+        b"5\n",
+    ];
+    for text in [
+        b"a: 1\nb: \"q\"\nc: x\n".as_slice(),
+        b"# head\na: 1\n\n# above b\nb: q # line\nc: x\n# foot\n",
+        b"a: 1\n\"b\": q\nc: ~\n",
+        b"a: 'one'\na: 1\nb: q\n",
+        b"{a: 1, b: q, c: x}\n",
+        b"- # note\n  a: 1\n  b: q\n- a: 1\n  b: \"q\"\n",
+        b"m:\n  <<: {a: 1, b: \"q\"}\n  n: 2\n",
+        b"m: # key\n  a: 1\n  b: !!str q\n",
+    ] {
+        let (value, pruned) = pristine_pruned_of(text);
+        let (sparse_value, sparse) = pristine_sparse_of(text);
+        assert_eq!(value, sparse_value);
+        for written in results
+            .iter()
+            .map(|result| pristine_of(result).0)
+            .chain([value.clone()])
+        {
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    reconcile_presentation(&value, &sparse, &written, &[])
+                ),
+                format!(
+                    "{:?}",
+                    reconcile_presentation(&value, &pruned, &written, &[])
+                ),
+                "{}",
+                String::from_utf8_lossy(text)
+            );
+        }
+    }
+}
+
+/// #6955: only one literal written to one static path takes the sparse snapshot.
+#[test]
+fn writes_literal_to_one_path_names_the_lone_literal_writes_6955() {
+    let literal = |filter: &str| {
+        let expr = jq::parse_with_mode(filter, jq::ParserMode::Yq).unwrap();
+        writes_literal_to_one_path(&expr)
+    };
+    for filter in [
+        ".zzz = 1",
+        ".[0].zzz = 1",
+        "(.a.b |= \"x\")",
+        ".a = {\"b\": [1]}",
+    ] {
+        assert!(literal(filter), "{filter}");
+    }
+    for filter in [
+        ".a += 1",
+        ".a |= . + 1",
+        ".a = 1 + 2",
+        ".a = [1, 2]",
+        ".a = .b",
+        ".a = 1 | .b = 2",
+        "(.a, .b) = 1",
+        ".[].a = 1",
+        ".[-1].a = 1",
+        "del(.a)",
+        ".",
+    ] {
+        assert!(!literal(filter), "{filter}");
+    }
 }
 
 /// `depth` levels of single-element array nesting: `[[[...[Null]...]]]`.

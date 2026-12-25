@@ -2340,6 +2340,27 @@ pub(super) fn assign_reads_tree_by_shape(expr: &Expr) -> bool {
     walk(expr, &mut reads) && reads
 }
 
+/// Whether `expr` is one `=` or `|=` of a literal to one static path (`.[0].zzz = 1`, #6955).
+///
+/// No pass over such a write tells a field the document's tree has no entry for from one with an
+/// empty node. Others do: arithmetic (`.a += 1`) and a copy read a node there or take the target for
+/// a new one, and a chain or a `,` is reconciled in place, a stage at a time.
+pub(super) fn writes_literal_to_one_path(expr: &Expr) -> bool {
+    let (Expr::Assign { path, value }
+    | Expr::Update {
+        path,
+        filter: value,
+    }) = strip_parens(expr)
+    else {
+        return false;
+    };
+    static_nav_steps(path).is_some()
+        && is_closed_literal(value)
+        && !jq::walk::any_subexpr(value, &mut |e| {
+            matches!(e, Expr::Comma(_) | Expr::Arithmetic { .. })
+        })
+}
+
 /// [`assert_value_tree_depth`] for every node of `value`, `depth` being the level of its root:
 /// what [`reconcile_presentation_at_depth`] would have checked on the way down, for the
 /// walk it skips over a pristine tree that says nothing (#6880). Allocates nothing.
