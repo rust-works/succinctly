@@ -46402,8 +46402,8 @@ fn generic_item_to_result<V: DocumentValue>(item: GenericItem<V>) -> GenericResu
     match item {
         GenericItem::One(v) => GenericResult::One(v),
         GenericItem::OneCursor(c)
-        | GenericItem::OneCursorValue(c, _v)
-        | GenericItem::OneCursorOwned(c, _v) => GenericResult::OneCursor(c),
+        | GenericItem::OneCursorValue(c, _)
+        | GenericItem::OneCursorOwned(c, _) => GenericResult::OneCursor(c),
         GenericItem::Owned(o) => GenericResult::Owned(o),
         GenericItem::LazyKeys {
             fields,
