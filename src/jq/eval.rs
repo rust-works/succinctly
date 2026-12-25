@@ -73895,7 +73895,7 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
                         let before = plan.before_write(i, &result);
                         let written = write_one(&mut result, path, &mut state, is_last);
                         if written.is_ok() {
-                            plan.after_write(i, before, &result);
+                            plan.after_write(i, before, &result, always_detaches);
                         }
                         written
                     }

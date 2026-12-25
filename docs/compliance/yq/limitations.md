@@ -3058,8 +3058,7 @@ Every other `=` and `op=` writes its paths in turn, as before, and differs from 
 A document with an alias into the replaced node (`(.m, .m.a.v) = 5` over `m: {a: &x {v: 1}}` / `r: *x`) now matches yq (`{"m":5,"r":{"v":5}}`) via [#9014](https://github.com/rust-works/succinctly/issues/9014)'s per-step detach and re-homing.
 
 Within the shape, still different:
-- a write that leaves the node's value equal to what it was is not taken to replace it, so what stands under it is still written, where yq replaces the node even for an equal value read from elsewhere (`(.a, .a.b) = .c` over `a: {b: 0}` / `c: {b: 0}` is `a: {b: 0}` in yq and `a: {b: {b: 0}}` here, as before);
-- a path that writes the node it reads (`(.d, .d.b.x) = .d`) is yq's self-reference, which yq answers with a copy of the node holding an empty copy of itself (`d: {b: {x: {b: {x: {}}}}}`); the write here lands under the new value, as before.
+- a path that writes the node it reads (`(.d, .d.b.x) = .d`) is yq's self-reference, which yq answers with a copy of the node holding an empty copy of itself (`d: {b: {x: {b: {x: {}}}}}`); here the inner write lands in the detached copy and leaves `d` unchanged.
 
 `|=` is not on this route: it writes its targets in the order they are named, as before, where yq updates them last to first and drops a write under a node it replaced.
 `(.d, .d.b) |= .b` over `d: {b: {x: 1}}` is `d: {x: 1, b: null}` here and `d: null` in yq, and `(.d, .d[]) |= {"z": 1}` is `d: {z: {z: 1}}` here and `d: {z: 1}` in yq.
