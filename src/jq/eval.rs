@@ -7596,10 +7596,23 @@ pub mod alias_identity {
                 true
             }
             Expr::Array(inner) => {
-                let items = match unwrap_paren(inner) {
+                let mut items = match unwrap_paren(inner) {
                     Expr::Comma(parts) => parts.as_slice(),
                     other => core::slice::from_ref(other),
                 };
+                if let [.., lhs, rhs] = items {
+                    let same = match (
+                        super::unwrap_bind_source(lhs),
+                        super::unwrap_bind_source(rhs),
+                    ) {
+                        (Expr::Identity, Expr::Identity) => true,
+                        (Expr::TrackedVar(lx), Expr::TrackedVar(rx)) => Rc::ptr_eq(lx, rx),
+                        _ => false,
+                    };
+                    if same {
+                        items = &items[..items.len() - 1];
+                    }
+                }
                 for (i, item) in items.iter().enumerate() {
                     if !collect_from_cur(
                         tbl,

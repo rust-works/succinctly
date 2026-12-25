@@ -1028,6 +1028,16 @@ pub(super) fn answers_hold_an_alias<W: AsRef<[u64]> + Clone>(
             GenericResult::Owned(v) if include_self => {
                 matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_))
             }
+            GenericResult::LazySeq(_)
+            | GenericResult::LazyObject(_)
+            | GenericResult::ManyCursor(_)
+            | GenericResult::One(_)
+            | GenericResult::Many(_)
+            | GenericResult::ManyOwned(_)
+                if include_self =>
+            {
+                true
+            }
             _ => !include_self,
         };
         !shares

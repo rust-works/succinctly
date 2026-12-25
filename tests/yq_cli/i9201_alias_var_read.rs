@@ -127,6 +127,7 @@ fn test_9201_stages_run_again_over_an_empty_context_read_what_they_did_before() 
                 ".c as $v | .a[0] = 7 | [select($v[0] == 1) | .z = 5 | [3]]",
                 "[[]]\n",
             ),
+            (". as $v | .a[0] = 7 | $v.c[0]", "7\n"),
         ],
     )
 }
@@ -136,9 +137,8 @@ fn test_9201_recorded_limitations() -> Result<()> {
     check(
         DOC,
         &[
-            // yq: `7` for each.
+            // yq: `7`.
             (".c as $v | .a | .[0] = 7 | $v[0]", "1\n"),
-            (". as $v | .a[0] = 7 | $v.c[0]", "1\n"),
             // The variable is read ahead of the write.
             (".c as $v | select($v[0] == 1) | .a[0] = 7 | $v[0]", "1\n"),
             (
