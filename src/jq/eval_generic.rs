@@ -18413,7 +18413,7 @@ pub(super) mod node_origin {
     /// `Option<NodeOrigin>` onto `AS_OUTER_ORIGINS` (ADR-0025, #8495, #7180).
     /// Encoding: `0` = no-op (jq mode); otherwise bit 0 = active, bit 1 = `yq_read_only_context`,
     /// bit 2 = `detached`, bit 3 = `yq_owned_at_doc_root`, bit 4 = `has_origin_slot`,
-    /// bits 5..32 = slot index in `AS_OUTER_ORIGINS`.
+    /// bit 5 = `yq_update_target_is_alias`, bits 6..32 = slot index in `AS_OUTER_ORIGINS`.
     #[must_use]
     pub(crate) struct AsOuterGuard(u32);
 
@@ -18428,16 +18428,18 @@ pub(super) mod node_origin {
         #[inline]
         fn drop(&mut self) {
             if (self.0 & 16) != 0 {
-                pop_outer_origin((self.0 >> 5) as usize);
+                pop_outer_origin((self.0 >> 6) as usize);
             }
         }
     }
 
     /// Combined 1-byte RAII guard for `each_as_generic`/`each_select_generic`'s body scope:
     /// always restores `yq_read_only_context`, and when bit 3 is set also restores `CURRENT`
-    /// (via `SAVED_ORIGINS`) and `yq_owned_at_doc_root` (#8495, #7180, ADR-0025).
+    /// (via `SAVED_ORIGINS`), `yq_owned_at_doc_root`, and `yq_update_target_is_alias`
+    /// (#8495, #7180, #8519, ADR-0025).
     /// Encoding: `0` = no-op; otherwise bit 0 = active, bit 1 = restore `yq_read_only_context`,
-    /// bit 2 = restore `yq_owned_at_doc_root`, bit 3 = has saved origin slot.
+    /// bit 2 = restore `yq_owned_at_doc_root`, bit 3 = has saved origin slot,
+    /// bit 4 = restore `yq_update_target_is_alias`.
     #[must_use]
     pub(crate) struct AsBodyGuard(u8);
 
@@ -18454,6 +18456,7 @@ pub(super) mod node_origin {
 
     #[inline(never)]
     fn restore_as_body_guard(code: u8) {
+        let _ = crate::jq::eval::replace_yq_alias_target((code & 16) != 0);
         let _ = crate::jq::eval::yq_owned_at_doc_root::replace((code & 4) != 0);
         let prev_origin = SAVED_ORIGINS.with(|s| s.borrow_mut().pop().flatten());
         CURRENT.with(|c| c.set(prev_origin));
@@ -18469,22 +18472,31 @@ pub(super) mod node_origin {
             stack.push(origin);
             idx
         });
-        debug_assert!(idx < (1usize << 27));
+        debug_assert!(idx < (1usize << 26));
         let ro = u32::from(crate::jq::eval::yq_read_only_context::active());
         let det = u32::from(origin.is_some_and(|o| o.detached));
         let root = u32::from(crate::jq::eval::yq_owned_at_doc_root::active());
-        AsOuterGuard(((idx as u32) << 5) | 16 | 1 | (ro << 1) | (det << 2) | (root << 3))
+        let alias = u32::from(crate::jq::eval::yq_update_target_is_alias_active());
+        AsOuterGuard(
+            ((idx as u32) << 6) | 16 | 1 | (ro << 1) | (det << 2) | (root << 3) | (alias << 5),
+        )
     }
 
     #[inline(never)]
     fn restore_as_scope_slow(bits: u32) -> AsBodyGuard {
-        let idx = (bits >> 5) as usize;
+        let idx = (bits >> 6) as usize;
         let outer_origin = AS_OUTER_ORIGINS.with(|s| s.borrow().get(idx).copied().flatten());
         let prev_origin = CURRENT.with(|c| c.replace(outer_origin));
         SAVED_ORIGINS.with(|s| s.borrow_mut().push(prev_origin));
         let prev_ro = crate::jq::eval::yq_read_only_context::replace((bits & 2) != 0);
         let prev_root = crate::jq::eval::yq_owned_at_doc_root::replace((bits & 8) != 0);
-        AsBodyGuard(8 | 1 | (u8::from(prev_ro) << 1) | (u8::from(prev_root) << 2))
+        let prev_alias = crate::jq::eval::replace_yq_alias_target((bits & 32) != 0);
+        AsBodyGuard(
+            8 | 1
+                | (u8::from(prev_ro) << 1)
+                | (u8::from(prev_root) << 2)
+                | (u8::from(prev_alias) << 4),
+        )
     }
 
     #[inline]
@@ -18492,7 +18504,7 @@ pub(super) mod node_origin {
         if !S::READ_ONLY_ABSENT_KEY_IS_EMPTY {
             return AsOuterGuard(0);
         }
-        if !tracking_active() {
+        if !tracking_active() && !crate::jq::eval::yq_update_target_is_alias_active() {
             let ro = u32::from(crate::jq::eval::yq_read_only_context::active());
             return AsOuterGuard(1 | (ro << 1));
         }

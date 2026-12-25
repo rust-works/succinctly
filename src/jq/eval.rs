@@ -1788,6 +1788,10 @@ mod yq_update_target_is_alias {
         ACTIVE.with(Cell::get)
     }
 
+    pub(crate) fn replace(is_alias: bool) -> bool {
+        ACTIVE.with(|c| c.replace(is_alias))
+    }
+
     #[must_use]
     pub(crate) struct Guard(bool);
 
@@ -1946,6 +1950,11 @@ pub(crate) use yq_update_target_is_alias::Guard as YqAliasTargetGuard;
 
 pub(crate) fn enter_yq_alias_target(is_alias: bool) -> YqAliasTargetGuard {
     yq_update_target_is_alias::enter(is_alias)
+}
+
+#[cfg(feature = "std")]
+pub(crate) fn replace_yq_alias_target(is_alias: bool) -> bool {
+    yq_update_target_is_alias::replace(is_alias)
 }
 
 #[inline]
@@ -65798,7 +65807,13 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let reverse_targets = may_reverse && (body_on_document || copies_reverse);
     let (mut paths, mut target_aliases): (Vec<Expr>, Vec<Option<Expr>>) =
         targeted.into_iter().unzip();
-    let mut target_was_alias: Vec<bool> = target_aliases.iter().map(Option::is_some).collect();
+    let mut target_was_alias: Vec<bool> = paths
+        .iter()
+        .zip(&target_aliases)
+        .map(|(path, alias)| {
+            alias.is_some() || (S::TAG == EvalTag::Yq && yq_path_targets_alias(&result, path))
+        })
+        .collect();
     let mut alias_targets = alias_target_positions(positioned, &target_aliases, &result);
 
     // yq's slice-assignment no-op (#1101, generalized to any chain depth by
@@ -66682,6 +66697,18 @@ fn eval_update_default_step<S: EvalSemantics>(
         pos,
         update_deletes,
     )
+}
+
+/// Whether `path` targets an active alias in `doc` (used for replacing `|=` bodies whose
+/// terminal alias was not redirected through the anchor, #8519).
+#[inline(never)]
+fn yq_path_targets_alias(doc: &OwnedValue, path: &Expr) -> bool {
+    if !alias_identity::active() || is_root_path(path) {
+        return false;
+    }
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, path);
+    alias_identity::is_alias_at(doc, &steps)
 }
 
 /// Flushes alias/merge mirroring, rebuilt-path tracking, and delete rebasing for a completed slice
