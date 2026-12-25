@@ -3772,6 +3772,49 @@ fn is_fixed_traversal(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` reads nothing from `.`: a constant right-hand side that
+/// [`Parser::hoist_yq_min_max_traversal`] can move ahead of `min()` / `max()` (#9176).
+fn is_context_free_const(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::Paren(inner) | Expr::Negate(inner) => is_context_free_const(inner),
+        Expr::Array(inner) => match inner.as_ref() {
+            Expr::Comma(items) => items.iter().all(is_context_free_const),
+            elem => is_context_free_const(elem),
+        },
+        Expr::Object(entries) => entries.iter().all(|entry| {
+            let key_ok = match &entry.key {
+                ObjectKey::Literal(_) => true,
+                ObjectKey::Expr(key) => is_context_free_const(key),
+                ObjectKey::Bare => false,
+            };
+            key_ok && is_context_free_const(&entry.value)
+        }),
+        Expr::Arithmetic { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::Alternative(left, right) => {
+            is_context_free_const(left) && is_context_free_const(right)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` can be moved ahead of `min()` / `max()` (#9176): a fixed traversal, or a binary
+/// chain of arithmetic, `//` or comparisons rooted at one whose right-hand sides read nothing.
+fn is_hoistable_min_max_expr(expr: &Expr) -> bool {
+    if is_fixed_traversal(expr) {
+        return true;
+    }
+    match expr {
+        Expr::Arithmetic { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::Alternative(left, right) => {
+            is_hoistable_min_max_expr(left) && is_context_free_const(right)
+        }
+        _ => false,
+    }
+}
+
 /// Whether `expr` only walks to nodes of the document (`.b`, `.[0]`, `.[]`, `.a.b`, `.a?`).
 fn is_navigation_expr(expr: &Expr) -> bool {
     match expr {
@@ -5087,8 +5130,8 @@ const YQ_BARE_ENDS_THE_TERM: &[&str] = &[
 /// The operators of [`YQ_BARE_ENDS_THE_TERM`] whose `OP().b` is refused too (#9176). yq reads
 /// `X | min().b` as `X.b | min` (its `min` and `max` bind looser than its `.`), which is read only
 /// where [`Parser::hoist_yq_min_max_traversal`] can write it that way, and has no `add` or
-/// `env()`; a write through `root().b` would be dropped here, where yq makes it.
-const YQ_PARENS_END_THE_TERM: &[&str] = &["min", "max", "add", "env", "root"];
+/// `env()`. `root().b` is allowed read-only by [`Parser::read_after_yq_bare_operator`].
+const YQ_PARENS_END_THE_TERM: &[&str] = &["min", "max", "add", "env"];
 
 /// yq's other zero-argument operators, which take a traversal as well as empty parentheses.
 const YQ_BARE_TAKES_A_TRAVERSAL: &[&str] = &[
@@ -11056,18 +11099,21 @@ impl<'a> Parser<'a> {
                 } else if let Some((name, codec)) = self.yq_codec_operator() {
                     // #6998: yq's `from_props|csv|tsv|xml` and `to_xml`.
                     self.consume_keyword(name);
-                    // `to_xml(N)` takes an indent, as `to_json(N)` does (#9063).
-                    let codec = match codec {
-                        TextCodec::ToXml(indent) => {
-                            TextCodec::ToXml(self.parse_yq_indent_argument()?.unwrap_or(indent))
-                        }
-                        decoder => decoder,
+                    // `to_xml(N)` takes an indent, as `to_json(N)` does (#9063); yq refuses any
+                    // traversal directly after an indented call (`to_xml(2).b`, `to_xml(2)[0]`).
+                    let indent = match codec {
+                        TextCodec::ToXml(_) => self.parse_yq_indent_argument()?,
+                        _ => None,
                     };
-                    self.zero_arity_or_wrong_arity_call(
-                        keyword_start,
-                        Some(name),
-                        Expr::Builtin(Builtin::TextCodec(codec)),
-                    )
+                    if let Some(n) = indent {
+                        Ok(Expr::Builtin(Builtin::TextCodec(TextCodec::ToXml(n))))
+                    } else {
+                        self.zero_arity_or_wrong_arity_call(
+                            keyword_start,
+                            Some(name),
+                            Expr::Builtin(Builtin::TextCodec(codec)),
+                        )
+                    }
                 } else if self.mode == ParserMode::Yq
                     && self.matches_keyword("root")
                     && !self.shadowable_defs.contains("root")
@@ -11750,16 +11796,9 @@ impl<'a> Parser<'a> {
     /// be a non-negative integer literal: yq's parser rejects any other argument.
     fn parse_yq_indent_argument(&mut self) -> Result<Option<usize>, ParseError> {
         // The `(` must follow the name directly: yq reads `to_json (2)` as `to_json` and a stray
-        // parenthesised `2`, and rejects it. Empty parentheses are the default, `( )` too.
-        if let Some(len) = empty_parens_len(&self.input[self.pos..]) {
-            self.pos += len;
-            // As after any `length()` ([`Self::read_after_yq_bare_operator`]).
-            if !self.jq_extensions && self.input[self.pos..].trim_start().starts_with(['.', '[']) {
-                return Err(ParseError::new(
-                    "bad expression, please check expression syntax".to_string(),
-                    self.pos,
-                ));
-            }
+        // parenthesised `2`, and rejects it. Empty parentheses are left for
+        // [`Self::read_after_yq_bare_operator`], which handles them and any traversal after them.
+        if empty_parens_len(&self.input[self.pos..]).is_some() {
             return Ok(None);
         }
         Ok(if self.peek() == Some('(') {
@@ -11815,11 +11854,16 @@ impl<'a> Parser<'a> {
             "to_yaml"
         });
         let indent = self.parse_yq_indent_argument()?;
-        Ok(Expr::Format(match (json, indent) {
+        let expr = Expr::Format(match (json, indent) {
             (true, n) => FormatType::YqJson(n.unwrap_or(2)),
             (false, None) => FormatType::Yaml,
             (false, Some(n)) => FormatType::YqYaml(n),
-        }))
+        });
+        if indent.is_none() {
+            self.parse_postfix(expr)
+        } else {
+            Ok(expr)
+        }
     }
 
     /// Whether the keyword at `start` is followed, past any whitespace, by `(`: a call with
@@ -16344,15 +16388,24 @@ impl<'a> Parser<'a> {
         }
         // yq reads `X | length().b` as `X | length | .b` (#9176), but applies a bracket straight
         // after `length()` or `parent()` to `X`: that is read only where
-        // [`Self::hoist_yq_min_max_traversal`] has already skipped it (never for `parent`), and is
-        // otherwise refused like the bare spelling.
-        let refused = match self.peek() {
+        // [`Self::hoist_yq_min_max_traversal`] has already skipped it, and is otherwise refused
+        // like the bare spelling.
+        let mut refused = match self.peek() {
             Some('[') => ends_the_term.is_some() || (parens && name == "parent"),
             Some('.') => {
                 ends_the_term.is_some() && (!parens || YQ_PARENS_END_THE_TERM.contains(&name))
             }
             _ => false,
         };
+        // A write through `root().b` would be dropped here where yq makes it, so record it for
+        // [`Self::refuse_yq_min_max_writes`] and refuse it when hoists are not tracked (`eval`).
+        if parens && name == "root" && self.peek() == Some('.') {
+            if let Some(hoists) = &mut self.yq_min_max_hoists {
+                hoists.push(self.pos);
+            } else {
+                refused = true;
+            }
+        }
         if refused && !self.jq_extensions {
             return Err(ParseError::new(
                 format!("bad expression, please check expression syntax: after {name}"),
@@ -16367,6 +16420,28 @@ impl<'a> Parser<'a> {
         Ok(parens)
     }
 
+    /// Whether an arithmetic, `//`, or comparison operator (and not any assignment) follows in yq
+    /// mode: what [`Self::hoist_yq_min_max_traversal`] reads into `min()` / `max()` (#9176).
+    fn at_yq_min_max_chain_op(&self) -> bool {
+        let two = self.peek_str(2);
+        if matches!(two, "+=" | "-=" | "*=" | "/=" | "%=" | "|=") || self.peek_str(3) == "//=" {
+            return false;
+        }
+        matches!(self.peek(), Some('+' | '-' | '*' | '/' | '%' | '<' | '>'))
+            || matches!(two, "==" | "!=")
+    }
+
+    /// yq mode: read an arithmetic / `//` / comparison chain rooted at `base`, for
+    /// [`Self::hoist_yq_min_max_traversal`] (#9176).
+    #[inline(never)]
+    fn parse_yq_min_max_chain(&mut self, base: Expr) -> Result<Expr, ParseError> {
+        let left = self.parse_yq_arithmetic_from(base)?;
+        match self.take_comparison_op() {
+            None => Ok(left),
+            Some(op) => self.parse_comparison_rest(left, op),
+        }
+    }
+
     /// yq mode, at the start of a pipe stage that follows another: when the stage, alone or first
     /// in parentheses, is a zero-argument operator written with `()` and then a traversal that yq
     /// applies to the operator's input, push the traversal as a stage of its own and leave the
@@ -16377,9 +16452,10 @@ impl<'a> Parser<'a> {
     /// last operand already read: `X | length()[0]` is `X | .[0] | length`, and a `.b` after them
     /// reads the answer, as does arithmetic, a comparison, `//` or `as` (`length()[0] + 1` is
     /// `X | .[0] | length + 1`, #9176). `min` and `max` have precedence 40, under the 45 of the `.`
-    /// operator, so `X | min().b` is `X | .b | min`. An operator of precedence 40 or more after the
-    /// traversal (`min().b + 1`, `min()[0] as $x`) goes inside `min` too: that is left alone, and
-    /// refused, as is a key that is computed.
+    /// operator, so `X | min().b` is `X | .b | min` and `X | min()[0].b` is `X | .[0].b | min`.
+    /// Arithmetic, `//`, and comparisons bind at precedence 40–42 and go inside `min` too: those
+    /// are moved when their right-hand sides are context-free constants (`min().b + [0]`,
+    /// `min().b // [9, 5]`), and left alone and refused when they read `.` or compute a key.
     #[inline(never)]
     fn hoist_yq_min_max_traversal(&mut self, stages: &mut Vec<Expr>) -> Result<(), ParseError> {
         let start = self.pos;
@@ -16393,18 +16469,37 @@ impl<'a> Parser<'a> {
             .unwrap_or(rest.len());
         let word = &rest[..len];
         // yq's lexer refuses `add()[0]` and `env()[0]`.
-        if YQ_BARE_ENDS_THE_TERM.contains(&word) && !matches!(word, "add" | "env") {
+        if (YQ_BARE_ENDS_THE_TERM.contains(&word) && !matches!(word, "add" | "env"))
+            || word == "parent"
+        {
             let loose = matches!(word, "min" | "max");
             self.pos += len;
             self.skip_ws();
             if self.skip_yq_empty_parens() {
                 let at = self.pos;
-                let traversal = match self.peek() {
+                let call_sites_len = self.call_sites.len();
+                let var_sites_len = self.var_sites.len();
+                let break_sites_len = self.break_sites.len();
+                let hoists_len = self.yq_min_max_hoists.as_ref().map_or(0, Vec::len);
+                let saved_parens_end = self.yq_parens_end;
+                let mut traversal = match self.peek() {
                     Some('.') if loose => Some(self.parse_primary()?),
-                    Some('[') => self.parse_yq_fixed_brackets()?,
+                    Some('[') => match self.parse_yq_fixed_brackets()? {
+                        Some(brackets) if loose => Some(self.parse_postfix(brackets)?),
+                        other => other,
+                    },
                     _ => None,
                 };
                 self.skip_ws();
+                if loose
+                    && traversal.as_ref().is_some_and(is_fixed_traversal)
+                    && self.at_yq_min_max_chain_op()
+                {
+                    if let Some(base) = traversal.take() {
+                        traversal = Some(self.parse_yq_min_max_chain(base)?);
+                        self.skip_ws();
+                    }
+                }
                 let ends_the_operand = match self.peek() {
                     None | Some(',' | ')' | ']' | '}' | ';') => true,
                     Some('.' | '+' | '-' | '*' | '/' | '%' | '<' | '>') => !loose,
@@ -16416,13 +16511,28 @@ impl<'a> Parser<'a> {
                             || (!loose && self.matches_keyword("as"))
                     }
                 };
-                let fits = |t: &Expr| ends_the_operand && is_fixed_traversal(t);
+                let fits = |t: &Expr| {
+                    ends_the_operand
+                        && if loose {
+                            is_hoistable_min_max_expr(t)
+                        } else {
+                            is_fixed_traversal(t)
+                        }
+                };
                 if let Some(traversal) = traversal.filter(fits) {
                     self.yq_min_max_traversal = (at, self.pos);
                     if let Some(hoists) = &mut self.yq_min_max_hoists {
                         hoists.push(at);
                     }
                     push_pipe_stage(stages, traversal, true);
+                } else {
+                    self.call_sites.truncate(call_sites_len);
+                    self.var_sites.truncate(var_sites_len);
+                    self.break_sites.truncate(break_sites_len);
+                    if let Some(hoists) = &mut self.yq_min_max_hoists {
+                        hoists.truncate(hoists_len);
+                    }
+                    self.yq_parens_end = saved_parens_end;
                 }
             }
         }
@@ -17122,7 +17232,14 @@ impl<'a> Parser<'a> {
     /// folded afterwards, so its length costs [`Self::check_expr_nesting`] and not stack.
     #[inline(never)]
     fn parse_yq_arithmetic(&mut self) -> Result<Expr, ParseError> {
-        let mut operands = vec![self.parse_operand()?];
+        let first = self.parse_operand()?;
+        self.parse_yq_arithmetic_from(first)
+    }
+
+    /// Continue yq's arithmetic level from an already-read `first` operand.
+    #[inline(never)]
+    fn parse_yq_arithmetic_from(&mut self, first: Expr) -> Result<Expr, ParseError> {
+        let mut operands = vec![first];
         let mut links = Vec::new();
         let mut claimed = false;
         while let Some(link) = self.take_yq_arithmetic_op()? {

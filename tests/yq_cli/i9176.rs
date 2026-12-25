@@ -66,6 +66,12 @@ fn a_key_of_a_scalar_answer_is_nothing_9176() -> Result<()> {
         "file_index",
         "document_index",
         "to_props",
+        "to_json",
+        "tojson",
+        "to_yaml",
+        "toyaml",
+        "to_xml",
+        "toxml",
         "@json",
         "@yaml",
     ] {
@@ -73,6 +79,17 @@ fn a_key_of_a_scalar_answer_is_nothing_9176() -> Result<()> {
     }
     answers(".l | any().b", "")?;
     answers(".t | @json().\"b\"", "")
+}
+
+/// Read-only `root().b` traverses the document root; writes through it stay refused.
+#[test]
+fn read_only_root_dot_traversal_9176() -> Result<()> {
+    answers(".t | root().t.b", "5\n")?;
+    answers(".t | root().b", "null\n")?;
+    answers(".t | root().l[1]", "\"z\"\n")?;
+    answers("root().t.b", "5\n")?;
+    answers(".z = (.t | root().t.b) | .z", "5\n")?;
+    answers(".t | root().t.b + 1", "6\n")
 }
 
 /// The operator still runs, so its own refusal of the input is raised.
@@ -106,12 +123,17 @@ fn an_update_through_the_traversal_9176() -> Result<()> {
 #[test]
 fn what_is_not_modelled_stays_refused_9176() -> Result<()> {
     for filter in [
-        // yq: `.l[0] | parent` and so on, read for other operators (i9176_brackets.rs).
-        ".l | parent()[0]",
-        ".l | to_json()[0]",
-        ".t | root().b",
+        // Writes through `root().b` would be dropped here where yq makes them.
         "del(.t | root().b)",
+        "(.t | root().t.b) = 9",
+        "(.t | root().t.b) |= . + 1",
+        "root().t.b = 9",
+        "eval(\".t | root().b\")",
         // Refused by yq too.
+        ".t | root.b",
+        ".t | to_json(0).b",
+        ".t | to_yaml(2).b",
+        ".t | to_xml(2).b",
         ".t | length.b",
         ".t | @json.b",
         ".t | length().",

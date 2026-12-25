@@ -8452,19 +8452,19 @@ Pinned in `tests/yq_cli/i8048.rs`.
 `.a | from_entries().b`, `.a | from_yaml().k[0]` and `.a | array_to_map().[1]` are `.a | from_entries | .b` and so on in both.
 yq applies a bracket straight after such an operator to the operator's input instead: `.a | length()[0]` is `.a | .[0] | length` there.
 `succinctly yq` reads it so in a pipe stage after another, alone or first in parentheses, where a `.`, `|`, `,`, `and`, `or` or closing bracket follows the brackets and their keys are fixed (`[0]`, `["b"]`, `[1:]`, `[]`).
-Arithmetic, a comparison, `//` or `as` may follow too, and reads the operand the brackets picked (`length()[0] + length` adds two lengths of `.a[0]`), except after `min()` and `max()`, which bind looser than those.
+Arithmetic, a comparison, `//` or `as` may follow too, and reads the operand the brackets picked (`length()[0] + length` adds two lengths of `.a[0]`), except after `min()` and `max()`, which bind looser than those and fold constant-right-hand-side chains into their input instead.
 A first bracket that starts with `:` (`length()[:1]`, `length()[:]`) is refused, as yq refuses it; `length()[0][:1]` is read.
-Elsewhere (`min()[0] + 1`, `length()[.k]`), in an expression that writes, after `parent()` and after `to_json()`, `to_yaml()` and `to_xml()` it is refused as `bad expression`; write `.a[0] | length`, or `.a | length | .[0]` for the operator's answer.
+Elsewhere (`min()[0] + length`, `length()[.k]`) and in an expression that writes it is refused as `bad expression`; write `.a[0] | length`, or `.a | length | .[0]` for the operator's answer.
 An operator yq itself traverses without the parentheses (`keys()[0]`, `sort()[0]`, `to_entries()[0]`) takes the bracket on its answer in both.
-yq's `min` and `max` bind looser than its `.`, so `.a | min().b` is `.a | .b | min` there, and `.a | (min().b, 7)` is `.a | .b | (min, 7)`.
-`succinctly yq` reads them so in a pipe stage after another, alone or first in parentheses, where a `|`, `,`, `and`, `or` or closing bracket follows the traversal and its keys are fixed (`.b`, `.b[0]`, `.b[1:]`, `.b[]`).
+yq's `min` and `max` bind looser than its `.`, so `.a | min().b` is `.a | .b | min` there, `.s | min()[0].b` is `.s | .[0].b | min`, and `.a | (min().b, 7)` is `.a | .b | (min, 7)`.
+`succinctly yq` reads them so in a pipe stage after another, alone or first in parentheses, where fixed keys (`.b`, `[0].b`, `.b[1:]`, `.b[]`) and any arithmetic, `//` or comparison chain with context-free constant right-hand sides (`min().b + [0]`, `min().b // [9, 5]`) end before `|`, `,`, `and`, `or` or a closing bracket.
 Elsewhere `min().b` and `max().b` are refused as `bad expression`; write `.a.b | min`.
-yq answers some of those: `.a | min().b + 1` is `.a.b + 1 | min`, `.a | min().b == 1` is `.a | (.b == 1) | min`, `.a | [min().b]` is `.a.b | [min]`, and `.a | min().*` takes a computed or wildcard key.
+yq answers some of those: `.a | min().b + .c` reads `.c` from the outer input, `.a | [min().b]` is `.a.b | [min]`, and `.a | min().*` takes a computed or wildcard key.
 They are refused too in any expression that writes, wherever the write is: yq writes to the element `min` picks (`(.a | min().b) = 5`, `.a | min().b | . = 5 | parent`, `with(.a; . | min().b | . = 0)`), and here that write would be dropped.
 The exception is the value of `=`, `|=`, `+=` or `-=` when nothing in that value writes: `.lo = (.a | min().b)` and `with(.a; .lo = (. | min().b))` are read.
 An expression counts as writing when its text holds an `=` that is not part of `==`, `!=`, `<=` or `>=`, or the word `with`, `del`, `delpaths`, `setpath`, `sort_keys`, `explode`, `flatten`, `map_values`, `ireduce` or `eval`, even in a string, a comment or a key.
 So a few expressions that yq answers and that write nothing are refused as well (`{"a=b": .a | min().b}`), as is every `min().b` in the text `eval` runs.
-`root().b` is refused as well, through which a write would be dropped here where yq makes it, and `to_json().b`, `to_yaml().b` and `to_xml().b`, which answer nothing in yq; write `root | .b`.
+`root().b` is read under the same no-write rule, so read-only `.a | root().m.s` and `.z = (.a | root().m.s)` are accepted while writes through `root().b` stay refused; write `root | .b` to write through the root.
 A write through the traversal of a value the operator built (`(.a | from_entries().b) = 5`, `del(.a | from_yaml().b)`, `.a | tag().b = "x"`) leaves the document unchanged in yq and is an `Invalid path expression` error here, as it is through `from_entries | .b`.
 Through `length()`, `key()` and `to_string()` the write is a no-op here too, except that yq adds a missing `.zz` as `null`; yq's `to_props()`, `@json()` and `array_to_map()` also rewrite their input (aliases expanded, `null` to `[]`).
 Pinned in `tests/yq_cli/i9078.rs`, `tests/yq_cli/i9176.rs`, `tests/yq_cli/i9176_min_max.rs` and `tests/yq_cli/i9176_brackets.rs`.
