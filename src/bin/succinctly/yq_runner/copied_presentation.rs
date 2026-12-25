@@ -960,16 +960,29 @@ fn propagate_arithmetic_write(
         if owned_value_at(value, &at) != Some(&computed) {
             continue;
         }
-        let old = comment_tree_at_path(pristine, &steps).zip(owned_value_at(pristine_value, &at));
+        if node.meta().is_empty() && comment_tree_at_path(tree, &steps).is_none() {
+            continue;
+        }
+        let old = owned_value_at(pristine_value, &at).map(|v| (tree_node_at(pristine, &steps), v));
         if let Some(target) = comment_tree_at_path_or_create_mut(tree, &steps) {
             *target = copied_node(target.meta().clone(), &node, &computed, old);
         }
     }
 }
 
+/// The node at `steps`, returning the shared empty leaf for silent fields omitted in sparse trees.
+fn tree_node_at<'t>(mut tree: &'t CommentTree, steps: &[TreeStep<'_>]) -> &'t CommentTree {
+    for step in steps {
+        tree = match step {
+            TreeStep::Key(k) => tree.field(k),
+            TreeStep::Index(i) => tree.at_index(*i),
+        };
+    }
+    tree
+}
+
 /// The value and node of scalar arithmetic over static reads and literals of `value` (#9037), read
-/// in place rather than from a copy of the document: `None` for any other shape, an absent read or
-/// a read whose node `tree` does not hold.
+/// in place rather than from a copy of the document: `None` for any other shape or an absent read.
 fn scalar_arithmetic_node(
     expr: &Expr,
     value: &OwnedValue,
@@ -985,8 +998,9 @@ fn scalar_arithmetic_node(
         ),
         read => reshape_presentation::closed_literal_pair(read).or_else(|| {
             let steps = static_nav_steps(read)?;
-            let node = comment_tree_at_path(tree, &steps)?.clone();
-            Some((owned_value_at(value, &meta_path_of(&steps))?.clone(), node))
+            let val = owned_value_at(value, &meta_path_of(&steps))?.clone();
+            let node = tree_node_at(tree, &steps).clone();
+            Some((val, node))
         }),
     }
 }
