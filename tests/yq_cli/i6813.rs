@@ -1,6 +1,8 @@
-//! #6813: the JSON results of `PATH[] | {"key": READ, ...}` are written as they are produced
-//! instead of being held until the run prints them. What is printed, and in which order, is what
-//! it was: every expected output is a live capture from yq v4.53.3.
+//! #6813: the JSON results of `PATH[]` fan-outs (field reads, arrays/objects of reads, and pure
+//! value-predicate `select(...)` filters) are written as they are produced instead of being held
+//! until the run prints them. What is printed, and in which order, is what it was: every expected
+//! output is a live capture from yq v4.53.3 (except `!!bool no` with `select`, which keeps #8181's
+//! `YQ_NODE_RULE_OFF` verdict).
 
 use std::io::Write;
 
@@ -126,5 +128,162 @@ fn several_files_print_in_order_6813() -> Result<()> {
             1
         )
     );
+    Ok(())
+}
+
+const I0: &[&str] = &["-I0"];
+const P: &[&str] = &["-P"];
+const PE: &[&str] = &["-P", "-e"];
+
+/// (filter, input, flags, stdout, exit code) — `-P` without `-I0` bypasses M2 so `ResultTexts`
+/// runs on bare reads, `select`, `-e`, and fallbacks too; constructions pass `-I0` (already off M2).
+const SLICE2_ROWS: &[(&str, &str, &[&str], &str, i32)] = &[
+    (
+        ".u[].b.c",
+        "u: [{b: {c: 2}}, {b: {c: 4}}]\n",
+        P,
+        "2\n4\n",
+        0,
+    ),
+    (
+        ".u[] | .b",
+        "u: [{b: \"x\"}, {b: \"y\"}]\n",
+        &["-I0", "-r"],
+        "x\ny\n",
+        0,
+    ),
+    (
+        ".u[] | .b",
+        "u: [{b: \"x\"}]\n",
+        &["-P", "-0"],
+        "\"x\"\0",
+        0,
+    ),
+    (
+        ".u[] | [.a, .b]",
+        "u: [{a: 1, b: 2}, {a: 3}]\n",
+        I0,
+        "[1,2]\n[3,null]\n",
+        0,
+    ),
+    (
+        ".u[] | {\"x\": [.a, .b], \"y\": {\"z\": .a}}",
+        "u: [{a: 1, b: 2}]\n",
+        I0,
+        "{\"x\":[1,2],\"y\":{\"z\":1}}\n",
+        0,
+    ),
+    (
+        ".u[] | [{\"x\": .a}, .b]",
+        "u: [{a: 1, b: 2}]\n",
+        I0,
+        "[{\"x\":1},2]\n",
+        0,
+    ),
+    (".u[] | [., .a]", "u: [{a: 1}]\n", I0, "[{\"a\":1},1]\n", 0),
+    (
+        ".u[] | select(.a == 1 or .b == 3) | {\"a\": .a, \"b\": [.b, .a]}",
+        "u: [{a: 1, b: 2}, {a: 2, b: 3}]\n",
+        I0,
+        "{\"a\":1,\"b\":[2,1]}\n{\"a\":2,\"b\":[3,2]}\n",
+        0,
+    ),
+    (
+        ".u[] | select(.a | not)",
+        "u: [{a: true}, {a: false}, {a: null}]\n",
+        P,
+        "{\n  \"a\": false\n}\n{\n  \"a\": null\n}\n",
+        0,
+    ),
+    (
+        ".u[] | select(.a == null)",
+        "u: [{a: 1}, \"s\", null]\n",
+        P,
+        "\"s\"\nnull\n",
+        0,
+    ),
+    (
+        ".u[] | select(.a == -1)",
+        "u: [{a: -1}, {a: 1}]\n",
+        P,
+        "{\n  \"a\": -1\n}\n",
+        0,
+    ),
+    (
+        ".u[] | select(.a == 99)",
+        "u: [{a: 1}, {a: 2}]\n",
+        PE,
+        "",
+        1,
+    ),
+    // `-e` follows YQ_NODE_MATCH_RULE (#8181): on for pure navigation, off for `select`.
+    (
+        ".u[] | .v",
+        "u: [{v: false}, {v: null}]\n",
+        PE,
+        "false\nnull\n",
+        1,
+    ),
+    (
+        ".u[] | .v",
+        "u: [{v: false}, {v: true}]\n",
+        PE,
+        "false\ntrue\n",
+        0,
+    ),
+    (".u[] | .v", "u: [{v: False}]\n", PE, "false\n", 0),
+    (".u[] | .v", "u: [{v: !foo ~}]\n", PE, "null\n", 0),
+    (".u[] | .v", "u: [{v: !!null x}]\n", PE, "null\n", 1),
+    (
+        ".u[] | select(. == false)",
+        "u: [!!bool no]\n",
+        PE,
+        "false\n",
+        1,
+    ),
+    (
+        ".u[] | .v",
+        "u: [{v: false}]\n---\nu: [{v: true}]\n",
+        PE,
+        "false\ntrue\n",
+        0,
+    ),
+    (
+        ".u[] | .v",
+        "u: [{v: false}]\n---\nu: [{v: null}]\n",
+        PE,
+        "false\nnull\n",
+        1,
+    ),
+    // Fallbacks preserve exact errors on invalid !!int, out-of-range uint, and .nan.
+    (".u[]", "u: [!!int 1.5]\n", P, "", 1),
+    (".u[] | .a", "u: [{a: 1}, {a: !!int \"bad\"}]\n", P, "", 1),
+    (
+        ".u[] | .a",
+        "u: [{a: 1}]\n---\nu: [{a: !!int \"bad\"}]\n",
+        P,
+        "1\n",
+        1,
+    ),
+    (".u[]", "u: [18446744073709551615]\n", P, "", 1),
+    (".u[]", "u: [!!str 1, !!int \"2\"]\n", P, "\"1\"\n2\n", 0),
+    (".u[]", "u: [1, .nan, 3]\n", P, "1\n", 1),
+    // Aliases and merge keys still take the other route.
+    (".u[] | [.n]", "u: [&x {n: 1}, *x]\n", I0, "[1]\n[1]\n", 0),
+    (".u[] | .n", "u: [{<<: {n: 2}}, {n: 3}]\n", P, "2\n3\n", 0),
+];
+
+#[test]
+fn streamed_reads_arrays_and_select_match_yq_6813() -> Result<()> {
+    for &(filter, input, flags, want, want_code) in SLICE2_ROWS {
+        let mut args = vec!["-o", "json"];
+        args.extend_from_slice(flags);
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, input, &args)?;
+        assert_eq!(
+            (out.as_str(), code),
+            (want, want_code),
+            "{filter} | {input}: {err}"
+        );
+    }
     Ok(())
 }

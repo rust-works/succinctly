@@ -375,6 +375,8 @@ pub use encoder_comments::{
     clear_toml_decoder_comments, push_toml_decoder_comments, set_xml_decoder_comments,
     TomlCommentMembers, TomlCommentNode, XmlCommentEntry, XmlCommentMembers, XmlCommentNode,
 };
+#[doc(hidden)]
+pub use eval::yq_cursor_no_match;
 pub use eval::{
     output_encoder_saw_truthy, reset_output_encoder_truthy, set_yq_header_preprocess,
     set_yq_node_match_rule, set_yq_slice_reads_node_tags, yq_owned_no_match, yq_result_no_match,
