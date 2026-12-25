@@ -125007,9 +125007,13 @@ pub(crate) fn eval_owned_fast_path<S: EvalSemantics>(
         // `slice_owned_value_read` (whose `ArrayOf::slice` matches jq's `jvp_array_slice` and the
         // bridge's #8413 window identity, and which handles strings, null, yq objects/scalars and
         // jq's type error / `?` suppression without writing the value out as JSON).
-        Expr::Slice { start, end, .. } => {
-            Some(slice_owned_value_read::<S>(input, *start, *end, optional))
-        }
+        Expr::Slice { start, end, .. } => Some(
+            if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() {
+                Ok(Some(OwnedValue::array()))
+            } else {
+                slice_owned_value_read::<S>(input, *start, *end, optional)
+            },
+        ),
         // #8598: optional or parenthesized field/index/slice (`$x[1]?`, `$x.a?`, `$x[1:2]?`,
         // `(.[1])?`) unwraps to the same direct read with `optional` folded in.
         Expr::Optional(_) | Expr::Paren(_) => eval_owned_direct_read::<S>(expr, input, optional),
@@ -125065,9 +125069,13 @@ pub(crate) fn eval_owned_direct_read<S: EvalSemantics>(
     let optional = optional || saw_optional;
     match inner {
         Expr::Field(_) | Expr::Index { .. } => eval_owned_navigation::<S>(inner, input, optional),
-        Expr::Slice { start, end, .. } => {
-            Some(slice_owned_value_read::<S>(input, *start, *end, optional))
-        }
+        Expr::Slice { start, end, .. } => Some(
+            if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() {
+                Ok(Some(OwnedValue::array()))
+            } else {
+                slice_owned_value_read::<S>(input, *start, *end, optional)
+            },
+        ),
         _ => None,
     }
 }
