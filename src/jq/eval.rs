@@ -15319,6 +15319,56 @@ fn presented_for_value<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
     })
 }
 
+/// A yq-mode slice of a bridged array, preserving per-element handles while dropping container
+/// node/flow/text identity (`[.a] | .[0] | .[0:]` prints block, not flow) (#9171).
+#[cold]
+#[inline(never)]
+fn presented_slice_for_value<W: Clone + AsRef<[u64]>>(
+    value: &StandardJson<'_, W>,
+    start: Option<i64>,
+    end: Option<i64>,
+) -> Option<OwnedValue> {
+    match presented_for_value::<YqSemantics, W>(value) {
+        Some(OwnedValue::Array(source)) => {
+            let range = literal_array_slice_range(source.len(), start, end);
+            Some(OwnedValue::Array(strip_yq_slice_container_source(
+                source.slice(range),
+            )))
+        }
+        _ => None,
+    }
+}
+
+/// Drops container-level node/flow/text handles on a yq-mode array slice (keeping `elems`), since
+/// a slice is always a fresh block sequence rather than the original container node (#9171).
+#[inline]
+fn strip_yq_slice_container_source(arr: ArrayVec) -> ArrayVec {
+    if arr
+        .source()
+        .is_some_and(|s| s.node.is_some() || s.flow || s.text.is_some())
+    {
+        strip_yq_slice_container_source_cold(arr)
+    } else {
+        arr
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn strip_yq_slice_container_source_cold(mut arr: ArrayVec) -> ArrayVec {
+    if let Some(mut stripped) = arr.source().cloned() {
+        stripped.node = None;
+        stripped.flow = false;
+        stripped.text = None;
+        if stripped.elems.is_some() {
+            arr.set_source(Rc::new(stripped));
+        } else {
+            arr.clear_source();
+        }
+    }
+    arr
+}
+
 /// `fresh`, the value a builder in a bridged evaluation decoded from the node `cursor` stands on,
 /// as the built value it was written from, with the handle that value's table names for the node
 /// (ADR-0030 P2, #5429): a scalar copied into a new container (`to_entries`) keeps its node's
@@ -16630,6 +16680,13 @@ pub(crate) fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         #[cfg(debug_assertions)]
                         debug_assert_bridged_window::<S, W>(&elements, range, &window, "#8413");
                         return QueryResult::Owned(OwnedValue::Array(window));
+                    }
+                }
+                // #9171: a yq slice of a bridged array keeps its per-element presentation handles
+                // (`.a[1:] | length as $n | .[1:]`, `.a[1:] | . as $s | .[1:]`, computed bounds).
+                if S::TAG == EvalTag::Yq && super::presentation_bridge::active() {
+                    if let Some(window) = presented_slice_for_value::<W>(&value, *start, *end) {
+                        return QueryResult::Owned(window);
                     }
                 }
                 // #1932/#2001: `to_owned_array_slice` converts the range's elements in order, so
@@ -32553,6 +32610,17 @@ fn owned_bridge<S: EvalSemantics>(
     // the scope is set aside around each `sink` call and keeps what it built (an element index)
     // for the next output: a loop that streams `.[$i]` per output stays linear too.
     let mut scope = super::eval_generic::enter_document_scope(&doc);
+
+    if S::TAG == EvalTag::Yq && !optional && super::presentation_bridge::active() {
+        if let Some(flow) =
+            super::eval_generic::try_eval_each_bridged_yq_presentation(expr, cursor, &mut |value| {
+                let _aside = scope.as_mut().map(|s| s.suspended());
+                sink(value)
+            })
+        {
+            return flow;
+        }
+    }
 
     eval_each::<Vec<u64>, S>(expr, cursor.value(), optional, &mut |item| {
         // The document is `to_json_for_reindex` of an already-decoded value, so there is
@@ -62493,7 +62561,12 @@ pub(crate) fn slice_owned_value_read<S: EvalSemantics>(
     // A slice naming every element of a non-empty array is that array, not a copy
     // (`jv_slice(a, 0, len)` hands `a` back, #3306, #5487): `ArrayVec::slice` answers it, with
     // the rest of `jvp_array_slice`'s rules, in `slice_owned_value`.
-    slice_owned_value(target, start, end, optional)
+    match slice_owned_value(target, start, end, optional)? {
+        Some(OwnedValue::Array(arr)) if S::TAG == EvalTag::Yq => Ok(Some(OwnedValue::Array(
+            strip_yq_slice_container_source(arr),
+        ))),
+        other => Ok(other),
+    }
 }
 
 /// yq's own slicing rule for an *object* target (#1102, yq mode only — real
@@ -125944,6 +126017,13 @@ pub(crate) fn eval_owned_direct_read<S: EvalSemantics>(
     let (inner, saw_optional) = super::eval_generic::strip_parens_and_optional(expr);
     let optional = optional || saw_optional;
     match inner {
+        // #9171: unwrap 1-stage `Expr::Pipe` sentinels such as `Expr::yq_dotless_bracket_of`
+        // (`$b[1:]` inside `[.a[]] as $b | [$b[1:]] | .[0]`) so slicing stays on the owned array
+        // and keeps its sliced `NodeSource` table without round-tripping through JSON.
+        Expr::Pipe(stages) => match stages.as_slice() {
+            [only] => eval_owned_direct_read::<S>(only, input, optional),
+            _ => None,
+        },
         Expr::Field(_) | Expr::Index { .. } => eval_owned_navigation::<S>(inner, input, optional),
         Expr::Slice { start, end, .. } => Some(
             if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() {
@@ -127624,6 +127704,34 @@ fn owned_field_with_node_cold(map: &ObjectMap, name: &str, value: OwnedValue) ->
     value
 }
 
+#[inline]
+fn owned_index_with_node<S: EvalSemantics>(
+    items: &ArrayVec,
+    idx: usize,
+    value: OwnedValue,
+) -> OwnedValue {
+    if S::TAG == EvalTag::Yq && items.source().is_some() {
+        owned_index_with_node_cold(items, idx, value)
+    } else {
+        value
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn owned_index_with_node_cold(items: &ArrayVec, idx: usize, value: OwnedValue) -> OwnedValue {
+    if matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+        if let Some(src) = items
+            .source()
+            .and_then(|s| s.elem_refs(items.len()))
+            .and_then(|elems| elems.get(idx).copied().flatten())
+        {
+            return super::presentation_bridge::with_own_node(value, src);
+        }
+    }
+    value
+}
+
 /// The `Identity`/`Field`/`Index` arms of [`eval_owned_fast_path`], factored
 /// out (#2201 review follow-up to #2048) so [`eval_owned_pure`]'s own
 /// navigation arm can call them directly instead of round-tripping through
@@ -127719,8 +127827,11 @@ fn eval_owned_navigation<S: EvalSemantics>(
                 };
                 let element = usize::try_from(resolved)
                     .ok()
-                    .and_then(|i| items.get(i))
-                    .cloned()
+                    .and_then(|i| {
+                        items
+                            .get(i)
+                            .map(|v| owned_index_with_node::<S>(items, i, v.clone()))
+                    })
                     .unwrap_or(OwnedValue::Null);
                 Ok(Some(element))
             }
