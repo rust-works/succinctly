@@ -17201,22 +17201,23 @@ mod update_pos {
         fn mark_lost_at(&mut self, path: &[OwnedValue], own_lost: bool) {
             let mut cur = self;
             for step in path {
+                if matches!(cur.children, PosChildren::None) {
+                    cur.children = PosChildren::Lost;
+                    return;
+                }
+                let seq_i = match (&mut cur.children, step) {
+                    (PosChildren::Seq(it), OwnedValue::Int(i)) => usize::try_from(*i)
+                        .ok()
+                        .or_else(|| seq_idx(it.len(), *i))
+                        .filter(|&i| i <= MAX_POS_NODES && pad_seq(it, i + 1, false)),
+                    _ => Some(0),
+                };
+                let Some(seq_i) = seq_i else {
+                    cur.children = PosChildren::Lost; // patchcov: coverage tolerate-line reason="defensive: OOB negative index or MAX_POS_NODES cap"
+                    return;
+                };
                 cur = match (&mut cur.children, step) {
-                    (PosChildren::None, _) => {
-                        cur.children = PosChildren::Lost;
-                        return;
-                    }
-                    (PosChildren::Seq(it), OwnedValue::Int(i)) => {
-                        let Some(idx) = usize::try_from(*i)
-                            .ok()
-                            .or_else(|| seq_idx(it.len(), *i))
-                            .filter(|&i| i <= MAX_POS_NODES && pad_seq(it, i + 1, false))
-                        else {
-                            cur.children = PosChildren::Lost; // patchcov: coverage tolerate-line reason="defensive: OOB negative index or MAX_POS_NODES cap"
-                            return;
-                        };
-                        &mut it[idx]
-                    }
+                    (PosChildren::Seq(it), OwnedValue::Int(_)) => &mut it[seq_i],
                     (PosChildren::Map(es), s) => {
                         let Some(k) = map_key(s) else { return };
                         let p = es
