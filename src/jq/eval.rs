@@ -47988,11 +47988,7 @@ pub fn set_yq_node_match_rule(on: bool, in_place: bool) {
 /// yq's rule when [`set_yq_node_match_rule`] turned it on, else `falsy`, the value's truthiness the
 /// caller already read. `aliases_kept` is whether the output prints an alias node as itself (YAML)
 /// rather than its target. Only yq mode asks: jq's `-e` reads the last value alone.
-pub(crate) fn yq_cursor_no_match<C: DocumentCursor>(
-    cursor: &C,
-    aliases_kept: bool,
-    falsy: bool,
-) -> bool {
+pub fn yq_cursor_no_match<C: DocumentCursor>(cursor: &C, aliases_kept: bool, falsy: bool) -> bool {
     match YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed) {
         YQ_NODE_RULE_UNUSED | YQ_NODE_RULE_OFF => falsy,
         YQ_NODE_RULE_IN_PLACE if aliases_kept && cursor.is_alias() => falsy,

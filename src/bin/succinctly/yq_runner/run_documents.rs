@@ -24,7 +24,7 @@ pub(super) struct DocumentsInput<'a> {
 struct CollectedResults {
     all_results: Vec<Vec<Vec<ResultWithComments>>>,
     /// The documents of each file already written, by their place in `all_results` (#6813).
-    all_texts: Vec<Vec<(usize, Vec<u8>)>>,
+    all_texts: Vec<Vec<(usize, Vec<u8>, bool)>>,
     all_origins: Vec<FileOrigins>,
     failed_files: Vec<bool>,
 }
@@ -95,7 +95,7 @@ fn collect_results(
     // internally by `evaluate_yaml_direct_filtered`'s `need_comments`
     // gate below.
     let mut all_results: Vec<Vec<Vec<ResultWithComments>>> = Vec::new();
-    let mut all_texts: Vec<Vec<(usize, Vec<u8>)>> = Vec::new();
+    let mut all_texts: Vec<Vec<(usize, Vec<u8>, bool)>> = Vec::new();
     // #2427: each file's documents' result origins, where they are read.
     let mut all_origins: Vec<FileOrigins> = Vec::new();
     // #8908: the files whose `--front-matter=process` body is not written, having failed.
@@ -105,7 +105,7 @@ fn collect_results(
     let writes_texts = !per_result_origin
         && args.front_matter.is_none()
         && !node_info::enabled()
-        && builds_objects_of_reads(expr);
+        && streams_json_results(expr);
     'collect: for (bytes, format, _, after_bom, file_index) in input_sources {
         enter_gathered_front_matter(*file_index);
         // #2839: see the `'m2_files` loop of `run_yq_inner`.
@@ -284,11 +284,11 @@ fn print_results(
         let mut file_origins_iter = file_origins.iter();
         let mut texts = texts.into_iter().peekable();
         for (place, results) in doc_results.into_iter().enumerate() {
-            // #6813: written as they were produced. JSON has no separator, and every result is an
-            // object, a match for `-e`.
-            if let Some((_, text)) = texts.next_if(|(at, _)| *at == place) {
+            // #6813: written as they were produced. JSON has no separator; carry the document's
+            // `-e` match verdict with its text.
+            if let Some((_, text, doc_truthy)) = texts.next_if(|(at, _, _)| *at == place) {
                 writer.write_all(&text)?;
-                any_truthy = true;
+                any_truthy |= doc_truthy;
                 continue;
             }
             let printed = !results.is_empty();
