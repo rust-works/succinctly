@@ -174,7 +174,7 @@ These bodies still write the position's copy only:
 
 - one that builds its value around the write (`.refs |= map(.p = 9)`, `with_entries(.value.p = 3)`, `.m |= (.x | .p = 3)`);
 - one that binds a variable first (`.svcs[] |= (.env.p as $v | .env.q = $v)`);
-- one that writes metadata (`.svcs[] |= (.env.p tag = "!!str")`);
+- one that writes metadata inside a form the parser cannot state as pipe stages (such as `.refs |= map(.p tag = "!!str")`, `.m |= (.a | .p tag = "!!str")`, or `.m |= (.a.p tag = "!!str" | .e)`);
 - one that copies a node into itself (`.refs[] |= (.e.prev = .e)`, `.f = .e | .e.prev = .f` in two writes, or `.e.prev = .f` over `refs: [{e: *x, f: *y}, {e: *y, f: *x}]` from one target to the next), where yq writes an alias (`prev: *x`) and a copy would gain a level at every target;
 - one that raises only because two of its writes meet in one node (`.m |= (.e.k.a = 1 | .f.k += 1)` over `m: {e: *x, f: *x}`), where yq reports the error.
 
