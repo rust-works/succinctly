@@ -49,7 +49,7 @@ pub(super) fn supported(expr: &Expr) -> bool {
         Expr::Paren(inner) => supported(inner),
         // #8140: the value writes of a split comma target may go past a slice.
         Expr::Pipe(parts) => {
-            built_mapping_pipe(parts)
+            built_collection_write_pipe(parts)
                 || parts.iter().enumerate().all(|(i, part)| {
                     supported(part)
                         || (sliced_write(part) && parts.iter().any(split_rename))
@@ -2597,50 +2597,85 @@ fn sort_keys_path_ok(path: &Expr) -> bool {
 
 /// Whether `path` is a non-root static `del` target or comma of them (#9171).
 fn static_del_path(path: &Expr) -> bool {
+    fn comma_key(expr: &Expr) -> bool {
+        match unwrap_paren_expr(expr) {
+            Expr::Comma(parts) => !parts.is_empty() && parts.iter().all(comma_key),
+            other => super::static_comma_key_step(other).is_some(),
+        }
+    }
     match unwrap_paren_expr(path) {
         Expr::Comma(parts) => !parts.is_empty() && parts.iter().all(static_del_path),
         Expr::Identity => false,
+        Expr::IndexExpr { target, key } => static_path(target) && comma_key(key),
         other => static_path(other),
     }
 }
 
-/// Whether `expr` constructs a mapping from literal keys and replayable values, without hijacking
-/// `{...} | to_entries` from `source_presentation` (#9171, #9299).
-fn built_object_head(expr: &Expr) -> bool {
-    match unwrap_paren_expr(expr) {
-        Expr::Object(entries) => {
-            !is_closed_literal(expr)
-                && entries.iter().all(|e| {
-                    matches!(e.key, ObjectKey::Literal(_))
-                        && (supported(&e.value) || built_object_head(&e.value))
-                })
-        }
+/// If `expr` iterates a static path (`.[]`, `.a[]`, `.a.b[]`), return the iterated target (#9171).
+fn iterated_static_target(expr: &Expr) -> Option<Expr> {
+    let mut stages = Vec::new();
+    flatten_pipe(expr, &mut stages);
+    if !matches!(stages.pop(), Some(Expr::Iterate)) {
+        return None;
+    }
+    if !stages.iter().copied().all(static_path) {
+        return None;
+    }
+    Some(match stages.as_slice() {
+        [] => Expr::Identity,
+        [single] => (*single).clone(),
+        _ => Expr::pipe(stages.into_iter().cloned().collect()),
+    })
+}
+
+/// Whether `expr` constructs a mapping or sequence from literal keys and replayable values,
+/// without hijacking `{...} | to_entries` from `source_presentation` (#9171, #9299).
+fn built_collection_head(expr: &Expr) -> bool {
+    let inner = unwrap_paren_expr(expr);
+    if is_closed_literal(inner) {
+        return false;
+    }
+    match inner {
+        Expr::Object(entries) => entries.iter().all(|entry| {
+            matches!(entry.key, ObjectKey::Literal(_))
+                && (supported(&entry.value) || built_collection_head(&entry.value))
+        }),
+        Expr::Array(body) => array_operands(body).into_iter().all(|operand| {
+            supported(operand)
+                || built_collection_head(operand)
+                || iterated_static_target(operand).is_some()
+        }),
         _ => false,
     }
 }
 
-/// Whether `expr` is a mapping write or key reorder stage following a built mapping (#9171).
-fn is_mapping_write_stage(expr: &Expr) -> bool {
+/// Whether `expr` is a static write or key reorder stage following a built collection (#9171).
+fn is_collection_write_stage(expr: &Expr) -> bool {
     match unwrap_paren_expr(expr) {
         Expr::Builtin(Builtin::SortKeys(Some(path))) => sort_keys_path_ok(path),
         Expr::Builtin(Builtin::Del(path)) => static_del_path(path),
         Expr::Assign { path, value } => static_path(path) && is_closed_literal(value),
         Expr::Update { path, filter } => static_path(path) && supported(filter),
         Expr::CompoundAssign { path, op, value } => {
-            !matches!(op, AssignOp::Mul(flags) if flags.clobber_tags)
-                && !matches!(unwrap_paren_expr(path), Expr::Identity)
-                && static_path(path)
-                && is_closed_literal(value)
+            if matches!(unwrap_paren_expr(path), Expr::Identity) {
+                matches!(op, AssignOp::Add)
+                    && is_closed_literal(value)
+                    && matches!(unwrap_paren_expr(value), Expr::Array(_))
+            } else {
+                !matches!(op, AssignOp::Mul(flags) if flags.clobber_tags)
+                    && static_path(path)
+                    && is_closed_literal(value)
+            }
         }
         _ => false,
     }
 }
 
-/// Whether `parts` is a built mapping piped into writes or `sort_keys` (#9171).
-fn built_mapping_pipe(parts: &[Expr]) -> bool {
+/// Whether `parts` is a built collection piped into static writes or `sort_keys` (#9171).
+fn built_collection_write_pipe(parts: &[Expr]) -> bool {
     parts.len() >= 2
-        && built_object_head(&parts[0])
-        && parts[1..].iter().all(is_mapping_write_stage)
+        && built_collection_head(&parts[0])
+        && parts[1..].iter().all(is_collection_write_stage)
 }
 
 fn has_reshape(expr: &Expr) -> bool {
@@ -2657,7 +2692,7 @@ fn has_reshape(expr: &Expr) -> bool {
         } => true,
         Expr::Pipe(parts) => {
             parts.iter().any(has_reshape)
-                || built_mapping_pipe(parts)
+                || built_collection_write_pipe(parts)
                 || (parts.iter().any(is_group_by) && parts.iter().any(is_write_stage))
         }
         Expr::Paren(inner) => has_reshape(inner),
@@ -3434,18 +3469,7 @@ fn trace_at_depth(
     match expr {
         Expr::Identity => Some(input.clone()),
         Expr::Paren(inner) => trace_at_depth(inner, input, active_groups, depth + 1),
-        Expr::Field(key) => {
-            let mut field = tree.field(key).clone();
-            let value_head = field.meta().value_head().to_vec();
-            if !value_head.is_empty() || !field.meta().head_comment().is_empty() {
-                let meta = field
-                    .meta()
-                    .with_head_foot(value_head, field.meta().foot_comment().to_vec())
-                    .with_value_head(Vec::new());
-                *field.meta_mut() = meta;
-            }
-            Some((evaluated(expr, value)?, field))
-        }
+        Expr::Field(key) => Some((evaluated(expr, value)?, field_value_tree(tree, key))),
         Expr::Index { idx, .. } => {
             let OwnedValue::Array(items) = value else {
                 return None;
@@ -3936,7 +3960,7 @@ fn trace_at_depth(
             op,
             path,
             value: rhs,
-        } if matches!(**path, Expr::Identity) => {
+        } if matches!(unwrap_paren_expr(path), Expr::Identity) => {
             let op = compound_as_arithmetic(op)?;
             let merged = Expr::arithmetic(op, Expr::Identity, (**rhs).clone());
             let (result, tree) = next(&merged, input)?;
@@ -4171,7 +4195,22 @@ fn strip_document_leading(tree: &mut CommentTree) {
     }
 }
 
-/// Replay an array construction (`[to_entries]`, `[to_entries | reverse]`, `[pick(["a"])]`) (#9258, #5003).
+/// Extract a mapping field's value tree, dropping the key's own `head_comment` and promoting any
+/// `value_head` onto the extracted value (#9171).
+fn field_value_tree(tree: &CommentTree, key: &str) -> CommentTree {
+    let mut field = tree.field(key).clone();
+    let value_head = field.meta().value_head().to_vec();
+    if !value_head.is_empty() || !field.meta().head_comment().is_empty() {
+        let meta = field
+            .meta()
+            .with_head_foot(value_head, field.meta().foot_comment().to_vec())
+            .with_value_head(Vec::new());
+        *field.meta_mut() = meta;
+    }
+    field
+}
+
+/// Replay an array construction (`[to_entries]`, `[.a[0], .a[1]]`, `[.a[]]`) (#9258, #5003, #9171).
 #[cold]
 #[inline(never)]
 fn trace_array(
@@ -4183,10 +4222,36 @@ fn trace_array(
     let mut values = Vec::with_capacity(operands.len());
     let mut trees = Vec::with_capacity(operands.len());
     for operand in operands {
-        let (v, mut t) = trace_at_depth(operand, input, &[], depth + 1)?;
-        strip_document_leading(&mut t);
-        values.push(v);
-        trees.push(t);
+        if let Some(target) = iterated_static_target(operand) {
+            let (target_val, target_tree) = trace_at_depth(&target, input, &[], depth + 1)?;
+            match target_val {
+                OwnedValue::Array(items) => {
+                    for (idx, item) in items.iter().enumerate() {
+                        let mut item_tree = target_tree.at_index(idx).clone();
+                        strip_document_leading(&mut item_tree);
+                        values.push(item.clone());
+                        trees.push(item_tree);
+                    }
+                }
+                OwnedValue::Object(map) => {
+                    if map.has_shadows() {
+                        return None;
+                    }
+                    for (key, item) in &map {
+                        let mut item_tree = field_value_tree(&target_tree, key);
+                        strip_document_leading(&mut item_tree);
+                        values.push(item.clone());
+                        trees.push(item_tree);
+                    }
+                }
+                _ => return None,
+            }
+        } else {
+            let (val, mut item_tree) = trace_at_depth(operand, input, &[], depth + 1)?;
+            strip_document_leading(&mut item_tree);
+            values.push(val);
+            trees.push(item_tree);
+        }
     }
     Some((
         OwnedValue::Array(values.into_iter().collect()),

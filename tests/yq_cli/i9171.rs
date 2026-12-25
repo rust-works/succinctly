@@ -1,7 +1,8 @@
-//! #9171 (parts 1 and 2): scalars copied out of a built sequence or mapping keep their tags,
-//! comments, anchors, quoting and spellings (part 1), and `with_entries` with `sort_keys`/`del`
-//! plus static writes and `sort_keys(.)`/`sort_keys(..)` after built mappings keep entry
-//! presentation (part 2). Every output is captured from yq v4.53.3 and read back by it.
+//! #9171 (parts 1-3): scalars copied out of a built sequence or mapping keep their tags,
+//! comments, anchors, quoting and spellings (part 1), `with_entries` with `sort_keys`/`del` plus
+//! static writes and `sort_keys(.)`/`sort_keys(..)` after built mappings keep entry presentation
+//! (part 2), and static writes plus `sort_keys(..)` after built sequences do the same (part 3).
+//! Every output is captured from yq v4.53.3 and read back by it.
 
 use anyhow::Result;
 
@@ -305,5 +306,104 @@ fn test_built_mapping_writes_and_sort_keys_9171() -> Result<()> {
         (readback.as_str(), code),
         ("{\"a\":3,\"b\":1,\"b\":2}\n", 0)
     );
+    Ok(())
+}
+
+/// Static writes, root `. += [...]`, and `sort_keys(..)` after built sequences (including
+/// iterated operands and nested built collections) keep untouched elements' presentation
+/// (#9171 part 3).
+#[test]
+fn test_built_sequence_writes_and_sort_keys_9171() -> Result<()> {
+    let doc = "# head\na:\n  - 1 # a0\n  - \"two\" # a1\n  - 3 # a2\nb:\n  # bh\n  p: 1 # cp\n  q: 'two' # cq\nm:\n  z: \"1\" # cz\n  y: 'x' # cy\ns:\n  - 10 # s0\n  - 20 # s1\n";
+    let tail = "- \"two\" # a1\n- 3 # a2\n";
+    check(
+        doc,
+        &[
+            ("[.a[0], .a[1], .a[2]] | del(.[0])", tail),
+            ("[.a[0], .a[1], .a[2]] | del(.[0, 2])", "- \"two\" # a1\n"),
+            ("[.a[0], .a[1], .a[2]] | del(.[0], .[1])", "- 3 # a2\n"),
+            ("[.a[0], .a[1], .a[2]] | del(.[-2])", "- 1 # a0\n- 3 # a2\n"),
+            ("[.a[0], .a[1]] | .[0] = 9", "- 9 # a0\n- \"two\" # a1\n"),
+            (
+                "[.a[0], .a[1]] | .[1] = \"new\"",
+                "- 1 # a0\n- \"new\" # a1\n",
+            ),
+            ("[.a[0], .a[1]] | .[1] = 9", "- 1 # a0\n- 9 # a1\n"),
+            ("[.a[0], .a[1]] | .[0] += 1", "- 2 # a0\n- \"two\" # a1\n"),
+            (
+                "[.a[0], .a[1]] | .[0] |= . + 1",
+                "- 2 # a0\n- \"two\" # a1\n",
+            ),
+            (
+                "[.a[0], .a[1]] | .[2] = 5",
+                "- 1 # a0\n- \"two\" # a1\n- 5\n",
+            ),
+            ("[.a[0], .a[1]] | .[-1] = 9", "- 1 # a0\n- 9 # a1\n"),
+            (
+                "[.a[0], .a[1], .a[2]] | del(.[0]) | .[0] = \"next\"",
+                "- \"next\" # a1\n- 3 # a2\n",
+            ),
+            (
+                "[.b, .a[1]] | .[0].p = 9",
+                "- # bh\n  p: 9 # cp\n  q: 'two' # cq\n- \"two\" # a1\n",
+            ),
+            (
+                "[.b, .a[1]] | del(.[0].p)",
+                "- q: 'two' # cq\n- \"two\" # a1\n",
+            ),
+            (
+                "[.s, .m] | .[0][0] = 99",
+                "- - 99 # s0\n  - 20 # s1\n- z: \"1\" # cz\n  y: 'x' # cy\n",
+            ),
+            (
+                "{\"k\": [.a[0], .a[1]]} | .k[0] = 9",
+                "k:\n  - 9 # a0\n  - \"two\" # a1\n",
+            ),
+            (
+                "[.m, .a[1]] | sort_keys(..)",
+                "- y: 'x' # cy\n  z: \"1\" # cz\n- \"two\" # a1\n",
+            ),
+            (
+                "[{\"b\": .b.q, \"a\": .b.p}] | sort_keys(..)",
+                "- a: 1 # cp\n  b: 'two' # cq\n",
+            ),
+            (
+                "[{\"b\": .b.q, \"a\": .b.p}] | .[0].a = 9",
+                "- b: 'two' # cq\n  a: 9 # cp\n",
+            ),
+            ("[.a[]] | del(.[0])", tail),
+            ("[.a[]] | .[0] = 9", "- 9 # a0\n- \"two\" # a1\n- 3 # a2\n"),
+            // Key head comment `# bh` belongs to key `p`, not the extracted value.
+            ("[.b[]] | .[0] = 9", "- 9 # cp\n- 'two' # cq\n"),
+            ("[.b[]] | del(.[0])", "- 'two' # cq\n"),
+            (
+                "[.a[0], .a[1]] | . += [5]",
+                "- 1 # a0\n- \"two\" # a1\n- 5\n",
+            ),
+        ],
+    )?;
+    check(
+        ADV,
+        &[("[.n, .t, .f] | del(.[0])", "- True # t\n- 1.50 # f\n")],
+    )?;
+    // Anchor soundness (ADR-0018 rule 4(a)): never emit a dangling or mismatched `*x`.
+    check(
+        "c: &x !!str hi # ca\nd: *x\n",
+        &[
+            ("[.c, .d] | .[0] = \"z\"", "- &x !!str z # ca\n- !!str hi\n"),
+            ("[.c, .d] | del(.[0])", "- !!str hi\n"),
+        ],
+    )?;
+    // Duplicate-key mapping iteration declines replay cleanly and stays readable.
+    let (yaml, code) = run_yq_stdin(
+        "[.dup[]] | del(.[0])",
+        "dup:\n  a: 1 # d1\n  a: 2 # d2\n  b: 3 # d3\n",
+        &[],
+    )?;
+    assert_eq!(code, 0);
+    let (readback, code) = run_yq_stdin(".", &yaml, JSON)?;
+    assert_eq!((readback.as_str(), code), ("[3]\n", 0));
+    let (stdout, code) = run_yq_stdin("[.a[]] | del(.[0])", doc, JSON)?;
+    assert_eq!((stdout.as_str(), code), ("[\"two\",3]\n", 0));
     Ok(())
 }
