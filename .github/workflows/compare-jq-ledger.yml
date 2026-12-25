@@ -77,6 +77,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0                                  # the merge base and the branch's commits
+          filter: blob:none                               # avoid fetching historical blobs (#9740)
           ref: ${{ github.event.pull_request.head.sha }}  # not the merge commit, whose subject names no issue
 
       - name: Unit-test the check

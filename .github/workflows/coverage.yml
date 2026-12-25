@@ -187,6 +187,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0            # full history for git merge-base (PR fork point)
+          filter: blob:none         # avoid fetching historical blobs for diff/merge-base (#9740)
+
+      # patchcov uses libgit2, which cannot lazy-fetch missing blobs from a promisor remote.
+      # Pre-fetch only the blobs changed in merge-base..HEAD so libgit2 finds them locally
+      # without downloading the repository's full blob history (#9740).
+      - name: Prefetch diff blobs for patchcov
+        run: |
+          base="$(git merge-base origin/main HEAD)"
+          git diff --no-ext-diff --text -M "$base" HEAD > /dev/null
 
       - uses: actions/download-artifact@v8
         with:
