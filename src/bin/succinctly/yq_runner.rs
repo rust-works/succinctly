@@ -887,6 +887,7 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
     }
     // #9086: asked before a variable is spliced in below, for the whole run.
     let _setpath_uncounted = jq::enter_yq_setpath_uncounted_scope(&program.expr);
+    let _merge_steps = jq::alias_identity::enter_merge_steps(&program.expr); // #9704
     program.expr = jq::substitute_vars_yq(&program.expr, all_vars.iter().copied());
 
     // #1473: same compile-time function resolution the jq runner does, before
