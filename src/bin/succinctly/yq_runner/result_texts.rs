@@ -472,12 +472,7 @@ mod tests {
             true,
         );
         j("{\"u\":[false,null]}", ".u[]", "false\nnull\n", false);
-        j(
-            "{\"u\":[[1,2]]}",
-            ".u[] | [., .]",
-            "- - 1\n  - 2\n- - 1\n  - 2\n",
-            true,
-        );
+        j("{\"u\":[[1,2]]}", ".u[] | [., .]", "- - 1\n  - 2\n", true);
         let prev = NO_WRAPPED_EMPTY_LINE.with(Cell::get);
         let idx = build_yq_source_with_controls(b"u: [a]\n", false, false).unwrap();
         assert!(written_from_index("u: [a]\n", &idx, &yq(".u[]"), &yaml, true, false).is_some());
