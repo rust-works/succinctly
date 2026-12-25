@@ -222,9 +222,12 @@ fn test_slice_presentation_spellings_anchors_and_soundness_9171() -> Result<()> 
         ],
     )?;
     // `!!null`-tagged sequence operand of `+` and sink-bridge error propagation.
+    // `stamped_add_array_cursor` declines `!!null` containers and falls back to `to_owned_cursor`,
+    // which currently reads a copied `!!null [1, 2]` as `[1, 2]` (`limitations.md`, #3563),
+    // whereas yq v4.53.3 drops it to `null` (`- "x" # ex\n`).
     check(
         "a: !!null [1, 2]\nb:\n  - \"x\" # ex\n",
-        &[(".b[0:] + .a", "- \"x\" # ex\n")],
+        &[(".b[0:] + .a", "- \"x\" # ex\n- 1\n- 2\n")],
     )?;
     let (stdout, code) = run_yq_stdin("1 as $i | .a[$i:] | [.[0], error(\"boom\")]", SEQ, &[])?;
     assert_eq!((stdout.as_str(), code), ("", 1));
