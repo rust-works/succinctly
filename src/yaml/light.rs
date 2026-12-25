@@ -12334,6 +12334,29 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
     }
 
     #[inline]
+    fn joined_line_comments_raw(&self) -> Option<String> {
+        if !self.index.has_line_comments() {
+            return None;
+        }
+        let ranges = self.index.get_line_comments(self.bp_pos);
+        if !ranges.is_empty() {
+            let mut comments = Self::decode_comment_lines(self.text, ranges);
+            let mut joined = comments.next()?.to_string();
+            for next in comments {
+                joined.push('\n');
+                joined.push_str(next);
+            }
+            return Some(joined);
+        }
+        // #8585: a trailing comment on a flow collection key (`? {q: 1} # cmt`) lives on the inner node.
+        let inner = self.collection_key_container()?;
+        let &(start, end) = inner.index.get_line_comments(inner.bp_pos).first()?;
+        core::str::from_utf8(&self.text[start as usize..end as usize])
+            .ok()
+            .map(ToString::to_string)
+    }
+
+    #[inline]
     fn head_comment(&self) -> Vec<String> {
         YamlCursor::head_comment_lines(self, false)
     }

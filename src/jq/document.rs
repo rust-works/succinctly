@@ -1280,6 +1280,13 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         Vec::new()
     }
 
+    /// Every raw (`#`-prefixed) trailing line comment on this node, newline-joined (#2806, #6334),
+    /// falling back to [`line_comment_raw`](Self::line_comment_raw) for wrapper cursors (#8585).
+    /// Returns `None` by default for formats without comments.
+    fn joined_line_comments_raw(&self) -> Option<String> {
+        None
+    }
+
     /// Get the standalone comment lines directly above this node — its
     /// *head* comment (#798) — stripped of each line's leading `#`/space,
     /// one entry per line in source order. Empty when the node has none, and

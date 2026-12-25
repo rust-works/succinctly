@@ -18,8 +18,9 @@ use succinctly::jq::document::{
     DocumentElements, DocumentFields, DocumentValue,
 };
 use succinctly::jq::eval_generic::{
-    attach_dash_comment, string_key_note, to_owned_with_comments, to_owned_with_comments_pruned,
-    AnchorMark, KeyMap, KeyMeta, LazyElem, MetaBox, KEY_STYLE_PLAIN_MERGE, KEY_STYLE_STRING,
+    attach_dash_comment, comment_tree_matching, string_key_note, to_owned_with_comments,
+    to_owned_with_comments_pruned, AnchorMark, KeyMap, KeyMeta, LazyElem, MetaBox,
+    KEY_STYLE_PLAIN_MERGE, KEY_STYLE_STRING,
 };
 use succinctly::jq::{
     yq_lower_omit_keys_meta, yq_omit_sequence_index, EvalSemantics, YqScalarNode, YqSemantics,
@@ -1242,6 +1243,29 @@ pub(super) fn node_pair_pruned<C: DocumentCursor>(
         to_owned_with_comments_pruned::<_, YqSemantics>
     };
     node_pair_with(node, element, convert, keep_root_header)
+}
+
+/// Fast path for [`node_pair_pruned`] when the caller already holds `item` and only wants its
+/// presentation tree (`Part of #8992`). Falls back for scalars, dash comments, or declined nodes.
+pub(super) fn node_tree_matching<C: DocumentCursor>(
+    node: &C,
+    item: &OwnedValue,
+    keep_root_header: bool,
+) -> Option<CommentTree> {
+    if !matches!(item, OwnedValue::Object(_) | OwnedValue::Array(_)) {
+        return None;
+    }
+    let element = node
+        .document_parent()
+        .is_some_and(|parent| parent.value().as_array().is_some());
+    if element && node.dash_wrapper_comment().is_some() {
+        return None;
+    }
+    let mut tree = comment_tree_matching(node, item)?;
+    if !element && !(keep_root_header && node.is_document_content()) {
+        drop_head_comment(&mut tree);
+    }
+    Some(tree)
 }
 
 fn node_pair_with<C: DocumentCursor>(

@@ -1285,6 +1285,9 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     /// already-retained text rather than a stored string.
     #[inline]
     pub fn get_line_comments(&self, bp_pos: usize) -> &[(u32, u32)] {
+        if !self.has_line_comments {
+            return &[];
+        }
         self.comments.get(&bp_pos).map_or(&[], |c| &c.line)
     }
 

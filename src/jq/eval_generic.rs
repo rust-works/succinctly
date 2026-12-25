@@ -6650,6 +6650,9 @@ pub fn to_owned_with_comments<V: DocumentValue, S: EvalSemantics>(
     to_owned_with_comments_impl::<_, S>(value, cursor, SilentSubtrees::Keep)
 }
 
+mod comment_match;
+pub use comment_match::comment_tree_matching;
+
 /// [`to_owned_with_comments`], with one word for each subtree that says nothing (#6880).
 ///
 /// A collection whose nodes have no comment, style, anchor, tag or spelling is held as one word,
@@ -6897,18 +6900,7 @@ fn kept_style<C: DocumentCursor>(cursor: &C, string: &'static str) -> &'static s
 
 /// Every raw (`#`-prefixed) trailing line comment on `cursor`, newline-joined (#2806, #6334).
 fn joined_line_comments_raw<C: DocumentCursor>(cursor: &C) -> Option<String> {
-    let mut comments = DocumentCursor::line_comments_raw(cursor).into_iter();
-    comments
-        .next()
-        .map(|first| {
-            comments.fold(first, |mut joined, next| {
-                joined.push('\n');
-                joined.push_str(&next);
-                joined
-            })
-        })
-        // Fall back to `line_comment_raw` for #8585's explicit flow-collection key wrapper.
-        .or_else(|| DocumentCursor::line_comment_raw(cursor))
+    DocumentCursor::joined_line_comments_raw(cursor)
 }
 
 /// `under_alias`: whether some ancestor on the path from the root is itself
