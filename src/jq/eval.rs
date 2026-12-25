@@ -18734,7 +18734,7 @@ fn yq_collect_reemit<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 #[inline(never)]
 fn yq_error_of_position_aborts(written: &Expr) -> Option<Expr> {
     let Expr::Pipe(stages) = unwrap_paren(written) else {
-        return None; // patchcov: coverage tolerate-line reason="unreachable: the caller passes the written form of a pipe"
+        return None;
     };
     let mut flat = Vec::new();
     yq_flatten_keeping_dotless(stages, &mut flat);
@@ -82454,7 +82454,15 @@ fn yq_reemitted_first<S: EvalSemantics>(
     input: &OwnedValue,
     reentry: Reentry,
 ) -> Result<Option<OwnedValue>, EvalEscape> {
-    match yq_owned_reemit_after_empty_stage::<S>(expr, as_written, input, reentry) {
+    let aborting = (S::TAG == EvalTag::Yq)
+        .then(|| yq_error_of_position_aborts(as_written.unwrap_or(expr)))
+        .flatten();
+    match yq_owned_reemit_after_empty_stage::<S>(
+        expr,
+        aborting.as_ref().or(as_written),
+        input,
+        reentry,
+    ) {
         Some(reemitted) => {
             eval_owned_multi_first::<S>(&reemitted, &OwnedValue::Null, Reentry::REBUILT)
         }
@@ -82646,14 +82654,23 @@ impl PlacedFilter<'_> {
             values.push(Expr::tracked_value(value));
             Demand::Continue
         });
+        if matches!(flow, Flow::Exhausted) {
+            if let Some(aborting) = yq_error_of_position_aborts(pipe) {
+                if yq_reemit_after_empty_stage_as(
+                    pipe,
+                    Some(&aborting),
+                    LaterPositionRead::Allow,
+                    &mut |prefix| self.yields(prefix),
+                )
+                .is_some()
+                {
+                    return None;
+                }
+            }
+        }
         if values.is_empty() && matches!(flow, Flow::Exhausted) {
-            let aborting = yq_error_of_position_aborts(pipe);
-            let reemitted = yq_reemit_after_empty_stage_as(
-                pipe,
-                aborting.as_ref(),
-                LaterPositionRead::Allow,
-                &mut |prefix| self.yields(prefix),
-            );
+            let reemitted =
+                yq_reemit_after_empty_stage_for_fold(pipe, &mut |prefix| self.yields(prefix));
             if let Some(reemitted) = reemitted {
                 // A stage that re-emits stands nowhere, and so do the stages after it.
                 let _reemit = yq_empty_reemit::enter();
