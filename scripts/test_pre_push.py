@@ -184,7 +184,7 @@ class GateTableTests(unittest.TestCase):
         self.assertEqual(workflow.count(pre_push.WINDOWS_CHECK), 1)
         self.assertNotIn("windows-check:", workflow)
         self.assertTrue(ci.startswith("    name: Clippy\n"))
-        self.assertIn("\n    if: needs.gate.outputs.retest != 'false'\n", ci)
+        self.assertIn("\n    if: fromJSON(needs.gate.outputs.skip || '{}')['clippy'] != true\n", ci)
         step = next(s for s in re.split(r"^      - ", ci, flags=re.M) if pre_push.WINDOWS_CHECK in s)
         self.assertRegex(step, r"\n        if: .*needs\.gate\.outputs\.code == 'true'")
         self.assertNotIn("github.event_name", step)
