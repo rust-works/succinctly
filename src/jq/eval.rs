@@ -12540,6 +12540,9 @@ pub mod alias_identity {
         let ((root, tbl), (cur_v, cp)) = (ctx, cur);
         match expr {
             Expr::Paren(inner) => eval_prov(inner, ctx, cur, depth + 1, did),
+            Expr::Pipe(ps) => ps.iter().try_fold((cur_v.clone(), cp.to_vec()), |a, s| {
+                eval_prov(s, ctx, (&a.0, &a.1), depth + 1, did)
+            }),
             Expr::Identity => Some((cur_v.clone(), cp.to_vec())),
             Expr::Literal(lit) => Some((super::literal_to_owned(lit), Vec::new())),
             Expr::TrackedVar(tv) => {
