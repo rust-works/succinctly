@@ -1062,6 +1062,12 @@ fn run_yq_inner(mut args: YqCommand, into_first_file: &mut Option<IntoFirstFile>
         .is_none()
         .then(|| jq::enter_yq_tail_write_scope(&program.expr));
 
+    // #8167: whether a call may have an effect, which decides how an object that holds one is
+    // built. Only a `--jq-extensions` program has a `def` to call, and a `--split-exp` is a second
+    // program this answer would not be about.
+    let has_calls = args.jq_extensions && args.split_exp.is_none();
+    jq::set_yq_calls_are_pure(has_calls.then_some(&program.expr));
+
     // #7977 step 10: a program with a recursive `def` (a `--jq-extensions` program) runs on the
     // call machine, compiled in yq mode, when it takes it and the run writes nothing of a YAML
     // document but its values: JSON output of YAML or JSON input, one document at a time, not

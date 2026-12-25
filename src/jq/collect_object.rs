@@ -25,12 +25,16 @@
 
 use alloc::vec::Vec;
 
-use super::error::EvalError;
-use super::eval::{arith_mul, cannot_reserve_cross_product, vec_with_capacity, EvalSemantics};
-use super::expr::MergeFlags;
+use super::error::{Control, EvalError};
+use super::eval::{
+    arith_mul, cannot_reserve_cross_product, vec_with_capacity, Demand, EvalSemantics, Flow,
+    YqSemantics,
+};
+use super::expr::{MergeFlags, ObjectEntry};
 use super::value::{FieldMap, OwnedValue};
 
 /// What one entry of a `{...}` contributes to the `UNION` `COLLECT_OBJECT` reads.
+#[derive(Clone)]
 pub(crate) enum UnionEntry {
     /// A `key: value` pair: the one-key maps `CREATE_MAP` produced, one per
     /// combination of the key's and the value's outputs.
@@ -120,6 +124,137 @@ fn fold_pairs<S: EvalSemantics>(entries: Vec<UnionEntry>) -> Result<Vec<OwnedVal
         }
     }
     Ok(aggregate)
+}
+
+/// Runs one pair of a `{...}` on its own, handing each one-key map it makes to the sink.
+pub(crate) type EachPair<'a> =
+    dyn Fn(&ObjectEntry, &mut dyn FnMut(OwnedValue) -> Demand) -> Flow + 'a;
+
+/// [`collect_object`] over pairs only, with the entry `at` streamed (#8167).
+///
+/// The fold above needs every entry's maps before it builds an object. Here the entries before
+/// `at` are evaluated first, then `at` hands on one map at a time, and the entries after it are
+/// evaluated once, when its first map arrives. A consumer that stops therefore stops `at`, and the
+/// outputs of a recursive call there are never all held. The objects and their order are the
+/// fold's: an entry with no maps drops everything before it, and no entry is evaluated twice. So is
+/// the error of a construction that raises before its first object: an entry after `at` that raises
+/// lets `at` run on, whose own error is the earlier one.
+///
+/// One entry streams, not all of them, so that a recursion adds the frames of one entry per level.
+#[inline(never)]
+pub(crate) fn collect_object_around(
+    entries: &[ObjectEntry],
+    at: usize,
+    each: &EachPair<'_>,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
+    let after = &entries[at + 1..];
+    let held = match pairs_of(&entries[..at], each).and_then(fold_yq_pairs) {
+        Ok(held) => held,
+        Err(control) => return Flow::Escaped(control),
+    };
+    let mut rest: Option<Result<Vec<UnionEntry>, Control>> = None;
+    // The maps of `at`, kept only when a second member of `held` meets them again.
+    let mut seen: Vec<OwnedValue> = Vec::new();
+    let mut ended = None;
+    let flow = each(&entries[at], &mut |map| {
+        let rest = rest.get_or_insert_with(|| pairs_of(after, each));
+        match rest.as_ref() {
+            Ok(rest) if !has_an_empty_pair(rest) => {
+                if held.len() > 1 {
+                    seen.push(map.clone());
+                }
+                match push_product(held.first(), map, rest, sink) {
+                    Flow::Exhausted => Demand::Continue,
+                    stopped => {
+                        ended = Some(stopped);
+                        Demand::Stop
+                    }
+                }
+            }
+            // `at` adds nothing to the answer; it runs on for the error it may raise.
+            _ => Demand::Continue,
+        }
+    });
+    let flow = ended.unwrap_or(flow);
+    if !matches!(flow, Flow::Exhausted) {
+        return flow;
+    }
+    let streamed = rest.is_some();
+    let rest = match rest.unwrap_or_else(|| pairs_of(after, each)) {
+        Ok(rest) => rest,
+        Err(control) => return Flow::Escaped(control),
+    };
+    if !streamed || has_an_empty_pair(&rest) {
+        return push_folded(rest, sink);
+    }
+    for head in held.iter().skip(1) {
+        for map in &seen {
+            let flow = push_product(Some(head), map.clone(), &rest, sink);
+            if !matches!(flow, Flow::Exhausted) {
+                return flow;
+            }
+        }
+    }
+    Flow::Exhausted
+}
+
+/// The maps of each of `entries`, in order, or the control the first one to raise raised.
+fn pairs_of(entries: &[ObjectEntry], each: &EachPair<'_>) -> Result<Vec<UnionEntry>, Control> {
+    let mut pairs = vec_with_capacity(entries.len());
+    for entry in entries {
+        let mut maps = Vec::new();
+        let flow = each(entry, &mut |map| {
+            maps.push(map);
+            Demand::Continue
+        });
+        if let Flow::Escaped(control) = flow {
+            return Err(control);
+        }
+        pairs.push(UnionEntry::Pair(maps));
+    }
+    Ok(pairs)
+}
+
+/// Whether one of `pairs` yielded nothing, which drops every pair before it.
+fn has_an_empty_pair(pairs: &[UnionEntry]) -> bool {
+    pairs
+        .iter()
+        .any(|pair| matches!(pair, UnionEntry::Pair(maps) if maps.is_empty()))
+}
+
+/// [`fold_pairs`] in yq mode, the only mode that folds.
+fn fold_yq_pairs(pairs: Vec<UnionEntry>) -> Result<Vec<OwnedValue>, Control> {
+    fold_pairs::<YqSemantics>(pairs).map_err(Control::Error)
+}
+
+/// Hands on every object `head`, `map` and `rest` fold to.
+fn push_product(
+    head: Option<&OwnedValue>,
+    map: OwnedValue,
+    rest: &[UnionEntry],
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
+    let mut pairs = vec_with_capacity(rest.len() + 2);
+    pairs.extend(head.map(|head| UnionEntry::Pair(alloc::vec![head.clone()])));
+    pairs.push(UnionEntry::Pair(alloc::vec![map]));
+    pairs.extend(rest.iter().cloned());
+    push_folded(pairs, sink)
+}
+
+/// Hands on every object `pairs` fold to.
+fn push_folded(pairs: Vec<UnionEntry>, sink: &mut dyn FnMut(OwnedValue) -> Demand) -> Flow {
+    match fold_yq_pairs(pairs) {
+        Ok(objects) => {
+            for object in objects {
+                if sink(object) == Demand::Stop {
+                    return Flow::Stopped { pending: None };
+                }
+            }
+            Flow::Exhausted
+        }
+        Err(control) => Flow::Escaped(control), // patchcov: coverage tolerate-line reason="unreachable in a test: the fold multiplies maps only, so it fails only when a cross product cannot be reserved"
+    }
 }
 
 /// `collectObjectOperator` over the union of `entries`, evaluated for one input.

@@ -300,6 +300,9 @@ pub use eval::{substitute_var_expr_yq, substitute_vars_yq};
 pub use eval::enter_program_effects_scope;
 #[doc(hidden)]
 pub use eval::format_yq_props_from_tree;
+// #8167: the yq CLI driver decides once per program whether its calls can have an effect.
+#[doc(hidden)]
+pub use eval::set_yq_calls_are_pure;
 #[doc(hidden)]
 pub use eval::{
     yq_encoder_prints_leading_block, yq_encoder_reads_spelling, yq_encoder_writes_comments,
