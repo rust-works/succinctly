@@ -64943,7 +64943,7 @@ fn guarded_member_updates<S: EvalSemantics>(
     let asked_at = pipe_of(guard.iter().copied());
     let way = pipe_of(guard.iter().chain(&nav).copied());
     let answer = pipe_of(guard.iter().chain(&nav).chain(&rest).copied());
-    if selects.is_empty() || !rest.iter().all(is_nav) || (entries && answer != Expr::Identity) {
+    if selects.is_empty() || !is_static_nav_stages(&rest) || (entries && answer != Expr::Identity) {
         return None;
     }
     let mut below = Vec::new();
@@ -65053,9 +65053,42 @@ fn guarded_member_updates<S: EvalSemantics>(
     Some(updates)
 }
 
+/// Whether `stages` is only static navigation, optionally closed by [`without_missing_keys`]'s
+/// trailing `.` (#9455).
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn is_static_nav_stages(stages: &[&Expr]) -> bool {
+    let nav = match stages.split_last() {
+        Some((Expr::Identity, rest)) => rest,
+        _ => stages,
+    };
+    nav.iter()
+        .all(|stage| alias_identity::is_static_nav_stage(stage))
+}
+
+/// Static navigation stages of `expr`, stripping an optional trailing `.` sentinel from
+/// [`without_missing_keys`] (#9455).
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn static_nav_of(expr: &Expr) -> Option<Expr> {
+    let mut stages = Vec::new();
+    flatten_stages(expr, &mut stages);
+    if matches!(stages.last(), Some(Expr::Identity)) {
+        stages.pop();
+    }
+    (!stages.is_empty()
+        && stages
+            .iter()
+            .all(|stage| alias_identity::is_static_nav_stage(stage)))
+    .then(|| pipe_of(stages.into_iter()))
+}
+
 /// `stage`, a write taken out of a place where yq reads without adding keys (a right side, an operand,
-/// a condition, a binding's source), as a write that [`missing_key_updates`] leaves alone (#9455):
-/// `.m |= (.a.k | select(C))` becomes `.m |= (.a.k | . | select(C))`, which answers the same.
+/// a condition, a binding's source), as a write that [`missing_key_updates`] and
+/// [`map_missing_key_updates`] leave alone (#9455): `.m |= .a.k` becomes `.m |= (.a.k | .)`, and
+/// `.m |= (.a.k | select(C))` becomes `.m |= (.a.k | . | select(C))`, which answer the same.
 #[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
@@ -65069,25 +65102,32 @@ fn without_missing_keys(stage: &Expr) -> Expr {
                 let is_select = |stage: &&&Expr| matches!(stage, Expr::Builtin(Builtin::Select(_)));
                 let selects = stages.iter().rev().take_while(is_select).count();
                 let at = stages.len() - selects;
-                // Writes may come before the steps: `.b = 1 | .a.k | select(C)`.
-                if selects > 0 && at > 0 && alias_identity::is_static_nav_stage(stages[at - 1]) {
+                // Writes may come before the steps: `.b = 1 | .a.k`, `.b = 1 | .a.k | select(C)`.
+                if at > 0 && alias_identity::is_static_nav_stage(stages[at - 1]) {
                     let mut marked: Vec<Expr> = stages.into_iter().cloned().collect();
                     marked.insert(at, Expr::Identity);
+                    *body = Expr::Pipe(marked.into());
+                } else if at > 0 && matches!(stages[at - 1], Expr::Paren(_) | Expr::As { .. }) {
+                    let mut marked: Vec<Expr> = stages.into_iter().cloned().collect();
+                    mark(&mut marked[at - 1]);
                     *body = Expr::Pipe(marked.into());
                 }
             }
         }
     }
     let mut out = map_subexprs(stage, &mut without_missing_keys);
-    if let Expr::Update { filter, .. } | Expr::Builtin(Builtin::MapValues(filter)) = &mut out {
+    if let Expr::Update { filter, .. }
+    | Expr::Builtin(Builtin::MapValues(filter) | Builtin::Map(filter)) = &mut out
+    {
         mark(filter);
     }
     out
 }
 
-/// The steps and the `select`s of an update body that is only these, such as `.a.k | select(. == 1)`
-/// (#9455). `None` where a condition is more than comparisons of constants, of the node and of plain
-/// keys below it: `.[0]` makes a list of a node that is not there.
+/// The steps and optional trailing `select`s of an update or `map` body that is only these, such
+/// as `.a.k` or `.a.k | select(. == 1)` (#9455). `None` where a condition is more than comparisons
+/// of constants, of the node and of plain keys below it: `.[0]` makes a list of a node that is not
+/// there. Also `None` when a trailing `.` sentinel from [`without_missing_keys`] is present.
 #[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
@@ -65114,7 +65154,7 @@ fn selected_read(body: &Expr) -> Option<(Vec<&Expr>, Vec<&Expr>)> {
     let known = selects.iter().all(
         |stage| matches!(stage, Expr::Builtin(Builtin::Select(cond)) if reads_plain_keys(cond)),
     );
-    (known && !nav.is_empty() && !selects.is_empty()).then_some((nav, selects))
+    (known && !nav.is_empty()).then_some((nav, selects))
 }
 
 /// Whether yq reads `name` as the one key it spells: not as a pattern, an index or `<<`.
@@ -65123,21 +65163,17 @@ fn is_plain_key(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && !name.contains(['*', '?'])
 }
 
-/// `target |= (.a.k | select(C))` as updates of the document, where `k` is not in the mapping at
-/// `.a` and that mapping has more than one position (#9455). yq adds the key as it reads it,
-/// whatever `C` answers, so the anchor and every alias hold `k: null`; the target becomes `null`
-/// where `C` holds. `None` where the key is there, for a way with a pattern, an index past a list or
-/// a `?` in it, in a document that merges mappings, where the key may come from another one, and
-/// where yq reads without adding keys (a right side, an operand, a condition, a binding's source).
+/// `target.NAV = null` where `target.NAV` ends in one plain missing key of an existing mapping
+/// that shares a node (#9455). `None` in a read-only context, in a document that merges mappings,
+/// for an existing key, a non-mapping holder, or a non-plain step.
 #[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
-fn missing_key_updates(target: &Expr, body: &Expr, doc: &OwnedValue) -> Option<Vec<Expr>> {
+fn missing_key_assign(target: &Expr, nav: &[&Expr], doc: &OwnedValue) -> Option<Expr> {
     if yq_read_only_context::active() {
         return None;
     }
-    let (nav, selects) = selected_read(body)?;
-    let created = path_below(target, &pipe_of(nav.into_iter()));
+    let created = path_below(target, &pipe_of(nav.iter().copied()));
     if alias_identity::merges_mappings() || !alias_identity::touches_shared_node(&created, doc) {
         return None;
     }
@@ -65155,18 +65191,76 @@ fn missing_key_updates(target: &Expr, body: &Expr, doc: &OwnedValue) -> Option<V
     if !matches!(&holder, OwnedValue::Object(map) if map.get(key.as_str()).is_none()) {
         return None;
     }
-    let passing = {
-        let _iso = alias_identity::isolate_subexpr::<YqSemantics>();
-        eval_owned_multi::<YqSemantics>(&pipe_of(selects.into_iter()), &OwnedValue::Null).ok()?
-    };
-    let null = Expr::Literal(Literal::Null);
-    let mut updates = vec![Expr::Assign {
+    Some(Expr::Assign {
         path: Box::new(created),
-        value: Box::new(null.clone()),
-    }];
-    if !passing.is_empty() {
-        updates.push(update_at(target.clone(), null));
+        value: Box::new(Expr::Literal(Literal::Null)),
+    })
+}
+
+/// `target |= .a.k` or `target |= (.a.k | select(C))` as updates of the document, where `k` is not
+/// in the mapping at `.a` and that mapping has more than one position (#9455). yq adds the key as
+/// it reads it, whatever `C` answers, so the anchor and every alias hold `k: null`; the target
+/// becomes `null` where `C` holds (or always when there is no `select`). `None` where the key is
+/// there, for a way with a pattern, an index past a list or a `?` in it, in a document that merges
+/// mappings, where the key may come from another one, and where yq reads without adding keys (a
+/// right side, an operand, a condition, a binding's source).
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn missing_key_updates(target: &Expr, body: &Expr, doc: &OwnedValue) -> Option<Vec<Expr>> {
+    if yq_read_only_context::active() {
+        return None;
     }
+    let (nav, selects) = selected_read(body)?;
+    let assign = missing_key_assign(target, &nav, doc)?;
+    let passes = selects.is_empty() || {
+        let _iso = alias_identity::isolate_subexpr::<YqSemantics>();
+        !eval_owned_multi::<YqSemantics>(&pipe_of(selects.into_iter()), &OwnedValue::Null)
+            .ok()?
+            .is_empty()
+    };
+    let mut updates = vec![assign];
+    if passes {
+        updates.push(update_at(target.clone(), Expr::Literal(Literal::Null)));
+    }
+    Some(updates)
+}
+
+/// `target |= map(.a.k)` or `target |= map(.a.k | select(C))` as updates of the document, where
+/// some member's `.a` shares a node and lacks `k` (#9455). Adds `k: null` at each such member
+/// first, then re-runs `target |= map(inner)` once the key is present.
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn map_missing_key_updates(target: &Expr, inner: &Expr, doc: &OwnedValue) -> Option<Vec<Expr>> {
+    if yq_read_only_context::active() || alias_identity::merges_mappings() {
+        return None;
+    }
+    let (nav, _) = selected_read(inner)?;
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, target);
+    if alias_identity::is_alias_at(doc, &steps) {
+        return None;
+    }
+    let members = path_below(target, &Expr::Iterate);
+    let paths = {
+        let _iso = alias_identity::isolate_subexpr::<YqSemantics>();
+        concrete_update_paths::<YqSemantics>(&members, doc)?
+    };
+    if paths.len() > MAX_GUARDED_COPIES {
+        return None;
+    }
+    let mut updates: Vec<Expr> = paths
+        .iter()
+        .filter_map(|member| missing_key_assign(member, &nav, doc))
+        .collect();
+    if updates.is_empty() {
+        return None;
+    }
+    updates.push(update_at(
+        target.clone(),
+        Expr::Builtin(Builtin::Map(Box::new(inner.clone()))),
+    ));
     Some(updates)
 }
 
@@ -65370,14 +65464,13 @@ fn update_as_document_updates<S: EvalSemantics>(
         }
         Expr::Builtin(Builtin::Map(inner)) => {
             let Some(BodyParts { nav, writes, rest }) = body_parts(inner) else {
-                return guarded_member_updates::<S>(target, inner, false, doc);
+                return guarded_member_updates::<S>(target, inner, false, doc)
+                    .or_else(|| map_missing_key_updates(target, inner, doc));
             };
             let way = pipe_of(nav.iter().copied());
             // What follows the writes has to name a node: a value made of one is made before the
             // next member's write.
-            if !rest
-                .iter()
-                .all(|stage| alias_identity::is_static_nav_stage(stage))
+            if !is_static_nav_stages(&rest)
                 || !writes_touch_shared_node(&path_below(&members, &way), &writes, doc)
             {
                 return None;
@@ -65442,17 +65535,19 @@ fn update_as_document_updates<S: EvalSemantics>(
             // A body that answers an alias puts that alias at the target, not a copy of its node:
             // `.ms[] |= (.x | .p += 1)` writes to `.ms[0]` through the same node as to `.ms[1]`.
             let value = match value {
-                Expr::Update { path, filter } if alias_identity::is_static_nav_stage(&filter) => {
-                    let answer = path_below(target, &filter);
-                    let mut steps = Vec::new();
-                    push_path_components(&mut steps, &answer);
-                    if alias_identity::is_alias_at(doc, &steps) {
-                        Expr::Assign {
+                Expr::Update { path, filter } => {
+                    let alias = static_nav_of(&filter).and_then(|nav| {
+                        let answer = path_below(target, &nav);
+                        let mut steps = Vec::new();
+                        push_path_components(&mut steps, &answer);
+                        alias_identity::is_alias_at(doc, &steps).then_some(answer)
+                    });
+                    match alias {
+                        Some(answer) => Expr::Assign {
                             path,
                             value: Box::new(answer),
-                        }
-                    } else {
-                        Expr::Update { path, filter }
+                        },
+                        None => Expr::Update { path, filter },
                     }
                 }
                 value => value,
