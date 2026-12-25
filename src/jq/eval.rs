@@ -12443,28 +12443,27 @@ pub mod alias_identity {
         }
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum PT {
-        G(usize),
-        E(usize),
-    }
+    type PT = Result<usize, usize>;
     type PL = Vec<(Vec<OwnedValue>, PT)>;
     type PR = Option<(OwnedValue, PL)>;
 
     fn aliases_at(t: &AliasTable, p: &[OwnedValue]) -> PL {
-        let g = t.groups.iter().enumerate().map(|(i, (_, m))| (PT::G(i), m));
-        let e = t
-            .external_groups
-            .iter()
-            .enumerate()
-            .map(|(i, m)| (PT::E(i), m));
-        g.chain(e)
-            .flat_map(|(tg, m)| {
-                m.iter()
+        let mut out = Vec::new();
+        for (i, (_, ms)) in t.groups.iter().enumerate() {
+            out.extend(
+                ms.iter()
                     .filter(|x| path_starts_with(x, p))
-                    .map(move |x| (x[p.len()..].to_vec(), tg))
-            })
-            .collect()
+                    .map(|x| (x[p.len()..].to_vec(), Ok(i))),
+            );
+        }
+        for (i, ms) in t.external_groups.iter().enumerate() {
+            out.extend(
+                ms.iter()
+                    .filter(|x| path_starts_with(x, p))
+                    .map(|x| (x[p.len()..].to_vec(), Err(i))),
+            );
+        }
+        out
     }
 
     fn combine_prov(
@@ -12473,26 +12472,25 @@ pub mod alias_identity {
         (rv, ra): (OwnedValue, PL),
         did: &mut bool,
     ) -> PR {
+        use ArithOp::{Add, Sub};
         use OwnedValue::{Array, Int, Null, Object, String as Str};
         let ok = |xs: &[(Vec<OwnedValue>, PT)]| xs.iter().all(|(r, _)| !r.is_empty());
         let (out, reb) = match (op, &lv, &rv) {
-            (ArithOp::Add, Array(a), rv) if ok(&la) && (!matches!(rv, Array(_)) || ok(&ra)) => {
+            (Add, Array(a), rv) if ok(&la) && (!matches!(rv, Array(_)) || ok(&ra)) => {
                 if !matches!(rv, Null) {
                     let (off, arr) = (a.len() as i64, matches!(rv, Array(_)));
-                    for (mut r, t) in ra {
-                        if arr {
-                            if let Some(Int(i)) = r.first_mut() {
-                                *i += off;
-                            }
-                        } else {
+                    for (mut r, tg) in ra {
+                        if let Some(Int(i)) = r.first_mut().filter(|_| arr) {
+                            *i += off;
+                        } else if !arr {
                             r.insert(0, Int(off));
                         }
-                        la.push((r, t));
+                        la.push((r, tg));
                     }
                 }
                 (la, true)
             }
-            (ArithOp::Add, Object(a), Object(b)) if ok(&la) && ok(&ra) => {
+            (Add, Object(a), Object(b)) if ok(&la) && ok(&ra) => {
                 if a.has_shadows() || b.has_shadows() || super::keys_differ_by_type(a, b) {
                     return None;
                 }
@@ -12500,38 +12498,32 @@ pub mod alias_identity {
                 la.extend(ra);
                 (la, true)
             }
-            (ArithOp::Add | ArithOp::Sub, Null, Array(_) | Object(_)) if ok(&ra) => (ra, true),
-            (ArithOp::Sub, Array(a), Array(b)) if ok(&la) => {
+            (Add | Sub, Null, Array(_) | Object(_)) if ok(&ra) => (ra, true),
+            (Sub, Array(a), Array(b)) if ok(&la) => {
                 let eq = super::array_subtract_elements_equal::<YqSemantics>;
-                let mut ni = 0i64;
-                let map: Vec<_> = a
-                    .iter()
-                    .map(|x| {
-                        (!b.iter().any(|y| eq(x, y))).then(|| {
-                            ni += 1;
-                            ni - 1
-                        })
-                    })
-                    .collect();
-                let xs = la
-                    .into_iter()
-                    .filter_map(|(mut r, t)| {
-                        let Int(i) = *r.first()? else { return None };
-                        r[0] = Int((*map.get(usize::try_from(i).ok()?)?)?);
-                        Some((r, t))
-                    })
-                    .collect();
-                (xs, true)
+                let (mut ni, mut kept) = (0i64, Vec::new());
+                for x in a {
+                    kept.push((!b.iter().any(|y| eq(x, y))).then(|| {
+                        ni += 1;
+                        ni - 1
+                    }));
+                }
+                let xs = la.into_iter().filter_map(|(mut r, tg)| {
+                    let Int(i) = *r.first()? else { return None };
+                    r[0] = Int((*kept.get(usize::try_from(i).ok()?)?)?);
+                    Some((r, tg))
+                });
+                (xs.collect(), true)
             }
             _ => (Vec::new(), false),
         };
         *did |= reb;
-        let v = if op == ArithOp::Add {
+        let val = if op == Add {
             super::arith_add::<YqSemantics>(lv, rv)
         } else {
             super::arith_sub::<YqSemantics>(lv, rv)
         };
-        Some((v.ok()?, out))
+        Some((val.ok()?, out))
     }
 
     fn eval_prov(
@@ -12541,6 +12533,7 @@ pub mod alias_identity {
         depth: usize,
         did: &mut bool,
     ) -> PR {
+        use OwnedValue::{Int, Null, Object, String as Str};
         if depth > 64 {
             return None;
         }
@@ -12549,17 +12542,37 @@ pub mod alias_identity {
             Expr::Paren(inner) => eval_prov(inner, ctx, cur, depth + 1, did),
             Expr::Identity => Some((cur_v.clone(), cp.to_vec())),
             Expr::Literal(lit) => Some((super::literal_to_owned(lit), Vec::new())),
-            Expr::TrackedVar(tv) => match &tv.yq_bind_slot {
-                Some(YqBindSlot::Live(slot, st))
+            Expr::TrackedVar(tv) => {
+                if let Some(YqBindSlot::Live(slot, st)) = &tv.yq_bind_slot {
                     if st.writes == write_count()
-                        && bind_slot_value(root, slot) == Some(&tv.value) =>
-                {
-                    let path: Vec<_> = slot.iter().map(bind_step_value).collect::<Option<_>>()?;
-                    Some((tv.value.clone(), aliases_at(tbl, &path)))
+                        && !matches!(st.link, BoundLink::Computed(..))
+                        && bind_slot_value(root, slot) == Some(&tv.value)
+                    {
+                        let path: Vec<_> =
+                            slot.iter().map(bind_step_value).collect::<Option<_>>()?;
+                        return Some((tv.value.clone(), aliases_at(tbl, &path)));
+                    }
                 }
-                None | Some(YqBindSlot::Built(_)) => Some((tv.value.clone(), Vec::new())),
-                _ => None,
-            },
+                if let Some(bound) = bound_aliases_of(tv) {
+                    let mut out = PL::new();
+                    for (rel, orig, is_m) in bound.iter() {
+                        if *is_m {
+                            return None;
+                        }
+                        let hit = |pos: &Vec<OwnedValue>| position_key(pos).as_ref() == Some(orig);
+                        let tg: PT = tbl.orig_defs.iter().position(hit).map(Ok).or_else(|| {
+                            tbl.external_groups
+                                .iter()
+                                .position(|ms| ms.iter().any(hit))
+                                .map(Err)
+                        })?;
+                        out.push((rel.clone(), tg));
+                    }
+                    return Some((tv.value.clone(), out));
+                }
+                matches!(tv.yq_bind_slot, None | Some(YqBindSlot::Built(None)))
+                    .then(|| (tv.value.clone(), Vec::new()))
+            }
             Expr::Array(in_) => {
                 let its = match unwrap_paren(in_) {
                     Expr::Comma(ps) => ps.as_slice(),
@@ -12570,10 +12583,10 @@ pub mod alias_identity {
                 for (idx, it) in its.iter().enumerate() {
                     let (val, prov) = eval_prov(it, ctx, cur, depth + 1, did)?;
                     vs.push(val);
-                    for (mut rel, tg) in prov {
-                        rel.insert(0, OwnedValue::Int(idx as i64));
-                        ps.push((rel, tg));
-                    }
+                    ps.extend(prov.into_iter().map(|(mut rel, tg)| {
+                        rel.insert(0, Int(idx as i64));
+                        (rel, tg)
+                    }));
                 }
                 Some((OwnedValue::array_from(vs), ps))
             }
@@ -12585,21 +12598,26 @@ pub mod alias_identity {
                     };
                     let (val, prov) = eval_prov(&en.value, ctx, cur, depth + 1, did)?;
                     map.insert(key.clone(), val);
-                    ps.retain(|(rp, _)| !matches!(rp.first(), Some(OwnedValue::String(ek)) if &**ek == key.as_str()));
-                    for (mut rel, tg) in prov {
-                        rel.insert(0, OwnedValue::String(key.as_str().into()));
-                        ps.push((rel, tg));
-                    }
+                    ps.retain(
+                        |(rp, _)| !matches!(rp.first(), Some(Str(ek)) if &**ek == key.as_str()),
+                    );
+                    ps.extend(prov.into_iter().map(|(mut rel, tg)| {
+                        rel.insert(0, Str(key.as_str().into()));
+                        (rel, tg)
+                    }));
                 }
-                Some((OwnedValue::Object(map), ps))
+                Some((Object(map), ps))
             }
             Expr::Field(_) | Expr::Index { .. } => {
                 let st = resolve_step_for_container(expr, Some(cur_v), false)?;
-                let np = match cp.iter().find(|(rp, _)| rp.is_empty()).map(|(_, tg)| *tg) {
-                    Some(PT::G(gi)) => aliases_at(tbl, &push_step(&tbl.groups[gi].0, st.clone())),
-                    Some(PT::E(ei)) => tbl.external_groups[ei]
-                        .first()
-                        .map_or_else(Vec::new, |fr| aliases_at(tbl, &push_step(fr, st.clone()))),
+                let np = match cp.iter().find_map(|(rp, tg)| rp.is_empty().then_some(*tg)) {
+                    Some(tg) => {
+                        let base = match tg {
+                            Ok(gi) => Some(&tbl.groups[gi].0),
+                            Err(ei) => tbl.external_groups[ei].first(),
+                        };
+                        base.map_or_else(Vec::new, |fr| aliases_at(tbl, &push_step(fr, st.clone())))
+                    }
                     None => cp
                         .iter()
                         .filter_map(|(rp, tg)| {
@@ -12609,10 +12627,7 @@ pub mod alias_identity {
                         })
                         .collect(),
                 };
-                Some((
-                    child(Some(cur_v), &st).cloned().unwrap_or(OwnedValue::Null),
-                    np,
-                ))
+                Some((child(Some(cur_v), &st).cloned().unwrap_or(Null), np))
             }
             Expr::Arithmetic {
                 op, left, right, ..
@@ -12626,95 +12641,13 @@ pub mod alias_identity {
         }
     }
 
-    fn apply_prov_batch(
-        pre: &OwnedValue,
-        plans: Vec<(Vec<OwnedValue>, PL)>,
-        rm: Option<&mut RehomeMap>,
-    ) {
-        let Some(tbl) = TABLE.with(|t| t.borrow().clone()) else {
-            return;
-        };
-        let above = &|p: &[OwnedValue]| {
-            plans
-                .iter()
-                .any(|(d, _)| p.len() > d.len() && path_starts_with(p, d))
-        };
-        let rep = Replaced {
-            above,
-            at_or_above: &|p| plans.iter().any(|(d, _)| path_starts_with(p, d)),
-            changed: &|_| true,
-            at_anchor: false,
-        };
-        let mut nx = rehomed_table(&tbl, Some(pre), &rep, rm).unwrap_or_else(|| (*tbl).clone());
-        let (mut gs, ods, mut ex) = (nx.groups, nx.orig_defs, nx.external_groups);
-        for ms in gs.iter_mut().map(|(_, m)| m).chain(&mut ex) {
-            ms.retain(|p| !above(p));
-        }
-        let mut orph: Vec<(PT, Vec<_>)> = Vec::new();
-        for (dst, list) in &plans {
-            let dst_al = tbl
-                .groups
-                .iter()
-                .find(|(d, _)| d == dst)
-                .map_or(&[][..], |(_, ms)| ms.as_slice());
-            for (rel, tgt) in list {
-                let (grp, ems) = match *tgt {
-                    PT::G(i) => (
-                        ods.iter().position(|d| tbl.orig_defs.get(i) == Some(d)),
-                        tbl.groups.get(i).map(|(_, m)| m),
-                    ),
-                    PT::E(i) => (None, tbl.external_groups.get(i)),
-                };
-                let ext_i =
-                    ems.and_then(|ms| ex.iter().position(|em| ms.iter().any(|m| em.contains(m))));
-                let add = |xs: &mut Vec<Vec<OwnedValue>>, p: Vec<OwnedValue>| {
-                    if !xs.contains(&p) {
-                        xs.push(p);
-                    }
-                };
-                for base in core::iter::once(dst.as_slice()).chain(dst_al.iter().map(Vec::as_slice))
-                {
-                    let pos = [base, rel.as_slice()].concat();
-                    if let Some(g) = grp {
-                        if gs[g].0 != pos {
-                            add(&mut gs[g].1, pos);
-                        }
-                    } else if let Some(e) = ext_i {
-                        add(&mut ex[e], pos);
-                    } else if let Some((_, b)) = orph.iter_mut().find(|(t, _)| *t == *tgt) {
-                        add(b, pos);
-                    } else {
-                        orph.push((*tgt, vec![pos]));
-                    }
-                }
-            }
-        }
-        ex.extend(
-            orph.into_iter()
-                .filter_map(|(_, b)| (b.len() >= 2).then_some(b)),
-        );
-        let (kg, ko): (Vec<_>, Vec<_>) = gs
-            .into_iter()
-            .zip(ods)
-            .filter(|(g, _)| !g.1.is_empty())
-            .unzip();
-        let f = AliasTable::from_groups(kg).with_external_groups(ex);
-        (nx.groups, nx.orig_defs, nx.alias_group) = (f.groups, ko, f.alias_group);
-        (nx.alias_prefixes, nx.alias_count) = (f.alias_prefixes, f.alias_count);
-        (nx.external_groups, nx.external_by_member, nx.detached) =
-            (f.external_groups, f.external_by_member, true);
-        nx.external_written.borrow_mut().retain(|(_, c)| {
-            position_key(c).is_some_and(|k| nx.external_by_member.contains_key(&k))
-        });
-        TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(nx)));
-    }
-
     fn unwrap_rhs(e: &Expr) -> Option<(Option<ArithOp>, &Expr)> {
+        use AssignOp::{Add, Sub};
         match unwrap_paren(e) {
             Expr::Assign { path, value } if super::is_root_path(path) => Some((None, value)),
             Expr::Update { path, filter } if super::is_root_path(path) => unwrap_rhs(filter),
             Expr::CompoundAssign {
-                op: o @ (AssignOp::Add | AssignOp::Sub),
+                op: o @ (Add | Sub),
                 path,
                 value,
             } if super::is_root_path(path) => Some((Some(super::compound_arith_op(*o)), value)),
@@ -12735,74 +12668,135 @@ pub mod alias_identity {
         rebind: Option<Rebind<'_>>,
         mut rm: Option<&mut RehomeMap>,
     ) -> bool {
+        use ArithOp::{Add, Sub};
         if let Some(m) = rm.as_deref_mut() {
             m.prov_done = false;
         }
-        fn is_add_sub(x: &Expr) -> bool {
-            matches!(
-                x,
-                Expr::Arithmetic {
-                    op: ArithOp::Add | ArithOp::Sub,
-                    ..
-                }
-            )
-        }
+        let mut is_add = |x: &Expr| matches!(x, Expr::Arithmetic { op: Add | Sub, .. });
         let (op, ex, root) = match rebind {
-            Some(Rebind::Compound(o @ (ArithOp::Add | ArithOp::Sub), v)) => (Some(o), v, true),
-            Some(Rebind::Assign(v)) if any_subexpr(v, &mut is_add_sub) => (None, v, true),
+            Some(Rebind::Compound(o @ (Add | Sub), v)) => (Some(o), v, true),
+            Some(Rebind::Assign(v)) if any_subexpr(v, &mut is_add) => (None, v, true),
             Some(Rebind::Update(e)) => match unwrap_rhs(e) {
-                Some((o, x)) if o.is_some() || any_subexpr(x, &mut is_add_sub) => (o, x, false),
+                Some((o, x)) if o.is_some() || any_subexpr(x, &mut is_add) => (o, x, false),
                 _ => return false,
             },
             _ => return false,
         };
-        if paths.is_empty()
-            || with_table(|t| !t.groups.is_empty() || !t.external_groups.is_empty()) != Some(true)
-        {
-            return false;
-        }
-        let eval_one = |t: &AliasTable, path: &Expr| -> Option<(Vec<OwnedValue>, PL)> {
-            let dst = concrete_steps(path, pre)?;
-            if t.link_of(&position_key(&dst)?).is_some() {
-                return None;
-            }
-            let at_dst = || dst.iter().try_fold(pre, |v, s| child(Some(v), s));
-            let (c, cp) = if root {
-                (pre, aliases_at(t, &[]))
-            } else {
-                (at_dst()?, aliases_at(t, &dst))
-            };
-            let mut did = false;
-            let r = eval_prov(ex, (pre, t), (c, &cp), 0, &mut did)?;
-            let list = match op {
-                None => r.1,
-                Some(o) => {
-                    combine_prov(o, (at_dst()?.clone(), aliases_at(t, &dst)), r, &mut did)?.1
-                }
-            };
-            let below = |m: &Vec<OwnedValue>| m.len() > dst.len() && path_starts_with(m, &dst);
-            let has_below = !list.is_empty()
-                || t.groups
-                    .iter()
-                    .any(|(d, ms)| below(d) || ms.iter().any(below))
-                || t.external_groups.iter().flatten().any(below);
-            (did && has_below).then_some((dst, list))
-        };
-        let Some(plans): Option<Vec<_>> =
-            with_table(|t| paths.iter().map(|p| eval_one(t, p)).collect()).flatten()
+        let Some(tbl) = (!paths.is_empty())
+            .then(|| TABLE.with(|c| c.borrow().clone()))
+            .flatten()
         else {
             return false;
         };
-        let ov =
-            |a: &[OwnedValue], b: &[OwnedValue]| path_starts_with(a, b) || path_starts_with(b, a);
-        if plans
-            .iter()
-            .enumerate()
-            .any(|(i, (a, _))| plans[i + 1..].iter().any(|(b, _)| ov(a, b)))
-        {
+        if tbl.groups.is_empty() && tbl.external_groups.is_empty() {
             return false;
         }
-        apply_prov_batch(pre, plans, rm.as_deref_mut());
+        let eval_one = |path: &Expr| -> Option<(Vec<OwnedValue>, PL)> {
+            let dst = concrete_steps(path, pre)?;
+            if tbl.link_of(&position_key(&dst)?).is_some() {
+                return None;
+            }
+            let at_dst = || dst.iter().try_fold(pre, |v, st| child(Some(v), st));
+            let (cur, cp) = if root {
+                (pre, aliases_at(&tbl, &[]))
+            } else {
+                (at_dst()?, aliases_at(&tbl, &dst))
+            };
+            let mut did = false;
+            let res = eval_prov(ex, (pre, &tbl), (cur, &cp), 0, &mut did)?;
+            let list = match op {
+                None => res.1,
+                Some(o) => {
+                    let lhs = (at_dst()?.clone(), aliases_at(&tbl, &dst));
+                    combine_prov(o, lhs, res, &mut did)?.1
+                }
+            };
+            let below = |m: &Vec<OwnedValue>| m.len() > dst.len() && path_starts_with(m, &dst);
+            let gs_below = tbl
+                .groups
+                .iter()
+                .any(|(d, ms)| below(d) || ms.iter().any(below));
+            let has_below =
+                !list.is_empty() || gs_below || tbl.external_groups.iter().flatten().any(below);
+            (did && has_below).then_some((dst, list))
+        };
+        let Some(plans): Option<Vec<_>> = paths.iter().map(eval_one).collect() else {
+            return false;
+        };
+        if (0..plans.len()).any(|i| {
+            plans[i + 1..]
+                .iter()
+                .any(|(b, _)| path_starts_with(&plans[i].0, b) || path_starts_with(b, &plans[i].0))
+        }) {
+            return false;
+        }
+        let above = &|p: &[OwnedValue]| {
+            plans
+                .iter()
+                .any(|(d, _)| p.len() > d.len() && path_starts_with(p, d))
+        };
+        let rep = Replaced {
+            above,
+            at_or_above: &|p| plans.iter().any(|(d, _)| path_starts_with(p, d)),
+            changed: &|_| true,
+            at_anchor: false,
+        };
+        let mut nx = rehomed_table(&tbl, Some(pre), &rep, rm.as_deref_mut())
+            .unwrap_or_else(|| (*tbl).clone());
+        let (mut gs, ods, mut ex) = (nx.groups, nx.orig_defs, nx.external_groups);
+        for ms in gs.iter_mut().map(|(_, ms)| ms).chain(&mut ex) {
+            ms.retain(|p| !above(p));
+        }
+        let mut orph: Vec<(PT, Vec<_>)> = Vec::new();
+        for (dst, list) in &plans {
+            let dst_al = tbl
+                .groups
+                .iter()
+                .find(|(d, _)| d == dst)
+                .map_or(&[][..], |(_, ms)| ms.as_slice());
+            for (rel, tgt) in list {
+                let (grp, ems) = match *tgt {
+                    Ok(i) => (
+                        ods.iter().position(|d| tbl.orig_defs.get(i) == Some(d)),
+                        tbl.groups.get(i).map(|(_, ms)| ms),
+                    ),
+                    Err(i) => (None, tbl.external_groups.get(i)),
+                };
+                let ext_i =
+                    ems.and_then(|ms| ex.iter().position(|em| ms.iter().any(|m| em.contains(m))));
+                for base in core::iter::once(dst.as_slice()).chain(dst_al.iter().map(Vec::as_slice))
+                {
+                    let pos = [base, rel.as_slice()].concat();
+                    match (grp, ext_i) {
+                        (Some(g), _) if gs[g].0 != pos => push_uniq(&mut gs[g].1, pos),
+                        (Some(_), _) => {}
+                        (_, Some(e)) => push_uniq(&mut ex[e], pos),
+                        _ => match orph.iter_mut().find(|(tg, _)| tg == tgt) {
+                            Some((_, buf)) => push_uniq(buf, pos),
+                            None => orph.push((*tgt, vec![pos])),
+                        },
+                    }
+                }
+            }
+        }
+        ex.extend(
+            orph.into_iter()
+                .filter_map(|(_, buf)| (buf.len() >= 2).then_some(buf)),
+        );
+        let (kg, ko): (Vec<_>, Vec<_>) = gs
+            .into_iter()
+            .zip(ods)
+            .filter(|(g, _)| !g.1.is_empty())
+            .unzip();
+        let f = AliasTable::from_groups(kg).with_external_groups(ex);
+        (nx.groups, nx.orig_defs, nx.alias_group) = (f.groups, ko, f.alias_group);
+        (nx.alias_prefixes, nx.alias_count) = (f.alias_prefixes, f.alias_count);
+        (nx.external_groups, nx.external_by_member, nx.detached) =
+            (f.external_groups, f.external_by_member, true);
+        nx.external_written.borrow_mut().retain(|(_, c)| {
+            position_key(c).is_some_and(|k| nx.external_by_member.contains_key(&k))
+        });
+        TABLE.with(|cell| *cell.borrow_mut() = Some(Rc::new(nx)));
         if let Some(m) = rm {
             m.prov_done = true;
         }
@@ -66920,12 +66914,9 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                                 &step_ops,
                             );
                         } else {
-                            alias_identity::apply_prov(
-                                &step_pre,
-                                core::slice::from_ref(&paths[idx]),
-                                Some(alias_identity::Rebind::Update(cfg.filter_expr)),
-                                Some(&mut rehome),
-                            );
+                            let rb = Some(alias_identity::Rebind::Update(cfg.filter_expr));
+                            let ps = core::slice::from_ref(&paths[idx]);
+                            alias_identity::apply_prov(&step_pre, ps, rb, Some(&mut rehome));
                             alias_identity::detach_replaced_recording(
                                 &step_pre,
                                 &result,
@@ -72898,6 +72889,7 @@ fn fork_write_paths_with_alias_detach<State>(
     initial_pre: &OwnedValue,
     paths: &[Expr],
     rebind: Option<(alias_identity::Rebind<'_>, (bool, u32))>,
+    single_rhs: bool,
     state: &mut State,
     write_one: &mut ForkPathWriter<'_, State>,
     reread: Option<&mut rhs_reread::RhsReread<'_>>,
@@ -72910,6 +72902,7 @@ fn fork_write_paths_with_alias_detach<State>(
         initial_pre,
         paths,
         rebind,
+        single_rhs,
         state,
         write_one,
         reread,
@@ -72928,6 +72921,7 @@ fn fork_write_paths_with_alias_detach_inner<State>(
     initial_pre: &OwnedValue,
     paths: &[Expr],
     rebind: Option<(alias_identity::Rebind<'_>, (bool, u32))>,
+    single_rhs: bool,
     state: &mut State,
     write_one: &mut ForkPathWriter<'_, State>,
     mut reread: Option<&mut rhs_reread::RhsReread<'_>>,
@@ -72950,12 +72944,10 @@ fn fork_write_paths_with_alias_detach_inner<State>(
         match rehome.resolve(path, initial_pre, result, alias_identity::Redirect::THROUGH) {
             alias_identity::RehomeOutcome::Unchanged => {
                 write_one(result, path, state, is_last)?;
-                alias_identity::apply_prov(
-                    &step_pre,
-                    core::slice::from_ref(path),
-                    rebind.map(|(r, _)| r),
-                    Some(&mut rehome),
-                );
+                if single_rhs {
+                    let (ps, rb) = (core::slice::from_ref(path), rebind.map(|(r, _)| r));
+                    alias_identity::apply_prov(&step_pre, ps, rb, Some(&mut rehome));
+                }
                 alias_identity::detach_replaced_recording(
                     &step_pre,
                     result,
@@ -72996,8 +72988,10 @@ fn fork_write_paths_with_alias_detach_inner<State>(
                 for (k, live_path) in live_paths.iter().enumerate() {
                     write_one(result, live_path, state, is_last && k == last_live)?;
                 }
-                let rb = rebind.filter(|_| !at_anchor).map(|(r, _)| r);
-                alias_identity::apply_prov(&step_pre, &live_paths, rb, Some(&mut rehome));
+                if single_rhs && !at_anchor {
+                    let rb = rebind.map(|(r, _)| r);
+                    alias_identity::apply_prov(&step_pre, &live_paths, rb, Some(&mut rehome));
+                }
                 alias_identity::detach_replaced_recording(
                     &step_pre,
                     result,
@@ -73125,6 +73119,7 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
                 initial_pre,
                 paths,
                 rebind,
+                single_rhs,
                 &mut state,
                 &mut write_one,
                 reread.as_mut(),
