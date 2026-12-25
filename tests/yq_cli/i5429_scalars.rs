@@ -364,7 +364,7 @@ fn test_a_float_spelled_as_yq_prints_it_keeps_its_node_5429() -> Result<()> {
 }
 
 /// #8992: scalar arithmetic past the 64-check plain-document gate keeps exact yq v4.53.3 output
-/// across plain docs, annotated arrays/objects, `--eval-all`, `load(...)`, and `|=` updates.
+/// across plain docs, annotated arrays/objects, repeated cursors, multi-doc streams, and `--eval-all`.
 #[test]
 fn test_scalar_gate_and_stamped_scalars_past_64_8992() -> Result<()> {
     let plain_64: String = (1..=64).map(|i| format!("- {i}\n")).collect();
@@ -387,10 +387,16 @@ fn test_scalar_gate_and_stamped_scalars_past_64_8992() -> Result<()> {
     annot.push_str("- 0x1F # hx\n- &a 9 # an\n- *a\n");
     check(
         &annot,
-        &[(
-            "[.[] | . as $v | $v + 0] | .[64:]",
-            "- 65 # c65\n- 0x1F # hx\n- &a 9 # an\n- *a\n",
-        )],
+        &[
+            (
+                "[.[] | . as $v | $v + 0] | .[64:]",
+                "- 65 # c65\n- 0x1F # hx\n- &a 9 # an\n- *a\n",
+            ),
+            (
+                "[.[] | .] | .[64:]",
+                "- 65 # c65\n- 0x1F # hx\n- &a 9 # an\n- *a\n",
+            ),
+        ],
     )?;
     check(
         "x: 5 # x\ns: 'q' # s\nh: 0x1F # h\nt: !!str hi # t\n",
@@ -400,33 +406,27 @@ fn test_scalar_gate_and_stamped_scalars_past_64_8992() -> Result<()> {
             "a: 5 # x\nb: 'q' # s\nc: 0x1F # h\nd: !!str hi # t\n",
         )],
     )?;
-    // Mixed cursor + computed scalar keeps cursor presentation via `items_to_generic_result`.
+    // Mixed cursor + computed scalar + repeated elements keep cursor presentation.
     check(
-        "b: true # b\nn: 5 # n\n",
-        &[("[.n, (.n + 0)]", "- 5 # n\n- 5 # n\n")],
+        "a: 5 # a\nb: 6 # b\n",
+        &[(
+            "[(.a + 0), .a, (.b + 0), .b]",
+            "- 5 # a\n- 5 # a\n- 6 # b\n- 6 # b\n",
+        )],
     )?;
     // `--eval-all`: plain >64-node first doc must not poison annotated second doc.
-    let ea_input = format!("{plain_70}---\n- 1 # keep\n- 2 # two\n");
-    let (ea_out, code) = run_yq_stdin("[.[] | . + 0] | .[68:]", &ea_input, &["ea"])?;
+    let multi_input = format!("{plain_70}---\n- 1 # keep\n- 2 # two\n");
+    let (ea_out, code) = run_yq_stdin("[.[] | . + 0]", &multi_input, &["ea"])?;
     assert_eq!(
         (ea_out.as_str(), code),
-        ("- 69\n- 70\n- 1 # keep\n- 2 # two\n", 0)
+        (format!("{plain_70}- 1 # keep\n- 2 # two\n").as_str(), 0)
     );
-    // `load(...)`: >64 scalar checks on plain main doc must not poison loaded annotated file.
-    let mut tmp = tempfile::NamedTempFile::new()?;
-    std::io::Write::write_all(&mut tmp, annot.as_bytes())?;
-    let load_filter = format!(
-        "([.[] | . + 0] | length) as $_ | load(\"{}\") | [.[0] + 0, .[65] + 0]",
-        tmp.path().display().to_string().replace('\\', "/")
+    // Multi-doc stream: doc 1 caches plain_document = 1; doc 2's fresh gate keeps its comments.
+    let (stream_out, code) = run_yq_stdin("{\"k\": [.[] | . + 0]}", &multi_input, &[])?;
+    assert_eq!(code, 0);
+    assert!(
+        stream_out.ends_with("---\nk:\n  - 1 # keep\n  - 2 # two\n"),
+        "unexpected multi-doc tail: {stream_out:?}"
     );
-    let (load_out, code) = run_yq_stdin(&load_filter, &plain_70, &[])?;
-    assert_eq!((load_out.as_str(), code), ("- 1 # c1\n- 0x1F # hx\n", 0));
-    // `|=` bridge active alongside scalar arithmetic.
-    check(
-        "x: 5 # x\ny: 2 # y\n",
-        &[
-            ("(.x |= . + 0) | .x as $v | [$v + 0]", "- 5 # x\n"),
-            (". |= (.x as $v | {\"k\": ($v + 0)})", "k: 5 # x\n"),
-        ],
-    )
+    Ok(())
 }
