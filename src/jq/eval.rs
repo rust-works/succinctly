@@ -18725,6 +18725,31 @@ fn yq_collect_reemit<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     })
 }
 
+/// Stage re-emit head for a generic pipe's empty-stage loop: [`yq_empty_input_reemit`], plus
+/// `error(pos)` aborting even under [`yq_write_rhs`] so a later literal cannot bypass it (#9421).
+pub(crate) fn yq_empty_stage_head(expr: &Expr) -> Option<Expr> {
+    yq_empty_input_reemit(expr).or_else(|| yq_error_of_position_head(expr))
+}
+
+/// Whether `expr` is `error(pos)` for a bare position read (`key`, `path`, `parent`,
+/// `parent(n)`, `line`) that raises `aborted` over an empty context (#9421).
+#[cold]
+#[inline(never)]
+fn yq_error_of_position_head(expr: &Expr) -> Option<Expr> {
+    let Expr::Error(Some(message)) = unwrap_paren(expr) else {
+        return None;
+    };
+    let reads_position = match unwrap_paren(message) {
+        Expr::Builtin(Builtin::Key | Builtin::PathNoArg | Builtin::Parent | Builtin::Line) => true,
+        Expr::Builtin(Builtin::ParentN(levels)) => matches!(**levels, Expr::Literal(_)),
+        _ => false,
+    };
+    reads_position.then(|| {
+        let aborted = Expr::Literal(Literal::String("aborted".into()));
+        Expr::Error(Some(Box::new(aborted)))
+    })
+}
+
 /// `written` with its first stage after the head that may re-emit as the error yq raises there,
 /// when that stage is an `error` of a bare `key`, `path`, `parent`, `parent(n)` or `line` (#9421):
 /// over the empty context the message answers nothing, so `errorOperator` raises `aborted`.
@@ -18743,20 +18768,9 @@ fn yq_error_of_position_aborts(written: &Expr) -> Option<Expr> {
         .skip(1)
         .position(yq_stage_can_reemit)
         .map(|i| i + 1)?;
-    let Expr::Error(Some(message)) = unwrap_paren(&flat[at]) else {
-        return None;
-    };
-    let reads_position = match unwrap_paren(message) {
-        Expr::Builtin(Builtin::Key | Builtin::PathNoArg | Builtin::Parent | Builtin::Line) => true,
-        Expr::Builtin(Builtin::ParentN(levels)) => matches!(**levels, Expr::Literal(_)),
-        _ => false,
-    };
-    reads_position.then(|| {
-        let aborted = Expr::Literal(Literal::String("aborted".into()));
-        flat[at] = Expr::Error(Some(Box::new(aborted)));
-        flat[at + 1..].fill(Expr::Identity);
-        Expr::pipe(flat)
-    })
+    flat[at] = yq_error_of_position_head(&flat[at])?;
+    flat[at + 1..].fill(Expr::Identity);
+    Some(Expr::pipe(flat))
 }
 
 /// Evaluate array construction.
@@ -82654,20 +82668,6 @@ impl PlacedFilter<'_> {
             values.push(Expr::tracked_value(value));
             Demand::Continue
         });
-        if matches!(flow, Flow::Exhausted) {
-            if let Some(aborting) = yq_error_of_position_aborts(pipe) {
-                if yq_reemit_after_empty_stage_as(
-                    pipe,
-                    Some(&aborting),
-                    LaterPositionRead::Allow,
-                    &mut |prefix| self.yields(prefix),
-                )
-                .is_some()
-                {
-                    return None;
-                }
-            }
-        }
         if values.is_empty() && matches!(flow, Flow::Exhausted) {
             let reemitted =
                 yq_reemit_after_empty_stage_for_fold(pipe, &mut |prefix| self.yields(prefix));

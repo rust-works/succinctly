@@ -37712,7 +37712,7 @@ fn eval_yq_empty_context_pipe<S: EvalSemantics, V: DocumentValue>(
         if !yq_stage_can_reemit(&exprs[at]) {
             continue;
         }
-        let Some(head) = yq_empty_input_reemit(&exprs[at]) else {
+        let Some(head) = super::eval::yq_empty_stage_head(&exprs[at]) else {
             continue;
         };
         if super::eval::yq_write_rhs::active()
@@ -44896,7 +44896,7 @@ fn reemit_over_empty_context_list<S: EvalSemantics, V: DocumentValue>(
         if !yq_stage_can_reemit(&stages[at]) {
             continue;
         }
-        let Some(head) = yq_empty_input_reemit(&stages[at]) else {
+        let Some(head) = super::eval::yq_empty_stage_head(&stages[at]) else {
             continue;
         };
         if super::eval::yq_write_rhs::active()
@@ -69746,7 +69746,7 @@ fn reemit_owned_identity_over_empty_prefix<S: EvalSemantics, V: DocumentValue>(
         if !yq_stage_can_reemit(&stages[at]) {
             continue;
         }
-        let Some(head) = yq_empty_input_reemit(&stages[at]) else {
+        let Some(head) = super::eval::yq_empty_stage_head(&stages[at]) else {
             continue;
         };
         match collect_owned_identity_over_list::<S, V>(&stages[..at], entries, optional) {
