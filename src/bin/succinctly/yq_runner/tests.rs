@@ -1960,35 +1960,93 @@ fn reconcile_over_a_sparse_pristine_tree_builds_the_same_tree_6955() {
     }
 }
 
-/// #6955: only one literal written to one static path takes the sparse snapshot.
+/// #6955: `reconcile_presentation_sparse` omits silent scalar fields, keeps keys with metadata,
+/// collapses collections whose reconciled children are all silent, and leaves the dense path
+/// (`reconcile_presentation`) unchanged.
 #[test]
-fn writes_literal_to_one_path_names_the_lone_literal_writes_6955() {
-    let literal = |filter: &str| {
+fn reconcile_presentation_sparse_omits_silent_fields_and_collapses_6955() {
+    let (value, sparse) = pristine_sparse_of(b"a: 1\nb: \"q\"\nc: x\nd:\n  - 1\n  - 2\n");
+    let out = reconcile_presentation_sparse(&value, &sparse, &value, &[]);
+    let CommentTree::Object(_, fields, _) = &out else {
+        panic!("root still holds quoted field b");
+    };
+    assert_eq!(fields.keys().cloned().collect::<Vec<_>>(), ["b"]);
+    // Dense reconcile keeps an entry for every field.
+    let dense_out = reconcile_presentation(&value, &sparse, &value, &[]);
+    let CommentTree::Object(_, dense_fields, _) = &dense_out else {
+        panic!("root still holds quoted field b");
+    };
+    assert_eq!(dense_fields.len(), 4);
+
+    // Overwriting the sole speaking field to a plain scalar collapses the entire object to Silent.
+    let (plain_result, _) = pristine_of(b"a: 1\nb: 2\nc: x\nd:\n  - 1\n  - 2\n");
+    let collapsed = reconcile_presentation_sparse(&value, &sparse, &plain_result, &[]);
+    assert!(matches!(collapsed, CommentTree::Silent(SilentKind::Object)));
+
+    // Key metadata invariant: a silent value under a quoted key keeps its entry in `fields`.
+    let (kv, ks) = pristine_sparse_of(b"a: 1\n\"k\": 2\n");
+    let kout = reconcile_presentation_sparse(&kv, &ks, &kv, &[]);
+    let CommentTree::Object(_, kfields, kkeys) = &kout else {
+        panic!("quoted key keeps mapping");
+    };
+    assert!(kkeys.get("k").is_some() && kfields.contains_key("k"));
+    assert!(!kfields.contains_key("a"));
+
+    // An array whose reconciled items are all silent collapses to Silent(Array); one speaking item
+    // keeps the array tree.
+    let (av, asp) = pristine_sparse_of(b"- a: \"q\"\n  b: 1\n- c: 2\n");
+    let (silent_av, _) = pristine_of(b"- a: 1\n  b: 1\n- c: 2\n");
+    let acollapsed = reconcile_presentation_sparse(&av, &asp, &silent_av, &[]);
+    assert!(matches!(acollapsed, CommentTree::Silent(SilentKind::Array)));
+    let akept = reconcile_presentation_sparse(&av, &asp, &av, &[]);
+    assert!(matches!(akept, CommentTree::Array(..)));
+    assert!(matches!(
+        akept.at_index(1),
+        CommentTree::Silent(SilentKind::Object)
+    ));
+}
+
+/// #6955: `uses_sparse_presentation` admits plain-path literal writes, `del`, `+=`/`-=` of a
+/// literal, and `|=` of `. OP literal` for `+ - / %`, and rejects copies, `*` merges, commas,
+/// chains, and arithmetic literals.
+#[test]
+fn uses_sparse_presentation_names_the_sparse_writes_6955() {
+    let sparse = |filter: &str| {
         let expr = jq::parse_with_mode(filter, jq::ParserMode::Yq).unwrap();
-        writes_literal_to_one_path(&expr)
+        uses_sparse_presentation(&expr)
     };
     for filter in [
         ".zzz = 1",
         ".[0].zzz = 1",
+        ".[].zzz = 1",
+        "(.[] | select(.id == 0)).zzz = 1",
         "(.a.b |= \"x\")",
         ".a = {\"b\": [1]}",
+        "del(.a)",
+        "del(.[0].metadata.created_at)",
+        ".a += 1",
+        ".a -= 2",
+        ".a |= . + 1",
+        ".a |= . - 1",
+        ".a |= . / 2",
+        ".a |= . % 3",
     ] {
-        assert!(literal(filter), "{filter}");
+        assert!(sparse(filter), "{filter}");
     }
     for filter in [
-        ".a += 1",
-        ".a |= . + 1",
+        ".a *= 2",
+        ".a |= . * 2",
         ".a = 1 + 2",
         ".a = [1, 2]",
         ".a = .b",
         ".a = 1 | .b = 2",
         "(.a, .b) = 1",
-        ".[].a = 1",
-        ".[-1].a = 1",
-        "del(.a)",
+        "del(.a, .b)",
+        "(.a, .b) |= . + 1",
+        ".a |= . + .b",
         ".",
     ] {
-        assert!(!literal(filter), "{filter}");
+        assert!(!sparse(filter), "{filter}");
     }
 }
 

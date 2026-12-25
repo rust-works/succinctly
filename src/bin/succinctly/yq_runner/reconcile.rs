@@ -666,11 +666,17 @@ pub(super) fn without_scalar_root_head_after_bom<W: AsRef<[u64]> + Clone>(
 /// Closing (1) properly needs a node-identity model for the values
 /// themselves (#865; #1351's alias redirect gives anchors and aliases that
 /// identity, not arbitrary reshaped nodes).
-pub(super) fn reconcile_presentation(
+fn is_silent_tree(tree: &CommentTree) -> bool {
+    matches!(tree, CommentTree::Silent(_))
+        || matches!(tree, CommentTree::Leaf(meta) if meta.is_empty())
+}
+
+fn reconcile_presentation_with_mode(
     pristine_value: &OwnedValue,
     pristine_tree: &CommentTree,
     result_value: &OwnedValue,
     targets: &[WriteTarget],
+    sparse: bool,
 ) -> CommentTree {
     let relative: Vec<RelTarget<'_>> = targets
         .iter()
@@ -685,7 +691,34 @@ pub(super) fn reconcile_presentation(
             )
         })
         .collect();
-    reconcile_presentation_at_depth(pristine_value, pristine_tree, result_value, &relative, 0)
+    reconcile_presentation_at_depth(
+        pristine_value,
+        pristine_tree,
+        result_value,
+        &relative,
+        0,
+        sparse,
+    )
+}
+
+pub(super) fn reconcile_presentation(
+    pristine_value: &OwnedValue,
+    pristine_tree: &CommentTree,
+    result_value: &OwnedValue,
+    targets: &[WriteTarget],
+) -> CommentTree {
+    reconcile_presentation_with_mode(pristine_value, pristine_tree, result_value, targets, false)
+}
+
+/// [`reconcile_presentation`], omitting silent scalar fields (unless their key has metadata) and
+/// collapsing collections that end up wholly silent (#6955).
+pub(super) fn reconcile_presentation_sparse(
+    pristine_value: &OwnedValue,
+    pristine_tree: &CommentTree,
+    result_value: &OwnedValue,
+    targets: &[WriteTarget],
+) -> CommentTree {
+    reconcile_presentation_with_mode(pristine_value, pristine_tree, result_value, targets, true)
 }
 
 /// One stage of a write chain that [`reconcile_presentation_by_stage`] replays on an owned copy
@@ -2093,7 +2126,7 @@ fn reconcile_stage_in_place(
                 Some((rest, t.kind, t.fresh, t.copies, &t.array_shape, t.stage))
             })
             .collect::<Option<_>>()?;
-        *node = reconcile_presentation_at_depth(old, node, new, &relative, steps.len());
+        *node = reconcile_presentation_at_depth(old, node, new, &relative, steps.len(), false);
         let copied = targets.iter().any(|t| t.copies);
         rederive_key_entry(tree, &steps, copied && is_absent_null(new));
         Some(())
@@ -2340,25 +2373,45 @@ pub(super) fn assign_reads_tree_by_shape(expr: &Expr) -> bool {
     walk(expr, &mut reads) && reads
 }
 
-/// Whether `expr` is one `=` or `|=` of a literal to one static path (`.[0].zzz = 1`, #6955).
+/// Whether `expr` can use a sparse presentation snapshot and sparse reconciliation (#6955).
 ///
-/// No pass over such a write tells a field the document's tree has no entry for from one with an
-/// empty node. Others do: arithmetic (`.a += 1`) and a copy read a node there or take the target for
-/// a new one, and a chain or a `,` is reconciled in place, a stage at a time.
-pub(super) fn writes_literal_to_one_path(expr: &Expr) -> bool {
-    let (Expr::Assign { path, value }
-    | Expr::Update {
-        path,
-        filter: value,
-    }) = strip_parens(expr)
-    else {
-        return false;
+/// No pass over these writes tells a field the document's tree has no entry for from one with an
+/// empty node: literal writes to a plain path (including iterating/filtering paths), `del`,
+/// `+=`/`-=` of a literal, and `|=` of `. OP literal` for `OP` in `+ - / %`. Others do: copies,
+/// `*=`/`*` merges, multi-stage chains and `,` branches.
+pub(super) fn uses_sparse_presentation(expr: &Expr) -> bool {
+    let plain_path = |p: &Expr| {
+        !holds_write(p) && !jq::walk::any_subexpr(p, &mut |e| matches!(e, Expr::Comma(_)))
     };
-    static_nav_steps(path).is_some()
-        && is_closed_literal(value)
-        && !jq::walk::any_subexpr(value, &mut |e| {
-            matches!(e, Expr::Comma(_) | Expr::Arithmetic { .. })
-        })
+    let plain_literal = |v: &Expr| {
+        is_closed_literal(v)
+            && !jq::walk::any_subexpr(v, &mut |e| {
+                matches!(e, Expr::Comma(_) | Expr::Arithmetic { .. })
+            })
+    };
+    match strip_parens(expr) {
+        Expr::Assign { path, value }
+        | Expr::Update {
+            path,
+            filter: value,
+        } if plain_path(path) && plain_literal(value) => true,
+        Expr::Builtin(Builtin::Del(path)) => plain_path(path),
+        Expr::CompoundAssign {
+            op: AssignOp::Add | AssignOp::Sub,
+            path,
+            value,
+        } => plain_path(path) && plain_literal(value),
+        Expr::Update { path, filter } if plain_path(path) => matches!(
+            strip_parens(filter),
+            Expr::Arithmetic {
+                op: ArithOp::Add | ArithOp::Sub | ArithOp::Div | ArithOp::Mod,
+                left,
+                right,
+                ..
+            } if matches!(strip_parens(left), Expr::Identity) && plain_literal(right)
+        ),
+        _ => false,
+    }
 }
 
 /// [`assert_value_tree_depth`] for every node of `value`, `depth` being the level of its root:
@@ -2393,6 +2446,7 @@ pub(super) fn reconcile_presentation_at_depth(
     result_value: &OwnedValue,
     targets: &[RelTarget<'_>],
     depth: usize,
+    sparse: bool,
 ) -> CommentTree {
     assert_value_tree_depth(depth);
     // #6880: a collection whose pristine tree is `Silent` has nothing to carry across a write
@@ -2467,10 +2521,10 @@ pub(super) fn reconcile_presentation_at_depth(
                         r_v,
                         &child_targets,
                         depth + 1,
+                        sparse,
                     ),
                     None => CommentTree::empty(),
                 };
-                fields.insert(k.to_owned(), child);
                 // A key's own trailing comment (#765) belongs to the key's
                 // line, not its value, so it survives regardless of
                 // whether the value under it changed - only a removed key
@@ -2487,6 +2541,7 @@ pub(super) fn reconcile_presentation_at_depth(
                 // #3601: how the key was quoted rides the same entry and
                 // survives the same way - `.zz = 1` leaves `"1": 3` alone -
                 // and is dropped on the same terms (`fresh_write`).
+                let mut has_key_meta = false;
                 if let CommentTree::Object(_, _, pristine_keys) = pristine_tree {
                     let held = pristine_keys.get(k).filter(|_| !fresh_write);
                     let carried = held
@@ -2494,8 +2549,15 @@ pub(super) fn reconcile_presentation_at_depth(
                         .and_then(|meta| meta.carried_over(is_absent_null(r_v), true));
                     if let Some(meta) = carried {
                         key_comments.insert(k.to_owned(), meta);
+                        has_key_meta = true;
                     }
                 }
+                if !sparse || has_key_meta || !is_silent_tree(&child) {
+                    fields.insert(k.to_owned(), child);
+                }
+            }
+            if sparse && own_meta.is_empty() && key_comments.is_empty() && fields.is_empty() {
+                return CommentTree::Silent(SilentKind::Object);
             }
             CommentTree::object(own_meta, fields, key_comments)
         }
@@ -2534,7 +2596,7 @@ pub(super) fn reconcile_presentation_at_depth(
             .then(|| pristine_tree.at_index(0).style())
             .filter(|style| matches!(*style, "single" | "double" | "literal" | "folded"));
             let slot_targets = descend_index(targets, r_items.len());
-            let items = r_items
+            let items: Vec<CommentTree> = r_items
                 .iter()
                 .enumerate()
                 .map(|(i, r_v)| {
@@ -2546,6 +2608,7 @@ pub(super) fn reconcile_presentation_at_depth(
                             r_v,
                             &child_targets,
                             depth + 1,
+                            sparse,
                         ),
                         None => match appended_style {
                             Some(style) if i >= p_items.len() => {
@@ -2556,6 +2619,9 @@ pub(super) fn reconcile_presentation_at_depth(
                     }
                 })
                 .collect();
+            if sparse && own_meta.is_empty() && items.iter().all(is_silent_tree) {
+                return CommentTree::Silent(SilentKind::Array);
+            }
             CommentTree::array(own_meta, items)
         }
         // A kind change (container <-> scalar, or Object <-> Array) is a

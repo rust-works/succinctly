@@ -1511,16 +1511,18 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let keep_merge_tree = !succinctly::yaml::merge_anchor_to_spec()
         && (succinctly::yaml::may_hold_merge_keys(cursor) || prints_loaded_document(expr));
     let snapshot_overridden = pristine_override.is_some();
-    let presentation_sync_ctx = match ((need_comments || writes_tag(expr) || keep_merge_tree)
-        && is_alias_sensitive_assign(expr))
-    .then(|| match pristine_override {
+    let takes_snapshot =
+        (need_comments || writes_tag(expr) || keep_merge_tree) && is_alias_sensitive_assign(expr);
+    let pruned = takes_snapshot && !snapshot_overridden && prune_silent_subtrees();
+    let sparse_fields = pruned && uses_sparse_presentation(expr);
+    let presentation_sync_ctx = match takes_snapshot.then(|| match pristine_override {
         Some(sub) => Ok(sub),
         // #6955: such a write only reconciles against the snapshot, a field at a time by its key,
         // so the silent scalars of a record that says something need no entry.
-        None if prune_silent_subtrees() && writes_literal_to_one_path(expr) => {
+        None if sparse_fields => {
             to_owned_with_comments_sparse::<_, YqSemantics>(&cursor.value(), Some(&cursor))
         }
-        None if prune_silent_subtrees() => {
+        None if pruned => {
             to_owned_with_comments_pruned::<_, YqSemantics>(&cursor.value(), Some(&cursor))
         }
         None => to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)),
@@ -1670,7 +1672,11 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                                 );
                             }
                         }
-                        reconcile_presentation(pristine, tree, &v, &write_targets)
+                        if sparse_fields {
+                            reconcile_presentation_sparse(pristine, tree, &v, &write_targets)
+                        } else {
+                            reconcile_presentation(pristine, tree, &v, &write_targets)
+                        }
                     })
                 });
         if let Some((pristine, _)) = presentation_sync_ctx.as_ref().filter(|_| lone_write) {
@@ -1735,7 +1741,12 @@ pub(super) fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             // `to_owned_with_comments` itself (#2795 PR B review), since
             // the write path's pristine snapshot (`presentation_sync_ctx`
             // above) needs the exact same rule and was missing it.
-            to_owned_with_comments::<_, YqSemantics>(&c.value(), Some(c)).map(|(v, comments)| {
+            let owned = if presentation_sync_ctx.is_none() && !has_aliases && !keep_merge_tree {
+                to_owned_with_comments_sparse::<_, YqSemantics>(&c.value(), Some(c))
+            } else {
+                to_owned_with_comments::<_, YqSemantics>(&c.value(), Some(c))
+            };
+            owned.map(|(v, comments)| {
                 let comments = without_scalar_root_head_after_bom(c, &v, comments);
                 (v, comments)
             })
