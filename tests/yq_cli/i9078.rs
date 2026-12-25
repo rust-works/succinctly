@@ -70,9 +70,12 @@ fn a_bare_operator_that_nothing_traverses_9078() -> Result<()> {
         "length.b = 1",
         "length()[0]",
         "tag()[]",
-        ".a | parent()[0]",
-        ".a | to_xml()[\"b\"]",
-        ".a | to_json().b",
+        "parent()[0]",
+        ".a | to_json(0).b",
+        ".a | to_json(0)[0]",
+        ".a | to_yaml(2).b",
+        ".a | to_xml(2).b",
+        ".a | to_xml(2)[0]",
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
         assert!(stdout.is_empty() && code != 0, "{filter}: {stderr}");

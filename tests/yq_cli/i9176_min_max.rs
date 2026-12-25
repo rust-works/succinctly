@@ -40,6 +40,10 @@ fn a_pipe_stage_9176() -> Result<()> {
         (".a | min().b[1:]", "1\n"),
         (".a | min().b?", "1\n"),
         (".s | min().[0].b", "8\n"),
+        (".s | min()[0].b", "8\n"),
+        (".s | max()[0].b", "9\n"),
+        (".s | min()[0].b[1:]", "8\n"),
+        (".s | min()[1].b", "1\n"),
         (".s[] | min().b", "8\n1\n"),
         (". | min().a.b", "1\n"),
         (".m | max().b", "6\n"),
@@ -112,19 +116,51 @@ fn a_value_written_9176() -> Result<()> {
         (".a.s += (.a | max().b) | .a.s", "7\n"),
         (".a.s -= (.a | min().b) | .a.s", "3\n"),
         (".q = \"\\(.a | min().b)\" | .q", "\"1\"\n"),
+        (".q = (.a | min().b + [0]) | .q", "0\n"),
+    ])
+}
+
+/// Arithmetic, `//` and comparison chains with context-free constant right-hand sides fold into
+/// `min()` / `max()`, matching yq's precedence and right-folding.
+#[test]
+fn a_constant_binary_chain_9176() -> Result<()> {
+    answers(&[
+        (".a | min().b + 1", "1\n"),
+        (".a | min().b + 0", "0\n"),
+        (".a | min().b + [0]", "0\n"),
+        (".a | max().b + [9]", "9\n"),
+        (".a | min().b + [0] + [-5]", "-5\n"),
+        (".a | min().b - [1]", "2\n"),
+        (".a | min().b - [1] - [2]", "2\n"),
+        (".a | min().b // 3", "1\n"),
+        (".a | min().nope // [9, 5]", "5\n"),
+        (".a | min().b == 1", ""),
+        (".a | min().b == [3, 1, 2]", ""),
+        (".a | min().b + [0] == [3, 1, 2, 0]", ""),
+        (".s | min()[0].b + [0]", "0\n"),
+        (".a | min().b + [0] | . + 1", "1\n"),
+        (".a | (min().b + [0], 9)", "0\n9\n"),
+        (".a | (min().b + [0]) == 0", "true\n"),
     ])
 }
 
 #[test]
 fn elsewhere_the_traversal_is_refused_9176() -> Result<()> {
     for filter in [
-        // Read another way by yq, which takes the operator that follows into `min`.
-        ".a | min().b + 1",
-        ".a | min().b == 1",
-        ".a | min().b // 3",
+        // Read another way by yq, which evaluates non-constant RHSs on the outer input or binds
+        // assignments / `as` inside `min`.
+        ".a | min().b + .c.b",
+        ".a | min().b + [1, .s]",
+        ".a | min().b == .c.b",
+        ".a | min().b // .c.b",
         ".a | min().b as $x | $x",
         ".a | min().b = 5",
         ".a | min().b |= 5",
+        ".a | min().b + [0] = 5",
+        ".a | min().b + [0] |= 5",
+        ".a | min().b + [0] as $x | $x",
+        "(.a | min().b + [0]) = 5",
+        "del(.a | min().b + [0])",
         ".a | min().b style = \"double\"",
         // No operand before it, or one from outside the enclosing brackets.
         "min().b",

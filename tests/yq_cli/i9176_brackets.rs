@@ -30,7 +30,43 @@ fn a_bracket_applies_to_the_operators_input_9176() -> Result<()> {
     answers(".a | min()[0]", "1\n")?;
     answers(".a | to_string()[0]", "\"[3, 1, 4]\"\n")?;
     answers(".a | tag()[0]", "\"!!seq\"\n")?;
-    answers(".a | @json()[0]", "\"[3,1,4]\"\n")
+    answers(".a | @json()[0]", "\"[3,1,4]\"\n")?;
+    answers(".a | to_json()[0]", "\"[\\n  3,\\n  1,\\n  4\\n]\\n\"\n")?;
+    answers(".a | tojson()[0]", "\"[\\n  3,\\n  1,\\n  4\\n]\\n\"\n")?;
+    answers(".a | to_yaml()[0]", "\"[3, 1, 4]\\n\"\n")?;
+    answers(
+        ".a | to_json()[0] + \"!\"",
+        "\"[\\n  3,\\n  1,\\n  4\\n]\\n!\"\n",
+    )?;
+    answers(".a | parent()[0]", "[[3,1,4],[2]]\n")?;
+    answers(".a | parent()[0] + [9]", "[[3,1,4],[2],9]\n")?;
+    answers(".a | (parent()[0], length)", "[[3,1,4],[2]]\n3\n")?;
+    // Constant-RHS binary chains fold into `min()` / `max()`.
+    answers(".a | min()[0] + 1", "1\n")?;
+    answers(".a | min()[0] + 0", "0\n")?;
+    answers(".a | min()[0] + [0]", "0\n")?;
+    answers(".a | max()[0] + 9", "9\n")?;
+    answers(".a | max()[0] == 1", "")?;
+    answers(".a | min()[0] // 9", "1\n")?;
+    answers(".a | min()[9] // [9, 5]", "5\n")
+}
+
+/// Codecs and `parent()` with map keys in brackets.
+#[test]
+fn map_brackets_on_codecs_and_parent_9176() -> Result<()> {
+    let doc = "m: {b: {k: 7}, s: 4}\n";
+    for (filter, expected) in [
+        (".m | to_xml()[\"b\"]", "\"<k>7</k>\\n\"\n"),
+        (".m | to_json()[\"b\"]", "\"{\\n  \\\"k\\\": 7\\n}\\n\"\n"),
+        (".m | to_yaml()[\"b\"]", "\"{k: 7}\\n\"\n"),
+        (".m | parent()[\"b\"]", "{\"b\":{\"k\":7},\"s\":4}\n"),
+        (".m | parent()[\"b\"].s", "4\n"),
+        (".m | parent()[\"b\"].k", "null\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!((stdout.as_str(), code), (expected, 0), "{filter}: {stderr}");
+    }
+    Ok(())
 }
 
 /// What follows the brackets is read on the operator's answer.
@@ -74,19 +110,26 @@ fn an_operator_after_the_brackets_9176() -> Result<()> {
 #[test]
 fn what_is_not_modelled_stays_refused_9176() -> Result<()> {
     for filter in [
-        // yq answers these.
-        ".a | min()[0] + 1",
-        ".a | max()[0] == 1",
-        ".a | min()[0] // 9",
+        // yq answers these (non-constant RHS or computed key).
+        ".a | min()[0] + length",
+        ".a | min()[0] + .[1]",
         ".a | length()[.k]",
-        ".a | parent()[0]",
-        ".a | to_json()[0]",
         // yq answers these too: expressions that write.
         "(.a | length()[0]) = 9",
         ".a | length()[0] += 1",
         "del(.a | length()[0])",
-        // Refused by yq too.
+        "(.a | parent()[0]) = 9",
+        "del(.a | parent()[0])",
+        "(.a | to_json()[0]) = \"x\"",
+        // Refused by yq too (or runtime-refused indexing an array with `.b`).
         "length()[0]",
+        "parent()[0]",
+        "to_json()[0]",
+        "to_yaml()[0]",
+        "to_xml()[0]",
+        ".a | to_json(0)[0]",
+        ".a | to_yaml(2)[0]",
+        ".a | to_xml(2)[0]",
         ".a | min()[0].b",
         ".a | length()[:1]",
         ".a | length()[ :1]",
