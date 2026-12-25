@@ -1,12 +1,13 @@
-//! The right side of `=` and `op=` reads a slice and the `length` of an alias node as yq does
-//! (#8519): the node itself, which has no members, and not its anchor's value.
+//! The right side of `=` and `op=` reads a slice, `length`, `tag`, `type`, `kind`, and literal-key
+//! `has` of an alias node as yq does (#8519): the node itself, which has no members, and not its
+//! anchor's value.
 //!
 //! Every answer is yq v4.53.3's, except in [`what_is_not_read_as_yq_yet_8519`].
 
 use crate::{run_yq_stdin, run_yq_stdin_with_stderr};
 use anyhow::Result;
 
-const DOC: &str = "a: &x [1, 2, 3]\nb: *x\ns: &s hello\nt: *s\nn: &n\nu: *n\nm: {k: *x, l: [*x, 3]}\nc: z\ni: 5\n";
+const DOC: &str = "a: &x [1, 2, 3]\nb: *x\ns: &s hello\nt: *s\nn: &n\nu: *n\no: &o {p: 1}\nq: *o\nm: {k: *x, l: [*x, 3]}\nc: z\ni: 5\n";
 
 const JSON: &[&str] = &["-o=json", "-I=0"];
 
@@ -126,10 +127,130 @@ fn a_node_that_is_no_alias_is_read_as_before_8519() -> Result<()> {
 fn what_is_not_read_as_yq_yet_8519() -> Result<()> {
     assert_answers(&[
         (".i = 1 | .c = .b[1:] | .c", "[2,3]"),
+        (".i = 1 | .c = (.b | kind) | .c", "\"seq\""),
         ("(.b, .c) = .b[1:] | .b", "[2,3]"),
+        (".c = (.b | has(0 + 0)) | .c", "true"),
     ])?;
     let merged = "a: &x [1, 2]\nb: *x\no: &o {j: 7}\nn: {<<: *o}\n";
     let (out, _) = run_yq_stdin(".c = (.b | length) | .c", merged, JSON)?;
     assert_eq!(out, "2\n");
+    Ok(())
+}
+
+#[test]
+fn a_right_side_reads_alias_builtins_8519() -> Result<()> {
+    assert_answers(&[
+        // Across alias targets (seq, str, null, map, nested, indexed).
+        (".c = (.b | tag) | .c", "\"\""),
+        (".c = (.b | type) | .c", "\"\""),
+        (".c = (.b | kind) | .c", "\"alias\""),
+        (".c = (.b | has(0)) | .c", "false"),
+        (".c = (.b | has(\"0\")) | .c", "false"),
+        (".c = (.t | tag) | .c", "\"\""),
+        (".c = (.t | type) | .c", "\"\""),
+        (".c = (.t | kind) | .c", "\"alias\""),
+        (".c = (.t | has(0)) | .c", "false"),
+        (".c = (.u | tag) | .c", "\"\""),
+        (".c = (.u | type) | .c", "\"\""),
+        (".c = (.u | kind) | .c", "\"alias\""),
+        (".c = (.u | has(0)) | .c", "false"),
+        (".c = (.q | tag) | .c", "\"\""),
+        (".c = (.q | type) | .c", "\"\""),
+        (".c = (.q | kind) | .c", "\"alias\""),
+        (".c = (.q | has(\"p\")) | .c", "false"),
+        (".c = (.q | has((\"p\"))) | .c", "false"),
+        (".c = (.q | has(null)) | .c", "false"),
+        (".c = (.b | has(true)) | .c", "false"),
+        (".c = (.b | has(1.5)) | .c", "false"),
+        (".c = (.m.k | tag) | .c", "\"\""),
+        (".c = (.m.k | type) | .c", "\"\""),
+        (".c = (.m.k | kind) | .c", "\"alias\""),
+        (".c = (.m.k | has(0)) | .c", "false"),
+        (".c = (.m.l[-2] | tag) | .c", "\"\""),
+        (".c = (.m.l[-2] | kind) | .c", "\"alias\""),
+        (".c = (.m.l[-2] | has(0)) | .c", "false"),
+        // Piped, chained, inside containers, arithmetic, comparisons, and boolean ops.
+        (".c = (.b | tag | length) | .c", "0"),
+        (".c = (.b | kind | .[1:]) | .c", "\"lias\""),
+        (".c = (.q | has(\"p\") | not) | .c", "true"),
+        (".c = ((.q | has(\"p\")) | not) | .c", "true"),
+        (
+            ".c = (.b | [tag, type, kind, length, has(0)]) | .c",
+            "[\"\",\"\",\"alias\",0,false]",
+        ),
+        (".c = (.b | [tag, .[0]]) | .c", "[\"\",1]"),
+        (
+            ".c = (.m | {\"t\": (.k | tag), \"y\": (.k | type), \"k\": (.k | kind), \"h\": (.k | has(0))}) | .c",
+            "{\"t\":\"\",\"y\":\"\",\"k\":\"alias\",\"h\":false}",
+        ),
+        (".c = ((.b | tag) + \"x\") | .c", "\"x\""),
+        (".c = ((.b | kind) + \"!\") | .c", "\"alias!\""),
+        (".c = ((.q | has(\"p\")) and true) | .c", "false"),
+        (".c = (.b | tag | . == \"\") | .c", "true"),
+        (".c = (.b | {(kind): 1}) | .c", "{\"alias\":1}"),
+        (".c = (.b | has(0) and true) | .c", "false"),
+        // Non-alias controls.
+        (
+            ".c = (.a | [tag, type, kind, length, has(0), has(3)]) | .c",
+            "[\"!!seq\",\"!!seq\",\"seq\",3,true,false]",
+        ),
+        (
+            ".c = (.o | [tag, type, kind, has(\"p\"), has(\"q\")]) | .c",
+            "[\"!!map\",\"!!map\",\"map\",true,false]",
+        ),
+        (
+            ".c = (.s | [tag, type, kind]) | .c",
+            "[\"!!str\",\"!!str\",\"scalar\"]",
+        ),
+        (
+            ".c = (.n | [tag, type, kind]) | .c",
+            "[\"!!null\",\"!!null\",\"scalar\"]",
+        ),
+        (".c = (.m | has(\"k\")) | .c", "true"),
+        // Alias target itself and below a stage.
+        (".b = (.b | kind) | [.a, .b]", "[[1,2,3],\"alias\"]"),
+        (
+            ".m | .l[1] = (.k | kind)",
+            "{\"k\":[1,2,3],\"l\":[[1,2,3],\"alias\"]}",
+        ),
+        // Compound and multi-target writes.
+        (".i += (.b | tag) | .i", "\"5\""),
+        (".c += (.b | kind) | .c", "\"zalias\""),
+        ("(.c, .i) = (.b | kind) | [.c, .i]", "[\"alias\",\"alias\"]"),
+    ])?;
+    // `has` argument errors are not swallowed by the alias rewrite.
+    for filter in [
+        ".c = (.b | has(error(\"boom\")))",
+        ".c = [(.b | tag), (.b | has(error(\"boom\")))]",
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
+        assert_eq!(
+            (out.as_str(), err.lines().next(), code),
+            ("", Some("Error: boom"), 1),
+            "{filter}"
+        );
+    }
+    // Rewritten `tag`/`kind`/`has` values combined with an alias still trigger #9511.
+    for (filter, want) in [
+        (
+            ".c = ((.b | tag) + .b)",
+            "Error:  () cannot be added to a !!str ()",
+        ),
+        (
+            ".c = ((.b | kind) + .b)",
+            "Error:  () cannot be added to a !!str ()",
+        ),
+        (
+            ".c = ((.q | has(\"p\")) + .q)",
+            "Error:  () cannot be added to a !!bool ()",
+        ),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
+        assert_eq!(
+            (out.as_str(), err.lines().next(), code),
+            ("", Some(want), 1),
+            "{filter}"
+        );
+    }
     Ok(())
 }
