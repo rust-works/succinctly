@@ -144,6 +144,11 @@ fn test_9201_update_body_and_post_navigation_reads_follow_the_written_anchor() -
                 ".c as $v | .a[0] = 7 | .z | $v | [., alias, line, path]",
                 "[[7,2],\"x\",2,[\"c\"]]\n",
             ),
+            // Mutating the anchor inside its own update body is seen by `$v` in that same body.
+            (
+                ".c as $v | .a[0] = 7 | .a |= (.[0] = 9 | $v[0])",
+                "{\"a\":9,\"c\":9,\"e\":{\"p\":1,\"q\":[4]},\"f\":{\"p\":1,\"q\":[4]},\"l\":[9,{\"p\":1,\"q\":[4]}],\"s\":1,\"t\":1,\"z\":0}\n",
+            ),
             // Bound to the anchor itself: stays snapshot `1`.
             (
                 ".a as $v | .a[0] = 7 | .z |= $v[0]",
@@ -223,12 +228,6 @@ fn test_9201_recorded_limitations() -> Result<()> {
             (
                 ".c as $v | with(select($v[0] == 1); .a[0] = 7) | $v[0]",
                 "1\n",
-            ),
-            // yq: `{"a":9,"c":9,...}`. Mutating the anchor inside its own update body is not seen
-            // by `$v` in that same body.
-            (
-                ".c as $v | .a[0] = 7 | .a |= (.[0] = 9 | $v[0])",
-                "{\"a\":7,\"c\":7,\"e\":{\"p\":1,\"q\":[4]},\"f\":{\"p\":1,\"q\":[4]},\"l\":[7,{\"p\":1,\"q\":[4]}],\"s\":1,\"t\":1,\"z\":0}\n",
             ),
         ],
     )?;
