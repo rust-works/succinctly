@@ -7377,6 +7377,9 @@ What remains of that:
   An owned value cannot tell that literal from a `{}` of the document, an emptied mapping (`{"a": 1} | del(.a)`) or a `[]`, which have no text in yq either.
 - A key that a tag makes a null or a bool (`!!null x`, `!!bool True`) is that value with its text since #8734 where the node is read (`has($k)`, `to_string`), and without it wherever an owned value is compared or built from: after `(.[] | key) as $k`, `$k == "True"` is `false`, `{($k): 1}` is `{"true": 1}`, and `.new = $k` writes `true`, where yq has `true`, `{"True": 1}` and `!!bool True`.
   The untagged key `True` agrees with yq on all of these since ADR-0028 P3 (#2802).
+  `keys` written straight to JSON output is the exception since [#9225](https://github.com/rust-works/succinctly/issues/9225): it reads a key under `!!int`, `!!float`, `!!bool`, `!!null` or a local tag as it reads a value, so `!!bool abc: 1` prints `[false]` and `!!int 1.5: 1` is yq's `ParseInt` error.
+  Every other reader of such a key list still has the text (`keys | .[0]`, `[keys]`, `to_entries`, and `keys` under a flag that leaves the streaming route, such as `--arg`), so `keys | .[0] | . == false` is `false` over `!!bool 1: 1` where yq answers `true`.
+  On that JSON route `!t false` is `false` where yq writes `true`, `!t "1"` is `"1"` where yq writes `1`, and a tagged empty key stays `""` where yq writes `!!null ""` as `null`.
   A value tagged that way (`a: !!bool True`) has the same gap, so it is not the key's to close: the value has to carry its text, which is [ADR-0028](../../adrs/adr-0028.md)'s tagged-form phase ([#6292](https://github.com/rust-works/succinctly/issues/6292)).
   Binding the text at the key alone would have `.new = $k` write a bare `True` for `!!bool True` and the string `x` for `!!null x`.
 

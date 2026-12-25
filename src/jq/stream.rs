@@ -820,6 +820,21 @@ fn stream_json_string<W: core::fmt::Write>(
     out.write_char('"')
 }
 
+/// Whether a key's explicit tag has yq's JSON encoder read its text as another type (#9225).
+///
+/// A core scalar tag or a local one does; `!!str`, `!!binary`, `!!map` and the like leave the text
+/// a string.
+fn key_tag_retypes<C: DocumentCursor>(cursor: &C) -> bool {
+    cursor.explicit_tag_of_non_alias().is_some_and(|tag| {
+        let tag = crate::yaml::reported_tag(tag);
+        matches!(tag.as_str(), "!!int" | "!!float" | "!!bool" | "!!null")
+            || (tag.len() > 1
+                && tag.starts_with('!')
+                && !tag.starts_with("!!")
+                && !tag.starts_with("!<"))
+    })
+}
+
 /// Stream a `DocumentFields`' keys (`keys_unsorted`) as a JSON array without
 /// an intermediate `Vec<String>`/`OwnedValue::Array` (#685).
 ///
@@ -884,6 +899,18 @@ pub fn stream_lazy_keys_json<W: core::fmt::Write, F: DocumentFields>(
             write_indent(out, indent.width, indent.unit)?;
         }
         match &key {
+            // #9225: yq's encoder reads such a key's text through its tag, as it reads a value's.
+            OwnedValue::String(text) if !text.is_empty() && key_tag_retypes(&cursor) => {
+                match cursor.stream_json(out, IndentSpec::COMPACT, false, JsonConvention::Preserve)
+                {
+                    Ok(()) => {}
+                    Err(StreamFailure::Fmt) => return Err(core::fmt::Error),
+                    Err(StreamFailure::Decode(e)) => {
+                        *error = Some(e);
+                        break;
+                    }
+                }
+            }
             OwnedValue::String(key) => stream_json_string(out, key, write_json_body_yq)?,
             typed => stream_owned_value_json(typed, out, 0, 0, ' ', false)?,
         }
