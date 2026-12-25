@@ -1214,6 +1214,12 @@ impl EvalError {
         )
     }
 
+    /// Construct an uncatchable [`ErrorKind::GuessedPathRefusal`] error (#9645).
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn guessed_path_refusal(msg: impl Into<String>) -> Self {
+        Self::with_kind(msg, ErrorKind::GuessedPathRefusal)
+    }
+
     /// The signal `|=`'s update filter raises when a `?//` retry past its
     /// first output yields nothing (#3663): jq's `_modify` `reduce` then ends
     /// with no state, so its whole accumulator is `null` from that path on.
