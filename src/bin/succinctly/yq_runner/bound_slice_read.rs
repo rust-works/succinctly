@@ -110,10 +110,12 @@ fn sliced_base(source: &Expr) -> Option<Vec<OwnedValue>> {
 
 /// Whether the targets of `writes` name every node they change, and running them has no effect.
 ///
-/// They call no `def`, and none has another write in its right side.
+/// They call no `def`, none has another write in its right side, and none holds a `select` or
+/// `empty`, which can leave the read no document: yq answers `$s[0]` there with every element.
 fn writes_are_plain(writes: &Expr) -> bool {
     !condition_has_effect(writes)
         && !calls_a_def(writes)
+        && !jq::walk::contains_builtin(writes, |b| matches!(b, Builtin::Select(_) | Builtin::Empty))
         && !jq::walk::any_subexpr(writes, &mut |e| match e {
             Expr::Assign { value: right, .. }
             | Expr::Update { filter: right, .. }
@@ -193,8 +195,9 @@ fn slice_outlives_writes<W: AsRef<[u64]> + Clone>(
 /// `.a[1:] as $s | .b = 1 | $s[0] | path` on a document with aliases (#9141).
 ///
 /// `$s` ignores its input, so the stages from it on are run on the document as it was bound, where
-/// each element still has its place and its metadata. The writes run first, for what they report;
-/// how many documents they answer does not matter, as yq's `$s` answers once.
+/// each element still has its place and its metadata. The writes run first, for what they report.
+/// [`writes_are_plain`] refuses those that may answer no document, over which `$s[0]` is every
+/// element of the slice, not its first.
 ///
 /// `None` leaves the filter to the routes after this one: any other shape, or a write that an alias
 /// in the slice shows ([`slice_outlives_writes`]).

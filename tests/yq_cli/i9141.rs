@@ -109,7 +109,8 @@ fn a_slice_with_no_alias_reads_its_nodes_after_any_write_9141() -> Result<()> {
 /// Shapes that the document as it was bound cannot answer, or that are not followed.
 ///
 /// A write that an alias in the slice shows, a read of the written document, a stage outside the
-/// list, and a source that is not a slice.
+/// list, a source that is not a slice, and a `select` that leaves a document out, over which yq
+/// answers `$s[0]` with every element.
 #[test]
 fn filters_left_to_the_other_routes_9141() -> Result<()> {
     check(
@@ -128,6 +129,14 @@ fn filters_left_to_the_other_routes_9141() -> Result<()> {
             (".a as $s | .b = 1 | $s | length", "5"),
             ("(.a[1:] | .[0]) as $s | .b = 1 | $s.p", "1"),
         ],
+    )?;
+    check(
+        "x: &v 1\na: [0, {p: 1}, 2]\nb: *v\n---\nx: &v 2\na: [5, {p: 2}, 6]\nb: *v\n",
+        JSON,
+        &[(
+            ".a[1:] as $s | select(.x == 1) | .c = 9 | $s[0]",
+            "{\"p\":1}\n{\"p\":2}\n6",
+        )],
     )
 }
 
