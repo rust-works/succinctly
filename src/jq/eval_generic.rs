@@ -10949,6 +10949,37 @@ fn eval_bridged_yq_presentation<'a>(
     full_eval::<Vec<u64>, YqSemantics>(expr, cursor)
 }
 
+/// Sink-route twin of [`eval_bridged_yq_presentation`] for `eval::owned_bridge` (#9171), keeping
+/// element handles when a bridged construction stage runs inside `as`/`,`/`if` (`1 as $i |
+/// .a[$i:] | [.[0]]`, `[.a[]] as $b | $b[1:] | [.[0]]`).
+#[cold]
+#[inline(never)]
+pub(crate) fn try_eval_each_bridged_yq_presentation(
+    expr: &Expr,
+    cursor: crate::json::light::JsonCursor<'_, Vec<u64>>,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Option<Flow> {
+    if !(crate::jq::presentation_src::is_open()
+        && super::presentation_bridge::has_document(cursor.doc_text().as_ptr() as usize)
+        && bridged_presentation_shape(expr)
+        && !takes_input_queue_bridge(expr))
+    {
+        return None;
+    }
+    let mut escape = None;
+    let flow = eval_each_generic::<YqSemantics, _>(
+        expr,
+        cursor.value(),
+        false,
+        Some(cursor),
+        &mut |item| match generic_item_into_owned::<_, YqSemantics>(item) {
+            Ok(v) => sink(v),
+            Err(ctrl) => stop_with_escape(&mut escape, ctrl),
+        },
+    );
+    Some(resume_from_escape(escape, flow))
+}
+
 /// Materialize `value` (with its `cursor`, if any) and hand `expr` to the
 /// full `OwnedValue` evaluator -- the "give up on the cursor-native path"
 /// bridge every deferring native arm ends in.
@@ -46755,7 +46786,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
         // #7141: keep the cursor node for `[2^63, 2^64)` and invalid `!!int` scalars via
         // `S::KeptNode` (0 bytes in jq mode) before `generic_item_into_owned` discards it.
         let outer_int = fanout_int_node::<V, S>(&outer_item);
-        let outer_val = match generic_item_into_owned::<_, S>(outer_item) {
+        let outer_val = match fanout_operand_into_owned::<V, S>(&rules, outer_item) {
             Ok(v) => v,
             Err(control) => return abort.stop_with_downstream(Flow::Escaped(control)),
         };
@@ -46765,7 +46796,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
             abort.begin();
             inner_seen.set(inner_seen.get() + 1);
             let inner_int = fanout_int_node::<V, S>(&inner_item);
-            let inner_val = match generic_item_into_owned::<_, S>(inner_item) {
+            let inner_val = match fanout_operand_into_owned::<V, S>(&rules, inner_item) {
                 Ok(v) => v,
                 Err(control) => return abort.stop_with_downstream(Flow::Escaped(control)),
             };
@@ -46950,6 +46981,51 @@ fn push_empty_operand_result<V: DocumentValue, S: EvalSemantics>(
     v: OwnedValue,
 ) -> Demand {
     sink.push(fanout_result::<V, S>(rules, left_node, outer_val, v, true))
+}
+
+/// Convert a fanout operand to [`OwnedValue`], stamping document sequence element handles on yq
+/// `+` operands under the open presentation gate so `.a[1:] + .b` and `.b + .a[1:]` keep both
+/// sides' presentation (#9171).
+#[inline]
+fn fanout_operand_into_owned<V: DocumentValue, S: EvalSemantics>(
+    rules: &BinaryFanoutRules,
+    item: GenericItem<V>,
+) -> Result<OwnedValue, Control> {
+    if S::TAG == EvalTag::Yq
+        && rules.keeps_left_node
+        && matches!(rules.empty, Some(EmptyOperandOp::Arith(ArithOp::Add)))
+    {
+        if let GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) = &item {
+            if let Some(res) = stamped_add_array_cursor::<V>(*c) {
+                return res;
+            }
+        }
+    }
+    generic_item_into_owned::<_, S>(item)
+}
+
+/// Under yq's open presentation gate, convert a YAML document sequence cursor operand of `+`
+/// with per-element handles so [`concat_with_elem_sources`] keeps both operands' presentation
+/// (#9171). Declines JSON/bridged cursors (`cursor.kind().is_none()`, whose `NodeSource`
+/// `to_owned_cursor` already recovers), aliases, `!!null` sequences, non-arrays, and empty arrays.
+#[cold]
+#[inline(never)]
+fn stamped_add_array_cursor<V: DocumentValue>(
+    cursor: V::Cursor,
+) -> Option<Result<OwnedValue, Control>> {
+    if cursor.kind().is_none() || cursor.is_alias() {
+        return None;
+    }
+    let val = cursor.value();
+    if yq_null_tagged_container::<YqSemantics, V>(&val, Some(&cursor)) {
+        return None;
+    }
+    let elements = val.as_array()?;
+    elements.uncons_cursor()?;
+    Some(
+        stamped_document_slice::<YqSemantics, V>(&elements, None, None, true)
+            .map_err(Control::Error),
+    )
 }
 
 /// The left operand's scalar node for [`fanout_result`], as [`EvalSemantics::KeptNode`] keeps

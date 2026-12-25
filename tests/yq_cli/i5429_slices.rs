@@ -305,14 +305,16 @@ fn test_a_slice_of_a_built_sequence_keeps_its_handles_5429() -> Result<()> {
     )
 }
 
-/// Recorded in `docs/compliance/yq/limitations.md`: a slice of a built sequence that a
-/// construction holds, read back by a later stage, prints plain (yq: `- "two" # two`,
-/// `- !!str three`).
+/// #9171: a slice of a built sequence that a construction holds, read back by a later stage,
+/// now keeps its elements' handles (yq: `- "two" # two`, `- !!str three`).
 #[test]
-fn test_a_held_slice_of_a_built_sequence_through_a_stage_prints_plain_5429() -> Result<()> {
+fn test_a_held_slice_of_a_built_sequence_through_a_stage_keeps_presentation_5429() -> Result<()> {
     check(
         SEQ3,
-        &[("[.a[]] as $b | [$b[1:]] | .[0]", "- two\n- three\n")],
+        &[(
+            "[.a[]] as $b | [$b[1:]] | .[0]",
+            "- \"two\" # two\n- !!str three\n",
+        )],
     )
 }
 
