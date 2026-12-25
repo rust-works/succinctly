@@ -2795,7 +2795,7 @@ pub(crate) struct DeleteRemovals {
 pub mod alias_identity {
     use super::{
         any_subexpr, array_slot, index_component_value, unwrap_paren, yq_field_name_as_index,
-        yq_scalar_text, Builtin, LoadKind, YqSemantics,
+        yq_scalar_text, ArithOp, AssignOp, Builtin, LoadKind, ObjectKey, YqSemantics,
     };
     use super::{
         assert_value_tree_depth, existing_slot_mut, get_value_at_path, propagate_anchor_writes,
@@ -4648,6 +4648,7 @@ pub mod alias_identity {
     #[derive(Default)]
     pub(crate) struct RehomeMap {
         entries: Vec<RehomeEntry>,
+        prov_done: bool,
     }
 
     /// Resolution of one target path against a [`RehomeMap`] (#9014).
@@ -5200,7 +5201,7 @@ pub mod alias_identity {
         rehome: &mut RehomeMap,
         at_anchor: bool,
     ) {
-        if has_detachable_entries() {
+        if !rehome.prov_done && has_detachable_entries() {
             detach_replaced_exprs(pre, post, targets, Some(rehome), at_anchor);
         }
     }
@@ -9654,6 +9655,8 @@ pub mod alias_identity {
         /// `path |= filter`, for a filter that is not itself a shape-preserving write (that one
         /// is redirected onto the anchor, `Redirect::through_terminal`).
         Update(&'e Expr),
+        /// `path += value` / `path -= value`, with `value` read from the document root (#9491).
+        Compound(ArithOp, &'e Expr),
     }
 
     /// An alias group of the table, by its index in `groups` or in `external_groups`.
@@ -9737,7 +9740,9 @@ pub mod alias_identity {
         step: SeverStep<'_>,
         rehome: &mut RehomeMap,
     ) {
-        sever_rebound_impl(paths, step, Some(rehome));
+        if !core::mem::take(&mut rehome.prov_done) {
+            sever_rebound_impl(paths, step, Some(rehome));
+        }
     }
 
     #[inline(never)]
@@ -9788,20 +9793,12 @@ pub mod alias_identity {
                     value_source(rhs, step.source_doc, &slots)
                 }
             };
-            let copy_rhs = match step.rebind {
-                Rebind::Assign(rhs) => Some(rhs),
-                Rebind::Update(rhs) => {
-                    matches!(unwrap_paren(rhs), Expr::TrackedVar(_)).then_some(rhs)
-                }
-            };
-            let mut copied = Vec::new();
-            if let Some(rhs) = copy_rhs {
-                collect_copied(table, Some(step.source_doc), rhs, &[], &mut copied);
-            }
-            let (source, arith_src) = match step.rebind {
+            let (copy_rhs, source, arith_src) = match step.rebind {
+                Rebind::Compound(..) => return None,
                 // A variable is a node of the document wherever the filter runs, which `|=` then
                 // writes as `=` does (`.c |= $x`); any other read is relative to the target.
                 Rebind::Update(filter) => (
+                    matches!(unwrap_paren(filter), Expr::TrackedVar(_)).then_some(filter),
                     match (unwrap_paren(filter), source_of(filter)) {
                         (_, ValueSource::Built) => Some(ValueSource::Built),
                         (Expr::TrackedVar(_), src) => Some(src),
@@ -9815,9 +9812,13 @@ pub mod alias_identity {
                         && matches!(src, ValueSource::Read(None)))
                     .then(|| assign_arith_source(value, step.source_doc))
                     .flatten();
-                    (Some(src), arith)
+                    (Some(value), Some(src), arith)
                 }
             };
+            let mut copied = Vec::new();
+            if let Some(rhs) = copy_rhs {
+                collect_copied(table, Some(step.source_doc), rhs, &[], &mut copied);
+            }
             let replaced_merges = if table.merged_mappings.is_empty() {
                 Vec::new()
             } else if let Some(src) = match &source {
@@ -12442,6 +12443,369 @@ pub mod alias_identity {
         }
     }
 
+    type PT = Result<usize, usize>;
+    type PL = Vec<(Vec<OwnedValue>, PT)>;
+    type PR = Option<(OwnedValue, PL)>;
+
+    fn aliases_at(t: &AliasTable, p: &[OwnedValue]) -> PL {
+        let mut out = Vec::new();
+        for (i, (_, ms)) in t.groups.iter().enumerate() {
+            out.extend(
+                ms.iter()
+                    .filter(|x| path_starts_with(x, p))
+                    .map(|x| (x[p.len()..].to_vec(), Ok(i))),
+            );
+        }
+        for (i, ms) in t.external_groups.iter().enumerate() {
+            out.extend(
+                ms.iter()
+                    .filter(|x| path_starts_with(x, p))
+                    .map(|x| (x[p.len()..].to_vec(), Err(i))),
+            );
+        }
+        out
+    }
+
+    fn combine_prov(
+        op: ArithOp,
+        (lv, mut la): (OwnedValue, PL),
+        (rv, ra): (OwnedValue, PL),
+        did: &mut bool,
+    ) -> PR {
+        use ArithOp::{Add, Sub};
+        use OwnedValue::{Array, Int, Null, Object, String as Str};
+        let ok = |xs: &[(Vec<OwnedValue>, PT)]| xs.iter().all(|(r, _)| !r.is_empty());
+        let (out, reb) = match (op, &lv, &rv) {
+            (Add, Array(a), rv) if ok(&la) && (!matches!(rv, Array(_)) || ok(&ra)) => {
+                if !matches!(rv, Null) {
+                    let (off, arr) = (a.len() as i64, matches!(rv, Array(_)));
+                    for (mut r, tg) in ra {
+                        if let Some(Int(i)) = r.first_mut().filter(|_| arr) {
+                            *i += off;
+                        } else if !arr {
+                            r.insert(0, Int(off));
+                        }
+                        la.push((r, tg));
+                    }
+                }
+                (la, true)
+            }
+            (Add, Object(a), Object(b)) if ok(&la) && ok(&ra) => {
+                if a.has_shadows() || b.has_shadows() || super::keys_differ_by_type(a, b) {
+                    return None;
+                }
+                la.retain(|(r, _)| !matches!(r.first(), Some(Str(k)) if b.contains_key(&**k)));
+                la.extend(ra);
+                (la, true)
+            }
+            (Add | Sub, Null, Array(_) | Object(_)) if ok(&ra) => (ra, true),
+            (Sub, Array(a), Array(b)) if ok(&la) => {
+                let eq = super::array_subtract_elements_equal::<YqSemantics>;
+                let (mut ni, mut kept) = (0i64, Vec::new());
+                for x in a {
+                    kept.push((!b.iter().any(|y| eq(x, y))).then(|| {
+                        ni += 1;
+                        ni - 1
+                    }));
+                }
+                let xs = la.into_iter().filter_map(|(mut r, tg)| {
+                    let Int(i) = *r.first()? else { return None };
+                    r[0] = Int((*kept.get(usize::try_from(i).ok()?)?)?);
+                    Some((r, tg))
+                });
+                (xs.collect(), true)
+            }
+            _ => (Vec::new(), false),
+        };
+        *did |= reb;
+        let val = if op == Add {
+            super::arith_add::<YqSemantics>(lv, rv)
+        } else {
+            super::arith_sub::<YqSemantics>(lv, rv)
+        };
+        Some((val.ok()?, out))
+    }
+
+    fn eval_prov(
+        expr: &Expr,
+        ctx: (&OwnedValue, &AliasTable),
+        cur: (&OwnedValue, &[(Vec<OwnedValue>, PT)]),
+        depth: usize,
+        did: &mut bool,
+    ) -> PR {
+        use OwnedValue::{Int, Null, Object, String as Str};
+        if depth > 64 {
+            return None;
+        }
+        let ((root, tbl), (cur_v, cp)) = (ctx, cur);
+        match expr {
+            Expr::Paren(inner) => eval_prov(inner, ctx, cur, depth + 1, did),
+            Expr::Pipe(ps) => ps.iter().try_fold((cur_v.clone(), cp.to_vec()), |a, s| {
+                eval_prov(s, ctx, (&a.0, &a.1), depth + 1, did)
+            }),
+            Expr::Identity => Some((cur_v.clone(), cp.to_vec())),
+            Expr::Literal(lit) => Some((super::literal_to_owned(lit), Vec::new())),
+            Expr::TrackedVar(tv) => {
+                if let Some(YqBindSlot::Live(slot, st)) = &tv.yq_bind_slot {
+                    if st.writes == write_count()
+                        && !matches!(st.link, BoundLink::Computed(..))
+                        && bind_slot_value(root, slot) == Some(&tv.value)
+                    {
+                        let path: Vec<_> =
+                            slot.iter().map(bind_step_value).collect::<Option<_>>()?;
+                        return Some((tv.value.clone(), aliases_at(tbl, &path)));
+                    }
+                }
+                if let Some(bound) = bound_aliases_of(tv) {
+                    let mut out = PL::new();
+                    for (rel, orig, is_m) in bound.iter() {
+                        if *is_m {
+                            return None;
+                        }
+                        let hit = |pos: &Vec<OwnedValue>| position_key(pos).as_ref() == Some(orig);
+                        let tg: PT = tbl.orig_defs.iter().position(hit).map(Ok).or_else(|| {
+                            tbl.external_groups
+                                .iter()
+                                .position(|ms| ms.iter().any(hit))
+                                .map(Err)
+                        })?;
+                        out.push((rel.clone(), tg));
+                    }
+                    return Some((tv.value.clone(), out));
+                }
+                matches!(tv.yq_bind_slot, None | Some(YqBindSlot::Built(None)))
+                    .then(|| (tv.value.clone(), Vec::new()))
+            }
+            Expr::Array(in_) => {
+                let its = match unwrap_paren(in_) {
+                    Expr::Comma(ps) => ps.as_slice(),
+                    Expr::Builtin(Builtin::Empty) => &[],
+                    one => core::slice::from_ref(one),
+                };
+                let (mut vs, mut ps) = (Vec::new(), PL::new());
+                for (idx, it) in its.iter().enumerate() {
+                    let (val, prov) = eval_prov(it, ctx, cur, depth + 1, did)?;
+                    vs.push(val);
+                    ps.extend(prov.into_iter().map(|(mut rel, tg)| {
+                        rel.insert(0, Int(idx as i64));
+                        (rel, tg)
+                    }));
+                }
+                Some((OwnedValue::array_from(vs), ps))
+            }
+            Expr::Object(ents) => {
+                let (mut map, mut ps) = (ObjectMap::new(), PL::new());
+                for en in ents {
+                    let ObjectKey::Literal(key) = &en.key else {
+                        return None;
+                    };
+                    let (val, prov) = eval_prov(&en.value, ctx, cur, depth + 1, did)?;
+                    map.insert(key.clone(), val);
+                    ps.retain(
+                        |(rp, _)| !matches!(rp.first(), Some(Str(ek)) if &**ek == key.as_str()),
+                    );
+                    ps.extend(prov.into_iter().map(|(mut rel, tg)| {
+                        rel.insert(0, Str(key.as_str().into()));
+                        (rel, tg)
+                    }));
+                }
+                Some((Object(map), ps))
+            }
+            Expr::Field(_) | Expr::Index { .. } => {
+                let st = resolve_step_for_container(expr, Some(cur_v), false)?;
+                let np = match cp.iter().find_map(|(rp, tg)| rp.is_empty().then_some(*tg)) {
+                    Some(tg) => {
+                        let base = match tg {
+                            Ok(gi) => Some(&tbl.groups[gi].0),
+                            Err(ei) => tbl.external_groups[ei].first(),
+                        };
+                        base.map_or_else(Vec::new, |fr| aliases_at(tbl, &push_step(fr, st.clone())))
+                    }
+                    None => cp
+                        .iter()
+                        .filter_map(|(rp, tg)| {
+                            rp.split_first()
+                                .filter(|(hd, _)| hd.identical(&st))
+                                .map(|(_, tl)| (tl.to_vec(), *tg))
+                        })
+                        .collect(),
+                };
+                Some((child(Some(cur_v), &st).cloned().unwrap_or(Null), np))
+            }
+            Expr::Arithmetic {
+                op, left, right, ..
+            } if matches!(op, ArithOp::Add | ArithOp::Sub) => combine_prov(
+                *op,
+                eval_prov(left, ctx, cur, depth + 1, did)?,
+                eval_prov(right, ctx, cur, depth + 1, did)?,
+                did,
+            ),
+            _ => None,
+        }
+    }
+
+    fn unwrap_rhs(e: &Expr) -> Option<(Option<ArithOp>, &Expr)> {
+        use AssignOp::{Add, Sub};
+        match unwrap_paren(e) {
+            Expr::Assign { path, value } if super::is_root_path(path) => Some((None, value)),
+            Expr::Update { path, filter } if super::is_root_path(path) => unwrap_rhs(filter),
+            Expr::CompoundAssign {
+                op: o @ (Add | Sub),
+                path,
+                value,
+            } if super::is_root_path(path) => Some((Some(super::compound_arith_op(*o)), value)),
+            Expr::Assign { .. }
+            | Expr::Update { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. } => None,
+            other => Some((None, other)),
+        }
+    }
+
+    /// Re-homes aliases across a `+` / `-` container rebuild (#9491).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn apply_prov(
+        pre: &OwnedValue,
+        paths: &[Expr],
+        rebind: Option<Rebind<'_>>,
+        mut rm: Option<&mut RehomeMap>,
+    ) -> bool {
+        use ArithOp::{Add, Sub};
+        if let Some(m) = rm.as_deref_mut() {
+            m.prov_done = false;
+        }
+        let mut is_add = |x: &Expr| matches!(x, Expr::Arithmetic { op: Add | Sub, .. });
+        let (op, ex, root) = match rebind {
+            Some(Rebind::Compound(o @ (Add | Sub), v)) => (Some(o), v, true),
+            Some(Rebind::Assign(v)) if any_subexpr(v, &mut is_add) => (None, v, true),
+            Some(Rebind::Update(e)) => match unwrap_rhs(e) {
+                Some((o, x)) if o.is_some() || any_subexpr(x, &mut is_add) => (o, x, false),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let Some(tbl) = (!paths.is_empty())
+            .then(|| TABLE.with(|c| c.borrow().clone()))
+            .flatten()
+        else {
+            return false;
+        };
+        if tbl.groups.is_empty() && tbl.external_groups.is_empty() {
+            return false;
+        }
+        let eval_one = |path: &Expr| -> Option<(Vec<OwnedValue>, PL)> {
+            let dst = concrete_steps(path, pre)?;
+            if tbl.link_of(&position_key(&dst)?).is_some() {
+                return None;
+            }
+            let at_dst = || dst.iter().try_fold(pre, |v, st| child(Some(v), st));
+            let (cur, cp) = if root {
+                (pre, aliases_at(&tbl, &[]))
+            } else {
+                (at_dst()?, aliases_at(&tbl, &dst))
+            };
+            let mut did = false;
+            let res = eval_prov(ex, (pre, &tbl), (cur, &cp), 0, &mut did)?;
+            let list = match op {
+                None => res.1,
+                Some(o) => {
+                    let lhs = (at_dst()?.clone(), aliases_at(&tbl, &dst));
+                    combine_prov(o, lhs, res, &mut did)?.1
+                }
+            };
+            let below = |m: &Vec<OwnedValue>| m.len() > dst.len() && path_starts_with(m, &dst);
+            let gs_below = tbl
+                .groups
+                .iter()
+                .any(|(d, ms)| below(d) || ms.iter().any(below));
+            let has_below =
+                !list.is_empty() || gs_below || tbl.external_groups.iter().flatten().any(below);
+            (did && has_below).then_some((dst, list))
+        };
+        let Some(plans): Option<Vec<_>> = paths.iter().map(eval_one).collect() else {
+            return false;
+        };
+        if (0..plans.len()).any(|i| {
+            plans[i + 1..]
+                .iter()
+                .any(|(b, _)| path_starts_with(&plans[i].0, b) || path_starts_with(b, &plans[i].0))
+        }) {
+            return false;
+        }
+        let above = &|p: &[OwnedValue]| {
+            plans
+                .iter()
+                .any(|(d, _)| p.len() > d.len() && path_starts_with(p, d))
+        };
+        let rep = Replaced {
+            above,
+            at_or_above: &|p| plans.iter().any(|(d, _)| path_starts_with(p, d)),
+            changed: &|_| true,
+            at_anchor: false,
+        };
+        let mut nx = rehomed_table(&tbl, Some(pre), &rep, rm.as_deref_mut())
+            .unwrap_or_else(|| (*tbl).clone());
+        let (mut gs, ods, mut ex) = (nx.groups, nx.orig_defs, nx.external_groups);
+        for ms in gs.iter_mut().map(|(_, ms)| ms).chain(&mut ex) {
+            ms.retain(|p| !above(p));
+        }
+        let mut orph: Vec<(PT, Vec<_>)> = Vec::new();
+        for (dst, list) in &plans {
+            let dst_al = tbl
+                .groups
+                .iter()
+                .find(|(d, _)| d == dst)
+                .map_or(&[][..], |(_, ms)| ms.as_slice());
+            for (rel, tgt) in list {
+                let (grp, ems) = match *tgt {
+                    Ok(i) => (
+                        ods.iter().position(|d| tbl.orig_defs.get(i) == Some(d)),
+                        tbl.groups.get(i).map(|(_, ms)| ms),
+                    ),
+                    Err(i) => (None, tbl.external_groups.get(i)),
+                };
+                let ext_i =
+                    ems.and_then(|ms| ex.iter().position(|em| ms.iter().any(|m| em.contains(m))));
+                for base in core::iter::once(dst.as_slice()).chain(dst_al.iter().map(Vec::as_slice))
+                {
+                    let pos = [base, rel.as_slice()].concat();
+                    match (grp, ext_i) {
+                        (Some(g), _) if gs[g].0 != pos => push_uniq(&mut gs[g].1, pos),
+                        (Some(_), _) => {}
+                        (_, Some(e)) => push_uniq(&mut ex[e], pos),
+                        _ => match orph.iter_mut().find(|(tg, _)| tg == tgt) {
+                            Some((_, buf)) => push_uniq(buf, pos),
+                            None => orph.push((*tgt, vec![pos])),
+                        },
+                    }
+                }
+            }
+        }
+        ex.extend(
+            orph.into_iter()
+                .filter_map(|(_, buf)| (buf.len() >= 2).then_some(buf)),
+        );
+        let (kg, ko): (Vec<_>, Vec<_>) = gs
+            .into_iter()
+            .zip(ods)
+            .filter(|(g, _)| !g.1.is_empty())
+            .unzip();
+        let f = AliasTable::from_groups(kg).with_external_groups(ex);
+        (nx.groups, nx.orig_defs, nx.alias_group) = (f.groups, ko, f.alias_group);
+        (nx.alias_prefixes, nx.alias_count) = (f.alias_prefixes, f.alias_count);
+        (nx.external_groups, nx.external_by_member, nx.detached) =
+            (f.external_groups, f.external_by_member, true);
+        nx.external_written.borrow_mut().retain(|(_, c)| {
+            position_key(c).is_some_and(|k| nx.external_by_member.contains_key(&k))
+        });
+        TABLE.with(|cell| *cell.borrow_mut() = Some(Rc::new(nx)));
+        if let Some(m) = rm {
+            m.prov_done = true;
+        }
+        true
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -12873,6 +13237,17 @@ pub mod alias_identity {
     pub(crate) enum Rebind<'e> {
         Assign(&'e Expr),
         Update(&'e Expr),
+        #[allow(dead_code)]
+        Compound(super::ArithOp, &'e Expr),
+    }
+
+    pub(crate) fn apply_prov(
+        _pre: &OwnedValue,
+        _paths: &[Expr],
+        _rebind: Option<Rebind<'_>>,
+        _rehome: Option<&mut RehomeMap>,
+    ) -> bool {
+        false
     }
 
     /// Context for one step of [`sever_rebound_recording`] (`no_std` stand-in).
@@ -66425,6 +66800,9 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                     }
                     alias_identity::mirror_and_rebase_after_del(&step_pre, &mut result, &step_ops);
                 } else {
+                    let rb =
+                        (!at_anchor).then_some(alias_identity::Rebind::Update(cfg.filter_expr));
+                    alias_identity::apply_prov(&step_pre, &live_paths, rb, Some(&mut rehome));
                     alias_identity::detach_replaced_recording(
                         &step_pre,
                         &result,
@@ -66539,6 +66917,9 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                                 &step_ops,
                             );
                         } else {
+                            let rb = Some(alias_identity::Rebind::Update(cfg.filter_expr));
+                            let ps = core::slice::from_ref(&paths[idx]);
+                            alias_identity::apply_prov(&step_pre, ps, rb, Some(&mut rehome));
                             alias_identity::detach_replaced_recording(
                                 &step_pre,
                                 &result,
@@ -66696,12 +67077,12 @@ fn flush_alias_update_range(
     }
     mark_rebuilt_update_targets(targets, filter_expr, below, pre);
     body_removals.extend_from_slice(extra_removals);
-    if body_removals.is_empty() && !targets.is_empty() && update_replaces_nodes(filter_expr) {
+    let rep = body_removals.is_empty() && !targets.is_empty() && update_replaces_nodes(filter_expr);
+    let prov = rep && alias_identity::apply_prov(pre, targets, rebind.map(|(r, _)| r), None);
+    if !prov && rep {
         alias_identity::detach_replaced(pre, post, targets);
     }
-    // Every flushed range severs, the mid-loop ones (a slice target, a self-delete) and one with
-    // removals included: the targets flushed there leave the final range (#9014).
-    if let Some((rebind, first)) = rebind {
+    if let Some((rebind, first)) = rebind.filter(|_| !prov) {
         alias_identity::sever_rebound(targets, pre, rebind, first);
     }
     if body_removals.is_empty() {
@@ -72511,6 +72892,7 @@ fn fork_write_paths_with_alias_detach<State>(
     initial_pre: &OwnedValue,
     paths: &[Expr],
     rebind: Option<(alias_identity::Rebind<'_>, (bool, u32))>,
+    single_rhs: bool,
     state: &mut State,
     write_one: &mut ForkPathWriter<'_, State>,
     reread: Option<&mut rhs_reread::RhsReread<'_>>,
@@ -72523,6 +72905,7 @@ fn fork_write_paths_with_alias_detach<State>(
         initial_pre,
         paths,
         rebind,
+        single_rhs,
         state,
         write_one,
         reread,
@@ -72541,6 +72924,7 @@ fn fork_write_paths_with_alias_detach_inner<State>(
     initial_pre: &OwnedValue,
     paths: &[Expr],
     rebind: Option<(alias_identity::Rebind<'_>, (bool, u32))>,
+    single_rhs: bool,
     state: &mut State,
     write_one: &mut ForkPathWriter<'_, State>,
     mut reread: Option<&mut rhs_reread::RhsReread<'_>>,
@@ -72563,6 +72947,10 @@ fn fork_write_paths_with_alias_detach_inner<State>(
         match rehome.resolve(path, initial_pre, result, alias_identity::Redirect::THROUGH) {
             alias_identity::RehomeOutcome::Unchanged => {
                 write_one(result, path, state, is_last)?;
+                if single_rhs {
+                    let (ps, rb) = (core::slice::from_ref(path), rebind.map(|(r, _)| r));
+                    alias_identity::apply_prov(&step_pre, ps, rb, Some(&mut rehome));
+                }
                 alias_identity::detach_replaced_recording(
                     &step_pre,
                     result,
@@ -72602,6 +72990,10 @@ fn fork_write_paths_with_alias_detach_inner<State>(
                 let last_live = live_paths.len().saturating_sub(1);
                 for (k, live_path) in live_paths.iter().enumerate() {
                     write_one(result, live_path, state, is_last && k == last_live)?;
+                }
+                if single_rhs && !at_anchor {
+                    let rb = rebind.map(|(r, _)| r);
+                    alias_identity::apply_prov(&step_pre, &live_paths, rb, Some(&mut rehome));
                 }
                 alias_identity::detach_replaced_recording(
                     &step_pre,
@@ -72694,6 +73086,7 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
     mut prepare: impl FnMut(OwnedValue) -> State,
     mut write_one: impl FnMut(&mut OwnedValue, &Expr, &mut State, bool) -> Result<(), EvalEscape>,
 ) -> QueryResult<'a, W> {
+    let single_rhs = rhs_values.len() == 1 && terminal.is_none();
     let rhs_last = rhs_values.len() - 1;
     let last_path = paths.len().saturating_sub(1);
     let mut docs: Vec<OwnedValue> = vec_with_capacity(rhs_values.len());
@@ -72729,6 +73122,7 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
                 initial_pre,
                 paths,
                 rebind,
+                single_rhs,
                 &mut state,
                 &mut write_one,
                 reread.as_mut(),
@@ -72830,10 +73224,13 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
             if matches!(rebuilt, RebuiltPaths::Track) {
                 alias_identity::mark_rebuilt_paths(paths, pre);
             }
-            if replaces {
+            let prov = replaces
+                && single_rhs
+                && alias_identity::apply_prov(pre, paths, rebind.map(|(r, _)| r), None);
+            if !prov && replaces {
                 alias_identity::detach_replaced(pre, &result, paths);
             }
-            if let Some((rebind, first)) = rebind {
+            if let Some((rebind, first)) = rebind.filter(|_| !prov) {
                 alias_identity::sever_rebound(paths, pre, rebind, first);
             }
             alias_identity::mirror_after_write(pre, &mut result);
@@ -72888,6 +73285,7 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     reread: &rhs_reread::ReadRhs<'_>,
     // A `*=` merge's flags, and whether its `?` may reach aliases (#8193, #9394).
     node_merge: Option<(MergeFlags, bool)>,
+    compound_op: Option<ArithOp>,
     replaces: bool,
     detach_on_equal: DetachOnEqual,
     mut build_filter: impl FnMut(OwnedValue) -> Expr,
@@ -72954,7 +73352,9 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         replaces,
         detach_on_equal == DetachOnEqual::Always,
         RebuiltPaths::Track,
-        None,
+        compound_op
+            .filter(|op| matches!(op, ArithOp::Add | ArithOp::Sub))
+            .map(|op| (alias_identity::Rebind::Compound(op, value_expr), (false, 0))),
         // The right side is kept beside its filter only for that merge.
         |rhs_value| {
             let kept = node_merge.map(|_| rhs_value.clone());
@@ -73127,6 +73527,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         of_the_list,
         &reread,
         node_merge,
+        Some(arith_op),
         edits_no_node(value_expr),
         DetachOnEqual::Always,
         move |rhs_value| Expr::Arithmetic {
@@ -73212,6 +73613,7 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         value_expr,
         of_the_list,
         &reread,
+        None,
         None,
         edits_no_node(value_expr),
         DetachOnEqual::OnChange,

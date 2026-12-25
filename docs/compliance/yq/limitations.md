@@ -232,7 +232,7 @@ consequences are recorded divergences/limitations rather than matches:
   An alias inside the removed node follows it to the positions the node lives on at, also when a write replaced the node instead ([#9269](https://github.com/rust-works/succinctly/issues/9269)).
   Only the YAML text differs: yq prints `b: *x` / `c: *x` with no `&x` anywhere (the unreadable-output case above), and here the value is written out at each position.
   So does a mapping that merged a mapping which itself merges the removed one ([#9288](https://github.com/rust-works/succinctly/issues/9288)), including an alias of that intermediate merging mapping (`c: [*x, *y]` over `e: &y {<<: *x}`) and a replaced source that itself merges (`.e = {"p": 6} | .m.p = 9` over `m: {<<: *y}`, [#9491](https://github.com/rust-works/succinctly/issues/9491)).
-  Rebuilding a container with `+`, `-`, `*`, or `map` still differs ([#9491](https://github.com/rust-works/succinctly/issues/9491)): appending to the sequence that holds the aliases ends their sharing once the declaration is gone (`del(.l[0]) | .l += [1] | .z.p = 9` over `l: [&x {p: 1}, *x]`, `z: *x` changes `z` only, where yq changes `.l[0]` too).
+  Rebuilding a container with `+` or `-` preserves alias sharing across `=`, `|=`, `+=`, `-=`, and `with`, including after a deletion (`del(.l[0]) | .l += [1] | .z.p = 9`), while `*` and `map` still differ ([#9491](https://github.com/rust-works/succinctly/issues/9491)).
   `del` and `delpaths` rebase the alias table, merged members, and write targets past removed sequence items
   ([#8762](https://github.com/rust-works/succinctly/issues/8762)), so `del(.items[0]) | .items[0].n = 9`,
   `del(.s[0]) | .s[1].k = 2`, `del(.s[0, 2])`, and multi-path `delpaths([["s",0],["x",0]])`
