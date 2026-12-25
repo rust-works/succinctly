@@ -94,7 +94,7 @@ use super::eval::{
     suppresses, tonumber_from_str, tostring_owned, tostring_owned_styled, tostring_text,
     try_compare_op, try_handler_root, vec_with_capacity, yq_absent_key_read_is_empty,
     yq_assign_rhs_document, yq_construction_key, yq_dedup_key, yq_empty_context_reemit,
-    yq_empty_input_reemit, yq_empty_left_skips_right, yq_empty_operand_output, yq_empty_reemit,
+    yq_empty_left_skips_right, yq_empty_operand_output, yq_empty_reemit,
     yq_field_index_on_scalar_is_empty, yq_first_of_each_key, yq_index_key_is_numeric,
     yq_literal_index_text, yq_mapping_index_text, yq_negative_index_check, yq_negative_index_error,
     yq_non_numeric_mapping_key_text, yq_numeric_index_on_object_is_null, yq_pipe_may_reemit,
