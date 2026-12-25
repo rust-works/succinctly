@@ -71,16 +71,16 @@ fn test_built_mapping_entries_9171() -> Result<()> {
 
 #[test]
 fn test_with_entries_over_sequence_9171() -> Result<()> {
-    let b = "# h\n- \"a\" #0\n- 'b' #1\n- !t 3 #2\n- &anc {x: 1} #3\n- *anc #4\n";
+    let blk = "# h\n- \"a\" #0\n- 'b' #1\n- !t 3 #2\n- &anc {x: 1} #3\n- *anc #4\n";
     let b0 = "# h\n0: \"a\" #0\n1: 'b' #1\n2: !t 3 #2\n3: &anc {x: 1} #3\n4: *anc #4\n";
     let b1 = "# h\n1: 'b' #1\n2: !t 3 #2\n3: &anc {x: 1} #3\n4: *anc #4\n";
-    let f = "# h\n[\"a\", 'b', !t 3] # fc\n";
+    let flw = "# h\n[\"a\", 'b', !t 3] # fc\n";
     let f0 = "# h\n0: \"a\"\n1: 'b'\n2: !t 3\n";
-    let (s, n) = (
+    let (seq, num) = (
         "- \"a\" #0\n- 'b' #1\n",
         "- 10 #0\n- !!int 20 #1\n- !c 30 #2\n",
     );
-    let x = "x: # c\n  - \"a\" #0\n  - 'b' #1\n";
+    let fld = "x: # c\n  - \"a\" #0\n  - 'b' #1\n";
     let x0 = "x: # c\n  0: \"a\" #0\n  1: 'b' #1\n";
     let (xf, mp) = ("x: [\"a\", 'b'] # c\n", "b: \"1\" #1\na: 'x' #2\n");
     let m2 = "m: {a: 1, b: \"x\"}\nz: 3 #3\n";
@@ -90,27 +90,39 @@ fn test_with_entries_over_sequence_9171() -> Result<()> {
     let v2 = "with_entries(.value += 1)";
     let m1f = ". |= with_entries(.) | sort_keys(.)";
     let m2f = "sort_keys(.) | .m |= with_entries(select(.key != \"a\"))";
-    for (d, flt, w) in [
-        (b, "with_entries(.)", b0),
-        (b, "with_entries(select(.key > 0))", b1),
-        (s, v1, "0: \"a!\" #0\n1: 'b!' #1\n"),
-        (s, "with_entries(.key += 10)", "10: \"a\" #0\n11: 'b' #1\n"),
-        (n, v2, "0: 11 #0\n1: !!int 21 #1\n2: !c 31 #2\n"),
-        (n, s2, "1: !!int 9 #1\n2: !c 9 #2\n"),
-        (n, s3, "11: !!int 21 #1\n12: !c 31 #2\n"),
-        (b, ". |= with_entries(.)", b0),
-        (f, ". |= with_entries(.)", f0),
-        (f, ". |= with_entries(select(.key > 99))", "# h\n{} # fc\n"),
-        (x, ".x |= with_entries(.)", x0),
+    for (doc, flt, want) in [
+        (blk, "with_entries(.)", b0),
+        (blk, "with_entries(select(.key > 0))", b1),
+        (seq, v1, "0: \"a!\" #0\n1: 'b!' #1\n"),
+        (
+            seq,
+            "with_entries(.key += 10)",
+            "10: \"a\" #0\n11: 'b' #1\n",
+        ),
+        (num, v2, "0: 11 #0\n1: !!int 21 #1\n2: !c 31 #2\n"),
+        (num, s2, "1: !!int 9 #1\n2: !c 9 #2\n"),
+        (num, s3, "11: !!int 21 #1\n12: !c 31 #2\n"),
+        (blk, ". |= with_entries(.)", b0),
+        (flw, ". |= with_entries(.)", f0),
+        (
+            flw,
+            ". |= with_entries(select(.key > 99))",
+            "# h\n{} # fc\n",
+        ),
+        (fld, ".x |= with_entries(.)", x0),
         (xf, ".x |= with_entries(select(.key > 0))", "x:\n  1: 'b'\n"),
         (xf, ".x |= with_entries(select(.key > 99))", "x: {} # c\n"),
         (mp, m1f, "a: 'x' #2\nb: \"1\" #1\n"),
         (m2, m2f, "m: {b: \"x\"}\nz: 3 #3\n"),
     ] {
-        ok(d, flt, w)?;
+        ok(doc, flt, want)?;
     }
-    sound(b, "with_entries(select(.key == 4))", "{\"4\":{\"x\":1}}\n")?;
+    sound(
+        blk,
+        "with_entries(select(.key == 4))",
+        "{\"4\":{\"x\":1}}\n",
+    )?;
     let bj = "{\"0\":\"a\",\"1\":\"b\",\"2\":3,\"3\":{\"x\":1},\"4\":{\"x\":1}}\n";
-    assert_eq!(run_yq_stdin("with_entries(.)", b, JSON)?.0, bj);
+    assert_eq!(run_yq_stdin("with_entries(.)", blk, JSON)?.0, bj);
     Ok(())
 }
