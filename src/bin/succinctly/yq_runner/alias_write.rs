@@ -45,7 +45,7 @@ fn literal_owned_path_steps(expr: &Expr) -> Option<Vec<OwnedValue>> {
 }
 
 /// Static path steps as `OwnedValue` keys/indices, matching `collect_alias_groups`.
-fn steps_to_owned_path(steps: &[TreeStep<'_>]) -> Vec<OwnedValue> {
+pub(super) fn steps_to_owned_path(steps: &[TreeStep<'_>]) -> Vec<OwnedValue> {
     steps
         .iter()
         .map(|step| match step {
@@ -94,7 +94,7 @@ impl SafeAliasWriteTargets {
         }
     }
 
-    fn redirect(
+    pub(super) fn redirect(
         &self,
         groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
         merged: &[jq::MergedMember],
@@ -117,7 +117,7 @@ impl SafeAliasWriteTargets {
 /// Static write and `del` targets inside a shape-preserving write prefix (including `del`,
 /// `setpath`, `delpaths`, `sort_keys`, `as`, and zero-arity `def` calls); `None` if any write
 /// target is dynamic or unrecognised, or if `expr` contains a metadata write (#8717).
-fn prefix_write_and_del_targets(expr: &Expr) -> Option<SafeAliasWriteTargets> {
+pub(super) fn prefix_write_and_del_targets(expr: &Expr) -> Option<SafeAliasWriteTargets> {
     fn walk<'e>(
         expr: &'e Expr,
         scope: &mut DefScope<'e>,
@@ -261,7 +261,7 @@ fn redirect_path_through_aliases(
 }
 
 /// Whether deleting `del` removes the node at `read` or shifts an index along `read`.
-fn path_invalidated_by_del(read: &[OwnedValue], del: &[OwnedValue]) -> bool {
+pub(super) fn path_invalidated_by_del(read: &[OwnedValue], del: &[OwnedValue]) -> bool {
     if path_starts_with(read, del) {
         return true;
     }

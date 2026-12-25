@@ -226,6 +226,9 @@ use write_then_parent::*;
 mod alias_write;
 use alias_write::*;
 
+mod bound_slice_read;
+use bound_slice_read::*;
+
 mod null_containers;
 use null_containers::*;
 

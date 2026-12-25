@@ -619,6 +619,12 @@ pub(super) fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             return Ok(results);
         }
     }
+    // #9141: a slice bound before a write is read on the document it was bound in.
+    if cursor.index().has_aliases() && matches!(strip_parens(expr), Expr::As { .. }) {
+        if let Some(results) = evaluate_bound_slice_read(cursor, expr, sink, staged_flags)? {
+            return Ok(results);
+        }
+    }
     // #9384: a write behind another write and a navigation, made on the document, where it reaches
     // every alias of the node.
     if cursor.index().has_aliases() {
