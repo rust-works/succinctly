@@ -65746,7 +65746,8 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let update_redirect = alias_identity::Redirect {
         through_terminal: body_on_document
             || writes_in_place
-            || (is_alias_sensitive_assign(filter_expr) && !assigns_to_its_own_target(filter_expr)),
+            || (is_alias_sensitive_assign(filter_expr) && !assigns_to_its_own_target(filter_expr))
+            || (S::TAG == EvalTag::Yq && yq_body_updates_children_in_place(filter_expr)),
         fan_out_iterate: true,
         collapse_slices: true,
     };
@@ -66697,6 +66698,25 @@ fn eval_update_default_step<S: EvalSemantics>(
         pos,
         update_deletes,
     )
+}
+
+/// Whether an update body mutates the target container's members in place (`map_values(...)`),
+/// so `yq` writes through a terminal alias to its shared anchor (#8519).
+fn yq_body_updates_children_in_place(expr: &Expr) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Builtin(Builtin::MapValues(_)) => true,
+        Expr::Pipe(stages) => {
+            stages.iter().all(|s| {
+                matches!(
+                    unwrap_paren(s),
+                    Expr::Identity | Expr::Builtin(Builtin::MapValues(_) | Builtin::Select(_))
+                )
+            }) && stages
+                .iter()
+                .any(|s| matches!(unwrap_paren(s), Expr::Builtin(Builtin::MapValues(_))))
+        }
+        _ => false,
+    }
 }
 
 /// Whether `path` targets an active alias in `doc` (used for replacing `|=` bodies whose
