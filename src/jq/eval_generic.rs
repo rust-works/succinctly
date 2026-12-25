@@ -17147,6 +17147,10 @@ mod update_pos {
         }
     }
 
+    pub(super) fn write_pos_check() -> bool {
+        WRITE_POS_CHECK.with(Cell::get) > 0
+    }
+
     pub(super) fn enter_write_pos_check() -> Guard {
         WRITE_POS_CHECK.with(|w| w.set(w.get().saturating_add(1)));
         Guard(4)
@@ -17332,6 +17336,9 @@ mod update_pos {
     }
 
     pub(crate) struct Guard;
+    pub(super) fn write_pos_check() -> bool {
+        false
+    }
     pub(super) fn enter_write_pos_check() -> Guard {
         Guard
     }
@@ -17463,9 +17470,9 @@ fn owned_identity_update_pos_value<V: DocumentValue>(
     builtin: &Builtin,
     id: &OwnedIdentity<V>,
 ) -> Result<Option<OwnedValue>, EvalError> {
-    if !matches!(builtin, Builtin::Line | Builtin::Column)
-        || (id.is_unplaced() && !id.pos_tree.as_deref().is_some_and(update_pos::has_lost))
-    {
+    let lost_write =
+        update_pos::write_pos_check() && id.pos_tree.as_deref().is_some_and(update_pos::has_lost);
+    if !matches!(builtin, Builtin::Line | Builtin::Column) || (id.is_unplaced() && !lost_write) {
         return Ok(None);
     }
     if let Some(tree) = id.pos_tree.as_deref().filter(|_| id.uses_pos_tree(builtin)) {
@@ -75918,6 +75925,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
 
     fn uses_pos_tree(&self, builtin: &Builtin) -> bool {
         self.pos_tree.is_some()
+            && !self.exact_meta_cursor
             && matches!(builtin, Builtin::Line | Builtin::Column)
             && !(self.key_node.is_placed() && self.ancestors.is_empty() && self.base.is_some())
     }
@@ -79620,7 +79628,9 @@ fn owned_identity_after_stage<S: EvalSemantics, V: DocumentValue>(
                 .or_else(|| {
                     let sourced = id.pos_tree.is_some()
                         || id.base.as_ref().is_some_and(update_pos::is_sourced_cursor);
-                    (want_pos && sourced).then(update_pos::lost_root).flatten()
+                    (want_pos && sourced && out_id.slice_members.is_none())
+                        .then(update_pos::lost_root)
+                        .flatten()
                 });
                 if let Some(tree) = lost {
                     out_id.pos_tree = Some(tree);
@@ -82676,10 +82686,28 @@ fn reads_node_position(stages: &[Expr], needs_path: impl FnOnce() -> bool) -> bo
 /// route it had -- `min`/`max` pick a child the cursor route already answers the line of, and
 /// `tostring`/`length` answer `0` there as yq does. Unless `rest` reads the metadata of a variable
 /// ([`reads_bound_node_metadata`]), which stands at its own node whatever `stage` handed on (#9172).
+fn stage_may_write_pos(stage: &Expr) -> bool {
+    crate::jq::walk::any_subexpr(stage, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(Builtin::Del(_))
+                | Expr::Assign { .. }
+                | Expr::Update { .. }
+                | Expr::CompoundAssign { .. }
+                | Expr::AlternativeAssign { .. }
+        )
+    })
+}
+
 fn leaves_node_metadata_to_owned(stage: &Expr, rest: &[Expr]) -> bool {
     // The stage first: it is a single match, and almost every pipe's stage keeps nothing.
     let keeps = stage_keeps_node_metadata(stage);
-    (keeps != 0 && keeps & reads_node_metadata(rest) != 0) || reads_bound_node_metadata(rest)
+    (keeps != 0 && keeps & reads_node_metadata(rest) != 0)
+        || ((is_rebuild_pos_stage(stage) || loses_child_positions(stage))
+            && !update_pos::is_fresh_expr(stage)
+            && reads_node_metadata(rest) & META_POS != 0
+            && rest.iter().any(stage_may_write_pos))
+        || reads_bound_node_metadata(rest)
 }
 
 /// Whether `stages` goes back to a variable's node and reads node metadata from there on (#9172).
@@ -84117,18 +84145,16 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                             let _pos = (S::TAG == EvalTag::Yq
                                 && matches!(strip_parens(stage), Expr::Update { .. }))
                             .then(|| {
-                                if let Some(tree) = id.pos_tree.as_deref() {
-                                    let prefix =
-                                        &path[..path.len().saturating_sub(id.ancestors.len())];
-                                    update_pos::enter_tree(stage_expr, tree, prefix)
-                                } else if id.meta & META_POS == 0 {
-                                    if matches!(
-                                        id.slice_members.as_deref(),
-                                        Some(SliceMembers::Range { .. })
-                                    ) && id
-                                        .base
-                                        .as_ref()
-                                        .is_some_and(update_pos::is_sourced_cursor)
+                                if id.meta & META_POS == 0 {
+                                    if id.pos_tree.is_none()
+                                        && matches!(
+                                            id.slice_members.as_deref(),
+                                            Some(SliceMembers::Range { .. })
+                                        )
+                                        && id
+                                            .base
+                                            .as_ref()
+                                            .is_some_and(update_pos::is_sourced_cursor)
                                     {
                                         if let Some(tree) = update_pos::lost_root() {
                                             return update_pos::enter_tree(
@@ -84137,6 +84163,10 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                                         }
                                     }
                                     update_pos::suspend()
+                                } else if let Some(tree) = id.pos_tree.as_deref() {
+                                    let prefix =
+                                        &path[..path.len().saturating_sub(id.ancestors.len())];
+                                    update_pos::enter_tree(stage_expr, tree, prefix)
                                 } else {
                                     update_pos::enter_bridge(
                                         stage_expr,
@@ -86174,6 +86204,7 @@ fn owned_identity_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
     if S::TAG == EvalTag::Yq
         && want_pos
         && oid.meta & META_POS == 0
+        && oid.slice_members.is_none()
         && (is_rebuild_pos_stage(stage)
             || (loses_child_positions(stage) && !update_pos::is_fresh_expr(stage)))
         && update_pos::is_sourced_cursor(&cursor)
