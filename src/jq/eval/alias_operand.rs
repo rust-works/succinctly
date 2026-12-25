@@ -425,15 +425,15 @@ mod write {
         let Some((step, rest)) = steps.split_first() else {
             return visit(at, node).then_some(());
         };
+        if matches!(node, OwnedValue::Object(map) if map.has_shadows() || has_merge_at(doc, at)) {
+            return None;
+        }
         let mut enter = |step: Expr, child: &OwnedValue| {
             at.push(step);
             let ok = walk_nodes(child, at, rest, doc, visit);
             at.pop();
             ok
         };
-        if matches!(node, OwnedValue::Object(map) if map.has_shadows() || has_merge_at(doc, at)) {
-            return None;
-        }
         if matches!(unwrap_path_component(step).0, Expr::Iterate) {
             return match node {
                 OwnedValue::Object(map) => map
