@@ -1868,7 +1868,13 @@ pub(super) fn apply_pristine_var_copies(
         } else {
             None
         };
-        *target = copied_node(target.meta().clone(), source, read, old);
+        let mut meta = target.meta().clone();
+        if source.alias_name().is_none()
+            && matches!(target.anchor_mark(), Some(AnchorMark::Aliases(_)))
+        {
+            meta.clear_alias_mark();
+        }
+        *target = copied_node(meta, source, read, old);
     }
 }
 
