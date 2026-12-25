@@ -82669,8 +82669,13 @@ impl PlacedFilter<'_> {
             Demand::Continue
         });
         if values.is_empty() && matches!(flow, Flow::Exhausted) {
-            let reemitted =
-                yq_reemit_after_empty_stage_for_fold(pipe, &mut |prefix| self.yields(prefix));
+            let aborting = yq_error_of_position_aborts(pipe);
+            let reemitted = yq_reemit_after_empty_stage_as(
+                pipe,
+                aborting.as_ref(),
+                LaterPositionRead::Allow,
+                &mut |prefix| self.yields(prefix),
+            );
             if let Some(reemitted) = reemitted {
                 // A stage that re-emits stands nowhere, and so do the stages after it.
                 let _reemit = yq_empty_reemit::enter();
