@@ -18413,7 +18413,7 @@ pub(super) mod node_origin {
     /// `Option<NodeOrigin>` onto `AS_OUTER_ORIGINS` (ADR-0025, #8495, #7180).
     /// Encoding: `0` = no-op (jq mode); otherwise bit 0 = active, bit 1 = `yq_read_only_context`,
     /// bit 2 = `detached`, bit 3 = `yq_owned_at_doc_root`, bit 4 = `has_origin_slot`,
-    /// bits 5..32 = slot index in `AS_OUTER_ORIGINS`.
+    /// bit 5 = `yq_update_target_is_alias`, bits 6..32 = slot index in `AS_OUTER_ORIGINS`.
     #[must_use]
     pub(crate) struct AsOuterGuard(u32);
 
@@ -18428,16 +18428,18 @@ pub(super) mod node_origin {
         #[inline]
         fn drop(&mut self) {
             if (self.0 & 16) != 0 {
-                pop_outer_origin((self.0 >> 5) as usize);
+                pop_outer_origin((self.0 >> 6) as usize);
             }
         }
     }
 
     /// Combined 1-byte RAII guard for `each_as_generic`/`each_select_generic`'s body scope:
     /// always restores `yq_read_only_context`, and when bit 3 is set also restores `CURRENT`
-    /// (via `SAVED_ORIGINS`) and `yq_owned_at_doc_root` (#8495, #7180, ADR-0025).
+    /// (via `SAVED_ORIGINS`), `yq_owned_at_doc_root`, and `yq_update_target_is_alias`
+    /// (#8495, #7180, #8519, ADR-0025).
     /// Encoding: `0` = no-op; otherwise bit 0 = active, bit 1 = restore `yq_read_only_context`,
-    /// bit 2 = restore `yq_owned_at_doc_root`, bit 3 = has saved origin slot.
+    /// bit 2 = restore `yq_owned_at_doc_root`, bit 3 = has saved origin slot,
+    /// bit 4 = restore `yq_update_target_is_alias`.
     #[must_use]
     pub(crate) struct AsBodyGuard(u8);
 
@@ -18454,6 +18456,7 @@ pub(super) mod node_origin {
 
     #[inline(never)]
     fn restore_as_body_guard(code: u8) {
+        let _ = crate::jq::eval::replace_yq_alias_target((code & 16) != 0);
         let _ = crate::jq::eval::yq_owned_at_doc_root::replace((code & 4) != 0);
         let prev_origin = SAVED_ORIGINS.with(|s| s.borrow_mut().pop().flatten());
         CURRENT.with(|c| c.set(prev_origin));
@@ -18469,22 +18472,31 @@ pub(super) mod node_origin {
             stack.push(origin);
             idx
         });
-        debug_assert!(idx < (1usize << 27));
+        debug_assert!(idx < (1usize << 26));
         let ro = u32::from(crate::jq::eval::yq_read_only_context::active());
         let det = u32::from(origin.is_some_and(|o| o.detached));
         let root = u32::from(crate::jq::eval::yq_owned_at_doc_root::active());
-        AsOuterGuard(((idx as u32) << 5) | 16 | 1 | (ro << 1) | (det << 2) | (root << 3))
+        let alias = u32::from(crate::jq::eval::yq_update_target_is_alias_active());
+        AsOuterGuard(
+            ((idx as u32) << 6) | 16 | 1 | (ro << 1) | (det << 2) | (root << 3) | (alias << 5),
+        )
     }
 
     #[inline(never)]
     fn restore_as_scope_slow(bits: u32) -> AsBodyGuard {
-        let idx = (bits >> 5) as usize;
+        let idx = (bits >> 6) as usize;
         let outer_origin = AS_OUTER_ORIGINS.with(|s| s.borrow().get(idx).copied().flatten());
         let prev_origin = CURRENT.with(|c| c.replace(outer_origin));
         SAVED_ORIGINS.with(|s| s.borrow_mut().push(prev_origin));
         let prev_ro = crate::jq::eval::yq_read_only_context::replace((bits & 2) != 0);
         let prev_root = crate::jq::eval::yq_owned_at_doc_root::replace((bits & 8) != 0);
-        AsBodyGuard(8 | 1 | (u8::from(prev_ro) << 1) | (u8::from(prev_root) << 2))
+        let prev_alias = crate::jq::eval::replace_yq_alias_target((bits & 32) != 0);
+        AsBodyGuard(
+            8 | 1
+                | (u8::from(prev_ro) << 1)
+                | (u8::from(prev_root) << 2)
+                | (u8::from(prev_alias) << 4),
+        )
     }
 
     #[inline]
@@ -18492,7 +18504,7 @@ pub(super) mod node_origin {
         if !S::READ_ONLY_ABSENT_KEY_IS_EMPTY {
             return AsOuterGuard(0);
         }
-        if !tracking_active() {
+        if !tracking_active() && !crate::jq::eval::yq_update_target_is_alias_active() {
             let ro = u32::from(crate::jq::eval::yq_read_only_context::active());
             return AsOuterGuard(1 | (ro << 1));
         }
@@ -38116,6 +38128,9 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         0
     };
     let force_lazy = tail.first_holds_retrying_pattern_bind();
+    let yq_leaves_alias = S::TAG == EvalTag::Yq
+        && crate::jq::eval::yq_update_target_is_alias_active()
+        && !crate::jq::eval::yq_stage_keeps_alias_target(first);
     #[cfg(feature = "std")]
     let alias_pre = if S::TAG == EvalTag::Yq
         && crate::jq::eval::alias_identity::PreDescend::needed(first, rest.stages())
@@ -38151,6 +38166,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
             #[cfg(feature = "std")]
             let export_loaded = need_alias_step && loaded_alias_guard.transitioned();
             let mut run = |item: GenericItem<V>, snk: &mut dyn Sink<V>| -> Flow {
+                let _alias = yq_leaves_alias.then(|| crate::jq::eval::enter_yq_alias_target(false));
                 match first_leave {
                     FirstLeave::JqAbsentNav(root)
                         if S::TAG == EvalTag::Jq && matches!(item, GenericItem::Owned(_)) =>
@@ -65960,8 +65976,13 @@ fn eval_path_context_walk_and_rest<S: EvalSemantics, V: DocumentValue>(
     pos: &PathContextPos<V>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    let leaves_alias = S::TAG == EvalTag::Yq
+        && crate::jq::eval::yq_update_target_is_alias_active()
+        && !walked
+            .iter()
+            .all(crate::jq::eval::yq_stage_keeps_alias_target);
     if S::TAG == EvalTag::Yq && !rest.is_empty() && yq_stages_have_union(rest) {
-        return eval_path_context_walk_rest_union_yq::<S, V>(walked, rest, pos, sink);
+        return eval_path_context_walk_rest_union_yq::<S, V>(walked, rest, pos, leaves_alias, sink);
     }
     let mut downstream: Option<Flow> = None;
     let mut rest_pipe = RestPipe::new(rest);
@@ -65976,6 +65997,7 @@ fn eval_path_context_walk_and_rest<S: EvalSemantics, V: DocumentValue>(
     {
         let mut base_cache = None;
         let walked_result = path_context_step_pipe_each::<S, V>(walked, pos, &mut |out| {
+            let _alias = leaves_alias.then(|| crate::jq::eval::enter_yq_alias_target(false));
             match eval_pos_absent_rest::<S, V>(
                 &out,
                 rest,
@@ -66002,6 +66024,7 @@ fn eval_path_context_walk_and_rest<S: EvalSemantics, V: DocumentValue>(
         }
         // Same driver shape as `eval_each_pipe_generic`'s own: a downstream
         // stop or escape ends the walk, and is what the caller sees.
+        let _alias = leaves_alias.then(|| crate::jq::eval::enter_yq_alias_target(false));
         match continue_pipe_element_generic::<S, V>(item, &mut rest_pipe, Some(false), false, sink)
         {
             Flow::Exhausted => Demand::Continue,
@@ -66025,6 +66048,7 @@ fn eval_path_context_walk_rest_union_yq<S: EvalSemantics, V: DocumentValue>(
     walked: &[Expr],
     rest: &[Expr],
     pos: &PathContextPos<V>,
+    leaves_alias: bool,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let base_origin = node_origin::current();
@@ -66081,6 +66105,7 @@ fn eval_path_context_walk_rest_union_yq<S: EvalSemantics, V: DocumentValue>(
     };
     let track_pos = yq_reads_node_position(&flat);
     let cur = YqContextCursor::new(root_tag, anchors, track_pos);
+    let _alias = leaves_alias.then(|| crate::jq::eval::enter_yq_alias_target(false));
     eval_yq_context_pipe::<S, V>(&flat, &collected, false, &cur, sink)
 }
 
@@ -82441,6 +82466,12 @@ fn eval_owned_identity_over_list<S: EvalSemantics, V: DocumentValue>(
         };
         before.as_slice()
     };
+    let _alias = (S::TAG == EvalTag::Yq
+        && crate::jq::eval::yq_update_target_is_alias_active()
+        && !stages[..at]
+            .iter()
+            .all(crate::jq::eval::yq_stage_keeps_alias_target))
+    .then(|| crate::jq::eval::enter_yq_alias_target(false));
     let mut united: Vec<(OwnedValue, OwnedIdentity<V>)> = Vec::new();
     for branch in branches {
         let mut flat: Vec<Expr> = Vec::new();
@@ -83014,7 +83045,13 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         // before it was already delivered" contract `Flow::Escaped` states
         // elsewhere in this file), and only then report the stage's own
         // escape, if it had one.
-        let cont = continue_owned_identity_items::<S, V>(rest, out, optional, tail.reborrow());
+        let cont = {
+            let _alias = (S::TAG == EvalTag::Yq
+                && crate::jq::eval::yq_update_target_is_alias_active()
+                && !crate::jq::eval::yq_stage_keeps_alias_target(stage))
+            .then(|| crate::jq::eval::enter_yq_alias_target(false));
+            continue_owned_identity_items::<S, V>(rest, out, optional, tail.reborrow())
+        };
         match cont {
             Flow::Exhausted => {}
             other => return other,
@@ -83099,6 +83136,9 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 if S::TAG == EvalTag::Yq {
                     next.apply_yq_replace_at_parent();
                 }
+                let _alias = (S::TAG == EvalTag::Yq
+                    && crate::jq::eval::yq_update_target_is_alias_active())
+                .then(|| crate::jq::eval::enter_yq_alias_target(false));
                 match eval_owned_identity_stages::<S, V>(
                     rest,
                     Cow::Owned(output),
@@ -83125,6 +83165,9 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             let mut next = id.rebuilt().with_key_node(false).without_meta();
             next.meta &= META_UNPLACED;
             next.apply_yq_replace_at_parent();
+            let _alias = (S::TAG == EvalTag::Yq
+                && crate::jq::eval::yq_update_target_is_alias_active())
+            .then(|| crate::jq::eval::enter_yq_alias_target(false));
             return eval_owned_identity_stages::<S, V>(
                 rest,
                 Cow::Owned(output),
@@ -83153,6 +83196,9 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                         let mut next = id.clone().rebuilt().without_meta().with_key_node(false);
                         next.meta &= META_UNPLACED;
                         next.apply_yq_replace_at_parent();
+                        let _alias = (S::TAG == EvalTag::Yq
+                            && crate::jq::eval::yq_update_target_is_alias_active())
+                        .then(|| crate::jq::eval::enter_yq_alias_target(false));
                         match eval_owned_identity_stages::<S, V>(
                             rest,
                             Cow::Owned(output),
@@ -83182,6 +83228,9 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         // pipe from that node, exactly as `continue_owned_identity_ancestor`
         // hands `parent` back; a `Pairs` tail keeps the owned position.
         Expr::Builtin(Builtin::Key) => {
+            let _alias = (S::TAG == EvalTag::Yq
+                && crate::jq::eval::yq_update_target_is_alias_active())
+            .then(|| crate::jq::eval::enter_yq_alias_target(false));
             // #2785 regression guard: same canonical-spelling gate as
             // `eval_builtin`'s `Builtin::Key if cursor.is_some()` arm (its
             // own doc comment has the rationale) -- this is the owned-
@@ -83304,6 +83353,9 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 if S::TAG == EvalTag::Yq {
                     next.apply_yq_replace_at_parent();
                 }
+                let _alias = (S::TAG == EvalTag::Yq
+                    && crate::jq::eval::yq_update_target_is_alias_active())
+                .then(|| crate::jq::eval::enter_yq_alias_target(false));
                 eval_owned_identity_stages::<S, V>(
                     rest,
                     Cow::Owned(OwnedValue::array_from(yq_format_path_components::<S>(

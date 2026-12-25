@@ -1788,6 +1788,10 @@ mod yq_update_target_is_alias {
         ACTIVE.with(Cell::get)
     }
 
+    pub(crate) fn replace(is_alias: bool) -> bool {
+        ACTIVE.with(|c| c.replace(is_alias))
+    }
+
     #[must_use]
     pub(crate) struct Guard(bool);
 
@@ -1940,6 +1944,23 @@ mod yq_update_target_is_alias {
 
 pub(crate) fn yq_update_target_is_alias_active() -> bool {
     yq_update_target_is_alias::active()
+}
+
+pub(crate) use yq_update_target_is_alias::Guard as YqAliasTargetGuard;
+
+pub(crate) fn enter_yq_alias_target(is_alias: bool) -> YqAliasTargetGuard {
+    yq_update_target_is_alias::enter(is_alias)
+}
+
+#[cfg(feature = "std")]
+pub(crate) fn replace_yq_alias_target(is_alias: bool) -> bool {
+    yq_update_target_is_alias::replace(is_alias)
+}
+
+#[inline]
+fn yq_in_child<S: EvalSemantics, R>(f: impl FnOnce() -> R) -> R {
+    let _alias = (S::TAG == EvalTag::Yq).then(|| yq_update_target_is_alias::enter(false));
+    yq_owned_at_doc_root::with(false, f)
 }
 
 pub(crate) fn yq_update_self_delete_is_armed() -> bool {
@@ -26411,7 +26432,7 @@ fn yq_stage_stays_at_doc_root(stage: &Expr) -> bool {
 /// (#8462): identity, `select(...)`, `debug`/`stderr`, `del` below `.`, or an in-place write
 /// whose target is not `.` itself. Constructing or replacing `.` disarms the alias-target flag
 /// for downstream stages.
-fn yq_stage_keeps_alias_target(stage: &Expr) -> bool {
+pub(crate) fn yq_stage_keeps_alias_target(stage: &Expr) -> bool {
     match unwrap_paren(stage) {
         Expr::Identity
         | Expr::Builtin(
@@ -26999,6 +27020,9 @@ pub(crate) fn eval_owned_string_door<S: EvalSemantics>(
     expr: &Expr,
     input: &OwnedValue,
 ) -> Option<OwnedValue> {
+    if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() {
+        return None;
+    }
     let OwnedValue::String(text) = input else {
         return None;
     };
@@ -27253,6 +27277,9 @@ pub(crate) fn eval_owned_count_door<S: EvalSemantics>(
     expr: &Expr,
     input: &OwnedValue,
 ) -> Option<OwnedValue> {
+    if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() {
+        return None;
+    }
     eval_owned_length(expr, input)
         .or_else(|| eval_owned_string_door::<S>(expr, input))
         .or_else(|| eval_owned_def_call_count::<S>(expr, input))
@@ -27864,9 +27891,14 @@ fn construct_operand<S: EvalSemantics>(
         // `limit(length; path(..))`).
         Expr::Builtin(Builtin::Nan) => Ok(OwnedValue::Float(f64::NAN)),
         Expr::Builtin(Builtin::Infinite) => Ok(OwnedValue::Float(f64::INFINITY)),
-        Expr::Builtin(Builtin::Length) => bridge(
-            eval_owned_length(expr, input).or_else(|| eval_owned_string_door::<S>(expr, input)),
-        ),
+        Expr::Builtin(Builtin::Length) => {
+            if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() {
+                return Err(ConstructStop::Bridge);
+            }
+            bridge(
+                eval_owned_length(expr, input).or_else(|| eval_owned_string_door::<S>(expr, input)),
+            )
+        }
         Expr::Negate(inner) => {
             let val = construct_operand::<S>(inner, input)?;
             arith_negate::<S>(val).map_err(|_| ConstructStop::Bridge)
@@ -29317,6 +29349,9 @@ fn eval_owned_door_arm<S: EvalSemantics>(
         _ => None,
     };
     let answer = match builtin {
+        Builtin::Has(_) if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() => {
+            return None;
+        }
         Builtin::Has(key) => match (input, literal(key)?) {
             (OwnedValue::Object(fields), OwnedValue::String(key)) => {
                 OwnedValue::Bool(fields.contains_key(&*key))
@@ -40551,6 +40586,9 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // ever answer one of the six built-in tags, never a custom one --
         // that's `Builtin::Tag`'s own pre-existing, unconditional
         // limitation here too, #1416).
+        Builtin::Type if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() => {
+            QueryResult::Owned(OwnedValue::String("".into()))
+        }
         Builtin::Type if S::TAG == EvalTag::Yq => {
             QueryResult::Owned(OwnedValue::String(yaml_type_tag(&value).into()))
         }
@@ -40674,6 +40712,9 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
 
         // Length & Keys
+        Builtin::Length if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() => {
+            QueryResult::Owned(OwnedValue::Int(0))
+        }
         Builtin::Length => builtin_length::<W, S>(value, optional),
         Builtin::Utf8ByteLength => builtin_utf8bytelength::<_, S>(value, optional),
         Builtin::Keys => builtin_keys::<W, S>(value, optional, true),
@@ -40688,41 +40729,31 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::Empty => QueryResult::None,
 
         // Map & Iteration (#8495: child-evaluating builtins step below the document root)
-        Builtin::Map(f) => {
-            yq_owned_at_doc_root::with(false, || builtin_map::<W, S>(f, value, optional))
-        }
+        Builtin::Map(f) => yq_in_child::<S, _>(|| builtin_map::<W, S>(f, value, optional)),
         // #7171: the array it stands for, run for this one context node.
         Builtin::Filter(array) => eval_single::<W, S>(array, value, optional),
         Builtin::MapValues(f) => {
-            yq_owned_at_doc_root::with(false, || builtin_map_values::<W, S>(f, value, optional))
+            yq_in_child::<S, _>(|| builtin_map_values::<W, S>(f, value, optional))
         }
 
         // Reduction
         Builtin::Add => builtin_add::<W, S>(value, optional),
         Builtin::Any => builtin_any::<W, S>(value, optional),
-        Builtin::AnyF(cond) => {
-            yq_owned_at_doc_root::with(false, || builtin_any_f::<W, S>(cond, value, optional))
-        }
+        Builtin::AnyF(cond) => yq_in_child::<S, _>(|| builtin_any_f::<W, S>(cond, value, optional)),
         Builtin::AnyCond(gen, cond) => builtin_any_cond::<W, S>(gen, cond, value, optional),
         Builtin::All => builtin_all::<W, S>(value, optional),
-        Builtin::AllF(cond) => {
-            yq_owned_at_doc_root::with(false, || builtin_all_f::<W, S>(cond, value, optional))
-        }
-        Builtin::AnyC(f, extra) => yq_owned_at_doc_root::with(false, || {
+        Builtin::AllF(cond) => yq_in_child::<S, _>(|| builtin_all_f::<W, S>(cond, value, optional)),
+        Builtin::AnyC(f, extra) => yq_in_child::<S, _>(|| {
             builtin_any_all_c::<W, S>(f, extra.is_some(), value, optional, true)
         }),
-        Builtin::AllC(f, extra) => yq_owned_at_doc_root::with(false, || {
+        Builtin::AllC(f, extra) => yq_in_child::<S, _>(|| {
             builtin_any_all_c::<W, S>(f, extra.is_some(), value, optional, false)
         }),
         Builtin::AllCond(gen, cond) => builtin_all_cond::<W, S>(gen, cond, value, optional),
         Builtin::Min => builtin_min::<W, S>(value, optional),
         Builtin::Max => builtin_max::<W, S>(value, optional),
-        Builtin::MinBy(f) => {
-            yq_owned_at_doc_root::with(false, || builtin_min_by::<W, S>(f, value, optional))
-        }
-        Builtin::MaxBy(f) => {
-            yq_owned_at_doc_root::with(false, || builtin_max_by::<W, S>(f, value, optional))
-        }
+        Builtin::MinBy(f) => yq_in_child::<S, _>(|| builtin_min_by::<W, S>(f, value, optional)),
+        Builtin::MaxBy(f) => yq_in_child::<S, _>(|| builtin_max_by::<W, S>(f, value, optional)),
 
         // Phase 5: String Functions
         Builtin::AsciiDowncase => builtin_ascii_downcase::<W>(value, optional),
@@ -40780,17 +40811,17 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             builtin_flatten::<W, S>(value, optional, OwnedValue::Int(1_000_000_000))
         }
         Builtin::FlattenDepth(depth) => builtin_flatten_depth::<W, S>(depth, value, optional),
-        Builtin::GroupBy(f) => yq_owned_at_doc_root::with(false, || {
+        Builtin::GroupBy(f) => yq_in_child::<S, _>(|| {
             yq_by_key_at_positions::<W, S>(builtin, f, &value, optional)
                 .unwrap_or_else(|| builtin_group_by::<W, S>(f, value, optional))
         }),
         Builtin::Unique => builtin_unique::<W, S>(value, optional),
-        Builtin::UniqueBy(f) => yq_owned_at_doc_root::with(false, || {
+        Builtin::UniqueBy(f) => yq_in_child::<S, _>(|| {
             yq_by_key_at_positions::<W, S>(builtin, f, &value, optional)
                 .unwrap_or_else(|| builtin_unique_by::<W, S>(f, value, optional))
         }),
         Builtin::Sort => builtin_sort::<W, S>(value, optional),
-        Builtin::SortBy(f) => yq_owned_at_doc_root::with(false, || {
+        Builtin::SortBy(f) => yq_in_child::<S, _>(|| {
             yq_by_key_at_positions::<W, S>(builtin, f, &value, optional)
                 .unwrap_or_else(|| builtin_sort_by::<W, S>(f, value, optional))
         }),
@@ -40799,7 +40830,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::ToEntries => builtin_to_entries::<W, S>(value, optional),
         Builtin::FromEntries => builtin_from_entries::<W, S>(value, optional),
         Builtin::WithEntries(f) => {
-            yq_owned_at_doc_root::with(false, || builtin_with_entries::<W, S>(f, value, optional))
+            yq_in_child::<S, _>(|| builtin_with_entries::<W, S>(f, value, optional))
         }
 
         // Phase 6: Type Conversions
@@ -40890,9 +40921,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::Recurse => builtin_recurse::<W, S>(value, optional),
         Builtin::RecurseF(f) => builtin_recurse_f::<W, S>(f, value, optional),
         Builtin::RecurseCond(f, cond) => builtin_recurse_cond::<W, S>(f, cond, value, optional),
-        Builtin::Walk(f) => {
-            yq_owned_at_doc_root::with(false, || builtin_walk::<W, S>(f, value, optional))
-        }
+        Builtin::Walk(f) => yq_in_child::<S, _>(|| builtin_walk::<W, S>(f, value, optional)),
         Builtin::IsValid(expr) => builtin_isvalid::<W, S>(expr, value, optional),
 
         // Phase 10: Path Expressions
@@ -40997,10 +41026,16 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::Omit(keys) => builtin_omit::<W, S>(keys, value, optional),
 
         // YAML metadata functions (yq)
+        Builtin::Tag if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() => {
+            QueryResult::Owned(OwnedValue::String("".into()))
+        }
         Builtin::Tag => builtin_tag::<W>(value),
         Builtin::Anchor => builtin_anchor::<W>(),
         Builtin::Alias => builtin_alias::<W, S>(value),
         Builtin::Style => builtin_style::<W>(value, S::TAG == EvalTag::Yq),
+        Builtin::Kind if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() => {
+            QueryResult::Owned(OwnedValue::String("alias".into()))
+        }
         Builtin::Kind => builtin_kind::<W>(value),
         Builtin::Line => builtin_line::<W>(),
         Builtin::Column => builtin_column::<W>(),
@@ -41453,6 +41488,9 @@ fn has_one_key<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     key_owned: OwnedValue,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() {
+        return QueryResult::Owned(OwnedValue::Bool(false));
+    }
     if let (StandardJson::Object(fields), Some(text)) = (value, yq_has_key_text::<S>(&key_owned)) {
         return match fields.contains_checked(&text) {
             Ok(found) => QueryResult::Owned(OwnedValue::Bool(found)),
@@ -66083,7 +66121,8 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let update_redirect = alias_identity::Redirect {
         through_terminal: body_on_document
             || writes_in_place
-            || (is_alias_sensitive_assign(filter_expr) && !assigns_to_its_own_target(filter_expr)),
+            || (is_alias_sensitive_assign(filter_expr) && !assigns_to_its_own_target(filter_expr))
+            || (S::TAG == EvalTag::Yq && yq_body_updates_children_in_place(filter_expr)),
         fan_out_iterate: true,
         collapse_slices: true,
     };
@@ -66144,7 +66183,13 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let reverse_targets = may_reverse && (body_on_document || copies_reverse);
     let (mut paths, mut target_aliases): (Vec<Expr>, Vec<Option<Expr>>) =
         targeted.into_iter().unzip();
-    let mut target_was_alias: Vec<bool> = target_aliases.iter().map(Option::is_some).collect();
+    let mut target_was_alias: Vec<bool> = paths
+        .iter()
+        .zip(&target_aliases)
+        .map(|(path, alias)| {
+            alias.is_some() || (S::TAG == EvalTag::Yq && yq_path_targets_alias(&result, path))
+        })
+        .collect();
     let mut alias_targets = alias_target_positions(positioned, &target_aliases, &result);
 
     // yq's slice-assignment no-op (#1101, generalized to any chain depth by
@@ -67034,6 +67079,37 @@ fn eval_update_default_step<S: EvalSemantics>(
         pos,
         update_deletes,
     )
+}
+
+/// Whether an update body mutates the target container's members in place (`map_values(...)`),
+/// so `yq` writes through a terminal alias to its shared anchor (#8519).
+fn yq_body_updates_children_in_place(expr: &Expr) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Builtin(Builtin::MapValues(_)) => true,
+        Expr::Pipe(stages) => {
+            stages.iter().all(|s| {
+                matches!(
+                    unwrap_paren(s),
+                    Expr::Identity | Expr::Builtin(Builtin::MapValues(_) | Builtin::Select(_))
+                )
+            }) && stages
+                .iter()
+                .any(|s| matches!(unwrap_paren(s), Expr::Builtin(Builtin::MapValues(_))))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `path` targets an active alias in `doc` (used for replacing `|=` bodies whose
+/// terminal alias was not redirected through the anchor, #8519).
+#[inline(never)]
+fn yq_path_targets_alias(doc: &OwnedValue, path: &Expr) -> bool {
+    if !alias_identity::active() || is_root_path(path) {
+        return false;
+    }
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, path);
+    alias_identity::is_alias_at(doc, &steps)
 }
 
 /// Flushes alias/merge mirroring, rebuilt-path tracking, and delete rebasing for a completed slice
@@ -125353,9 +125429,13 @@ pub(crate) fn eval_owned_fast_path<S: EvalSemantics>(
         // `slice_owned_value_read` (whose `ArrayOf::slice` matches jq's `jvp_array_slice` and the
         // bridge's #8413 window identity, and which handles strings, null, yq objects/scalars and
         // jq's type error / `?` suppression without writing the value out as JSON).
-        Expr::Slice { start, end, .. } => {
-            Some(slice_owned_value_read::<S>(input, *start, *end, optional))
-        }
+        Expr::Slice { start, end, .. } => Some(
+            if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() {
+                Ok(Some(OwnedValue::array()))
+            } else {
+                slice_owned_value_read::<S>(input, *start, *end, optional)
+            },
+        ),
         // #8598: optional or parenthesized field/index/slice (`$x[1]?`, `$x.a?`, `$x[1:2]?`,
         // `(.[1])?`) unwraps to the same direct read with `optional` folded in.
         Expr::Optional(_) | Expr::Paren(_) => eval_owned_direct_read::<S>(expr, input, optional),
@@ -125411,9 +125491,13 @@ pub(crate) fn eval_owned_direct_read<S: EvalSemantics>(
     let optional = optional || saw_optional;
     match inner {
         Expr::Field(_) | Expr::Index { .. } => eval_owned_navigation::<S>(inner, input, optional),
-        Expr::Slice { start, end, .. } => {
-            Some(slice_owned_value_read::<S>(input, *start, *end, optional))
-        }
+        Expr::Slice { start, end, .. } => Some(
+            if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() {
+                Ok(Some(OwnedValue::array()))
+            } else {
+                slice_owned_value_read::<S>(input, *start, *end, optional)
+            },
+        ),
         _ => None,
     }
 }
@@ -127449,6 +127533,9 @@ fn eval_owned_pure_in<S: EvalSemantics>(
     position: ResultPosition,
     door: bool,
 ) -> Option<Result<OwnedValue, EvalError>> {
+    if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() {
+        return None;
+    }
     match expr {
         Expr::Paren(inner) => eval_owned_pure_in::<S>(inner, input, position, door),
         // A fresh integer, never a subvalue of `input`, so it is admitted in
