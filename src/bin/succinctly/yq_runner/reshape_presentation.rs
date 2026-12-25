@@ -1262,7 +1262,7 @@ pub(super) fn node_tree_matching<C: DocumentCursor>(
         return None;
     }
     let mut tree = comment_tree_matching(node, item)?;
-    if !element && !(keep_root_header && node.is_document_content()) {
+    if !(element || keep_root_header && node.is_document_content()) {
         drop_head_comment(&mut tree);
     }
     Some(tree)

@@ -133,7 +133,7 @@ fn match_object<F: DocumentFields>(
 ) -> Option<CommentTree> {
     let mut comment_map = IndexMap::new();
     let mut key_map: IndexMap<String, KeyMeta> = IndexMap::new();
-    for (expected_key, expected_val) in obj.iter() {
+    for (expected_key, expected_val) in obj {
         let (key_cursor, value_cursor, rest) = fields.uncons_cursors()?;
         let key_value = key_cursor.value();
         let (key_text, _) = key_value.display_key_kind_checked().ok()??;
@@ -239,7 +239,7 @@ mod tests {
         assert_eq!(format!("{:?}", a.meta()), format!("{:?}", e.meta()), "{p}");
         match value {
             OwnedValue::Object(obj) => {
-                for (k, v) in obj.iter() {
+                for (k, v) in obj {
                     assert_eq!(
                         format!("{:?}", a.key_meta(k)),
                         format!("{:?}", e.key_meta(k)),
@@ -325,10 +325,18 @@ mod tests {
         ] {
             none(a, &doc_owned(b));
         }
-        let deep = format!("{}1{}\n", "[".repeat(258), "]".repeat(258));
-        let dv = (0..258).fold(OwnedValue::Int(1), |acc, _| {
-            OwnedValue::Array(vec![acc].into())
-        });
-        none(deep.as_bytes(), &dv);
+        let dv = doc_owned(plain);
+        assert!(match_node(
+            &d,
+            &d.value(),
+            &dv,
+            super::super::MAX_NESTING_DEPTH,
+            HeadFootRead::Own,
+            DocFlags {
+                has_anchors: false,
+                has_standalone: false,
+            },
+        )
+        .is_none());
     }
 }

@@ -202,7 +202,7 @@ pub(super) fn node_tree_where<C: DocumentCursor>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use succinctly::jq::document::{DocumentElements, DocumentFields, DocumentValue};
+    use succinctly::jq::document::{DocumentFields, DocumentValue};
     use succinctly::yaml::YamlIndex;
 
     fn cfg() -> super::super::OutputConfig {
