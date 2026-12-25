@@ -9213,6 +9213,44 @@ fn stamp_entry_cursor<C: DocumentCursor>(cursor: &C) -> Option<SrcRef> {
     stamp_cursor(cursor)
 }
 
+/// Whether `expr` may fan out via `,` so `eval_single` would strip per-branch cursors (#9171).
+fn expr_has_comma(expr: &Expr) -> bool {
+    match expr {
+        Expr::Comma(_) => true,
+        Expr::Paren(inner) => expr_has_comma(inner),
+        Expr::Pipe(parts) => parts.iter().any(expr_has_comma),
+        _ => false,
+    }
+}
+
+/// Collect outputs of `expr` with node presentation stamps for a comma object entry (#9171).
+#[cold]
+#[inline(never)]
+fn fold_object_value_stamped<V: DocumentValue>(
+    expr: &Expr,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    out: &mut Vec<(OwnedValue, Option<SrcRef>)>,
+) -> Option<Control> {
+    let escape = StashedEscape::new();
+    let flow = eval_each_generic::<YqSemantics, V>(expr, value, optional, cursor, &mut |item| {
+        escape.begin();
+        let src = EntryStamps::<true>::stamp_of(&item);
+        match generic_item_into_owned::<_, YqSemantics>(item) {
+            Ok(v) => {
+                out.push((v, src));
+                Demand::Continue
+            }
+            Err(control) => escape.stop(control),
+        }
+    });
+    match escape.resume(flow, crate::jq::eval::direct_pattern_retry(expr)) {
+        Flow::Exhausted | Flow::Stopped { .. } => None,
+        Flow::Escaped(control) => Some(control),
+    }
+}
+
 /// [`EntryStamps::attach`] once some entry names a node: the per-entry table, in the map's entry
 /// order, beside the map. Out of line: only a yq read printed as YAML reaches it.
 #[cold]
@@ -64218,6 +64256,28 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue, const ON: bo
     // and double-cloning the key string, and avoids allocating a `Vec<OwnedValue>`
     // for single-output value expressions (the common case).
     if let ObjectKey::Literal(name) = &entry.key {
+        if ON && expr_has_comma(&entry.value) {
+            let mut vals = Vec::new();
+            let trailing = fold_object_value_stamped::<V>(
+                &entry.value,
+                value.clone(),
+                optional,
+                cursor,
+                &mut vals,
+            );
+            let sole = sole && vals.len() == 1;
+            for (val, src) in vals {
+                acc.push((LitKey::from(name.as_str()), val));
+                stamps.push_src(src);
+                let r = build_object_entries_generic::<S, V, ON>(
+                    rest, value, optional, cursor, sole, acc, stamps, out,
+                );
+                acc.pop();
+                stamps.pop();
+                r?;
+            }
+            return trailing.map_or(Ok(()), |c| Err(ObjectEscapeGeneric::Control(c)));
+        }
         let eval_res = eval_single::<S, V>(&entry.value, value.clone(), optional, cursor);
         match eval_res {
             GenericResult::Owned(val) => {
@@ -64305,10 +64365,14 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue, const ON: bo
 
     for key in keys {
         let mut vals = Vec::new();
-        let val_trailing = EntryStamps::<ON>::fold_values::<V, S>(
-            eval_single::<S, V>(&entry.value, value.clone(), optional, cursor),
-            &mut vals,
-        );
+        let val_trailing = if ON && expr_has_comma(&entry.value) {
+            fold_object_value_stamped::<V>(&entry.value, value.clone(), optional, cursor, &mut vals)
+        } else {
+            EntryStamps::<ON>::fold_values::<V, S>(
+                eval_single::<S, V>(&entry.value, value.clone(), optional, cursor),
+                &mut vals,
+            )
+        };
         let sole = sole && vals.len() == 1;
 
         for (val, src) in vals {

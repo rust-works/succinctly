@@ -64,9 +64,9 @@ pub(super) fn supported(expr: &Expr) -> bool {
         Expr::Builtin(
             Builtin::Keys | Builtin::KeysUnsorted | Builtin::ToEntries | Builtin::FromEntries,
         ) => true,
-        Expr::Builtin(Builtin::WithEntries(f)) => supported(f) || select_condition(f).is_some(),
+        Expr::Builtin(Builtin::WithEntries(f)) => supported(f) || select_prefix(f).is_some(),
         Expr::Builtin(Builtin::Map(f)) => {
-            supported(f) || select_condition(f).is_some() || is_key_expr(f)
+            supported(f) || select_prefix(f).is_some() || is_key_expr(f)
         }
         Expr::Array(_) => key_array_nav_parts(expr).is_some(),
         Expr::Builtin(Builtin::MapValues(f)) => supported(f),
@@ -88,11 +88,14 @@ pub(super) fn supported(expr: &Expr) -> bool {
         }
         // #8009: `env(NAME)` decodes the variable's text as `load` decodes a file.
         Expr::Builtin(Builtin::EnvObject(_) | Builtin::FromYaml) => true,
-        // `. *= X` and `. += X` are `. * X` and `. + X` written back at the root.
+        // `. *= X`/`. += X` at root; field compound writes inside `with_entries`/`map` (#9171).
         Expr::CompoundAssign { op, path, value } => {
-            matches!(**path, Expr::Identity)
-                && compound_as_arithmetic(op).is_some_and(|op| plain_op(&op))
-                && supported(value)
+            supported(value)
+                && if matches!(unwrap_paren_expr(path), Expr::Identity) {
+                    compound_as_arithmetic(op).is_some_and(|op| plain_op(&op))
+                } else {
+                    !matches!(op, AssignOp::Mul(flags) if flags.clobber_tags) && static_path(path)
+                }
         }
         Expr::Assign { path, value } => static_path(path) && supported(value),
         // #6089: a key rename, whose target is a path and whose new name is a supported expression.
@@ -464,6 +467,25 @@ fn sorted_positions(expr: &Expr, value: &OwnedValue, items: &[OwnedValue]) -> Op
             Some(held.remove(at))
         })
         .collect()
+}
+
+/// A leading `select(c)` whose `c` is a pure test, plus any supported tail stages (#6674, #9171).
+fn select_prefix(f: &Expr) -> Option<(&Expr, Option<Expr>)> {
+    if let Some(cond) = select_condition(f) {
+        return Some((cond, None));
+    }
+    let Expr::Pipe(parts) = unwrap_paren_expr(f) else {
+        return None;
+    };
+    let (first, rest) = parts.split_first()?;
+    let cond = select_condition(first)?;
+    (!rest.is_empty() && rest.iter().all(supported)).then(|| {
+        let tail = match rest {
+            [single] => single.clone(),
+            many => Expr::pipe(many.to_vec()),
+        };
+        (cond, Some(tail))
+    })
 }
 
 /// The condition of a `select(c)` filter whose `c` is a pure test of the item, or `None` for any
@@ -2346,11 +2368,10 @@ fn construct<C: DocumentCursor>(expr: &Expr, root: &C, depth: usize) -> Option<R
 }
 
 /// The one entry of a constructed mapping that writes `key` more than once (#9171), as yq v4.53.3
-/// assigns each later node onto the first: the value is the last one, the line comment the last
-/// non-empty one, and a quoted style, once taken from a string, stays until a value that is not a
-/// string. `None`, which keeps the plain result, unless every value is a plain read of a scalar
-/// that has no tag, anchor, alias, block style, or head or foot comment, and every plain string is
-/// `!!str` to go-yaml.
+/// assigns each later node onto the first: the value and anchor are the last one's, the line
+/// comment the last non-empty one, and a quoted style or explicit `!!str` tag stays across strings
+/// until a non-string or custom-tagged value. `None` unless every value is a plain read of a scalar
+/// (or absent `null`) with no alias, block style, head/foot comment, or earlier custom tag.
 #[cold]
 #[inline(never)]
 fn repeated_key_pair<C: DocumentCursor>(
@@ -2360,6 +2381,7 @@ fn repeated_key_pair<C: DocumentCursor>(
 ) -> Option<ResultWithComments> {
     let mut value = OwnedValue::Null;
     let mut meta = NodeMeta::empty();
+    let mut has_prev = false;
     for entry in entries.iter().filter(|e| e.key == *key) {
         if !static_path(&entry.value) {
             return None;
@@ -2371,14 +2393,11 @@ fn repeated_key_pair<C: DocumentCursor>(
                 element: false,
             },
         )?;
-        at.node?;
         let (next, tree) = landed_pair(&at)?;
         let next_meta = tree.meta();
         if !is_scalar(&next)
             || !matches!(next_meta.style, "" | "double" | "single")
-            || next_meta.anchor.is_some()
-            || next_meta.tag().is_some()
-            || next_meta.spelling() == Some("")
+            || tree.alias_name().is_some()
             || !next_meta.head_comment().is_empty()
             || !next_meta.foot_comment().is_empty()
             || !next_meta.value_head().is_empty()
@@ -2386,25 +2405,48 @@ fn repeated_key_pair<C: DocumentCursor>(
         {
             return None;
         }
-        let mut style = next_meta.style;
+        if has_prev && meta.tag().is_some_and(is_custom_tag) {
+            return None;
+        }
         if let OwnedValue::String(text) = &next {
             let text: &str = text.as_ref();
-            // `<<` and a plain `2020-01-01` are not `!!str` to go-yaml.
+            // `<<` and a plain untagged `2020-01-01` are not `!!str` to go-yaml.
             if text == "<<"
                 || text.chars().any(char::is_control)
-                || (style.is_empty() && go_yaml_resolved_tag(text) != "!!str")
+                || (next_meta.style.is_empty()
+                    && next_meta.tag().is_none()
+                    && go_yaml_resolved_tag(text) != "!!str")
             {
                 return None;
             }
-            if !meta.style.is_empty() {
-                style = meta.style;
-            }
         }
+        let has_mark = !meta.style.is_empty() || meta.tag().is_some();
+        let next_custom = next_meta.tag().is_some_and(is_custom_tag);
+        let next_is_str = matches!(
+            &next,
+            OwnedValue::String(text) if !next_custom || go_yaml_resolved_tag(text) == "!!str"
+        );
+        let same_str =
+            has_prev && has_mark && matches!(&value, OwnedValue::String(_)) && next_is_str;
+        let style = if same_str {
+            meta.style
+        } else {
+            next_meta.style
+        };
+        let tag = if next_custom {
+            next_meta.tag()
+        } else if has_prev && has_mark && core_tag_of(&value) == core_tag_of(&next) {
+            meta.tag()
+        } else {
+            next_meta.tag()
+        }
+        .map(str::to_string);
         let comment = next_meta.comment.clone().or_else(|| meta.comment.take());
-        meta = next_meta.clone();
+        meta = next_meta.with_tag(tag);
         meta.style = style;
         meta.comment = comment;
         value = next;
+        has_prev = true;
     }
     Some((value, CommentTree::leaf(meta)))
 }
@@ -2427,10 +2469,9 @@ pub(super) fn computed_key_construction(expr: &Expr) -> bool {
 }
 
 /// Replay a mapping for which [`computed_key_construction`] holds (#9171). A key read from a node
-/// keeps that node's quoting, and the entry's line comment is the value's, else the key node's, as
-/// yq v4.53.3 prints it. `None`, which keeps the plain result, for any other shape: a value that
-/// is not a scalar, an absent node, a repeated or merge key, an anchor or alias, a tagged key, or
-/// a head or foot comment.
+/// keeps that node's quoting, tag, and anchor, and places its line comment on a block collection's
+/// key line or an uncommented scalar value; values keep their presentation. `None` for a
+/// non-string, alias, block-scalar, or head/foot-commented key, or a repeated or merge key.
 #[cold]
 #[inline(never)]
 pub(super) fn trace_computed_key_construction<C: DocumentCursor>(
@@ -2440,54 +2481,74 @@ pub(super) fn trace_computed_key_construction<C: DocumentCursor>(
     let Expr::Object(entries) = unwrap_paren_expr(expr) else {
         return None; // patchcov: coverage tolerate-line reason="unreachable: computed_key_construction admits only an object (#9171)"
     };
-    let read = |path: &Expr| -> Option<ResultWithComments> {
-        let at = land(
-            path,
+    let land_at = |p: &Expr| {
+        land(
+            p,
             Landed {
                 node: Some(*root),
                 element: false,
             },
-        )?;
-        at.node?;
-        let (value, tree) = landed_pair(&at)?;
-        let meta = tree.meta();
-        (is_scalar(&value)
-            && meta.anchor.is_none()
-            && meta.head_comment().is_empty()
-            && meta.foot_comment().is_empty())
-        .then_some((value, tree))
+        )
     };
     let mut values = IndexMap::new();
     let mut notes = KeyNotes::new();
     let mut trees = IndexMap::new();
     let mut keys = IndexMap::new();
-    for entry in entries {
-        let (value, mut tree) = read(&entry.value)?;
-        let (key, style) = match &entry.key {
-            ObjectKey::Literal(key) => (key.clone(), KEY_STYLE_STRING),
+    for (position, entry) in entries.iter().enumerate() {
+        let (value, mut tree) = landed_pair(&land_at(&entry.value)?)?;
+        as_mapping_entry(position, &value, &mut tree);
+        let is_block = tree.alias_name().is_none()
+            && tree.style() != "flow"
+            && match &value {
+                OwnedValue::Object(m) => !m.is_empty(),
+                OwnedValue::Array(a) => !a.is_empty(),
+                _ => false,
+            };
+        let (key, key_meta) = match &entry.key {
+            ObjectKey::Literal(key) => (key.clone(), KeyMeta::new(None, false, KEY_STYLE_STRING)),
             ObjectKey::Expr(path) => {
-                let (key, key_tree) = read(path)?;
+                let at_key = land_at(path)?;
+                at_key.node?;
+                let (key, key_tree) = landed_pair(&at_key)?;
                 let OwnedValue::String(text) = &key else {
                     return None;
                 };
                 let key_meta = key_tree.meta();
+                if key_tree.alias_name().is_some()
+                    || !key_meta.head_comment().is_empty()
+                    || !key_meta.foot_comment().is_empty()
+                    || !key_meta.value_head().is_empty()
+                    || !key_meta.value_foot().is_empty()
+                {
+                    return None;
+                }
                 let style = match key_meta.style {
                     // Plain stays plain: go-yaml may not call it `!!str` (`2020-01-01`, `0b11`).
                     "" => "",
                     quoted @ ("double" | "single") => quoted,
                     _ => return None,
                 };
-                if key_meta.tag().is_some() {
-                    return None;
-                }
-                // A block scalar value keeps its own header line.
-                if tree.meta().comment.is_none()
-                    && !matches!(tree.meta().style, "literal" | "folded")
-                {
-                    tree.meta_mut().comment.clone_from(&key_meta.comment);
-                }
-                let text: &str = text.as_ref();
-                (text.to_owned(), style)
+                let key_comment = if is_block {
+                    key_meta.comment.clone()
+                } else {
+                    // A block scalar value keeps its own header line.
+                    if is_scalar(&value)
+                        && tree.alias_name().is_none()
+                        && tree.meta().comment.is_none()
+                        && !matches!(tree.meta().style, "literal" | "folded")
+                    {
+                        tree.meta_mut().comment.clone_from(&key_meta.comment);
+                    }
+                    None
+                };
+                let meta = KeyMeta::with_properties(
+                    key_comment,
+                    false,
+                    style,
+                    key_tree.declared_anchor().map(str::to_string),
+                    key_meta.tag().map(str::to_string),
+                );
+                (text.as_ref().to_owned(), meta)
             }
             ObjectKey::Bare => return None, // patchcov: coverage tolerate-line reason="unreachable: computed_key_construction rejects a bare entry (#9171)"
         };
@@ -2495,7 +2556,7 @@ pub(super) fn trace_computed_key_construction<C: DocumentCursor>(
             return None;
         }
         notes.push(&key, string_key_note(&key));
-        if let Some(meta) = KeyMeta::new(None, false, style) {
+        if let Some(meta) = key_meta {
             keys.insert(key.clone(), meta);
         }
         values.insert(key.clone(), value);
@@ -2575,6 +2636,25 @@ fn is_group_by(expr: &Expr) -> bool {
 
 fn is_pick(expr: &Expr) -> bool {
     matches!(unwrap_paren_expr(expr), Expr::Builtin(Builtin::Pick(_)))
+}
+
+fn is_with_entries(expr: &Expr) -> bool {
+    matches!(
+        unwrap_paren_expr(expr),
+        Expr::Builtin(Builtin::WithEntries(_))
+    )
+}
+
+/// Target container metadata for `|= group_by`/`pick`/sequence `with_entries` (#9171).
+fn updated_container_meta(old_meta: &NodeMeta, is_entries: bool, val: &OwnedValue) -> NodeMeta {
+    let empty = matches!(val, OwnedValue::Object(m) if m.is_empty());
+    if is_entries && !empty && old_meta.style == "flow" {
+        let mut meta = old_meta.with_style("");
+        meta.comment = None;
+        meta
+    } else {
+        old_meta.clone()
+    }
 }
 
 fn is_write_stage(expr: &Expr) -> bool {
@@ -2701,7 +2781,9 @@ fn has_reshape(expr: &Expr) -> bool {
         // #8009: `.a |= env(X)` writes the decoded node, whatever `.a` was.
         // #9480: `.a |= group_by(f)` keeps each member's presentation without value matching.
         // #5003: `.a |= pick(keys)` keeps each kept member's presentation (including reordered indices).
-        Expr::Update { filter, .. } => is_env(filter) || is_group_by(filter) || is_pick(filter),
+        Expr::Update { filter, .. } => {
+            is_env(filter) || is_group_by(filter) || is_pick(filter) || is_with_entries(filter)
+        }
         Expr::Array(_) => key_array_nav_parts(expr).is_some(),
         _ => false,
     }
@@ -3406,17 +3488,21 @@ fn trace_map_seq(
     let (value, tree) = input;
     let next = |e: &Expr, pair: &ResultWithComments| trace_at_depth(e, pair, &[], depth + 1);
     let (mut values, mut trees, mut first_dropped) = (Vec::new(), Vec::new(), false);
-    let select = select_condition(f);
+    let select = select_prefix(f);
     let input_empty = match value {
         OwnedValue::Array(items) => {
             for (i, item) in items.iter().enumerate() {
-                if let Some(cond) = select {
+                if let Some((cond, tail)) = &select {
                     if !evaluated(cond, item)?.is_truthy() {
                         first_dropped |= i == 0;
                         continue;
                     }
-                    values.push(item.clone());
-                    trees.push(tree.at_index(i).clone());
+                    let (v, t) = match tail {
+                        Some(tail) => next(tail, &(item.clone(), tree.at_index(i).clone()))?,
+                        None => (item.clone(), tree.at_index(i).clone()),
+                    };
+                    values.push(v);
+                    trees.push(t);
                     continue;
                 }
                 let (v, t) = next(f, &(item.clone(), tree.at_index(i).clone()))?;
@@ -4031,13 +4117,19 @@ fn trace_at_depth(
             )?;
             (created.0 == result).then_some(created)
         }
-        // #9480, #5003: `. |= group_by(f)` / `. |= pick(keys)` and `.a.b |= ...` preserve each
-        // kept member's presentation by position and keep the target container's own metadata
-        // (head/foot comments, flow style, anchor, tag), as yq updates the target node in place.
-        Expr::Update { path, filter } if is_group_by(filter) || is_pick(filter) => {
+        // #9480, #5003, #9171: `. |= group_by(f)` / `pick(keys)` / sequence `with_entries(f)` and
+        // `.a.b |= ...` preserve member presentation and target metadata (unflowing flow sequences).
+        Expr::Update { path, filter }
+            if is_group_by(filter) || is_pick(filter) || is_with_entries(filter) =>
+        {
+            let is_entries = is_with_entries(filter);
             if matches!(unwrap_paren_expr(path), Expr::Identity) {
+                if is_entries && !matches!(value, OwnedValue::Array(_)) {
+                    return reconcile_write_pair(expr, input, active_groups);
+                }
                 let (grouped_val, mut grouped_tree) = next(filter, input)?;
-                *grouped_tree.meta_mut() = tree.meta().clone();
+                *grouped_tree.meta_mut() =
+                    updated_container_meta(tree.meta(), is_entries, &grouped_val);
                 return Some((grouped_val, grouped_tree));
             }
             let names = field_chain(path)?;
@@ -4050,9 +4142,13 @@ fn trace_at_depth(
                             .map(|child| (child, at_tree.field(name))),
                         _ => None,
                     })?;
+            if is_entries && !matches!(old_val, OwnedValue::Array(_)) {
+                return reconcile_write_pair(expr, input, active_groups);
+            }
             let (grouped_val, mut grouped_tree) =
                 next(filter, &(old_val.clone(), old_tree.clone()))?;
-            *grouped_tree.meta_mut() = old_tree.meta().clone();
+            *grouped_tree.meta_mut() =
+                updated_container_meta(old_tree.meta(), is_entries, &grouped_val);
             let result = evaluated(expr, value)?;
             let written = names.iter().try_fold(&result, |at, name| match at {
                 OwnedValue::Object(fields) => fields.get(name.as_str()),
