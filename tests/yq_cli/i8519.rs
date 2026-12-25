@@ -1,6 +1,6 @@
-//! The right side of `=` and `op=` reads a slice, `length`, `tag`, `type`, `kind`, and literal-key
-//! `has` of an alias node as yq does (#8519): the node itself, which has no members, and not its
-//! anchor's value.
+//! The right side of `=` and `op=`, and update bodies over an alias target (`|=`, `with`), read a
+//! slice, `length`, `tag`, `type`, `kind`, and `has` of an alias node as yq does (#8519): the node
+//! itself, which has no members, and not its anchor's value.
 //!
 //! Every answer is yq v4.53.3's, except in [`what_is_not_read_as_yq_yet_8519`].
 
@@ -251,6 +251,196 @@ fn a_right_side_reads_alias_builtins_8519() -> Result<()> {
             ("", Some(want), 1),
             "{filter}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn update_body_reads_alias_node_8519() -> Result<()> {
+    let check = |doc: &str, rows: &[(&str, &str)]| -> Result<()> {
+        for (filter, want) in rows {
+            let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, JSON)?;
+            assert_eq!(
+                (out.trim_end(), err.as_str(), code),
+                (*want, "", 0),
+                "{filter}"
+            );
+        }
+        Ok(())
+    };
+    let seq = "a: &x [1, 2, 3]\nb: *x\nc: 0\n";
+    let map = "a: &x {p: 1, q: 2}\nb: *x\nc: 0\n";
+    check(
+        seq,
+        &[
+            (".b |= .[1:]", r#"{"a":[1,2,3],"b":[],"c":0}"#),
+            (".b |= length", r#"{"a":[1,2,3],"b":0,"c":0}"#),
+            (".b |= tag", r#"{"a":[1,2,3],"b":"","c":0}"#),
+            (".b |= type", r#"{"a":[1,2,3],"b":"","c":0}"#),
+            (".b |= kind", r#"{"a":[1,2,3],"b":"alias","c":0}"#),
+            (r#".b |= has("p")"#, r#"{"a":[1,2,3],"b":false,"c":0}"#),
+            (".b |= has(0)", r#"{"a":[1,2,3],"b":false,"c":0}"#),
+            (
+                r#".b |= {"n": length, "k": kind}"#,
+                r#"{"a":[1,2,3],"b":{"n":0,"k":"alias"},"c":0}"#,
+            ),
+            (".b |= (.[1:] | .[0])", r#"{"a":[1,2,3],"b":null,"c":0}"#),
+            (".b |= (length + 1)", r#"{"a":[1,2,3],"b":1,"c":0}"#),
+            (".b |= (tag | length)", r#"{"a":[1,2,3],"b":0,"c":0}"#),
+            (".b |= (kind | .[1:])", r#"{"a":[1,2,3],"b":"lias","c":0}"#),
+            (".b |= (.[0] | kind)", r#"{"a":[1,2,3],"b":"scalar","c":0}"#),
+            (
+                ".b |= [.[], length]",
+                r#"{"a":[1,2,3],"b":[1,2,3,0],"c":0}"#,
+            ),
+            (".b |= (. | length)", r#"{"a":[1,2,3],"b":0,"c":0}"#),
+            (".b |= (. as $v | length)", r#"{"a":[1,2,3],"b":0,"c":0}"#),
+            (".b |= .", r#"{"a":[1,2,3],"b":[1,2,3],"c":0}"#),
+            (".a |= length", r#"{"a":3,"b":3,"c":0}"#),
+            (".a |= kind", r#"{"a":"seq","b":"seq","c":0}"#),
+            ("with(.b; . |= length)", r#"{"a":[1,2,3],"b":0,"c":0}"#),
+            ("with(.b; . |= kind)", r#"{"a":[1,2,3],"b":"alias","c":0}"#),
+            ("with(.b; . = length)", r#"{"a":[1,2,3],"b":0,"c":0}"#),
+            ("with(.b; . = .[1:])", r#"{"a":[1,2,3],"b":[],"c":0}"#),
+            (
+                "with(.b; select(length == 0) | . = 42)",
+                r#"{"a":[1,2,3],"b":42,"c":0}"#,
+            ),
+            ("(.b, .c) |= length", r#"{"a":[1,2,3],"b":0,"c":1}"#),
+            ("(.a, .b) |= length", r#"{"a":3,"b":0,"c":0}"#),
+            ("(.a, .b) |= kind", r#"{"a":"seq","b":"alias","c":0}"#),
+            (".[] |= length", r#"{"a":3,"b":0,"c":1}"#),
+            (".[] |= kind", r#"{"a":"seq","b":"alias","c":"scalar"}"#),
+            ("(.b | .[]) |= length", r#"{"a":[1,1,1],"b":[1,1,1],"c":0}"#),
+            (
+                ".d = 1 | .b |= length",
+                r#"{"a":[1,2,3],"b":0,"c":0,"d":1}"#,
+            ),
+            (
+                ".b = [1, 2, 3] | .b |= kind",
+                r#"{"a":[1,2,3],"b":"seq","c":0}"#,
+            ),
+            (
+                ".b |= length | .b |= kind",
+                r#"{"a":[1,2,3],"b":"scalar","c":0}"#,
+            ),
+            (".b |= map(length)", r#"{"a":[1,2,3],"b":[1,1,1],"c":0}"#),
+            (
+                ".b |= map(kind)",
+                r#"{"a":[1,2,3],"b":["scalar","scalar","scalar"],"c":0}"#,
+            ),
+            (
+                ".b |= map_values(length)",
+                r#"{"a":[1,1,1],"b":[1,1,1],"c":0}"#,
+            ),
+            (
+                ".b |= map_values(kind)",
+                r#"{"a":["scalar","scalar","scalar"],"b":["scalar","scalar","scalar"],"c":0}"#,
+            ),
+            (
+                r#".b |= (([1] | type) == "!!seq")"#,
+                r#"{"a":[1,2,3],"b":true,"c":0}"#,
+            ),
+            (
+                r#".b |= ((1 | type) == "!!int")"#,
+                r#"{"a":[1,2,3],"b":true,"c":0}"#,
+            ),
+            (".b |= (path | length)", r#"{"a":[1,2,3],"b":1,"c":0}"#),
+            (
+                ".b |= (.[0] | parent | length)",
+                r#"{"a":[1,2,3],"b":3,"c":0}"#,
+            ),
+            (
+                ".b |= (.[0] | (length, kind))",
+                r#"{"a":[1,2,3],"b":1,"c":0}"#,
+            ),
+            (
+                ".b |= [.[0] | (length, kind)]",
+                r#"{"a":[1,2,3],"b":[1,"scalar"],"c":0}"#,
+            ),
+        ],
+    )?;
+    check(
+        "a: &x [\"aa\", \"bb\"]\nb: *x\nc: 0\n",
+        &[(".b |= map(length)", r#"{"a":["aa","bb"],"b":[2,2],"c":0}"#)],
+    )?;
+    check(
+        map,
+        &[
+            (
+                r#".b |= has("p")"#,
+                r#"{"a":{"p":1,"q":2},"b":false,"c":0}"#,
+            ),
+            (".b |= has(0 + 0)", r#"{"a":{"p":1,"q":2},"b":false,"c":0}"#),
+            (".b |= length", r#"{"a":{"p":1,"q":2},"b":0,"c":0}"#),
+            (".b |= kind", r#"{"a":{"p":1,"q":2},"b":"alias","c":0}"#),
+            (".b |= tag", r#"{"a":{"p":1,"q":2},"b":"","c":0}"#),
+            (".b |= type", r#"{"a":{"p":1,"q":2},"b":"","c":0}"#),
+            (".b |= .[1:]", r#"{"a":{"p":1,"q":2},"b":[],"c":0}"#),
+            (
+                r#".b |= {"n": length, "k": kind, "h": has("p")}"#,
+                r#"{"a":{"p":1,"q":2},"b":{"n":0,"k":"alias","h":false},"c":0}"#,
+            ),
+            (
+                ".b |= (.p = length)",
+                r#"{"a":{"p":0,"q":2},"b":{"p":0,"q":2},"c":0}"#,
+            ),
+            (
+                r#".b |= ((.p | type) == "!!int")"#,
+                r#"{"a":{"p":1,"q":2},"b":true,"c":0}"#,
+            ),
+            (
+                r#".b |= (select((.p | type) == "!!int") | 9)"#,
+                r#"{"a":{"p":1,"q":2},"b":9,"c":0}"#,
+            ),
+            (
+                ".b |= map_values(length)",
+                r#"{"a":{"p":1,"q":1},"b":{"p":1,"q":1},"c":0}"#,
+            ),
+            (
+                ".b |= map_values(kind)",
+                r#"{"a":{"p":"scalar","q":"scalar"},"b":{"p":"scalar","q":"scalar"},"c":0}"#,
+            ),
+            (r#".a |= has("p")"#, r#"{"a":true,"b":true,"c":0}"#),
+        ],
+    )?;
+    check(
+        "a: &x hello\nb: *x\nc: 0\n",
+        &[
+            (".b |= length", r#"{"a":"hello","b":0,"c":0}"#),
+            (".b |= kind", r#"{"a":"hello","b":"alias","c":0}"#),
+            (".b |= .[1:]", r#"{"a":"hello","b":[],"c":0}"#),
+        ],
+    )?;
+    check(
+        "a: &x\nb: *x\nc: 0\n",
+        &[
+            (".b |= length", r#"{"a":null,"b":0,"c":0}"#),
+            (".b |= kind", r#"{"a":null,"b":"alias","c":0}"#),
+            (".b |= .[1:]", r#"{"a":null,"b":[],"c":0}"#),
+        ],
+    )?;
+    for (filter, want) in [
+        (r#".b |= has(error("boom"))"#, "Error: boom"),
+        (
+            ".b |= (.[1:] | .[-1])",
+            "Error: index [-1] out of range, array size is 0",
+        ),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, seq, &[])?;
+        assert_eq!(
+            (out.as_str(), err.lines().next(), code),
+            ("", Some(want), 1),
+            "{filter}"
+        );
+    }
+    for (filter, want) in [
+        (".b |= length", "a: &x [1, 2, 3]\nb: 0\nc: 0\n"),
+        (".b |= kind", "a: &x [1, 2, 3]\nb: alias\nc: 0\n"),
+        (".b |= .[1:]", "a: &x [1, 2, 3]\nb: []\nc: 0\n"),
+    ] {
+        let (out, code) = run_yq_stdin(filter, seq, &[])?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter}");
     }
     Ok(())
 }

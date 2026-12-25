@@ -38116,6 +38116,9 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         0
     };
     let force_lazy = tail.first_holds_retrying_pattern_bind();
+    let yq_leaves_alias = S::TAG == EvalTag::Yq
+        && crate::jq::eval::yq_update_target_is_alias_active()
+        && !crate::jq::eval::yq_stage_keeps_alias_target(first);
     #[cfg(feature = "std")]
     let alias_pre = if S::TAG == EvalTag::Yq
         && crate::jq::eval::alias_identity::PreDescend::needed(first, rest.stages())
@@ -38151,6 +38154,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
             #[cfg(feature = "std")]
             let export_loaded = need_alias_step && loaded_alias_guard.transitioned();
             let mut run = |item: GenericItem<V>, snk: &mut dyn Sink<V>| -> Flow {
+                let _alias = yq_leaves_alias.then(|| crate::jq::eval::enter_yq_alias_target(false));
                 match first_leave {
                     FirstLeave::JqAbsentNav(root)
                         if S::TAG == EvalTag::Jq && matches!(item, GenericItem::Owned(_)) =>
@@ -65960,8 +65964,13 @@ fn eval_path_context_walk_and_rest<S: EvalSemantics, V: DocumentValue>(
     pos: &PathContextPos<V>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    let leaves_alias = S::TAG == EvalTag::Yq
+        && crate::jq::eval::yq_update_target_is_alias_active()
+        && !walked
+            .iter()
+            .all(crate::jq::eval::yq_stage_keeps_alias_target);
     if S::TAG == EvalTag::Yq && !rest.is_empty() && yq_stages_have_union(rest) {
-        return eval_path_context_walk_rest_union_yq::<S, V>(walked, rest, pos, sink);
+        return eval_path_context_walk_rest_union_yq::<S, V>(walked, rest, pos, leaves_alias, sink);
     }
     let mut downstream: Option<Flow> = None;
     let mut rest_pipe = RestPipe::new(rest);
@@ -65976,6 +65985,7 @@ fn eval_path_context_walk_and_rest<S: EvalSemantics, V: DocumentValue>(
     {
         let mut base_cache = None;
         let walked_result = path_context_step_pipe_each::<S, V>(walked, pos, &mut |out| {
+            let _alias = leaves_alias.then(|| crate::jq::eval::enter_yq_alias_target(false));
             match eval_pos_absent_rest::<S, V>(
                 &out,
                 rest,
@@ -66002,6 +66012,7 @@ fn eval_path_context_walk_and_rest<S: EvalSemantics, V: DocumentValue>(
         }
         // Same driver shape as `eval_each_pipe_generic`'s own: a downstream
         // stop or escape ends the walk, and is what the caller sees.
+        let _alias = leaves_alias.then(|| crate::jq::eval::enter_yq_alias_target(false));
         match continue_pipe_element_generic::<S, V>(item, &mut rest_pipe, Some(false), false, sink)
         {
             Flow::Exhausted => Demand::Continue,
@@ -66025,6 +66036,7 @@ fn eval_path_context_walk_rest_union_yq<S: EvalSemantics, V: DocumentValue>(
     walked: &[Expr],
     rest: &[Expr],
     pos: &PathContextPos<V>,
+    leaves_alias: bool,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let base_origin = node_origin::current();
@@ -66081,6 +66093,7 @@ fn eval_path_context_walk_rest_union_yq<S: EvalSemantics, V: DocumentValue>(
     };
     let track_pos = yq_reads_node_position(&flat);
     let cur = YqContextCursor::new(root_tag, anchors, track_pos);
+    let _alias = leaves_alias.then(|| crate::jq::eval::enter_yq_alias_target(false));
     eval_yq_context_pipe::<S, V>(&flat, &collected, false, &cur, sink)
 }
 
@@ -82441,6 +82454,12 @@ fn eval_owned_identity_over_list<S: EvalSemantics, V: DocumentValue>(
         };
         before.as_slice()
     };
+    let _alias = (S::TAG == EvalTag::Yq
+        && crate::jq::eval::yq_update_target_is_alias_active()
+        && !stages[..at]
+            .iter()
+            .all(crate::jq::eval::yq_stage_keeps_alias_target))
+    .then(|| crate::jq::eval::enter_yq_alias_target(false));
     let mut united: Vec<(OwnedValue, OwnedIdentity<V>)> = Vec::new();
     for branch in branches {
         let mut flat: Vec<Expr> = Vec::new();
@@ -83014,7 +83033,13 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         // before it was already delivered" contract `Flow::Escaped` states
         // elsewhere in this file), and only then report the stage's own
         // escape, if it had one.
-        let cont = continue_owned_identity_items::<S, V>(rest, out, optional, tail.reborrow());
+        let cont = {
+            let _alias = (S::TAG == EvalTag::Yq
+                && crate::jq::eval::yq_update_target_is_alias_active()
+                && !crate::jq::eval::yq_stage_keeps_alias_target(stage))
+            .then(|| crate::jq::eval::enter_yq_alias_target(false));
+            continue_owned_identity_items::<S, V>(rest, out, optional, tail.reborrow())
+        };
         match cont {
             Flow::Exhausted => {}
             other => return other,
@@ -83099,6 +83124,9 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 if S::TAG == EvalTag::Yq {
                     next.apply_yq_replace_at_parent();
                 }
+                let _alias = (S::TAG == EvalTag::Yq
+                    && crate::jq::eval::yq_update_target_is_alias_active())
+                .then(|| crate::jq::eval::enter_yq_alias_target(false));
                 match eval_owned_identity_stages::<S, V>(
                     rest,
                     Cow::Owned(output),
@@ -83125,6 +83153,9 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             let mut next = id.rebuilt().with_key_node(false).without_meta();
             next.meta &= META_UNPLACED;
             next.apply_yq_replace_at_parent();
+            let _alias = (S::TAG == EvalTag::Yq
+                && crate::jq::eval::yq_update_target_is_alias_active())
+            .then(|| crate::jq::eval::enter_yq_alias_target(false));
             return eval_owned_identity_stages::<S, V>(
                 rest,
                 Cow::Owned(output),
@@ -83153,6 +83184,9 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                         let mut next = id.clone().rebuilt().without_meta().with_key_node(false);
                         next.meta &= META_UNPLACED;
                         next.apply_yq_replace_at_parent();
+                        let _alias = (S::TAG == EvalTag::Yq
+                            && crate::jq::eval::yq_update_target_is_alias_active())
+                        .then(|| crate::jq::eval::enter_yq_alias_target(false));
                         match eval_owned_identity_stages::<S, V>(
                             rest,
                             Cow::Owned(output),
@@ -83182,6 +83216,9 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         // pipe from that node, exactly as `continue_owned_identity_ancestor`
         // hands `parent` back; a `Pairs` tail keeps the owned position.
         Expr::Builtin(Builtin::Key) => {
+            let _alias = (S::TAG == EvalTag::Yq
+                && crate::jq::eval::yq_update_target_is_alias_active())
+            .then(|| crate::jq::eval::enter_yq_alias_target(false));
             // #2785 regression guard: same canonical-spelling gate as
             // `eval_builtin`'s `Builtin::Key if cursor.is_some()` arm (its
             // own doc comment has the rationale) -- this is the owned-
@@ -83304,6 +83341,9 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 if S::TAG == EvalTag::Yq {
                     next.apply_yq_replace_at_parent();
                 }
+                let _alias = (S::TAG == EvalTag::Yq
+                    && crate::jq::eval::yq_update_target_is_alias_active())
+                .then(|| crate::jq::eval::enter_yq_alias_target(false));
                 eval_owned_identity_stages::<S, V>(
                     rest,
                     Cow::Owned(OwnedValue::array_from(yq_format_path_components::<S>(
