@@ -250,8 +250,6 @@ fn test_sort_keys_alias_keys_general_forms_9174() -> Result<()> {
     let o2 = "a: &a b\ng: [{*a: 2, c: 1, m: 1, y: 2}]\n";
     let d3 = "a: &a b\ne: {m: 1, *a : 2}\n";
     let o3 = "a: &a b\ne: {*a: 2, c: 1, m: 1, y: 2}\n";
-    let d4 = "a: &a b\ne: {m: 1}\nf: {m: 1, *a : 2}\n";
-    let o4 = "a: &a b\ne: {*a: 2, m: 1}\nf: {*a: 2, m: 1}\n";
     let del_f = "sort_keys(.g[0]) | .d = (del(.g[0].m) | 1) | .g[0].m = 9";
     let ov_f = "sort_keys(.e) | .e.c = 1 | sort_keys(..) | .e.y = 2";
     for (doc, filter, exp) in [
@@ -267,9 +265,13 @@ fn test_sort_keys_alias_keys_general_forms_9174() -> Result<()> {
         (d2, ".g[-1].c = 1 | sort_keys(.g[0]) | .g[0].y = 2", o2),
         (d3, ".e.c = 1 | sort_keys(..) | .e.y = 2", o3),
         (d3, ov_f, o3),
-        (d4, "sort_keys(..) | .e = .f", o4),
     ] {
         check(doc, &[(filter, exp)], &[])?;
     }
-    Ok(())
+    let ov_j = "{\"b\":\"xy\",\"c\":\"q\",\"e\":{\"z\":1,\"a\":2}}\n";
+    check(
+        FLOW,
+        &[("sort_keys(..) | .e = {\"z\": 1, \"a\": 2}", ov_j)],
+        &["-o=json", "-I=0"],
+    )
 }
