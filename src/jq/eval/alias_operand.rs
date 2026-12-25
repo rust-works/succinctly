@@ -5,8 +5,8 @@
 //! The generic evaluator sees the alias on its cursor. A write's right side runs on a value that has
 //! none, so [`refused`] asks the alias table instead, before the right side runs.
 //!
-//! For the same reason [`read_as_yq`] puts yq's answer in place of a slice or the `length` of an
-//! alias there (#8519).
+//! For the same reason [`read_as_yq`] puts yq's answer in place of a slice, `length`, `tag`, `type`,
+//! `kind`, or literal-key `has` of an alias there (#8519).
 
 use super::{yq_operand_tag, ArithOp, EvalError, OwnedValue};
 use alloc::format;
@@ -59,10 +59,46 @@ mod write {
             && shows_what_yq_reads()
     }
 
-    /// The right side of a yq write with each slice and `length` of an alias node as yq answers it.
+    /// A read of an alias node whose answer yq takes from the alias node itself rather than its
+    /// anchor's value (#8519).
+    enum AliasRead {
+        Slice,
+        Length,
+        TagOrType,
+        Kind,
+        Has,
+    }
+
+    impl AliasRead {
+        fn into_expr(self) -> Expr {
+            match self {
+                Self::Slice => Expr::Array(Box::new(Expr::Builtin(Builtin::Empty))),
+                Self::Length => Expr::Literal(Literal::Int(0)),
+                Self::TagOrType => Expr::Literal(Literal::String("".into())),
+                Self::Kind => Expr::Literal(Literal::String("alias".into())),
+                Self::Has => Expr::Literal(Literal::Bool(false)),
+            }
+        }
+    }
+
+    fn alias_read_of(expr: &Expr) -> Option<AliasRead> {
+        match expr {
+            Expr::Slice { .. } => Some(AliasRead::Slice),
+            Expr::Builtin(Builtin::Length) => Some(AliasRead::Length),
+            Expr::Builtin(Builtin::Tag | Builtin::Type) => Some(AliasRead::TagOrType),
+            Expr::Builtin(Builtin::Kind) => Some(AliasRead::Kind),
+            Expr::Builtin(Builtin::Has(arg)) if matches!(unwrap_paren(arg), Expr::Literal(_)) => {
+                Some(AliasRead::Has)
+            }
+            _ => None,
+        }
+    }
+
+    /// The right side of a yq write with each slice, `length`, `tag`, `type`, `kind`, and
+    /// literal-key `has` of an alias node as yq answers it.
     ///
-    /// That is `[]` and `0`, since the alias node itself has no members (#8519). `None` where the
-    /// right side has no such read.
+    /// Those are `[]`, `0`, `""`, `"alias"`, and `false`, since the alias node itself has no
+    /// members (#8519). `None` where the right side has no such read.
     #[cold]
     #[inline(never)]
     pub(in super::super) fn read_as_yq(
@@ -70,10 +106,8 @@ mod write {
         targets: Option<&YqAssignTargets>,
         value: &Expr,
     ) -> Option<Box<Expr>> {
-        let may_read_one = table_tells(first_write)
-            && any_subexpr(value, &mut |e| {
-                matches!(e, Expr::Slice { .. } | Expr::Builtin(Builtin::Length))
-            });
+        let may_read_one =
+            table_tells(first_write) && any_subexpr(value, &mut |e| alias_read_of(e).is_some());
         if !may_read_one {
             return None;
         }
@@ -93,17 +127,17 @@ mod write {
 
     /// `expr`, which runs on the node at `at`, with the reads [`read_as_yq`] replaces, or `None`
     /// where it has none.
+    ///
+    /// Does not descend into `Builtin::Has(_)`'s argument so `has(error("boom"))` and
+    /// `has(.b | length)` are left untouched.
     fn with_alias_reads(expr: &Expr, at: &[Expr], doc: &OwnedValue) -> Option<Expr> {
+        if let Some(read) = alias_read_of(expr) {
+            let alias = find_node(doc, &mut Vec::new(), at, &mut |at, _| {
+                Some(is_alias_at(doc, at))
+            });
+            return (alias == Some(true)).then(|| read.into_expr());
+        }
         match expr {
-            Expr::Slice { .. } | Expr::Builtin(Builtin::Length) => {
-                let alias = find_node(doc, &mut Vec::new(), at, &mut |at, _| {
-                    Some(is_alias_at(doc, at))
-                });
-                (alias == Some(true)).then(|| match expr {
-                    Expr::Slice { .. } => Expr::Array(Box::new(Expr::Builtin(Builtin::Empty))),
-                    _ => Expr::Literal(Literal::Int(0)),
-                })
-            }
             Expr::Pipe(stages) => stages_with_alias_reads(stages, at, doc),
             // Each part runs on the same node.
             Expr::Paren(_)

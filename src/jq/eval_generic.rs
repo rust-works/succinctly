@@ -15839,7 +15839,15 @@ fn alias_operands(program: &Expr) -> AliasOperands {
         Expr::Array(_) | Expr::Object(_) | Expr::Compare { .. } => false,
         Expr::As { .. } | Expr::YqAsWithOuter(_) | Expr::Var(_) | Expr::Literal(_) => false,
         Expr::Pipe(_) | Expr::Comma(_) | Expr::Paren(_) | Expr::And(..) | Expr::Or(..) => false,
-        Expr::Builtin(Builtin::Select(_) | Builtin::Length) => false,
+        Expr::Not => false,
+        Expr::Builtin(
+            Builtin::Select(_)
+            | Builtin::Length
+            | Builtin::Tag
+            | Builtin::Type
+            | Builtin::Kind
+            | Builtin::Has(_),
+        ) => false,
         // A write asks its alias table, which has no slice in it (#8519).
         Expr::Slice { .. } => {
             slices = true;
