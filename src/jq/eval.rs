@@ -1200,6 +1200,46 @@ pub(crate) mod program_effects {
     }
 }
 
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// Whether the calls of the yq program this thread runs are known to have no effect (#8167).
+    static YQ_CALLS_ARE_PURE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Decide, once per run, whether a call in the yq `program` may have an effect (#8167).
+///
+/// It may when anything in the program has one ([`program_holds_an_effect`]) or runs what the tree
+/// does not show ([`builtin_has_an_effect`]: `eval`, `load`, `system`), and always for `None`, as
+/// in a library caller or `no_std`. [`yq_object_route`] reads the answer: a recursion builds an
+/// object per level, too often to walk a body for it.
+#[doc(hidden)]
+pub fn set_yq_calls_are_pure(program: Option<&Expr>) {
+    #[cfg(feature = "std")]
+    YQ_CALLS_ARE_PURE.with(|pure| {
+        pure.set(program.is_some_and(|program| {
+            !program_holds_an_effect(program)
+                && !any_subexpr(
+                    program,
+                    &mut |e| matches!(e, Expr::Builtin(builtin) if builtin_has_an_effect(builtin)),
+                )
+        }));
+    });
+    #[cfg(not(feature = "std"))]
+    let _ = program;
+}
+
+/// What [`set_yq_calls_are_pure`] decided.
+fn yq_calls_are_pure() -> bool {
+    #[cfg(feature = "std")]
+    {
+        YQ_CALLS_ARE_PURE.with(core::cell::Cell::get)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
+    }
+}
+
 #[cfg(all(test, feature = "std"))]
 mod program_effects_tests {
     use super::{program_effects, program_holds_an_effect, JqSemantics};
@@ -17978,10 +18018,60 @@ fn eval_object_construction<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if object_runs_depth_first::<S>(entries) {
         return object_depth_first::<W, S>(entries, value, optional);
     }
+    let route = yq_object_route::<S>(entries, optional);
+    if let ObjectRoute::Around(at) = route {
+        return object_around_yq::<W>(entries, at, &value);
+    }
     eval_object_construction_with::<W, S>(
         entries,
         &mut |expr| stream_outputs::<_, S>(eval_single::<W, S>(expr, value.clone(), optional)),
         optional,
+        route,
+    )
+}
+
+/// [`eval_object_construction`]'s [`ObjectRoute::Around`], collected.
+#[cold]
+#[inline(never)]
+fn object_around_yq<'a, W: Clone + AsRef<[u64]>>(
+    entries: &[super::expr::ObjectEntry],
+    at: usize,
+    value: &StandardJson<'a, W>,
+) -> QueryResult<'a, W> {
+    #[cfg(feature = "std")]
+    let _suppress_loaded = alias_identity::SuppressLoaded::<YqSemantics>::enter();
+    collect_depth_first::<W, YqSemantics>(|sink| {
+        each_object_around_yq::<W>(entries, at, value, sink)
+    })
+}
+
+/// A yq construction streamed around its entry `at` ([`ObjectRoute::Around`], #8167).
+#[cold]
+#[inline(never)]
+fn each_object_around_yq<'a, W: Clone + AsRef<[u64]>>(
+    entries: &[super::expr::ObjectEntry],
+    at: usize,
+    value: &StandardJson<'a, W>,
+    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
+) -> Flow {
+    let outer = super::eval_generic::node_origin::OriginSnapshot::capture::<YqSemantics>();
+    super::collect_object::collect_object_around(
+        entries,
+        at,
+        &|entry, out| {
+            each_object_entries_yq::<W>(
+                core::slice::from_ref(entry),
+                value.clone(),
+                false,
+                &mut Vec::new(),
+                &outer,
+                &mut |item| {
+                    item.into_owned::<YqSemantics>()
+                        .map_or(Demand::Stop, &mut *out)
+                },
+            )
+        },
+        &mut |object| sink(Item::Owned(object)),
     )
 }
 
@@ -18008,10 +18098,10 @@ fn eval_object_construction_with<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     entries: &[super::expr::ObjectEntry],
     eval_operand: &mut ObjectSlotEvaluator<'_>,
     optional: bool,
+    route: ObjectRoute,
 ) -> QueryResult<'a, W> {
     #[cfg(feature = "std")]
     let _suppress_loaded = alias_identity::SuppressLoaded::<S>::enter();
-    let route = yq_object_route::<S>(entries);
     if route == ObjectRoute::Union {
         return eval_object_collect::<W, S>(entries, eval_operand, optional);
     }
@@ -18072,6 +18162,10 @@ pub(crate) enum ObjectRoute {
     Union,
     /// The cross product first, `COLLECT_OBJECT` when it is empty.
     FanoutThenUnion,
+    /// `COLLECT_OBJECT` with the entry at this index streamed
+    /// ([`collect_object_around`](super::collect_object::collect_object_around)): the first that
+    /// holds a call, in a program whose calls are known to have no effect (#8167).
+    Around(usize),
 }
 
 /// Pick how a `{...}` is built: as the cross product of its `key: value` pairs, as yq's
@@ -18089,6 +18183,11 @@ pub(crate) enum ObjectRoute {
 /// ([`yields_at_least_one_value`]) never needs the second look, and one that holds a side effect is
 /// not built twice: it goes straight to the fold.
 ///
+/// A call is not built twice either, effect or not: down a recursion, each level would double the
+/// work. When the program is known to have no effect ([`set_yq_calls_are_pure`]) the fold streams
+/// the entry that holds the call, so that a consumer that stops early stops the recursion (#8167).
+/// A lone entry has nothing to restart the fold, which makes it the cross product.
+///
 /// A path is not total: yq yields nothing, not `null`, for a key or an index applied to a string,
 /// number or boolean, and so does `succinctly yq`.
 ///
@@ -18096,6 +18195,7 @@ pub(crate) enum ObjectRoute {
 /// lets jq mode skip the scan entirely.
 pub(crate) fn yq_object_route<S: EvalSemantics>(
     entries: &[super::expr::ObjectEntry],
+    optional: bool,
 ) -> ObjectRoute {
     if S::TAG != EvalTag::Yq {
         return ObjectRoute::Fanout;
@@ -18118,10 +18218,29 @@ pub(crate) fn yq_object_route<S: EvalSemantics>(
         return ObjectRoute::Fanout;
     }
     if all_plain || !entries.iter().any(operand_may_have_effect) {
-        ObjectRoute::FanoutThenUnion
-    } else {
-        ObjectRoute::Union
+        return ObjectRoute::FanoutThenUnion;
     }
+    match pure_call_entry(entries, optional) {
+        None => ObjectRoute::Union,
+        Some(_) if entries.len() == 1 => ObjectRoute::Fanout,
+        Some(at) => ObjectRoute::Around(at),
+    }
+}
+
+/// The first of `entries` that [`ObjectRoute::Around`] may stream: its key is a literal and its
+/// value holds a call. None where a call may have an effect, or under a `?`, where a refused key
+/// drops the whole construction and so must be read before any object is handed on.
+#[inline(never)]
+fn pure_call_entry(entries: &[super::expr::ObjectEntry], optional: bool) -> Option<usize> {
+    if optional || !yq_calls_are_pure() {
+        return None;
+    }
+    entries.iter().position(|entry| {
+        matches!(entry.key, ObjectKey::Literal(_))
+            && any_subexpr(&entry.value, &mut |e| {
+                matches!(e, Expr::FuncCall { .. } | Expr::DefCall { .. })
+            })
+    })
 }
 
 /// Whether a key or value of `entry` holds something that writes or reads outside the value:
@@ -21562,12 +21681,15 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             eval_each_object_yq::<W>(entries, value, optional, sink)
         }
         Expr::Object(entries) => {
-            let route = yq_object_route::<S>(entries);
+            let route = yq_object_route::<S>(entries, optional);
             if route == ObjectRoute::Union {
                 return drain_result(
                     eval_object_construction::<W, S>(entries, value, optional),
                     sink,
                 );
+            }
+            if let ObjectRoute::Around(at) = route {
+                return each_object_around_yq::<W>(entries, at, &value, sink);
             }
             let mut acc = Vec::new();
             if route == ObjectRoute::Fanout {
@@ -21743,12 +21865,15 @@ fn eval_each_object_yq<'a, W: Clone + AsRef<[u64]>>(
         let _g = outer.enter_with(detach, true);
         sink(item)
     };
-    let route = yq_object_route::<YqSemantics>(entries);
+    let route = yq_object_route::<YqSemantics>(entries, optional);
     if route == ObjectRoute::Union {
         return drain_result(
             eval_object_construction::<W, YqSemantics>(entries, value, optional),
             &mut wrapped,
         );
+    }
+    if let ObjectRoute::Around(at) = route {
+        return each_object_around_yq::<W>(entries, at, &value, &mut wrapped);
     }
     let mut acc = Vec::new();
     if route == ObjectRoute::Fanout {
@@ -233510,7 +233635,7 @@ mod touched_edge_cases_2999 {
             let Expr::Object(entries) = expr else {
                 panic!("not a construction: {filter}")
             };
-            yq_object_route::<YqSemantics>(&entries)
+            yq_object_route::<YqSemantics>(&entries, false)
         };
         for total in [
             r#"{"a": 1}"#,
@@ -233571,7 +233696,7 @@ mod touched_edge_cases_2999 {
                 other => panic!("{union}: {other:?}"),
             };
             assert_eq!(
-                yq_object_route::<YqSemantics>(&entries),
+                yq_object_route::<YqSemantics>(&entries, false),
                 ObjectRoute::Union,
                 "{union}"
             );
@@ -233580,9 +233705,44 @@ mod touched_edge_cases_2999 {
         let jq = parse_with_mode_and_extensions(r#"{"a": empty}"#, ParserMode::Jq, false).unwrap();
         let Expr::Object(entries) = jq else { panic!() };
         assert_eq!(
-            yq_object_route::<JqSemantics>(&entries),
+            yq_object_route::<JqSemantics>(&entries, false),
             ObjectRoute::Fanout
         );
+    }
+
+    /// #8167: in a program known to have no effect, the first entry that holds a call streams.
+    #[cfg(feature = "std")]
+    #[test]
+    fn yq_object_route_streams_a_pure_call_8167() {
+        use crate::jq::parser::{parse_with_mode_and_extensions, ParserMode};
+        let route = |src: &str, optional| {
+            let expr = parse_with_mode_and_extensions(src, ParserMode::Yq, true).unwrap();
+            set_yq_calls_are_pure(Some(&expr));
+            let Expr::FuncDef { then, .. } = &expr else {
+                panic!("{src}: {expr:?}")
+            };
+            let Expr::Object(entries) = &**then else {
+                panic!("{src}: {then:?}")
+            };
+            yq_object_route::<YqSemantics>(entries, optional)
+        };
+        let lone = r#"def f: 1; {"a": f}"#;
+        assert_eq!(route(lone, false), ObjectRoute::Fanout);
+        assert_eq!(route(lone, true), ObjectRoute::Union);
+        for around in [
+            r#"def f: 1; {"a": .k, "b": f, "c": f}"#,
+            r#"def f: 1; {(f): f, "b": f}"#,
+        ] {
+            assert_eq!(route(around, false), ObjectRoute::Around(1), "{around}");
+        }
+        for union in [
+            "def f: 1; {(f): 1}",
+            r#"def f: 1; {"a": f, "b"}"#,
+            r#"def f: debug; {"a": f, "b": 2}"#,
+            r#"def f: load("x"); {"a": f, "b": 2}"#,
+        ] {
+            assert_eq!(route(union, false), ObjectRoute::Union, "{union}");
+        }
     }
 
     /// #4236: `min`/`max` of an empty array or a scalar, and `to_entries`/`with_entries`/`split` of

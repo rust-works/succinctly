@@ -63010,9 +63010,12 @@ fn object_construction_generic<S: EvalSemantics, V: DocumentValue>(
     // #8119: a `with_dtf` scope in an entry is not declined by a reader outside the object, as
     // in a collect ([`ScopesDeclined::lift`]).
     let _scopes = ScopesDeclined::lift::<S>();
-    let route = super::eval::yq_object_route::<S>(entries);
+    let route = super::eval::yq_object_route::<S>(entries, optional);
     if route == super::eval::ObjectRoute::Union {
         return collect_object_generic::<S, V>(entries, &value, optional, cursor);
+    }
+    if let super::eval::ObjectRoute::Around(at) = route {
+        return object_around_generic::<V>(entries, at, &value, cursor);
     }
     if let Some(object) = lazy_object_generic::<S, V>(entries, &value, optional, cursor) {
         return object;
@@ -63090,10 +63093,13 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
     } else {
         sink
     };
-    let route = super::eval::yq_object_route::<S>(entries);
+    let route = super::eval::yq_object_route::<S>(entries, optional);
     if route == super::eval::ObjectRoute::Union {
         let collected = collect_object_generic::<S, V>(entries, &value, optional, cursor);
         return drain_result_generic::<V>(collected, sink);
+    }
+    if let super::eval::ObjectRoute::Around(at) = route {
+        return each_object_around_generic::<V>(entries, at, &value, cursor, sink);
     }
     if let Some(object) = lazy_object_generic::<S, V>(entries, &value, optional, cursor) {
         return drain_result_generic::<V>(object, sink);
@@ -63143,6 +63149,68 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
         return drain_result_generic::<V>(collected, sink);
     }
     each(value, sink)
+}
+
+/// [`object_construction_generic`]'s [`ObjectRoute::Around`](super::eval::ObjectRoute::Around),
+/// collected.
+#[cold]
+#[inline(never)]
+fn object_around_generic<V: DocumentValue>(
+    entries: &[ObjectEntry],
+    at: usize,
+    value: &V,
+    cursor: Option<V::Cursor>,
+) -> GenericResult<V> {
+    let mut objects = Vec::new();
+    let flow =
+        each_object_around_generic::<V>(entries, at, value, cursor, &mut |item: GenericItem<V>| {
+            generic_item_into_owned::<_, YqSemantics>(item).map_or(Demand::Stop, |object| {
+                objects.push(object);
+                Demand::Continue
+            })
+        });
+    match flow {
+        Flow::Escaped(control) => partial_generic(objects, control),
+        Flow::Exhausted | Flow::Stopped { .. } => owned_vec_to_generic_result(objects),
+    }
+}
+
+/// The document twin of `eval::each_object_around_yq` (#8167): a yq construction streamed around
+/// its entry `at`, each entry stamped as the other routes stamp it.
+#[cold]
+#[inline(never)]
+fn each_object_around_generic<V: DocumentValue>(
+    entries: &[ObjectEntry],
+    at: usize,
+    value: &V,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let track_origin = node_origin::tracking_active();
+    let outer = node_origin::OriginSnapshot::capture_if(track_origin);
+    let routed = if entry_stamps_wanted::<YqSemantics, V::Cursor>(cursor.as_ref()) {
+        each_object_entries_routed::<YqSemantics, V, true>
+    } else {
+        each_object_entries_routed::<YqSemantics, V, false>
+    };
+    super::collect_object::collect_object_around(
+        entries,
+        at,
+        &|entry, out| {
+            routed(
+                track_origin,
+                core::slice::from_ref(entry),
+                value.clone(),
+                false,
+                cursor,
+                &outer,
+                &mut |item: GenericItem<V>| {
+                    generic_item_into_owned::<_, YqSemantics>(item).map_or(Demand::Stop, &mut *out)
+                },
+            )
+        },
+        &mut |object| sink.push(GenericItem::Owned(object)),
+    )
 }
 
 /// The streamed object construction of [`object_construction_sink_generic`], through the yq twin
