@@ -16,6 +16,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -434,6 +435,15 @@ class SyntheticFixtureRowTests(unittest.TestCase):
             fields = json.loads(record)
             self.assertIn(f"name: {fields['name']}\n", item)
             self.assertIn(f"email: {fields['name']}@example.org\n", item)
+
+    def test_the_noted_yaml_records_hold_presentation_in_every_record(self):
+        # #8992: the plain fixture's records, each with one comment and one quoted name.
+        (plain,) = self.read("records-yaml")
+        (noted,) = self.read("records-yaml-noted")
+        self.assertTrue(all(p.endswith(".yaml") for p in self.paths["records-yaml-noted"]))
+        self.assertEqual(noted.count(b" # record "), perf_guard.RECORDS_COUNT)
+        self.assertEqual(noted.count(b"name: '"), perf_guard.RECORDS_COUNT)
+        self.assertEqual(re.sub(rb" # record \d+|'", b"", noted), plain)
 
     def test_a_row_without_a_file_passes_dash_n(self):
         for query_id, pattern, _, _, _ in self.rows():

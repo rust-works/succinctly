@@ -166,6 +166,7 @@ ESCAPES_BYTES = 300 * 1024
 # strings hold a backslash every few bytes) and `none` (no input file: a `-n` row that reads
 # nothing). #5429 adds `records-yaml` (the records as block YAML, `users:` and one item each, with an
 # `email`) and `records-yaml-header` (the same text behind one comment line), written as `.yaml`.
+# #8992 adds `records-yaml-noted`: the same records, each `name` quoted and each `id` commented.
 SYNTHETIC_PATTERNS = (
     "records-ndjson",
     "records-doc",
@@ -175,9 +176,11 @@ SYNTHETIC_PATTERNS = (
     "none",
     "records-yaml",
     "records-yaml-header",
+    "records-yaml-noted",
 )
 # The extension a pattern's files are written with, where it is not `.json`: format detection reads it.
-SYNTHETIC_EXTENSIONS = {"records-yaml": ".yaml", "records-yaml-header": ".yaml"}
+SYNTHETIC_EXTENSIONS = {"records-yaml": ".yaml", "records-yaml-header": ".yaml",
+                        "records-yaml-noted": ".yaml"}
 # The one comment line `records-yaml-header` starts with.
 YAML_HEADER = "# Users, one record per item.\n"
 # How many times each of those rows is measured, where every other row takes the median of `--reps`
@@ -461,6 +464,11 @@ QUERIES = [
     ("yaml_obj_construct", "records-yaml", "480kb", "yq", '[.users[] | {"n": .name, "e": .email}]'),
     ("yaml_header_obj_construct", "records-yaml-header", "480kb", "yq",
      '[.users[] | {"n": .name, "e": .email}]'),
+    # #8992: an array built from nodes that hold presentation, by an expression the streaming route
+    # does not cover, prints each node through its presentation tree. The tree's walk asks for one
+    # node's text position several times in a row (value, style, tag, comments), and each repeat
+    # used to be a full rank and select.
+    ("yaml_noted_reshape", "records-yaml-noted", "560kb", "yq", "[.users[]] + []"),
 ]
 
 # Per-query extra CLI flags, inserted between the mode (`jq`/`yq`) and the
@@ -1004,6 +1012,20 @@ def records_yaml():
     return "\n".join(lines) + "\n"
 
 
+def records_yaml_noted():
+    """`records_yaml` with presentation on every record: a comment on its `id` and its `name` in
+    single quotes (#8992)."""
+    lines = []
+    for line in records_yaml().splitlines():
+        key, _, value = line.partition(": ")
+        if key == "  - id":
+            line = f"{line} # record {value}"
+        elif key == "    name":
+            line = f"{key}: '{value}'"
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
 def cut_points(text, parts):
     """Where `split_text` cuts `text` into `parts`: at `k * len / parts`, moved forward while the cut
     would fall on or right after a newline or space, so a value spans every boundary (a record of the
@@ -1070,6 +1092,7 @@ def write_synthetic_fixtures(tmp):
         "none": [],
         "records-yaml": [records_yaml().encode()],
         "records-yaml-header": [(YAML_HEADER + records_yaml()).encode()],
+        "records-yaml-noted": [records_yaml_noted().encode()],
     }
     paths = {}
     for pattern in SYNTHETIC_PATTERNS:

@@ -479,10 +479,22 @@ impl AdvancePositions {
     }
 
     /// Random access path (backwards jump): full rank/select computation,
-    /// then sets up cursor for subsequent sequential access.
+    /// then sets up cursor for subsequent sequential access. Asking for the
+    /// node answered last again is answered from the cursor instead.
     fn get_random(&self, open_idx: usize) -> Option<u32> {
         if open_idx >= self.num_opens {
             return None;
+        }
+
+        // The node answered last, asked again (#8992): one node's value, style, tag and comments
+        // are read by separate calls, each of which starts at its position. `last_ib_arg` is this
+        // node's select argument exactly when `last_ib_result` is its answer, and the cursor
+        // already stands after it.
+        let last = self.cursor.get();
+        if open_idx + 1 == last.next_open_idx
+            && last.adv_cumulative.checked_sub(1) == Some(last.last_ib_arg)
+        {
+            return Some(last.last_ib_result as u32);
         }
 
         let advance_count = self.advance_rank1(open_idx + 1);
@@ -1205,6 +1217,27 @@ mod tests {
             let i = rng.random_range(0..positions.len());
             assert_eq!(ap.get(i), Some(positions[i]), "random access i={i}");
         }
+    }
+
+    /// #8992: a node asked for again answers the same and leaves the cursor usable, however the
+    /// cursor got there: a step, a repeated position, a far hop or a backward jump.
+    #[test]
+    fn test_repeated_gets_answer_the_same_node_8992() {
+        // Every third node shares the position of the one before it.
+        let mut positions = irregular_positions(6000, 5);
+        for i in (2..positions.len()).step_by(3) {
+            positions[i] = positions[i - 1];
+        }
+        let ap = AdvancePositions::build_unchecked(&positions, 40_000);
+        let steps = 0..200;
+        let hops = [5000, 3, 4, 4500, 2, 5999, 0, 1];
+        for i in steps.chain(hops) {
+            for ask in 0..3 {
+                assert_eq!(ap.get(i), Some(positions[i]), "node {i}, ask {ask}");
+            }
+        }
+        assert_eq!(ap.get(6000), None);
+        assert_eq!(ap.get(5999), Some(positions[5999]));
     }
 
     /// #4871: a hop forward of more than a few select samples is answered by the sampled select, and
