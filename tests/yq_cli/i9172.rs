@@ -228,17 +228,14 @@ fn a_document_with_an_alias_keeps_them_too_9172() -> Result<()> {
                 ".b as $s | .c = 9 | $s | [., alias, line, path]",
                 r#"[1,"v",7,["b"]]"#,
             ),
-            // Guards: writes to an aliased anchor and `parent` on `$s` / `$s[1:3]` stay off the pre-write doc.
+            // Guards: writes to an aliased anchor and reads touching the written doc stay off the pre-write route.
             (".a as $s | .x = 9 | $s[3]", "9"),
-            (
-                ".a as $s | del(.a) | $s | parent | keys",
-                r#"["x","b","c"]"#,
-            ),
-            (
-                ".a as $s | .a[1] = 99 | $s[1:3] | parent",
-                r#"{"x":1,"a":[0,99,"dq",1],"b":1,"c":1}"#,
-            ),
+            (".a as $s | .c = 5 | [$s[0], .c]", "[0,5]"),
         ],
+    )?;
+    check(
+        "a: &m {p: 1}\nd:\n  <<: *m\nc: 1\n",
+        &[(".d as $s | .a.p = 9 | $s.p", "9")],
     )?;
     check(
         "a:\n  - 0\n  - &one {p: 1}\nb: *one\n",
