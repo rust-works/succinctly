@@ -7397,17 +7397,18 @@ pub mod alias_identity {
         )
     }
 
-    fn bound_aliases_of(tv: &super::Tracked) -> Option<Cow<'_, [BoundAlias]>> {
-        match tv.yq_bind_slot.as_ref().and_then(YqBindSlot::stamp) {
-            Some(st) => match &st.link {
-                BoundLink::Subtree(sub) => Some(Cow::Borrowed(sub.as_ref())),
-                BoundLink::Alias(def, _) => {
-                    Some(Cow::Owned(vec![(Vec::new(), def.clone(), false)]))
-                }
-                BoundLink::Unknown | BoundLink::Scalar(_) => None,
-            },
-            _ => None,
+    fn bound_aliases_of_link(link: &BoundLink) -> Option<Cow<'_, [BoundAlias]>> {
+        match link {
+            BoundLink::Subtree(sub) | BoundLink::Computed(_, Some(sub)) => {
+                Some(Cow::Borrowed(sub.as_ref()))
+            }
+            BoundLink::Alias(def, _) => Some(Cow::Owned(vec![(Vec::new(), def.clone(), false)])),
+            BoundLink::Unknown | BoundLink::Computed(_, None) => None,
         }
+    }
+
+    fn bound_aliases_of(tv: &super::Tracked) -> Option<Cow<'_, [BoundAlias]>> {
+        bound_aliases_of_link(&tv.yq_bind_slot.as_ref().and_then(YqBindSlot::stamp)?.link)
     }
     fn stale_aliases(tv: &super::Tracked) -> Option<Cow<'_, [BoundAlias]>> {
         (tv.yq_bind_slot.as_ref()?.stamp()?.writes != write_count())
@@ -7538,14 +7539,158 @@ pub mod alias_identity {
         active().then(|| with_table(|t| collect_copied(t, None, expr, &[], &mut out)))??;
         stamp_subtree(out)
     }
+    fn collect_from_cur(
+        tbl: &AliasTable,
+        cur_alias: Option<&[u8]>,
+        cur_inner: &[BoundAlias],
+        expr: &Expr,
+        dst: &[OwnedValue],
+        out: &mut Vec<BoundAlias>,
+    ) -> bool {
+        let (raw, optional) = unwrap_path_component(expr);
+        if optional {
+            return false;
+        }
+        match super::unwrap_bind_source(raw) {
+            Expr::Identity => {
+                if let Some(orig) = cur_alias {
+                    push_uniq(out, (dst.to_vec(), orig.to_vec(), false));
+                }
+                for (rel, orig, is_m) in cur_inner {
+                    push_uniq(out, ([dst, rel.as_slice()].concat(), orig.clone(), *is_m));
+                }
+                true
+            }
+            Expr::TrackedVar(tv) => {
+                if let Some(bound) = bound_aliases_of(tv) {
+                    for (rel, orig, is_m) in bound.iter() {
+                        push_uniq(out, ([dst, rel.as_slice()].concat(), orig.clone(), *is_m));
+                    }
+                }
+                true
+            }
+            Expr::Literal(_) => true,
+            Expr::Object(entries) => {
+                for ent in entries {
+                    if let super::ObjectKey::Literal(name) = &ent.key {
+                        let next = push_step(dst, OwnedValue::String(name.as_str().into()));
+                        collect_from_cur(tbl, cur_alias, cur_inner, &ent.value, &next, out);
+                    }
+                }
+                true
+            }
+            Expr::Array(inner) => {
+                let items = match unwrap_paren(inner) {
+                    Expr::Comma(parts) => parts.as_slice(),
+                    other => core::slice::from_ref(other),
+                };
+                for (idx, item) in items.iter().enumerate() {
+                    let next = push_step(dst, OwnedValue::Int(idx as i64));
+                    if !collect_from_cur(tbl, cur_alias, cur_inner, item, &next, out) {
+                        break;
+                    }
+                }
+                true
+            }
+            e if is_static_nav_stage(e) => {
+                let Some(nav) = resolve_nav_steps(e, None) else {
+                    return false;
+                };
+                if let Some(orig) = cur_alias {
+                    if let Some((_, base)) = tbl.live_for_orig(orig) {
+                        let src = [base, nav.as_slice()].concat();
+                        extract_path_aliases(tbl, dst, &src, out, 0);
+                    }
+                } else {
+                    for (rel, orig, is_m) in cur_inner {
+                        if path_starts_with(rel, &nav) {
+                            let full = [dst, &rel[nav.len()..]].concat();
+                            push_uniq(out, (full, orig.clone(), *is_m));
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Apply slot-preserving tail stages (`Slice`, `SliceExpr`, `Array`, scalar stages) to a
+    /// binding's `base` link (#9657). Never produces `BoundLink::Subtree([])`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn apply_preserving_tail(base: Option<BoundLink>, tail: &[&Expr]) -> BoundLink {
+        let is_pass = |s: &Expr| matches!(s, Expr::Identity | Expr::Builtin(Builtin::Select(_)));
+        if tail.iter().all(|&st| is_pass(unwrap_paren(st))) {
+            return base.unwrap_or(BoundLink::Unknown);
+        }
+        let base_link = base.unwrap_or_else(|| bound_link(&[], false));
+        let (of, mut cur_alias, mut cur_inner) = match base_link {
+            BoundLink::Computed(of, sub) => (*of, None, sub.map_or_else(Vec::new, |s| s.to_vec())),
+            BoundLink::Alias(orig, _) => (
+                BoundLink::Alias(orig.clone(), LiveAlias::default()),
+                Some(orig),
+                Vec::new(),
+            ),
+            BoundLink::Subtree(sub) => (BoundLink::Subtree(Rc::clone(&sub)), None, sub.to_vec()),
+            BoundLink::Unknown => (BoundLink::Unknown, None, Vec::new()),
+        };
+        for &stage in tail {
+            let s = unwrap_paren(stage);
+            if is_pass(s) {
+                continue;
+            }
+            match s {
+                Expr::Slice { start, end, .. } => {
+                    if cur_alias.take().is_some() {
+                        // Slicing an alias node itself yields `[]` in yq (#9657).
+                        cur_inner.clear();
+                    } else if start.is_none_or(|v| v >= 0) && end.is_none_or(|v| v >= 0) {
+                        let (lo, hi) = (start.unwrap_or(0), *end);
+                        cur_inner.retain_mut(|(rel, _, _)| {
+                            let Some(OwnedValue::Int(i)) = rel.first_mut() else {
+                                return false;
+                            };
+                            let keep = *i >= lo && hi.is_none_or(|h| *i < h);
+                            if keep {
+                                *i -= lo;
+                            }
+                            keep
+                        });
+                    } else {
+                        cur_inner.clear();
+                    }
+                }
+                Expr::Array(_) => {
+                    let mut next = Vec::new();
+                    with_table(|tbl| {
+                        collect_from_cur(tbl, cur_alias.as_deref(), &cur_inner, s, &[], &mut next);
+                    });
+                    cur_alias = None;
+                    cur_inner = next;
+                }
+                _ => {
+                    cur_alias = None;
+                    cur_inner.clear();
+                }
+            }
+        }
+        let inner = (!cur_inner.is_empty()).then(|| Rc::from(cur_inner));
+        BoundLink::Computed(Box::new(of), inner)
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn descend_bound_stamp(
-        tv: &super::Tracked,
+        stamp: &BindStamp,
         steps: &[OwnedValue],
     ) -> Option<BindStamp> {
         let mut out = Vec::new();
-        for (rel, orig, m) in active().then(|| bound_aliases_of(tv)).flatten()?.iter() {
+        for (rel, orig, m) in active()
+            .then(|| bound_aliases_of_link(&stamp.link))
+            .flatten()?
+            .iter()
+        {
             if path_starts_with(rel, steps) {
                 push_uniq(&mut out, (rel[steps.len()..].to_vec(), orig.clone(), *m));
             }
@@ -9556,13 +9701,13 @@ pub mod alias_identity {
                 }
                 // Otherwise the node's link as the binding saw it, which no later write changes:
                 // an alias stays one while its anchor still holds the bound value (#9051).
-                let link = if let BoundLink::Scalar(of) = &stamp.link {
+                let link = if let BoundLink::Computed(of, _) = &stamp.link {
                     of.as_ref()
                 } else {
                     &stamp.link
                 };
                 match link {
-                    BoundLink::Unknown | BoundLink::Scalar(_) => ValueSource::Read(None),
+                    BoundLink::Unknown | BoundLink::Computed(..) => ValueSource::Read(None),
                     BoundLink::Alias(def, _) => table
                         .orig_defs
                         .iter()
@@ -9581,7 +9726,7 @@ pub mod alias_identity {
                 }
             };
             let source_of = |rhs: &Expr| {
-                if is_scalar_var(rhs) {
+                if is_computed_var(rhs) {
                     ValueSource::Built
                 } else {
                     value_source(rhs, step.source_doc, &slots)
@@ -9909,15 +10054,16 @@ pub mod alias_identity {
         })
     }
 
-    /// Whether `expr` is a variable alone that holds a scalar computed from a node: a write of it
-    /// puts a new node at the target. An expression over it may hand on another node, or none
-    /// (`$n // .c`, `$n | select(false)`), so it is not one (#9657).
-    fn is_scalar_var(expr: &Expr) -> bool {
+    /// Whether `expr` is a variable alone that holds a value computed from a node: a write of it
+    /// puts a new node at the target (re-registering any internal aliases it kept). An expression
+    /// over it may hand on another node, or none (`$n // .c`, `$n | select(false)`), so it is not
+    /// one (#9657).
+    fn is_computed_var(expr: &Expr) -> bool {
         matches!(unwrap_paren(expr), Expr::TrackedVar(marker) if marker
             .yq_bind_slot
             .as_ref()
             .and_then(YqBindSlot::stamp)
-            .is_some_and(|stamp| matches!(stamp.link, BoundLink::Scalar(_))))
+            .is_some_and(|stamp| matches!(stamp.link, BoundLink::Computed(..))))
     }
 
     /// Where `expr`'s output node comes from, over `doc`: see [`ValueSource`]. yq's `+`, `*` and
@@ -12890,7 +13036,13 @@ pub mod alias_identity {
     pub(crate) fn bound_stamp_for_expr(_: &Expr) -> Option<BindStamp> {
         None
     }
-    pub(crate) fn descend_bound_stamp(_: &Tracked, _: &[OwnedValue]) -> Option<BindStamp> {
+    pub(crate) fn apply_preserving_tail(
+        _: Option<crate::jq::expr::BoundLink>,
+        _: &[&Expr],
+    ) -> crate::jq::expr::BoundLink {
+        crate::jq::expr::BoundLink::Unknown
+    }
+    pub(crate) fn descend_bound_stamp(_: &BindStamp, _: &[OwnedValue]) -> Option<BindStamp> {
         None
     }
     pub(crate) fn rewrite_var_target(_: &Expr) -> Option<Box<Expr>> {

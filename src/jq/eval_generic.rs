@@ -63866,6 +63866,30 @@ enum InheritedBindSlot {
     Slot(YqBindSlot),
 }
 
+fn yq_child_step(s: &Expr) -> Option<OwnedValue> {
+    match s {
+        Expr::Field(n) => Some(OwnedValue::String(n.as_str().into())),
+        Expr::Index { idx, key: None } if *idx >= 0 => Some(OwnedValue::Int(*idx)),
+        _ => None,
+    }
+}
+
+fn flush_preserving_tail(slot: &mut Option<YqBindSlot>, tail: &mut Vec<&Expr>) {
+    if !tail.is_empty() {
+        if let Some(cur) = slot.take() {
+            let next = match cur.stamp() {
+                Some(st) => cur.with_link(crate::jq::eval::alias_identity::apply_preserving_tail(
+                    Some(st.link.clone()),
+                    tail,
+                )),
+                None => cur,
+            };
+            *slot = Some(next);
+        }
+        tail.clear();
+    }
+}
+
 /// If `expr` starts with a substituted `Expr::TrackedVar`, compute the exact slot it yields, so
 /// `$v` / `$v[1:]` / `$v | length` inherit `$v`'s live slot while `$v[0]` / `$v[]` /
 /// `$v[1:] | .[0]` become `Detached` and `$v | 1` becomes `Parentless` (#8454).
@@ -63876,43 +63900,26 @@ fn yq_inherited_bind_slot(expr: &Expr) -> InheritedBindSlot {
         return InheritedBindSlot::NotFromVar;
     };
     let mut slot = tv.yq_bind_slot.clone();
-    let mut steps = Some(Vec::new());
+    let mut tail: Vec<&Expr> = Vec::new();
     for stage in &stages[1..] {
         let s = strip_parens(stage);
         if yq_bind_stage_preserves_slot(stage) {
             if !matches!(s, Expr::Identity | Expr::Builtin(Builtin::Select(_))) {
-                steps = None;
-                // Of the stages that keep the slot, only these build a container.
-                let container = matches!(
-                    s,
-                    Expr::Slice { .. } | Expr::SliceExpr { .. } | Expr::Array(_)
-                );
-                slot = slot.map(|slot| {
-                    if container {
-                        slot.computed()
-                    } else {
-                        slot.scalar()
-                    }
-                });
+                tail.push(s);
             }
         } else if yq_bind_stage_steps_child(stage) {
-            match (steps.as_mut(), s) {
-                (Some(v), Expr::Field(n)) => v.push(OwnedValue::String(n.as_str().into())),
-                (Some(v), Expr::Index { idx, key: None }) if *idx >= 0 => {
-                    v.push(OwnedValue::Int(*idx));
-                }
-                _ => steps = None,
-            }
-            slot = Some(YqBindSlot::Detached(None));
+            flush_preserving_tail(&mut slot, &mut tail);
+            let next_stamp = yq_child_step(s).and_then(|st| {
+                let stamp = slot.as_ref()?.stamp()?;
+                crate::jq::eval::alias_identity::descend_bound_stamp(stamp, &[st])
+            });
+            slot = Some(YqBindSlot::Detached(next_stamp));
         } else {
-            (slot, steps) = (None, None);
+            tail.clear();
+            slot = None;
         }
     }
-    if let (Some(YqBindSlot::Detached(st)), Some(steps)) =
-        (&mut slot, steps.filter(|s| !s.is_empty()))
-    {
-        *st = crate::jq::eval::alias_identity::descend_bound_stamp(tv, &steps);
-    }
+    flush_preserving_tail(&mut slot, &mut tail);
     match slot {
         Some(slot) => InheritedBindSlot::Slot(slot),
         None => InheritedBindSlot::Parentless,
@@ -64010,22 +64017,114 @@ fn yq_bind_source_is_node(expr: &Expr) -> bool {
     })
 }
 
+/// First stage index past the leading static navigation prefix (`Identity`, `Field`, non-negative
+/// `Index`).
+fn yq_bind_tail_start(stages: &[&Expr]) -> usize {
+    stages
+        .iter()
+        .position(|stage| {
+            !matches!(
+                strip_parens(stage),
+                Expr::Identity
+                    | Expr::Field(_)
+                    | Expr::Index {
+                        key: None,
+                        idx: 0..
+                    }
+            )
+        })
+        .unwrap_or(stages.len())
+}
+
+/// Alias stamp for a detached child of a constructed container or slice (e.g. `(.c | [.] | .[0])`,
+/// `(.l[1:] | .[0])`, `[$v] | .[0]`, #9657).
+#[cold]
+#[inline(never)]
+fn yq_detached_child_stamp(
+    expr: &Expr,
+    base_path: Option<&[YqBindStep]>,
+    base_cursor_has_parent: bool,
+) -> Option<super::expr::BindStamp> {
+    let mut stages = Vec::new();
+    yq_flatten_bind_stages(expr, &mut stages);
+    let mut nav = match base_path {
+        Some(bp) => bp.to_vec(),
+        None if base_cursor_has_parent => return None,
+        None => Vec::new(),
+    };
+    let start = yq_bind_tail_start(&stages);
+    for &stage in &stages[..start] {
+        match strip_parens(stage) {
+            Expr::Field(name) => nav.push(YqBindStep::Field(name.clone())),
+            Expr::Index { idx, .. } => nav.push(YqBindStep::Index(usize::try_from(*idx).ok()?)),
+            _ => {}
+        }
+    }
+    let mut link =
+        (!nav.is_empty()).then(|| crate::jq::eval::alias_identity::bound_link(&nav, false));
+    let (mut tail, mut stamp) = (Vec::new(), None);
+    for &stage in &stages[start..] {
+        let s = strip_parens(stage);
+        if yq_bind_stage_preserves_slot(stage) {
+            if !matches!(s, Expr::Identity | Expr::Builtin(Builtin::Select(_))) {
+                tail.push(s);
+            }
+        } else if yq_bind_stage_steps_child(stage) {
+            if !tail.is_empty() {
+                link = Some(crate::jq::eval::alias_identity::apply_preserving_tail(
+                    link.take(),
+                    &tail,
+                ));
+                tail.clear();
+            }
+            let cur = super::expr::BindStamp {
+                writes: crate::jq::eval::alias_identity::write_count(),
+                link: link.take()?,
+            };
+            stamp = Some(crate::jq::eval::alias_identity::descend_bound_stamp(
+                &cur,
+                &[yq_child_step(s)?],
+            )?);
+            link = stamp.as_ref().map(|st| st.link.clone());
+        } else {
+            return None;
+        }
+    }
+    if !tail.is_empty() {
+        stamp = Some(super::expr::BindStamp {
+            writes: crate::jq::eval::alias_identity::write_count(),
+            link: crate::jq::eval::alias_identity::apply_preserving_tail(link.take(), &tail),
+        });
+    }
+    stamp
+}
+
 /// The slot of the binding `source as $v` at `steps`.
 fn live_yq_bind_slot(source: &Expr, steps: Vec<YqBindStep>) -> Option<YqBindSlot> {
-    if steps.is_empty() && !yq_update_self_delete_is_armed() {
-        crate::jq::eval::alias_identity::bound_stamp_for_expr(&Expr::Identity)
-            .map(|s| YqBindSlot::Built(Some(s)))
-    } else {
-        let is_node = yq_bind_source_is_node(source);
-        let link = crate::jq::eval::alias_identity::bound_link(&steps, is_node);
-        Some(YqBindSlot::Live(
-            steps,
-            super::expr::BindStamp {
-                writes: crate::jq::eval::alias_identity::write_count(),
-                link,
-            },
-        ))
+    let mut stages = Vec::new();
+    yq_flatten_bind_stages(source, &mut stages);
+    let tail = &stages[yq_bind_tail_start(&stages)..];
+    let at_root = steps.is_empty() && !yq_update_self_delete_is_armed();
+    if at_root && tail.is_empty() {
+        return crate::jq::eval::alias_identity::bound_stamp_for_expr(&Expr::Identity)
+            .map(|s| YqBindSlot::Built(Some(s)));
     }
+    let base = (!at_root).then(|| {
+        crate::jq::eval::alias_identity::bound_link(&steps, yq_bind_source_is_node(source))
+    });
+    let link = match (base, tail.is_empty()) {
+        (Some(b), true) => b,
+        (b, _) => crate::jq::eval::alias_identity::apply_preserving_tail(b, tail),
+    };
+    let stamp = super::expr::BindStamp {
+        writes: crate::jq::eval::alias_identity::write_count(),
+        link,
+    };
+    Some(if at_root {
+        YqBindSlot::Built(Some(stamp))
+    } else {
+        YqBindSlot::Live(steps, stamp)
+    })
 }
 
 /// Non-generic core of [`yq_bind_slot_from_origin_with_base_path`] so the slot inheritance and
@@ -64044,7 +64143,11 @@ fn yq_bind_slot_from_origin_inner(
         InheritedBindSlot::NotFromVar => {}
     }
     if yq_expr_yields_detached_child(expr) {
-        return Some(YqBindSlot::Detached(None));
+        return Some(YqBindSlot::Detached(yq_detached_child_stamp(
+            expr,
+            base_path,
+            base_cursor_has_parent,
+        )));
     }
     match origin {
         Some(BindOrigin::Node { .. }) => {
