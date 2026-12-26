@@ -2079,8 +2079,9 @@ pub mod yq_self_delete_log {
 /// position of the whole program ([`yq_tail_write`]).
 ///
 /// [`position_update_filter`] rewrites `key` into a literal, which would re-emit after an empty
-/// stage on a plain `=` right side ([`collect_rhs_outputs`]), where the `key` as written reads the
-/// empty context and yields nothing (`with(.a; . = (select(false) | key))` leaves `a` alone in yq).
+/// stage on a `=` or compound-assignment right side ([`collect_rhs_outputs`]), where the `key` as
+/// written reads the empty context and yields nothing (`with(.a; . = (select(false) | key))` leaves
+/// `a` alone in yq).
 ///
 /// Two things are kept. The program's tail right side, as written, which no other node of the
 /// program equals: an evaluator may run a copy of a filter, so a filter's right side is known by
@@ -32512,6 +32513,20 @@ pub(crate) fn eval_each_owned<S: EvalSemantics>(
     eval_each_owned_past_front_doors::<S>(expr, input, optional, reentry, sink)
 }
 
+/// The positioned and written right sides of an `=` or compound-assignment stage (#9421).
+fn yq_positioned_assign_rhs<'a>(
+    positioned: &'a Expr,
+    written: &'a Expr,
+) -> Option<(&'a Expr, &'a Expr)> {
+    match (unwrap_paren(positioned), unwrap_paren(written)) {
+        (
+            Expr::Assign { value: p, .. } | Expr::CompoundAssign { value: p, .. },
+            Expr::Assign { value: w, .. } | Expr::CompoundAssign { value: w, .. },
+        ) => Some((p, w)),
+        _ => None,
+    }
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn eval_each_owned_positioned(
@@ -32522,7 +32537,8 @@ pub(crate) fn eval_each_owned_positioned(
     reentry: Reentry,
     emit: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
-    if !yq_rhs_reemit::active(yq_read_only_context::active)
+    let is_assign = yq_positioned_assign_rhs(positioned, written).is_some();
+    if (!is_assign && !yq_rhs_reemit::active(yq_read_only_context::active))
         || !super::eval_generic::path_context_at_resolvable_past_writes(written)
         || !any_subexpr(positioned, &mut |e| {
             matches!(e, Expr::Pipe(ss) if ss.len() > 1) && yq_pipe_may_reemit(e)
@@ -32531,6 +32547,14 @@ pub(crate) fn eval_each_owned_positioned(
         return eval_each_owned::<YqSemantics>(positioned, input, optional, reentry, emit);
     }
     let positioned = reroot_positioned_filter::<YqSemantics>(positioned.clone(), input, reentry);
+    let _tail_rhs = yq_positioned_assign_rhs(&positioned, written)
+        .filter(|(_, w_rhs)| yq_is_tail_position_rhs(w_rhs))
+        .map(|(p_rhs, w_rhs)| {
+            yq_tail_rhs::enter(Some((
+                core::ptr::addr_of!(*p_rhs) as usize,
+                Rc::new(w_rhs.clone()),
+            )))
+        });
     let _scope = yq_rhs_reemit::enter_positioned(&positioned, written);
     eval_each_owned::<YqSemantics>(&positioned, input, optional, reentry, &mut |out| {
         yq_rhs_reemit::Positioned::suspended(|| emit(out))
@@ -72608,10 +72632,11 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // stage that re-emits is the first one whose input was empty, as in a pipe
     // ([`yq_reemit_after_empty_stage`]): `.x = ([.a[]] | select(length == 0))` over `a: [1]`
     // leaves the head's `[...]` alone and writes `null`.
-    // #8059: inside an update positioned at its target, the program's tail write, where it only
-    // filters and then reads the position, asks which stages may re-emit of its right side as
-    // written, where a `key` is not the literal it became, as the `|=` route does
-    // (`eval_owned_multi_first_as`): `with(.a; . = (select(false) | key))` writes nothing.
+    // #8059/#9421: inside an update positioned at its target, the program's tail write (or a
+    // positioned assignment inside `map_values`/`with_entries`/`map`) asks which stages may
+    // re-emit of its right side as written, where a `key` is not the literal it became, as the `|=`
+    // route does (`eval_owned_multi_first_as`): `with(.a; . = (select(false) | key))` writes
+    // nothing.
     if S::READ_ONLY_ABSENT_KEY_IS_EMPTY && query_result_is_empty(&evaluated) {
         let as_written = yq_tail_rhs::as_written(value_expr);
         let reemit = yq_reemit_after_empty_stage_as(
@@ -80007,10 +80032,10 @@ fn yq_root_place_selects(program: &Expr) -> Vec<Expr> {
 }
 
 /// The right side of the write in tail position of `program`, one nothing is evaluated after, where
-/// #8059 may decide it as written. It is reached from the program root only through parentheses,
-/// the last stage of a pipe, and the filter of an update (`|=`, `with`) whose target is one node,
-/// `.` or one named by fixed steps; and it is a plain `=` whose right side is
-/// [`yq_is_filtered_bare_reads`].
+/// #8059/#9421 may decide it as written. It is reached from the program root only through
+/// parentheses, the last stage of a pipe, and the filter of an update (`|=`, `with`) whose target
+/// is one node, `.` or one named by fixed steps; and it is an `=` or compound assignment whose
+/// right side is [`yq_is_tail_position_rhs`].
 ///
 /// An allow-list on purpose. A stage run after the write reads what it wrote, and can answer
 /// differently from yq over the value yq leaves (`. = (. - 0)` over a date), so a write with
@@ -80026,7 +80051,11 @@ fn yq_tail_write(program: &Expr) -> Option<&Expr> {
         {
             yq_tail_write(filter)
         }
-        Expr::Assign { value, .. } if yq_is_filtered_bare_reads(value) => Some(value),
+        Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. }
+            if yq_is_tail_position_rhs(value) =>
+        {
+            Some(value)
+        }
         _ => None,
     }
 }
@@ -80056,8 +80085,11 @@ fn yq_positioned_tail_write(positioned: &Expr, written: &Expr) -> Option<(usize,
         (
             Expr::Assign {
                 value: positioned, ..
+            }
+            | Expr::CompoundAssign {
+                value: positioned, ..
             },
-            Expr::Assign { value: written, .. },
+            Expr::Assign { value: written, .. } | Expr::CompoundAssign { value: written, .. },
         ) => {
             let as_written = yq_tail_rhs::program_tail(written)?;
             Some((core::ptr::addr_of!(**positioned) as usize, as_written))
@@ -80066,51 +80098,27 @@ fn yq_positioned_tail_write(positioned: &Expr, written: &Expr) -> Option<(usize,
     }
 }
 
-/// The one shape of a right side that #8059 decides as written: a pipe of navigation steps and
-/// `select`s that read no path context, then, as its last stage, a read of the position
-/// ([`yq_is_bare_position_read`]), or a collect or an object that holds only such reads
-/// (`select(false) | key`, `.zz[]? | [key, path]`, `select(false) | {"k": parent}`).
+/// Whether `rhs` is a pipe with a position read after its first stage (outside `error(...)`)
+/// whose empty-stage re-emit should be decided as written (#8059, #9421).
 ///
-/// An allow-list on purpose. Anything done with a read -- a later stage, a navigation, an operator,
-/// a builtin -- can be where yq builds a value over the empty context (`3 == key` is `false`) or
-/// where the positioned filter raises as yq does, so each keeps the positioned reading.
-fn yq_is_filtered_bare_reads(rhs: &Expr) -> bool {
+/// Covers bare reads (`select(false) | key`), collects and objects of reads, reads followed by
+/// later stages (`select(false) | key | .`) or dotless indexes (`select(false) | [key][0]`), and
+/// compound expressions over reads (`select(false) | key + "x"`, `select(false) | (3 == key)`).
+/// Pipes with a top-level `error(...)` stage after the head stay out so `error(pos)` continues to
+/// abort via [`yq_error_of_position_aborts`] and `key | error(.)` keeps raising.
+fn yq_is_tail_position_rhs(rhs: &Expr) -> bool {
     let Expr::Pipe(stages) = unwrap_paren(rhs) else {
         return false;
     };
     let mut flat: Vec<Expr> = Vec::new();
     yq_flatten_keeping_dotless(stages, &mut flat);
-    let Some((last, head)) = flat.split_last() else {
+    let Some((_, tail)) = flat.split_first() else {
         return false; // patchcov: coverage tolerate-line reason="unreachable: the parser builds no empty pipe"
     };
-    let filters = |stage: &Expr| match unwrap_paren(stage) {
-        Expr::Builtin(Builtin::Select(cond)) => !needs_path_context(cond),
-        _ => yq_stage_navigates(stage),
-    };
-    let reads_only = match unwrap_paren(last) {
-        Expr::Array(inner) => match unwrap_paren(inner) {
-            Expr::Comma(branches) => branches.iter().all(yq_is_bare_position_read),
-            read => yq_is_bare_position_read(read),
-        },
-        Expr::Object(entries) => {
-            !entries.is_empty()
-                && entries.iter().all(|entry| {
-                    matches!(entry.key, ObjectKey::Literal(_))
-                        && yq_is_bare_position_read(&entry.value)
-                })
-        }
-        read => yq_is_bare_position_read(read),
-    };
-    reads_only && head.iter().all(filters)
-}
-
-/// `key`, `path`, `parent` or `parent(n)` with a literal `n`, possibly in parentheses.
-fn yq_is_bare_position_read(expr: &Expr) -> bool {
-    match unwrap_paren(expr) {
-        Expr::Builtin(Builtin::Key | Builtin::PathNoArg | Builtin::IsKey | Builtin::Parent) => true,
-        Expr::Builtin(Builtin::ParentN(n)) => matches!(**n, Expr::Literal(_)),
-        _ => false,
-    }
+    tail.iter().any(needs_path_context_outside_errors)
+        && !tail
+            .iter()
+            .any(|stage| matches!(unwrap_paren(stage), Expr::Error(_)))
 }
 
 /// Update a value at a path by applying a filter.
