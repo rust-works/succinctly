@@ -141,6 +141,10 @@ fn test_9135_an_alias_copied_to_an_old_and_a_new_position_links_both() -> Result
                 ".x = 5 | .c as $v | (.c2, .y) = $v | .q = .b.d",
                 "b: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b # cc\nx: 5\ny: *b # cc\nq: 1 # dc\n",
             ),
+            (
+                ".x = 5 | .c as $v | (.c2, .y) = $v | del(.x)",
+                "b: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b # cc\ny: *b # cc\n",
+            ),
         ],
     )?;
     check(
@@ -224,10 +228,6 @@ fn test_9135_a_chain_that_is_not_followed_copies_no_comment() -> Result<()> {
             (
                 ".x = 5 | .c as $v | .c2 = $v | .c2.d = 9 | .y = .b.d",
                 "b: &b\n  d: 9 # dc\n  e: 2\nc: *b # cc\nc2: *b\nx: 5\ny: 9\n",
-            ),
-            (
-                ".x = 5 | .c as $v | (.c2, .y) = $v | del(.x)",
-                "b: &b\n  d: 1 # dc\n  e: 2\nc: *b # cc\nc2: *b\ny:\n  d: 1\n  e: 2\n",
             ),
             (
                 ".x = 5 | .c as $v | (.c2, .y) = $v | .q = .nope",

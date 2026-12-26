@@ -319,7 +319,8 @@ fn has_top_level_as(expr: &Expr) -> bool {
 }
 
 /// Whether `stage` is a static-target `|=` / `with` whose filter is variable-free and contains no
-/// deletions or escapes, so [`UnbindState::walk`] can advance `cur_doc` past it (#9135).
+/// deletions, escapes, or side-effecting / context-dependent builtins, so [`UnbindState::walk`]
+/// can advance `cur_doc` past it (#9135).
 fn is_var_free_update(stage: &Expr) -> bool {
     matches!(
         strip_parens(stage),
@@ -328,7 +329,52 @@ fn is_var_free_update(stage: &Expr) -> bool {
                 && writes_without_del(stage)
                 && !has_unfollowed_write(stage)
                 && !has_update_escape(filter)
+                && !rereads_differently(filter)
+                && !jq::walk::any_subexpr(filter, &mut |e| {
+                    matches!(
+                        e,
+                        Expr::DefCall { .. }
+                            | Expr::Builtin(
+                                Builtin::Debug | Builtin::DebugMsg(_) | Builtin::Stderr
+                            )
+                    )
+                })
     )
+}
+
+/// Whether `expr` contains a plain or spelled integer bracket (`[0]`, `[0x1]`, `[01]`), whose
+/// key-vs-index resolution depends on the container kind in `cur_doc` (#7999, #8071, #9135).
+fn has_int_bracket(expr: &Expr) -> bool {
+    jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(e, Expr::Index { .. }) || e.spelled_int_bracket().is_some()
+    })
+}
+
+fn container_kind(val: Option<&OwnedValue>) -> u8 {
+    match val {
+        Some(OwnedValue::Object(_)) => 1,
+        Some(OwnedValue::Array(_)) => 2,
+        _ => 0,
+    }
+}
+
+/// Extract static mapping-key paths from a `del(...)` argument (single path or comma of paths).
+fn collect_key_del_paths(expr: &Expr, out: &mut Vec<Vec<PathStep>>) -> bool {
+    match expr {
+        Expr::Paren(inner) | Expr::Optional(inner) => collect_key_del_paths(inner, out),
+        Expr::Comma(branches) => {
+            !branches.is_empty() && branches.iter().all(|b| collect_key_del_paths(b, out))
+        }
+        _ => {
+            let mut steps = Vec::new();
+            let ok = static_path_steps(expr, &mut steps)
+                && matches!(steps.last(), Some(PathStep::Key(_)));
+            if ok {
+                out.push(steps);
+            }
+            ok
+        }
+    }
 }
 
 /// Cheap O(AST) pre-check that every top-level stage of `expr` is one [`UnbindState::walk`] can
@@ -344,10 +390,7 @@ fn has_unbindable_shape(expr: &Expr) -> bool {
         Expr::Update { filter, .. } => {
             matches!(strip_parens(filter), Expr::Var(_)) || is_var_free_update(expr)
         }
-        Expr::Builtin(Builtin::Del(inner)) => {
-            let mut steps = Vec::new();
-            static_path_steps(inner, &mut steps) && matches!(steps.last(), Some(PathStep::Key(_)))
-        }
+        Expr::Builtin(Builtin::Del(inner)) => collect_key_del_paths(inner, &mut Vec::new()),
         Expr::Paren(inner) | Expr::Optional(inner) | Expr::As { body: inner, .. } => {
             has_unbindable_shape(inner)
         }
@@ -689,6 +732,8 @@ pub(super) struct UnbindState<'a, 'e> {
     pub(super) links: GroupLinks,
     /// Positions outside `alias_groups` that took an alias after an earlier write (#9135).
     pub(super) linked: Vec<Vec<MetaPathStep>>,
+    /// Whether any `del` stage has run, matching `alias_identity` dropping `pristine` (#9135).
+    pub(super) has_del: bool,
     pub(super) bail_on_mutation: bool,
     pub(super) live_int_keys: Vec<Vec<OwnedValue>>,
     pub(super) mutated_paths: Vec<Vec<MetaPathStep>>,
@@ -828,6 +873,7 @@ impl<'e> UnbindState<'_, 'e> {
                 binding.direct_slot
                     && (binding.bound_at == self.mutated_paths.len()
                         || (binding.bound_at == 0
+                            && !self.has_del
                             && !self.was_mutated_since(0, source)
                             && self.alias_groups.iter().any(|(anchor, _)| anchor == source)))
             }),
@@ -881,6 +927,68 @@ impl<'e> UnbindState<'_, 'e> {
         (disjoint && aliased()).then_some(source)
     }
 
+    fn overlaps_linked(&self, targets: &[Vec<MetaPathStep>]) -> bool {
+        targets.iter().any(|target| {
+            self.linked
+                .iter()
+                .any(|linked| meta_paths_overlap(linked, target))
+        })
+    }
+
+    fn overlaps_pending(&self, targets: &[Vec<MetaPathStep>]) -> bool {
+        targets.iter().any(|target| {
+            self.pending_unlinked_copies
+                .iter()
+                .any(|copy| meta_paths_overlap(&copy.target, target))
+        })
+    }
+
+    /// Admit a write or mapping-key `del` in `Known`, `Admitted`, or `Closed`: redirect targets
+    /// strictly below an anchor or alias onto the anchor, reject targets overlapping `linked` or
+    /// `pending_unlinked_copies` in `Admitted`/`Closed`, and transition `Admitted` to `Closed`
+    /// (#9135). Returns `Some(redirected)`.
+    #[cold]
+    #[inline(never)]
+    fn admit_or_close(
+        &mut self,
+        resolved_path: &mut Expr,
+        targets: &mut [Vec<MetaPathStep>],
+        rebinds: bool,
+        forget_known: bool,
+        check_kinds: bool,
+    ) -> Option<bool> {
+        let over_linked = self.overlaps_linked(targets);
+        if self.ensure_can_write(targets, rebinds).is_none() {
+            if over_linked {
+                return None;
+            }
+            return self.redirect_group_targets(resolved_path, targets, check_kinds);
+        }
+        match self.links {
+            GroupLinks::Known | GroupLinks::Unknown => {
+                if forget_known || over_linked {
+                    self.forget_links()?;
+                }
+            }
+            GroupLinks::Admitted | GroupLinks::Closed => {
+                if over_linked || self.overlaps_pending(targets) {
+                    return None;
+                }
+                self.links = GroupLinks::Closed;
+            }
+        }
+        Some(false)
+    }
+
+    fn matches_live_int_key(&self, steps: &[PathStep]) -> bool {
+        !self.live_int_keys.is_empty()
+            && path_steps_as_values(steps).is_some_and(|vals| {
+                self.live_int_keys
+                    .iter()
+                    .any(|entry| path_matches_live_int_key(&vals, entry))
+            })
+    }
+
     /// Note a write that may link a position the unbinder does not know. `None` after a write that
     /// [`Self::admit`] let pass: the chain is given up, as it was at that write before #9135.
     fn forget_links(&mut self) -> Option<()> {
@@ -927,6 +1035,24 @@ impl<'e> UnbindState<'_, 'e> {
             *rebound = Some(Rebound::Read(source));
             return Some(());
         }
+        self.redirect_group_targets(resolved_path, targets, false)?;
+        Some(())
+    }
+
+    /// Redirect every target strictly below an anchor or alias onto the anchor, closing
+    /// [`Self::links`]. Returns `None` when any target sits at or above an anchor or alias, or
+    /// writes inside an anchored node that holds a nested anchor or alias (#9135).
+    #[cold]
+    #[inline(never)]
+    fn redirect_group_targets(
+        &mut self,
+        resolved_path: &mut Expr,
+        targets: &mut [Vec<MetaPathStep>],
+        check_kinds: bool,
+    ) -> Option<bool> {
+        if self.bail_on_mutation || self.links == GroupLinks::Unknown {
+            return None;
+        }
         let mut redirected = false;
         for written in &mut *targets {
             let mut replacement = None;
@@ -962,6 +1088,18 @@ impl<'e> UnbindState<'_, 'e> {
                 {
                     let mut via_anchor = anchor.clone();
                     via_anchor.extend_from_slice(&written[alias_path.len()..]);
+                    if check_kinds
+                        && self.links == GroupLinks::Closed
+                        && (alias_path.len()..written.len()).any(|p| {
+                            container_kind(owned_value_at(&self.cur_doc, &written[..p]))
+                                != container_kind(owned_value_at(
+                                    &self.cur_doc,
+                                    &via_anchor[..anchor.len() + p - alias_path.len()],
+                                ))
+                        })
+                    {
+                        return None;
+                    }
                     replacement = Some(via_anchor);
                 }
             }
@@ -969,6 +1107,9 @@ impl<'e> UnbindState<'_, 'e> {
                 *written = via_anchor;
                 redirected = true;
             }
+        }
+        if self.overlaps_pending(targets) {
+            return None;
         }
         if redirected {
             *resolved_path = targets
@@ -978,7 +1119,7 @@ impl<'e> UnbindState<'_, 'e> {
                 .map(Expr::comma)?;
         }
         self.links = GroupLinks::Closed;
-        Some(())
+        Some(redirected)
     }
 
     /// After a plain `=` that put `rebound` at `targets`, as `alias_identity::sever_rebound` does:
@@ -1505,41 +1646,63 @@ impl<'e> UnbindState<'_, 'e> {
         advance_live_int_keys(&ops, &mut self.live_int_keys);
     }
 
+    #[cold]
+    #[inline(never)]
     fn walk_closed_assign(
         &mut self,
         compound_op: Option<AssignOp>,
         path_expr: &'e Expr,
         value_expr: &'e Expr,
     ) -> Option<()> {
-        if static_nav_targets(path_expr, true).is_none()
-            || !matches!(strip_parens(value_expr), Expr::Literal(_))
-        {
-            return None;
-        }
-        let (resolved_path, target_meta_paths) = self.resolve_target_path(path_expr)?;
+        static_nav_targets(path_expr, true)?;
+        let (mut resolved_path, mut target_meta_paths) = self.resolve_target_path(path_expr)?;
         if target_meta_paths.is_empty() {
             return Some(());
         }
-        let over_linked = target_meta_paths.iter().any(|target| {
-            self.linked
-                .iter()
-                .any(|linked| meta_paths_overlap(linked, target))
-        });
-        if over_linked {
+        let (rhs_expr, pending_source) = if matches!(strip_parens(value_expr), Expr::Literal(_)) {
+            (value_expr.clone(), None)
+        } else if compound_op.is_none()
+            && (static_nav_steps(strip_parens(value_expr)).is_some()
+                || matches!(strip_parens(value_expr), Expr::Var(_)))
+        {
+            let ResolvedRhs::Expr(rhs) = self.resolve_assign_rhs(value_expr, false)? else {
+                return None;
+            };
+            let source = self
+                .non_alias_read(value_expr, &rhs, &target_meta_paths)
+                .filter(|src| self.is_pristine(src))?;
+            (rhs, Some(source))
+        } else {
             return None;
-        }
-        self.ensure_can_write(&target_meta_paths, false)?;
+        };
+        self.admit_or_close(
+            &mut resolved_path,
+            &mut target_meta_paths,
+            false,
+            false,
+            has_int_bracket(path_expr),
+        )?;
         let stage_expr = match compound_op {
             None => Expr::Assign {
                 path: Box::new(resolved_path),
-                value: Box::new(value_expr.clone()),
+                value: Box::new(rhs_expr),
             },
             Some(op) => Expr::CompoundAssign {
                 op,
                 path: Box::new(resolved_path),
-                value: Box::new(value_expr.clone()),
+                value: Box::new(rhs_expr),
             },
         };
+        let mut pending_copies = Vec::new();
+        if let Some(source) = pending_source {
+            for target in &target_meta_paths {
+                pending_copies.push(PristineVarCopy {
+                    target: target.clone(),
+                    source: source.clone(),
+                    old_from_pristine: self.is_pristine(target),
+                });
+            }
+        }
         self.advance_stage(&stage_expr, compound_op, &target_meta_paths)?;
         if compound_op.is_none() {
             self.advance_int_keys_for_set(&target_meta_paths);
@@ -1547,6 +1710,7 @@ impl<'e> UnbindState<'_, 'e> {
         for target in &target_meta_paths {
             self.note_mutation(target);
         }
+        self.pending_unlinked_copies.extend(pending_copies);
         self.out_stages.push(stage_expr);
         Some(())
     }
@@ -1584,11 +1748,7 @@ impl<'e> UnbindState<'_, 'e> {
                     .then(|| self.alias_read(value_expr, &rhs_expr, &target_meta_paths))
                     .flatten();
                 let scalar = matches!(strip_parens(value_expr), Expr::Literal(_));
-                let over_linked = target_meta_paths.iter().any(|target| {
-                    self.linked
-                        .iter()
-                        .any(|linked| meta_paths_overlap(linked, target))
-                });
+                let over_linked = self.overlaps_linked(&target_meta_paths);
                 let mut rebound = compound_op
                     .is_none()
                     .then(|| self.rebound_of(value_expr, &rhs_expr, &target_meta_paths))
@@ -1748,10 +1908,19 @@ impl<'e> UnbindState<'_, 'e> {
                 self.walk_assign(None, path, filter)
             }
             Expr::Update { path, filter } if is_var_free_update(expr) => {
-                let (resolved_path, target_meta_paths) = self.resolve_target_path(path)?;
-                self.forget_links()?;
-                let rebinds = is_closed_literal(filter);
-                self.ensure_can_write(&target_meta_paths, rebinds)?;
+                let (mut resolved_path, mut target_meta_paths) = self.resolve_target_path(path)?;
+                if target_meta_paths.is_empty() {
+                    return Some(());
+                }
+                let replaces = is_closed_literal(filter);
+                let rebinds = self.mutated_paths.is_empty() && replaces;
+                self.admit_or_close(
+                    &mut resolved_path,
+                    &mut target_meta_paths,
+                    rebinds,
+                    true,
+                    has_int_bracket(path),
+                )?;
                 let stage_expr = Expr::Update {
                     path: Box::new(resolved_path),
                     filter: filter.clone(),
@@ -1759,8 +1928,10 @@ impl<'e> UnbindState<'_, 'e> {
                 let outputs = evaluate_input_quiet(&self.cur_doc, &stage_expr)?;
                 let [next] = <[OwnedValue; 1]>::try_from(outputs).ok()?;
                 self.cur_doc = next;
-                if rebinds {
+                if replaces {
                     self.advance_int_keys_for_set(&target_meta_paths);
+                }
+                if rebinds {
                     self.rebind_targets(&target_meta_paths, &Rebound::Built);
                 }
                 for target in &target_meta_paths {
@@ -1775,42 +1946,69 @@ impl<'e> UnbindState<'_, 'e> {
                 value,
             } => self.walk_assign(Some(*op), path, value),
             Expr::Builtin(Builtin::Del(inner)) => {
-                let mut steps = Vec::new();
-                if !static_path_steps(inner, &mut steps)
-                    || !matches!(steps.last(), Some(PathStep::Key(_)))
+                let mut path_list = Vec::new();
+                if !collect_key_del_paths(inner, &mut path_list) {
+                    return None;
+                }
+                let mut target_meta_paths: Vec<Vec<MetaPathStep>> = path_list
+                    .iter()
+                    .map(|steps| {
+                        steps
+                            .iter()
+                            .map(|step| match step {
+                                PathStep::Key(k) => Some(MetaPathStep::Key(k.clone())),
+                                PathStep::Index(i) | PathStep::Spelled(i, _) => {
+                                    usize::try_from(*i).ok().map(MetaPathStep::Index)
+                                }
+                                PathStep::Each => None,
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .collect::<Option<_>>()?;
+                self.has_del = true;
+                if path_list
+                    .iter()
+                    .any(|steps| self.matches_live_int_key(steps))
+                {
+                    return (path_list.len() == 1 && self.alias_groups.is_empty()).then_some(());
+                }
+                let mut resolved_inner = inner.clone();
+                let redirected = self.admit_or_close(
+                    &mut resolved_inner,
+                    &mut target_meta_paths,
+                    false,
+                    false,
+                    has_int_bracket(inner),
+                )?;
+                if redirected
+                    && target_meta_paths
+                        .iter()
+                        .any(|meta| self.matches_live_int_key(&meta_path_to_path_steps(meta)))
                 {
                     return None;
                 }
-                let meta: Vec<MetaPathStep> = steps
-                    .iter()
-                    .map(|step| match step {
-                        PathStep::Key(k) => Some(MetaPathStep::Key(k.clone())),
-                        PathStep::Index(i) | PathStep::Spelled(i, _) => {
-                            usize::try_from(*i).ok().map(MetaPathStep::Index)
-                        }
-                        PathStep::Each => None,
-                    })
-                    .collect::<Option<_>>()?;
-                if !self.live_int_keys.is_empty()
-                    && path_steps_as_values(&steps).is_some_and(|vals| {
-                        self.live_int_keys
-                            .iter()
-                            .any(|entry| path_matches_live_int_key(&vals, entry))
-                    })
-                {
-                    return Some(());
+                for (steps, meta) in path_list.iter().zip(&target_meta_paths) {
+                    let live_steps;
+                    let del_steps = if redirected {
+                        live_steps = meta_path_to_path_steps(meta);
+                        live_steps.as_slice()
+                    } else {
+                        steps.as_slice()
+                    };
+                    del_owned_at(&mut self.cur_doc, del_steps)?;
+                    if !self.live_int_keys.is_empty() {
+                        advance_live_int_keys(
+                            &[(del_steps, WriteKind::Del, false)],
+                            &mut self.live_int_keys,
+                        );
+                    }
+                    self.note_mutation(meta);
                 }
-                self.forget_links()?;
-                self.ensure_can_mutate(std::slice::from_ref(&meta))?;
-                del_owned_at(&mut self.cur_doc, &steps)?;
-                if !self.live_int_keys.is_empty() {
-                    advance_live_int_keys(
-                        &[(steps.as_slice(), WriteKind::Del, false)],
-                        &mut self.live_int_keys,
-                    );
-                }
-                self.note_mutation(&meta);
-                self.out_stages.push(expr.clone());
+                self.out_stages.push(if redirected {
+                    Expr::Builtin(Builtin::Del(resolved_inner))
+                } else {
+                    expr.clone()
+                });
                 Some(())
             }
             _ => None,
@@ -1855,6 +2053,7 @@ fn unbound_assign_chain(
         alias_groups: meta_alias_groups,
         links: GroupLinks::Known,
         linked: Vec::new(),
+        has_del: false,
         bail_on_mutation,
         live_int_keys: int_keys.to_vec(),
         mutated_paths: Vec::new(),
