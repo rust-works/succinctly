@@ -431,14 +431,16 @@ mod write {
     fn may_refuse_add_sub(expr: &Expr) -> bool {
         any_subexpr(expr, &mut |e| {
             let r = match e {
-                Expr::Arithmetic { op, right, .. } if matches!(op, ArithOp::Add | ArithOp::Sub) => {
-                    right
-                }
-                Expr::CompoundAssign { op, value, .. }
-                    if matches!(op, AssignOp::Add | AssignOp::Sub) =>
-                {
-                    value
-                }
+                Expr::Arithmetic {
+                    op: ArithOp::Add | ArithOp::Sub,
+                    right,
+                    ..
+                } => right,
+                Expr::CompoundAssign {
+                    op: AssignOp::Add | AssignOp::Sub,
+                    value,
+                    ..
+                } => value,
                 _ => return false,
             };
             !matches!(unwrap_paren(r), Expr::Literal(_))
