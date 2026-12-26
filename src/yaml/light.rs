@@ -2198,7 +2198,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                     out.write_str(alias_comment)?;
                 }
             } else {
-                write_line_comment(out, self_.line_comment_raw())?;
+                write_node_line_comments(out, "", &self_)?;
             }
             // The document's own foot comment (#2795): a block at the end
             // of the document that a blank line detached from its last
@@ -3115,7 +3115,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             match value_line_comment {
                                 // On the header line already (a block scalar, #5001).
                                 Some(_) if header_comment => {}
-                                Some(comment) => write_line_comment(out, Some(comment))?,
+                                Some(_) => write_node_line_comments(out, indent, &value)?,
                                 None if header_comment => {}
                                 None => {
                                     if let Some(comment_key) = taken_key_comment {
@@ -3417,7 +3417,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                     held_key,
                                 )?;
                             }
-                            write_line_comment(out, cursor.line_comment_raw())?;
+                            write_node_line_comments(out, indent, &cursor)?;
                             prev_had_foot = self.write_item_foot_comments_at(
                                 out,
                                 indent,
@@ -3490,7 +3490,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             // value is a tag or anchor on the next line
                             // (#2835).
                             if !header_comment {
-                                write_line_comment(out, cursor.line_comment_raw())?;
+                                write_node_line_comments(out, indent, &cursor)?;
                             }
                             prev_had_foot = self.write_item_foot_comments_at(
                                 out,
@@ -14503,6 +14503,21 @@ fn write_line_comment<Out: core::fmt::Write>(
     }
 }
 
+/// Write every trailing line comment on `cursor`: the first after one space, every further one on
+/// its own line at `indent` (with a blank line at column 0, matching go-yaml, #6334).
+fn write_node_line_comments<Out: core::fmt::Write, W: AsRef<[u64]>>(
+    out: &mut Out,
+    indent: &str,
+    cursor: &YamlCursor<'_, W>,
+) -> core::fmt::Result {
+    let mut comments = cursor.line_comments_raw();
+    if let Some(first) = comments.next() {
+        write_line_comment(out, Some(first))?;
+        write_extra_line_comments(out, indent, comments, true)?;
+    }
+    Ok(())
+}
+
 /// The same-line comment of `value` when it is a block scalar, where it belongs on the header line
 /// (`down: | # sql`) rather than after the last line, where it would be content of the string
 /// (#5001). `None` for a value without a comment or not written as a block scalar, whose comment
@@ -15829,7 +15844,7 @@ where
                         &mut held_key,
                     )?;
                 }
-                write_line_comment(out, cursor.line_comment_raw())?;
+                write_node_line_comments(out, &level_indent, &cursor)?;
             } else {
                 // Review (#1115) found this branch was the fourth,
                 // still-unfixed copy of the #1132 anchor-only pattern --
@@ -15902,7 +15917,7 @@ where
                     )?
                 };
                 if !header_comment {
-                    write_line_comment(out, cursor.line_comment_raw())?;
+                    write_node_line_comments(out, &level_indent, &cursor)?;
                 }
             }
             // An element that is a document's own content (`[.]`) owns the document's foot comment.

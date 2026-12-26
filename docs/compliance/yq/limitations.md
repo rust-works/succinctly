@@ -8846,29 +8846,24 @@ documents x 8 filters, and #7230's random fuzz of 3,483 documents and writes. St
   The identity route, a write and a navigation lay the collection out across lines with the comment after the element's comma, and the closing bracket on a line of its own when the last element is commented.
   A comment on a line of its own is the head of the element after it (`.v[0] | head_comment`), or the foot of the last element when the closing bracket follows it; for a mapping, of the entry's key.
   The head sits on a line of its own before the element, and a foot follows a trailing comma, except after a sequence element that is a sequence (no comma) or a mapping (the comma goes inside its `}`).
-  Own-line comments after a trailing comma that followed own-line comments are also the foot of a nested collection that is an element of a flow sequence (`[[a` / `# f` / `,` / `# g` / `], 2]`), and of the key of one that is a flow mapping's or a single pair's value (`{k: [a` / `# f` / `,` / `# g` / `], m: 2}`).
-  They are still dropped for one that is an explicit key (`{? [a` / `# f` / `,` / `# g` / `] : 1}`), where yq gives them to the entry.
+  Own-line comments after a trailing comma that followed own-line comments are also the foot of a nested collection that is an element of a flow sequence (`[[a` / `# f` / `,` / `# g` / `], 2]`), and of the key of one that is a flow mapping's or a single pair's value (`{k: [a` / `# f` / `,` / `# g` / `], m: 2}`) or an explicit flow key (`{? [a` / `# f` / `,` / `# g` / `] : 1}`).
   The foot of an element that another follows, also where a write or `style = "flow"` puts one there (`{a: 1` / `# f` / `}` with `.z = 1`), is written after the element's comma with an empty line below it, as in yq (before the comma for a collection in a flow sequence, as above).
-  A comment on a line of its own after an empty value that ends a mapping (`v: {a:` / `# f` / `}`) is that entry's foot, where yq gives it to the collection's own key.
-  Under `-P` such a foot of an element that is not the last is written after that element, where yq writes it at the end of the enclosing sequence.
+  Own-line comments after an empty value that ends a flow mapping (`v: {a:` / `# f` / `}`) or a single-pair flow sequence (`v: [a:` / `# f` / `]`) become the closing collection's foot (its key's foot in a mapping), as in yq.
+  Under `-P` a non-last element's foot is written after that element, where yq writes it at the end of the enclosing sequence.
   `-P`, which writes the collection as a block, keeps the head, the foot and a comment on a scalar element's line, and holds the comment of an element that is a collection for the next line without a comment, as it does one after the whole collection (an element with a comment of its own overwrites the held one).
   Still different, each seen against yq v4.53.3 over generated documents:
   A comment on a line of its own before a comma that is followed by the closing bracket (`[a, b` / `# f` / `,` / `]`) is dropped, as in yq; comments after that comma (`# g`) become the closing collection's foot for a top-level flow collection (`v: [a, b]` / `# g` / blank / `w: 1`), and a nested collection's are its foot where it is an element of a flow sequence (above).
   yq writes an empty line before the first comment break inside a direct-child flow collection after a sibling mapping (not sequence) with a foot comment (`{k: v` / `# c` / `}, [` / `# d`), unless another comment appears in between or the comment sits at a deeper nesting level; this build does not reproduce that go-yaml state leak.
   Under `-P`, the foot of a sequence's last element that is itself a non-empty collection is carried after the next mapping entry line (`w: # c` / `# f` / `  - 1`), matching yq; when an outer sequence item follows instead (`[[{a: 1} # c` / `# f` / `], [2]]`), this build still writes it right below the element.
-  A comment on a line of its own between a flow mapping key's colon and its value is held like any other (the next entry's head, or the value's first element's).
+  A comment on a line of its own between a flow mapping key's or a single pair's colon and its value is held like any other (the next entry's head, the single pair's foot, or the value's first element's head).
   One on the colon's line is a scalar value's line comment, as in yq, and is dropped for a collection value, as in yq.
   A comment after a single pair in a flow sequence (`[a: 1, # c`) is its value's line comment.
-  One after an empty value (`{a: , # c`, or `{a: # c`) goes to the next value read, or to the collection that closes first, and is dropped when a nested collection opens first (yq writes `b:, # c` / `[1]`, which it cannot read back).
+  One or more comments after an empty value or comma (`{a: , # c`, `{a: # c1` / `, # c2`, or `[a` / `# c1` / `, # c2`) go to the next value read (appending before a scalar's own comment, as in yq), or to the collection that closes first, and are dropped when a nested collection opens first (yq writes `b:, # c` / `[1]`, which it cannot read back).
   One deferred to a collection is dropped when another comment follows its closing bracket (`{a: , # c` / `} # e`), where yq keeps both.
-  yq holds it on the next *key* in a mapping, so `key | line_comment` reports it there, where here it is the value's,
-  and `-P` can print it where yq drops it (`{a: , # c` / `b: *z}`).
+  yq holds a comment deferred past an empty value on the next *key* in a mapping, so `key | line_comment` reports it there, where here it is the value's, and `-P` can print it where yq drops it (`{a: , # c` / `b: *z}`).
   A value that carries it is read and copied with it: for `v: {a: , # c` / `  b: 2}`, `.v.b | line_comment` and `[.. | line_comment]` report `c`, and `{"k": .v.b}` and `[.v[]]` write `2 # c`, where yq reports nothing and writes `2`.
   A comment on a later comma's line (`b: 2` / `, # e`) still replaces it, as in yq, so `.` prints the same as yq.
-  When a comma-line comment follows own-line comments and the next scalar has a comment of its own (`[a` / `# c1` / `, # c2` / `b # c3` / `, c]`), yq keeps both `c2` and `c3`, while this build keeps only `c3`.
-  Still different around these: of two such comments in a row (`{a: # c1` / `, # c2`) only the later is kept, where yq keeps both;
-  comments on lines of their own between a single pair's `:` and its value are dropped;
-  a comment after a key without a colon is not printed by `.` when its comma is on a later line (`{a # c` / `, b}`), and one that follows it there is dropped.
+  Still different around these: a comment after a key without a colon is not printed by `.` when its comma is on a later line (`{a # c` / `, b}`), and one that follows it there is dropped.
   A comment on a key is otherwise dropped.
 - **An empty `{}`/`[]` value that follows a held comment**: yq writes `b: # ec` and the `{}` on the next line;
   this build writes `b: {} # ec`.
