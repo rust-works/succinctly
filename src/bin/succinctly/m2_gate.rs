@@ -451,34 +451,57 @@ pub fn eval_all_matches_per_document(expr: &Expr) -> bool {
 }
 
 /// Whether `expr` is a key rename — `(PATH | key) = RHS`, `(PATH | key) |= RHS`, or a pipe
-/// combining such renames with static navigation, literal writes or `del` — that `--eval-all`
-/// answers as it would answer each document on its own (#8132).
+/// combining such renames with leading/trailing static navigation, literal writes or `del` — that
+/// `--eval-all` answers as it would answer each document on its own (#8132).
 ///
-/// Each rename target takes a step down at every stage (`.m.a`, `.m["0x1"]`, `.m[0x1]`, `.m[]`,
-/// `.[]`) and nothing else: no `.` or `..`, which answer a document root, and no slice, whose
-/// answer has no parent. Its right side is a pure scalar expression that reads no other document:
-/// literals and plain arithmetic on them (and `.` for `|=`, where `.` is the key's own node). The
-/// caller still checks the documents: an empty list keeps the owned-value route, and so do
-/// multi-file `-i` and an alias of a collection or a null, whose copy of a renamed anchored node
-/// the document route would leave unrenamed.
+/// Each rename target takes steps down (`.m.a`, `.m["0x1"]`, `.m[0x1]`, `.m[]`, `.[]`), optionally
+/// filtered by pure node-local `select(...)` stages (`is_rename_select_condition`), or a recursive
+/// descent `..` paired with such a `select(...)` (`(.. | select(key == "x") | key)`): never `.`,
+/// bare `..`, root-only `select(...)`, or a slice. Its right side is a pure scalar expression that
+/// reads no other document: literals and plain arithmetic on them (and `.` for `|=`, where `.` is
+/// the key's own node). A non-identity static-nav step between writes (`RENAME | .s | WRITE`) and
+/// a descent rename beside a static-nav read stage stay on the list route so `alias_ctx` is never
+/// skipped over collection aliases. The caller still checks the documents: an empty list keeps the
+/// owned-value route, and so do multi-file `-i` and sources with key aliases, anchored keys, or
+/// merge keys.
 #[cold]
 #[inline(never)]
 pub fn eval_all_key_rename_per_document(expr: &Expr) -> bool {
     let mut stages = Vec::new();
     flatten_pipe(expr, &mut stages);
     let mut has_rename = false;
+    let mut has_descent = false;
+    let mut has_nav = false;
+    let mut seen_write = false;
+    let mut seen_nav_after_write = false;
     for stage in stages {
-        if is_key_rename_stage(stage) {
+        if let Some(uses_descent) = key_rename_stage_kind(stage) {
+            if seen_nav_after_write {
+                return false;
+            }
             has_rename = true;
-        } else if !is_rename_pipe_companion(stage) {
+            has_descent |= uses_descent;
+            seen_write = true;
+        } else if is_rename_pipe_write_companion(stage) {
+            if seen_nav_after_write {
+                return false;
+            }
+            seen_write = true;
+        } else if is_static_path(stage) {
+            has_nav = true;
+            if seen_write && !matches!(strip(stage), Expr::Identity) {
+                seen_nav_after_write = true;
+            }
+        } else {
             return false;
         }
     }
-    has_rename
+    has_rename && !(has_descent && has_nav)
 }
 
-/// Whether `expr` is one key rename stage admitted by [`eval_all_key_rename_per_document`].
-fn is_key_rename_stage(expr: &Expr) -> bool {
+/// Whether `expr` is one key rename stage admitted by [`eval_all_key_rename_per_document`],
+/// returning `Some(uses_descent)` where `uses_descent` is true when the target uses `..`.
+fn key_rename_stage_kind(expr: &Expr) -> Option<bool> {
     let Expr::MetaAssign {
         target,
         slot: MetaSlot::KeyName,
@@ -486,18 +509,81 @@ fn is_key_rename_stage(expr: &Expr) -> bool {
         is_update,
     } = strip(expr)
     else {
-        return false;
+        return None;
     };
     if !rename_rhs_per_document(value, *is_update) {
-        return false;
+        return None;
     }
     let mut stages = Vec::new();
     flatten_pipe(target, &mut stages);
-    stages.split_last().is_some_and(|(last, steps)| {
-        matches!(last, Expr::Builtin(Builtin::Key))
-            && !steps.is_empty()
-            && steps.iter().all(|step| steps_down(step))
-    })
+    let (last, steps) = stages.split_last()?;
+    if !matches!(last, Expr::Builtin(Builtin::Key)) || steps.is_empty() {
+        return None;
+    }
+    let mut has_step_down = false;
+    let mut has_descent = false;
+    let mut has_select = false;
+    for step in steps {
+        if steps_down(step) {
+            has_step_down = true;
+        } else if is_rename_select(step) {
+            has_select = true;
+        } else if matches!(strip(step), Expr::RecursiveDescent) {
+            has_descent = true;
+        } else {
+            return None;
+        }
+    }
+    let target_ok = if has_descent {
+        has_select
+    } else {
+        has_step_down
+    };
+    target_ok.then_some(has_descent)
+}
+
+/// A `select(cond)` stage whose predicate [`is_rename_select_condition`] admits (#8132).
+fn is_rename_select(stage: &Expr) -> bool {
+    matches!(
+        strip(stage),
+        Expr::Builtin(Builtin::Select(cond)) if is_rename_select_condition(cond)
+    )
+}
+
+/// A pure node-local predicate admitted inside a key-rename target's `select(...)` (#8132): reads
+/// of the candidate node (`.`, fields, indexes, literal brackets), its `key`, `length`, `type`,
+/// `has(LITERAL)`, literals, plain arithmetic, comparisons, `and`/`or`/`not`, pipes, parens, and
+/// `?`. Shared with `reshape_presentation::rename_target` so the gate and replay stay in lockstep.
+#[cold]
+#[inline(never)]
+pub fn is_rename_select_condition(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Not
+        | Expr::Builtin(Builtin::Key | Builtin::Length | Builtin::Type) => true,
+        Expr::Builtin(Builtin::Has(arg)) => matches!(strip(arg), Expr::Literal(_)),
+        Expr::IndexExpr { target, key } => {
+            matches!(strip(key), Expr::Literal(_)) && is_rename_select_condition(target)
+        }
+        Expr::And(l, r)
+        | Expr::Or(l, r)
+        | Expr::Compare {
+            left: l, right: r, ..
+        } => is_rename_select_condition(l) && is_rename_select_condition(r),
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => {
+            !matches!(op, ArithOp::Mul(flags) if flags.clobber_tags)
+                && is_rename_select_condition(left)
+                && is_rename_select_condition(right)
+        }
+        Expr::Paren(inner) | Expr::Optional(inner) => is_rename_select_condition(inner),
+        Expr::Pipe(parts) => parts.iter().all(is_rename_select_condition),
+        _ => false,
+    }
 }
 
 /// A pure scalar right side for a key rename that reads no other document and that
@@ -519,10 +605,10 @@ fn rename_rhs_per_document(expr: &Expr, allow_identity: bool) -> bool {
     }
 }
 
-/// A non-rename pipe stage admitted beside a key rename (#8132): static navigation, a static
-/// literal write (`=`, `|=`, non-clobber non-root compound assignment), or a non-root static
-/// `del`, every one of which `reshape_presentation` replays and `yq ea` answers per document.
-fn is_rename_pipe_companion(stage: &Expr) -> bool {
+/// A non-rename write pipe stage admitted beside a key rename (#8132): a static literal write
+/// (`=`, `|=`, non-clobber non-root compound assignment), or a non-root static `del`, every one of
+/// which `reshape_presentation` replays and `yq ea` answers per document.
+fn is_rename_pipe_write_companion(stage: &Expr) -> bool {
     match strip(stage) {
         Expr::Assign { path, value }
         | Expr::Update {
@@ -535,7 +621,7 @@ fn is_rename_pipe_companion(stage: &Expr) -> bool {
                 && matches!(strip(value), Expr::Literal(_))
         }
         Expr::Builtin(Builtin::Del(path)) => is_non_root_static_path(path),
-        other => is_static_path(other),
+        _ => false,
     }
 }
 

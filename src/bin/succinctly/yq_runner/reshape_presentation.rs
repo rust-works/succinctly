@@ -846,8 +846,12 @@ fn rename_target(expr: &Expr) -> bool {
         | Expr::Index { .. }
         | Expr::Slice { .. }
         | Expr::Iterate
+        | Expr::RecursiveDescent
         | Expr::Builtin(Builtin::Parent) => true,
         Expr::Builtin(Builtin::ParentN(n)) => super::is_numeric_parent_arg(n),
+        Expr::Builtin(Builtin::Select(cond)) => {
+            super::super::m2_gate::is_rename_select_condition(cond)
+        }
         Expr::IndexExpr { target, key } => literal_key(key) && rename_target(target),
         Expr::Pipe(parts) => parts.iter().all(rename_target),
         Expr::Paren(inner) | Expr::Optional(inner) => rename_target(inner),
