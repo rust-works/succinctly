@@ -3913,7 +3913,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     ///   first node of the first document refuses it. After anything else (a flow collection, a quoted
     ///   scalar, a comment, an empty value, a property, a `---` that is not the first) it is refused.
     fn tab_only_line_is_refused(&self, line_start: usize) -> bool {
-        let Some(indent) = self.tab_only_line_indent(line_start) else {
+        let Some(indent) = self.tab_only_line_indent(line_start).or_else(|| {
+            if self.yq_mode {
+                self.tab_comment_line_indent(line_start)
+            } else {
+                None
+            }
+        }) else {
             return false;
         };
         match self.last_plain_scalar {
@@ -3921,7 +3927,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             _ => {
                 self.documents_started > 1
                     || self.bp_pos > self.document_start_bp_pos
-                    || (self.yq_mode && !self.yq_header_slurped)
+                    || (self.yq_mode
+                        && (!self.yq_header_slurped || !self.only_yq_header_lines_before_cursor()))
             }
         }
     }
@@ -4476,6 +4483,38 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.pos = at;
     }
 
+    /// In yq mode, consumes any continuation `#` comment lines that go-yaml's `scan_comments`
+    /// absorbs across intervening tabs (#9237): after a standalone `#` comment ended by ASCII
+    /// `\r`/`\n`, any run of ASCII spaces, tabs, and `\r`/`\n` leading to another `#` is part of
+    /// the same comment block, even when a tab-only or tab-indented line would otherwise be
+    /// refused without a slurped header.
+    #[inline(never)]
+    fn skip_yq_comment_continuations(&mut self) {
+        if !self.yq_mode {
+            return;
+        }
+        while matches!(self.peek(), Some(b'\r' | b'\n')) {
+            let mut probe = self.pos;
+            while matches!(self.input.get(probe), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                probe += 1;
+            }
+            if self.input.get(probe) != Some(&b'#') || !self.input[self.pos..probe].contains(&b'\t')
+            {
+                break;
+            }
+            while self.pos < probe {
+                if matches!(self.peek(), Some(b'\r' | b'\n')) {
+                    self.skip_line_break();
+                } else {
+                    self.advance();
+                }
+            }
+            let comment_start = self.pos;
+            self.skip_comment_to_eol();
+            self.record_standalone_comment(comment_start, self.pos);
+        }
+    }
+
     /// Skip newline and empty/comment lines.
     fn skip_newlines(&mut self) {
         while let Some(b) = self.peek() {
@@ -4486,6 +4525,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 let comment_start = self.pos;
                 self.skip_comment_to_eol();
                 self.record_standalone_comment(comment_start, self.pos);
+                self.skip_yq_comment_continuations();
             } else if let Some(at) = self.yq_indented_head_directive() {
                 // #6408: an indented `%YAML` line after the head's `---` is yq's header too.
                 self.pos = at;
@@ -4503,6 +4543,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 && (((!self.yq_mode || self.yq_header_slurped)
                     && self.tab_only_line_indent(self.pos).is_some())
                     || (self.yq_mode
+                        && self.yq_header_slurped
                         && self.tab_comment_line_indent(self.pos).is_some()
                         && self.only_yq_header_lines_before_cursor()))
             {
@@ -4530,6 +4571,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         let comment_start = self.pos;
                         self.skip_comment_to_eol();
                         self.record_standalone_comment(comment_start, self.pos);
+                        self.skip_yq_comment_continuations();
                     }
                     continue;
                 }
@@ -4856,7 +4898,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let mut run = DirectiveRun::default();
         let mut skipped = false;
         loop {
-            self.skip_directive_gap_whitespace()?;
+            self.skip_directive_gap_whitespace(skipped)?;
             // #6408: an indented `%YAML` in the head is yq's header too.
             if let Some(at) = self.yq_indented_head_directive() {
                 self.pos = at;
@@ -5090,10 +5132,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// `count_indent` can reject it as invalid indentation inside a
     /// document's actual content. Folding the two together silently stopped
     /// rejecting that case (`Y79Y/000`).
-    fn skip_directive_gap_whitespace(&mut self) -> Result<(), YamlError> {
+    fn skip_directive_gap_whitespace(&mut self, after_directive: bool) -> Result<(), YamlError> {
+        let mut allow_tab_on_line = after_directive;
         while let Some(b) = self.peek() {
             if self.is_break_at(self.pos) {
                 self.skip_line_break();
+                allow_tab_on_line = false;
             } else if b == b'#' {
                 // The second whole-line-comment funnel (#798): a comment
                 // before the first `---` of a document *with* directives is
@@ -5101,13 +5145,20 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 let comment_start = self.pos;
                 self.skip_comment_to_eol();
                 self.record_standalone_comment(comment_start, self.pos);
+                self.skip_yq_comment_continuations();
             } else if b == b' ' || b == b'\t' {
                 let start = self.pos;
-                // #6295: after a `...` the gap is not yq's header (its slurp only takes the head of the
-                // input), so a tab-only line there is go-yaml's refused one, not an empty line.
-                if (self.documents_started >= 1 || (self.yq_mode && !self.yq_header_slurped))
+                // #6295, #9237: without a slurped header (after `...`, after a BOM, or under
+                // `--header-preprocess=false`), go-yaml refuses tab-only and tab-comment lines at
+                // line start, except on the line right after a `%` directive (`simple_key_allowed`
+                // stays false until the next line break).
+                if !allow_tab_on_line
+                    && (self.documents_started >= 1
+                        || (self.yq_mode
+                            && (!self.yq_header_slurped || self.saw_non_header_directive)))
                     && self.is_line_start_at(start)
-                    && self.tab_only_line_indent(start).is_some()
+                    && (self.tab_only_line_indent(start).is_some()
+                        || (self.yq_mode && self.tab_comment_line_indent(start).is_some()))
                 {
                     return Err(YamlError::TabIndentation {
                         line: self.current_line(),
@@ -5120,6 +5171,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         let comment_start = self.pos;
                         self.skip_comment_to_eol();
                         self.record_standalone_comment(comment_start, self.pos);
+                        self.skip_yq_comment_continuations();
                     }
                     continue;
                 }
