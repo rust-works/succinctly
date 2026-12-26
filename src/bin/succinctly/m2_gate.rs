@@ -15,7 +15,7 @@
 use succinctly::jq::eval_generic::{
     path_context_pipe_streams_cursors, recurse_cond_streams_cursors, slice_iterate_fuses,
 };
-use succinctly::jq::{Builtin, Expr, Literal, MetaSlot};
+use succinctly::jq::{ArithOp, AssignOp, Builtin, Expr, MetaSlot};
 
 /// Check if an expression can use the M2 streaming path.
 ///
@@ -450,37 +450,116 @@ pub fn eval_all_matches_per_document(expr: &Expr) -> bool {
     }
 }
 
-/// Whether `expr` is a lone key rename, `(PATH | key) = "s"` or `(PATH | key) |= "s"`, that
-/// `--eval-all` answers as it would answer each document on its own (#8132).
+/// Whether `expr` is a key rename — `(PATH | key) = RHS`, `(PATH | key) |= RHS`, or a pipe
+/// combining such renames with static navigation, literal writes or `del` — that `--eval-all`
+/// answers as it would answer each document on its own (#8132).
 ///
-/// yq renames the key of each node `PATH` finds to the string, and a string literal reads no
-/// document, so no document's answer depends on another's. `PATH` takes a step down at every
-/// stage (`.m.a`, `.m["0x1"]`, `.m[0x1]`, `.m[]`, `.[]`) and nothing else: no `.` or `..`, which
-/// answer a document root, and no slice, whose answer has no parent. The caller still checks the
-/// documents: an empty list keeps the owned-value route, and so do `-i` and an alias of a
-/// collection or a null, whose copy of a renamed anchored node the document route would leave
-/// unrenamed.
+/// Each rename target takes a step down at every stage (`.m.a`, `.m["0x1"]`, `.m[0x1]`, `.m[]`,
+/// `.[]`) and nothing else: no `.` or `..`, which answer a document root, and no slice, whose
+/// answer has no parent. Its right side is a pure scalar expression that reads no other document:
+/// literals and plain arithmetic on them (and `.` for `|=`, where `.` is the key's own node). The
+/// caller still checks the documents: an empty list keeps the owned-value route, and so do
+/// multi-file `-i` and an alias of a collection or a null, whose copy of a renamed anchored node
+/// the document route would leave unrenamed.
+#[cold]
+#[inline(never)]
 pub fn eval_all_key_rename_per_document(expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_pipe(expr, &mut stages);
+    let mut has_rename = false;
+    for stage in stages {
+        if is_key_rename_stage(stage) {
+            has_rename = true;
+        } else if !is_rename_pipe_companion(stage) {
+            return false;
+        }
+    }
+    has_rename
+}
+
+/// Whether `expr` is one key rename stage admitted by [`eval_all_key_rename_per_document`].
+fn is_key_rename_stage(expr: &Expr) -> bool {
     let Expr::MetaAssign {
         target,
         slot: MetaSlot::KeyName,
         value,
-        ..
+        is_update,
     } = strip(expr)
     else {
         return false;
     };
-    if !matches!(**value, Expr::Literal(Literal::String(_))) {
+    if !rename_rhs_per_document(value, *is_update) {
         return false;
     }
     let mut stages = Vec::new();
     flatten_pipe(target, &mut stages);
-    let Some((last, steps)) = stages.split_last() else {
-        return false;
-    };
-    matches!(last, Expr::Builtin(Builtin::Key))
-        && !steps.is_empty()
-        && steps.iter().all(|step| steps_down(step))
+    stages.split_last().is_some_and(|(last, steps)| {
+        matches!(last, Expr::Builtin(Builtin::Key))
+            && !steps.is_empty()
+            && steps.iter().all(|step| steps_down(step))
+    })
+}
+
+/// A pure scalar right side for a key rename that reads no other document and that
+/// `reshape_presentation::supported` replays (#8132): literals and plain arithmetic on them, plus
+/// `.` for `|=` (where `.` is the key's own node).
+fn rename_rhs_per_document(expr: &Expr, allow_identity: bool) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::Identity => allow_identity,
+        Expr::Paren(inner) => rename_rhs_per_document(inner, allow_identity),
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => {
+            !matches!(op, ArithOp::Mul(flags) if flags.clobber_tags)
+                && rename_rhs_per_document(left, allow_identity)
+                && rename_rhs_per_document(right, allow_identity)
+        }
+        _ => false,
+    }
+}
+
+/// A non-rename pipe stage admitted beside a key rename (#8132): static navigation, a static
+/// literal write (`=`, `|=`, non-clobber non-root compound assignment), or a non-root static
+/// `del`, every one of which `reshape_presentation` replays and `yq ea` answers per document.
+fn is_rename_pipe_companion(stage: &Expr) -> bool {
+    match strip(stage) {
+        Expr::Assign { path, value }
+        | Expr::Update {
+            path,
+            filter: value,
+        } => is_static_path(path) && matches!(strip(value), Expr::Literal(_)),
+        Expr::CompoundAssign { op, path, value } => {
+            !matches!(op, AssignOp::Mul(flags) if flags.clobber_tags)
+                && is_non_root_static_path(path)
+                && matches!(strip(value), Expr::Literal(_))
+        }
+        Expr::Builtin(Builtin::Del(path)) => is_non_root_static_path(path),
+        other => is_static_path(other),
+    }
+}
+
+/// Matches `reshape_presentation::static_path`: `.`, fields, indexes and spelled integer brackets,
+/// chained in pipes or parens, with no `?`, `.[]`, slice or `..`.
+fn is_static_path(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
+        Expr::IndexExpr { .. } => expr
+            .spelled_int_bracket()
+            .is_some_and(|(target, ..)| is_static_path(target)),
+        Expr::Paren(inner) => is_static_path(inner),
+        Expr::Pipe(stages) => stages.iter().all(is_static_path),
+        _ => false,
+    }
+}
+
+/// A [`is_static_path`] that takes at least one step down (never `.` alone, so `del(.)` and root
+/// compound merges keep the list route).
+fn is_non_root_static_path(expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_pipe(expr, &mut stages);
+    stages.iter().copied().all(is_static_path)
+        && stages.iter().any(|step| !matches!(step, Expr::Identity))
 }
 
 /// `expr` without the parentheses around it.

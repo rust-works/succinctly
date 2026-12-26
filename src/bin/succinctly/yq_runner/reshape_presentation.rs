@@ -4055,7 +4055,7 @@ fn trace_at_depth(
         Expr::CompoundAssign { path, .. }
             if static_path(path) && !matches!(unwrap_paren_expr(path), Expr::Identity) =>
         {
-            reconcile_write_pair(expr, input, &[])
+            reconcile_write_pair(expr, input, active_groups)
         }
         Expr::Builtin(Builtin::Del(path)) if static_del_path(path) => {
             reconcile_write_pair(expr, input, active_groups)

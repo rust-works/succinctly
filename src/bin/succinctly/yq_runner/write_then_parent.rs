@@ -359,6 +359,7 @@ pub(super) fn writes_before_reads(expr: &Expr) -> bool {
             | Expr::CompoundAssign { path, .. }
             | Expr::AlternativeAssign { path, .. }
             | Expr::Builtin(Builtin::Del(path)) => (path, false),
+            Expr::MetaAssign { target, .. } => (target, false),
             _ => return false,
         };
         if descends(path) {

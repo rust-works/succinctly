@@ -87,8 +87,9 @@ fn eval_all_key_rename_over_two_files_8132() -> Result<()> {
 }
 
 /// A tagged key keeps its tag on the document route, its new name quoted where yq writes it plain
-/// (`!foo 7: 3`): yq reads both back as the `!foo` key `7`. `ea -i` keeps the owned-value route and
-/// its earlier output, which drops the tag (#8212).
+/// (`!foo 7: 3`): yq reads both back as the `!foo` key `7`. Single-file `ea -i` takes the same
+/// route and keeps the tag too; multi-file `ea -i` keeps the owned-value route, writing all
+/// results into the first file and leaving the rest untouched (#8212).
 #[test]
 fn eval_all_key_rename_of_a_tagged_key_8132() -> Result<()> {
     let filter = r#"(.u | key) = "7""#;
@@ -101,6 +102,18 @@ fn eval_all_key_rename_of_a_tagged_key_8132() -> Result<()> {
     writeln!(file, "!foo u: 3")?;
     let (stdout, stderr, code) = run_yq_files(filter, &[file.path()], &["ea", "-i"])?;
     assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", 0));
-    assert_eq!(std::fs::read_to_string(file.path())?, "\"7\": 3\n");
+    assert_eq!(std::fs::read_to_string(file.path())?, "!foo \"7\": 3\n");
+    let mut first = NamedTempFile::new()?;
+    writeln!(first, "!foo u: 3")?;
+    let mut second = NamedTempFile::new()?;
+    writeln!(second, "u: 4")?;
+    let (stdout, stderr, code) =
+        run_yq_files(filter, &[first.path(), second.path()], &["ea", "-i"])?;
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", 0));
+    assert_eq!(
+        std::fs::read_to_string(first.path())?,
+        "\"7\": 3\n---\n\"7\": 4\n"
+    );
+    assert_eq!(std::fs::read_to_string(second.path())?, "u: 4\n");
     Ok(())
 }

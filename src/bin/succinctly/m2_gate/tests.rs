@@ -458,8 +458,9 @@ fn eval_all_per_document_gate_admits_only_navigation_and_literal_writes_4380() {
     }
 }
 
-/// #8132: a lone key rename to a string literal below a step down answers each document on its
-/// own; anything else keeps the owned-value route.
+/// #8132: a key rename (with pure scalar/key right sides, or piped with static navigation, literal
+/// writes or `del`) below a step down answers each document on its own; anything else keeps the
+/// owned-value route.
 #[test]
 fn eval_all_key_rename_gate_8132() {
     let parse = |f: &str| {
@@ -481,6 +482,27 @@ fn eval_all_key_rename_gate_8132() {
         "(.m[0] | key) = \"q\"",
         "(.m.a? | key) = \"q\"",
         "((.m.a | key) = \"q\")",
+        "(.m.a | key) = 1",
+        "(.m.a | key) = true",
+        "(.m.a | key) = null",
+        "(.m.a | key) = 1.50",
+        "(.m.a | key) = -1",
+        "(.m.a | key) = (\"a\" + \"b\")",
+        "(.m.a | key) |= .",
+        "(.m.a | key) |= . + \"_new\"",
+        "(.m[\"0x1\"] | key) |= . + \"_new\"",
+        "(.m[] | key) |= \"pre_\" + .",
+        "(.m[] | key) |= . * 2",
+        "(.m.a | key) = \"x\" | (.m.b | key) = \"y\"",
+        "(.m.a | key) = \"x\" | .m.x = 9",
+        "(.m.a | key) = \"x\" | (.m.x) = 9",
+        "(.m.a | key) = \"x\" | .m[0x1] = 9",
+        "(.m.a | key) = \"x\" | .m.x |= 9",
+        "(.m.a | key) = \"x\" | .m.x += 1",
+        "(.m.a | key) = \"x\" | del(.m.b)",
+        "(.m.a | key) = \"x\" | .m",
+        ".m | (.a | key) = \"x\"",
+        "(.m.a | key) = \"x\" | .[0]",
     ] {
         assert!(
             eval_all_key_rename_per_document(&parse(f)),
@@ -489,8 +511,11 @@ fn eval_all_key_rename_gate_8132() {
         );
     }
     for f in [
-        "(.m.a | key) = 1",
+        "(.m.a | key) = .",
         "(.m.a | key) = .b",
+        "(.m.a | key) = (1 *c 2)",
+        "(.m.a | key) |= .b",
+        "(.m.a | key) |= upcase",
         "(. | key) = \"q\"",
         "(key) = \"q\"",
         "(.. | key) = \"q\"",
@@ -498,6 +523,13 @@ fn eval_all_key_rename_gate_8132() {
         "(.m | select(.a) | key) = \"q\"",
         "(.m.a | key | .) = \"q\"",
         "(.m[.k] | key) = \"q\"",
+        "(.m.a | key) = \"x\" | del(.)",
+        "(.m.a | key) = \"x\" | del(.m[])",
+        "(.m.a | key) = \"x\" | . += 1",
+        "(.m.a | key) = \"x\" | .m.x *=c 2",
+        "(.m.a | key) = \"x\" | .m[.k] = 1",
+        "(.m.a | key) = \"x\" | .m.x = .b",
+        "(.m.a | key) = \"x\" | length",
         ".m.a = \"q\"",
         "(.m.a | key)",
     ] {

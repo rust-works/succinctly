@@ -82,8 +82,9 @@ pub(super) fn gather_and_evaluate(
     // yq reads that right side in none of them (the documents are checked once read, below).
     let per_document_by_shape = eval_all_matches_per_document(filter_expr)
         || eval_all_metadata_write_per_document(filter_expr);
-    // #8132: a lone key rename to a string answers each document on its own too, where the list
-    // is not empty (checked once read, below).
+    // #8132: a key rename (or pipe combining renames with static navigation, literal writes or
+    // `del`) answers each document on its own too, where the list is not empty and aliases are
+    // non-null scalars (checked once read, below).
     let key_rename = eval_all_key_rename_per_document(filter_expr);
     // #8054: or a `del()` of its own that selects by node metadata, which the owned value
     // answers with defaults and the per-document route resolves on each document's cursor.
@@ -91,11 +92,12 @@ pub(super) fn gather_and_evaluate(
         && (per_document_by_shape || key_rename || is_lone_write(filter_expr));
     // `-i` writes the one evaluation's results to the first file (#7042). With one file that is the
     // file the per-document route writes back, so a filter of a per-document shape takes the
-    // rewrite too (#8748); with several files, or another filter, it never does. Every run without
-    // `-i` is read here, whatever its filter, because a list that holds one null document takes
-    // the plain route too (#5721, below); a run that does not hands its sources and its results on
-    // to [`finish`], which evaluates them the same way.
-    let one_file_rewrite = input_files.len() == 1 && by_shape && per_document_by_shape;
+    // rewrite too (#8748, #8132); with several files, or another filter, it never does. Every run
+    // without `-i` is read here, whatever its filter, because a list that holds one null document
+    // takes the plain route too (#5721, below); a run that does not hands its sources and its
+    // results on to [`finish`], which evaluates them the same way.
+    let one_file_rewrite =
+        input_files.len() == 1 && by_shape && (per_document_by_shape || key_rename);
     let mut run = EvalAllRun {
         reports_before: sink.report_count(),
         ..EvalAllRun::default()
