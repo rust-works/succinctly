@@ -7,9 +7,9 @@ use anyhow::Result;
 const ROWS: &[(&str, &[&str], &str, &str)] = &[
     ("[.a | map(.)]", &[], "a: !!seq\n  - 1\n  - 2\n", "- !!seq\n  - 1\n  - 2\n"),
     (".a | map(map(. == 1))", &[], "a:\n  - !!seq [1, 2]\n  - !foo {x: 1}\n", "- !!seq [true, false]\n- !!seq [true]\n"),
-    (".y = ({\"x\": (.a | map(.))} | to_yaml) | .y", &["-o=json", "-I=0"], "a: !!seq [1, 2]\n", "\"x: !!seq [1, 2]\\n\"\n"),
-    (".y = ({\"x\": (.a | map(.))} | to_yaml) | .y", &["-o=json", "-I=0"], "a: !!seq\n  - 1\n", "\"x: !!seq\\n  - 1\\n\"\n"),
-    (".y = ({\"x\": (.a | map(select(. > 5)))} | to_yaml) | .y", &["-o=json", "-I=0"], "a: !!seq\n  - 1\n", "\"x: !!seq []\\n\"\n"),
+    ("{\"x\": (.a | map(.))} | to_yaml", &["-o=json", "-I=0"], "a: !!seq [1, 2]\n", "\"x: !!seq [1, 2]\\n\"\n"),
+    ("{\"x\": (.a | map(.))} | to_yaml", &["-o=json", "-I=0"], "a: !!seq\n  - 1\n", "\"x: !!seq\\n  - 1\\n\"\n"),
+    ("{\"x\": (.a | map(select(. > 5)))} | to_yaml", &["-o=json", "-I=0"], "a: !!seq\n  - 1\n", "\"x: !!seq []\\n\"\n"),
     (".a | map(.)", &["ea"], "a: !foo {x: 1}\n", "!!seq [1]\n"),
     (".a | map(.)", &["ea"], "a: [1, 2]\n---\na: [3, 4]\n", "[1, 2]\n[3, 4]\n"),
     ("[.a | map(.)]", &["ea"], "a: !!seq [1, 2]\n", "- !!seq [1, 2]\n"),

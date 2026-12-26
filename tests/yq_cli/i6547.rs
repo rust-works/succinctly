@@ -672,6 +672,7 @@ fn a_collection_key_keeps_its_flow_style_6547() -> Result<()> {
         // Key replacements whose kind changes match yq directly.
         (flow_seq, "with_entries(select(.value == \"v\") | .key = \"z\")", &[], "z: v\n"),
         (flow_seq, "with_entries(select(.value == \"v\") | .key = {\"b\": 2})", &[], "? b: 2\n: v\n"),
+        (flow_seq, "with_entries(select(.value == \"v\") | .key += [3])", &[], "? [1, 2, 3]\n: v\n"),
         // `--eval-all` bridged collection keys.
         (ea_docs, "[.m] | .[0] | to_entries", &["ea"], "- key: [1, 2]\n  value: a\n"),
         (ea_docs, "[.m] | .[1] | to_entries", &["ea"], "- key: {b: 3}\n  value: c\n"),
@@ -686,11 +687,6 @@ fn a_collection_key_keeps_its_flow_style_6547() -> Result<()> {
     // Presentation soundness: mutating or replacing `.key` clears `NodeSource` so a changed key
     // never inherits a stale handle or style (recorded in `docs/compliance/yq/limitations.md`).
     let sound_rows: &[(&str, &str, &str)] = &[
-        (
-            flow_seq,
-            "with_entries(select(.value == \"v\") | .key += [3])",
-            "? - 1\n  - 2\n  - 3\n: v\n",
-        ),
         (
             flow_seq,
             "to_entries | (.[] | select(.value == \"v\") | .key[0]) = 9",
