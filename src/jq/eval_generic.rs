@@ -9036,7 +9036,7 @@ pub(crate) fn added_entry_sources(
     let added_meta = b.source().and_then(|src| src.entry_meta(b.len()));
     for (from, (key, value)) in b.iter().enumerate() {
         let src = added.and_then(|added| added[from]);
-        let b_entry = added_meta.map_or(EntrySource::new(None, from > 0), |m| m[from]);
+        let b_entry = added_meta.map_or_else(|| EntrySource::new(None, from > 0), |m| m[from]);
         let at = a.get_index_of(key);
         let (src, unflow) = if multiplied && matches!(value, OwnedValue::Object(_)) {
             let merged = matches!(a.get(key), Some(OwnedValue::Object(_)));
