@@ -6,6 +6,17 @@ use super::*;
 enum MapMetaTarget<'a> {
     Direct(&'a Expr),
     Update { path: &'a Expr, body: &'a Expr },
+    UpdateBody { path: &'a Expr, body: &'a Expr },
+}
+
+fn is_update_meta_stage(stage: &Expr) -> bool {
+    matches!(
+        strip_parens(stage),
+        Expr::Update { path, filter }
+            if !may_yield_its_input(path)
+                && !matches!(strip_parens(filter), Expr::Builtin(Builtin::Map(_)))
+                && count_meta_assigns(filter) > 0
+    )
 }
 
 fn meta_failed(sink: &ErrorSink, start: usize) -> bool {
@@ -43,20 +54,20 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
     sink: &mut ErrorSink,
     flags: AliasEvalFlags,
 ) -> Result<Option<Vec<ResultWithComments>>> {
-    if !has_map_meta_assign(expr) {
+    if count_meta_assigns(expr) == 0 {
         return Ok(None);
     }
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
-    let Some(idx) = stages.iter().position(|s| has_map_meta_assign(s)) else {
-        return Ok(None); // patchcov: coverage tolerate-line reason="unreachable: `has_map_meta_assign` matched a descendant of `expr`"
+    let Some(idx) = stages
+        .iter()
+        .position(|s| has_map_meta_assign(s) || is_update_meta_stage(s))
+    else {
+        return Ok(None);
     };
     let (target, body) = match strip_parens(stages[idx]) {
         Expr::Builtin(Builtin::Map(body)) => (MapMetaTarget::Direct(body), body),
         Expr::Update { path, filter } => {
-            let Expr::Builtin(Builtin::Map(body)) = strip_parens(filter) else {
-                return Ok(None);
-            };
             let bad = !is_pure_navigation(path)
                 || jq::walk::any_subexpr(path, &mut |e| {
                     use Expr as E;
@@ -71,7 +82,13 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
             if bad {
                 return Ok(None);
             }
-            (MapMetaTarget::Update { path, body }, body)
+            match strip_parens(filter) {
+                Expr::Builtin(Builtin::Map(body)) => (MapMetaTarget::Update { path, body }, body),
+                _ if is_update_meta_stage(stages[idx]) => {
+                    (MapMetaTarget::UpdateBody { path, body: filter }, filter)
+                }
+                _ => return Ok(None),
+            }
         }
         _ => return Ok(None),
     };
@@ -82,6 +99,14 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
     }
     let start = sink.report_count();
     let (prefix, tail) = (&stages[..idx], &stages[idx + 1..]);
+    if matches!(target, MapMetaTarget::UpdateBody { .. })
+        && (prefix.iter().copied().any(condition_has_effect)
+            || condition_has_effect(body)
+            || prefix.iter().copied().any(tail_reads_stream_context)
+            || tail_reads_stream_context(body))
+    {
+        return Ok(None);
+    }
     let docs = if prefix.is_empty() {
         let snap = to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor));
         let Some(pair) = sink.materialize(DiagStyle::Yq, snap, &no_location()) else {
@@ -98,7 +123,7 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
         docs
     };
     let maybe_aliased = cursor.index().has_aliases() || !prefix.is_empty();
-    let keep_style = flags.need_comments || !tail.is_empty();
+    let keep_style = flags.need_comments || tail.iter().copied().any(reads_style);
     let mut out_docs = Vec::with_capacity(docs.len());
     for (mut val, mut tree) in docs {
         let aliased = maybe_aliased && (holds_alias_mark(&tree) || holds_merge_record(&tree));
@@ -179,6 +204,15 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
                 }
                 out_docs.push((val, tree));
             }
+            MapMetaTarget::UpdateBody { path, body } => match AliasedMap::run_update(
+                (&mut val, &mut tree),
+                (path, body),
+                (sink, start, keep_style),
+            )? {
+                Some(true) => out_docs.push((val, tree)),
+                Some(false) => return Ok(Some(Vec::new())),
+                None => return Ok(None),
+            },
         }
     }
     if !tail.is_empty() {
@@ -203,7 +237,14 @@ pub(super) fn evaluate_map_meta_assign<W: AsRef<[u64]> + Clone>(
 const MAP_META_INNER: ReindexEval = ReindexEval::Document(MAP_META_INNER_FLAGS);
 
 fn reads_style(expr: &Expr) -> bool {
-    jq::walk::contains_builtin(expr, |builtin| matches!(builtin, Builtin::Style))
+    jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(Builtin::Style | Builtin::ToString)
+                | Expr::Format(FormatType::Yaml | FormatType::YqYaml(_))
+                | Expr::StringInterpolation(_)
+        )
+    })
 }
 
 fn is_in_place_write(stage: &Expr) -> bool {
@@ -242,6 +283,7 @@ struct AliasedMap<'a> {
     val: &'a mut OwnedValue,
     tree: &'a mut CommentTree,
     keep_style: bool,
+    in_update: bool,
     sink: &'a mut ErrorSink,
     start: usize,
     deferred: Vec<Expr>,
@@ -257,11 +299,51 @@ impl<'a> AliasedMap<'a> {
             val,
             tree,
             keep_style,
+            in_update: false,
             sink,
             start,
             deferred: Vec::new(),
         }
         .apply_at(path, body, keep)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_update(
+        (val, tree): (&'a mut OwnedValue, &'a mut CommentTree),
+        (path, body): (&Expr, &Expr),
+        (sink, start, keep_style): (&'a mut ErrorSink, usize, bool),
+    ) -> Result<Option<bool>> {
+        let paths: Vec<_> =
+            evaluate_input_quiet(val, &Expr::Builtin(Builtin::Path(Box::new(path.clone()))))
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|pv| meta_path_from_value(pv, val))
+                .collect();
+        if paths.is_empty()
+            || paths
+                .iter()
+                .any(|p| p.is_empty() || owned_value_at(val, p).is_none())
+        {
+            return Ok(None);
+        }
+        let mut this = Self {
+            val,
+            tree,
+            keep_style,
+            in_update: true,
+            sink,
+            start,
+            deferred: Vec::new(),
+        };
+        let _wrap = WrapScalarsGuard::enable();
+        for (i, p) in paths.iter().rev().enumerate() {
+            match this.apply_update_target(p, body, i + 1 < paths.len())? {
+                Some(true) => {}
+                other => return Ok(other),
+            }
+        }
+        Ok(Some(this.flush_styles()?))
     }
 
     fn eval_doc(&mut self, expr: &Expr, apply: bool) -> Result<bool> {
@@ -277,19 +359,16 @@ impl<'a> AliasedMap<'a> {
     }
 
     fn flush_styles(&mut self) -> Result<bool> {
-        let styles = core::mem::take(&mut self.deferred);
-        if styles.is_empty() || !self.keep_style {
+        if self.deferred.is_empty() || !self.keep_style {
             return Ok(true);
         }
+        let styles = core::mem::take(&mut self.deferred);
         self.eval_doc(&Expr::pipe(styles), true)
     }
 
     fn style_snapshot(&mut self, want: bool) -> Result<(bool, Option<ResultWithComments>)> {
         if !want || self.deferred.is_empty() {
             return Ok((true, None));
-        }
-        if self.keep_style {
-            return Ok((self.flush_styles()?, None));
         }
         let expr = Expr::pipe(self.deferred.clone());
         let mut res =
@@ -355,10 +434,14 @@ impl<'a> AliasedMap<'a> {
             && (!is_update || !self.keep_style)
             && (!self.keep_style || !end || !self.deferred.is_empty())
         {
-            if (is_update || !valid) && !self.eval_doc(&lifted, false)? {
-                return Ok(false);
+            if let (false, Expr::MetaAssign { target: b, .. }) = (is_update, &lifted) {
+                self.deferred
+                    .retain(|e| !matches!(e, Expr::MetaAssign { target: a, .. } if a == b));
             }
             self.deferred.push(lifted);
+            if (is_update || !valid) && !self.eval_doc(&Expr::pipe(self.deferred.clone()), false)? {
+                return Ok(false);
+            }
             return Ok(true);
         }
         let apply = !empty && (slot != MetaSlot::Style || self.keep_style);
@@ -366,8 +449,13 @@ impl<'a> AliasedMap<'a> {
     }
 
     fn apply_write(&mut self, stage: &Expr, cands: &[Vec<MetaPathStep>]) -> Result<Option<bool>> {
+        if self.in_update
+            && (!self.deferred.is_empty() || reads_node_context(stage) || reads_style(stage))
+        {
+            return Ok(None);
+        }
         let is_del = matches!(stage, Expr::Builtin(Builtin::Del(_)));
-        let style_read = reads_style(stage);
+        let style_read = jq::walk::contains_builtin(stage, |b| matches!(b, Builtin::Style));
         let copies =
             matches!(stage, Expr::Assign { value, .. } if static_nav_steps(value).is_some());
         let mut snap = None;
@@ -434,7 +522,7 @@ impl<'a> AliasedMap<'a> {
             Expr::Builtin(Builtin::Select(cond)) if !holds_write(cond) => {
                 let (ok, snap) = self.style_snapshot(reads_style(cond))?;
                 if !ok {
-                    return Ok(Some(false));
+                    return Ok(Some(false)); // patchcov: coverage tolerate-line reason="defensive: deferred styles are validated before deferral"
                 }
                 let (pv, pt) = snap
                     .as_ref()
@@ -447,7 +535,15 @@ impl<'a> AliasedMap<'a> {
                         if meta_failed(self.sink, self.start) {
                             return Ok(Some(false));
                         }
-                        kept.resize(kept.len() + got.len(), cand.clone());
+                        kept.resize(
+                            kept.len()
+                                + if self.in_update {
+                                    usize::from(!got.is_empty())
+                                } else {
+                                    got.len()
+                                },
+                            cand.clone(),
+                        );
                     }
                 }
                 *cands = kept;
@@ -455,7 +551,7 @@ impl<'a> AliasedMap<'a> {
             Expr::MetaAssign { slot, .. } if *slot != MetaSlot::KeyName => {
                 return Ok(Some(self.apply_meta(cands, stage, last)?));
             }
-            Expr::Builtin(Builtin::Map(inner)) if has_map_meta_assign(stage) => {
+            Expr::Builtin(Builtin::Map(inner)) if !self.in_update && has_map_meta_assign(stage) => {
                 if !self.flush_styles()? {
                     return Ok(Some(false));
                 }
@@ -576,6 +672,194 @@ impl<'a> AliasedMap<'a> {
         }
         set_pair_at_path(self.val, self.tree, path, pair.0, pair.1);
         Ok(true)
+    }
+
+    fn run_update_stages(
+        &mut self,
+        body: &Expr,
+        cands: &mut Vec<Vec<MetaPathStep>>,
+        allow_tail: bool,
+    ) -> Result<Option<(bool, Option<Expr>)>> {
+        let mut stages = Vec::new();
+        flatten_plain_pipe(body, &mut stages);
+        for (idx, stage) in stages.iter().enumerate() {
+            let u = strip_parens(stage);
+            if let Expr::As {
+                expr: src,
+                var,
+                body: inner,
+            } = u
+            {
+                let has_var = |e: &Expr| {
+                    jq::walk::any_subexpr(e, &mut |x| matches!(x, Expr::Var(v) if v == var))
+                };
+                let uses_var = has_var(inner);
+                if holds_write(src)
+                    || condition_has_effect(src)
+                    || (uses_var
+                        && jq::walk::any_subexpr(inner, &mut |e| {
+                            (reads_node_context(e) || reads_style(e)) && has_var(e)
+                        }))
+                {
+                    return Ok(None);
+                }
+                let Some(cand) = cands.last().cloned() else {
+                    continue;
+                };
+                let (ok, snap) = self.style_snapshot(reads_style(src))?;
+                if !ok {
+                    return Ok(Some((false, None))); // patchcov: coverage tolerate-line reason="defensive: deferred styles are validated before deferral"
+                }
+                let Some(nav) = nav_expr_of(&cand) else {
+                    return Ok(None); // patchcov: coverage tolerate-line reason="defensive: update targets are non-root paths"
+                };
+                let (pv, pt) = snap
+                    .as_ref()
+                    .map_or((&*self.val, &*self.tree), |(v, t)| (v, t));
+                let probe = Expr::pipe(vec![nav, (**src).clone()]);
+                let got = eval_with_reindexed_doc(pv, pt, &probe, self.sink, MAP_META_INNER)?;
+                if meta_failed(self.sink, self.start) {
+                    return Ok(Some((false, None)));
+                }
+                let dirty = |n: &CommentTree| !n.meta().is_empty();
+                let bad_src = got.iter().any(|(_, t)| dirty(t))
+                    || static_nav_steps(src).is_some_and(|s| {
+                        let full = [cand.as_slice(), meta_path_of(&s).as_slice()].concat();
+                        owned_value_at(pv, &full).is_none()
+                            || comment_tree_at_path(pt, &tree_steps_of(&full)).is_some_and(dirty)
+                    });
+                let bound: Vec<_> = got.into_iter().map(|(v, _)| v).collect();
+                drop(snap);
+                if bound.is_empty() || (bound.len() > 1 && idx + 1 < stages.len()) {
+                    return Ok(None);
+                }
+                let tail_ok = allow_tail && idx + 1 == stages.len();
+                let (mut next, mut inner_tail) = (Vec::new(), None);
+                for bval in &bound {
+                    if uses_var
+                        && (bad_src || matches!(bval, OwnedValue::Object(_) | OwnedValue::Array(_)))
+                    {
+                        return Ok(None);
+                    }
+                    let sub = if uses_var {
+                        jq::substitute_vars_yq(inner, [(var.as_str(), bval)])
+                    } else {
+                        (**inner).clone()
+                    };
+                    let mut sub_cands = vec![cand.clone()];
+                    match self.run_update_stages(&sub, &mut sub_cands, tail_ok)? {
+                        Some((true, tail)) if !sub_cands.is_empty() => {
+                            if bound.len() > 1 && tail.is_some() {
+                                return Ok(None);
+                            }
+                            next = sub_cands;
+                            inner_tail = tail;
+                        }
+                        Some((true, _)) => {}
+                        other => return Ok(other),
+                    }
+                }
+                *cands = next;
+                if inner_tail.is_some() {
+                    return Ok(Some((true, inner_tail)));
+                }
+                continue;
+            }
+            match self.apply_stage(u, cands, false)? {
+                Some(true) => {}
+                Some(false) => return Ok(Some((false, None))),
+                None => {
+                    let tail = pipe_of(&stages[idx..]);
+                    if !allow_tail || count_meta_assigns(&tail) > 0 || holds_write(&tail) {
+                        return Ok(None);
+                    }
+                    return Ok(Some((true, Some(tail))));
+                }
+            }
+        }
+        Ok(Some((true, None)))
+    }
+
+    fn apply_update_target(
+        &mut self,
+        path: &[MetaPathStep],
+        body: &Expr,
+        more: bool,
+    ) -> Result<Option<bool>> {
+        let mut cands = vec![path.to_vec()];
+        let tail = match self.run_update_stages(body, &mut cands, true)? {
+            Some((true, tail)) => tail,
+            Some((false, _)) => return Ok(Some(false)),
+            None => return Ok(None),
+        };
+        let Some(cur) = cands
+            .last()
+            .filter(|c| tail.is_some() || c.as_slice() != path)
+        else {
+            return Ok(Some(true));
+        };
+        if !self.deferred.is_empty() && more {
+            return Ok(None);
+        }
+        if !self.flush_styles()? {
+            return Ok(Some(false)); // patchcov: coverage tolerate-line reason="defensive: deferred styles are validated before deferral"
+        }
+        let (ok, snap) = self.style_snapshot(tail.as_ref().is_some_and(reads_style))?;
+        if !ok {
+            return Ok(Some(false)); // patchcov: coverage tolerate-line reason="defensive: deferred styles are validated before deferral"
+        }
+        let (sv, st) = snap
+            .as_ref()
+            .map_or((&*self.val, &*self.tree), |(v, t)| (v, t));
+        let replacement = if let Some(tail) = tail {
+            let Some(nav) = nav_expr_of(cur) else {
+                return Ok(None); // patchcov: coverage tolerate-line reason="defensive: update targets are non-root paths"
+            };
+            let probe = Expr::pipe(vec![nav, tail]);
+            let got = eval_with_reindexed_doc(sv, st, &probe, self.sink, MAP_META_INNER)?;
+            if meta_failed(self.sink, self.start) {
+                return Ok(Some(false));
+            }
+            got.into_iter().last()
+        } else {
+            owned_value_at(sv, cur).cloned().map(|val| {
+                let tp = SharedNodes::of(st).node_at(cur.clone(), sv);
+                let mut sub = comment_tree_at_path(st, &tree_steps_of(&tp))
+                    .cloned()
+                    .unwrap_or_else(CommentTree::empty);
+                if tp != *cur {
+                    strip_declared_anchors(&mut sub);
+                }
+                (val, sub)
+            })
+        };
+        drop(snap);
+        if let Some((nv, mut nt)) = replacement {
+            if let Some(old) =
+                comment_tree_at_path(self.tree, &tree_steps_of(path)).map(CommentTree::meta)
+            {
+                if matches!(old.anchor, Some(AnchorMark::Declares(_))) {
+                    return Ok(None);
+                }
+                let nm = nt.meta_mut();
+                let (oh, of) = (old.head_comment(), old.foot_comment());
+                let (nh, nf) = (nm.head_comment(), nm.foot_comment());
+                if (!oh.is_empty() && !nh.is_empty()) || (!of.is_empty() && !nf.is_empty()) {
+                    return Ok(None);
+                }
+                if (!oh.is_empty() && nh.is_empty()) || (!of.is_empty() && nf.is_empty()) {
+                    *nm = nm.with_head_foot(
+                        if nh.is_empty() { oh } else { nh }.to_vec(),
+                        if nf.is_empty() { of } else { nf }.to_vec(),
+                    );
+                }
+                if nm.comment.is_none() {
+                    nm.comment.clone_from(&old.comment);
+                }
+            }
+            set_pair_at_path(self.val, self.tree, path, nv, nt);
+        }
+        Ok(Some(true))
     }
 }
 
