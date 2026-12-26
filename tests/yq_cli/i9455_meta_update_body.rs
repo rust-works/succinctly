@@ -72,7 +72,7 @@ const EXTRA: &[(&str, &str, &str)] = &[
     ("x: &x {p: 1, q: 2}\nsvcs:\n  - {name: s1, env: *x}\n  - {name: s2, env: *x}\n", ".svcs[] |= (.name as $n | .env.p line_comment = $n)", "x: &x {p: 1, # s1\n  q: 2}\nsvcs:\n  - {name: s1, env: *x}\n  - {name: s2, env: *x}\n"),
     ("x: &x {p: 1, q: 2}\nm: {a: {<<: *x, r: 9}, e: {p: 3}}\nother: *x\n", ".m |= (.a | .p tag = \"!!str\")", "x: &x {p: \"1\", q: 2}\nm: {!!merge <<: *x, r: 9}\nother: *x\n"),
     ("x: &x {p: 1, q: 2}\n# head m\nm: {a: *x, e: {p: 3}} # line m\n# foot m\n", ".m |= (.a.p tag = \"!!str\" | .e)", "x: &x {p: \"1\", q: 2}\n# head m\nm: {p: 3} # line m\n# foot m\n"),
-    ("x: &x {p: 1, q: 2}\n# head m\nm: {a: *x, e: {p: 3}}\n", ".m |= (.a.p tag = \"!!str\" | .e.p foot_comment = \"fe\" | .e.p)", "x: &x {p: \"1\", q: 2}\n# head m\nm: 3\n# fe\n"),
+    ("x: &x {p: 1, q: 2}\n# head m\nm:\n  a: *x\n  e:\n    p: 3\n", ".m |= (.a.p tag = \"!!str\" | .e.p foot_comment = \"fe\" | .e.p)", "x: &x {p: \"1\", q: 2}\n# head m\nm: 3\n# fe\n"),
 ];
 
 fn check(flags: &[&str], rows: &[(&str, &str)]) -> Result<()> {
