@@ -2751,6 +2751,16 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                     || (self.index.has_comments()
                                         && items.iter().any(|field| {
                                             field.value_cursor().line_comment_raw().is_some()
+                                                || (!field.value_cursor().is_container()
+                                                    && field
+                                                        .key_cursor()
+                                                        .line_comments_raw()
+                                                        .next()
+                                                        .is_some()
+                                                    && field
+                                                        .key_cursor()
+                                                        .collection_key_container()
+                                                        .is_none())
                                                 || field
                                                     .key_cursor()
                                                     .head_comment_raw()
@@ -2825,7 +2835,15 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         )?;
                         if i == last_index {
                             let value_cursor = field.value_cursor();
-                            let comment = value_cursor.line_comment_raw();
+                            let comment = value_cursor.line_comment_raw().or_else(|| {
+                                if value_cursor.is_container()
+                                    || field.key_cursor().collection_key_container().is_some()
+                                {
+                                    None
+                                } else {
+                                    field.key_cursor().line_comments_raw().next()
+                                }
+                            });
                             write_flow_last_item_comment(out, comment, indent)?;
                         }
                     }
@@ -15489,9 +15507,20 @@ fn flow_elements_have_comment<W: AsRef<[u64]>>(elements: YamlElements<'_, W>) ->
     false
 }
 
+fn join_line_comments<'a>(mut comments: impl Iterator<Item = &'a str>) -> Option<String> {
+    comments.next().map(|first| {
+        comments.fold(String::from(first), |mut joined, next| {
+            joined.push('\n');
+            joined.push_str(next);
+            joined
+        })
+    })
+}
+
 /// A flow collection's element as [`render_flow`] lays it out (#6334; `flow_item` in `yq_runner.rs` is
 /// the same decision for the DOM route): its text, the comment on
-/// `commented`, the head and foot comments of `marked` (the element, or a mapping entry's key), and
+/// `commented` (falling back to `marked`'s line comments for a mapping entry whose value is not a
+/// collection), the head and foot comments of `marked` (the element, or a mapping entry's key), and
 /// whether `shape` is a collection that is not an alias, which a comment follows differently from a
 /// scalar.
 fn flow_item_of<W: AsRef<[u64]>>(
@@ -15500,24 +15529,27 @@ fn flow_item_of<W: AsRef<[u64]>>(
     shape: YamlCursor<'_, W>,
     marked: YamlCursor<'_, W>,
 ) -> FlowItem {
-    let mut comments = commented.line_comments_raw();
-    let comment = comments.next().map(|first| {
-        comments.fold(String::from(first), |mut joined, next| {
-            joined.push('\n');
-            joined.push_str(next);
-            joined
-        })
+    let container = !shape.is_alias()
+        && matches!(
+            shape.value(),
+            YamlValue::Sequence(_) | YamlValue::Mapping(_)
+        );
+    let comment = join_line_comments(commented.line_comments_raw()).or_else(|| {
+        if !container
+            && commented.bp_pos != marked.bp_pos
+            && marked.collection_key_container().is_none()
+        {
+            join_line_comments(marked.line_comments_raw())
+        } else {
+            None
+        }
     });
     FlowItem {
         text,
         comment,
         head: marked.head_comment_raw().map(String::from).collect(),
         foot: marked.foot_comment_raw().map(String::from).collect(),
-        container: !shape.is_alias()
-            && matches!(
-                shape.value(),
-                YamlValue::Sequence(_) | YamlValue::Mapping(_)
-            ),
+        container,
         mapping: !shape.is_alias()
             && match shape.value() {
                 YamlValue::Mapping(mut fields) => fields.next().is_some(),
