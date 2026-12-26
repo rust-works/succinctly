@@ -43490,6 +43490,7 @@ fn map_values_member<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #8002: yq's `map_values(f)` is `.[] |= f`, whose right side keeps the pipe's empty-stage
     // rule: `map_values(select(false) | 3)` writes `3` to every member.
     if S::TAG == EvalTag::Yq && yq_pipe_may_reemit(f) {
+        let _followed = alias_identity::FollowedSnap::enter_if(true);
         let result = eval_single::<W, S>(f, member.clone(), optional).materialize_cursor();
         if !query_result_is_empty(&result) {
             return result;
@@ -47551,6 +47552,7 @@ fn builtin_with_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // against, so `v` can never carry an undecodable string here --
             // fixed anyway for the same structural-consistency reason as
             // `collect_rhs_outputs`'s masked fix (#1778).
+            let _followed = alias_identity::FollowedSnap::enter_if(S::TAG == EvalTag::Yq);
             let mut outputs = eval_single::<Vec<u64>, S>(f, cursor.value(), optional);
             // #8002: yq runs `f` on each entry as a context of its own, so a literal or `error` after
             // a stage that matched nothing still runs (`with_entries(select(false) | error("x"))`
