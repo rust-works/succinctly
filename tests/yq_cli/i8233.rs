@@ -112,6 +112,16 @@ const WRITES: &[(&str, &str, &str)] = &[
     (AB, "map_values(. + 1)", "a: 2\nb: 6\n"),
     (SEQ, "map_values(. * 2)", "- 2\n- 4\n- 6\n"),
     (C3, "(.c[0], .c[-1]) |= (. + 1)", "c: [2, 2, 4]\n"),
+    (
+        "p: {x: 1, y: 2}\nq: {x: 3, y: 4}\n",
+        "(.[] | (.x, .y)) |= (. + 1)",
+        "p: {x: 2, y: 3}\nq: {x: 4, y: 5}\n",
+    ),
+    (
+        "a: [1, 2]\nb: [3, 4]\n",
+        ".[] |= (.[] |= (. + 1))",
+        "a: [2, 3]\nb: [4, 5]\n",
+    ),
 ];
 
 #[test]
@@ -275,24 +285,112 @@ fn later_members_run_from_the_last_back_8233() -> Result<()> {
     Ok(())
 }
 
-/// A body that reads `parent` keeps the first member, which answers as yq does here, and a
-/// `map_values` inside another write's right side runs its members from the first to the last, as
-/// before: the outer update raises at its last target, and that target's `map_values` at its first
-/// member (yq `4`, the last member).
+/// A body that reads `parent` keeps the first member, which answers as yq does here.
 #[test]
-fn a_nested_or_parent_reading_map_values_keeps_the_first_member_8233() -> Result<()> {
+fn a_parent_reading_map_values_keeps_the_first_member_8233() -> Result<()> {
     assert_raises(
         "map_values(error(parent | keys | join(\",\")))",
         AB,
         &[],
         "a,b",
-    )?;
-    assert_raises(
-        ".[] |= map_values(error(.))",
-        "x: [1, 2]\ny: [3, 4]\n",
-        &[],
-        "3",
     )
+}
+
+/// Unions below multi-target stages, bracketed key unions, and `--eval-all` unions below the top
+/// raise the last failing target in yq's list-wise order, captured live from yq v4.53.3.
+#[test]
+fn unions_below_stages_and_in_keys_raise_last_failing_target_8233() -> Result<()> {
+    const PQ: &str = "p: {x: 1, y: 2}\nq: {x: 3, y: 4}\n";
+    const A: &str = "- {x: 1, y: 2}\n- {x: 3, y: 4}\n";
+    const E: &str = "p: [{x: 1}, {x: 2}]\nq: [{x: 3}, {x: 4}]\n";
+    const Z: &str = "p: {z: {c: 1}}\nq: {}\n";
+    const D: &str = "p: {x: [1, 2], y: [3, 4]}\nq: {x: [5, 6], y: [7, 8]}\n";
+    const K: &str =
+        "p: {x: {a: 1, b: 2}, y: {a: 3, b: 4}}\nq: {x: {a: 5, b: 6}, y: {a: 7, b: 8}}\n";
+    const N: &str = "x: [1, 2, 3]\ny: {p: 7, q: 8}\n";
+    const YT: &str = "y: {\"true\": 1, q: 2}\n";
+    const T_A: &str = "a: {x: 1, y: 2}\n---\na: {x: 3, y: 4}\n";
+    const T_P: &str = "p: {x: 1, y: 2}\nq: {x: 3, y: 4}\n---\np: {x: 5, y: 6}\nq: {x: 7, y: 8}\n";
+    const T_M: &str = "a: 9\nb: {x: 1, y: 2}\n---\na: 8\nb: {x: 3, y: 4}\n";
+    for (input, filter, msg) in [
+        (PQ, "(.[] | (.x, .y)) |= ((. == 4) // error(.))", "2"),
+        (PQ, "(.[] | (.x, .y)) |= ((. % 2 == 0) // error(.))", "3"),
+        (A, "(.[] | (.x, .y)) |= ((. == 4) // error(.))", "2"),
+        (
+            E,
+            "(.[] | (.[0], .[-1]) | .x) |= ((. == 4) // error(.))",
+            "2",
+        ),
+        (
+            Z,
+            "(.[] | (.z | (.a, .b))) |= error(path | join(\".\"))",
+            "q.z.b",
+        ),
+        (D, "(.[] | (.x, .y) | .[]) |= ((. == 8) // error(.))", "7"),
+        (N, ".y[(\"p\", \"q\")] |= error(.)", "8"),
+        ("x: [10, 20, 30]\n", ".x[(0, -1)] |= error(.)", "30"),
+        ("m: {0: a, 1: b}\n", ".m[(0, 1)] |= error(.)", "b"),
+        (PQ, ".[][(\"x\", \"y\")] |= ((. == 4) // error(.))", "3"),
+        (
+            K,
+            "(.[] | (.x, .y))[(\"a\", \"b\")] |= ((. > 6) // error(.))",
+            "4",
+        ),
+        (YT, ".y[(true, \"q\")] |= error(.)", "1"),
+        ("x: [1, 2, 3]\n", ".x[(-1, 3)] |= error(key)", "2"),
+    ] {
+        assert_raises(filter, input, &[], msg)?;
+    }
+    for (input, filter, msg) in [
+        (T_A, "(.a | (.x, .y)) |= ((. == 4) // error(.))", "2"),
+        (T_A, "(.a | (.x, .y)) |= error(path | join(\".\"))", "a.y"),
+        (T_P, "(.[] | (.x, .y)) |= ((. == 8) // error(.))", "6"),
+        (T_M, "(.a, (.b | (.x, .y))) |= ((. == 4) // error(.))", "2"),
+    ] {
+        assert_raises(filter, input, &["--eval-all"], msg)?;
+    }
+    Ok(())
+}
+
+/// Nested updates, write-body updates, and nested `map_values` raise the last failing target at
+/// each `|=` / `map_values` level while `with(...)` keeps first-to-last, captured from yq v4.53.3.
+#[test]
+fn nested_and_write_body_updates_raise_last_failing_target_8233() -> Result<()> {
+    const N: &str = "x: [1, 2, 3]\ny: {p: 7, q: 8}\n";
+    const M: &str = "x: [1, 2]\ny: [3, 4]\n";
+    const AX: &str = "a: {x: [1, 2]}\nb: {x: [3, 4]}\n";
+    const SK: &str = "a: {x: 1, y: 2}\nb: {x: 3, y: 4}\n";
+    const TN: &str = "x: [1, 2]\n---\ny: {p: 7, q: 8}\n";
+    const D5: &str = "[[[[[1]]]], [[[[2]]]]]\n";
+    for (input, filter, msg) in [
+        (AB, ".[] |= (. |= error(.))", "5"),
+        (N, ".[] |= (.[]? |= error(.))", "8"),
+        (AX, ".[] |= (.x | (.[] |= error(.)))", "4"),
+        (M, ".[] |= map_values(error(.))", "4"),
+        (M, "map_values(map_values(error(.)))", "4"),
+        (M, "map_values(.[] |= error(.))", "4"),
+        (AB, "map_values(. = error(.))", "5"),
+        (SK, ".[] |= sort_keys(error(.x))", "3"),
+        (N, "with(.[]; .[] |= error(.))", "3"),
+        (M, "with(.[]; map_values(error(.)))", "2"),
+        (SK, "with(.[]; sort_keys(error(.x)))", "1"),
+        (M, ".[] |= with(.[]; error(.))", "3"),
+        (
+            D5,
+            ".[] |= (.[] |= (.[] |= (.[] |= (.[] |= error(.)))))",
+            "1",
+        ),
+    ] {
+        assert_raises(filter, input, &[], msg)?;
+    }
+    for (input, filter, msg) in [
+        (TWO, "(.a, .b) |= (. = error(.))", "4"),
+        (TWO, "(.a, .b) |= ((. == 4) // (. = error(.)))", "2"),
+        (TN, ".[] |= (.[]? |= error(.))", "8"),
+    ] {
+        assert_raises(filter, input, &["--eval-all"], msg)?;
+    }
+    Ok(())
 }
 
 /// `succinctly jq` keeps jq's order: jq 1.7.1 raises at the first member.

@@ -300,15 +300,6 @@ fn an_in_place_update_that_raises_writes_nothing_8209() -> Result<()> {
 /// keep the first failing target's error.
 #[test]
 fn recorded_updates_keep_the_first_target_8209() -> Result<()> {
-    // A union below a stage with several targets runs branch by branch over them in yq (`2`).
-    assert_raises(
-        "(.[] | (.x, .y)) |= ((. == 4) // error(.))",
-        "p: {x: 1, y: 2}\nq: {x: 3, y: 4}\n",
-        &[],
-        "1",
-    )?;
-    // A union in a key (yq `8`).
-    assert_raises(".y[(\"p\", \"q\")] |= error(.)", NESTED, &[], "7")?;
     // A right side that reads `parent` (yq `true`, `q` already written).
     assert_raises(".y[] |= ((. == 8) // error(parent.q))", NESTED, &[], "8")?;
     // Targets under two equal containers, which may be one aliased node (yq `1.x`).
@@ -337,10 +328,6 @@ fn recorded_updates_keep_the_first_target_8209() -> Result<()> {
     assert_raises(".[][] |= error(.)", &many, &[], "0")?;
     // A document with an alias (yq `x`, the alias's name).
     assert_raises("(.a, .b) |= error(.)", "a: &x 1\nb: *x\n", &[], "1")?;
-    // A right side that is a write, which `with(p; f)` may have been parsed into (yq `5`, and `4`
-    // under `--eval-all`).
-    assert_raises(".[] |= (. |= error(.))", AB, &[], "1")?;
-    assert_raises("(.a, .b) |= (. = error(.))", TWO, &["--eval-all"], "1")?;
     Ok(())
 }
 

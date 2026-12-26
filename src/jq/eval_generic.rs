@@ -41042,7 +41042,8 @@ fn yq_list_stage_over(
                     if several
                         && (super::eval::yields_at_most_one_value(path)
                             || (super::eval::yq_update_runs_targets_last_first(path, filter)
-                                && union_only_at_top(path)))
+                                && (union_only_at_top(path)
+                                    || super::eval::yq_path_targets_orderable(path, false))))
                         && !stages.iter().any(update_order_is_seen)
                         && !stages[i + 1..].iter().any(|later| {
                             matches!(later, Expr::Builtin(Builtin::Del(target))
@@ -44675,8 +44676,7 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                 // branch before it's, each over the entry as the later targets wrote it: `(.a, .b)
                 // |= ((. == 4) // error(.))` over `a: 1` / `b: 2` / `---` / `a: 3` / `b: 4` raises
                 // `2`, the first entry's `b`, before the last entry's `a`.
-                let mut branches: Vec<&Expr> = Vec::new();
-                union_branches(path, &mut branches);
+                let has_union = super::eval::expr_has_union(path);
                 let several = !super::eval::yields_at_most_one_value(path);
                 // A document whose targets the per-document replay declines
                 // ([`yq_replay_declined`](super::eval::yq_replay_declined): an index from the end,
@@ -44688,7 +44688,7 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                 // entries a replay writes do not carry as the documents do.
                 if several
                     && matches!(raised, Control::Error(_))
-                    && ((branches.len() > 1 && reads_document_origin(filter))
+                    && ((has_union && reads_document_origin(filter))
                         || context.iter().any(|item| match &item.node {
                             // STYLE-0012: a cursor that cannot be read declines the replay and keeps
                             // the error already raised; nothing is raised or suppressed here.
@@ -44713,7 +44713,7 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                     return Err(Flow::Escaped(raised));
                     // patchcov: coverage end
                 }
-                if branches.len() > 1 && matches!(raised, Control::Error(_)) {
+                if has_union && matches!(raised, Control::Error(_)) {
                     // Every entry with `L`'s targets created first, as yq's resolving `L` creates
                     // them (it pads an array for an index past its end). `L` raised nowhere above.
                     let created = Expr::Update {
@@ -44729,6 +44729,40 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                             // patchcov: coverage end
                         }
                     }
+                    if !union_only_at_top(path) {
+                        // #8233: a union below the top of `L` (`(.a | (.x, .y))`,
+                        // `(.[] | (.x, .y))`) runs branch by branch over every entry's targets.
+                        let docs: Option<Vec<OwnedValue>> = states
+                            .iter()
+                            .map(|state| match &state.node {
+                                YqContextNode::Owned(doc) => Some(doc.clone()),
+                                YqContextNode::OwnedWithId(pair) => Some(pair.0.clone()),
+                                _ => None, // patchcov: coverage tolerate-line reason="defensive: `L |= .` answers an owned document per entry (#8233)"
+                            })
+                            .collect();
+                        if let Some(targets) = docs.as_deref().and_then(|docs| {
+                            super::eval::yq_ordered_update_paths_on_docs(path, docs)
+                        }) {
+                            for (doc_idx, target_path) in targets.into_iter().rev() {
+                                let update = Expr::Update {
+                                    path: Box::new(target_path),
+                                    filter: filter.clone(),
+                                };
+                                match run(&update, &states[doc_idx]) {
+                                    Ok(mut out) if out.len() == 1 => {
+                                        states[doc_idx] = out.swap_remove(0);
+                                    }
+                                    Err(error @ Control::Error(_)) => {
+                                        return Err(Flow::Escaped(error));
+                                    }
+                                    _ => return Err(Flow::Escaped(raised)), // patchcov: coverage tolerate-line reason="unreachable: an update answers one document per entry, and sides with no effect raise no break past it (#8233)"
+                                }
+                            }
+                        }
+                        return Err(Flow::Escaped(raised)); // patchcov: coverage tolerate-line reason="defensive: reached only if replay raises nowhere on the way back (#8233)"
+                    }
+                    let mut branches: Vec<&Expr> = Vec::new();
+                    union_branches(path, &mut branches);
                     for branch in branches.into_iter().rev() {
                         let update = Expr::Update {
                             path: Box::new(super::eval::yq_union_branch_path(branch)),
@@ -81847,12 +81881,7 @@ fn eval_map_family_positioned<S: EvalSemantics, V: DocumentValue>(
             Err(Control::Error(first))
                 if S::TAG == EvalTag::Yq
                     && matches!(family, MapFamily::MapValues)
-                    && super::eval::yq_map_values_runs_later_members(
-                        f,
-                        write_rhs
-                            .as_ref()
-                            .is_some_and(super::eval::yq_write_rhs::Guard::was_active),
-                    ) =>
+                    && super::eval::yq_map_values_runs_later_members(f) =>
             {
                 let later = members_left.rev().map(|(component, member)| {
                     match run_member(&component, member) {

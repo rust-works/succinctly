@@ -17889,7 +17889,13 @@ impl<'a> Parser<'a> {
                     | Expr::Update { .. }
                     | Expr::CompoundAssign { .. }
                     | Expr::AlternativeAssign { .. }
-                    | Expr::Builtin(Builtin::SetPath(..) | Builtin::Del(_) | Builtin::DelPaths(_))
+                    | Expr::Builtin(
+                        Builtin::SetPath(..)
+                            | Builtin::Del(_)
+                            | Builtin::DelPaths(_)
+                            | Builtin::MapValues(_)
+                            | Builtin::SortKeys(_)
+                    )
             ) {
                 Expr::Paren(Box::new(filter))
             } else {
