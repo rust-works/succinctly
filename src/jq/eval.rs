@@ -612,6 +612,8 @@ mod rhs_reread;
 
 mod alias_operand;
 pub(crate) use alias_operand::alias_operand_error;
+#[cfg(feature = "std")]
+pub(crate) use alias_operand::stage_may_refuse_after_write as alias_stage_may_refuse_after_write;
 
 /// Which binary operator an operand that produced *zero outputs* is being
 /// combined under, for [`yq_empty_operand_output`].
@@ -14654,6 +14656,8 @@ pub(crate) struct BinaryFanoutRules {
     /// right one (`.z as $v | [$v + .n]` is `- 5 # n`, `[$v + null]` is a plain `- null`), so
     /// only `*` sets it. An empty right operand keeps the left node either way (`$v + .zz`).
     pub(crate) null_left_keeps_node: bool,
+    /// `true` for a yq `+`/`-` whose left cannot be a cursorless alias (#9511).
+    pub(crate) alias_after_any: bool,
 }
 
 impl BinaryFanoutRules {
@@ -14679,6 +14683,7 @@ pub(crate) fn binary_fanout_rules<S: EvalSemantics>(op: EmptyOperandOp) -> Binar
             && matches!(op, EmptyOperandOp::Arith(_) | EmptyOperandOp::Boolean),
         keeps_left_node: false,
         null_left_keeps_node: false,
+        alias_after_any: false,
     }
 }
 
@@ -26841,6 +26846,25 @@ fn eval_each_walked_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     })
 }
 
+/// Cold post-write alias refusal kept off recursive pipe stack frames (#9511, ADR-0025).
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+pub(crate) fn stop_after_write_alias_refusal(
+    stages: &[Expr],
+    doc: &OwnedValue,
+    optional: bool,
+    downstream: &mut Option<Flow>,
+    stopped_at: &mut u64,
+) -> Option<Demand> {
+    let e = alias_operand::refused_after_write(stages, doc)?;
+    *stopped_at = pipe_retry_generation();
+    Some(stop_with_downstream(
+        downstream,
+        super::eval_generic::fanout_combine_err(optional, e),
+    ))
+}
+
 fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     tail: RestTail<'_>,
     needs_path: Option<bool>,
@@ -26941,6 +26965,9 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     #[cfg(feature = "std")]
     let need_alias_step =
         S::TAG == EvalTag::Yq && (loaded_capture.is_active() || alias_identity::active());
+    #[cfg(feature = "std")]
+    let yq_write_first =
+        S::TAG == EvalTag::Yq && alias_operand::stage_may_refuse_after_write(first, rest);
     let upstream = {
         let mut item_idx = 0usize;
         let mut driver = |item: Item<'a, W>| -> Demand {
@@ -26968,6 +26995,19 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 }
                 sink(out_item)
             };
+            #[cfg(feature = "std")]
+            if let Some(demand) = match &item {
+                Item::Owned(v) if yq_write_first => stop_after_write_alias_refusal(
+                    rest_pipe.stages(),
+                    v,
+                    optional,
+                    &mut downstream,
+                    &mut stopped_at,
+                ),
+                _ => None,
+            } {
+                return demand;
+            }
             let flow = match item {
                 // The whole pipe needs no path context, so no suffix of it does
                 // (#5417): not walked again at each stage.
@@ -67469,22 +67509,24 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Err(e) => Err(e),
             }
         } else if untouched && root_path {
-            let filter = prepare_update_node_merge_into::<S>(
+            prepare_update_node_merge_into::<S>(
                 &mut result,
                 pre.as_ref().filter(|_| pos.is_none()),
                 &Expr::Identity,
                 filter_expr,
+                first_write.0,
                 &mut merge_relaid,
-            );
-            let armed = S::TAG == EvalTag::Yq && yq_update_self_delete::is_armed();
-            update_root_with_filter_step::<S>(
-                &mut result,
-                &filter,
-                pos.as_ref(),
-                Reentry::Proven,
-                defer_deletes.then_some(&mut deletes),
-                armed,
             )
+            .and_then(|filter| {
+                update_root_with_filter_step::<S>(
+                    &mut result,
+                    &filter,
+                    pos.as_ref(),
+                    Reentry::Proven,
+                    defer_deletes.then_some(&mut deletes),
+                    S::TAG == EvalTag::Yq && yq_update_self_delete::is_armed(),
+                )
+            })
         } else {
             eval_update_default_step::<S>(
                 &mut result,
@@ -67789,8 +67831,9 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                         pos.is_none().then_some(&step_pre),
                         live_path,
                         cfg.filter_expr,
+                        cfg.first_write.0,
                         &mut merge_relaid,
-                    );
+                    )?;
                     let outcome = {
                         let _body = alias_identity::enter_update_body();
                         let _suspend_log = yq_self_delete_log::suspend();
@@ -67913,8 +67956,9 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                         pos.is_none().then_some(&step_pre),
                         &Expr::Identity,
                         cfg.filter_expr,
+                        cfg.first_write.0,
                         &mut merge_relaid,
-                    );
+                    )?;
                     let armed = yq_update_self_delete::is_armed();
                     update_root_with_filter_step::<S>(
                         &mut result,
@@ -67930,8 +67974,9 @@ fn eval_update_with_alias_detach_inner<S: EvalSemantics>(
                         (!target_is_alias && pos.is_none()).then_some(&step_pre),
                         path,
                         cfg.filter_expr,
+                        cfg.first_write.0,
                         &mut merge_relaid,
-                    );
+                    )?;
                     let _body = (!root_path).then(alias_identity::enter_update_body);
                     let _suspend_log = (!root_path).then(yq_self_delete_log::suspend);
                     let _not_root = (!root_path).then(|| yq_owned_at_doc_root::enter(false));
@@ -68091,8 +68136,9 @@ fn eval_update_default_step<S: EvalSemantics>(
         pre.as_ref().filter(|_| !target_is_alias && pos.is_none()),
         path,
         filter_expr,
+        first_write.0,
         merge_relaid,
-    );
+    )?;
     // #6839: the body's own writes are relative to this target, not to the root. Only an update
     // that has a table (`pre`) has anything to switch off, and a root path that comes after an
     // earlier write (`(.a, .) |= f`) has a body whose paths are the document's.
@@ -68131,8 +68177,9 @@ fn prepare_update_node_merge_into<'e, S: EvalSemantics>(
     pre: Option<&OwnedValue>,
     path: &Expr,
     filter_expr: &'e Expr,
+    #[cfg_attr(not(feature = "std"), allow(unused_variables))] first_write: bool,
     relaid: &mut Vec<Vec<OwnedValue>>,
-) -> Cow<'e, Expr> {
+) -> Result<Cow<'e, Expr>, EvalEscape> {
     if S::TAG == EvalTag::Yq && pre.is_some() && alias_identity::active() {
         if let Some((prepared, mappings)) =
             update_node_merge_parts(filter_expr).and_then(|(flags, rhs, is_cmp)| {
@@ -68140,16 +68187,21 @@ fn prepare_update_node_merge_into<'e, S: EvalSemantics>(
             })
         {
             *relaid = mappings;
-            return Cow::Owned(prepared);
+            return Ok(Cow::Owned(prepared));
         }
     }
-    if let Some(as_yq) = (S::TAG == EvalTag::Yq && alias_identity::active())
+    let filter = (S::TAG == EvalTag::Yq && alias_identity::active())
         .then(|| alias_operand::read_as_yq_at_target(path, doc, filter_expr))
         .flatten()
+        .map_or(Cow::Borrowed(filter_expr), |as_yq| Cow::Owned(*as_yq));
+    #[cfg(feature = "std")]
+    if let Some(e) = (S::TAG == EvalTag::Yq)
+        .then(|| alias_operand::refused_at_target(first_write, path, doc, &filter))
+        .flatten()
     {
-        return Cow::Owned(*as_yq);
+        return Err(EvalEscape::Error(e));
     }
-    Cow::Borrowed(filter_expr)
+    Ok(filter)
 }
 
 #[inline]

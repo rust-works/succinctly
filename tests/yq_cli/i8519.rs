@@ -126,12 +126,13 @@ fn a_node_that_is_no_alias_is_read_as_before_8519() -> Result<()> {
 #[test]
 fn what_is_not_read_as_yq_yet_8519() -> Result<()> {
     assert_answers(&[
-        // Top-level multi-stage writes now match yq (#9511).
+        // Top-level multi-stage writes and nested multi-target update assignments now match yq (#9511).
         (".i = 1 | .c = .b[1:] | .c", "[]"),
         (".i = 1 | .c = (.b | kind) | .c", "\"alias\""),
-        // Scoped writes and nested multi-target update assignments still read the anchor's value.
+        (".m |= ((.z, .k) = (.k | kind)) | .m.z", "\"alias\""),
+        (".m |= ((.k, .z) = (.k | kind)) | .m.z", "\"scalar\""),
+        // Scoped writes still read the anchor's value.
         ("(.i = 1) as $q | .c = .b[1:] | .c", "[2,3]"),
-        (".m |= ((.z, .k) = (.k | kind)) | .m.z", "\"seq\""),
     ])?;
     // An untouched `<<` elsewhere no longer suppresses `.b`, while stepping through `<<` still
     // reads the anchor's value (#9511).
