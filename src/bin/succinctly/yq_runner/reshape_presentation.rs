@@ -6064,14 +6064,15 @@ mod tests {
             IndexMap::from([("a".to_string(), with_vf), ("b".to_string(), without_vf)]),
             IndexMap::new(),
         );
+        let empty: &[String] = &[];
         let extracted_a = field_value_tree(&obj, "a");
-        assert!(extracted_a.meta().head_comment().is_empty());
+        assert_eq!(extracted_a.meta().head_comment(), empty);
         assert_eq!(extracted_a.meta().foot_comment(), &["# vf".to_string()]);
-        assert!(extracted_a.meta().value_foot().is_empty());
+        assert_eq!(extracted_a.meta().value_foot(), empty);
 
         let extracted_b = field_value_tree(&obj, "b");
-        assert!(extracted_b.meta().head_comment().is_empty());
+        assert_eq!(extracted_b.meta().head_comment(), empty);
         assert_eq!(extracted_b.meta().foot_comment(), &["# f".to_string()]);
-        assert!(extracted_b.meta().value_foot().is_empty());
+        assert_eq!(extracted_b.meta().value_foot(), empty);
     }
 }
