@@ -172,6 +172,16 @@ pub(super) fn meta_writes<W: AsRef<[u64]> + Clone>(
             );
             None
         }
+        None if !has_aliases
+            && !cursor.index().has_explicit_tags()
+            && !succinctly::yaml::may_hold_merge_keys(cursor)
+            && has_raising_empty_meta_write(expr) =>
+        {
+            generic_to_owned_cursor::<YqSemantics, _>(&cursor)
+                .ok()
+                .is_none_or(|root_val| check_empty_list_meta_writes(expr, &root_val, sink))
+                .then(Vec::new)
+        }
         None => Some(Vec::new()),
     }
 }

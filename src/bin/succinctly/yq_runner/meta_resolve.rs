@@ -768,54 +768,57 @@ fn resolve_pipeline_writes(
 ///   (`select(.z) | .b line_comment = .c | .d line_comment = error("x")`);
 /// - a message yq renders as this evaluator does ([`is_constant_message`]: `error("x" + "y")`);
 /// - a message that only navigates (`error(.v)`), which over the empty list answers nothing, so yq
-///   raises `aborted`.
+///   raises `aborted`;
+/// - any pure raising right side ([`empty_list_rhs_raise`]) behind [`jq::yq_keeps_empty_after_empty`].
+#[cold]
+#[inline(never)]
 fn raise_meta_writes_over_empty_list(
     stages: &[&Expr],
     faithful: bool,
     sink: &mut ErrorSink,
 ) -> bool {
     let mut found = None;
-    // Whether a stage between the empty one and the write was passed over.
     let mut passed_over = false;
     for stage in stages {
         let stage = strip_parens(stage);
-        if let Expr::MetaAssign {
-            slot,
-            value,
-            is_update: false,
-            ..
-        } = stage
-        {
-            if let (false, Expr::Error(Some(message))) =
-                (*slot == MetaSlot::KeyName, strip_parens(value))
-            {
-                found = Some((strip_parens(value), &**message));
-                break;
+        match stage {
+            Expr::MetaAssign {
+                slot,
+                value,
+                is_update: false,
+                ..
+            } if *slot != MetaSlot::KeyName => {
+                let raise = (!passed_over
+                    && matches!(
+                        strip_parens(value),
+                        Expr::Error(Some(m)) if is_literal_message(m)
+                    ))
+                .then(|| EmptyRhsRaise::Error(strip_parens(value)))
+                .or_else(|| faithful.then_some(&**value).and_then(empty_list_rhs_raise));
+                if let Some(raise) = raise {
+                    found = Some(raise);
+                    break;
+                }
             }
+            _ => {}
         }
         // #8180: a stage between the empty one and the write is passed over only when the pass saw
         // the list empty as the real run does.
-        if !faithful || !jq::yq_keeps_empty_list(stage) {
+        if !faithful || !jq::yq_keeps_empty_after_empty(stage) {
             return false;
         }
         passed_over = true;
     }
-    let Some((raise, message)) = found else {
+    let Some(found) = found else {
         return false;
     };
     let aborts;
-    let raise = if !passed_over && is_literal_message(message) {
-        // #8164: raised whatever the list holds, right after the empty stage only.
-        raise
-    } else if faithful && is_constant_message(message) {
-        raise
-    } else if faithful && jq::yq_navigates_only(message) {
-        // yq's `errorOperator` raises `aborted` for a message that answers nothing, as the
-        // evaluator's `error(empty)` does under yq semantics.
-        aborts = Expr::Error(Some(Box::new(Expr::Builtin(Builtin::Empty))));
-        &aborts
-    } else {
-        return false;
+    let raise = match found {
+        EmptyRhsRaise::Error(expr) => expr,
+        EmptyRhsRaise::Aborted => {
+            aborts = Expr::Error(Some(Box::new(Expr::Builtin(Builtin::Empty))));
+            &aborts
+        }
     };
     let Ok(doc) = OwnedValue::Null
         .reindexed_without_provenance::<jq::JqSemantics>()
@@ -829,6 +832,140 @@ fn raise_meta_writes_over_empty_list(
             true
         }
         _ => false, // patchcov: coverage tolerate-line reason="unreachable: `error(M)` of a constant or of `empty` always raises"
+    }
+}
+
+/// What a metadata write's right side raises over an empty context list (#8180).
+enum EmptyRhsRaise<'a> {
+    Error(&'a Expr),
+    Aborted,
+}
+
+/// Whether `expr` has a top-level non-update metadata write after stage 0 that raises over empty.
+pub(super) fn has_raising_empty_meta_write(expr: &Expr) -> bool {
+    if count_meta_assigns(expr) == 0 {
+        return false;
+    }
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    stages.iter().skip(1).any(|s| {
+        matches!(
+            strip_parens(s),
+            Expr::MetaAssign {
+                slot,
+                value,
+                is_update: false,
+                ..
+            } if *slot != MetaSlot::KeyName && empty_list_rhs_raise(value).is_some()
+        )
+    })
+}
+
+/// Check a top-level pipeline that skipped [`resolve_meta_assign_writes`] (`| 1`, nav between
+/// writes, `-o json`) for a raising metadata write behind an empty stage (#8180).
+#[cold]
+#[inline(never)]
+pub(super) fn check_empty_list_meta_writes(
+    expr: &Expr,
+    root_value: &OwnedValue,
+    sink: &mut ErrorSink,
+) -> bool {
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    let mut current = std::borrow::Cow::Borrowed(root_value);
+    for (i, stage) in stages.iter().enumerate() {
+        if matches!(
+            strip_parens(stage),
+            Expr::MetaAssign { slot, .. } if *slot != MetaSlot::KeyName
+        ) || !jq::yq_keeps_empty_list(stage)
+        {
+            break;
+        }
+        if is_value_identity_stage(stage) {
+            continue;
+        }
+        match evaluate_input_quiet(&current, stage) {
+            Some(next) if next.is_empty() => {
+                return !raise_meta_writes_over_empty_list(&stages[i + 1..], true, sink);
+            }
+            Some(mut next) if next.len() == 1 => {
+                current = std::borrow::Cow::Owned(next.swap_remove(0));
+            }
+            _ => break,
+        }
+    }
+    true
+}
+
+/// Whether `rhs` over an empty list terminates without side effects and raises as in yq (#8180).
+fn empty_list_rhs_raise(rhs: &Expr) -> Option<EmptyRhsRaise<'_>> {
+    let stripped = strip_parens(rhs);
+    match stripped {
+        Expr::Error(Some(message)) if is_constant_message(message) => {
+            Some(EmptyRhsRaise::Error(stripped))
+        }
+        Expr::Error(Some(message)) if empty_list_message_is_empty(message) => {
+            Some(EmptyRhsRaise::Aborted)
+        }
+        Expr::Comma(branches) => {
+            for branch in branches {
+                if let Some(raise) = empty_list_rhs_raise(branch) {
+                    return Some(raise);
+                }
+                if !jq::yq_empty_rhs_harmless(branch) {
+                    return None;
+                }
+            }
+            None
+        }
+        Expr::Pipe(stages) => {
+            for stage in stages {
+                if let Some(raise) = empty_list_rhs_raise(stage) {
+                    return Some(raise);
+                }
+                if !jq::yq_keeps_empty_after_empty(stage) {
+                    return None;
+                }
+            }
+            None
+        }
+        Expr::Alternative(left, right) => empty_list_rhs_raise(left).or_else(|| {
+            matches!(
+                strip_parens(left),
+                Expr::Literal(Literal::Bool(false) | Literal::Null)
+            )
+            .then_some(&**right)
+            .and_then(empty_list_rhs_raise)
+        }),
+        Expr::Arithmetic { left, right, .. } => {
+            if is_small_scalar(left) {
+                empty_list_rhs_raise(right)
+            } else if is_small_scalar(right) {
+                empty_list_rhs_raise(left)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `expr` yields zero nodes over an empty list in yq v4.53.3 (`error(expr)` -> `aborted`).
+fn empty_list_message_is_empty(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Builtin(Builtin::Empty | Builtin::Select(_)) => true,
+        Expr::Arithmetic {
+            op, left, right, ..
+        } if matches!(op, ArithOp::Add | ArithOp::Sub)
+            || matches!(op, ArithOp::Mul(flags) if *flags == MergeFlags::default()) =>
+        {
+            empty_list_message_is_empty(left)
+                || (is_small_scalar(left) && empty_list_message_is_empty(right))
+        }
+        Expr::Alternative(left, _) => empty_list_message_is_empty(left),
+        Expr::Pipe(stages) => stages.iter().all(empty_list_message_is_empty),
+        Expr::Comma(items) => items.iter().all(empty_list_message_is_empty),
+        other => jq::yq_navigates_only(other),
     }
 }
 

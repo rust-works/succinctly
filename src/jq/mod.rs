@@ -256,7 +256,9 @@ pub use eval::yq_meta_target_branches;
 pub use eval_generic::computed_int_tag;
 // #8180: the yq CLI driver asks a metadata write behind stages that keep an empty list empty.
 #[doc(hidden)]
-pub use eval_generic::{yq_keeps_empty_list, yq_navigates_only};
+pub use eval_generic::{
+    yq_empty_rhs_harmless, yq_keeps_empty_after_empty, yq_keeps_empty_list, yq_navigates_only,
+};
 // #4712, #9645: the CLI's comment passes and position tracker resolve targets as the evaluator does.
 #[doc(hidden)]
 pub use eval_generic::{

@@ -75,11 +75,60 @@ const RAISES: &[(&str, &str)] = &[
         "select(.z) | (select(.q) | .b = 1) | .d line_comment = error(\"x\")",
         "x",
     ),
+    // Pipes whose result keeps no comments (`| 1`, leading `.`, multi-stage prefix).
+    (r#". | select(.z) | .b line_comment = error("x") | 1"#, "x"),
+    (
+        r#"select(.b) | select(.z) | .b line_comment = error("x") | 1"#,
+        "x",
+    ),
+];
+
+/// Pure raising RHS forms for `select(.z) | .b line_comment = <rhs>` (live-verified on yq v4.53.3).
+const EMPTY_RHS_RAISES: &[(&str, &str)] = &[
+    (r#"(.v, error("x"))"#, "x"),
+    ("(.v | error(.w))", "aborted"),
+    (r#"(false // error("x"))"#, "x"),
+    (r#"(null // error("x"))"#, "x"),
+    ("(false // error(.v))", "aborted"),
+    (r#"(error("x") // .b)"#, "x"),
+    (r#"("a" + error("x"))"#, "x"),
+    (r#"(error("x") + "a")"#, "x"),
+    (r#"error(.v + "q")"#, "aborted"),
+    (r#"error("q" + .v)"#, "aborted"),
+    ("error(.v * 2)", "aborted"),
+    (r#"error(.v // "d")"#, "aborted"),
+    ("error(select(false))", "aborted"),
+    ("error(select(false) | .v)", "aborted"),
+    (r#"error(.v + "q", .w)"#, "aborted"),
+];
+
+/// Stages keeping an already-empty list empty in `select(.z) | <mid> | .c line_comment = error("x")`.
+const EMPTY_MID_RAISES: &[&str] = &[
+    r#".b line_comment = "q" | .c"#,
+    r#".b line_comment = ("y", "z")"#,
+    ".b line_comment = (select(false) | .v)",
+    ".b |= (1 // 2)",
+    r#".b line_comment |= error("r")"#,
+    "del(.b)",
 ];
 
 #[test]
 fn a_metadata_write_over_an_empty_list_raises_on_more_routes_8180() -> Result<()> {
-    for (filter, message) in RAISES {
+    let generated: Vec<(String, &str)> = EMPTY_RHS_RAISES
+        .iter()
+        .map(|(rhs, msg)| (format!("select(.z) | .b line_comment = {rhs}"), *msg))
+        .chain(EMPTY_MID_RAISES.iter().map(|mid| {
+            (
+                format!("select(.z) | {mid} | .c line_comment = error(\"x\")"),
+                "x",
+            )
+        }))
+        .collect();
+    for (filter, message) in RAISES
+        .iter()
+        .copied()
+        .chain(generated.iter().map(|(f, m)| (f.as_str(), *m)))
+    {
         for args in [&[][..], &["--eval-all"][..]] {
             let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, TWO, args)?;
             assert_eq!(
@@ -105,6 +154,8 @@ fn an_eval_all_write_behind_stages_that_keep_the_list_empty_raises_8180() -> Res
         ".z[] | (.b | key) = \"k\" | .c line_comment = error(\"x\")",
         ".[] | select(.z) | .b = 1 | .d line_comment = error(\"x\")",
         ".z[] | .b |= 1 | (.c | select(.q)) | .d line_comment = error(\"x\")",
+        ".z[] | .b |= (1 // 2) | .c line_comment = error(\"x\")",
+        ".z[] | del(.b) | .c line_comment = error(\"x\")",
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, TWO, &["--eval-all"])?;
         assert_eq!(
@@ -130,7 +181,7 @@ const STILL_ANSWERS: &[(&str, &str, &[&str], &str)] = &[
         &[],
         "b: 2 # x\nv: m\nd: null\n",
     ),
-    // yq raises `aborted` here and in the next three rows.
+    // yq raises `aborted` here and in the next row.
     (
         ".b as $x | select(.z) | .d line_comment = error(.v)",
         TWO,
@@ -143,18 +194,6 @@ const STILL_ANSWERS: &[(&str, &str, &[&str], &str)] = &[
         &[],
         "",
     ),
-    (
-        "select(.z) | .b line_comment = error(.v + \"q\")",
-        TWO,
-        &[],
-        "",
-    ),
-    (
-        "select(.z) | .b line_comment = error(.v // \"d\")",
-        TWO,
-        &[],
-        "",
-    ),
     // yq raises `2`: a quotient renders as `2.0` here, so it is not raised by the write pass.
     ("select(.z) | .b line_comment = error(4 / 2)", TWO, &[], ""),
     // yq raises `-0`: behind a stage passed over, a literal is raised only if it renders as yq's.
@@ -164,36 +203,12 @@ const STILL_ANSWERS: &[(&str, &str, &[&str], &str)] = &[
         &[],
         "",
     ),
-    // yq raises `x` here and in the rows below.
-    (
-        "select(.z) | (.b | key) = error(\"r\") | .c line_comment = error(\"x\")",
-        TWO,
-        &[],
-        "",
-    ),
-    (
-        "select(.z) | (.b | key) = error(\"r\") | .c line_comment = error(\"x\")",
-        TWO,
-        &["--eval-all"],
-        "",
-    ),
-    (
-        ".z[] | .b |= (1 // 2) | .c line_comment = error(\"x\")",
-        TWO,
-        &["--eval-all"],
-        "",
-    ),
+    // yq raises `x`: a stage that builds a value (`1`) does not keep the empty list empty.
     (
         ".z[] | .b |= 1 | 1 | .d line_comment = error(\"x\")",
         TWO,
         &["--eval-all"],
         "1\n",
-    ),
-    (
-        "select(.z) | .b line_comment = \"q\" | .c | .d line_comment = error(\"x\")",
-        TWO,
-        &["--eval-all"],
-        "",
     ),
 ];
 
@@ -206,6 +221,17 @@ fn the_shapes_8180_leaves_answer_as_before_8180() -> Result<()> {
             (*expected, "", 0),
             "{filter} {args:?}"
         );
+    }
+    for filter in [
+        r#"select(.z) | .b line_comment = ((1 - "a"), error("x"))"#,
+        r#"select(.z) | .b line_comment = (1 - "a") | .c line_comment = error("x")"#,
+        r#"select(.z) | .b line_comment = (("a" | select(error("boom"))), error("x"))"#,
+        r#"select(.z) | .b style = "bogus" | .c line_comment = error("x")"#,
+        r#"select(.z) | .b line_comment = (true // error("x"))"#,
+        r#"select(.z) | .b line_comment = (.v // error("x"))"#,
+    ] {
+        let (o, e, c) = run_yq_stdin_with_stderr(filter, TWO, &[])?;
+        assert_eq!((o.as_str(), e.as_str(), c), ("", "", 0), "{filter}");
     }
     Ok(())
 }
@@ -228,6 +254,10 @@ fn a_stage_that_reads_metadata_leaves_the_write_to_the_run_8180() -> Result<()> 
         (
             "select(.v | tag == \"!foo\" and error(\"s\")) | .c = 1 | .d line_comment = error(\"x\")",
             "s",
+        ),
+        (
+            "select(.v | tag == \"!foo\") | .v |= . - 1 | .d line_comment = error(\"x\") | 1",
+            "strings cannot be subtracted",
         ),
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, tagged, &[])?;
@@ -263,6 +293,12 @@ fn an_in_place_write_over_an_empty_list_keeps_the_file_8180() -> Result<()> {
         (
             ".z[] | .b |= 1 | .c line_comment = error(\"x\")",
             &["--eval-all"][..],
+            "x",
+        ),
+        (r#"select(.z) | .b line_comment = error("x") | 1"#, &[], "x"),
+        (
+            r#"select(.z) | .b line_comment = "q" | .c | .d line_comment = error("x")"#,
+            &["--eval-all"],
             "x",
         ),
     ] {
@@ -309,5 +345,30 @@ fn a_write_behind_such_stages_over_nodes_answers_as_before_8180() -> Result<()> 
             "{filter}"
         );
     }
+    Ok(())
+}
+
+/// `-o json`, non-empty prefixes, and prefix errors on comment-dropping pipes (#8180).
+#[test]
+fn a_comment_dropping_pipe_checks_empty_list_writes_soundly_8180() -> Result<()> {
+    for args in [&["-o", "json"][..], &["--eval-all", "-o", "json"][..]] {
+        let (o, e, c) =
+            run_yq_stdin_with_stderr(r#"select(.z) | .b line_comment = error("x")"#, TWO, args)?;
+        assert_eq!((o.as_str(), e.trim_end(), c), ("", "Error: x", 1));
+    }
+    let one = [
+        r#"select(.b) | .b line_comment = error("x") | 1"#,
+        r#".b style = "bogus" | select(.z) | .c line_comment = error("x") | 1"#,
+    ];
+    for f in one {
+        let (o, e, c) = run_yq_stdin_with_stderr(f, "b: 2\n", &[])?;
+        assert_eq!((o.as_str(), e.as_str(), c), ("1\n", "", 0), "{f}");
+    }
+    let nav = r#"select(.b) | .b line_comment = "q" | .c | .d line_comment = error("x")"#;
+    let (o, e, c) = run_yq_stdin_with_stderr(nav, "b: 2\n", &["--eval-all"])?;
+    assert_eq!((o.as_str(), e.as_str(), c), ("d: null\n", "", 0));
+    let tail = r#".a.b | .c line_comment = error("x") | 1"#;
+    let (o, e, c) = run_yq_stdin_with_stderr(tail, "a: [1]\n", &[])?;
+    assert_eq!((o.as_str(), c, e.contains("Error: x")), ("", 1, false));
     Ok(())
 }
