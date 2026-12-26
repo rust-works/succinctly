@@ -30,7 +30,7 @@ pub(crate) fn alias_operand_error(op: ArithOp, left: &OwnedValue) -> Option<Eval
 
 #[cfg(feature = "std")]
 pub(crate) use write::stage_may_refuse_after_write;
-pub(super) use write::{may_check_alias, read_as_yq, read_as_yq_at_target};
+pub(super) use write::{may_check_alias, may_read_alias, read_as_yq, read_as_yq_at_target};
 #[cfg(feature = "std")]
 pub(super) use write::{refused, refused_after_write, refused_at_target};
 
@@ -44,6 +44,9 @@ mod write {
     pub(in super::super) const fn read_as_yq_at_target(_: &E, _: &V, _: &E) -> Opt {
         None
     }
+    pub(in super::super) const fn may_read_alias(_: &E) -> bool {
+        false
+    }
     pub(in super::super) const fn may_check_alias(_: &E) -> bool {
         false
     }
@@ -52,7 +55,7 @@ mod write {
 #[cfg(feature = "std")]
 mod write {
     use super::super::alias_identity::{
-        followed_value, has_merge_at, is_live_alias_at, is_static_nav_stage, nothing_written,
+        followed_value, has_merge_at, is_live_alias_at, is_static_nav_stage,
         resolve_step_for_container, shows_what_yq_reads,
     };
     use super::super::{
@@ -130,7 +133,7 @@ mod write {
     /// Whether `expr` holds a slice, `length`, `tag`, `type`, `kind`, or `has` (#8519).
     #[cold]
     #[inline(never)]
-    fn may_read_alias(expr: &Expr) -> bool {
+    pub(in super::super) fn may_read_alias(expr: &Expr) -> bool {
         any_subexpr(expr, &mut |e| alias_read_of(e).is_some())
     }
 
@@ -401,7 +404,7 @@ mod write {
         }
         let targets = targets?;
         let doc = &targets.doc;
-        let rhs = match eval_expr(value, &[], doc) {
+        let rhs = match with_first(first_write, || eval_expr(value, &[], doc)) {
             Ok(rhs) => rhs,
             Err(Some(e)) => {
                 // yq runs the right side once for each node written, so not at all for `.em[]`.
@@ -428,16 +431,14 @@ mod write {
     fn may_refuse_add_sub(expr: &Expr) -> bool {
         any_subexpr(expr, &mut |e| {
             let r = match e {
-                Expr::Arithmetic {
-                    op: ArithOp::Add | ArithOp::Sub,
-                    right,
-                    ..
-                } => right,
-                Expr::CompoundAssign {
-                    op: AssignOp::Add | AssignOp::Sub,
-                    value,
-                    ..
-                } => value,
+                Expr::Arithmetic { op, right, .. } if matches!(op, ArithOp::Add | ArithOp::Sub) => {
+                    right
+                }
+                Expr::CompoundAssign { op, value, .. }
+                    if matches!(op, AssignOp::Add | AssignOp::Sub) =>
+                {
+                    value
+                }
                 _ => return false,
             };
             !matches!(unwrap_paren(r), Expr::Literal(_))
@@ -459,6 +460,16 @@ mod write {
         )
     }
 
+    std::thread_local! {
+        static FIRST_WRITE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+    fn with_first<R>(first: bool, f: impl FnOnce() -> R) -> R {
+        let prev = FIRST_WRITE.with(|c| c.replace(first));
+        let res = f();
+        FIRST_WRITE.with(|c| c.set(prev));
+        res
+    }
+
     #[cold]
     #[inline(never)]
     pub(in super::super) fn refused_after_write(s: &[Expr], doc: &OwnedValue) -> Option<EvalError> {
@@ -478,7 +489,8 @@ mod write {
             .then(|| {
                 let mut steps = Vec::new();
                 push_path_components(&mut steps, path);
-                eval_expr(filter, &steps, doc).err().flatten()
+                let out = with_first(first_write, || eval_expr(filter, &steps, doc));
+                out.err().flatten()
             })
             .flatten()
     }
@@ -557,8 +569,7 @@ mod write {
                     slot if slot.is_alias_node() => true,
                     YqBindSlot::Live(_, st) if matches!(st.link, BoundLink::Subtree(_)) => false,
                     YqBindSlot::Live(steps, st)
-                        if st.writes == 0
-                            && nothing_written()
+                        if FIRST_WRITE.with(core::cell::Cell::get)
                             && matches!(st.link, BoundLink::Unknown)
                             && pristine_non_alias_at(steps, doc) =>
                     {
