@@ -528,6 +528,9 @@ mod write {
             Expr::Arithmetic {
                 op, left, right, ..
             } => eval_arith(*op, left, right, base, doc),
+            Expr::Assign { path, value } if is_single_static_path(path) => {
+                eval_expr(value, base, doc).and(Err(None))
+            }
             Expr::TrackedVar(tv) => {
                 let is_alias = match tv.yq_bind_slot.as_ref().ok_or(None)? {
                     slot if slot.is_alias_node() => true,
