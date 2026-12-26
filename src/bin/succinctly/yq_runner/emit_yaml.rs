@@ -732,77 +732,44 @@ pub(super) fn emit_yaml_value_at_depth(
                             // `light.rs`, which real yq is pinned against
                             // (#763).
                             let tag = block_container_tag(v, elem_comments);
-                            if elem_comments.declared_anchor().is_some() || tag.is_some() {
-                                let header =
-                                    block_header(elem_comments.declared_anchor(), tag.as_deref());
-                                // Same "compact" rule as the plain block-sequence
-                                // element below: the value's own content aligns
-                                // under the `- ` prefix's 2-column width, not a
-                                // full `config.indent_str` step (#1362 -- an
-                                // anchor on its own line still occupies that `- `
-                                // slot, so its value nests exactly as deep as an
-                                // unanchored element's would).
-                                let val_indent = compact_indent;
-                                // `owner_indent` is forwarded unchanged: it only
-                                // says where a flow collection with comments
-                                // closes. The nesting depth of a block child is
-                                // `compact_child_indent`'s rounding (#1881).
-                                let val = emit_yaml_value_at_depth(
-                                    v,
-                                    elem_comments,
-                                    config,
-                                    &val_indent,
-                                    false,
-                                    depth + 1,
-                                    owner_indent,
-                                );
-                                let val =
-                                    append_own_comment_line(val, elem_comments.own(), &val_indent);
-                                format!("{indent}- {header}\n{val}")
+                            // Same "compact" rule whether or not the dash line carries an
+                            // anchor/tag header or held comments: the value's own content aligns
+                            // under the `- ` prefix's 2-column width, not a full
+                            // `config.indent_str` step (#785, #1362). `owner_indent` is forwarded
+                            // unchanged: it only says where a flow collection with comments closes
+                            // (#1881).
+                            let val = emit_yaml_value_at_depth(
+                                v,
+                                elem_comments,
+                                config,
+                                &compact_indent,
+                                false,
+                                depth + 1,
+                                owner_indent,
+                            );
+                            // The element's own comment goes on its own line rather than glued
+                            // onto its last grandchild's line (#793).
+                            let val =
+                                append_own_comment_line(val, elem_comments.own(), &compact_indent);
+                            let dash_comment =
+                                elem_comments.meta().value_head().first().map(String::as_str);
+                            let dash_foot = elem_comments.meta().value_foot();
+                            if elem_comments.declared_anchor().is_some()
+                                || tag.is_some()
+                                || dash_comment.is_some()
+                                || !dash_foot.is_empty()
+                            {
+                                format_block_seq_dash_header(
+                                    indent,
+                                    elem_comments.declared_anchor(),
+                                    tag.as_deref(),
+                                    dash_comment,
+                                    dash_foot,
+                                    &val,
+                                )
                             } else {
-                                // A non-empty mapping/sequence element renders
-                                // in real yq's "compact" form: `- ` shares its
-                                // line with the value's own first field/
-                                // element, and the rest of the value's own
-                                // content aligns under that first line's
-                                // content (`indent` plus the 2-character width
-                                // of `- `), not under `indent` plus a full
-                                // `config.indent_str` step like an ordinary
-                                // nested block (#785).
-                                //
-                                // `emit_yaml_value` derives every line's own
-                                // indent purely from the `indent` string it's
-                                // handed, so rendering the element at
-                                // `compact_indent` and then stripping that
-                                // exact prefix from just the start of the
-                                // result (leaving every subsequent line's own
-                                // copy of the prefix untouched) reproduces the
-                                // "no separate indent for the first line"
-                                // effect `stream_yaml_value`'s cursor-based
-                                // sibling gets for free from its per-field/
-                                // per-element loop only indenting 2nd+ items.
-                                // `owner_indent` forwarded unchanged -- see the anchor
-                                // branch above.
-                                let inner = emit_yaml_value_at_depth(
-                                    v,
-                                    elem_comments,
-                                    config,
-                                    &compact_indent,
-                                    false,
-                                    depth + 1,
-                                    owner_indent,
-                                );
-                                // The element's own comment goes on its own
-                                // line rather than glued onto its last
-                                // grandchild's line (#793).
-                                let inner = append_own_comment_line(
-                                    inner,
-                                    elem_comments.own(),
-                                    &compact_indent,
-                                );
-                                let first_line = inner
-                                    .strip_prefix(compact_indent.as_str())
-                                    .unwrap_or(&inner);
+                                let first_line =
+                                    val.strip_prefix(compact_indent.as_str()).unwrap_or(&val);
                                 format!("{indent}- {first_line}")
                             }
                         } else {
@@ -850,21 +817,19 @@ pub(super) fn emit_yaml_value_at_depth(
                             elem_comments.meta().head_comment(),
                             indent,
                         );
-                        // #6334: the foot of a last element that is itself a collection is written
-                        // when both close: on a line of its own below an empty one, at the indent of
-                        // the collection around them.
+                        // #6334: the foot of a last element that is itself a collection, when
+                        // nothing follows in the document, flushes at document end below a blank
+                        // line at column 0.
                         if i + 1 == arr.len()
                             && elem_comments.style() != "flow"
                             && !elem_comments.meta().foot_comment().is_empty()
                             && (matches!(v, OwnedValue::Array(a) if !a.is_empty())
                                 || matches!(v, OwnedValue::Object(o) if !o.is_empty() || elem_comments.meta().has_validated_merge()))
                         {
-                            let outer =
-                                &indent[..indent.len().saturating_sub(config.indent_str.len())];
                             append_foot_comment_lines(
                                 rendered + "\n",
                                 elem_comments.meta().foot_comment(),
-                                outer,
+                                "",
                             )
                         } else {
                             append_foot_comment_lines(
@@ -1673,6 +1638,31 @@ pub(super) fn block_header(anchor: Option<&str>, tag: Option<&str>) -> String {
         (None, Some(tag)) => tag.to_string(),
         (None, None) => String::new(),
     }
+}
+
+/// Format a block sequence item whose `-` line carries an anchor/tag header, a held dash line
+/// comment, or a carried foot comment before the item's block body (#763, #1362, #6334).
+#[cold]
+#[inline(never)]
+fn format_block_seq_dash_header(
+    indent: &str,
+    anchor: Option<&str>,
+    tag: Option<&str>,
+    dash_comment: Option<&str>,
+    dash_foot: &[String],
+    val: &str,
+) -> String {
+    let header = block_header(anchor, tag);
+    let mut line = if header.is_empty() {
+        format!("{indent}-")
+    } else {
+        format!("{indent}- {header}")
+    };
+    if let Some(comment) = dash_comment {
+        line.push_str(&comment_suffix_text(comment, indent));
+    }
+    let line = append_foot_comment_lines(line, dash_foot, indent).0;
+    format!("{line}\n{val}")
 }
 
 /// Whether an integer literal's text reads back as something other than an integer, which only

@@ -4553,15 +4553,22 @@ fn strip_document_leading(tree: &mut CommentTree) {
 }
 
 /// Extract a mapping field's value tree, dropping the key's own `head_comment` and promoting any
-/// `value_head` onto the extracted value (#9171).
+/// `value_head`/`value_foot` onto the extracted value (#9171, #6334).
 fn field_value_tree(tree: &CommentTree, key: &str) -> CommentTree {
     let mut field = tree.field(key).clone();
     let value_head = field.meta().value_head().to_vec();
-    if !value_head.is_empty() || !field.meta().head_comment().is_empty() {
+    let value_foot = field.meta().value_foot().to_vec();
+    if !value_head.is_empty() || !value_foot.is_empty() || !field.meta().head_comment().is_empty() {
+        let foot = if value_foot.is_empty() {
+            field.meta().foot_comment().to_vec()
+        } else {
+            value_foot
+        };
         let meta = field
             .meta()
-            .with_head_foot(value_head, field.meta().foot_comment().to_vec())
-            .with_value_head(Vec::new());
+            .with_head_foot(value_head, foot)
+            .with_value_head(Vec::new())
+            .with_value_foot(Vec::new());
         *field.meta_mut() = meta;
     }
     field
@@ -6060,5 +6067,32 @@ mod tests {
             OwnedValue::Object(IndexMap::from([("a".to_string(), OwnedValue::Int(2))]).into())
         );
         assert_eq!(tree.key_style("a"), "");
+    }
+
+    #[test]
+    fn field_value_tree_promotes_value_foot_and_preserves_foot() {
+        let with_vf = CommentTree::leaf(
+            NodeMeta::empty()
+                .with_head_foot(vec!["# h".to_string()], vec!["# f".to_string()])
+                .with_value_foot(vec!["# vf".to_string()]),
+        );
+        let without_vf = CommentTree::leaf(
+            NodeMeta::empty().with_head_foot(vec!["# h".to_string()], vec!["# f".to_string()]),
+        );
+        let obj = CommentTree::object(
+            NodeMeta::empty(),
+            IndexMap::from([("a".to_string(), with_vf), ("b".to_string(), without_vf)]),
+            IndexMap::new(),
+        );
+        let empty: &[String] = &[];
+        let extracted_a = field_value_tree(&obj, "a");
+        assert_eq!(extracted_a.meta().head_comment(), empty);
+        assert_eq!(extracted_a.meta().foot_comment(), &["# vf".to_string()]);
+        assert_eq!(extracted_a.meta().value_foot(), empty);
+
+        let extracted_b = field_value_tree(&obj, "b");
+        assert_eq!(extracted_b.meta().head_comment(), empty);
+        assert_eq!(extracted_b.meta().foot_comment(), &["# f".to_string()]);
+        assert_eq!(extracted_b.meta().value_foot(), empty);
     }
 }
